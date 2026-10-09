@@ -70,8 +70,8 @@ Run in order. Ops:
 ```
 
 - Keep only `event`, `userId`, `anonymousId` (omit when unset or null), `properties` and `context`. Drop every other envelope field (`messageId`, `timestamp`, `originalTimestamp`, `sentAt`, `type`, `integrations`, ...).
-- `context`: drop `library`; in `context.wrapperLibrary` drop the top-level `name` and `version` (each SDK sends its own; a nested outer `wrapperLibrary` is kept as is).
-- IDs minted by the SDK (`interaction_id` matching `int_` + 16 hex, `conversation_id` matching `conv_` + 16 hex) become `$int1`, `$int2`, ... and `$conv1`, ... in order of first appearance within the scenario. Given IDs are compared literally.
+- `context`: drop `library`; in `context.wrapperLibrary` drop the top-level `name` and `version` (each SDK sends its own) and keep `specVersion` and `integration`; a nested outer `wrapperLibrary` is kept as is.
+- IDs minted by the SDK are UUID v4 strings. An `interaction_id` that is a UUID v4 becomes `$int1`, `$int2`, ... and a `conversation_id` that is one becomes `$conv1`, ..., numbered in order of first appearance within the scenario. Other (caller-supplied) IDs are compared literally.
 - `latency_ms` and `time_to_first_token_ms`, when present with a number >= 0, become `"<number>"`. Present vs absent still matters.
 
 Then compare:
@@ -84,6 +84,10 @@ Then compare:
 Each emitted event must also validate against `spec/ai-events-v0.2.schema.json` (the drivers' usual schema check).
 
 ## Rules the expected events encode
+
+- No `spec_version` property: every event carries `context.wrapperLibrary.specVersion: "0.2.0"` on the SDK's own level.
+- Minted `interaction_id` and fallback `conversation_id` values are UUID v4; the SDK never invents an `anonymousId` when a `userId` is set (`ai_system` only when there is no identity).
+- Every `usage_breakdown` entry has `total_tokens` (input + output).
 
 - The last model call decides the status: a failed final call gives `response_status: error` (or `timeout` / `cancelled`) and its `error_type`, even after earlier successes; a successful retry is a success. An error raised out of the interaction sets the status from that error.
 - An intent set before the first model call is on the held `ai_user_prompt_created` too.

@@ -215,11 +215,12 @@ async function runStep(step: Json, state: RunState): Promise<void> {
 function normalise(events: Json[]): Json[] {
   const ids = new Map<string, string>();
   const counters = { int: 0, conv: 0 };
+  const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
   const symbol = (value: unknown, kind: 'int' | 'conv') => {
-    if (typeof value !== 'string' || !new RegExp(`^${kind}_[0-9a-f]{16}$`).test(value))
-      return value;
-    if (!ids.has(value)) ids.set(value, `$${kind}${String(++counters[kind])}`);
-    return ids.get(value);
+    if (typeof value !== 'string' || !UUID.test(value)) return value;
+    const key = `${kind}:${value}`;
+    if (!ids.has(key)) ids.set(key, `$${kind}${String(++counters[kind])}`);
+    return ids.get(key);
   };
   return events.map((e) => {
     const out: Json = { event: e.event };
