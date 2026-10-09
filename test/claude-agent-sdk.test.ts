@@ -147,6 +147,82 @@ describe('trackedQuery', () => {
     expect(responses[1]!.total_cost_usd).toBeGreaterThan(0);
   });
 
+  it('reports the dated API model ID, with per-model call counts, when the CLI keys usage by alias', async () => {
+    const analytics = setup();
+    const DATED = 'claude-haiku-4-5-20251001';
+    const usage = {
+      input_tokens: 30,
+      output_tokens: 10,
+      cache_read_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+    };
+    // Claude Code streams its requests: reply with the Messages API event stream.
+    const reply = (id: string, block: Record<string, unknown>, stop: string) => {
+      const start =
+        block.type === 'tool_use' ? { ...block, input: {} } : { type: 'text', text: '' };
+      const delta =
+        block.type === 'tool_use'
+          ? { type: 'input_json_delta', partial_json: JSON.stringify(block.input) }
+          : { type: 'text_delta', text: block.text };
+      const message = {
+        id,
+        type: 'message',
+        role: 'assistant',
+        model: DATED,
+        content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage,
+      };
+      return {
+        sse: [
+          { event: 'message_start', data: { type: 'message_start', message } },
+          {
+            event: 'content_block_start',
+            data: { type: 'content_block_start', index: 0, content_block: start },
+          },
+          { event: 'content_block_delta', data: { type: 'content_block_delta', index: 0, delta } },
+          { event: 'content_block_stop', data: { type: 'content_block_stop', index: 0 } },
+          {
+            event: 'message_delta',
+            data: {
+              type: 'message_delta',
+              delta: { stop_reason: stop, stop_sequence: null },
+              usage: { output_tokens: 10 },
+            },
+          },
+          { event: 'message_stop', data: { type: 'message_stop' } },
+        ],
+      };
+    };
+    llm.script(
+      'anthropic.messages',
+      reply(
+        'msg_dated_1',
+        {
+          type: 'tool_use',
+          id: 'toolu_d1',
+          name: 'mcp__support__lookup_order',
+          input: { orderId: '1234' },
+        },
+        'tool_use',
+      ),
+      reply('msg_dated_2', { type: 'text', text: 'Order 1234 has shipped.' }, 'end_turn'),
+    );
+    for await (const _ of trackedQuery(
+      { prompt: 'Where is order 1234?', options: options({ model: 'claude-haiku-4-5' }) },
+      { userId: 'u' },
+    ));
+    llm.reset();
+    const p = analytics.response();
+    const breakdown = p.usage_breakdown as Array<Record<string, unknown>>;
+    expect(p.primary_model).toBe(DATED);
+    expect(p.primary_provider).toBe('anthropic');
+    const main = breakdown.find((e) => e.model === DATED);
+    expect(main, JSON.stringify(breakdown)).toMatchObject({ call_count: 2, provider: 'anthropic' });
+    expect(breakdown.some((e) => e.model === 'claude-haiku-4-5')).toBe(false);
+  });
+
   it('marks a run stopped early as cancelled and keeps the Query control methods', async () => {
     const analytics = setup();
     const q = trackedQuery({ prompt: 'hi', options: options() }, { userId: 'u' });

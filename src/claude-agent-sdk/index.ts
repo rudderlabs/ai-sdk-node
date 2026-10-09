@@ -93,6 +93,21 @@ class ResultRecorder {
   #seenMessages = new Set<string>();
   #seenTools = new Set<string>();
   #mainModel: string | undefined;
+  /** Exact model IDs seen in assistant messages (the API's dated IDs). */
+  #apiModels = new Set<string>();
+
+  /**
+   * `modelUsage` is keyed by the CLI's model alias (`claude-haiku-4-5`) while assistant
+   * messages carry the API's ID (`claude-haiku-4-5-20251001`): report the API ID when one
+   * was seen; models never seen in an assistant message keep their alias.
+   */
+  #apiModelFor(alias: string): string {
+    if (this.#apiModels.has(alias)) return alias;
+    for (const id of this.#apiModels) {
+      if (id.startsWith(`${alias}-`) && /^\d{8}$/.test(id.slice(alias.length + 1))) return id;
+    }
+    return alias;
+  }
 
   /** Observes a streamed message; returns true for a result message. */
   observe(interaction: Interaction, message: SDKMessage): boolean {
@@ -103,6 +118,7 @@ class ResultRecorder {
         this.#seenMessages.add(m.id);
         this.#callsByModel.set(m.model, (this.#callsByModel.get(m.model) ?? 0) + 1);
       }
+      if (m.model) this.#apiModels.add(m.model);
       if (!message.parent_tool_use_id) this.#mainModel = m.model ?? this.#mainModel;
       for (const block of m.content ?? []) {
         if (
@@ -126,7 +142,10 @@ class ResultRecorder {
   record(interaction: Interaction, result: SDKResultMessage): void {
     const models = Object.entries(result.modelUsage ?? {});
     let costCovered = false;
-    for (const [model, u] of models) {
+    const providers = new Map<string, string | undefined>();
+    for (const [alias, u] of models) {
+      const model = this.#apiModelFor(alias);
+      providers.set(model, u.provider);
       const now: UsageTotals = {
         input: num(u.inputTokens),
         output: num(u.outputTokens),
@@ -135,8 +154,8 @@ class ResultRecorder {
         cost: num(u.costUSD),
         provider: u.provider,
       };
-      const before = this.#previous.get(model);
-      this.#previous.set(model, now);
+      const before = this.#previous.get(alias);
+      this.#previous.set(alias, now);
       // A counter that went down means the session was reset (e.g. /clear): start over.
       const reset =
         !before || now.input < before.input || now.output < before.output || now.cost < before.cost;
@@ -187,10 +206,9 @@ class ResultRecorder {
     }
     this.#previousCost = totalCost;
 
-    const primary = this.#mainModel ?? topModel(result);
-    if (primary) {
-      interaction.setPrimaryModel(primary, providerOf(result.modelUsage?.[primary]?.provider));
-    }
+    const top = topModel(result);
+    const primary = this.#mainModel ?? (top ? this.#apiModelFor(top) : undefined);
+    if (primary) interaction.setPrimaryModel(primary, providerOf(providers.get(primary)));
     this.#callsByModel.clear();
     this.#mainModel = undefined;
   }
