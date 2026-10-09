@@ -45,6 +45,8 @@ jobs:
         with:
           node-version-file: '.nvmrc'
           registry-url: 'https://registry.npmjs.org'
+          # No dependency cache in a publishing job: a poisoned cache could ship in the package.
+          package-manager-cache: false
 
       - name: Check the tag matches package.json
         run: |
