@@ -13,4 +13,4 @@ export {
   SCHEMA_PATH,
   type TrackedEvent,
 } from './schema.ts';
-export { runExample, type ExampleRun } from './run-example.ts';
+export { mockEnv, runExample, type ExampleRun } from './run-example.ts';

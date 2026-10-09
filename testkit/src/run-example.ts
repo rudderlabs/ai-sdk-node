@@ -76,3 +76,23 @@ export function runExample(
     },
   };
 }
+
+/**
+ * Environment that points an example at the mock LLM server and the mock data plane
+ * instead of the real APIs. Variable names match the examples' `.env.example`.
+ */
+export function mockEnv(
+  llm: { openaiBaseUrl: string; anthropicBaseUrl: string },
+  dataPlane: { url: string },
+): Record<string, string> {
+  return {
+    OPENAI_API_KEY: 'test-openai-key',
+    OPENAI_BASE_URL: llm.openaiBaseUrl,
+    ANTHROPIC_API_KEY: 'test-anthropic-key',
+    ANTHROPIC_BASE_URL: llm.anthropicBaseUrl,
+    RUDDERSTACK_WRITE_KEY: 'test-write-key',
+    RUDDERSTACK_DATA_PLANE_URL: dataPlane.url,
+    // Keeps the Claude Code process from calling anything but the mock API.
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+  };
+}
