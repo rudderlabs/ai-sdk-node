@@ -1,4 +1,4 @@
-import { setPrices, type ModelPrice } from './pricing.js';
+import { registerPrices, type ModelPrice } from './pricing.js';
 import { state } from './state.js';
 import type { AnalyticsClient } from './types.js';
 
@@ -10,8 +10,9 @@ export interface ConfigureOptions {
    */
   analytics?: AnalyticsClient | null;
   /**
-   * Model prices in USD per one million tokens, keyed by model name prefix.
-   * Replaces the whole price table; use {@link registerPrice} to add one model.
+   * Model prices in USD per one million tokens, keyed by model name prefix. Merged into
+   * the registered prices (same as {@link registerPrice} for each); call
+   * {@link clearPrices} first to start from an empty table.
    */
   prices?: Record<string, ModelPrice>;
   /** Send `prompt_text`, `response_text` and `feedback_text`. Off by default: treat these as personal data. */
@@ -35,7 +36,7 @@ export function configure(options: ConfigureOptions = {}): void {
   if ('analytics' in options) state.config.analytics = options.analytics ?? null;
   if ('captureContent' in options) state.config.captureContent = Boolean(options.captureContent);
   if ('emitLlmCalls' in options) state.config.emitLlmCalls = Boolean(options.emitLlmCalls);
-  if ('prices' in options) setPrices(options.prices);
+  if ('prices' in options) registerPrices(options.prices);
 }
 
 /** Whether content capture is on globally. */

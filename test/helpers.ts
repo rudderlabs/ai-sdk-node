@@ -1,6 +1,12 @@
 import { schemaErrors, type TrackedEvent } from '@internal/testkit';
 import { afterEach, expect } from 'vitest';
-import { configure, type ConfigureOptions, type TrackMessage, VERSION } from '../src/index.ts';
+import {
+  clearPrices,
+  configure,
+  type ConfigureOptions,
+  type TrackMessage,
+  VERSION,
+} from '../src/index.ts';
 
 /** A message as this package emits it: properties and context are always set. */
 export type Emitted = TrackMessage & Required<Pick<TrackMessage, 'properties' | 'context'>>;
@@ -61,11 +67,11 @@ export function setup({
   ...options
 }: ConfigureOptions & { global?: boolean } = {}): FakeAnalytics {
   const analytics = new FakeAnalytics();
+  clearPrices();
   configure({
     analytics: global ? analytics : null,
     captureContent: false,
     emitLlmCalls: false,
-    prices: {},
     ...options,
   });
   checked.push(analytics);

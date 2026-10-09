@@ -26,7 +26,13 @@ export {
   type LlmCall,
   type StartInteractionOptions,
 } from './core/interaction.js';
-export { estimateCost, registerPrice, type ModelPrice } from './core/pricing.js';
+export {
+  clearPrices,
+  estimateCost,
+  registerPrice,
+  registerPrices,
+  type ModelPrice,
+} from './core/pricing.js';
 export type {
   ActionType,
   AnalyticsClient,

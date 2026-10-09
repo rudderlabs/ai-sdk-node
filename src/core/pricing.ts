@@ -43,13 +43,21 @@ export function registerPrice(model: string, price: ModelPrice): void {
   state.prices.set(`${(provider ?? '').toLowerCase()}|${model.toLowerCase()}`, entry);
 }
 
-/** Replaces the whole price table. */
-export function setPrices(prices: Record<string, ModelPrice> | undefined): void {
-  state.prices.clear();
+/** Registers several prices at once, keeping the ones already registered. */
+export function registerPrices(prices: Record<string, ModelPrice> | undefined): void {
   for (const [model, price] of Object.entries(prices ?? {})) registerPrice(model, price);
 }
 
-/** Finds the registered price for a call: longest model prefix wins, provider must match when set. */
+/** Removes every registered price. */
+export function clearPrices(): void {
+  state.prices.clear();
+}
+
+/**
+ * Finds the registered price for a call: the longest matching model prefix wins, and
+ * on equal prefixes a provider-specific price beats a generic one, whatever the
+ * registration order. A provider-specific price only matches that provider.
+ */
 export function lookupPrice(
   provider: string | null | undefined,
   model: string | null | undefined,
@@ -57,13 +65,15 @@ export function lookupPrice(
   if (!model) return undefined;
   const m = model.toLowerCase();
   const p = (provider ?? '').toLowerCase();
-  let best: { len: number; price: Price } | undefined;
+  let best: { len: number; specific: boolean; price: Price } | undefined;
   for (const [key, price] of state.prices) {
     const sep = key.indexOf('|');
     const kp = key.slice(0, sep);
     const km = key.slice(sep + 1);
-    if ((!kp || kp === p) && m.startsWith(km) && (!best || km.length > best.len)) {
-      best = { len: km.length, price };
+    if ((kp && kp !== p) || !m.startsWith(km)) continue;
+    const specific = kp !== '';
+    if (!best || km.length > best.len || (km.length === best.len && specific && !best.specific)) {
+      best = { len: km.length, specific, price };
     }
   }
   return best?.price;
