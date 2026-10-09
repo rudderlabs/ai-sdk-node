@@ -31,8 +31,9 @@ jobs:
           - example: claude-agent-sdk
             provider_key: ANTHROPIC_API_KEY
     env:
-      OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+      # Each job gets only the provider key its example uses.
+      OPENAI_API_KEY: ${{ matrix.provider_key == 'OPENAI_API_KEY' && secrets.OPENAI_API_KEY || '' }}
+      ANTHROPIC_API_KEY: ${{ matrix.provider_key == 'ANTHROPIC_API_KEY' && secrets.ANTHROPIC_API_KEY || '' }}
       RUDDERSTACK_WRITE_KEY: ${{ secrets.RUDDERSTACK_WRITE_KEY }}
       RUDDERSTACK_DATA_PLANE_URL: ${{ secrets.RUDDERSTACK_DATA_PLANE_URL }}
       RUDDERSTACK_AI_DEBUG: '1'
