@@ -1,0 +1,723 @@
+import { randomUUID } from 'node:crypto';
+import { RESPONSE_STATUSES } from './constants.js';
+import { aiContext } from './context.js';
+import { debug, safe } from './debug.js';
+import { emit } from './emit.js';
+import { errorTypeForError, statusForError, statusForErrorType } from './errors.js';
+import { estimateCost, round8 } from './pricing.js';
+import { state } from './state.js';
+import type {
+  AnalyticsClient,
+  Integration,
+  MessageContext,
+  ResponseStatus,
+  Trigger,
+} from './types.js';
+
+/** Options shared by {@link startInteraction}, {@link aiInteraction} and `new Interaction()`. */
+export interface InteractionOptions {
+  /** Your user ID. Falls back to the enclosing `aiContext`. */
+  userId?: string | undefined;
+  /** Anonymous ID when there is no user ID. Falls back to the enclosing `aiContext`. */
+  anonymousId?: string | undefined;
+  /** Conversation (thread, chat) ID. Minted when missing, because every event requires one. */
+  conversationId?: string | undefined;
+  /** Use your own interaction ID instead of a generated UUID. */
+  interactionId?: string | undefined;
+  /** Product surface, for example `support_bot`. */
+  feature?: string | undefined;
+  /** What the user wants, when known up front, for example `refund_request`. */
+  intent?: string | undefined;
+  /** ID of the same interaction in a tracing tool (Langfuse, LangSmith, OpenTelemetry). */
+  traceId?: string | undefined;
+  /** `user` (default) or `system` for app-initiated runs. */
+  trigger?: Trigger | undefined;
+  /** RudderStack client for this interaction. Wins over context, adapter and global clients. */
+  analytics?: AnalyticsClient | undefined;
+  /** Overrides the global `captureContent` setting for this interaction. */
+  captureContent?: boolean | undefined;
+  /** Extra message context merged into every event of this interaction. */
+  context?: MessageContext | undefined;
+  /**
+   * Client an adapter was set up with; used only when nothing more specific is set.
+   * @internal
+   */
+  adapterAnalytics?: AnalyticsClient | undefined;
+}
+
+/** Options for {@link startInteraction} and {@link aiInteraction}. */
+export interface StartInteractionOptions extends InteractionOptions {
+  /** How the prompt was entered, for example `text`, `voice` or `button`. */
+  inputMethod?: string | undefined;
+  /** The user's prompt. Sent as `prompt_text` only when content capture is on. */
+  promptText?: string | undefined;
+  /** Emit `ai_user_prompt_created`. Defaults to `true` for user-triggered interactions. */
+  emitPrompt?: boolean | undefined;
+}
+
+/** One model call (or several aggregated ones) reported into an interaction. */
+export interface LlmCall {
+  /** Provider, as an OpenTelemetry `gen_ai.provider.name` value (`openai`, `anthropic`, `aws.bedrock`…). */
+  provider?: string | null | undefined;
+  /** Model the provider reports (or the requested model). */
+  model?: string | null | undefined;
+  /** Input tokens INCLUDING cached and cache-write tokens. */
+  inputTokens?: number | undefined;
+  outputTokens?: number | undefined;
+  /** Cache-read input tokens (a subset of `inputTokens`). */
+  cachedInputTokens?: number | undefined;
+  /** Cache-write input tokens (a subset of `inputTokens`), priced at `cacheWritePerMtok`. */
+  cacheWriteTokens?: number | undefined;
+  /** Cost reported by the framework. Wins over registered prices. */
+  costUsd?: number | undefined;
+  /** Number of calls this record stands for. Defaults to 1. */
+  callCount?: number | undefined;
+  /** Agent or step label for `usage_breakdown`. */
+  agentName?: string | undefined;
+  /** Provider response ID; a repeated ID is counted once. */
+  responseId?: string | undefined;
+  finishReason?: string | undefined;
+  /** Set for a failed call; failed calls cost 0 unless `costUsd` says otherwise. */
+  errorType?: string | undefined;
+  /** `false` when tokens are unknown or partial, so the call stays unpriced. Defaults to `true`. */
+  usageKnown?: boolean | undefined;
+  /** Adapter reporting the call. The first one tags every event of the interaction. */
+  integration?: Integration | undefined;
+}
+
+/** Options for {@link Interaction.end}. */
+export interface EndOptions {
+  /** Final status. Derived from the recorded calls when omitted. */
+  status?: ResponseStatus | undefined;
+  errorType?: string | undefined;
+  /** The answer text. Sent as `response_text` only when content capture is on. */
+  responseText?: string | undefined;
+  /** Extra (custom) properties for `ai_response_received`. SDK-owned property names are ignored. */
+  extraProperties?: Record<string, unknown> | undefined;
+}
+
+interface RecordedCall {
+  provider: string | null | undefined;
+  model: string | null | undefined;
+  agentName: string | undefined;
+  callCount: number;
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  costUsd: number | undefined;
+  finishReason: string | undefined;
+  errorType: string | undefined;
+  responseId: string | undefined;
+}
+
+// Properties are built when the event is sent, so a held prompt event reflects state
+// (such as the intent) set before the first model call.
+const RESERVED_PROPERTIES = new Set([
+  'spec_version',
+  'conversation_id',
+  'interaction_id',
+  'feature',
+  'response_status',
+  'trigger',
+  'primary_model',
+  'primary_provider',
+  'latency_ms',
+  'time_to_first_token_ms',
+  'llm_call_count',
+  'tool_call_count',
+  'total_input_tokens',
+  'total_output_tokens',
+  'total_tokens',
+  'total_cached_input_tokens',
+  'total_cost_usd',
+  'finish_reason',
+  'error_type',
+  'intent',
+  'outcome',
+  'usage_breakdown',
+  'response_text',
+  'prompt_text',
+  'input_method',
+  'trace_id',
+]);
+
+type Pending = [event: string, properties: () => Record<string, unknown>, timestamp: Date];
+
+const count = (v: unknown): number =>
+  typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.round(v) : 0;
+
+/**
+ * One user prompt and the one answer it gets, however many model calls, tools or
+ * agents that takes. Adapters report each call into the active interaction; it emits
+ * `ai_user_prompt_created` and exactly one `ai_response_received`.
+ *
+ * Most code uses {@link aiInteraction} instead of creating one directly.
+ */
+export class Interaction {
+  /** The interaction ID (`interaction_id`): return it to your client for feedback events. */
+  readonly id: string;
+  readonly userId: string | undefined;
+  readonly anonymousId: string | undefined;
+  readonly conversationId: string;
+  readonly feature: string | undefined;
+  readonly trigger: Trigger;
+  readonly captureContent: boolean;
+  intent: string | undefined;
+  outcome: string | undefined;
+  traceId: string | undefined;
+  /** Adapter that recorded the first call; tags every event of the interaction. */
+  integration: Integration | undefined;
+  /** Whether `ai_response_received` has been emitted. */
+  ended = false;
+
+  readonly #explicitAnalytics: AnalyticsClient | undefined;
+  #adapterAnalytics: AnalyticsClient | undefined;
+  readonly #context: MessageContext | undefined;
+  readonly #started = performance.now();
+  #firstToken: number | undefined;
+  readonly #calls: RecordedCall[] = [];
+  readonly #seen = new Map<string, RecordedCall>();
+  readonly #seenToolCalls = new Set<string>();
+  #outcome: { status: ResponseStatus; errorType: string | undefined; calls: number } | undefined;
+  #toolCalls = 0;
+  #primary: { model: string; provider?: string | undefined; calls: number } | undefined;
+  #pending: Pending[] = [];
+  #settled = false;
+  #bound = false;
+  #beforeEnd: Array<() => void> = [];
+
+  constructor(options: InteractionOptions = {}) {
+    const ctx = state.contextStore.getStore() ?? {};
+    this.userId = options.userId ?? ctx.userId;
+    this.anonymousId = options.anonymousId ?? ctx.anonymousId;
+    // Empty IDs would fail the spec (minLength 1): treat them as absent.
+    const id = (v: string | undefined) => (v === '' ? undefined : v);
+    this.conversationId = id(options.conversationId) ?? id(ctx.conversationId) ?? randomUUID();
+    this.id = id(options.interactionId) ?? randomUUID();
+    this.feature = options.feature ?? ctx.feature;
+    this.intent = options.intent;
+    this.traceId = options.traceId;
+    this.trigger = options.trigger ?? 'user';
+    this.captureContent = options.captureContent ?? state.config.captureContent;
+    this.#explicitAnalytics = options.analytics ?? ctx.analytics;
+    this.#adapterAnalytics = options.adapterAnalytics;
+    this.#context = options.context ?? ctx.context;
+  }
+
+  /** Alias of {@link Interaction.id}. */
+  get interactionId(): string {
+    return this.id;
+  }
+
+  /** Resolved client: interaction or context > adapter > global. */
+  get analytics(): AnalyticsClient | null {
+    return this.#explicitAnalytics ?? this.#adapterAnalytics ?? state.config.analytics;
+  }
+
+  /** Whether the interaction stays open until a bound stream finishes. */
+  get bound(): boolean {
+    return this.#bound;
+  }
+
+  /** For adapters: the client the adapter was set up with, used if nothing more specific is set. */
+  useAdapterAnalytics(analytics: AnalyticsClient | undefined): void {
+    if (!analytics || this.#adapterAnalytics) return;
+    this.#adapterAnalytics = analytics;
+    this.#flush();
+  }
+
+  /** Sets the intent. After the prompt event was sent it lands on `ai_response_received` only. */
+  setIntent(intent: string | undefined): void {
+    this.intent = intent;
+  }
+
+  /** Sets the outcome (for example `resolved`, `escalated`) before the interaction ends. */
+  setOutcome(outcome: string | undefined): void {
+    this.outcome = outcome;
+  }
+
+  /** Links the interaction to a trace in Langfuse, LangSmith or OpenTelemetry. */
+  setTraceId(traceId: string | undefined): void {
+    this.traceId = traceId;
+  }
+
+  /** Emits `ai_user_prompt_created`. `startInteraction` and `aiInteraction` call this for you. */
+  emitPrompt({
+    inputMethod,
+    promptText,
+  }: {
+    inputMethod?: string | undefined;
+    promptText?: string | undefined;
+  } = {}): void {
+    this.#send('ai_user_prompt_created', () => {
+      const p = this.#base();
+      if (inputMethod) p.input_method = inputMethod;
+      if (this.intent) p.intent = this.intent;
+      if (promptText !== undefined && this.captureContent) p.prompt_text = promptText;
+      return p;
+    });
+  }
+
+  /**
+   * Reports one model call (or `callCount` aggregated calls). Returns `false` when the
+   * call was ignored: a repeated provider response ID, or the interaction already ended.
+   */
+  recordCall(call: LlmCall): boolean {
+    if (this.ended) {
+      debug('call reported after interaction ended', this.id);
+      return false;
+    }
+    this.#settled = true;
+    this.integration ??= call.integration;
+    let responseKey: string | undefined;
+    if (call.responseId) {
+      // Response IDs are unique per provider only.
+      const key = JSON.stringify([call.provider ?? '', call.responseId]);
+      const earlier = this.#seen.get(key);
+      if (earlier) {
+        // A framework seeing a call its provider wrapper already reported adds its agent name.
+        if (call.agentName && !earlier.agentName) earlier.agentName = call.agentName;
+        return false;
+      }
+      responseKey = key;
+    }
+    const inputTokens = count(call.inputTokens);
+    const outputTokens = count(call.outputTokens);
+    const cachedInputTokens = count(call.cachedInputTokens);
+    // An invalid framework cost is ignored, so registered prices can apply instead.
+    let costUsd =
+      typeof call.costUsd === 'number' && Number.isFinite(call.costUsd) && call.costUsd >= 0
+        ? call.costUsd
+        : undefined;
+    // failed calls are generally not billed; a cancelled call may be, partially: leave it unpriced
+    // A cancelled call is never priced; other failed calls cost 0 unless a cost is given.
+    if (call.errorType === 'cancelled') costUsd = undefined;
+    else if (call.errorType && costUsd === undefined) costUsd = 0;
+    else if (costUsd === undefined && call.usageKnown !== false) {
+      costUsd = estimateCost(
+        call.provider,
+        call.model,
+        inputTokens,
+        outputTokens,
+        cachedInputTokens,
+        count(call.cacheWriteTokens),
+      );
+    }
+    const recorded: RecordedCall = {
+      provider: call.provider,
+      model: call.model,
+      agentName: call.agentName,
+      callCount: Math.max(count(call.callCount), 1),
+      inputTokens,
+      outputTokens,
+      cachedInputTokens,
+      costUsd,
+      finishReason: call.finishReason,
+      errorType: call.errorType,
+      responseId: call.responseId,
+    };
+    this.#calls.push(recorded);
+    if (responseKey) this.#seen.set(responseKey, recorded);
+    if (state.config.emitLlmCalls)
+      safe(() => {
+        const props = this.#callEvent(recorded);
+        this.#send('ai_llm_response_received', () => props);
+      });
+    else this.#flush();
+    return true;
+  }
+
+  /** Counts tool calls the model made. */
+  /**
+   * Counts tool calls the model made. With provider tool-call IDs, a call already counted
+   * under the same ID (by a provider wrapper and then a framework callback) is not counted
+   * again; `n` is used when no IDs are given.
+   */
+  recordToolCall(n = 1, toolCallIds?: ReadonlyArray<string | null | undefined>): void {
+    if (!toolCallIds) {
+      this.#toolCalls += count(n);
+      return;
+    }
+    for (const id of toolCallIds) {
+      if (id) {
+        if (this.#seenToolCalls.has(id)) continue;
+        this.#seenToolCalls.add(id);
+      }
+      this.#toolCalls += 1;
+    }
+  }
+
+  /**
+   * For adapters running inside a caller's interaction (e.g. a failed Claude Agent SDK run):
+   * sets the status `end()` reports unless a call is recorded afterwards, so the last step decides.
+   */
+  noteOutcome(status: ResponseStatus, errorType?: string): void {
+    this.#outcome = { status, errorType, calls: this.#calls.length };
+  }
+
+  /** Marks the first streamed token (for `time_to_first_token_ms`). Later calls are ignored. */
+  markFirstToken(): void {
+    this.#firstToken ??= performance.now();
+  }
+
+  /** Overrides `primary_model` / `primary_provider` (defaults to the last successful call). */
+  setPrimaryModel(model: string, provider?: string): void {
+    // Applies to the calls recorded so far; a later successful call takes over again.
+    this.#primary = { model, provider, calls: this.#calls.length };
+  }
+
+  /** Runs `fn` with this interaction active, so model calls inside report into it. */
+  run<T>(fn: () => T): T {
+    return state.interactionStore.run(this, fn);
+  }
+
+  /** For adapters: `fn` runs just before `ai_response_received` is built, e.g. to record an in-flight stream. */
+  onBeforeEnd(fn: () => void): void {
+    if (this.ended) return;
+    this.#beforeEnd.push(fn);
+  }
+
+  /**
+   * Keeps the interaction open while the answer streams and ends it when the stream
+   * finishes (`cancelled` if the consumer stops early), not when your handler returns.
+   * Accepts a `Response` with a body, a web `ReadableStream` or an async iterable and
+   * returns the same kind. Reads run with this interaction active.
+   */
+  bind(source: Response): Response;
+  bind<T>(source: ReadableStream<T>): ReadableStream<T>;
+  bind<T>(source: AsyncIterable<T>): AsyncGenerator<T, void, undefined>;
+  bind<T>(source: Response | ReadableStream<T> | AsyncIterable<T>): unknown {
+    this.#bound = true;
+    if (source instanceof Response) {
+      if (!source.body) {
+        this.end();
+        return source;
+      }
+      return new Response(this.bind(source.body), {
+        status: source.status,
+        statusText: source.statusText,
+        headers: source.headers,
+      });
+    }
+    if (source instanceof ReadableStream) return this.#bindReadable(source);
+    return this.#bindIterable(source);
+  }
+
+  /** Emits `ai_response_received` once and returns its properties. Later calls are no-ops. */
+  end({ status, errorType, responseText, extraProperties }: EndOptions = {}):
+    Record<string, unknown> | undefined {
+    if (this.ended) return undefined;
+    for (const fn of this.#beforeEnd.splice(0)) safe(fn);
+    this.ended = true;
+    this.#settled = true;
+    // SDK-owned names are dropped from extra properties, so they cannot override computed
+    // fields or bypass the content-capture and cost rules.
+    const extras = Object.fromEntries(
+      Object.entries(extraProperties ?? {}).filter(([key]) => !RESERVED_PROPERTIES.has(key)),
+    );
+    const props = safe(() => ({ ...extras, ...this.#build(status, errorType, responseText) }));
+    if (props) this.#send('ai_response_received', () => props);
+    if (this.#pending.length) {
+      debug(
+        'no analytics client configured; dropping',
+        this.#pending.splice(0).map(([e]) => e),
+      );
+    }
+    return props;
+  }
+
+  // The prompt event is held until the first model call (or the end) so it carries
+  // that call's integration tag and an adapter's client can still be picked up.
+  // Its original time is kept in `timestamp`.
+  #send(event: string, properties: () => Record<string, unknown>): void {
+    this.#pending.push([event, properties, new Date()]);
+    if (event !== 'ai_user_prompt_created') this.#settled = true;
+    this.#flush();
+  }
+
+  #flush(): void {
+    if (!this.#settled) return;
+    const analytics = this.analytics;
+    if (!analytics) return;
+    for (const [event, props, timestamp] of this.#pending.splice(0)) {
+      emit(analytics, event, this.userId, this.anonymousId, props(), {
+        context: this.#context,
+        integration: this.integration,
+        timestamp,
+      });
+    }
+  }
+
+  #base(): Record<string, unknown> {
+    const p: Record<string, unknown> = {
+      conversation_id: this.conversationId,
+      interaction_id: this.id,
+    };
+    if (this.feature) p.feature = this.feature;
+    return p;
+  }
+
+  #callEvent(c: RecordedCall): Record<string, unknown> {
+    const p = this.#base();
+    if (c.agentName) p.agent_name = c.agentName;
+    p.provider = c.provider ?? null;
+    p.model = c.model ?? null;
+    p.input_tokens = c.inputTokens;
+    p.output_tokens = c.outputTokens;
+    p.total_tokens = c.inputTokens + c.outputTokens;
+    p.cached_input_tokens = c.cachedInputTokens;
+    if (c.costUsd !== undefined) p.cost_usd = c.costUsd;
+    if (c.responseId) p.response_id = c.responseId;
+    if (c.finishReason) p.finish_reason = String(c.finishReason);
+    if (c.errorType) p.error_type = c.errorType;
+    return p;
+  }
+
+  #build(
+    status: ResponseStatus | undefined,
+    errorType: string | undefined,
+    responseText: string | undefined,
+  ) {
+    const calls = this.#calls;
+    const ok = calls.filter((c) => !c.errorType);
+    const last = calls.at(-1);
+    // The last call decides: a failed final call fails the answer even after earlier
+    // successes (the app caught the error), while a retry that succeeded is a success.
+    if (!status && this.#outcome && this.#outcome.calls === calls.length) {
+      status = this.#outcome.status;
+      errorType ??= this.#outcome.errorType;
+    }
+    if (!status) {
+      if (last?.errorType) {
+        status = statusForErrorType(last.errorType);
+        errorType ??= last.errorType;
+      } else status = 'success';
+    }
+    // A cancelled answer always says so in error_type, as the derived status does.
+    if (status === 'cancelled') errorType ??= 'cancelled';
+    if (!RESPONSE_STATUSES.has(status))
+      throw new Error(`invalid response_status ${String(status)}`);
+
+    const p = this.#base();
+    p.response_status = status;
+    p.trigger = this.trigger;
+    const lastOk = ok.at(-1);
+    // The last successful call; when none succeeded, the last attempted one.
+    const named = lastOk ?? last;
+    const override =
+      this.#primary && !ok.some((c) => calls.indexOf(c) >= (this.#primary?.calls ?? 0))
+        ? this.#primary
+        : undefined;
+    const primary =
+      override ?? (named ? { model: named.model, provider: named.provider } : undefined);
+    if (primary?.model) p.primary_model = primary.model;
+    if (primary?.provider) p.primary_provider = primary.provider;
+    p.latency_ms = Math.round(performance.now() - this.#started);
+    if (this.#firstToken !== undefined)
+      p.time_to_first_token_ms = Math.round(this.#firstToken - this.#started);
+    const sum = (k: 'callCount' | 'inputTokens' | 'outputTokens' | 'cachedInputTokens') =>
+      calls.reduce((a, c) => a + c[k], 0);
+    p.llm_call_count = sum('callCount');
+    p.tool_call_count = this.#toolCalls;
+    p.total_input_tokens = sum('inputTokens');
+    p.total_output_tokens = sum('outputTokens');
+    p.total_tokens = (p.total_input_tokens as number) + (p.total_output_tokens as number);
+    p.total_cached_input_tokens = sum('cachedInputTokens');
+    // Total cost only when EVERY call was priced: a partial total silently understates spend
+    if (calls.length && calls.every((c) => c.costUsd !== undefined)) {
+      p.total_cost_usd = round8(calls.reduce((a, c) => a + (c.costUsd ?? 0), 0));
+    }
+    if (lastOk?.finishReason) p.finish_reason = String(lastOk.finishReason);
+    if (status !== 'success' && errorType) p.error_type = errorType;
+    if (this.intent) p.intent = this.intent;
+    if (this.outcome) p.outcome = this.outcome;
+    const breakdown = this.#breakdown();
+    if (breakdown.length) p.usage_breakdown = breakdown;
+    if (responseText !== undefined && this.captureContent) p.response_text = responseText;
+    if (this.traceId) p.trace_id = this.traceId;
+    return p;
+  }
+
+  #breakdown(): Array<Record<string, unknown>> {
+    const groups = new Map<
+      string,
+      {
+        entry: Record<string, unknown> & UsageTotals;
+        cost: number;
+        priced: boolean;
+      }
+    >();
+    for (const c of this.#calls) {
+      const key = JSON.stringify([c.agentName ?? '', c.provider ?? '', c.model ?? '']);
+      let g = groups.get(key);
+      if (!g) {
+        const entry: Record<string, unknown> & UsageTotals = {
+          ...(c.agentName ? { agent_name: c.agentName } : {}),
+          provider: c.provider ?? null,
+          model: c.model ?? null,
+          call_count: 0,
+          input_tokens: 0,
+          output_tokens: 0,
+          cached_input_tokens: 0,
+        };
+        g = { entry, cost: 0, priced: true };
+        groups.set(key, g);
+      }
+      g.entry.call_count += c.callCount;
+      g.entry.input_tokens += c.inputTokens;
+      g.entry.output_tokens += c.outputTokens;
+      g.entry.cached_input_tokens += c.cachedInputTokens;
+      if (c.costUsd === undefined) g.priced = false;
+      else g.cost += c.costUsd;
+    }
+    return [...groups.values()].map(({ entry, cost, priced }) => {
+      const { cached_input_tokens, ...rest } = entry;
+      const out: Record<string, unknown> = {
+        ...rest,
+        total_tokens: entry.input_tokens + entry.output_tokens,
+        cached_input_tokens,
+      };
+      if (priced) out.cost_usd = round8(cost);
+      return out;
+    });
+  }
+
+  #bindIterable<T>(iterable: AsyncIterable<T>): AsyncGenerator<T, void, undefined> {
+    // eslint-disable-next-line @typescript-eslint/no-this-alias -- generators cannot be arrow functions
+    const self = this;
+    return (async function* bound() {
+      const iterator = iterable[Symbol.asyncIterator]();
+      let completed = false;
+      try {
+        while (true) {
+          const next: IteratorResult<T> = await state.interactionStore.run(self, () =>
+            iterator.next(),
+          );
+          if (next.done) break;
+          yield next.value;
+        }
+        completed = true;
+      } catch (err) {
+        self.end({
+          status: statusForError(err),
+          errorType: errorTypeForError(err),
+        });
+        throw err;
+      } finally {
+        if (completed) self.end();
+        else {
+          self.end({ status: 'cancelled' });
+          try {
+            await iterator.return?.();
+          } catch (err) {
+            debug('error closing source stream', err);
+          }
+        }
+      }
+    })();
+  }
+
+  #bindReadable<T>(stream: ReadableStream<T>): ReadableStream<T> {
+    const reader = stream.getReader();
+    return new ReadableStream<T>({
+      pull: async (controller) => {
+        let result: ReadableStreamReadResult<T>;
+        try {
+          result = await state.interactionStore.run(this, () => reader.read());
+        } catch (err) {
+          this.end({
+            status: statusForError(err),
+            errorType: errorTypeForError(err),
+          });
+          controller.error(err);
+          return;
+        }
+        if (result.done) {
+          this.end();
+          controller.close();
+        } else controller.enqueue(result.value);
+      },
+      cancel: async (reason) => {
+        this.end({ status: 'cancelled' });
+        await reader.cancel(reason);
+      },
+    });
+  }
+}
+
+interface UsageTotals {
+  call_count: number;
+  input_tokens: number;
+  output_tokens: number;
+  cached_input_tokens: number;
+}
+
+/**
+ * Creates an interaction and, for user-triggered ones, emits `ai_user_prompt_created`
+ * (held until the first model call). Pair with `interaction.run(fn)` and `interaction.end()`.
+ */
+export function startInteraction(options: StartInteractionOptions = {}): Interaction {
+  const { inputMethod, promptText, emitPrompt = true, ...rest } = options;
+  const interaction = new Interaction(rest);
+  if (emitPrompt && interaction.trigger === 'user')
+    interaction.emitPrompt({ inputMethod, promptText });
+  return interaction;
+}
+
+/**
+ * One prompt, one answer. Runs `fn(interaction)` with the interaction (and its
+ * identity) active, then ends it. When `fn` returns a `Response` with a streaming
+ * body, or calls `interaction.bind(stream)`, the interaction ends when that stream
+ * finishes instead. Errors thrown by `fn` end it with an error status and are rethrown.
+ *
+ * @example
+ * ```ts
+ * const answer = await aiInteraction({ userId, conversationId, feature: 'support_bot' }, () =>
+ *   openai.chat.completions.create({ model: 'gpt-4o-mini', messages }),
+ * );
+ * ```
+ */
+export async function aiInteraction<T>(
+  options: StartInteractionOptions,
+  fn: (interaction: Interaction) => T | Promise<T>,
+): Promise<T> {
+  const { userId, anonymousId, conversationId, feature, analytics, context } = options ?? {};
+  return aiContext(
+    { userId, anonymousId, conversationId, feature, analytics, context },
+    async () => {
+      const interaction = startInteraction(options);
+      try {
+        let result = await interaction.run(() => fn(interaction));
+        if (!interaction.bound && result instanceof Response && result.body) {
+          result = interaction.bind(result) as Awaited<T>;
+        }
+        if (!interaction.bound) interaction.end();
+        return result;
+      } catch (err) {
+        interaction.end({
+          status: statusForError(err),
+          errorType: errorTypeForError(err),
+        });
+        throw err;
+      }
+    },
+  );
+}
+
+/**
+ * For adapters: the active interaction, or a new ephemeral one for a call made
+ * outside any interaction (`trigger: system` unless the context has an identity).
+ * Returns `[interaction, ephemeral]`; the adapter must end ephemeral interactions.
+ */
+export function resolveInteractionForCall({
+  analytics,
+}: { analytics?: AnalyticsClient | undefined } = {}): [Interaction, boolean] {
+  const active = state.interactionStore.getStore();
+  if (active && !active.ended) {
+    active.useAdapterAnalytics(analytics);
+    return [active, false];
+  }
+  const ctx = state.contextStore.getStore();
+  const trigger: Trigger = ctx?.userId || ctx?.anonymousId ? 'user' : 'system';
+  return [new Interaction({ trigger, adapterAnalytics: analytics }), true];
+}

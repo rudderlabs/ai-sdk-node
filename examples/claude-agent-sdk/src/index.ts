@@ -1,0 +1,85 @@
+// Minimal @rudderstack/ai example with the Claude Agent SDK: an agent that calls a
+// custom tool. trackedQuery is a drop-in for query(); cost and tokens come from the
+// SDK's own result message. Run with `npm start`.
+import { randomUUID } from 'node:crypto';
+import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
+import Analytics from '@rudderstack/rudder-sdk-node';
+import { z } from 'zod';
+import { configure } from '@rudderstack/ai';
+import { trackedQuery } from '@rudderstack/ai/claude-agent-sdk';
+
+function requireEnv(name: string): string {
+  const value = process.env[name];
+  if (!value) {
+    console.error(`Missing ${name}. Copy .env.example to .env and fill it in.`);
+    process.exit(1);
+  }
+  return value;
+}
+
+const analytics = new Analytics(requireEnv('RUDDERSTACK_WRITE_KEY'), {
+  dataPlaneUrl: requireEnv('RUDDERSTACK_DATA_PLANE_URL'),
+});
+requireEnv('ANTHROPIC_API_KEY');
+// Content capture is opt-in (off by default in the library): review prompts and answers for PII before enabling it in production.
+configure({ captureContent: true });
+
+// Identity: your user ID plus the anonymousId your browser SDK sent with the request
+// (rudderanalytics.getAnonymousId()), so AI events join the same user journey.
+// The value below is a placeholder.
+const userId = 'user_42';
+const anonymousId = '3f2b8c1e-7a4d-4e9b-b6c5-0d1e2f3a4b5c';
+
+const support = createSdkMcpServer({
+  name: 'support',
+  tools: [
+    tool(
+      'lookup_order',
+      'Look up the status of an order by its number',
+      { orderId: z.string() },
+      async ({ orderId }) => ({
+        content: [
+          { type: 'text', text: JSON.stringify({ orderId, status: 'shipped', eta: 'in 2 days' }) },
+        ],
+      }),
+    ),
+  ],
+});
+
+try {
+  const messages = trackedQuery(
+    {
+      prompt: 'Where is my order 1234?',
+      options: {
+        model: process.env.ANTHROPIC_MODEL ?? 'claude-haiku-4-5',
+        systemPrompt: 'You are a concise support agent. Use lookup_order for order questions.',
+        mcpServers: { support },
+        tools: [], // no built-in Claude Code tools, only ours: keeps the prompt small and cheap
+        allowedTools: ['mcp__support__lookup_order'],
+        maxTurns: 4,
+        settingSources: [], // ignore local Claude Code settings
+        persistSession: false,
+      },
+    },
+    // Outside aiInteraction(), trackedQuery owns the interaction: pass identity here.
+    {
+      analytics,
+      userId,
+      anonymousId,
+      conversationId: randomUUID(),
+      feature: 'claude_agent_example',
+    },
+  );
+
+  for await (const message of messages) {
+    if (message.type === 'result' && message.subtype === 'success') console.log(message.result);
+  }
+  console.log('Sent ai_user_prompt_created and ai_response_received');
+} catch (err) {
+  // The failure is already recorded: ai_response_received carries response_status and error_type.
+  console.error(`AI request failed: ${err instanceof Error ? err.message : String(err)}`);
+  process.exitCode = 1;
+} finally {
+  // Flush before exiting, also after an error, so the events are delivered.
+  await analytics.flush();
+}

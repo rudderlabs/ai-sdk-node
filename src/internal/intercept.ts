@@ -1,0 +1,359 @@
+// Shared machinery for the provider client wrappers. Nothing here modifies the
+// customer's client: a Proxy swaps in interceptors at specific method paths.
+
+import { debug, safe } from '../core/debug.js';
+import {
+  errorTypeForError,
+  markRecorded,
+  statusForErrorType,
+  wasRecorded,
+} from '../core/errors.js';
+import { resolveInteractionForCall, type Interaction } from '../core/interaction.js';
+import type { AnalyticsClient, Integration } from '../core/types.js';
+
+export type AnyFn = (...args: never[]) => unknown;
+type Interceptor = (original: (...args: unknown[]) => unknown) => (...args: unknown[]) => unknown;
+
+/** A wrapped client: the same type, plus `unwrapped` for the original. */
+export type Wrapped<T> = T & {
+  /** The original, unwrapped client. */
+  readonly unwrapped: T;
+};
+
+/**
+ * Proxies `client`, swapping in `interceptors` at dotted paths such as
+ * `chat.completions.create`.
+ *
+ * Other methods on an intercepted resource (SDK helpers like `parse()`, `stream()`,
+ * `runTools()`) run with the proxy as `this`, and the resource's `_client` resolves
+ * to the wrapped client, so the helpers' internal `create()` calls are tracked too.
+ * Everything else runs bound to the real object, so SDK classes with private
+ * fields keep working.
+ */
+export function wrapClient<T extends object>(
+  client: T,
+  interceptors: Record<string, Interceptor>,
+): Wrapped<T> {
+  const keys = Object.keys(interceptors);
+  const resources = new Set(keys.map((k) => k.split('.').slice(0, -1).join('.')));
+  const proxies = new WeakMap<object, object>();
+  const methods = new Map<string, { original: unknown; wrapped: unknown }>();
+
+  const cached = (key: string, original: unknown, make: () => unknown): unknown => {
+    const hit = methods.get(key);
+    if (hit && hit.original === original) return hit.wrapped;
+    const wrapped = make();
+    methods.set(key, { original, wrapped });
+    return wrapped;
+  };
+
+  const make = (target: object, path: string[]): object => {
+    const existing = proxies.get(target);
+    if (existing) return existing;
+    const pathKey = path.join('.');
+    const proxy: object = new Proxy(target, {
+      get(obj, prop, receiver) {
+        if (prop === 'unwrapped' && path.length === 0) return client;
+        const value: unknown = Reflect.get(obj, prop, obj);
+        if (typeof prop !== 'string') return value;
+        if (prop === '_client' && value === client) return root;
+        const key = pathKey ? `${pathKey}.${prop}` : prop;
+        const interceptor = interceptors[key];
+        if (typeof value === 'function') {
+          if (interceptor) {
+            return cached(key, value, () =>
+              interceptor((value as AnyFn).bind(obj) as (...a: unknown[]) => unknown),
+            );
+          }
+          const self: object = resources.has(pathKey) ? (receiver as object) : obj;
+          return cached(`${key}#${resources.has(pathKey) ? 'proxy' : 'raw'}`, value, () =>
+            (value as AnyFn).bind(self),
+          );
+        }
+        if (value && typeof value === 'object' && keys.some((k) => k.startsWith(`${key}.`))) {
+          return make(value, [...path, prop]);
+        }
+        return value;
+      },
+    });
+    proxies.set(target, proxy);
+    return proxy;
+  };
+
+  const root = make(client, []) as Wrapped<T>;
+  return root;
+}
+
+/** How a provider stream ended. */
+export type StreamEnd = 'completed' | 'cancelled' | 'error';
+
+/** Sees every chunk of a provider stream and how it ended. */
+export interface StreamObserver {
+  /** Return `false` to hide the chunk from the caller. */
+  onChunk(chunk: unknown): boolean | void;
+  finish(end: StreamEnd, err?: unknown): void;
+}
+
+/**
+ * Wraps a provider stream (an async iterable such as the SDKs' `Stream`). Iteration
+ * is transparent; other properties pass through. The observer is told once how the
+ * stream ended, including when the interaction ends while the stream is still open.
+ */
+export function wrapStream<S extends object>(
+  stream: S,
+  observer: StreamObserver,
+  interaction: Interaction,
+): S {
+  let finished = false;
+  const finish = (end: StreamEnd, err?: unknown): void => {
+    if (finished) return;
+    finished = true;
+    safe(() => observer.finish(end, err));
+  };
+  // An answer that ends while this stream is still open (consumer went away, or the
+  // stream was never read) counts this call as cancelled, and the stream is closed.
+  interaction.onBeforeEnd(() => {
+    if (finished) return;
+    finish('cancelled');
+    safe(() => (stream as { controller?: AbortController }).controller?.abort());
+  });
+
+  async function* iterate(): AsyncGenerator<unknown, void, undefined> {
+    let completed = false;
+    try {
+      for await (const chunk of stream as AsyncIterable<unknown>) {
+        const keep = safe(() => observer.onChunk(chunk));
+        if (keep !== false) yield chunk;
+      }
+      completed = true;
+    } catch (err) {
+      finish('error', err);
+      throw err;
+    } finally {
+      // The SDKs end an aborted stream quietly instead of throwing.
+      const aborted = (stream as { controller?: AbortController }).controller?.signal.aborted;
+      finish(completed && !aborted ? 'completed' : 'cancelled');
+    }
+  }
+
+  return new Proxy(stream, {
+    get(obj, prop) {
+      if (prop === Symbol.asyncIterator) return () => iterate();
+      // Same encoding as the SDKs' own toReadableStream(), but fed from the observed iterator.
+      if (prop === 'toReadableStream') return () => toReadableStream(iterate());
+      const value: unknown = Reflect.get(obj, prop, obj);
+      return typeof value === 'function' ? (value as AnyFn).bind(obj) : value;
+    },
+  });
+}
+
+function toReadableStream(
+  iterator: AsyncGenerator<unknown, void, undefined>,
+): ReadableStream<Uint8Array> {
+  const encoder = new TextEncoder();
+  return new ReadableStream({
+    async pull(controller) {
+      try {
+        const { value, done } = await iterator.next();
+        if (done) controller.close();
+        else controller.enqueue(encoder.encode(`${JSON.stringify(value)}\n`));
+      } catch (err) {
+        controller.error(err);
+      }
+    },
+    async cancel() {
+      await iterator.return();
+    },
+  });
+}
+
+interface ApiPromiseLike {
+  _thenUnwrap(transform: (data: unknown) => unknown): unknown;
+  responsePromise: PromiseLike<unknown>;
+}
+
+const isApiPromise = (p: unknown): p is ApiPromiseLike =>
+  typeof (p as ApiPromiseLike | undefined)?._thenUnwrap === 'function' &&
+  typeof (p as ApiPromiseLike | undefined)?.responsePromise?.then === 'function';
+
+export interface InterceptorSpec {
+  provider: string;
+  integration: Integration;
+  analytics: AnalyticsClient | undefined;
+  /** Record a non-streaming response. */
+  /** Returns `false` when the response is not a finished call (nothing was recorded). */
+  onResponse(
+    interaction: Interaction,
+    response: unknown,
+    requestedModel: string | undefined,
+  ): boolean | void;
+  /** Observe a streaming response. `state` comes from `prepareStream`. */
+  makeObserver(
+    interaction: Interaction,
+    ephemeral: boolean,
+    requestedModel: string | undefined,
+    state: unknown,
+  ): StreamObserver;
+  /** Adjust streaming params (must not mutate the input). */
+  prepareStream?: (params: Record<string, unknown>) => {
+    params: Record<string, unknown>;
+    state: unknown;
+  };
+}
+
+/**
+ * Builds an interceptor for a provider `create(params, options)` method, streaming
+ * or not. SDK `APIPromise`s are transformed with their own `_thenUnwrap`, so
+ * `.withResponse()` keeps working on wrapped calls. Provider errors are recorded and
+ * rethrown unchanged.
+ */
+export function buildInterceptor(spec: InterceptorSpec): Interceptor {
+  const { provider, integration, analytics } = spec;
+  return (original) =>
+    function intercepted(...args: unknown[]): unknown {
+      let params = args[0] as Record<string, unknown> | undefined;
+      const isStream = params?.stream === true;
+      let streamState: unknown;
+      const prepareStream = spec.prepareStream;
+      if (isStream && params && prepareStream) {
+        const input = params;
+        const prepared = safe(() => prepareStream(input));
+        if (prepared) ({ params, state: streamState } = prepared);
+      }
+      const resolved = safe(() => resolveInteractionForCall({ analytics }));
+      const [interaction, ephemeral] = resolved ?? [undefined, false];
+      const model = typeof params?.model === 'string' ? params.model : undefined;
+      let failed = false;
+      const onError = (err: unknown): void => {
+        if (!interaction || failed || wasRecorded(err)) return;
+        failed = true;
+        safe(() => {
+          const errorType = errorTypeForError(err);
+          interaction.recordCall({ provider, model, errorType, integration });
+          markRecorded(err);
+          if (ephemeral)
+            interaction.end({
+              status: statusForErrorType(errorType),
+              errorType,
+            });
+        });
+      };
+      const onSuccess = (result: unknown): unknown => {
+        if (!interaction) return result;
+        if (isStream && result && typeof result === 'object') {
+          const observer = safe(() =>
+            spec.makeObserver(interaction, ephemeral, model, streamState),
+          );
+          return observer ? wrapStream(result, observer, interaction) : result;
+        }
+        safe(() => {
+          const recorded = spec.onResponse(interaction, result, model);
+          if (ephemeral && recorded !== false) interaction.end();
+        });
+        return result;
+      };
+
+      let pending: unknown;
+      try {
+        pending = original(params, ...args.slice(1));
+      } catch (err) {
+        onError(err);
+        throw err;
+      }
+      if (isApiPromise(pending)) {
+        // HTTP failures surface on responsePromise; the caller still gets the original rejection.
+        pending.responsePromise.then(undefined, onError);
+        // No eager parse here: it would consume the body that `.asResponse()` callers read.
+        return pending._thenUnwrap((data) => onSuccess(data));
+      }
+      return Promise.resolve(pending).then(onSuccess, (err: unknown) => {
+        onError(err);
+        throw err;
+      });
+    };
+}
+
+/** Common stream bookkeeping: tokens seen so far, and recording when the stream ends. */
+export class BaseStreamObserver implements StreamObserver {
+  responseId: string | undefined;
+  inputTokens: number | undefined;
+  outputTokens: number | undefined;
+  cachedInputTokens = 0;
+  cacheWriteTokens = 0;
+  finishReason: string | undefined;
+  /** Tool calls seen so far: a local key (e.g. choice and index) to the provider's tool-call ID. */
+  readonly tools = new Map<string, string | undefined>();
+  /** Set when the stream ended without the provider's terminal event. */
+  incomplete = false;
+
+  constructor(
+    readonly provider: string,
+    readonly integration: Integration,
+    readonly interaction: Interaction,
+    readonly ephemeral: boolean,
+    public model: string | undefined,
+  ) {}
+
+  onChunk(_chunk: unknown): boolean | void {
+    return true;
+  }
+
+  /** Records a tool call; a later sighting with the provider ID fills it in. */
+  noteTool(key: string, id: string | undefined): void {
+    if (!this.tools.has(key) || (id && !this.tools.get(key))) this.tools.set(key, id);
+  }
+
+  #recordTools(): void {
+    if (this.tools.size) this.interaction.recordToolCall(this.tools.size, [...this.tools.values()]);
+  }
+
+  finish(end: StreamEnd, err?: unknown): void {
+    if (end === 'completed' && this.incomplete) {
+      // The stream ended without the provider's terminal event: the answer was cut off.
+      end = 'error';
+      err = { name: 'APIError' };
+    }
+    if (end === 'error') {
+      const errorType = errorTypeForError(err);
+      // An aborted request is the consumer going away, not a provider failure.
+      if (errorType !== 'cancelled') {
+        if (!wasRecorded(err)) {
+          this.interaction.recordCall({
+            provider: this.provider,
+            model: this.model,
+            responseId: this.responseId,
+            errorType,
+            integration: this.integration,
+          });
+          markRecorded(err);
+        }
+        // tools the model already invoked still count
+        this.#recordTools();
+        if (this.ephemeral)
+          this.interaction.end({ status: statusForErrorType(errorType), errorType });
+        return;
+      }
+      end = 'cancelled';
+    }
+    const cancelled = end === 'cancelled';
+    const recorded = this.interaction.recordCall({
+      integration: this.integration,
+      provider: this.provider,
+      model: this.model,
+      inputTokens: this.inputTokens ?? 0,
+      outputTokens: this.outputTokens ?? 0,
+      cachedInputTokens: this.cachedInputTokens,
+      cacheWriteTokens: this.cacheWriteTokens,
+      responseId: this.responseId,
+      finishReason: this.finishReason,
+      // A stream closed before it completed is a cancelled call: its partial tokens are
+      // kept but left unpriced, since that is not what the provider bills.
+      errorType: cancelled ? 'cancelled' : undefined,
+      usageKnown: !cancelled && (this.inputTokens !== undefined || this.outputTokens !== undefined),
+    });
+    if (recorded) this.#recordTools();
+    if (this.ephemeral) this.interaction.end();
+  }
+}
+
+export { debug };

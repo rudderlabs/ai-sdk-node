@@ -1,0 +1,109 @@
+name: Publish to npm
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing release tag to publish, e.g. v0.2.0'
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+env:
+  HUSKY: 0
+
+jobs:
+  publish:
+    name: Publish @rudderstack/ai
+    # npm trusted publishing (OIDC) needs a GitHub-hosted runner.
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout the release tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: '.nvmrc'
+          registry-url: 'https://registry.npmjs.org'
+          # No dependency cache in a publishing job: a poisoned cache could ship in the package.
+          package-manager-cache: false
+
+      - name: Check the tag matches package.json
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if [ "v${version}" != "${TAG}" ]; then
+            echo "::error::tag ${TAG} does not match package.json version ${version}"
+            exit 1
+          fi
+
+      # The first release is published by hand, and a re-run must not try to publish twice:
+      # skip when the package does not exist on npm yet or already has this version.
+      - name: Check npm for this version
+        id: npm
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          name="$(node -p "require('./package.json').name")"
+          # Only a 404 means "not published yet"; any other npm failure must fail the job.
+          if ! output="$(npm view "${name}" name 2>&1)"; then
+            if ! grep -q E404 <<< "${output}"; then
+              echo "::error::npm view ${name} failed: ${output}"
+              exit 1
+            fi
+            echo "::notice::${name} is not on npm yet: publish the first release manually (see RELEASING.md)"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          elif ! found="$(npm view "${name}@${version}" version 2>&1)"; then
+            if ! grep -q E404 <<< "${found}"; then
+              echo "::error::npm view ${name}@${version} failed: ${found}"
+              exit 1
+            fi
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "${found}" ]; then
+            echo "::notice::${name}@${version} is already on npm; nothing to publish"
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "publish=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install dependencies
+        if: steps.npm.outputs.publish == 'true'
+        run: npm ci
+
+      - name: Test
+        if: steps.npm.outputs.publish == 'true'
+        run: npm test
+
+      - name: Build and check the package
+        if: steps.npm.outputs.publish == 'true'
+        run: npm run check:package
+
+      # Trusted publishing: npm exchanges the workflow's OIDC token for a short-lived
+      # publish token and attaches provenance. No NPM_TOKEN secret is used.
+      - name: Publish
+        if: steps.npm.outputs.publish == 'true'
+        run: |
+          version="$(node -p "require('./package.json').version")"
+          if [[ "${version}" == *-* ]]; then
+            npm publish --provenance --access public --tag next
+          else
+            npm publish --provenance --access public
+          fi

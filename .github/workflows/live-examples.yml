@@ -1,0 +1,83 @@
+name: Live examples
+
+# Runs the five command-line examples against the real OpenAI, Anthropic and RudderStack
+# APIs. chat-app is a long-running server with a browser page and is not included.
+# Manual only; each example is skipped when its secrets are not configured.
+# vercel-ai-sdk and langchain default to Anthropic when ANTHROPIC_API_KEY is set.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  HUSKY: 0
+
+jobs:
+  example:
+    name: ${{ matrix.example }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - example: openai
+            provider_key: OPENAI_API_KEY
+          - example: anthropic
+            provider_key: ANTHROPIC_API_KEY
+          - example: vercel-ai-sdk
+            provider_key: ANTHROPIC_API_KEY
+          - example: langchain
+            provider_key: ANTHROPIC_API_KEY
+          - example: claude-agent-sdk
+            provider_key: ANTHROPIC_API_KEY
+    env:
+      # Each job gets only the provider key its example uses.
+      OPENAI_API_KEY: ${{ matrix.provider_key == 'OPENAI_API_KEY' && secrets.OPENAI_API_KEY || '' }}
+      ANTHROPIC_API_KEY: ${{ matrix.provider_key == 'ANTHROPIC_API_KEY' && secrets.ANTHROPIC_API_KEY || '' }}
+      RUDDERSTACK_WRITE_KEY: ${{ secrets.RUDDERSTACK_WRITE_KEY }}
+      RUDDERSTACK_DATA_PLANE_URL: ${{ secrets.RUDDERSTACK_DATA_PLANE_URL }}
+      RUDDERSTACK_AI_DEBUG: '1'
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        with:
+          egress-policy: audit
+
+      - name: Check secrets
+        id: secrets
+        env:
+          PROVIDER_KEY: ${{ matrix.provider_key }}
+        run: |
+          missing=""
+          for name in "$PROVIDER_KEY" RUDDERSTACK_WRITE_KEY RUDDERSTACK_DATA_PLANE_URL; do
+            if [ -z "${!name}" ]; then missing="$missing $name"; fi
+          done
+          if [ -n "$missing" ]; then
+            echo "::warning::skipping ${{ matrix.example }}: missing secrets:$missing"
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout
+        if: steps.secrets.outputs.run == 'true'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        if: steps.secrets.outputs.run == 'true'
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install and build
+        if: steps.secrets.outputs.run == 'true'
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run the example against the real APIs
+        if: steps.secrets.outputs.run == 'true'
+        working-directory: examples/${{ matrix.example }}
+        run: npm start

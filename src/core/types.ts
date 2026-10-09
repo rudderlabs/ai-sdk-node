@@ -1,0 +1,43 @@
+/**
+ * The message shape passed to {@link AnalyticsClient.track}. It matches what
+ * `@rudderstack/rudder-sdk-node` accepts. This package always sets `properties`,
+ * `context` and `timestamp`, plus `userId` and/or `anonymousId`; they are optional
+ * here so existing clients' `track()` signatures are assignable.
+ */
+export interface TrackMessage {
+  event: string;
+  userId?: string;
+  anonymousId?: string;
+  properties?: Record<string, unknown>;
+  context?: Record<string, unknown>;
+  timestamp?: Date;
+}
+
+/**
+ * Your existing RudderStack client, such as `new Analytics(writeKey, { dataPlaneUrl })`
+ * from `@rudderstack/rudder-sdk-node`. Anything with a compatible `track()` works.
+ * This package never creates a client of its own.
+ */
+export interface AnalyticsClient {
+  track(message: TrackMessage): unknown;
+}
+
+/**
+ * The adapter that produced an event, sent as `context.wrapperLibrary.integration`.
+ * `manual` means no adapter recorded a model call (for example `trackAction`).
+ */
+export type Integration =
+  'openai' | 'anthropic' | 'vercel-ai-sdk' | 'langchain' | 'claude-agent-sdk' | 'manual';
+
+/** Final status of an answer, sent as `response_status`. */
+export type ResponseStatus = 'success' | 'error' | 'timeout' | 'cancelled';
+
+/** Who started the interaction: a person (`user`) or the app itself (`system`). */
+export type Trigger = 'user' | 'system';
+
+/** Standard `ai_user_action` action types. */
+export type ActionType =
+  'feedback_given' | 'copied_response' | 'shared' | 'reported' | 'regenerated';
+
+/** Extra message context merged into every event, such as `{ app: { build: '7' } }`. */
+export type MessageContext = Record<string, unknown>;
