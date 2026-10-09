@@ -75,8 +75,19 @@ const finishReasonOf = (fr: unknown): string | undefined => {
 };
 
 // 'anthropic.messages' -> 'anthropic', 'openai.responses' -> 'openai'
-const providerOf = (model: { provider?: unknown }): string | undefined =>
-  typeof model.provider === 'string' && model.provider ? model.provider.split('.')[0] : undefined;
+// AI SDK provider IDs whose first segment is not the OpenTelemetry gen_ai.provider.name.
+const PROVIDERS: Array<[prefix: string, name: string]> = [
+  ['google.generative-ai', 'gcp.gemini'],
+  ['google.vertex', 'gcp.vertex_ai'],
+  ['amazon-bedrock', 'aws.bedrock'],
+  ['azure', 'azure.ai.openai'],
+];
+const providerOf = (model: { provider?: unknown }): string | undefined => {
+  if (typeof model.provider !== 'string' || !model.provider) return undefined;
+  const id = model.provider;
+  const known = PROVIDERS.find(([prefix]) => id === prefix || id.startsWith(`${prefix}.`));
+  return known ? known[1] : id.split('.')[0];
+};
 
 interface ModelInfo {
   provider?: unknown;

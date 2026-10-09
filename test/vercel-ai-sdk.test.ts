@@ -305,6 +305,30 @@ describe('with mock language models', () => {
   });
 });
 
+describe('provider names', () => {
+  it.each([
+    ['google.generative-ai', 'gcp.gemini'],
+    ['google.vertex.chat', 'gcp.vertex_ai'],
+    ['amazon-bedrock', 'aws.bedrock'],
+    ['azure.chat', 'azure.ai.openai'],
+    ['anthropic.messages', 'anthropic'],
+    ['mistral.chat', 'mistral'],
+  ])('maps %s to %s', async (provider, expected) => {
+    const analytics = setup();
+    const mock = new MockLanguageModelV4({
+      provider,
+      doGenerate: {
+        content: [{ type: 'text', text: 'ok' }],
+        finishReason: stop,
+        usage: usage(1, 1),
+        warnings: [],
+      },
+    });
+    await generateText({ model: tracked(mock), prompt: 'x' });
+    expect(analytics.response().primary_provider).toBe(expected);
+  });
+});
+
 describe('normaliseUsage', () => {
   it('accepts v7 nested and flat shapes; all-undefined usage is unknown', () => {
     expect(normaliseUsage(usage(100, 10, 40))).toEqual({
