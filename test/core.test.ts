@@ -748,6 +748,7 @@ describe('trackAction', () => {
     );
     const p = analytics.response();
     expect(p).not.toHaveProperty('response_text');
+    expect(p).not.toHaveProperty('prompt_text');
     expect(p).not.toHaveProperty('total_cost_usd');
     expect(p).not.toHaveProperty('finish_reason');
     expect(p.custom).toBe(1);

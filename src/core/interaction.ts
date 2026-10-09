@@ -136,6 +136,8 @@ const RESERVED_PROPERTIES = new Set([
   'outcome',
   'usage_breakdown',
   'response_text',
+  'prompt_text',
+  'input_method',
   'trace_id',
 ]);
 
