@@ -1,0 +1,64 @@
+# Contributing to @rudderstack/ai
+
+Thanks for helping improve the SDK. By contributing you agree to the [RudderStack Contributor Agreement](https://forms.gle/845JRGVZaC6kPZy68).
+
+## Setup
+
+```sh
+nvm use            # Node.js 24 (.nvmrc)
+npm ci
+npm run prepare    # installs the git hooks; .npmrc disables lifecycle scripts, so this is not automatic
+```
+
+## Layout
+
+```
+src/core/           accumulator (Interaction), context, pricing, trackAction, event emission
+src/internal/       client proxy and stream wrapper shared by the provider wrappers
+src/<integration>/  one entry point per integration (openai, anthropic, vercel-ai-sdk, langchain, claude-agent-sdk)
+spec/               AI events spec v0.2 JSON Schema (a byte copy of the source of truth; not formatted)
+testkit/            mock LLM server, mock RudderStack data plane, spec validator (private workspace package)
+test/               unit tests
+examples/           one example per integration plus an Express support bot (npm workspaces), each with an e2e test
+scripts/            peer-version installer, npm pack check, branch cleanup
+```
+
+## Everyday commands
+
+| Command                                                 | What it does                                                                                                          |
+| ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
+| `npm test`                                              | Unit tests                                                                                                            |
+| `npm run test:coverage`                                 | Unit tests with coverage thresholds                                                                                   |
+| `npm run build`                                         | Dual ESM + CJS build with type declarations into `dist/`                                                              |
+| `npm run test:examples`                                 | Runs every example as a real process against the mock LLM server and mock data plane (build first)                    |
+| `npm run lint` / `npm run format` / `npm run typecheck` | ESLint, Prettier, `tsc --noEmit`                                                                                      |
+| `npm run check:package`                                 | Build, publint, are-the-types-wrong and `npm pack` contents check                                                     |
+| `npm run peers:lowest` / `npm run peers:latest`         | Swap the provider packages to the lowest or latest version the peer ranges allow (then `npm test`; `npm ci` restores) |
+
+## Testing rules
+
+- Tests use the real provider SDKs and frameworks. Only the network is replaced: clients point at the local mock LLM server (`testkit/src/mock-llm-server.ts`), which speaks the OpenAI and Anthropic HTTP APIs well enough for the SDKs, LangChain, the Vercel AI SDK and the real Claude Code binary. Extend the mock instead of stubbing an SDK.
+- Every event emitted in a test is validated against the spec schema (see `test/helpers.ts`).
+- Keep behaviour and payloads identical to the Python SDK (`rudderlabs/ai-sdk-python`): event and property names, integration tags, `context.wrapperLibrary`, error types and option semantics (camelCase here, snake_case there).
+- A new peer version range must pass the full suite at its lowest and latest versions (the `Peer dependencies` CI jobs).
+
+## Dependencies
+
+Everything we install ourselves is pinned exactly (`save-exact=true` in `.npmrc`): devDependencies, example dependencies and GitHub Actions (by full commit SHA with a version comment). Provider libraries are optional peer dependencies declared as tested ranges. The published package has no runtime dependencies.
+
+## Tooling choices
+
+- **tsdown** builds the dual ESM/CJS output and bundles declarations per entry point; it is the maintained successor to tsup on Rolldown.
+- **TypeScript 6.0** rather than 7.0: typescript-eslint does not support TypeScript 7 yet.
+- **Vitest** for tests: native TypeScript and ESM, fast, with V8 coverage.
+- **ESLint flat config + typescript-eslint** (strict, type-checked) and **Prettier**, as in the team's SDK repos.
+- **commitlint + husky + lint-staged** enforce Conventional Commits and format staged files, as in `rudder-sdk-js` and `rudder-sdk-node`.
+- **publint** and **@arethetypeswrong/cli** catch packaging mistakes (exports, types per module format) before release.
+- **release-please** (manifest mode) for versioning and changelogs, as in `rudder-sdk-node` and `rudder-sdk-python`.
+- Examples run on Node's built-in TypeScript type stripping, so they need no build step or extra runner.
+
+## Commits and pull requests
+
+- [Conventional Commits](https://www.conventionalcommits.org/) are required (checked by commitlint locally and by the PR title check in CI); release-please builds the changelog from them. Use a scope for integration-specific changes, e.g. `fix(anthropic): ...`.
+- Open pull requests against `main` once the first release is out (`develop` until then); they are squash-merged, so the PR title becomes the commit message.
+- Add or update tests with every change, and update the README when the public API changes. Public APIs need TSDoc.
