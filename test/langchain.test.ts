@@ -8,6 +8,7 @@ import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { aiContext, aiInteraction } from '../src/index.ts';
+import { markRecorded } from '../src/core/errors.ts';
 import { RudderStackCallbackHandler } from '../src/langchain/index.ts';
 import { checkedClient, setup } from './helpers.ts';
 
@@ -223,6 +224,33 @@ describe('RudderStackCallbackHandler', () => {
     const p = analytics.response();
     expect(p.trigger).toBe('system');
     expect((p.usage_breakdown as Array<Record<string, unknown>>)[0]!.agent_name).toBe('researcher');
+  });
+
+  it('skips a failed call another adapter already recorded, and dedupes tool calls by ID', async () => {
+    const analytics = setup();
+    const handler = new RudderStackCallbackHandler();
+    await aiInteraction({ userId: 'u' }, async (interaction) => {
+      const err = Object.assign(new Error('slow down'), { status: 429 });
+      interaction.recordCall({ provider: 'openai', model: 'm', errorType: 'rate_limit' });
+      markRecorded(err);
+      handler.handleChatModelStart({} as never, [], 'run-1', undefined, {}, [], {
+        ls_provider: 'openai',
+      });
+      handler.handleLLMError(err, 'run-1');
+      interaction.recordToolCall(1, ['call_1']);
+      handler.handleToolStart(
+        {} as never,
+        '{}',
+        'run-2',
+        undefined,
+        [],
+        {},
+        'lookup_order',
+        'call_1',
+      );
+      handler.handleToolEnd('ok', 'run-2');
+    });
+    expect(analytics.response()).toMatchObject({ llm_call_count: 1, tool_call_count: 1 });
   });
 
   it('is shared, not copied', () => {

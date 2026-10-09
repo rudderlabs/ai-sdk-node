@@ -133,7 +133,7 @@ class ResultRecorder {
         ) {
           if (!this.#seenTools.has(block.id)) {
             this.#seenTools.add(block.id);
-            interaction.recordToolCall();
+            interaction.recordToolCall(1, [block.id]);
           }
         } else if (block.type === 'text' && block.text) interaction.markFirstToken();
       }
@@ -143,16 +143,6 @@ class ResultRecorder {
     return message.type === 'result';
   }
 
-  /** Records an interrupted turn (no result message) as one failed call of the main model. */
-  recordInterruption(interaction: Interaction, errorType: string): void {
-    interaction.recordCall({
-      integration: INTEGRATION,
-      provider: 'anthropic',
-      model: this.#mainModel ?? null,
-      errorType,
-    });
-  }
-
   /** Records a result into `interaction`. */
   record(interaction: Interaction, result: SDKResultMessage): void {
     const top = topModel(result);
@@ -160,15 +150,11 @@ class ResultRecorder {
       [...Object.keys(result.modelUsage ?? {})].find(
         (a) => this.#apiModelFor(a) === this.#mainModel,
       ) ?? top;
-    // The main model's call is recorded last and carries the result's stop reason; for an
-    // error result it also carries the error type, so the answer fails (the last call decides).
-    const { status, errorType } = statusOf(result);
-    const failed = status !== 'success' ? errorType : undefined;
+    // The main model's call is recorded last and carries the result's stop reason.
     const models = Object.entries(result.modelUsage ?? {}).sort(
       ([a], [b]) => Number(a === primaryAlias) - Number(b === primaryAlias),
     );
     let costCovered = false;
-    let failedRecorded = false;
     const providers = new Map<string, string | undefined>();
     for (const [alias, u] of models) {
       const model = this.#apiModelFor(alias);
@@ -210,19 +196,7 @@ class ResultRecorder {
         // SDK-reported cost wins over registered prices
         costUsd: Math.round(d.cost * 1e8) / 1e8,
         callCount: this.#callsByModel.get(model) ?? 1,
-        errorType: alias === primaryAlias ? failed : undefined,
         finishReason: alias === primaryAlias ? (result.stop_reason ?? undefined) : undefined,
-      });
-      if (alias === primaryAlias) failedRecorded = true;
-    }
-    if (failed !== undefined && !failedRecorded && models.length > 0 && primaryAlias) {
-      // The failing turn produced no new usage: still record it, so the answer fails.
-      const model = this.#apiModelFor(primaryAlias);
-      interaction.recordCall({
-        integration: INTEGRATION,
-        provider: providerOf(providers.get(model) ?? result.modelUsage?.[primaryAlias]?.provider),
-        model,
-        errorType: failed,
       });
     }
     const totalCost = num(result.total_cost_usd);
@@ -240,7 +214,6 @@ class ResultRecorder {
         cachedInputTokens: read,
         cacheWriteTokens: write,
         costUsd: Math.max(totalCost - this.#previousCost, 0),
-        errorType: failed,
         callCount: Math.max(num(result.num_turns), 1),
         usageKnown: Object.keys(u).length > 0,
       });
@@ -262,6 +235,12 @@ function topModel(result: SDKResultMessage): string | undefined {
     if (!best || num(u.costUSD) > best[1]) best = [model, num(u.costUSD)];
   }
   return best?.[0];
+}
+
+/** Inside a caller's interaction, a failed result sets the status its end() reports. */
+function noteFailure(interaction: Interaction, result: SDKResultMessage): void {
+  const { status, errorType } = statusOf(result);
+  if (status !== 'success') interaction.noteOutcome(status, errorType);
 }
 
 function endWithResult(
@@ -319,7 +298,9 @@ export function recordClaudeResult(
     const top = topModel(result);
     const counts = callsByModel ?? (top ? { [top]: Math.max(num(result.num_turns), 1) } : {});
     new ResultRecorder(counts).record(interaction, result);
-    return end ? endWithResult(interaction, result) : undefined;
+    if (end) return endWithResult(interaction, result);
+    noteFailure(interaction, result);
+    return undefined;
   });
 }
 
@@ -361,6 +342,19 @@ export function trackedQuery(
   }) as unknown as Query;
 }
 
+/** Ends an interaction this adapter opened, or leaves the outcome for the caller who owns it. */
+function finish(
+  interaction: Interaction | undefined,
+  owned: boolean,
+  status: ResponseStatus,
+  errorType: string,
+): void {
+  safe(() => {
+    if (owned) interaction?.end({ status, errorType });
+    else interaction?.noteOutcome(status, errorType);
+  });
+}
+
 async function* trackMessages(
   messages: AsyncIterable<SDKMessage>,
   tracking: ClaudeTrackingOptions,
@@ -382,7 +376,7 @@ async function* trackMessages(
   let interaction: Interaction | undefined = owned ? start() : outer;
   if (!owned) outer.useAdapterAnalytics(analytics);
   let completed = false;
-  let turnOpen = true;
+  let sawResult = false;
   try {
     for await (const message of messages) {
       safe(() => {
@@ -395,32 +389,33 @@ async function* trackMessages(
           interaction = start();
         }
         if (!interaction) return;
-        if (message.type !== 'result') turnOpen = true;
         if (recorder.observe(interaction, message)) {
-          turnOpen = false;
+          sawResult = true;
           const result = message as SDKResultMessage;
           recorder.record(interaction, result);
           if (owned) {
             endWithResult(interaction, result);
             interaction = undefined;
-          }
+          } else noteFailure(interaction, result);
         }
       });
       yield message;
     }
     completed = true;
   } catch (err) {
-    if (owned) {
-      interaction?.end({ status: statusForError(err), errorType: errorTypeForError(err) });
-    } else if (turnOpen) {
-      safe(() => recorder.recordInterruption(outer, errorTypeForError(err)));
-      turnOpen = false;
+    if (!sawResult) {
+      finish(owned ? interaction : outer, owned, statusForError(err), errorTypeForError(err));
+      sawResult = true;
     }
     throw err;
   } finally {
-    // No result for the current turn: stopped early (cancelled) or the run ended without one.
-    if (owned) interaction?.end(completed ? undefined : { status: 'cancelled' });
-    // Inside an enclosing interaction, an interrupted turn is a cancelled call there.
-    else if (!completed && turnOpen) safe(() => recorder.recordInterruption(outer, 'cancelled'));
+    if (!sawResult) {
+      // Stopped early (cancelled), or the CLI exited without a result.
+      const [status, errorType]: [ResponseStatus, string] = completed
+        ? ['error', 'no_result']
+        : ['cancelled', 'cancelled'];
+      finish(owned ? interaction : outer, owned, status, errorType);
+    }
+    if (owned) interaction?.end();
   }
 }

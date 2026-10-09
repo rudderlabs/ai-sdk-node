@@ -7,7 +7,12 @@
  */
 import type { LanguageModelMiddleware } from 'ai';
 import { safe } from '../core/debug.js';
-import { errorTypeForError, statusForErrorType } from '../core/errors.js';
+import {
+  errorTypeForError,
+  markRecorded,
+  statusForErrorType,
+  wasRecorded,
+} from '../core/errors.js';
 import { resolveInteractionForCall, type Interaction } from '../core/interaction.js';
 import type { AnalyticsClient } from '../core/types.js';
 
@@ -125,7 +130,7 @@ export function rudderstackMiddleware(
       finishReason?: unknown;
       responseId?: string | undefined;
       modelId?: string | undefined;
-      toolCalls: number;
+      toolCallIds: string[];
       cancelled: boolean;
     },
   ): void => {
@@ -142,7 +147,9 @@ export function rudderstackMiddleware(
       errorType: r.cancelled ? 'cancelled' : undefined,
       usageKnown: u !== undefined && !r.cancelled,
     });
-    if (recorded && r.toolCalls) interaction.recordToolCall(r.toolCalls);
+    if (recorded && r.toolCallIds.length) {
+      interaction.recordToolCall(r.toolCallIds.length, r.toolCallIds);
+    }
   };
 
   const recordError = (
@@ -153,6 +160,12 @@ export function rudderstackMiddleware(
   ): void => {
     safe(() => {
       const errorType = errorTypeForError(err);
+      if (wasRecorded(err)) {
+        // a provider wrapper underneath already recorded this failed call
+        if (ephemeral) interaction.end({ status: statusForErrorType(errorType), errorType });
+        return;
+      }
+      markRecorded(err);
       interaction.recordCall({
         integration: INTEGRATION,
         provider: providerOf(model),
@@ -177,13 +190,15 @@ export function rudderstackMiddleware(
         throw err;
       }
       safe(() => {
-        const toolCalls = (result.content ?? []).filter((c) => c.type === 'tool-call').length;
+        const toolCallIds = (result.content ?? []).flatMap((c) =>
+          c.type === 'tool-call' ? [c.toolCallId] : [],
+        );
         record(interaction, model, {
           usage: result.usage,
           finishReason: result.finishReason,
           responseId: result.response?.id,
           modelId: result.response?.modelId,
-          toolCalls,
+          toolCallIds,
           cancelled: false,
         });
         if (ephemeral) interaction.end();
@@ -205,9 +220,9 @@ export function rudderstackMiddleware(
         finishReason?: unknown;
         responseId?: string;
         modelId?: string;
-        toolCalls: number;
+        toolCallIds: string[];
       } = {
-        toolCalls: 0,
+        toolCallIds: [],
       };
       let done = false;
       const finish = (cancelled: boolean): void => {
@@ -239,7 +254,7 @@ export function rudderstackMiddleware(
                 interaction.markFirstToken();
                 break;
               case 'tool-call':
-                seen.toolCalls += 1;
+                seen.toolCallIds.push(part.toolCallId);
                 break;
               case 'finish':
                 seen.usage = part.usage;

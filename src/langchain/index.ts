@@ -7,7 +7,13 @@ import { BaseCallbackHandler } from '@langchain/core/callbacks/base';
 import type { Serialized } from '@langchain/core/load/serializable';
 import type { LLMResult } from '@langchain/core/outputs';
 import { safe } from '../core/debug.js';
-import { errorTypeForError, statusForError, statusForErrorType } from '../core/errors.js';
+import {
+  errorTypeForError,
+  markRecorded,
+  statusForError,
+  statusForErrorType,
+  wasRecorded,
+} from '../core/errors.js';
 import { currentInteraction } from '../core/context.js';
 import { startInteraction, type EndOptions, type Interaction } from '../core/interaction.js';
 import type { AnalyticsClient, Trigger } from '../core/types.js';
@@ -319,13 +325,17 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       const entry = this.#runs.get(runId);
       if (!entry) return;
       const errorType = errorTypeForError(err);
-      entry.interaction.recordCall({
-        integration: INTEGRATION,
-        provider: entry.provider,
-        model: entry.model,
-        agentName: entry.agentName,
-        errorType,
-      });
+      // A provider wrapper underneath may have recorded this failed call already.
+      if (!wasRecorded(err)) {
+        markRecorded(err);
+        entry.interaction.recordCall({
+          integration: INTEGRATION,
+          provider: entry.provider,
+          model: entry.model,
+          agentName: entry.agentName,
+          errorType,
+        });
+      }
       this.#finish(runId, { status: statusForErrorType(errorType), errorType });
     });
   }
@@ -337,8 +347,13 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     parentRunId?: string,
     tags?: string[],
     metadata?: Record<string, unknown>,
+    _runName?: string,
+    toolCallId?: string,
   ): void {
-    safe(() => this.#attach(runId, parentRunId, metadata, tags).interaction.recordToolCall());
+    // The provider's tool-call ID lets a wrapped client's count and this one agree.
+    safe(() =>
+      this.#attach(runId, parentRunId, metadata, tags).interaction.recordToolCall(1, [toolCallId]),
+    );
   }
 
   override handleToolEnd(_output: unknown, runId: string): void {
