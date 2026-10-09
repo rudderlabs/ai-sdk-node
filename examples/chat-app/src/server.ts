@@ -69,7 +69,18 @@ const lookupOrder = tool({
   execute: async ({ orderId }) => ORDERS[orderId] ?? { error: `no order ${orderId}` },
 });
 
+// In-memory history for the demo, capped so a long-running server cannot grow without bound.
+const MAX_CONVERSATIONS = 1000;
+const MAX_MESSAGES = 40;
 const conversations = new Map<string, ModelMessage[]>();
+function remember(conversationId: string, messages: ModelMessage[]) {
+  conversations.delete(conversationId); // re-insert: Map order makes the oldest first
+  conversations.set(conversationId, messages.slice(-MAX_MESSAGES));
+  if (conversations.size > MAX_CONVERSATIONS) {
+    const oldest = conversations.keys().next().value;
+    if (oldest !== undefined) conversations.delete(oldest);
+  }
+}
 const app = new Hono();
 
 app.get('/config', (c) => c.json(browserConfig));
@@ -121,7 +132,7 @@ app.post('/api/chat', async (c) => {
               return;
             }
           }
-          conversations.set(conversationId, [...messages, { role: 'assistant', content: answer }]);
+          remember(conversationId, [...messages, { role: 'assistant', content: answer }]);
           interaction.end({ responseText: answer });
           controller.close();
         },
