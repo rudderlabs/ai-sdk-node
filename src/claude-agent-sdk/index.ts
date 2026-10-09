@@ -43,7 +43,7 @@ const PROVIDERS: Record<string, string> = {
   anthropicAws: 'aws.bedrock',
   vertex: 'gcp.vertex_ai',
   anthropicGoogleCloud: 'gcp.vertex_ai',
-  foundry: 'azure.ai.foundry',
+  foundry: 'azure.ai.inference',
 };
 const INTEGRATION = 'claude-agent-sdk' as const;
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
