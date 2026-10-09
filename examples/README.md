@@ -41,4 +41,4 @@ npm start
 - `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` pointing at a local mock LLM server (`testkit/src/mock-llm-server.ts`) that speaks the OpenAI and Anthropic HTTP APIs, so the real SDKs, frameworks and the Claude Code binary run unchanged;
 - `RUDDERSTACK_DATA_PLANE_URL` pointing at a local mock data plane (`testkit/src/mock-data-plane.ts`) that receives the batches the real `@rudderstack/rudder-sdk-node` client sends.
 
-Each test then checks the received events against `spec/ai-events-v0.2.schema.json`. The `Live examples` workflow runs the same examples against the real APIs when the repository has the keys configured.
+Each test then checks the received events against `spec/ai-events-v0.2.schema.json`. The manual `Live examples` workflow runs the five command-line examples (not `chat-app`, a long-running server with a browser page) against the real APIs when the repository has the keys configured.

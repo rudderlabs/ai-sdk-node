@@ -1,6 +1,7 @@
 name: Live examples
 
-# Runs every example against the real OpenAI, Anthropic and RudderStack APIs.
+# Runs the five command-line examples against the real OpenAI, Anthropic and RudderStack
+# APIs. chat-app is a long-running server with a browser page and is not included.
 # Manual only; each example is skipped when its secrets are not configured.
 # vercel-ai-sdk and langchain default to Anthropic when ANTHROPIC_API_KEY is set.
 on:
