@@ -64,7 +64,16 @@ export function trackAction(options: TrackActionOptions): void {
       const details = { ...actionDetails };
       // free text is content: opt-in only
       if (!state.config.captureContent) delete details.feedback_text;
-      p.action_details = details;
+      // The spec types these fields as strings: drop a wrong-typed value rather than send an invalid event.
+      const invalid = new Set(
+        ['feedback_type', 'feedback_text'].filter(
+          (k) => k in details && typeof details[k] !== 'string',
+        ),
+      );
+      for (const key of invalid) warn(`action_details.${key} must be a string; dropped`);
+      p.action_details = Object.fromEntries(
+        Object.entries(details).filter(([k]) => !invalid.has(k)),
+      );
     }
     emit(
       options.analytics ?? ctx.analytics ?? state.config.analytics,

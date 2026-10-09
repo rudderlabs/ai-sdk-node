@@ -763,6 +763,23 @@ describe('trackAction', () => {
     expect(analytics.events).toHaveLength(0);
   });
 
+  it('drops reserved action_details fields with the wrong type', async () => {
+    const analytics = setup({ captureContent: true });
+    const warnings = await captureWarnings(() =>
+      trackAction({
+        userId: 'u',
+        conversationId: 'c',
+        interactionId: 'i',
+        actionType: 'feedback_given',
+        actionDetails: { feedback_type: 5, feedback_text: 7, feedback_value: 1 },
+      }),
+    );
+    expect(analytics.one('ai_user_action').properties.action_details).toEqual({
+      feedback_value: 1,
+    });
+    expect(warnings.join()).toMatch(/feedback_type/);
+  });
+
   it('uses an explicit client, identity and context', () => {
     setup();
     const analytics = checkedClient();
