@@ -16,7 +16,7 @@ Releases are automated with [release-please](https://github.com/googleapis/relea
 ## How release-please takes over
 
 - On every push to `main`, release-please opens or updates a `chore: release x.y.z` PR that bumps `package.json`, `src/version.ts` (`x-release-please-version` marker) and the manifest, and updates `CHANGELOG.md`. Before 1.0, `feat` and breaking changes bump the minor version and `fix` the patch version.
-- Merging that PR tags `vX.Y.Z` and publishes a GitHub release. `publish.yml` then checks that the tag matches `package.json`, skips if that version is already on npm, runs the tests and package checks, and publishes with `npm publish --provenance` through trusted publishing (OIDC; no npm token). Versions with a pre-release suffix go to the `next` dist-tag.
+- Merging that PR tags `vX.Y.Z` and publishes a GitHub release. `publish.yml` then checks that the tag matches `package.json`, skips if that version is already on npm, runs the tests and package checks, and publishes through trusted publishing (OIDC; no npm token), without `--provenance`: npm adds provenance itself when the repo is public, and rejects it from internal or private repos. Versions with a pre-release suffix go to the `next` dist-tag.
 - To publish an existing tag again (for example after fixing the npm setup), run `Publish to npm` manually with that tag; it skips versions that are already published.
 
 If release-please ever starts from the wrong commit, set `"bootstrap-sha"` in `release-please-config.json` to the commit of the last release and remove it after the next release PR.

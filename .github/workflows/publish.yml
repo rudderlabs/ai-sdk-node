@@ -97,13 +97,14 @@ jobs:
         run: npm run check:package
 
       # Trusted publishing: npm exchanges the workflow's OIDC token for a short-lived
-      # publish token and attaches provenance. No NPM_TOKEN secret is used.
+      # publish token. No NPM_TOKEN secret is used. No --provenance flag: npm adds
+      # provenance itself when the repo is public, and rejects it (E422) when it isn't.
       - name: Publish
         if: steps.npm.outputs.publish == 'true'
         run: |
           version="$(node -p "require('./package.json').version")"
           if [[ "${version}" == *-* ]]; then
-            npm publish --provenance --access public --tag next
+            npm publish --access public --tag next
           else
-            npm publish --provenance --access public
+            npm publish --access public
           fi
