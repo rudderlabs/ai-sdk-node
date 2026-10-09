@@ -127,7 +127,17 @@ const result = await aiInteraction({ userId, conversationId }, () =>
 );
 ```
 
-Works with any chat model, chain, agent or LangGraph.js graph. Outside `aiInteraction()`, each top-level run becomes its own interaction.
+Works with any chat model, chain, agent or LangGraph.js graph. Outside `aiInteraction()`, each top-level run opens its own interaction (with an `ai_user_prompt_created`) and reads identity from the run's `metadata`:
+
+```ts
+await graph.invoke(input, {
+  callbacks: [handler],
+  metadata: { user_id: 'user_42', conversation_id: 'conv_123', intent: 'refund_request' },
+  tags: ['agent:support_agent'],
+});
+```
+
+Identity keys: `user_id`, `anonymous_id`, `conversation_id`, `interaction_id`, `feature`, `intent`, `trace_id`. `agent_name` in `usage_breakdown` comes from `agent_name` or `lc_agent_name` metadata (set by LangChain agents), an `agent:<name>` tag, or the handler's `agentName` option. Options: `emitPrompt` (default `true`) and `trigger` (`user` by default, `system` for background agents).
 
 ### Claude Agent SDK
 
@@ -189,9 +199,10 @@ await aiInteraction(
 ```
 
 - **Identity.** Every event needs `userId` or `anonymousId`. System runs without either use `anonymousId: 'ai_system'`.
-- **`intent` and `outcome`** are set by your app. `intent` passed to `aiInteraction` goes on both events; `outcome` and `trace_id` go on `ai_response_received`.
+- **`intent` and `outcome`** are set by your app. An intent passed to `aiInteraction`, or set with `setIntent()` before the first model call, goes on both events (the prompt event is sent at the first call); one set later goes on `ai_response_received` only, like `outcome` and `trace_id`.
+- **Status: the last call decides.** If the interaction's final model call failed, `ai_response_received` has `response_status: error` (or `timeout` / `cancelled`) and that call's `error_type`, even after earlier successful calls and even when your code caught the error. A failed call followed by a successful retry is a success. An error thrown out of `aiInteraction` always fails the answer.
 - **`aiContext(values, fn)`** sets request-wide defaults (`userId`, `anonymousId`, `conversationId`, `feature`, `analytics`, `context`); nested contexts inherit.
-- **Streaming.** Returning a `Response` with a body, or calling `interaction.bind(stream)` (async iterable, `ReadableStream` or `Response`), keeps the interaction open until the stream ends. A client that disconnects produces `response_status: cancelled`, and a model stream still open at that point is counted as a cancelled call.
+- **Streaming.** Returning a `Response` with a body, or calling `interaction.bind(stream)` (async iterable, `ReadableStream` or `Response`), keeps the interaction open until the stream ends. A client that disconnects produces `response_status: cancelled`. A provider stream your code stops reading before it completes (`break`, an abort, or one still open when the interaction ends) is recorded as a cancelled call: its tokens are kept, it is unpriced, and if it was the last call the answer is `cancelled`.
 - **Calls outside an interaction** emit their own `ai_response_received` (`trigger: system` unless the context has an identity).
 - **Manual control.** `startInteraction(options)`, `interaction.run(fn)`, `interaction.end()`; `interaction.recordCall(...)` reports a call from a framework without an integration.
 - **Failure isolation.** Tracking never throws into your code: provider errors are recorded and rethrown unchanged, and a failing RudderStack client is ignored. Set `RUDDERSTACK_AI_DEBUG=1` to log what tracking dropped.
@@ -210,12 +221,12 @@ configure({
 });
 ```
 
-| Option           | Default | Meaning                                                                                      |
-| ---------------- | ------- | -------------------------------------------------------------------------------------------- |
-| `analytics`      | none    | Default RudderStack client. Anything with `track(message)` works.                            |
-| `prices`         | `{}`    | Model prices in USD per million tokens, keyed by model-name prefix. Replaces the table.      |
-| `captureContent` | `false` | Send prompt, answer and feedback text. Per interaction: `aiInteraction({ captureContent })`. |
-| `emitLlmCalls`   | `false` | Also emit `ai_llm_response_received` for every model call.                                   |
+| Option           | Default | Meaning                                                                                                                                   |
+| ---------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `analytics`      | none    | Default RudderStack client. Anything with `track(message)` works.                                                                         |
+| `prices`         | none    | Model prices in USD per million tokens, keyed by model-name prefix. Merged into the registered prices; `clearPrices()` empties the table. |
+| `captureContent` | `false` | Send prompt, answer and feedback text. Per interaction: `aiInteraction({ captureContent })`.                                              |
+| `emitLlmCalls`   | `false` | Also emit `ai_llm_response_received` for every model call.                                                                                |
 
 `configure` changes only the keys you pass.
 
@@ -228,10 +239,10 @@ configure({
 No prices ship with the package: list prices change and many customers negotiate their own.
 
 1. **Framework-reported cost** wins (the Claude Agent SDK reports it).
-2. Otherwise **your prices**: `registerPrice(model, { inputPerMtok, outputPerMtok, cachedInputPerMtok?, cacheWritePerMtok?, provider? })` or `configure({ prices })`. Models match by longest prefix (`gpt-4o` also prices `gpt-4o-2024-08-06`); `provider`, when given, must match. Cache reads and writes fall back to the input price.
+2. Otherwise **your prices**: `registerPrice(model, { inputPerMtok, outputPerMtok, cachedInputPerMtok?, cacheWritePerMtok?, provider? })`, `registerPrices({...})` or `configure({ prices })`, which all add to the same table (`clearPrices()` resets it). Models match by longest prefix (`gpt-4o` also prices `gpt-4o-2024-08-06`); a price with `provider` only matches that provider and beats a generic price for the same model, whatever the registration order. Cache reads and writes fall back to the input price.
 3. Otherwise **tokens only**: no `cost_usd`.
 
-`total_cost_usd` is sent only when every call in the interaction was priced, so a partial total never understates spend. Calls with unknown usage and cancelled streams keep their tokens but stay unpriced; failed calls cost 0.
+`total_cost_usd` is sent only when every call in the interaction was priced, so a partial total never understates spend. Calls with unknown usage and cancelled calls keep their tokens but stay unpriced; failed calls cost 0 (a failed OpenAI Responses API response keeps its reported tokens).
 
 Token totals follow the spec: `input_tokens` includes cached and cache-write tokens for every provider (Anthropic and Claude Agent SDK counts are normalised), with cache reads also reported as `cached_input_tokens`.
 
@@ -313,7 +324,7 @@ All events carry `spec_version`, `conversation_id`, `interaction_id` and, when s
 }
 ```
 
-`response_status` is `success`, `error`, `timeout` or `cancelled`; on failure `error_type` is one of `rate_limit`, `timeout`, `cancelled`, `auth_error`, `invalid_request`, `connection_error`, `api_error` (or the Claude Agent SDK's own, such as `max_turns`).
+`response_status` is `success`, `error`, `timeout` or `cancelled`; on failure `error_type` is one of `rate_limit`, `timeout`, `cancelled`, `auth_error`, `invalid_request`, `connection_error`, `api_error` (or the Claude Agent SDK's own, such as `max_turns`). `tool_call_count` counts every tool the model invoked, including provider-hosted ones (Anthropic `server_tool_use` and `mcp_tool_use`, OpenAI Responses `web_search_call`, `file_search_call`, `code_interpreter_call`, `mcp_call` and other `*_call` items).
 
 `ai_user_action`: what the user did with the answer.
 
