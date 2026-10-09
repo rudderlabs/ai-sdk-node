@@ -172,7 +172,12 @@ export interface InterceptorSpec {
   integration: Integration;
   analytics: AnalyticsClient | undefined;
   /** Record a non-streaming response. */
-  onResponse(interaction: Interaction, response: unknown, requestedModel: string | undefined): void;
+  /** Returns `false` when the response is not a finished call (nothing was recorded). */
+  onResponse(
+    interaction: Interaction,
+    response: unknown,
+    requestedModel: string | undefined,
+  ): boolean | void;
   /** Observe a streaming response. `state` comes from `prepareStream`. */
   makeObserver(
     interaction: Interaction,
@@ -232,8 +237,8 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
           return observer ? wrapStream(result, observer, interaction) : result;
         }
         safe(() => {
-          spec.onResponse(interaction, result, model);
-          if (ephemeral) interaction.end();
+          const recorded = spec.onResponse(interaction, result, model);
+          if (ephemeral && recorded !== false) interaction.end();
         });
         return result;
       };

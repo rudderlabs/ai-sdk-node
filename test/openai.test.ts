@@ -491,6 +491,23 @@ describe('parity rules', () => {
     expect(analytics.response().tool_call_count).toBe(5);
   });
 
+  it('does not report a background (queued) response as a finished answer', async () => {
+    const analytics = setup();
+    llm.script('openai.responses', {
+      json: {
+        id: 'resp_bg',
+        object: 'response',
+        created_at: 1,
+        model: 'gpt-4.1-mini',
+        status: 'queued',
+        output: [],
+        usage: null,
+      },
+    });
+    await client().responses.create({ model: 'gpt-4.1-mini', input: 'hi', background: true });
+    expect(analytics.events).toEqual([]);
+  });
+
   it('counts built-in Responses API tool calls', async () => {
     const analytics = setup();
     const output = [

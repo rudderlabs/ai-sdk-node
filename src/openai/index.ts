@@ -156,7 +156,10 @@ function recordResponse(
   response: ResponsesResponse,
   requestedModel: string | undefined,
   usageKnown = true,
-): void {
+): boolean {
+  // A background response (queued / in_progress) is not a finished call; responses.retrieve
+  // polling is not tracked, so report nothing rather than a false successful answer.
+  if (response.status === 'queued' || response.status === 'in_progress') return false;
   const usage = response.usage;
   const failed = response.status === 'failed';
   const toolCalls = (response.output ?? []).filter((o) => isToolCall(o.type)).length;
@@ -178,6 +181,7 @@ function recordResponse(
   });
   // a repeated response (same ID) must not add its tool calls again
   if (recorded && toolCalls) interaction.recordToolCall(toolCalls);
+  return true;
 }
 
 function responsesInterceptor(provider: string, analytics: AnalyticsClient | undefined) {

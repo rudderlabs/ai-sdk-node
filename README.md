@@ -384,6 +384,7 @@ The Python SDK, [`rudderstack-ai`](https://github.com/rudderlabs/ai-sdk-python),
 
 ## Known limitations
 
+- OpenAI background responses (`responses.create({ background: true })`) are not tracked: polling with `responses.retrieve` is not intercepted.
 - OpenAI `Stream.tee()` bypasses tracking; iterate the stream or use `toReadableStream()`. A call consumed only through `.asResponse()` is not recorded.
 - The LangChain handler runs its callbacks inline (`awaitHandlers`), which tracking needs to keep the request context.
 - Claude Agent SDK call counts come from the streamed assistant messages; with `emitLlmCalls`, `ai_llm_response_received` is per model and turn, not per API call.
