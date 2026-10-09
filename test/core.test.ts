@@ -724,6 +724,16 @@ describe('streaming lifetime', () => {
     });
   });
 
+  it('gives a cancelled answer error_type cancelled even when the status is explicit', async () => {
+    const analytics = setup();
+    const interaction = startInteraction({ userId: 'u' });
+    interaction.end({ status: 'cancelled' });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'cancelled',
+      error_type: 'cancelled',
+    });
+  });
+
   it('marks a bound iterable abandoned early as cancelled', async () => {
     const analytics = setup();
     async function* tokens() {

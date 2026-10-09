@@ -493,6 +493,8 @@ export class Interaction {
         errorType ??= last.errorType;
       } else status = 'success';
     }
+    // A cancelled answer always says so in error_type, as the derived status does.
+    if (status === 'cancelled') errorType ??= 'cancelled';
     if (!RESPONSE_STATUSES.has(status))
       throw new Error(`invalid response_status ${String(status)}`);
 
