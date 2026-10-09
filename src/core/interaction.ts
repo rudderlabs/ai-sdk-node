@@ -423,8 +423,10 @@ export class Interaction {
     p.response_status = status;
     p.trigger = this.trigger;
     const lastOk = ok.at(-1);
+    // The last successful call; when none succeeded, the last attempted one.
+    const named = lastOk ?? last;
     const primary =
-      this.#primary ?? (lastOk ? { model: lastOk.model, provider: lastOk.provider } : undefined);
+      this.#primary ?? (named ? { model: named.model, provider: named.provider } : undefined);
     if (primary?.model) p.primary_model = primary.model;
     if (primary?.provider) p.primary_provider = primary.provider;
     p.latency_ms = Math.round(performance.now() - this.#started);

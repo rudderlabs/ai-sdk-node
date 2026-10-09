@@ -152,6 +152,19 @@ describe('interaction totals', () => {
     });
   });
 
+  it('names the last attempted model on a failed answer with no successful call', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ provider: 'openai', model: 'first', errorType: 'rate_limit' });
+      i.recordCall({ provider: 'anthropic', model: 'second', errorType: 'api_error' });
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      primary_model: 'second',
+      primary_provider: 'anthropic',
+    });
+  });
+
   it('records a cancelled call with its tokens, unpriced, and ends the answer as cancelled', async () => {
     const analytics = setup({ prices: PRICES });
     await aiInteraction({ userId: 'u' }, (i) => {
