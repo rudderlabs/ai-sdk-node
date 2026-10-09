@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.2](https://github.com/rudderlabs/ai-sdk-node/compare/v0.1.1...v0.1.2) (2026-10-09)
+
+
+### Miscellaneous
+
+* **deps-dev:** bump @types/node from 24.19.1 to 26.6.4 in the npm-major group across 1 directory ([#5](https://github.com/rudderlabs/ai-sdk-node/issues/5)) ([cdcdb92](https://github.com/rudderlabs/ai-sdk-node/commit/cdcdb92b4b85af80071333465425036fab5d2960))
+* let npm decide provenance so internal-repo publishes work ([#6](https://github.com/rudderlabs/ai-sdk-node/issues/6)) ([db89c3e](https://github.com/rudderlabs/ai-sdk-node/commit/db89c3ef6a77c04b206cd29ace6f1184b7eaea8c))
+
 ## [0.1.1](https://github.com/rudderlabs/ai-sdk-node/compare/v0.1.0...v0.1.1) (2026-10-09)
 
 
