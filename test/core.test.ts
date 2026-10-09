@@ -796,6 +796,18 @@ describe('trackAction', () => {
     expect(analytics.events).toHaveLength(0);
   });
 
+  it('applies the active interaction capture setting to feedback text', async () => {
+    const analytics = setup({ captureContent: true });
+    await aiInteraction({ userId: 'u', conversationId: 'c', captureContent: false }, (i) =>
+      trackAction({
+        interactionId: i.id,
+        actionType: 'feedback_given',
+        actionDetails: { feedback_text: 'secret' },
+      }),
+    );
+    expect(analytics.one('ai_user_action').properties.action_details).toEqual({});
+  });
+
   it('drops reserved action_details fields with the wrong type', async () => {
     const analytics = setup({ captureContent: true });
     const warnings = await captureWarnings(() =>

@@ -63,7 +63,10 @@ export function trackAction(options: TrackActionOptions): void {
     if (actionDetails) {
       const details = { ...actionDetails };
       // free text is content: opt-in only
-      if (!state.config.captureContent) delete details.feedback_text;
+      // the active interaction's capture setting wins over the global one
+      const capture =
+        state.interactionStore.getStore()?.captureContent ?? state.config.captureContent;
+      if (!capture) delete details.feedback_text;
       // The spec types these fields as strings: drop a wrong-typed value rather than send an invalid event.
       const invalid = new Set(
         ['feedback_type', 'feedback_text'].filter(
