@@ -4,6 +4,8 @@ export {
   type MockLlmServer,
   type MockLlmServerOptions,
   type RecordedRequest,
+  type ScriptRoute,
+  type ScriptedReply,
 } from './mock-llm-server.ts';
 export {
   assertEventsConform,

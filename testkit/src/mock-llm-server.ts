@@ -30,8 +30,23 @@ export interface MockLlmServer {
   /** For Anthropic clients (`baseURL` / `ANTHROPIC_BASE_URL`). */
   readonly anthropicBaseUrl: string;
   readonly requests: RecordedRequest[];
+  /** Queues exact replies for a route; each request takes the next one before the default behaviour applies. */
+  script(route: ScriptRoute, ...replies: ScriptedReply[]): void;
+  /** Drops queued replies and recorded requests. */
+  reset(): void;
   close(): Promise<void>;
 }
+
+export type ScriptRoute = 'openai.chat' | 'openai.responses' | 'anthropic.messages';
+
+/**
+ * An exact reply: a JSON body, a server-sent event stream, or `hang` (accept the
+ * request and never answer, so the client times out or aborts).
+ */
+export type ScriptedReply =
+  | { status?: number; json: unknown }
+  | { status?: number; sse: Array<{ event?: string; data: unknown }> }
+  | { hang: true };
 
 export interface MockLlmServerOptions {
   port?: number;
@@ -515,11 +530,27 @@ export async function startMockLlmServer(
 ): Promise<MockLlmServer> {
   const requests: RecordedRequest[] = [];
   const delayMs = options.chunkDelayMs ?? 0;
+  const scripts = new Map<ScriptRoute, ScriptedReply[]>();
+  const routeOf = (path: string): ScriptRoute | undefined => {
+    if (path.endsWith('/chat/completions')) return 'openai.chat';
+    if (path.endsWith('/responses')) return 'openai.responses';
+    if (path.endsWith('/messages')) return 'anthropic.messages';
+    return undefined;
+  };
   const server = createServer((req, res) => {
     void (async () => {
       const path = (req.url ?? '/').split('?')[0] ?? '/';
       const body = await readBody(req);
       requests.push({ method: req.method ?? 'GET', path, headers: req.headers, body });
+      const route = req.method === 'POST' ? routeOf(path) : undefined;
+      const scripted = route ? scripts.get(route)?.shift() : undefined;
+      if (scripted) {
+        if ('hang' in scripted) return; // never answer
+        if ('json' in scripted) return sendJson(res, scripted.status ?? 200, scripted.json);
+        const sse = new Sse(res, delayMs);
+        for (const e of scripted.sse) await sse.send(e.data, e.event);
+        return sse.end();
+      }
       try {
         if (req.method === 'POST' && path.endsWith('/chat/completions'))
           return await openaiChat(body ?? {}, res, delayMs);
@@ -551,6 +582,13 @@ export async function startMockLlmServer(
     openaiBaseUrl: `${url}/v1`,
     anthropicBaseUrl: url,
     requests,
+    script(route, ...replies) {
+      scripts.set(route, [...(scripts.get(route) ?? []), ...replies]);
+    },
+    reset() {
+      scripts.clear();
+      requests.length = 0;
+    },
     close: () =>
       new Promise<void>((resolve) => {
         server.closeAllConnections();
