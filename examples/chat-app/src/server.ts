@@ -166,7 +166,8 @@ const server = serve({ fetch: app.fetch, port: Number(process.env.PORT ?? 3000) 
 
 // Flush queued events before exiting so nothing is lost on deploys and restarts.
 async function shutdown() {
-  server.close();
+  // Let in-flight answers finish (and record their events) before the final flush.
+  await new Promise<void>((resolve) => server.close(() => resolve()));
   await analytics.flush();
   process.exit(0);
 }

@@ -64,7 +64,13 @@
     <h1>Chat</h1>
     <div id="log" aria-live="polite"></div>
     <form id="chat">
-      <input id="message" autocomplete="off" placeholder="Ask anything" required />
+      <input
+        id="message"
+        aria-label="Message"
+        autocomplete="off"
+        placeholder="Ask anything"
+        required
+      />
       <button>Send</button>
     </form>
     <script type="module" src="/app.js"></script>
