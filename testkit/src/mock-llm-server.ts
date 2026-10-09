@@ -1,0 +1,558 @@
+// A local stand-in for the OpenAI and Anthropic HTTP APIs, so the real provider SDKs
+// (and frameworks built on them) run end to end without keys or network access.
+//
+// Deterministic behaviour:
+//  * If a tool whose name matches /lookup_?order/i is offered, the conversation has no
+//    tool result yet, and the latest user text contains a number of 3+ digits, the
+//    model calls that tool with { orderId }.
+//  * If the prompt says "one of: a, b, c." the reply is the first label whose first
+//    word appears in the text after "Message:" (a tiny intent classifier).
+//  * Otherwise it replies with text (quoting the tool result when there is one).
+// The requested model name selects failure modes: `rate-limit` (429), `server-error`
+// (500), `overloaded` (529), `hang` (stream starts, never finishes) and `cache`
+// (reports cache-read tokens).
+
+import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import type { AddressInfo } from 'node:net';
+
+export interface RecordedRequest {
+  method: string;
+  path: string;
+  headers: IncomingMessage['headers'];
+  body: Record<string, unknown> | undefined;
+}
+
+export interface MockLlmServer {
+  /** Base URL, e.g. `http://127.0.0.1:1234`. */
+  readonly url: string;
+  /** For OpenAI clients (`baseURL` / `OPENAI_BASE_URL`): `${url}/v1`. */
+  readonly openaiBaseUrl: string;
+  /** For Anthropic clients (`baseURL` / `ANTHROPIC_BASE_URL`). */
+  readonly anthropicBaseUrl: string;
+  readonly requests: RecordedRequest[];
+  close(): Promise<void>;
+}
+
+export interface MockLlmServerOptions {
+  port?: number;
+  /** Delay between streamed chunks. */
+  chunkDelayMs?: number;
+}
+
+type Json = Record<string, unknown>;
+
+let counter = 0;
+const nextId = (prefix: string): string =>
+  `${prefix}${Date.now().toString(36)}${(++counter).toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+const tokens = (value: unknown): number =>
+  Math.max(1, Math.ceil(JSON.stringify(value ?? '').length / 4));
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const words = (text: string): string[] => text.match(/\S+\s*/g) ?? [text];
+
+/** Text of a message content (string, or an array of text/tool-result parts). */
+function textOf(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (!Array.isArray(content)) return '';
+  return content
+    .map((part: Json) => {
+      if (typeof part === 'string') return part;
+      if (typeof part.text === 'string') return part.text;
+      if (part.type === 'tool_result') return textOf(part.content);
+      return '';
+    })
+    .join(' ');
+}
+
+const stripReminders = (text: string): string =>
+  text.replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, ' ');
+
+interface Plan {
+  kind: 'text' | 'tool';
+  text: string;
+  toolName?: string;
+  toolArgs?: Json;
+}
+
+interface Conversation {
+  lastUserText: string;
+  allText: string;
+  toolResult: string | undefined;
+  toolNames: string[];
+}
+
+function plan(conv: Conversation): Plan {
+  const tool = conv.toolNames.find((n) => /lookup_?order/i.test(n));
+  const orderId = stripReminders(conv.lastUserText).match(/\b(\d{3,})\b/)?.[1];
+  if (tool && orderId && conv.toolResult === undefined) {
+    return { kind: 'tool', text: '', toolName: tool, toolArgs: { orderId } };
+  }
+  const labels = conv.allText.match(/one of: ([\w, ]+)\./)?.[1];
+  if (labels) {
+    const message = (conv.allText.split('Message:').at(-1) ?? '').toLowerCase();
+    const options = labels
+      .split(',')
+      .map((l) => l.trim())
+      .filter(Boolean);
+    const label =
+      options.find((l) => message.includes(l.split('_')[0] ?? l)) ?? options.at(-1) ?? 'other';
+    return { kind: 'text', text: label };
+  }
+  if (conv.toolResult !== undefined) {
+    return { kind: 'text', text: `Here is what I found: ${conv.toolResult.slice(0, 200)}` };
+  }
+  return { kind: 'text', text: 'Thanks for reaching out. How can I help with your order today?' };
+}
+
+function failure(model: string): { status: number; type: string; message: string } | undefined {
+  if (model.includes('rate-limit'))
+    return { status: 429, type: 'rate_limit_error', message: 'Rate limit reached (mock)' };
+  if (model.includes('server-error'))
+    return { status: 500, type: 'api_error', message: 'Internal error (mock)' };
+  if (model.includes('overloaded'))
+    return { status: 529, type: 'overloaded_error', message: 'Overloaded (mock)' };
+  return undefined;
+}
+
+// No TypeScript parameter properties: this file must run under Node's type stripping.
+class Sse {
+  readonly res: ServerResponse;
+  readonly delayMs: number;
+  constructor(res: ServerResponse, delayMs: number) {
+    this.res = res;
+    this.delayMs = delayMs;
+    res.writeHead(200, {
+      'content-type': 'text/event-stream',
+      'cache-control': 'no-cache',
+      connection: 'keep-alive',
+    });
+  }
+  async send(data: unknown, event?: string): Promise<void> {
+    if (this.res.destroyed) return;
+    this.res.write(
+      `${event ? `event: ${event}\n` : ''}data: ${typeof data === 'string' ? data : JSON.stringify(data)}\n\n`,
+    );
+    if (this.delayMs) await sleep(this.delayMs);
+  }
+  end(): void {
+    if (!this.res.destroyed) this.res.end();
+  }
+}
+
+function sendJson(res: ServerResponse, status: number, body: unknown): void {
+  res.writeHead(status, { 'content-type': 'application/json' });
+  res.end(JSON.stringify(body));
+}
+
+// ---------------------------------------------------------------- OpenAI chat completions
+
+function openaiChatConversation(body: Json): Conversation {
+  const messages = (body.messages as Json[] | undefined) ?? [];
+  const lastUser = [...messages].reverse().find((m) => m.role === 'user');
+  const tool = [...messages].reverse().find((m) => m.role === 'tool');
+  const lastIsTool = messages.at(-1)?.role === 'tool';
+  return {
+    lastUserText: textOf(lastUser?.content),
+    allText: messages.map((m) => textOf(m.content)).join('\n'),
+    toolResult: lastIsTool || tool ? textOf(tool?.content) : undefined,
+    toolNames: ((body.tools as Json[] | undefined) ?? []).map((t) =>
+      String((t.function as Json | undefined)?.name ?? t.name ?? ''),
+    ),
+  };
+}
+
+async function openaiChat(body: Json, res: ServerResponse, delayMs: number): Promise<void> {
+  const model = String(body.model ?? 'gpt-mock');
+  const fail = failure(model);
+  if (fail)
+    return sendJson(res, fail.status, {
+      error: { message: fail.message, type: fail.type, code: fail.type },
+    });
+  const p = plan(openaiChatConversation(body));
+  const id = nextId('chatcmpl-');
+  const promptTokens = tokens(body.messages);
+  const completionTokens = p.kind === 'tool' ? 12 : tokens(p.text);
+  const usage = {
+    prompt_tokens: promptTokens,
+    completion_tokens: completionTokens,
+    total_tokens: promptTokens + completionTokens,
+    prompt_tokens_details: {
+      cached_tokens: model.includes('cache') ? Math.floor(promptTokens / 2) : 0,
+    },
+  };
+  const toolCall =
+    p.kind === 'tool'
+      ? {
+          id: nextId('call_'),
+          type: 'function',
+          function: { name: p.toolName, arguments: JSON.stringify(p.toolArgs) },
+        }
+      : undefined;
+  const finish = p.kind === 'tool' ? 'tool_calls' : 'stop';
+  const base = {
+    id,
+    created: Math.floor(Date.now() / 1000),
+    model: `${model}-mock-2026`,
+    system_fingerprint: 'fp_mock',
+  };
+  if (!body.stream) {
+    return sendJson(res, 200, {
+      ...base,
+      object: 'chat.completion',
+      choices: [
+        {
+          index: 0,
+          finish_reason: finish,
+          logprobs: null,
+          message: {
+            role: 'assistant',
+            content: p.kind === 'tool' ? null : p.text,
+            refusal: null,
+            ...(toolCall ? { tool_calls: [toolCall] } : {}),
+          },
+        },
+      ],
+      usage,
+    });
+  }
+  const sse = new Sse(res, delayMs);
+  const chunk = (delta: Json, finishReason: string | null = null) => ({
+    ...base,
+    object: 'chat.completion.chunk',
+    choices: [{ index: 0, delta, finish_reason: finishReason, logprobs: null }],
+  });
+  await sse.send(chunk({ role: 'assistant', content: '', refusal: null }));
+  if (model.includes('hang')) return; // never finishes; the client aborts
+  if (toolCall) {
+    await sse.send(
+      chunk({
+        tool_calls: [
+          {
+            index: 0,
+            id: toolCall.id,
+            type: 'function',
+            function: { name: toolCall.function.name, arguments: '' },
+          },
+        ],
+      }),
+    );
+    await sse.send(
+      chunk({ tool_calls: [{ index: 0, function: { arguments: toolCall.function.arguments } }] }),
+    );
+  } else {
+    for (const w of words(p.text)) await sse.send(chunk({ content: w }));
+  }
+  await sse.send(chunk({}, finish));
+  const options = body.stream_options as Json | undefined;
+  if (options?.include_usage)
+    await sse.send({ ...base, object: 'chat.completion.chunk', choices: [], usage });
+  await sse.send('[DONE]');
+  sse.end();
+}
+
+// ---------------------------------------------------------------- OpenAI responses
+
+function openaiResponsesConversation(body: Json): Conversation {
+  const input = body.input;
+  const items: Json[] =
+    typeof input === 'string'
+      ? [{ role: 'user', content: input }]
+      : ((input as Json[] | undefined) ?? []);
+  const lastUser = [...items].reverse().find((m) => m.role === 'user');
+  const toolOutput = [...items].reverse().find((m) => m.type === 'function_call_output');
+  return {
+    lastUserText: textOf(lastUser?.content),
+    allText: [textOf(body.instructions), ...items.map((m) => textOf(m.content))].join('\n'),
+    toolResult: toolOutput ? String(toolOutput.output ?? '') : undefined,
+    toolNames: ((body.tools as Json[] | undefined) ?? []).map((t) => String(t.name ?? '')),
+  };
+}
+
+async function openaiResponses(body: Json, res: ServerResponse, delayMs: number): Promise<void> {
+  const model = String(body.model ?? 'gpt-mock');
+  const fail = failure(model);
+  if (fail)
+    return sendJson(res, fail.status, {
+      error: { message: fail.message, type: fail.type, code: fail.type },
+    });
+  const p = plan(openaiResponsesConversation(body));
+  const id = nextId('resp_');
+  const inputTokens = tokens(body.input);
+  const outputTokens = p.kind === 'tool' ? 12 : tokens(p.text);
+  const usage = {
+    input_tokens: inputTokens,
+    input_tokens_details: {
+      cached_tokens: model.includes('cache') ? Math.floor(inputTokens / 2) : 0,
+    },
+    output_tokens: outputTokens,
+    output_tokens_details: { reasoning_tokens: 0 },
+    total_tokens: inputTokens + outputTokens,
+  };
+  const itemId = nextId(p.kind === 'tool' ? 'fc_' : 'msg_');
+  const item =
+    p.kind === 'tool'
+      ? {
+          type: 'function_call',
+          id: itemId,
+          call_id: nextId('call_'),
+          name: p.toolName,
+          arguments: JSON.stringify(p.toolArgs),
+          status: 'completed',
+        }
+      : {
+          type: 'message',
+          id: itemId,
+          role: 'assistant',
+          status: 'completed',
+          content: [{ type: 'output_text', text: p.text, annotations: [], logprobs: [] }],
+        };
+  const response = (status: string, output: Json[], withUsage: boolean) => ({
+    id,
+    object: 'response',
+    created_at: Math.floor(Date.now() / 1000),
+    status,
+    model: `${model}-mock-2026`,
+    output,
+    output_text: status === 'completed' && p.kind === 'text' ? p.text : '',
+    parallel_tool_calls: true,
+    tool_choice: 'auto',
+    tools: body.tools ?? [],
+    temperature: 1,
+    top_p: 1,
+    error: null,
+    incomplete_details: null,
+    instructions: body.instructions ?? null,
+    metadata: {},
+    usage: withUsage ? usage : null,
+  });
+  if (!body.stream) return sendJson(res, 200, response('completed', [item], true));
+  const sse = new Sse(res, delayMs);
+  let seq = 0;
+  const send = (e: Json) => sse.send({ ...e, sequence_number: seq++ }, String(e.type));
+  await send({ type: 'response.created', response: response('in_progress', [], false) });
+  if (model.includes('hang')) return;
+  if (p.kind === 'tool') {
+    await send({
+      type: 'response.output_item.added',
+      output_index: 0,
+      item: { ...item, arguments: '', status: 'in_progress' },
+    });
+    await send({
+      type: 'response.function_call_arguments.delta',
+      item_id: itemId,
+      output_index: 0,
+      delta: item.arguments,
+    });
+    await send({
+      type: 'response.function_call_arguments.done',
+      item_id: itemId,
+      output_index: 0,
+      arguments: item.arguments,
+      name: p.toolName,
+    });
+  } else {
+    await send({
+      type: 'response.output_item.added',
+      output_index: 0,
+      item: { ...item, status: 'in_progress', content: [] },
+    });
+    await send({
+      type: 'response.content_part.added',
+      item_id: itemId,
+      output_index: 0,
+      content_index: 0,
+      part: { type: 'output_text', text: '', annotations: [] },
+    });
+    for (const w of words(p.text)) {
+      await send({
+        type: 'response.output_text.delta',
+        item_id: itemId,
+        output_index: 0,
+        content_index: 0,
+        delta: w,
+        logprobs: [],
+      });
+    }
+    await send({
+      type: 'response.output_text.done',
+      item_id: itemId,
+      output_index: 0,
+      content_index: 0,
+      text: p.text,
+      logprobs: [],
+    });
+    await send({
+      type: 'response.content_part.done',
+      item_id: itemId,
+      output_index: 0,
+      content_index: 0,
+      part: { type: 'output_text', text: p.text, annotations: [] },
+    });
+  }
+  await send({ type: 'response.output_item.done', output_index: 0, item });
+  await send({ type: 'response.completed', response: response('completed', [item], true) });
+  sse.end();
+}
+
+// ---------------------------------------------------------------- Anthropic messages
+
+function anthropicConversation(body: Json): Conversation {
+  const messages = (body.messages as Json[] | undefined) ?? [];
+  const last = messages.at(-1);
+  const lastBlocks = Array.isArray(last?.content) ? (last.content as Json[]) : [];
+  const toolResultBlock = lastBlocks.find((b) => b.type === 'tool_result');
+  const anyToolResult = messages.some(
+    (m) => Array.isArray(m.content) && (m.content as Json[]).some((b) => b.type === 'tool_result'),
+  );
+  const lastUserText =
+    [...messages]
+      .reverse()
+      .filter((m) => m.role === 'user')
+      .map((m) =>
+        textOf(
+          Array.isArray(m.content)
+            ? (m.content as Json[]).filter((b) => b.type === 'text')
+            : m.content,
+        ),
+      )
+      .find((t) => stripReminders(t).trim()) ?? '';
+  return {
+    lastUserText,
+    allText: [textOf(body.system), ...messages.map((m) => textOf(m.content))].join('\n'),
+    toolResult: toolResultBlock ? textOf(toolResultBlock.content) : anyToolResult ? '' : undefined,
+    toolNames: ((body.tools as Json[] | undefined) ?? []).map((t) => String(t.name ?? '')),
+  };
+}
+
+async function anthropicMessages(body: Json, res: ServerResponse, delayMs: number): Promise<void> {
+  const model = String(body.model ?? 'claude-mock');
+  const fail = failure(model);
+  if (fail)
+    return sendJson(res, fail.status, {
+      type: 'error',
+      error: { type: fail.type, message: fail.message },
+    });
+  const p = plan(anthropicConversation(body));
+  const id = nextId('msg_');
+  const cached = model.includes('cache');
+  const usage = {
+    input_tokens: Math.min(tokens(body.messages), 4000),
+    output_tokens: p.kind === 'tool' ? 12 : tokens(p.text),
+    cache_read_input_tokens: cached ? 1000 : 0,
+    cache_creation_input_tokens: cached ? 200 : 0,
+  };
+  const toolBlock =
+    p.kind === 'tool'
+      ? { type: 'tool_use', id: nextId('toolu_'), name: p.toolName, input: p.toolArgs }
+      : undefined;
+  const content = toolBlock ? [toolBlock] : [{ type: 'text', text: p.text }];
+  const stopReason = toolBlock ? 'tool_use' : 'end_turn';
+  const message = {
+    id,
+    type: 'message',
+    role: 'assistant',
+    model,
+    content,
+    stop_reason: stopReason,
+    stop_sequence: null,
+    usage,
+  };
+  if (!body.stream) return sendJson(res, 200, message);
+  const sse = new Sse(res, delayMs);
+  const send = (e: Json) => sse.send(e, String(e.type));
+  await send({
+    type: 'message_start',
+    message: { ...message, content: [], stop_reason: null, usage: { ...usage, output_tokens: 1 } },
+  });
+  if (model.includes('hang')) return;
+  if (toolBlock) {
+    await send({
+      type: 'content_block_start',
+      index: 0,
+      content_block: { ...toolBlock, input: {} },
+    });
+    await send({
+      type: 'content_block_delta',
+      index: 0,
+      delta: { type: 'input_json_delta', partial_json: JSON.stringify(toolBlock.input) },
+    });
+  } else {
+    await send({
+      type: 'content_block_start',
+      index: 0,
+      content_block: { type: 'text', text: '' },
+    });
+    for (const w of words(p.text))
+      await send({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: w } });
+  }
+  await send({ type: 'content_block_stop', index: 0 });
+  await send({
+    type: 'message_delta',
+    delta: { stop_reason: stopReason, stop_sequence: null },
+    usage: { output_tokens: usage.output_tokens },
+  });
+  await send({ type: 'message_stop' });
+  sse.end();
+}
+
+// ---------------------------------------------------------------- server
+
+async function readBody(req: IncomingMessage): Promise<Record<string, unknown> | undefined> {
+  const chunks: Buffer[] = [];
+  for await (const c of req) chunks.push(c as Buffer);
+  if (!chunks.length) return undefined;
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Starts the mock LLM server on 127.0.0.1 (a random port unless `port` is given). */
+export async function startMockLlmServer(
+  options: MockLlmServerOptions = {},
+): Promise<MockLlmServer> {
+  const requests: RecordedRequest[] = [];
+  const delayMs = options.chunkDelayMs ?? 0;
+  const server = createServer((req, res) => {
+    void (async () => {
+      const path = (req.url ?? '/').split('?')[0] ?? '/';
+      const body = await readBody(req);
+      requests.push({ method: req.method ?? 'GET', path, headers: req.headers, body });
+      try {
+        if (req.method === 'POST' && path.endsWith('/chat/completions'))
+          return await openaiChat(body ?? {}, res, delayMs);
+        if (req.method === 'POST' && path.endsWith('/responses'))
+          return await openaiResponses(body ?? {}, res, delayMs);
+        if (req.method === 'POST' && path.endsWith('/messages/count_tokens'))
+          return sendJson(res, 200, { input_tokens: tokens(body?.messages) });
+        if (req.method === 'POST' && path.endsWith('/messages'))
+          return await anthropicMessages(body ?? {}, res, delayMs);
+        if (req.method === 'GET' && path.endsWith('/models'))
+          return sendJson(res, 200, { object: 'list', data: [], has_more: false });
+        if (req.method === 'HEAD' || (req.method === 'GET' && path === '/'))
+          return sendJson(res, 200, {});
+        sendJson(res, 404, {
+          error: { type: 'not_found_error', message: `mock: no route for ${req.method} ${path}` },
+        });
+      } catch (err) {
+        if (!res.headersSent)
+          sendJson(res, 500, { error: { type: 'api_error', message: String(err) } });
+        else res.end();
+      }
+    })();
+  });
+  await new Promise<void>((resolve) => server.listen(options.port ?? 0, '127.0.0.1', resolve));
+  const { port } = server.address() as AddressInfo;
+  const url = `http://127.0.0.1:${port}`;
+  return {
+    url,
+    openaiBaseUrl: `${url}/v1`,
+    anthropicBaseUrl: url,
+    requests,
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  };
+}
