@@ -2,6 +2,7 @@ name: Live examples
 
 # Runs every example against the real OpenAI, Anthropic and RudderStack APIs.
 # Manual only; each example is skipped when its secrets are not configured.
+# vercel-ai-sdk and langchain default to Anthropic when ANTHROPIC_API_KEY is set.
 on:
   workflow_dispatch:
 
@@ -24,9 +25,9 @@ jobs:
           - example: anthropic
             provider_key: ANTHROPIC_API_KEY
           - example: vercel-ai-sdk
-            provider_key: OPENAI_API_KEY
+            provider_key: ANTHROPIC_API_KEY
           - example: langchain
-            provider_key: OPENAI_API_KEY
+            provider_key: ANTHROPIC_API_KEY
           - example: claude-agent-sdk
             provider_key: ANTHROPIC_API_KEY
     env:
