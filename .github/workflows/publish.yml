@@ -45,7 +45,6 @@ jobs:
         with:
           node-version-file: '.nvmrc'
           registry-url: 'https://registry.npmjs.org'
-          cache: 'npm'
 
       - name: Check the tag matches package.json
         run: |
