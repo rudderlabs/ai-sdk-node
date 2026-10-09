@@ -58,6 +58,7 @@ function addFeedback(reply, interactionId, conversation) {
     const button = document.createElement('button');
     button.textContent = label;
     button.setAttribute('aria-label', helpful ? 'Helpful' : 'Not helpful');
+    button.setAttribute('aria-pressed', 'false');
     button.addEventListener('click', async () => {
       bar
         .querySelectorAll('button')

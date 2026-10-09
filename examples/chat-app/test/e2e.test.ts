@@ -68,6 +68,14 @@ it('serves the page and config, streams an answer and records feedback, all stit
     });
     expect(feedback.status).toBe(204);
     expect((await post(base, '/api/chat', {})).status).toBe(400);
+    expect(
+      (
+        await post(base, '/api/feedback', {
+          interaction_id: interactionId,
+          conversation_id: conversationId,
+        })
+      ).status,
+    ).toBe(400);
   } finally {
     expect(await run.stop(), run.output()).toBe(0);
   }

@@ -143,8 +143,11 @@ app.post('/api/feedback', async (c) => {
     conversation_id: conversationId,
     helpful,
   } = await c.req.json<{ interaction_id?: string; conversation_id?: string; helpful?: boolean }>();
-  if (!interactionId || !conversationId) {
-    return c.json({ error: 'interaction_id and conversation_id are required' }, 400);
+  if (!interactionId || !conversationId || typeof helpful !== 'boolean') {
+    return c.json(
+      { error: 'interaction_id, conversation_id and a boolean helpful are required' },
+      400,
+    );
   }
   trackAction({
     userId: c.req.header('x-user-id'),
@@ -152,7 +155,7 @@ app.post('/api/feedback', async (c) => {
     interactionId,
     conversationId,
     actionType: 'feedback_given',
-    actionDetails: { feedback_type: 'thumbs', feedback_value: helpful === true },
+    actionDetails: { feedback_type: 'thumbs', feedback_value: helpful },
   });
   return c.body(null, 204);
 });
