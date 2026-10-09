@@ -36,7 +36,7 @@ interface Message {
   model?: string;
   stop_reason?: string | null;
   usage?: Usage | null;
-  content?: Array<{ type?: string }>;
+  content?: Array<{ type?: string; id?: string }>;
 }
 
 const INTEGRATION = 'anthropic' as const;
@@ -53,6 +53,9 @@ function normalise(usage: Usage | null | undefined): {
 }
 
 class MessagesObserver extends BaseStreamObserver {
+  // Until message_stop arrives, a stream that just stops is a cut-off answer.
+  override incomplete = true;
+
   #setInput(usage: Usage): void {
     const { total, read, write } = normalise(usage);
     this.inputTokens = total;
@@ -64,7 +67,8 @@ class MessagesObserver extends BaseStreamObserver {
     const event = raw as {
       type?: string;
       message?: Message;
-      content_block?: { type?: string };
+      index?: number;
+      content_block?: { type?: string; id?: string };
       delta?: { stop_reason?: string | null };
       usage?: Usage | null;
     };
@@ -78,8 +82,9 @@ class MessagesObserver extends BaseStreamObserver {
         }
         break;
       case 'content_block_start':
-        if (event.content_block?.type && TOOL_BLOCKS.has(event.content_block.type))
-          this.toolCalls += 1;
+        if (event.content_block?.type && TOOL_BLOCKS.has(event.content_block.type)) {
+          this.noteTool(String(event.index ?? this.tools.size), event.content_block.id);
+        }
         break;
       case 'content_block_delta':
         this.interaction.markFirstToken();
@@ -91,6 +96,9 @@ class MessagesObserver extends BaseStreamObserver {
           if (event.usage.input_tokens != null) this.#setInput(event.usage);
         }
         this.finishReason = event.delta?.stop_reason ?? this.finishReason;
+        break;
+      case 'message_stop':
+        this.incomplete = false;
         break;
       default:
     }
@@ -118,8 +126,10 @@ function recordMessage(
     finishReason: message.stop_reason ?? undefined,
     usageKnown: usage != null,
   });
-  const toolUses = (message.content ?? []).filter((b) => b.type && TOOL_BLOCKS.has(b.type)).length;
-  if (recorded && toolUses) interaction.recordToolCall(toolUses);
+  const toolIds = (message.content ?? [])
+    .filter((b) => b.type && TOOL_BLOCKS.has(b.type))
+    .map((b) => b.id);
+  if (recorded && toolIds.length) interaction.recordToolCall(toolIds.length, toolIds);
 }
 
 function messagesInterceptor(provider: string, analytics: AnalyticsClient | undefined) {

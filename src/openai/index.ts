@@ -32,11 +32,11 @@ interface ChatUsage {
 interface ChatChoice {
   index?: number;
   finish_reason?: string | null;
-  message?: { tool_calls?: unknown[] | null };
+  message?: { tool_calls?: Array<{ id?: string }> | null };
   delta?: {
     content?: string | null;
     refusal?: string | null;
-    tool_calls?: Array<{ index: number }> | null;
+    tool_calls?: Array<{ index: number; id?: string }> | null;
   };
 }
 interface ChatResponse {
@@ -55,7 +55,7 @@ interface ResponsesResponse {
   model?: string;
   status?: string;
   usage?: ResponsesUsage | null;
-  output?: Array<{ type?: string }>;
+  output?: Array<{ type?: string; id?: string; call_id?: string }>;
   incomplete_details?: { reason?: string } | null;
 }
 
@@ -68,8 +68,6 @@ const isToolCall = (type: string | undefined): boolean => type?.endsWith('_call'
 function chatInterceptor(provider: string, analytics: AnalyticsClient | undefined) {
   class ChatObserver extends BaseStreamObserver {
     readonly #injected: boolean;
-    // Tool indices are per choice: key by choice and tool index so n > 1 is not undercounted.
-    readonly #toolIndices = new Set<string>();
 
     constructor(
       interaction: Interaction,
@@ -95,12 +93,14 @@ function chatInterceptor(provider: string, analytics: AnalyticsClient | undefine
         if (choice.delta?.content || choice.delta?.refusal || choice.delta?.tool_calls?.length) {
           this.interaction.markFirstToken();
         }
+        // Tool indices are per choice: key by choice and tool index so n > 1 is not undercounted.
         for (const tc of choice.delta?.tool_calls ?? []) {
-          this.#toolIndices.add(`${String(choice.index ?? 0)}:${String(tc.index)}`);
+          this.noteTool(`${String(choice.index ?? 0)}:${String(tc.index)}`, tc.id);
         }
-        if (choice.finish_reason) this.finishReason = choice.finish_reason;
+        // the answer's finish reason is the first choice's
+        if (choice.finish_reason && (choice.index ?? 0) === 0)
+          this.finishReason = choice.finish_reason;
       }
-      this.toolCalls = this.#toolIndices.size;
       // Hide the usage-only chunk we asked for, so the caller sees exactly what they requested.
       return !(this.#injected && choices.length === 0 && chunk.usage);
     }
@@ -126,12 +126,11 @@ function chatInterceptor(provider: string, analytics: AnalyticsClient | undefine
         usageKnown: usage != null,
       });
       // every returned choice was generated: count the tool calls of all of them
-      const toolCalls = (response.choices ?? []).reduce(
-        (n, c) => n + (c.message?.tool_calls?.length ?? 0),
-        0,
+      const ids = (response.choices ?? []).flatMap((c) =>
+        (c.message?.tool_calls ?? []).map((t) => t.id),
       );
       // a repeated response (same ID) must not add its tool calls again
-      if (recorded && toolCalls) interaction.recordToolCall(toolCalls);
+      if (recorded && ids.length) interaction.recordToolCall(ids.length, ids);
     },
     // Ask for usage in the final chunk, without mutating the caller's params.
     prepareStream(params) {
@@ -162,7 +161,9 @@ function recordResponse(
   if (response.status === 'queued' || response.status === 'in_progress') return false;
   const usage = response.usage;
   const failed = response.status === 'failed';
-  const toolCalls = (response.output ?? []).filter((o) => isToolCall(o.type)).length;
+  const toolIds = (response.output ?? [])
+    .filter((o) => isToolCall(o.type))
+    .map((o) => o.call_id ?? o.id);
   const recorded = interaction.recordCall({
     integration: INTEGRATION,
     provider,
@@ -176,21 +177,32 @@ function recordResponse(
         ? 'stop'
         : (response.incomplete_details?.reason ?? response.status),
     // A failed response arrives as a normal object, not an exception: keep its usage, record the error.
-    errorType: failed ? 'api_error' : undefined,
+    errorType: failed ? 'api_error' : response.status === 'cancelled' ? 'cancelled' : undefined,
     usageKnown: usageKnown && usage != null,
   });
   // a repeated response (same ID) must not add its tool calls again
-  if (recorded && toolCalls) interaction.recordToolCall(toolCalls);
+  if (recorded && toolIds.length) interaction.recordToolCall(toolIds.length, toolIds);
   return true;
 }
 
 function responsesInterceptor(provider: string, analytics: AnalyticsClient | undefined) {
   class ResponsesObserver extends BaseStreamObserver {
     #final: ResponsesResponse | undefined;
+    // Until a terminal event arrives, a stream that just stops is a cut-off answer.
+    override incomplete = true;
 
     override onChunk(raw: unknown): boolean {
-      const event = raw as { type?: string; response?: ResponsesResponse };
+      const event = raw as {
+        type?: string;
+        response?: ResponsesResponse;
+        item?: { type?: string; id?: string; call_id?: string };
+      };
       if (event.type?.endsWith('.delta')) this.interaction.markFirstToken();
+      // tool items count as they arrive, so a stream that fails later still reports them
+      if (event.item && isToolCall(event.item.type)) {
+        const id = event.item.call_id ?? event.item.id;
+        this.noteTool(event.item.id ?? id ?? String(this.tools.size), id);
+      }
       if (event.response) {
         this.model = event.response.model ?? this.model;
         this.responseId = event.response.id ?? this.responseId;
@@ -198,9 +210,11 @@ function responsesInterceptor(provider: string, analytics: AnalyticsClient | und
       if (
         event.type === 'response.completed' ||
         event.type === 'response.incomplete' ||
-        event.type === 'response.failed'
+        event.type === 'response.failed' ||
+        event.type === 'response.cancelled'
       ) {
         this.#final = event.response;
+        this.incomplete = false;
       }
       return true;
     }

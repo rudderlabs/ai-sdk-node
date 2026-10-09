@@ -320,6 +320,36 @@ describe('parity rules', () => {
     expect(analytics.response()).toMatchObject({ tool_call_count: 3, response_status: 'success' });
   });
 
+  it('reports a stream that ends without message_stop as api_error', async () => {
+    const analytics = setup();
+    llm.script('anthropic.messages', {
+      sse: [
+        {
+          event: 'message_start',
+          data: { type: 'message_start', message: { ...message, content: [], stop_reason: null } },
+        },
+        {
+          event: 'content_block_start',
+          data: { type: 'content_block_start', index: 0, content_block: blocks[2] },
+        },
+      ],
+    });
+    await aiInteraction({ userId: 'u' }, async () => {
+      const stream = await client().messages.create({
+        model: 'claude-haiku-4-5',
+        max_tokens: 10,
+        messages: ask('hi'),
+        stream: true,
+      });
+      for await (const _ of stream);
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'api_error',
+      tool_call_count: 1,
+    });
+  });
+
   it('counts a messages.stream() the app breaks out of as a cancelled call', async () => {
     const analytics = setup();
     await aiInteraction({ userId: 'u' }, async () => {

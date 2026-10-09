@@ -152,17 +152,14 @@ describe('chat.completions.create', () => {
     expect(analytics.response().total_cost_usd).toBeUndefined();
   });
 
-  it('counts a stream still open when the interaction ends as cancelled', async () => {
+  it('counts a stream still open when the interaction ends as cancelled, and closes it', async () => {
     const analytics = setup();
     const openai = client();
-    await aiInteraction({ userId: 'u' }, async () => {
-      await openai.chat.completions.create({
-        model: 'gpt-hang',
-        messages: ask('hi'),
-        stream: true,
-      });
-    });
-    expect(analytics.response()).toMatchObject({ llm_call_count: 1 });
+    const stream = await aiInteraction({ userId: 'u' }, () =>
+      openai.chat.completions.create({ model: 'gpt-hang', messages: ask('hi'), stream: true }),
+    );
+    expect(analytics.response()).toMatchObject({ llm_call_count: 1, response_status: 'cancelled' });
+    expect(stream.controller.signal.aborted).toBe(true);
   });
 
   it('records a rate limit and rethrows the original error', async () => {
@@ -505,6 +502,165 @@ describe('parity rules', () => {
       },
     });
     await client().responses.create({ model: 'gpt-4.1-mini', input: 'hi', background: true });
+    expect(analytics.events).toEqual([]);
+  });
+
+  it('reports a Responses stream that ends without a terminal event as api_error, keeping its tool items', async () => {
+    const analytics = setup();
+    const item = {
+      type: 'function_call',
+      id: 'fc_1',
+      call_id: 'call_1',
+      name: 'lookup_order',
+      arguments: '{}',
+      status: 'completed',
+    };
+    llm.script('openai.responses', {
+      sse: [
+        {
+          event: 'response.created',
+          data: {
+            type: 'response.created',
+            sequence_number: 0,
+            response: {
+              id: 'resp_cut',
+              object: 'response',
+              created_at: 1,
+              model: 'gpt-4.1-mini',
+              status: 'in_progress',
+              output: [],
+              usage: null,
+            },
+          },
+        },
+        {
+          event: 'response.output_item.added',
+          data: { type: 'response.output_item.added', sequence_number: 1, output_index: 0, item },
+        },
+      ],
+    });
+    await aiInteraction({ userId: 'u' }, async () => {
+      for await (const _ of await client().responses.create({
+        model: 'gpt-4.1-mini',
+        input: 'hi',
+        stream: true,
+      }));
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'api_error',
+      tool_call_count: 1,
+    });
+  });
+
+  it('reports a cancelled Responses API response as cancelled and unpriced', async () => {
+    const analytics = setup({ prices: PRICES });
+    llm.script('openai.responses', {
+      json: {
+        id: 'resp_c',
+        object: 'response',
+        created_at: 1,
+        model: 'gpt-4.1',
+        status: 'cancelled',
+        output: [],
+        usage: { input_tokens: 10, output_tokens: 1, total_tokens: 11 },
+      },
+    });
+    await aiInteraction({ userId: 'u' }, () =>
+      client().responses.create({ model: 'gpt-4.1', input: 'hi' }),
+    );
+    expect(analytics.response()).toMatchObject({
+      response_status: 'cancelled',
+      error_type: 'cancelled',
+    });
+    expect(analytics.response().total_cost_usd).toBeUndefined();
+  });
+
+  it('keeps tool calls seen before a chat stream fails, and takes finish_reason from choice 0', async () => {
+    const analytics = setup();
+    const base = {
+      id: 'chatcmpl-x',
+      object: 'chat.completion.chunk',
+      created: 1,
+      model: 'gpt-4o-mini',
+    };
+    llm.script(
+      'openai.chat',
+      {
+        sse: [
+          {
+            data: {
+              ...base,
+              choices: [
+                {
+                  index: 0,
+                  delta: {
+                    tool_calls: [
+                      {
+                        index: 0,
+                        id: 'call_a',
+                        type: 'function',
+                        function: { name: 'lookup_order', arguments: '{}' },
+                      },
+                    ],
+                  },
+                  finish_reason: null,
+                },
+              ],
+            },
+          },
+          { data: { error: { message: 'stream broke', type: 'server_error' } } },
+        ],
+      },
+      {
+        sse: [
+          {
+            data: {
+              ...base,
+              id: 'chatcmpl-y',
+              choices: [{ index: 0, delta: { content: 'a' }, finish_reason: 'stop' }],
+            },
+          },
+          {
+            data: {
+              ...base,
+              id: 'chatcmpl-y',
+              choices: [{ index: 1, delta: { content: 'b' }, finish_reason: 'length' }],
+            },
+          },
+          {
+            data: {
+              ...base,
+              id: 'chatcmpl-y',
+              choices: [],
+              usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
+            },
+          },
+          { data: '[DONE]' },
+        ],
+      },
+    );
+    const failing = setup();
+    await aiInteraction({ userId: 'u' }, async () => {
+      await expect(async () => {
+        for await (const _ of await client().chat.completions.create({
+          model: 'gpt-4o-mini',
+          messages: ask('hi'),
+          stream: true,
+        }));
+      }).rejects.toThrow();
+    });
+    expect(failing.response()).toMatchObject({ response_status: 'error', tool_call_count: 1 });
+    const second = setup();
+    await aiInteraction({ userId: 'u' }, async () => {
+      for await (const _ of await client().chat.completions.create({
+        model: 'gpt-4o-mini',
+        messages: ask('hi'),
+        stream: true,
+        n: 2,
+      }));
+    });
+    expect(second.response().finish_reason).toBe('stop');
     expect(analytics.events).toEqual([]);
   });
 

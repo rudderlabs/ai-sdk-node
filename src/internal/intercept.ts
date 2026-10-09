@@ -2,7 +2,12 @@
 // customer's client: a Proxy swaps in interceptors at specific method paths.
 
 import { debug, safe } from '../core/debug.js';
-import { errorTypeForError, statusForErrorType } from '../core/errors.js';
+import {
+  errorTypeForError,
+  markRecorded,
+  statusForErrorType,
+  wasRecorded,
+} from '../core/errors.js';
 import { resolveInteractionForCall, type Interaction } from '../core/interaction.js';
 import type { AnalyticsClient, Integration } from '../core/types.js';
 
@@ -106,8 +111,12 @@ export function wrapStream<S extends object>(
     safe(() => observer.finish(end, err));
   };
   // An answer that ends while this stream is still open (consumer went away, or the
-  // stream was never read) counts this call as cancelled instead of losing it.
-  interaction.onBeforeEnd(() => finish('cancelled'));
+  // stream was never read) counts this call as cancelled, and the stream is closed.
+  interaction.onBeforeEnd(() => {
+    if (finished) return;
+    finish('cancelled');
+    safe(() => (stream as { controller?: AbortController }).controller?.abort());
+  });
 
   async function* iterate(): AsyncGenerator<unknown, void, undefined> {
     let completed = false;
@@ -216,11 +225,12 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
       const model = typeof params?.model === 'string' ? params.model : undefined;
       let failed = false;
       const onError = (err: unknown): void => {
-        if (!interaction || failed) return;
+        if (!interaction || failed || wasRecorded(err)) return;
         failed = true;
         safe(() => {
           const errorType = errorTypeForError(err);
           interaction.recordCall({ provider, model, errorType, integration });
+          markRecorded(err);
           if (ephemeral)
             interaction.end({
               status: statusForErrorType(errorType),
@@ -271,7 +281,10 @@ export class BaseStreamObserver implements StreamObserver {
   cachedInputTokens = 0;
   cacheWriteTokens = 0;
   finishReason: string | undefined;
-  toolCalls = 0;
+  /** Tool calls seen so far: a local key (e.g. choice and index) to the provider's tool-call ID. */
+  readonly tools = new Map<string, string | undefined>();
+  /** Set when the stream ended without the provider's terminal event. */
+  incomplete = false;
 
   constructor(
     readonly provider: string,
@@ -285,17 +298,37 @@ export class BaseStreamObserver implements StreamObserver {
     return true;
   }
 
+  /** Records a tool call; a later sighting with the provider ID fills it in. */
+  noteTool(key: string, id: string | undefined): void {
+    if (!this.tools.has(key) || (id && !this.tools.get(key))) this.tools.set(key, id);
+  }
+
+  #recordTools(): void {
+    if (this.tools.size) this.interaction.recordToolCall(this.tools.size, [...this.tools.values()]);
+  }
+
   finish(end: StreamEnd, err?: unknown): void {
+    if (end === 'completed' && this.incomplete) {
+      // The stream ended without the provider's terminal event: the answer was cut off.
+      end = 'error';
+      err = { name: 'APIError' };
+    }
     if (end === 'error') {
       const errorType = errorTypeForError(err);
       // An aborted request is the consumer going away, not a provider failure.
       if (errorType !== 'cancelled') {
-        this.interaction.recordCall({
-          provider: this.provider,
-          model: this.model,
-          errorType,
-          integration: this.integration,
-        });
+        if (!wasRecorded(err)) {
+          this.interaction.recordCall({
+            provider: this.provider,
+            model: this.model,
+            responseId: this.responseId,
+            errorType,
+            integration: this.integration,
+          });
+          markRecorded(err);
+        }
+        // tools the model already invoked still count
+        this.#recordTools();
         if (this.ephemeral)
           this.interaction.end({ status: statusForErrorType(errorType), errorType });
         return;
@@ -318,7 +351,7 @@ export class BaseStreamObserver implements StreamObserver {
       errorType: cancelled ? 'cancelled' : undefined,
       usageKnown: !cancelled && (this.inputTokens !== undefined || this.outputTokens !== undefined),
     });
-    if (recorded && this.toolCalls) this.interaction.recordToolCall(this.toolCalls);
+    if (recorded) this.#recordTools();
     if (this.ephemeral) this.interaction.end();
   }
 }
