@@ -162,7 +162,7 @@
     "@langchain/langgraph": "1.4.21",
     "@langchain/openai": "1.6.2",
     "@rudderstack/rudder-sdk-node": "3.0.14",
-    "@types/node": "24.19.1",
+    "@types/node": "26.6.4",
     "@vitest/coverage-v8": "5.0.3",
     "ai": "7.0.136",
     "ajv": "8.20.0",
