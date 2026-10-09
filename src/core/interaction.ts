@@ -92,7 +92,7 @@ export interface EndOptions {
   errorType?: string | undefined;
   /** The answer text. Sent as `response_text` only when content capture is on. */
   responseText?: string | undefined;
-  /** Extra properties merged into `ai_response_received`. */
+  /** Extra (custom) properties for `ai_response_received`. SDK-owned property names are ignored. */
   extraProperties?: Record<string, unknown> | undefined;
 }
 
@@ -112,6 +112,33 @@ interface RecordedCall {
 
 // Properties are built when the event is sent, so a held prompt event reflects state
 // (such as the intent) set before the first model call.
+const RESERVED_PROPERTIES = new Set([
+  'spec_version',
+  'conversation_id',
+  'interaction_id',
+  'feature',
+  'response_status',
+  'trigger',
+  'primary_model',
+  'primary_provider',
+  'latency_ms',
+  'time_to_first_token_ms',
+  'llm_call_count',
+  'tool_call_count',
+  'total_input_tokens',
+  'total_output_tokens',
+  'total_tokens',
+  'total_cached_input_tokens',
+  'total_cost_usd',
+  'finish_reason',
+  'error_type',
+  'intent',
+  'outcome',
+  'usage_breakdown',
+  'response_text',
+  'trace_id',
+]);
+
 type Pending = [event: string, properties: () => Record<string, unknown>, timestamp: Date];
 
 const count = (v: unknown): number =>
@@ -348,11 +375,12 @@ export class Interaction {
     for (const fn of this.#beforeEnd.splice(0)) safe(fn);
     this.ended = true;
     this.#settled = true;
-    // Extra properties go first: the computed, SDK-owned fields stay authoritative.
-    const props = safe(() => ({
-      ...(extraProperties ?? {}),
-      ...this.#build(status, errorType, responseText),
-    }));
+    // SDK-owned names are dropped from extra properties, so they cannot override computed
+    // fields or bypass the content-capture and cost rules.
+    const extras = Object.fromEntries(
+      Object.entries(extraProperties ?? {}).filter(([key]) => !RESERVED_PROPERTIES.has(key)),
+    );
+    const props = safe(() => ({ ...extras, ...this.#build(status, errorType, responseText) }));
     if (props) this.#send('ai_response_received', () => props);
     if (this.#pending.length) {
       debug(

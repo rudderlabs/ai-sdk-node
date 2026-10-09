@@ -734,6 +734,25 @@ describe('trackAction', () => {
     expect(warnings).toHaveLength(1);
   });
 
+  it('ignores SDK-owned names in extra properties, even ones the SDK omits', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) =>
+      i.end({
+        extraProperties: {
+          response_text: 'leak',
+          total_cost_usd: 9,
+          finish_reason: 'x',
+          custom: 1,
+        },
+      }),
+    );
+    const p = analytics.response();
+    expect(p).not.toHaveProperty('response_text');
+    expect(p).not.toHaveProperty('total_cost_usd');
+    expect(p).not.toHaveProperty('finish_reason');
+    expect(p.custom).toBe(1);
+  });
+
   it('keeps SDK-computed properties authoritative over extra properties', async () => {
     const analytics = setup();
     await aiInteraction({ userId: 'u' }, (i) =>
