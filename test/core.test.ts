@@ -241,6 +241,19 @@ describe('interaction totals', () => {
     expect(analytics.response().llm_call_count).toBe(0);
   });
 
+  it('lets a later successful call replace an explicit primary model', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ provider: 'anthropic', model: 'claude', inputTokens: 1, outputTokens: 1 });
+      i.setPrimaryModel('claude', 'anthropic');
+      i.recordCall({ provider: 'openai', model: 'gpt', inputTokens: 1, outputTokens: 1 });
+    });
+    expect(analytics.response()).toMatchObject({
+      primary_model: 'gpt',
+      primary_provider: 'openai',
+    });
+  });
+
   it('sanitises token counts and uses the explicit primary model', async () => {
     const analytics = setup();
     await aiInteraction({ userId: 'u' }, (i) => {

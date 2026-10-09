@@ -149,7 +149,7 @@ export class Interaction {
   readonly #calls: RecordedCall[] = [];
   readonly #seen = new Set<string>();
   #toolCalls = 0;
-  #primary: { model: string; provider?: string | undefined } | undefined;
+  #primary: { model: string; provider?: string | undefined; calls: number } | undefined;
   #pending: Pending[] = [];
   #settled = false;
   #bound = false;
@@ -300,7 +300,8 @@ export class Interaction {
 
   /** Overrides `primary_model` / `primary_provider` (defaults to the last successful call). */
   setPrimaryModel(model: string, provider?: string): void {
-    this.#primary = { model, provider };
+    // Applies to the calls recorded so far; a later successful call takes over again.
+    this.#primary = { model, provider, calls: this.#calls.length };
   }
 
   /** Runs `fn` with this interaction active, so model calls inside report into it. */
@@ -434,8 +435,12 @@ export class Interaction {
     const lastOk = ok.at(-1);
     // The last successful call; when none succeeded, the last attempted one.
     const named = lastOk ?? last;
+    const override =
+      this.#primary && !ok.some((c) => calls.indexOf(c) >= (this.#primary?.calls ?? 0))
+        ? this.#primary
+        : undefined;
     const primary =
-      this.#primary ?? (named ? { model: named.model, provider: named.provider } : undefined);
+      override ?? (named ? { model: named.model, provider: named.provider } : undefined);
     if (primary?.model) p.primary_model = primary.model;
     if (primary?.provider) p.primary_provider = primary.provider;
     p.latency_ms = Math.round(performance.now() - this.#started);
