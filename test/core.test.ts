@@ -1,0 +1,771 @@
+import { describe, expect, it } from 'vitest';
+import {
+  aiContext,
+  aiInteraction,
+  configure,
+  currentContext,
+  currentInteraction,
+  errorTypeForError,
+  estimateCost,
+  Interaction,
+  isCaptureContentEnabled,
+  registerPrice,
+  resolveInteractionForCall,
+  startInteraction,
+  statusForError,
+  trackAction,
+  VERSION,
+} from '../src/index.ts';
+import { captureWarnings, checkedClient, FakeAnalytics, setup } from './helpers.ts';
+import packageJson from '../package.json' with { type: 'json' };
+
+const PRICES = {
+  'gpt-4o-mini': { inputPerMtok: 0.15, outputPerMtok: 0.6, cachedInputPerMtok: 0.075 },
+  'claude-sonnet-4-5': {
+    inputPerMtok: 3,
+    outputPerMtok: 15,
+    cachedInputPerMtok: 0.3,
+    provider: 'anthropic',
+  },
+};
+
+describe('interaction totals', () => {
+  it('emits one ai_response_received with flat totals and a per-model breakdown', async () => {
+    const analytics = setup({ prices: PRICES });
+    await aiContext({ userId: 'user_42', conversationId: 'conv_1', feature: 'support_bot' }, () =>
+      aiInteraction({ inputMethod: 'text' }, async (interaction) => {
+        interaction.recordCall({
+          provider: 'openai',
+          model: 'gpt-4o-mini',
+          inputTokens: 1000,
+          outputTokens: 100,
+          agentName: 'planner',
+        });
+        interaction.recordCall({
+          provider: 'openai',
+          model: 'gpt-4o-mini',
+          inputTokens: 900,
+          outputTokens: 110,
+          agentName: 'planner',
+        });
+        interaction.recordCall({
+          provider: 'anthropic',
+          model: 'claude-sonnet-4-5-20250929',
+          inputTokens: 3580,
+          outputTokens: 430,
+          cachedInputTokens: 3200,
+          agentName: 'writer',
+          finishReason: 'end_turn',
+        });
+        interaction.recordToolCall(2);
+      }),
+    );
+    const prompt = analytics.one('ai_user_prompt_created');
+    expect(prompt.properties.input_method).toBe('text');
+    const p = analytics.response();
+    expect(p.interaction_id).toBe(prompt.properties.interaction_id);
+    expect(p).toMatchObject({
+      conversation_id: 'conv_1',
+      feature: 'support_bot',
+      response_status: 'success',
+      trigger: 'user',
+      llm_call_count: 3,
+      tool_call_count: 2,
+      primary_model: 'claude-sonnet-4-5-20250929',
+      primary_provider: 'anthropic',
+      total_input_tokens: 5480,
+      total_output_tokens: 640,
+      total_tokens: 6120,
+      total_cached_input_tokens: 3200,
+      finish_reason: 'end_turn',
+    });
+    const breakdown = p.usage_breakdown as Array<Record<string, number>>;
+    expect(breakdown.map((e) => e.call_count)).toEqual([2, 1]);
+    const sum = breakdown.reduce((a, e) => a + (e.cost_usd ?? 0), 0);
+    expect(Math.round(sum * 1e8) / 1e8).toBe(p.total_cost_usd);
+    expect(breakdown[1]!.cost_usd).toBeCloseTo((380 * 3 + 3200 * 0.3 + 430 * 15) / 1e6, 10);
+  });
+
+  it('ships no prices: tokens only, no total_cost_usd', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) =>
+      i.recordCall({ provider: 'openai', model: 'gpt-4o', inputTokens: 10, outputTokens: 5 }),
+    );
+    const p = analytics.response();
+    expect(p.total_cost_usd).toBeUndefined();
+    expect((p.usage_breakdown as Array<Record<string, unknown>>)[0]!.cost_usd).toBeUndefined();
+    expect(p.total_tokens).toBe(15);
+  });
+
+  it('omits total cost when any call is unpriced; failed calls cost 0', async () => {
+    const analytics = setup({ prices: PRICES });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ provider: 'openai', model: 'gpt-4o-mini', inputTokens: 10, outputTokens: 5 });
+      i.recordCall({ provider: 'acme', model: 'in-house', inputTokens: 10, outputTokens: 5 });
+    });
+    expect(analytics.response().total_cost_usd).toBeUndefined();
+
+    const a2 = setup({ prices: PRICES });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ provider: 'openai', model: 'gpt-4o-mini', inputTokens: 1e6, outputTokens: 0 });
+      i.recordCall({ provider: 'acme', model: 'in-house', errorType: 'rate_limit' });
+    });
+    expect(a2.response()).toMatchObject({ total_cost_usd: 0.15, response_status: 'success' });
+  });
+
+  it('counts a repeated provider response ID once', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      expect(i.recordCall({ model: 'm', inputTokens: 1, outputTokens: 1, responseId: 'r1' })).toBe(
+        true,
+      );
+      expect(i.recordCall({ model: 'm', inputTokens: 1, outputTokens: 1, responseId: 'r1' })).toBe(
+        false,
+      );
+    });
+    expect(analytics.response().llm_call_count).toBe(1);
+  });
+
+  it('ignores calls reported after the interaction ended', async () => {
+    const analytics = setup();
+    const interaction = startInteraction({ userId: 'u' });
+    interaction.end();
+    expect(interaction.recordCall({ model: 'm', inputTokens: 1, outputTokens: 1 })).toBe(false);
+    expect(interaction.end()).toBeUndefined();
+    expect(analytics.response().llm_call_count).toBe(0);
+  });
+
+  it('sanitises token counts and uses the explicit primary model', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ model: 'a', inputTokens: -5, outputTokens: Number.NaN, callCount: 0 });
+      i.setPrimaryModel('b', 'openai');
+    });
+    expect(analytics.response()).toMatchObject({
+      total_input_tokens: 0,
+      llm_call_count: 1,
+      primary_model: 'b',
+      primary_provider: 'openai',
+    });
+  });
+
+  it('derives the status from failed calls', async () => {
+    for (const [errorType, status] of [
+      ['timeout', 'timeout'],
+      ['rate_limit', 'error'],
+      ['cancelled', 'cancelled'],
+    ] as const) {
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, (i) => i.recordCall({ model: 'm', errorType }));
+      expect(analytics.response()).toMatchObject({ response_status: status });
+    }
+  });
+
+  it('rejects an invalid status without throwing and drops the event', () => {
+    const analytics = setup();
+    const i = startInteraction({ userId: 'u', emitPrompt: false });
+    expect(i.end({ status: 'weird' as never })).toBeUndefined();
+    expect(analytics.events).toEqual([]);
+  });
+
+  it('merges extra properties and captures response text only when enabled', async () => {
+    const off = setup();
+    await aiInteraction({ userId: 'u', promptText: 'secret' }, (i) =>
+      i.end({ responseText: 'answer', extraProperties: { custom: 1 } }),
+    );
+    expect(off.one('ai_user_prompt_created').properties.prompt_text).toBeUndefined();
+    expect(off.response()).toMatchObject({ custom: 1 });
+    expect(off.response().response_text).toBeUndefined();
+
+    const on = setup({ captureContent: true });
+    expect(isCaptureContentEnabled()).toBe(true);
+    await aiInteraction({ userId: 'u', promptText: 'secret' }, (i) =>
+      i.end({ responseText: 'answer' }),
+    );
+    expect(on.one('ai_user_prompt_created').properties.prompt_text).toBe('secret');
+    expect(on.response().response_text).toBe('answer');
+
+    const perInteraction = setup();
+    await aiInteraction({ userId: 'u', promptText: 'secret', captureContent: true }, () => {});
+    expect(perInteraction.one('ai_user_prompt_created').properties.prompt_text).toBe('secret');
+  });
+});
+
+describe('intent, outcome, trace ID', () => {
+  it('puts intent on both events and outcome and trace_id on the response', async () => {
+    const analytics = setup();
+    await aiInteraction(
+      { userId: 'u', conversationId: 'c', intent: 'refund_request', traceId: 'trace_1' },
+      (i) => {
+        i.recordCall({ provider: 'openai', model: 'm', inputTokens: 1, outputTokens: 1 });
+        i.setOutcome('resolved');
+      },
+    );
+    expect(analytics.one('ai_user_prompt_created').properties.intent).toBe('refund_request');
+    expect(analytics.response()).toMatchObject({
+      intent: 'refund_request',
+      outcome: 'resolved',
+      trace_id: 'trace_1',
+    });
+  });
+
+  it('lands intent set after the prompt on the response only', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.setIntent('order_status');
+      i.setTraceId('trace_2');
+    });
+    expect(analytics.one('ai_user_prompt_created').properties.intent).toBeUndefined();
+    expect(analytics.response()).toMatchObject({ intent: 'order_status', trace_id: 'trace_2' });
+  });
+});
+
+describe('identity and context', () => {
+  it('uses identity from aiInteraction and exposes it as context inside', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'user_7', conversationId: 'conv_7', feature: 'copilot' }, (i) => {
+      expect(currentContext()).toMatchObject({ userId: 'user_7', conversationId: 'conv_7' });
+      expect(currentInteraction()).toBe(i);
+      expect(i.interactionId).toBe(i.id);
+      trackAction({ actionType: 'copied_response', interactionId: i.id });
+    });
+    const response = analytics.one('ai_response_received');
+    expect(response.userId).toBe('user_7');
+    expect(response.properties).toMatchObject({ conversation_id: 'conv_7', feature: 'copilot' });
+    const action = analytics.one('ai_user_action');
+    expect(action.userId).toBe('user_7');
+    expect(action.properties.conversation_id).toBe('conv_7');
+  });
+
+  it('nested aiContext inherits unset fields and ignores null values', async () => {
+    setup();
+    aiContext({ userId: 'outer', feature: 'f' }, () =>
+      aiContext({ userId: undefined, anonymousId: 'anon' }, () => {
+        expect(currentContext()).toEqual({ userId: 'outer', feature: 'f', anonymousId: 'anon' });
+      }),
+    );
+  });
+
+  it('resolves the client: explicit > context > adapter > global', async () => {
+    const global = setup();
+    const ctx = checkedClient();
+    const explicit = checkedClient();
+    const adapter = checkedClient();
+    await aiContext({ analytics: ctx }, () =>
+      aiInteraction({ userId: 'u', analytics: explicit }, () =>
+        resolveInteractionForCall({ analytics: adapter }),
+      ),
+    );
+    expect(explicit.events).toHaveLength(2);
+    await aiContext({ analytics: ctx }, () =>
+      aiInteraction({ userId: 'u' }, () => resolveInteractionForCall({ analytics: adapter })),
+    );
+    expect(ctx.events).toHaveLength(2);
+    await aiInteraction({ userId: 'u' }, () => resolveInteractionForCall({ analytics: adapter }));
+    expect(adapter.events).toHaveLength(2);
+    await aiInteraction({ userId: 'u' }, () => {});
+    expect(global.events).toHaveLength(2);
+  });
+
+  it('holds the prompt event for an adapter-only client and keeps event order', async () => {
+    setup({ global: false });
+    const adapter = checkedClient();
+    await aiInteraction({ userId: 'u' }, () => {
+      const [interaction] = resolveInteractionForCall({ analytics: adapter });
+      interaction.recordCall({ provider: 'openai', model: 'm', inputTokens: 1, outputTokens: 1 });
+    });
+    expect(adapter.names()).toEqual(['ai_user_prompt_created', 'ai_response_received']);
+    const [prompt, response] = adapter.events;
+    expect(prompt!.timestamp!.getTime()).toBeLessThanOrEqual(response!.timestamp!.getTime());
+  });
+
+  it('drops events quietly when no client is configured anywhere', async () => {
+    setup({ global: false });
+    await expect(aiInteraction({ userId: 'u' }, () => 1)).resolves.toBe(1);
+  });
+
+  it('makes an orphan call without identity system-triggered', () => {
+    const analytics = setup();
+    const [interaction, ephemeral] = resolveInteractionForCall();
+    expect(ephemeral).toBe(true);
+    interaction.recordCall({
+      provider: 'openai',
+      model: 'gpt-4o-mini',
+      inputTokens: 5,
+      outputTokens: 5,
+    });
+    interaction.end();
+    const event = analytics.one('ai_response_received');
+    expect(event.properties.trigger).toBe('system');
+    expect(event.anonymousId).toBe('ai_system');
+    expect(String(event.properties.conversation_id)).toMatch(/^conv_[0-9a-f]{16}$/);
+    expect(String(event.properties.interaction_id)).toMatch(/^int_[0-9a-f]{16}$/);
+  });
+
+  it('makes an orphan call with identity in context user-triggered', () => {
+    const analytics = setup();
+    aiContext({ anonymousId: 'anon_1' }, () => {
+      const [interaction] = resolveInteractionForCall();
+      interaction.end();
+    });
+    expect(analytics.response().trigger).toBe('user');
+    expect(analytics.one('ai_response_received').anonymousId).toBe('anon_1');
+  });
+
+  it('uses a caller-supplied interaction ID', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u', interactionId: 'my_id' }, () => {});
+    expect(analytics.response().interaction_id).toBe('my_id');
+  });
+
+  it('system-triggered interactions emit no prompt event', async () => {
+    const analytics = setup();
+    await aiInteraction({ trigger: 'system' }, () => {});
+    expect(analytics.names()).toEqual(['ai_response_received']);
+  });
+});
+
+describe('emitLlmCalls', () => {
+  it('emits one ai_llm_response_received per call when enabled', async () => {
+    const analytics = setup({ emitLlmCalls: true, prices: PRICES });
+    await aiInteraction({ userId: 'u', conversationId: 'c' }, (i) => {
+      i.recordCall({
+        provider: 'openai',
+        model: 'gpt-4o-mini',
+        inputTokens: 100,
+        outputTokens: 10,
+        responseId: 'r1',
+        finishReason: 'stop',
+        agentName: 'planner',
+      });
+      i.recordCall({ provider: 'openai', model: 'gpt-4o-mini', responseId: 'r1' });
+      i.recordCall({ provider: 'openai', model: 'gpt-4o-mini', errorType: 'rate_limit' });
+    });
+    const [first, failed] = analytics.named('ai_llm_response_received').map((c) => c.properties);
+    expect(analytics.named('ai_llm_response_received')).toHaveLength(2);
+    expect(first).toMatchObject({
+      total_tokens: 110,
+      response_id: 'r1',
+      agent_name: 'planner',
+      finish_reason: 'stop',
+    });
+    expect(first!.cost_usd).toBeGreaterThan(0);
+    expect(failed).toMatchObject({ error_type: 'rate_limit', cost_usd: 0 });
+    expect(first!.interaction_id).toBe(analytics.response().interaction_id);
+  });
+
+  it('is off by default', async () => {
+    const quiet = setup();
+    await aiInteraction({ userId: 'u' }, (i) =>
+      i.recordCall({ provider: 'openai', model: 'm', inputTokens: 1, outputTokens: 1 }),
+    );
+    expect(quiet.named('ai_llm_response_received')).toHaveLength(0);
+  });
+});
+
+describe('errors', () => {
+  it('sets the status from an error thrown inside the interaction and rethrows it', async () => {
+    const analytics = setup();
+    class RateLimitError extends Error {}
+    await expect(
+      aiInteraction({ userId: 'u' }, () => {
+        throw new RateLimitError('slow');
+      }),
+    ).rejects.toThrow('slow');
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'rate_limit',
+    });
+  });
+
+  it('never throws when the analytics client is broken', async () => {
+    setup({
+      analytics: {
+        track() {
+          throw new Error('queue full');
+        },
+      },
+    });
+    await expect(aiInteraction({ userId: 'u' }, () => 42)).resolves.toBe(42);
+    trackAction({ actionType: 'feedback_given', interactionId: 'int_x', conversationId: 'c' });
+  });
+
+  it.each([
+    [{ status: 429 }, 'rate_limit', 'error'],
+    [{ statusCode: 429 }, 'rate_limit', 'error'],
+    [{ name: 'APIConnectionTimeoutError' }, 'timeout', 'timeout'],
+    [{ name: 'TimeoutError' }, 'timeout', 'timeout'],
+    [{ name: 'AbortError' }, 'cancelled', 'cancelled'],
+    [{ name: 'APIUserAbortError' }, 'cancelled', 'cancelled'],
+    [{ status: 401 }, 'auth_error', 'error'],
+    [{ name: 'PermissionDeniedError' }, 'auth_error', 'error'],
+    [{ status: 400 }, 'invalid_request', 'error'],
+    [{ status: 422 }, 'invalid_request', 'error'],
+    [{ name: 'APIConnectionError' }, 'connection_error', 'error'],
+    [{ status: 500 }, 'api_error', 'error'],
+    [undefined, 'api_error', 'error'],
+  ])('maps %j to %s', (err, errorType, status) => {
+    expect(errorTypeForError(err)).toBe(errorType);
+    expect(statusForError(err)).toBe(status);
+  });
+});
+
+describe('streaming lifetime', () => {
+  it('ends a bound iterable when it is consumed, not when the handler returns', async () => {
+    const analytics = setup();
+    async function* tokens() {
+      currentInteraction()!.recordCall({
+        provider: 'openai',
+        model: 'gpt-4o-mini',
+        inputTokens: 50,
+        outputTokens: 20,
+      });
+      yield 'hello ';
+      yield 'world';
+    }
+    const stream = await aiInteraction({ userId: 'u' }, (i) => i.bind(tokens()));
+    expect(analytics.named('ai_response_received')).toHaveLength(0);
+    let text = '';
+    for await (const t of stream) text += t;
+    expect(text).toBe('hello world');
+    expect(analytics.response().total_output_tokens).toBe(20);
+  });
+
+  it('keeps a returned Response open until its body is read', async () => {
+    const analytics = setup();
+    const body = new ReadableStream(
+      {
+        pull(controller) {
+          // runs lazily in the reader's async context: must still see the interaction
+          currentInteraction()?.recordCall({
+            provider: 'openai',
+            model: 'm',
+            inputTokens: 3,
+            outputTokens: 4,
+          });
+          controller.enqueue(new TextEncoder().encode('hi'));
+          controller.close();
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const response = await aiInteraction(
+      { userId: 'u' },
+      () => new Response(body, { headers: { 'x-a': '1' } }),
+    );
+    expect(response.headers.get('x-a')).toBe('1');
+    expect(analytics.named('ai_response_received')).toHaveLength(0);
+    expect(await response.text()).toBe('hi');
+    expect(analytics.response()).toMatchObject({
+      response_status: 'success',
+      total_output_tokens: 4,
+    });
+  });
+
+  it('ends at once for a returned Response without a body', async () => {
+    const analytics = setup();
+    const interaction = startInteraction({ userId: 'u' });
+    interaction.bind(new Response(null, { status: 204 }));
+    expect(analytics.response().response_status).toBe('success');
+  });
+
+  it('marks a Response cancelled by the client as cancelled', async () => {
+    const analytics = setup();
+    const body = new ReadableStream({
+      pull(c) {
+        c.enqueue(new Uint8Array([1]));
+      },
+    });
+    const response = await aiInteraction({ userId: 'u' }, () => new Response(body));
+    const reader = response.body!.getReader();
+    await reader.read();
+    await reader.cancel();
+    expect(analytics.response().response_status).toBe('cancelled');
+  });
+
+  it('marks a failing readable stream as an error', async () => {
+    const analytics = setup();
+    const body = new ReadableStream({
+      pull() {
+        throw Object.assign(new Error('boom'), { status: 500 });
+      },
+    });
+    const response = await aiInteraction({ userId: 'u' }, () => new Response(body));
+    await expect(response.text()).rejects.toThrow('boom');
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'api_error',
+    });
+  });
+
+  it('marks a bound iterable abandoned early as cancelled', async () => {
+    const analytics = setup();
+    async function* tokens() {
+      yield 'a';
+      yield 'b';
+    }
+    const interaction = startInteraction({ userId: 'u' });
+    for await (const _ of interaction.bind(tokens())) break;
+    expect(analytics.response().response_status).toBe('cancelled');
+  });
+
+  it('marks a failing bound iterable with the error status', async () => {
+    const analytics = setup();
+    async function* tokens(): AsyncGenerator<string> {
+      yield 'a';
+      throw Object.assign(new Error('late'), { name: 'APIConnectionTimeoutError' });
+    }
+    const interaction = startInteraction({ userId: 'u' });
+    await expect(async () => {
+      for await (const _ of interaction.bind(tokens()));
+    }).rejects.toThrow('late');
+    expect(analytics.response()).toMatchObject({
+      response_status: 'timeout',
+      error_type: 'timeout',
+    });
+  });
+
+  it('runs onBeforeEnd hooks once, before the response is built', async () => {
+    const analytics = setup();
+    const interaction = startInteraction({ userId: 'u' });
+    interaction.onBeforeEnd(() =>
+      interaction.recordCall({ model: 'late', inputTokens: 1, outputTokens: 1 }),
+    );
+    interaction.end();
+    interaction.onBeforeEnd(() => {
+      throw new Error('not called');
+    });
+    expect(analytics.response().llm_call_count).toBe(1);
+  });
+});
+
+describe('trackAction', () => {
+  it('drops free text unless content capture is on', async () => {
+    const analytics = setup();
+    aiContext({ userId: 'user_42', conversationId: 'conv_1' }, () =>
+      trackAction({
+        actionType: 'feedback_given',
+        interactionId: 'int_1',
+        actionDetails: { feedback_type: 'thumbs', feedback_value: false, feedback_text: 'wrong' },
+      }),
+    );
+    expect(analytics.one('ai_user_action').properties.action_details).toEqual({
+      feedback_type: 'thumbs',
+      feedback_value: false,
+    });
+
+    const withContent = setup({ captureContent: true });
+    trackAction({
+      actionType: 'feedback_given',
+      interactionId: 'int_1',
+      conversationId: 'c',
+      actionDetails: { feedback_text: 'wrong' },
+    });
+    expect(
+      (withContent.one('ai_user_action').properties.action_details as Record<string, unknown>)
+        .feedback_text,
+    ).toBe('wrong');
+  });
+
+  it('warns and drops without conversationId, even for an interaction this process ran', async () => {
+    const analytics = setup();
+    const id = await aiInteraction({ userId: 'u', conversationId: 'conv_9' }, (i) => i.id);
+    const warnings = await captureWarnings(() =>
+      trackAction({ userId: 'u', interactionId: id, actionType: 'feedback_given' }),
+    );
+    expect(analytics.named('ai_user_action')).toHaveLength(0);
+    expect(warnings.join('\n')).toMatch(/conversationId/);
+  });
+
+  it('warns and drops without interactionId', async () => {
+    const analytics = setup();
+    const warnings = await captureWarnings(() =>
+      trackAction({ conversationId: 'c', actionType: 'shared' } as never),
+    );
+    expect(analytics.events).toHaveLength(0);
+    expect(warnings).toHaveLength(1);
+  });
+
+  it('warns about a non-standard action type', async () => {
+    const analytics = new FakeAnalytics();
+    setup();
+    const warnings = await captureWarnings(() =>
+      trackAction({
+        analytics,
+        userId: 'u',
+        conversationId: 'c',
+        interactionId: 'i',
+        actionType: 'liked' as never,
+      }),
+    );
+    expect(warnings.join()).toMatch(/non-standard action_type liked/);
+    expect(analytics.events).toHaveLength(1);
+  });
+
+  it('uses an explicit client, identity and context', () => {
+    setup();
+    const analytics = checkedClient();
+    trackAction({
+      analytics,
+      anonymousId: 'anon',
+      conversationId: 'c',
+      interactionId: 'i',
+      actionType: 'regenerated',
+      context: { app: { build: '1' } },
+    });
+    const event = analytics.one('ai_user_action');
+    expect(event.anonymousId).toBe('anon');
+    expect(event.context.app).toEqual({ build: '1' });
+  });
+});
+
+describe('configure and pricing', () => {
+  it('changes only the keys passed', () => {
+    const analytics = setup({ captureContent: true });
+    configure({ emitLlmCalls: true });
+    const i = startInteraction({ userId: 'u', emitPrompt: false });
+    expect(i.captureContent).toBe(true);
+    expect(i.analytics).toBe(analytics);
+    configure({ emitLlmCalls: false });
+    configure();
+  });
+
+  it('matches the longest prefix and requires the provider when given', async () => {
+    const analytics = setup();
+    registerPrice('gpt-4o', { inputPerMtok: 2.5, outputPerMtok: 10 });
+    registerPrice('gpt-4o-mini', { inputPerMtok: 0.15, outputPerMtok: 0.6 });
+    registerPrice('in-house', { inputPerMtok: 1, outputPerMtok: 1, provider: 'acme' });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({
+        provider: 'openai',
+        model: 'gpt-4o-mini-2024-07-18',
+        inputTokens: 1e6,
+        outputTokens: 0,
+      });
+      i.recordCall({ provider: 'other', model: 'in-house-v2', inputTokens: 10, outputTokens: 5 });
+    });
+    const [mini, other] = analytics.response().usage_breakdown as Array<Record<string, unknown>>;
+    expect(mini!.cost_usd).toBe(0.15);
+    expect(other!.cost_usd).toBeUndefined();
+    expect(estimateCost('acme', 'in-house', 1e6, 1e6)).toBe(2);
+    expect(estimateCost('x', undefined, 1, 1)).toBeUndefined();
+  });
+
+  it('prices cache writes at cacheWritePerMtok, falling back to the input price', async () => {
+    const analytics = setup();
+    registerPrice('claude-sonnet-4-5', {
+      inputPerMtok: 3,
+      outputPerMtok: 15,
+      cachedInputPerMtok: 0.3,
+      cacheWritePerMtok: 3.75,
+    });
+    registerPrice('other-model', { inputPerMtok: 3, outputPerMtok: 15 });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      // 1M input = 100k uncached + 400k cache read + 500k cache write
+      i.recordCall({
+        provider: 'anthropic',
+        model: 'claude-sonnet-4-5',
+        inputTokens: 1e6,
+        cachedInputTokens: 4e5,
+        cacheWriteTokens: 5e5,
+        outputTokens: 0,
+      });
+      i.recordCall({
+        provider: 'x',
+        model: 'other-model',
+        inputTokens: 1e6,
+        cacheWriteTokens: 5e5,
+        outputTokens: 0,
+      });
+    });
+    const [withWrite, fallback] = analytics.response().usage_breakdown as Array<
+      Record<string, unknown>
+    >;
+    expect(withWrite!.cost_usd).toBe(0.3 + 0.12 + 1.875);
+    expect(fallback!.cost_usd).toBe(3);
+  });
+
+  it('rejects invalid prices', () => {
+    expect(() => registerPrice('', { inputPerMtok: 1, outputPerMtok: 1 })).toThrow(TypeError);
+    expect(() => registerPrice('m', { inputPerMtok: 1 } as never)).toThrow(TypeError);
+  });
+});
+
+describe('wrapperLibrary', () => {
+  it('is manual for trackAction and for an interaction with no calls', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u', conversationId: 'c' }, (i) =>
+      trackAction({ interactionId: i.id, actionType: 'shared' }),
+    );
+    expect(analytics.integrations()).toEqual(['manual', 'manual', 'manual']);
+    expect(analytics.events[0]!.context.wrapperLibrary).toEqual({
+      name: '@rudderstack/ai',
+      version: VERSION,
+      integration: 'manual',
+    });
+  });
+
+  it('uses the integration of the first recorded call on every event of the interaction', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    await aiInteraction({ userId: 'u', analytics }, (i) => {
+      i.recordCall({
+        provider: 'openai',
+        model: 'm',
+        inputTokens: 1,
+        outputTokens: 1,
+        integration: 'vercel-ai-sdk',
+      });
+      i.recordCall({
+        provider: 'openai',
+        model: 'm',
+        inputTokens: 1,
+        outputTokens: 1,
+        integration: 'openai',
+      });
+    });
+    expect(analytics.integrations()).toEqual([
+      'vercel-ai-sdk',
+      'vercel-ai-sdk',
+      'vercel-ai-sdk',
+      'vercel-ai-sdk',
+    ]);
+    expect(analytics.events[0]!.event).toBe('ai_user_prompt_created');
+  });
+
+  it('nests an existing wrapperLibrary and keeps other context', async () => {
+    const analytics = setup();
+    const outer = { name: 'acme-ai-kit', version: '2.0.0' };
+    await aiContext({ context: { wrapperLibrary: outer, app: { build: '7' } } }, async () => {
+      await aiInteraction({ userId: 'u', conversationId: 'c' }, () => {});
+      trackAction({
+        interactionId: 'int_1',
+        conversationId: 'c',
+        actionType: 'shared',
+        context: { wrapperLibrary: { name: 'x', version: '1' } },
+      });
+    });
+    const [prompt, , action] = analytics.events;
+    expect(prompt!.context.wrapperLibrary).toEqual({
+      name: '@rudderstack/ai',
+      version: VERSION,
+      integration: 'manual',
+      wrapperLibrary: outer,
+    });
+    expect(prompt!.context.app).toEqual({ build: '7' });
+    expect(
+      (action!.context.wrapperLibrary as Record<string, Record<string, unknown>>).wrapperLibrary!
+        .name,
+    ).toBe('x');
+    expect(outer).not.toHaveProperty('wrapperLibrary');
+  });
+
+  it('VERSION matches package.json', () => {
+    expect(VERSION).toBe(packageJson.version);
+  });
+
+  it('shares state between module instances (dual package hazard)', () => {
+    setup();
+    const a = new Interaction({ userId: 'u' });
+    expect(a.analytics).toBeInstanceOf(FakeAnalytics);
+  });
+});

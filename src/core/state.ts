@@ -1,0 +1,43 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
+import type { Interaction } from './interaction.js';
+import type { AnalyticsClient, MessageContext } from './types.js';
+
+/** Request-scoped defaults set with `aiContext()`. */
+export interface AiContextValues {
+  userId?: string | undefined;
+  anonymousId?: string | undefined;
+  conversationId?: string | undefined;
+  feature?: string | undefined;
+  analytics?: AnalyticsClient | undefined;
+  context?: MessageContext | undefined;
+}
+
+export interface Price {
+  input: number;
+  output: number;
+  cachedInput?: number;
+  cacheWrite?: number;
+}
+
+interface State {
+  config: {
+    analytics: AnalyticsClient | null;
+    captureContent: boolean;
+    emitLlmCalls: boolean;
+  };
+  contextStore: AsyncLocalStorage<AiContextValues>;
+  interactionStore: AsyncLocalStorage<Interaction>;
+  prices: Map<string, Price>;
+}
+
+// Shared through globalThis so an app that loads both the ESM and the CJS build
+// (dual package hazard) still has one config, one price table and one context.
+const KEY = Symbol.for('@rudderstack/ai.state');
+const holder = globalThis as typeof globalThis & { [KEY]?: State };
+
+export const state: State = (holder[KEY] ??= {
+  config: { analytics: null, captureContent: false, emitLlmCalls: false },
+  contextStore: new AsyncLocalStorage<AiContextValues>(),
+  interactionStore: new AsyncLocalStorage<Interaction>(),
+  prices: new Map<string, Price>(),
+});
