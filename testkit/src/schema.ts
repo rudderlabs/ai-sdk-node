@@ -44,7 +44,7 @@ export interface TrackedEvent {
 
 /**
  * Returns the problems with one emitted event (empty when it conforms): spec schema,
- * identity, `spec_version` and `context.wrapperLibrary`.
+ * identity and `context.wrapperLibrary` (including `specVersion`).
  */
 export function schemaErrors(event: TrackedEvent, expectedVersion?: string): string[] {
   const errors: string[] = [];
@@ -52,9 +52,11 @@ export function schemaErrors(event: TrackedEvent, expectedVersion?: string): str
   const validate = ajv.getSchema(`ai-events#/$defs/${name}`);
   if (!validate) return [`unknown event ${name}`];
   if (!event.userId && !event.anonymousId) errors.push('missing userId/anonymousId');
-  if (event.properties?.spec_version !== '0.2.0')
-    errors.push(`spec_version is ${String(event.properties?.spec_version)}`);
   const w = event.context?.wrapperLibrary as Record<string, unknown> | undefined;
+  if (event.properties && 'spec_version' in event.properties)
+    errors.push('spec_version must not be a property');
+  if (w?.specVersion !== '0.2.0')
+    errors.push(`wrapperLibrary.specVersion is ${String(w?.specVersion)}`);
   if (w?.name !== '@rudderstack/ai') errors.push(`wrapperLibrary.name is ${String(w?.name)}`);
   if (typeof w?.version !== 'string' || (expectedVersion && w.version !== expectedVersion)) {
     errors.push(`wrapperLibrary.version is ${String(w?.version)}`);

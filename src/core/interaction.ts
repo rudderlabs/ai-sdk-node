@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { RESPONSE_STATUSES, SPEC_VERSION } from './constants.js';
+import { RESPONSE_STATUSES } from './constants.js';
 import { aiContext } from './context.js';
 import { debug, safe } from './debug.js';
 import { emit } from './emit.js';
@@ -22,7 +22,7 @@ export interface InteractionOptions {
   anonymousId?: string | undefined;
   /** Conversation (thread, chat) ID. Minted when missing, because every event requires one. */
   conversationId?: string | undefined;
-  /** Use your own interaction ID instead of a generated `int_…` one. */
+  /** Use your own interaction ID instead of a generated UUID. */
   interactionId?: string | undefined;
   /** Product surface, for example `support_bot`. */
   feature?: string | undefined;
@@ -114,8 +114,6 @@ interface RecordedCall {
 // (such as the intent) set before the first model call.
 type Pending = [event: string, properties: () => Record<string, unknown>, timestamp: Date];
 
-const newId = (prefix: string): string =>
-  `${prefix}_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
 const count = (v: unknown): number =>
   typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.round(v) : 0;
 
@@ -161,8 +159,8 @@ export class Interaction {
     const ctx = state.contextStore.getStore() ?? {};
     this.userId = options.userId ?? ctx.userId;
     this.anonymousId = options.anonymousId ?? ctx.anonymousId;
-    this.conversationId = options.conversationId ?? ctx.conversationId ?? newId('conv');
-    this.id = options.interactionId ?? newId('int');
+    this.conversationId = options.conversationId ?? ctx.conversationId ?? randomUUID();
+    this.id = options.interactionId ?? randomUUID();
     this.feature = options.feature ?? ctx.feature;
     this.intent = options.intent;
     this.traceId = options.traceId;
@@ -379,7 +377,6 @@ export class Interaction {
 
   #base(): Record<string, unknown> {
     const p: Record<string, unknown> = {
-      spec_version: SPEC_VERSION,
       conversation_id: this.conversationId,
       interaction_id: this.id,
     };
@@ -489,8 +486,14 @@ export class Interaction {
       else g.cost += c.costUsd;
     }
     return [...groups.values()].map(({ entry, cost, priced }) => {
-      if (priced) entry.cost_usd = round8(cost);
-      return entry;
+      const { cached_input_tokens, ...rest } = entry;
+      const out: Record<string, unknown> = {
+        ...rest,
+        total_tokens: entry.input_tokens + entry.output_tokens,
+        cached_input_tokens,
+      };
+      if (priced) out.cost_usd = round8(cost);
+      return out;
     });
   }
 

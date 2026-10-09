@@ -1,6 +1,6 @@
 import type { ActionType, ResponseStatus } from './types.js';
 
-/** Version of the AI events spec the events follow, sent as `spec_version`. */
+/** Version of the AI events spec the events follow, sent as `context.wrapperLibrary.specVersion`. */
 export const SPEC_VERSION = '0.2.0';
 
 /** `anonymousId` used for system-triggered events that have no user identity. */

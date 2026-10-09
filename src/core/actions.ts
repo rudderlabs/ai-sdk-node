@@ -1,4 +1,4 @@
-import { ACTION_TYPES, SPEC_VERSION } from './constants.js';
+import { ACTION_TYPES } from './constants.js';
 import { safe, warn } from './debug.js';
 import { emit } from './emit.js';
 import { state } from './state.js';
@@ -52,7 +52,6 @@ export function trackAction(options: TrackActionOptions): void {
     }
     if (!ACTION_TYPES.has(actionType)) warn(`non-standard action_type ${String(actionType)}`);
     const p: Record<string, unknown> = {
-      spec_version: SPEC_VERSION,
       conversation_id: conversationId,
       interaction_id: interactionId,
       action_type: actionType,

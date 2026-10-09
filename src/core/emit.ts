@@ -1,10 +1,10 @@
 import { VERSION } from '../version.js';
-import { LIBRARY_NAME, SYSTEM_ANONYMOUS_ID } from './constants.js';
+import { LIBRARY_NAME, SPEC_VERSION, SYSTEM_ANONYMOUS_ID } from './constants.js';
 import { debug, safe } from './debug.js';
 import type { AnalyticsClient, Integration, MessageContext, TrackMessage } from './types.js';
 
 /**
- * Adds `context.wrapperLibrary`. `context.library` belongs to the core RudderStack SDK;
+ * Adds `context.wrapperLibrary` (with the AI events `specVersion`). `context.library` belongs to the core RudderStack SDK;
  * a `wrapperLibrary` set by an outer layer is nested inside ours, never replaced.
  */
 export function messageContext(
@@ -14,6 +14,7 @@ export function messageContext(
   const ours: Record<string, unknown> = {
     name: LIBRARY_NAME,
     version: VERSION,
+    specVersion: SPEC_VERSION,
     integration: integration ?? 'manual',
   };
   if (context?.wrapperLibrary) ours.wrapperLibrary = context.wrapperLibrary;

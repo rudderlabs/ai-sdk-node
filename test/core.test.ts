@@ -82,6 +82,9 @@ describe('interaction totals', () => {
     });
     const breakdown = p.usage_breakdown as Array<Record<string, number>>;
     expect(breakdown.map((e) => e.call_count)).toEqual([2, 1]);
+    expect(breakdown.map((e) => e.total_tokens)).toEqual([2110, 4010]);
+    expect(p).not.toHaveProperty('spec_version');
+    expect(prompt.context.wrapperLibrary).toMatchObject({ specVersion: '0.2.0' });
     const sum = breakdown.reduce((a, e) => a + (e.cost_usd ?? 0), 0);
     expect(Math.round(sum * 1e8) / 1e8).toBe(p.total_cost_usd);
     expect(breakdown[1]!.cost_usd).toBeCloseTo((380 * 3 + 3200 * 0.3 + 430 * 15) / 1e6, 10);
@@ -365,8 +368,20 @@ describe('identity and context', () => {
     const event = analytics.one('ai_response_received');
     expect(event.properties.trigger).toBe('system');
     expect(event.anonymousId).toBe('ai_system');
-    expect(String(event.properties.conversation_id)).toMatch(/^conv_[0-9a-f]{16}$/);
-    expect(String(event.properties.interaction_id)).toMatch(/^int_[0-9a-f]{16}$/);
+    expect(String(event.properties.conversation_id)).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    expect(String(event.properties.interaction_id)).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+  });
+
+  it('never invents an anonymousId when a userId is set', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'user_1' }, () => {});
+    expect(
+      analytics.events.every((e) => e.userId === 'user_1' && e.anonymousId === undefined),
+    ).toBe(true);
   });
 
   it('makes an orphan call with identity in context user-triggered', () => {
@@ -471,6 +486,8 @@ describe('errors', () => {
     [{ name: 'BadRequestError' }, 'invalid_request', 'error'],
     [{ name: 'UnprocessableEntityError' }, 'invalid_request', 'error'],
     [{ name: 'APIConnectionError' }, 'connection_error', 'error'],
+    [{ status: 429, code: 'insufficient_quota' }, 'rate_limit', 'error'],
+    [{ name: 'AI_RetryError', lastError: { statusCode: 429 } }, 'rate_limit', 'error'],
     [{ status: 500 }, 'api_error', 'error'],
     [undefined, 'api_error', 'error'],
   ])('maps %j to %s', (err, errorType, status) => {
@@ -821,6 +838,7 @@ describe('wrapperLibrary', () => {
     expect(analytics.events[0]!.context.wrapperLibrary).toEqual({
       name: '@rudderstack/ai',
       version: VERSION,
+      specVersion: '0.2.0',
       integration: 'manual',
     });
   });
@@ -868,6 +886,7 @@ describe('wrapperLibrary', () => {
     expect(prompt!.context.wrapperLibrary).toEqual({
       name: '@rudderstack/ai',
       version: VERSION,
+      specVersion: '0.2.0',
       integration: 'manual',
       wrapperLibrary: outer,
     });
