@@ -9,7 +9,7 @@
 //    word appears in the text after "Message:" (a tiny intent classifier).
 //  * Otherwise it replies with text (quoting the tool result when there is one).
 // The requested model name selects failure modes: `rate-limit` (429), `server-error`
-// (500), `overloaded` (529), `hang` (stream starts, never finishes) and `cache`
+// (500), `bad-request` (400), `overloaded` (529), `hang` (stream starts, never finishes) and `cache`
 // (reports cache-read tokens).
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -108,6 +108,8 @@ function failure(model: string): { status: number; type: string; message: string
     return { status: 429, type: 'rate_limit_error', message: 'Rate limit reached (mock)' };
   if (model.includes('server-error'))
     return { status: 500, type: 'api_error', message: 'Internal error (mock)' };
+  if (model.includes('bad-request'))
+    return { status: 400, type: 'invalid_request_error', message: 'Bad request (mock)' };
   if (model.includes('overloaded'))
     return { status: 529, type: 'overloaded_error', message: 'Overloaded (mock)' };
   return undefined;

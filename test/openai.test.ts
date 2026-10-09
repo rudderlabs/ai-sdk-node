@@ -256,6 +256,7 @@ describe('helpers built on create()', () => {
             type: 'function',
             function: {
               name: 'lookup_order',
+              description: 'Look up an order',
               parameters: LOOKUP_TOOL.function.parameters,
               parse: JSON.parse,
               function: ({ orderId }: { orderId: string }) => ({ orderId, status: 'shipped' }),
