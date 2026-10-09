@@ -5,7 +5,7 @@ Releases are automated with [release-please](https://github.com/googleapis/relea
 ## One-time setup (repository admins)
 
 1. **GitHub App for release-please.** `release-please.yml` uses a GitHub App token, as in `rudder-sdk-node`, so release PRs get CI checks and published releases trigger the publish workflow. `vars.RELEASE_APP_CLIENT_ID` and `secrets.RELEASE_PRIVATE_KEY` are available to this repository as organization-level values; the app must also be **installed on this repository** (contents and pull-requests write).
-2. **Branch protection** on `main`: require pull requests and the CI checks, and allow merge commits.
+2. **Branch protection** on `main`: require pull requests and the CI checks. Pull requests are squash-merged, so the PR title becomes the commit release-please reads.
 3. **npm trusted publisher** (after the first release, below).
 4. **Live examples (optional):** secrets `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `RUDDERSTACK_WRITE_KEY`, `RUDDERSTACK_DATA_PLANE_URL` enable the manual `Live examples` workflow.
 
@@ -13,7 +13,7 @@ Releases are automated with [release-please](https://github.com/googleapis/relea
 
 `package.json`, `src/version.ts` and `.release-please-manifest.json` say `0.0.0`, and `release-please-config.json` pins the first release with `"release-as": "0.1.0"` (so the `feat!` commits cannot push it to 1.0.0).
 
-1. **Open a PR from `develop` to `main` and merge it with a merge commit** (not squash or rebase), so release-please sees every Conventional Commit.
+1. **Open a PR from `develop` to `main` titled `feat: initial release of @rudderstack/ai` and squash-merge it.** release-please reads only the squashed commit, so the 0.1.0 changelog has a single "initial release" entry.
 2. **Merge the release PR.** On that push to `main`, release-please opens `chore: release 0.1.0`, which bumps the version files to 0.1.0 and writes `CHANGELOG.md`. Merging it tags `v0.1.0` and creates the GitHub release. That release triggers `publish.yml`, which skips with a notice because `@rudderstack/ai` is not on npm yet.
 3. **Publish from your machine at the tag:**
    ```sh
