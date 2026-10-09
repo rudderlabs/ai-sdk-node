@@ -50,7 +50,11 @@ export function trackAction(options: TrackActionOptions): void {
       warn('ai_user_action dropped: interactionId and conversationId are required');
       return;
     }
-    if (!ACTION_TYPES.has(actionType)) warn(`non-standard action_type ${String(actionType)}`);
+    // The spec restricts action_type to the standard values: drop rather than send an invalid event.
+    if (!ACTION_TYPES.has(actionType)) {
+      warn(`ai_user_action dropped: non-standard action_type ${String(actionType)}`);
+      return;
+    }
     const p: Record<string, unknown> = {
       conversation_id: conversationId,
       interaction_id: interactionId,

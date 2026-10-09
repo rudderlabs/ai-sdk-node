@@ -339,9 +339,10 @@ export class Interaction {
     for (const fn of this.#beforeEnd.splice(0)) safe(fn);
     this.ended = true;
     this.#settled = true;
+    // Extra properties go first: the computed, SDK-owned fields stay authoritative.
     const props = safe(() => ({
-      ...this.#build(status, errorType, responseText),
       ...(extraProperties ?? {}),
+      ...this.#build(status, errorType, responseText),
     }));
     if (props) this.#send('ai_response_received', () => props);
     if (this.#pending.length) {

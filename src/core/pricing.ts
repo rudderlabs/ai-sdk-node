@@ -34,8 +34,15 @@ export function registerPrice(model: string, price: ModelPrice): void {
   if (typeof model !== 'string' || !model) throw new TypeError('registerPrice: model is required');
   const { inputPerMtok, outputPerMtok, cachedInputPerMtok, cacheWritePerMtok, provider } =
     price ?? ({} as ModelPrice);
-  if (typeof inputPerMtok !== 'number' || typeof outputPerMtok !== 'number') {
-    throw new TypeError('registerPrice: inputPerMtok and outputPerMtok are required numbers');
+  const valid = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+  if (!valid(inputPerMtok) || !valid(outputPerMtok)) {
+    throw new TypeError(
+      'registerPrice: inputPerMtok and outputPerMtok must be finite numbers >= 0',
+    );
+  }
+  for (const [name, v] of Object.entries({ cachedInputPerMtok, cacheWritePerMtok })) {
+    if (v !== undefined && !valid(v))
+      throw new TypeError(`registerPrice: ${name} must be a finite number >= 0`);
   }
   const entry: Price = { input: inputPerMtok, output: outputPerMtok };
   if (cachedInputPerMtok !== undefined) entry.cachedInput = cachedInputPerMtok;

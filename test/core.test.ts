@@ -685,7 +685,33 @@ describe('trackAction', () => {
     expect(warnings).toHaveLength(1);
   });
 
-  it('warns about a non-standard action type', async () => {
+  it('keeps SDK-computed properties authoritative over extra properties', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) =>
+      i.end({ extraProperties: { response_status: 'weird', llm_call_count: 99, custom: 'kept' } }),
+    );
+    expect(analytics.response()).toMatchObject({
+      response_status: 'success',
+      llm_call_count: 0,
+      custom: 'kept',
+    });
+  });
+
+  it('swallows a rejected promise from an async analytics client', async () => {
+    const rejections: unknown[] = [];
+    const onRejection = (reason: unknown) => rejections.push(reason);
+    process.on('unhandledRejection', onRejection);
+    try {
+      setup({ analytics: { track: () => Promise.reject(new Error('network down')) } });
+      await aiInteraction({ userId: 'u' }, () => {});
+      await new Promise((r) => setTimeout(r, 20));
+    } finally {
+      process.off('unhandledRejection', onRejection);
+    }
+    expect(rejections).toEqual([]);
+  });
+
+  it('warns about and drops a non-standard action type', async () => {
     const analytics = new FakeAnalytics();
     setup();
     const warnings = await captureWarnings(() =>
@@ -698,7 +724,7 @@ describe('trackAction', () => {
       }),
     );
     expect(warnings.join()).toMatch(/non-standard action_type liked/);
-    expect(analytics.events).toHaveLength(1);
+    expect(analytics.events).toHaveLength(0);
   });
 
   it('uses an explicit client, identity and context', () => {
@@ -833,6 +859,19 @@ describe('configure and pricing', () => {
     clearPrices();
     expect(estimateCost('openai', 'gpt-4.1-mini', 1e6, 0)).toBeUndefined();
     expect(analytics.events).toEqual([]);
+  });
+
+  it('rejects negative, NaN and infinite prices', () => {
+    for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => registerPrice('m', { inputPerMtok: bad, outputPerMtok: 1 })).toThrow(TypeError);
+      expect(() => registerPrice('m', { inputPerMtok: 1, outputPerMtok: bad })).toThrow(TypeError);
+      expect(() =>
+        registerPrice('m', { inputPerMtok: 1, outputPerMtok: 1, cachedInputPerMtok: bad }),
+      ).toThrow(TypeError);
+      expect(() =>
+        registerPrice('m', { inputPerMtok: 1, outputPerMtok: 1, cacheWritePerMtok: bad }),
+      ).toThrow(TypeError);
+    }
   });
 
   it('rejects invalid prices', () => {

@@ -49,5 +49,11 @@ export function emit(
   if (userId) message.userId = userId;
   if (anonymousId) message.anonymousId = anonymousId;
   if (!userId && !anonymousId) message.anonymousId = SYSTEM_ANONYMOUS_ID;
-  safe(() => analytics.track(message));
+  const result = safe(() => analytics.track(message));
+  // An async client's rejection must not become an unhandled rejection in the caller's process.
+  if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+    (result as PromiseLike<unknown>).then(undefined, (err: unknown) => {
+      debug('analytics client rejected (ignored)', err);
+    });
+  }
 }
