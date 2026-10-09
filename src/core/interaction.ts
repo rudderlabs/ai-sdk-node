@@ -159,8 +159,10 @@ export class Interaction {
     const ctx = state.contextStore.getStore() ?? {};
     this.userId = options.userId ?? ctx.userId;
     this.anonymousId = options.anonymousId ?? ctx.anonymousId;
-    this.conversationId = options.conversationId ?? ctx.conversationId ?? randomUUID();
-    this.id = options.interactionId ?? randomUUID();
+    // Empty IDs would fail the spec (minLength 1): treat them as absent.
+    const id = (v: string | undefined) => (v === '' ? undefined : v);
+    this.conversationId = id(options.conversationId) ?? id(ctx.conversationId) ?? randomUUID();
+    this.id = id(options.interactionId) ?? randomUUID();
     this.feature = options.feature ?? ctx.feature;
     this.intent = options.intent;
     this.traceId = options.traceId;
@@ -243,7 +245,11 @@ export class Interaction {
     const inputTokens = count(call.inputTokens);
     const outputTokens = count(call.outputTokens);
     const cachedInputTokens = count(call.cachedInputTokens);
-    let costUsd = call.costUsd;
+    // An invalid framework cost is ignored, so registered prices can apply instead.
+    let costUsd =
+      typeof call.costUsd === 'number' && Number.isFinite(call.costUsd) && call.costUsd >= 0
+        ? call.costUsd
+        : undefined;
     // failed calls are generally not billed; a cancelled call may be, partially: leave it unpriced
     if (call.errorType && costUsd === undefined) {
       if (call.errorType !== 'cancelled') costUsd = 0;
@@ -282,7 +288,7 @@ export class Interaction {
 
   /** Counts tool calls the model made. */
   recordToolCall(n = 1): void {
-    this.#toolCalls += n;
+    this.#toolCalls += count(n);
   }
 
   /** Marks the first streamed token (for `time_to_first_token_ms`). Later calls are ignored. */

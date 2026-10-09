@@ -861,6 +861,22 @@ describe('configure and pricing', () => {
     expect(analytics.events).toEqual([]);
   });
 
+  it('treats empty caller IDs as absent and ignores invalid framework costs and tool counts', async () => {
+    const analytics = setup();
+    registerPrice('m', { inputPerMtok: 1, outputPerMtok: 1 });
+    await aiInteraction({ userId: 'u', conversationId: '', interactionId: '' }, (i) => {
+      i.recordCall({ model: 'm', inputTokens: 1e6, outputTokens: 0, costUsd: -1 });
+      i.recordCall({ model: 'm', inputTokens: 1e6, outputTokens: 0, costUsd: Number.NaN });
+      i.recordToolCall(-3);
+      i.recordToolCall(Number.NaN);
+      i.recordToolCall(2);
+    });
+    const p = analytics.response();
+    expect(String(p.conversation_id)).toMatch(/^[0-9a-f-]{36}$/);
+    expect(String(p.interaction_id)).toMatch(/^[0-9a-f-]{36}$/);
+    expect(p).toMatchObject({ total_cost_usd: 2, tool_call_count: 2 });
+  });
+
   it('rejects negative, NaN and infinite prices', () => {
     for (const bad of [-1, Number.NaN, Number.POSITIVE_INFINITY]) {
       expect(() => registerPrice('m', { inputPerMtok: bad, outputPerMtok: 1 })).toThrow(TypeError);
