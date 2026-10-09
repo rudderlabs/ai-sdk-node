@@ -145,7 +145,20 @@ class ResultRecorder {
 
   /** Records a result into `interaction`. */
   record(interaction: Interaction, result: SDKResultMessage): void {
-    const models = Object.entries(result.modelUsage ?? {});
+    const top = topModel(result);
+    const primaryAlias =
+      [...Object.keys(result.modelUsage ?? {})].find(
+        (a) => this.#apiModelFor(a) === this.#mainModel,
+      ) ?? top;
+    // An error result fails the answer (the last call decides): its main model's call is
+    // recorded last, carrying the result's error type.
+    const { status, errorType } = statusOf(result);
+    const failed = status !== 'success' ? errorType : undefined;
+    const models = Object.entries(result.modelUsage ?? {}).sort(
+      ([a], [b]) =>
+        Number(failed !== undefined && a === primaryAlias) -
+        Number(failed !== undefined && b === primaryAlias),
+    );
     let costCovered = false;
     const providers = new Map<string, string | undefined>();
     for (const [alias, u] of models) {
@@ -188,6 +201,7 @@ class ResultRecorder {
         // SDK-reported cost wins over registered prices
         costUsd: Math.round(d.cost * 1e8) / 1e8,
         callCount: this.#callsByModel.get(model) ?? 1,
+        errorType: alias === primaryAlias ? failed : undefined,
       });
     }
     const totalCost = num(result.total_cost_usd);
@@ -205,13 +219,13 @@ class ResultRecorder {
         cachedInputTokens: read,
         cacheWriteTokens: write,
         costUsd: Math.max(totalCost - this.#previousCost, 0),
+        errorType: failed,
         callCount: Math.max(num(result.num_turns), 1),
         usageKnown: Object.keys(u).length > 0,
       });
     }
     this.#previousCost = totalCost;
 
-    const top = topModel(result);
     const primary = this.#mainModel ?? (top ? this.#apiModelFor(top) : undefined);
     if (primary) interaction.setPrimaryModel(primary, providerOf(providers.get(primary)));
     this.#callsByModel.clear();

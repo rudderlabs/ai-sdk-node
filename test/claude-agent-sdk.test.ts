@@ -356,6 +356,21 @@ describe('recordClaudeResult', () => {
     });
   });
 
+  it('carries an error result into an enclosing interaction without ending it', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (interaction) => {
+      recordClaudeResult(result({ subtype: 'error_max_turns', is_error: true } as never), {
+        end: false,
+      });
+      expect(interaction.ended).toBe(false);
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'max_turns',
+      primary_model: 'claude-opus-4-1',
+    });
+  });
+
   it('records into the active interaction without ending it when end is false', async () => {
     const analytics = setup();
     await aiInteraction({ userId: 'u' }, (interaction) => {
