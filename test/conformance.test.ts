@@ -64,12 +64,14 @@ interface RunState {
   last?: Interaction | undefined;
 }
 
+/** Runs a step the scenario expects to fail; a step that succeeds fails the scenario. */
 async function swallow(fn: () => Promise<unknown>): Promise<void> {
   try {
     await fn();
   } catch {
-    // the scenario expects this error
+    return; // the scenario expects this error
   }
+  throw new Error('expected the step to raise, but it completed');
 }
 
 async function call(step: Json): Promise<void> {
