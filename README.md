@@ -198,7 +198,7 @@ await aiInteraction(
 );
 ```
 
-- **Identity.** Every event needs `userId` or `anonymousId`. System runs without either use `anonymousId: 'ai_system'`.
+- **Identity.** Every event needs `userId` or `anonymousId`. Pass both when you have them: forward the `anonymousId` your browser SDK generated (`rudderanalytics.getAnonymousId()`, e.g. in a request header) so AI events join the same user journey. The SDK never invents an `anonymousId` when `userId` is set; only runs with neither use `anonymousId: 'ai_system'`.
 - **`intent` and `outcome`** are set by your app. An intent passed to `aiInteraction`, or set with `setIntent()` before the first model call, goes on both events (the prompt event is sent at the first call); one set later goes on `ai_response_received` only, like `outcome` and `trace_id`.
 - **Status: the last call decides.** If the interaction's final model call failed, `ai_response_received` has `response_status: error` (or `timeout` / `cancelled`) and that call's `error_type`, even after earlier successful calls and even when your code caught the error. A failed call followed by a successful retry is a success. An error thrown out of `aiInteraction` always fails the answer.
 - **`aiContext(values, fn)`** sets request-wide defaults (`userId`, `anonymousId`, `conversationId`, `feature`, `analytics`, `context`); nested contexts inherit.
@@ -252,7 +252,7 @@ Prompt, answer and feedback text is personal data, so it is off by default. With
 
 ## Events
 
-All events carry `spec_version`, `conversation_id`, `interaction_id` and, when set, `feature`. See the [schema](spec/ai-events-v0.2.schema.json) for every field.
+All events carry `conversation_id`, `interaction_id` and, when set, `feature`; the spec version travels in `context.wrapperLibrary.specVersion` (see below). Generated `interaction_id` values, and `conversation_id` values minted when you pass none, are UUID v4; IDs you pass are sent unchanged. See the [schema](spec/ai-events-v0.2.schema.json) for every field.
 
 `ai_user_prompt_created`: the user asked something.
 
@@ -261,9 +261,8 @@ All events carry `spec_version`, `conversation_id`, `interaction_id` and, when s
   "event": "ai_user_prompt_created",
   "userId": "user_42",
   "properties": {
-    "spec_version": "0.2.0",
-    "conversation_id": "conv_8f1c",
-    "interaction_id": "int_3b9e5d0a7c2f4e18",
+    "conversation_id": "8f1c2d3e-4b5a-4c6d-8e7f-9a0b1c2d3e4f",
+    "interaction_id": "3b9e5d0a-7c2f-4e18-9a6b-2c4d6e8f0a1b",
     "feature": "support_bot",
     "input_method": "text"
   }
@@ -277,9 +276,8 @@ All events carry `spec_version`, `conversation_id`, `interaction_id` and, when s
   "event": "ai_response_received",
   "userId": "user_42",
   "properties": {
-    "spec_version": "0.2.0",
-    "conversation_id": "conv_8f1c",
-    "interaction_id": "int_3b9e5d0a7c2f4e18",
+    "conversation_id": "8f1c2d3e-4b5a-4c6d-8e7f-9a0b1c2d3e4f",
+    "interaction_id": "3b9e5d0a-7c2f-4e18-9a6b-2c4d6e8f0a1b",
     "feature": "support_bot",
     "response_status": "success",
     "trigger": "user",
@@ -305,6 +303,7 @@ All events carry `spec_version`, `conversation_id`, `interaction_id` and, when s
         "call_count": 1,
         "input_tokens": 410,
         "output_tokens": 4,
+        "total_tokens": 414,
         "cached_input_tokens": 0,
         "cost_usd": 0.0001704
       },
@@ -315,6 +314,7 @@ All events carry `spec_version`, `conversation_id`, `interaction_id` and, when s
         "call_count": 2,
         "input_tokens": 1900,
         "output_tokens": 160,
+        "total_tokens": 2060,
         "cached_input_tokens": 1024,
         "cost_usd": 0.0007088
       }
@@ -324,7 +324,7 @@ All events carry `spec_version`, `conversation_id`, `interaction_id` and, when s
 }
 ```
 
-`response_status` is `success`, `error`, `timeout` or `cancelled`; on failure `error_type` is one of `rate_limit`, `timeout`, `cancelled`, `auth_error`, `invalid_request`, `connection_error`, `api_error` (or the Claude Agent SDK's own, such as `max_turns`). `tool_call_count` counts every tool the model invoked, including provider-hosted ones (Anthropic `server_tool_use` and `mcp_tool_use`, OpenAI Responses `web_search_call`, `file_search_call`, `code_interpreter_call`, `mcp_call` and other `*_call` items).
+`response_status` is `success`, `error`, `timeout` or `cancelled`; on failure `error_type` is one of `rate_limit`, `timeout`, `cancelled`, `auth_error`, `invalid_request`, `connection_error`, `api_error` (or the Claude Agent SDK's own, such as `max_turns`). Every HTTP 429 is `rate_limit`, including OpenAI `insufficient_quota` (exhausted credits). `tool_call_count` counts every tool the model invoked, including provider-hosted ones (Anthropic `server_tool_use` and `mcp_tool_use`, OpenAI Responses `web_search_call`, `file_search_call`, `code_interpreter_call`, `mcp_call` and other `*_call` items).
 
 `ai_user_action`: what the user did with the answer.
 
@@ -333,9 +333,8 @@ All events carry `spec_version`, `conversation_id`, `interaction_id` and, when s
   "event": "ai_user_action",
   "userId": "user_42",
   "properties": {
-    "spec_version": "0.2.0",
-    "conversation_id": "conv_8f1c",
-    "interaction_id": "int_3b9e5d0a7c2f4e18",
+    "conversation_id": "8f1c2d3e-4b5a-4c6d-8e7f-9a0b1c2d3e4f",
+    "interaction_id": "3b9e5d0a-7c2f-4e18-9a6b-2c4d6e8f0a1b",
     "action_type": "feedback_given",
     "action_details": { "feedback_type": "thumbs", "feedback_value": 1 }
   }
@@ -346,10 +345,19 @@ All events carry `spec_version`, `conversation_id`, `interaction_id` and, when s
 
 ## `context.wrapperLibrary`
 
+**Deviation from the original v0.2 draft:** `spec_version` is no longer an event property. It is sent as `context.wrapperLibrary.specVersion`, and `usage_breakdown` entries gain `total_tokens`. [`spec/ai-events-v0.2.schema.json`](spec/ai-events-v0.2.schema.json) (shared byte for byte with the Python SDK) reflects both.
+
 Every event carries `context.wrapperLibrary` next to the `context.library` set by the RudderStack SDK, so RudderStack can see which integration produced it:
 
 ```json
-{ "wrapperLibrary": { "name": "@rudderstack/ai", "version": "0.1.0", "integration": "openai" } }
+{
+  "wrapperLibrary": {
+    "name": "@rudderstack/ai",
+    "version": "0.1.0",
+    "specVersion": "0.2.0",
+    "integration": "openai"
+  }
+}
 ```
 
 `integration` is the integration that recorded the interaction's first model call (`openai`, `anthropic`, `vercel-ai-sdk`, `langchain`, `claude-agent-sdk`), or `manual` for `trackAction` and interactions without calls. If your own context (`aiContext({ context })`, `aiInteraction({ context })`, `trackAction({ context })`) already has a `wrapperLibrary`, it is nested inside ours as `wrapperLibrary.wrapperLibrary`. Because the prompt event carries the integration too, it is sent when the first model call is recorded (or when the interaction ends), with its original `timestamp`.
