@@ -5,6 +5,7 @@ import { randomUUID } from 'node:crypto';
 import { createSdkMcpServer, tool } from '@anthropic-ai/claude-agent-sdk';
 import Analytics from '@rudderstack/rudder-sdk-node';
 import { z } from 'zod';
+import { configure } from '@rudderstack/ai';
 import { trackedQuery } from '@rudderstack/ai/claude-agent-sdk';
 
 function requireEnv(name: string): string {
@@ -20,6 +21,14 @@ const analytics = new Analytics(requireEnv('RUDDERSTACK_WRITE_KEY'), {
   dataPlaneUrl: requireEnv('RUDDERSTACK_DATA_PLANE_URL'),
 });
 requireEnv('ANTHROPIC_API_KEY');
+// Content capture is opt-in (off by default in the library): review prompts and answers for PII before enabling it in production.
+configure({ captureContent: true });
+
+// Identity: your user ID plus the anonymousId your browser SDK sent with the request
+// (rudderanalytics.getAnonymousId()), so AI events join the same user journey.
+// The value below is a placeholder.
+const userId = 'user_123';
+const anonymousId = '00000000-0000-4000-8000-000000000000';
 
 const support = createSdkMcpServer({
   name: 'support',
@@ -37,26 +46,39 @@ const support = createSdkMcpServer({
   ],
 });
 
-const messages = trackedQuery(
-  {
-    prompt: 'Where is my order 1234?',
-    options: {
-      model: process.env.ANTHROPIC_MODEL ?? 'claude-haiku-4-5',
-      systemPrompt: 'You are a support assistant. Use the lookup_order tool for order questions.',
-      mcpServers: { support },
-      allowedTools: ['mcp__support__lookup_order'],
-      maxTurns: 4,
-      settingSources: [],
-      persistSession: false,
+try {
+  const messages = trackedQuery(
+    {
+      prompt: 'Where is my order 1234?',
+      options: {
+        model: process.env.ANTHROPIC_MODEL ?? 'claude-haiku-4-5',
+        systemPrompt: 'You are a support assistant. Use the lookup_order tool for order questions.',
+        mcpServers: { support },
+        allowedTools: ['mcp__support__lookup_order'],
+        maxTurns: 4,
+        settingSources: [],
+        persistSession: false,
+      },
     },
-  },
-  // Outside aiInteraction(), trackedQuery owns the interaction: pass identity here.
-  { analytics, userId: 'user_123', conversationId: randomUUID(), feature: 'claude_agent_example' },
-);
+    // Outside aiInteraction(), trackedQuery owns the interaction: pass identity here.
+    {
+      analytics,
+      userId,
+      anonymousId,
+      conversationId: randomUUID(),
+      feature: 'claude_agent_example',
+    },
+  );
 
-for await (const message of messages) {
-  if (message.type === 'result' && message.subtype === 'success') console.log(message.result);
+  for await (const message of messages) {
+    if (message.type === 'result' && message.subtype === 'success') console.log(message.result);
+  }
+  console.log('Sent ai_user_prompt_created and ai_response_received');
+} catch (err) {
+  // The failure is already recorded: ai_response_received carries response_status and error_type.
+  console.error(`AI request failed: ${err instanceof Error ? err.message : String(err)}`);
+  process.exitCode = 1;
+} finally {
+  // Flush before exiting, also after an error, so the events are delivered.
+  await analytics.flush();
 }
-
-await analytics.flush();
-console.log('Sent ai_user_prompt_created and ai_response_received');

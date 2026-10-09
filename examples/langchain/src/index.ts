@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { tool } from '@langchain/core/tools';
 import { END, MessagesAnnotation, START, StateGraph } from '@langchain/langgraph';
 import { ToolNode, toolsCondition } from '@langchain/langgraph/prebuilt';
+import { ChatAnthropic } from '@langchain/anthropic';
 import { ChatOpenAI } from '@langchain/openai';
 import Analytics from '@rudderstack/rudder-sdk-node';
 import { z } from 'zod';
@@ -22,8 +23,16 @@ function requireEnv(name: string): string {
 const analytics = new Analytics(requireEnv('RUDDERSTACK_WRITE_KEY'), {
   dataPlaneUrl: requireEnv('RUDDERSTACK_DATA_PLANE_URL'),
 });
-configure({ analytics });
-requireEnv('OPENAI_API_KEY');
+// Content capture is opt-in (off by default in the library): review prompts and answers for PII before enabling it in production.
+configure({ analytics, captureContent: true });
+// LLM_PROVIDER picks the model provider; it defaults to Anthropic when ANTHROPIC_API_KEY is set.
+const provider =
+  process.env.LLM_PROVIDER ?? (process.env.ANTHROPIC_API_KEY ? 'anthropic' : 'openai');
+if (provider !== 'anthropic' && provider !== 'openai') {
+  console.error(`LLM_PROVIDER must be anthropic or openai, got ${provider}`);
+  process.exit(1);
+}
+requireEnv(provider === 'anthropic' ? 'ANTHROPIC_API_KEY' : 'OPENAI_API_KEY');
 
 const lookupOrder = tool(
   async ({ orderId }) => JSON.stringify({ orderId, status: 'shipped', eta: 'in 2 days' }),
@@ -34,9 +43,16 @@ const lookupOrder = tool(
   },
 );
 
-const model = new ChatOpenAI({ model: process.env.OPENAI_MODEL ?? 'gpt-4.1-mini' }).bindTools([
-  lookupOrder,
-]);
+const chatModel =
+  provider === 'anthropic'
+    ? new ChatAnthropic({
+        model: process.env.ANTHROPIC_MODEL ?? 'claude-haiku-4-5',
+        ...(process.env.ANTHROPIC_BASE_URL
+          ? { anthropicApiUrl: process.env.ANTHROPIC_BASE_URL }
+          : {}),
+      })
+    : new ChatOpenAI({ model: process.env.OPENAI_MODEL ?? 'gpt-4.1-mini' });
+const model = chatModel.bindTools([lookupOrder]);
 const agent = new StateGraph(MessagesAnnotation)
   .addNode('agent', async (state) => ({ messages: [await model.invoke(state.messages)] }))
   .addNode('tools', new ToolNode([lookupOrder]))
@@ -48,15 +64,38 @@ const agent = new StateGraph(MessagesAnnotation)
 // One handler covers every model call and tool run in the graph.
 const handler = new RudderStackCallbackHandler({ agentName: 'support_agent' });
 
-const result = await aiInteraction(
-  { userId: 'user_123', conversationId: randomUUID(), feature: 'langchain_example' },
-  () =>
-    agent.invoke(
-      { messages: [{ role: 'user', content: 'Where is my order 1234?' }] },
-      { callbacks: [handler] },
-    ),
-);
-console.log(result.messages.at(-1)?.content);
+// Identity: your user ID plus the anonymousId your browser SDK sent with the request
+// (rudderanalytics.getAnonymousId()), so AI events join the same user journey.
+// The value below is a placeholder.
+const userId = 'user_123';
+const anonymousId = '00000000-0000-4000-8000-000000000000';
+const question = 'Where is my order 1234?';
 
-await analytics.flush();
-console.log('Sent ai_user_prompt_created and ai_response_received');
+try {
+  const result = await aiInteraction(
+    {
+      userId,
+      anonymousId,
+      conversationId: randomUUID(),
+      feature: 'langchain_example',
+      promptText: question,
+    },
+    async (interaction) => {
+      const state = await agent.invoke(
+        { messages: [{ role: 'user', content: question }] },
+        { callbacks: [handler] },
+      );
+      interaction.end({ responseText: String(state.messages.at(-1)?.content ?? '') });
+      return state;
+    },
+  );
+  console.log(result.messages.at(-1)?.content);
+  console.log('Sent ai_user_prompt_created and ai_response_received');
+} catch (err) {
+  // The failure is already recorded: ai_response_received carries response_status and error_type.
+  console.error(`AI request failed: ${err instanceof Error ? err.message : String(err)}`);
+  process.exitCode = 1;
+} finally {
+  // Flush before exiting, also after an error, so the events are delivered.
+  await analytics.flush();
+}

@@ -1,5 +1,8 @@
 // An Express support bot instrumented with @rudderstack/ai.
 //
+// Identity comes from the request: x-user-id (your user ID) and x-anonymous-id (the
+// anonymousId your browser SDK generated, rudderanalytics.getAnonymousId()).
+//
 // POST /chat      { message, conversationId? }  -> streamed text answer
 //                 response headers carry x-interaction-id and x-conversation-id
 // POST /feedback  { interactionId, conversationId, action: 'thumbs_up' | 'thumbs_down' | 'copied' }
@@ -87,6 +90,7 @@ export function createApp({
 
   app.post('/chat', async (req, res) => {
     const userId = req.get('x-user-id') ?? 'demo_user';
+    const anonymousId = req.get('x-anonymous-id');
     const body = req.body as { message?: unknown; conversationId?: unknown };
     const message = typeof body.message === 'string' ? body.message : '';
     const conversationId =
@@ -101,6 +105,7 @@ export function createApp({
       const response = await aiInteraction(
         {
           userId,
+          anonymousId,
           conversationId,
           feature: 'support_bot',
           inputMethod: 'text',
@@ -136,6 +141,8 @@ export function createApp({
                     ? 'resolved'
                     : 'escalated',
               );
+              // The whole answer is known here: end the interaction with its text.
+              interaction.end({ responseText: text });
             },
           });
           // Returning a Response keeps the interaction open until the body has streamed.
@@ -159,6 +166,7 @@ export function createApp({
 
   app.post('/feedback', (req, res) => {
     const userId = req.get('x-user-id') ?? 'demo_user';
+    const anonymousId = req.get('x-anonymous-id');
     const { interactionId, conversationId, action } = req.body as Record<
       string,
       string | undefined
@@ -171,6 +179,7 @@ export function createApp({
       trackAction({
         analytics,
         userId,
+        anonymousId,
         interactionId,
         conversationId,
         actionType: 'copied_response',
@@ -179,6 +188,7 @@ export function createApp({
       trackAction({
         analytics,
         userId,
+        anonymousId,
         interactionId,
         conversationId,
         actionType: 'feedback_given',

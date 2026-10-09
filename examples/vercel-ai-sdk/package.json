@@ -2,7 +2,7 @@
   "name": "@examples/vercel-ai-sdk",
   "version": "0.0.0",
   "private": true,
-  "description": "Minimal @rudderstack/ai example: Vercel AI SDK middleware with a multi-step tool loop",
+  "description": "Minimal @rudderstack/ai example: Vercel AI SDK middleware with a multi-step tool loop (Anthropic or OpenAI)",
   "type": "module",
   "scripts": {
     "start": "node --env-file-if-exists=.env src/index.ts"
@@ -11,6 +11,7 @@
     "node": ">=24"
   },
   "dependencies": {
+    "@ai-sdk/anthropic": "4.0.78",
     "@ai-sdk/openai": "4.0.91",
     "@rudderstack/ai": "file:../..",
     "@rudderstack/rudder-sdk-node": "3.0.14",

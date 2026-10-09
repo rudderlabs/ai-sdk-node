@@ -18,7 +18,8 @@ function requireEnv(name: string): string {
 const analytics = new Analytics(requireEnv('RUDDERSTACK_WRITE_KEY'), {
   dataPlaneUrl: requireEnv('RUDDERSTACK_DATA_PLANE_URL'),
 });
-configure({ analytics });
+// Content capture is opt-in (off by default in the library): review prompts and answers for PII before enabling it in production.
+configure({ analytics, captureContent: true });
 
 // No prices ship with @rudderstack/ai. Register yours (USD per 1M tokens) to get
 // cost_usd and total_cost_usd; without them events carry tokens only.
@@ -35,21 +36,45 @@ requireEnv('ANTHROPIC_API_KEY');
 const anthropic = wrapAnthropic(new Anthropic());
 const model = process.env.ANTHROPIC_MODEL ?? 'claude-haiku-4-5';
 
-const interactionId = await aiInteraction(
-  { userId: 'user_123', conversationId: randomUUID(), feature: 'anthropic_example' },
-  async (interaction) => {
-    const stream = anthropic.messages.stream({
-      model,
-      max_tokens: 300,
-      system: 'You are a concise support assistant for an online shop.',
-      messages: [{ role: 'user', content: 'Can I change the delivery address after ordering?' }],
-    });
-    stream.on('text', (text) => process.stdout.write(text));
-    await stream.finalMessage();
-    process.stdout.write('\n');
-    return interaction.id;
-  },
-);
+// Identity: your user ID plus the anonymousId your browser SDK sent with the request
+// (rudderanalytics.getAnonymousId()), so AI events join the same user journey.
+// The value below is a placeholder.
+const userId = 'user_123';
+const anonymousId = '00000000-0000-4000-8000-000000000000';
+const question = 'Can I change the delivery address after ordering?';
 
-await analytics.flush();
-console.log(`Sent ai_user_prompt_created and ai_response_received for ${interactionId}`);
+try {
+  const interactionId = await aiInteraction(
+    {
+      userId,
+      anonymousId,
+      conversationId: randomUUID(),
+      feature: 'anthropic_example',
+      promptText: question,
+    },
+    async (interaction) => {
+      const stream = anthropic.messages.stream({
+        model,
+        max_tokens: 300,
+        system: 'You are a concise support assistant for an online shop.',
+        messages: [{ role: 'user', content: question }],
+      });
+      stream.on('text', (text) => process.stdout.write(text));
+      const message = await stream.finalMessage();
+      process.stdout.write('\n');
+      const answer = message.content
+        .map((block) => (block.type === 'text' ? block.text : ''))
+        .join('');
+      interaction.end({ responseText: answer });
+      return interaction.id;
+    },
+  );
+  console.log(`Sent ai_user_prompt_created and ai_response_received for ${interactionId}`);
+} catch (err) {
+  // The failure is already recorded: ai_response_received carries response_status and error_type.
+  console.error(`AI request failed: ${err instanceof Error ? err.message : String(err)}`);
+  process.exitCode = 1;
+} finally {
+  // Flush before exiting, also after an error, so the events are delivered.
+  await analytics.flush();
+}

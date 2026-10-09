@@ -19,45 +19,72 @@ function requireEnv(name: string): string {
 const analytics = new Analytics(requireEnv('RUDDERSTACK_WRITE_KEY'), {
   dataPlaneUrl: requireEnv('RUDDERSTACK_DATA_PLANE_URL'),
 });
-configure({ analytics });
+// Content capture is opt-in (off by default in the library): review prompts and answers for PII before enabling it in production.
+configure({ analytics, captureContent: true });
 
 requireEnv('OPENAI_API_KEY');
 // The OpenAI client reads OPENAI_API_KEY (and OPENAI_BASE_URL, if set) itself.
 const openai = wrapOpenAI(new OpenAI());
 const model = process.env.OPENAI_MODEL ?? 'gpt-4.1-mini';
 
+// Identity: your user ID plus the anonymousId your browser SDK sent with the request
+// (rudderanalytics.getAnonymousId()), so AI events join the same user journey.
+// The value below is a placeholder.
 const userId = 'user_123';
+const anonymousId = '00000000-0000-4000-8000-000000000000';
 const conversationId = randomUUID();
 
-const interactionId = await aiInteraction(
-  { userId, conversationId, feature: 'openai_example', intent: 'order_status' },
-  async (interaction) => {
-    const stream = await openai.chat.completions.create({
-      model,
-      stream: true,
-      messages: [
-        { role: 'system', content: 'You are a concise support assistant for an online shop.' },
-        { role: 'user', content: 'How long does standard shipping usually take?' },
-      ],
-    });
-    for await (const chunk of stream) process.stdout.write(chunk.choices[0]?.delta.content ?? '');
-    process.stdout.write('\n');
-    interaction.setOutcome('answered');
-    return interaction.id;
-  },
-);
+const question = 'How long does standard shipping usually take?';
 
-// Later, from your feedback endpoint: the IDs travel to the client and back.
-trackAction({
-  userId,
-  conversationId,
-  interactionId,
-  actionType: 'feedback_given',
-  actionDetails: { feedback_type: 'thumbs', feedback_value: 1 },
-});
+try {
+  const interactionId = await aiInteraction(
+    {
+      userId,
+      anonymousId,
+      conversationId,
+      feature: 'openai_example',
+      intent: 'order_status',
+      promptText: question,
+    },
+    async (interaction) => {
+      const stream = await openai.chat.completions.create({
+        model,
+        stream: true,
+        messages: [
+          { role: 'system', content: 'You are a concise support assistant for an online shop.' },
+          { role: 'user', content: question },
+        ],
+      });
+      let answer = '';
+      for await (const chunk of stream) {
+        const text = chunk.choices[0]?.delta.content ?? '';
+        answer += text;
+        process.stdout.write(text);
+      }
+      process.stdout.write('\n');
+      interaction.setOutcome('answered');
+      interaction.end({ responseText: answer });
+      return interaction.id;
+    },
+  );
 
-// Short-lived scripts and serverless handlers must flush before exiting.
-await analytics.flush();
-console.log(
-  `Sent ai_user_prompt_created, ai_response_received and ai_user_action for ${interactionId}`,
-);
+  // Later, from your feedback endpoint: the IDs travel to the client and back.
+  trackAction({
+    userId,
+    anonymousId,
+    conversationId,
+    interactionId,
+    actionType: 'feedback_given',
+    actionDetails: { feedback_type: 'thumbs', feedback_value: 1 },
+  });
+  console.log(
+    `Sent ai_user_prompt_created, ai_response_received and ai_user_action for ${interactionId}`,
+  );
+} catch (err) {
+  // The failure is already recorded: ai_response_received carries response_status and error_type.
+  console.error(`AI request failed: ${err instanceof Error ? err.message : String(err)}`);
+  process.exitCode = 1;
+} finally {
+  // Flush before exiting, also after an error, so the events are delivered.
+  await analytics.flush();
+}
