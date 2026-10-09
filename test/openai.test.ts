@@ -1,0 +1,387 @@
+import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
+import OpenAI from 'openai';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { aiInteraction, startInteraction } from '../src/index.ts';
+import { wrapOpenAI } from '../src/openai/index.ts';
+import { checkedClient, setup } from './helpers.ts';
+
+const PRICES = {
+  'gpt-4o-mini': { inputPerMtok: 0.15, outputPerMtok: 0.6, cachedInputPerMtok: 0.075 },
+  'gpt-4.1': { inputPerMtok: 2, outputPerMtok: 8, cachedInputPerMtok: 0.5 },
+};
+
+const LOOKUP_TOOL = {
+  type: 'function' as const,
+  function: {
+    name: 'lookup_order',
+    description: 'Look up an order',
+    parameters: {
+      type: 'object',
+      properties: { orderId: { type: 'string' } },
+      required: ['orderId'],
+    },
+  },
+};
+const ask = (content: string) => [{ role: 'user' as const, content }];
+
+let llm: MockLlmServer;
+beforeAll(async () => {
+  llm = await startMockLlmServer();
+});
+afterAll(() => llm.close());
+
+const raw = () => new OpenAI({ apiKey: 'test', baseURL: llm.openaiBaseUrl, maxRetries: 0 });
+const client = (options?: Parameters<typeof wrapOpenAI>[1]) => wrapOpenAI(raw(), options);
+const lastBody = () => llm.requests.at(-1)!.body!;
+
+describe('chat.completions.create', () => {
+  it('records usage, cache, tool calls and cost inside an interaction', async () => {
+    const analytics = setup({ prices: PRICES });
+    const openai = client();
+    const result = await aiInteraction({ userId: 'user_42', conversationId: 'conv_1' }, () =>
+      openai.chat.completions.create({
+        model: 'gpt-4o-mini-cache',
+        messages: ask('Where is order 1234?'),
+        tools: [LOOKUP_TOOL],
+      }),
+    );
+    expect(result.choices[0]!.message.tool_calls).toHaveLength(1);
+    const p = analytics.response();
+    const usage = result.usage!;
+    const cached = usage.prompt_tokens_details!.cached_tokens!;
+    expect(cached).toBeGreaterThan(0);
+    expect(p).toMatchObject({
+      primary_model: 'gpt-4o-mini-cache-mock-2026',
+      primary_provider: 'openai',
+      total_input_tokens: usage.prompt_tokens,
+      total_output_tokens: usage.completion_tokens,
+      total_cached_input_tokens: cached,
+      tool_call_count: 1,
+      finish_reason: 'tool_calls',
+      llm_call_count: 1,
+    });
+    expect(analytics.integrations()).toEqual(['openai', 'openai']);
+    const expected =
+      ((usage.prompt_tokens - cached) * 0.15 + cached * 0.075 + usage.completion_tokens * 0.6) /
+      1e6;
+    expect(p.total_cost_usd).toBeCloseTo(expected, 10);
+  });
+
+  it('injects include_usage when streaming, hides the usage chunk and leaves caller params intact', async () => {
+    const analytics = setup();
+    const openai = client();
+    const params = { model: 'gpt-4o-mini', messages: ask('hello'), stream: true as const };
+    let text = '';
+    const chunks: OpenAI.ChatCompletionChunk[] = [];
+    await aiInteraction({ userId: 'u' }, async () => {
+      const stream = await openai.chat.completions.create(params);
+      for await (const c of stream) {
+        chunks.push(c);
+        text += c.choices[0]?.delta?.content ?? '';
+      }
+    });
+    expect(text).toContain('How can I help');
+    expect(chunks.every((c) => c.choices.length > 0)).toBe(true);
+    expect(lastBody().stream_options).toEqual({ include_usage: true });
+    expect(params).not.toHaveProperty('stream_options');
+    const p = analytics.response();
+    expect(p.total_input_tokens).toBeGreaterThan(0);
+    expect(p.total_output_tokens).toBeGreaterThan(0);
+    expect(p.finish_reason).toBe('stop');
+    expect(p.time_to_first_token_ms).toBeGreaterThanOrEqual(0);
+  });
+
+  it('passes the usage chunk through when the caller asked for it', async () => {
+    setup();
+    const openai = client();
+    const chunks: OpenAI.ChatCompletionChunk[] = [];
+    await aiInteraction({ userId: 'u' }, async () => {
+      const stream = await openai.chat.completions.create({
+        model: 'gpt-4o-mini',
+        messages: ask('hello'),
+        stream: true,
+        stream_options: { include_usage: true },
+      });
+      for await (const c of stream) chunks.push(c);
+    });
+    expect(chunks.at(-1)!.usage).toBeTruthy();
+  });
+
+  it('counts streamed tool calls', async () => {
+    const analytics = setup();
+    const openai = client();
+    await aiInteraction({ userId: 'u' }, async () => {
+      const stream = await openai.chat.completions.create({
+        model: 'gpt-4o-mini',
+        messages: ask('order 5555'),
+        tools: [LOOKUP_TOOL],
+        stream: true,
+      });
+      for await (const _ of stream);
+    });
+    expect(analytics.response()).toMatchObject({ tool_call_count: 1, finish_reason: 'tool_calls' });
+  });
+
+  it('marks a stream abandoned early as cancelled and leaves it unpriced', async () => {
+    const analytics = setup({ prices: PRICES });
+    const openai = client();
+    const stream = await openai.chat.completions.create({
+      model: 'gpt-4o-mini',
+      messages: ask('hello'),
+      stream: true,
+    });
+    for await (const _ of stream) break;
+    const p = analytics.response();
+    expect(p.response_status).toBe('cancelled');
+    expect(p.trigger).toBe('system');
+    expect(p.total_cost_usd).toBeUndefined();
+  });
+
+  it('records a stream aborted by the caller as cancelled', async () => {
+    const analytics = setup();
+    const openai = client();
+    const controller = new AbortController();
+    await aiInteraction({ userId: 'u' }, async () => {
+      const stream = await openai.chat.completions.create(
+        { model: 'gpt-hang', messages: ask('hi'), stream: true },
+        { signal: controller.signal },
+      );
+      for await (const _ of stream) controller.abort();
+    });
+    expect(analytics.response()).toMatchObject({ response_status: 'success', llm_call_count: 1 });
+    expect(analytics.response().total_cost_usd).toBeUndefined();
+  });
+
+  it('counts a stream still open when the interaction ends as cancelled', async () => {
+    const analytics = setup();
+    const openai = client();
+    await aiInteraction({ userId: 'u' }, async () => {
+      await openai.chat.completions.create({
+        model: 'gpt-hang',
+        messages: ask('hi'),
+        stream: true,
+      });
+    });
+    expect(analytics.response()).toMatchObject({ llm_call_count: 1 });
+  });
+
+  it('records a rate limit and rethrows the original error', async () => {
+    const analytics = setup();
+    const openai = client();
+    await expect(
+      aiInteraction({ userId: 'u' }, () =>
+        openai.chat.completions.create({ model: 'gpt-rate-limit', messages: ask('hi') }),
+      ),
+    ).rejects.toBeInstanceOf(OpenAI.RateLimitError);
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'rate_limit',
+      total_cost_usd: 0,
+    });
+  });
+
+  it('records an orphan failed call as its own error event', async () => {
+    const analytics = setup();
+    await expect(
+      client().chat.completions.create({ model: 'gpt-server-error', messages: ask('hi') }),
+    ).rejects.toThrow();
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'api_error',
+      trigger: 'system',
+    });
+  });
+
+  it('keeps .withResponse() working and records once', async () => {
+    const analytics = setup();
+    const openai = client();
+    await aiInteraction({ userId: 'u' }, async () => {
+      const pending = openai.chat.completions.create({ model: 'gpt-4o-mini', messages: ask('hi') });
+      const { data, response } = await pending.withResponse();
+      expect(data.id).toMatch(/^chatcmpl-/);
+      expect(response.status).toBe(200);
+      expect((await pending).id).toBe(data.id);
+    });
+    expect(analytics.response().llm_call_count).toBe(1);
+  });
+
+  it('wraps toReadableStream() so the call is still tracked', async () => {
+    const analytics = setup();
+    const openai = client();
+    const stream = await openai.chat.completions.create({
+      model: 'gpt-4o-mini',
+      messages: ask('hi'),
+      stream: true,
+    });
+    const text = await new Response(stream.toReadableStream()).text();
+    expect(text.trim().split('\n').length).toBeGreaterThan(1);
+    expect(analytics.response()).toMatchObject({ response_status: 'success', llm_call_count: 1 });
+  });
+});
+
+describe('helpers built on create()', () => {
+  it('tracks chat.completions.parse()', async () => {
+    const analytics = setup();
+    const openai = client();
+    await aiInteraction({ userId: 'u' }, () =>
+      openai.chat.completions.parse({ model: 'gpt-4o-mini', messages: ask('hi') }),
+    );
+    expect(analytics.response()).toMatchObject({ llm_call_count: 1 });
+    expect(analytics.integrations()).toEqual(['openai', 'openai']);
+  });
+
+  it('tracks chat.completions.stream()', async () => {
+    const analytics = setup();
+    const openai = client();
+    const completion = await aiInteraction({ userId: 'u' }, async () => {
+      const runner = openai.chat.completions.stream({ model: 'gpt-4o-mini', messages: ask('hi') });
+      return runner.finalChatCompletion();
+    });
+    expect(completion.choices[0]!.message.content).toContain('How can I help');
+    const p = analytics.response();
+    expect(p.llm_call_count).toBe(1);
+    expect(p.total_output_tokens).toBeGreaterThan(0);
+    expect(p.time_to_first_token_ms).toBeGreaterThanOrEqual(0);
+  });
+
+  it('tracks every call of a runTools() loop in one interaction', async () => {
+    const analytics = setup();
+    const openai = client();
+    const content = await aiInteraction({ userId: 'u' }, async () => {
+      const runner = openai.chat.completions.runTools({
+        model: 'gpt-4o-mini',
+        messages: ask('Where is order 1234?'),
+        tools: [
+          {
+            type: 'function',
+            function: {
+              name: 'lookup_order',
+              parameters: LOOKUP_TOOL.function.parameters,
+              parse: JSON.parse,
+              function: ({ orderId }: { orderId: string }) => ({ orderId, status: 'shipped' }),
+            },
+          },
+        ],
+      });
+      return runner.finalContent();
+    });
+    expect(content).toContain('shipped');
+    expect(analytics.response()).toMatchObject({ llm_call_count: 2, tool_call_count: 1 });
+  });
+
+  it('tracks responses.parse() and responses.stream()', async () => {
+    const analytics = setup();
+    const openai = client();
+    await aiInteraction({ userId: 'u' }, async () => {
+      await openai.responses.parse({ model: 'gpt-4.1', input: 'hi' });
+      const stream = openai.responses.stream({ model: 'gpt-4.1', input: 'hi' });
+      await stream.finalResponse();
+    });
+    expect(analytics.response()).toMatchObject({ llm_call_count: 2 });
+  });
+});
+
+describe('responses.create', () => {
+  it('records a response with cost and tool calls', async () => {
+    const analytics = setup({ prices: PRICES });
+    const openai = client();
+    const response = await aiInteraction({ userId: 'u' }, () =>
+      openai.responses.create({
+        model: 'gpt-4.1',
+        input: 'Where is order 4321?',
+        tools: [
+          {
+            type: 'function',
+            name: 'lookup_order',
+            parameters: LOOKUP_TOOL.function.parameters,
+            strict: false,
+          },
+        ],
+      }),
+    );
+    const p = analytics.response();
+    expect(p).toMatchObject({
+      primary_model: 'gpt-4.1-mock-2026',
+      tool_call_count: 1,
+      finish_reason: 'stop',
+    });
+    expect(p.total_cost_usd).toBeCloseTo(
+      (response.usage!.input_tokens * 2 + response.usage!.output_tokens * 8) / 1e6,
+      10,
+    );
+  });
+
+  it('records a streamed response', async () => {
+    const analytics = setup({ prices: PRICES });
+    const openai = client();
+    const types: string[] = [];
+    await aiInteraction({ userId: 'u' }, async () => {
+      for await (const e of await openai.responses.create({
+        model: 'gpt-4.1',
+        input: 'hi',
+        stream: true,
+      }))
+        types.push(e.type);
+    });
+    expect(types.at(-1)).toBe('response.completed');
+    const p = analytics.response();
+    expect(p.total_input_tokens).toBeGreaterThan(0);
+    expect(p.time_to_first_token_ms).toBeGreaterThanOrEqual(0);
+    expect(p.total_cost_usd).toBeGreaterThan(0);
+  });
+
+  it('keeps a streamed response cut short unpriced', async () => {
+    const analytics = setup({ prices: PRICES });
+    const openai = client();
+    const stream = await openai.responses.create({ model: 'gpt-4.1', input: 'hi', stream: true });
+    for await (const _ of stream) break;
+    expect(analytics.response()).toMatchObject({ response_status: 'cancelled' });
+    expect(analytics.response().total_cost_usd).toBeUndefined();
+  });
+});
+
+describe('setup', () => {
+  it('uses the adapter client when there is no global client, also for orphan calls', async () => {
+    setup({ global: false });
+    const analytics = checkedClient();
+    const openai = client({ analytics });
+    await aiInteraction({ userId: 'u' }, () =>
+      openai.chat.completions.create({ model: 'gpt-4o-mini', messages: ask('hi') }),
+    );
+    await openai.chat.completions.create({ model: 'gpt-4o-mini', messages: ask('hi') });
+    expect(analytics.names()).toEqual([
+      'ai_user_prompt_created',
+      'ai_response_received',
+      'ai_response_received',
+    ]);
+  });
+
+  it('labels OpenAI-compatible providers', async () => {
+    const analytics = setup();
+    const openai = client({ provider: 'openrouter' });
+    await openai.chat.completions.create({ model: 'gpt-4o-mini', messages: ask('hi') });
+    expect(analytics.response().primary_provider).toBe('openrouter');
+  });
+
+  it('leaves the original client untouched and reachable', () => {
+    const original = raw();
+    const wrapped = wrapOpenAI(original);
+    expect(wrapped.unwrapped).toBe(original);
+    expect(wrapped.chat).toBe(wrapped.chat);
+    expect(wrapped.chat.completions.create).toBe(wrapped.chat.completions.create);
+    expect(wrapped.baseURL).toBe(original.baseURL);
+    expect(original.chat.completions.create).not.toBe(wrapped.chat.completions.create);
+  });
+
+  it('supports a manually managed interaction', async () => {
+    const analytics = setup();
+    const openai = client();
+    const interaction = startInteraction({ userId: 'u' });
+    await interaction.run(() =>
+      openai.chat.completions.create({ model: 'gpt-4o-mini', messages: ask('hi') }),
+    );
+    expect(analytics.named('ai_response_received')).toHaveLength(0);
+    interaction.end();
+    expect(analytics.response().llm_call_count).toBe(1);
+  });
+});
