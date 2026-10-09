@@ -292,14 +292,12 @@ export class BaseStreamObserver implements StreamObserver {
           integration: this.integration,
         });
         if (this.ephemeral)
-          this.interaction.end({
-            status: statusForErrorType(errorType),
-            errorType,
-          });
+          this.interaction.end({ status: statusForErrorType(errorType), errorType });
         return;
       }
       end = 'cancelled';
     }
+    const cancelled = end === 'cancelled';
     this.interaction.recordCall({
       integration: this.integration,
       provider: this.provider,
@@ -310,12 +308,13 @@ export class BaseStreamObserver implements StreamObserver {
       cacheWriteTokens: this.cacheWriteTokens,
       responseId: this.responseId,
       finishReason: this.finishReason,
-      // A cancelled stream's partial usage is not what the provider bills: keep the tokens, leave it unpriced.
-      usageKnown:
-        end === 'completed' && (this.inputTokens !== undefined || this.outputTokens !== undefined),
+      // A stream closed before it completed is a cancelled call: its partial tokens are
+      // kept but left unpriced, since that is not what the provider bills.
+      errorType: cancelled ? 'cancelled' : undefined,
+      usageKnown: !cancelled && (this.inputTokens !== undefined || this.outputTokens !== undefined),
     });
     if (this.toolCalls) this.interaction.recordToolCall(this.toolCalls);
-    if (this.ephemeral) this.interaction.end(end === 'cancelled' ? { status: 'cancelled' } : {});
+    if (this.ephemeral) this.interaction.end();
   }
 }
 

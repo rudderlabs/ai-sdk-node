@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   aiContext,
   aiInteraction,
+  clearPrices,
   configure,
   currentContext,
   currentInteraction,
@@ -110,7 +111,62 @@ describe('interaction totals', () => {
       i.recordCall({ provider: 'openai', model: 'gpt-4o-mini', inputTokens: 1e6, outputTokens: 0 });
       i.recordCall({ provider: 'acme', model: 'in-house', errorType: 'rate_limit' });
     });
-    expect(a2.response()).toMatchObject({ total_cost_usd: 0.15, response_status: 'success' });
+    expect(a2.response()).toMatchObject({
+      total_cost_usd: 0.15,
+      response_status: 'error',
+      error_type: 'rate_limit',
+    });
+  });
+
+  it('lets the last call decide the status: a retry that succeeded is a success', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ provider: 'openai', model: 'm', errorType: 'rate_limit' });
+      i.recordCall({ provider: 'openai', model: 'm', inputTokens: 1, outputTokens: 1 });
+    });
+    expect(analytics.response()).toMatchObject({ response_status: 'success' });
+    expect(analytics.response().error_type).toBeUndefined();
+  });
+
+  it('fails the answer when the last call failed after earlier successes', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({
+        provider: 'openai',
+        model: 'm',
+        inputTokens: 1,
+        outputTokens: 1,
+        finishReason: 'stop',
+      });
+      i.recordCall({ provider: 'openai', model: 'm', errorType: 'rate_limit' });
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'rate_limit',
+      llm_call_count: 2,
+      primary_model: 'm',
+      finish_reason: 'stop',
+    });
+  });
+
+  it('records a cancelled call with its tokens, unpriced, and ends the answer as cancelled', async () => {
+    const analytics = setup({ prices: PRICES });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({
+        provider: 'openai',
+        model: 'gpt-4o-mini',
+        inputTokens: 10,
+        outputTokens: 2,
+        errorType: 'cancelled',
+      });
+    });
+    const p = analytics.response();
+    expect(p).toMatchObject({
+      response_status: 'cancelled',
+      error_type: 'cancelled',
+      total_input_tokens: 10,
+    });
+    expect(p.total_cost_usd).toBeUndefined();
   });
 
   it('counts a repeated provider response ID once', async () => {
@@ -209,14 +265,25 @@ describe('intent, outcome, trace ID', () => {
     });
   });
 
-  it('lands intent set after the prompt on the response only', async () => {
+  it('puts intent set before the first model call on the held prompt event', async () => {
     const analytics = setup();
     await aiInteraction({ userId: 'u' }, (i) => {
       i.setIntent('order_status');
       i.setTraceId('trace_2');
+      i.recordCall({ provider: 'openai', model: 'm', inputTokens: 1, outputTokens: 1 });
     });
-    expect(analytics.one('ai_user_prompt_created').properties.intent).toBeUndefined();
+    expect(analytics.one('ai_user_prompt_created').properties.intent).toBe('order_status');
     expect(analytics.response()).toMatchObject({ intent: 'order_status', trace_id: 'trace_2' });
+  });
+
+  it('lands intent set after the first model call on the response only', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u', intent: 'early' }, (i) => {
+      i.recordCall({ provider: 'openai', model: 'm', inputTokens: 1, outputTokens: 1 });
+      i.setIntent('changed');
+    });
+    expect(analytics.one('ai_user_prompt_created').properties.intent).toBe('early');
+    expect(analytics.response().intent).toBe('changed');
   });
 });
 
@@ -685,6 +752,57 @@ describe('configure and pricing', () => {
     >;
     expect(withWrite!.cost_usd).toBe(0.3 + 0.12 + 1.875);
     expect(fallback!.cost_usd).toBe(3);
+  });
+
+  it('prefers a provider-specific price over a generic one, whatever the order', async () => {
+    for (const order of ['generic-first', 'specific-first']) {
+      const analytics = setup();
+      const generic = () =>
+        registerPrice('claude-haiku-4-5', { inputPerMtok: 1, outputPerMtok: 5 });
+      const specific = () =>
+        registerPrice('claude-haiku-4-5', {
+          inputPerMtok: 2,
+          outputPerMtok: 10,
+          provider: 'anthropic',
+        });
+      if (order === 'generic-first') {
+        generic();
+        specific();
+      } else {
+        specific();
+        generic();
+      }
+      await aiInteraction({ userId: 'u' }, (i) => {
+        i.recordCall({
+          provider: 'anthropic',
+          model: 'claude-haiku-4-5',
+          inputTokens: 1e6,
+          outputTokens: 0,
+        });
+        i.recordCall({
+          provider: 'aws.bedrock',
+          model: 'claude-haiku-4-5',
+          inputTokens: 1e6,
+          outputTokens: 0,
+        });
+      });
+      const [anthropic, bedrock] = analytics.response().usage_breakdown as Array<
+        Record<string, unknown>
+      >;
+      expect(anthropic!.cost_usd, order).toBe(2);
+      expect(bedrock!.cost_usd, order).toBe(1);
+    }
+  });
+
+  it('merges configure({ prices }) into registered prices; clearPrices() resets', async () => {
+    const analytics = setup();
+    registerPrice('gpt-4.1-mini', { inputPerMtok: 0.4, outputPerMtok: 1.6 });
+    configure({ prices: { 'gpt-4.1': { inputPerMtok: 2, outputPerMtok: 8 } } });
+    expect(estimateCost('openai', 'gpt-4.1-mini-2025-04-14', 1e6, 0)).toBe(0.4);
+    expect(estimateCost('openai', 'gpt-4.1-2025-04-14', 1e6, 0)).toBe(2);
+    clearPrices();
+    expect(estimateCost('openai', 'gpt-4.1-mini', 1e6, 0)).toBeUndefined();
+    expect(analytics.events).toEqual([]);
   });
 
   it('rejects invalid prices', () => {

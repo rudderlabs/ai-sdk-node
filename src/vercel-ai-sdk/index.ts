@@ -127,7 +127,8 @@ export function rudderstackMiddleware(
       agentName,
       responseId: r.responseId,
       finishReason: finishReasonOf(r.finishReason),
-      // cancelled streams stay unpriced
+      // a stream closed before it finished is a cancelled call: tokens kept, unpriced
+      errorType: r.cancelled ? 'cancelled' : undefined,
       usageKnown: u !== undefined && !r.cancelled,
     });
     if (r.toolCalls) interaction.recordToolCall(r.toolCalls);
@@ -203,7 +204,7 @@ export function rudderstackMiddleware(
         done = true;
         safe(() => {
           record(interaction, model, { ...seen, cancelled });
-          if (ephemeral) interaction.end(cancelled ? { status: 'cancelled' } : {});
+          if (ephemeral) interaction.end();
         });
       };
       // The AI SDK does not always cancel the model stream when its consumer goes away:

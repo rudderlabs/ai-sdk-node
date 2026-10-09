@@ -235,6 +235,89 @@ describe('helpers built on create()', () => {
   });
 });
 
+describe('parity rules', () => {
+  const blocks = [
+    { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: { query: 'x' } },
+    { type: 'mcp_tool_use', id: 'mcptoolu_1', name: 'lookup', server_name: 's', input: {} },
+    { type: 'tool_use', id: 'toolu_1', name: 'lookup_order', input: {} },
+  ];
+  const message = {
+    id: 'msg_tools',
+    type: 'message',
+    role: 'assistant',
+    model: 'claude-haiku-4-5',
+    content: blocks,
+    stop_reason: 'tool_use',
+    stop_sequence: null,
+    usage: {
+      input_tokens: 20,
+      output_tokens: 12,
+      cache_read_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+    },
+  };
+
+  it('counts client, server and MCP tool uses', async () => {
+    const analytics = setup();
+    llm.script('anthropic.messages', { json: message });
+    await aiInteraction({ userId: 'u' }, () =>
+      client().messages.create({ model: 'claude-haiku-4-5', max_tokens: 10, messages: ask('hi') }),
+    );
+    expect(analytics.response().tool_call_count).toBe(3);
+  });
+
+  it('counts streamed client, server and MCP tool uses', async () => {
+    const analytics = setup();
+    llm.script('anthropic.messages', {
+      sse: [
+        {
+          event: 'message_start',
+          data: { type: 'message_start', message: { ...message, content: [], stop_reason: null } },
+        },
+        ...blocks.flatMap((block, index) => [
+          {
+            event: 'content_block_start',
+            data: { type: 'content_block_start', index, content_block: block },
+          },
+          { event: 'content_block_stop', data: { type: 'content_block_stop', index } },
+        ]),
+        {
+          event: 'message_delta',
+          data: {
+            type: 'message_delta',
+            delta: { stop_reason: 'tool_use', stop_sequence: null },
+            usage: { output_tokens: 12 },
+          },
+        },
+        { event: 'message_stop', data: { type: 'message_stop' } },
+      ],
+    });
+    await aiInteraction({ userId: 'u' }, async () => {
+      const stream = await client().messages.create({
+        model: 'claude-haiku-4-5',
+        max_tokens: 10,
+        messages: ask('hi'),
+        stream: true,
+      });
+      for await (const _ of stream);
+    });
+    expect(analytics.response()).toMatchObject({ tool_call_count: 3, response_status: 'success' });
+  });
+
+  it('counts a messages.stream() the app breaks out of as a cancelled call', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, async () => {
+      for await (const _ of client().messages.stream({
+        model: 'claude-haiku-4-5',
+        max_tokens: 10,
+        messages: ask('hi'),
+      }))
+        break;
+    });
+    expect(analytics.response()).toMatchObject({ response_status: 'cancelled', llm_call_count: 1 });
+  });
+});
+
 describe('setup', () => {
   it('uses the adapter client and provider label', async () => {
     setup({ global: false });

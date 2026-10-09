@@ -110,7 +110,9 @@ interface RecordedCall {
   responseId: string | undefined;
 }
 
-type Pending = [event: string, properties: Record<string, unknown>, timestamp: Date];
+// Properties are built when the event is sent, so a held prompt event reflects state
+// (such as the intent) set before the first model call.
+type Pending = [event: string, properties: () => Record<string, unknown>, timestamp: Date];
 
 const newId = (prefix: string): string =>
   `${prefix}_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
@@ -216,11 +218,13 @@ export class Interaction {
     inputMethod?: string | undefined;
     promptText?: string | undefined;
   } = {}): void {
-    const p = this.#base();
-    if (inputMethod) p.input_method = inputMethod;
-    if (this.intent) p.intent = this.intent;
-    if (promptText !== undefined && this.captureContent) p.prompt_text = promptText;
-    this.#send('ai_user_prompt_created', p);
+    this.#send('ai_user_prompt_created', () => {
+      const p = this.#base();
+      if (inputMethod) p.input_method = inputMethod;
+      if (this.intent) p.intent = this.intent;
+      if (promptText !== undefined && this.captureContent) p.prompt_text = promptText;
+      return p;
+    });
   }
 
   /**
@@ -242,9 +246,10 @@ export class Interaction {
     const outputTokens = count(call.outputTokens);
     const cachedInputTokens = count(call.cachedInputTokens);
     let costUsd = call.costUsd;
-    // failed calls are generally not billed
-    if (call.errorType && costUsd === undefined) costUsd = 0;
-    else if (costUsd === undefined && call.usageKnown !== false) {
+    // failed calls are generally not billed; a cancelled call may be, partially: leave it unpriced
+    if (call.errorType && costUsd === undefined) {
+      if (call.errorType !== 'cancelled') costUsd = 0;
+    } else if (costUsd === undefined && call.usageKnown !== false) {
       costUsd = estimateCost(
         call.provider,
         call.model,
@@ -269,7 +274,10 @@ export class Interaction {
     };
     this.#calls.push(recorded);
     if (state.config.emitLlmCalls)
-      safe(() => this.#send('ai_llm_response_received', this.#callEvent(recorded)));
+      safe(() => {
+        const props = this.#callEvent(recorded);
+        this.#send('ai_llm_response_received', () => props);
+      });
     else this.#flush();
     return true;
   }
@@ -337,7 +345,7 @@ export class Interaction {
       ...this.#build(status, errorType, responseText),
       ...(extraProperties ?? {}),
     }));
-    if (props) this.#send('ai_response_received', props);
+    if (props) this.#send('ai_response_received', () => props);
     if (this.#pending.length) {
       debug(
         'no analytics client configured; dropping',
@@ -350,7 +358,7 @@ export class Interaction {
   // The prompt event is held until the first model call (or the end) so it carries
   // that call's integration tag and an adapter's client can still be picked up.
   // Its original time is kept in `timestamp`.
-  #send(event: string, properties: Record<string, unknown>): void {
+  #send(event: string, properties: () => Record<string, unknown>): void {
     this.#pending.push([event, properties, new Date()]);
     if (event !== 'ai_user_prompt_created') this.#settled = true;
     this.#flush();
@@ -361,7 +369,7 @@ export class Interaction {
     const analytics = this.analytics;
     if (!analytics) return;
     for (const [event, props, timestamp] of this.#pending.splice(0)) {
-      emit(analytics, event, this.userId, this.anonymousId, props, {
+      emit(analytics, event, this.userId, this.anonymousId, props(), {
         context: this.#context,
         integration: this.integration,
         timestamp,
@@ -403,9 +411,11 @@ export class Interaction {
     const calls = this.#calls;
     const ok = calls.filter((c) => !c.errorType);
     const last = calls.at(-1);
+    // The last call decides: a failed final call fails the answer even after earlier
+    // successes (the app caught the error), while a retry that succeeded is a success.
     if (!status) {
-      if (last && !ok.length) {
-        status = statusForErrorType(last.errorType ?? 'api_error');
+      if (last?.errorType) {
+        status = statusForErrorType(last.errorType);
         errorType ??= last.errorType;
       } else status = 'success';
     }
@@ -415,8 +425,6 @@ export class Interaction {
     const p = this.#base();
     p.response_status = status;
     p.trigger = this.trigger;
-    if (this.intent) p.intent = this.intent;
-    if (this.outcome) p.outcome = this.outcome;
     const lastOk = ok.at(-1);
     const primary =
       this.#primary ?? (lastOk ? { model: lastOk.model, provider: lastOk.provider } : undefined);
@@ -439,6 +447,8 @@ export class Interaction {
     }
     if (lastOk?.finishReason) p.finish_reason = String(lastOk.finishReason);
     if (status !== 'success' && errorType) p.error_type = errorType;
+    if (this.intent) p.intent = this.intent;
+    if (this.outcome) p.outcome = this.outcome;
     const breakdown = this.#breakdown();
     if (breakdown.length) p.usage_breakdown = breakdown;
     if (responseText !== undefined && this.captureContent) p.response_text = responseText;
@@ -460,6 +470,7 @@ export class Interaction {
       let g = groups.get(key);
       if (!g) {
         const entry: Record<string, unknown> & UsageTotals = {
+          ...(c.agentName ? { agent_name: c.agentName } : {}),
           provider: c.provider ?? null,
           model: c.model ?? null,
           call_count: 0,
@@ -467,7 +478,6 @@ export class Interaction {
           output_tokens: 0,
           cached_input_tokens: 0,
         };
-        if (c.agentName) entry.agent_name = c.agentName;
         g = { entry, cost: 0, priced: true };
         groups.set(key, g);
       }

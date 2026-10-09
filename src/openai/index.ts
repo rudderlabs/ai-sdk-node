@@ -59,7 +59,10 @@ interface ResponsesResponse {
 }
 
 const INTEGRATION = 'openai' as const;
-const TOOL_ITEM_TYPES = new Set(['function_call', 'custom_tool_call']);
+// Every tool the model invoked is an output item named `*_call`: function and custom
+// tools plus built-in ones (web_search_call, file_search_call, code_interpreter_call,
+// mcp_call, computer_call, image_generation_call...).
+const isToolCall = (type: string | undefined): boolean => type?.endsWith('_call') ?? false;
 
 function chatInterceptor(provider: string, analytics: AnalyticsClient | undefined) {
   class ChatObserver extends BaseStreamObserver {
@@ -146,19 +149,8 @@ function recordResponse(
   usageKnown = true,
 ): void {
   const usage = response.usage;
-  if (response.status === 'failed') {
-    interaction.recordCall({
-      integration: INTEGRATION,
-      provider,
-      model: response.model ?? requestedModel,
-      responseId: response.id,
-      errorType: 'api_error',
-    });
-    return;
-  }
-  const toolCalls = (response.output ?? []).filter(
-    (o) => o.type && TOOL_ITEM_TYPES.has(o.type),
-  ).length;
+  const failed = response.status === 'failed';
+  const toolCalls = (response.output ?? []).filter((o) => isToolCall(o.type)).length;
   interaction.recordCall({
     integration: INTEGRATION,
     provider,
@@ -171,6 +163,8 @@ function recordResponse(
       response.status === 'completed'
         ? 'stop'
         : (response.incomplete_details?.reason ?? response.status),
+    // A failed response arrives as a normal object, not an exception: keep its usage, record the error.
+    errorType: failed ? 'api_error' : undefined,
     usageKnown: usageKnown && usage != null,
   });
   if (toolCalls) interaction.recordToolCall(toolCalls);

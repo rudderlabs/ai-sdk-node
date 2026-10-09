@@ -148,7 +148,7 @@ describe('chat.completions.create', () => {
       );
       for await (const _ of stream) controller.abort();
     });
-    expect(analytics.response()).toMatchObject({ response_status: 'success', llm_call_count: 1 });
+    expect(analytics.response()).toMatchObject({ response_status: 'cancelled', llm_call_count: 1 });
     expect(analytics.response().total_cost_usd).toBeUndefined();
   });
 
@@ -338,6 +338,126 @@ describe('responses.create', () => {
     for await (const _ of stream) break;
     expect(analytics.response()).toMatchObject({ response_status: 'cancelled' });
     expect(analytics.response().total_cost_usd).toBeUndefined();
+  });
+});
+
+describe('parity rules', () => {
+  it('counts a stream the app breaks out of inside an interaction as a cancelled call', async () => {
+    const analytics = setup({ prices: PRICES });
+    const openai = client();
+    await aiInteraction({ userId: 'u' }, async () => {
+      const stream = await openai.chat.completions.create({
+        model: 'gpt-4o-mini',
+        messages: ask('hi'),
+        stream: true,
+      });
+      for await (const _ of stream) break;
+    });
+    const p = analytics.response();
+    expect(p).toMatchObject({
+      response_status: 'cancelled',
+      error_type: 'cancelled',
+      llm_call_count: 1,
+    });
+    expect(p.total_cost_usd).toBeUndefined();
+  });
+
+  it('keeps the usage of a failed Responses API response and reports it per call', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    llm.script('openai.responses', {
+      json: {
+        id: 'resp_failed',
+        object: 'response',
+        created_at: 1,
+        model: 'gpt-4.1-mini',
+        status: 'failed',
+        error: { code: 'server_error', message: 'boom' },
+        output: [
+          {
+            type: 'function_call',
+            id: 'fc_1',
+            call_id: 'call_1',
+            name: 'lookup_order',
+            arguments: '{}',
+            status: 'completed',
+          },
+        ],
+        usage: {
+          input_tokens: 30,
+          output_tokens: 7,
+          total_tokens: 37,
+          input_tokens_details: { cached_tokens: 0 },
+        },
+      },
+    });
+    await aiInteraction({ userId: 'u' }, () =>
+      client().responses.create({ model: 'gpt-4.1-mini', input: 'hi' }),
+    );
+    const call = analytics.one('ai_llm_response_received').properties;
+    expect(call).toMatchObject({
+      finish_reason: 'failed',
+      error_type: 'api_error',
+      input_tokens: 30,
+      output_tokens: 7,
+      cost_usd: 0,
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'api_error',
+      total_input_tokens: 30,
+      tool_call_count: 1,
+    });
+  });
+
+  it('counts built-in Responses API tool calls', async () => {
+    const analytics = setup();
+    const output = [
+      {
+        type: 'web_search_call',
+        id: 'ws_1',
+        status: 'completed',
+        action: { type: 'search', query: 'x' },
+      },
+      { type: 'file_search_call', id: 'fs_1', status: 'completed', queries: ['x'], results: null },
+      {
+        type: 'mcp_call',
+        id: 'mcp_1',
+        name: 'lookup',
+        server_label: 's',
+        arguments: '{}',
+        output: 'ok',
+      },
+      {
+        type: 'function_call',
+        id: 'fc_1',
+        call_id: 'call_1',
+        name: 'lookup_order',
+        arguments: '{}',
+        status: 'completed',
+      },
+      {
+        type: 'message',
+        id: 'msg_1',
+        role: 'assistant',
+        status: 'completed',
+        content: [{ type: 'output_text', text: 'ok', annotations: [] }],
+      },
+    ];
+    llm.script('openai.responses', {
+      json: {
+        id: 'resp_tools',
+        object: 'response',
+        created_at: 1,
+        model: 'gpt-4.1-mini',
+        status: 'completed',
+        output,
+        usage: { input_tokens: 10, output_tokens: 5, total_tokens: 15 },
+      },
+    });
+    await aiInteraction({ userId: 'u' }, () =>
+      client().responses.create({ model: 'gpt-4.1-mini', input: 'hi' }),
+    );
+    expect(analytics.response().tool_call_count).toBe(4);
   });
 });
 
