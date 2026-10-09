@@ -1,0 +1,167 @@
+/**
+ * Anthropic client wrapper: `@rudderstack/ai/anthropic`.
+ *
+ * Token normalisation (spec v0.2): Anthropic reports cache reads and writes
+ * separately from `input_tokens`. Events report input as the total (uncached +
+ * cache read + cache write), with cache reads also counted as cached input, so
+ * totals mean the same for every provider.
+ *
+ * @packageDocumentation
+ */
+import type { Interaction } from '../core/interaction.js';
+import type { AnalyticsClient } from '../core/types.js';
+import {
+  BaseStreamObserver,
+  buildInterceptor,
+  wrapClient,
+  type Wrapped,
+} from '../internal/intercept.js';
+
+/** Options for {@link wrapAnthropic}. */
+export interface WrapAnthropicOptions {
+  /** RudderStack client for calls made through this wrapper when no interaction or context names one. */
+  analytics?: AnalyticsClient | undefined;
+  /** Provider label sent as `provider`. Defaults to `anthropic`; use `aws.bedrock` or `gcp.vertex_ai` for those clients. */
+  provider?: string | undefined;
+}
+
+interface Usage {
+  input_tokens?: number | null;
+  output_tokens?: number | null;
+  cache_read_input_tokens?: number | null;
+  cache_creation_input_tokens?: number | null;
+}
+interface Message {
+  id?: string;
+  model?: string;
+  stop_reason?: string | null;
+  usage?: Usage | null;
+  content?: Array<{ type?: string }>;
+}
+
+const INTEGRATION = 'anthropic' as const;
+const TOOL_BLOCKS = new Set(['tool_use', 'server_tool_use', 'mcp_tool_use']);
+
+function normalise(usage: Usage | null | undefined): {
+  total: number;
+  read: number;
+  write: number;
+} {
+  const read = usage?.cache_read_input_tokens ?? 0;
+  const write = usage?.cache_creation_input_tokens ?? 0;
+  return { total: (usage?.input_tokens ?? 0) + read + write, read, write };
+}
+
+class MessagesObserver extends BaseStreamObserver {
+  #setInput(usage: Usage): void {
+    const { total, read, write } = normalise(usage);
+    this.inputTokens = total;
+    this.cachedInputTokens = read;
+    this.cacheWriteTokens = write;
+  }
+
+  override onChunk(raw: unknown): boolean {
+    const event = raw as {
+      type?: string;
+      message?: Message;
+      content_block?: { type?: string };
+      delta?: { stop_reason?: string | null };
+      usage?: Usage | null;
+    };
+    switch (event.type) {
+      case 'message_start':
+        this.model = event.message?.model ?? this.model;
+        this.responseId = event.message?.id ?? this.responseId;
+        if (event.message?.usage) {
+          this.#setInput(event.message.usage);
+          this.outputTokens = event.message.usage.output_tokens ?? 0;
+        }
+        break;
+      case 'content_block_start':
+        if (event.content_block?.type && TOOL_BLOCKS.has(event.content_block.type))
+          this.toolCalls += 1;
+        break;
+      case 'content_block_delta':
+        this.interaction.markFirstToken();
+        break;
+      case 'message_delta':
+        if (event.usage) {
+          // message_delta usage is cumulative
+          this.outputTokens = event.usage.output_tokens ?? this.outputTokens;
+          if (event.usage.input_tokens != null) this.#setInput(event.usage);
+        }
+        this.finishReason = event.delta?.stop_reason ?? this.finishReason;
+        break;
+      default:
+    }
+    return true;
+  }
+}
+
+function recordMessage(
+  provider: string,
+  interaction: Interaction,
+  message: Message,
+  requestedModel: string | undefined,
+): void {
+  const usage = message.usage;
+  const { total, read, write } = normalise(usage);
+  interaction.recordCall({
+    integration: INTEGRATION,
+    provider,
+    model: message.model ?? requestedModel,
+    inputTokens: total,
+    outputTokens: usage?.output_tokens ?? 0,
+    cachedInputTokens: read,
+    cacheWriteTokens: write,
+    responseId: message.id,
+    finishReason: message.stop_reason ?? undefined,
+    usageKnown: usage != null,
+  });
+  const toolUses = (message.content ?? []).filter((b) => b.type && TOOL_BLOCKS.has(b.type)).length;
+  if (toolUses) interaction.recordToolCall(toolUses);
+}
+
+function messagesInterceptor(provider: string, analytics: AnalyticsClient | undefined) {
+  return buildInterceptor({
+    provider,
+    integration: INTEGRATION,
+    analytics,
+    onResponse: (interaction, message, requestedModel) =>
+      recordMessage(provider, interaction, message as Message, requestedModel),
+    makeObserver: (interaction, ephemeral, model) =>
+      new MessagesObserver(provider, INTEGRATION, interaction, ephemeral, model),
+  });
+}
+
+/**
+ * Returns a tracked view of an `@anthropic-ai/sdk` client (also `AnthropicBedrock`
+ * and `AnthropicVertex`). The original client is not modified; `wrapped.unwrapped`
+ * returns it.
+ *
+ * Tracks `messages.create` (with or without `stream: true`) and `beta.messages.create`,
+ * and the helpers built on them: `messages.stream()`, `messages.parse()` and the beta
+ * tool runner. Calls inside `aiInteraction()` report into that interaction; a call
+ * outside one emits its own `ai_response_received`.
+ *
+ * @example
+ * ```ts
+ * import Anthropic from '@anthropic-ai/sdk';
+ * import { wrapAnthropic } from '@rudderstack/ai/anthropic';
+ *
+ * const anthropic = wrapAnthropic(new Anthropic(), { analytics });
+ * ```
+ */
+export function wrapAnthropic<T extends object>(
+  client: T,
+  options: WrapAnthropicOptions = {},
+): Wrapped<T> {
+  const provider = options.provider ?? 'anthropic';
+  const interceptor = messagesInterceptor(provider, options.analytics);
+  return wrapClient(client, {
+    'messages.create': interceptor,
+    'beta.messages.create': interceptor,
+  });
+}
+
+export type { Wrapped };
