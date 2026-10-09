@@ -35,7 +35,10 @@ const post = (base: string, path: string, body: unknown) =>
 
 it('serves the page and config, streams an answer and records feedback, all stitched to the browser identity', async () => {
   dataPlane.events.length = 0;
-  const run = start();
+  const run = start({
+    RUDDERSTACK_JS_WRITE_KEY: 'test-js-write-key',
+    RUDDERSTACK_CONFIG_URL: 'https://api.example.com',
+  });
   let interactionId: string;
   try {
     const [, port] = await run.waitForOutput(/listening on http:\/\/localhost:(\d+)/);
@@ -46,8 +49,9 @@ it('serves the page and config, streams an answer and records feedback, all stit
     );
     expect((await fetch(`${base}/app.js`)).status).toBe(200);
     expect(await (await fetch(`${base}/config`)).json()).toEqual({
-      writeKey: 'test-write-key',
+      writeKey: 'test-js-write-key',
       dataPlaneUrl: dataPlane.url,
+      configUrl: 'https://api.example.com',
     });
 
     const chat = await post(base, '/api/chat', { message: 'Where is my order 1234?' });

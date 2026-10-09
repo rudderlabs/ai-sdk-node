@@ -31,7 +31,13 @@ function requireEnv(name: string): string {
 }
 
 const writeKey = requireEnv('RUDDERSTACK_WRITE_KEY');
-const dataPlaneUrl = requireEnv('RUDDERSTACK_DATA_PLANE_URL');
+// The browser SDK needs a JavaScript source's write key; a server source's key is rejected.
+const browserConfig = {
+  writeKey: process.env.RUDDERSTACK_JS_WRITE_KEY ?? writeKey,
+  dataPlaneUrl: requireEnv('RUDDERSTACK_DATA_PLANE_URL'),
+  ...(process.env.RUDDERSTACK_CONFIG_URL ? { configUrl: process.env.RUDDERSTACK_CONFIG_URL } : {}),
+};
+const dataPlaneUrl = browserConfig.dataPlaneUrl;
 requireEnv('ANTHROPIC_API_KEY');
 
 const analytics = new Analytics(writeKey, { dataPlaneUrl });
@@ -66,7 +72,7 @@ const lookupOrder = tool({
 const conversations = new Map<string, ModelMessage[]>();
 const app = new Hono();
 
-app.get('/config', (c) => c.json({ writeKey, dataPlaneUrl }));
+app.get('/config', (c) => c.json(browserConfig));
 
 app.post('/api/chat', async (c) => {
   const { message, conversation_id: given } = await c.req.json<{

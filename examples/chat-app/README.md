@@ -3,11 +3,11 @@
 A small full-stack chat app: the browser and the server both send to RudderStack, and the server-side AI events land on the same profile as the browser events.
 
 - **Backend** (`src/server.ts`, Hono): the Vercel AI SDK with an Anthropic model, wrapped with `rudderstackMiddleware`, plus a tiny `lookup_order` tool.
-  - `GET /config`: the RudderStack write key and data plane URL for the browser SDK (a write key is public by design).
+  - `GET /config`: the browser SDK settings (a write key is public by design): `RUDDERSTACK_JS_WRITE_KEY` (a JavaScript source's key; the browser SDK rejects a server source's key) falling back to `RUDDERSTACK_WRITE_KEY`, the data plane URL, and `RUDDERSTACK_CONFIG_URL` as the SDK's `configUrl` when set.
   - `POST /api/chat` `{ message, conversation_id? }`: streams the answer as plain text. The `x-interaction-id` and `x-conversation-id` response headers name the answer. A failing model call is shown in the chat as `[The model provider failed: ...]`.
   - `POST /api/feedback` `{ interaction_id, conversation_id, helpful }`: sends `ai_user_action` (thumbs) from the server; answers 204.
   - Serves the page from `public/`, flushes the RudderStack client on `SIGTERM`/`SIGINT`.
-- **Frontend** (`public/index.html`, `public/app.js`, no build step): loads the RudderStack JavaScript SDK v3 from the CDN, identifies a demo user (`demo_user_1`) and sends `x-user-id` and the SDK's `x-anonymous-id` with every request. Each answer gets thumbs up/down buttons that send its interaction ID back.
+- **Frontend** (`public/index.html`, `public/app.js`, no build step): loads the RudderStack JavaScript SDK v3 from the CDN, identifies a demo user (`demo_user_1`) and sends `x-user-id` and the SDK's `x-anonymous-id` with every request. Each answer gets thumbs up/down buttons that send its interaction ID back. If the browser SDK cannot load (blocked, offline or a bad key), the page still works after a few seconds and sends only `x-user-id`.
 
 Content capture is on (`captureContent: true`), so events carry `prompt_text` and `response_text`; the library default is off, review for PII before enabling it in production. The page and the HTTP contract match the Python SDK's chat app.
 
