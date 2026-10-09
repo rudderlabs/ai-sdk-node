@@ -308,6 +308,24 @@ describe('recordClaudeResult', () => {
     expect(analytics.names()).toEqual(['ai_response_received']);
   });
 
+  it('attributes num_turns to the main model when no assistant messages were observed', () => {
+    setup();
+    const props = recordClaudeResult(result(), { userId: 'u' });
+    const breakdown = props!.usage_breakdown as Array<Record<string, unknown>>;
+    expect(breakdown.find((e) => e.model === 'claude-opus-4-1')!.call_count).toBe(4);
+    expect(breakdown.find((e) => e.model === 'claude-haiku-4-5')!.call_count).toBe(1);
+    expect(props!.llm_call_count).toBe(5);
+  });
+
+  it('uses explicit per-model call counts when given', () => {
+    setup();
+    const props = recordClaudeResult(result(), {
+      userId: 'u',
+      callsByModel: { 'claude-opus-4-1': 3, 'claude-haiku-4-5': 2 },
+    });
+    expect(props!.llm_call_count).toBe(5);
+  });
+
   it('maps error subtypes and API errors', () => {
     const analytics = setup();
     recordClaudeResult(result({ subtype: 'error_max_turns', is_error: true } as never), {

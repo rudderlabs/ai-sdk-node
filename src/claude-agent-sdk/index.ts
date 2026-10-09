@@ -96,6 +96,11 @@ class ResultRecorder {
   /** Exact model IDs seen in assistant messages (the API's dated IDs). */
   #apiModels = new Set<string>();
 
+  /** `callsByModel` seeds per-model call counts when no assistant messages are observed. */
+  constructor(callsByModel?: Record<string, number>) {
+    for (const [model, n] of Object.entries(callsByModel ?? {})) this.#callsByModel.set(model, n);
+  }
+
   /**
    * `modelUsage` is keyed by the CLI's model alias (`claude-haiku-4-5`) while assistant
    * messages carry the API's ID (`claude-haiku-4-5-20251001`): report the API ID when one
@@ -241,6 +246,11 @@ function endWithResult(
 export interface RecordClaudeResultOptions extends ClaudeTrackingOptions {
   /** End the interaction with this result (emits `ai_response_received`). Defaults to `true`. */
   end?: boolean | undefined;
+  /**
+   * API calls per model (`modelUsage` key). Defaults to `num_turns` for the most
+   * expensive model and 1 for the others, since a standalone result carries no per-call detail.
+   */
+  callsByModel?: Record<string, number> | undefined;
 }
 
 /**
@@ -256,7 +266,13 @@ export function recordClaudeResult(
   options: RecordClaudeResultOptions = {},
 ): Record<string, unknown> | undefined {
   return safe(() => {
-    const { interaction: given, end = true, analytics, ...interactionOptions } = options;
+    const {
+      interaction: given,
+      end = true,
+      analytics,
+      callsByModel,
+      ...interactionOptions
+    } = options;
     let interaction = given ?? currentInteraction();
     if (!interaction || interaction.ended) {
       interaction = startInteraction({
@@ -266,7 +282,9 @@ export function recordClaudeResult(
       });
     }
     interaction.useAdapterAnalytics(analytics);
-    new ResultRecorder().record(interaction, result);
+    const top = topModel(result);
+    const counts = callsByModel ?? (top ? { [top]: Math.max(num(result.num_turns), 1) } : {});
+    new ResultRecorder(counts).record(interaction, result);
     return end ? endWithResult(interaction, result) : undefined;
   });
 }
