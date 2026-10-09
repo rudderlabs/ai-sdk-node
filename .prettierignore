@@ -1,0 +1,6 @@
+dist/
+coverage/
+node_modules/
+CHANGELOG.md
+package-lock.json
+.release-please-manifest.json
