@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/rudderlabs/ai-sdk-node/compare/v0.1.0...v0.1.1) (2026-10-09)
+
+
+### Miscellaneous
+
+* let release-please pick versions after 0.1.0 ([#3](https://github.com/rudderlabs/ai-sdk-node/issues/3)) ([54ba725](https://github.com/rudderlabs/ai-sdk-node/commit/54ba7252eb96109a43ebe2d48e63d533d17dc35e))
+
 ## 0.1.0 (2026-10-09)
 
 
