@@ -119,7 +119,8 @@ describe('RudderStackCallbackHandler', () => {
       return model.invoke(`Summarise: ${String(first.content)}`);
     });
     await chain.invoke('hello', { callbacks: [handler] });
-    expect(analytics.response()).toMatchObject({ llm_call_count: 2, trigger: 'system' });
+    expect(analytics.response()).toMatchObject({ llm_call_count: 2, trigger: 'user' });
+    expect(analytics.named('ai_user_prompt_created')).toHaveLength(1);
   });
 
   it('records first token and usage of a streamed call', async () => {
@@ -173,6 +174,55 @@ describe('RudderStackCallbackHandler', () => {
       response_status: 'error',
       error_type: 'api_error',
     });
+  });
+
+  it('opens a user-triggered interaction from run metadata outside aiInteraction', async () => {
+    const analytics = setup();
+    const handler = new RudderStackCallbackHandler();
+    await chatOpenAI().invoke('hello', {
+      callbacks: [handler],
+      metadata: {
+        user_id: 'user_1',
+        conversation_id: 'conv_meta',
+        intent: 'refund_request',
+        feature: 'agent',
+        trace_id: 't1',
+      },
+      tags: ['agent:triage'],
+    });
+    const prompt = analytics.one('ai_user_prompt_created');
+    expect(prompt.userId).toBe('user_1');
+    expect(prompt.properties).toMatchObject({
+      conversation_id: 'conv_meta',
+      intent: 'refund_request',
+      feature: 'agent',
+    });
+    const p = analytics.response();
+    expect(p).toMatchObject({
+      trigger: 'user',
+      conversation_id: 'conv_meta',
+      intent: 'refund_request',
+      trace_id: 't1',
+    });
+    expect((p.usage_breakdown as Array<Record<string, unknown>>)[0]!.agent_name).toBe('triage');
+    expect(analytics.integrations()).toEqual(['langchain', 'langchain']);
+  });
+
+  it('honours emitPrompt: false and trigger: system, and agent_name metadata', async () => {
+    const analytics = setup();
+    const handler = new RudderStackCallbackHandler({
+      emitPrompt: false,
+      trigger: 'system',
+      agentName: 'fallback',
+    });
+    await chatOpenAI().invoke('hello', {
+      callbacks: [handler],
+      metadata: { lc_agent_name: 'researcher' },
+    });
+    expect(analytics.names()).toEqual(['ai_response_received']);
+    const p = analytics.response();
+    expect(p.trigger).toBe('system');
+    expect((p.usage_breakdown as Array<Record<string, unknown>>)[0]!.agent_name).toBe('researcher');
   });
 
   it('is shared, not copied', () => {

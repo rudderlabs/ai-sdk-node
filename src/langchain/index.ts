@@ -8,19 +8,56 @@ import type { Serialized } from '@langchain/core/load/serializable';
 import type { LLMResult } from '@langchain/core/outputs';
 import { safe } from '../core/debug.js';
 import { errorTypeForError, statusForError, statusForErrorType } from '../core/errors.js';
-import {
-  resolveInteractionForCall,
-  type EndOptions,
-  type Interaction,
-} from '../core/interaction.js';
-import type { AnalyticsClient } from '../core/types.js';
+import { currentInteraction } from '../core/context.js';
+import { startInteraction, type EndOptions, type Interaction } from '../core/interaction.js';
+import type { AnalyticsClient, Trigger } from '../core/types.js';
 
 /** Options for {@link RudderStackCallbackHandler}. */
 export interface RudderStackCallbackHandlerOptions {
   /** RudderStack client for runs when no interaction or context names one. */
   analytics?: AnalyticsClient | undefined;
-  /** Label for `usage_breakdown` entries from this handler, for example `support_agent`. */
+  /**
+   * Default label for `usage_breakdown` entries, for example `support_agent`. Run
+   * metadata (`agent_name`, `lc_agent_name`) or an `agent:<name>` tag wins.
+   */
   agentName?: string | undefined;
+  /** Send `ai_user_prompt_created` for interactions the handler opens. Defaults to `true`. */
+  emitPrompt?: boolean | undefined;
+  /** Trigger of interactions the handler opens: `user` (default) or `system` for background agents. */
+  trigger?: Trigger | undefined;
+}
+
+// Run metadata keys read as identity when the handler opens an interaction (same as the Python SDK).
+const IDENTITY_KEYS = {
+  user_id: 'userId',
+  anonymous_id: 'anonymousId',
+  conversation_id: 'conversationId',
+  interaction_id: 'interactionId',
+  feature: 'feature',
+  intent: 'intent',
+  trace_id: 'traceId',
+} as const;
+
+// Metadata values are strings or numbers in practice; anything else is ignored.
+const scalar = (v: unknown): string | undefined =>
+  (typeof v === 'string' && v !== '') || typeof v === 'number' ? String(v) : undefined;
+
+function identityOf(metadata: Record<string, unknown> | undefined) {
+  const ids: Partial<Record<(typeof IDENTITY_KEYS)[keyof typeof IDENTITY_KEYS], string>> = {};
+  for (const [key, option] of Object.entries(IDENTITY_KEYS)) {
+    const value = scalar(metadata?.[key]);
+    if (value !== undefined) ids[option] = value;
+  }
+  return ids;
+}
+
+function agentNameOf(metadata: Record<string, unknown> | undefined, tags: string[] | undefined) {
+  for (const key of ['agent_name', 'lc_agent_name']) {
+    const value = scalar(metadata?.[key]);
+    if (value) return value;
+  }
+  const tag = tags?.find((t) => typeof t === 'string' && t.startsWith('agent:'));
+  return tag?.slice('agent:'.length);
 }
 
 // LangChain ls_provider -> OpenTelemetry gen_ai.provider.name
@@ -91,6 +128,7 @@ interface RunEntry {
   interaction: Interaction;
   /** This run created the interaction and ends it. */
   owner: boolean;
+  agentName?: string | undefined;
   provider?: string | undefined;
   model?: string | undefined;
 }
@@ -100,8 +138,10 @@ interface RunEntry {
  * graphs, for any provider LangChain supports.
  *
  * Inside `aiInteraction()` every model call reports into that interaction. Outside
- * one, each top-level run (a graph, a chain or a bare model call) becomes its own
- * interaction.
+ * one, each top-level run (a graph, a chain or a bare model call) opens its own
+ * interaction, with identity from the run's `metadata` (`user_id`, `anonymous_id`,
+ * `conversation_id`, `interaction_id`, `feature`, `intent`, `trace_id`), and ends it
+ * with the run.
  *
  * @example
  * ```ts
@@ -116,6 +156,8 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
   name = 'rudderstack_ai';
   readonly #analytics: AnalyticsClient | undefined;
   readonly #agentName: string | undefined;
+  readonly #emitPrompt: boolean;
+  readonly #trigger: Trigger;
   readonly #runs = new Map<string, RunEntry>();
 
   constructor(options: RudderStackCallbackHandlerOptions = {}) {
@@ -125,6 +167,8 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     this.awaitHandlers = true;
     this.#analytics = options.analytics;
     this.#agentName = options.agentName;
+    this.#emitPrompt = options.emitPrompt ?? true;
+    this.#trigger = options.trigger ?? 'user';
   }
 
   /** Handlers are shared, not copied: run state is keyed by run ID. */
@@ -132,16 +176,31 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     return this;
   }
 
-  #attach(runId: string, parentRunId: string | undefined): RunEntry {
+  #attach(
+    runId: string,
+    parentRunId: string | undefined,
+    metadata?: Record<string, unknown>,
+    tags?: string[],
+  ): RunEntry {
     const parent = parentRunId ? this.#runs.get(parentRunId) : undefined;
     let entry: RunEntry;
     if (parent) entry = { interaction: parent.interaction, owner: false };
     else {
-      const [interaction, owner] = resolveInteractionForCall({
-        analytics: this.#analytics,
-      });
-      entry = { interaction, owner };
+      const active = currentInteraction();
+      if (active && !active.ended) entry = { interaction: active, owner: false };
+      else {
+        const interaction = startInteraction({
+          ...identityOf(metadata),
+          trigger: this.#trigger,
+          emitPrompt: this.#emitPrompt,
+          adapterAnalytics: this.#analytics,
+        });
+        entry = { interaction, owner: true };
+      }
+      entry.interaction.useAdapterAnalytics(this.#analytics);
+      entry.interaction.integration ??= INTEGRATION;
     }
+    entry.agentName = agentNameOf(metadata, tags) ?? parent?.agentName ?? this.#agentName;
     this.#runs.set(runId, entry);
     return entry;
   }
@@ -156,9 +215,10 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     runId: string,
     parentRunId: string | undefined,
     extraParams?: Record<string, unknown>,
+    tags?: string[],
     metadata?: Record<string, unknown>,
   ): void {
-    const entry = this.#attach(runId, parentRunId);
+    const entry = this.#attach(runId, parentRunId, metadata, tags);
     const provider = str(metadata?.ls_provider);
     entry.provider = provider ? (PROVIDERS[provider] ?? provider) : undefined;
     const invocation = extraParams?.invocation_params as Record<string, unknown> | undefined;
@@ -173,8 +233,8 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     _inputs: unknown,
     runId: string,
     runTypeOrParent?: string,
-    _tags?: string[],
-    _metadata?: Record<string, unknown>,
+    tags?: string[],
+    metadata?: Record<string, unknown>,
     _runName?: string,
     parentRunId?: string,
   ): void {
@@ -182,7 +242,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       const parent = [runTypeOrParent, parentRunId].find(
         (id) => id !== undefined && this.#runs.has(id),
       );
-      this.#attach(runId, parent);
+      this.#attach(runId, parent, metadata, tags);
     });
   }
 
@@ -205,10 +265,10 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     runId: string,
     parentRunId?: string,
     extraParams?: Record<string, unknown>,
-    _tags?: string[],
+    tags?: string[],
     metadata?: Record<string, unknown>,
   ): void {
-    safe(() => this.#modelStart(runId, parentRunId, extraParams, metadata));
+    safe(() => this.#modelStart(runId, parentRunId, extraParams, tags, metadata));
   }
 
   override handleLLMStart(
@@ -217,10 +277,10 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     runId: string,
     parentRunId?: string,
     extraParams?: Record<string, unknown>,
-    _tags?: string[],
+    tags?: string[],
     metadata?: Record<string, unknown>,
   ): void {
-    safe(() => this.#modelStart(runId, parentRunId, extraParams, metadata));
+    safe(() => this.#modelStart(runId, parentRunId, extraParams, tags, metadata));
   }
 
   override handleLLMNewToken(_token: string, _idx: unknown, runId: string): void {
@@ -242,7 +302,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
         outputTokens: u.outputTokens,
         cachedInputTokens: u.cachedInputTokens,
         cacheWriteTokens: u.cacheWriteTokens,
-        agentName: this.#agentName,
+        agentName: entry.agentName,
         responseId: str(meta.id) ?? str(gen?.message?.id),
         finishReason:
           str(meta.finish_reason) ??
@@ -263,7 +323,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
         integration: INTEGRATION,
         provider: entry.provider,
         model: entry.model,
-        agentName: this.#agentName,
+        agentName: entry.agentName,
         errorType,
       });
       this.#finish(runId, { status: statusForErrorType(errorType), errorType });
@@ -275,15 +335,19 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     _input: string,
     runId: string,
     parentRunId?: string,
+    tags?: string[],
+    metadata?: Record<string, unknown>,
   ): void {
-    safe(() => this.#attach(runId, parentRunId).interaction.recordToolCall());
+    safe(() => this.#attach(runId, parentRunId, metadata, tags).interaction.recordToolCall());
   }
 
   override handleToolEnd(_output: unknown, runId: string): void {
     safe(() => this.#finish(runId));
   }
 
-  override handleToolError(_err: Error, runId: string): void {
-    safe(() => this.#finish(runId));
+  override handleToolError(err: Error, runId: string): void {
+    safe(() =>
+      this.#finish(runId, { status: statusForError(err), errorType: errorTypeForError(err) }),
+    );
   }
 }
