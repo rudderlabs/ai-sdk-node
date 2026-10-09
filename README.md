@@ -90,7 +90,13 @@ Tracks `messages.create` (with or without `stream: true`), `beta.messages.create
 ### Vercel AI SDK
 
 ```ts
-import { streamText, wrapLanguageModel } from 'ai';
+import {
+  createUIMessageStreamResponse,
+  stepCountIs,
+  streamText,
+  toUIMessageStream,
+  wrapLanguageModel,
+} from 'ai';
 import { openai } from '@ai-sdk/openai';
 import { aiInteraction } from '@rudderstack/ai';
 import { rudderstackMiddleware } from '@rudderstack/ai/vercel-ai-sdk';
@@ -190,7 +196,7 @@ await aiInteraction(
     context,
   },
   async (interaction) => {
-    interaction.setIntent('refund_request'); // lands on ai_response_received (the prompt event has been sent)
+    interaction.setIntent('refund_request'); // before the first model call: lands on both events
     interaction.setOutcome('resolved'); // before the interaction ends
     interaction.setTraceId(span.traceId); // link to Langfuse, LangSmith or OpenTelemetry
     return interaction.id;
