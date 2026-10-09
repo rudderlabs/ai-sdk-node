@@ -91,7 +91,8 @@ app.post('/api/chat', async (c) => {
     conversation_id?: string | null;
   }>();
   if (!message) return c.json({ error: 'message is required' }, 400);
-  const conversationId = given ?? randomUUID();
+  // An empty ID is treated as absent, as the SDK does.
+  const conversationId = given === '' || given == null ? randomUUID() : given;
   const messages: ModelMessage[] = [
     ...(conversations.get(conversationId) ?? []),
     { role: 'user', content: message },
