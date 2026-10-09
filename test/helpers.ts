@@ -2,17 +2,20 @@ import { schemaErrors, type TrackedEvent } from '@internal/testkit';
 import { afterEach, expect } from 'vitest';
 import { configure, type ConfigureOptions, type TrackMessage, VERSION } from '../src/index.ts';
 
+/** A message as this package emits it: properties and context are always set. */
+export type Emitted = TrackMessage & Required<Pick<TrackMessage, 'properties' | 'context'>>;
+
 /** In-memory RudderStack client. Every client created by `setup()` is schema-checked after each test. */
 export class FakeAnalytics {
-  readonly events: TrackMessage[] = [];
+  readonly events: Emitted[] = [];
 
   track(message: TrackMessage): void {
-    this.events.push(message);
+    this.events.push(message as Emitted);
   }
 
-  invalid(): Array<[TrackMessage, string[]]> {
+  invalid(): Array<[Emitted, string[]]> {
     return this.events
-      .map((e): [TrackMessage, string[]] => [e, schemaErrors(e as TrackedEvent, VERSION)])
+      .map((e): [Emitted, string[]] => [e, schemaErrors(e as TrackedEvent, VERSION)])
       .filter(([, errors]) => errors.length > 0);
   }
 
@@ -27,11 +30,11 @@ export class FakeAnalytics {
     return this.events.map((e) => e.event);
   }
 
-  named(name: string): TrackMessage[] {
+  named(name: string): Emitted[] {
     return this.events.filter((e) => e.event === name);
   }
 
-  one(name: string): TrackMessage {
+  one(name: string): Emitted {
     const found = this.named(name);
     expect(found, `expected exactly one ${name}, got ${JSON.stringify(this.names())}`).toHaveLength(
       1,

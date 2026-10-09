@@ -1,13 +1,15 @@
 /**
  * The message shape passed to {@link AnalyticsClient.track}. It matches what
- * `@rudderstack/rudder-sdk-node` accepts.
+ * `@rudderstack/rudder-sdk-node` accepts. This package always sets `properties`,
+ * `context` and `timestamp`, plus `userId` and/or `anonymousId`; they are optional
+ * here so existing clients' `track()` signatures are assignable.
  */
 export interface TrackMessage {
   event: string;
   userId?: string;
   anonymousId?: string;
-  properties: Record<string, unknown>;
-  context: Record<string, unknown>;
+  properties?: Record<string, unknown>;
+  context?: Record<string, unknown>;
   timestamp?: Date;
 }
 

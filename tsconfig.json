@@ -16,7 +16,11 @@
     "skipLibCheck": true,
     "allowImportingTsExtensions": true,
     "noEmit": true,
-    "resolveJsonModule": true
+    "resolveJsonModule": true,
+    "paths": {
+      "@rudderstack/ai": ["./src/index.ts"],
+      "@rudderstack/ai/*": ["./src/*/index.ts"]
+    }
   },
   "include": ["src", "test", "testkit/src", "examples/*/src", "examples/*/test", "*.config.ts"]
 }
