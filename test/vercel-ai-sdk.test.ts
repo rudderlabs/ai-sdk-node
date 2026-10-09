@@ -1,0 +1,339 @@
+import { createAnthropic } from '@ai-sdk/anthropic';
+import { createOpenAI } from '@ai-sdk/openai';
+import { APICallError } from '@ai-sdk/provider';
+import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
+import {
+  createTextStreamResponse,
+  createUIMessageStreamResponse,
+  generateText,
+  jsonSchema,
+  stepCountIs,
+  streamText,
+  toTextStream,
+  toUIMessageStream,
+  tool,
+  wrapLanguageModel,
+  type LanguageModel,
+} from 'ai';
+import { convertArrayToReadableStream, MockLanguageModelV4 } from 'ai/test';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { aiContext, aiInteraction, startInteraction } from '../src/index.ts';
+import { normaliseUsage, rudderstackMiddleware } from '../src/vercel-ai-sdk/index.ts';
+import { checkedClient, setup } from './helpers.ts';
+
+const PRICES = {
+  'gpt-4o-mini': { inputPerMtok: 0.15, outputPerMtok: 0.6 },
+  'mock-model': { inputPerMtok: 1, outputPerMtok: 2 },
+};
+
+let llm: MockLlmServer;
+beforeAll(async () => {
+  llm = await startMockLlmServer();
+});
+afterAll(() => llm.close());
+
+const lookupOrder = tool({
+  description: 'Look up an order',
+  inputSchema: jsonSchema<{ orderId: string }>({
+    type: 'object',
+    properties: { orderId: { type: 'string' } },
+    required: ['orderId'],
+  }),
+  execute: async ({ orderId }) => ({ orderId, status: 'shipped', refundable: true }),
+});
+
+const openai = () => createOpenAI({ apiKey: 'test', baseURL: llm.openaiBaseUrl });
+const anthropic = () => createAnthropic({ apiKey: 'test', baseURL: `${llm.anthropicBaseUrl}/v1` });
+const tracked = (model: LanguageModel, options?: Parameters<typeof rudderstackMiddleware>[0]) =>
+  wrapLanguageModel({ model: model as never, middleware: rudderstackMiddleware(options) });
+
+const usage = (input: number, output: number, cacheRead = 0) => ({
+  inputTokens: { total: input, noCache: input - cacheRead, cacheRead, cacheWrite: 0 },
+  outputTokens: { total: output, text: output, reasoning: 0 },
+});
+const stop = { unified: 'stop' as const, raw: 'stop' };
+
+describe('with real providers against the mock server', () => {
+  it('reports every step of a generateText tool loop in one event (OpenAI Responses)', async () => {
+    const analytics = setup({ prices: PRICES });
+    const model = tracked(openai()('gpt-4o-mini'));
+    const result = await aiInteraction(
+      { userId: 'user_42', conversationId: 'conv_1', feature: 'support_bot' },
+      () =>
+        generateText({
+          model,
+          prompt: 'Where is order 1234?',
+          tools: { lookupOrder },
+          stopWhen: stepCountIs(3),
+        }),
+    );
+    expect(result.text).toContain('shipped');
+    const p = analytics.response();
+    expect(p).toMatchObject({
+      llm_call_count: 2,
+      tool_call_count: 1,
+      primary_provider: 'openai',
+      primary_model: 'gpt-4o-mini-mock-2026',
+      finish_reason: 'stop',
+    });
+    expect(p.total_cost_usd).toBeGreaterThan(0);
+    expect(analytics.integrations()).toEqual(['vercel-ai-sdk', 'vercel-ai-sdk']);
+  });
+
+  it('keeps a streamed UI response open until it is read (OpenAI chat)', async () => {
+    const analytics = setup();
+    const model = tracked(openai().chat('gpt-4o-mini'));
+    const response = await aiInteraction(
+      { userId: 'u', conversationId: 'chat_1', intent: 'order_status' },
+      (interaction) => {
+        const result = streamText({
+          model,
+          prompt: 'Where is order 1234?',
+          tools: { lookupOrder },
+          stopWhen: stepCountIs(3),
+        });
+        return createUIMessageStreamResponse({
+          headers: { 'x-interaction-id': interaction.id },
+          stream: toUIMessageStream({ stream: result.stream }),
+        });
+      },
+    );
+    expect(analytics.named('ai_response_received')).toHaveLength(0);
+    await response.text();
+    const p = analytics.response();
+    expect(p).toMatchObject({
+      interaction_id: response.headers.get('x-interaction-id'),
+      llm_call_count: 2,
+      tool_call_count: 1,
+      intent: 'order_status',
+    });
+    expect(p.time_to_first_token_ms).toBeGreaterThanOrEqual(0);
+  });
+
+  it('records cache tokens from Anthropic and an extra classifier call with its agent name', async () => {
+    const analytics = setup();
+    const classifier = tracked(anthropic()('claude-haiku-4-5'), { agentName: 'planner' });
+    const writer = tracked(anthropic()('claude-sonnet-4-5-cache'), { agentName: 'writer' });
+    await aiInteraction({ userId: 'u' }, async () => {
+      await generateText({
+        model: classifier,
+        prompt: 'Classify into one of: refund_request, other. Message: refund please',
+      });
+      const result = streamText({ model: writer, prompt: 'hi' });
+      await result.consumeStream();
+    });
+    const p = analytics.response();
+    const breakdown = p.usage_breakdown as Array<Record<string, unknown>>;
+    expect(breakdown.map((e) => e.agent_name)).toEqual(['planner', 'writer']);
+    expect(p.total_cached_input_tokens).toBe(1000);
+    expect(p.primary_provider).toBe('anthropic');
+  });
+
+  it('records a provider rate limit and rethrows', async () => {
+    const analytics = setup();
+    const model = tracked(openai().chat('gpt-rate-limit'));
+    await expect(
+      aiInteraction({ userId: 'u' }, () => generateText({ model, prompt: 'x', maxRetries: 0 })),
+    ).rejects.toThrow();
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'rate_limit',
+    });
+  });
+
+  it('emits a system event for a call outside any interaction, to the adapter client', async () => {
+    setup({ global: false });
+    const analytics = checkedClient();
+    await generateText({
+      model: tracked(openai().chat('gpt-4o-mini'), { analytics }),
+      prompt: 'hi',
+    });
+    expect(analytics.response().trigger).toBe('system');
+  });
+});
+
+describe('with mock language models', () => {
+  it('closes in onFinish when the interaction is managed by hand', async () => {
+    const analytics = setup();
+    const mock = new MockLanguageModelV4({
+      doStream: async () => ({
+        stream: convertArrayToReadableStream([
+          { type: 'stream-start', warnings: [] },
+          { type: 'response-metadata', id: 'rs1', modelId: 'mock-model-2026' },
+          { type: 'text-start', id: 't1' },
+          { type: 'text-delta', id: 't1', delta: 'Hello' },
+          { type: 'text-end', id: 't1' },
+          { type: 'finish', finishReason: stop, usage: usage(25, 2) },
+        ]),
+      }),
+    });
+    const interaction = startInteraction({ userId: 'u', conversationId: 'c' });
+    let finished!: () => void;
+    const done = new Promise<void>((r) => (finished = r));
+    const result = interaction.run(() =>
+      streamText({
+        model: tracked(mock, { agentName: 'chat' }),
+        prompt: 'hi',
+        onFinish: () => {
+          interaction.end();
+          finished();
+        },
+      }),
+    );
+    for await (const _ of result.textStream);
+    await done;
+    const p = analytics.response();
+    expect(p.total_input_tokens).toBe(25);
+    expect((p.usage_breakdown as Array<Record<string, unknown>>)[0]!.agent_name).toBe('chat');
+  });
+
+  it('leaves a provider without usage unpriced instead of $0', async () => {
+    const analytics = setup({ prices: PRICES });
+    const none = {
+      inputTokens: {
+        total: undefined,
+        noCache: undefined,
+        cacheRead: undefined,
+        cacheWrite: undefined,
+      },
+      outputTokens: { total: undefined, text: undefined, reasoning: undefined },
+    };
+    const mock = new MockLanguageModelV4({
+      modelId: 'mock-model',
+      doGenerate: {
+        content: [{ type: 'text', text: 'ok' }],
+        finishReason: stop,
+        usage: none,
+        warnings: [],
+      },
+    });
+    await aiInteraction({ userId: 'u' }, () => generateText({ model: tracked(mock), prompt: 'x' }));
+    expect(analytics.response().total_cost_usd).toBeUndefined();
+  });
+
+  it('records a stream that fails to start', async () => {
+    const analytics = setup();
+    const mock = new MockLanguageModelV4({
+      doStream: async () => {
+        throw new APICallError({
+          message: 'slow down',
+          url: 'x',
+          requestBodyValues: {},
+          statusCode: 429,
+          isRetryable: false,
+        });
+      },
+    });
+    await aiInteraction({ userId: 'u' }, async (interaction) => {
+      const result = streamText({
+        model: tracked(mock),
+        prompt: 'x',
+        maxRetries: 0,
+        onError: () => {},
+      });
+      for await (const _ of interaction.bind(result.textStream));
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'rate_limit',
+    });
+  });
+
+  it('records an error part in the stream', async () => {
+    const analytics = setup();
+    const mock = new MockLanguageModelV4({
+      doStream: async () => ({
+        stream: convertArrayToReadableStream([
+          { type: 'stream-start', warnings: [] },
+          {
+            type: 'error',
+            error: new APICallError({
+              message: 'bad',
+              url: 'x',
+              requestBodyValues: {},
+              statusCode: 500,
+            }),
+          },
+        ]),
+      }),
+    });
+    const result = streamText({
+      model: tracked(mock),
+      prompt: 'x',
+      maxRetries: 0,
+      onError: () => {},
+    });
+    await result.consumeStream();
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'api_error',
+      trigger: 'system',
+    });
+  });
+
+  it('counts the in-flight call, unpriced, when the client disconnects mid-answer', async () => {
+    const analytics = setup({ prices: PRICES });
+    const mock = new MockLanguageModelV4({
+      modelId: 'mock-model',
+      doStream: async () => ({
+        stream: new ReadableStream({
+          start(c) {
+            c.enqueue({ type: 'stream-start', warnings: [] });
+            c.enqueue({ type: 'response-metadata', id: 'slow', modelId: 'mock-model-2026' });
+            c.enqueue({ type: 'text-start', id: 't' });
+            c.enqueue({ type: 'text-delta', id: 't', delta: 'Partial' });
+            // never finishes: the reader goes away first
+          },
+        }),
+      }),
+    });
+    const response = await aiContext({ userId: 'u' }, () =>
+      aiInteraction({}, () =>
+        createTextStreamResponse({
+          stream: toTextStream({
+            stream: streamText({ model: tracked(mock), prompt: 'x' }).stream,
+          }),
+        }),
+      ),
+    );
+    const reader = response.body!.getReader();
+    await reader.read();
+    await reader.cancel();
+    const p = analytics.response();
+    expect(p).toMatchObject({ response_status: 'cancelled', llm_call_count: 1 });
+    expect(p.total_cost_usd).toBeUndefined();
+  });
+});
+
+describe('normaliseUsage', () => {
+  it('accepts v7 nested and flat shapes; all-undefined usage is unknown', () => {
+    expect(normaliseUsage(usage(100, 10, 40))).toEqual({
+      inputTokens: 100,
+      outputTokens: 10,
+      cachedInputTokens: 40,
+      cacheWriteTokens: 0,
+    });
+    expect(normaliseUsage({ inputTokens: 100, outputTokens: 10, cachedInputTokens: 40 })).toEqual({
+      inputTokens: 100,
+      outputTokens: 10,
+      cachedInputTokens: 40,
+      cacheWriteTokens: 0,
+    });
+    expect(
+      normaliseUsage({
+        inputTokens: { noCache: 200, cacheRead: 300, cacheWrite: 500 },
+        outputTokens: { total: 1 },
+      }),
+    ).toEqual({
+      inputTokens: 1000,
+      outputTokens: 1,
+      cachedInputTokens: 300,
+      cacheWriteTokens: 500,
+    });
+    expect(
+      normaliseUsage({ inputTokens: { total: undefined }, outputTokens: { total: undefined } }),
+    ).toBeUndefined();
+    expect(normaliseUsage({})).toBeUndefined();
+    expect(normaliseUsage(undefined)).toBeUndefined();
+  });
+});
