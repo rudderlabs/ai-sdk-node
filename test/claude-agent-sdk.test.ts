@@ -1,0 +1,267 @@
+// Runs the real Claude Agent SDK, which runs the real Claude Code binary, against the
+// local mock Anthropic API. Nothing in the SDK is stubbed.
+import { mkdtempSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import {
+  createSdkMcpServer,
+  tool,
+  type Options,
+  type SDKResultMessage,
+  type SDKUserMessage,
+} from '@anthropic-ai/claude-agent-sdk';
+import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { z } from 'zod';
+import { aiContext, aiInteraction } from '../src/index.ts';
+import { recordClaudeResult, trackedQuery } from '../src/claude-agent-sdk/index.ts';
+import { checkedClient, setup } from './helpers.ts';
+
+let llm: MockLlmServer;
+let configDir: string;
+beforeAll(async () => {
+  llm = await startMockLlmServer();
+  configDir = mkdtempSync(join(tmpdir(), 'rudderstack-ai-claude-'));
+});
+afterAll(() => llm.close());
+
+const support = createSdkMcpServer({
+  name: 'support',
+  tools: [
+    tool('lookup_order', 'Look up an order', { orderId: z.string() }, async ({ orderId }) => ({
+      content: [{ type: 'text', text: JSON.stringify({ orderId, status: 'shipped' }) }],
+    })),
+  ],
+});
+
+const options = (extra: Partial<Options> = {}): Options => ({
+  model: 'claude-sonnet-4-5',
+  maxTurns: 4,
+  settingSources: [],
+  persistSession: false,
+  mcpServers: { support },
+  allowedTools: ['mcp__support__lookup_order'],
+  env: {
+    ...process.env,
+    ANTHROPIC_BASE_URL: llm.anthropicBaseUrl,
+    ANTHROPIC_API_KEY: 'test',
+    CLAUDE_CONFIG_DIR: configDir,
+    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+  },
+  ...extra,
+});
+
+describe('trackedQuery', () => {
+  it('maps the SDK result to one response event with SDK-reported cost', async () => {
+    const analytics = setup();
+    const types: string[] = [];
+    await aiContext({ userId: 'user_42', conversationId: 'conv_5' }, async () => {
+      for await (const m of trackedQuery(
+        { prompt: 'Where is order 1234?', options: options() },
+        { feature: 'support_agent' },
+      ))
+        types.push(m.type);
+    });
+    expect(types.at(-1)).toBe('result');
+    const prompt = analytics.one('ai_user_prompt_created');
+    const p = analytics.response();
+    expect(prompt.properties.interaction_id).toBe(p.interaction_id);
+    expect(p).toMatchObject({
+      conversation_id: 'conv_5',
+      feature: 'support_agent',
+      response_status: 'success',
+      primary_model: 'claude-sonnet-4-5',
+      primary_provider: 'anthropic',
+      tool_call_count: 1,
+      llm_call_count: 2,
+      finish_reason: 'end_turn',
+    });
+    expect(p.total_cost_usd).toBeGreaterThan(0);
+    expect(analytics.integrations()).toEqual(['claude-agent-sdk', 'claude-agent-sdk']);
+  });
+
+  it('reports into the enclosing aiInteraction with the adapter client and keeps trace_id', async () => {
+    setup({ global: false });
+    const analytics = checkedClient();
+    await aiInteraction(
+      {
+        userId: 'u',
+        conversationId: 'req_1',
+        traceId: 'lf_trace_1',
+        captureContent: true,
+        promptText: 'hi',
+      },
+      async () => {
+        for await (const _ of trackedQuery({ prompt: 'hi', options: options() }, { analytics }));
+      },
+    );
+    expect(analytics.names()).toEqual(['ai_user_prompt_created', 'ai_response_received']);
+    expect(analytics.response()).toMatchObject({
+      trace_id: 'lf_trace_1',
+      response_status: 'success',
+    });
+  });
+
+  it('captures the answer text only with content capture on', async () => {
+    const analytics = setup({ captureContent: true });
+    for await (const _ of trackedQuery({ prompt: 'hello', options: options() }, { userId: 'u' }));
+    expect(analytics.one('ai_user_prompt_created').properties.prompt_text).toBe('hello');
+    expect(analytics.response().response_text).toContain('How can I help');
+  });
+
+  it('emits one interaction per turn of a streaming-input session, with per-turn usage', async () => {
+    const analytics = setup();
+    const turns = ['first question', 'second question'];
+    let release!: () => void;
+    async function* prompts(): AsyncGenerator<SDKUserMessage> {
+      for (const [i, text] of turns.entries()) {
+        if (i > 0) await new Promise<void>((r) => (release = r));
+        yield {
+          type: 'user',
+          message: { role: 'user', content: text },
+          parent_tool_use_id: null,
+        };
+      }
+    }
+    const q = trackedQuery(
+      { prompt: prompts(), options: options() },
+      { userId: 'u', conversationId: 'c' },
+    );
+    let results = 0;
+    for await (const m of q) {
+      if (m.type === 'result') {
+        results += 1;
+        if (results === turns.length) break;
+        release();
+      }
+    }
+    const responses = analytics.named('ai_response_received').map((e) => e.properties);
+    expect(responses).toHaveLength(2);
+    expect(new Set(responses.map((r) => r.interaction_id)).size).toBe(2);
+    expect(analytics.named('ai_user_prompt_created')).toHaveLength(2);
+    // the second turn reports its own tokens, not the session's running total
+    expect(responses[1]!.llm_call_count).toBe(1);
+    expect(Number(responses[1]!.total_input_tokens)).toBeLessThan(
+      Number(responses[0]!.total_input_tokens) * 3,
+    );
+    expect(responses[1]!.total_cost_usd).toBeGreaterThan(0);
+  });
+
+  it('marks a run stopped early as cancelled and keeps the Query control methods', async () => {
+    const analytics = setup();
+    const q = trackedQuery({ prompt: 'hi', options: options() }, { userId: 'u' });
+    expect(typeof q.interrupt).toBe('function');
+    for await (const _ of q) break;
+    expect(analytics.response().response_status).toBe('cancelled');
+  });
+
+  it('records an API failure as an error and rethrows the SDK error', async () => {
+    const analytics = setup();
+    await expect(async () => {
+      for await (const _ of trackedQuery(
+        { prompt: 'hi', options: options({ model: 'claude-bad-request' }) },
+        { userId: 'u' },
+      ));
+    }).rejects.toThrow(/400/);
+    expect(analytics.response().response_status).toBe('error');
+  });
+});
+
+const result = (overrides: Partial<SDKResultMessage> = {}): SDKResultMessage =>
+  ({
+    type: 'result',
+    subtype: 'success',
+    is_error: false,
+    num_turns: 4,
+    duration_ms: 9000,
+    duration_api_ms: 8000,
+    total_cost_usd: 0.2415,
+    stop_reason: 'end_turn',
+    result: 'Refund issued.',
+    usage: {
+      input_tokens: 50,
+      output_tokens: 900,
+      cache_read_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+    },
+    modelUsage: {
+      'claude-opus-4-1': {
+        inputTokens: 2000,
+        outputTokens: 800,
+        cacheReadInputTokens: 10000,
+        cacheCreationInputTokens: 1000,
+        costUSD: 0.2385,
+        provider: 'firstParty',
+        webSearchRequests: 0,
+        contextWindow: 200000,
+        maxOutputTokens: 32000,
+      },
+      'claude-haiku-4-5': {
+        inputTokens: 1500,
+        outputTokens: 100,
+        cacheReadInputTokens: 0,
+        cacheCreationInputTokens: 0,
+        costUSD: 0.003,
+        provider: 'bedrock',
+        webSearchRequests: 0,
+        contextWindow: 200000,
+        maxOutputTokens: 32000,
+      },
+    },
+    permission_denials: [],
+    uuid: '00000000-0000-0000-0000-000000000000',
+    session_id: 's',
+    ...overrides,
+  }) as SDKResultMessage;
+
+describe('recordClaudeResult', () => {
+  it('maps a result standalone: normalised tokens, SDK cost, top-cost primary model', () => {
+    const analytics = setup();
+    const props = recordClaudeResult(result(), { userId: 'u' });
+    expect(props).toMatchObject({
+      response_status: 'success',
+      primary_model: 'claude-opus-4-1',
+      primary_provider: 'anthropic',
+      total_input_tokens: 13000 + 1500,
+      total_cached_input_tokens: 10000,
+      total_cost_usd: 0.2415,
+      finish_reason: 'end_turn',
+    });
+    const breakdown = props!.usage_breakdown as Array<Record<string, unknown>>;
+    expect(breakdown.find((e) => e.model === 'claude-haiku-4-5')!.provider).toBe('aws.bedrock');
+    expect(analytics.names()).toEqual(['ai_response_received']);
+  });
+
+  it('maps error subtypes and API errors', () => {
+    const analytics = setup();
+    recordClaudeResult(result({ subtype: 'error_max_turns', is_error: true } as never), {
+      userId: 'u',
+    });
+    recordClaudeResult(result({ is_error: true, api_error_status: 429 }), { userId: 'u' });
+    const [maxTurns, rateLimited] = analytics
+      .named('ai_response_received')
+      .map((e) => e.properties);
+    expect(maxTurns).toMatchObject({ response_status: 'error', error_type: 'max_turns' });
+    expect(rateLimited).toMatchObject({ response_status: 'error', error_type: 'rate_limit' });
+  });
+
+  it('falls back to main-loop usage when there is no per-model data', () => {
+    const analytics = setup();
+    recordClaudeResult(result({ modelUsage: {} }), { userId: 'u' });
+    expect(analytics.response()).toMatchObject({
+      total_input_tokens: 50,
+      total_output_tokens: 900,
+      total_cost_usd: 0.2415,
+      llm_call_count: 4,
+    });
+  });
+
+  it('records into the active interaction without ending it when end is false', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (interaction) => {
+      expect(recordClaudeResult(result(), { end: false })).toBeUndefined();
+      expect(interaction.ended).toBe(false);
+    });
+    expect(analytics.response().total_cost_usd).toBe(0.2415);
+  });
+});

@@ -1,0 +1,346 @@
+/**
+ * Claude Agent SDK integration: `@rudderstack/ai/claude-agent-sdk`.
+ *
+ * The SDK already aggregates usage: every `result` message carries per-model
+ * `modelUsage` (covering subagents) with the SDK's own cost estimate. This adapter
+ * maps those aggregates instead of intercepting individual model calls.
+ *
+ * @packageDocumentation
+ */
+import { query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
+import type {
+  Options,
+  Query,
+  SDKMessage,
+  SDKResultMessage,
+  SDKUserMessage,
+} from '@anthropic-ai/claude-agent-sdk';
+import { currentInteraction } from '../core/context.js';
+import { safe } from '../core/debug.js';
+import { errorTypeForError, statusForError } from '../core/errors.js';
+import {
+  startInteraction,
+  type Interaction,
+  type StartInteractionOptions,
+} from '../core/interaction.js';
+import type { AnalyticsClient, ResponseStatus } from '../core/types.js';
+
+/** Tracking options for {@link trackedQuery} and {@link recordClaudeResult}. */
+export interface ClaudeTrackingOptions extends Omit<
+  StartInteractionOptions,
+  'analytics' | 'adapterAnalytics' | 'emitPrompt'
+> {
+  /** RudderStack client used when no interaction or context names one. */
+  analytics?: AnalyticsClient | undefined;
+  /** Report into this interaction instead of the active one. */
+  interaction?: Interaction | undefined;
+}
+
+// ModelUsage.provider -> OpenTelemetry gen_ai.provider.name
+const PROVIDERS: Record<string, string> = {
+  firstParty: 'anthropic',
+  bedrock: 'aws.bedrock',
+  anthropicAws: 'aws.bedrock',
+  vertex: 'gcp.vertex_ai',
+  anthropicGoogleCloud: 'gcp.vertex_ai',
+  foundry: 'azure.ai.foundry',
+};
+const INTEGRATION = 'claude-agent-sdk' as const;
+const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+
+interface UsageTotals {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  cost: number;
+  provider: string | undefined;
+}
+
+function statusOf(result: SDKResultMessage): {
+  status: ResponseStatus;
+  errorType?: string;
+} {
+  if (result.subtype === 'success') {
+    if (!result.is_error) return { status: 'success' };
+    const errorType = result.api_error_status
+      ? errorTypeForError({ status: result.api_error_status })
+      : 'api_error';
+    return {
+      status: statusForError({ status: result.api_error_status }),
+      errorType,
+    };
+  }
+  const errorType = String(result.subtype ?? 'error').replace(/^error_/, '') || 'api_error';
+  return {
+    status: errorType.includes('timeout') ? 'timeout' : 'error',
+    errorType,
+  };
+}
+
+/**
+ * Turns SDK results into calls. `modelUsage` and `total_cost_usd` are cumulative over
+ * a session, so each result is recorded as the difference from the previous one.
+ */
+class ResultRecorder {
+  #previous = new Map<string, UsageTotals>();
+  #previousCost = 0;
+  #callsByModel = new Map<string, number>();
+  #seenMessages = new Set<string>();
+  #seenTools = new Set<string>();
+  #mainModel: string | undefined;
+
+  /** Observes a streamed message; returns true for a result message. */
+  observe(interaction: Interaction, message: SDKMessage): boolean {
+    if (message.type === 'assistant') {
+      const m = message.message;
+      // one API response can arrive as several assistant messages
+      if (m.id && !this.#seenMessages.has(m.id)) {
+        this.#seenMessages.add(m.id);
+        this.#callsByModel.set(m.model, (this.#callsByModel.get(m.model) ?? 0) + 1);
+      }
+      if (!message.parent_tool_use_id) this.#mainModel = m.model ?? this.#mainModel;
+      for (const block of m.content ?? []) {
+        if (
+          block.type === 'tool_use' ||
+          block.type === 'server_tool_use' ||
+          block.type === 'mcp_tool_use'
+        ) {
+          if (!this.#seenTools.has(block.id)) {
+            this.#seenTools.add(block.id);
+            interaction.recordToolCall();
+          }
+        } else if (block.type === 'text' && block.text) interaction.markFirstToken();
+      }
+    } else if (message.type === 'stream_event' && message.event.type === 'content_block_delta') {
+      interaction.markFirstToken();
+    }
+    return message.type === 'result';
+  }
+
+  /** Records a result into `interaction`. */
+  record(interaction: Interaction, result: SDKResultMessage): void {
+    const models = Object.entries(result.modelUsage ?? {});
+    let costCovered = false;
+    for (const [model, u] of models) {
+      const now: UsageTotals = {
+        input: num(u.inputTokens),
+        output: num(u.outputTokens),
+        cacheRead: num(u.cacheReadInputTokens),
+        cacheWrite: num(u.cacheCreationInputTokens),
+        cost: num(u.costUSD),
+        provider: u.provider,
+      };
+      const before = this.#previous.get(model);
+      this.#previous.set(model, now);
+      // A counter that went down means the session was reset (e.g. /clear): start over.
+      const reset =
+        !before || now.input < before.input || now.output < before.output || now.cost < before.cost;
+      const d = reset
+        ? now
+        : {
+            ...now,
+            input: now.input - before.input,
+            output: now.output - before.output,
+            cacheRead: Math.max(now.cacheRead - before.cacheRead, 0),
+            cacheWrite: Math.max(now.cacheWrite - before.cacheWrite, 0),
+            cost: now.cost - before.cost,
+          };
+      if (!d.input && !d.output && !d.cacheRead && !d.cacheWrite && !d.cost) continue;
+      costCovered = true;
+      interaction.recordCall({
+        integration: INTEGRATION,
+        provider: providerOf(d.provider),
+        model,
+        // SDK inputTokens excludes cache reads and writes: normalise to spec v0.2
+        inputTokens: d.input + d.cacheRead + d.cacheWrite,
+        outputTokens: d.output,
+        cachedInputTokens: d.cacheRead,
+        cacheWriteTokens: d.cacheWrite,
+        // SDK-reported cost wins over registered prices
+        costUsd: Math.round(d.cost * 1e8) / 1e8,
+        callCount: this.#callsByModel.get(model) ?? 1,
+      });
+    }
+    const totalCost = num(result.total_cost_usd);
+    if (!costCovered && models.length === 0) {
+      // No per-model data (older or crashed runs): fall back to the main-loop usage.
+      const u = (result.usage ?? {}) as Record<string, unknown>;
+      const read = num(u.cache_read_input_tokens);
+      const write = num(u.cache_creation_input_tokens);
+      interaction.recordCall({
+        integration: INTEGRATION,
+        provider: 'anthropic',
+        model: this.#mainModel,
+        inputTokens: num(u.input_tokens) + read + write,
+        outputTokens: num(u.output_tokens),
+        cachedInputTokens: read,
+        cacheWriteTokens: write,
+        costUsd: Math.max(totalCost - this.#previousCost, 0),
+        callCount: Math.max(num(result.num_turns), 1),
+        usageKnown: Object.keys(u).length > 0,
+      });
+    }
+    this.#previousCost = totalCost;
+
+    const primary = this.#mainModel ?? topModel(result);
+    if (primary) {
+      interaction.setPrimaryModel(primary, providerOf(result.modelUsage?.[primary]?.provider));
+    }
+    this.#callsByModel.clear();
+    this.#mainModel = undefined;
+  }
+}
+
+const providerOf = (p: string | undefined): string => (p ? (PROVIDERS[p] ?? p) : 'anthropic');
+
+function topModel(result: SDKResultMessage): string | undefined {
+  let best: [string, number] | undefined;
+  for (const [model, u] of Object.entries(result.modelUsage ?? {})) {
+    if (!best || num(u.costUSD) > best[1]) best = [model, num(u.costUSD)];
+  }
+  return best?.[0];
+}
+
+function endWithResult(
+  interaction: Interaction,
+  result: SDKResultMessage,
+): Record<string, unknown> | undefined {
+  const { status, errorType } = statusOf(result);
+  return interaction.end({
+    status,
+    errorType,
+    responseText: result.subtype === 'success' && !result.is_error ? result.result : undefined,
+    extraProperties: result.stop_reason ? { finish_reason: result.stop_reason } : undefined,
+  });
+}
+
+/** Options for {@link recordClaudeResult}. */
+export interface RecordClaudeResultOptions extends ClaudeTrackingOptions {
+  /** End the interaction with this result (emits `ai_response_received`). Defaults to `true`. */
+  end?: boolean | undefined;
+}
+
+/**
+ * Maps a `result` message you already have (from your own `query()` loop) into an
+ * interaction: the given one, the active one, or a new one. Returns the
+ * `ai_response_received` properties when it ends the interaction.
+ *
+ * Values are read as the totals of a single-prompt run. For streaming-input
+ * sessions use {@link trackedQuery}, which reports each turn's difference.
+ */
+export function recordClaudeResult(
+  result: SDKResultMessage,
+  options: RecordClaudeResultOptions = {},
+): Record<string, unknown> | undefined {
+  return safe(() => {
+    const { interaction: given, end = true, analytics, ...interactionOptions } = options;
+    let interaction = given ?? currentInteraction();
+    if (!interaction || interaction.ended) {
+      interaction = startInteraction({
+        ...interactionOptions,
+        emitPrompt: false,
+        adapterAnalytics: analytics,
+      });
+    }
+    interaction.useAdapterAnalytics(analytics);
+    new ResultRecorder().record(interaction, result);
+    return end ? endWithResult(interaction, result) : undefined;
+  });
+}
+
+/**
+ * Drop-in for the SDK's `query({ prompt, options })`: yields the same messages, keeps
+ * the `Query` control methods (`interrupt()`, `setPermissionMode()`…) and emits the
+ * spec events.
+ *
+ * Inside `aiInteraction()` it reports into that interaction. Otherwise it owns one
+ * interaction per turn: `ai_user_prompt_created` plus one `ai_response_received` per
+ * `result` message. Cost, tokens and models come from the SDK's result messages.
+ *
+ * @example
+ * ```ts
+ * import { trackedQuery } from '@rudderstack/ai/claude-agent-sdk';
+ *
+ * for await (const message of trackedQuery({ prompt, options }, { analytics, userId, conversationId })) {
+ *   // same messages as query()
+ * }
+ * ```
+ */
+export function trackedQuery(
+  params: { prompt: string | AsyncIterable<SDKUserMessage>; options?: Options },
+  tracking: ClaudeTrackingOptions = {},
+): Query {
+  const messages = sdkQuery(params);
+  const promptText =
+    tracking.promptText ?? (typeof params.prompt === 'string' ? params.prompt : undefined);
+  const tracked = trackMessages(messages, { ...tracking, promptText });
+  // Keep the Query control methods available on the returned object.
+  return new Proxy(tracked, {
+    get(target, prop) {
+      const source: object = prop in target ? target : messages;
+      const value: unknown = Reflect.get(source, prop, source);
+      return typeof value === 'function'
+        ? (value as (...a: unknown[]) => unknown).bind(source)
+        : value;
+    },
+  }) as unknown as Query;
+}
+
+async function* trackMessages(
+  messages: AsyncIterable<SDKMessage>,
+  tracking: ClaudeTrackingOptions,
+): AsyncGenerator<SDKMessage, void, undefined> {
+  const { interaction: given, analytics, ...interactionOptions } = tracking;
+  const outer = given ?? currentInteraction();
+  const owned = !outer || outer.ended;
+  const recorder = new ResultRecorder();
+  let turns = 0;
+  const start = (): Interaction => {
+    turns += 1;
+    // Only the first turn's prompt is known; later turns of a streaming-input session send no text.
+    return startInteraction({
+      ...interactionOptions,
+      promptText: turns === 1 ? interactionOptions.promptText : undefined,
+      adapterAnalytics: analytics,
+    });
+  };
+  let interaction: Interaction | undefined = owned ? start() : outer;
+  if (!owned) outer.useAdapterAnalytics(analytics);
+  let completed = false;
+  try {
+    for await (const message of messages) {
+      safe(() => {
+        // A new turn of a streaming-input session starts with its first reply.
+        if (
+          owned &&
+          !interaction &&
+          (message.type === 'assistant' || message.type === 'stream_event')
+        ) {
+          interaction = start();
+        }
+        if (!interaction) return;
+        if (recorder.observe(interaction, message)) {
+          const result = message as SDKResultMessage;
+          recorder.record(interaction, result);
+          if (owned) {
+            endWithResult(interaction, result);
+            interaction = undefined;
+          }
+        }
+      });
+      yield message;
+    }
+    completed = true;
+  } catch (err) {
+    if (owned)
+      interaction?.end({
+        status: statusForError(err),
+        errorType: errorTypeForError(err),
+      });
+    throw err;
+  } finally {
+    // No result for the current turn: stopped early (cancelled) or the run ended without one.
+    if (owned) interaction?.end(completed ? undefined : { status: 'cancelled' });
+  }
+}
