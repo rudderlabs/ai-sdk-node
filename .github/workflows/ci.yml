@@ -121,8 +121,12 @@ jobs:
       - name: Install ${{ matrix.peers }} supported peer versions
         run: node scripts/install-peers.mjs ${{ matrix.peers }}
 
+      # npm ls would flag the swapped versions as invalid against package.json, so read them directly.
       - name: Show installed peer versions
-        run: npm ls openai @anthropic-ai/sdk ai @langchain/core @anthropic-ai/claude-agent-sdk --depth=0
+        run: |
+          for p in openai @anthropic-ai/sdk ai @langchain/core @anthropic-ai/claude-agent-sdk; do
+            echo "$p $(node -p "require('./node_modules/$p/package.json').version")"
+          done
 
       - name: Run unit tests
         run: npm test
