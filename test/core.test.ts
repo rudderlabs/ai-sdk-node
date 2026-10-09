@@ -185,6 +185,40 @@ describe('interaction totals', () => {
     expect(p.total_cost_usd).toBeUndefined();
   });
 
+  it('scopes response-ID deduplication by provider', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({
+        provider: 'openai',
+        model: 'm',
+        inputTokens: 1,
+        outputTokens: 1,
+        responseId: 'same',
+      });
+      i.recordCall({
+        provider: 'acme',
+        model: 'm',
+        inputTokens: 1,
+        outputTokens: 1,
+        responseId: 'same',
+      });
+      i.recordCall({
+        provider: 'openai',
+        model: 'm',
+        inputTokens: 1,
+        outputTokens: 1,
+        responseId: 'same',
+      });
+    });
+    expect(analytics.response().llm_call_count).toBe(2);
+  });
+
+  it('timestamps every message, including trackAction', () => {
+    const analytics = setup();
+    trackAction({ userId: 'u', conversationId: 'c', interactionId: 'i', actionType: 'shared' });
+    expect(analytics.one('ai_user_action').timestamp).toBeInstanceOf(Date);
+  });
+
   it('counts a repeated provider response ID once', async () => {
     const analytics = setup();
     await aiInteraction({ userId: 'u' }, (i) => {
@@ -501,6 +535,8 @@ describe('errors', () => {
     [{ name: 'APIConnectionError' }, 'connection_error', 'error'],
     [{ status: 429, code: 'insufficient_quota' }, 'rate_limit', 'error'],
     [{ name: 'AI_RetryError', lastError: { statusCode: 429 } }, 'rate_limit', 'error'],
+    [{ status: 408 }, 'timeout', 'timeout'],
+    [{ statusCode: 504 }, 'timeout', 'timeout'],
     [{ status: 500 }, 'api_error', 'error'],
     [undefined, 'api_error', 'error'],
   ])('maps %j to %s', (err, errorType, status) => {

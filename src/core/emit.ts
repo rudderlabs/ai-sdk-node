@@ -45,7 +45,7 @@ export function emit(
     properties,
     context: messageContext(context, integration),
   };
-  if (timestamp) message.timestamp = timestamp;
+  message.timestamp = timestamp ?? new Date();
   if (userId) message.userId = userId;
   if (anonymousId) message.anonymousId = anonymousId;
   if (!userId && !anonymousId) message.anonymousId = SYSTEM_ANONYMOUS_ID;

@@ -239,8 +239,10 @@ export class Interaction {
     this.#settled = true;
     this.integration ??= call.integration;
     if (call.responseId) {
-      if (this.#seen.has(call.responseId)) return false;
-      this.#seen.add(call.responseId);
+      // Response IDs are unique per provider only.
+      const key = JSON.stringify([call.provider ?? '', call.responseId]);
+      if (this.#seen.has(key)) return false;
+      this.#seen.add(key);
     }
     const inputTokens = count(call.inputTokens);
     const outputTokens = count(call.outputTokens);
