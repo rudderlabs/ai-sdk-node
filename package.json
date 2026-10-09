@@ -111,10 +111,11 @@
     "test": "vitest run",
     "test:coverage": "vitest run --coverage",
     "test:examples": "vitest run --config vitest.examples.config.ts",
-    "check:package": "npm run build && publint --strict && attw --pack . --profile node16",
+    "check:package": "npm run build && publint --strict && attw --pack . --profile node16 && node scripts/check-pack.mjs",
     "prepare": "husky",
     "peers:lowest": "node scripts/install-peers.mjs lowest",
-    "peers:latest": "node scripts/install-peers.mjs latest"
+    "peers:latest": "node scripts/install-peers.mjs latest",
+    "check:security": "npm audit --omit=dev --audit-level=high"
   },
   "engines": {
     "node": ">=24"
