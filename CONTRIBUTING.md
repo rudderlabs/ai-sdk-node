@@ -62,5 +62,5 @@ Everything we install ourselves is pinned exactly (`save-exact=true` in `.npmrc`
 ## Commits and pull requests
 
 - [Conventional Commits](https://www.conventionalcommits.org/) are required (checked by commitlint locally and by the PR title check in CI); release-please builds the changelog from them. Use a scope for integration-specific changes, e.g. `fix(anthropic): ...`.
-- Open pull requests against `main` once the first release is out (`develop` until then); they are squash-merged, so the PR title becomes the commit message.
+- Open pull requests against `main`; they are squash-merged, so the PR title becomes the commit message.
 - Add or update tests with every change, and update the README when the public API changes. Public APIs need TSDoc.

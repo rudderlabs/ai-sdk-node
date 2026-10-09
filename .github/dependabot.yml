@@ -2,8 +2,6 @@ version: 2
 updates:
   - package-ecosystem: 'github-actions'
     directory: '/'
-    # Until the first release all work lands on develop; remove target-branch afterwards.
-    target-branch: 'develop'
     schedule:
       interval: 'weekly'
     cooldown:
@@ -27,7 +25,6 @@ updates:
       - '/'
       - '/testkit'
       - '/examples/*'
-    target-branch: 'develop'
     schedule:
       interval: 'weekly'
     cooldown:
