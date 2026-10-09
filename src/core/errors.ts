@@ -1,4 +1,18 @@
+import { state } from './state.js';
 import type { ResponseStatus } from './types.js';
+
+/**
+ * Marks an error as recorded. When a provider wrapper and a framework callback both see
+ * the same failed call, the first records it and the second skips it.
+ */
+export function markRecorded(err: unknown): void {
+  if (err && typeof err === 'object') state.recordedErrors.add(err);
+}
+
+/** Whether another adapter already recorded this error as a failed call. */
+export function wasRecorded(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && state.recordedErrors.has(err));
+}
 
 interface ErrorLike {
   name?: unknown;

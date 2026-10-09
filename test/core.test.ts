@@ -19,6 +19,7 @@ import {
 } from '../src/index.ts';
 import { captureWarnings, checkedClient, FakeAnalytics, setup } from './helpers.ts';
 import packageJson from '../package.json' with { type: 'json' };
+import { markRecorded, wasRecorded } from '../src/core/errors.ts';
 
 const PRICES = {
   'gpt-4o-mini': { inputPerMtok: 0.15, outputPerMtok: 0.6, cachedInputPerMtok: 0.075 },
@@ -217,6 +218,83 @@ describe('interaction totals', () => {
     const analytics = setup();
     trackAction({ userId: 'u', conversationId: 'c', interactionId: 'i', actionType: 'shared' });
     expect(analytics.one('ai_user_action').timestamp).toBeInstanceOf(Date);
+  });
+
+  it('counts a tool call ID once across adapters; calls without IDs always count', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordToolCall(2, ['call_1', 'call_2']);
+      i.recordToolCall(1, ['call_1']);
+      i.recordToolCall(1);
+    });
+    expect(analytics.response().tool_call_count).toBe(3);
+  });
+
+  it('adds a framework agent name to a call a provider wrapper reported first', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({
+        provider: 'openai',
+        model: 'm',
+        inputTokens: 1,
+        outputTokens: 1,
+        responseId: 'r1',
+      });
+      expect(
+        i.recordCall({
+          provider: 'openai',
+          model: 'm',
+          inputTokens: 1,
+          outputTokens: 1,
+          responseId: 'r1',
+          agentName: 'planner',
+        }),
+      ).toBe(false);
+    });
+    const breakdown = analytics.response().usage_breakdown as Array<Record<string, unknown>>;
+    expect(breakdown).toHaveLength(1);
+    expect(breakdown[0]!.agent_name).toBe('planner');
+  });
+
+  it('never prices a cancelled call, even with an explicit cost', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) =>
+      i.recordCall({
+        model: 'm',
+        inputTokens: 5,
+        outputTokens: 1,
+        costUsd: 0.5,
+        errorType: 'cancelled',
+      }),
+    );
+    expect(analytics.response().total_cost_usd).toBeUndefined();
+  });
+
+  it('noteOutcome sets the status unless a later call is recorded', async () => {
+    const a1 = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ model: 'm', inputTokens: 1, outputTokens: 1 });
+      i.noteOutcome('error', 'max_turns');
+    });
+    expect(a1.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'max_turns',
+      llm_call_count: 1,
+    });
+    const a2 = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.noteOutcome('cancelled', 'cancelled');
+      i.recordCall({ model: 'm', inputTokens: 1, outputTokens: 1 });
+    });
+    expect(a2.response().response_status).toBe('success');
+  });
+
+  it('marks a recorded error so a second observer can skip it', () => {
+    const err = new Error('boom');
+    expect(wasRecorded(err)).toBe(false);
+    markRecorded(err);
+    expect(wasRecorded(err)).toBe(true);
+    expect(wasRecorded('not an object')).toBe(false);
   });
 
   it('counts a repeated provider response ID once', async () => {
@@ -780,7 +858,7 @@ describe('trackAction', () => {
     expect(rejections).toEqual([]);
   });
 
-  it('warns about and drops a non-standard action type', async () => {
+  it('warns about a non-standard action type and still sends it', async () => {
     const analytics = new FakeAnalytics();
     setup();
     const warnings = await captureWarnings(() =>
@@ -793,7 +871,7 @@ describe('trackAction', () => {
       }),
     );
     expect(warnings.join()).toMatch(/non-standard action_type liked/);
-    expect(analytics.events).toHaveLength(0);
+    expect(analytics.events).toHaveLength(1);
   });
 
   it('applies the active interaction capture setting to feedback text', async () => {

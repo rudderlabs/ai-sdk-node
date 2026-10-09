@@ -176,7 +176,9 @@ export class Interaction {
   readonly #started = performance.now();
   #firstToken: number | undefined;
   readonly #calls: RecordedCall[] = [];
-  readonly #seen = new Set<string>();
+  readonly #seen = new Map<string, RecordedCall>();
+  readonly #seenToolCalls = new Set<string>();
+  #outcome: { status: ResponseStatus; errorType: string | undefined; calls: number } | undefined;
   #toolCalls = 0;
   #primary: { model: string; provider?: string | undefined; calls: number } | undefined;
   #pending: Pending[] = [];
@@ -267,11 +269,17 @@ export class Interaction {
     }
     this.#settled = true;
     this.integration ??= call.integration;
+    let responseKey: string | undefined;
     if (call.responseId) {
       // Response IDs are unique per provider only.
       const key = JSON.stringify([call.provider ?? '', call.responseId]);
-      if (this.#seen.has(key)) return false;
-      this.#seen.add(key);
+      const earlier = this.#seen.get(key);
+      if (earlier) {
+        // A framework seeing a call its provider wrapper already reported adds its agent name.
+        if (call.agentName && !earlier.agentName) earlier.agentName = call.agentName;
+        return false;
+      }
+      responseKey = key;
     }
     const inputTokens = count(call.inputTokens);
     const outputTokens = count(call.outputTokens);
@@ -282,9 +290,10 @@ export class Interaction {
         ? call.costUsd
         : undefined;
     // failed calls are generally not billed; a cancelled call may be, partially: leave it unpriced
-    if (call.errorType && costUsd === undefined) {
-      if (call.errorType !== 'cancelled') costUsd = 0;
-    } else if (costUsd === undefined && call.usageKnown !== false) {
+    // A cancelled call is never priced; other failed calls cost 0 unless a cost is given.
+    if (call.errorType === 'cancelled') costUsd = undefined;
+    else if (call.errorType && costUsd === undefined) costUsd = 0;
+    else if (costUsd === undefined && call.usageKnown !== false) {
       costUsd = estimateCost(
         call.provider,
         call.model,
@@ -308,6 +317,7 @@ export class Interaction {
       responseId: call.responseId,
     };
     this.#calls.push(recorded);
+    if (responseKey) this.#seen.set(responseKey, recorded);
     if (state.config.emitLlmCalls)
       safe(() => {
         const props = this.#callEvent(recorded);
@@ -318,8 +328,31 @@ export class Interaction {
   }
 
   /** Counts tool calls the model made. */
-  recordToolCall(n = 1): void {
-    this.#toolCalls += count(n);
+  /**
+   * Counts tool calls the model made. With provider tool-call IDs, a call already counted
+   * under the same ID (by a provider wrapper and then a framework callback) is not counted
+   * again; `n` is used when no IDs are given.
+   */
+  recordToolCall(n = 1, toolCallIds?: ReadonlyArray<string | null | undefined>): void {
+    if (!toolCallIds) {
+      this.#toolCalls += count(n);
+      return;
+    }
+    for (const id of toolCallIds) {
+      if (id) {
+        if (this.#seenToolCalls.has(id)) continue;
+        this.#seenToolCalls.add(id);
+      }
+      this.#toolCalls += 1;
+    }
+  }
+
+  /**
+   * For adapters running inside a caller's interaction (e.g. a failed Claude Agent SDK run):
+   * sets the status `end()` reports unless a call is recorded afterwards, so the last step decides.
+   */
+  noteOutcome(status: ResponseStatus, errorType?: string): void {
+    this.#outcome = { status, errorType, calls: this.#calls.length };
   }
 
   /** Marks the first streamed token (for `time_to_first_token_ms`). Later calls are ignored. */
@@ -450,6 +483,10 @@ export class Interaction {
     const last = calls.at(-1);
     // The last call decides: a failed final call fails the answer even after earlier
     // successes (the app caught the error), while a retry that succeeded is a success.
+    if (!status && this.#outcome && this.#outcome.calls === calls.length) {
+      status = this.#outcome.status;
+      errorType ??= this.#outcome.errorType;
+    }
     if (!status) {
       if (last?.errorType) {
         status = statusForErrorType(last.errorType);

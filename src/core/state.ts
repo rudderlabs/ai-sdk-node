@@ -28,6 +28,8 @@ interface State {
   contextStore: AsyncLocalStorage<AiContextValues>;
   interactionStore: AsyncLocalStorage<Interaction>;
   prices: Map<string, Price>;
+  /** Errors already recorded as a failed call, so a second observer of the same call skips them. */
+  recordedErrors: WeakSet<object>;
 }
 
 // Shared through globalThis so an app that loads both the ESM and the CJS build
@@ -40,4 +42,5 @@ export const state: State = (holder[KEY] ??= {
   contextStore: new AsyncLocalStorage<AiContextValues>(),
   interactionStore: new AsyncLocalStorage<Interaction>(),
   prices: new Map<string, Price>(),
+  recordedErrors: new WeakSet<object>(),
 });
