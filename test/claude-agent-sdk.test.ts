@@ -223,6 +223,17 @@ describe('trackedQuery', () => {
     expect(breakdown.some((e) => e.model === 'claude-haiku-4-5')).toBe(false);
   });
 
+  it('records a cancelled call on the enclosing interaction when the caller stops early', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, async () => {
+      for await (const _ of trackedQuery({ prompt: 'hi', options: options() })) break;
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'cancelled',
+      error_type: 'cancelled',
+    });
+  });
+
   it('marks a run stopped early as cancelled and keeps the Query control methods', async () => {
     const analytics = setup();
     const q = trackedQuery({ prompt: 'hi', options: options() }, { userId: 'u' });
@@ -368,6 +379,48 @@ describe('recordClaudeResult', () => {
       response_status: 'error',
       error_type: 'max_turns',
       primary_model: 'claude-opus-4-1',
+    });
+  });
+
+  it('fails the enclosing interaction for an error result with unchanged cumulative usage', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({
+        provider: 'anthropic',
+        model: 'claude-opus-4-1',
+        inputTokens: 1,
+        outputTokens: 1,
+      });
+      recordClaudeResult(
+        result({
+          subtype: 'error_during_execution',
+          is_error: true,
+          modelUsage: {
+            'claude-opus-4-1': {
+              inputTokens: 0,
+              outputTokens: 0,
+              cacheReadInputTokens: 0,
+              cacheCreationInputTokens: 0,
+              costUSD: 0,
+              webSearchRequests: 0,
+              contextWindow: 0,
+              maxOutputTokens: 0,
+            },
+          },
+        } as never),
+        { end: false },
+      );
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'during_execution',
+    });
+  });
+
+  it('reports the result stop reason as the finish reason', () => {
+    setup();
+    expect(recordClaudeResult(result(), { userId: 'u' })).toMatchObject({
+      finish_reason: 'end_turn',
     });
   });
 
