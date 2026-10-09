@@ -27,8 +27,8 @@ configure({ captureContent: true });
 // Identity: your user ID plus the anonymousId your browser SDK sent with the request
 // (rudderanalytics.getAnonymousId()), so AI events join the same user journey.
 // The value below is a placeholder.
-const userId = 'user_123';
-const anonymousId = '00000000-0000-4000-8000-000000000000';
+const userId = 'user_42';
+const anonymousId = '3f2b8c1e-7a4d-4e9b-b6c5-0d1e2f3a4b5c';
 
 const support = createSdkMcpServer({
   name: 'support',
@@ -52,11 +52,12 @@ try {
       prompt: 'Where is my order 1234?',
       options: {
         model: process.env.ANTHROPIC_MODEL ?? 'claude-haiku-4-5',
-        systemPrompt: 'You are a support assistant. Use the lookup_order tool for order questions.',
+        systemPrompt: 'You are a concise support agent. Use lookup_order for order questions.',
         mcpServers: { support },
+        tools: [], // no built-in Claude Code tools, only ours: keeps the prompt small and cheap
         allowedTools: ['mcp__support__lookup_order'],
         maxTurns: 4,
-        settingSources: [],
+        settingSources: [], // ignore local Claude Code settings
         persistSession: false,
       },
     },
