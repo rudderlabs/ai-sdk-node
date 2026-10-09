@@ -114,7 +114,7 @@ function chatInterceptor(provider: string, analytics: AnalyticsClient | undefine
       const response = raw as ChatResponse;
       const usage = response.usage;
       const choice = response.choices?.[0];
-      interaction.recordCall({
+      const recorded = interaction.recordCall({
         integration: INTEGRATION,
         provider,
         model: response.model ?? requestedModel,
@@ -130,7 +130,8 @@ function chatInterceptor(provider: string, analytics: AnalyticsClient | undefine
         (n, c) => n + (c.message?.tool_calls?.length ?? 0),
         0,
       );
-      if (toolCalls) interaction.recordToolCall(toolCalls);
+      // a repeated response (same ID) must not add its tool calls again
+      if (recorded && toolCalls) interaction.recordToolCall(toolCalls);
     },
     // Ask for usage in the final chunk, without mutating the caller's params.
     prepareStream(params) {
@@ -159,7 +160,7 @@ function recordResponse(
   const usage = response.usage;
   const failed = response.status === 'failed';
   const toolCalls = (response.output ?? []).filter((o) => isToolCall(o.type)).length;
-  interaction.recordCall({
+  const recorded = interaction.recordCall({
     integration: INTEGRATION,
     provider,
     model: response.model ?? requestedModel,
@@ -175,7 +176,8 @@ function recordResponse(
     errorType: failed ? 'api_error' : undefined,
     usageKnown: usageKnown && usage != null,
   });
-  if (toolCalls) interaction.recordToolCall(toolCalls);
+  // a repeated response (same ID) must not add its tool calls again
+  if (recorded && toolCalls) interaction.recordToolCall(toolCalls);
 }
 
 function responsesInterceptor(provider: string, analytics: AnalyticsClient | undefined) {

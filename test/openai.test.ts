@@ -205,6 +205,21 @@ describe('chat.completions.create', () => {
     expect(analytics.response().llm_call_count).toBe(1);
   });
 
+  it('counts tool calls once when an APIPromise is consumed twice', async () => {
+    const analytics = setup();
+    const openai = client();
+    await aiInteraction({ userId: 'u' }, async () => {
+      const pending = openai.chat.completions.create({
+        model: 'gpt-4o-mini',
+        messages: ask('order 1234'),
+        tools: [LOOKUP_TOOL],
+      });
+      await pending.withResponse();
+      await pending;
+    });
+    expect(analytics.response()).toMatchObject({ llm_call_count: 1, tool_call_count: 1 });
+  });
+
   it('wraps toReadableStream() so the call is still tracked', async () => {
     const analytics = setup();
     const openai = client();

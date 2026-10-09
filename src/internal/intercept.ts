@@ -298,7 +298,7 @@ export class BaseStreamObserver implements StreamObserver {
       end = 'cancelled';
     }
     const cancelled = end === 'cancelled';
-    this.interaction.recordCall({
+    const recorded = this.interaction.recordCall({
       integration: this.integration,
       provider: this.provider,
       model: this.model,
@@ -313,7 +313,7 @@ export class BaseStreamObserver implements StreamObserver {
       errorType: cancelled ? 'cancelled' : undefined,
       usageKnown: !cancelled && (this.inputTokens !== undefined || this.outputTokens !== undefined),
     });
-    if (this.toolCalls) this.interaction.recordToolCall(this.toolCalls);
+    if (recorded && this.toolCalls) this.interaction.recordToolCall(this.toolCalls);
     if (this.ephemeral) this.interaction.end();
   }
 }

@@ -106,7 +106,7 @@ function recordMessage(
 ): void {
   const usage = message.usage;
   const { total, read, write } = normalise(usage);
-  interaction.recordCall({
+  const recorded = interaction.recordCall({
     integration: INTEGRATION,
     provider,
     model: message.model ?? requestedModel,
@@ -119,7 +119,7 @@ function recordMessage(
     usageKnown: usage != null,
   });
   const toolUses = (message.content ?? []).filter((b) => b.type && TOOL_BLOCKS.has(b.type)).length;
-  if (toolUses) interaction.recordToolCall(toolUses);
+  if (recorded && toolUses) interaction.recordToolCall(toolUses);
 }
 
 function messagesInterceptor(provider: string, analytics: AnalyticsClient | undefined) {

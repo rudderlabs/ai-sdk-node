@@ -130,7 +130,7 @@ export function rudderstackMiddleware(
     },
   ): void => {
     const u = normaliseUsage(r.usage);
-    interaction.recordCall({
+    const recorded = interaction.recordCall({
       integration: INTEGRATION,
       provider: providerOf(model),
       model: r.modelId ?? (typeof model.modelId === 'string' ? model.modelId : undefined),
@@ -142,7 +142,7 @@ export function rudderstackMiddleware(
       errorType: r.cancelled ? 'cancelled' : undefined,
       usageKnown: u !== undefined && !r.cancelled,
     });
-    if (r.toolCalls) interaction.recordToolCall(r.toolCalls);
+    if (recorded && r.toolCalls) interaction.recordToolCall(r.toolCalls);
   };
 
   const recordError = (

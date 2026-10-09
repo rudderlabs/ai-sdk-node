@@ -119,6 +119,22 @@ describe('messages.create', () => {
     });
   });
 
+  it('counts tool uses once when an APIPromise is consumed twice', async () => {
+    const analytics = setup();
+    const anthropic = client();
+    await aiInteraction({ userId: 'u' }, async () => {
+      const pending = anthropic.messages.create({
+        model: 'claude-sonnet-4-5',
+        max_tokens: 10,
+        messages: ask('order 1234'),
+        tools: [LOOKUP_TOOL],
+      });
+      await pending.withResponse();
+      await pending;
+    });
+    expect(analytics.response()).toMatchObject({ llm_call_count: 1, tool_call_count: 1 });
+  });
+
   it('counts a repeated response once', async () => {
     const analytics = setup();
     const anthropic = client();
