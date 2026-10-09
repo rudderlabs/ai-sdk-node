@@ -238,11 +238,17 @@ describe('recordClaudeResult', () => {
       userId: 'u',
     });
     recordClaudeResult(result({ is_error: true, api_error_status: 429 }), { userId: 'u' });
-    const [maxTurns, rateLimited] = analytics
+    recordClaudeResult(result({ is_error: true, api_error_status: 504 }), { userId: 'u' });
+    recordClaudeResult(result({ is_error: true, api_error_status: 500 }), { userId: 'u' });
+    recordClaudeResult(result({ terminal_reason: 'aborted_streaming' } as never), { userId: 'u' });
+    const [maxTurns, rateLimited, timedOut, failed, aborted] = analytics
       .named('ai_response_received')
       .map((e) => e.properties);
     expect(maxTurns).toMatchObject({ response_status: 'error', error_type: 'max_turns' });
     expect(rateLimited).toMatchObject({ response_status: 'error', error_type: 'rate_limit' });
+    expect(timedOut).toMatchObject({ response_status: 'timeout', error_type: 'timeout' });
+    expect(failed).toMatchObject({ response_status: 'error', error_type: 'api_error' });
+    expect(aborted).toMatchObject({ response_status: 'cancelled', error_type: 'cancelled' });
   });
 
   it('falls back to main-loop usage when there is no per-model data', () => {

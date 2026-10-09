@@ -27,7 +27,14 @@ export function errorTypeForError(err: unknown): string {
   ) {
     return 'auth_error';
   }
-  if (status === 400 || status === 422) return 'invalid_request';
+  if (
+    status === 400 ||
+    status === 422 ||
+    name.includes('badrequest') ||
+    name.includes('unprocessable')
+  ) {
+    return 'invalid_request';
+  }
   if (name.includes('connection')) return 'connection_error';
   return 'api_error';
 }

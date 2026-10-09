@@ -401,6 +401,8 @@ describe('errors', () => {
     [{ name: 'PermissionDeniedError' }, 'auth_error', 'error'],
     [{ status: 400 }, 'invalid_request', 'error'],
     [{ status: 422 }, 'invalid_request', 'error'],
+    [{ name: 'BadRequestError' }, 'invalid_request', 'error'],
+    [{ name: 'UnprocessableEntityError' }, 'invalid_request', 'error'],
     [{ name: 'APIConnectionError' }, 'connection_error', 'error'],
     [{ status: 500 }, 'api_error', 'error'],
     [undefined, 'api_error', 'error'],

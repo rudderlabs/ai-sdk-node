@@ -57,25 +57,29 @@ interface UsageTotals {
   provider: string | undefined;
 }
 
-function statusOf(result: SDKResultMessage): {
-  status: ResponseStatus;
-  errorType?: string;
-} {
-  if (result.subtype === 'success') {
-    if (!result.is_error) return { status: 'success' };
-    const errorType = result.api_error_status
-      ? errorTypeForError({ status: result.api_error_status })
-      : 'api_error';
-    return {
-      status: statusForError({ status: result.api_error_status }),
-      errorType,
-    };
+// HTTP status of a failed final API call -> spec error_type (same table as the Python SDK).
+const HTTP_ERRORS: Record<number, string> = {
+  429: 'rate_limit',
+  401: 'auth_error',
+  403: 'auth_error',
+  400: 'invalid_request',
+  422: 'invalid_request',
+  408: 'timeout',
+  504: 'timeout',
+};
+
+function statusOf(result: SDKResultMessage): { status: ResponseStatus; errorType?: string } {
+  if (String(result.terminal_reason ?? '').startsWith('aborted')) {
+    return { status: 'cancelled', errorType: 'cancelled' };
   }
-  const errorType = String(result.subtype ?? 'error').replace(/^error_/, '') || 'api_error';
-  return {
-    status: errorType.includes('timeout') ? 'timeout' : 'error',
-    errorType,
-  };
+  if (!result.is_error) return { status: 'success' };
+  const subtype = String(result.subtype ?? '');
+  // subtype "success" with is_error means the final API call failed
+  const errorType = subtype.startsWith('error_')
+    ? subtype.slice('error_'.length) || 'api_error'
+    : (HTTP_ERRORS[(result as { api_error_status?: number | null }).api_error_status ?? 0] ??
+      'api_error');
+  return { status: errorType.includes('timeout') ? 'timeout' : 'error', errorType };
 }
 
 /**
