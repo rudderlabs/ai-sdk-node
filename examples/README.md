@@ -13,6 +13,13 @@ Each example is a small npm workspace package that uses `@rudderstack/ai` from t
 
 Every example also needs `RUDDERSTACK_WRITE_KEY` and `RUDDERSTACK_DATA_PLANE_URL` (a RudderStack source's write key and your data plane URL).
 
+Common to all examples:
+
+- **Identity:** each sends `userId` and an `anonymousId`. The simple examples use a placeholder (`3f2b8c1e-7a4d-4e9b-b6c5-0d1e2f3a4b5c`); in your app, forward the one your browser SDK generated (`rudderanalytics.getAnonymousId()`), as `chat-app` does.
+- **Content capture is on** (`captureContent: true`), so events carry `prompt_text` and `response_text`. The library default is off; review for PII before enabling it in production.
+- **Errors:** a failing provider call (for example a 429, which maps to `error_type: rate_limit`) still produces `ai_response_received` with `response_status: error`; the scripts print one line, flush the RudderStack client and exit with code 1, and `chat-app` shows the failure in the chat.
+- **Provider:** `vercel-ai-sdk` and `langchain` use `LLM_PROVIDER=anthropic|openai` (default `anthropic` when `ANTHROPIC_API_KEY` is set). `chat-app` uses Anthropic; set `RUDDERSTACK_JS_WRITE_KEY` to a JavaScript source's key for its browser SDK (a server source's key is rejected), and optionally `RUDDERSTACK_CONFIG_URL`.
+
 ## Run one against the real APIs
 
 From the repository root:

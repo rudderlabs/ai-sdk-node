@@ -58,8 +58,8 @@ const lookupOrder = tool({
 // Identity: your user ID plus the anonymousId your browser SDK sent with the request
 // (rudderanalytics.getAnonymousId()), so AI events join the same user journey.
 // The value below is a placeholder.
-const userId = 'user_123';
-const anonymousId = '00000000-0000-4000-8000-000000000000';
+const userId = 'user_42';
+const anonymousId = '3f2b8c1e-7a4d-4e9b-b6c5-0d1e2f3a4b5c';
 const question = 'Where is my order 1234?';
 
 try {

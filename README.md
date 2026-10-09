@@ -374,7 +374,7 @@ Every event carries `context.wrapperLibrary` next to the `context.library` set b
 | `@anthropic-ai/claude-agent-sdk` | `>=0.3.142 <0.4.0`                | 0.3.142 and latest 0.3.x |
 | `@rudderstack/rudder-sdk-node`   | any version with `track(message)` | 3.x                      |
 
-The Python SDK, [`rudderstack-ai`](https://github.com/rudderlabs/ai-sdk-python), emits identical events.
+The Python SDK, [`rudderstack-ai`](https://github.com/rudderlabs/ai-sdk-python), emits identical events: both run the shared scenarios in [`spec/fixtures/conformance-v0.2.json`](spec/fixtures/conformance-v0.2.json).
 
 ## Known limitations
 

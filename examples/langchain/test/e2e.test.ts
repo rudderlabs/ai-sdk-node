@@ -32,8 +32,8 @@ it.each(['anthropic', 'openai'])(
     assertEventsConform(events, packageJson.version);
     // identity forwarding and opt-in content capture
     for (const e of events.filter((e) => e.event !== 'ai_user_action')) {
-      expect(e.userId).toBe('user_123');
-      expect(e.anonymousId).toBe('00000000-0000-4000-8000-000000000000');
+      expect(e.userId).toBe('user_42');
+      expect(e.anonymousId).toBe('3f2b8c1e-7a4d-4e9b-b6c5-0d1e2f3a4b5c');
     }
     expect(
       events.find((e) => e.event === 'ai_user_prompt_created')!.properties!.prompt_text,

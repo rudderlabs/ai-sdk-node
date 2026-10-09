@@ -1,6 +1,6 @@
 # Claude Agent SDK example
 
-Runs a Claude agent with a custom `lookup_order` MCP tool through `trackedQuery`, a drop-in for `query()`. Cost and tokens come from the SDK's own result message, so no prices are needed.
+Runs a Claude agent with a custom `lookup_order` MCP tool through `trackedQuery`, a drop-in for `query()`. Cost and tokens come from the SDK's own result message, so no prices are needed. The agent gets only that tool (`tools: []`, no built-in Claude Code tools), a short system prompt and no local settings (`settingSources: []`), which keeps a run to a few thousand input tokens.
 
 Events sent: `ai_user_prompt_created`, `ai_response_received`.
 
