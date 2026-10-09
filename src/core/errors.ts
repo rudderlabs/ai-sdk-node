@@ -4,12 +4,15 @@ interface ErrorLike {
   name?: unknown;
   status?: unknown;
   statusCode?: unknown;
+  lastError?: unknown;
   constructor?: { name?: unknown };
 }
 
 /**
  * Maps a provider or framework error to a spec `error_type`: `rate_limit`, `timeout`,
  * `cancelled`, `auth_error`, `invalid_request`, `connection_error` or `api_error`.
+ * Every HTTP 429 is `rate_limit`, including OpenAI `insufficient_quota` and other
+ * quota or credit exhaustion errors.
  */
 export function errorTypeForError(err: unknown): string {
   const e = (err ?? {}) as ErrorLike;
@@ -36,6 +39,8 @@ export function errorTypeForError(err: unknown): string {
     return 'invalid_request';
   }
   if (name.includes('connection')) return 'connection_error';
+  // Retry wrappers (the Vercel AI SDK's RetryError) carry the provider error that ended them.
+  if (e.lastError && e.lastError !== err) return errorTypeForError(e.lastError);
   return 'api_error';
 }
 

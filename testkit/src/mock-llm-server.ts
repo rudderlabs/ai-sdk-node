@@ -9,7 +9,7 @@
 //    word appears in the text after "Message:" (a tiny intent classifier).
 //  * Otherwise it replies with text (quoting the tool result when there is one).
 // The requested model name selects failure modes: `rate-limit` (429), `server-error`
-// (500), `bad-request` (400), `overloaded` (529), `hang` (stream starts, never finishes) and `cache`
+// (500), `insufficient-quota` (429, OpenAI quota exhausted, not retried by LangChain), `bad-request` (400), `overloaded` (529), `hang` (stream starts, never finishes) and `cache`
 // (reports cache-read tokens).
 
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -118,7 +118,17 @@ function plan(conv: Conversation): Plan {
   return { kind: 'text', text: 'Thanks for reaching out. How can I help with your order today?' };
 }
 
-function failure(model: string): { status: number; type: string; message: string } | undefined {
+function failure(
+  model: string,
+): { status: number; type: string; message: string; code?: string } | undefined {
+  if (model.includes('insufficient-quota'))
+    return {
+      status: 429,
+      type: 'insufficient_quota',
+      code: 'insufficient_quota',
+      message:
+        'You exceeded your current quota, please check your plan and billing details. (mock)',
+    };
   if (model.includes('rate-limit'))
     return { status: 429, type: 'rate_limit_error', message: 'Rate limit reached (mock)' };
   if (model.includes('server-error'))
@@ -182,7 +192,7 @@ async function openaiChat(body: Json, res: ServerResponse, delayMs: number): Pro
   const fail = failure(model);
   if (fail)
     return sendJson(res, fail.status, {
-      error: { message: fail.message, type: fail.type, code: fail.type },
+      error: { message: fail.message, type: fail.type, code: fail.code ?? fail.type },
     });
   const p = plan(openaiChatConversation(body));
   const id = nextId('chatcmpl-');
@@ -289,7 +299,7 @@ async function openaiResponses(body: Json, res: ServerResponse, delayMs: number)
   const fail = failure(model);
   if (fail)
     return sendJson(res, fail.status, {
-      error: { message: fail.message, type: fail.type, code: fail.type },
+      error: { message: fail.message, type: fail.type, code: fail.code ?? fail.type },
     });
   const p = plan(openaiResponsesConversation(body));
   const id = nextId('resp_');
