@@ -1,0 +1,36 @@
+# Chat app example
+
+A small full-stack chat app: the browser and the server both send to RudderStack, and the server-side AI events land on the same profile as the browser events.
+
+- **Backend** (`src/server.ts`, Hono): the Vercel AI SDK with an Anthropic model, wrapped with `rudderstackMiddleware`, plus a tiny `lookup_order` tool.
+  - `GET /config`: the RudderStack write key and data plane URL for the browser SDK (a write key is public by design).
+  - `POST /api/chat` `{ message, conversation_id? }`: streams the answer as plain text. The `x-interaction-id` and `x-conversation-id` response headers name the answer. A failing model call is shown in the chat as `[The model provider failed: ...]`.
+  - `POST /api/feedback` `{ interaction_id, conversation_id, helpful }`: sends `ai_user_action` (thumbs) from the server; answers 204.
+  - Serves the page from `public/`, flushes the RudderStack client on `SIGTERM`/`SIGINT`.
+- **Frontend** (`public/index.html`, `public/app.js`, no build step): loads the RudderStack JavaScript SDK v3 from the CDN, identifies a demo user (`demo_user_1`) and sends `x-user-id` and the SDK's `x-anonymous-id` with every request. Each answer gets thumbs up/down buttons that send its interaction ID back.
+
+Content capture is on (`captureContent: true`), so events carry `prompt_text` and `response_text`; the library default is off, review for PII before enabling it in production. The page and the HTTP contract match the Python SDK's chat app.
+
+## Run
+
+From the repository root, build the package once, then:
+
+```sh
+cd examples/chat-app
+cp .env.example .env    # fill in ANTHROPIC_API_KEY, RUDDERSTACK_WRITE_KEY and RUDDERSTACK_DATA_PLANE_URL
+npm start
+```
+
+Open http://localhost:3000 and ask "Where is my order 1234?". Set `ANTHROPIC_MODEL` (default `claude-haiku-4-5`) or `PORT` (default `3000`) as needed.
+
+## Events to expect
+
+In the browser: `identify` (`demo_user_1`) and `page` from the JavaScript SDK. From the server, per answer, with the same `userId` and `anonymousId`:
+
+- `ai_user_prompt_created` (`prompt_text`), then `ai_response_received` with `llm_call_count: 2` and `tool_call_count: 1` for an order question (the tool loop), tokens, `total_cost_usd` (the app registers a `claude-haiku-4-5` price), `response_text` and `context.wrapperLibrary.integration: vercel-ai-sdk`.
+- `ai_user_action` (`feedback_given`, `feedback_value: true|false`) when you click a thumb.
+- A provider failure (for example a 429) gives `ai_response_received` with `response_status: error` and `error_type: rate_limit`.
+
+## Test without keys
+
+`npm run test:examples` from the repository root starts this server against the local mock LLM server and mock data plane, drives the HTTP API and checks every event against the spec. See [`../README.md`](../README.md).

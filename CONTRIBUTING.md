@@ -20,7 +20,7 @@ spec/               AI events spec v0.2 JSON Schema (a byte copy of the source o
 spec/fixtures/      cross-SDK conformance scenarios shared with the Python SDK (see FIXTURE-FORMAT.md)
 testkit/            mock LLM server, mock RudderStack data plane, spec validator (private workspace package)
 test/               unit tests
-examples/           one example per integration plus an Express support bot (npm workspaces), each with an e2e test
+examples/           one example per integration plus a full-stack chat app (npm workspaces), each with an e2e test
 scripts/            peer-version installer, npm pack check, branch cleanup
 ```
 

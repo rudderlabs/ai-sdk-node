@@ -51,5 +51,6 @@ export default defineConfig(
     },
   },
   { files: ['**/*.mjs', '**/*.js'], extends: [tseslint.configs.disableTypeChecked] },
+  { files: ['examples/chat-app/public/**/*.js'], languageOptions: { globals: globals.browser } },
   prettier,
 );

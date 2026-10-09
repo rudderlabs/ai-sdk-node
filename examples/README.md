@@ -2,14 +2,14 @@
 
 Each example is a small npm workspace package that uses `@rudderstack/ai` from this repository, the way an app would use the published package.
 
-| Example                                | Shows                                                                                       | Keys it needs       |
-| -------------------------------------- | ------------------------------------------------------------------------------------------- | ------------------- |
-| [`openai`](openai)                     | `wrapOpenAI`, a streamed answer, `trackAction` feedback                                     | `OPENAI_API_KEY`    |
-| [`anthropic`](anthropic)               | `wrapAnthropic` with `messages.stream()`, `registerPrice`                                   | `ANTHROPIC_API_KEY` |
-| [`vercel-ai-sdk`](vercel-ai-sdk)       | `rudderstackMiddleware`, a multi-step tool loop                                             | `OPENAI_API_KEY`    |
-| [`langchain`](langchain)               | `RudderStackCallbackHandler` on a LangGraph.js agent                                        | `OPENAI_API_KEY`    |
-| [`claude-agent-sdk`](claude-agent-sdk) | `trackedQuery` with a custom MCP tool                                                       | `ANTHROPIC_API_KEY` |
-| [`support-bot`](support-bot)           | An Express chat endpoint (classifier + streamed, tool-using answer) and a feedback endpoint | `OPENAI_API_KEY`    |
+| Example                                | Shows                                                                                                                                                                             | Keys it needs                                            |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- |
+| [`openai`](openai)                     | `wrapOpenAI`, a streamed answer, `trackAction` feedback                                                                                                                           | `OPENAI_API_KEY`                                         |
+| [`anthropic`](anthropic)               | `wrapAnthropic` with `messages.stream()`, `registerPrice`                                                                                                                         | `ANTHROPIC_API_KEY`                                      |
+| [`vercel-ai-sdk`](vercel-ai-sdk)       | `rudderstackMiddleware`, a multi-step tool loop                                                                                                                                   | `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` (`LLM_PROVIDER`) |
+| [`langchain`](langchain)               | `RudderStackCallbackHandler` on a LangGraph.js agent                                                                                                                              | `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` (`LLM_PROVIDER`) |
+| [`claude-agent-sdk`](claude-agent-sdk) | `trackedQuery` with a custom MCP tool                                                                                                                                             | `ANTHROPIC_API_KEY`                                      |
+| [`chat-app`](chat-app)                 | Full stack: a Hono + Vercel AI SDK (Anthropic) chat backend with feedback, and a static page with the RudderStack JavaScript SDK whose anonymousId stitches browser and AI events | `ANTHROPIC_API_KEY`                                      |
 
 Every example also needs `RUDDERSTACK_WRITE_KEY` and `RUDDERSTACK_DATA_PLANE_URL` (a RudderStack source's write key and your data plane URL).
 

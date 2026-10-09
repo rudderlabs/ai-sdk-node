@@ -1,8 +1,8 @@
 {
-  "name": "@examples/support-bot",
+  "name": "@examples/chat-app",
   "version": "0.0.0",
   "private": true,
-  "description": "Realistic @rudderstack/ai example: an Express support chat endpoint (classifier + streamed tool-using answer) and a feedback endpoint",
+  "description": "Full-stack @rudderstack/ai example: a Hono + Vercel AI SDK (Anthropic) chat backend and a static page with the RudderStack JavaScript SDK",
   "type": "module",
   "scripts": {
     "start": "node --env-file-if-exists=.env src/server.ts"
@@ -12,15 +12,14 @@
   },
   "dependencies": {
     "@ai-sdk/anthropic": "4.0.78",
-    "@ai-sdk/openai": "4.0.91",
+    "@hono/node-server": "2.1.4",
     "@rudderstack/ai": "file:../..",
     "@rudderstack/rudder-sdk-node": "3.0.14",
     "ai": "7.0.136",
-    "express": "5.2.1",
+    "hono": "4.13.13",
     "zod": "4.6.5"
   },
   "devDependencies": {
-    "@internal/testkit": "0.0.0",
-    "@types/express": "5.0.6"
+    "@internal/testkit": "0.0.0"
   }
 }
