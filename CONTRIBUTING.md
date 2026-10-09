@@ -17,6 +17,7 @@ src/core/           accumulator (Interaction), context, pricing, trackAction, ev
 src/internal/       client proxy and stream wrapper shared by the provider wrappers
 src/<integration>/  one entry point per integration (openai, anthropic, vercel-ai-sdk, langchain, claude-agent-sdk)
 spec/               AI events spec v0.2 JSON Schema (a byte copy of the source of truth; not formatted)
+spec/fixtures/      cross-SDK conformance scenarios shared with the Python SDK (see FIXTURE-FORMAT.md)
 testkit/            mock LLM server, mock RudderStack data plane, spec validator (private workspace package)
 test/               unit tests
 examples/           one example per integration plus an Express support bot (npm workspaces), each with an e2e test
@@ -39,6 +40,7 @@ scripts/            peer-version installer, npm pack check, branch cleanup
 
 - Tests use the real provider SDKs and frameworks. Only the network is replaced: clients point at the local mock LLM server (`testkit/src/mock-llm-server.ts`), which speaks the OpenAI and Anthropic HTTP APIs well enough for the SDKs, LangChain, the Vercel AI SDK and the real Claude Code binary. Extend the mock instead of stubbing an SDK.
 - Every event emitted in a test is validated against the spec schema (see `test/helpers.ts`).
+- `spec/fixtures/conformance-v0.2.json` holds declarative scenarios both SDKs must pass (`test/conformance.test.ts` is the Node.js driver). When behaviour changes on purpose, update the expected events there (`UPDATE_CONFORMANCE=1 npm test -- conformance`, then review the diff) and in the Python SDK's copy.
 - Keep behaviour and payloads identical to the Python SDK (`rudderlabs/ai-sdk-python`): event and property names, integration tags, `context.wrapperLibrary`, error types and option semantics (camelCase here, snake_case there).
 - A new peer version range must pass the full suite at its lowest and latest versions (the `Peer dependencies` CI jobs).
 

@@ -95,7 +95,7 @@
   "types": "./dist/index.d.cts",
   "files": [
     "dist",
-    "spec"
+    "spec/ai-events-v0.2.schema.json"
   ],
   "workspaces": [
     "testkit",
