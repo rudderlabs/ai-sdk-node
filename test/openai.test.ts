@@ -409,6 +409,73 @@ describe('parity rules', () => {
     });
   });
 
+  it('counts tool calls across every choice (n > 1), streamed or not', async () => {
+    const analytics = setup();
+    const call = (id: string) => ({
+      id,
+      type: 'function',
+      function: { name: 'lookup_order', arguments: '{}' },
+    });
+    const choice = (index: number, ids: string[]) => ({
+      index,
+      finish_reason: 'tool_calls',
+      message: { role: 'assistant', content: null, tool_calls: ids.map(call) },
+    });
+    const base = { object: 'chat.completion.chunk', created: 1, model: 'gpt-4o-mini' };
+    const delta = (index: number, toolIndex: number, id: string) => ({
+      data: {
+        ...base,
+        id: 'chatcmpl-multi-stream',
+        choices: [
+          {
+            index,
+            delta: { tool_calls: [{ index: toolIndex, ...call(id) }] },
+            finish_reason: null,
+          },
+        ],
+      },
+    });
+    llm.script(
+      'openai.chat',
+      {
+        json: {
+          id: 'chatcmpl-multi',
+          object: 'chat.completion',
+          created: 1,
+          model: 'gpt-4o-mini',
+          choices: [choice(0, ['a', 'b']), choice(1, ['c'])],
+          usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+        },
+      },
+      {
+        sse: [
+          delta(0, 0, 'd'),
+          delta(1, 0, 'e'),
+          {
+            data: {
+              ...base,
+              id: 'chatcmpl-multi-stream',
+              choices: [],
+              usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+            },
+          },
+          { data: '[DONE]' },
+        ],
+      },
+    );
+    await aiInteraction({ userId: 'u' }, async () => {
+      await client().chat.completions.create({ model: 'gpt-4o-mini', messages: ask('hi'), n: 2 });
+      const stream = await client().chat.completions.create({
+        model: 'gpt-4o-mini',
+        messages: ask('hi'),
+        n: 2,
+        stream: true,
+      });
+      for await (const _ of stream);
+    });
+    expect(analytics.response().tool_call_count).toBe(5);
+  });
+
   it('counts built-in Responses API tool calls', async () => {
     const analytics = setup();
     const output = [

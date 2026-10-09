@@ -30,6 +30,7 @@ interface ChatUsage {
   prompt_tokens_details?: { cached_tokens?: number } | null;
 }
 interface ChatChoice {
+  index?: number;
   finish_reason?: string | null;
   message?: { tool_calls?: unknown[] | null };
   delta?: {
@@ -67,7 +68,8 @@ const isToolCall = (type: string | undefined): boolean => type?.endsWith('_call'
 function chatInterceptor(provider: string, analytics: AnalyticsClient | undefined) {
   class ChatObserver extends BaseStreamObserver {
     readonly #injected: boolean;
-    readonly #toolIndices = new Set<number>();
+    // Tool indices are per choice: key by choice and tool index so n > 1 is not undercounted.
+    readonly #toolIndices = new Set<string>();
 
     constructor(
       interaction: Interaction,
@@ -93,7 +95,9 @@ function chatInterceptor(provider: string, analytics: AnalyticsClient | undefine
         if (choice.delta?.content || choice.delta?.refusal || choice.delta?.tool_calls?.length) {
           this.interaction.markFirstToken();
         }
-        for (const tc of choice.delta?.tool_calls ?? []) this.#toolIndices.add(tc.index);
+        for (const tc of choice.delta?.tool_calls ?? []) {
+          this.#toolIndices.add(`${String(choice.index ?? 0)}:${String(tc.index)}`);
+        }
         if (choice.finish_reason) this.finishReason = choice.finish_reason;
       }
       this.toolCalls = this.#toolIndices.size;
@@ -121,7 +125,11 @@ function chatInterceptor(provider: string, analytics: AnalyticsClient | undefine
         finishReason: choice?.finish_reason ?? undefined,
         usageKnown: usage != null,
       });
-      const toolCalls = choice?.message?.tool_calls?.length ?? 0;
+      // every returned choice was generated: count the tool calls of all of them
+      const toolCalls = (response.choices ?? []).reduce(
+        (n, c) => n + (c.message?.tool_calls?.length ?? 0),
+        0,
+      );
       if (toolCalls) interaction.recordToolCall(toolCalls);
     },
     // Ask for usage in the final chunk, without mutating the caller's params.
