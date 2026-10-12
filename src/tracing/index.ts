@@ -33,6 +33,8 @@ export {
   DEFAULT_MAX_EVENT_BYTES,
   INTERACTION_ID_ATTRIBUTE,
   SCHEMA_VERSION,
+  TRACELOOP_SESSION_ID_ATTRIBUTE,
+  TRACELOOP_USER_ID_ATTRIBUTE,
   TRACING_INTEGRATION,
 } from './constants.js';
 export type { OtlpTraceRequest, OtlpSpan, OtlpKeyValue, OtlpAnyValue } from './otlp.js';

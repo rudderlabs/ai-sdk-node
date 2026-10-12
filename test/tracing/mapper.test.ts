@@ -1,4 +1,4 @@
-import { SpanKind, SpanStatusCode, context, trace } from '@opentelemetry/api';
+import { SpanKind, SpanStatusCode, context, trace, type Attributes } from '@opentelemetry/api';
 import { assertSpanEventsConform, spanSchemaErrors } from '@internal/testkit';
 import { describe, expect, it } from 'vitest';
 import { spanToTrackMessage } from '../../src/tracing/mapper.ts';
@@ -205,6 +205,37 @@ describe('spanToTrackMessage', () => {
       fixtureToSpan({ ...base, endTimeUnixNano: '1760000000000000000' }),
     )!;
     expect(message.properties.duration_ms).toBe(0);
+  });
+});
+
+describe('Traceloop association properties', () => {
+  const TL = 'traceloop.association.properties';
+  const identity = (attributes: Attributes, resource: Attributes = {}) => {
+    const m = spanToTrackMessage(fixtureToSpan({ ...base, attributes, resource }))!;
+    return [m.userId, m.anonymousId];
+  };
+
+  it('fall back after the OpenTelemetry identity keys, span before resource', () => {
+    expect(identity({ [`${TL}.user_id`]: 'tl-u', [`${TL}.session_id`]: 'tl-s' })).toEqual([
+      'tl-u',
+      'tl-s',
+    ]);
+    expect(identity({}, { [`${TL}.user_id`]: 'r-u', [`${TL}.session_id`]: 'r-s' })).toEqual([
+      'r-u',
+      'r-s',
+    ]);
+    expect(
+      identity({
+        'user.id': 'u',
+        'session.id': 's',
+        [`${TL}.user_id`]: 'tl-u',
+        [`${TL}.session_id`]: 'tl-s',
+      }),
+    ).toEqual(['u', 's']);
+    expect(identity({ 'rudderstack.anonymous_id': 'a', [`${TL}.session_id`]: 'tl-s' })[1]).toBe(
+      'a',
+    );
+    expect(identity({ 'session.id': 's' }, { [`${TL}.session_id`]: 'r-s' })[1]).toBe('s');
   });
 });
 

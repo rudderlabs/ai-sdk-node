@@ -10,6 +10,13 @@ export const TRACING_INTEGRATION = 'tracing';
 /** Span attribute the span processor sets from the AI context's anonymous id. */
 export const ANONYMOUS_ID_ATTRIBUTE = 'rudderstack.anonymous_id';
 
+/**
+ * Traceloop (OpenLLMetry) association-property keys its span processor stamps on spans; identity
+ * falls back to them (prefix from opentelemetry-semconv-ai's `TRACELOOP_ASSOCIATION_PROPERTIES`).
+ */
+export const TRACELOOP_USER_ID_ATTRIBUTE = 'traceloop.association.properties.user_id';
+export const TRACELOOP_SESSION_ID_ATTRIBUTE = 'traceloop.association.properties.session_id';
+
 /** Span attribute the span processor sets to the active interaction's id. */
 export const INTERACTION_ID_ATTRIBUTE = 'rudderstack.interaction_id';
 

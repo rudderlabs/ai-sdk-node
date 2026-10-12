@@ -247,6 +247,22 @@ const CASES: Case[] = [
     span: span({ attributes: { 'gen_ai.operation.name': 'chat' } }),
   },
   {
+    name: 'traceloop_association_identity',
+    options: {},
+    compare: 'exact',
+    span: span({
+      attributes: {
+        'gen_ai.operation.name': 'chat',
+        'gen_ai.request.model': 'gpt-5',
+        'traceloop.association.properties.user_id': 'user_traceloop',
+      },
+      resource: {
+        'service.name': 'chat-api',
+        'traceloop.association.properties.session_id': 'session_traceloop',
+      },
+    }),
+  },
+  {
     name: 'non_ai_span_in_ai_context',
     options: { exportAllSpans: true },
     compare: 'exact',
