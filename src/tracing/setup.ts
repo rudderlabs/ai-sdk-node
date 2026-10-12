@@ -12,6 +12,7 @@ import { currentContext, currentInteraction } from '../core/context.js';
 import { safe } from '../core/debug.js';
 import { ANONYMOUS_ID_ATTRIBUTE, INTERACTION_ID_ATTRIBUTE } from './constants.js';
 import { RudderStackSpanExporter } from './exporter.js';
+import { isAiSpan } from './filter.js';
 import { OTEL_PRESET } from './mapper.js';
 import type { IntegrationPreset, RudderStackTracingOptions } from './types.js';
 
@@ -66,14 +67,14 @@ export function createSpanProcessor(
   const identityKeys = propagateIdentity
     ? [...IDENTITY_ATTRIBUTES, ...(preset.identityAttributes ?? [])]
     : [];
-  return new RudderStackSpanProcessor(inner, exporter, identityKeys);
+  return new RudderStackSpanProcessor(inner, exporter, identityKeys, preset.isAiSpan ?? isAiSpan);
 }
 
 /**
  * Tags a starting span with the active `aiContext` / interaction identity, never overwriting what
  * the instrumentation set, and links the interaction to the span's trace for the join.
  */
-function applyAiContext(span: Span): void {
+function applyAiContext(span: Span, isAi: (span: ReadableSpan) => boolean): void {
   const ctx = currentContext();
   const interaction = currentInteraction();
   if (!ctx && !interaction) return;
@@ -82,7 +83,9 @@ function applyAiContext(span: Span): void {
   };
   setIfMissing('user.id', interaction?.userId ?? ctx?.userId);
   setIfMissing(ANONYMOUS_ID_ATTRIBUTE, interaction?.anonymousId ?? ctx?.anonymousId);
-  setIfMissing('gen_ai.conversation.id', interaction?.conversationId ?? ctx?.conversationId);
+  // A gen_ai.* attribute would make HTTP or DB spans pass the default AI-span filter.
+  if (isAi(span))
+    setIfMissing('gen_ai.conversation.id', interaction?.conversationId ?? ctx?.conversationId);
   if (interaction) {
     setIfMissing(INTERACTION_ID_ATTRIBUTE, interaction.id);
     interaction.traceId ??= span.spanContext().traceId;
@@ -98,10 +101,11 @@ class RudderStackSpanProcessor implements SpanProcessor {
     private readonly inner: SpanProcessor,
     private readonly exporter: RudderStackSpanExporter,
     private readonly identityKeys: readonly string[],
+    private readonly isAi: (span: ReadableSpan) => boolean,
   ) {}
 
   onStart(span: Span, parentContext: Context): void {
-    safe(() => applyAiContext(span));
+    safe(() => applyAiContext(span, this.isAi));
     if (this.identityKeys.length > 0) {
       // SDK spans expose their attributes; foreign Span implementations simply yield nothing.
       const parent = trace.getSpan(parentContext) as Partial<ReadableSpan> | undefined;

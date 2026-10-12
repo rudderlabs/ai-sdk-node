@@ -79,6 +79,9 @@ describe('identity from the AI context', () => {
         .end();
     });
     chat('outside');
+    aiContext({ userId: 'u-ctx', conversationId: 'c-ctx' }, () =>
+      trace.getTracer('app').startSpan('GET /orders').end(),
+    );
     await handle.forceFlush();
     const byName = Object.fromEntries(
       analytics.named('ai_otel_span').map((e) => [e.properties.span_name, e]),
@@ -94,9 +97,23 @@ describe('identity from the AI context', () => {
       anonymousId: 'a-ctx',
       properties: { conversation_id: 'c-span' },
     });
+    // Non-AI spans get no gen_ai.* attribute, so the default filter still drops them.
+    expect(byName['GET /orders']).toBeUndefined();
     expect(byName.outside!.userId).toBeUndefined();
     expect(byName.outside!.anonymousId).toBe(byName.outside!.properties.trace_id);
   });
+});
+
+it('keeps non-AI spans free of gen_ai attributes when every span is exported', async () => {
+  const analytics = setup();
+  handle = registerTracing({ processor: 'simple', exportAllSpans: true });
+  aiContext({ userId: 'u-ctx', conversationId: 'c-ctx' }, () =>
+    trace.getTracer('app').startSpan('GET /orders').end(),
+  );
+  await handle.forceFlush();
+  const span = analytics.one('ai_otel_span');
+  expect(span.userId).toBe('u-ctx');
+  expect(span.properties).not.toHaveProperty('conversation_id');
 });
 
 describe('interaction join', () => {
