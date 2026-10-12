@@ -1,7 +1,14 @@
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { asCount, asString } from '../attributes.js';
 import { defaultIdentity } from '../identity.js';
-import type { GenAiSummary, IntegrationPreset, SpanIdentity } from '../types.js';
+import { aiSdkProviderName } from '../../internal/ai-sdk-provider.js';
+import type {
+  GenAiSummary,
+  IntegrationPreset,
+  SpanCall,
+  SpanIdentity,
+  SpanRole,
+} from '../types.js';
 
 /** Runtime context keys read for identity, session and conversation. */
 const CONTEXT_KEYS = ['userId', 'anonymousId', 'sessionId', 'conversationId'] as const;
@@ -66,6 +73,50 @@ export function summarizeVercelAISDK(span: ReadableSpan, summary: GenAiSummary):
   return result;
 }
 
+/** `LegacyOpenTelemetry` model-call spans; the outer `ai.generateText` etc. span is not a call. */
+const LLM_CALL_OPERATIONS = new Set([
+  'ai.generateText.doGenerate',
+  'ai.streamText.doStream',
+  'ai.generateObject.doGenerate',
+  'ai.streamObject.doStream',
+]);
+
+/** Model-call and tool spans of `LegacyOpenTelemetry` (`OpenTelemetry` spans follow GenAI semconv). */
+function vercelAISDKSpanRole(span: ReadableSpan): SpanRole | undefined {
+  const operation = asString(span.attributes['ai.operationId']) ?? span.name;
+  if (LLM_CALL_OPERATIONS.has(operation)) return 'llm';
+  return operation === 'ai.toolCall' ? 'tool' : undefined;
+}
+
+/** Fills call fields from `LegacyOpenTelemetry`'s `ai.*` attributes. */
+function vercelAISDKSpanCall(span: ReadableSpan, call: SpanCall): SpanCall {
+  const a = span.attributes;
+  const summary = summarizeVercelAISDK(span, {});
+  const rawProvider = asString(a['ai.model.provider']);
+  const ttft = a['ai.response.msToFirstChunk'] ?? a['ai.stream.msToFirstChunk'];
+  return {
+    ...call,
+    // `gen_ai.system` holds the raw AI SDK provider id here (`anthropic.messages`).
+    provider: rawProvider ? aiSdkProviderName(rawProvider) : call.provider,
+    model: call.model ?? summary.response_model ?? summary.request_model,
+    inputTokens: call.inputTokens ?? summary.input_tokens,
+    outputTokens: call.outputTokens ?? summary.output_tokens,
+    cachedInputTokens:
+      call.cachedInputTokens ??
+      asCount(a['ai.usage.inputTokenDetails.cacheReadTokens']) ??
+      asCount(a['ai.usage.cachedInputTokens']),
+    cacheWriteTokens:
+      call.cacheWriteTokens ?? asCount(a['ai.usage.inputTokenDetails.cacheWriteTokens']),
+    finishReason: call.finishReason ?? summary.finish_reasons?.[0],
+    responseId: call.responseId ?? asString(a['ai.response.id']),
+    timeToFirstTokenMs:
+      call.timeToFirstTokenMs ??
+      (typeof ttft === 'number' && Number.isFinite(ttft) && ttft >= 0 ? ttft : undefined),
+    outputText: call.outputText ?? asString(a['ai.response.text']),
+    toolCallId: call.toolCallId ?? asString(a['ai.toolCall.id']),
+  };
+}
+
 /** Integration hooks that tag events `integration: "tracing/vercel-ai-sdk"`. */
 export const VERCEL_AI_SDK_PRESET: IntegrationPreset = {
   integration: 'tracing/vercel-ai-sdk',
@@ -78,4 +129,6 @@ export const VERCEL_AI_SDK_PRESET: IntegrationPreset = {
     `ai.settings.context.${key}`,
     `ai.telemetry.metadata.${key}`,
   ]),
+  spanRole: vercelAISDKSpanRole,
+  spanCall: vercelAISDKSpanCall,
 };

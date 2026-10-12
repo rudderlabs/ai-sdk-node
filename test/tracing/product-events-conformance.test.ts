@@ -1,0 +1,727 @@
+// Cross-language conformance for `productEvents`: spec/fixtures/tracing-product-events-v0.1.json holds
+// an interaction, an ordered list of finished spans and wrapper-reported calls, and the exact
+// product events both the Node and Python SDKs must emit. Regenerate with UPDATE_FIXTURES=1 after an
+// intentional change, review the diff, and copy it byte for byte to the Python repo.
+import { existsSync, readFileSync, writeFileSync } from 'node:fs';
+import type { Attributes } from '@opentelemetry/api';
+import { describe, expect, it } from 'vitest';
+import {
+  startInteraction,
+  type LlmCall,
+  type ModelPrice,
+  type StartInteractionOptions,
+} from '../../src/index.ts';
+import { createSpanProcessor } from '../../src/tracing/setup.ts';
+import { setup } from '../helpers.ts';
+import { fixtureToSpan, type FixtureSpan } from './helpers.ts';
+
+type Json = Record<string, unknown>;
+
+type Step =
+  | { op: 'span'; span: FixtureSpan }
+  | {
+      op: 'wrapper_call';
+      call: Omit<LlmCall, 'startedAt' | 'endedAt' | 'outputText'> & {
+        startTimeUnixNano: string;
+        endTimeUnixNano: string;
+        toolCallIds?: string[];
+      };
+    }
+  | { op: 'end'; responseText?: string };
+
+interface Case {
+  name: string;
+  description: string;
+  config: { captureContent?: boolean; emitLlmCalls?: boolean; prices?: Record<string, ModelPrice> };
+  interaction: StartInteractionOptions;
+  steps: Step[];
+}
+
+const FIXTURE = new URL('../../spec/fixtures/tracing-product-events-v0.1.json', import.meta.url);
+const T0 = 1760000000000000000n;
+const TRACE = '4bf92f3577b34da6a3ce929d0e0e4736';
+const INTERACTION_ID = 'int_fixture_1';
+const ms = (n: number) => String(T0 + BigInt(n) * 1_000_000n);
+
+const INTERACTION: StartInteractionOptions = {
+  interactionId: INTERACTION_ID,
+  conversationId: 'conv_fixture_1',
+  userId: 'user_1',
+  feature: 'support_bot',
+  promptText: 'Where is my order 1234?',
+};
+
+let spanCounter = 0;
+/** A finished span of the fixture interaction, `from`..`to` ms after T0. */
+const span = (
+  name: string,
+  from: number,
+  to: number,
+  attributes: Attributes,
+  // `parentSpanId: undefined` makes a root span.
+  extra: { [K in keyof FixtureSpan]?: FixtureSpan[K] | undefined } = {},
+): Step => ({
+  op: 'span',
+  span: JSON.parse(
+    JSON.stringify({
+      traceId: TRACE,
+      spanId: (++spanCounter).toString(16).padStart(16, '0'),
+      parentSpanId: '00000000000000aa',
+      name,
+      kind: 'client',
+      startTimeUnixNano: ms(from),
+      endTimeUnixNano: ms(to),
+      attributes: { 'rudderstack.interaction_id': INTERACTION_ID, ...attributes },
+      status: { code: 'ok' },
+      resource: { 'service.name': 'chat-api' },
+      scope: { name: 'fixture-instrumentation', version: '1.0.0' },
+      ...extra,
+    }),
+  ) as FixtureSpan,
+});
+
+const openaiChat = (extra: Attributes = {}): Attributes => ({
+  'gen_ai.operation.name': 'chat',
+  'gen_ai.provider.name': 'openai',
+  'gen_ai.request.model': 'gpt-5',
+  'gen_ai.response.model': 'gpt-5-2026-08-01',
+  'gen_ai.usage.input_tokens': 1200,
+  'gen_ai.usage.output_tokens': 300,
+  'gen_ai.response.finish_reasons': ['stop'],
+  ...extra,
+});
+
+const output = (text: string) =>
+  JSON.stringify([
+    { role: 'assistant', parts: [{ type: 'text', content: text }], finish_reason: 'stop' },
+  ]);
+
+const PRICES: Record<string, ModelPrice> = {
+  'gpt-5': { inputPerMtok: 1.25, outputPerMtok: 10, cachedInputPerMtok: 0.125, provider: 'openai' },
+  'claude-sonnet-5': {
+    inputPerMtok: 3,
+    outputPerMtok: 15,
+    cachedInputPerMtok: 0.3,
+    cacheWritePerMtok: 3.75,
+    provider: 'anthropic',
+  },
+};
+
+const end: Step = { op: 'end' };
+
+const CASES: Case[] = [
+  {
+    name: 'genai_single_call',
+    description: 'One GenAI chat span: model, tokens, cached tokens, cost, finish reason.',
+    config: { prices: PRICES },
+    interaction: INTERACTION,
+    steps: [
+      span('chat gpt-5', 100, 1600, {
+        ...openaiChat(),
+        'gen_ai.response.id': 'chatcmpl-1',
+        'gen_ai.usage.cache_read.input_tokens': 200,
+      }),
+      end,
+    ],
+  },
+  {
+    name: 'genai_agent_with_tool',
+    description:
+      'Agent run: two chat spans and one execute_tool span count; the invoke_agent span does not.',
+    config: { prices: PRICES },
+    interaction: INTERACTION,
+    steps: [
+      span(
+        'chat gpt-5',
+        100,
+        900,
+        openaiChat({
+          'gen_ai.response.id': 'chatcmpl-1',
+          'gen_ai.response.finish_reasons': ['tool_calls'],
+          'gen_ai.usage.output_tokens': 40,
+        }),
+      ),
+      span(
+        'execute_tool lookup_order',
+        910,
+        950,
+        {
+          'gen_ai.operation.name': 'execute_tool',
+          'gen_ai.tool.name': 'lookup_order',
+          'gen_ai.tool.call.id': 'call_1',
+        },
+        { kind: 'internal' },
+      ),
+      span(
+        'chat gpt-5',
+        960,
+        1800,
+        openaiChat({ 'gen_ai.response.id': 'chatcmpl-2', 'gen_ai.usage.input_tokens': 1300 }),
+      ),
+      span(
+        'invoke_agent support',
+        90,
+        1810,
+        {
+          'gen_ai.operation.name': 'invoke_agent',
+          'gen_ai.provider.name': 'openai',
+          'gen_ai.request.model': 'gpt-5',
+          'gen_ai.usage.input_tokens': 2500,
+          'gen_ai.usage.output_tokens': 340,
+        },
+        { kind: 'internal', parentSpanId: undefined },
+      ),
+      end,
+    ],
+  },
+  {
+    name: 'genai_error_rate_limit',
+    description:
+      'A chat span with status ERROR, http.response.status_code 429 and an exception event: rate_limit.',
+    config: { prices: PRICES },
+    interaction: INTERACTION,
+    steps: [
+      span(
+        'chat gpt-5',
+        100,
+        300,
+        {
+          'gen_ai.operation.name': 'chat',
+          'gen_ai.provider.name': 'openai',
+          'gen_ai.request.model': 'gpt-5',
+          'http.response.status_code': 429,
+        },
+        {
+          status: { code: 'error', message: 'Too many requests' },
+          events: [
+            {
+              name: 'exception',
+              timeUnixNano: ms(299),
+              attributes: { 'exception.type': 'AI_APICallError', 'exception.message': 'rate' },
+            },
+          ],
+        },
+      ),
+      end,
+    ],
+  },
+  {
+    name: 'genai_error_type_timeout',
+    description:
+      'error.type alone (as @opentelemetry/instrumentation-openai sets it) maps to timeout.',
+    config: {},
+    interaction: INTERACTION,
+    steps: [
+      span(
+        'chat gpt-5',
+        100,
+        300,
+        {
+          'gen_ai.operation.name': 'chat',
+          'gen_ai.provider.name': 'openai',
+          'gen_ai.request.model': 'gpt-5',
+          'error.type': 'APIConnectionTimeoutError',
+        },
+        { status: { code: 'error' } },
+      ),
+      end,
+    ],
+  },
+  {
+    name: 'openinference_cancelled',
+    description: 'An OpenInference LLM span that failed with an AbortError is a cancelled call.',
+    config: { prices: PRICES },
+    interaction: INTERACTION,
+    steps: [
+      span(
+        'OpenAI Chat Completions',
+        100,
+        400,
+        {
+          'openinference.span.kind': 'LLM',
+          'llm.provider': 'openai',
+          'llm.system': 'openai',
+          'llm.model_name': 'gpt-5',
+          'llm.token_count.prompt': 50,
+        },
+        {
+          kind: 'internal',
+          status: { code: 'error', message: 'Request was aborted.' },
+          events: [
+            {
+              name: 'exception',
+              timeUnixNano: ms(399),
+              attributes: { 'exception.type': 'APIUserAbortError' },
+            },
+          ],
+        },
+      ),
+      end,
+    ],
+  },
+  {
+    name: 'genai_streaming_ttft',
+    description:
+      'gen_ai.response.time_to_first_chunk (seconds from the span start) sets time_to_first_token_ms.',
+    config: {},
+    interaction: INTERACTION,
+    steps: [
+      span(
+        'chat gpt-5',
+        100,
+        1600,
+        openaiChat({
+          'gen_ai.request.stream': true,
+          'gen_ai.response.time_to_first_chunk': 0.25,
+        }),
+      ),
+      end,
+    ],
+  },
+  {
+    name: 'wrapper_and_span_same_response_id',
+    description:
+      'A wrapper call and a span with the same provider response id count once; so does their tool call id.',
+    config: { prices: PRICES },
+    interaction: INTERACTION,
+    steps: [
+      {
+        op: 'wrapper_call',
+        call: {
+          integration: 'openai',
+          provider: 'openai',
+          model: 'gpt-5-2026-08-01',
+          inputTokens: 1200,
+          outputTokens: 300,
+          responseId: 'chatcmpl-1',
+          finishReason: 'tool_calls',
+          startTimeUnixNano: ms(100),
+          endTimeUnixNano: ms(1600),
+          toolCallIds: ['call_1'],
+        },
+      },
+      span(
+        'chat gpt-5',
+        110,
+        1590,
+        openaiChat({
+          'gen_ai.response.id': 'chatcmpl-1',
+          'gen_ai.response.finish_reasons': ['tool_calls'],
+        }),
+      ),
+      span(
+        'execute_tool lookup_order',
+        1610,
+        1650,
+        { 'gen_ai.operation.name': 'execute_tool', 'gen_ai.tool.call.id': 'call_1' },
+        { kind: 'internal' },
+      ),
+      end,
+    ],
+  },
+  {
+    name: 'wrapper_then_span_overlapping_without_response_id',
+    description:
+      'A span without a response id overlapping an earlier wrapper call of the same provider is that call.',
+    config: { prices: PRICES },
+    interaction: INTERACTION,
+    steps: [
+      {
+        op: 'wrapper_call',
+        call: {
+          integration: 'vercel-ai-sdk',
+          provider: 'anthropic',
+          model: 'claude-sonnet-5',
+          inputTokens: 900,
+          outputTokens: 120,
+          responseId: 'msg_1',
+          finishReason: 'stop',
+          startTimeUnixNano: ms(150),
+          endTimeUnixNano: ms(1500),
+        },
+      },
+      span('chat claude-sonnet-5', 100, 1550, {
+        'gen_ai.operation.name': 'chat',
+        'gen_ai.provider.name': 'anthropic',
+        'gen_ai.request.model': 'claude-sonnet-5',
+        'gen_ai.usage.input_tokens': 900,
+        'gen_ai.usage.output_tokens': 120,
+      }),
+      end,
+    ],
+  },
+  {
+    name: 'span_then_wrapper_overlapping_without_response_id',
+    description:
+      'A wrapper outside the instrumentation reports after the span ended: still one call (tagged tracing).',
+    config: { prices: PRICES },
+    interaction: INTERACTION,
+    steps: [
+      span('chat claude-sonnet-5', 120, 1490, {
+        'gen_ai.operation.name': 'chat',
+        'gen_ai.provider.name': 'anthropic',
+        'gen_ai.request.model': 'claude-sonnet-5',
+        'gen_ai.response.model': 'claude-sonnet-5',
+        'gen_ai.usage.input_tokens': 900,
+        'gen_ai.usage.output_tokens': 120,
+        'gen_ai.response.finish_reasons': ['stop'],
+      }),
+      {
+        op: 'wrapper_call',
+        call: {
+          integration: 'anthropic',
+          provider: 'anthropic',
+          model: 'claude-sonnet-5',
+          inputTokens: 900,
+          outputTokens: 120,
+          responseId: 'msg_1',
+          finishReason: 'end_turn',
+          startTimeUnixNano: ms(100),
+          endTimeUnixNano: ms(1500),
+        },
+      },
+      end,
+    ],
+  },
+  {
+    name: 'sequential_calls_not_merged',
+    description:
+      'A wrapper call and a later span of the same provider that do not overlap are two calls.',
+    config: { prices: PRICES },
+    interaction: INTERACTION,
+    steps: [
+      {
+        op: 'wrapper_call',
+        call: {
+          integration: 'anthropic',
+          provider: 'anthropic',
+          model: 'claude-sonnet-5',
+          inputTokens: 500,
+          outputTokens: 50,
+          responseId: 'msg_1',
+          finishReason: 'tool_use',
+          startTimeUnixNano: ms(100),
+          endTimeUnixNano: ms(700),
+        },
+      },
+      span('chat claude-sonnet-5', 800, 1500, {
+        'gen_ai.operation.name': 'chat',
+        'gen_ai.provider.name': 'anthropic',
+        'gen_ai.request.model': 'claude-sonnet-5',
+        'gen_ai.usage.input_tokens': 700,
+        'gen_ai.usage.output_tokens': 90,
+        'gen_ai.response.finish_reasons': ['stop'],
+      }),
+      end,
+    ],
+  },
+  {
+    name: 'span_after_interaction_end',
+    description: 'A span that ends after its interaction ended is ignored.',
+    config: {},
+    interaction: INTERACTION,
+    steps: [
+      span('chat gpt-5', 100, 900, openaiChat({ 'gen_ai.response.id': 'chatcmpl-1' })),
+      end,
+      span('chat gpt-5', 950, 1900, openaiChat({ 'gen_ai.response.id': 'chatcmpl-2' })),
+    ],
+  },
+  {
+    name: 'unknown_interaction_id',
+    description: 'A span naming an interaction that is not open in this process is ignored.',
+    config: {},
+    interaction: INTERACTION,
+    steps: [
+      span('chat gpt-5', 100, 900, {
+        ...openaiChat(),
+        'rudderstack.interaction_id': 'int_somewhere_else',
+      }),
+      end,
+    ],
+  },
+  {
+    name: 'non_llm_spans_ignored',
+    description:
+      'Agent, workflow, embedding, HTTP and chain spans inside the interaction are not model calls; only the chat span counts.',
+    config: {},
+    interaction: INTERACTION,
+    steps: [
+      span('invoke_agent support', 10, 2000, {
+        'gen_ai.operation.name': 'invoke_agent',
+        'gen_ai.provider.name': 'openai',
+        'gen_ai.usage.input_tokens': 999,
+      }),
+      span('embeddings text-embedding-3-small', 20, 80, {
+        'gen_ai.operation.name': 'embeddings',
+        'gen_ai.provider.name': 'openai',
+        'gen_ai.usage.input_tokens': 8,
+      }),
+      span('POST', 30, 90, { 'http.request.method': 'POST', 'http.response.status_code': 200 }),
+      span('RunnableSequence', 40, 95, {
+        'openinference.span.kind': 'CHAIN',
+        'llm.token_count.prompt': 5,
+      }),
+      span('OpenAI Embeddings', 41, 96, {
+        'openinference.span.kind': 'EMBEDDING',
+        'llm.token_count.prompt': 5,
+      }),
+      span('openai.rerank', 42, 97, {
+        'llm.request.type': 'rerank',
+        'gen_ai.usage.prompt_tokens': 5,
+      }),
+      span('support.workflow', 43, 98, { 'traceloop.span.kind': 'workflow' }),
+      span('chat gpt-5', 100, 900, openaiChat({ 'gen_ai.response.id': 'chatcmpl-1' })),
+      end,
+    ],
+  },
+  {
+    name: 'content_capture_on',
+    description:
+      'With content capture on, response_text is the output text of the last successful LLM-call span (a failed final span still fails the answer).',
+    config: { captureContent: true },
+    interaction: INTERACTION,
+    steps: [
+      span(
+        'chat gpt-5',
+        100,
+        900,
+        openaiChat({
+          'gen_ai.response.id': 'chatcmpl-1',
+          'gen_ai.output.messages': output('Let me check that order.'),
+        }),
+      ),
+      span(
+        'chat gpt-5',
+        1000,
+        1900,
+        openaiChat({
+          'gen_ai.response.id': 'chatcmpl-2',
+          'gen_ai.output.messages': output('Order 1234 ships tomorrow.'),
+        }),
+      ),
+      span(
+        'chat gpt-5',
+        1950,
+        2000,
+        { 'gen_ai.operation.name': 'chat', 'gen_ai.provider.name': 'openai' },
+        { status: { code: 'error' } },
+      ),
+      end,
+    ],
+  },
+  {
+    name: 'content_capture_off',
+    description: 'With content capture off, no prompt_text and no response_text.',
+    config: { captureContent: false },
+    interaction: INTERACTION,
+    steps: [
+      span(
+        'chat gpt-5',
+        100,
+        900,
+        openaiChat({
+          'gen_ai.response.id': 'chatcmpl-1',
+          'gen_ai.output.messages': output('Order 1234 ships tomorrow.'),
+        }),
+      ),
+      end,
+    ],
+  },
+  {
+    name: 'content_capture_end_text_wins',
+    description: 'Response text passed to end() wins over span output text.',
+    config: { captureContent: true },
+    interaction: INTERACTION,
+    steps: [
+      span(
+        'chat gpt-5',
+        100,
+        900,
+        openaiChat({ 'gen_ai.output.messages': output('From the span.') }),
+      ),
+      { op: 'end', responseText: 'From the app.' },
+    ],
+  },
+  {
+    name: 'emit_llm_calls_on',
+    description: 'With emitLlmCalls on, every LLM-call span also emits ai_llm_response_received.',
+    config: { emitLlmCalls: true, prices: PRICES },
+    interaction: INTERACTION,
+    steps: [
+      span('chat gpt-5', 100, 900, openaiChat({ 'gen_ai.response.id': 'chatcmpl-1' })),
+      span('chat claude-sonnet-5', 1000, 1900, {
+        'gen_ai.operation.name': 'chat',
+        'gen_ai.provider.name': 'anthropic',
+        'gen_ai.request.model': 'claude-sonnet-5',
+        'gen_ai.usage.input_tokens': 2000,
+        'gen_ai.usage.output_tokens': 100,
+        'gen_ai.usage.cache_read.input_tokens': 1500,
+        'gen_ai.usage.cache_creation.input_tokens': 300,
+        'gen_ai.response.finish_reasons': ['end_turn'],
+      }),
+      end,
+    ],
+  },
+  {
+    name: 'openllmetry_legacy_request_type',
+    description:
+      'Older OpenLLMetry spans: llm.request.type chat, gen_ai.system, prompt/completion tokens, gen_ai.completion.0.*.',
+    config: { captureContent: true, prices: PRICES },
+    interaction: INTERACTION,
+    steps: [
+      span('openai.chat', 100, 900, {
+        'llm.request.type': 'chat',
+        'gen_ai.system': 'OpenAI',
+        'gen_ai.request.model': 'gpt-5',
+        'gen_ai.response.model': 'gpt-5-2026-08-01',
+        'gen_ai.response.id': 'chatcmpl-9',
+        'gen_ai.usage.prompt_tokens': 400,
+        'gen_ai.usage.completion_tokens': 60,
+        'gen_ai.usage.cache_read_input_tokens': 100,
+        'gen_ai.completion.0.finish_reason': 'stop',
+        'gen_ai.completion.0.role': 'assistant',
+        'gen_ai.completion.0.content': 'Order 1234 ships tomorrow.',
+      }),
+      end,
+    ],
+  },
+  {
+    name: 'openinference_llm_and_tool',
+    description:
+      'OpenInference LLM span (cache tokens, contents text) and TOOL span; CHAIN parent ignored.',
+    config: { captureContent: true, prices: PRICES },
+    interaction: INTERACTION,
+    steps: [
+      span(
+        'Anthropic Messages',
+        100,
+        900,
+        {
+          'openinference.span.kind': 'LLM',
+          'llm.provider': 'anthropic',
+          'llm.system': 'anthropic',
+          'llm.model_name': 'claude-sonnet-5',
+          'llm.token_count.prompt': 2000,
+          'llm.token_count.completion': 80,
+          'llm.token_count.prompt_details.cache_read': 1500,
+          'llm.token_count.prompt_details.cache_write': 300,
+          'llm.finish_reason': 'end_turn',
+          'llm.output_messages.0.message.role': 'assistant',
+          'llm.output_messages.0.message.contents.0.message_content.type': 'text',
+          'llm.output_messages.0.message.contents.0.message_content.text': 'Order 1234 ',
+          'llm.output_messages.0.message.contents.1.message_content.type': 'text',
+          'llm.output_messages.0.message.contents.1.message_content.text': 'ships tomorrow.',
+          'output.mime_type': 'application/json',
+          'output.value': '{"id":"msg_1"}',
+        },
+        { kind: 'internal' },
+      ),
+      span(
+        'lookup_order',
+        910,
+        950,
+        {
+          'openinference.span.kind': 'TOOL',
+          'tool.name': 'lookup_order',
+          'tool_call.id': 'toolu_1',
+        },
+        { kind: 'internal' },
+      ),
+      span(
+        'AgentExecutor',
+        50,
+        1000,
+        { 'openinference.span.kind': 'CHAIN' },
+        { kind: 'internal', parentSpanId: undefined },
+      ),
+      end,
+    ],
+  },
+];
+
+/** Shifts fixture times (T0-based) onto the wall clock at which the interaction starts. */
+function shift(nanos: string, base: bigint): string {
+  return String(BigInt(nanos) - T0 + base);
+}
+
+function rebase(s: FixtureSpan, base: bigint): FixtureSpan {
+  return {
+    ...s,
+    attributes: { ...s.attributes },
+    startTimeUnixNano: shift(s.startTimeUnixNano, base),
+    endTimeUnixNano: shift(s.endTimeUnixNano, base),
+    ...(s.events
+      ? { events: s.events.map((e) => ({ ...e, timeUnixNano: shift(e.timeUnixNano, base) })) }
+      : {}),
+  };
+}
+
+const nanosToMs = (nanos: string) => Number(BigInt(nanos)) / 1e6;
+
+/** Runs a case and returns the product events, normalised like the v0.2 conformance driver. */
+function run(c: Case): Json[] {
+  const analytics = setup({
+    captureContent: c.config.captureContent ?? false,
+    emitLlmCalls: c.config.emitLlmCalls ?? false,
+    prices: c.config.prices ?? {},
+  });
+  const processor = createSpanProcessor({
+    analytics: { track() {} },
+    processor: 'simple',
+    productEvents: true,
+  });
+  const base = BigInt(Date.now()) * 1_000_000n;
+  const interaction = startInteraction(c.interaction);
+  for (const step of c.steps) {
+    if (step.op === 'span') processor.onEnd(fixtureToSpan(rebase(step.span, base)));
+    else if (step.op === 'wrapper_call') {
+      const { startTimeUnixNano, endTimeUnixNano, toolCallIds, ...call } = step.call;
+      const recorded = interaction.recordCall({
+        ...call,
+        startedAt: nanosToMs(shift(startTimeUnixNano, base)),
+        endedAt: nanosToMs(shift(endTimeUnixNano, base)),
+      });
+      if (recorded && toolCallIds?.length)
+        interaction.recordToolCall(toolCallIds.length, toolCallIds);
+    } else interaction.end({ responseText: step.responseText });
+  }
+  return analytics.events.map((e) => {
+    const properties: Json = { ...e.properties };
+    for (const k of ['latency_ms', 'time_to_first_token_ms']) {
+      if (typeof properties[k] === 'number' && properties[k] >= 0) properties[k] = '<number>';
+    }
+    const { name: _name, version: _version, ...wrapperLibrary } = e.context.wrapperLibrary as Json;
+    return {
+      event: e.event,
+      ...(e.userId ? { userId: e.userId } : {}),
+      ...(e.anonymousId ? { anonymousId: e.anonymousId } : {}),
+      properties,
+      context: { ...e.context, wrapperLibrary },
+    };
+  });
+}
+
+describe('productEvents conformance fixture', () => {
+  if (process.env.UPDATE_FIXTURES || !existsSync(FIXTURE)) {
+    const fixture = {
+      description:
+        'productEvents (explicit mode): each case starts an interaction (startInteraction(interaction) under config), then runs steps in order: "span" ends that span through the span processor created with productEvents (its onEnd only; the span already carries rudderstack.interaction_id as onStart would set it), "wrapper_call" calls interaction.recordCall with the call fields plus its window and then recordToolCall(toolCallIds) when it was recorded, "end" ends the interaction (responseText optional). Span, event and wrapper-call times are nanoseconds based at 1760000000000000000; drivers add (wall clock in ns taken just before the interaction starts) - 1760000000000000000 to every one of them. expected is every product event in order, without timestamp/messageId, context.wrapperLibrary without name/version, latency_ms and time_to_first_token_ms replaced by "<number>". Generated by ai-sdk-node test/tracing/product-events-conformance.test.ts.',
+      schema_version: '0.1',
+      cases: CASES.map((c) => ({ ...c, expected: run(c) })),
+    };
+    writeFileSync(FIXTURE, `${JSON.stringify(fixture, null, 2)}\n`);
+  }
+  const fixture = JSON.parse(readFileSync(FIXTURE, 'utf8')) as {
+    cases: (Case & { expected: Json[] })[];
+  };
+
+  it('covers every case defined here', () => {
+    expect(fixture.cases.map((c) => c.name)).toEqual(CASES.map((c) => c.name));
+  });
+
+  for (const c of fixture.cases) {
+    it(c.name, () => {
+      expect(run(c)).toEqual(c.expected);
+    });
+  }
+});

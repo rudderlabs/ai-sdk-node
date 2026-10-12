@@ -416,7 +416,7 @@ Every event carries `context.wrapperLibrary` next to the `context.library` set b
 }
 ```
 
-`integration` is the integration that recorded the interaction's first model call (`openai`, `anthropic`, `vercel-ai-sdk`, `langchain`, `claude-agent-sdk`), or `manual` for `trackAction` and interactions without calls. If your own context (`aiContext({ context })`, `aiInteraction({ context })`, `trackAction({ context })`) already has a `wrapperLibrary`, it is nested inside ours as `wrapperLibrary.wrapperLibrary`. Because the prompt event carries the integration too, it is sent when the first model call is recorded (or when the interaction ends), with its original `timestamp`.
+`integration` is the integration that recorded the interaction's first model call (`openai`, `anthropic`, `vercel-ai-sdk`, `langchain`, `claude-agent-sdk`, or `tracing` / `tracing/vercel-ai-sdk` for [calls from spans](#product-events-from-spans)), or `manual` for `trackAction` and interactions without calls. If your own context (`aiContext({ context })`, `aiInteraction({ context })`, `trackAction({ context })`) already has a `wrapperLibrary`, it is nested inside ours as `wrapperLibrary.wrapperLibrary`. Because the prompt event carries the integration too, it is sent when the first model call is recorded (or when the interaction ends), with its original `timestamp`.
 
 ## Tracing
 
@@ -538,6 +538,7 @@ Accepted by `RudderStackSpanExporter`, `createSpanProcessor` (`SpanProcessorOpti
 | `processor`                               | `batch`                                    | Processor/setup only. `simple` exports each span as it ends (serverless).                           |
 | `batchConfig`                             | OTel defaults                              | Processor/setup only. `BatchSpanProcessor` tuning.                                                  |
 | `propagateIdentity`                       | `true`                                     | Processor/setup only. Copy `user.id`/`session.id` from parent to child spans at start.              |
+| `productEvents`                           | `false`                                    | Processor/setup only. Product events from spans, see [below](#product-events-from-spans).           |
 | `resource`, `spanProcessors`, `setGlobal` | -, `[]`, `true`                            | Setup only. Provider resource, extra processors, global registration.                               |
 
 **AI spans** (default filter): spans with any `gen_ai.*` attribute (GenAI semantic conventions), an OpenInference `openinference.span.kind` attribute, or an AI SDK `ai.operationId` attribute.
@@ -566,6 +567,30 @@ When a span starts inside `aiContext()` or an interaction, the span processor ad
 - `rudderstack.interaction_id` from the active interaction.
 
 The interaction's `trace_id` is set to the first such span's trace id unless you set one (`traceId` or `setTraceId()`), so `ai_response_received.trace_id` matches the spans' `trace_id`, and each span event carries `properties.interaction_id` and `properties.conversation_id`. Join on either in the warehouse. [`examples/chat-app`](examples/chat-app) shows it with `RUDDERSTACK_TRACING=1`, and [`examples/tracing-nextjs`](examples/tracing-nextjs) in a Next.js route handler.
+
+### Product events from spans
+
+With `productEvents: true` (on `createSpanProcessor`, `registerTracing` or their Vercel equivalents), the span processor records each finished model-call span of an open `aiInteraction()` as a call of that interaction, as a wrapper would. Its `ai_response_received` (and `ai_llm_response_received` with `emitLlmCalls`) then carries models, tokens, cost, tool calls, finish reason and status without any wrapper:
+
+```ts
+registerTracing({ analytics, productEvents: true }); // plus your OpenTelemetry instrumentation
+await aiInteraction({ userId, conversationId }, () => generateText({ model, prompt }));
+```
+
+Explicit mode only: spans count only inside `aiInteraction()` (they carry its `rudderstack.interaction_id` from `onStart`). Spans outside an interaction, and spans that end after it ended, produce no product events. `ai_user_prompt_created` and `ai_user_action` are unchanged.
+
+Which spans count, one per model request (agent, workflow, step and embedding spans never do):
+
+| Convention                                  | Model call                                                                                                         | Tool call                              |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ | -------------------------------------- |
+| GenAI semconv (also OpenLLMetry, AI SDK v7) | `gen_ai.operation.name` `chat`, `text_completion`, `generate_content`                                              | `execute_tool` (`gen_ai.tool.call.id`) |
+| OpenInference                               | `openinference.span.kind` `LLM`                                                                                    | `TOOL` (`tool_call.id`, `tool.id`)     |
+| Older OpenLLMetry                           | `llm.request.type` `chat`, `completion`                                                                            | -                                      |
+| Vercel preset, `LegacyOpenTelemetry`        | `ai.generateText.doGenerate`, `ai.streamText.doStream`, `ai.generateObject.doGenerate`, `ai.streamObject.doStream` | `ai.toolCall` (`ai.toolCall.id`)       |
+
+The first convention a span carries decides. Provider, model (response, else request), tokens (input including cache reads and writes, as GenAI semconv defines it), finish reason, response id and time to first token come from the span; cost from your registered prices. A span with status `ERROR` is a failed call, its `error_type` from `http.response.status_code`, `error.type` or the exception event (429 is `rate_limit`, 408/504 `timeout`, aborts `cancelled`). With content capture on and no `responseText` passed to `end()`, `response_text` is the output text of the last successful model-call span; prompt text never comes from spans. Calls from spans carry `integration: "tracing"` (`"tracing/vercel-ai-sdk"` with the Vercel preset) when they are the interaction's first call.
+
+**Wrapper and spans together count each call once.** A call with the same provider response id is recorded once. A call without a shared response id matches an overlapping call (in time) from the same provider reported by the other source, each call matched at most once; calls that do not overlap stay separate.
 
 ### Span events
 

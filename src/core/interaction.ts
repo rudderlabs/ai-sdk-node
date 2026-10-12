@@ -83,6 +83,20 @@ export interface LlmCall {
   usageKnown?: boolean | undefined;
   /** Adapter reporting the call. The first one tags every event of the interaction. */
   integration?: Integration | undefined;
+  /**
+   * When the call started and ended (epoch ms), to match one call reported both by an adapter and
+   * by OpenTelemetry spans. `endedAt` defaults to now.
+   * @internal
+   */
+  startedAt?: number | undefined;
+  /** @internal */
+  endedAt?: number | undefined;
+  /**
+   * Output text of a call reported from a span; the last successful one is the answer's
+   * `response_text` when `end()` gets none.
+   * @internal
+   */
+  outputText?: string | undefined;
 }
 
 /** Options for {@link Interaction.end}. */
@@ -108,6 +122,11 @@ interface RecordedCall {
   finishReason: string | undefined;
   errorType: string | undefined;
   responseId: string | undefined;
+  fromSpan: boolean;
+  startedAt: number;
+  endedAt: number;
+  /** Already matched by a report of the same call from the other source. */
+  matched: boolean;
 }
 
 // Properties are built when the event is sent, so a held prompt event reflects state
@@ -146,6 +165,15 @@ type Pending = [event: string, properties: () => Record<string, unknown>, timest
 const count = (v: unknown): number =>
   typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.round(v) : 0;
 
+const isSpanIntegration = (integration: Integration | undefined): boolean =>
+  integration?.startsWith('tracing') ?? false;
+
+/** The open (not yet ended) interaction with this id, if any. */
+export function openInteraction(id: string): Interaction | undefined {
+  const interaction = state.openInteractions.get(id)?.deref();
+  return interaction && !interaction.ended ? interaction : undefined;
+}
+
 /**
  * One user prompt and the one answer it gets, however many model calls, tools or
  * agents that takes. Adapters report each call into the active interaction; it emits
@@ -174,6 +202,9 @@ export class Interaction {
   #adapterAnalytics: AnalyticsClient | undefined;
   readonly #context: MessageContext | undefined;
   readonly #started = performance.now();
+  // Wall clock of #started, to place span times (epoch based) on the same timeline.
+  readonly #startedAt = Date.now();
+  #spanResponseText: string | undefined;
   #firstToken: number | undefined;
   readonly #calls: RecordedCall[] = [];
   readonly #seen = new Map<string, RecordedCall>();
@@ -202,6 +233,7 @@ export class Interaction {
     this.#explicitAnalytics = options.analytics ?? ctx.analytics;
     this.#adapterAnalytics = options.adapterAnalytics;
     this.#context = options.context ?? ctx.context;
+    state.openInteractions.set(this.id, new WeakRef(this));
   }
 
   /** Alias of {@link Interaction.id}. */
@@ -269,6 +301,11 @@ export class Interaction {
     }
     this.#settled = true;
     this.integration ??= call.integration;
+    const fromSpan = isSpanIntegration(call.integration);
+    if (fromSpan && this.captureContent && !call.errorType)
+      this.#spanResponseText = call.outputText;
+    const endedAt = call.endedAt ?? Date.now();
+    const startedAt = Math.min(call.startedAt ?? endedAt, endedAt);
     let responseKey: string | undefined;
     if (call.responseId) {
       // Response IDs are unique per provider only.
@@ -280,6 +317,23 @@ export class Interaction {
         return false;
       }
       responseKey = key;
+    }
+    // The same call reported by an adapter and by a span, without a shared response id: the
+    // other source's overlapping call from the same provider (each matched once).
+    const twin = this.#calls.find(
+      (c) =>
+        c.fromSpan !== fromSpan &&
+        !c.matched &&
+        (c.provider ?? '') === (call.provider ?? '') &&
+        !(c.responseId && call.responseId) &&
+        // Inclusive: adapters stamp whole milliseconds, so a fast call can have a zero-length window.
+        c.startedAt <= endedAt &&
+        startedAt <= c.endedAt,
+    );
+    if (twin) {
+      twin.matched = true;
+      if (call.agentName && !twin.agentName) twin.agentName = call.agentName;
+      return false;
     }
     const inputTokens = count(call.inputTokens);
     const outputTokens = count(call.outputTokens);
@@ -315,6 +369,10 @@ export class Interaction {
       finishReason: call.finishReason,
       errorType: call.errorType,
       responseId: call.responseId,
+      fromSpan,
+      startedAt,
+      endedAt,
+      matched: false,
     };
     this.#calls.push(recorded);
     if (responseKey) this.#seen.set(responseKey, recorded);
@@ -355,9 +413,14 @@ export class Interaction {
     this.#outcome = { status, errorType, calls: this.#calls.length };
   }
 
-  /** Marks the first streamed token (for `time_to_first_token_ms`). Later calls are ignored. */
-  markFirstToken(): void {
-    this.#firstToken ??= performance.now();
+  /**
+   * Marks the first streamed token (for `time_to_first_token_ms`). The earliest mark wins.
+   * @param at When it arrived (epoch ms); defaults to now.
+   */
+  markFirstToken(at?: number): void {
+    const mark = at === undefined ? performance.now() : this.#started + (at - this.#startedAt);
+    if (mark < this.#started) return;
+    if (this.#firstToken === undefined || mark < this.#firstToken) this.#firstToken = mark;
   }
 
   /** Overrides `primary_model` / `primary_provider` (defaults to the last successful call). */
@@ -409,13 +472,18 @@ export class Interaction {
     if (this.ended) return undefined;
     for (const fn of this.#beforeEnd.splice(0)) safe(fn);
     this.ended = true;
+    if (state.openInteractions.get(this.id)?.deref() === this)
+      state.openInteractions.delete(this.id);
     this.#settled = true;
     // SDK-owned names are dropped from extra properties, so they cannot override computed
     // fields or bypass the content-capture and cost rules.
     const extras = Object.fromEntries(
       Object.entries(extraProperties ?? {}).filter(([key]) => !RESERVED_PROPERTIES.has(key)),
     );
-    const props = safe(() => ({ ...extras, ...this.#build(status, errorType, responseText) }));
+    const props = safe(() => ({
+      ...extras,
+      ...this.#build(status, errorType, responseText ?? this.#spanResponseText),
+    }));
     if (props) this.#send('ai_response_received', () => props);
     if (this.#pending.length) {
       debug(

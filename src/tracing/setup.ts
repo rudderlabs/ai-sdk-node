@@ -14,6 +14,7 @@ import { ANONYMOUS_ID_ATTRIBUTE, INTERACTION_ID_ATTRIBUTE } from './constants.js
 import { RudderStackSpanExporter } from './exporter.js';
 import { isAiSpan } from './filter.js';
 import { OTEL_PRESET } from './mapper.js';
+import { recordSpan } from './product-events.js';
 import type { IntegrationPreset, RudderStackTracingOptions } from './types.js';
 
 /** Options for {@link createSpanProcessor}. */
@@ -32,6 +33,14 @@ export interface SpanProcessorOptions extends RudderStackTracingOptions {
    * same user. Default `true`.
    */
   propagateIdentity?: boolean;
+  /**
+   * Build product events from spans: each finished LLM-call span (and tool-call span) that belongs
+   * to an open `aiInteraction` is recorded as a call of that interaction, as a wrapper would
+   * report it, so its `ai_response_received` (and `ai_llm_response_received` with `emitLlmCalls`)
+   * needs no wrapper. Spans outside an interaction produce no product events. A call reported both
+   * by a wrapper and by a span counts once. Default `false`.
+   */
+  productEvents?: boolean;
 }
 
 /** Identity attributes copied from parent to child spans by the span processor. */
@@ -57,6 +66,7 @@ export function createSpanProcessor(
     processor = 'batch',
     batchConfig,
     propagateIdentity = true,
+    productEvents = false,
     ...exporterOptions
   } = options;
   const exporter = new RudderStackSpanExporter(exporterOptions, preset);
@@ -67,7 +77,7 @@ export function createSpanProcessor(
   const identityKeys = propagateIdentity
     ? [...IDENTITY_ATTRIBUTES, ...(preset.identityAttributes ?? [])]
     : [];
-  return new RudderStackSpanProcessor(inner, exporter, identityKeys, preset.isAiSpan ?? isAiSpan);
+  return new RudderStackSpanProcessor(inner, exporter, identityKeys, preset, productEvents);
 }
 
 /**
@@ -101,11 +111,12 @@ class RudderStackSpanProcessor implements SpanProcessor {
     private readonly inner: SpanProcessor,
     private readonly exporter: RudderStackSpanExporter,
     private readonly identityKeys: readonly string[],
-    private readonly isAi: (span: ReadableSpan) => boolean,
+    private readonly preset: IntegrationPreset,
+    private readonly productEvents: boolean,
   ) {}
 
   onStart(span: Span, parentContext: Context): void {
-    safe(() => applyAiContext(span, this.isAi));
+    safe(() => applyAiContext(span, this.preset.isAiSpan ?? isAiSpan));
     if (this.identityKeys.length > 0) {
       // SDK spans expose their attributes; foreign Span implementations simply yield nothing.
       const parent = trace.getSpan(parentContext) as Partial<ReadableSpan> | undefined;
@@ -122,6 +133,7 @@ class RudderStackSpanProcessor implements SpanProcessor {
   }
 
   onEnd(span: ReadableSpan): void {
+    if (this.productEvents) safe(() => recordSpan(span, this.preset));
     this.inner.onEnd(span);
   }
 

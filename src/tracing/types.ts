@@ -101,4 +101,29 @@ export interface IntegrationPreset {
   isAiSpan?: (span: ReadableSpan) => boolean;
   /** Extra identity attributes the span processor copies from parent to child spans. */
   identityAttributes?: readonly string[];
+  /** `productEvents`: classifies spans the generic rules leave out as model calls or tool calls. */
+  spanRole?: (span: ReadableSpan) => SpanRole | undefined;
+  /** `productEvents`: fills call fields the generic rules did not find. */
+  spanCall?: (span: ReadableSpan, call: SpanCall) => SpanCall;
+}
+
+/** What a span stands for in product events: one model call, one tool call, or neither. */
+export type SpanRole = 'llm' | 'tool';
+
+/** Model-call fields read from an LLM-call span (`productEvents`). */
+export interface SpanCall {
+  provider?: string | undefined;
+  model?: string | undefined;
+  /** Including cache-read and cache-write tokens. */
+  inputTokens?: number | undefined;
+  outputTokens?: number | undefined;
+  cachedInputTokens?: number | undefined;
+  cacheWriteTokens?: number | undefined;
+  finishReason?: string | undefined;
+  responseId?: string | undefined;
+  /** From the span's start. */
+  timeToFirstTokenMs?: number | undefined;
+  outputText?: string | undefined;
+  /** Provider tool-call id of a tool span. */
+  toolCallId?: string | undefined;
 }

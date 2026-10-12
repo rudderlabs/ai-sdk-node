@@ -137,6 +137,8 @@ interface RunEntry {
   agentName?: string | undefined;
   provider?: string | undefined;
   model?: string | undefined;
+  /** When the model call started (epoch ms). */
+  startedAt?: number | undefined;
 }
 
 /**
@@ -225,6 +227,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     metadata?: Record<string, unknown>,
   ): void {
     const entry = this.#attach(runId, parentRunId, metadata, tags);
+    entry.startedAt = Date.now();
     const provider = str(metadata?.ls_provider);
     entry.provider = provider ? (PROVIDERS[provider] ?? provider) : undefined;
     const invocation = extraParams?.invocation_params as Record<string, unknown> | undefined;
@@ -315,6 +318,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
           str(meta.stop_reason) ??
           str(gen?.generationInfo?.finish_reason),
         usageKnown: u.known,
+        startedAt: entry.startedAt,
       });
       this.#finish(runId);
     });
@@ -334,6 +338,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
           model: entry.model,
           agentName: entry.agentName,
           errorType,
+          startedAt: entry.startedAt,
         });
       }
       this.#finish(runId, { status: statusForErrorType(errorType), errorType });

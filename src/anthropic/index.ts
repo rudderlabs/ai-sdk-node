@@ -111,6 +111,7 @@ function recordMessage(
   interaction: Interaction,
   message: Message,
   requestedModel: string | undefined,
+  startedAt: number,
 ): void {
   const usage = message.usage;
   const { total, read, write } = normalise(usage);
@@ -125,6 +126,7 @@ function recordMessage(
     responseId: message.id,
     finishReason: message.stop_reason ?? undefined,
     usageKnown: usage != null,
+    startedAt,
   });
   const toolIds = (message.content ?? [])
     .filter((b) => b.type && TOOL_BLOCKS.has(b.type))
@@ -137,8 +139,8 @@ function messagesInterceptor(provider: string, analytics: AnalyticsClient | unde
     provider,
     integration: INTEGRATION,
     analytics,
-    onResponse: (interaction, message, requestedModel) =>
-      recordMessage(provider, interaction, message as Message, requestedModel),
+    onResponse: (interaction, message, requestedModel, startedAt) =>
+      recordMessage(provider, interaction, message as Message, requestedModel, startedAt),
     makeObserver: (interaction, ephemeral, model) =>
       new MessagesObserver(provider, INTEGRATION, interaction, ephemeral, model),
   });
