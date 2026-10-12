@@ -229,10 +229,14 @@ describe('LegacyOpenTelemetry (ai.* spans)', () => {
 const roots = (messages: SpanTrackMessage[]) =>
   messages.filter((m) => m.properties.parent_span_id === null);
 
+// The global proxy tracer, as `new LegacyOpenTelemetry()` takes it; passed explicitly because the
+// lowest-peer job nests a second @opentelemetry/api under @ai-sdk/otel whose proxy never delegates.
+const globalTracer = () => trace.getTracer('ai');
+
 describe('an AI SDK integration the app already registered', () => {
   it.each([
-    ['LegacyOpenTelemetry', () => new LegacyOpenTelemetry()],
-    ['OpenTelemetry', () => new OpenTelemetry()],
+    ['LegacyOpenTelemetry', () => new LegacyOpenTelemetry({ tracer: globalTracer() })],
+    ['OpenTelemetry', () => new OpenTelemetry({ tracer: globalTracer() })],
   ])('is reused instead of duplicated after registerTelemetry(new %s())', async (_, create) => {
     registerTelemetry(create());
     const { client, messages } = capture();
@@ -240,6 +244,7 @@ describe('an AI SDK integration the app already registered', () => {
     const openai = createOpenAI({ baseURL: llm.openaiBaseUrl, apiKey: 'test-key' });
     await generateText({ model: openai('gpt-mock'), prompt: 'hi' });
     await handle.forceFlush();
+    expect(globalThis.AI_SDK_TELEMETRY_INTEGRATIONS).toHaveLength(1);
     expect(roots(messages)).toHaveLength(1);
     assertSpanEventsConform(messages);
   });
@@ -256,7 +261,7 @@ describe('an AI SDK integration the app already registered', () => {
   });
 
   it('is duplicated when registerAISDKTelemetry: true forces a second one', async () => {
-    registerTelemetry(new LegacyOpenTelemetry());
+    registerTelemetry(new LegacyOpenTelemetry({ tracer: globalTracer() }));
     const { client, messages } = capture();
     handle = registerVercelAISDKTracing({
       analytics: client,
