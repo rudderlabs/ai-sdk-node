@@ -8,6 +8,10 @@
 //
 // The page sends x-user-id and x-anonymous-id (the browser SDK's anonymousId), so the
 // server-side AI events land on the same profile as the browser events.
+//
+// RUDDERSTACK_TRACING=1 also sends the AI SDK's OpenTelemetry spans as ai_otel_span events,
+// joined to the AI events: ai_response_received.trace_id is the spans' trace_id and every span
+// carries the answer's interaction_id.
 import { randomUUID } from 'node:crypto';
 import { relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -43,6 +47,11 @@ requireEnv('ANTHROPIC_API_KEY');
 const analytics = new Analytics(writeKey, { dataPlaneUrl });
 // Content capture is opt-in (off by default in the library): review prompts and answers for PII before enabling it in production.
 configure({ analytics, captureContent: true });
+// Loaded only when enabled, so the app needs no OpenTelemetry otherwise. Uses configure()'s client.
+const tracing =
+  process.env.RUDDERSTACK_TRACING === '1'
+    ? (await import('@rudderstack/ai/tracing/vercel-ai-sdk')).registerVercelAISDKTracing()
+    : undefined;
 // Your prices, USD per 1M tokens; without them events carry tokens only.
 registerPrice('claude-haiku-4-5', {
   inputPerMtok: 1,
@@ -183,6 +192,7 @@ const server = serve({ fetch: app.fetch, port: Number(process.env.PORT ?? 3000) 
 async function shutdown() {
   // Let in-flight answers finish (and record their events) before the final flush.
   await new Promise<void>((resolve) => server.close(() => resolve()));
+  await tracing?.shutdown();
   await analytics.flush();
   process.exit(0);
 }

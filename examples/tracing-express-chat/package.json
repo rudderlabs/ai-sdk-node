@@ -1,0 +1,31 @@
+{
+  "name": "@examples/tracing-express-chat",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Express chat endpoint on the Vercel AI SDK, traced to RudderStack with @rudderstack/ai/tracing/vercel-ai-sdk",
+  "type": "module",
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/server.ts"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@ai-sdk/anthropic": "4.0.78",
+    "@ai-sdk/openai": "4.0.91",
+    "@ai-sdk/otel": "1.0.136",
+    "@opentelemetry/api": "1.9.1",
+    "@opentelemetry/resources": "2.12.0",
+    "@opentelemetry/sdk-trace-base": "2.12.0",
+    "@opentelemetry/sdk-trace-node": "2.12.0",
+    "@rudderstack/ai": "file:../..",
+    "@rudderstack/rudder-sdk-node": "3.0.14",
+    "ai": "7.0.136",
+    "express": "5.2.1",
+    "zod": "4.6.5"
+  },
+  "devDependencies": {
+    "@internal/testkit": "0.0.0",
+    "@types/express": "5.0.6"
+  }
+}

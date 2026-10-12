@@ -1,0 +1,27 @@
+{
+  "name": "@examples/tracing-openai-instrumentation",
+  "version": "0.0.0",
+  "private": true,
+  "description": "@rudderstack/ai/tracing with the OpenTelemetry OpenAI instrumentation: GenAI spans become ai_otel_span events",
+  "type": "module",
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/index.ts"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@opentelemetry/api": "1.9.1",
+    "@opentelemetry/instrumentation": "0.223.0",
+    "@opentelemetry/instrumentation-openai": "0.21.0",
+    "@opentelemetry/resources": "2.12.0",
+    "@opentelemetry/sdk-trace-base": "2.12.0",
+    "@opentelemetry/sdk-trace-node": "2.12.0",
+    "@rudderstack/ai": "file:../..",
+    "@rudderstack/rudder-sdk-node": "3.0.14",
+    "openai": "6.49.0"
+  },
+  "devDependencies": {
+    "@internal/testkit": "0.0.0"
+  }
+}
