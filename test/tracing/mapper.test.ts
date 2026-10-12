@@ -1,0 +1,309 @@
+import { SpanKind, SpanStatusCode, context, trace } from '@opentelemetry/api';
+import { assertSpanEventsConform, spanSchemaErrors } from '@internal/testkit';
+import { describe, expect, it } from 'vitest';
+import { spanToTrackMessage } from '../../src/tracing/mapper.ts';
+import { VERSION } from '../../src/version.ts';
+import { fixtureToSpan, otlpSpan, setupTracing, type FixtureSpan } from './helpers.ts';
+
+const base: FixtureSpan = {
+  traceId: '0af7651916cd43dd8448eb211c80319c',
+  spanId: 'b7ad6b7169203331',
+  name: 'chat gpt-5',
+  kind: 'client',
+  startTimeUnixNano: '1760000000123456789',
+  endTimeUnixNano: '1760000001623999999',
+  attributes: { 'gen_ai.operation.name': 'chat' },
+};
+
+describe('spanToTrackMessage', () => {
+  it('builds the summary properties and identity for a root span', () => {
+    const message = spanToTrackMessage(fixtureToSpan(base))!;
+    expect(message).toMatchObject({
+      event: 'ai_otel_span',
+      anonymousId: base.traceId,
+      messageId: `${base.traceId}-${base.spanId}`,
+      context: {
+        wrapperLibrary: { name: '@rudderstack/ai', version: VERSION, integration: 'tracing' },
+      },
+    });
+    expect(message.userId).toBeUndefined();
+    expect(message.timestamp.toISOString()).toBe('2025-10-09T08:53:21.623Z');
+    expect(message.properties).toMatchObject({
+      schema_version: '0.1',
+      trace_id: base.traceId,
+      span_id: base.spanId,
+      parent_span_id: null,
+      span_name: 'chat gpt-5',
+      span_kind: 'client',
+      start_time: '2025-10-09T08:53:20.123Z',
+      end_time: '2025-10-09T08:53:21.623Z',
+      duration_ms: 1500.543,
+      status_code: 'unset',
+      gen_ai: { operation_name: 'chat' },
+      truncated: false,
+    });
+    expect(Object.keys(message.properties)).toEqual([
+      'schema_version',
+      'trace_id',
+      'span_id',
+      'parent_span_id',
+      'span_name',
+      'span_kind',
+      'start_time',
+      'end_time',
+      'duration_ms',
+      'status_code',
+      'gen_ai',
+      'truncated',
+      'otlp',
+    ]);
+    assertSpanEventsConform([message]);
+  });
+
+  it('maps GenAI semconv attributes, preferring current names over legacy ones', () => {
+    const message = spanToTrackMessage(
+      fixtureToSpan({
+        ...base,
+        attributes: {
+          'gen_ai.provider.name': 'openai',
+          'gen_ai.system': 'legacy-system',
+          'gen_ai.operation.name': 'chat',
+          'gen_ai.request.model': 'gpt-5',
+          'gen_ai.response.model': 'gpt-5-2026-08-01',
+          'gen_ai.usage.input_tokens': 12,
+          'gen_ai.usage.output_tokens': 34,
+          'gen_ai.response.finish_reasons': ['stop'],
+          'gen_ai.conversation.id': 'conv_1',
+        },
+      }),
+    )!;
+    expect(message.properties.gen_ai).toEqual({
+      provider_name: 'openai',
+      operation_name: 'chat',
+      request_model: 'gpt-5',
+      response_model: 'gpt-5-2026-08-01',
+      input_tokens: 12,
+      output_tokens: 34,
+      finish_reasons: ['stop'],
+      conversation_id: 'conv_1',
+    });
+  });
+
+  it('falls back to legacy GenAI attributes and skips invalid values', () => {
+    const message = spanToTrackMessage(
+      fixtureToSpan({
+        ...base,
+        attributes: {
+          'gen_ai.system': 'anthropic',
+          'gen_ai.usage.prompt_tokens': 5,
+          'gen_ai.usage.completion_tokens': 7,
+          'gen_ai.response.finish_reasons': 'end_turn',
+          'gen_ai.request.model': '',
+          'gen_ai.usage.input_tokens': -1,
+        },
+      }),
+    )!;
+    expect(message.properties.gen_ai).toEqual({
+      provider_name: 'anthropic',
+      input_tokens: 5,
+      output_tokens: 7,
+      finish_reasons: ['end_turn'],
+    });
+  });
+
+  it('omits gen_ai when no GenAI attribute is present', () => {
+    const message = spanToTrackMessage(fixtureToSpan({ ...base, attributes: { foo: 'bar' } }))!;
+    expect(message.properties).not.toHaveProperty('gen_ai');
+    expect(spanSchemaErrors(message)).toEqual([]);
+  });
+
+  it('records parent, status, kind and session from real SDK spans', () => {
+    const { tracer, messages } = setupTracing({ exportAllSpans: true });
+    const parent = tracer.startSpan('parent', {
+      kind: SpanKind.SERVER,
+      attributes: { 'session.id': 's-1' },
+    });
+    const ctx = trace.setSpan(context.active(), parent);
+    const child = tracer.startSpan('child', { attributes: { 'user.id': 'u-1' } }, ctx);
+    child.setStatus({ code: SpanStatusCode.ERROR, message: 'boom' });
+    child.end();
+    parent.setStatus({ code: SpanStatusCode.OK });
+    parent.end();
+
+    const [c, p] = messages;
+    expect(c!.properties).toMatchObject({
+      parent_span_id: parent.spanContext().spanId,
+      span_kind: 'internal',
+      status_code: 'error',
+      status_message: 'boom',
+    });
+    expect(c!.userId).toBe('u-1');
+    expect(c!.anonymousId).toBe(child.spanContext().traceId);
+    expect(p!.properties).toMatchObject({
+      span_kind: 'server',
+      status_code: 'ok',
+      session_id: 's-1',
+    });
+    expect(p!.anonymousId).toBe('s-1');
+    assertSpanEventsConform(messages);
+  });
+
+  it('reads identity and session from resource attributes', () => {
+    const { tracer, messages } = setupTracing(
+      { exportAllSpans: true },
+      { resource: { 'user.id': 42, 'session.id': 'res-session' } },
+    );
+    tracer.startSpan('s').end();
+    expect(messages[0]).toMatchObject({ userId: '42', anonymousId: 'res-session' });
+    expect(messages[0]!.properties.session_id).toBe('res-session');
+  });
+
+  it('uses a custom identity resolver and falls back when it throws or returns nothing', () => {
+    const span = fixtureToSpan({ ...base, attributes: { 'user.id': 'attr-user' } });
+    expect(
+      spanToTrackMessage(span, { resolveIdentity: () => ({ userId: 'custom' }) }),
+    ).toMatchObject({
+      userId: 'custom',
+      anonymousId: base.traceId,
+    });
+    expect(
+      spanToTrackMessage(span, {
+        resolveIdentity: () => {
+          throw new Error('nope');
+        },
+      }),
+    ).toMatchObject({ userId: 'attr-user' });
+    expect(spanToTrackMessage(span, { resolveIdentity: () => undefined })).toMatchObject({
+      userId: 'attr-user',
+    });
+  });
+
+  it('merges extra properties without overriding reserved ones', () => {
+    const span = fixtureToSpan(base);
+    const staticExtra = spanToTrackMessage(span, {
+      extraProperties: { env: 'prod', span_id: 'x' },
+    })!;
+    expect(staticExtra.properties).toMatchObject({ env: 'prod', span_id: base.spanId });
+    const fnExtra = spanToTrackMessage(span, { extraProperties: (s) => ({ name_copy: s.name }) })!;
+    expect(fnExtra.properties.name_copy).toBe('chat gpt-5');
+    const throwing = spanToTrackMessage(span, {
+      extraProperties: () => {
+        throw new Error('bad');
+      },
+    })!;
+    expect(throwing.properties).toHaveProperty('otlp');
+  });
+
+  it('honours a custom event name', () => {
+    expect(spanToTrackMessage(fixtureToSpan(base), { eventName: 'llm_span' })!.event).toBe(
+      'llm_span',
+    );
+  });
+
+  it('clamps negative durations to zero', () => {
+    const message = spanToTrackMessage(
+      fixtureToSpan({ ...base, endTimeUnixNano: '1760000000000000000' }),
+    )!;
+    expect(message.properties.duration_ms).toBe(0);
+  });
+});
+
+describe('content capture', () => {
+  const contentSpan: FixtureSpan = {
+    ...base,
+    attributes: {
+      'gen_ai.operation.name': 'chat',
+      'gen_ai.input.messages': '[{"role":"user","parts":[{"type":"text","content":"hi"}]}]',
+      'gen_ai.output.messages': '[]',
+      'gen_ai.system_instructions': '[]',
+      'gen_ai.prompt.0.content': 'hi',
+      'gen_ai.completion.0.content': 'hello',
+      'input.value': 'x',
+      'llm.input_messages.0.message.content': 'x',
+      'ai.prompt.messages': '[]',
+      'ai.response.text': 'hello',
+      'ai.toolCall.args': '{}',
+      'gen_ai.request.model': 'gpt-5',
+    },
+    events: [
+      {
+        name: 'gen_ai.user.message',
+        timeUnixNano: '1760000000200000000',
+        attributes: { content: 'hi' },
+      },
+      { name: 'gen_ai.choice', timeUnixNano: '1760000000300000000' },
+      {
+        name: 'ai.stream.firstChunk',
+        timeUnixNano: '1760000000400000000',
+        attributes: { 'ai.response.msToFirstChunk': 12, 'ai.response.text': 'he' },
+      },
+    ],
+  };
+
+  it('strips content attributes and events by default', () => {
+    const message = spanToTrackMessage(fixtureToSpan(contentSpan))!;
+    const span = otlpSpan(message);
+    expect(span.attributes.map((a) => a.key)).toEqual([
+      'gen_ai.operation.name',
+      'gen_ai.request.model',
+    ]);
+    expect(span.events).toEqual([
+      {
+        timeUnixNano: '1760000000400000000',
+        name: 'ai.stream.firstChunk',
+        attributes: [{ key: 'ai.response.msToFirstChunk', value: { intValue: '12' } }],
+      },
+    ]);
+  });
+
+  it('keeps everything with captureContent', () => {
+    const message = spanToTrackMessage(fixtureToSpan(contentSpan), { captureContent: true })!;
+    const span = otlpSpan(message);
+    expect(span.attributes).toHaveLength(12);
+    expect(span.events).toHaveLength(3);
+  });
+});
+
+describe('size limit', () => {
+  it('truncates the longest attribute values until the event fits', () => {
+    const big = 'é'.repeat(30_000); // 60 KB of 2-byte characters
+    const message = spanToTrackMessage(
+      fixtureToSpan({
+        ...base,
+        attributes: { 'gen_ai.operation.name': 'chat', note: big, small: 'ok' },
+      }),
+      { captureContent: true },
+    )!;
+    expect(message.properties.truncated).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(message))).toBeLessThanOrEqual(32_000);
+    const attrs = otlpSpan(message).attributes;
+    const value = (key: string) =>
+      (attrs.find((a) => a.key === key)!.value as { stringValue: string }).stringValue;
+    const note = value('note');
+    expect(note.endsWith('...[truncated]')).toBe(true);
+    expect(note).not.toContain('�');
+    expect(value('small')).toBe('ok');
+    assertSpanEventsConform([message]);
+  });
+
+  it('respects a custom maxEventBytes', () => {
+    const message = spanToTrackMessage(
+      fixtureToSpan({
+        ...base,
+        attributes: { 'gen_ai.operation.name': 'chat', a: 'x'.repeat(5000), b: 'y'.repeat(3000) },
+      }),
+      { maxEventBytes: 4000 },
+    )!;
+    expect(Buffer.byteLength(JSON.stringify(message))).toBeLessThanOrEqual(4000);
+    expect(message.properties.truncated).toBe(true);
+  });
+
+  it('drops the span when it cannot fit even after truncation', () => {
+    const attributes = Object.fromEntries(
+      Array.from({ length: 200 }, (_, i) => [`k${i}`, 'v'.repeat(300)]),
+    );
+    expect(
+      spanToTrackMessage(fixtureToSpan({ ...base, attributes }), { maxEventBytes: 2000 }),
+    ).toBeUndefined();
+  });
+});

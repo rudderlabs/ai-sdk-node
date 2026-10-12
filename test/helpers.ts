@@ -1,4 +1,4 @@
-import { schemaErrors, type TrackedEvent } from '@internal/testkit';
+import { schemaErrors, spanSchemaErrors, type TrackedEvent } from '@internal/testkit';
 import { afterEach, expect } from 'vitest';
 import {
   clearPrices,
@@ -21,7 +21,11 @@ export class FakeAnalytics {
 
   invalid(): Array<[Emitted, string[]]> {
     return this.events
-      .map((e): [Emitted, string[]] => [e, schemaErrors(e as TrackedEvent, VERSION)])
+      .map((e): [Emitted, string[]] => [
+        e,
+        // Tracing can share the configured client: span events follow their own schema.
+        e.event === 'ai_otel_span' ? spanSchemaErrors(e) : schemaErrors(e as TrackedEvent, VERSION),
+      ])
       .filter(([, errors]) => errors.length > 0);
   }
 

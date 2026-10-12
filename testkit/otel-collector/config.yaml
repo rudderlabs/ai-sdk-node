@@ -1,0 +1,16 @@
+# Real OpenTelemetry Collector used to prove `properties.otlp` is forwardable verbatim:
+# tests POST each payload to /v1/traces and read back what the file exporter wrote.
+receivers:
+  otlp:
+    protocols:
+      http:
+        endpoint: 0.0.0.0:4318
+exporters:
+  file:
+    path: /out/traces.jsonl
+    flush_interval: 100ms
+service:
+  pipelines:
+    traces:
+      receivers: [otlp]
+      exporters: [file]

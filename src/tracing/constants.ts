@@ -1,0 +1,92 @@
+/** Default RudderStack track event name, one event per exported span. */
+export const DEFAULT_EVENT_NAME = 'ai_otel_span';
+
+/** Version of the `ai_otel_span` event schema (`spec/ai-otel-span-v0.1.schema.json`). */
+export const SCHEMA_VERSION = '0.1';
+
+/** `context.wrapperLibrary.integration` of span events from the generic OpenTelemetry setup. */
+export const TRACING_INTEGRATION = 'tracing';
+
+/** Span attribute the span processor sets from the AI context's anonymous id. */
+export const ANONYMOUS_ID_ATTRIBUTE = 'rudderstack.anonymous_id';
+
+/** Span attribute the span processor sets to the active interaction's id. */
+export const INTERACTION_ID_ATTRIBUTE = 'rudderstack.interaction_id';
+
+/**
+ * Default serialized-event budget in UTF-8 bytes. RudderStack rejects events over 32 KiB; the
+ * headroom covers fields the RudderStack client adds (`context.library`, `channel`, `_metadata`…).
+ */
+export const DEFAULT_MAX_EVENT_BYTES = 32_000;
+
+/** Suffix appended to attribute values shortened to fit `maxEventBytes`. */
+export const TRUNCATION_SUFFIX = '...[truncated]';
+
+/** Truncation never shortens a value below this many UTF-8 bytes (before the suffix). */
+export const MIN_TRUNCATED_VALUE_BYTES = 256;
+
+/**
+ * Attribute keys that hold prompt/completion content, removed unless `captureContent` is true.
+ * Covers GenAI semconv, OpenInference and Vercel AI SDK keys. Must stay identical to the Python
+ * SDK's `CONTENT_ATTRIBUTE_KEYS`.
+ */
+export const CONTENT_ATTRIBUTE_KEYS: readonly string[] = [
+  // OpenTelemetry GenAI semantic conventions
+  'gen_ai.input.messages',
+  'gen_ai.output.messages',
+  'gen_ai.system_instructions',
+  'gen_ai.tool.call.arguments',
+  'gen_ai.tool.call.result',
+  'gen_ai.retrieval.documents',
+  'gen_ai.retrieval.query.text',
+  // OpenInference
+  'input.value',
+  'output.value',
+  'llm.prompt_template.template',
+  'llm.prompt_template.variables',
+  'reranker.query',
+  // Vercel AI SDK
+  'ai.response.text',
+  'ai.response.object',
+  'ai.response.reasoning',
+  'ai.response.toolCalls',
+  'ai.response.files',
+  'ai.toolCall.args',
+  'ai.toolCall.result',
+  'ai.request.text',
+  'ai.value',
+  'ai.values',
+  'ai.embedding',
+  'ai.embeddings',
+  'ai.documents',
+  'ai.ranking',
+  'ai.decision.state',
+  'ai.decision.questions',
+  'ai.decision.answers',
+];
+
+/** Attribute key prefixes (plain `startsWith`) that hold content. Identical to the Python SDK. */
+export const CONTENT_ATTRIBUTE_PREFIXES: readonly string[] = [
+  // Legacy GenAI semconv: gen_ai.prompt.0.content, gen_ai.completion.0.content, ...
+  'gen_ai.prompt',
+  'gen_ai.completion',
+  // OpenInference
+  'llm.input_messages',
+  'llm.output_messages',
+  'llm.prompts',
+  'retrieval.documents',
+  'embedding.embeddings',
+  'reranker.input_documents',
+  'reranker.output_documents',
+  // Vercel AI SDK: ai.prompt, ai.prompt.messages, ai.prompt.tools, ai.prompt.toolChoice
+  'ai.prompt',
+];
+
+/** Span event names that carry content and are dropped unless `captureContent` is true. */
+export const CONTENT_EVENT_NAMES: readonly string[] = [
+  'gen_ai.choice',
+  'gen_ai.client.inference.operation.details',
+];
+
+/** Span events named `gen_ai.<role>.message` (user, system, assistant, tool) carry content too. */
+export const CONTENT_EVENT_NAME_PATTERN = /^gen_ai\..+\.message$/;

@@ -1,0 +1,125 @@
+import { diag } from '@opentelemetry/api';
+import type { ReadableSpan, SpanExporter } from '@opentelemetry/sdk-trace-base';
+import { state } from '../core/state.js';
+import { isAiSpan } from './filter.js';
+import { OTEL_PRESET, spanToTrackMessage } from './mapper.js';
+import type { IntegrationPreset, RudderStackClient, RudderStackTracingOptions } from './types.js';
+
+type ExportResultCallback = Parameters<SpanExporter['export']>[1];
+type ExportResultCode = Parameters<ExportResultCallback>[0]['code'];
+// Mirrors @opentelemetry/core's ExportResultCode without depending on it.
+/* eslint-disable @typescript-eslint/no-unsafe-enum-assignment -- same values as the enum */
+const SUCCESS = 0 as ExportResultCode;
+const FAILED = 1 as ExportResultCode;
+/* eslint-enable @typescript-eslint/no-unsafe-enum-assignment */
+
+function flushClient(analytics: RudderStackClient): Promise<void> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (error?: unknown): void => {
+      if (settled) return;
+      settled = true;
+      if (error) diag.error('[rudderstack-ai] RudderStack flush failed', error);
+      resolve();
+    };
+    if (!analytics.flush) return done();
+    try {
+      const result = analytics.flush(done);
+      // rudder-sdk-node returns a promise and also calls the callback; either settles us.
+      if (result && typeof (result as Promise<unknown>).then === 'function') {
+        (result as Promise<unknown>).then(() => done(), done);
+      }
+    } catch (error) {
+      done(error);
+    }
+  });
+}
+
+/**
+ * OpenTelemetry `SpanExporter` that sends each finished AI span to RudderStack as one
+ * `ai_otel_span` track event through your existing RudderStack client.
+ *
+ * Never throws into the application: mapping errors are logged through `diag`, and a failing
+ * RudderStack client yields a FAILED export result.
+ *
+ * @example
+ * ```ts
+ * const exporter = new RudderStackSpanExporter({ analytics: new Analytics(writeKey, { dataPlaneUrl }) });
+ * const provider = new NodeTracerProvider({ spanProcessors: [new BatchSpanProcessor(exporter)] });
+ * ```
+ */
+export class RudderStackSpanExporter implements SpanExporter {
+  private readonly options: RudderStackTracingOptions;
+  private readonly analytics: RudderStackClient;
+  private readonly preset: IntegrationPreset;
+  private isShutdown = false;
+
+  /**
+   * @param options Exporter options; `analytics` defaults to the client passed to `configure()`.
+   * @param preset Integration hooks, used by framework integrations such as the Vercel AI SDK one.
+   */
+  constructor(options: RudderStackTracingOptions = {}, preset: IntegrationPreset = OTEL_PRESET) {
+    const analytics = options.analytics ?? state.config.analytics;
+    if (!analytics) {
+      throw new TypeError(
+        '[rudderstack-ai] tracing needs a RudderStack client: pass `analytics` or call `configure({ analytics })` first',
+      );
+    }
+    this.options = options;
+    this.analytics = analytics;
+    this.preset = preset;
+  }
+
+  /** True when the span passes `filter`, `exportAllSpans` or the default AI-span filter. */
+  shouldExport(span: ReadableSpan): boolean {
+    if (this.options.filter) return this.options.filter(span);
+    if (this.options.exportAllSpans) return true;
+    return (this.preset.isAiSpan ?? isAiSpan)(span);
+  }
+
+  export(spans: ReadableSpan[], resultCallback: ExportResultCallback): void {
+    if (this.isShutdown) {
+      resultCallback({ code: FAILED, error: new Error('RudderStackSpanExporter is shut down') });
+      return;
+    }
+    // An explicit option wins; otherwise follow configure(), read now so a later configure() applies.
+    const options = {
+      ...this.options,
+      captureContent: this.options.captureContent ?? state.config.captureContent,
+    };
+    for (const span of spans) {
+      let message;
+      try {
+        if (!this.shouldExport(span)) continue;
+        message = spanToTrackMessage(span, options, this.preset);
+      } catch (error) {
+        diag.error(`[rudderstack-ai] failed to map span "${span.name}"; skipped`, error);
+        continue;
+      }
+      if (!message) continue;
+      try {
+        this.analytics.track(message);
+      } catch (error) {
+        diag.error('[rudderstack-ai] RudderStack track call failed', error);
+        resultCallback({
+          code: FAILED,
+          error: error instanceof Error ? error : new Error(String(error)),
+        });
+        return;
+      }
+    }
+    resultCallback({ code: SUCCESS });
+  }
+
+  /** Flushes the RudderStack client's queue. */
+  forceFlush(): Promise<void> {
+    return flushClient(this.analytics);
+  }
+
+  /** Flushes the RudderStack client and rejects further exports. Does not close the client. */
+  async shutdown(): Promise<void> {
+    if (this.isShutdown) return;
+    this.isShutdown = true;
+    await flushClient(this.analytics);
+  }
+}

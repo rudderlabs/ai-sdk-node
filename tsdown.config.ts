@@ -8,6 +8,8 @@ export default defineConfig({
     'vercel-ai-sdk': 'src/vercel-ai-sdk/index.ts',
     langchain: 'src/langchain/index.ts',
     'claude-agent-sdk': 'src/claude-agent-sdk/index.ts',
+    tracing: 'src/tracing/index.ts',
+    'tracing-vercel-ai-sdk': 'src/tracing/vercel-ai-sdk/index.ts',
   },
   format: ['esm', 'cjs'],
   platform: 'node',
@@ -15,6 +17,13 @@ export default defineConfig({
   dts: true,
   sourcemap: true,
   clean: true,
-  // Provider SDKs are optional peers: never bundle them.
-  external: [/^openai/, /^@anthropic-ai\//, /^ai$/, /^@ai-sdk\//, /^@langchain\//],
+  // Provider SDKs and OpenTelemetry are optional peers: never bundle them.
+  external: [
+    /^openai/,
+    /^@anthropic-ai\//,
+    /^ai$/,
+    /^@ai-sdk\//,
+    /^@langchain\//,
+    /^@opentelemetry\//,
+  ],
 });

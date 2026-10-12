@@ -1,0 +1,192 @@
+import { trace, type Context } from '@opentelemetry/api';
+import {
+  BatchSpanProcessor,
+  SimpleSpanProcessor,
+  type BufferConfig,
+  type ReadableSpan,
+  type Span,
+  type SpanProcessor,
+} from '@opentelemetry/sdk-trace-base';
+import { NodeTracerProvider, type NodeTracerConfig } from '@opentelemetry/sdk-trace-node';
+import { currentContext, currentInteraction } from '../core/context.js';
+import { safe } from '../core/debug.js';
+import { ANONYMOUS_ID_ATTRIBUTE, INTERACTION_ID_ATTRIBUTE } from './constants.js';
+import { RudderStackSpanExporter } from './exporter.js';
+import { OTEL_PRESET } from './mapper.js';
+import type { IntegrationPreset, RudderStackTracingOptions } from './types.js';
+
+/** Options for {@link createSpanProcessor}. */
+export interface SpanProcessorOptions extends RudderStackTracingOptions {
+  /**
+   * `batch` (default) buffers spans and exports in the background. `simple` exports each span as it
+   * ends, for serverless runtimes that may freeze between invocations (still call `forceFlush()`
+   * before returning so the RudderStack client sends its queue).
+   */
+  processor?: 'batch' | 'simple';
+  /** BatchSpanProcessor tuning (`maxQueueSize`, `scheduledDelayMillis`, ...). */
+  batchConfig?: BufferConfig;
+  /**
+   * Copy identity attributes (`user.id`, `session.id`, plus integration-specific ones) from a parent
+   * span to child spans that lack them when they start, so every span of a request resolves to the
+   * same user. Default `true`.
+   */
+  propagateIdentity?: boolean;
+}
+
+/** Identity attributes copied from parent to child spans by the span processor. */
+export const IDENTITY_ATTRIBUTES: readonly string[] = ['user.id', 'session.id'];
+
+/**
+ * Creates a span processor wrapping {@link RudderStackSpanExporter}. Add it to your tracer
+ * provider's `spanProcessors` (OpenTelemetry JS 2.x providers take processors at construction).
+ *
+ * @example
+ * ```ts
+ * const provider = new NodeTracerProvider({
+ *   spanProcessors: [createSpanProcessor({ analytics })],
+ * });
+ * provider.register();
+ * ```
+ */
+export function createSpanProcessor(
+  options: SpanProcessorOptions = {},
+  preset: IntegrationPreset = OTEL_PRESET,
+): SpanProcessor {
+  const {
+    processor = 'batch',
+    batchConfig,
+    propagateIdentity = true,
+    ...exporterOptions
+  } = options;
+  const exporter = new RudderStackSpanExporter(exporterOptions, preset);
+  const inner =
+    processor === 'simple'
+      ? new SimpleSpanProcessor(exporter)
+      : new BatchSpanProcessor(exporter, batchConfig);
+  const identityKeys = propagateIdentity
+    ? [...IDENTITY_ATTRIBUTES, ...(preset.identityAttributes ?? [])]
+    : [];
+  return new RudderStackSpanProcessor(inner, exporter, identityKeys);
+}
+
+/**
+ * Tags a starting span with the active `aiContext` / interaction identity, never overwriting what
+ * the instrumentation set, and links the interaction to the span's trace for the join.
+ */
+function applyAiContext(span: Span): void {
+  const ctx = currentContext();
+  const interaction = currentInteraction();
+  if (!ctx && !interaction) return;
+  const setIfMissing = (key: string, value: string | undefined): void => {
+    if (value && span.attributes[key] === undefined) span.setAttribute(key, value);
+  };
+  setIfMissing('user.id', interaction?.userId ?? ctx?.userId);
+  setIfMissing(ANONYMOUS_ID_ATTRIBUTE, interaction?.anonymousId ?? ctx?.anonymousId);
+  setIfMissing('gen_ai.conversation.id', interaction?.conversationId ?? ctx?.conversationId);
+  if (interaction) {
+    setIfMissing(INTERACTION_ID_ATTRIBUTE, interaction.id);
+    interaction.traceId ??= span.spanContext().traceId;
+  }
+}
+
+/**
+ * Delegates to a Batch/Simple processor; `onStart` adds AI-context identity, `forceFlush` also
+ * flushes the RudderStack client.
+ */
+class RudderStackSpanProcessor implements SpanProcessor {
+  constructor(
+    private readonly inner: SpanProcessor,
+    private readonly exporter: RudderStackSpanExporter,
+    private readonly identityKeys: readonly string[],
+  ) {}
+
+  onStart(span: Span, parentContext: Context): void {
+    safe(() => applyAiContext(span));
+    if (this.identityKeys.length > 0) {
+      // SDK spans expose their attributes; foreign Span implementations simply yield nothing.
+      const parent = trace.getSpan(parentContext) as Partial<ReadableSpan> | undefined;
+      const inherited = parent?.attributes;
+      if (inherited) {
+        for (const key of this.identityKeys) {
+          if (span.attributes[key] === undefined && inherited[key] !== undefined) {
+            span.setAttribute(key, inherited[key]);
+          }
+        }
+      }
+    }
+    this.inner.onStart(span, parentContext);
+  }
+
+  onEnd(span: ReadableSpan): void {
+    this.inner.onEnd(span);
+  }
+
+  async forceFlush(): Promise<void> {
+    // BatchSpanProcessor never calls the exporter's forceFlush, so the client queue needs a nudge.
+    await this.inner.forceFlush();
+    await this.exporter.forceFlush();
+  }
+
+  shutdown(): Promise<void> {
+    return this.inner.shutdown();
+  }
+}
+
+/** Options for {@link registerTracing}. */
+export interface RegisterTracingOptions extends SpanProcessorOptions {
+  /** OTel resource for the new provider, e.g. `resourceFromAttributes({ 'service.name': 'chat-api' })`. */
+  resource?: NodeTracerConfig['resource'];
+  /** Other span processors to run alongside RudderStack's (e.g. an OTLP exporter to your APM). */
+  spanProcessors?: SpanProcessor[];
+  /**
+   * Register the provider as the global OTel tracer provider, with the Node AsyncLocalStorage
+   * context manager and W3C propagators. Default `true`.
+   */
+  setGlobal?: boolean;
+}
+
+/** Handle returned by {@link registerTracing}. */
+export interface TracingHandle {
+  /** The tracer provider created for you. */
+  tracerProvider: NodeTracerProvider;
+  /** RudderStack's span processor inside `tracerProvider`. */
+  spanProcessor: SpanProcessor;
+  /** Exports pending spans and flushes the RudderStack client. */
+  forceFlush(): Promise<void>;
+  /** Flushes and shuts the provider down. Call it before the process exits. */
+  shutdown(): Promise<void>;
+}
+
+/**
+ * One-call setup: creates a `NodeTracerProvider` with RudderStack's span processor (plus any
+ * `spanProcessors` you pass) and registers it globally.
+ *
+ * If you already build a tracer provider (or use `NodeSDK`), add
+ * {@link createSpanProcessor} to its `spanProcessors` instead.
+ *
+ * @example
+ * ```ts
+ * configure({ analytics }); // or registerTracing({ analytics })
+ * const tracing = registerTracing();
+ * // ... instrumented code ...
+ * await tracing.shutdown();
+ * ```
+ */
+export function registerTracing(
+  options: RegisterTracingOptions = {},
+  preset: IntegrationPreset = OTEL_PRESET,
+): TracingHandle {
+  const { resource, spanProcessors = [], setGlobal = true, ...processorOptions } = options;
+  const spanProcessor = createSpanProcessor(processorOptions, preset);
+  const tracerProvider = new NodeTracerProvider({
+    ...(resource ? { resource } : {}),
+    spanProcessors: [spanProcessor, ...spanProcessors],
+  });
+  if (setGlobal) tracerProvider.register();
+  return {
+    tracerProvider,
+    spanProcessor,
+    forceFlush: () => tracerProvider.forceFlush(),
+    shutdown: () => tracerProvider.shutdown(),
+  };
+}

@@ -15,4 +15,17 @@ export {
   SCHEMA_PATH,
   type TrackedEvent,
 } from './schema.ts';
+export {
+  assertSpanEventsConform,
+  spanSchemaErrors,
+  toWireEvent,
+  SPAN_SCHEMA_PATH,
+} from './span-schema.ts';
+export { otlpErrors } from './otlp.ts';
+export {
+  collectorSpans,
+  hasCollector,
+  postToCollector,
+  waitForCollectorSpan,
+} from './collector.ts';
 export { mockEnv, runExample, type ExampleRun } from './run-example.ts';
