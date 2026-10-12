@@ -1,13 +1,14 @@
 // Real AI SDK v7 + @ai-sdk/openai + @ai-sdk/otel against the local mock LLM server.
 import { createAnthropic } from '@ai-sdk/anthropic';
 import { createOpenAI } from '@ai-sdk/openai';
-import { LegacyOpenTelemetry } from '@ai-sdk/otel';
+import { LegacyOpenTelemetry, OpenTelemetry } from '@ai-sdk/otel';
 import { trace } from '@opentelemetry/api';
 import { BasicTracerProvider, type ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { assertSpanEventsConform, startMockLlmServer, type MockLlmServer } from '@internal/testkit';
-import { embed, generateText, stepCountIs, streamText, tool } from 'ai';
+import { embed, generateText, registerTelemetry, stepCountIs, streamText, tool } from 'ai';
 import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
 import { z } from 'zod';
+import { aiInteraction } from '../../src/index.ts';
 import type { SpanTrackMessage, TracingHandle } from '../../src/tracing/index.ts';
 import {
   createVercelAISDKSpanProcessor,
@@ -15,6 +16,7 @@ import {
   RudderStackVercelAISDKExporter,
 } from '../../src/tracing/vercel-ai-sdk/index.ts';
 import { VERSION } from '../../src/version.ts';
+import { setup } from '../helpers.ts';
 import { genAi, otlpSpan } from './helpers.ts';
 
 (globalThis as { AI_SDK_LOG_WARNINGS?: boolean }).AI_SDK_LOG_WARNINGS = false;
@@ -224,6 +226,136 @@ describe('LegacyOpenTelemetry (ai.* spans)', () => {
   });
 });
 
+const roots = (messages: SpanTrackMessage[]) =>
+  messages.filter((m) => m.properties.parent_span_id === null);
+
+describe('an AI SDK integration the app already registered', () => {
+  it.each([
+    ['LegacyOpenTelemetry', () => new LegacyOpenTelemetry()],
+    ['OpenTelemetry', () => new OpenTelemetry()],
+  ])('is reused instead of duplicated after registerTelemetry(new %s())', async (_, create) => {
+    registerTelemetry(create());
+    const { client, messages } = capture();
+    handle = registerVercelAISDKTracing({ analytics: client, processor: 'simple' });
+    const openai = createOpenAI({ baseURL: llm.openaiBaseUrl, apiKey: 'test-key' });
+    await generateText({ model: openai('gpt-mock'), prompt: 'hi' });
+    await handle.forceFlush();
+    expect(roots(messages)).toHaveLength(1);
+    assertSpanEventsConform(messages);
+  });
+
+  it('registers no integration when another global tracer provider makes setup throw', async () => {
+    const other = new BasicTracerProvider();
+    trace.setGlobalTracerProvider(other);
+    const { client } = capture();
+    expect(() =>
+      registerVercelAISDKTracing({ analytics: client, registerAISDKTelemetry: true }),
+    ).toThrow(/createSpanProcessor/);
+    expect(globalThis.AI_SDK_TELEMETRY_INTEGRATIONS ?? []).toHaveLength(0);
+    await other.shutdown();
+  });
+
+  it('is duplicated when registerAISDKTelemetry: true forces a second one', async () => {
+    registerTelemetry(new LegacyOpenTelemetry());
+    const { client, messages } = capture();
+    handle = registerVercelAISDKTracing({
+      analytics: client,
+      processor: 'simple',
+      registerAISDKTelemetry: true,
+    });
+    const openai = createOpenAI({ baseURL: llm.openaiBaseUrl, apiKey: 'test-key' });
+    await generateText({ model: openai('gpt-mock'), prompt: 'hi' });
+    await handle.forceFlush();
+    expect(roots(messages).map((m) => m.properties.span_name)).toEqual(
+      expect.arrayContaining(['ai.generateText', 'invoke_agent gpt-mock']),
+    );
+  });
+});
+
+describe.each([
+  [
+    'OpenTelemetry',
+    (provider: BasicTracerProvider) =>
+      new OpenTelemetry({ tracer: provider.getTracer('ai'), runtimeContext: true }),
+  ],
+  [
+    'LegacyOpenTelemetry',
+    (provider: BasicTracerProvider) =>
+      new LegacyOpenTelemetry({ tracer: provider.getTracer('ai') }),
+  ],
+])('identity from runtime context (%s)', (_, create) => {
+  const run = async (client?: ReturnType<typeof capture>['client'], inInteraction = false) => {
+    const provider = new BasicTracerProvider({
+      spanProcessors: [
+        createVercelAISDKSpanProcessor({
+          ...(client ? { analytics: client } : {}),
+          processor: 'simple',
+        }),
+      ],
+    });
+    const openai = createOpenAI({ baseURL: llm.openaiBaseUrl, apiKey: 'test-key' });
+    const call = () =>
+      generateText({
+        model: openai.chat('gpt-mock'),
+        prompt: 'Where is order 12345?',
+        tools: { lookup_order: lookupOrder },
+        stopWhen: stepCountIs(3),
+        runtimeContext: {
+          userId: 'rc-user',
+          anonymousId: 'rc-anon',
+          sessionId: 'rc-session',
+          conversationId: 'rc-conversation',
+        },
+        telemetry: {
+          integrations: [create(provider)],
+          includeRuntimeContext: {
+            userId: true,
+            anonymousId: true,
+            sessionId: true,
+            conversationId: true,
+          },
+        },
+      });
+    await (inInteraction
+      ? aiInteraction({ userId: 'int-user', conversationId: 'int-conversation' }, call)
+      : call());
+    await provider.forceFlush();
+    await provider.shutdown();
+  };
+
+  it('maps userId, anonymousId (before sessionId), sessionId and conversationId', async () => {
+    const { client, messages } = capture();
+    await run(client);
+    expect(messages.length).toBeGreaterThan(2);
+    for (const m of messages) {
+      expect(m).toMatchObject({
+        userId: 'rc-user',
+        anonymousId: 'rc-anon',
+        properties: { session_id: 'rc-session', conversation_id: 'rc-conversation' },
+      });
+    }
+    assertSpanEventsConform(messages);
+  });
+
+  it('lets the active interaction win and joins its trace_id', async () => {
+    const analytics = setup();
+    await run(undefined, true);
+    const spans = analytics.named('ai_otel_span');
+    const response = analytics.response();
+    expect(spans.length).toBeGreaterThan(2);
+    for (const span of spans) {
+      expect(span).toMatchObject({
+        userId: 'int-user',
+        properties: {
+          trace_id: response.trace_id,
+          interaction_id: response.interaction_id,
+          conversation_id: 'int-conversation',
+        },
+      });
+    }
+  });
+});
+
 describe('RudderStackVercelAISDKExporter', () => {
   it('tags spans with the vercel-ai-sdk integration', async () => {
     const { client, messages } = capture();
@@ -232,13 +364,20 @@ describe('RudderStackVercelAISDKExporter', () => {
       exportAllSpans: true,
     });
     const provider = new BasicTracerProvider({ spanProcessors: [] });
-    const span = provider
-      .getTracer('x')
-      .startSpan('plain', { attributes: { 'ai.telemetry.metadata.userId': 'v6-user' } });
+    const span = provider.getTracer('x').startSpan('plain', {
+      attributes: {
+        'ai.telemetry.metadata.userId': 'v6-user',
+        'ai.telemetry.metadata.anonymousId': 'v6-anon',
+        'ai.telemetry.metadata.sessionId': 'v6-session',
+        'ai.telemetry.metadata.conversationId': 'v6-conversation',
+      },
+    });
     span.end();
     await new Promise((resolve) => exporter.export([span as unknown as ReadableSpan], resolve));
     expect(messages[0]).toMatchObject({
       userId: 'v6-user',
+      anonymousId: 'v6-anon',
+      properties: { session_id: 'v6-session', conversation_id: 'v6-conversation' },
       context: { wrapperLibrary: { integration: 'tracing/vercel-ai-sdk' } },
     });
     expect(messages[0]!.properties).not.toHaveProperty('gen_ai');

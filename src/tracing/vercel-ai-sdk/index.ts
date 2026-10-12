@@ -1,4 +1,4 @@
-import { OpenTelemetry, type OpenTelemetryOptions } from '@ai-sdk/otel';
+import { LegacyOpenTelemetry, OpenTelemetry, type OpenTelemetryOptions } from '@ai-sdk/otel';
 import type { SpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { registerTelemetry } from 'ai';
 import { RudderStackSpanExporter } from '../exporter.js';
@@ -14,7 +14,11 @@ import { VERCEL_AI_SDK_PRESET } from './preset.js';
 
 export { VERCEL_AI_SDK_PRESET, summarizeVercelAISDK, vercelAISDKIdentity } from './preset.js';
 
-/** `RudderStackSpanExporter` preset for Vercel AI SDK spans (`integration: "tracing/vercel-ai-sdk"`). */
+/**
+ * `RudderStackSpanExporter` preset for Vercel AI SDK spans (`integration: "tracing/vercel-ai-sdk"`).
+ * Exports raw spans only: without {@link createVercelAISDKSpanProcessor}, spans carry no
+ * `aiContext` / `aiInteraction` identity or `interaction_id`, and interactions get no `trace_id`.
+ */
 export class RudderStackVercelAISDKExporter extends RudderStackSpanExporter {
   constructor(options: RudderStackTracingOptions = {}) {
     super(options, VERCEL_AI_SDK_PRESET);
@@ -22,27 +26,42 @@ export class RudderStackVercelAISDKExporter extends RudderStackSpanExporter {
 }
 
 /**
- * Span processor for Vercel AI SDK spans. Add it to your own tracer provider's `spanProcessors`
- * and register the AI SDK's OpenTelemetry integration yourself:
+ * Span processor for Vercel AI SDK spans, for apps that already run OpenTelemetry: add it next to
+ * your existing span processors and keep your AI SDK integration (`OpenTelemetry` or
+ * `LegacyOpenTelemetry` from `@ai-sdk/otel`). Its `onStart` tags spans with the active
+ * `aiContext` / `aiInteraction`, which joins them to product events.
  *
  * @example
  * ```ts
- * const provider = new NodeTracerProvider({
- *   spanProcessors: [createVercelAISDKSpanProcessor({ analytics })],
- * });
- * provider.register();
- * registerTelemetry(new OpenTelemetry({ runtimeContext: true }));
+ * // Next.js instrumentation.ts with @vercel/otel ('auto' keeps its default processors)
+ * registerOTel({ serviceName: 'chat', spanProcessors: ['auto', createVercelAISDKSpanProcessor({ analytics })] });
+ * registerTelemetry(new LegacyOpenTelemetry());
+ *
+ * // NodeSDK beside another vendor's processor
+ * new NodeSDK({ spanProcessors: [createVercelAISDKSpanProcessor({ analytics }), vendorProcessor] }).start();
+ * registerTelemetry(new LegacyOpenTelemetry());
  * ```
  */
 export function createVercelAISDKSpanProcessor(options: SpanProcessorOptions = {}): SpanProcessor {
   return createSpanProcessor(options, VERCEL_AI_SDK_PRESET);
 }
 
+/** True when `registerTelemetry` already holds an `@ai-sdk/otel` integration. */
+function hasAISDKOtelIntegration(): boolean {
+  return (globalThis.AI_SDK_TELEMETRY_INTEGRATIONS ?? []).some(
+    (integration) =>
+      integration instanceof OpenTelemetry || integration instanceof LegacyOpenTelemetry,
+  );
+}
+
 /** Options for {@link registerVercelAISDKTracing}. */
 export interface RegisterVercelAISDKTracingOptions extends RegisterTracingOptions {
   /**
-   * Also call `registerTelemetry(new OpenTelemetry(...))` from `ai` / `@ai-sdk/otel` so AI SDK
-   * calls emit spans. Default `true`. Set `false` if you register the integration yourself.
+   * Call `registerTelemetry(new OpenTelemetry(...))` from `ai` / `@ai-sdk/otel` so AI SDK calls
+   * emit spans. By default it is skipped when an `OpenTelemetry` or `LegacyOpenTelemetry`
+   * integration is already registered (two integrations trace every call twice); that one must
+   * use the global tracer (no `tracer` option) for its spans to reach RudderStack. `true` always
+   * registers, `false` never does. Nothing is registered when the tracer provider setup throws.
    */
   registerAISDKTelemetry?: boolean;
   /**
@@ -55,9 +74,11 @@ export interface RegisterVercelAISDKTracingOptions extends RegisterTracingOption
 }
 
 /**
- * One-call setup for Vercel AI SDK v7: creates and registers a `NodeTracerProvider` with
- * RudderStack's span processor, then registers the AI SDK's OpenTelemetry integration
- * (`@ai-sdk/otel`) so every `generateText` / `streamText` / `embed` / tool call is traced.
+ * One-call setup for Vercel AI SDK v7 apps with no OpenTelemetry yet: creates and registers a
+ * `NodeTracerProvider` with RudderStack's span processor, then registers the AI SDK's
+ * OpenTelemetry integration (`@ai-sdk/otel`) so every `generateText` / `streamText` / `embed` /
+ * tool call is traced. Apps that already run OpenTelemetry use
+ * {@link createVercelAISDKSpanProcessor} instead.
  *
  * @example
  * ```ts
@@ -74,9 +95,9 @@ export interface RegisterVercelAISDKTracingOptions extends RegisterTracingOption
 export function registerVercelAISDKTracing(
   options: RegisterVercelAISDKTracingOptions = {},
 ): TracingHandle {
-  const { registerAISDKTelemetry = true, aiSDKTelemetry, ...tracingOptions } = options;
+  const { registerAISDKTelemetry, aiSDKTelemetry, ...tracingOptions } = options;
   const handle = registerTracing(tracingOptions, VERCEL_AI_SDK_PRESET);
-  if (registerAISDKTelemetry) {
+  if (registerAISDKTelemetry ?? !hasAISDKOtelIntegration()) {
     registerTelemetry(
       new OpenTelemetry({
         runtimeContext: true,
