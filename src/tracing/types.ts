@@ -95,6 +95,8 @@ export interface IntegrationPreset {
   summarizeGenAi?: (span: ReadableSpan, summary: GenAiSummary) => GenAiSummary;
   /** Session id used when the span has no `session.id` attribute. */
   resolveSessionId?: (span: ReadableSpan) => string | undefined;
+  /** Conversation id used when the span has no `gen_ai.conversation.id` attribute. */
+  resolveConversationId?: (span: ReadableSpan) => string | undefined;
   /** Default AI-span predicate for this integration. */
   isAiSpan?: (span: ReadableSpan) => boolean;
   /** Extra identity attributes the span processor copies from parent to child spans. */

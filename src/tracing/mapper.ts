@@ -125,7 +125,8 @@ export function spanToTrackMessage(
   if (sessionId) properties.session_id = sessionId;
   const interactionId = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]);
   if (interactionId) properties.interaction_id = interactionId;
-  const conversationId = asString(span.attributes['gen_ai.conversation.id']);
+  const conversationId =
+    asString(span.attributes['gen_ai.conversation.id']) ?? preset.resolveConversationId?.(span);
   if (conversationId) properties.conversation_id = conversationId;
   let genAi: GenAiSummary = summarizeGenAi(span);
   if (preset.summarizeGenAi) genAi = preset.summarizeGenAi(span, genAi);

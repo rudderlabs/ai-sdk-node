@@ -3,12 +3,18 @@ import { asCount, asString } from '../attributes.js';
 import { defaultIdentity } from '../identity.js';
 import type { GenAiSummary, IntegrationPreset, SpanIdentity } from '../types.js';
 
+/** Runtime context keys read for identity, session and conversation. */
+const CONTEXT_KEYS = ['userId', 'anonymousId', 'sessionId', 'conversationId'] as const;
+
 /**
- * Reads `ai.settings.context.<key>` (AI SDK v7 `runtimeContext`, emitted when the key is listed in
- * `telemetry.includeRuntimeContext` and `@ai-sdk/otel` has `runtimeContext: true`), falling back to
- * the AI SDK v6 `ai.telemetry.metadata.<key>`.
+ * Reads `ai.settings.context.<key>` (AI SDK v7 `runtimeContext`, emitted by `LegacyOpenTelemetry`,
+ * and by `OpenTelemetry` with `runtimeContext: true`, for keys listed in
+ * `telemetry.includeRuntimeContext`), falling back to the AI SDK v6 `ai.telemetry.metadata.<key>`.
  */
-function aiSdkContextValue(span: ReadableSpan, key: string): string | undefined {
+function aiSdkContextValue(
+  span: ReadableSpan,
+  key: (typeof CONTEXT_KEYS)[number],
+): string | undefined {
   return (
     asString(span.attributes[`ai.settings.context.${key}`]) ??
     asString(span.attributes[`ai.telemetry.metadata.${key}`])
@@ -16,14 +22,18 @@ function aiSdkContextValue(span: ReadableSpan, key: string): string | undefined 
 }
 
 /**
- * Identity for AI SDK spans: OTel `user.id` / `session.id` first, then the AI SDK's runtime
- * context (`userId`, `sessionId`).
+ * Identity for AI SDK spans: OTel `user.id` / `rudderstack.anonymous_id` / `session.id` first (which
+ * the span processor fills from `aiContext` / `aiInteraction`), then the AI SDK runtime context or
+ * metadata: `userId`; `anonymousId`, then `sessionId`.
  */
 export function vercelAISDKIdentity(span: ReadableSpan): SpanIdentity {
   const identity = defaultIdentity(span);
   return {
     userId: identity.userId ?? aiSdkContextValue(span, 'userId'),
-    anonymousId: identity.anonymousId ?? aiSdkContextValue(span, 'sessionId'),
+    anonymousId:
+      identity.anonymousId ??
+      aiSdkContextValue(span, 'anonymousId') ??
+      aiSdkContextValue(span, 'sessionId'),
   };
 }
 
@@ -61,12 +71,11 @@ export const VERCEL_AI_SDK_PRESET: IntegrationPreset = {
   integration: 'tracing/vercel-ai-sdk',
   resolveIdentity: vercelAISDKIdentity,
   resolveSessionId: (span) => aiSdkContextValue(span, 'sessionId'),
+  resolveConversationId: (span) => aiSdkContextValue(span, 'conversationId'),
   summarizeGenAi: summarizeVercelAISDK,
   // @ai-sdk/otel puts runtime context only on operation and step spans; copy it to chat/tool spans.
-  identityAttributes: [
-    'ai.settings.context.userId',
-    'ai.settings.context.sessionId',
-    'ai.telemetry.metadata.userId',
-    'ai.telemetry.metadata.sessionId',
-  ],
+  identityAttributes: CONTEXT_KEYS.flatMap((key) => [
+    `ai.settings.context.${key}`,
+    `ai.telemetry.metadata.${key}`,
+  ]),
 };
