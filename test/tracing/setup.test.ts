@@ -5,10 +5,12 @@ import {
   InMemorySpanExporter,
   SimpleSpanProcessor,
 } from '@opentelemetry/sdk-trace-base';
+import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import Analytics from '@rudderstack/rudder-sdk-node';
 import { assertSpanEventsConform, startMockDataPlane } from '@internal/testkit';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createSpanProcessor, registerTracing } from '../../src/tracing/setup.ts';
+import { registerVercelAISDKTracing } from '../../src/tracing/vercel-ai-sdk/index.ts';
 import { createCapture } from './helpers.ts';
 
 afterEach(() => {
@@ -97,6 +99,62 @@ describe('registerTracing', () => {
     );
     expect(memory.getFinishedSpans()).toHaveLength(2);
     await handle.shutdown();
+  });
+
+  it('refuses to silently lose spans when another global tracer provider exists', async () => {
+    const memory = new InMemorySpanExporter();
+    const other = new NodeTracerProvider({ spanProcessors: [new SimpleSpanProcessor(memory)] });
+    other.register();
+    const capture = createCapture();
+    expect(() => registerTracing({ analytics: capture.client, processor: 'simple' })).toThrow(
+      /createSpanProcessor/,
+    );
+    expect(() => registerVercelAISDKTracing({ analytics: capture.client })).toThrow(
+      /createSpanProcessor/,
+    );
+    // The other vendor's provider still gets every span exactly once.
+    trace
+      .getTracer('app')
+      .startSpan('llm', { attributes: { 'gen_ai.operation.name': 'chat' } })
+      .end();
+    expect(memory.getFinishedSpans().map((s) => s.name)).toEqual(['llm']);
+    expect(capture.messages).toEqual([]);
+    await other.shutdown();
+  });
+
+  it('refuses a second registration instead of exporting nothing', async () => {
+    const capture = createCapture();
+    const handle = registerTracing({ analytics: capture.client, processor: 'simple' });
+    expect(() => registerTracing({ analytics: capture.client, processor: 'simple' })).toThrow(
+      /already/,
+    );
+    trace
+      .getTracer('app')
+      .startSpan('llm', { attributes: { 'gen_ai.operation.name': 'chat' } })
+      .end();
+    await handle.forceFlush();
+    expect(capture.messages).toHaveLength(1);
+    await handle.shutdown();
+  });
+
+  it('shares one provider with another vendor through createSpanProcessor', async () => {
+    const memory = new InMemorySpanExporter();
+    const capture = createCapture();
+    const provider = new NodeTracerProvider({
+      spanProcessors: [
+        new SimpleSpanProcessor(memory),
+        createSpanProcessor({ analytics: capture.client, processor: 'simple' }),
+      ],
+    });
+    provider.register();
+    trace
+      .getTracer('app')
+      .startSpan('llm', { attributes: { 'gen_ai.operation.name': 'chat' } })
+      .end();
+    await provider.forceFlush();
+    expect(memory.getFinishedSpans()).toHaveLength(1);
+    expect(capture.messages).toHaveLength(1);
+    await provider.shutdown();
   });
 
   it('leaves the global provider alone with setGlobal: false', async () => {

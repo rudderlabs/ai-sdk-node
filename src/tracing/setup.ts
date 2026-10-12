@@ -161,12 +161,21 @@ export interface TracingHandle {
   shutdown(): Promise<void>;
 }
 
+const ownProviders = new WeakSet<object>();
+
+// The global API hands out a proxy; its delegate is the provider that actually got registered.
+function globalProvider(): object {
+  const global = trace.getTracerProvider() as { getDelegate?: () => object };
+  return global.getDelegate?.() ?? global;
+}
+
 /**
  * One-call setup: creates a `NodeTracerProvider` with RudderStack's span processor (plus any
  * `spanProcessors` you pass) and registers it globally.
  *
  * If you already build a tracer provider (or use `NodeSDK`), add
- * {@link createSpanProcessor} to its `spanProcessors` instead.
+ * {@link createSpanProcessor} to its `spanProcessors` instead: with `setGlobal` (the default)
+ * this throws when a global tracer provider is already registered, rather than export nothing.
  *
  * @example
  * ```ts
@@ -186,7 +195,21 @@ export function registerTracing(
     ...(resource ? { resource } : {}),
     spanProcessors: [spanProcessor, ...spanProcessors],
   });
-  if (setGlobal) tracerProvider.register();
+  if (setGlobal) {
+    const previous = globalProvider();
+    tracerProvider.register();
+    // OpenTelemetry JS keeps the first global provider and 2.x providers cannot take processors
+    // later, so losing this race would silently export nothing.
+    if (globalProvider() !== tracerProvider) {
+      void tracerProvider.shutdown();
+      throw new Error(
+        ownProviders.has(previous)
+          ? '[rudderstack-ai] tracing is already registered; reuse the TracingHandle instead of registering again'
+          : "[rudderstack-ai] a global OpenTelemetry tracer provider is already registered, so registerTracing() would export nothing. Add createSpanProcessor() to that provider's spanProcessors instead, or pass setGlobal: false",
+      );
+    }
+    ownProviders.add(tracerProvider);
+  }
   return {
     tracerProvider,
     spanProcessor,
