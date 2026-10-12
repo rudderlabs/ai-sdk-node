@@ -1,6 +1,56 @@
 # @rudderstack/ai
 
-Server-side wrappers that turn your app's AI features into RudderStack events, following the **AI events spec v0.2** ([`spec/ai-events-v0.2.schema.json`](spec/ai-events-v0.2.schema.json)). They send through the RudderStack Node.js client you already use.
+Server-side wrappers that turn your app's AI features into RudderStack events, following the **AI events spec v0.2** ([`spec/ai-events-v0.2.schema.json`](spec/ai-events-v0.2.schema.json)), plus an OpenTelemetry span exporter for raw AI traces. Both send through the RudderStack Node.js client you already use.
+
+## Three ways to use it
+
+Each use case loads only what it needs: OpenTelemetry is an optional peer dependency, imported only by the `@rudderstack/ai/tracing` entries.
+
+**1. Product events only:** one `ai_user_prompt_created` and one `ai_response_received` per answer.
+
+```sh
+npm install --save-exact @rudderstack/ai @rudderstack/rudder-sdk-node openai
+```
+
+```ts
+configure({ analytics: new Analytics(WRITE_KEY, { dataPlaneUrl: DATA_PLANE_URL }) });
+const openai = wrapOpenAI(new OpenAI());
+await aiInteraction({ userId, conversationId }, () =>
+  openai.chat.completions.create({ model: 'gpt-4.1-mini', messages }),
+);
+```
+
+**2. Tracing only:** one `ai_otel_span` event per OpenTelemetry AI span, from the instrumentation you already run ([Tracing](#tracing)).
+
+```sh
+npm install --save-exact @rudderstack/ai @rudderstack/rudder-sdk-node \
+  @opentelemetry/api @opentelemetry/sdk-trace-base @opentelemetry/sdk-trace-node
+```
+
+```ts
+import { registerTracing } from '@rudderstack/ai/tracing';
+
+const tracing = registerTracing({ analytics });
+// ... register your GenAI instrumentation and run your app ...
+await tracing.shutdown();
+```
+
+**3. Both, joined:** spans started inside `aiInteraction()` carry its `interaction_id`, and its `ai_response_received` carries their `trace_id` ([The join](#the-join)).
+
+```sh
+npm install --save-exact @rudderstack/ai @rudderstack/rudder-sdk-node ai @ai-sdk/otel \
+  @opentelemetry/api @opentelemetry/sdk-trace-base @opentelemetry/sdk-trace-node
+```
+
+```ts
+import { registerVercelAISDKTracing } from '@rudderstack/ai/tracing/vercel-ai-sdk';
+
+configure({ analytics });
+registerVercelAISDKTracing(); // uses configure()'s client and captureContent
+await aiInteraction({ userId, conversationId }, () => generateText({ model, prompt }));
+```
+
+## Product events
 
 Every answer your app gives produces one `ai_user_prompt_created` and one `ai_response_received` with totals, however many model calls, tools or agents it took. Feedback becomes `ai_user_action`, joined to the answer by `interaction_id`. Because the events land next to the rest of your customer data, you can segment users by what they ask, how well the AI answered, and what it cost.
 
@@ -18,7 +68,7 @@ Every answer your app gives produces one `ai_user_prompt_created` and one `ai_re
 npm install --save-exact @rudderstack/ai @rudderstack/rudder-sdk-node
 ```
 
-Then the framework you use (`openai`, `@anthropic-ai/sdk`, `ai`, `@langchain/core` or `@anthropic-ai/claude-agent-sdk`); they are optional peer dependencies. Node.js 24 or later. The package ships ESM and CommonJS builds with type declarations and has no runtime dependencies.
+Then the framework you use (`openai`, `@anthropic-ai/sdk`, `ai`, `@langchain/core` or `@anthropic-ai/claude-agent-sdk`); they are optional peer dependencies, as are the OpenTelemetry packages [tracing](#tracing) needs. Node.js 24 or later. The package ships ESM and CommonJS builds with type declarations and has no runtime dependencies.
 
 ## Quick start
 
@@ -368,19 +418,159 @@ Every event carries `context.wrapperLibrary` next to the `context.library` set b
 
 `integration` is the integration that recorded the interaction's first model call (`openai`, `anthropic`, `vercel-ai-sdk`, `langchain`, `claude-agent-sdk`), or `manual` for `trackAction` and interactions without calls. If your own context (`aiContext({ context })`, `aiInteraction({ context })`, `trackAction({ context })`) already has a `wrapperLibrary`, it is nested inside ours as `wrapperLibrary.wrapperLibrary`. Because the prompt event carries the integration too, it is sent when the first model call is recorded (or when the interaction ends), with its original `timestamp`.
 
+## Tracing
+
+`@rudderstack/ai/tracing` is an OpenTelemetry span exporter. Keep your normal OpenTelemetry instrumentation (official `gen_ai` instrumentations, OpenInference, OpenLLMetry, the Vercel AI SDK's `@ai-sdk/otel`); each finished AI span becomes one `ai_otel_span` track event, following [`spec/ai-otel-span-v0.1.schema.json`](spec/ai-otel-span-v0.1.schema.json). `properties.otlp` is a complete OTLP/JSON `ExportTraceServiceRequest`, so a RudderStack destination can forward it verbatim to Langfuse, Braintrust or any OTLP `/v1/traces` endpoint.
+
+|            | Product events                                   | Tracing                                                                  |
+| ---------- | ------------------------------------------------ | ------------------------------------------------------------------------ |
+| Unit       | One event per answer (`ai_response_received`, …) | One event per OpenTelemetry span                                         |
+| Source     | Provider and framework integrations              | Your existing OpenTelemetry instrumentation                              |
+| Use it for | Product analytics: intent, outcome, feedback     | Debugging, latency, cost per call, forwarding to LLM observability tools |
+
+Install the OpenTelemetry peers (OpenTelemetry JS 2.x: `@opentelemetry/api` `^1.9.0`, `@opentelemetry/sdk-trace-base` and `-node` `^2.0.0`):
+
+```sh
+npm install --save-exact @opentelemetry/api @opentelemetry/sdk-trace-base @opentelemetry/sdk-trace-node
+npm install --save-exact ai @ai-sdk/otel   # Vercel AI SDK v7 preset
+```
+
+### Setup
+
+```ts
+import { configure } from '@rudderstack/ai';
+import { registerTracing } from '@rudderstack/ai/tracing';
+
+configure({ analytics });
+const tracing = registerTracing(); // or registerTracing({ analytics, resource, spanProcessors })
+
+// ... register your GenAI instrumentation and run your app ...
+
+await tracing.shutdown(); // exports pending spans and flushes the RudderStack client
+```
+
+`registerTracing` creates a `NodeTracerProvider` with RudderStack's span processor and registers it globally; it returns a `TracingHandle` (`tracerProvider`, `spanProcessor`, `forceFlush()`, `shutdown()`). Already building a tracer provider (or using `NodeSDK`)? Add the processor instead; OpenTelemetry JS 2.x providers take processors at construction:
+
+```ts
+import { createSpanProcessor } from '@rudderstack/ai/tracing';
+
+const provider = new NodeTracerProvider({
+  spanProcessors: [createSpanProcessor({ analytics }), yourOtlpProcessor],
+});
+provider.register();
+```
+
+`RudderStackSpanExporter` is the bare `SpanExporter`, for your own `BatchSpanProcessor`.
+
+### Vercel AI SDK v7
+
+AI SDK v7 moved OpenTelemetry into `@ai-sdk/otel` and traces every call once an integration is registered. One call sets up both sides:
+
+```ts
+import { registerVercelAISDKTracing } from '@rudderstack/ai/tracing/vercel-ai-sdk';
+
+const tracing = registerVercelAISDKTracing({ analytics });
+await generateText({
+  model: openai('gpt-5-mini'),
+  prompt,
+  // Only runtime context keys listed in includeRuntimeContext reach telemetry.
+  runtimeContext: { userId: 'user_123', sessionId: 'chat_9' },
+  telemetry: {
+    functionId: 'support-chat',
+    includeRuntimeContext: { userId: true, sessionId: true },
+  },
+});
+```
+
+`registerVercelAISDKTracing` takes every `registerTracing` option plus `registerAISDKTelemetry` (default `true`; `false` if you call `registerTelemetry` yourself) and `aiSDKTelemetry` (options for `@ai-sdk/otel`'s `OpenTelemetry`, default `{ runtimeContext: true }`). With your own provider, use `createVercelAISDKSpanProcessor({ analytics })` and `registerTelemetry(new OpenTelemetry({ runtimeContext: true }))`; `RudderStackVercelAISDKExporter` is the bare exporter. The preset fills the `gen_ai` summary from the AI SDK's `ai.model.*`, `ai.usage.*`, `ai.response.*` and `ai.operationId` attributes, so `LegacyOpenTelemetry` works too.
+
+### Options
+
+Accepted by `RudderStackSpanExporter`, `createSpanProcessor` (`SpanProcessorOptions`) and `registerTracing` (`RegisterTracingOptions`), and their Vercel equivalents:
+
+| Option                                    | Default                                    | Description                                                                                         |
+| ----------------------------------------- | ------------------------------------------ | --------------------------------------------------------------------------------------------------- |
+| `analytics`                               | `configure()`'s client                     | RudderStack client. Registration throws when neither is set. Without `flush()`, nothing is flushed. |
+| `captureContent`                          | `configure()`'s `captureContent` (`false`) | Keep prompts, completions, tool arguments/results and content span events. An explicit value wins.  |
+| `exportAllSpans`                          | `false`                                    | Export every span, not only AI spans.                                                               |
+| `filter`                                  | `isAiSpan`                                 | Custom `(span) => boolean`; replaces the default filter and `exportAllSpans`.                       |
+| `resolveIdentity`                         | see [Identity](#identity)                  | `(span) => ({ userId?, anonymousId? })`.                                                            |
+| `maxEventBytes`                           | `32000`                                    | Serialized event budget; longer attribute values get truncated.                                     |
+| `eventName`                               | `ai_otel_span`                             | Track event name.                                                                                   |
+| `extraProperties`                         | -                                          | Object or `(span) => object` merged into `properties` (cannot override SDK keys).                   |
+| `processor`                               | `batch`                                    | Processor/setup only. `simple` exports each span as it ends (serverless).                           |
+| `batchConfig`                             | OTel defaults                              | Processor/setup only. `BatchSpanProcessor` tuning.                                                  |
+| `propagateIdentity`                       | `true`                                     | Processor/setup only. Copy `user.id`/`session.id` from parent to child spans at start.              |
+| `resource`, `spanProcessors`, `setGlobal` | -, `[]`, `true`                            | Setup only. Provider resource, extra processors, global registration.                               |
+
+**AI spans** (default filter): spans with any `gen_ai.*` attribute (GenAI semantic conventions), an OpenInference `openinference.span.kind` attribute, or an AI SDK `ai.operationId` attribute.
+
+### Identity
+
+`userId` comes from `user.id`; `anonymousId` from `rudderstack.anonymous_id`, then `session.id` (span, then resource attributes), else the trace id, so every span of a trace lands on one anonymous profile and the span that carries `user.id` stitches it to the user. The Vercel preset also reads AI SDK runtime context (`ai.settings.context.userId` / `.sessionId`). The span processor copies identity attributes from parent to child spans, because instrumentations usually set them on the root span only.
+
+### The join
+
+When a span starts inside `aiContext()` or an interaction, the span processor adds, never overwriting a value the instrumentation set:
+
+- `user.id` and `rudderstack.anonymous_id` from the interaction's (or context's) `userId` and `anonymousId`;
+- `gen_ai.conversation.id` from its `conversationId`;
+- `rudderstack.interaction_id` from the active interaction.
+
+The interaction's `trace_id` is set to the first such span's trace id unless you set one (`traceId` or `setTraceId()`), so `ai_response_received.trace_id` matches the spans' `trace_id`, and each span event carries `properties.interaction_id` and `properties.conversation_id`. Join on either in the warehouse. [`examples/chat-app`](examples/chat-app) shows it with `RUDDERSTACK_TRACING=1`.
+
+### Span events
+
+| Field                                   | Description                                                                                                                                                                  |
+| --------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `messageId`                             | `<trace_id>-<span_id>`, so retries de-duplicate.                                                                                                                             |
+| `timestamp`                             | Span end time.                                                                                                                                                               |
+| `properties.schema_version`             | `"0.1"`.                                                                                                                                                                     |
+| `trace_id`, `span_id`, `parent_span_id` | Lowercase hex; `parent_span_id` is `null` for roots.                                                                                                                         |
+| `span_name`, `span_kind`                | Span name; `internal` / `server` / `client` / `producer` / `consumer`.                                                                                                       |
+| `start_time`, `end_time`, `duration_ms` | UTC ISO 8601 (millisecond precision); duration with microsecond precision.                                                                                                   |
+| `status_code`, `status_message`         | `unset` / `ok` / `error`, plus the message when set.                                                                                                                         |
+| `session_id`                            | From `session.id` (or AI SDK runtime context).                                                                                                                               |
+| `interaction_id`, `conversation_id`     | From `rudderstack.interaction_id` and `gen_ai.conversation.id`, when present.                                                                                                |
+| `gen_ai`                                | GenAI summary: `provider_name`, `operation_name`, `request_model`, `response_model`, `input_tokens`, `output_tokens`, `finish_reasons`, `conversation_id`. GenAI spans only. |
+| `truncated`                             | `true` when attribute values were shortened to fit the size limit.                                                                                                           |
+| `otlp`                                  | Complete OTLP/JSON `ExportTraceServiceRequest` holding this one span.                                                                                                        |
+| `context.wrapperLibrary`                | `{ name: "@rudderstack/ai", version, integration: "tracing" \| "tracing/vercel-ai-sdk" }`, beside the client's own `context.library`.                                        |
+
+Token usage is reported on every span that carries it: an AI SDK `invoke_agent` root span totals its `chat` child spans. Sum `operation_name = 'chat'` spans (or roots only) to avoid double counting.
+
+### Tracing privacy
+
+Content capture is off by default. Before export, the exporter removes the attributes and span events listed in the exported `CONTENT_ATTRIBUTE_KEYS`, `CONTENT_ATTRIBUTE_PREFIXES`, `CONTENT_EVENT_NAMES` and `CONTENT_EVENT_NAME_PATTERN` (identical in the Python SDK):
+
+- GenAI semantic conventions: `gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.system_instructions`, `gen_ai.tool.call.arguments` / `.result`, `gen_ai.retrieval.*`, legacy `gen_ai.prompt*` / `gen_ai.completion*`, and the `gen_ai.<role>.message`, `gen_ai.choice` and `gen_ai.client.inference.operation.details` events;
+- OpenInference: `input.value`, `output.value`, `llm.input_messages*`, `llm.output_messages*`, `llm.prompts*`, `llm.prompt_template.*`, retrieval, embedding and reranker documents;
+- Vercel AI SDK: `ai.prompt*`, `ai.response.text` / `.object` / `.reasoning` / `.toolCalls` / `.files`, `ai.toolCall.args` / `.result`, `ai.value(s)`, `ai.embedding(s)` and similar.
+
+Other events keep their non-content attributes. Set `captureContent: true` (or `configure({ captureContent: true })`) to keep content. Identity attributes (`user.id`, `session.id`, `rudderstack.anonymous_id`, `rudderstack.interaction_id`, `gen_ai.conversation.id`, AI SDK runtime context you opt in to) are not content and are always kept.
+
+### Size limits, forwarding and diagnostics
+
+- RudderStack rejects events over 32 KB. When the serialized event exceeds `maxEventBytes` (default 32000, leaving room for fields the RudderStack client adds), the exporter repeatedly shortens the longest attribute string value inside `otlp` (UTF-8 safe, suffixed `...[truncated]`) and sets `truncated: true`. A span that still does not fit is dropped with a diagnostic warning.
+- `properties.otlp` is standard OTLP/JSON (hex ids, nanosecond timestamps and int64 values as strings), forwardable as is: `POST <endpoint>/v1/traces` with `content-type: application/json`. Tests can post every payload to a real OpenTelemetry Collector.
+- Tracing never throws into your app. Mapping errors are logged through OpenTelemetry's `diag` logger (`diag.setLogger(new DiagConsoleLogger(), DiagLogLevel.WARN)`), and a failing RudderStack client produces a `FAILED` export result.
+
 ## Compatibility
 
-| Package                          | Supported versions                | Tested in CI             |
-| -------------------------------- | --------------------------------- | ------------------------ |
-| Node.js                          | `>=24`                            | 24, 26                   |
-| `openai`                         | `>=7.0.0 <8.0.0`                  | 7.0.0 and latest 7.x     |
-| `@anthropic-ai/sdk`              | `>=0.100.0 <1.0.0`                | 0.100.0 and latest       |
-| `ai` (Vercel AI SDK)             | `>=7.0.0 <8.0.0`                  | 7.0.0 and latest 7.x     |
-| `@langchain/core`                | `>=1.2.14 <2.0.0`                 | 1.2.14 and latest 1.x    |
-| `@anthropic-ai/claude-agent-sdk` | `>=0.3.142 <0.4.0`                | 0.3.142 and latest 0.3.x |
-| `@rudderstack/rudder-sdk-node`   | any version with `track(message)` | 3.x                      |
+| Package                                             | Supported versions                | Tested in CI             |
+| --------------------------------------------------- | --------------------------------- | ------------------------ |
+| Node.js                                             | `>=24`                            | 24, 26                   |
+| `openai`                                            | `>=7.0.0 <8.0.0`                  | 7.0.0 and latest 7.x     |
+| `@anthropic-ai/sdk`                                 | `>=0.100.0 <1.0.0`                | 0.100.0 and latest       |
+| `ai` (Vercel AI SDK)                                | `>=7.0.0 <8.0.0`                  | 7.0.0 and latest 7.x     |
+| `@langchain/core`                                   | `>=1.2.14 <2.0.0`                 | 1.2.14 and latest 1.x    |
+| `@anthropic-ai/claude-agent-sdk`                    | `>=0.3.142 <0.4.0`                | 0.3.142 and latest 0.3.x |
+| `@opentelemetry/api` (tracing)                      | `^1.9.0`                          | 1.9.0 and latest 1.x     |
+| `@opentelemetry/sdk-trace-base` / `-node` (tracing) | `^2.0.0`                          | 2.0.0 and latest 2.x     |
+| `@ai-sdk/otel` (Vercel tracing)                     | `^1.0.0`                          | 1.0.0 and latest 1.x     |
+| `@rudderstack/rudder-sdk-node`                      | any version with `track(message)` | 3.x                      |
 
-The Python SDK, [`rudderstack-ai`](https://github.com/rudderlabs/ai-sdk-python), emits identical events: both run the shared scenarios in [`spec/fixtures/conformance-v0.2.json`](spec/fixtures/conformance-v0.2.json).
+The Python SDK, [`rudderstack-ai`](https://github.com/rudderlabs/ai-sdk-python), emits identical events: both run the shared scenarios in [`spec/fixtures/conformance-v0.2.json`](spec/fixtures/conformance-v0.2.json) and, for span events, [`spec/fixtures/tracing-conformance-v0.1.json`](spec/fixtures/tracing-conformance-v0.1.json).
 
 ## Known limitations
 
