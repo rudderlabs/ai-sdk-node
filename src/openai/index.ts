@@ -3,6 +3,7 @@
  *
  * @packageDocumentation
  */
+import { errorTypeForError } from '../core/errors.js';
 import { nonEmpty, type Interaction } from '../core/interaction.js';
 import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
@@ -23,6 +24,21 @@ export interface WrapOpenAIOptions {
    * OpenAI-compatible endpoints (`openrouter`, `azure.ai.openai`, `vllm`…).
    */
   provider?: string | undefined;
+  /**
+   * Ask streamed chat completions for usage (`stream_options.include_usage`), so tokens and cost
+   * are known. Default: only for `api.openai.com`, because some OpenAI-compatible endpoints reject
+   * the parameter; set `true` for endpoints that support it, `false` to never add it.
+   */
+  streamUsage?: boolean | undefined;
+}
+
+/** Whether the client talks to the OpenAI API itself (which always accepts `stream_options`). */
+function officialHost(client: object): boolean {
+  try {
+    return new URL(String((client as { baseURL?: unknown }).baseURL)).hostname === 'api.openai.com';
+  } catch {
+    return false;
+  }
 }
 
 interface ChatUsage {
@@ -73,6 +89,7 @@ interface ResponsesResponse {
   usage?: ResponsesUsage | null;
   output?: ResponsesItem[];
   incomplete_details?: { reason?: string } | null;
+  error?: { code?: string } | null;
 }
 
 const INTEGRATION = 'openai' as const;
@@ -117,7 +134,11 @@ function recordResponsesToolResults(
   }
 }
 
-function chatInterceptor(provider: string, analytics: AnalyticsClient | undefined) {
+function chatInterceptor(
+  provider: string,
+  analytics: AnalyticsClient | undefined,
+  streamUsage: boolean,
+) {
   class ChatObserver extends BaseStreamObserver {
     readonly #injected: boolean;
 
@@ -143,7 +164,7 @@ function chatInterceptor(provider: string, analytics: AnalyticsClient | undefine
       const choices = chunk.choices ?? [];
       for (const choice of choices) {
         if (choice.delta?.content || choice.delta?.refusal || choice.delta?.tool_calls?.length) {
-          this.interaction.markFirstToken();
+          this.interaction.firstTokenAt();
         }
         if ((choice.index ?? 0) === 0) this.noteText(choice.delta?.content);
         // Tool indices are per choice: key by choice and tool index so n > 1 is not undercounted.
@@ -197,7 +218,7 @@ function chatInterceptor(provider: string, analytics: AnalyticsClient | undefine
     // Ask for usage in the final chunk, without mutating the caller's params.
     prepareStream(params) {
       const options = params.stream_options as { include_usage?: boolean } | null | undefined;
-      if (options?.include_usage) return { params, state: false };
+      if (options?.include_usage || !streamUsage) return { params, state: false };
       return {
         params: {
           ...params,
@@ -250,7 +271,11 @@ function recordResponse(
         ? 'stop'
         : (response.incomplete_details?.reason ?? response.status),
     // A failed response arrives as a normal object, not an exception: keep its usage, record the error.
-    errorType: failed ? 'api_error' : response.status === 'cancelled' ? 'cancelled' : undefined,
+    errorType: failed
+      ? errorTypeForError({ code: response.error?.code })
+      : response.status === 'cancelled'
+        ? 'cancelled'
+        : undefined,
     usageKnown: usageKnown && usage != null,
     startedAt,
     outputText: response.output_text ?? responsesText(response),
@@ -273,7 +298,7 @@ function responsesInterceptor(provider: string, analytics: AnalyticsClient | und
         item?: ResponsesItem;
         delta?: unknown;
       };
-      if (event.type?.endsWith('.delta')) this.interaction.markFirstToken();
+      if (event.type?.endsWith('.delta')) this.interaction.firstTokenAt();
       if (event.type === 'response.output_text.delta') this.noteText(event.delta);
       // tool items count as they arrive, so a stream that fails later still reports them
       if (event.item && isToolCall(event.item.type)) {
@@ -346,10 +371,20 @@ export function wrapOpenAI<T extends object>(
   options: WrapOpenAIOptions = {},
 ): Wrapped<T> {
   const provider = options.provider ?? 'openai';
-  return wrapClient(client, {
-    'chat.completions.create': chatInterceptor(provider, options.analytics),
-    'responses.create': responsesInterceptor(provider, options.analytics),
-  });
+  const responses = responsesInterceptor(provider, options.analytics);
+  return wrapClient(
+    client,
+    {
+      'chat.completions.create': chatInterceptor(
+        provider,
+        options.analytics,
+        options.streamUsage ?? officialHost(client),
+      ),
+      'responses.create': responses,
+      'beta.responses.create': responses,
+    },
+    (copy) => wrapOpenAI(copy, options),
+  );
 }
 
 export type { Wrapped };

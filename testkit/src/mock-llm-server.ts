@@ -47,7 +47,7 @@ export type ScriptRoute = 'openai.chat' | 'openai.responses' | 'anthropic.messag
  */
 export type ScriptedReply =
   | { status?: number; json: unknown }
-  | { status?: number; sse: Array<{ event?: string; data: unknown }> }
+  | { status?: number; sse: Array<{ event?: string; data: unknown }>; hang_after?: boolean }
   | { hang: true };
 
 export interface MockLlmServerOptions {
@@ -233,7 +233,7 @@ async function openaiChat(body: Json, res: ServerResponse, delayMs: number): Pro
   const base = {
     id,
     created: Math.floor(Date.now() / 1000),
-    model: `${model}-mock-2026`,
+    model: `${model}-2026-01-01`,
     system_fingerprint: 'fp_mock',
   };
   if (!body.stream) {
@@ -257,10 +257,13 @@ async function openaiChat(body: Json, res: ServerResponse, delayMs: number): Pro
     });
   }
   const sse = new Sse(res, delayMs);
+  const withUsage = Boolean((body.stream_options as Json | undefined)?.include_usage);
+  // With include_usage the API sends `usage: null` on every chunk but the last.
   const chunk = (delta: Json, finishReason: string | null = null) => ({
     ...base,
     object: 'chat.completion.chunk',
     choices: [{ index: 0, delta, finish_reason: finishReason, logprobs: null }],
+    ...(withUsage ? { usage: null } : {}),
   });
   await sse.send(chunk({ role: 'assistant', content: '', refusal: null }));
   if (model.includes('hang')) return; // never finishes; the client aborts
@@ -284,9 +287,7 @@ async function openaiChat(body: Json, res: ServerResponse, delayMs: number): Pro
     for (const w of words(p.text)) await sse.send(chunk({ content: w }));
   }
   await sse.send(chunk({}, finish));
-  const options = body.stream_options as Json | undefined;
-  if (options?.include_usage)
-    await sse.send({ ...base, object: 'chat.completion.chunk', choices: [], usage });
+  if (withUsage) await sse.send({ ...base, object: 'chat.completion.chunk', choices: [], usage });
   await sse.send('[DONE]');
   sse.end();
 }
@@ -369,7 +370,7 @@ async function openaiResponses(body: Json, res: ServerResponse, delayMs: number)
     object: 'response',
     created_at: Math.floor(Date.now() / 1000),
     status,
-    model: `${model}-mock-2026`,
+    model: `${model}-2026-01-01`,
     output,
     output_text: status === 'completed' && p.kind === 'text' ? p.text : '',
     parallel_tool_calls: true,
@@ -498,6 +499,11 @@ async function anthropicMessages(body: Json, res: ServerResponse, delayMs: numbe
     output_tokens: p.kind === 'tool' ? 12 : tokens(p.text),
     cache_read_input_tokens: cached ? 1000 : 0,
     cache_creation_input_tokens: cached ? 200 : 0,
+    // As the API reports cache writes per TTL; `1h` in the model name writes the 1-hour cache.
+    cache_creation: {
+      ephemeral_5m_input_tokens: cached && !model.includes('1h') ? 200 : 0,
+      ephemeral_1h_input_tokens: cached && model.includes('1h') ? 200 : 0,
+    },
   };
   const toolBlock =
     p.kind === 'tool'
@@ -547,7 +553,13 @@ async function anthropicMessages(body: Json, res: ServerResponse, delayMs: numbe
   await send({
     type: 'message_delta',
     delta: { stop_reason: stopReason, stop_sequence: null },
-    usage: { output_tokens: usage.output_tokens },
+    // Cumulative, as the API sends it: input and cache counts repeat, output is final.
+    usage: {
+      input_tokens: usage.input_tokens,
+      cache_read_input_tokens: usage.cache_read_input_tokens,
+      cache_creation_input_tokens: usage.cache_creation_input_tokens,
+      output_tokens: usage.output_tokens,
+    },
   });
   await send({ type: 'message_stop' });
   sse.end();
@@ -591,6 +603,7 @@ export async function startMockLlmServer(
         if ('json' in scripted) return sendJson(res, scripted.status ?? 200, scripted.json);
         const sse = new Sse(res, delayMs);
         for (const e of scripted.sse) await sse.send(e.data, e.event);
+        if (scripted.hang_after) return; // keep the stream open: the client aborts mid-stream
         return sse.end();
       }
       try {
