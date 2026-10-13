@@ -11,6 +11,8 @@ import { assertSpanEventsConform, startMockDataPlane } from '@internal/testkit';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createSpanProcessor, registerTracing } from '../../src/tracing/setup.ts';
 import { registerVercelAISDKTracing } from '../../src/tracing/vercel-ai-sdk/index.ts';
+import { aiInteraction } from '../../src/index.ts';
+import { setup } from '../helpers.ts';
 import { createCapture } from './helpers.ts';
 
 afterEach(() => {
@@ -39,6 +41,27 @@ describe('createSpanProcessor', () => {
   );
 });
 
+describe('waiting for classifications', () => {
+  it.each(['forceFlush', 'shutdown'] as const)(
+    '%s waits for a pending classification',
+    async (method) => {
+      const analytics = setup({
+        classifier: {
+          intents: ['refund'],
+          classify: () =>
+            new Promise((resolve) =>
+              setTimeout(() => resolve({ intent: 'refund', outcome: 'resolved' }), 50),
+            ),
+        },
+      });
+      const spanProcessor = createSpanProcessor({ analytics: { track() {} } });
+      await aiInteraction({ userId: 'u-1', promptText: 'refund please' }, () => 'answer');
+      await spanProcessor[method]();
+      expect(analytics.names()).toContain('ai_interaction_classified');
+    },
+  );
+});
+
 describe('identity propagation', () => {
   it.each([true, false])(
     'copies user.id and session.id to child spans (propagateIdentity=%s)',
@@ -51,13 +74,20 @@ describe('identity propagation', () => {
         propagateIdentity,
       });
       const tracer = trace.getTracer('app');
+      const ai = { 'gen_ai.operation.name': 'chat' };
+      // The app tags its HTTP span; identity reaches AI descendants, also through a non-AI span,
+      // but is never added to a non-AI span (other exporters see those).
       tracer.startActiveSpan(
         'root',
         { attributes: { 'user.id': 'u-1', 'session.id': 's-1' } },
         (root) => {
-          tracer.startActiveSpan('child', (child) => {
-            tracer.startSpan('grandchild', { attributes: { 'user.id': 'own' } }).end();
+          tracer.startActiveSpan('child', { attributes: ai }, (child) => {
+            tracer.startSpan('grandchild', { attributes: { ...ai, 'user.id': 'own' } }).end();
             child.end();
+          });
+          tracer.startActiveSpan('db', (db) => {
+            tracer.startSpan('under-db', { attributes: ai }).end();
+            db.end();
           });
           root.end();
         },
@@ -67,11 +97,14 @@ describe('identity propagation', () => {
         capture.messages.map((m) => [m.properties.span_name, [m.userId, m.anonymousId]]),
       );
       expect(ids.root).toEqual(['u-1', 's-1']);
+      expect(ids.db![0]).toBeUndefined();
       if (propagateIdentity) {
         expect(ids.child).toEqual(['u-1', 's-1']);
         expect(ids.grandchild).toEqual(['own', 's-1']);
+        expect(ids['under-db']).toEqual(['u-1', 's-1']);
       } else {
         expect(ids.child![0]).toBeUndefined();
+        expect(ids['under-db']![0]).toBeUndefined();
       }
       await handle.shutdown();
     },

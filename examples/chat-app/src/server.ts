@@ -6,8 +6,9 @@
 // POST /api/feedback  { interaction_id, conversation_id, helpful } -> 204
 // GET  /*             the static page in public/
 //
-// The page sends x-user-id and x-anonymous-id (the browser SDK's anonymousId), so the
-// server-side AI events land on the same profile as the browser events.
+// withAiContext reads the browser SDK's cookies on every request, so the server-side AI events carry
+// the browser's anonymousId and context.sessionId and land on the same profile and session. The page
+// sends only x-user-id (stand-in for your signed-in user).
 //
 // RUDDERSTACK_TRACING=1 also sends the AI SDK's OpenTelemetry spans as ai_otel_span events,
 // joined to the AI events: ai_response_received.trace_id is the spans' trace_id and every span
@@ -16,13 +17,15 @@ import { randomUUID } from 'node:crypto';
 import { relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createAnthropic } from '@ai-sdk/anthropic';
+import Anthropic from '@anthropic-ai/sdk';
 import { serve } from '@hono/node-server';
 import { serveStatic } from '@hono/node-server/serve-static';
 import Analytics from '@rudderstack/rudder-sdk-node';
 import { stepCountIs, streamText, tool, wrapLanguageModel, type ModelMessage } from 'ai';
 import { Hono } from 'hono';
 import { z } from 'zod';
-import { aiInteraction, configure, registerPrice, trackAction } from '@rudderstack/ai';
+import { aiInteraction, configure, flush, registerPrice, trackAction } from '@rudderstack/ai';
+import { withAiContext } from '@rudderstack/ai/middleware';
 import { rudderstackMiddleware } from '@rudderstack/ai/vercel-ai-sdk';
 
 function requireEnv(name: string): string {
@@ -46,7 +49,27 @@ requireEnv('ANTHROPIC_API_KEY');
 
 const analytics = new Analytics(writeKey, { dataPlaneUrl });
 // Content capture is opt-in (off by default in the library): review prompts and answers for PII before enabling it in production.
-configure({ analytics, captureContent: true });
+configure({
+  analytics,
+  captureContent: true,
+  // Every lookup_order call also becomes an order_looked_up event.
+  eventRules: {
+    tools: {
+      lookup_order: {
+        event: 'order_looked_up',
+        properties: (args: { orderId?: string }) => ({ order_id: args?.orderId }),
+      },
+    },
+  },
+  // Labels each answer with an intent and outcome (ai_interaction_classified), using this app's
+  // own Anthropic key. intent_summary is free text: masked, but treat it as personal data.
+  classifier: {
+    client: new Anthropic(),
+    model: process.env.ANTHROPIC_MODEL ?? 'claude-haiku-4-5',
+    intents: ['order_status', 'refund_request', 'product_question'],
+    intentSummary: true,
+  },
+});
 // Loaded only when enabled, so the app needs no OpenTelemetry otherwise. Uses configure()'s client.
 const tracing =
   process.env.RUDDERSTACK_TRACING === '1'
@@ -111,7 +134,6 @@ app.post('/api/chat', async (c) => {
   return aiInteraction(
     {
       userId: c.req.header('x-user-id'),
-      anonymousId: c.req.header('x-anonymous-id'),
       conversationId,
       feature: 'chat',
       inputMethod: 'text',
@@ -172,7 +194,6 @@ app.post('/api/feedback', async (c) => {
   }
   trackAction({
     userId: c.req.header('x-user-id'),
-    anonymousId: c.req.header('x-anonymous-id'),
     interactionId,
     conversationId,
     actionType: 'feedback_given',
@@ -184,16 +205,20 @@ app.post('/api/feedback', async (c) => {
 const publicDir = fileURLToPath(new URL('../public', import.meta.url));
 app.use('/*', serveStatic({ root: relative(process.cwd(), publicDir) || '.' }));
 
-const server = serve({ fetch: app.fetch, port: Number(process.env.PORT ?? 3000) }, ({ port }) => {
-  console.log(`chat app listening on http://localhost:${port}`);
-});
+const server = serve(
+  { fetch: withAiContext(app.fetch), port: Number(process.env.PORT ?? 3000) },
+  ({ port }) => {
+    console.log(`chat app listening on http://localhost:${port}`);
+  },
+);
 
 // Flush queued events before exiting so nothing is lost on deploys and restarts.
 async function shutdown() {
   // Let in-flight answers finish (and record their events) before the final flush.
   await new Promise<void>((resolve) => server.close(() => resolve()));
   await tracing?.shutdown();
-  await analytics.flush();
+  // Waits for pending classifications, then flushes the RudderStack client.
+  await flush();
   process.exit(0);
 }
 process.on('SIGTERM', () => void shutdown());

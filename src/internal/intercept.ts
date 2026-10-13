@@ -8,7 +8,9 @@ import {
   statusForErrorType,
   wasRecorded,
 } from '../core/errors.js';
-import { resolveInteractionForCall, type Interaction } from '../core/interaction.js';
+import { interactionForCall, type Interaction } from '../core/interaction.js';
+import { state } from '../core/state.js';
+import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, Integration } from '../core/types.js';
 
 export type AnyFn = (...args: never[]) => unknown;
@@ -33,6 +35,7 @@ export type Wrapped<T> = T & {
 export function wrapClient<T extends object>(
   client: T,
   interceptors: Record<string, Interceptor>,
+  rewrap?: (client: object) => object,
 ): Wrapped<T> {
   const keys = Object.keys(interceptors);
   const resources = new Set(keys.map((k) => k.split('.').slice(0, -1).join('.')));
@@ -57,6 +60,13 @@ export function wrapClient<T extends object>(
         const value: unknown = Reflect.get(obj, prop, obj);
         if (typeof prop !== 'string') return value;
         if (prop === '_client' && value === client) return root;
+        // `client.withOptions()` returns a new client: track it the same way.
+        if (prop === 'withOptions' && path.length === 0 && rewrap && typeof value === 'function') {
+          return cached('withOptions', value, () => (...args: unknown[]) => {
+            const copy: unknown = (value as (...a: unknown[]) => unknown).apply(obj, args);
+            return copy && typeof copy === 'object' ? rewrap(copy) : copy;
+          });
+        }
         const key = pathKey ? `${pathKey}.${prop}` : prop;
         const interceptor = interceptors[key];
         if (typeof value === 'function') {
@@ -103,20 +113,18 @@ export function wrapStream<S extends object>(
   stream: S,
   observer: StreamObserver,
   interaction: Interaction,
+  closed: () => void = interaction.streamOpened(),
 ): S {
   let finished = false;
   const finish = (end: StreamEnd, err?: unknown): void => {
     if (finished) return;
     finished = true;
     safe(() => observer.finish(end, err));
+    closed();
   };
-  // An answer that ends while this stream is still open (consumer went away, or the
-  // stream was never read) counts this call as cancelled, and the stream is closed.
-  interaction.onBeforeEnd(() => {
-    if (finished) return;
-    finish('cancelled');
-    safe(() => (stream as { controller?: AbortController }).controller?.abort());
-  });
+  // An answer that ends while this stream is still open (never read, or read later) counts
+  // this call as cancelled. The stream itself is the caller's: it is never closed here.
+  interaction.beforeEnd(() => finish('cancelled'));
 
   async function* iterate(): AsyncGenerator<unknown, void, undefined> {
     let completed = false;
@@ -224,16 +232,25 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         if (prepared) ({ params, state: streamState } = prepared);
       }
       const startedAt = Date.now();
-      const resolved = safe(() => resolveInteractionForCall({ analytics }));
+      // The SDK's own calls (the classifier) are never tracked.
+      const resolved = safe(() =>
+        state.untracked.getStore() ? undefined : interactionForCall({ analytics, integration }),
+      );
       const [interaction, ephemeral] = resolved ?? [undefined, false];
       const model = typeof params?.model === 'string' ? params.model : undefined;
       const onRequest = spec.onRequest;
-      if (interaction && params && onRequest) {
+      if (interaction && params) {
         const request = params;
-        safe(() => onRequest(interaction, request));
+        if (onRequest) safe(() => onRequest(interaction, request));
+        interaction.keepMessages(request.messages ?? request.input);
       }
+      // A streaming request counts as an open stream from the start, so an answer whose handler
+      // returns a helper built on it (e.g. `messages.stream()`) stays open until it is read.
+      const closeStream =
+        interaction && isStream ? safe(() => interaction.streamOpened()) : undefined;
       let failed = false;
       const onError = (err: unknown): void => {
+        closeStream?.();
         if (!interaction || failed || wasRecorded(err)) return;
         failed = true;
         safe(() => {
@@ -254,8 +271,9 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
             spec.makeObserver(interaction, ephemeral, model, streamState),
           );
           if (observer instanceof BaseStreamObserver) observer.startedAt = startedAt;
-          return observer ? wrapStream(result, observer, interaction) : result;
+          if (observer) return wrapStream(result, observer, interaction, closeStream);
         }
+        closeStream?.();
         safe(() => {
           const recorded = spec.onResponse(interaction, result, model, startedAt);
           if (ephemeral && recorded !== false) interaction.end();
@@ -290,13 +308,22 @@ export class BaseStreamObserver implements StreamObserver {
   outputTokens: number | undefined;
   cachedInputTokens = 0;
   cacheWriteTokens = 0;
+  cacheWrite1hTokens = 0;
   finishReason: string | undefined;
-  /** Tool calls seen so far: a local key (e.g. choice and index) to the provider's tool-call ID and name. */
-  readonly tools = new Map<string, { id: string | undefined; name: string | undefined }>();
+  /**
+   * Tool calls seen so far: a local key (e.g. choice and index) to the provider's tool-call ID,
+   * name and arguments (streamed JSON text, or a complete value).
+   */
+  readonly tools = new Map<
+    string,
+    { id: string | undefined; name: string | undefined; args?: unknown }
+  >();
   /** Set when the stream ended without the provider's terminal event. */
   incomplete = false;
   /** When the call started (epoch ms). */
   startedAt: number | undefined;
+  /** Answer text streamed so far, kept only for the classifier. */
+  text = '';
 
   constructor(
     readonly provider: string,
@@ -311,17 +338,34 @@ export class BaseStreamObserver implements StreamObserver {
   }
 
   /** Records a tool call; a later sighting with the provider ID or name fills it in. */
-  noteTool(key: string, id: string | undefined, name?: string): void {
+  noteTool(key: string, id: string | undefined, name?: string, args?: unknown): void {
     const tool = this.tools.get(key);
-    if (!tool) this.tools.set(key, { id, name });
+    if (!tool) this.tools.set(key, { id, name, args });
     else {
       if (id && !tool.id) tool.id = id;
       if (name && !tool.name) tool.name = name;
+      if (args !== undefined) tool.args = args;
     }
   }
 
+  /** Appends streamed answer text, when the interaction's classifier needs it. */
+  noteText(chunk: unknown): void {
+    if (typeof chunk === 'string' && this.interaction.keepsText) this.text += chunk;
+  }
+
+  /** Appends a streamed chunk of a tool call's JSON arguments. */
+  noteToolArgs(key: string, chunk: unknown): void {
+    const tool = this.tools.get(key);
+    if (!tool || typeof chunk !== 'string' || chunk === '') return;
+    tool.args = (typeof tool.args === 'string' ? tool.args : '') + chunk;
+  }
+
   #recordTools(): void {
-    if (this.tools.size) this.interaction.recordToolCall(this.tools.size, [...this.tools.values()]);
+    if (!this.tools.size) return;
+    this.interaction.recordToolCall(
+      this.tools.size,
+      [...this.tools.values()].map((t) => ({ ...t, args: parseToolValue(t.args) })),
+    );
   }
 
   finish(end: StreamEnd, err?: unknown): void {
@@ -362,6 +406,7 @@ export class BaseStreamObserver implements StreamObserver {
       outputTokens: this.outputTokens ?? 0,
       cachedInputTokens: this.cachedInputTokens,
       cacheWriteTokens: this.cacheWriteTokens,
+      cacheWrite1hTokens: this.cacheWrite1hTokens,
       responseId: this.responseId,
       finishReason: this.finishReason,
       // A stream closed before it completed is a cancelled call: its partial tokens are
@@ -369,6 +414,7 @@ export class BaseStreamObserver implements StreamObserver {
       errorType: cancelled ? 'cancelled' : undefined,
       usageKnown: !cancelled && (this.inputTokens !== undefined || this.outputTokens !== undefined),
       startedAt: this.startedAt,
+      outputText: this.text || undefined,
     });
     if (recorded) this.#recordTools();
     if (this.ephemeral) this.interaction.end();

@@ -1,4 +1,6 @@
+import { pendingClassifications } from './classify.js';
 import { debug } from './debug.js';
+import { rememberClient } from './emit.js';
 import {
   aiInteraction,
   nonEmpty,
@@ -10,14 +12,18 @@ import { state } from './state.js';
 /** Options for {@link aiTask}. */
 export interface TaskOptions extends Omit<
   InteractionOptions,
-  'taskName' | 'trigger' | 'parentInteractionId'
+  'taskName' | 'trigger' | 'parentInteractionId' | 'request' | 'cookies' | 'identityFromCookies'
 > {
   /**
    * The interaction that started this task. Defaults to the current interaction when called
    * inside one (sub-agents chain automatically); `null` opts out.
    */
   parentInteractionId?: string | null | undefined;
-  /** Flush the analytics client when the task ends (default `true`), for workers and Lambdas that exit right after. */
+  /**
+   * Flush the analytics client when the task ends, for workers and Lambdas that exit right after.
+   * Default `true`, except for a task that chains to the interaction it runs in (a sub-agent),
+   * which should not wait on the network before returning to its caller.
+   */
   flush?: boolean | undefined;
 }
 
@@ -27,7 +33,7 @@ export interface TaskOptions extends Omit<
  * Returns `fn`'s result; errors from `fn` fail the answer and are rethrown unchanged.
  *
  * The task's actor is the system: `userId` / `anonymousId` are never inherited from an
- * enclosing interaction or context. Put the human the work is for in `onBehalfOf`.
+ * enclosing interaction or context, and request cookies are never read. Put the human the work is for in `onBehalfOf`.
  *
  * @example
  * ```ts
@@ -41,8 +47,17 @@ export async function aiTask<T>(
   options: TaskOptions,
   fn: (interaction: Interaction) => T | Promise<T>,
 ): Promise<T> {
-  const { flush = true, parentInteractionId, ...rest } = options ?? {};
+  // A task never reads cookies, even when the caller passes them anyway.
   const current = state.interactionStore.getStore();
+  const {
+    flush = options?.parentInteractionId !== undefined || !current || current.ended,
+    parentInteractionId,
+    request: _request,
+    cookies: _cookies,
+    identityFromCookies: _identityFromCookies,
+    ...rest
+  } = (options ?? {}) as TaskOptions &
+    Pick<InteractionOptions, 'request' | 'cookies' | 'identityFromCookies'>;
   const chained = parentInteractionId === undefined ? current : undefined;
   const parent =
     parentInteractionId === null ? undefined : (nonEmpty(parentInteractionId) ?? chained?.id);
@@ -52,6 +67,7 @@ export async function aiTask<T>(
     userId: undefined,
     anonymousId: undefined,
     conversationId: undefined,
+    cookies: undefined,
   };
   let task: Interaction | undefined;
   try {
@@ -73,15 +89,55 @@ export async function aiTask<T>(
       ),
     );
   } finally {
-    // Resolved at the end, so a client an adapter supplied during the task is flushed too.
-    if (flush) await flushClient(task?.analytics);
+    if (flush) {
+      // An opted-in classification goes out with the flush (bounded by its timeout).
+      await task?.classification();
+      // Resolved at the end, so a client an adapter supplied during the task is flushed too.
+      await flushClient(task?.analytics);
+    }
   }
 }
 
-async function flushClient(client: Interaction['analytics'] | undefined): Promise<void> {
-  try {
-    await client?.flush?.();
-  } catch (err) {
-    debug('analytics flush failed (ignored)', err);
+/** Flushes one RudderStack client; promise- and callback-style clients both settle. */
+export function flushClient(
+  client: { flush?: (...args: never[]) => unknown } | null | undefined,
+): Promise<void> {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (error?: unknown): void => {
+      if (settled) return;
+      settled = true;
+      if (error) debug('analytics flush failed (ignored)', error);
+      resolve();
+    };
+    if (typeof client?.flush !== 'function') return done();
+    try {
+      const result = (client.flush as (cb: (error?: unknown) => void) => unknown)(done);
+      // rudder-sdk-node returns a promise and also calls the callback; either settles us.
+      if (result && typeof (result as PromiseLike<unknown>).then === 'function')
+        (result as PromiseLike<unknown>).then(() => done(), done);
+      else if (client.flush.length === 0) done();
+    } catch (err) {
+      done(err);
+    }
+  });
+}
+
+/**
+ * Waits for pending intent classifications (at most `timeoutMs`, default the classifier timeout
+ * plus a second), then flushes every RudderStack client the SDK has used: the configured one,
+ * and those given to interactions, contexts, wrappers, handlers and tracing. Call it before a
+ * script, worker or serverless handler exits. Resolves to whether every classification finished.
+ */
+export async function flush({ timeoutMs }: { timeoutMs?: number } = {}): Promise<boolean> {
+  const finished = await pendingClassifications(timeoutMs);
+  rememberClient(state.config.analytics);
+  const clients: object[] = [];
+  for (const ref of state.clients) {
+    const client = ref.deref();
+    if (client) clients.push(client);
+    else state.clients.delete(ref);
   }
+  await Promise.all(clients.map((c) => flushClient(c as Interaction['analytics'])));
+  return finished;
 }

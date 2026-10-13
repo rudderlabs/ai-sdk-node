@@ -10,9 +10,19 @@ import {
   type TracingHandle,
 } from '../setup.js';
 import type { RudderStackTracingOptions } from '../types.js';
-import { VERCEL_AI_SDK_PRESET } from './preset.js';
 
-export { VERCEL_AI_SDK_PRESET, summarizeVercelAISDK, vercelAISDKIdentity } from './preset.js';
+import {
+  summarizeVercelAISDK as summarize,
+  vercelAISDKIdentity as identity,
+  VERCEL_AI_SDK_PRESET as PRESET,
+} from './preset.js';
+
+/** @deprecated Internal, removed in 1.0. */
+export const VERCEL_AI_SDK_PRESET: typeof PRESET = PRESET;
+/** @deprecated Internal, removed in 1.0. */
+export const summarizeVercelAISDK: typeof summarize = summarize;
+/** @deprecated Internal, removed in 1.0. */
+export const vercelAISDKIdentity: typeof identity = identity;
 
 /**
  * `RudderStackSpanExporter` preset for Vercel AI SDK spans (`integration: "tracing/vercel-ai-sdk"`).
@@ -21,7 +31,7 @@ export { VERCEL_AI_SDK_PRESET, summarizeVercelAISDK, vercelAISDKIdentity } from 
  */
 export class RudderStackVercelAISDKExporter extends RudderStackSpanExporter {
   constructor(options: RudderStackTracingOptions = {}) {
-    super(options, VERCEL_AI_SDK_PRESET);
+    super(options, PRESET);
   }
 }
 
@@ -43,7 +53,7 @@ export class RudderStackVercelAISDKExporter extends RudderStackSpanExporter {
  * ```
  */
 export function createVercelAISDKSpanProcessor(options: SpanProcessorOptions = {}): SpanProcessor {
-  return createSpanProcessor(options, VERCEL_AI_SDK_PRESET);
+  return createSpanProcessor(options, PRESET);
 }
 
 /** True when `registerTelemetry` already holds an `@ai-sdk/otel` integration. */
@@ -96,7 +106,7 @@ export function registerVercelAISDKTracing(
   options: RegisterVercelAISDKTracingOptions = {},
 ): TracingHandle {
   const { registerAISDKTelemetry, aiSDKTelemetry, ...tracingOptions } = options;
-  const handle = registerTracing(tracingOptions, VERCEL_AI_SDK_PRESET);
+  const handle = registerTracing(tracingOptions, PRESET);
   if (registerAISDKTelemetry ?? !hasAISDKOtelIntegration()) {
     registerTelemetry(
       new OpenTelemetry({

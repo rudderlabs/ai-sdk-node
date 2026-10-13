@@ -1,4 +1,8 @@
+import { classifierConfig, type ClassifierOptions } from './classify.js';
+import { rearmWarning } from './debug.js';
 import { registerPrices, type ModelPrice } from './pricing.js';
+import type { RedactFn } from './redact.js';
+import { toolRules, type EventRules } from './tool-rules.js';
 import { state } from './state.js';
 import type { AnalyticsClient } from './types.js';
 
@@ -24,6 +28,34 @@ export interface ConfigureOptions {
    * Off by default. Tool names only, never inputs or outputs.
    */
   toolBreakdown?: boolean;
+  /**
+   * Read identity from the RudderStack JavaScript SDK cookies of a `request` or `cookies` input
+   * (`rl_anonymous_id`, `rl_user_id`, `rl_session`). On by default; an interaction's own
+   * `identityFromCookies` overrides it.
+   */
+  identityFromCookies?: boolean;
+  /**
+   * Masking of the opt-in text fields (`prompt_text`, `response_text`, `feedback_text`,
+   * `intent_summary`). On by default: emails, phone numbers, payment cards, IP addresses and
+   * API keys/tokens become `[email]`, `[phone]`, `[card]`, `[ip]`, `[secret]`. A function
+   * `(text) => string` runs after the built-ins (if it throws, the field is dropped);
+   * `false` turns masking off. Names and addresses are not caught.
+   */
+  redact?: boolean | RedactFn;
+  /**
+   * Declared tool events: `{ tools: { save_memory: 'memory_captured', create_ticket: { event,
+   * properties, when } } }`. Each call of a listed tool sends one track event with that name,
+   * `tool_name`, `tool_call_id`, `tool_status` and `tool_duration_ms` plus the interaction's IDs.
+   * Replaces earlier rules; event names starting with `ai_` throw.
+   */
+  eventRules?: EventRules | null;
+  /**
+   * Intent classification (opt-in): after each answer of an interaction you open, your own
+   * Anthropic or OpenAI client (`{ client, model, intents }`) or your own function
+   * (`{ classify }`) labels it with an intent and an outcome, sent as `ai_interaction_classified`.
+   * Nothing waits for it. Invalid options log a warning and leave it off; `null` turns it off.
+   */
+  classifier?: ClassifierOptions | null;
 }
 
 /**
@@ -38,14 +70,40 @@ export interface ConfigureOptions {
  * ```
  */
 export function configure(options: ConfigureOptions = {}): void {
-  if ('analytics' in options) state.config.analytics = options.analytics ?? null;
+  // Validated first, so an invalid rule or redact value changes nothing.
+  const rules = 'eventRules' in options ? toolRules(options.eventRules) : undefined;
+  const { redact } = options;
+  if (
+    redact !== undefined &&
+    redact !== null &&
+    typeof redact !== 'boolean' &&
+    typeof redact !== 'function'
+  )
+    throw new TypeError('redact must be a boolean or a function');
+  if ('analytics' in options) {
+    state.config.analytics = options.analytics ?? null;
+    rearmWarning('no-client');
+    rearmWarning('track-failed');
+  }
   if ('captureContent' in options) state.config.captureContent = Boolean(options.captureContent);
   if ('emitLlmCalls' in options) state.config.emitLlmCalls = Boolean(options.emitLlmCalls);
   if ('toolBreakdown' in options) state.config.toolBreakdown = Boolean(options.toolBreakdown);
+  if ('identityFromCookies' in options)
+    state.config.identityFromCookies = Boolean(options.identityFromCookies);
+  // Only an explicit `false` turns masking off.
+  if ('redact' in options) state.config.redact = options.redact ?? true;
+  if (rules) state.config.toolRules = rules;
+  if ('classifier' in options) {
+    state.config.classifier = classifierConfig(options.classifier);
+    rearmWarning('classify-failed');
+  }
   if ('prices' in options) registerPrices(options.prices);
 }
 
-/** Whether content capture is on globally. */
+/**
+ * Whether content capture is on globally.
+ * @deprecated Internal, removed in 1.0.
+ */
 export function isCaptureContentEnabled(): boolean {
   return state.config.captureContent;
 }

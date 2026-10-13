@@ -7,6 +7,7 @@
  *
  * @packageDocumentation
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
 import type {
   ModelUsage,
@@ -16,14 +17,17 @@ import type {
   SDKResultMessage,
   SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
-import { currentInteraction } from '../core/context.js';
+import { currentContext, currentInteraction } from '../core/context.js';
 import { safe } from '../core/debug.js';
 import { errorTypeForError, statusForError } from '../core/errors.js';
 import {
+  nonEmpty,
   startInteraction,
   type Interaction,
   type StartInteractionOptions,
 } from '../core/interaction.js';
+import { round8 } from '../core/pricing.js';
+import { toolResultValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, ResponseStatus } from '../core/types.js';
 
 /**
@@ -37,7 +41,7 @@ export function usageSnapshot(result: SDKResultMessage): ClaudeUsageBaseline {
   return { modelUsage: result.modelUsage ?? {}, total_cost_usd: result.total_cost_usd };
 }
 
-/** Tracking options for {@link trackedQuery} and {@link recordClaudeResult}. */
+/** Tracking options for {@link trackedQuery}, {@link trackMessages} and {@link recordClaudeResult}. */
 export interface ClaudeTrackingOptions extends Omit<
   StartInteractionOptions,
   'analytics' | 'adapterAnalytics' | 'emitPrompt'
@@ -47,9 +51,10 @@ export interface ClaudeTrackingOptions extends Omit<
   /** Report into this interaction instead of the active one. */
   interaction?: Interaction | undefined;
   /**
-   * The previous turn's {@link usageSnapshot} when this run resumes a session
-   * (`options.resume`): the SDK restores the session's usage and cost from the
-   * transcript, so its first result also counts the earlier turns. Subtracted from it.
+   * The previous turn's {@link usageSnapshot} when this run continues a session from another
+   * process (`options.resume` / `continue`): the SDK restores the session's usage and cost from
+   * the transcript, so its first result also counts the earlier turns. Subtracted from it. A
+   * session seen earlier in this process needs none.
    */
   usageBaseline?: ClaudeUsageBaseline | undefined;
 }
@@ -65,13 +70,16 @@ const PROVIDERS: Record<string, string> = {
 };
 const INTEGRATION = 'claude-agent-sdk' as const;
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+/** A cost the SDK reported, or `undefined` when it reported none (never a placeholder 0). */
+const costOf = (v: unknown): number | undefined =>
+  typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 
 interface UsageTotals {
   input: number;
   output: number;
   cacheRead: number;
   cacheWrite: number;
-  cost: number;
+  cost: number | undefined;
   provider: string | undefined;
 }
 
@@ -100,13 +108,36 @@ function statusOf(result: SDKResultMessage): { status: ResponseStatus; errorType
   return { status: errorType.includes('timeout') ? 'timeout' : 'error', errorType };
 }
 
+// The last result of each session seen in this process (least recently used first), so a
+// session's next result (resumed, continued or a later turn) counts its own turn only.
+const MAX_SESSIONS = 1000;
+const sessions = new Map<string, ClaudeUsageBaseline>();
+
+function remember(result: SDKResultMessage): void {
+  const id = result.session_id;
+  if (typeof id !== 'string' || !id) return;
+  sessions.delete(id);
+  sessions.set(id, usageSnapshot(result));
+  while (sessions.size > MAX_SESSIONS) {
+    const oldest = sessions.keys().next().value;
+    if (oldest === undefined) break;
+    sessions.delete(oldest);
+  }
+}
+
+/** No previous cost known to subtract: the result's total is this run's. */
+const FRESH = 'fresh';
+
 /**
  * Turns SDK results into calls. `modelUsage` and `total_cost_usd` are cumulative over
- * a session, so each result is recorded as the difference from the previous one.
+ * a session, so each result is recorded as the difference from the previous one (the
+ * caller's baseline, the session's last result in this process, or the previous result
+ * of the same stream).
  */
 class ResultRecorder {
   #previous = new Map<string, UsageTotals>();
-  #previousCost = 0;
+  /** Total cost before this result; `undefined` when unknown (the SDK reported none). */
+  #previousCost: number | undefined | typeof FRESH = FRESH;
   #callsByModel = new Map<string, number>();
   #seenMessages = new Set<string>();
   #seenTools = new Set<string>();
@@ -117,10 +148,13 @@ class ResultRecorder {
   #apiModels = new Set<string>();
   /** Resumed without a baseline: the next result's cumulative figures include restored turns. */
   #unknownBaseline: boolean;
-  /** This turn's assistant messages by ID, for {@link ResultRecorder.#unknownBaseline}. */
+  /** Look up the session's last result in this process on the first result. */
+  #remembered: boolean;
+  #resumed: boolean;
+  /** This turn's assistant messages by ID: their usage, for resumed runs without a baseline. */
   #turnMessages = new Map<string, ObservedCall>();
-  /** A caller's baseline not yet checked against a result. */
-  #baselinePending: boolean;
+  /** A baseline not yet checked against a result. */
+  #baselinePending = false;
 
   /**
    * `callsByModel` seeds per-model call counts when no assistant messages are observed.
@@ -134,12 +168,19 @@ class ResultRecorder {
     }: { baseline?: ClaudeUsageBaseline | undefined; resumed?: boolean } = {},
   ) {
     for (const [model, n] of Object.entries(callsByModel ?? {})) this.#callsByModel.set(model, n);
-    for (const [alias, u] of Object.entries(baseline?.modelUsage ?? {})) {
+    if (baseline) this.#load(baseline);
+    this.#resumed = resumed;
+    this.#unknownBaseline = resumed && !baseline;
+    this.#remembered = !baseline;
+  }
+
+  #load(baseline: ClaudeUsageBaseline): void {
+    this.#previous.clear();
+    for (const [alias, u] of Object.entries(baseline.modelUsage ?? {})) {
       this.#previous.set(alias, totalsOf(u));
     }
-    this.#previousCost = num(baseline?.total_cost_usd);
-    this.#unknownBaseline = resumed && !baseline;
-    this.#baselinePending = !!baseline;
+    this.#previousCost = costOf(baseline.total_cost_usd);
+    this.#baselinePending = true;
   }
 
   /**
@@ -159,26 +200,23 @@ class ResultRecorder {
   observe(interaction: Interaction, message: SDKMessage): boolean {
     if (message.type === 'assistant') {
       const m = message.message;
+      const u = (m.usage ?? {}) as unknown as Record<string, unknown>;
       // one API response can arrive as several assistant messages
       if (m.id && !this.#seenMessages.has(m.id)) {
         this.#seenMessages.add(m.id);
         this.#callsByModel.set(m.model, (this.#callsByModel.get(m.model) ?? 0) + 1);
-        if (this.#unknownBaseline) {
-          const u = (m.usage ?? {}) as unknown as Record<string, unknown>;
-          this.#turnMessages.set(m.id, {
-            model: m.model,
-            main: !message.parent_tool_use_id,
-            input: num(u.input_tokens),
-            output: num(u.output_tokens),
-            cacheRead: num(u.cache_read_input_tokens),
-            cacheWrite: num(u.cache_creation_input_tokens),
-          });
-        }
-      } else if (m.id && this.#unknownBaseline) {
+        this.#turnMessages.set(m.id, {
+          model: m.model,
+          main: !message.parent_tool_use_id,
+          input: num(u.input_tokens),
+          output: num(u.output_tokens),
+          cacheRead: num(u.cache_read_input_tokens),
+          cacheWrite: num(u.cache_creation_input_tokens),
+        });
+      } else if (m.id) {
         // streamed messages carry the message_start usage: keep the highest output count seen
         const seen = this.#turnMessages.get(m.id);
-        const out = num((m.usage as unknown as Record<string, unknown> | undefined)?.output_tokens);
-        if (seen && out > seen.output) seen.output = out;
+        if (seen && num(u.output_tokens) > seen.output) seen.output = num(u.output_tokens);
       }
       if (m.model) this.#apiModels.add(m.model);
       if (!message.parent_tool_use_id) this.#mainModel = m.model ?? this.#mainModel;
@@ -191,14 +229,14 @@ class ResultRecorder {
           if (!this.#seenTools.has(block.id)) {
             this.#seenTools.add(block.id);
             this.#toolStarts.set(block.id, performance.now());
-            interaction.recordToolCall(1, [{ id: block.id, name: block.name }]);
+            interaction.recordToolCall(1, [{ id: block.id, name: block.name, args: block.input }]);
           }
-        } else if (block.type === 'text' && block.text) interaction.markFirstToken();
+        } else if (block.type === 'text' && block.text) interaction.firstTokenAt();
       }
     } else if (message.type === 'user') {
       this.#observeToolResults(interaction, message);
     } else if (message.type === 'stream_event' && message.event.type === 'content_block_delta') {
-      interaction.markFirstToken();
+      interaction.firstTokenAt();
     }
     return message.type === 'result';
   }
@@ -218,17 +256,57 @@ class ResultRecorder {
       interaction.recordToolResult(block.tool_use_id, {
         error: block.is_error === true,
         durationMs: performance.now() - started,
+        result: toolResultValue(block.content),
       });
     }
   }
 
   /** Records a result into `interaction`. */
   record(interaction: Interaction, result: SDKResultMessage): void {
+    if (this.#remembered) {
+      this.#remembered = false;
+      const previous = sessions.get(result.session_id);
+      if (previous) {
+        this.#load(previous);
+        this.#unknownBaseline = false;
+      } else if (!this.#resumed && this.#looksCumulative(result)) this.#unknownBaseline = true;
+    }
     if (this.#unknownBaseline) {
       this.#unknownBaseline = false;
       this.#recordFromMessages(interaction, result);
-      return;
+    } else this.#recordDifferences(interaction, result);
+    this.#previous.clear();
+    for (const [alias, mu] of Object.entries(result.modelUsage ?? {})) {
+      this.#previous.set(alias, totalsOf(mu));
     }
+    this.#previousCost = costOf(result.total_cost_usd);
+    this.#turnMessages.clear();
+    this.#callsByModel.clear();
+    this.#mainModel = undefined;
+    remember(result);
+  }
+
+  /**
+   * The main model's row holds more input than this turn's main loop (`result.usage`) and its
+   * subagents on the same model sent: the result carries restored turns (an unknown session).
+   */
+  #looksCumulative(result: SDKResultMessage): boolean {
+    const u = (result.usage ?? {}) as unknown as Record<string, unknown>;
+    if (!Object.keys(u).length || !this.#turnMessages.size || !this.#mainModel) return false;
+    const row = Object.entries(result.modelUsage ?? {}).find(
+      ([a]) => this.#apiModelFor(a) === this.#mainModel,
+    )?.[1];
+    if (!row) return false;
+    let others = 0;
+    for (const c of this.#turnMessages.values())
+      if (c.model === this.#mainModel && !c.main) others += c.input + c.cacheRead + c.cacheWrite;
+    const t = totalsOf(row);
+    const sent =
+      num(u.input_tokens) + num(u.cache_read_input_tokens) + num(u.cache_creation_input_tokens);
+    return t.input + t.cacheRead + t.cacheWrite > sent + others;
+  }
+
+  #recordDifferences(interaction: Interaction, result: SDKResultMessage): void {
     const top = topModel(result);
     const primaryAlias =
       [...Object.keys(result.modelUsage ?? {})].find(
@@ -239,25 +317,26 @@ class ResultRecorder {
       if (primaryAlias && !this.#includesBaseline(result, primaryAlias)) {
         // SDK versions that don't restore usage on resume report this run only: drop the baseline
         this.#previous.clear();
-        this.#previousCost = 0;
+        this.#previousCost = FRESH;
       }
     }
     // The main model's call is recorded last and carries the result's stop reason.
     const models = Object.entries(result.modelUsage ?? {}).sort(
       ([a], [b]) => Number(a === primaryAlias) - Number(b === primaryAlias),
     );
-    let costCovered = false;
     const providers = new Map<string, string | undefined>();
     for (const [alias, u] of models) {
       const model = this.#apiModelFor(alias);
       providers.set(model, u.provider);
       const now = totalsOf(u);
       const before = this.#previous.get(alias);
-      this.#previous.set(alias, now);
       // A counter that went down means the session was reset (e.g. /clear): start over.
       const reset =
-        !before || now.input < before.input || now.output < before.output || now.cost < before.cost;
-      const d = reset
+        !before ||
+        now.input < before.input ||
+        now.output < before.output ||
+        (now.cost !== undefined && before.cost !== undefined && now.cost < before.cost);
+      const d: UsageTotals = reset
         ? now
         : {
             ...now,
@@ -265,10 +344,13 @@ class ResultRecorder {
             output: now.output - before.output,
             cacheRead: Math.max(now.cacheRead - before.cacheRead, 0),
             cacheWrite: Math.max(now.cacheWrite - before.cacheWrite, 0),
-            cost: now.cost - before.cost,
+            cost:
+              now.cost === undefined || before.cost === undefined
+                ? undefined
+                : now.cost - before.cost,
           };
+      // Restored from the transcript (or zeroed): no call this turn.
       if (!d.input && !d.output && !d.cacheRead && !d.cacheWrite && !d.cost) continue;
-      costCovered = true;
       interaction.recordCall({
         integration: INTEGRATION,
         provider: providerOf(d.provider),
@@ -278,42 +360,54 @@ class ResultRecorder {
         outputTokens: d.output,
         cachedInputTokens: d.cacheRead,
         cacheWriteTokens: d.cacheWrite,
-        // SDK-reported cost wins over registered prices
-        costUsd: Math.round(d.cost * 1e8) / 1e8,
+        // SDK-reported cost wins over registered prices; none reported leaves it to them
+        costUsd: d.cost === undefined ? undefined : round8(d.cost),
         callCount: this.#callsByModel.get(model) ?? 1,
         finishReason: alias === primaryAlias ? (result.stop_reason ?? undefined) : undefined,
       });
     }
-    const totalCost = num(result.total_cost_usd);
-    if (!costCovered && models.length === 0) {
-      // No per-model data (older or crashed runs): fall back to the main-loop usage.
-      const u = (result.usage ?? {}) as Record<string, unknown>;
-      const read = num(u.cache_read_input_tokens);
-      const write = num(u.cache_creation_input_tokens);
-      interaction.recordCall({
-        integration: INTEGRATION,
-        provider: 'anthropic',
-        model: this.#mainModel,
-        inputTokens: num(u.input_tokens) + read + write,
-        outputTokens: num(u.output_tokens),
-        cachedInputTokens: read,
-        cacheWriteTokens: write,
-        costUsd: Math.max(totalCost - this.#previousCost, 0),
-        callCount: Math.max(num(result.num_turns), 1),
-        usageKnown: Object.keys(u).length > 0,
-      });
-    }
-    this.#previousCost = totalCost;
-
+    if (models.length === 0) this.#recordMainLoop(interaction, result);
     const primary = this.#mainModel ?? (top ? this.#apiModelFor(top) : undefined);
-    if (primary) interaction.setPrimaryModel(primary, providerOf(providers.get(primary)));
-    this.#callsByModel.clear();
-    this.#mainModel = undefined;
+    if (primary) interaction.primaryModel(primary, providerOf(providers.get(primary)));
+  }
+
+  /** No per-model data (older or crashed runs): the main-loop usage, unless the result is zeroed. */
+  #recordMainLoop(interaction: Interaction, result: SDKResultMessage): void {
+    const u = (result.usage ?? {}) as Record<string, unknown>;
+    const read = num(u.cache_read_input_tokens);
+    const write = num(u.cache_creation_input_tokens);
+    const input = num(u.input_tokens);
+    const output = num(u.output_tokens);
+    const known = input > 0 || output > 0 || read > 0 || write > 0;
+    const total = costOf(result.total_cost_usd);
+    // An interrupted or crashed run reports zeroes although tokens were spent: nothing is known.
+    if (!known && !total) return;
+    const previous = this.#previousCost;
+    const cost =
+      total === undefined || previous === undefined
+        ? undefined
+        : previous === FRESH
+          ? round8(total)
+          : round8(Math.max(total - previous, 0));
+    interaction.recordCall({
+      integration: INTEGRATION,
+      provider: 'anthropic',
+      model: this.#mainModel,
+      inputTokens: input + read + write,
+      outputTokens: output,
+      cachedInputTokens: read,
+      cacheWriteTokens: write,
+      costUsd: cost,
+      callCount: Math.max(num(result.num_turns), 1),
+      finishReason: result.stop_reason ?? undefined,
+      usageKnown: known,
+    });
   }
 
   /**
    * Whether a result's cumulative usage carries the baseline: a restored main-model counter is
    * at least the baseline plus this run's main-loop tokens (`result.usage`). Unknown counts as yes.
+   * SDK versions that do not restore usage on resume report the run alone.
    */
   #includesBaseline(result: SDKResultMessage, alias: string): boolean {
     const before = this.#previous.get(alias);
@@ -383,15 +477,7 @@ class ResultRecorder {
         finishReason: g === main ? (result.stop_reason ?? undefined) : undefined,
       });
     }
-    // Later results of this run (streaming input) are differences from this one.
-    for (const [alias, mu] of Object.entries(result.modelUsage ?? {})) {
-      this.#previous.set(alias, totalsOf(mu));
-    }
-    this.#previousCost = num(result.total_cost_usd);
-    if (this.#mainModel) interaction.setPrimaryModel(this.#mainModel, providerFor(this.#mainModel));
-    this.#turnMessages.clear();
-    this.#callsByModel.clear();
-    this.#mainModel = undefined;
+    if (this.#mainModel) interaction.primaryModel(this.#mainModel, providerFor(this.#mainModel));
   }
 }
 
@@ -410,7 +496,7 @@ const totalsOf = (u: ModelUsage): UsageTotals => ({
   output: num(u.outputTokens),
   cacheRead: num(u.cacheReadInputTokens),
   cacheWrite: num(u.cacheCreationInputTokens),
-  cost: num(u.costUSD),
+  cost: costOf(u.costUSD),
   provider: u.provider,
 });
 
@@ -427,7 +513,7 @@ function topModel(result: SDKResultMessage): string | undefined {
 /** Inside a caller's interaction, a failed result sets the status its end() reports. */
 function noteFailure(interaction: Interaction, result: SDKResultMessage): void {
   const { status, errorType } = statusOf(result);
-  if (status !== 'success') interaction.noteOutcome(status, errorType);
+  if (status !== 'success') interaction.hintOutcome(status, errorType);
 }
 
 function endWithResult(
@@ -451,6 +537,11 @@ export interface RecordClaudeResultOptions extends ClaudeTrackingOptions {
    * expensive model and 1 for the others, since a standalone result carries no per-call detail.
    */
   callsByModel?: Record<string, number> | undefined;
+  /**
+   * The result comes from a resumed or continued session whose previous turn this process has
+   * not seen and no `usageBaseline` is known: its cumulative usage is not reported as this turn's.
+   */
+  resumed?: boolean | undefined;
 }
 
 /**
@@ -458,9 +549,12 @@ export interface RecordClaudeResultOptions extends ClaudeTrackingOptions {
  * interaction: the given one, the active one, or a new one. Returns the
  * `ai_response_received` properties when it ends the interaction.
  *
- * Values are read as the totals of a single-prompt run. For streaming-input
- * sessions use {@link trackedQuery}, which reports each turn's difference; for a
- * resumed session pass the previous turn's {@link usageSnapshot} as `usageBaseline`.
+ * A later result of a session already recorded in this process counts only what happened
+ * since. For a session resumed in another process pass the previous turn's
+ * {@link usageSnapshot} as `usageBaseline`. A new interaction starts `duration_ms` before the
+ * result; its `primary_model` is the CLI's model alias (`claude-haiku-4-5`), since no
+ * assistant message (with the API's dated ID) is seen. It is not classified unless you pass
+ * `classify: true`.
  */
 export function recordClaudeResult(
   result: SDKResultMessage,
@@ -473,24 +567,70 @@ export function recordClaudeResult(
       analytics,
       callsByModel,
       usageBaseline,
+      resumed,
       ...interactionOptions
     } = options;
     let interaction = given ?? currentInteraction();
     if (!interaction || interaction.ended) {
+      const duration = num(result.duration_ms);
       interaction = startInteraction({
+        classify: false,
         ...interactionOptions,
         emitPrompt: false,
         adapterAnalytics: analytics,
+        startedAt: duration > 0 ? Date.now() - duration : undefined,
       });
     }
-    interaction.useAdapterAnalytics(analytics);
+    interaction.adoptAnalytics(analytics);
+    interaction.integration ??= INTEGRATION;
     const top = topModel(result);
     const counts = callsByModel ?? (top ? { [top]: Math.max(num(result.num_turns), 1) } : {});
-    new ResultRecorder(counts, { baseline: usageBaseline }).record(interaction, result);
+    new ResultRecorder(counts, { baseline: usageBaseline, resumed: resumed === true }).record(
+      interaction,
+      result,
+    );
     if (end) return endWithResult(interaction, result);
     noteFailure(interaction, result);
     return undefined;
   });
+}
+
+/** A user message the app's prompt stream sent: it starts a turn. */
+interface SentPrompt {
+  text: string | undefined;
+  at: number;
+}
+
+/** User messages of a streaming-input prompt, as the SDK reads them. */
+class PromptWatch {
+  readonly #pending: SentPrompt[] = [];
+  #listener: ((prompt: SentPrompt) => void) | undefined;
+
+  /** The app's prompt stream, unchanged, reporting each message as the SDK reads it. */
+  wrap(prompt: AsyncIterable<SDKUserMessage>): AsyncIterable<SDKUserMessage> {
+    // eslint-disable-next-line @typescript-eslint/no-this-alias -- generators cannot be arrow functions
+    const self = this;
+    return (async function* watched() {
+      for await (const message of prompt) {
+        safe(() => {
+          const content = message.message?.content;
+          self.#sent({ text: typeof content === 'string' ? content : undefined, at: Date.now() });
+        });
+        yield message;
+      }
+    })();
+  }
+
+  #sent(prompt: SentPrompt): void {
+    if (this.#listener) this.#listener(prompt);
+    else this.#pending.push(prompt);
+  }
+
+  /** Delivers prompts sent so far, then each one as it is sent. */
+  listen(listener: (prompt: SentPrompt) => void): void {
+    this.#listener = listener;
+    for (const prompt of this.#pending.splice(0)) listener(prompt);
+  }
 }
 
 /**
@@ -500,7 +640,11 @@ export function recordClaudeResult(
  *
  * Inside `aiInteraction()` it reports into that interaction. Otherwise it owns one
  * interaction per turn: `ai_user_prompt_created` plus one `ai_response_received` per
- * `result` message. Cost, tokens and models come from the SDK's result messages.
+ * `result` message, all in one conversation (`conversationId`, else the resumed session ID,
+ * else one minted for the first turn). With streaming input each user message starts a turn;
+ * a turn no user message started (a background task's notification) is `trigger: system`
+ * with no prompt event. Cost, tokens and models come from the SDK's result messages.
+ * Turns it opens are not classified unless you pass `classify: true`.
  *
  * @example
  * ```ts
@@ -515,10 +659,28 @@ export function trackedQuery(
   params: { prompt: string | AsyncIterable<SDKUserMessage>; options?: Options },
   tracking: ClaudeTrackingOptions = {},
 ): Query {
-  const messages = sdkQuery(params);
-  const promptText =
-    tracking.promptText ?? (typeof params.prompt === 'string' ? params.prompt : undefined);
-  const tracked = trackMessages(messages, { ...tracking, promptText }, !!params.options?.resume);
+  const { prompt, options } = params;
+  const watch = typeof prompt === 'string' ? undefined : new PromptWatch();
+  const messages = sdkQuery(
+    watch && typeof prompt !== 'string' ? { ...params, prompt: watch.wrap(prompt) } : params,
+  );
+  const tracked = track(
+    messages,
+    {
+      ...tracking,
+      promptText: tracking.promptText ?? (typeof prompt === 'string' ? prompt : undefined),
+      // A resumed session is the same conversation, unless one is named.
+      conversationId:
+        nonEmpty(tracking.conversationId) ??
+        nonEmpty(currentContext()?.conversationId) ??
+        nonEmpty(options?.resume),
+    },
+    {
+      resumed: !!options?.resume || options?.continue === true,
+      prompt: watch ?? 'string',
+      aborted: () => options?.abortController?.signal.aborted === true,
+    },
+  );
   // Keep the Query control methods available on the returned object.
   return new Proxy(tracked, {
     get(target, prop) {
@@ -531,6 +693,22 @@ export function trackedQuery(
   }) as unknown as Query;
 }
 
+/**
+ * Passes a Claude Agent SDK message stream through unchanged and emits the spec events, for
+ * your own `query()` loop (and the SDK's session APIs). Inside `aiInteraction()` it reports into
+ * that interaction; otherwise it opens one interaction per turn (one per `result`), all in one
+ * conversation. Each result counts only its turn: the difference from the previous result of the
+ * stream or of the same session in this process. Pass `resumed: true` for a stream that continues
+ * a session this process has not seen and no `usageBaseline` is known.
+ */
+export function trackMessages(
+  messages: AsyncIterable<SDKMessage>,
+  tracking: ClaudeTrackingOptions & { resumed?: boolean | undefined } = {},
+): AsyncGenerator<SDKMessage, void, undefined> {
+  const { resumed, ...rest } = tracking;
+  return track(messages, rest, { resumed: resumed === true, prompt: undefined });
+}
+
 /** Ends an interaction this adapter opened, or leaves the outcome for the caller who owns it. */
 function finish(
   interaction: Interaction | undefined,
@@ -540,52 +718,83 @@ function finish(
 ): void {
   safe(() => {
     if (owned) interaction?.end({ status, errorType });
-    else interaction?.noteOutcome(status, errorType);
+    else interaction?.hintOutcome(status, errorType);
   });
 }
 
-async function* trackMessages(
+async function* track(
   messages: AsyncIterable<SDKMessage>,
   tracking: ClaudeTrackingOptions,
-  resumed: boolean,
+  {
+    resumed,
+    prompt,
+    aborted = () => false,
+  }: {
+    resumed: boolean;
+    /** How turns start: `string` (one prompt), a watched prompt stream, or unknown. */
+    prompt: 'string' | PromptWatch | undefined;
+    aborted?: () => boolean;
+  },
 ): AsyncGenerator<SDKMessage, void, undefined> {
   const { interaction: given, analytics, usageBaseline, ...interactionOptions } = tracking;
   const outer = given ?? currentInteraction();
   const owned = !outer || outer.ended;
   const recorder = new ResultRecorder(undefined, { baseline: usageBaseline, resumed });
-  let turns = 0;
-  const start = (): Interaction => {
-    turns += 1;
-    // Only the first turn's prompt is known; later turns of a streaming-input session send no text.
-    return startInteraction({
-      ...interactionOptions,
-      promptText: turns === 1 ? interactionOptions.promptText : undefined,
+  const options = { ...interactionOptions, classify: interactionOptions.classify ?? false };
+  // Turns started and not yet answered, oldest first.
+  const turns: Interaction[] = [];
+  let first = true;
+  const start = (
+    sent: SentPrompt | undefined,
+    trigger: 'user' | 'system' = 'user',
+  ): Interaction => {
+    const interaction = startInteraction({
+      ...options,
+      // A turn's own user message text, else the first turn's known prompt.
+      promptText: sent?.text ?? (first ? options.promptText : undefined),
+      ...(trigger === 'system' ? { trigger, emitPrompt: false } : {}),
+      startedAt: sent?.at,
       adapterAnalytics: analytics,
     });
+    first = false;
+    interaction.integration ??= INTEGRATION;
+    // Later turns stay in the first turn's conversation.
+    options.conversationId = interaction.conversationId;
+    turns.push(interaction);
+    return interaction;
   };
-  let interaction: Interaction | undefined = owned ? start() : outer;
-  if (!owned) outer.useAdapterAnalytics(analytics);
+  if (owned) {
+    if (prompt instanceof PromptWatch) {
+      // Turns start as the app's prompt stream sends each user message, in this context.
+      const snapshot = AsyncLocalStorage.snapshot();
+      prompt.listen((sent) => safe(() => snapshot(() => start(sent))));
+    } else start(undefined);
+  } else {
+    outer.adoptAnalytics(analytics);
+    outer.integration ??= INTEGRATION;
+    outer.keepPrompt(interactionOptions.promptText);
+  }
   let completed = false;
   let sawResult = false;
   try {
     for await (const message of messages) {
       safe(() => {
-        // A new turn of a streaming-input session starts with its first reply.
-        if (
-          owned &&
-          !interaction &&
-          (message.type === 'assistant' || message.type === 'stream_event')
-        ) {
-          interaction = start();
-        }
+        const replying = message.type === 'assistant' || message.type === 'stream_event';
+        let interaction = owned ? turns[0] : outer;
+        // A turn no user message started (a background task's notification) starts with its
+        // first reply; with a known prompt it is the system's, not the person's.
+        if (owned && !interaction && replying)
+          interaction = start(undefined, prompt === undefined ? 'user' : 'system');
         if (!interaction) return;
+        if (replying) interaction.callStarted(INTEGRATION);
         if (recorder.observe(interaction, message)) {
           sawResult = true;
           const result = message as SDKResultMessage;
+          interaction.keepAnswer((result as { result?: unknown }).result);
           recorder.record(interaction, result);
           if (owned) {
             endWithResult(interaction, result);
-            interaction = undefined;
+            turns.shift();
           } else noteFailure(interaction, result);
         }
       });
@@ -593,19 +802,18 @@ async function* trackMessages(
     }
     completed = true;
   } catch (err) {
-    if (!sawResult) {
-      finish(owned ? interaction : outer, owned, statusForError(err), errorTypeForError(err));
-      sawResult = true;
-    }
+    const [status, errorType]: [ResponseStatus, string] = aborted()
+      ? ['cancelled', 'cancelled']
+      : [statusForError(err), errorTypeForError(err)];
+    if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
+    else if (!sawResult) finish(outer, false, status, errorType);
+    sawResult = true;
     throw err;
   } finally {
-    if (!sawResult) {
-      // Stopped early (cancelled), or the CLI exited without a result.
-      const [status, errorType]: [ResponseStatus, string] = completed
-        ? ['error', 'no_result']
-        : ['cancelled', 'cancelled'];
-      finish(owned ? interaction : outer, owned, status, errorType);
-    }
-    if (owned) interaction?.end();
+    // Stopped early (cancelled), or the CLI exited without a result for a turn.
+    const [status, errorType]: [ResponseStatus, string] =
+      completed && !aborted() ? ['error', 'no_result'] : ['cancelled', 'cancelled'];
+    if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
+    else if (!sawResult) finish(outer, false, status, errorType);
   }
 }

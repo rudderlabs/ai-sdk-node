@@ -9,6 +9,7 @@
  * @packageDocumentation
  */
 import type { Interaction } from '../core/interaction.js';
+import { toolResultValue } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
 import {
   BaseStreamObserver,
@@ -30,13 +31,15 @@ interface Usage {
   output_tokens?: number | null;
   cache_read_input_tokens?: number | null;
   cache_creation_input_tokens?: number | null;
+  /** Cache writes per TTL; the 1-hour ones are priced at their own rate. */
+  cache_creation?: { ephemeral_1h_input_tokens?: number | null } | null;
 }
 interface Message {
   id?: string;
   model?: string;
   stop_reason?: string | null;
   usage?: Usage | null;
-  content?: Array<{ type?: string; id?: string; name?: string }>;
+  content?: Array<{ type?: string; id?: string; name?: string; input?: unknown; text?: string }>;
 }
 
 const INTEGRATION = 'anthropic' as const;
@@ -46,21 +49,37 @@ function normalise(usage: Usage | null | undefined): {
   total: number;
   read: number;
   write: number;
+  write1h: number;
 } {
   const read = usage?.cache_read_input_tokens ?? 0;
   const write = usage?.cache_creation_input_tokens ?? 0;
-  return { total: (usage?.input_tokens ?? 0) + read + write, read, write };
+  const write1h = usage?.cache_creation?.ephemeral_1h_input_tokens ?? 0;
+  return { total: (usage?.input_tokens ?? 0) + read + write, read, write, write1h };
 }
+
+const USAGE_FIELDS = [
+  'input_tokens',
+  'cache_read_input_tokens',
+  'cache_creation_input_tokens',
+  'cache_creation',
+] as const;
 
 class MessagesObserver extends BaseStreamObserver {
   // Until message_stop arrives, a stream that just stops is a cut-off answer.
   override incomplete = true;
+  readonly #usage: Usage = {};
 
+  // Usage events may carry only some fields (gateways, Bedrock, Vertex): absent ones keep their value.
   #setInput(usage: Usage): void {
-    const { total, read, write } = normalise(usage);
+    for (const key of USAGE_FIELDS) {
+      const value = usage[key];
+      if (value != null) (this.#usage as Record<string, unknown>)[key] = value;
+    }
+    const { total, read, write, write1h } = normalise(this.#usage);
     this.inputTokens = total;
     this.cachedInputTokens = read;
     this.cacheWriteTokens = write;
+    this.cacheWrite1hTokens = write1h;
   }
 
   override onChunk(raw: unknown): boolean {
@@ -68,8 +87,8 @@ class MessagesObserver extends BaseStreamObserver {
       type?: string;
       message?: Message;
       index?: number;
-      content_block?: { type?: string; id?: string; name?: string };
-      delta?: { stop_reason?: string | null };
+      content_block?: { type?: string; id?: string; name?: string; input?: unknown };
+      delta?: { stop_reason?: string | null; type?: string; partial_json?: string; text?: string };
       usage?: Usage | null;
     };
     switch (event.type) {
@@ -87,17 +106,21 @@ class MessagesObserver extends BaseStreamObserver {
             String(event.index ?? this.tools.size),
             event.content_block.id,
             event.content_block.name,
+            event.content_block.input,
           );
         }
         break;
       case 'content_block_delta':
-        this.interaction.markFirstToken();
+        this.interaction.firstTokenAt();
+        if (event.delta?.type === 'input_json_delta')
+          this.noteToolArgs(String(event.index), event.delta.partial_json);
+        if (event.delta?.type === 'text_delta') this.noteText(event.delta.text);
         break;
       case 'message_delta':
         if (event.usage) {
           // message_delta usage is cumulative
           this.outputTokens = event.usage.output_tokens ?? this.outputTokens;
-          if (event.usage.input_tokens != null) this.#setInput(event.usage);
+          this.#setInput(event.usage);
         }
         this.finishReason = event.delta?.stop_reason ?? this.finishReason;
         break;
@@ -118,7 +141,7 @@ function recordMessage(
   startedAt: number,
 ): void {
   const usage = message.usage;
-  const { total, read, write } = normalise(usage);
+  const { total, read, write, write1h } = normalise(usage);
   const recorded = interaction.recordCall({
     integration: INTEGRATION,
     provider,
@@ -127,14 +150,18 @@ function recordMessage(
     outputTokens: usage?.output_tokens ?? 0,
     cachedInputTokens: read,
     cacheWriteTokens: write,
+    cacheWrite1hTokens: write1h,
     responseId: message.id,
     finishReason: message.stop_reason ?? undefined,
     usageKnown: usage != null,
     startedAt,
+    outputText:
+      (message.content ?? []).map((b) => (b.type === 'text' ? (b.text ?? '') : '')).join('') ||
+      undefined,
   });
   const tools = (message.content ?? [])
     .filter((b) => b.type && TOOL_BLOCKS.has(b.type))
-    .map((b) => ({ id: b.id, name: b.name }));
+    .map((b) => ({ id: b.id, name: b.name, args: b.input }));
   if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
 }
 
@@ -148,9 +175,13 @@ function recordToolResults(interaction: Interaction, params: Record<string, unkn
       type?: string;
       tool_use_id?: string;
       is_error?: boolean;
+      content?: unknown;
     } | null>) {
       if (block?.type === 'tool_result')
-        interaction.recordToolResult(block.tool_use_id, { error: block.is_error === true });
+        interaction.recordToolResult(block.tool_use_id, {
+          error: block.is_error === true,
+          result: toolResultValue(block.content),
+        });
     }
   }
 }
@@ -192,10 +223,14 @@ export function wrapAnthropic<T extends object>(
 ): Wrapped<T> {
   const provider = options.provider ?? 'anthropic';
   const interceptor = messagesInterceptor(provider, options.analytics);
-  return wrapClient(client, {
-    'messages.create': interceptor,
-    'beta.messages.create': interceptor,
-  });
+  return wrapClient(
+    client,
+    {
+      'messages.create': interceptor,
+      'beta.messages.create': interceptor,
+    },
+    (copy) => wrapAnthropic(copy, options),
+  );
 }
 
 export type { Wrapped };

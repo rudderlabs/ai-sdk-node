@@ -22,6 +22,31 @@ describe('RudderStackSpanExporter', () => {
     expect(() => new RudderStackSpanExporter({})).toThrow(/analytics/);
   });
 
+  it('rejects a client without a callable track()', () => {
+    for (const analytics of [{}, { track: 'nope' }]) {
+      expect(() => new RudderStackSpanExporter({ analytics: analytics as never })).toThrow(
+        TypeError,
+      );
+    }
+  });
+
+  it('keeps exporting the rest of a batch when track() throws for one span', async () => {
+    const sent: string[] = [];
+    const exporter = new RudderStackSpanExporter({
+      analytics: {
+        track: (m: { properties: { span_name: string } }) => {
+          if (m.properties.span_name === 'bad') throw new Error('invalid message');
+          sent.push(m.properties.span_name);
+        },
+      },
+      exportAllSpans: true,
+    });
+    const result = await exportSpans(exporter, [span({}, 'bad'), span({}, 'good')]);
+    expect(sent).toEqual(['good']);
+    expect(result.code).toBe(1);
+    expect(result.error?.message).toBe('invalid message');
+  });
+
   it('exports only AI spans by default', async () => {
     const { client, messages } = createCapture();
     const exporter = new RudderStackSpanExporter({ analytics: client });

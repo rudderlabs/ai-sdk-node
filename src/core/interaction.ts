@@ -1,10 +1,13 @@
 import { randomUUID } from 'node:crypto';
+import { scheduleClassification } from './classify.js';
 import { RESPONSE_STATUSES } from './constants.js';
 import { aiContext } from './context.js';
-import { debug, safe } from './debug.js';
+import { resolveIdentity, withSessionId, type CookieInput, type RequestLike } from './cookies.js';
+import { debug, safe, warnOnce } from './debug.js';
 import { emit } from './emit.js';
 import { errorTypeForError, statusForError, statusForErrorType } from './errors.js';
 import { estimateCost, round8 } from './pricing.js';
+import { redactText } from './redact.js';
 import { state } from './state.js';
 import type {
   AnalyticsClient,
@@ -51,13 +54,32 @@ export interface InteractionOptions {
   captureContent?: boolean | undefined;
   /** Overrides the global `toolBreakdown` setting for this interaction. */
   toolBreakdown?: boolean | undefined;
+  /**
+   * Classify this interaction when a classifier is configured. Default: on for user-triggered
+   * interactions, off for system-triggered ones (`aiTask`).
+   */
+  classify?: boolean | undefined;
   /** Extra message context merged into every event of this interaction. */
   context?: MessageContext | undefined;
+  /**
+   * The incoming request: its RudderStack JavaScript SDK cookies supply `anonymousId`,
+   * `context.sessionId` and a fallback `userId`. Explicit values (here or in `aiContext`) win.
+   */
+  request?: RequestLike | undefined;
+  /** The same cookies as a raw `Cookie` header or a name-to-value map. Wins over `request`. */
+  cookies?: CookieInput | undefined;
+  /** Overrides the global `identityFromCookies` setting for this interaction. */
+  identityFromCookies?: boolean | undefined;
   /**
    * Client an adapter was set up with; used only when nothing more specific is set.
    * @internal
    */
   adapterAnalytics?: AnalyticsClient | undefined;
+  /**
+   * When the interaction started (epoch ms), for an adapter that opens it after the fact.
+   * @internal
+   */
+  startedAt?: number | undefined;
 }
 
 /** Options for {@link startInteraction} and {@link aiInteraction}. */
@@ -83,6 +105,8 @@ export interface LlmCall {
   cachedInputTokens?: number | undefined;
   /** Cache-write input tokens (a subset of `inputTokens`), priced at `cacheWritePerMtok`. */
   cacheWriteTokens?: number | undefined;
+  /** Anthropic 1-hour cache writes (a subset of `cacheWriteTokens`), priced at `cacheWrite1hPerMtok`. */
+  cacheWrite1hTokens?: number | undefined;
   /** Cost reported by the framework. Wins over registered prices. */
   costUsd?: number | undefined;
   /** Number of calls this record stands for. Defaults to 1. */
@@ -101,15 +125,12 @@ export interface LlmCall {
   /**
    * When the call started and ended (epoch ms), to match one call reported both by an adapter and
    * by OpenTelemetry spans. `endedAt` defaults to now.
-   * @internal
    */
   startedAt?: number | undefined;
-  /** @internal */
   endedAt?: number | undefined;
   /**
-   * Output text of a call reported from a span; the last successful one is the answer's
-   * `response_text` when `end()` gets none.
-   * @internal
+   * The call's answer text: given to a configured classifier; from a span, the last successful
+   * one is the answer's `response_text` when `end()` gets none.
    */
   outputText?: string | undefined;
 }
@@ -129,16 +150,32 @@ export interface EndOptions {
 export interface ToolCall {
   /** Provider tool-call ID: a call already recorded under it is merged, not counted again. */
   id?: string | null | undefined;
-  /** Tool name, for `tool_breakdown`. Never inputs or outputs. */
+  /** Tool name, for `tool_breakdown` and declared tool events. */
   name?: string | null | undefined;
   /** Whether the call failed, when known. */
   error?: boolean | undefined;
   /** Measured execution time; never an estimate. */
   durationMs?: number | undefined;
+  /** The call's arguments, passed to declared tool rules only; never sent. */
+  args?: unknown;
+  /** The tool's output, passed to declared tool rules only; never sent. Seeing one settles the call. */
+  result?: unknown;
+  /** Agent that made the call, sent as `agent_name` on its declared tool event. */
+  agentName?: string | undefined;
+  /**
+   * `id` is a local key, not the provider's tool-call ID: not sent as `tool_call_id`.
+   * @internal
+   */
+  localId?: boolean | undefined;
+  /**
+   * Reported by a tool span: without an `id` it completes the same tool's call an adapter recorded.
+   * @internal
+   */
+  span?: boolean | undefined;
 }
 
 /** The outcome of a tool call, for {@link Interaction.recordToolResult}. */
-export type ToolResult = Pick<ToolCall, 'error' | 'durationMs'>;
+export type ToolResult = Pick<ToolCall, 'error' | 'durationMs' | 'result'>;
 
 interface RecordedTool {
   name: string | undefined;
@@ -146,7 +183,21 @@ interface RecordedTool {
   calls: number;
   error: boolean | undefined;
   durationMs: number | undefined;
+  /** Provider tool-call ID, for `tool_call_id`. */
+  id?: string | undefined;
+  args?: unknown;
+  result?: unknown;
+  agentName?: string | undefined;
+  /** Its outcome or output was seen: a declared tool event can be sent. */
+  settled?: boolean;
+  /** Its declared tool event was sent (or filtered out). */
+  fired?: boolean;
+  /** A tool span already completed this call. */
+  spanMatched?: boolean;
 }
+
+const TOOL_STATUS = (error: boolean | undefined) =>
+  error === undefined ? 'unknown' : error ? 'error' : 'success';
 
 /** Name of tool calls recorded without one, so `tool_breakdown` still sums to `tool_call_count`. */
 const UNKNOWN_TOOL = 'unknown';
@@ -163,12 +214,22 @@ interface RecordedCall {
   finishReason: string | undefined;
   errorType: string | undefined;
   responseId: string | undefined;
+  /** Tokens were reported (not unknown or partial). */
+  usageKnown: boolean;
   fromSpan: boolean;
   startedAt: number;
   endedAt: number;
   /** Already matched by a report of the same call from the other source. */
   matched: boolean;
 }
+
+/** Response and request model names of one call: equal, or one extends the other (`gpt-4o-2024-08-06`). */
+const sameModel = (a: string | null | undefined, b: string | null | undefined): boolean => {
+  if (!a || !b) return true;
+  const x = a.toLowerCase();
+  const y = b.toLowerCase();
+  return x.startsWith(y) || y.startsWith(x);
+};
 
 // Properties are built when the event is sent, so a held prompt event reflects state
 // (such as the intent) set before the first model call.
@@ -207,6 +268,16 @@ const RESERVED_PROPERTIES = new Set([
   'parent_interaction_id',
 ]);
 
+// Customer properties on a declared tool event never override these either.
+const TOOL_EVENT_RESERVED = new Set([
+  ...RESERVED_PROPERTIES,
+  'agent_name',
+  'tool_name',
+  'tool_call_id',
+  'tool_status',
+  'tool_duration_ms',
+]);
+
 /** A non-empty string, or `undefined`: the spec sends these only when set, never null. */
 export const nonEmpty = (v: unknown): string | undefined =>
   typeof v === 'string' && v !== '' ? v : undefined;
@@ -218,6 +289,12 @@ const count = (v: unknown): number =>
 
 const isSpanIntegration = (integration: Integration | undefined): boolean =>
   integration?.startsWith('tracing') ?? false;
+
+// An interaction dropped without end() (a stream never read, startInteraction without end) leaves
+// no entry behind once it is collected.
+const forgotten = new FinalizationRegistry<string>((id) => {
+  if (!state.openInteractions.get(id)?.deref()) state.openInteractions.delete(id);
+});
 
 /** The open (not yet ended) interaction with this id, if any. */
 export function openInteraction(id: string): Interaction | undefined {
@@ -248,6 +325,8 @@ export class Interaction {
   readonly captureContent: boolean;
   /** Whether `ai_response_received` carries `tool_breakdown`. */
   readonly toolBreakdown: boolean;
+  /** Whether a configured classifier labels this interaction. */
+  readonly classify: boolean;
   intent: string | undefined;
   outcome: string | undefined;
   traceId: string | undefined;
@@ -259,9 +338,9 @@ export class Interaction {
   readonly #explicitAnalytics: AnalyticsClient | undefined;
   #adapterAnalytics: AnalyticsClient | undefined;
   readonly #context: MessageContext | undefined;
-  readonly #started = performance.now();
+  readonly #started: number;
   // Wall clock of #started, to place span times (epoch based) on the same timeline.
-  readonly #startedAt = Date.now();
+  readonly #startedAt: number;
   #spanResponseText: string | undefined;
   #firstToken: number | undefined;
   readonly #calls: RecordedCall[] = [];
@@ -273,17 +352,30 @@ export class Interaction {
   #pending: Pending[] = [];
   #settled = false;
   #bound = false;
+  /** Tracked provider streams opened in this interaction and not finished yet. */
+  #openStreams = 0;
+  /** End when the last open tracked stream finishes (the handler returned a stream). */
+  #endAfterStreams = false;
   #beforeEnd: Array<() => void> = [];
+  // Classifier input, kept in memory only while a classifier is configured; never sent.
+  #prompt: string | undefined;
+  #answer: string | undefined;
+  #messages: unknown;
+  #classified: Promise<void> | undefined;
 
   constructor(options: InteractionOptions = {}) {
+    const now = Date.now();
+    this.#startedAt = Math.min(options.startedAt ?? now, now);
+    this.#started = performance.now() - (now - this.#startedAt);
     const ctx = state.contextStore.getStore() ?? {};
-    this.userId = options.userId ?? ctx.userId;
-    this.anonymousId = options.anonymousId ?? ctx.anonymousId;
+    const identity = resolveIdentity(options, ctx);
+    this.userId = identity.userId;
+    this.anonymousId = identity.anonymousId;
     // Empty IDs would fail the spec (minLength 1): treat them as absent.
-    const id = (v: string | undefined) => (v === '' ? undefined : v);
-    this.conversationId = id(options.conversationId) ?? id(ctx.conversationId) ?? randomUUID();
-    this.id = id(options.interactionId) ?? randomUUID();
-    this.feature = options.feature ?? ctx.feature;
+    this.conversationId =
+      nonEmpty(options.conversationId) ?? nonEmpty(ctx.conversationId) ?? randomUUID();
+    this.id = nonEmpty(options.interactionId) ?? randomUUID();
+    this.feature = nonEmpty(options.feature) ?? nonEmpty(ctx.feature);
     this.intent = options.intent;
     this.traceId = options.traceId;
     this.trigger = options.trigger ?? 'user';
@@ -294,13 +386,19 @@ export class Interaction {
     this.parentInteractionId = nonEmpty(options.parentInteractionId);
     this.captureContent = options.captureContent ?? state.config.captureContent;
     this.toolBreakdown = options.toolBreakdown ?? state.config.toolBreakdown;
+    // No person typed a prompt in a system run.
+    this.classify = options.classify ?? this.trigger === 'user';
     this.#explicitAnalytics = options.analytics ?? ctx.analytics;
     this.#adapterAnalytics = options.adapterAnalytics;
-    this.#context = options.context ?? ctx.context;
+    this.#context = withSessionId(options.context ?? ctx.context, identity.sessionId);
     state.openInteractions.set(this.id, new WeakRef(this));
+    forgotten.register(this, this.id);
   }
 
-  /** Alias of {@link Interaction.id}. */
+  /**
+   * Alias of {@link Interaction.id}.
+   * @deprecated Use `id`. Removed in 1.0.
+   */
   get interactionId(): string {
     return this.id;
   }
@@ -310,15 +408,63 @@ export class Interaction {
     return this.#explicitAnalytics ?? this.#adapterAnalytics ?? state.config.analytics;
   }
 
-  /** Whether the interaction stays open until a bound stream finishes. */
+  /**
+   * Whether the interaction stays open until a bound stream finishes.
+   * @deprecated Internal, removed in 1.0.
+   */
   get bound(): boolean {
     return this.#bound;
   }
 
-  /** For adapters: the client the adapter was set up with, used if nothing more specific is set. */
+  /**
+   * For adapters: the client the adapter was set up with, used if nothing more specific is set.
+   * @deprecated Internal, removed in 1.0.
+   */
   useAdapterAnalytics(analytics: AnalyticsClient | undefined): void {
+    this.adoptAnalytics(analytics);
+  }
+
+  /** @internal The client an adapter was set up with, used if nothing more specific is set. */
+  adoptAnalytics(analytics: AnalyticsClient | undefined): void {
     if (!analytics || this.#adapterAnalytics) return;
     this.#adapterAnalytics = analytics;
+    this.#flush();
+  }
+
+  /** @internal Whether integrations should hand over prompt, history and answer text for the classifier. */
+  get keepsText(): boolean {
+    return this.classify && !this.ended && state.config.classifier !== null;
+  }
+
+  /** @internal The prompt, for the classifier (first one wins). */
+  keepPrompt(text: unknown): void {
+    if (this.keepsText && typeof text === 'string' && this.#prompt === undefined)
+      this.#prompt = text;
+  }
+
+  /** @internal The latest request's messages (any provider shape), for the classifier. */
+  keepMessages(messages: unknown): void {
+    if (this.keepsText && messages !== undefined) this.#messages = messages;
+  }
+
+  /** @internal The answer text so far, for the classifier (the last one wins). */
+  keepAnswer(text: unknown): void {
+    if (this.keepsText && typeof text === 'string' && text !== '') this.#answer = text;
+  }
+
+  /** @internal Settles when this interaction's classification is done (or was never queued). */
+  async classification(): Promise<void> {
+    await this.#classified;
+  }
+
+  /**
+   * @internal A model call of this interaction starts: the held prompt event goes out now,
+   * tagged with that call's integration.
+   */
+  callStarted(integration: Integration | undefined): void {
+    if (this.ended) return;
+    this.integration ??= integration;
+    this.#settled = true;
     this.#flush();
   }
 
@@ -349,7 +495,9 @@ export class Interaction {
       const p = this.#base();
       if (inputMethod) p.input_method = inputMethod;
       if (this.intent) p.intent = this.intent;
-      if (promptText !== undefined && this.captureContent) p.prompt_text = promptText;
+      const text =
+        promptText !== undefined && this.captureContent ? redactText(promptText) : undefined;
+      if (text !== undefined) p.prompt_text = text;
       return p;
     });
   }
@@ -368,6 +516,7 @@ export class Interaction {
     const fromSpan = isSpanIntegration(call.integration);
     if (fromSpan && this.captureContent && !call.errorType)
       this.#spanResponseText = call.outputText;
+    if (!call.errorType) this.keepAnswer(call.outputText);
     const endedAt = call.endedAt ?? Date.now();
     const startedAt = Math.min(call.startedAt ?? endedAt, endedAt);
     let responseKey: string | undefined;
@@ -382,23 +531,7 @@ export class Interaction {
       }
       responseKey = key;
     }
-    // The same call reported by an adapter and by a span, without a shared response id: the
-    // other source's overlapping call from the same provider (each matched once).
-    const twin = this.#calls.find(
-      (c) =>
-        c.fromSpan !== fromSpan &&
-        !c.matched &&
-        (c.provider ?? '') === (call.provider ?? '') &&
-        !(c.responseId && call.responseId) &&
-        // Inclusive: adapters stamp whole milliseconds, so a fast call can have a zero-length window.
-        c.startedAt <= endedAt &&
-        startedAt <= c.endedAt,
-    );
-    if (twin) {
-      twin.matched = true;
-      if (call.agentName && !twin.agentName) twin.agentName = call.agentName;
-      return false;
-    }
+    const twin = this.#twin(call, fromSpan, startedAt, endedAt);
     const inputTokens = count(call.inputTokens);
     const outputTokens = count(call.outputTokens);
     const cachedInputTokens = count(call.cachedInputTokens);
@@ -418,6 +551,7 @@ export class Interaction {
         outputTokens,
         cachedInputTokens,
         count(call.cacheWriteTokens),
+        count(call.cacheWrite1hTokens),
       );
     }
     const recorded: RecordedCall = {
@@ -432,11 +566,16 @@ export class Interaction {
       finishReason: call.finishReason,
       errorType: call.errorType,
       responseId: call.responseId,
+      usageKnown: call.usageKnown !== false,
       fromSpan,
       startedAt,
       endedAt,
       matched: false,
     };
+    if (twin) {
+      mergeTwin(twin, recorded);
+      return false;
+    }
     this.#calls.push(recorded);
     if (responseKey) this.#seen.set(responseKey, recorded);
     if (state.config.emitLlmCalls)
@@ -464,13 +603,23 @@ export class Interaction {
       const call: ToolCall = item !== null && typeof item === 'object' ? item : { id: item };
       const id = nonEmpty(call.id);
       let tool = id ? this.#toolsById.get(id) : undefined;
+      // An id-less tool span is the execution of a call an adapter already counted.
+      if (!tool && !id && call.span) {
+        const name = nonEmpty(call.name);
+        tool = this.#tools.find((t) => t.name === name && !t.settled && !t.spanMatched);
+      }
+      if (call.span && tool) tool.spanMatched = true;
       if (!tool) {
         tool = { name: undefined, calls: 1, error: undefined, durationMs: undefined };
         this.#tools.push(tool);
         if (id) this.#toolsById.set(id, tool);
       }
+      if (id && !call.localId) tool.id ??= id;
       tool.name ??= nonEmpty(call.name);
+      tool.agentName ??= nonEmpty(call.agentName);
+      if (tool.args === undefined) tool.args = call.args;
       mergeToolResult(tool, call);
+      this.#toolEvent(tool);
     }
   }
 
@@ -480,29 +629,51 @@ export class Interaction {
    */
   recordToolResult(id: string | null | undefined, result: ToolResult): void {
     const tool = id ? this.#toolsById.get(id) : undefined;
-    if (tool) mergeToolResult(tool, result);
+    if (!tool) return;
+    mergeToolResult(tool, result);
+    this.#toolEvent(tool);
   }
 
   /**
    * For adapters running inside a caller's interaction (e.g. a failed Claude Agent SDK run):
    * sets the status `end()` reports unless a call is recorded afterwards, so the last step decides.
+   * @deprecated Internal, removed in 1.0.
    */
   noteOutcome(status: ResponseStatus, errorType?: string): void {
+    this.hintOutcome(status, errorType);
+  }
+
+  /** @internal The status `end()` reports unless a call is recorded afterwards. */
+  hintOutcome(status: ResponseStatus, errorType?: string): void {
     this.#outcome = { status, errorType, calls: this.#calls.length };
   }
 
   /**
    * Marks the first streamed token (for `time_to_first_token_ms`). The earliest mark wins.
    * @param at When it arrived (epoch ms); defaults to now.
+   * @deprecated Internal, removed in 1.0.
    */
   markFirstToken(at?: number): void {
+    this.firstTokenAt(at);
+  }
+
+  /** @internal Marks the first streamed token (epoch ms, default now); the earliest mark wins. */
+  firstTokenAt(at?: number): void {
     const mark = at === undefined ? performance.now() : this.#started + (at - this.#startedAt);
     if (mark < this.#started) return;
     if (this.#firstToken === undefined || mark < this.#firstToken) this.#firstToken = mark;
   }
 
-  /** Overrides `primary_model` / `primary_provider` (defaults to the last successful call). */
+  /**
+   * Overrides `primary_model` / `primary_provider` (defaults to the last successful call).
+   * @deprecated Internal, removed in 1.0.
+   */
   setPrimaryModel(model: string, provider?: string): void {
+    this.primaryModel(model, provider);
+  }
+
+  /** @internal Overrides the primary model for the calls recorded so far. */
+  primaryModel(model: string, provider?: string): void {
     // Applies to the calls recorded so far; a later successful call takes over again.
     this.#primary = { model, provider, calls: this.#calls.length };
   }
@@ -512,10 +683,46 @@ export class Interaction {
     return state.interactionStore.run(this, fn);
   }
 
-  /** For adapters: `fn` runs just before `ai_response_received` is built, e.g. to record an in-flight stream. */
+  /**
+   * For adapters: `fn` runs just before `ai_response_received` is built, e.g. to record an in-flight stream.
+   * @deprecated Internal, removed in 1.0.
+   */
   onBeforeEnd(fn: () => void): void {
+    this.beforeEnd(fn);
+  }
+
+  /** @internal `fn` runs just before `ai_response_received` is built. */
+  beforeEnd(fn: () => void): void {
     if (this.ended) return;
     this.#beforeEnd.push(fn);
+  }
+
+  /** @internal Whether the interaction stays open until a bound stream finishes. */
+  get isBound(): boolean {
+    return this.#bound;
+  }
+
+  /** @internal A tracked provider stream opened; call the returned function when it finishes. */
+  streamOpened(): () => void {
+    this.#openStreams++;
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      this.#openStreams--;
+      if (this.#endAfterStreams && this.#openStreams === 0) this.end();
+    };
+  }
+
+  /**
+   * @internal When tracked streams are still open, keep the interaction open until they finish
+   * (the handler returned a stream built on them). Returns whether it was deferred.
+   */
+  endAfterStreams(): boolean {
+    if (this.ended || this.#openStreams === 0) return false;
+    this.#bound = true;
+    this.#endAfterStreams = true;
+    return true;
   }
 
   /**
@@ -548,7 +755,19 @@ export class Interaction {
   end({ status, errorType, responseText, extraProperties }: EndOptions = {}):
     Record<string, unknown> | undefined {
     if (this.ended) return undefined;
+    // Streams closed by the hooks below must not end the interaction a second time.
+    this.#endAfterStreams = false;
+    if (status !== undefined && !RESPONSE_STATUSES.has(status)) {
+      // A typo must not lose the answer: derive the status from the calls instead.
+      warnOnce(
+        'invalid-status',
+        `end(): invalid status ${JSON.stringify(status)}; using the status derived from the calls`,
+      );
+      status = undefined;
+    }
     for (const fn of this.#beforeEnd.splice(0)) safe(fn);
+    // Calls whose outcome never arrived are sent now, as unknown.
+    for (const tool of this.#tools) this.#toolEvent(tool, true);
     this.ended = true;
     if (state.openInteractions.get(this.id)?.deref() === this)
       state.openInteractions.delete(this.id);
@@ -563,12 +782,26 @@ export class Interaction {
       ...this.#build(status, errorType, responseText ?? this.#spanResponseText),
     }));
     if (props) this.#send('ai_response_received', () => props);
-    if (this.#pending.length) {
-      debug(
-        'no analytics client configured; dropping',
-        this.#pending.splice(0).map(([e]) => e),
-      );
-    }
+    // Classified after the answer is out, and only answers that succeeded.
+    if (props?.response_status === 'success' && this.classify && state.config.classifier)
+      safe(() => {
+        this.#classified = scheduleClassification(
+          this,
+          {
+            prompt: this.#prompt,
+            answer: responseText ?? this.#answer,
+            messages: this.#messages,
+            toolNames: this.#tools.flatMap((t) => (t.name ? [t.name] : [])),
+          },
+          (labels) =>
+            this.#send('ai_interaction_classified', () => ({
+              ...this.#base(),
+              trigger: this.trigger,
+              ...labels,
+            })),
+        );
+      });
+    this.#prompt = this.#answer = this.#messages = undefined;
     return props;
   }
 
@@ -581,10 +814,11 @@ export class Interaction {
     this.#flush();
   }
 
+  // Without a client, events are dropped as they are sent (emit warns once); only the held
+  // prompt event waits, so an adapter's client can still arrive with the first call.
   #flush(): void {
     if (!this.#settled) return;
     const analytics = this.analytics;
-    if (!analytics) return;
     for (const [event, props, timestamp] of this.#pending.splice(0)) {
       emit(analytics, event, this.userId, this.anonymousId, props(), {
         context: this.#context,
@@ -606,6 +840,73 @@ export class Interaction {
     if (this.taskName) p.task_name = this.taskName;
     if (this.parentInteractionId) p.parent_interaction_id = this.parentInteractionId;
     return p;
+  }
+
+  /** Sends the declared tool event of a settled call (any call when `final`), once. */
+  #toolEvent(tool: RecordedTool, final = false): void {
+    if (this.ended || tool.fired || !tool.name || (!tool.settled && !final)) return;
+    const rule = state.config.toolRules.get(tool.name);
+    if (!rule) return;
+    tool.fired = true;
+    safe(() => {
+      let custom: Record<string, unknown> = {};
+      try {
+        if (rule.when && !rule.when(tool.args, tool.result)) return;
+      } catch (err) {
+        debug('tool rule when() threw; event not sent', tool.name, err);
+        return;
+      }
+      if (rule.properties) {
+        try {
+          const extra = rule.properties(tool.args, tool.result);
+          if (extra && typeof extra === 'object' && !Array.isArray(extra)) custom = extra;
+        } catch (err) {
+          debug('tool rule properties() threw; sending without them', tool.name, err);
+        }
+      }
+      const p: Record<string, unknown> = Object.fromEntries(
+        Object.entries(custom).filter(([key]) => !TOOL_EVENT_RESERVED.has(key)),
+      );
+      Object.assign(p, this.#base());
+      p.trigger = this.trigger;
+      if (tool.agentName) p.agent_name = tool.agentName;
+      p.tool_name = tool.name;
+      if (tool.id) p.tool_call_id = tool.id;
+      p.tool_status = TOOL_STATUS(tool.error);
+      // An unknown outcome never reports a 0 duration.
+      if (tool.durationMs !== undefined && !(tool.error === undefined && tool.durationMs === 0))
+        p.tool_duration_ms = Math.round(tool.durationMs);
+      this.#send(rule.event, () => p);
+    });
+  }
+
+  /**
+   * The same call reported by an adapter and by a span without a shared response id: the other
+   * source's unmatched call from the same provider and a compatible model whose window overlaps
+   * (with 1 ms of slack: adapters stamp whole milliseconds), the closest one first.
+   */
+  #twin(
+    call: LlmCall,
+    fromSpan: boolean,
+    startedAt: number,
+    endedAt: number,
+  ): RecordedCall | undefined {
+    let best: { c: RecordedCall; distance: number } | undefined;
+    for (const c of this.#calls) {
+      if (
+        c.fromSpan === fromSpan ||
+        c.matched ||
+        (c.provider ?? '') !== (call.provider ?? '') ||
+        (c.responseId && call.responseId) ||
+        !sameModel(c.model, call.model) ||
+        c.startedAt > endedAt + 1 ||
+        startedAt > c.endedAt + 1
+      )
+        continue;
+      const distance = Math.abs(c.startedAt - startedAt) + Math.abs(c.endedAt - endedAt);
+      if (!best || distance < best.distance) best = { c, distance };
+    }
+    return best?.c;
   }
 
   #callEvent(c: RecordedCall): Record<string, unknown> {
@@ -646,8 +947,6 @@ export class Interaction {
     }
     // A cancelled answer always says so in error_type, as the derived status does.
     if (status === 'cancelled') errorType ??= 'cancelled';
-    if (!RESPONSE_STATUSES.has(status))
-      throw new Error(`invalid response_status ${String(status)}`);
 
     const p = this.#base();
     p.response_status = status;
@@ -682,7 +981,9 @@ export class Interaction {
     const breakdown = this.#breakdown();
     if (breakdown.length) p.usage_breakdown = breakdown;
     if (this.toolBreakdown && this.#tools.length) p.tool_breakdown = toolBreakdown(this.#tools);
-    if (responseText !== undefined && this.captureContent) p.response_text = responseText;
+    const text =
+      responseText !== undefined && this.captureContent ? redactText(responseText) : undefined;
+    if (text !== undefined) p.response_text = text;
     if (this.traceId) p.trace_id = this.traceId;
     return p;
   }
@@ -802,9 +1103,43 @@ function pricedTotal(calls: readonly RecordedCall[]): number | undefined {
   return round8(priced.reduce((a, c) => a + (c.costUsd ?? 0), 0));
 }
 
-// A failure from any source sticks; the first measured duration wins.
+/**
+ * Folds a second report of one call into the first: the adapter's numbers win when it knew the
+ * usage, and fields the kept report lacks are filled in.
+ */
+function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
+  kept.matched = true;
+  const adapter = later.fromSpan ? kept : later;
+  if (adapter === later && later.usageKnown && !later.errorType) {
+    kept.inputTokens = later.inputTokens;
+    kept.outputTokens = later.outputTokens;
+    kept.cachedInputTokens = later.cachedInputTokens;
+    kept.costUsd = later.costUsd ?? kept.costUsd;
+    kept.usageKnown = true;
+  } else if (!kept.usageKnown && later.usageKnown) {
+    kept.inputTokens = later.inputTokens;
+    kept.outputTokens = later.outputTokens;
+    kept.cachedInputTokens = later.cachedInputTokens;
+    kept.costUsd = later.costUsd;
+    kept.usageKnown = true;
+  }
+  if (kept.costUsd === undefined && !kept.errorType) kept.costUsd = later.costUsd;
+  kept.model ??= later.model;
+  kept.agentName ??= later.agentName;
+  kept.responseId ??= later.responseId;
+  kept.finishReason ??= later.finishReason;
+}
+
+// A failure from any source sticks; the first measured duration and output win.
 function mergeToolResult(tool: RecordedTool, result: ToolResult): void {
-  if (typeof result.error === 'boolean') tool.error = tool.error === true || result.error;
+  if (typeof result.error === 'boolean') {
+    tool.error = tool.error === true || result.error;
+    tool.settled = true;
+  }
+  if (result.result !== undefined && tool.result === undefined) {
+    tool.result = result.result;
+    tool.settled = true;
+  }
   const ms = result.durationMs;
   if (tool.durationMs === undefined && typeof ms === 'number' && Number.isFinite(ms) && ms >= 0)
     tool.durationMs = ms;
@@ -856,6 +1191,7 @@ interface UsageTotals {
 export function startInteraction(options: StartInteractionOptions = {}): Interaction {
   const { inputMethod, promptText, emitPrompt = true, ...rest } = options;
   const interaction = new Interaction(rest);
+  interaction.keepPrompt(promptText);
   if (emitPrompt && interaction.trigger === 'user')
     interaction.emitPrompt({ inputMethod, promptText });
   return interaction;
@@ -887,17 +1223,35 @@ export async function aiInteraction<T>(
     onBehalfOf,
     analytics,
     context,
+    request,
+    cookies,
+    identityFromCookies,
   } = options ?? {};
   return aiContext(
-    { userId, anonymousId, conversationId, feature, accountId, onBehalfOf, analytics, context },
+    {
+      userId,
+      anonymousId,
+      conversationId,
+      feature,
+      accountId,
+      onBehalfOf,
+      analytics,
+      context,
+      request,
+      cookies,
+      identityFromCookies,
+    },
     async () => {
       const interaction = startInteraction(options);
       try {
         let result = await interaction.run(() => fn(interaction));
-        if (!interaction.bound && result instanceof Response && result.body) {
-          result = interaction.bind(result) as Awaited<T>;
+        if (!interaction.isBound) {
+          // A returned stream is read after the handler returns: the answer ends with it.
+          if ((result instanceof Response && result.body) || isPlainStream(result))
+            result = interaction.bind(result as Response) as Awaited<T>;
+          else if (isStreamLike(result)) interaction.endAfterStreams();
         }
-        if (!interaction.bound) interaction.end();
+        if (!interaction.isBound) interaction.end();
         return result;
       } catch (err) {
         interaction.end({
@@ -910,20 +1264,60 @@ export async function aiInteraction<T>(
   );
 }
 
+/** An async generator or a plain web `ReadableStream`: safe to replace with a bound one of the same kind. */
+const isPlainStream = (v: unknown): v is ReadableStream | AsyncGenerator =>
+  Object.prototype.toString.call(v) === '[object AsyncGenerator]' ||
+  (v instanceof ReadableStream && Object.getPrototypeOf(v) === ReadableStream.prototype);
+
+/** A stream object with its own API (an SDK stream, a helper): returned as is. */
+const isStreamLike = (v: unknown): boolean =>
+  v instanceof ReadableStream || (typeof v === 'object' && v !== null && Symbol.asyncIterator in v);
+
 /**
  * For adapters: the active interaction, or a new ephemeral one for a call made
  * outside any interaction (`trigger: system` unless the context has an identity).
  * Returns `[interaction, ephemeral]`; the adapter must end ephemeral interactions.
+ * @deprecated Internal, removed in 1.0.
  */
 export function resolveInteractionForCall({
   analytics,
 }: { analytics?: AnalyticsClient | undefined } = {}): [Interaction, boolean] {
+  return interactionForCall({ analytics, integration: undefined });
+}
+
+/**
+ * @internal The interaction a model call starting now reports into: the active one (its held
+ * prompt event goes out now), or a new ephemeral one that the adapter must end. Ephemeral
+ * interactions are never classified; one that follows an ended interaction links to it.
+ */
+export function interactionForCall({
+  analytics,
+  integration,
+}: {
+  analytics: AnalyticsClient | undefined;
+  integration: Integration | undefined;
+}): [Interaction, boolean] {
   const active = state.interactionStore.getStore();
   if (active && !active.ended) {
-    active.useAdapterAnalytics(analytics);
+    active.adoptAnalytics(analytics);
+    active.callStarted(integration);
     return [active, false];
   }
-  const ctx = state.contextStore.getStore();
-  const trigger: Trigger = ctx?.userId || ctx?.anonymousId ? 'user' : 'system';
-  return [new Interaction({ trigger, adapterAnalytics: analytics }), true];
+  if (active) {
+    warnOnce(
+      'call-after-end',
+      'a model call ran after its aiInteraction ended, so it is reported as a separate answer: return the stream or Response from the handler, or use interaction.bind(stream)',
+    );
+  }
+  const { userId, anonymousId } = resolveIdentity({}, state.contextStore.getStore());
+  const trigger: Trigger = userId || anonymousId ? 'user' : 'system';
+  return [
+    new Interaction({
+      trigger,
+      adapterAnalytics: analytics,
+      classify: false,
+      parentInteractionId: active?.id,
+    }),
+    true,
+  ];
 }
