@@ -1,5 +1,6 @@
 import { registerPrices, type ModelPrice } from './pricing.js';
 import type { RedactFn } from './redact.js';
+import { toolRules, type EventRules } from './tool-rules.js';
 import { state } from './state.js';
 import type { AnalyticsClient } from './types.js';
 
@@ -39,6 +40,13 @@ export interface ConfigureOptions {
    * `false` turns masking off. Names and addresses are not caught.
    */
   redact?: boolean | RedactFn;
+  /**
+   * Declared tool events: `{ tools: { save_memory: 'memory_captured', create_ticket: { event,
+   * properties, when } } }`. Each call of a listed tool sends one track event with that name,
+   * `tool_name`, `tool_call_id`, `tool_status` and `tool_duration_ms` plus the interaction's IDs.
+   * Replaces earlier rules; event names starting with `ai_` throw.
+   */
+  eventRules?: EventRules | null;
 }
 
 /**
@@ -53,6 +61,8 @@ export interface ConfigureOptions {
  * ```
  */
 export function configure(options: ConfigureOptions = {}): void {
+  // Validated first, so an invalid rule changes nothing.
+  const rules = 'eventRules' in options ? toolRules(options.eventRules) : undefined;
   if ('analytics' in options) state.config.analytics = options.analytics ?? null;
   if ('captureContent' in options) state.config.captureContent = Boolean(options.captureContent);
   if ('emitLlmCalls' in options) state.config.emitLlmCalls = Boolean(options.emitLlmCalls);
@@ -61,6 +71,7 @@ export function configure(options: ConfigureOptions = {}): void {
     state.config.identityFromCookies = Boolean(options.identityFromCookies);
   // Only an explicit `false` turns masking off.
   if ('redact' in options) state.config.redact = options.redact ?? true;
+  if (rules) state.config.toolRules = rules;
   if ('prices' in options) registerPrices(options.prices);
 }
 

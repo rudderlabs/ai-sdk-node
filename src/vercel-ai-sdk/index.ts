@@ -13,7 +13,8 @@ import {
   statusForErrorType,
   wasRecorded,
 } from '../core/errors.js';
-import { resolveInteractionForCall, type Interaction } from '../core/interaction.js';
+import { resolveInteractionForCall, type Interaction, type ToolCall } from '../core/interaction.js';
+import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
 import { aiSdkProviderName } from '../internal/ai-sdk-provider.js';
 
@@ -89,7 +90,8 @@ const providerOf = (model: { provider?: unknown }): string | undefined =>
 interface ToolResultPart {
   type?: string;
   toolCallId?: string;
-  output?: { type?: string };
+  output?: { type?: string; value?: unknown };
+  result?: unknown;
   isError?: boolean;
   preliminary?: boolean;
 }
@@ -105,7 +107,10 @@ function recordPromptToolResults(interaction: Interaction, prompt: unknown): voi
     for (const part of message.content as Array<ToolResultPart | null>) {
       const type = part?.output?.type;
       if (part?.type !== 'tool-result' || !type || type === 'execution-denied') continue;
-      interaction.recordToolResult(part.toolCallId, { error: ERROR_OUTPUTS.has(type) });
+      interaction.recordToolResult(part.toolCallId, {
+        error: ERROR_OUTPUTS.has(type),
+        result: part.output?.value,
+      });
     }
   }
 }
@@ -113,8 +118,22 @@ function recordPromptToolResults(interaction: Interaction, prompt: unknown): voi
 /** A provider-executed tool's result in the response itself. */
 function recordResponseToolResult(interaction: Interaction, part: ToolResultPart): void {
   if (part.type === 'tool-result' && !part.preliminary)
-    interaction.recordToolResult(part.toolCallId, { error: part.isError === true });
+    interaction.recordToolResult(part.toolCallId, {
+      error: part.isError === true,
+      result: part.result,
+    });
 }
+
+/** A `tool-call` content part; `input` is the arguments' JSON text. */
+const toolCallOf = (
+  part: { toolCallId: string; toolName: string; input?: unknown },
+  agentName: string | undefined,
+): ToolCall => ({
+  id: part.toolCallId,
+  name: part.toolName,
+  args: parseToolValue(part.input),
+  agentName,
+});
 
 interface ModelInfo {
   provider?: unknown;
@@ -152,7 +171,7 @@ export function rudderstackMiddleware(
       finishReason?: unknown;
       responseId?: string | undefined;
       modelId?: string | undefined;
-      toolCalls: Array<{ id: string; name: string }>;
+      toolCalls: ToolCall[];
       toolResults: ToolResultPart[];
       cancelled: boolean;
       startedAt: number;
@@ -222,7 +241,7 @@ export function rudderstackMiddleware(
       safe(() => {
         const content = result.content ?? [];
         const toolCalls = content.flatMap((c) =>
-          c.type === 'tool-call' ? [{ id: c.toolCallId, name: c.toolName }] : [],
+          c.type === 'tool-call' ? [toolCallOf(c, agentName)] : [],
         );
         record(interaction, model, {
           usage: result.usage,
@@ -255,7 +274,7 @@ export function rudderstackMiddleware(
         finishReason?: unknown;
         responseId?: string;
         modelId?: string;
-        toolCalls: Array<{ id: string; name: string }>;
+        toolCalls: ToolCall[];
         toolResults: ToolResultPart[];
       } = {
         toolCalls: [],
@@ -291,7 +310,7 @@ export function rudderstackMiddleware(
                 interaction.markFirstToken();
                 break;
               case 'tool-call':
-                seen.toolCalls.push({ id: part.toolCallId, name: part.toolName });
+                seen.toolCalls.push(toolCallOf(part, agentName));
                 break;
               case 'tool-result':
                 seen.toolResults.push(part);

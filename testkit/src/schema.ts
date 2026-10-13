@@ -51,7 +51,9 @@ export interface TrackedEvent {
 export function schemaErrors(event: TrackedEvent, expectedVersion?: string): string[] {
   const errors: string[] = [];
   const name = event.event ?? '';
-  const validate = ajv.getSchema(`ai-events#/$defs/${name}`);
+  // Customer-named declared tool events carry the SDK-owned tool_status.
+  const declared = !name.startsWith('ai_') && name !== '' && !!event.properties?.tool_status;
+  const validate = ajv.getSchema(`ai-events#/$defs/${declared ? 'declared_tool_event' : name}`);
   if (!validate) return [`unknown event ${name}`];
   if (!event.userId && !event.anonymousId) errors.push('missing userId/anonymousId');
   const w = event.context?.wrapperLibrary as Record<string, unknown> | undefined;

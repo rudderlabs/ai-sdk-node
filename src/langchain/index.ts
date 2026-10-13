@@ -16,6 +16,7 @@ import {
 } from '../core/errors.js';
 import { currentInteraction } from '../core/context.js';
 import { startInteraction, type EndOptions, type Interaction } from '../core/interaction.js';
+import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, Trigger } from '../core/types.js';
 
 /** Options for {@link RudderStackCallbackHandler}. */
@@ -349,7 +350,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
 
   override handleToolStart(
     tool: Serialized,
-    _input: string,
+    input: string,
     runId: string,
     parentRunId?: string,
     tags?: string[],
@@ -361,26 +362,44 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       const entry = this.#attach(runId, parentRunId, metadata, tags);
       // The provider's tool-call ID lets a wrapped client's count and this one agree; without
       // one, the run ID keys the call so its result can find it.
-      const key = str(toolCallId) ?? `langchain:${runId}`;
+      const id = str(toolCallId);
+      const key = id ?? `langchain:${runId}`;
       entry.tool = { key, started: performance.now() };
       const name = runName ?? str((tool as { name?: unknown } | undefined)?.name);
-      entry.interaction.recordToolCall(1, [{ id: key, name }]);
+      entry.interaction.recordToolCall(1, [
+        {
+          id: key,
+          localId: !id,
+          name,
+          args: parseToolValue(input),
+          agentName: entry.agentName,
+        },
+      ]);
     });
   }
 
-  #toolResult(runId: string, error: boolean): void {
+  #toolResult(runId: string, error: boolean, result?: unknown): void {
     const entry = this.#runs.get(runId);
     if (!entry?.tool) return;
     entry.interaction.recordToolResult(entry.tool.key, {
       error,
       durationMs: performance.now() - entry.tool.started,
+      result,
     });
   }
 
   override handleToolEnd(output: unknown, runId: string): void {
     safe(() => {
       // A tool can return its failure as a ToolMessage with status "error".
-      this.#toolResult(runId, (output as { status?: unknown } | null)?.status === 'error');
+      const message = output as { status?: unknown; content?: unknown } | null;
+      // A ToolMessage wraps the tool's own output in `content`.
+      const isMessage =
+        message !== null && typeof message === 'object' && 'tool_call_id' in message;
+      this.#toolResult(
+        runId,
+        message?.status === 'error',
+        parseToolValue(isMessage ? message.content : output),
+      );
       this.#finish(runId);
     });
   }

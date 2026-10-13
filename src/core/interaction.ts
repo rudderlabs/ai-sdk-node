@@ -140,16 +140,27 @@ export interface EndOptions {
 export interface ToolCall {
   /** Provider tool-call ID: a call already recorded under it is merged, not counted again. */
   id?: string | null | undefined;
-  /** Tool name, for `tool_breakdown`. Never inputs or outputs. */
+  /** Tool name, for `tool_breakdown` and declared tool events. */
   name?: string | null | undefined;
   /** Whether the call failed, when known. */
   error?: boolean | undefined;
   /** Measured execution time; never an estimate. */
   durationMs?: number | undefined;
+  /** The call's arguments, passed to declared tool rules only; never sent. */
+  args?: unknown;
+  /** The tool's output, passed to declared tool rules only; never sent. Seeing one settles the call. */
+  result?: unknown;
+  /** Agent that made the call, sent as `agent_name` on its declared tool event. */
+  agentName?: string | undefined;
+  /**
+   * `id` is a local key, not the provider's tool-call ID: not sent as `tool_call_id`.
+   * @internal
+   */
+  localId?: boolean | undefined;
 }
 
 /** The outcome of a tool call, for {@link Interaction.recordToolResult}. */
-export type ToolResult = Pick<ToolCall, 'error' | 'durationMs'>;
+export type ToolResult = Pick<ToolCall, 'error' | 'durationMs' | 'result'>;
 
 interface RecordedTool {
   name: string | undefined;
@@ -157,7 +168,19 @@ interface RecordedTool {
   calls: number;
   error: boolean | undefined;
   durationMs: number | undefined;
+  /** Provider tool-call ID, for `tool_call_id`. */
+  id?: string | undefined;
+  args?: unknown;
+  result?: unknown;
+  agentName?: string | undefined;
+  /** Its outcome or output was seen: a declared tool event can be sent. */
+  settled?: boolean;
+  /** Its declared tool event was sent (or filtered out). */
+  fired?: boolean;
 }
+
+const TOOL_STATUS = (error: boolean | undefined) =>
+  error === undefined ? 'unknown' : error ? 'error' : 'success';
 
 /** Name of tool calls recorded without one, so `tool_breakdown` still sums to `tool_call_count`. */
 const UNKNOWN_TOOL = 'unknown';
@@ -216,6 +239,16 @@ const RESERVED_PROPERTIES = new Set([
   'trigger_source',
   'task_name',
   'parent_interaction_id',
+]);
+
+// Customer properties on a declared tool event never override these either.
+const TOOL_EVENT_RESERVED = new Set([
+  ...RESERVED_PROPERTIES,
+  'agent_name',
+  'tool_name',
+  'tool_call_id',
+  'tool_status',
+  'tool_duration_ms',
 ]);
 
 /** A non-empty string, or `undefined`: the spec sends these only when set, never null. */
@@ -483,8 +516,12 @@ export class Interaction {
         this.#tools.push(tool);
         if (id) this.#toolsById.set(id, tool);
       }
+      if (id && !call.localId) tool.id ??= id;
       tool.name ??= nonEmpty(call.name);
+      tool.agentName ??= nonEmpty(call.agentName);
+      if (tool.args === undefined) tool.args = call.args;
       mergeToolResult(tool, call);
+      this.#toolEvent(tool);
     }
   }
 
@@ -494,7 +531,9 @@ export class Interaction {
    */
   recordToolResult(id: string | null | undefined, result: ToolResult): void {
     const tool = id ? this.#toolsById.get(id) : undefined;
-    if (tool) mergeToolResult(tool, result);
+    if (!tool) return;
+    mergeToolResult(tool, result);
+    this.#toolEvent(tool);
   }
 
   /**
@@ -563,6 +602,8 @@ export class Interaction {
     Record<string, unknown> | undefined {
     if (this.ended) return undefined;
     for (const fn of this.#beforeEnd.splice(0)) safe(fn);
+    // Calls whose outcome never arrived are sent now, as unknown.
+    for (const tool of this.#tools) this.#toolEvent(tool, true);
     this.ended = true;
     if (state.openInteractions.get(this.id)?.deref() === this)
       state.openInteractions.delete(this.id);
@@ -620,6 +661,45 @@ export class Interaction {
     if (this.taskName) p.task_name = this.taskName;
     if (this.parentInteractionId) p.parent_interaction_id = this.parentInteractionId;
     return p;
+  }
+
+  /** Sends the declared tool event of a settled call (any call when `final`), once. */
+  #toolEvent(tool: RecordedTool, final = false): void {
+    if (this.ended || tool.fired || !tool.name || (!tool.settled && !final)) return;
+    const rule = state.config.toolRules.get(tool.name);
+    if (!rule) return;
+    tool.fired = true;
+    safe(() => {
+      let custom: Record<string, unknown> = {};
+      let failed = false;
+      try {
+        if (rule.when && !rule.when(tool.args, tool.result)) return;
+      } catch (err) {
+        failed = true;
+        debug('tool rule when() threw; sending without custom properties', tool.name, err);
+      }
+      if (!failed && rule.properties) {
+        try {
+          const extra = rule.properties(tool.args, tool.result);
+          if (extra && typeof extra === 'object' && !Array.isArray(extra)) custom = extra;
+        } catch (err) {
+          debug('tool rule properties() threw; sending without them', tool.name, err);
+        }
+      }
+      const p: Record<string, unknown> = Object.fromEntries(
+        Object.entries(custom).filter(([key]) => !TOOL_EVENT_RESERVED.has(key)),
+      );
+      Object.assign(p, this.#base());
+      p.trigger = this.trigger;
+      if (tool.agentName) p.agent_name = tool.agentName;
+      p.tool_name = tool.name;
+      if (tool.id) p.tool_call_id = tool.id;
+      p.tool_status = TOOL_STATUS(tool.error);
+      // An unknown outcome never reports a 0 duration.
+      if (tool.durationMs !== undefined && !(tool.error === undefined && tool.durationMs === 0))
+        p.tool_duration_ms = Math.round(tool.durationMs);
+      this.#send(rule.event, () => p);
+    });
   }
 
   #callEvent(c: RecordedCall): Record<string, unknown> {
@@ -818,9 +898,16 @@ function pricedTotal(calls: readonly RecordedCall[]): number | undefined {
   return round8(priced.reduce((a, c) => a + (c.costUsd ?? 0), 0));
 }
 
-// A failure from any source sticks; the first measured duration wins.
+// A failure from any source sticks; the first measured duration and output win.
 function mergeToolResult(tool: RecordedTool, result: ToolResult): void {
-  if (typeof result.error === 'boolean') tool.error = tool.error === true || result.error;
+  if (typeof result.error === 'boolean') {
+    tool.error = tool.error === true || result.error;
+    tool.settled = true;
+  }
+  if (result.result !== undefined && tool.result === undefined) {
+    tool.result = result.result;
+    tool.settled = true;
+  }
   const ms = result.durationMs;
   if (tool.durationMs === undefined && typeof ms === 'number' && Number.isFinite(ms) && ms >= 0)
     tool.durationMs = ms;

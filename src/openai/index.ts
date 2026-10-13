@@ -3,7 +3,8 @@
  *
  * @packageDocumentation
  */
-import type { Interaction } from '../core/interaction.js';
+import { nonEmpty, type Interaction } from '../core/interaction.js';
+import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
 import {
   BaseStreamObserver,
@@ -31,8 +32,8 @@ interface ChatUsage {
 }
 interface ChatToolCall {
   id?: string;
-  function?: { name?: string };
-  custom?: { name?: string };
+  function?: { name?: string; arguments?: string };
+  custom?: { name?: string; input?: string };
 }
 interface ChatChoice {
   index?: number;
@@ -60,6 +61,8 @@ interface ResponsesItem {
   id?: string;
   call_id?: string;
   name?: string;
+  arguments?: string;
+  input?: string;
 }
 interface ResponsesResponse {
   id?: string;
@@ -79,6 +82,38 @@ const isToolCall = (type: string | undefined): boolean => type?.endsWith('_call'
 const itemToolName = (item: ResponsesItem): string | undefined =>
   item.name ?? item.type?.slice(0, -'_call'.length);
 const chatToolName = (tc: ChatToolCall): string | undefined => tc.function?.name ?? tc.custom?.name;
+const chatToolArgs = (tc: ChatToolCall): unknown =>
+  parseToolValue(tc.function?.arguments ?? tc.custom?.input);
+const itemToolArgs = (item: ResponsesItem): unknown =>
+  parseToolValue(nonEmpty(item.arguments) ?? nonEmpty(item.input));
+
+/** Outputs of earlier tool calls the next request sends back (no error flag: outcome unknown). */
+function recordChatToolResults(interaction: Interaction, params: Record<string, unknown>): void {
+  if (!Array.isArray(params.messages)) return;
+  for (const m of params.messages as Array<{
+    role?: string;
+    tool_call_id?: string;
+    content?: unknown;
+  } | null>) {
+    if (m?.role === 'tool')
+      interaction.recordToolResult(m.tool_call_id, { result: parseToolValue(m.content) });
+  }
+}
+
+function recordResponsesToolResults(
+  interaction: Interaction,
+  params: Record<string, unknown>,
+): void {
+  if (!Array.isArray(params.input)) return;
+  for (const item of params.input as Array<{
+    type?: string;
+    call_id?: string;
+    output?: unknown;
+  } | null>) {
+    if (item?.type?.endsWith('_call_output'))
+      interaction.recordToolResult(item.call_id, { result: parseToolValue(item.output) });
+  }
+}
 
 function chatInterceptor(provider: string, analytics: AnalyticsClient | undefined) {
   class ChatObserver extends BaseStreamObserver {
@@ -110,11 +145,9 @@ function chatInterceptor(provider: string, analytics: AnalyticsClient | undefine
         }
         // Tool indices are per choice: key by choice and tool index so n > 1 is not undercounted.
         for (const tc of choice.delta?.tool_calls ?? []) {
-          this.noteTool(
-            `${String(choice.index ?? 0)}:${String(tc.index)}`,
-            tc.id,
-            chatToolName(tc),
-          );
+          const key = `${String(choice.index ?? 0)}:${String(tc.index)}`;
+          this.noteTool(key, tc.id, chatToolName(tc));
+          this.noteToolArgs(key, tc.function?.arguments ?? tc.custom?.input);
         }
         // the answer's finish reason is the first choice's
         if (choice.finish_reason && (choice.index ?? 0) === 0)
@@ -129,6 +162,7 @@ function chatInterceptor(provider: string, analytics: AnalyticsClient | undefine
     provider,
     integration: INTEGRATION,
     analytics,
+    onRequest: recordChatToolResults,
     onResponse(interaction, raw, requestedModel, startedAt) {
       const response = raw as ChatResponse;
       const usage = response.usage;
@@ -147,7 +181,11 @@ function chatInterceptor(provider: string, analytics: AnalyticsClient | undefine
       });
       // every returned choice was generated: count the tool calls of all of them
       const tools = (response.choices ?? []).flatMap((c) =>
-        (c.message?.tool_calls ?? []).map((t) => ({ id: t.id, name: chatToolName(t) })),
+        (c.message?.tool_calls ?? []).map((t) => ({
+          id: t.id,
+          name: chatToolName(t),
+          args: chatToolArgs(t),
+        })),
       );
       // a repeated response (same ID) must not add its tool calls again
       if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
@@ -184,7 +222,7 @@ function recordResponse(
   const failed = response.status === 'failed';
   const tools = (response.output ?? [])
     .filter((o) => isToolCall(o.type))
-    .map((o) => ({ id: o.call_id ?? o.id, name: itemToolName(o) }));
+    .map((o) => ({ id: o.call_id ?? o.id, name: itemToolName(o), args: itemToolArgs(o) }));
   const recorded = interaction.recordCall({
     integration: INTEGRATION,
     provider,
@@ -223,7 +261,12 @@ function responsesInterceptor(provider: string, analytics: AnalyticsClient | und
       // tool items count as they arrive, so a stream that fails later still reports them
       if (event.item && isToolCall(event.item.type)) {
         const id = event.item.call_id ?? event.item.id;
-        this.noteTool(event.item.id ?? id ?? String(this.tools.size), id, itemToolName(event.item));
+        this.noteTool(
+          event.item.id ?? id ?? String(this.tools.size),
+          id,
+          itemToolName(event.item),
+          itemToolArgs(event.item),
+        );
       }
       if (event.response) {
         this.model = event.response.model ?? this.model;
@@ -255,6 +298,7 @@ function responsesInterceptor(provider: string, analytics: AnalyticsClient | und
     provider,
     integration: INTEGRATION,
     analytics,
+    onRequest: recordResponsesToolResults,
     onResponse: (interaction, raw, requestedModel, startedAt) =>
       recordResponse(provider, interaction, raw as ResponsesResponse, requestedModel, startedAt),
     makeObserver: (interaction, ephemeral, model) =>

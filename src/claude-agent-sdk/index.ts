@@ -191,7 +191,7 @@ class ResultRecorder {
           if (!this.#seenTools.has(block.id)) {
             this.#seenTools.add(block.id);
             this.#toolStarts.set(block.id, performance.now());
-            interaction.recordToolCall(1, [{ id: block.id, name: block.name }]);
+            interaction.recordToolCall(1, [{ id: block.id, name: block.name, args: block.input }]);
           }
         } else if (block.type === 'text' && block.text) interaction.markFirstToken();
       }
@@ -218,6 +218,7 @@ class ResultRecorder {
       interaction.recordToolResult(block.tool_use_id, {
         error: block.is_error === true,
         durationMs: performance.now() - started,
+        result: block.content,
       });
     }
   }

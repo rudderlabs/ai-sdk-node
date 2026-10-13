@@ -3,6 +3,7 @@ import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { debug } from '../core/debug.js';
 import { errorTypeForError } from '../core/errors.js';
 import { openInteraction } from '../core/interaction.js';
+import { parseToolValue } from '../core/tool-rules.js';
 import type { Integration } from '../core/types.js';
 import { asCount, asString } from './attributes.js';
 import { INTERACTION_ID_ATTRIBUTE } from './constants.js';
@@ -113,6 +114,8 @@ export function spanCall(span: ReadableSpan, preset: IntegrationPreset): SpanCal
       openInferenceOutputText(a),
     toolCallId: str('gen_ai.tool.call.id') ?? str('tool_call.id') ?? str('tool.id'),
     toolName: str('gen_ai.tool.name') ?? str('tool.name'),
+    toolArgs: a['gen_ai.tool.call.arguments'] ?? a['input.value'],
+    toolResult: a['gen_ai.tool.call.result'] ?? a['output.value'],
   };
   return preset.spanCall ? preset.spanCall(span, call) : call;
 }
@@ -157,6 +160,8 @@ export function recordSpan(span: ReadableSpan, preset: IntegrationPreset): void 
         name: call.toolName,
         error: failed,
         durationMs: epochMs(span.endTime) - startedAt,
+        args: parseToolValue(call.toolArgs),
+        result: parseToolValue(call.toolResult),
       },
     ]);
     return;

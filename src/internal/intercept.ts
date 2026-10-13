@@ -9,6 +9,7 @@ import {
   wasRecorded,
 } from '../core/errors.js';
 import { resolveInteractionForCall, type Interaction } from '../core/interaction.js';
+import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, Integration } from '../core/types.js';
 
 export type AnyFn = (...args: never[]) => unknown;
@@ -291,8 +292,14 @@ export class BaseStreamObserver implements StreamObserver {
   cachedInputTokens = 0;
   cacheWriteTokens = 0;
   finishReason: string | undefined;
-  /** Tool calls seen so far: a local key (e.g. choice and index) to the provider's tool-call ID and name. */
-  readonly tools = new Map<string, { id: string | undefined; name: string | undefined }>();
+  /**
+   * Tool calls seen so far: a local key (e.g. choice and index) to the provider's tool-call ID,
+   * name and arguments (streamed JSON text, or a complete value).
+   */
+  readonly tools = new Map<
+    string,
+    { id: string | undefined; name: string | undefined; args?: unknown }
+  >();
   /** Set when the stream ended without the provider's terminal event. */
   incomplete = false;
   /** When the call started (epoch ms). */
@@ -311,17 +318,29 @@ export class BaseStreamObserver implements StreamObserver {
   }
 
   /** Records a tool call; a later sighting with the provider ID or name fills it in. */
-  noteTool(key: string, id: string | undefined, name?: string): void {
+  noteTool(key: string, id: string | undefined, name?: string, args?: unknown): void {
     const tool = this.tools.get(key);
-    if (!tool) this.tools.set(key, { id, name });
+    if (!tool) this.tools.set(key, { id, name, args });
     else {
       if (id && !tool.id) tool.id = id;
       if (name && !tool.name) tool.name = name;
+      if (args !== undefined) tool.args = args;
     }
   }
 
+  /** Appends a streamed chunk of a tool call's JSON arguments. */
+  noteToolArgs(key: string, chunk: unknown): void {
+    const tool = this.tools.get(key);
+    if (!tool || typeof chunk !== 'string' || chunk === '') return;
+    tool.args = (typeof tool.args === 'string' ? tool.args : '') + chunk;
+  }
+
   #recordTools(): void {
-    if (this.tools.size) this.interaction.recordToolCall(this.tools.size, [...this.tools.values()]);
+    if (!this.tools.size) return;
+    this.interaction.recordToolCall(
+      this.tools.size,
+      [...this.tools.values()].map((t) => ({ ...t, args: parseToolValue(t.args) })),
+    );
   }
 
   finish(end: StreamEnd, err?: unknown): void {

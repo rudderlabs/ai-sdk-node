@@ -36,7 +36,7 @@ interface Message {
   model?: string;
   stop_reason?: string | null;
   usage?: Usage | null;
-  content?: Array<{ type?: string; id?: string; name?: string }>;
+  content?: Array<{ type?: string; id?: string; name?: string; input?: unknown }>;
 }
 
 const INTEGRATION = 'anthropic' as const;
@@ -68,8 +68,8 @@ class MessagesObserver extends BaseStreamObserver {
       type?: string;
       message?: Message;
       index?: number;
-      content_block?: { type?: string; id?: string; name?: string };
-      delta?: { stop_reason?: string | null };
+      content_block?: { type?: string; id?: string; name?: string; input?: unknown };
+      delta?: { stop_reason?: string | null; type?: string; partial_json?: string };
       usage?: Usage | null;
     };
     switch (event.type) {
@@ -87,11 +87,14 @@ class MessagesObserver extends BaseStreamObserver {
             String(event.index ?? this.tools.size),
             event.content_block.id,
             event.content_block.name,
+            event.content_block.input,
           );
         }
         break;
       case 'content_block_delta':
         this.interaction.markFirstToken();
+        if (event.delta?.type === 'input_json_delta')
+          this.noteToolArgs(String(event.index), event.delta.partial_json);
         break;
       case 'message_delta':
         if (event.usage) {
@@ -134,7 +137,7 @@ function recordMessage(
   });
   const tools = (message.content ?? [])
     .filter((b) => b.type && TOOL_BLOCKS.has(b.type))
-    .map((b) => ({ id: b.id, name: b.name }));
+    .map((b) => ({ id: b.id, name: b.name, args: b.input }));
   if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
 }
 
@@ -148,9 +151,13 @@ function recordToolResults(interaction: Interaction, params: Record<string, unkn
       type?: string;
       tool_use_id?: string;
       is_error?: boolean;
+      content?: unknown;
     } | null>) {
       if (block?.type === 'tool_result')
-        interaction.recordToolResult(block.tool_use_id, { error: block.is_error === true });
+        interaction.recordToolResult(block.tool_use_id, {
+          error: block.is_error === true,
+          result: block.content,
+        });
     }
   }
 }

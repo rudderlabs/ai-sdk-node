@@ -374,6 +374,7 @@ configure({
 | `toolBreakdown`       | `false` | Add [`tool_breakdown`](#tool-breakdown) to `ai_response_received`. Per interaction: `aiInteraction({ toolBreakdown })`, `aiTask`.                                                                         |
 | `identityFromCookies` | `true`  | Read `anonymousId`, `context.sessionId` and a fallback `userId` from the RudderStack JavaScript SDK cookies of a `request` or `cookies` input. Per interaction: `aiInteraction({ identityFromCookies })`. |
 | `redact`              | `true`  | [Masking](#masking) of captured text: built-in patterns, plus your `(text) => string` hook when you pass one. `false` turns it off.                                                                       |
+| `eventRules`          | none    | [Declared tool events](#declared-tool-events): `{ tools: { toolName: 'event_name' \| { event, properties, when } } }`.                                                                                    |
 
 `configure` changes only the keys you pass.
 
@@ -563,6 +564,63 @@ What each integration can observe:
 | Tracing `productEvents`              | tool span status (`ERROR`)                                                                                  | tool span start to end                  |
 
 Report your own tools with `interaction.recordToolCall(1, [{ id, name, error, durationMs }])`, or settle a call an integration already counted with `interaction.recordToolResult(id, { error, durationMs })`.
+
+### Declared tool events
+
+Tool calls are often the product event you care about (a memory saved, a ticket created, a PR opened). Name the tools and the events they become; nothing else in the app changes:
+
+```ts
+configure({
+  analytics,
+  eventRules: {
+    tools: {
+      save_memory: 'memory_captured',
+      create_ticket: {
+        event: 'ticket_created',
+        properties: (args, result) => ({ priority: args.priority }),
+        when: (args, result) => !result?.isError,
+      },
+    },
+  },
+});
+```
+
+Each call of `create_ticket` then sends one `ticket_created` track event:
+
+```json
+{
+  "event": "ticket_created",
+  "userId": "user_42",
+  "properties": {
+    "priority": "high",
+    "conversation_id": "8f1c2d3e-4b5a-4c6d-8e7f-9a0b1c2d3e4f",
+    "interaction_id": "3b9e5d0a-7c2f-4e18-9a6b-2c4d6e8f0a1b",
+    "trigger": "user",
+    "tool_name": "create_ticket",
+    "tool_call_id": "toolu_01A2b3C4",
+    "tool_status": "success",
+    "tool_duration_ms": 412
+  }
+}
+```
+
+- **When.** Once per tool call (the same de-duplicated calls as `tool_call_count`), as soon as the integration sees the call's outcome or output, otherwise when the interaction ends, with `tool_status: "unknown"`. Calls of tools without a rule send nothing.
+- **SDK-owned properties.** `tool_name`, `tool_call_id` (the provider's ID; absent when there is none), `tool_status` (`success`, `error` or `unknown`), `tool_duration_ms` (only when measured), plus the interaction's IDs, `feature`, `trigger` and background fields (`account_id`, `on_behalf_of`, `trigger_source`, `task_name`, `parent_interaction_id`), `agent_name` when known, identity and `context`, as on the other AI events. They win over `properties()` output.
+- **Your properties.** Only what `properties(args, result)` returns. Tool arguments and results are never sent otherwise. `args` and `result` are what the integration saw (`undefined` when it saw nothing; JSON text is parsed). `when(args, result)` returning false skips the event. If either throws, the event is still sent, without your properties (`RUDDERSTACK_AI_DEBUG=1` logs why).
+- **Names.** Event names starting with `ai_` are reserved: `configure` throws, and changes nothing. `eventRules` replaces earlier rules; `eventRules: null` removes them.
+
+What each integration gives a rule (`tool_status` and `tool_duration_ms` follow the [tool breakdown table](#tool-breakdown)):
+
+| Integration                          | `args`                                                          | `result`                                                               | Sent when                       |
+| ------------------------------------ | --------------------------------------------------------------- | ---------------------------------------------------------------------- | ------------------------------- |
+| OpenAI Chat Completions              | `function.arguments` (also streamed)                            | the `role: "tool"` message of a later request                          | that request (status `unknown`) |
+| OpenAI Responses                     | `arguments` / `input` of the `*_call`                           | the `*_call_output` item of a later request                            | that request (status `unknown`) |
+| Anthropic                            | `tool_use.input` (also streamed)                                | the `tool_result` block's `content` in a later request                 | that request                    |
+| Vercel AI SDK middleware             | the `tool-call` input                                           | the next step's `tool-result` output value; provider-executed `result` | the next step                   |
+| LangChain.js / LangGraph.js          | the tool input                                                  | the tool's output (a `ToolMessage`'s `content`)                        | tool end or error               |
+| Claude Agent SDK (`trackedQuery`)    | `tool_use.input`                                                | the `tool_result` block's `content`                                    | the `tool_result` message       |
+| Tracing `productEvents` (tool spans) | `gen_ai.tool.call.arguments`, `input.value`, `ai.toolCall.args` | `gen_ai.tool.call.result`, `output.value`, `ai.toolCall.result`        | the tool span ends              |
+| Manual                               | `recordToolCall(1, [{ id, name, args }])`                       | `recordToolResult(id, { error, result })`                              | the result, else the end        |
 
 `ai_user_action`: what the user did with the answer.
 

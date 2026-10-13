@@ -23,8 +23,10 @@ import {
   registerPrice,
   trackAction,
   type ActionType,
+  type EventRules,
   type Interaction,
   type ModelPrice,
+  type ToolEventRule,
   type Trigger,
 } from '../src/index.ts';
 import { wrapAnthropic } from '../src/anthropic/index.ts';
@@ -42,10 +44,48 @@ interface Scenario {
     tool_breakdown?: boolean;
     identity_from_cookies?: boolean;
     redact?: boolean;
+    event_rules?: { tools: Record<string, string | FixtureToolRule> };
   };
   replies: Partial<Record<ScriptRoute, ScriptedReply[]>>;
   steps: Json[];
   expected: Json[];
+}
+
+/** A declared tool rule in fixture form: functions named by behaviour. */
+interface FixtureToolRule {
+  event: string;
+  properties_args?: string[];
+  properties?: 'throw';
+  when?: 'never' | 'throw';
+}
+
+const boom = () => {
+  throw new Error('rule failed');
+};
+
+/** Fixture tool rules as `configure({ eventRules })` takes them. */
+function eventRules(rules: Scenario['config']['event_rules']): EventRules | null {
+  if (!rules) return null;
+  const tools = Object.entries(rules.tools).map(
+    ([name, rule]): [string, string | ToolEventRule] => {
+      if (typeof rule === 'string') return [name, rule];
+      const keys = rule.properties_args;
+      return [
+        name,
+        {
+          event: rule.event,
+          properties:
+            rule.properties === 'throw'
+              ? boom
+              : keys
+                ? (args: Json) => Object.fromEntries(keys.map((k) => [k, args?.[k]]))
+                : undefined,
+          when: rule.when === 'throw' ? boom : rule.when === 'never' ? () => false : undefined,
+        },
+      ];
+    },
+  );
+  return { tools: Object.fromEntries(tools) };
 }
 
 const FIXTURE_URL = new URL('../spec/fixtures/conformance-v0.2.json', import.meta.url);
@@ -285,7 +325,7 @@ function normalise(events: Json[]): Json[] {
       props.parent_interaction_id = symbol(props.parent_interaction_id, 'int');
     props.conversation_id = symbol(props.conversation_id, 'conv');
     const measured = (v: unknown) => (typeof v === 'number' && v >= 0 ? '<number>' : v);
-    for (const k of ['latency_ms', 'time_to_first_token_ms']) {
+    for (const k of ['latency_ms', 'time_to_first_token_ms', 'tool_duration_ms']) {
       if (k in props) props[k] = measured(props[k]);
     }
     if (Array.isArray(props.tool_breakdown)) {
@@ -334,6 +374,7 @@ describe('cross-SDK conformance fixture', () => {
       toolBreakdown: scenario.config.tool_breakdown ?? false,
       identityFromCookies: scenario.config.identity_from_cookies ?? true,
       redact: scenario.config.redact ?? true,
+      eventRules: eventRules(scenario.config.event_rules),
     });
     llm.reset();
     for (const [route, replies] of Object.entries(scenario.replies))
