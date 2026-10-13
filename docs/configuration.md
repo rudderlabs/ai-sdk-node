@@ -1,0 +1,79 @@
+# Configuration
+
+```ts
+import { configure, registerPrice } from '@rudderstack/ai';
+
+configure({
+  analytics, // default RudderStack client
+  prices: { 'gpt-4.1-mini': { inputPerMtok: 0.4, outputPerMtok: 1.6, cachedInputPerMtok: 0.1 } },
+  captureContent: false, // true: send prompt_text, response_text and feedback_text
+  emitLlmCalls: false, // true: also send one ai_llm_response_received per model call
+  toolBreakdown: false, // true: add tool_breakdown (calls, failures, duration per tool) to the answer
+  identityFromCookies: true, // false: ignore the browser SDK's cookies
+  redact: true, // mask emails, phones, cards, IPs and keys in captured text; a function adds your own; false: off
+});
+```
+
+| Option                | Default | Meaning                                                                                                                                                                                                                                                                                                               |
+| --------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `analytics`           | none    | Default RudderStack client. Anything with `track(message)` works.                                                                                                                                                                                                                                                     |
+| `prices`              | none    | Model prices in USD per million tokens, keyed by model name (see [Cost](#cost)). Merged into the registered prices; `clearPrices()` empties the table.                                                                                                                                                                |
+| `captureContent`      | `false` | Send prompt, answer and feedback text. Per interaction: `aiInteraction({ captureContent })`.                                                                                                                                                                                                                          |
+| `emitLlmCalls`        | `false` | Also emit `ai_llm_response_received` for every model call.                                                                                                                                                                                                                                                            |
+| `toolBreakdown`       | `false` | Add [`tool_breakdown`](events.md#tool-breakdown) to `ai_response_received`. Per interaction: `aiInteraction({ toolBreakdown })`, `aiTask`.                                                                                                                                                                            |
+| `identityFromCookies` | `true`  | Read `anonymousId`, `context.sessionId` and a fallback `userId` from the RudderStack JavaScript SDK cookies of a `request` or `cookies` input. Per interaction: `aiInteraction({ identityFromCookies })`.                                                                                                             |
+| `redact`              | `true`  | [Masking](../README.md#privacy) of captured text: built-in patterns, plus your `(text) => string` hook when you pass one. `false` turns it off. Anything else throws a `TypeError`.                                                                                                                                   |
+| `eventRules`          | none    | [Declared tool events](events.md#declared-tool-events): `{ tools: { toolName: 'event_name' \| { event, properties, when } } }`.                                                                                                                                                                                       |
+| `classifier`          | none    | [Intent classification](events.md#ai_interaction_classified) with your own model client, `{ client, model, intents, outcomes?, intentSummary?, timeoutMs? }`, or your own function, `{ classify, intents?, outcomes?, timeoutMs? }`. Invalid options log a warning and leave classification off; `null` turns it off. |
+
+`configure` changes only the keys you pass.
+
+**Which client is used:** `aiInteraction({ analytics })` or `aiContext({ analytics })`, then the client passed to the integration (`wrapOpenAI(client, { analytics })`, `rudderstackMiddleware({ analytics })`, `new RudderStackCallbackHandler({ analytics })`, `trackedQuery(params, { analytics })`), then `configure({ analytics })`.
+
+**Serverless and scripts:** call `await flush()` from `@rudderstack/ai` before the process or handler exits. It waits for pending classifications, then flushes every RudderStack client the SDK has used (the configured one and those given to interactions, contexts, integrations and tracing), and resolves to `false` when a classification was still running at its timeout. A top-level `aiTask` flushes for you; a task that chains to the interaction it runs in (a sub-agent) does not, so it never waits on the network before returning (pass `flush: true` to change that).
+
+**No client:** events with no RudderStack client anywhere are dropped, with one warning per process; so is a failing client's first `track()` error.
+
+## Cost
+
+No prices ship with the package: list prices change and many customers negotiate their own.
+
+1. **Framework-reported cost** wins (the Claude Agent SDK reports it).
+2. Otherwise **your prices**: `registerPrice(model, { inputPerMtok, outputPerMtok, cachedInputPerMtok?, cacheWritePerMtok?, provider? })`, `registerPrices({...})` or `configure({ prices })`, which all add to the same table (`clearPrices()` resets it). A registered name prices that exact model, or the same model with a version suffix (`gpt-4o` also prices `gpt-4o-2024-08-06`, `claude-3-5-sonnet` prices `claude-3-5-sonnet-v2@20241022`), never another model of the family: `gpt-4o` does not price `gpt-4o-mini`, so register each model you use. The longest matching name wins; a price with `provider` only matches that provider and beats a generic price for the same model, whatever the registration order. Cache reads and writes fall back to the input price; Anthropic 1-hour cache writes use `cacheWrite1hPerMtok`, falling back to `cacheWritePerMtok`. Costs are rounded half-up to 8 decimals.
+3. Otherwise **tokens only**: no `cost_usd`.
+
+The SDK never sends a cost it doesn't know: an unpriced, failed or cancelled call keeps its tokens but has no `cost_usd` and adds nothing to totals (a failed OpenAI Responses API response keeps its reported tokens). `total_cost_usd` is the sum of the priced calls, sent only when every successful call was priced, so a partial total never understates spend. A real priced `0` is sent as `0`.
+
+Token totals follow the spec: `input_tokens` includes cached and cache-write tokens for every provider (Anthropic and Claude Agent SDK counts are normalised), with cache reads also reported as `cached_input_tokens`.
+
+### Warehouse column types
+
+RudderStack warehouse destinations create a column with the type of the first value they load, and never change it: a whole number such as `0` makes an integer column, and later decimal costs in it are truncated to whole numbers. That is why the SDK never sends a placeholder `0` for an unknown cost, but a real cost of `0` (a free model) arriving first still makes an integer column. A tracking plan does not change this: it validates events but does not set column types.
+
+1. **Validate with the tracking plan.** [`spec/rudderstack-catalog/`](../spec/rudderstack-catalog) holds the AI events as a RudderStack data catalog and tracking plan, with costs typed as decimal `number`s: `rudder-cli validate -l spec/rudderstack-catalog`, then `rudder-cli apply -l spec/rudderstack-catalog`, and connect the tracking plan to your source.
+2. **Fix a cost column that is already an integer** (`total_cost_usd`, `cost_usd` on `ai_llm_response_received`, and `classifier_cost_usd` on `ai_interaction_classified`), then let RudderStack pick up the schema change (it caches the warehouse schema for up to 12 hours). Costs already loaded into it lost their decimals; replay them from the source if you need them.
+
+| Warehouse                       | Fix                                                                                                                                    |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| PostgreSQL                      | `ALTER TABLE ai_response_received ALTER COLUMN total_cost_usd TYPE double precision;`                                                  |
+| BigQuery                        | `ALTER TABLE ai_response_received ALTER COLUMN total_cost_usd SET DATA TYPE NUMERIC;`                                                  |
+| ClickHouse                      | `ALTER TABLE ai_response_received MODIFY COLUMN total_cost_usd Nullable(Float64);`                                                     |
+| Snowflake, Redshift, Databricks | Types cannot change in place: add a `double precision` / `DOUBLE` column, copy the values, drop the old column and rename the new one. |
+
+## API reference
+
+Public names per entry point. Names marked deprecated in the type declarations are internal and will be removed in 1.0.
+
+| Entry point                             | Exports                                                                                                                                                                                                                                                                                                                           |
+| --------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `@rudderstack/ai`                       | `configure`, `aiInteraction`, `startInteraction`, `Interaction`, `aiContext`, `currentContext`, `currentInteraction`, `aiTask`, `flush`, `trackAction`, `registerPrice`, `registerPrices`, `clearPrices`, `estimateCost`, `errorTypeForError`, `statusForError`, `LIBRARY_NAME`, `SPEC_VERSION`, `SYSTEM_ANONYMOUS_ID`, `VERSION` |
+| `@rudderstack/ai/openai`                | `wrapOpenAI`                                                                                                                                                                                                                                                                                                                      |
+| `@rudderstack/ai/anthropic`             | `wrapAnthropic`                                                                                                                                                                                                                                                                                                                   |
+| `@rudderstack/ai/vercel-ai-sdk`         | `rudderstackMiddleware`                                                                                                                                                                                                                                                                                                           |
+| `@rudderstack/ai/langchain`             | `RudderStackCallbackHandler`                                                                                                                                                                                                                                                                                                      |
+| `@rudderstack/ai/claude-agent-sdk`      | `trackedQuery`, `trackMessages`, `recordClaudeResult`, `usageSnapshot`                                                                                                                                                                                                                                                            |
+| `@rudderstack/ai/middleware`            | `aiContextMiddleware`, `withAiContext`                                                                                                                                                                                                                                                                                            |
+| `@rudderstack/ai/tracing`               | `registerTracing`, `createSpanProcessor`, `RudderStackSpanExporter`, `isAiSpan`, `defaultIdentity`, `CONTENT_ATTRIBUTE_KEYS`, `CONTENT_ATTRIBUTE_PREFIXES`, `CONTENT_EVENT_NAMES`, `CONTENT_EVENT_NAME_PATTERN`                                                                                                                   |
+| `@rudderstack/ai/tracing/vercel-ai-sdk` | `registerVercelAISDKTracing`, `createVercelAISDKSpanProcessor`, `RudderStackVercelAISDKExporter`                                                                                                                                                                                                                                  |
+
+`Interaction` members for application code: `id`, `run(fn)`, `end(options)`, `bind(stream)`, `setIntent`, `setOutcome`, `setTraceId`, `recordCall`, `recordToolCall`, `recordToolResult`.

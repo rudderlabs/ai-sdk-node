@@ -1,0 +1,240 @@
+# Integrations
+
+Setup, options and edge cases per integration. The rules every integration shares (one interaction per user turn, streams, flushing) are in the [README](../README.md#choose-your-integration).
+
+- [Interactions](#interactions)
+- [OpenAI](#openai)
+- [Anthropic](#anthropic)
+- [Vercel AI SDK](#vercel-ai-sdk)
+- [LangChain and LangGraph](#langchain-and-langgraph)
+- [Claude Agent SDK](#claude-agent-sdk)
+- [Tracing only](#tracing-only)
+- [Other frameworks](#other-frameworks)
+
+## Interactions
+
+An interaction is one user-visible answer: one `ai_user_prompt_created` and one `ai_response_received`, however many model calls, tools or agents it took.
+
+```ts
+import { aiInteraction } from '@rudderstack/ai';
+
+const interactionId = await aiInteraction(
+  {
+    userId,
+    conversationId,
+    feature: 'support_bot',
+    intent: 'refund_request', // when known up front
+    inputMethod: 'text',
+    promptText: question, // sent only with content capture on
+  },
+  async (interaction) => {
+    // ...model calls through any integration...
+    interaction.setIntent('refund_request'); // before the first model call: lands on both events
+    interaction.setOutcome('resolved'); // any time before the end
+    interaction.setTraceId(traceId); // link to Langfuse, LangSmith or OpenTelemetry
+    return interaction.id; // give it to your client for feedback events
+  },
+);
+```
+
+- **Status: the last call decides.** If the final model call failed, `ai_response_received` has `response_status: error` (or `timeout` / `cancelled`) and that call's `error_type`, even after earlier successful calls and even when your code caught the error. A failed call followed by a successful retry is a success. An error thrown out of `aiInteraction` always fails the answer.
+- **`primary_model`** names the last successful call (else the last attempted one).
+- **The prompt event** is held until the first model call starts (it carries the integration's name), with its original timestamp. An intent set before that lands on both events; later, only on `ai_response_received`.
+- **Streams.** Returning a `Response` with a body, a `ReadableStream`, an async generator, or a provider SDK stream (`openai.chat.completions.create({ stream: true })`, `anthropic.messages.stream()`) keeps the interaction open until the stream ends; provider streams are returned as is, still yours to read. Anything consumed after the callback returned in another way needs `interaction.bind(stream)`. A provider stream you stop reading early (`break`, an abort, or still open when the interaction ends) is recorded as a cancelled call with the tokens seen so far, unpriced; the SDK never closes your stream.
+- **Calls outside an interaction** each send their own `ai_response_received` (`trigger: system` unless the context has an identity). A call that runs after its interaction ended logs a warning and becomes a separate answer whose `parent_interaction_id` is the ended one. Neither is classified.
+- **Manual control**: `const interaction = startInteraction(options)`, then `interaction.run(fn)` (any number of times) and `interaction.end({ status?, errorType?, responseText?, extraProperties? })`. An invalid `status` logs a warning and the status is derived from the calls.
+- **Per-interaction overrides**: `analytics`, `captureContent`, `toolBreakdown`, `classify`, `identityFromCookies`, `context` (merged into every event's context).
+- **Failure isolation**: tracking never throws into your code. Provider errors are recorded and rethrown unchanged; a failing RudderStack client is ignored after one warning.
+
+## OpenAI
+
+```ts
+import OpenAI from 'openai';
+import { wrapOpenAI } from '@rudderstack/ai/openai';
+
+const openai = wrapOpenAI(new OpenAI(), { analytics, provider: 'openai', streamUsage: true });
+```
+
+Tracks `chat.completions.create`, `responses.create` and `beta.responses.create`, streaming or not, the helpers built on them (`chat.completions.parse()`, `.stream()`, `.runTools()`, `responses.parse()`, `.stream()`), and clients made with `.withOptions()`. `.withResponse()` keeps working. `wrapped.unwrapped` returns the original client.
+
+| Option        | Default                   | Meaning                                                                                                          |
+| ------------- | ------------------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `analytics`   | none                      | Client for calls when no interaction or context names one                                                        |
+| `provider`    | `openai`                  | Provider label for compatible endpoints (`openrouter`, `azure.ai.openai`, `vllm`, ...)                           |
+| `streamUsage` | only for `api.openai.com` | Add `stream_options.include_usage` to streamed Chat Completions (the extra usage chunk is hidden from your code) |
+
+- Some compatible endpoints reject `stream_options`, so it is sent elsewhere only with `streamUsage: true`. Without usage, a streamed call has no tokens and no cost.
+- In a chat app the Responses API's `previous_response_id` keeps history on OpenAI's side; nothing changes for tracking.
+- Not tracked: non-streamed `background: true` responses (polling is not intercepted), `Stream.tee()`, and a call consumed only through `.asResponse()`. OpenAI tool results carry no error flag, so `tool_breakdown` has no `error_count` for OpenAI.
+
+## Anthropic
+
+```ts
+import Anthropic from '@anthropic-ai/sdk';
+import { wrapAnthropic } from '@rudderstack/ai/anthropic';
+
+const anthropic = wrapAnthropic(new Anthropic(), { analytics });
+```
+
+Tracks `messages.create` (with or without `stream: true`), `beta.messages.create` and the helpers built on them: `messages.stream()`, `messages.parse()` and the beta tool runner. For `AnthropicBedrock` and `AnthropicVertex` pass `{ provider: 'aws.bedrock' }` or `{ provider: 'gcp.vertex_ai' }`.
+
+- `input_tokens` includes cache reads and writes; 1-hour cache writes are priced with `cacheWrite1hPerMtok` when registered.
+- A tool's error status comes from the `tool_result` block (`is_error`) that a later request in the same interaction sends back: run the whole tool loop inside one `aiInteraction`.
+
+## Vercel AI SDK
+
+```ts
+import { wrapLanguageModel } from 'ai';
+import { anthropic } from '@ai-sdk/anthropic';
+import { rudderstackMiddleware } from '@rudderstack/ai/vercel-ai-sdk';
+
+const model = wrapLanguageModel({
+  model: anthropic('claude-haiku-4-5'),
+  middleware: rudderstackMiddleware({ agentName: 'writer' }),
+});
+```
+
+AI SDK v7. Every model call through a wrapped model is reported, including each step of a tool loop and extra calls in the same interaction (a router, a classifier); `agentName` labels the model's `usage_breakdown` entries.
+
+**In a chat app** (`useChat`): the client sends the chat `id` and the whole message history on every request. Open one `aiInteraction` per request with `conversationId: id`, and return the streamed `Response` (see the [README](../README.md#vercel-ai-sdk)). With Express, the response is piped after your handler returns, so bind the stream:
+
+```ts
+import { pipeUIMessageStreamToResponse, streamText, toUIMessageStream } from 'ai';
+import { aiInteraction } from '@rudderstack/ai';
+
+app.post('/api/chat', (req, res) =>
+  aiInteraction({ userId: req.user.id, conversationId: req.body.id }, (interaction) => {
+    const result = streamText({ model, messages });
+    pipeUIMessageStreamToResponse({
+      response: res,
+      stream: interaction.bind(toUIMessageStream({ stream: result.stream })),
+    });
+  }),
+);
+```
+
+- A client that disconnects produces `response_status: cancelled`; a cancelled stream keeps 0 tokens (the AI SDK reports usage at the end).
+- Inside an interaction, an attempt the AI SDK retries successfully is not counted; outside one, each failed attempt is reported as it happens.
+- Tracing the AI SDK with OpenTelemetry instead (or as well): [docs/tracing.md](tracing.md#vercel-ai-sdk-v7).
+
+## LangChain and LangGraph
+
+```ts
+import { RudderStackCallbackHandler } from '@rudderstack/ai/langchain';
+
+const handler = new RudderStackCallbackHandler({ agentName: 'support_agent' });
+```
+
+Works with any chat model, chain, agent or LangGraph.js graph, for every provider LangChain supports. Pass the handler in the `invoke` / `stream` config, not the model constructor: a constructor handler never sees the agent's run, so each model call would become its own answer (it logs a warning).
+
+| Option       | Default | Meaning                                                                    |
+| ------------ | ------- | -------------------------------------------------------------------------- |
+| `analytics`  | none    | Client for runs when no interaction or context names one                   |
+| `agentName`  | none    | Default `agent_name` in `usage_breakdown`                                  |
+| `emitPrompt` | `true`  | Send `ai_user_prompt_created` for interactions the handler opens           |
+| `trigger`    | `user`  | Trigger of interactions the handler opens (`system` for background agents) |
+
+**Inside `aiInteraction`** (recommended) every model call reports into it, and wrapped clients called inside the run join the same answer. For LangGraph with a checkpointer, pass the `thread_id` as `conversationId`.
+
+**Outside `aiInteraction`**, each top-level run opens its own interaction and reads identity from the run's `metadata`:
+
+```ts
+await graph.invoke(input, {
+  callbacks: [handler],
+  configurable: { thread_id: threadId }, // becomes conversation_id when metadata has none
+  metadata: { user_id: 'user_42', feature: 'support', intent: 'refund_request' },
+  tags: ['agent:support_agent'],
+});
+```
+
+Metadata keys: `user_id`, `anonymous_id`, `conversation_id` (else LangGraph's `thread_id`), `interaction_id`, `feature`, `intent`, `trace_id`. `agent_name` comes from `agent_name` or `lc_agent_name` metadata, an `agent:<name>` tag, or the handler's `agentName`. These interactions are not classified, wrapped clients inside the run do not join them, and a LangGraph resume (`Command({ resume })`) sends no new prompt event.
+
+- **Stream cancellation**: LangChain does not tell callbacks when a consumer stops reading `model.stream()`. Inside `aiInteraction` the open call is recorded as cancelled when the interaction ends; an interaction the handler opened is ended as cancelled about 10 minutes later. A run aborted through its `signal` is recorded as cancelled.
+- Callbacks run inline (`awaitHandlers`), which tracking needs to keep the request context.
+
+## Claude Agent SDK
+
+```ts
+import { trackedQuery } from '@rudderstack/ai/claude-agent-sdk';
+
+for await (const message of trackedQuery(
+  { prompt, options },
+  { userId, conversationId, feature: 'agent' },
+)) {
+  // the same messages query() yields
+}
+```
+
+`trackedQuery` is a drop-in for `query()` and keeps its control methods (`interrupt()`, `setPermissionMode()`, ...). Cost, tokens and models come from the SDK's result messages, including the SDK's own cost.
+
+- **Inside `aiInteraction`** it reports into that interaction. **Outside one** it owns one interaction per turn (per `result` message), all in one conversation: `conversationId`, else the resumed session ID, else one minted for the first turn. These turns are not classified unless you pass `classify: true`.
+- **Streaming input** (an async iterable `prompt`): each user message starts its own answer; a turn no user message started (a background task's notification) has `trigger: system` and no prompt event.
+- **One `query()` per turn with `resume` or `continue`**: the SDK restores the session's cumulative usage and cost from its transcript, so the first result also counts earlier turns. A session already seen in this process is handled for you. Across processes, store `usageSnapshot(result)` with the session ID and pass it as `usageBaseline`:
+
+```ts
+import { trackedQuery, usageSnapshot } from '@rudderstack/ai/claude-agent-sdk';
+
+for await (const message of trackedQuery(
+  { prompt, options: { resume: sessionId } },
+  { userId, conversationId: sessionId, usageBaseline: saved.baseline },
+)) {
+  if (message.type === 'result') saved.baseline = usageSnapshot(message);
+}
+```
+
+Without a baseline the turn reports the main loop's tokens from the result's per-turn usage and subagents' from their messages, priced with your registered prices, and no SDK cost; models that appear only in the SDK's totals (its internal calls) are left out.
+
+- **Your own `query()` loop**: `trackMessages(query(...), options)` passes the messages through and tracks them (`resumed: true` for a stream continuing a session this process has not seen and no baseline is known). `recordClaudeResult(result, options)` maps a single `result` message; it takes `usageBaseline`, `resumed`, `callsByModel` and `end`.
+- Error results map to `error_type` `max_turns`, `max_budget_usd`, `during_execution`, `max_structured_output_retries`, or `no_result` when the CLI exits without a result. With `emitLlmCalls`, `ai_llm_response_received` is per model and turn, not per API call. MCP tool names are `mcp__<server>__<tool>`.
+
+## Tracing only
+
+No wrapper: OpenTelemetry spans from your instrumentation become the interaction's calls with `productEvents: true`.
+
+```ts
+import { configure, aiInteraction } from '@rudderstack/ai';
+import { registerTracing } from '@rudderstack/ai/tracing';
+
+configure({ analytics });
+registerTracing({ productEvents: true });
+```
+
+Spans count only inside an open `aiInteraction`; spans outside one, or ending after it ended, produce no product events. A call seen both by a wrapper and by a span counts once. Which spans count: [docs/tracing.md](tracing.md#product-events-from-spans).
+
+## Other frameworks
+
+Report calls yourself with `interaction.recordCall(call)`; it returns `false` when the call was ignored (a repeated `responseId`, or the interaction already ended).
+
+```ts
+import { aiInteraction } from '@rudderstack/ai';
+
+await aiInteraction({ userId, conversationId }, async (interaction) => {
+  const startedAt = Date.now();
+  const res = await myLlm.complete(prompt);
+  interaction.recordCall({
+    provider: 'mistral_ai',
+    model: res.model,
+    inputTokens: res.usage.in, // including cached and cache-write tokens
+    outputTokens: res.usage.out,
+    responseId: res.id,
+    finishReason: 'stop',
+    startedAt,
+  });
+  interaction.recordToolCall(1, [{ id: 'call_1', name: 'lookup_order', args: { orderId: 'A1' } }]);
+  interaction.recordToolResult('call_1', {
+    error: false,
+    durationMs: 120,
+    result: { status: 'shipped' },
+  });
+});
+```
+
+| `LlmCall` field                                                                | Meaning                                                                                       |
+| ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------- |
+| `provider`, `model`                                                            | OpenTelemetry `gen_ai.provider.name` value (`openai`, `anthropic`, `aws.bedrock`, ...); model |
+| `inputTokens`, `outputTokens`                                                  | `inputTokens` includes cached and cache-write tokens                                          |
+| `cachedInputTokens`, `cacheWriteTokens`, `cacheWrite1hTokens`                  | Subsets of `inputTokens`, priced at their own rates                                           |
+| `costUsd`                                                                      | Cost the framework reported; wins over registered prices                                      |
+| `usageKnown`                                                                   | `false` when tokens are unknown or partial: the call stays unpriced                           |
+| `errorType`                                                                    | Set for a failed call (unpriced unless `costUsd` is given)                                    |
+| `callCount`, `agentName`, `responseId`, `finishReason`, `startedAt`, `endedAt` | Aggregated calls, breakdown label, de-duplication, timing                                     |

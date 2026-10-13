@@ -1,0 +1,277 @@
+# Events
+
+Every event the SDK sends, with sample payloads. The JSON Schema is [`spec/ai-events-v0.2.schema.json`](../spec/ai-events-v0.2.schema.json) (shared byte for byte with the Python SDK); a RudderStack data catalog and tracking plan are in [`spec/rudderstack-catalog/`](../spec/rudderstack-catalog).
+
+All events carry `conversation_id`, `interaction_id` and, when set, `feature`, `account_id`, `on_behalf_of`, `trigger_source`, `task_name` and `parent_interaction_id` (`ai_user_action`: `account_id` and `on_behalf_of`; see [Background agents](../README.md#background-agents)); the spec version travels in `context.wrapperLibrary.specVersion` (see below). Generated `interaction_id` values, and `conversation_id` values minted when you pass none, are UUID v4; IDs you pass are sent unchanged. See the [schema](../spec/ai-events-v0.2.schema.json) for every field.
+
+## ai_user_prompt_created
+
+The user asked something.
+
+```json
+{
+  "event": "ai_user_prompt_created",
+  "userId": "user_42",
+  "properties": {
+    "conversation_id": "8f1c2d3e-4b5a-4c6d-8e7f-9a0b1c2d3e4f",
+    "interaction_id": "3b9e5d0a-7c2f-4e18-9a6b-2c4d6e8f0a1b",
+    "feature": "support_bot",
+    "input_method": "text"
+  }
+}
+```
+
+## ai_response_received
+
+One per answer, with totals across every call.
+
+```json
+{
+  "event": "ai_response_received",
+  "userId": "user_42",
+  "properties": {
+    "conversation_id": "8f1c2d3e-4b5a-4c6d-8e7f-9a0b1c2d3e4f",
+    "interaction_id": "3b9e5d0a-7c2f-4e18-9a6b-2c4d6e8f0a1b",
+    "feature": "support_bot",
+    "response_status": "success",
+    "trigger": "user",
+    "intent": "refund_request",
+    "outcome": "resolved",
+    "primary_model": "gpt-4.1-mini-2025-04-14",
+    "primary_provider": "openai",
+    "latency_ms": 2140,
+    "time_to_first_token_ms": 610,
+    "llm_call_count": 3,
+    "tool_call_count": 1,
+    "total_input_tokens": 2310,
+    "total_output_tokens": 164,
+    "total_tokens": 2474,
+    "total_cached_input_tokens": 1024,
+    "total_cost_usd": 0.0008792,
+    "finish_reason": "stop",
+    "usage_breakdown": [
+      {
+        "agent_name": "classifier",
+        "provider": "openai",
+        "model": "gpt-4.1-mini-2025-04-14",
+        "call_count": 1,
+        "input_tokens": 410,
+        "output_tokens": 4,
+        "total_tokens": 414,
+        "cached_input_tokens": 0,
+        "cost_usd": 0.0001704
+      },
+      {
+        "agent_name": "writer",
+        "provider": "openai",
+        "model": "gpt-4.1-mini-2025-04-14",
+        "call_count": 2,
+        "input_tokens": 1900,
+        "output_tokens": 160,
+        "total_tokens": 2060,
+        "cached_input_tokens": 1024,
+        "cost_usd": 0.0007088
+      }
+    ],
+    "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736"
+  }
+}
+```
+
+`response_status` is `success`, `error`, `timeout` or `cancelled`; on failure `error_type` is one of `rate_limit`, `timeout`, `cancelled`, `auth_error`, `invalid_request`, `connection_error`, `api_error` (or the Claude Agent SDK's own result subtypes: `max_turns`, `max_budget_usd`, `during_execution`, `max_structured_output_retries`, and `no_result` when the CLI exits without a result). Every HTTP 429 is `rate_limit`, including OpenAI `insufficient_quota` (exhausted credits), also when a stream reports it as an error event with that code. HTTP 408 and 504 are `timeout`. `tool_call_count` counts every tool the model invoked, including provider-hosted ones (Anthropic `server_tool_use` and `mcp_tool_use`, OpenAI Responses `web_search_call`, `file_search_call`, `code_interpreter_call`, `mcp_call` and other `*_call` items).
+
+A background task's `ai_response_received` (from `aiTask`) adds:
+
+```json
+{
+  "event": "ai_response_received",
+  "anonymousId": "ai_system",
+  "properties": {
+    "trigger": "system",
+    "account_id": "workspace_acme",
+    "on_behalf_of": "user_42",
+    "trigger_source": "agent",
+    "task_name": "draft-status-update",
+    "parent_interaction_id": "3b9e5d0a-7c2f-4e18-9a6b-2c4d6e8f0a1b"
+  }
+}
+```
+
+`trigger_source` is free text; documented values are `schedule`, `webhook`, `slack`, `queue`, `agent`, `api` and `user`. These names are owned by the SDK: extra properties with them are ignored.
+
+## Tool breakdown
+
+With `configure({ toolBreakdown: true })` (or `toolBreakdown` on one `aiInteraction` / `aiTask`), `ai_response_received` adds one entry per tool name, sorted by name, so you can see which tools fail or are slow, in which answers, per customer or feature:
+
+```json
+"tool_breakdown": [
+  { "tool_name": "lookup_order", "call_count": 2, "error_count": 1, "duration_ms": 840 },
+  { "tool_name": "search_kb", "call_count": 3 }
+]
+```
+
+- Built from the same de-duplicated tool calls as `tool_call_count` (a call reported by a provider wrapper and a framework or span under one tool-call ID counts once), so the `call_count`s always add up to it. A call reported without a name is `unknown`.
+- `error_count`: calls known to have failed. Sent only when the outcome of at least one call of that tool is known; calls with an unknown outcome are not counted.
+- `duration_ms`: the sum of measured execution times, sent only when every call of that tool was measured. Never estimated from the gaps between model calls.
+- Names only: tool inputs and outputs are never sent. Off, nothing changes; `tool_breakdown` in extra properties is always ignored.
+
+What each integration can observe:
+
+| Integration                          | `error_count` from                                                                                          | `duration_ms` from                      |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------------------- | --------------------------------------- |
+| OpenAI (Chat Completions, Responses) | not observed: tool results carry no error flag                                                              | not observed                            |
+| Anthropic                            | `tool_result` blocks a later request of the same interaction sends back (`is_error`)                        | not observed                            |
+| Vercel AI SDK middleware             | tool results in the next step's prompt (`error-text` / `error-json`), provider-executed results (`isError`) | not observed                            |
+| LangChain.js / LangGraph.js          | `handleToolError`, or a returned `ToolMessage` with `status: "error"`                                       | tool start to end                       |
+| Claude Agent SDK (`trackedQuery`)    | `tool_result` blocks (`is_error`)                                                                           | `tool_use` message to its `tool_result` |
+| Tracing `productEvents`              | tool span status (`ERROR`)                                                                                  | tool span start to end                  |
+
+Report your own tools with `interaction.recordToolCall(1, [{ id, name, error, durationMs }])`, or settle a call an integration already counted with `interaction.recordToolResult(id, { error, durationMs })`.
+
+## Declared tool events
+
+Tool calls are often the product event you care about (a memory saved, a ticket created, a PR opened). Name the tools and the events they become; nothing else in the app changes:
+
+```ts
+configure({
+  analytics,
+  eventRules: {
+    tools: {
+      save_memory: 'memory_captured',
+      create_ticket: {
+        event: 'ticket_created',
+        properties: (args, result) => ({ priority: args.priority }),
+        when: (args, result) => !result?.isError,
+      },
+    },
+  },
+});
+```
+
+Each call of `create_ticket` then sends one `ticket_created` track event:
+
+```json
+{
+  "event": "ticket_created",
+  "userId": "user_42",
+  "properties": {
+    "priority": "high",
+    "conversation_id": "8f1c2d3e-4b5a-4c6d-8e7f-9a0b1c2d3e4f",
+    "interaction_id": "3b9e5d0a-7c2f-4e18-9a6b-2c4d6e8f0a1b",
+    "trigger": "user",
+    "tool_name": "create_ticket",
+    "tool_call_id": "toolu_01A2b3C4",
+    "tool_status": "success",
+    "tool_duration_ms": 412
+  }
+}
+```
+
+- **When.** Once per tool call (the same de-duplicated calls as `tool_call_count`), as soon as the integration sees the call's outcome or output, otherwise when the interaction ends, with `tool_status: "unknown"`. Calls of tools without a rule send nothing.
+- **SDK-owned properties.** `tool_name`, `tool_call_id` (the provider's ID; absent when there is none), `tool_status` (`success`, `error` or `unknown`), `tool_duration_ms` (only when measured), plus the interaction's IDs, `feature`, `trigger` and background fields (`account_id`, `on_behalf_of`, `trigger_source`, `task_name`, `parent_interaction_id`), `agent_name` when known, identity and `context`, as on the other AI events. They win over `properties()` output.
+- **Your properties.** Only what `properties(args, result)` returns. Tool arguments and results are never sent otherwise. `args` and `result` are what the integration saw (`undefined` when it saw nothing; JSON text is parsed). `when(args, result)` returning false, or throwing, skips the event. If `properties()` throws, the event is still sent, without your properties (`RUDDERSTACK_AI_DEBUG=1` logs why).
+- **Names.** Event names starting with `ai_` are reserved: `configure` throws, and changes nothing. `eventRules` replaces earlier rules; `eventRules: null` removes them. Rule keys are tool names as the model calls them: Claude Agent SDK MCP tools are `mcp__<server>__<tool>`.
+- **Outside an interaction** each model call is its own answer, so a tool's result (sent in the next request) never reaches the rule: the event goes out with `tool_status: "unknown"` and `result` undefined. Wrap the whole tool loop in `aiInteraction` when a rule needs results.
+
+What each integration gives a rule (`tool_status` and `tool_duration_ms` follow the [tool breakdown table](#tool-breakdown)):
+
+| Integration                          | `args`                                                          | `result`                                                               | Sent when                       |
+| ------------------------------------ | --------------------------------------------------------------- | ---------------------------------------------------------------------- | ------------------------------- |
+| OpenAI Chat Completions              | `function.arguments` (also streamed)                            | the `role: "tool"` message of a later request                          | that request (status `unknown`) |
+| OpenAI Responses                     | `arguments` / `input` of the `*_call`                           | the `*_call_output` item of a later request                            | that request (status `unknown`) |
+| Anthropic                            | `tool_use.input` (also streamed)                                | the `tool_result` block's `content` in a later request                 | that request                    |
+| Vercel AI SDK middleware             | the `tool-call` input                                           | the next step's `tool-result` output value; provider-executed `result` | the next step                   |
+| LangChain.js / LangGraph.js          | the tool input                                                  | the tool's output (a `ToolMessage`'s `content`)                        | tool end or error               |
+| Claude Agent SDK (`trackedQuery`)    | `tool_use.input`                                                | the `tool_result` block's `content`                                    | the `tool_result` message       |
+| Tracing `productEvents` (tool spans) | `gen_ai.tool.call.arguments`, `input.value`, `ai.toolCall.args` | `gen_ai.tool.call.result`, `output.value`, `ai.toolCall.result`        | the tool span ends              |
+| Manual                               | `recordToolCall(1, [{ id, name, args }])`                       | `recordToolResult(id, { error, result })`                              | the result, else the end        |
+
+## ai_interaction_classified
+
+Opt-in. After each answer, your own model client labels the interaction with one of your intents and an outcome, sent as one `ai_interaction_classified` event. Nothing waits for it: the answer and its events go out first.
+
+```ts
+import Anthropic from '@anthropic-ai/sdk';
+
+configure({
+  analytics,
+  classifier: {
+    client: new Anthropic(), // or an OpenAI client: your key, your provider; wrapped clients are fine
+    model: 'claude-haiku-4-5',
+    intents: ['refund_request', 'order_status', 'bug_report'], // required
+    outcomes: ['resolved', 'partial', 'unresolved', 'unclear'], // optional, this default
+    intentSummary: false, // optional: also send a one-sentence, masked intent_summary
+    timeoutMs: 5000, // optional
+  },
+});
+
+// Or bring your own classifier:
+configure({
+  analytics,
+  classifier: { classify: async (turn) => ({ intent: 'refund_request', outcome: 'resolved' }) },
+});
+```
+
+```json
+{
+  "event": "ai_interaction_classified",
+  "userId": "user_42",
+  "properties": {
+    "conversation_id": "8f1c2d3e-4b5a-4c6d-8e7f-9a0b1c2d3e4f",
+    "interaction_id": "3b9e5d0a-7c2f-4e18-9a6b-2c4d6e8f0a1b",
+    "trigger": "user",
+    "intent": "refund_request",
+    "outcome": "resolved",
+    "classifier": "model",
+    "classifier_model": "claude-haiku-4-5-20251001",
+    "classifier_duration_ms": 640,
+    "classifier_cost_usd": 0.00041
+  }
+}
+```
+
+- **Labels.** `intent` is one of your `intents`, or `other`; `outcome` is one of `outcomes`, or `unclear` for anything else. They use the same names as the app-set `intent` and `outcome` on the prompt and answer events, so queries can coalesce them (the app-set value wins). `classifier` is `model` or `custom` (your `classify`); `classifier_model` and `classifier_duration_ms` track the classifier itself.
+- **Which interactions.** One classification per interaction you open (`aiInteraction`, `startInteraction`) that succeeded; errors and cancelled answers are skipped. Interactions an integration opens on its own are not classified: a wrapped call outside any interaction, a LangChain handler run outside one, a `trackedQuery` turn outside one. To get labels for those, wrap the request (or turn) in `aiInteraction`, or pass `classify: true` to `trackedQuery` / `recordClaudeResult`. Off inside `aiTask` (no person typed a prompt): turn it on per task with `aiTask(name, { classify: true }, fn)`; turn it off for one interaction with `aiInteraction({ classify: false })`. Every eligible interaction is classified (no sampling); use `classify` to decide yourself.
+- **Input.** The prompt, the final answer, the names of the tools called (never their arguments or results), and the most recent earlier messages of the request, within a fixed 12,000-character budget that keeps the start and end of long text. The turn is fenced as untrusted data in the classifier prompt, which asks for JSON only, from closed lists, and never to copy names, IDs or values. `classify(turn)` gets the same `turn` (`prompt`, `answer`, `toolNames`, `history`, `intents`, `outcomes`, IDs).
+- **Cost.** `classifier_cost_usd` is sent only when the classifier's model is priced (see [Cost](configuration.md#cost)). It is never added to the interaction's `total_cost_usd`, and the classifier's own call is never tracked: no AI events, no tokens or calls in any interaction, invisible to wrappers and to tracing `productEvents`.
+- **Failures.** A timeout, an unparseable reply or a throwing `classify` sends no event; the first failure in a process logs a warning (`RUDDERSTACK_AI_DEBUG=1` logs every one); `ai_response_received` is the denominator. Up to 16 classifications run at once and up to 1,000 wait; beyond that, work is dropped with a warning (at most once a minute) rather than queued without bound. The classifier's model call runs with OpenTelemetry tracing suppressed, so no exporter records it.
+- **Flushing.** `await flush()` waits for pending classifications, within the classifier timeout, then flushes the RudderStack clients. `aiTask` and the tracing processor's `forceFlush()` and `shutdown()` wait for them too.
+- **Privacy.** By default only closed-list values leave, so the event cannot carry text from the turn. `intent_summary` is the one free-text field: opt-in, one sentence of at most 25 words, [masked](../README.md#privacy), then capped at 280 characters, and withheld when it still matches a sensitive pattern; treat it as personal data, like `prompt_text`. Raw turns go only to your own provider, through your own client.
+
+## ai_user_action
+
+What the user did with the answer (`trackAction`).
+
+```json
+{
+  "event": "ai_user_action",
+  "userId": "user_42",
+  "properties": {
+    "conversation_id": "8f1c2d3e-4b5a-4c6d-8e7f-9a0b1c2d3e4f",
+    "interaction_id": "3b9e5d0a-7c2f-4e18-9a6b-2c4d6e8f0a1b",
+    "action_type": "feedback_given",
+    "action_details": { "feedback_type": "thumbs", "feedback_value": 1 }
+  }
+}
+```
+
+## ai_llm_response_received
+
+(only with `emitLlmCalls: true`): one per model call with `provider`, `model`, `input_tokens`, `output_tokens`, `total_tokens`, `cached_input_tokens`, `cost_usd`, `response_id`, `finish_reason`, `error_type`. Totals belong on `ai_response_received`; don't add these to it.
+
+## context.wrapperLibrary
+
+Every event carries `context.wrapperLibrary` next to the `context.library` set by the RudderStack SDK, so RudderStack can see which integration produced it:
+
+```json
+{
+  "wrapperLibrary": {
+    "name": "@rudderstack/ai",
+    "version": "<package version>",
+    "specVersion": "0.2.0",
+    "integration": "openai"
+  }
+}
+```
+
+`integration` is the integration that recorded the interaction's first model call (`openai`, `anthropic`, `vercel-ai-sdk`, `langchain`, `claude-agent-sdk`, or `tracing` / `tracing/vercel-ai-sdk` for [calls from spans](tracing.md#product-events-from-spans)), or `manual` for `trackAction` and interactions without calls. If your own context (`aiContext({ context })`, `aiInteraction({ context })`, `trackAction({ context })`) already has a `wrapperLibrary`, it is nested inside ours as `wrapperLibrary.wrapperLibrary`. Because the prompt event carries the integration too, it is sent when the first model call is recorded (or when the interaction ends), with its original `timestamp`.
