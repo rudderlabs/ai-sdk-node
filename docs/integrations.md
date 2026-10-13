@@ -44,7 +44,7 @@ const interactionId = await aiInteraction(
 - **Calls outside an interaction** each send their own `ai_response_received` (`trigger: system` unless the context has an identity). A call that runs after its interaction ended logs a warning and becomes a separate answer whose `parent_interaction_id` is the ended one. Neither is classified.
 - **Manual control**: `const interaction = startInteraction(options)`, then `interaction.run(fn)` (any number of times) and `interaction.end({ status?, errorType?, responseText?, extraProperties? })`. An invalid `status` logs a warning and the status is derived from the calls.
 - **Per-interaction overrides**: `analytics`, `captureContent`, `toolBreakdown`, `classify`, `identityFromCookies`, `context` (merged into every event's context).
-- **Failure isolation**: tracking never throws into your code. Provider errors are recorded and rethrown unchanged; a failing RudderStack client is ignored after one warning.
+- **Failure isolation**: tracking never throws into your code. Provider errors are recorded and rethrown unchanged; the SDK never throws into your LLM call or `flush()`. Delivery errors belong to the RudderStack client: handle them with its `errorHandler` option (`new Analytics(key, { errorHandler })`), and an unhandled client error can still surface from the client's own timers.
 
 ## OpenAI
 

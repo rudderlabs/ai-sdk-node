@@ -256,7 +256,7 @@ configure({
 // Or your own function: configure({ classifier: { classify: async (turn) => ({ intent, outcome }) } })
 ```
 
-Calls outside any interaction, and interactions an integration opened on its own (a LangChain run or `trackedQuery` turn outside `aiInteraction`), are never classified: wrap the request in `aiInteraction` to get labels, or pass `classify: true` to `trackedQuery`. `aiInteraction({ classify: false })` skips one. Input, limits, cost and privacy: [docs/events.md](docs/events.md#ai_interaction_classified).
+Calls outside any interaction, and interactions an integration opened on its own (a LangChain run or `trackedQuery` turn outside `aiInteraction`), are never classified: wrap the request in `aiInteraction` to get labels, or pass `classify: true` to `trackedQuery`. `aiInteraction({ classify: false })` skips one. An interaction with neither prompt nor answer text is skipped with a warning: classification needs prompt or answer text (`promptText`, or `captureContent` for the answer). Input, limits, cost and privacy: [docs/events.md](docs/events.md#ai_interaction_classified).
 
 ### Declared tool events
 

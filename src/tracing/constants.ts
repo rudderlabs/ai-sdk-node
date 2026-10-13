@@ -21,7 +21,7 @@ export const TRACELOOP_SESSION_ID_ATTRIBUTE = 'traceloop.association.properties.
 export const INTERACTION_ID_ATTRIBUTE = 'rudderstack.interaction_id';
 
 /**
- * Default serialized-event budget in UTF-8 bytes. RudderStack rejects events over 32 KiB; the
+ * Default serialized-event budget in UTF-8 bytes. A conservative size cap chosen by the SDK; the
  * headroom covers fields the RudderStack client adds (`context.library`, `channel`, `_metadata`…).
  */
 export const DEFAULT_MAX_EVENT_BYTES = 32_000;
