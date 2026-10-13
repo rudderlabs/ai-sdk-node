@@ -386,7 +386,7 @@ describe('trackedQuery', () => {
       const restored =
         tokensOf(m2) + (m2?.outputTokens ?? 0) >= tokensOf(m1) + (m1?.outputTokens ?? 0) + run;
       expect(turns[1]).toMatchObject({
-        conversation_id: first.session_id,
+        conversation_id: turns[0]!.conversation_id,
         llm_call_count: 1,
         total_input_tokens: restored ? tokensOf(m2) - tokensOf(m1) : tokensOf(m2),
         total_output_tokens: restored
@@ -397,6 +397,16 @@ describe('trackedQuery', () => {
         restored ? second.total_cost_usd - first.total_cost_usd : second.total_cost_usd,
         8,
       );
+    });
+
+    it('keeps a resumed session in the conversation its first query minted', async () => {
+      const analytics = setup();
+      await twoTurns(() => ({ userId: 'u' }), { resume: (id) => ({ resume: id }) });
+      const ids = analytics.events
+        .filter((e) => e.event === 'ai_response_received')
+        .map((e) => e.properties.conversation_id);
+      expect(ids).toHaveLength(2);
+      expect(ids[1]).toBe(ids[0]);
     });
 
     it('treats continue: true as resumed', async () => {

@@ -112,16 +112,21 @@ function statusOf(result: SDKResultMessage): { status: ResponseStatus; errorType
 // session's next result (resumed, continued or a later turn) counts its own turn only.
 const MAX_SESSIONS = 1000;
 const sessions = new Map<string, ClaudeUsageBaseline>();
+// The conversation each session's turns were reported under, so resuming it keeps that conversation.
+const conversations = new Map<string, string>();
 
-function remember(result: SDKResultMessage): void {
+function remember(result: SDKResultMessage, conversationId: string): void {
   const id = result.session_id;
   if (typeof id !== 'string' || !id) return;
   sessions.delete(id);
   sessions.set(id, usageSnapshot(result));
+  conversations.delete(id);
+  conversations.set(id, conversationId);
   while (sessions.size > MAX_SESSIONS) {
     const oldest = sessions.keys().next().value;
     if (oldest === undefined) break;
     sessions.delete(oldest);
+    conversations.delete(oldest);
   }
 }
 
@@ -283,7 +288,7 @@ class ResultRecorder {
     this.#turnMessages.clear();
     this.#callsByModel.clear();
     this.#mainModel = undefined;
-    remember(result);
+    remember(result, interaction.conversationId);
   }
 
   /**
@@ -669,10 +674,12 @@ export function trackedQuery(
     {
       ...tracking,
       promptText: tracking.promptText ?? (typeof prompt === 'string' ? prompt : undefined),
-      // A resumed session is the same conversation, unless one is named.
+      // A resumed session is the same conversation, unless one is named: the one its turns
+      // already used in this process, else the session ID.
       conversationId:
         nonEmpty(tracking.conversationId) ??
         nonEmpty(currentContext()?.conversationId) ??
+        (options?.resume ? conversations.get(options.resume) : undefined) ??
         nonEmpty(options?.resume),
     },
     {
