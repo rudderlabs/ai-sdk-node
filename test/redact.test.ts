@@ -1,16 +1,60 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { aiInteraction, trackAction } from '../src/index.ts';
-import { maskBuiltIn } from '../src/core/redact.ts';
+import { aiInteraction, configure, trackAction } from '../src/index.ts';
+import { maskBuiltIn, redactText, RULE_SOURCES } from '../src/core/redact.ts';
 import { setup } from './helpers.ts';
 
+interface FixtureCase {
+  name: string;
+  input: string;
+  expected: string | null;
+  repeat?: number;
+}
 const fixture = JSON.parse(
   readFileSync(new URL('../spec/fixtures/redaction-v0.1.json', import.meta.url), 'utf8'),
-) as { cases: Array<{ name: string; input: string; expected: string }> };
+) as { rules: unknown[]; cases: FixtureCase[] };
 
 describe('built-in masking (shared fixture)', () => {
   it.each(fixture.cases.map((c) => [c.name, c] as const))('%s', (_name, c) => {
-    expect(maskBuiltIn(c.input)).toBe(c.expected);
+    setup();
+    const input = c.input.repeat(c.repeat ?? 1);
+    const expected = c.expected === null ? undefined : c.expected.repeat(c.repeat ?? 1);
+    expect(redactText(input)).toBe(expected);
+  });
+
+  it('compiles exactly the rule sources the fixture lists', () => {
+    expect(RULE_SOURCES).toEqual(fixture.rules);
+  });
+});
+
+describe('masking cost', () => {
+  const adversarial: Record<string, string> = {
+    word: 'a'.repeat(100_000),
+    digits: '7'.repeat(100_000),
+    dotted: 'a.'.repeat(50_000),
+    hexColons: 'a:'.repeat(50_000),
+    longDomain: `a@${'a.'.repeat(50_000)}`,
+    manyAts: 'a@'.repeat(50_000),
+    dashedDigits: '1-'.repeat(50_000),
+    spacedDigits: '1 '.repeat(50_000),
+    urlish: `x://${'a'.repeat(100_000)}`,
+    keyish: `token=${'a'.repeat(100_000)}`,
+    upper: 'AB12'.repeat(25_000),
+  };
+  it.each(Object.entries(adversarial))('%s (100 KB) masks in linear time', (_name, text) => {
+    const started = performance.now();
+    maskBuiltIn(text);
+    expect(performance.now() - started).toBeLessThan(500);
+  });
+});
+
+describe('size cap', () => {
+  it('withholds text over 32000 code points, unless masking is off', () => {
+    setup();
+    expect(redactText('a'.repeat(32_001))).toBeUndefined();
+    expect(redactText('😀'.repeat(16_001))).toBe('😀'.repeat(16_001));
+    configure({ redact: false });
+    expect(redactText('a'.repeat(40_000))).toBe('a'.repeat(40_000));
   });
 });
 
