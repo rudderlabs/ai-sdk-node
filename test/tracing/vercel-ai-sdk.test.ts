@@ -213,7 +213,7 @@ describe('LegacyOpenTelemetry (ai.* spans)', () => {
     expect(genAi(spans['ai.generateText']!).provider_name).toMatch(/^openai/);
     expect(genAi(spans['ai.generateText']!).input_tokens).toBeGreaterThan(0);
     expect(spans['ai.generateText.doGenerate']!.properties.gen_ai).toMatchObject({
-      response_model: 'gpt-mock-mock-2026',
+      response_model: 'gpt-mock-2026-01-01',
     });
     expect(genAi(spans['ai.embed.doEmbed']!).input_tokens).toBeGreaterThan(0);
     for (const m of messages) {

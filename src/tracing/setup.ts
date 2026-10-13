@@ -10,8 +10,10 @@ import {
 import { NodeTracerProvider, type NodeTracerConfig } from '@opentelemetry/sdk-trace-node';
 import { pendingClassifications } from '../core/classify.js';
 import { currentContext, currentInteraction } from '../core/context.js';
+import { resolveIdentity, type CookieIdentity } from '../core/cookies.js';
 import { safe } from '../core/debug.js';
-import { state } from '../core/state.js';
+import { state, type AiContextValues } from '../core/state.js';
+import type { AnalyticsClient } from '../core/types.js';
 import { ANONYMOUS_ID_ATTRIBUTE, INTERACTION_ID_ATTRIBUTE } from './constants.js';
 import { RudderStackSpanExporter } from './exporter.js';
 import { isAiSpan } from './filter.js';
@@ -72,6 +74,9 @@ export function createSpanProcessor(
     ...exporterOptions
   } = options;
   const exporter = new RudderStackSpanExporter(exporterOptions, preset);
+  // Span-built product events go to the tracing setup's client, as a wrapper's go to its own.
+  const analytics = (exporterOptions.analytics ?? state.config.analytics ?? undefined) as
+    AnalyticsClient | undefined;
   const inner =
     processor === 'simple'
       ? new SimpleSpanProcessor(exporter)
@@ -79,34 +84,59 @@ export function createSpanProcessor(
   const identityKeys = propagateIdentity
     ? [...IDENTITY_ATTRIBUTES, ...(preset.identityAttributes ?? [])]
     : [];
-  return new RudderStackSpanProcessor(inner, exporter, identityKeys, preset, productEvents);
+  return new RudderStackSpanProcessor(
+    inner,
+    exporter,
+    identityKeys,
+    preset,
+    productEvents ? analytics : false,
+  );
+}
+
+type Identity = Record<string, string>;
+
+// Cookie identity of an aiContext outside any interaction, decoded once per context.
+const contextIdentities = new WeakMap<AiContextValues, CookieIdentity>();
+
+function contextIdentity(ctx: AiContextValues): CookieIdentity {
+  let identity = contextIdentities.get(ctx);
+  if (!identity) {
+    identity = resolveIdentity({}, ctx);
+    contextIdentities.set(ctx, identity);
+  }
+  return identity;
 }
 
 /**
- * Tags a starting span with the active `aiContext` / interaction identity, never overwriting what
- * the instrumentation set, and links the interaction to the span's trace for the join.
+ * Attributes the active interaction (or, outside one, the `aiContext` and its cookies) gives a
+ * span, and links the interaction to the span's trace for the join.
  */
-function applyAiContext(span: Span, isAi: (span: ReadableSpan) => boolean): void {
+function aiContextAttributes(span: Span): Identity {
   const ctx = currentContext();
   const interaction = currentInteraction();
-  if (!ctx && !interaction) return;
-  const setIfMissing = (key: string, value: string | undefined): void => {
-    if (value && span.attributes[key] === undefined) span.setAttribute(key, value);
+  const out: Identity = {};
+  const put = (key: string, value: string | number | undefined): void => {
+    if (value !== undefined && value !== '') out[key] = String(value);
   };
-  setIfMissing('user.id', interaction?.userId ?? ctx?.userId);
-  setIfMissing(ANONYMOUS_ID_ATTRIBUTE, interaction?.anonymousId ?? ctx?.anonymousId);
-  // A gen_ai.* attribute would make HTTP or DB spans pass the default AI-span filter.
-  if (isAi(span))
-    setIfMissing('gen_ai.conversation.id', interaction?.conversationId ?? ctx?.conversationId);
   if (interaction) {
-    setIfMissing(INTERACTION_ID_ATTRIBUTE, interaction.id);
+    put('user.id', interaction.userId);
+    put(ANONYMOUS_ID_ATTRIBUTE, interaction.anonymousId);
+    put('gen_ai.conversation.id', interaction.conversationId);
+    put(INTERACTION_ID_ATTRIBUTE, interaction.id);
     interaction.traceId ??= span.spanContext().traceId;
+  } else if (ctx) {
+    const identity = contextIdentity(ctx);
+    put('user.id', identity.userId);
+    put(ANONYMOUS_ID_ATTRIBUTE, identity.anonymousId);
+    put('session.id', identity.sessionId);
+    put('gen_ai.conversation.id', ctx.conversationId);
   }
+  return out;
 }
 
 /**
  * Delegates to a Batch/Simple processor; `onStart` adds AI-context identity, `forceFlush` also
- * flushes the RudderStack client.
+ * flushes the RudderStack client, and both it and `shutdown` wait for pending classifications.
  */
 class RudderStackSpanProcessor implements SpanProcessor {
   constructor(
@@ -114,36 +144,60 @@ class RudderStackSpanProcessor implements SpanProcessor {
     private readonly exporter: RudderStackSpanExporter,
     private readonly identityKeys: readonly string[],
     private readonly preset: IntegrationPreset,
-    private readonly productEvents: boolean,
+    /** `productEvents` off: `false`; on: the setup's client (if any) for span-built events. */
+    private readonly analytics: AnalyticsClient | undefined | false,
   ) {}
 
   // Spans of the SDK's own calls (the classifier): neither exported nor recorded.
   readonly #untracked = new WeakSet<object>();
+  // Identity a non-AI span would carry, kept off the span (it reaches other exporters) so AI
+  // descendants can still inherit it.
+  readonly #heldIdentity = new WeakMap<object, Identity>();
 
   onStart(span: Span, parentContext: Context): void {
     if (state.untracked.getStore()) {
       this.#untracked.add(span);
       return;
     }
-    safe(() => applyAiContext(span, this.preset.isAiSpan ?? isAiSpan));
-    if (this.identityKeys.length > 0) {
+    safe(() => this.#tag(span, parentContext));
+    this.inner.onStart(span, parentContext);
+  }
+
+  /**
+   * Identity goes on AI spans only: the AI context's values first, then identity inherited from
+   * the parent span. A system run (`aiTask`) inherits nothing personal from its parent.
+   */
+  #tag(span: Span, parentContext: Context): void {
+    const values = aiContextAttributes(span);
+    const system = currentInteraction()?.trigger === 'system';
+    if (!system && this.identityKeys.length > 0) {
       // SDK spans expose their attributes; foreign Span implementations simply yield nothing.
-      const parent = trace.getSpan(parentContext) as Partial<ReadableSpan> | undefined;
-      const inherited = parent?.attributes;
-      if (inherited) {
-        for (const key of this.identityKeys) {
-          if (span.attributes[key] === undefined && inherited[key] !== undefined) {
-            span.setAttribute(key, inherited[key]);
-          }
-        }
+      const parent = trace.getSpan(parentContext) as (Partial<ReadableSpan> & object) | undefined;
+      const held = parent ? this.#heldIdentity.get(parent) : undefined;
+      for (const key of this.identityKeys) {
+        const value = parent?.attributes?.[key] ?? held?.[key];
+        if (value !== undefined && values[key] === undefined) values[key] = String(value);
       }
     }
-    this.inner.onStart(span, parentContext);
+    if ((this.preset.isAiSpan ?? isAiSpan)(span)) {
+      for (const [key, value] of Object.entries(values)) {
+        if (span.attributes[key] === undefined) span.setAttribute(key, value);
+      }
+      return;
+    }
+    const held: Identity = {};
+    for (const key of this.identityKeys) {
+      const own = span.attributes[key];
+      const value = own === undefined ? values[key] : String(own);
+      if (value !== undefined) held[key] = value;
+    }
+    if (Object.keys(held).length > 0) this.#heldIdentity.set(span, held);
   }
 
   onEnd(span: ReadableSpan): void {
     if (this.#untracked.has(span)) return;
-    if (this.productEvents) safe(() => recordSpan(span, this.preset));
+    const analytics = this.analytics;
+    if (analytics !== false) safe(() => recordSpan(span, this.preset, analytics));
     this.inner.onEnd(span);
   }
 
@@ -155,8 +209,9 @@ class RudderStackSpanProcessor implements SpanProcessor {
     await this.exporter.forceFlush();
   }
 
-  shutdown(): Promise<void> {
-    return this.inner.shutdown();
+  async shutdown(): Promise<void> {
+    await pendingClassifications();
+    await this.inner.shutdown();
   }
 }
 

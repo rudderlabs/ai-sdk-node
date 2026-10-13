@@ -1,7 +1,14 @@
 // Shared configuration and the join between AI events and span events.
 import { trace } from '@opentelemetry/api';
 import { afterEach, describe, expect, it } from 'vitest';
-import { aiContext, aiInteraction, configure, startInteraction, VERSION } from '../../src/index.ts';
+import {
+  aiContext,
+  aiInteraction,
+  aiTask,
+  configure,
+  startInteraction,
+  VERSION,
+} from '../../src/index.ts';
 import { registerTracing, type TracingHandle } from '../../src/tracing/index.ts';
 import { setup } from '../helpers.ts';
 
@@ -104,16 +111,66 @@ describe('identity from the AI context', () => {
   });
 });
 
-it('keeps non-AI spans free of gen_ai attributes when every span is exported', async () => {
+it('puts no identity on non-AI spans, which other exporters receive too', async () => {
   const analytics = setup();
   handle = registerTracing({ processor: 'simple', exportAllSpans: true });
-  aiContext({ userId: 'u-ctx', conversationId: 'c-ctx' }, () =>
+  aiContext({ userId: 'u-ctx', anonymousId: 'a-ctx', conversationId: 'c-ctx' }, () =>
     trace.getTracer('app').startSpan('GET /orders').end(),
   );
+  await aiInteraction({ userId: 'u-1' }, () => trace.getTracer('app').startSpan('db.query').end());
   await handle.forceFlush();
-  const span = analytics.one('ai_otel_span');
-  expect(span.userId).toBe('u-ctx');
-  expect(span.properties).not.toHaveProperty('conversation_id');
+  for (const span of analytics.named('ai_otel_span')) {
+    expect(span.userId).toBeUndefined();
+    expect(span.anonymousId).toBe(span.properties.trace_id);
+    expect(span.properties).not.toHaveProperty('conversation_id');
+    expect(span.properties).not.toHaveProperty('interaction_id');
+  }
+  expect(analytics.named('ai_otel_span')).toHaveLength(2);
+});
+
+it('gives AI spans outside an interaction the cookie identity of the context', async () => {
+  const analytics = setup();
+  handle = registerTracing({ processor: 'simple' });
+  const cookies = {
+    rl_anonymous_id: encodeURIComponent(JSON.stringify('browser-anon-1')),
+    rl_user_id: encodeURIComponent(JSON.stringify('cookie-user')),
+    rl_session: encodeURIComponent(JSON.stringify({ id: 1760000000000 })),
+  };
+  aiContext({ cookies }, () => chat('cookie'));
+  aiContext({ cookies, userId: 'u-ctx' }, () => chat('explicit'));
+  await handle.forceFlush();
+  const byName = Object.fromEntries(
+    analytics.named('ai_otel_span').map((e) => [e.properties.span_name, e]),
+  );
+  expect(byName.cookie).toMatchObject({
+    userId: 'cookie-user',
+    anonymousId: 'browser-anon-1',
+    properties: { session_id: '1760000000000' },
+  });
+  expect(byName.explicit).toMatchObject({ userId: 'u-ctx', anonymousId: 'browser-anon-1' });
+});
+
+it('never copies the person onto spans of a background task', async () => {
+  const analytics = setup();
+  handle = registerTracing({ processor: 'simple' });
+  const tracer = trace.getTracer('app');
+  await aiInteraction({ userId: 'u-1' }, () =>
+    tracer.startActiveSpan(
+      'agent',
+      { attributes: { 'gen_ai.operation.name': 'invoke_agent', 'session.id': 's-1' } },
+      async (agent) => {
+        await aiTask('sub-agent', {}, () => chat('task-chat'));
+        agent.end();
+      },
+    ),
+  );
+  await handle.forceFlush();
+  const byName = Object.fromEntries(
+    analytics.named('ai_otel_span').map((e) => [e.properties.span_name, e]),
+  );
+  expect(byName.agent!.userId).toBe('u-1');
+  expect(byName['task-chat']!.userId).toBeUndefined();
+  expect(byName['task-chat']!.properties).not.toHaveProperty('session_id');
 });
 
 describe('interaction join', () => {

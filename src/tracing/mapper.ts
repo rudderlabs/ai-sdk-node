@@ -10,7 +10,7 @@ import {
   SCHEMA_VERSION,
   TRACING_INTEGRATION,
 } from './constants.js';
-import { stripContent } from './content.js';
+import { maskContent, stripContent } from './content.js';
 import { summarizeGenAi } from './genai.js';
 import { defaultIdentity } from './identity.js';
 import { hrTimeToNanos, spanToOtlp } from './otlp.js';
@@ -104,7 +104,7 @@ export function spanToTrackMessage(
   const durationNanos = endNanos > startNanos ? endNanos - startNanos : 0n;
 
   const content = options.captureContent
-    ? { attributes: span.attributes, events: span.events }
+    ? maskContent({ attributes: span.attributes, events: span.events })
     : stripContent({ attributes: span.attributes, events: span.events });
   const otlp = spanToOtlp(span, content);
 

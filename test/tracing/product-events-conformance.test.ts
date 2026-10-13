@@ -7,6 +7,7 @@ import type { Attributes } from '@opentelemetry/api';
 import { describe, expect, it } from 'vitest';
 import {
   startInteraction,
+  type ClassifierOptions,
   type LlmCall,
   type ModelPrice,
   type StartInteractionOptions,
@@ -27,7 +28,8 @@ type Step =
         toolCallIds?: string[];
       };
     }
-  | { op: 'end'; responseText?: string };
+  | { op: 'end'; responseText?: string }
+  | { op: 'flush' };
 
 interface Case {
   name: string;
@@ -37,6 +39,14 @@ interface Case {
     emitLlmCalls?: boolean;
     toolBreakdown?: boolean;
     prices?: Record<string, ModelPrice>;
+    /** `processor_only`: the client goes to the span processor only, not to `configure()`. */
+    analytics?: 'processor_only';
+    classifier?: {
+      intents?: string[];
+      outcomes?: string[];
+      classify: { intent?: string; outcome?: string; intent_summary?: string };
+      delay_ms?: number;
+    };
   };
   interaction: StartInteractionOptions;
   steps: Step[];
@@ -696,6 +706,33 @@ const CASES: Case[] = [
       end,
     ],
   },
+  {
+    name: 'client_from_tracing_setup',
+    description:
+      'No configure() client: span-built product events go to the client the span processor was given.',
+    config: { prices: PRICES, analytics: 'processor_only' },
+    interaction: INTERACTION,
+    steps: [span('chat gpt-5', 100, 1600, openaiChat({ 'gen_ai.response.id': 'chatcmpl-1' })), end],
+  },
+  {
+    name: 'classification_waits_for_processor_flush',
+    description:
+      "The span processor's forceFlush waits for a pending classification, so it is sent before the flush returns.",
+    config: {
+      prices: PRICES,
+      classifier: {
+        intents: ['order_status', 'refund_request'],
+        classify: { intent: 'order_status', outcome: 'resolved' },
+        delay_ms: 50,
+      },
+    },
+    interaction: INTERACTION,
+    steps: [
+      span('chat gpt-5', 100, 1600, openaiChat({ 'gen_ai.response.id': 'chatcmpl-1' })),
+      end,
+      { op: 'flush' },
+    ],
+  },
 ];
 
 /** Shifts fixture times (T0-based) onto the wall clock at which the interaction starts. */
@@ -717,16 +754,40 @@ function rebase(s: FixtureSpan, base: bigint): FixtureSpan {
 
 const nanosToMs = (nanos: string) => Number(BigInt(nanos)) / 1e6;
 
+/** The fixture's deterministic classify(): fixed labels, after `delay_ms`. */
+function classifier(spec: NonNullable<Case['config']['classifier']>): ClassifierOptions {
+  const { classify, delay_ms: delay = 0 } = spec;
+  return {
+    intents: spec.intents,
+    outcomes: spec.outcomes,
+    classify: () =>
+      new Promise((resolve) =>
+        setTimeout(
+          () =>
+            resolve({
+              intent: classify.intent,
+              outcome: classify.outcome,
+              intentSummary: classify.intent_summary,
+            }),
+          delay,
+        ),
+      ),
+  };
+}
+
 /** Runs a case and returns the product events, normalised like the v0.2 conformance driver. */
-function run(c: Case): Json[] {
+async function run(c: Case): Promise<Json[]> {
+  const processorOnly = c.config.analytics === 'processor_only';
   const analytics = setup({
+    global: !processorOnly,
     captureContent: c.config.captureContent ?? false,
     emitLlmCalls: c.config.emitLlmCalls ?? false,
     toolBreakdown: c.config.toolBreakdown ?? false,
     prices: c.config.prices ?? {},
+    ...(c.config.classifier ? { classifier: classifier(c.config.classifier) } : {}),
   });
   const processor = createSpanProcessor({
-    analytics: { track() {} },
+    analytics,
     processor: 'simple',
     productEvents: true,
   });
@@ -743,34 +804,46 @@ function run(c: Case): Json[] {
       });
       if (recorded && toolCallIds?.length)
         interaction.recordToolCall(toolCallIds.length, toolCallIds);
-    } else interaction.end({ responseText: step.responseText });
+    } else if (step.op === 'flush') await processor.forceFlush();
+    else interaction.end({ responseText: step.responseText });
   }
-  return analytics.events.map((e) => {
-    const properties: Json = { ...e.properties };
-    for (const k of ['latency_ms', 'time_to_first_token_ms']) {
-      if (typeof properties[k] === 'number' && properties[k] >= 0) properties[k] = '<number>';
-    }
-    const { name: _name, version: _version, ...wrapperLibrary } = e.context.wrapperLibrary as Json;
-    return {
-      event: e.event,
-      ...(e.userId ? { userId: e.userId } : {}),
-      ...(e.anonymousId ? { anonymousId: e.anonymousId } : {}),
-      properties,
-      context: { ...e.context, wrapperLibrary },
-    };
-  });
+  // Span events are not product events.
+  return analytics.events
+    .filter((e) => e.event !== 'ai_otel_span')
+    .map((e) => {
+      const properties: Json = { ...e.properties };
+      for (const k of ['latency_ms', 'time_to_first_token_ms', 'classifier_duration_ms']) {
+        if (typeof properties[k] === 'number' && properties[k] >= 0) properties[k] = '<number>';
+      }
+      const {
+        name: _name,
+        version: _version,
+        ...wrapperLibrary
+      } = e.context.wrapperLibrary as Json;
+      return {
+        event: e.event,
+        ...(e.userId ? { userId: e.userId } : {}),
+        ...(e.anonymousId ? { anonymousId: e.anonymousId } : {}),
+        properties,
+        context: { ...e.context, wrapperLibrary },
+      };
+    });
+}
+
+if (process.env.UPDATE_FIXTURES || !existsSync(FIXTURE)) {
+  const cases = [];
+  // One at a time: cases share the global configuration.
+  for (const c of CASES) cases.push({ ...c, expected: await run(c) });
+  const fixture = {
+    description:
+      'productEvents (explicit mode): each case starts an interaction (startInteraction(interaction) under config), then runs steps in order: "span" ends that span through the span processor created with productEvents (its onEnd only; the span already carries rudderstack.interaction_id as onStart would set it), "wrapper_call" calls interaction.recordCall with the call fields plus its window and then recordToolCall(toolCallIds) when it was recorded, "end" ends the interaction (responseText optional), "flush" awaits the span processor\'s forceFlush. config: captureContent, emitLlmCalls, toolBreakdown and prices go to configure(); the span processor is always created with the in-memory client (ai_otel_span events it exports are not compared); analytics "processor_only" also clears the configure() client (configure({ analytics: null })), otherwise the same client is the configure() client; classifier { intents?, outcomes?, classify: { intent?, outcome?, intent_summary? }, delay_ms? } is configure({ classifier: { classify, intents, outcomes } }) with a classify that returns those fields after delay_ms. Span, event and wrapper-call times are nanoseconds based at 1760000000000000000; drivers add (wall clock in ns taken just before the interaction starts) - 1760000000000000000 to every one of them. expected is every product event in order, without timestamp/messageId, context.wrapperLibrary without name/version, latency_ms, time_to_first_token_ms and classifier_duration_ms replaced by "<number>". Generated by ai-sdk-node test/tracing/product-events-conformance.test.ts.',
+    schema_version: '0.1',
+    cases,
+  };
+  writeFileSync(FIXTURE, `${JSON.stringify(fixture, null, 2)}\n`);
 }
 
 describe('productEvents conformance fixture', () => {
-  if (process.env.UPDATE_FIXTURES || !existsSync(FIXTURE)) {
-    const fixture = {
-      description:
-        'productEvents (explicit mode): each case starts an interaction (startInteraction(interaction) under config), then runs steps in order: "span" ends that span through the span processor created with productEvents (its onEnd only; the span already carries rudderstack.interaction_id as onStart would set it), "wrapper_call" calls interaction.recordCall with the call fields plus its window and then recordToolCall(toolCallIds) when it was recorded, "end" ends the interaction (responseText optional). Span, event and wrapper-call times are nanoseconds based at 1760000000000000000; drivers add (wall clock in ns taken just before the interaction starts) - 1760000000000000000 to every one of them. expected is every product event in order, without timestamp/messageId, context.wrapperLibrary without name/version, latency_ms and time_to_first_token_ms replaced by "<number>". Generated by ai-sdk-node test/tracing/product-events-conformance.test.ts.',
-      schema_version: '0.1',
-      cases: CASES.map((c) => ({ ...c, expected: run(c) })),
-    };
-    writeFileSync(FIXTURE, `${JSON.stringify(fixture, null, 2)}\n`);
-  }
   const fixture = JSON.parse(readFileSync(FIXTURE, 'utf8')) as {
     cases: (Case & { expected: Json[] })[];
   };
@@ -780,8 +853,8 @@ describe('productEvents conformance fixture', () => {
   });
 
   for (const c of fixture.cases) {
-    it(c.name, () => {
-      expect(run(c)).toEqual(c.expected);
+    it(c.name, async () => {
+      expect(await run(c)).toEqual(c.expected);
     });
   }
 });
