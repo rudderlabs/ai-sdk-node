@@ -173,8 +173,8 @@ describe('chat.completions.create', () => {
     expect(analytics.response()).toMatchObject({
       response_status: 'error',
       error_type: 'rate_limit',
-      total_cost_usd: 0,
     });
+    expect(analytics.response()).not.toHaveProperty('total_cost_usd');
   });
 
   it('records an orphan failed call as its own error event', async () => {
@@ -411,8 +411,8 @@ describe('parity rules', () => {
       error_type: 'api_error',
       input_tokens: 30,
       output_tokens: 7,
-      cost_usd: 0,
     });
+    expect(call).not.toHaveProperty('cost_usd');
     expect(analytics.response()).toMatchObject({
       response_status: 'error',
       error_type: 'api_error',

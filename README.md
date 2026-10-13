@@ -84,6 +84,8 @@ const analytics = new Analytics(process.env.RUDDERSTACK_WRITE_KEY!, {
 configure({ analytics });
 ```
 
+If the events load into a warehouse, also set up the [tracking plan and cost column types](#warehouse-column-types).
+
 Wrap each user-visible answer in `aiInteraction()`. Model calls inside it, from any integration, add up into that answer's events:
 
 ```ts
@@ -342,9 +344,23 @@ No prices ship with the package: list prices change and many customers negotiate
 2. Otherwise **your prices**: `registerPrice(model, { inputPerMtok, outputPerMtok, cachedInputPerMtok?, cacheWritePerMtok?, provider? })`, `registerPrices({...})` or `configure({ prices })`, which all add to the same table (`clearPrices()` resets it). Models match by longest prefix (`gpt-4o` also prices `gpt-4o-2024-08-06`); a price with `provider` only matches that provider and beats a generic price for the same model, whatever the registration order. Cache reads and writes fall back to the input price.
 3. Otherwise **tokens only**: no `cost_usd`.
 
-`total_cost_usd` is sent only when every call in the interaction was priced, so a partial total never understates spend. Calls with unknown usage and cancelled calls keep their tokens but stay unpriced; failed calls cost 0 (a failed OpenAI Responses API response keeps its reported tokens).
+The SDK never sends a cost it doesn't know: an unpriced, failed or cancelled call keeps its tokens but has no `cost_usd` and adds nothing to totals (a failed OpenAI Responses API response keeps its reported tokens). `total_cost_usd` is the sum of the priced calls, sent only when every successful call was priced, so a partial total never understates spend. A real priced `0` is sent as `0`.
 
 Token totals follow the spec: `input_tokens` includes cached and cache-write tokens for every provider (Anthropic and Claude Agent SDK counts are normalised), with cache reads also reported as `cached_input_tokens`.
+
+### Warehouse column types
+
+RudderStack warehouse destinations create a column with the type of the first value they load, and never change it: a whole number such as `0` makes an integer column, and later decimal costs in it are truncated to whole numbers. That is why the SDK never sends a placeholder `0` for an unknown cost, but a real cost of `0` (a free model) arriving first still makes an integer column. A tracking plan does not change this: it validates events but does not set column types.
+
+1. **Validate with the tracking plan.** [`spec/rudderstack-catalog/`](spec/rudderstack-catalog) holds the AI events as a RudderStack data catalog and tracking plan, with costs typed as decimal `number`s: `rudder-cli validate -l spec/rudderstack-catalog`, then `rudder-cli apply -l spec/rudderstack-catalog`, and connect the tracking plan to your source.
+2. **Fix a cost column that is already an integer** (`total_cost_usd`, and `cost_usd` on `ai_llm_response_received`), then let RudderStack pick up the schema change (it caches the warehouse schema for up to 12 hours). Costs already loaded into it lost their decimals; replay them from the source if you need them.
+
+| Warehouse                       | Fix                                                                                                                                    |
+| ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
+| PostgreSQL                      | `ALTER TABLE ai_response_received ALTER COLUMN total_cost_usd TYPE double precision;`                                                  |
+| BigQuery                        | `ALTER TABLE ai_response_received ALTER COLUMN total_cost_usd SET DATA TYPE NUMERIC;`                                                  |
+| ClickHouse                      | `ALTER TABLE ai_response_received MODIFY COLUMN total_cost_usd Nullable(Float64);`                                                     |
+| Snowflake, Redshift, Databricks | Types cannot change in place: add a `double precision` / `DOUBLE` column, copy the values, drop the old column and rename the new one. |
 
 ## Privacy
 
@@ -651,7 +667,7 @@ Which spans count, one per model request (agent, workflow, step and embedding sp
 | Older OpenLLMetry                           | `llm.request.type` `chat`, `completion`                                                                            | -                                      |
 | Vercel preset, `LegacyOpenTelemetry`        | `ai.generateText.doGenerate`, `ai.streamText.doStream`, `ai.generateObject.doGenerate`, `ai.streamObject.doStream` | `ai.toolCall` (`ai.toolCall.id`)       |
 
-The first convention a span carries decides. Provider, model (response, else request), tokens (input including cache reads and writes, as GenAI semconv defines it), finish reason, response id and time to first token come from the span; cost from your registered prices. A span with status `ERROR` is a failed call, its `error_type` from `http.response.status_code`, `error.type` or the exception event (429 is `rate_limit`, 408/504 `timeout`, aborts `cancelled`). With content capture on and no `responseText` passed to `end()`, `response_text` is the output text of the last successful model-call span; prompt text never comes from spans. Calls from spans carry `integration: "tracing"` (`"tracing/vercel-ai-sdk"` with the Vercel preset) when they are the interaction's first call.
+The first convention a span carries decides. Provider, model (response, else request), tokens (input including cache reads and writes, as GenAI semconv defines it), finish reason, response id and time to first token come from the span; cost from your registered prices. A span with status `ERROR` is a failed call (unpriced, like any failed call), its `error_type` from `http.response.status_code`, `error.type` or the exception event (429 is `rate_limit`, 408/504 `timeout`, aborts `cancelled`). With content capture on and no `responseText` passed to `end()`, `response_text` is the output text of the last successful model-call span; prompt text never comes from spans. Calls from spans carry `integration: "tracing"` (`"tracing/vercel-ai-sdk"` with the Vercel preset) when they are the interaction's first call.
 
 **Wrapper and spans together count each call once.** A call with the same provider response id is recorded once. A call without a shared response id matches an overlapping call (in time) from the same provider reported by the other source, each call matched at most once; calls that do not overlap stay separate.
 
