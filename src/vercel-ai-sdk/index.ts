@@ -14,6 +14,7 @@ import {
   wasRecorded,
 } from '../core/errors.js';
 import { resolveInteractionForCall, type Interaction, type ToolCall } from '../core/interaction.js';
+import { state } from '../core/state.js';
 import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
 import { aiSdkProviderName } from '../internal/ai-sdk-provider.js';
@@ -173,6 +174,7 @@ export function rudderstackMiddleware(
       modelId?: string | undefined;
       toolCalls: ToolCall[];
       toolResults: ToolResultPart[];
+      text?: string | undefined;
       cancelled: boolean;
       startedAt: number;
     },
@@ -190,6 +192,7 @@ export function rudderstackMiddleware(
       errorType: r.cancelled ? 'cancelled' : undefined,
       usageKnown: u !== undefined && !r.cancelled,
       startedAt: r.startedAt,
+      outputText: r.text === '' ? undefined : r.text,
     });
     if (recorded && r.toolCalls.length) {
       interaction.recordToolCall(r.toolCalls.length, r.toolCalls);
@@ -228,9 +231,12 @@ export function rudderstackMiddleware(
     specificationVersion: 'v4',
 
     async wrapGenerate({ doGenerate, model, params }) {
+      // The SDK's own calls (the classifier) are never tracked.
+      if (state.untracked.getStore()) return doGenerate();
       const startedAt = Date.now();
       const [interaction, ephemeral] = resolveInteractionForCall({ analytics });
       safe(() => recordPromptToolResults(interaction, params.prompt));
+      interaction.noteMessages(params.prompt);
       let result: Awaited<ReturnType<typeof doGenerate>>;
       try {
         result = await doGenerate();
@@ -250,6 +256,7 @@ export function rudderstackMiddleware(
           modelId: result.response?.modelId,
           toolCalls,
           toolResults: content,
+          text: content.map((c) => (c.type === 'text' ? c.text : '')).join(''),
           cancelled: false,
           startedAt,
         });
@@ -259,9 +266,11 @@ export function rudderstackMiddleware(
     },
 
     async wrapStream({ doStream, model, params }) {
+      if (state.untracked.getStore()) return doStream();
       const startedAt = Date.now();
       const [interaction, ephemeral] = resolveInteractionForCall({ analytics });
       safe(() => recordPromptToolResults(interaction, params.prompt));
+      interaction.noteMessages(params.prompt);
       let result: Awaited<ReturnType<typeof doStream>>;
       try {
         result = await doStream();
@@ -276,9 +285,11 @@ export function rudderstackMiddleware(
         modelId?: string;
         toolCalls: ToolCall[];
         toolResults: ToolResultPart[];
+        text: string;
       } = {
         toolCalls: [],
         toolResults: [],
+        text: '',
       };
       let done = false;
       const finish = (cancelled: boolean): void => {
@@ -305,6 +316,9 @@ export function rudderstackMiddleware(
                 if (part.modelId) seen.modelId = part.modelId;
                 break;
               case 'text-delta':
+                interaction.markFirstToken();
+                if (interaction.wantsText) seen.text += part.delta;
+                break;
               case 'reasoning-delta':
               case 'tool-input-start':
                 interaction.markFirstToken();

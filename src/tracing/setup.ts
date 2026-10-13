@@ -8,8 +8,10 @@ import {
   type SpanProcessor,
 } from '@opentelemetry/sdk-trace-base';
 import { NodeTracerProvider, type NodeTracerConfig } from '@opentelemetry/sdk-trace-node';
+import { pendingClassifications } from '../core/classify.js';
 import { currentContext, currentInteraction } from '../core/context.js';
 import { safe } from '../core/debug.js';
+import { state } from '../core/state.js';
 import { ANONYMOUS_ID_ATTRIBUTE, INTERACTION_ID_ATTRIBUTE } from './constants.js';
 import { RudderStackSpanExporter } from './exporter.js';
 import { isAiSpan } from './filter.js';
@@ -115,7 +117,14 @@ class RudderStackSpanProcessor implements SpanProcessor {
     private readonly productEvents: boolean,
   ) {}
 
+  // Spans of the SDK's own calls (the classifier): neither exported nor recorded.
+  readonly #untracked = new WeakSet<object>();
+
   onStart(span: Span, parentContext: Context): void {
+    if (state.untracked.getStore()) {
+      this.#untracked.add(span);
+      return;
+    }
     safe(() => applyAiContext(span, this.preset.isAiSpan ?? isAiSpan));
     if (this.identityKeys.length > 0) {
       // SDK spans expose their attributes; foreign Span implementations simply yield nothing.
@@ -133,11 +142,14 @@ class RudderStackSpanProcessor implements SpanProcessor {
   }
 
   onEnd(span: ReadableSpan): void {
+    if (this.#untracked.has(span)) return;
     if (this.productEvents) safe(() => recordSpan(span, this.preset));
     this.inner.onEnd(span);
   }
 
   async forceFlush(): Promise<void> {
+    // Labels still being computed go out with this flush.
+    await pendingClassifications();
     // BatchSpanProcessor never calls the exporter's forceFlush, so the client queue needs a nudge.
     await this.inner.forceFlush();
     await this.exporter.forceFlush();

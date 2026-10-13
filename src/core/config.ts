@@ -1,3 +1,4 @@
+import { classifierConfig, type ClassifierOptions, type ClassifyFn } from './classify.js';
 import { registerPrices, type ModelPrice } from './pricing.js';
 import type { RedactFn } from './redact.js';
 import { toolRules, type EventRules } from './tool-rules.js';
@@ -47,6 +48,14 @@ export interface ConfigureOptions {
    * Replaces earlier rules; event names starting with `ai_` throw.
    */
   eventRules?: EventRules | null;
+  /**
+   * Intent classification (opt-in): after each answer, your own Anthropic or OpenAI client labels
+   * the interaction with one of your `intents` and an outcome, sent as `ai_interaction_classified`.
+   * Nothing waits for it. `null` turns it off.
+   */
+  classifier?: ClassifierOptions | null;
+  /** Your own classifier instead of a model client: `(turn) => ({ intent, outcome, intentSummary? })`. */
+  classify?: ClassifyFn | null;
 }
 
 /**
@@ -63,6 +72,13 @@ export interface ConfigureOptions {
 export function configure(options: ConfigureOptions = {}): void {
   // Validated first, so an invalid rule changes nothing.
   const rules = 'eventRules' in options ? toolRules(options.eventRules) : undefined;
+  const classifying = 'classifier' in options || 'classify' in options;
+  const classifier = classifying
+    ? classifierConfig(
+        'classifier' in options ? options.classifier : (state.config.classifierOptions ?? null),
+        'classify' in options ? options.classify : state.config.classify,
+      )
+    : undefined;
   if ('analytics' in options) state.config.analytics = options.analytics ?? null;
   if ('captureContent' in options) state.config.captureContent = Boolean(options.captureContent);
   if ('emitLlmCalls' in options) state.config.emitLlmCalls = Boolean(options.emitLlmCalls);
@@ -72,6 +88,11 @@ export function configure(options: ConfigureOptions = {}): void {
   // Only an explicit `false` turns masking off.
   if ('redact' in options) state.config.redact = options.redact ?? true;
   if (rules) state.config.toolRules = rules;
+  if (classifying) {
+    if ('classifier' in options) state.config.classifierOptions = options.classifier ?? null;
+    if ('classify' in options) state.config.classify = options.classify ?? null;
+    state.config.classifier = classifier ?? null;
+  }
   if ('prices' in options) registerPrices(options.prices);
 }
 

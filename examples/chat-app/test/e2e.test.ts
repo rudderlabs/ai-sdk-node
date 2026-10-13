@@ -95,19 +95,38 @@ it('serves the page and config, streams an answer and records feedback, all stit
     expect(await run.stop(), run.output()).toBe(0);
   }
 
-  const events = await dataPlane.waitFor((e) => e.length >= 3);
-  assertEventsConform(events, packageJson.version);
+  const all = await dataPlane.waitFor((e) => e.length >= 5);
+  assertEventsConform(all, packageJson.version);
+  // The classification is labelled in the background, so it may land after the feedback.
+  const classified = all.find((e) => e.event === 'ai_interaction_classified')!;
+  const events = all.filter((e) => e !== classified);
   expect(events.map((e) => e.event)).toEqual([
     'ai_user_prompt_created',
+    'order_looked_up',
     'ai_response_received',
     'ai_user_action',
   ]);
-  for (const e of events) {
+  for (const e of all) {
     expect(e.userId).toBe('demo_user_1');
     expect(e.anonymousId).toBe(ANONYMOUS_ID);
     expect(e.context!.sessionId).toBe(SESSION_ID);
   }
-  const [prompt, response, action] = events.map((e) => e.properties!);
+  const [prompt, toolEvent, response, action] = events.map((e) => e.properties!);
+  expect(toolEvent).toMatchObject({
+    interaction_id: interactionId,
+    tool_name: 'lookup_order',
+    tool_status: 'success',
+    order_id: '1234',
+  });
+  expect(classified.properties).toMatchObject({
+    interaction_id: interactionId,
+    intent: 'order_status',
+    outcome: 'resolved',
+    intent_summary: 'The user asked about an order.',
+    classifier: 'model',
+    classifier_model: 'claude-haiku-4-5',
+  });
+  // the classifier's own call is never counted in the answer
   expect(prompt!.prompt_text).toBe('Where is my order 1234?');
   expect(response).toMatchObject({
     interaction_id: interactionId,

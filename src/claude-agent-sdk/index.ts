@@ -565,7 +565,10 @@ async function* trackMessages(
     });
   };
   let interaction: Interaction | undefined = owned ? start() : outer;
-  if (!owned) outer.useAdapterAnalytics(analytics);
+  if (!owned) {
+    outer.useAdapterAnalytics(analytics);
+    outer.notePrompt(interactionOptions.promptText);
+  }
   let completed = false;
   let sawResult = false;
   try {
@@ -583,6 +586,7 @@ async function* trackMessages(
         if (recorder.observe(interaction, message)) {
           sawResult = true;
           const result = message as SDKResultMessage;
+          interaction.noteAnswer((result as { result?: unknown }).result);
           recorder.record(interaction, result);
           if (owned) {
             endWithResult(interaction, result);

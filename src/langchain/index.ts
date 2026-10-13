@@ -273,14 +273,19 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
 
   override handleChatModelStart(
     _llm: Serialized,
-    _messages: unknown,
+    messages: unknown,
     runId: string,
     parentRunId?: string,
     extraParams?: Record<string, unknown>,
     tags?: string[],
     metadata?: Record<string, unknown>,
   ): void {
-    safe(() => this.#modelStart(runId, parentRunId, extraParams, tags, metadata));
+    safe(() => {
+      this.#modelStart(runId, parentRunId, extraParams, tags, metadata);
+      // One message list per prompt; the classifier reads the first.
+      if (Array.isArray(messages))
+        this.#runs.get(runId)?.interaction.noteMessages(messages[0] as unknown);
+    });
   }
 
   override handleLLMStart(
@@ -305,6 +310,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       if (!entry) return;
       const gen = output.generations?.[0]?.[0] as Generation | undefined;
       const meta = gen?.message?.response_metadata ?? {};
+      entry.interaction.noteAnswer((gen as { text?: unknown } | undefined)?.text);
       const u = usageOf(output);
       entry.interaction.recordCall({
         integration: INTEGRATION,

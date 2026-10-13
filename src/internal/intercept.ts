@@ -9,6 +9,7 @@ import {
   wasRecorded,
 } from '../core/errors.js';
 import { resolveInteractionForCall, type Interaction } from '../core/interaction.js';
+import { state } from '../core/state.js';
 import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, Integration } from '../core/types.js';
 
@@ -225,13 +226,17 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         if (prepared) ({ params, state: streamState } = prepared);
       }
       const startedAt = Date.now();
-      const resolved = safe(() => resolveInteractionForCall({ analytics }));
+      // The SDK's own calls (the classifier) are never tracked.
+      const resolved = state.untracked.getStore()
+        ? undefined
+        : safe(() => resolveInteractionForCall({ analytics }));
       const [interaction, ephemeral] = resolved ?? [undefined, false];
       const model = typeof params?.model === 'string' ? params.model : undefined;
       const onRequest = spec.onRequest;
-      if (interaction && params && onRequest) {
+      if (interaction && params) {
         const request = params;
-        safe(() => onRequest(interaction, request));
+        if (onRequest) safe(() => onRequest(interaction, request));
+        interaction.noteMessages(request.messages ?? request.input);
       }
       let failed = false;
       const onError = (err: unknown): void => {
@@ -304,6 +309,8 @@ export class BaseStreamObserver implements StreamObserver {
   incomplete = false;
   /** When the call started (epoch ms). */
   startedAt: number | undefined;
+  /** Answer text streamed so far, kept only for the classifier. */
+  text = '';
 
   constructor(
     readonly provider: string,
@@ -326,6 +333,11 @@ export class BaseStreamObserver implements StreamObserver {
       if (name && !tool.name) tool.name = name;
       if (args !== undefined) tool.args = args;
     }
+  }
+
+  /** Appends streamed answer text, when the interaction's classifier needs it. */
+  noteText(chunk: unknown): void {
+    if (typeof chunk === 'string' && this.interaction.wantsText) this.text += chunk;
   }
 
   /** Appends a streamed chunk of a tool call's JSON arguments. */
@@ -388,6 +400,7 @@ export class BaseStreamObserver implements StreamObserver {
       errorType: cancelled ? 'cancelled' : undefined,
       usageKnown: !cancelled && (this.inputTokens !== undefined || this.outputTokens !== undefined),
       startedAt: this.startedAt,
+      outputText: this.text || undefined,
     });
     if (recorded) this.#recordTools();
     if (this.ephemeral) this.interaction.end();

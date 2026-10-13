@@ -80,6 +80,8 @@ export function setup({
     identityFromCookies: true,
     redact: true,
     eventRules: null,
+    classifier: null,
+    classify: null,
     ...options,
   });
   checked.push(analytics);

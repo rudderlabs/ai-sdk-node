@@ -7,6 +7,8 @@
 //    model calls that tool with { orderId }.
 //  * If the prompt says "one of: a, b, c." the reply is the first label whose first
 //    word appears in the text after "Message:" (a tiny intent classifier).
+//  * A @rudderstack/ai classifier prompt ("You label one turn") gets JSON: the first intent
+//    whose first word appears in the fenced user prompt (else "other"), outcome "resolved".
 //  * Otherwise it replies with text (quoting the tool result when there is one).
 // The requested model name selects failure modes: `rate-limit` (429), `server-error`
 // (500), `insufficient-quota` (429, OpenAI quota exhausted, not retried by LangChain), `bad-request` (400), `overloaded` (529), `hang` (stream starts, never finishes) and `cache`
@@ -100,6 +102,19 @@ function plan(conv: Conversation): Plan {
   const orderId = stripReminders(conv.lastUserText).match(/\b(\d{3,})\b/)?.[1];
   if (tool && orderId && conv.toolResult === undefined) {
     return { kind: 'tool', text: '', toolName: tool, toolArgs: { orderId } };
+  }
+  if (conv.allText.includes('You label one turn')) {
+    const intents = JSON.parse(
+      conv.allText.match(/intent: exactly one of (\[.*?\])/)?.[1] ?? '[]',
+    ) as string[];
+    const prompt = (
+      conv.allText.match(/<user_prompt>([\s\S]*?)<\/user_prompt>/)?.[1] ?? ''
+    ).toLowerCase();
+    const intent = intents.find((i) => prompt.includes(i.split('_')[0] ?? i)) ?? 'other';
+    const reply: Json = { intent, outcome: 'resolved' };
+    if (conv.allText.includes('"intent_summary"'))
+      reply.intent_summary = 'The user asked about an order.';
+    return { kind: 'text', text: JSON.stringify(reply) };
   }
   const labels = conv.allText.match(/one of: ([\w, ]+)\./)?.[1];
   if (labels) {

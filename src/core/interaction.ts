@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { scheduleClassification } from './classify.js';
 import { RESPONSE_STATUSES } from './constants.js';
 import { aiContext } from './context.js';
 import { resolveIdentity, withSessionId, type CookieInput, type RequestLike } from './cookies.js';
@@ -53,6 +54,11 @@ export interface InteractionOptions {
   captureContent?: boolean | undefined;
   /** Overrides the global `toolBreakdown` setting for this interaction. */
   toolBreakdown?: boolean | undefined;
+  /**
+   * Classify this interaction when a classifier is configured. Default: on for user-triggered
+   * interactions, off for system-triggered ones (`aiTask`).
+   */
+  classify?: boolean | undefined;
   /** Extra message context merged into every event of this interaction. */
   context?: MessageContext | undefined;
   /**
@@ -292,6 +298,8 @@ export class Interaction {
   readonly captureContent: boolean;
   /** Whether `ai_response_received` carries `tool_breakdown`. */
   readonly toolBreakdown: boolean;
+  /** Whether a configured classifier labels this interaction. */
+  readonly classify: boolean;
   intent: string | undefined;
   outcome: string | undefined;
   traceId: string | undefined;
@@ -318,6 +326,11 @@ export class Interaction {
   #settled = false;
   #bound = false;
   #beforeEnd: Array<() => void> = [];
+  // Classifier input, kept in memory only while a classifier is configured; never sent.
+  #prompt: string | undefined;
+  #answer: string | undefined;
+  #messages: unknown;
+  #classified: Promise<void> | undefined;
 
   constructor(options: InteractionOptions = {}) {
     const ctx = state.contextStore.getStore() ?? {};
@@ -339,6 +352,8 @@ export class Interaction {
     this.parentInteractionId = nonEmpty(options.parentInteractionId);
     this.captureContent = options.captureContent ?? state.config.captureContent;
     this.toolBreakdown = options.toolBreakdown ?? state.config.toolBreakdown;
+    // No person typed a prompt in a system run.
+    this.classify = options.classify ?? this.trigger === 'user';
     this.#explicitAnalytics = options.analytics ?? ctx.analytics;
     this.#adapterAnalytics = options.adapterAnalytics;
     this.#context = withSessionId(options.context ?? ctx.context, identity.sessionId);
@@ -365,6 +380,32 @@ export class Interaction {
     if (!analytics || this.#adapterAnalytics) return;
     this.#adapterAnalytics = analytics;
     this.#flush();
+  }
+
+  /** Whether integrations should hand over prompt, history and answer text for the classifier. */
+  get wantsText(): boolean {
+    return this.classify && !this.ended && state.config.classifier !== null;
+  }
+
+  /** @internal The prompt, for the classifier (first one wins). */
+  notePrompt(text: unknown): void {
+    if (this.wantsText && typeof text === 'string' && this.#prompt === undefined)
+      this.#prompt = text;
+  }
+
+  /** @internal The latest request's messages (any provider shape), for the classifier. */
+  noteMessages(messages: unknown): void {
+    if (this.wantsText && messages !== undefined) this.#messages = messages;
+  }
+
+  /** @internal The answer text so far, for the classifier (the last one wins). */
+  noteAnswer(text: unknown): void {
+    if (this.wantsText && typeof text === 'string' && text !== '') this.#answer = text;
+  }
+
+  /** @internal Settles when this interaction's classification is done (or was never queued). */
+  async classified(): Promise<void> {
+    await this.#classified;
   }
 
   /** Sets the intent. After the prompt event was sent it lands on `ai_response_received` only. */
@@ -415,6 +456,7 @@ export class Interaction {
     const fromSpan = isSpanIntegration(call.integration);
     if (fromSpan && this.captureContent && !call.errorType)
       this.#spanResponseText = call.outputText;
+    if (!call.errorType) this.noteAnswer(call.outputText);
     const endedAt = call.endedAt ?? Date.now();
     const startedAt = Math.min(call.startedAt ?? endedAt, endedAt);
     let responseKey: string | undefined;
@@ -618,6 +660,26 @@ export class Interaction {
       ...this.#build(status, errorType, responseText ?? this.#spanResponseText),
     }));
     if (props) this.#send('ai_response_received', () => props);
+    // Classified after the answer is out, and only answers that succeeded.
+    if (props?.response_status === 'success' && this.classify && state.config.classifier)
+      safe(() => {
+        this.#classified = scheduleClassification(
+          this,
+          {
+            prompt: this.#prompt,
+            answer: responseText ?? this.#answer,
+            messages: this.#messages,
+            toolNames: this.#tools.flatMap((t) => (t.name ? [t.name] : [])),
+          },
+          (labels) =>
+            this.#send('ai_interaction_classified', () => ({
+              ...this.#base(),
+              trigger: this.trigger,
+              ...labels,
+            })),
+        );
+      });
+    this.#prompt = this.#answer = this.#messages = undefined;
     if (this.#pending.length) {
       debug(
         'no analytics client configured; dropping',
@@ -959,6 +1021,7 @@ interface UsageTotals {
 export function startInteraction(options: StartInteractionOptions = {}): Interaction {
   const { inputMethod, promptText, emitPrompt = true, ...rest } = options;
   const interaction = new Interaction(rest);
+  interaction.notePrompt(promptText);
   if (emitPrompt && interaction.trigger === 'user')
     interaction.emitPrompt({ inputMethod, promptText });
   return interaction;

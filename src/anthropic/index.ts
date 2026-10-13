@@ -36,7 +36,7 @@ interface Message {
   model?: string;
   stop_reason?: string | null;
   usage?: Usage | null;
-  content?: Array<{ type?: string; id?: string; name?: string; input?: unknown }>;
+  content?: Array<{ type?: string; id?: string; name?: string; input?: unknown; text?: string }>;
 }
 
 const INTEGRATION = 'anthropic' as const;
@@ -69,7 +69,7 @@ class MessagesObserver extends BaseStreamObserver {
       message?: Message;
       index?: number;
       content_block?: { type?: string; id?: string; name?: string; input?: unknown };
-      delta?: { stop_reason?: string | null; type?: string; partial_json?: string };
+      delta?: { stop_reason?: string | null; type?: string; partial_json?: string; text?: string };
       usage?: Usage | null;
     };
     switch (event.type) {
@@ -95,6 +95,7 @@ class MessagesObserver extends BaseStreamObserver {
         this.interaction.markFirstToken();
         if (event.delta?.type === 'input_json_delta')
           this.noteToolArgs(String(event.index), event.delta.partial_json);
+        if (event.delta?.type === 'text_delta') this.noteText(event.delta.text);
         break;
       case 'message_delta':
         if (event.usage) {
@@ -134,6 +135,9 @@ function recordMessage(
     finishReason: message.stop_reason ?? undefined,
     usageKnown: usage != null,
     startedAt,
+    outputText:
+      (message.content ?? []).map((b) => (b.type === 'text' ? (b.text ?? '') : '')).join('') ||
+      undefined,
   });
   const tools = (message.content ?? [])
     .filter((b) => b.type && TOOL_BLOCKS.has(b.type))

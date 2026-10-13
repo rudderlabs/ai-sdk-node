@@ -38,7 +38,7 @@ interface ChatToolCall {
 interface ChatChoice {
   index?: number;
   finish_reason?: string | null;
-  message?: { tool_calls?: ChatToolCall[] | null };
+  message?: { content?: string | null; tool_calls?: ChatToolCall[] | null };
   delta?: {
     content?: string | null;
     refusal?: string | null;
@@ -63,9 +63,11 @@ interface ResponsesItem {
   name?: string;
   arguments?: string;
   input?: string;
+  content?: Array<{ type?: string; text?: string }>;
 }
 interface ResponsesResponse {
   id?: string;
+  output_text?: string;
   model?: string;
   status?: string;
   usage?: ResponsesUsage | null;
@@ -143,6 +145,7 @@ function chatInterceptor(provider: string, analytics: AnalyticsClient | undefine
         if (choice.delta?.content || choice.delta?.refusal || choice.delta?.tool_calls?.length) {
           this.interaction.markFirstToken();
         }
+        if ((choice.index ?? 0) === 0) this.noteText(choice.delta?.content);
         // Tool indices are per choice: key by choice and tool index so n > 1 is not undercounted.
         for (const tc of choice.delta?.tool_calls ?? []) {
           const key = `${String(choice.index ?? 0)}:${String(tc.index)}`;
@@ -178,6 +181,7 @@ function chatInterceptor(provider: string, analytics: AnalyticsClient | undefine
         finishReason: choice?.finish_reason ?? undefined,
         usageKnown: usage != null,
         startedAt,
+        outputText: choice?.message?.content ?? undefined,
       });
       // every returned choice was generated: count the tool calls of all of them
       const tools = (response.choices ?? []).flatMap((c) =>
@@ -205,6 +209,16 @@ function chatInterceptor(provider: string, analytics: AnalyticsClient | undefine
     makeObserver: (interaction, ephemeral, model, injected) =>
       new ChatObserver(interaction, ephemeral, model, injected === true),
   });
+}
+
+/** Text of a Responses API output (`output_text` is only on SDK-parsed responses). */
+function responsesText(response: ResponsesResponse): string | undefined {
+  const parts = (response.output ?? []).flatMap((item) =>
+    item.type === 'message' && Array.isArray(item.content)
+      ? item.content.flatMap((c) => (c.type === 'output_text' && c.text ? [c.text] : []))
+      : [],
+  );
+  return parts.length ? parts.join('') : undefined;
 }
 
 function recordResponse(
@@ -239,6 +253,7 @@ function recordResponse(
     errorType: failed ? 'api_error' : response.status === 'cancelled' ? 'cancelled' : undefined,
     usageKnown: usageKnown && usage != null,
     startedAt,
+    outputText: response.output_text ?? responsesText(response),
   });
   // a repeated response (same ID) must not add its tool calls again
   if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
@@ -256,8 +271,10 @@ function responsesInterceptor(provider: string, analytics: AnalyticsClient | und
         type?: string;
         response?: ResponsesResponse;
         item?: ResponsesItem;
+        delta?: unknown;
       };
       if (event.type?.endsWith('.delta')) this.interaction.markFirstToken();
+      if (event.type === 'response.output_text.delta') this.noteText(event.delta);
       // tool items count as they arrive, so a stream that fails later still reports them
       if (event.item && isToolCall(event.item.type)) {
         const id = event.item.call_id ?? event.item.id;

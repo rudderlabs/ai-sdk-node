@@ -28,6 +28,7 @@ export const EVENT_NAMES = [
   'ai_response_received',
   'ai_llm_response_received',
   'ai_user_action',
+  'ai_interaction_classified',
 ];
 
 const ajv = new Ajv2020({ strict: false, allErrors: true });

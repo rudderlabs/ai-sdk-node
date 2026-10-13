@@ -375,6 +375,8 @@ configure({
 | `identityFromCookies` | `true`  | Read `anonymousId`, `context.sessionId` and a fallback `userId` from the RudderStack JavaScript SDK cookies of a `request` or `cookies` input. Per interaction: `aiInteraction({ identityFromCookies })`. |
 | `redact`              | `true`  | [Masking](#masking) of captured text: built-in patterns, plus your `(text) => string` hook when you pass one. `false` turns it off.                                                                       |
 | `eventRules`          | none    | [Declared tool events](#declared-tool-events): `{ tools: { toolName: 'event_name' \| { event, properties, when } } }`.                                                                                    |
+| `classifier`          | none    | [Intent classification](#intent-classification) with your own model client: `{ client, model, intents, outcomes?, intentSummary?, timeoutMs? }`.                                                          |
+| `classify`            | none    | Your own classifier instead: `(turn) => ({ intent, outcome, intentSummary? })`.                                                                                                                           |
 
 `configure` changes only the keys you pass.
 
@@ -621,6 +623,58 @@ What each integration gives a rule (`tool_status` and `tool_duration_ms` follow 
 | Claude Agent SDK (`trackedQuery`)    | `tool_use.input`                                                | the `tool_result` block's `content`                                    | the `tool_result` message       |
 | Tracing `productEvents` (tool spans) | `gen_ai.tool.call.arguments`, `input.value`, `ai.toolCall.args` | `gen_ai.tool.call.result`, `output.value`, `ai.toolCall.result`        | the tool span ends              |
 | Manual                               | `recordToolCall(1, [{ id, name, args }])`                       | `recordToolResult(id, { error, result })`                              | the result, else the end        |
+
+### Intent classification
+
+Opt-in. After each answer, your own model client labels the interaction with one of your intents and an outcome, sent as one `ai_interaction_classified` event. Nothing waits for it: the answer and its events go out first.
+
+```ts
+import Anthropic from '@anthropic-ai/sdk';
+
+configure({
+  analytics,
+  classifier: {
+    client: new Anthropic(), // or an OpenAI client: your key, your provider; wrapped clients are fine
+    model: 'claude-haiku-4-5',
+    intents: ['refund_request', 'order_status', 'bug_report'], // required
+    outcomes: ['resolved', 'partial', 'unresolved', 'unclear'], // optional, this default
+    intentSummary: false, // optional: also send a one-sentence, masked intent_summary
+    timeoutMs: 5000, // optional
+  },
+});
+
+// Or bring your own classifier:
+configure({
+  analytics,
+  classify: async (turn) => ({ intent: 'refund_request', outcome: 'resolved' }),
+});
+```
+
+```json
+{
+  "event": "ai_interaction_classified",
+  "userId": "user_42",
+  "properties": {
+    "conversation_id": "8f1c2d3e-4b5a-4c6d-8e7f-9a0b1c2d3e4f",
+    "interaction_id": "3b9e5d0a-7c2f-4e18-9a6b-2c4d6e8f0a1b",
+    "trigger": "user",
+    "intent": "refund_request",
+    "outcome": "resolved",
+    "classifier": "model",
+    "classifier_model": "claude-haiku-4-5-20251001",
+    "classifier_duration_ms": 640,
+    "classifier_cost_usd": 0.00041
+  }
+}
+```
+
+- **Labels.** `intent` is one of your `intents`, or `other`; `outcome` is one of `outcomes`, or `unclear` for anything else. They use the same names as the app-set `intent` and `outcome` on the prompt and answer events, so queries can coalesce them (the app-set value wins). `classifier` is `model` or `custom` (your `classify`); `classifier_model` and `classifier_duration_ms` track the classifier itself.
+- **Which interactions.** One classification per interaction that succeeded; errors and cancelled answers are skipped. Off inside `aiTask` (no person typed a prompt): turn it on per task with `aiTask(name, { classify: true }, fn)`; turn it off for one interaction with `aiInteraction({ classify: false })`. Every eligible interaction is classified (no sampling); use `classify` to decide yourself.
+- **Input.** The prompt, the final answer, the names of the tools called (never their arguments or results), and the most recent earlier messages of the request, within a fixed 12,000-character budget that keeps the start and end of long text. The turn is fenced as untrusted data in the classifier prompt, which asks for JSON only, from closed lists, and never to copy names, IDs or values. `classify(turn)` gets the same `turn` (`prompt`, `answer`, `toolNames`, `history`, `intents`, `outcomes`, IDs).
+- **Cost.** `classifier_cost_usd` is sent only when the classifier's model is priced (see [Cost](#cost)). It is never added to the interaction's `total_cost_usd`, and the classifier's own call is never tracked: no AI events, no tokens or calls in any interaction, invisible to wrappers and to tracing `productEvents`.
+- **Failures.** A timeout, an unparseable reply or a throwing `classify` sends no event (`RUDDERSTACK_AI_DEBUG=1` logs why); `ai_response_received` is the denominator. At most 4 classifications run at once, with a small queue; beyond that, work is dropped rather than queued without bound.
+- **Flushing.** `await flush()` (or `shutdown()`) waits for pending classifications, within the classifier timeout, then flushes the RudderStack client. `aiTask` and the tracing processor's `forceFlush()` wait for them too.
+- **Privacy.** By default only closed-list values leave, so the event cannot carry text from the turn. `intent_summary` is the one free-text field: opt-in, one sentence of at most 25 words, capped at 280 characters, [masked](#masking), and withheld when it still matches a sensitive pattern; treat it as personal data, like `prompt_text`. Raw turns go only to your own provider, through your own client.
 
 `ai_user_action`: what the user did with the answer.
 

@@ -20,9 +20,11 @@ import {
   aiTask,
   clearPrices,
   configure,
+  flush,
   registerPrice,
   trackAction,
   type ActionType,
+  type ClassifyFn,
   type EventRules,
   type Interaction,
   type ModelPrice,
@@ -45,6 +47,8 @@ interface Scenario {
     identity_from_cookies?: boolean;
     redact?: boolean;
     event_rules?: { tools: Record<string, string | FixtureToolRule> };
+    classifier?: { intents?: string[]; outcomes?: string[]; intent_summary?: boolean };
+    classify?: { intent?: string; outcome?: string; intent_summary?: string } | 'throw';
   };
   replies: Partial<Record<ScriptRoute, ScriptedReply[]>>;
   steps: Json[];
@@ -86,6 +90,17 @@ function eventRules(rules: Scenario['config']['event_rules']): EventRules | null
     },
   );
   return { tools: Object.fromEntries(tools) };
+}
+
+/** The fixture's deterministic classify(): a fixed result, or a failure. */
+function classifyFn(spec: Scenario['config']['classify']): ClassifyFn | null {
+  if (!spec) return null;
+  if (spec === 'throw') return boom;
+  return () => ({
+    intent: spec.intent,
+    outcome: spec.outcome,
+    intentSummary: spec.intent_summary,
+  });
 }
 
 const FIXTURE_URL = new URL('../spec/fixtures/conformance-v0.2.json', import.meta.url);
@@ -191,6 +206,7 @@ async function runStep(step: Json, state: RunState): Promise<void> {
         });
       if (step.expect_error) await swallow(run);
       else await run();
+      await flush(); // classifications land before the next step
       return;
     }
     case 'task': {
@@ -207,6 +223,7 @@ async function runStep(step: Json, state: RunState): Promise<void> {
         });
       if (step.expect_error) await swallow(run);
       else await run();
+      await flush();
       return;
     }
     case 'context':
@@ -325,7 +342,12 @@ function normalise(events: Json[]): Json[] {
       props.parent_interaction_id = symbol(props.parent_interaction_id, 'int');
     props.conversation_id = symbol(props.conversation_id, 'conv');
     const measured = (v: unknown) => (typeof v === 'number' && v >= 0 ? '<number>' : v);
-    for (const k of ['latency_ms', 'time_to_first_token_ms', 'tool_duration_ms']) {
+    for (const k of [
+      'latency_ms',
+      'time_to_first_token_ms',
+      'tool_duration_ms',
+      'classifier_duration_ms',
+    ]) {
       if (k in props) props[k] = measured(props[k]);
     }
     if (Array.isArray(props.tool_breakdown)) {
@@ -375,6 +397,14 @@ describe('cross-SDK conformance fixture', () => {
       identityFromCookies: scenario.config.identity_from_cookies ?? true,
       redact: scenario.config.redact ?? true,
       eventRules: eventRules(scenario.config.event_rules),
+      classifier: scenario.config.classifier
+        ? {
+            intents: scenario.config.classifier.intents,
+            outcomes: scenario.config.classifier.outcomes,
+            intentSummary: scenario.config.classifier.intent_summary,
+          }
+        : null,
+      classify: classifyFn(scenario.config.classify),
     });
     llm.reset();
     for (const [route, replies] of Object.entries(scenario.replies))

@@ -1,3 +1,4 @@
+import { pendingClassifications } from './classify.js';
 import { debug } from './debug.js';
 import {
   aiInteraction,
@@ -83,8 +84,12 @@ export async function aiTask<T>(
       ),
     );
   } finally {
-    // Resolved at the end, so a client an adapter supplied during the task is flushed too.
-    if (flush) await flushClient(task?.analytics);
+    if (flush) {
+      // An opted-in classification goes out with the flush (bounded by its timeout).
+      await task?.classified();
+      // Resolved at the end, so a client an adapter supplied during the task is flushed too.
+      await flushClient(task?.analytics);
+    }
   }
 }
 
@@ -94,4 +99,19 @@ async function flushClient(client: Interaction['analytics'] | undefined): Promis
   } catch (err) {
     debug('analytics flush failed (ignored)', err);
   }
+}
+
+/**
+ * Waits for pending intent classifications (at most `timeoutMs`, default the classifier timeout
+ * plus a second), then flushes the configured RudderStack client. Call it before a script,
+ * worker or serverless handler exits.
+ */
+export async function flush({ timeoutMs }: { timeoutMs?: number } = {}): Promise<void> {
+  await pendingClassifications(timeoutMs);
+  await flushClient(state.config.analytics);
+}
+
+/** Like {@link flush}, for process shutdown. The RudderStack client itself is yours to close. */
+export async function shutdown(options: { timeoutMs?: number } = {}): Promise<void> {
+  await flush(options);
 }

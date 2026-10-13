@@ -30,7 +30,14 @@ export {
 } from './core/interaction.js';
 export type { RedactFn } from './core/redact.js';
 export type { EventRules, ToolEventRule } from './core/tool-rules.js';
-export { aiTask, type TaskOptions } from './core/task.js';
+export { aiTask, flush, shutdown, type TaskOptions } from './core/task.js';
+export type {
+  ClassifierOptions,
+  ClassifyFn,
+  ClassifyResult,
+  ClassifyTurn,
+  TurnMessage,
+} from './core/classify.js';
 export {
   clearPrices,
   estimateCost,
