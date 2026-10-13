@@ -205,7 +205,7 @@ describe('declared tool events per integration', () => {
       tool_status: 'success',
       order_id: '12345',
     });
-    expect(seen).toEqual([{ args: { orderId: '12345' }, result: JSON.stringify(RESULT) }]);
+    expect(seen).toEqual([{ args: { orderId: '12345' }, result: RESULT }]);
   });
 
   const lookupOrder = tool({
@@ -300,10 +300,8 @@ describe('declared tool events per integration', () => {
       order_id: '12345',
       saw_result: true,
     });
-    // the tool_result block's content, as the SDK passes it on
-    expect(seen).toEqual([
-      { args: { orderId: '12345' }, result: [{ type: 'text', text: JSON.stringify(RESULT) }] },
-    ]);
+    // a single text block is parsed, as for the Anthropic wrapper and OpenAI
+    expect(seen).toEqual([{ args: { orderId: '12345' }, result: RESULT }]);
   });
 
   it.each([
@@ -316,11 +314,7 @@ describe('declared tool events per integration', () => {
     const { analytics, seen } = track();
     const provider = new BasicTracerProvider({
       spanProcessors: [
-        createVercelAISDKSpanProcessor({
-          analytics: { track() {} },
-          processor: 'simple',
-          productEvents: true,
-        }),
+        createVercelAISDKSpanProcessor({ analytics, processor: 'simple', productEvents: true }),
       ],
     });
     await aiInteraction({ userId: 'u1' }, () =>
