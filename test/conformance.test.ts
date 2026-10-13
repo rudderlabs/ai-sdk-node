@@ -15,6 +15,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   aiContext,
   aiInteraction,
+  aiTask,
   clearPrices,
   configure,
   registerPrice,
@@ -144,6 +145,22 @@ async function runStep(step: Json, state: RunState): Promise<void> {
       else await run();
       return;
     }
+    case 'task': {
+      const run = () =>
+        aiTask(step.task_name as string, camelKeys(step.options as Json), async (interaction) => {
+          const outer = state.current;
+          state.current = interaction;
+          state.last = interaction;
+          try {
+            await runSteps(step.steps as Json[], state);
+          } finally {
+            state.current = outer;
+          }
+        });
+      if (step.expect_error) await swallow(run);
+      else await run();
+      return;
+    }
     case 'context':
       await aiContext(camelKeys(step.values as Json), () => runSteps(step.steps as Json[], state));
       return;
@@ -156,7 +173,10 @@ async function runStep(step: Json, state: RunState): Promise<void> {
       state.current!.setOutcome(step.value as string);
       return;
     case 'end':
-      state.current!.end({ responseText: step.response_text as string });
+      state.current!.end({
+        responseText: step.response_text as string,
+        extraProperties: step.extra_properties as Json,
+      });
       return;
     case 'track_action': {
       const options = camelKeys(step.options as Json);
@@ -230,6 +250,8 @@ function normalise(events: Json[]): Json[] {
     if (e.anonymousId) out.anonymousId = e.anonymousId;
     const props = { ...(e.properties as Json) };
     props.interaction_id = symbol(props.interaction_id, 'int');
+    if ('parent_interaction_id' in props)
+      props.parent_interaction_id = symbol(props.parent_interaction_id, 'int');
     props.conversation_id = symbol(props.conversation_id, 'conv');
     for (const k of ['latency_ms', 'time_to_first_token_ms']) {
       if (k in props)

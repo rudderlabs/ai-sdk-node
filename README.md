@@ -257,12 +257,41 @@ await aiInteraction(
 - **Identity.** Every event needs `userId` or `anonymousId`. Pass both when you have them: forward the `anonymousId` your browser SDK generated (`rudderanalytics.getAnonymousId()`, e.g. in a request header) so AI events join the same user journey. The SDK never invents an `anonymousId` when `userId` is set; only runs with neither use `anonymousId: 'ai_system'`.
 - **`intent` and `outcome`** are set by your app. An intent passed to `aiInteraction`, or set with `setIntent()` before the first model call, goes on both events (the prompt event is sent at the first call); one set later goes on `ai_response_received` only, like `outcome` and `trace_id`.
 - **Status: the last call decides.** If the interaction's final model call failed, `ai_response_received` has `response_status: error` (or `timeout` / `cancelled`) and that call's `error_type`, even after earlier successful calls and even when your code caught the error. A failed call followed by a successful retry is a success. `primary_model` and `primary_provider` name the last successful call; when no call succeeded, they name the last attempted one. An error thrown out of `aiInteraction` always fails the answer.
-- **`aiContext(values, fn)`** sets request-wide defaults (`userId`, `anonymousId`, `conversationId`, `feature`, `analytics`, `context`); nested contexts inherit.
+- **`aiContext(values, fn)`** sets request-wide defaults (`userId`, `anonymousId`, `conversationId`, `feature`, `accountId`, `onBehalfOf`, `analytics`, `context`); nested contexts inherit.
 - **Streaming.** Returning a `Response` with a body, or calling `interaction.bind(stream)` (async iterable, `ReadableStream` or `Response`), keeps the interaction open until the stream ends. A client that disconnects produces `response_status: cancelled`. A provider stream your code stops reading before it completes (`break`, an abort, or one still open when the interaction ends) is recorded as a cancelled call: its tokens are kept, it is unpriced, and if it was the last call the answer is `cancelled`.
 - **Calls outside an interaction** emit their own `ai_response_received` (`trigger: system` unless the context has an identity).
 - **Manual control.** `startInteraction(options)`, `interaction.run(fn)`, `interaction.end()`; `interaction.recordCall(...)` reports a call from a framework without an integration.
 - **Failure isolation.** Tracking never throws into your code: provider errors are recorded and rethrown unchanged, and a failing RudderStack client is ignored. Set `RUDDERSTACK_AI_DEBUG=1` to log what tracking dropped.
 - **No double counting.** A response ID seen twice from the same provider in an interaction is counted once. Use one integration per call path anyway (for example not a LangChain handler on top of a wrapped OpenAI client).
+
+## Background agents
+
+For LLM work with no user in front of it (a schedule, a webhook, a Slack mention, a queue message or another agent), use `aiTask` instead of `aiInteraction`:
+
+```ts
+import { aiContext, aiTask } from '@rudderstack/ai';
+
+// Set once per job, so every task and event in it carries them.
+await aiContext({ accountId: job.workspaceId, onBehalfOf: job.createdBy }, () =>
+  aiTask('alert-triage', { triggerSource: 'schedule' }, async (task) => {
+    const verdict = await anthropic.messages.create({ model, max_tokens: 500, messages });
+    // A sub-agent: chained to alert-triage automatically.
+    await aiTask('draft-status-update', {}, () => draftUpdate(verdict));
+  }),
+);
+```
+
+`aiTask(taskName, options, fn)` runs `fn` as one interaction with `trigger: system` and no `ai_user_prompt_created`, returns `fn`'s result, and rethrows its errors unchanged (the answer is marked failed, as with `aiInteraction`). Options are the `aiInteraction` options except `trigger`, plus `flush`.
+
+- **Actor vs beneficiary.** The task is the actor: its events have no `userId` (`anonymousId: 'ai_system'`), and it never inherits the `userId` or `anonymousId` of an enclosing interaction or context, so machine runs never count as a person's activity. Put the customer in `accountId` (`account_id`) and the human who asked for or owns the work in `onBehalfOf` (`on_behalf_of`). Pass `userId` explicitly only if a person really is the actor.
+- **Chaining.** Inside another interaction or task, `parent_interaction_id` defaults to the current interaction's ID, `conversation_id` to its conversation, and `trigger_source` to `agent`. Pass `parentInteractionId` to link a run started elsewhere (for example an ID carried in a queue message; `trigger_source` then also defaults to `agent`), or `parentInteractionId: null` to start an unrelated run. Outside any interaction there is no parent and `conversation_id` is minted unless you pass one.
+- **Flush.** When the task ends (success or error), `aiTask` calls and awaits the RudderStack client's `flush()`, so a cron script, queue worker or Lambda can exit right away. Pass `flush: false` to skip it. A failing flush is logged with `RUDDERSTACK_AI_DEBUG=1`, never thrown.
+- **The fields work everywhere.** `aiInteraction` and `startInteraction` accept `accountId`, `onBehalfOf`, `triggerSource`, `taskName` and `parentInteractionId` too (no chaining or defaults there); `trackAction` accepts `accountId` and `onBehalfOf`, for example for a human's late feedback on a background run (the human is then the `userId`).
+- **No group call.** `account_id` is an event property only; the SDK does not set a group ID in the event context. Call `analytics.group()` yourself if a destination needs the account as a group.
+
+- **Tracing.** Spans started inside a task carry its `rudderstack.interaction_id`, and with `productEvents` their calls count toward the task's `ai_response_received`. The background fields are not span attributes: join spans to the task's events on `interaction_id`.
+
+See [`examples/background-agent`](examples/background-agent).
 
 ## Configuration
 
@@ -288,7 +317,7 @@ configure({
 
 **Which client is used:** `aiInteraction({ analytics })` or `aiContext({ analytics })`, then the client passed to the integration (`wrapOpenAI(client, { analytics })`, `rudderstackMiddleware({ analytics })`, `new RudderStackCallbackHandler({ analytics })`, `trackedQuery(params, { analytics })`), then `configure({ analytics })`.
 
-**Serverless and scripts:** call `await analytics.flush()` before the process or handler exits.
+**Serverless and scripts:** call `await analytics.flush()` before the process or handler exits (`aiTask` does it for you).
 
 ## Cost
 
@@ -308,7 +337,7 @@ Prompt, answer and feedback text is personal data, so it is off by default. With
 
 ## Events
 
-All events carry `conversation_id`, `interaction_id` and, when set, `feature`; the spec version travels in `context.wrapperLibrary.specVersion` (see below). Generated `interaction_id` values, and `conversation_id` values minted when you pass none, are UUID v4; IDs you pass are sent unchanged. See the [schema](spec/ai-events-v0.2.schema.json) for every field.
+All events carry `conversation_id`, `interaction_id` and, when set, `feature`, `account_id`, `on_behalf_of`, `trigger_source`, `task_name` and `parent_interaction_id` (`ai_user_action`: `account_id` and `on_behalf_of`; see [Background agents](#background-agents)); the spec version travels in `context.wrapperLibrary.specVersion` (see below). Generated `interaction_id` values, and `conversation_id` values minted when you pass none, are UUID v4; IDs you pass are sent unchanged. See the [schema](spec/ai-events-v0.2.schema.json) for every field.
 
 `ai_user_prompt_created`: the user asked something.
 
@@ -382,6 +411,25 @@ All events carry `conversation_id`, `interaction_id` and, when set, `feature`; t
 
 `response_status` is `success`, `error`, `timeout` or `cancelled`; on failure `error_type` is one of `rate_limit`, `timeout`, `cancelled`, `auth_error`, `invalid_request`, `connection_error`, `api_error` (or the Claude Agent SDK's own, such as `max_turns`). Every HTTP 429 is `rate_limit`, including OpenAI `insufficient_quota` (exhausted credits). HTTP 408 and 504 are `timeout`. `tool_call_count` counts every tool the model invoked, including provider-hosted ones (Anthropic `server_tool_use` and `mcp_tool_use`, OpenAI Responses `web_search_call`, `file_search_call`, `code_interpreter_call`, `mcp_call` and other `*_call` items).
 
+A background task's `ai_response_received` (from `aiTask`) adds:
+
+```json
+{
+  "event": "ai_response_received",
+  "anonymousId": "ai_system",
+  "properties": {
+    "trigger": "system",
+    "account_id": "workspace_acme",
+    "on_behalf_of": "user_42",
+    "trigger_source": "agent",
+    "task_name": "draft-status-update",
+    "parent_interaction_id": "3b9e5d0a-7c2f-4e18-9a6b-2c4d6e8f0a1b"
+  }
+}
+```
+
+`trigger_source` is free text; documented values are `schedule`, `webhook`, `slack`, `queue`, `agent`, `api` and `user`. These names are owned by the SDK: extra properties with them are ignored.
+
 `ai_user_action`: what the user did with the answer.
 
 ```json
@@ -401,7 +449,7 @@ All events carry `conversation_id`, `interaction_id` and, when set, `feature`; t
 
 ## `context.wrapperLibrary`
 
-**Deviation from the original v0.2 draft:** `spec_version` is no longer an event property. It is sent as `context.wrapperLibrary.specVersion`, and `usage_breakdown` entries gain `total_tokens`. [`spec/ai-events-v0.2.schema.json`](spec/ai-events-v0.2.schema.json) (shared byte for byte with the Python SDK) reflects both.
+**Deviation from the original v0.2 draft:** `spec_version` is no longer an event property. It is sent as `context.wrapperLibrary.specVersion`, `usage_breakdown` entries gain `total_tokens`, and events can carry the optional [background-agent](#background-agents) properties. [`spec/ai-events-v0.2.schema.json`](spec/ai-events-v0.2.schema.json) (shared byte for byte with the Python SDK) reflects all three.
 
 Every event carries `context.wrapperLibrary` next to the `context.library` set by the RudderStack SDK, so RudderStack can see which integration produced it:
 
