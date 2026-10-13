@@ -1,12 +1,13 @@
 import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
 import OpenAI from 'openai';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { aiInteraction, startInteraction } from '../src/index.ts';
+import { aiInteraction, errorTypeForError, startInteraction } from '../src/index.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
 import { checkedClient, setup } from './helpers.ts';
 
 const PRICES = {
   'gpt-4o-mini': { inputPerMtok: 0.15, outputPerMtok: 0.6, cachedInputPerMtok: 0.075 },
+  'gpt-4o-mini-cache': { inputPerMtok: 0.15, outputPerMtok: 0.6, cachedInputPerMtok: 0.075 },
   'gpt-4.1': { inputPerMtok: 2, outputPerMtok: 8, cachedInputPerMtok: 0.5 },
 };
 
@@ -51,7 +52,7 @@ describe('chat.completions.create', () => {
     const cached = usage.prompt_tokens_details!.cached_tokens!;
     expect(cached).toBeGreaterThan(0);
     expect(p).toMatchObject({
-      primary_model: 'gpt-4o-mini-cache-mock-2026',
+      primary_model: 'gpt-4o-mini-cache-2026-01-01',
       primary_provider: 'openai',
       total_input_tokens: usage.prompt_tokens,
       total_output_tokens: usage.completion_tokens,
@@ -67,9 +68,9 @@ describe('chat.completions.create', () => {
     expect(p.total_cost_usd).toBeCloseTo(expected, 10);
   });
 
-  it('injects include_usage when streaming, hides the usage chunk and leaves caller params intact', async () => {
+  it('injects include_usage with streamUsage: true, hides the usage chunk and leaves caller params intact', async () => {
     const analytics = setup();
-    const openai = client();
+    const openai = client({ streamUsage: true });
     const params = { model: 'gpt-4o-mini', messages: ask('hello'), stream: true as const };
     let text = '';
     const chunks: OpenAI.ChatCompletionChunk[] = [];
@@ -89,6 +90,49 @@ describe('chat.completions.create', () => {
     expect(p.total_output_tokens).toBeGreaterThan(0);
     expect(p.finish_reason).toBe('stop');
     expect(p.time_to_first_token_ms).toBeGreaterThanOrEqual(0);
+  });
+
+  it('injects include_usage by default only for api.openai.com', async () => {
+    setup();
+    // The official host, served by the mock.
+    const official = wrapOpenAI(
+      new OpenAI({
+        apiKey: 'test',
+        baseURL: 'https://api.openai.com/v1',
+        maxRetries: 0,
+        fetch: (url, init) =>
+          fetch(String(url).replace('https://api.openai.com/v1', llm.openaiBaseUrl), init),
+      }),
+    );
+    const drain = async (o: ReturnType<typeof client>) => {
+      const stream = await o.chat.completions.create({
+        model: 'gpt-4o-mini',
+        messages: ask('hello'),
+        stream: true,
+      });
+      for await (const _ of stream);
+      return lastBody().stream_options;
+    };
+    expect(await drain(official)).toEqual({ include_usage: true });
+    // Any other endpoint may reject stream_options: left untouched unless asked for.
+    expect(await drain(client())).toBeUndefined();
+    expect(await drain(client({ streamUsage: true }))).toEqual({ include_usage: true });
+  });
+
+  it('never injects with streamUsage: false; usage stays unknown and unpriced', async () => {
+    const analytics = setup({ prices: PRICES });
+    const openai = client({ streamUsage: false });
+    await aiInteraction({ userId: 'u' }, async () => {
+      const stream = await openai.chat.completions.create({
+        model: 'gpt-4o-mini',
+        messages: ask('hello'),
+        stream: true,
+      });
+      for await (const _ of stream);
+    });
+    expect(lastBody()).not.toHaveProperty('stream_options');
+    expect(analytics.response()).toMatchObject({ llm_call_count: 1, response_status: 'success' });
+    expect(analytics.response()).not.toHaveProperty('total_cost_usd');
   });
 
   it('passes the usage chunk through when the caller asked for it', async () => {
@@ -152,14 +196,38 @@ describe('chat.completions.create', () => {
     expect(analytics.response().total_cost_usd).toBeUndefined();
   });
 
-  it('counts a stream still open when the interaction ends as cancelled, and closes it', async () => {
+  it('keeps the answer open for a stream the handler returns, and never closes it', async () => {
+    const analytics = setup();
+    const openai = client({ streamUsage: true });
+    const stream = await aiInteraction({ userId: 'u' }, () =>
+      openai.chat.completions.create({ model: 'gpt-4o-mini', messages: ask('hi'), stream: true }),
+    );
+    expect(analytics.named('ai_response_received')).toEqual([]);
+    expect(stream.controller.signal.aborted).toBe(false);
+    let chunks = 0;
+    for await (const _ of stream) chunks++;
+    expect(chunks).toBeGreaterThan(0);
+    expect(analytics.response()).toMatchObject({ llm_call_count: 1, response_status: 'success' });
+    expect(analytics.response().total_input_tokens).toBeGreaterThan(0);
+  });
+
+  it('counts a stream still open when the answer ends otherwise as cancelled, without closing it', async () => {
     const analytics = setup();
     const openai = client();
-    const stream = await aiInteraction({ userId: 'u' }, () =>
-      openai.chat.completions.create({ model: 'gpt-hang', messages: ask('hi'), stream: true }),
-    );
+    let stream!: Awaited<ReturnType<typeof openai.chat.completions.create>> & {
+      controller: AbortController;
+    };
+    await aiInteraction({ userId: 'u' }, async () => {
+      stream = await openai.chat.completions.create({
+        model: 'gpt-hang',
+        messages: ask('hi'),
+        stream: true,
+      });
+      return 'done';
+    });
     expect(analytics.response()).toMatchObject({ llm_call_count: 1, response_status: 'cancelled' });
-    expect(stream.controller.signal.aborted).toBe(true);
+    expect(stream.controller.signal.aborted).toBe(false);
+    stream.controller.abort();
   });
 
   it('records a rate limit and rethrows the original error', async () => {
@@ -244,7 +312,7 @@ describe('helpers built on create()', () => {
 
   it('tracks chat.completions.stream()', async () => {
     const analytics = setup();
-    const openai = client();
+    const openai = client({ streamUsage: true });
     const completion = await aiInteraction({ userId: 'u' }, async () => {
       const runner = openai.chat.completions.stream({ model: 'gpt-4o-mini', messages: ask('hi') });
       return runner.finalChatCompletion();
@@ -314,7 +382,7 @@ describe('responses.create', () => {
     );
     const p = analytics.response();
     expect(p).toMatchObject({
-      primary_model: 'gpt-4.1-mock-2026',
+      primary_model: 'gpt-4.1-2026-01-01',
       tool_call_count: 1,
       finish_reason: 'stop',
     });
@@ -422,7 +490,7 @@ describe('parity rules', () => {
   });
 
   it('counts tool calls across every choice (n > 1), streamed or not', async () => {
-    const analytics = setup();
+    const analytics = setup({ toolBreakdown: true });
     const call = (id: string) => ({
       id,
       type: 'function',
@@ -486,6 +554,10 @@ describe('parity rules', () => {
       for await (const _ of stream);
     });
     expect(analytics.response().tool_call_count).toBe(5);
+    // names only: chat completions carry no tool outcome or timing
+    expect(analytics.response().tool_breakdown).toEqual([
+      { tool_name: 'lookup_order', call_count: 5 },
+    ]);
   });
 
   it('does not report a background (queued) response as a finished answer', async () => {
@@ -665,7 +737,7 @@ describe('parity rules', () => {
   });
 
   it('counts built-in Responses API tool calls', async () => {
-    const analytics = setup();
+    const analytics = setup({ toolBreakdown: true });
     const output = [
       {
         type: 'web_search_call',
@@ -713,6 +785,13 @@ describe('parity rules', () => {
       client().responses.create({ model: 'gpt-4.1-mini', input: 'hi' }),
     );
     expect(analytics.response().tool_call_count).toBe(4);
+    // built-in tools are named after their item type
+    expect(analytics.response().tool_breakdown).toEqual([
+      { tool_name: 'file_search', call_count: 1 },
+      { tool_name: 'lookup', call_count: 1 },
+      { tool_name: 'lookup_order', call_count: 1 },
+      { tool_name: 'web_search', call_count: 1 },
+    ]);
   });
 });
 
@@ -759,5 +838,122 @@ describe('setup', () => {
     expect(analytics.named('ai_response_received')).toHaveLength(0);
     interaction.end();
     expect(analytics.response().llm_call_count).toBe(1);
+  });
+
+  it('tracks clients made with withOptions()', async () => {
+    const analytics = setup();
+    const openai = client().withOptions({ timeout: 5000 });
+    await aiInteraction({ userId: 'u' }, () =>
+      openai.chat.completions.create({ model: 'gpt-4o-mini', messages: ask('hi') }),
+    );
+    expect(analytics.response().llm_call_count).toBe(1);
+  });
+
+  it('tracks beta.responses.create', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, () =>
+      client().beta.responses.create({ model: 'gpt-4.1-mini', input: 'hi' } as never),
+    );
+    expect(analytics.response()).toMatchObject({ llm_call_count: 1, response_status: 'success' });
+  });
+
+  it('maps a quota error without an HTTP status (a streamed error event) to rate_limit', async () => {
+    const analytics = setup();
+    llm.script('openai.responses', {
+      sse: [
+        {
+          event: 'response.created',
+          data: {
+            type: 'response.created',
+            response: { id: 'resp_q', status: 'in_progress', model: 'gpt-4.1-mini' },
+          },
+        },
+        {
+          event: 'error',
+          // Older openai versions read the code from `error`, newer ones from the event itself.
+          data: {
+            type: 'error',
+            code: 'insufficient_quota',
+            message: 'quota',
+            error: { code: 'insufficient_quota', message: 'quota' },
+          },
+        },
+      ],
+    });
+    await aiInteraction({ userId: 'u' }, async () => {
+      try {
+        const stream = await client().responses.create({
+          model: 'gpt-4.1-mini',
+          input: 'hi',
+          stream: true,
+        });
+        for await (const _ of stream);
+      } catch {
+        // the app handles it
+      }
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'rate_limit',
+    });
+  });
+
+  it('maps a failed response with a rate-limit code to rate_limit', async () => {
+    const analytics = setup();
+    llm.script('openai.responses', {
+      json: {
+        id: 'resp_rl',
+        object: 'response',
+        created_at: 1,
+        model: 'gpt-4.1-mini',
+        status: 'failed',
+        error: { code: 'rate_limit_exceeded', message: 'slow down' },
+        output: [],
+        usage: null,
+      },
+    });
+    await aiInteraction({ userId: 'u' }, () =>
+      client().responses.create({ model: 'gpt-4.1-mini', input: 'hi' }),
+    );
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'rate_limit',
+    });
+  });
+
+  it('keeps parallel interactions over one client apart', async () => {
+    const analytics = setup();
+    const openai = client();
+    await Promise.all(
+      [1, 2, 3, 4].map((n) =>
+        aiInteraction({ userId: `u${n}`, conversationId: `c${n}` }, async () => {
+          for (let i = 0; i < n; i++)
+            await openai.chat.completions.create({ model: 'gpt-4o-mini', messages: ask(`q${i}`) });
+        }),
+      ),
+    );
+    const answers = analytics.named('ai_response_received');
+    expect(answers).toHaveLength(4);
+    for (const a of answers) {
+      const n = Number(a.userId!.slice(1));
+      expect(a.properties).toMatchObject({ conversation_id: `c${n}`, llm_call_count: n });
+    }
+  });
+});
+
+describe('errorTypeForError', () => {
+  it('maps quota codes without a status, and follows a wrapper error to its cause', () => {
+    expect(errorTypeForError({ code: 'insufficient_quota' })).toBe('rate_limit');
+    expect(errorTypeForError({ error: { code: 'rate_limit_exceeded' } })).toBe('rate_limit');
+    expect(errorTypeForError({ body: { error: { code: 'insufficient_quota' } } })).toBe(
+      'rate_limit',
+    );
+    // LangChain's ContextOverflowError wraps the provider's 400.
+    const overflow = Object.assign(new Error('prompt is too long'), {
+      name: 'ContextOverflowError',
+      cause: { status: 400 },
+    });
+    expect(errorTypeForError(overflow)).toBe('invalid_request');
+    expect(errorTypeForError({ cause: { name: 'Something' } })).toBe('api_error');
   });
 });

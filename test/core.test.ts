@@ -1,7 +1,9 @@
+/* eslint-disable @typescript-eslint/no-deprecated -- the 0.2.0 APIs keep working until 1.0 */
 import { describe, expect, it } from 'vitest';
 import {
   aiContext,
   aiInteraction,
+  aiTask,
   clearPrices,
   configure,
   currentContext,
@@ -385,11 +387,20 @@ describe('interaction totals', () => {
     }
   });
 
-  it('rejects an invalid status without throwing and drops the event', () => {
+  it('derives the status from the calls when end() gets an invalid one, with one warning', async () => {
     const analytics = setup();
-    const i = startInteraction({ userId: 'u', emitPrompt: false });
-    expect(i.end({ status: 'weird' as never })).toBeUndefined();
-    expect(analytics.events).toEqual([]);
+    const warnings = await captureWarnings(() => {
+      for (const status of ['weird', 'failed']) {
+        const i = startInteraction({ userId: 'u', emitPrompt: false });
+        i.recordCall({ model: 'm', inputTokens: 1, outputTokens: 1 });
+        expect(i.end({ status: status as never, errorType: 'api_error' })).toMatchObject({
+          response_status: 'success',
+        });
+      }
+    });
+    expect(analytics.named('ai_response_received')).toHaveLength(2);
+    expect(analytics.named('ai_response_received')[0]!.properties).not.toHaveProperty('error_type');
+    expect(warnings.filter((w) => w.includes('invalid status'))).toHaveLength(1);
   });
 
   it('merges extra properties and captures response text only when enabled', async () => {
@@ -608,6 +619,122 @@ describe('emitLlmCalls', () => {
       i.recordCall({ provider: 'openai', model: 'm', inputTokens: 1, outputTokens: 1 }),
     );
     expect(quiet.named('ai_llm_response_received')).toHaveLength(0);
+  });
+});
+
+describe('tool_breakdown', () => {
+  const sum = (p: Record<string, unknown>) =>
+    (p.tool_breakdown as Array<{ call_count: number }>).reduce((a, e) => a + e.call_count, 0);
+
+  it('is off by default: nothing changes on the wire', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordToolCall(1, [{ id: 'c1', name: 'search', error: true, durationMs: 5 }]);
+    });
+    const p = analytics.response();
+    expect(p.tool_call_count).toBe(1);
+    expect(p).not.toHaveProperty('tool_breakdown');
+  });
+
+  it('groups by tool name, sorted, from the same deduplicated calls as tool_call_count', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordToolCall(3, [
+        { id: 'c1', name: 'search' },
+        { id: 'c2', name: 'get_weather' },
+        { id: 'c3', name: 'search' },
+      ]);
+      // a framework reporting the same IDs again (with outcomes) adds no calls
+      i.recordToolCall(1, [{ id: 'c1', name: 'search', error: false, durationMs: 12.4 }]);
+      i.recordToolCall(1, ['c2']);
+      i.recordToolCall(2);
+    });
+    const p = analytics.response();
+    expect(p.tool_call_count).toBe(5);
+    expect(p.tool_breakdown).toEqual([
+      { tool_name: 'get_weather', call_count: 1 },
+      { tool_name: 'search', call_count: 2, error_count: 0 },
+      { tool_name: 'unknown', call_count: 2 },
+    ]);
+    expect(sum(p)).toBe(p.tool_call_count);
+  });
+
+  it('fills a name a later source knows into a call first recorded by ID only', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordToolCall(1, ['c1']);
+      i.recordToolCall(1, [{ id: 'c1', name: 'lookup' }]);
+    });
+    expect(analytics.response().tool_breakdown).toEqual([{ tool_name: 'lookup', call_count: 1 }]);
+  });
+
+  it('counts known failures only; error_count only when some outcome is known', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordToolCall(5, [
+        { id: 'a1', name: 'a' },
+        { id: 'a2', name: 'a' },
+        { id: 'a3', name: 'a' },
+        { id: 'b1', name: 'b' },
+        { id: 'c1', name: 'c' },
+      ]);
+      i.recordToolResult('a1', { error: true });
+      i.recordToolResult('a2', { error: false });
+      // a failure from any source sticks
+      i.recordToolResult('a1', { error: false });
+      i.recordToolResult('c1', { error: false });
+      // an ID from an earlier turn is ignored
+      i.recordToolResult('old', { error: true });
+    });
+    expect(analytics.response().tool_breakdown).toEqual([
+      { tool_name: 'a', call_count: 3, error_count: 1 },
+      { tool_name: 'b', call_count: 1 },
+      { tool_name: 'c', call_count: 1, error_count: 0 },
+    ]);
+  });
+
+  it('sums duration only when every call of the tool was measured', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordToolCall(1, [{ id: 'a1', name: 'a', durationMs: 10.4 }]);
+      i.recordToolCall(1, [{ name: 'a', durationMs: 0.3 }]);
+      i.recordToolCall(1, [{ id: 'b1', name: 'b', durationMs: 7 }]);
+      i.recordToolCall(1, [{ id: 'b2', name: 'b' }]);
+      i.recordToolCall(1, [{ id: 'c1', name: 'c', durationMs: Number.NaN }]);
+      // the first measured duration wins
+      i.recordToolResult('a1', { durationMs: 99 });
+    });
+    expect(analytics.response().tool_breakdown).toEqual([
+      { tool_name: 'a', call_count: 2, duration_ms: 11 },
+      { tool_name: 'b', call_count: 2 },
+      { tool_name: 'c', call_count: 1 },
+    ]);
+  });
+
+  it('is omitted when no tool was called', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    await aiInteraction({ userId: 'u' }, () => undefined);
+    expect(analytics.response()).not.toHaveProperty('tool_breakdown');
+  });
+
+  it('per-interaction option overrides the global setting, also for aiTask', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    await aiInteraction({ userId: 'u', toolBreakdown: false }, (i) => i.recordToolCall(1));
+    configure({ toolBreakdown: false });
+    await aiInteraction({ userId: 'u', toolBreakdown: true }, (i) => i.recordToolCall(1));
+    await aiTask('job', { toolBreakdown: true }, (i) => i.recordToolCall(1));
+    const [off, on, task] = analytics.named('ai_response_received').map((e) => e.properties);
+    expect(off).not.toHaveProperty('tool_breakdown');
+    expect(on!.tool_breakdown).toEqual([{ tool_name: 'unknown', call_count: 1 }]);
+    expect(task!.tool_breakdown).toEqual([{ tool_name: 'unknown', call_count: 1 }]);
+  });
+
+  it('is SDK-owned: a custom tool_breakdown property is ignored', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.end({ extraProperties: { tool_breakdown: [{ tool_name: 'x', call_count: 1 }] } });
+    });
+    expect(analytics.response()).not.toHaveProperty('tool_breakdown');
   });
 });
 
@@ -941,7 +1068,7 @@ describe('trackAction', () => {
         actionDetails: { feedback_text: 'secret' },
       }),
     );
-    expect(analytics.one('ai_user_action').properties.action_details).toEqual({});
+    expect(analytics.one('ai_user_action').properties).not.toHaveProperty('action_details');
   });
 
   it('drops reserved action_details fields with the wrong type', async () => {
@@ -1208,5 +1335,302 @@ describe('wrapperLibrary', () => {
     setup();
     const a = new Interaction({ userId: 'u' });
     expect(a.analytics).toBeInstanceOf(FakeAnalytics);
+  });
+});
+
+describe('production fixes: core', () => {
+  it('forgets interactions that are never ended once they are collected', async () => {
+    const { setFlagsFromString } = await import('node:v8');
+    const { runInNewContext } = await import('node:vm');
+    setFlagsFromString('--expose_gc');
+    const gc = runInNewContext('gc') as () => void;
+    setup();
+    const { state } = await import('../src/core/state.ts');
+    const leaked = () => [...state.openInteractions.keys()].filter((k) => k.startsWith('leak_'));
+    (() => {
+      for (let i = 0; i < 200; i++)
+        startInteraction({ userId: 'u', emitPrompt: false, interactionId: `leak_${i}` });
+    })();
+    expect(leaked()).toHaveLength(200);
+    for (let i = 0; i < 10 && leaked().length; i++) {
+      gc();
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    expect(leaked()).toEqual([]);
+  });
+
+  it('warns once when no client is configured, and once when track() throws', async () => {
+    const { rearmWarning } = await import('../src/core/debug.ts');
+    rearmWarning('no-client');
+    rearmWarning('track-failed');
+    setup({ global: false });
+    const missing = await captureWarnings(async () => {
+      await aiInteraction({ userId: 'u' }, () => 1);
+      await aiInteraction({ userId: 'u' }, () => 1);
+    });
+    expect(missing.filter((w) => w.includes('no RudderStack client'))).toHaveLength(1);
+    setup({
+      analytics: {
+        track() {
+          throw new TypeError('write_key must be a string');
+        },
+      },
+    });
+    const failing = await captureWarnings(async () => {
+      await aiInteraction({ userId: 'u' }, () => 1);
+      await aiInteraction({ userId: 'u' }, () => 1);
+    });
+    expect(failing.filter((w) => w.includes('track() failed (TypeError)'))).toHaveLength(1);
+  });
+
+  it('drops an event sent while no client is known; only the held prompt waits for one', async () => {
+    setup({ global: false });
+    const late = checkedClient();
+    await aiInteraction({ userId: 'u', emitPrompt: false }, (i) => {
+      i.recordToolCall(1, [{ id: 't1', name: 'x', error: false }]);
+      i.recordCall({ provider: 'openai', model: 'm', inputTokens: 1, outputTokens: 1 });
+      i.adoptAnalytics(late);
+    });
+    expect(late.names()).toEqual(['ai_response_received']);
+  });
+
+  it('fills every field of a shared state an older copy of the package created', async () => {
+    const { vi } = await import('vitest');
+    const KEY = Symbol.for('@rudderstack/ai.state');
+    const holder = globalThis as Record<symbol, unknown>;
+    const current = holder[KEY];
+    // The 0.2.0 shape: no untracked store, no classifier, toolRules, redact or cookies settings.
+    holder[KEY] = {
+      config: { analytics: null, captureContent: false, emitLlmCalls: false },
+      contextStore: (current as { contextStore: unknown }).contextStore,
+      interactionStore: (current as { interactionStore: unknown }).interactionStore,
+      prices: new Map(),
+      recordedErrors: new WeakSet(),
+      openInteractions: new Map(),
+    };
+    try {
+      vi.resetModules();
+      const fresh = (await import('../src/core/state.ts')).state;
+      expect(fresh.untracked.getStore()).toBeUndefined();
+      expect(fresh.config).toMatchObject({
+        redact: true,
+        identityFromCookies: true,
+        toolBreakdown: false,
+        classifier: null,
+      });
+      expect(fresh.config.toolRules).toBeInstanceOf(Map);
+      expect(fresh.clients).toBeInstanceOf(Set);
+    } finally {
+      holder[KEY] = current;
+      vi.resetModules();
+    }
+  });
+
+  it('flushes every client it sent through and says whether classifications finished', async () => {
+    const flushed: string[] = [];
+    const client = (name: string) =>
+      Object.assign(checkedClient(), {
+        flush: () => {
+          flushed.push(name);
+          return Promise.resolve();
+        },
+      });
+    const global = client('global');
+    setup({ analytics: global });
+    const perInteraction = client('interaction');
+    const viaContext = client('context');
+    await aiInteraction({ userId: 'u', analytics: perInteraction }, () => 1);
+    await aiContext({ analytics: viaContext }, () => aiInteraction({ userId: 'u' }, () => 1));
+    const { flush } = await import('../src/index.ts');
+    await expect(flush()).resolves.toBe(true);
+    expect(flushed.sort()).toEqual(['context', 'global', 'interaction']);
+  });
+
+  it('does not flush a task that chains to the interaction it runs in', async () => {
+    let flushes = 0;
+    const analytics = Object.assign(setup(), {
+      flush: () => {
+        flushes++;
+      },
+    });
+    configure({ analytics });
+    await aiInteraction({ userId: 'u' }, () =>
+      aiTask('sub-agent', {}, (t) => t.recordCall({ model: 'm', inputTokens: 1, outputTokens: 1 })),
+    );
+    expect(flushes).toBe(0);
+    await aiInteraction({ userId: 'u' }, () =>
+      aiTask('handoff', { parentInteractionId: 'int_other' }, () => 1),
+    );
+    expect(flushes).toBe(1);
+    await aiTask('cron', {}, () => 1);
+    expect(flushes).toBe(2);
+  });
+
+  it('matches one call reported by a wrapper and a span only when the models agree', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      const t = Date.now();
+      i.recordCall({
+        provider: 'openai',
+        model: 'gpt-mock',
+        inputTokens: 5,
+        outputTokens: 1,
+        startedAt: t,
+        endedAt: t + 5,
+      });
+      // A span of another, overlapping call: not the same call.
+      i.recordCall({
+        provider: 'openai',
+        model: 'other-model',
+        inputTokens: 7,
+        outputTokens: 2,
+        startedAt: t,
+        endedAt: t + 4,
+        integration: 'tracing',
+      });
+      // The span of the wrapper's call (response model): the same call.
+      i.recordCall({
+        provider: 'openai',
+        model: 'gpt-mock-2026-01-01',
+        inputTokens: 5,
+        outputTokens: 1,
+        startedAt: t + 1,
+        endedAt: t + 4,
+        integration: 'tracing',
+      });
+    });
+    expect(analytics.response()).toMatchObject({ llm_call_count: 2, total_input_tokens: 12 });
+  });
+
+  it('keeps the adapter numbers and fills missing fields when a span reported the call first', async () => {
+    const analytics = setup({ prices: { 'gpt-mock': { inputPerMtok: 1, outputPerMtok: 1 } } });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      const t = Date.now();
+      i.recordCall({
+        provider: 'openai',
+        model: 'gpt-mock',
+        usageKnown: false,
+        startedAt: t,
+        endedAt: t + 3,
+        integration: 'tracing',
+      });
+      i.recordCall({
+        provider: 'openai',
+        model: 'gpt-mock',
+        inputTokens: 1000,
+        outputTokens: 1000,
+        responseId: 'r1',
+        finishReason: 'stop',
+        startedAt: t,
+        endedAt: t + 3,
+        integration: 'openai',
+      });
+    });
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 1,
+      total_input_tokens: 1000,
+      total_cost_usd: 0.002,
+      finish_reason: 'stop',
+    });
+  });
+
+  it('matches a sub-millisecond call whose span starts a fraction of a millisecond later', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      const t = Date.now();
+      i.recordCall({
+        provider: 'openai',
+        model: 'm',
+        inputTokens: 1,
+        outputTokens: 1,
+        startedAt: t + 0.0002,
+        endedAt: t + 0.3,
+        integration: 'tracing',
+      });
+      i.recordCall({
+        provider: 'openai',
+        model: 'm',
+        inputTokens: 1,
+        outputTokens: 1,
+        startedAt: t,
+        endedAt: t,
+      });
+    });
+    expect(analytics.response().llm_call_count).toBe(1);
+  });
+
+  it('completes the wrapper-counted call of a tool span without a call id', async () => {
+    const analytics = setup({
+      toolBreakdown: true,
+      eventRules: { tools: { lookup: 'looked_up' } },
+    });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordToolCall(1, [{ id: 'call_1', name: 'lookup', args: { q: 1 } }]);
+      i.recordToolCall(1, [{ name: 'lookup', error: false, durationMs: 12, span: true }]);
+    });
+    expect(analytics.response()).toMatchObject({
+      tool_call_count: 1,
+      tool_breakdown: [{ tool_name: 'lookup', call_count: 1, error_count: 0, duration_ms: 12 }],
+    });
+    expect(analytics.one('looked_up').properties).toMatchObject({
+      tool_call_id: 'call_1',
+      tool_status: 'success',
+    });
+  });
+
+  it('treats empty ids and feature as absent: the context applies', async () => {
+    const analytics = setup();
+    await aiContext(
+      { userId: 'ctx_user', feature: 'ctx_feature', conversationId: 'ctx_conv' },
+      () =>
+        aiInteraction({ userId: '', anonymousId: '', feature: '', conversationId: '' }, () => 1),
+    );
+    expect(analytics.one('ai_response_received')).toMatchObject({
+      userId: 'ctx_user',
+      properties: { feature: 'ctx_feature', conversation_id: 'ctx_conv' },
+    });
+  });
+
+  it('trackAction: an empty conversation falls back to the context; empty details are omitted', async () => {
+    const analytics = setup();
+    aiContext({ conversationId: 'ctx_conv', userId: 'u' }, () => {
+      trackAction({ actionType: 'copied_response', interactionId: 'i1', conversationId: '' });
+      trackAction({ actionType: 'copied_response', interactionId: 'i2', actionDetails: {} });
+      trackAction({
+        actionType: 'feedback_given',
+        interactionId: 'i3',
+        actionDetails: { feedback_text: 'text without capture' },
+      });
+    });
+    const actions = analytics.named('ai_user_action').map((e) => e.properties);
+    expect(actions.map((p) => p.conversation_id)).toEqual(['ctx_conv', 'ctx_conv', 'ctx_conv']);
+    for (const p of actions) expect(p).not.toHaveProperty('action_details');
+  });
+
+  it('keeps a returned async generator open and runs its reads inside the interaction', async () => {
+    const analytics = setup();
+    const gen = await aiInteraction({ userId: 'u' }, () =>
+      (async function* () {
+        currentInteraction()!.recordCall({ model: 'm', inputTokens: 2, outputTokens: 3 });
+        yield 'a';
+      })(),
+    );
+    expect(analytics.named('ai_response_received')).toEqual([]);
+    const items: string[] = [];
+    for await (const x of gen) items.push(x);
+    expect(items).toEqual(['a']);
+    expect(analytics.response()).toMatchObject({ llm_call_count: 1, response_status: 'success' });
+  });
+
+  it('a cookie userId never overrides an explicit anonymous visitor', async () => {
+    const { getEncryptedValue } = await import('@rudderstack/analytics-js-cookies');
+    const analytics = setup();
+    const cookies = `rl_user_id=${encodeURIComponent(getEncryptedValue('stale_user') ?? '')}`;
+    await aiInteraction({ anonymousId: 'anon_1', cookies }, () => 1);
+    await aiInteraction({ cookies }, () => 1);
+    const [anon, cookie] = analytics.named('ai_response_received');
+    expect(anon).toMatchObject({ anonymousId: 'anon_1' });
+    expect(anon).not.toHaveProperty('userId');
+    expect(cookie).toMatchObject({ userId: 'stale_user' });
   });
 });

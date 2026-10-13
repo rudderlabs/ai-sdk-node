@@ -1,10 +1,12 @@
 // Runs the real Claude Agent SDK, which runs the real Claude Code binary, against the
 // local mock Anthropic API. Nothing in the SDK is stubbed.
+import { randomUUID } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
   createSdkMcpServer,
+  query,
   tool,
   type Options,
   type SDKResultMessage,
@@ -13,7 +15,7 @@ import {
 import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import { aiContext, aiInteraction, registerPrice } from '../src/index.ts';
+import { aiContext, aiInteraction, flush, registerPrice } from '../src/index.ts';
 import { recordClaudeResult, trackedQuery, usageSnapshot } from '../src/claude-agent-sdk/index.ts';
 import { checkedClient, setup } from './helpers.ts';
 
@@ -56,7 +58,7 @@ const options = (extra: Partial<Options> = {}): Options => ({
 
 describe('trackedQuery', () => {
   it('maps the SDK result to one response event with SDK-reported cost', async () => {
-    const analytics = setup();
+    const analytics = setup({ toolBreakdown: true });
     const types: string[] = [];
     await aiContext({ userId: 'user_42', conversationId: 'conv_5' }, async () => {
       for await (const m of trackedQuery(
@@ -81,6 +83,39 @@ describe('trackedQuery', () => {
     });
     expect(p.total_cost_usd).toBeGreaterThan(0);
     expect(analytics.integrations()).toEqual(['claude-agent-sdk', 'claude-agent-sdk']);
+    expect(p.tool_breakdown).toEqual([
+      {
+        tool_name: 'mcp__support__lookup_order',
+        call_count: 1,
+        error_count: 0,
+        duration_ms: expect.any(Number),
+      },
+    ]);
+  });
+
+  it('counts a tool_result with is_error as a failed tool call', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const failing = createSdkMcpServer({
+      name: 'support',
+      tools: [
+        tool('lookup_order', 'Look up an order', { orderId: z.string() }, async () => ({
+          content: [{ type: 'text', text: 'backend down' }],
+          isError: true,
+        })),
+      ],
+    });
+    for await (const _ of trackedQuery(
+      { prompt: 'Where is order 1234?', options: options({ mcpServers: { support: failing } }) },
+      { userId: 'u' },
+    ));
+    expect(analytics.response().tool_breakdown).toEqual([
+      {
+        tool_name: 'mcp__support__lookup_order',
+        call_count: 1,
+        error_count: 1,
+        duration_ms: expect.any(Number),
+      },
+    ]);
   });
 
   it('reports into the enclosing aiInteraction with the adapter client and keeps trace_id', async () => {
@@ -130,11 +165,11 @@ describe('trackedQuery', () => {
       { prompt: prompts(), options: options() },
       { userId: 'u', conversationId: 'c' },
     );
-    let results = 0;
+    const results: SDKResultMessage[] = [];
     for await (const m of q) {
       if (m.type === 'result') {
-        results += 1;
-        if (results === turns.length) break;
+        results.push(m);
+        if (results.length === turns.length) break;
         release();
       }
     }
@@ -142,12 +177,49 @@ describe('trackedQuery', () => {
     expect(responses).toHaveLength(2);
     expect(new Set(responses.map((r) => r.interaction_id)).size).toBe(2);
     expect(analytics.named('ai_user_prompt_created')).toHaveLength(2);
-    // the second turn reports its own tokens, not the session's running total
-    expect(responses[1]!.llm_call_count).toBe(1);
-    expect(Number(responses[1]!.total_input_tokens)).toBeLessThan(
-      Number(responses[0]!.total_input_tokens) * 3,
-    );
-    expect(responses[1]!.total_cost_usd).toBeGreaterThan(0);
+    // the second turn reports exactly the growth of the cumulative modelUsage, not the running total
+    const [r1, r2] = results;
+    const tokens = (r: SDKResultMessage) =>
+      Object.values(r.modelUsage).reduce(
+        (a, u) => a + u.inputTokens + u.cacheReadInputTokens + u.cacheCreationInputTokens,
+        0,
+      );
+    expect(responses[1]).toMatchObject({
+      llm_call_count: 1,
+      total_input_tokens: tokens(r2!) - tokens(r1!),
+    });
+    expect(responses[1]!.total_cost_usd).toBeCloseTo(r2!.total_cost_usd - r1!.total_cost_usd, 8);
+  });
+
+  it('starts each streaming-input turn when its user message is sent, in one conversation', async () => {
+    const analytics = setup({ captureContent: true });
+    let release!: () => void;
+    async function* prompts(): AsyncGenerator<SDKUserMessage> {
+      yield { type: 'user', message: { role: 'user', content: 'first' }, parent_tool_use_id: null };
+      await new Promise<void>((r) => (release = r));
+      yield {
+        type: 'user',
+        message: { role: 'user', content: 'second' },
+        parent_tool_use_id: null,
+      };
+    }
+    let results = 0;
+    for await (const m of trackedQuery(
+      { prompt: prompts(), options: options() },
+      { userId: 'u' },
+    )) {
+      if (m.type !== 'result') continue;
+      if (++results === 2) break;
+      // the next turn's clock starts when its message is sent, not when the reply arrives
+      await new Promise((r) => setTimeout(r, 300));
+      release();
+    }
+    const prompts_ = analytics.named('ai_user_prompt_created').map((e) => e.properties);
+    expect(prompts_.map((p) => p.prompt_text)).toEqual(['first', 'second']);
+    const responses = analytics.named('ai_response_received').map((e) => e.properties);
+    expect(new Set(responses.map((r) => r.conversation_id)).size).toBe(1);
+    // measured from the second message being sent (300 ms after the first answer), not from its reply
+    expect(Number(responses[1]!.latency_ms)).toBeGreaterThan(0);
   });
 
   it('reports the dated API model ID, with per-model call counts, when the CLI keys usage by alias', async () => {
@@ -237,6 +309,22 @@ describe('trackedQuery', () => {
     });
   });
 
+  it('reports an AbortController abort as cancelled, not an API error', async () => {
+    const analytics = setup();
+    const abortController = new AbortController();
+    await expect(async () => {
+      for await (const m of trackedQuery(
+        { prompt: 'hi', options: options({ model: 'claude-hang', abortController }) },
+        { userId: 'u' },
+      ))
+        if (m.type === 'system') abortController.abort();
+    }).rejects.toThrow();
+    expect(analytics.response()).toMatchObject({
+      response_status: 'cancelled',
+      error_type: 'cancelled',
+    });
+  });
+
   it('marks a run stopped early as cancelled and keeps the Query control methods', async () => {
     const analytics = setup();
     const q = trackedQuery({ prompt: 'hi', options: options() }, { userId: 'u' });
@@ -247,36 +335,115 @@ describe('trackedQuery', () => {
 
   describe('resumed sessions (one query() per turn)', () => {
     // A resumed query's first result carries the whole session's modelUsage and total_cost_usd.
+    // `seen`: whether this process tracked the first turn (its session is then known).
     async function twoTurns(
       second: (resume: string, first: SDKResultMessage) => Parameters<typeof trackedQuery>[1],
+      { seen = true, resume = (id: string): Partial<Options> => ({ resume: id }) } = {},
     ): Promise<[SDKResultMessage, SDKResultMessage]> {
       const cwd = mkdtempSync(join(tmpdir(), 'rudderstack-ai-resume-'));
       const run = async (
         prompt: string,
         extra: Partial<Options>,
-        tracking: Parameters<typeof trackedQuery>[1],
+        tracking: Parameters<typeof trackedQuery>[1] | null,
       ) => {
         let result: SDKResultMessage | undefined;
-        for await (const m of trackedQuery(
-          { prompt, options: options({ persistSession: true, cwd, ...extra }) },
-          tracking,
-        ))
+        const params = { prompt, options: options({ persistSession: true, cwd, ...extra }) };
+        for await (const m of tracking ? trackedQuery(params, tracking) : query(params))
           if (m.type === 'result') result = m;
         return result!;
       };
-      const first = await run('Where is order 1234?', {}, { userId: 'u', conversationId: 'c' });
+      const first = await run(
+        'Where is order 1234?',
+        {},
+        seen ? { userId: 'u', conversationId: 'c' } : null,
+      );
       const last = await run(
         'Thanks, anything else?',
-        { resume: first.session_id },
+        resume(first.session_id),
         second(first.session_id, first),
       );
       return [first, last];
     }
 
-    it('reports only the resumed turn: tokens from this run, cost unset without prices', async () => {
+    const tokensOf = (u: SDKResultMessage['modelUsage'][string] | undefined) =>
+      (u?.inputTokens ?? 0) + (u?.cacheReadInputTokens ?? 0) + (u?.cacheCreationInputTokens ?? 0);
+
+    it('a session seen earlier in this process needs no baseline: exact SDK deltas', async () => {
       const analytics = setup();
-      const [, second] = await twoTurns(() => ({ userId: 'u', conversationId: 'c' }));
-      const [, turn2] = analytics.named('ai_response_received').map((e) => e.properties);
+      const [first, second] = await twoTurns(() => ({ userId: 'u' }));
+      const turns = analytics.named('ai_response_received').map((e) => e.properties);
+      expect(turns).toHaveLength(2);
+      const m1 = first.modelUsage['claude-sonnet-4-5'];
+      const m2 = second.modelUsage['claude-sonnet-4-5'];
+      // SDK versions before usage restore on resume report the second run alone: a restored
+      // counter holds the first turn plus this run's main-loop tokens.
+      const u = second.usage;
+      const run =
+        u.input_tokens +
+        (u.cache_read_input_tokens ?? 0) +
+        (u.cache_creation_input_tokens ?? 0) +
+        u.output_tokens;
+      const restored =
+        tokensOf(m2) + (m2?.outputTokens ?? 0) >= tokensOf(m1) + (m1?.outputTokens ?? 0) + run;
+      expect(turns[1]).toMatchObject({
+        conversation_id: turns[0]!.conversation_id,
+        llm_call_count: 1,
+        total_input_tokens: restored ? tokensOf(m2) - tokensOf(m1) : tokensOf(m2),
+        total_output_tokens: restored
+          ? (m2?.outputTokens ?? 0) - (m1?.outputTokens ?? 0)
+          : (m2?.outputTokens ?? 0),
+      });
+      expect(turns[1]!.total_cost_usd).toBeCloseTo(
+        restored ? second.total_cost_usd - first.total_cost_usd : second.total_cost_usd,
+        8,
+      );
+    });
+
+    it('keeps a resumed session in the conversation its first query minted', async () => {
+      const analytics = setup();
+      await twoTurns(() => ({ userId: 'u' }), { resume: (id) => ({ resume: id }) });
+      const ids = analytics.events
+        .filter((e) => e.event === 'ai_response_received')
+        .map((e) => e.properties.conversation_id);
+      expect(ids).toHaveLength(2);
+      expect(ids[1]).toBe(ids[0]);
+    });
+
+    it('treats continue: true as resumed', async () => {
+      const analytics = setup();
+      const [, second] = await twoTurns(() => ({ userId: 'u' }), {
+        seen: false,
+        resume: () => ({ continue: true }),
+      });
+      const turn = analytics.response();
+      expect(turn).toMatchObject({
+        llm_call_count: 1,
+        total_input_tokens: second.usage.input_tokens,
+        total_output_tokens: second.usage.output_tokens,
+      });
+      expect(turn.total_cost_usd).toBeUndefined();
+    });
+
+    it('treats a forked session of an unseen parent as resumed', async () => {
+      const analytics = setup();
+      const [first, second] = await twoTurns(() => ({ userId: 'u' }), {
+        seen: false,
+        resume: (id) => ({ resume: id, forkSession: true }),
+      });
+      expect(second.session_id).not.toBe(first.session_id);
+      expect(analytics.response()).toMatchObject({
+        total_input_tokens: second.usage.input_tokens,
+        total_output_tokens: second.usage.output_tokens,
+      });
+      expect(analytics.response().total_cost_usd).toBeUndefined();
+    });
+
+    it('reports only the resumed turn of an unseen session: tokens from this run, cost unset without prices', async () => {
+      const analytics = setup();
+      const [, second] = await twoTurns(() => ({ userId: 'u', conversationId: 'c' }), {
+        seen: false,
+      });
+      const [turn2] = analytics.named('ai_response_received').map((e) => e.properties);
       expect(turn2).toMatchObject({
         response_status: 'success',
         llm_call_count: 1,
@@ -287,11 +454,13 @@ describe('trackedQuery', () => {
       expect(turn2!.total_cost_usd).toBeUndefined();
     });
 
-    it('prices the resumed turn with registered prices when there is no baseline', async () => {
+    it('prices the resumed turn of an unseen session with registered prices', async () => {
       const analytics = setup();
       registerPriceForTest();
-      const [, second] = await twoTurns(() => ({ userId: 'u', conversationId: 'c' }));
-      const [, turn2] = analytics.named('ai_response_received').map((e) => e.properties);
+      const [, second] = await twoTurns(() => ({ userId: 'u', conversationId: 'c' }), {
+        seen: false,
+      });
+      const [turn2] = analytics.named('ai_response_received').map((e) => e.properties);
       const expected =
         (second.usage.input_tokens * 3 + second.usage.output_tokens * 15) / 1_000_000;
       expect(turn2!.total_cost_usd).toBeCloseTo(expected, 8);
@@ -299,13 +468,11 @@ describe('trackedQuery', () => {
 
     it('subtracts a usage baseline taken from the previous turn', async () => {
       const analytics = setup();
-      const [first, second] = await twoTurns((_, prev) => ({
-        userId: 'u',
-        conversationId: 'c',
-        usageBaseline: usageSnapshot(prev),
-      }));
-      const [turn1, turn2] = analytics.named('ai_response_received').map((e) => e.properties);
-      expect(turn1!.total_cost_usd).toBeCloseTo(first.total_cost_usd, 8);
+      const [first, second] = await twoTurns(
+        (_, prev) => ({ userId: 'u', conversationId: 'c', usageBaseline: usageSnapshot(prev) }),
+        { seen: false },
+      );
+      const [turn2] = analytics.named('ai_response_received').map((e) => e.properties);
       expect(turn2).toMatchObject({
         llm_call_count: 1,
         total_input_tokens: second.usage.input_tokens,
@@ -376,7 +543,8 @@ const result = (overrides: Partial<SDKResultMessage> = {}): SDKResultMessage =>
     },
     permission_denials: [],
     uuid: '00000000-0000-0000-0000-000000000000',
-    session_id: 's',
+    // A fresh session each time: a session's later results are differences from its earlier ones.
+    session_id: randomUUID(),
     ...overrides,
   }) as SDKResultMessage;
 
@@ -535,6 +703,90 @@ describe('recordClaudeResult', () => {
       usageBaseline: usageSnapshot(earlier),
     });
     expect(props).toMatchObject({ total_input_tokens: 13000 + 1500, total_cost_usd: 0.2415 });
+  });
+
+  it('records no call for a zeroed result (an interrupted run), never a placeholder cost', () => {
+    const analytics = setup();
+    recordClaudeResult(
+      result({
+        subtype: 'error_during_execution',
+        is_error: true,
+        terminal_reason: 'aborted_streaming',
+        total_cost_usd: 0,
+        modelUsage: {},
+        usage: {
+          input_tokens: 0,
+          output_tokens: 0,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 0,
+        },
+      } as never),
+      { userId: 'u' },
+    );
+    const p = analytics.response();
+    expect(p).toMatchObject({ response_status: 'cancelled', llm_call_count: 0 });
+    expect(p).not.toHaveProperty('total_cost_usd');
+    expect(p).not.toHaveProperty('usage_breakdown');
+  });
+
+  it('leaves a call unpriced when the SDK reported no cost', () => {
+    setup();
+    const opus = { ...result().modelUsage['claude-opus-4-1']!, costUSD: undefined };
+    const props = recordClaudeResult(
+      result({
+        modelUsage: { 'claude-opus-4-1': opus as never },
+        total_cost_usd: undefined as never,
+      }),
+      { userId: 'u' },
+    );
+    expect(props).not.toHaveProperty('total_cost_usd');
+    expect(props!.total_input_tokens).toBe(13000);
+  });
+
+  it('dates a new interaction from the result duration', () => {
+    setup();
+    const props = recordClaudeResult(result({ duration_ms: 1500 }), { userId: 'u' });
+    expect(Number(props!.latency_ms)).toBeGreaterThanOrEqual(1499);
+  });
+
+  it('counts a later result of the same session as the difference from the earlier one', () => {
+    setup();
+    const session_id = randomUUID();
+    const earlier = result({
+      session_id,
+      total_cost_usd: 0.2,
+      modelUsage: {
+        'claude-opus-4-1': {
+          ...result().modelUsage['claude-opus-4-1']!,
+          inputTokens: 1500,
+          outputTokens: 600,
+          cacheReadInputTokens: 8000,
+          cacheCreationInputTokens: 1000,
+          costUSD: 0.2,
+        },
+      },
+    });
+    recordClaudeResult(earlier, { userId: 'u' });
+    expect(recordClaudeResult(result({ session_id }), { userId: 'u' })).toMatchObject({
+      total_input_tokens: 500 + 2000 + 1500,
+      total_cost_usd: 0.0415,
+    });
+  });
+
+  it('with resumed and no known session, reports no session-wide cost', () => {
+    setup();
+    const props = recordClaudeResult(result(), { userId: 'u', resumed: true });
+    expect(props).not.toHaveProperty('total_cost_usd');
+  });
+
+  it('does not classify an interaction it opens unless asked', async () => {
+    const analytics = setup({
+      classifier: { classify: () => ({ intent: 'x', outcome: 'resolved' }) },
+    });
+    recordClaudeResult(result(), { userId: 'u' });
+    recordClaudeResult(result(), { userId: 'u', classify: true });
+    await flush();
+    expect(analytics.named('ai_interaction_classified')).toHaveLength(1);
   });
 
   it('reports the result stop reason as the finish reason', () => {

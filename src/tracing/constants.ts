@@ -21,7 +21,7 @@ export const TRACELOOP_SESSION_ID_ATTRIBUTE = 'traceloop.association.properties.
 export const INTERACTION_ID_ATTRIBUTE = 'rudderstack.interaction_id';
 
 /**
- * Default serialized-event budget in UTF-8 bytes. RudderStack rejects events over 32 KiB; the
+ * Default serialized-event budget in UTF-8 bytes. A conservative size cap chosen by the SDK; the
  * headroom covers fields the RudderStack client adds (`context.library`, `channel`, `_metadata`…).
  */
 export const DEFAULT_MAX_EVENT_BYTES = 32_000;
@@ -58,6 +58,7 @@ export const CONTENT_ATTRIBUTE_KEYS: readonly string[] = [
   'ai.response.reasoning',
   'ai.response.toolCalls',
   'ai.response.files',
+  'ai.response.providerMetadata',
   'ai.toolCall.args',
   'ai.toolCall.result',
   'ai.request.text',
@@ -88,6 +89,13 @@ export const CONTENT_ATTRIBUTE_PREFIXES: readonly string[] = [
   // Vercel AI SDK: ai.prompt, ai.prompt.messages, ai.prompt.tools, ai.prompt.toolChoice
   'ai.prompt',
 ];
+
+/**
+ * Attribute key prefixes that are never exported, whatever `captureContent` says: the Vercel AI SDK
+ * records every per-call request header (`Authorization`, API keys) under `ai.request.headers.`.
+ * Identical to the Python SDK.
+ */
+export const ALWAYS_STRIPPED_ATTRIBUTE_PREFIXES: readonly string[] = ['ai.request.headers.'];
 
 /** Span event names that carry content and are dropped unless `captureContent` is true. */
 export const CONTENT_EVENT_NAMES: readonly string[] = [

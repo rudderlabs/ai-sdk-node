@@ -13,7 +13,9 @@ import {
   statusForErrorType,
   wasRecorded,
 } from '../core/errors.js';
-import { resolveInteractionForCall, type Interaction } from '../core/interaction.js';
+import { interactionForCall, type Interaction, type ToolCall } from '../core/interaction.js';
+import { state } from '../core/state.js';
+import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
 import { aiSdkProviderName } from '../internal/ai-sdk-provider.js';
 
@@ -25,7 +27,10 @@ export interface RudderStackMiddlewareOptions {
   agentName?: string | undefined;
 }
 
-/** Spec v0.2 token fields derived from AI SDK usage. */
+/**
+ * Spec v0.2 token fields derived from AI SDK usage.
+ * @deprecated Internal, removed in 1.0.
+ */
 export interface NormalisedUsage {
   inputTokens: number;
   outputTokens: number;
@@ -36,40 +41,42 @@ export interface NormalisedUsage {
 const INTEGRATION = 'vercel-ai-sdk' as const;
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 
+interface Usage {
+  inputTokens: number;
+  outputTokens: number;
+  cachedInputTokens: number;
+  cacheWriteTokens: number;
+}
+
 /**
- * Normalises AI SDK usage to spec v0.2 token fields. Accepts the v7 nested shape
- * (`inputTokens.total`, `cacheRead`, `cacheWrite`) and the older flat shape.
- * Returns `undefined` when the provider reported no usage: unknown, not zero, so the
- * call is never priced at $0.
+ * Spec v0.2 token fields from AI SDK v7 usage (`inputTokens.total`, `cacheRead`, `cacheWrite`).
+ * `undefined` when the provider reported no usage: unknown, not zero, so the call is never
+ * priced at $0.
  */
-export function normaliseUsage(usage: unknown): NormalisedUsage | undefined {
+function usageOf(usage: unknown): Usage | undefined {
   if (!usage || typeof usage !== 'object') return undefined;
-  const {
-    inputTokens: input,
-    outputTokens: output,
-    cachedInputTokens,
-  } = usage as Record<string, unknown>;
-  if (input && typeof input === 'object') {
-    const i = input as Record<string, unknown>;
-    const o = (output ?? {}) as Record<string, unknown>;
-    if ([i.total, i.noCache, o.total].every((v) => typeof v !== 'number')) return undefined;
-    const read = num(i.cacheRead);
-    const write = num(i.cacheWrite);
-    const total = typeof i.total === 'number' ? i.total : num(i.noCache) + read + write;
-    return {
-      inputTokens: num(total),
-      outputTokens: num(o.total),
-      cachedInputTokens: read,
-      cacheWriteTokens: write,
-    };
-  }
-  if (typeof input !== 'number' && typeof output !== 'number') return undefined;
+  const { inputTokens: input, outputTokens: output } = usage as Record<string, unknown>;
+  if (!input || typeof input !== 'object') return undefined;
+  const i = input as Record<string, unknown>;
+  const o = (output ?? {}) as Record<string, unknown>;
+  if ([i.total, i.noCache, o.total].every((v) => typeof v !== 'number')) return undefined;
+  const read = num(i.cacheRead);
+  const write = num(i.cacheWrite);
+  const total = typeof i.total === 'number' ? i.total : num(i.noCache) + read + write;
   return {
-    inputTokens: num(input),
-    outputTokens: num(output),
-    cachedInputTokens: num(cachedInputTokens),
-    cacheWriteTokens: 0,
+    inputTokens: num(total),
+    outputTokens: num(o.total),
+    cachedInputTokens: read,
+    cacheWriteTokens: write,
   };
+}
+
+/**
+ * Normalises AI SDK v7 usage to spec v0.2 token fields; `undefined` when usage is unknown.
+ * @deprecated Internal, removed in 1.0.
+ */
+export function normaliseUsage(usage: unknown): Usage | undefined {
+  return usageOf(usage);
 }
 
 const finishReasonOf = (fr: unknown): string | undefined => {
@@ -84,6 +91,55 @@ const providerOf = (model: { provider?: unknown }): string | undefined =>
   typeof model.provider === 'string' && model.provider
     ? aiSdkProviderName(model.provider)
     : undefined;
+
+/** Tool results in the prompt of the next step, and provider-executed ones in a response. */
+interface ToolResultPart {
+  type?: string;
+  toolCallId?: string;
+  output?: { type?: string; value?: unknown };
+  result?: unknown;
+  isError?: boolean;
+  preliminary?: boolean;
+}
+
+// A denied call never ran: its outcome stays unknown.
+const ERROR_OUTPUTS = new Set(['error-text', 'error-json']);
+
+/** Outcomes of earlier tool calls: the `tool-result` parts the next step's prompt sends back. */
+function recordPromptToolResults(interaction: Interaction, prompt: unknown): void {
+  if (!Array.isArray(prompt)) return;
+  for (const message of prompt as Array<{ content?: unknown } | null>) {
+    if (!Array.isArray(message?.content)) continue;
+    for (const part of message.content as Array<ToolResultPart | null>) {
+      const type = part?.output?.type;
+      if (part?.type !== 'tool-result' || !type || type === 'execution-denied') continue;
+      interaction.recordToolResult(part.toolCallId, {
+        error: ERROR_OUTPUTS.has(type),
+        result: part.output?.value,
+      });
+    }
+  }
+}
+
+/** A provider-executed tool's result in the response itself. */
+function recordResponseToolResult(interaction: Interaction, part: ToolResultPart): void {
+  if (part.type === 'tool-result' && !part.preliminary)
+    interaction.recordToolResult(part.toolCallId, {
+      error: part.isError === true,
+      result: part.result,
+    });
+}
+
+/** A `tool-call` content part; `input` is the arguments' JSON text. */
+const toolCallOf = (
+  part: { toolCallId: string; toolName: string; input?: unknown },
+  agentName: string | undefined,
+): ToolCall => ({
+  id: part.toolCallId,
+  name: part.toolName,
+  args: parseToolValue(part.input),
+  agentName,
+});
 
 interface ModelInfo {
   provider?: unknown;
@@ -121,12 +177,14 @@ export function rudderstackMiddleware(
       finishReason?: unknown;
       responseId?: string | undefined;
       modelId?: string | undefined;
-      toolCallIds: string[];
+      toolCalls: ToolCall[];
+      toolResults: ToolResultPart[];
+      text?: string | undefined;
       cancelled: boolean;
       startedAt: number;
     },
   ): void => {
-    const u = normaliseUsage(r.usage);
+    const u = usageOf(r.usage);
     const recorded = interaction.recordCall({
       integration: INTEGRATION,
       provider: providerOf(model),
@@ -139,10 +197,45 @@ export function rudderstackMiddleware(
       errorType: r.cancelled ? 'cancelled' : undefined,
       usageKnown: u !== undefined && !r.cancelled,
       startedAt: r.startedAt,
+      outputText: r.text === '' ? undefined : r.text,
     });
-    if (recorded && r.toolCallIds.length) {
-      interaction.recordToolCall(r.toolCallIds.length, r.toolCallIds);
+    if (recorded && r.toolCalls.length) {
+      interaction.recordToolCall(r.toolCalls.length, r.toolCalls);
+      for (const part of r.toolResults) recordResponseToolResult(interaction, part);
     }
+  };
+
+  // Retries of one call resend the same prompt: it identifies the attempts of that call.
+  const attemptKey = (params: { prompt?: unknown }): object =>
+    params.prompt && typeof params.prompt === 'object' ? params.prompt : params;
+  // A failed attempt inside an interaction waits: the AI SDK may retry it (with the same prompt),
+  // and a retried call counts once, as with the provider wrappers. It is recorded when another
+  // call starts or the interaction ends.
+  const pending = new WeakMap<Interaction, Map<object, () => void>>();
+  const begin = (interaction: Interaction, params: object): void => {
+    const waiting = pending.get(interaction);
+    if (!waiting) return;
+    waiting.delete(params); // a retry of that attempt
+    for (const record of [...waiting.values()]) record();
+  };
+  const failed = (
+    interaction: Interaction,
+    ephemeral: boolean,
+    params: object,
+    model: ModelInfo,
+    err: unknown,
+    startedAt: number,
+  ): void => {
+    if (ephemeral) return recordError(interaction, ephemeral, model, err, startedAt);
+    let waiting = pending.get(interaction);
+    if (!waiting) pending.set(interaction, (waiting = new Map<object, () => void>()));
+    const record = (): void => {
+      if (waiting.get(params) !== record) return;
+      waiting.delete(params);
+      recordError(interaction, ephemeral, model, err, startedAt);
+    };
+    waiting.set(params, record);
+    interaction.beforeEnd(record);
   };
 
   const recordError = (
@@ -175,26 +268,34 @@ export function rudderstackMiddleware(
   return {
     specificationVersion: 'v4',
 
-    async wrapGenerate({ doGenerate, model }) {
+    async wrapGenerate({ doGenerate, model, params }) {
+      // The SDK's own calls (the classifier) are never tracked.
+      if (state.untracked.getStore()) return doGenerate();
       const startedAt = Date.now();
-      const [interaction, ephemeral] = resolveInteractionForCall({ analytics });
+      const [interaction, ephemeral] = interactionForCall({ analytics, integration: INTEGRATION });
+      safe(() => begin(interaction, attemptKey(params)));
+      safe(() => recordPromptToolResults(interaction, params.prompt));
+      interaction.keepMessages(params.prompt);
       let result: Awaited<ReturnType<typeof doGenerate>>;
       try {
         result = await doGenerate();
       } catch (err) {
-        recordError(interaction, ephemeral, model, err, startedAt);
+        failed(interaction, ephemeral, attemptKey(params), model, err, startedAt);
         throw err;
       }
       safe(() => {
-        const toolCallIds = (result.content ?? []).flatMap((c) =>
-          c.type === 'tool-call' ? [c.toolCallId] : [],
+        const content = result.content ?? [];
+        const toolCalls = content.flatMap((c) =>
+          c.type === 'tool-call' ? [toolCallOf(c, agentName)] : [],
         );
         record(interaction, model, {
           usage: result.usage,
           finishReason: result.finishReason,
           responseId: result.response?.id,
           modelId: result.response?.modelId,
-          toolCallIds,
+          toolCalls,
+          toolResults: content,
+          text: content.map((c) => (c.type === 'text' ? c.text : '')).join(''),
           cancelled: false,
           startedAt,
         });
@@ -203,14 +304,18 @@ export function rudderstackMiddleware(
       return result;
     },
 
-    async wrapStream({ doStream, model }) {
+    async wrapStream({ doStream, model, params }) {
+      if (state.untracked.getStore()) return doStream();
       const startedAt = Date.now();
-      const [interaction, ephemeral] = resolveInteractionForCall({ analytics });
+      const [interaction, ephemeral] = interactionForCall({ analytics, integration: INTEGRATION });
+      safe(() => begin(interaction, attemptKey(params)));
+      safe(() => recordPromptToolResults(interaction, params.prompt));
+      interaction.keepMessages(params.prompt);
       let result: Awaited<ReturnType<typeof doStream>>;
       try {
         result = await doStream();
       } catch (err) {
-        recordError(interaction, ephemeral, model, err, startedAt);
+        failed(interaction, ephemeral, attemptKey(params), model, err, startedAt);
         throw err;
       }
       const seen: {
@@ -218,9 +323,13 @@ export function rudderstackMiddleware(
         finishReason?: unknown;
         responseId?: string;
         modelId?: string;
-        toolCallIds: string[];
+        toolCalls: ToolCall[];
+        toolResults: ToolResultPart[];
+        text: string;
       } = {
-        toolCallIds: [],
+        toolCalls: [],
+        toolResults: [],
+        text: '',
       };
       let done = false;
       const finish = (cancelled: boolean): void => {
@@ -233,7 +342,7 @@ export function rudderstackMiddleware(
       };
       // The AI SDK does not always cancel the model stream when its consumer goes away:
       // if the interaction ends first, this call counts as cancelled rather than vanishing.
-      interaction.onBeforeEnd(() => finish(true));
+      interaction.beforeEnd(() => finish(true));
       type StreamPart = typeof result.stream extends ReadableStream<infer P> ? P : never;
       // `cancel` is part of the Streams spec and Node's TransformStream; the DOM lib types lag behind.
       const transformer: Transformer<StreamPart, StreamPart> & {
@@ -247,12 +356,18 @@ export function rudderstackMiddleware(
                 if (part.modelId) seen.modelId = part.modelId;
                 break;
               case 'text-delta':
+                interaction.firstTokenAt();
+                if (interaction.keepsText) seen.text += part.delta;
+                break;
               case 'reasoning-delta':
               case 'tool-input-start':
-                interaction.markFirstToken();
+                interaction.firstTokenAt();
                 break;
               case 'tool-call':
-                seen.toolCallIds.push(part.toolCallId);
+                seen.toolCalls.push(toolCallOf(part, agentName));
+                break;
+              case 'tool-result':
+                seen.toolResults.push(part);
                 break;
               case 'finish':
                 seen.usage = part.usage;

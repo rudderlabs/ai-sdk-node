@@ -19,7 +19,7 @@ import { convertArrayToReadableStream, MockLanguageModelV4 } from 'ai/test';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { aiContext, aiInteraction, startInteraction } from '../src/index.ts';
 import { normaliseUsage, rudderstackMiddleware } from '../src/vercel-ai-sdk/index.ts';
-import { checkedClient, setup } from './helpers.ts';
+import { captureWarnings, checkedClient, setup } from './helpers.ts';
 
 const PRICES = {
   'gpt-4o-mini': { inputPerMtok: 0.15, outputPerMtok: 0.6 },
@@ -73,7 +73,7 @@ describe('with real providers against the mock server', () => {
       llm_call_count: 2,
       tool_call_count: 1,
       primary_provider: 'openai',
-      primary_model: 'gpt-4o-mini-mock-2026',
+      primary_model: 'gpt-4o-mini-2026-01-01',
       finish_reason: 'stop',
     });
     expect(p.total_cost_usd).toBeGreaterThan(0);
@@ -185,6 +185,50 @@ describe('with mock language models', () => {
     const p = analytics.response();
     expect(p.total_input_tokens).toBe(25);
     expect((p.usage_breakdown as Array<Record<string, unknown>>)[0]!.agent_name).toBe('chat');
+  });
+
+  it('takes tool outcomes from the next step: tool-error parts count as failures', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const refund = tool({
+      description: 'Refund',
+      inputSchema: jsonSchema<{ orderId?: string }>({ type: 'object', properties: {} }),
+      execute: (): Promise<string> => Promise.reject(new Error('backend down')),
+    });
+    const toolCall = (toolCallId: string, toolName: string) => ({
+      type: 'tool-call' as const,
+      toolCallId,
+      toolName,
+      input: toolName === 'lookupOrder' ? '{"orderId":"1"}' : '{}',
+    });
+    let step = 0;
+    const mock = new MockLanguageModelV4({
+      doGenerate: async () => {
+        step += 1;
+        const tools = step === 1 ? [toolCall('c1', 'lookupOrder'), toolCall('c2', 'refund')] : [];
+        const last = step === 2 ? [toolCall('c3', 'lookupOrder')] : [];
+        return {
+          content: step === 3 ? [{ type: 'text' as const, text: 'done' }] : [...tools, ...last],
+          finishReason: step === 3 ? stop : { unified: 'tool-calls' as const, raw: 'tool_calls' },
+          usage: usage(10, 2),
+          warnings: [],
+        };
+      },
+    });
+    await aiInteraction({ userId: 'u' }, () =>
+      generateText({
+        model: tracked(mock),
+        prompt: 'x',
+        tools: { lookupOrder, refund },
+        stopWhen: stepCountIs(3),
+      }),
+    );
+    const p = analytics.response();
+    expect(p.tool_call_count).toBe(3);
+    // names and outcomes only: the middleware never sees tool execution time
+    expect(p.tool_breakdown).toEqual([
+      { tool_name: 'lookupOrder', call_count: 2, error_count: 0 },
+      { tool_name: 'refund', call_count: 1, error_count: 1 },
+    ]);
   });
 
   it('leaves a provider without usage unpriced instead of $0', async () => {
@@ -305,6 +349,100 @@ describe('with mock language models', () => {
   });
 });
 
+describe('retries and streams that outlive the handler', () => {
+  const overloaded = () =>
+    new APICallError({
+      message: 'overloaded',
+      url: 'x',
+      requestBodyValues: {},
+      statusCode: 529,
+      isRetryable: true,
+    });
+  const ok = {
+    content: [{ type: 'text' as const, text: 'ok' }],
+    finishReason: stop,
+    usage: usage(10, 2),
+    warnings: [],
+  };
+
+  it('counts a call retried to success once, as the provider wrappers do', async () => {
+    const analytics = setup({ prices: PRICES });
+    let attempts = 0;
+    const mock = new MockLanguageModelV4({
+      modelId: 'mock-model',
+      doGenerate: async () => {
+        if (++attempts < 2) throw overloaded();
+        return ok;
+      },
+    });
+    await aiInteraction({ userId: 'u' }, () =>
+      generateText({ model: tracked(mock), prompt: 'x', maxRetries: 1 }),
+    );
+    expect(attempts).toBe(2);
+    expect(analytics.response()).toMatchObject({
+      response_status: 'success',
+      llm_call_count: 1,
+      total_input_tokens: 10,
+    });
+    expect(analytics.response().usage_breakdown).toHaveLength(1);
+  });
+
+  it('records a call that fails on every attempt once', async () => {
+    const analytics = setup();
+    const mock = new MockLanguageModelV4({
+      doGenerate: async () => {
+        throw overloaded();
+      },
+    });
+    await expect(
+      aiInteraction({ userId: 'u' }, () =>
+        generateText({ model: tracked(mock), prompt: 'x', maxRetries: 1 }),
+      ),
+    ).rejects.toThrow();
+    expect(analytics.response()).toMatchObject({ response_status: 'error', llm_call_count: 1 });
+  });
+
+  it('ends with a returned textStream (auto-bound): one answer with tokens', async () => {
+    const analytics = setup();
+    const model = tracked(openai().chat('gpt-4o-mini'));
+    const textStream = await aiInteraction(
+      { userId: 'u' },
+      () => streamText({ model, prompt: 'hi' }).textStream,
+    );
+    let text = '';
+    for await (const t of textStream) text += t;
+    expect(text).toContain('How can I help');
+    expect(analytics.named('ai_response_received')).toHaveLength(1);
+    expect(analytics.response()).toMatchObject({ response_status: 'success', llm_call_count: 1 });
+    expect(analytics.response().total_input_tokens).toBeGreaterThan(0);
+  });
+
+  it('links a model call that runs after its interaction ended, with one warning', async () => {
+    const analytics = setup();
+    const model = tracked(openai().chat('gpt-4o-mini'));
+    let piped!: Promise<void>;
+    const warnings = await captureWarnings(async () => {
+      await aiInteraction({ userId: 'u' }, () => {
+        // Express style: the handler starts piping and returns nothing.
+        const result = streamText({ model, prompt: 'hi' });
+        piped = (async () => {
+          await new Promise((r) => setTimeout(r, 5));
+          await result.consumeStream();
+        })();
+      });
+      await piped;
+    });
+    const answers = analytics.named('ai_response_received');
+    expect(answers).toHaveLength(2);
+    const [first, second] = answers;
+    expect(second!.properties).toMatchObject({
+      parent_interaction_id: first!.properties.interaction_id,
+      llm_call_count: 1,
+    });
+    expect(warnings.filter((w) => w.includes('after its aiInteraction ended'))).toHaveLength(1);
+  });
+});
+
 describe('provider names', () => {
   it.each([
     ['google.generative-ai', 'gcp.gemini'],
@@ -329,20 +467,17 @@ describe('provider names', () => {
   });
 });
 
+/* eslint-disable @typescript-eslint/no-deprecated -- tests the deprecated export */
 describe('normaliseUsage', () => {
-  it('accepts v7 nested and flat shapes; all-undefined usage is unknown', () => {
+  it('accepts the v7 nested shape; all-undefined usage is unknown', () => {
     expect(normaliseUsage(usage(100, 10, 40))).toEqual({
       inputTokens: 100,
       outputTokens: 10,
       cachedInputTokens: 40,
       cacheWriteTokens: 0,
     });
-    expect(normaliseUsage({ inputTokens: 100, outputTokens: 10, cachedInputTokens: 40 })).toEqual({
-      inputTokens: 100,
-      outputTokens: 10,
-      cachedInputTokens: 40,
-      cacheWriteTokens: 0,
-    });
+    // The flat pre-v7 shape is outside the supported range (ai >= 7).
+    expect(normaliseUsage({ inputTokens: 100, outputTokens: 10 })).toBeUndefined();
     expect(
       normaliseUsage({
         inputTokens: { noCache: 200, cacheRead: 300, cacheWrite: 500 },
@@ -361,3 +496,4 @@ describe('normaliseUsage', () => {
     expect(normaliseUsage(undefined)).toBeUndefined();
   });
 });
+/* eslint-enable @typescript-eslint/no-deprecated */

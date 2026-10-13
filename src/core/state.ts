@@ -1,5 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import type { ClassifierConfig } from './classify.js';
+import type { CookieInput, RequestLike } from './cookies.js';
 import type { Interaction } from './interaction.js';
+import type { RedactFn } from './redact.js';
+import type { ToolEventRule } from './tool-rules.js';
 import type { AnalyticsClient, MessageContext } from './types.js';
 
 /** Request-scoped defaults set with `aiContext()`. */
@@ -14,6 +18,18 @@ export interface AiContextValues {
   onBehalfOf?: string | undefined;
   analytics?: AnalyticsClient | undefined;
   context?: MessageContext | undefined;
+  /**
+   * The incoming request: its RudderStack JavaScript SDK cookies supply `anonymousId`,
+   * `context.sessionId` and a fallback `userId`. Explicit values always win.
+   */
+  request?: RequestLike | undefined;
+  /** The same cookies as a raw `Cookie` header or a name-to-value map. Wins over `request`. */
+  cookies?: CookieInput | undefined;
+  /**
+   * Overrides the global `identityFromCookies` for interactions inside.
+   * @internal
+   */
+  identityFromCookies?: boolean | undefined;
 }
 
 export interface Price {
@@ -21,6 +37,7 @@ export interface Price {
   output: number;
   cachedInput?: number;
   cacheWrite?: number;
+  cacheWrite1h?: number;
 }
 
 interface State {
@@ -28,6 +45,14 @@ interface State {
     analytics: AnalyticsClient | null;
     captureContent: boolean;
     emitLlmCalls: boolean;
+    toolBreakdown: boolean;
+    identityFromCookies: boolean;
+    /** `true`: built-in masking; a function: built-ins then the hook; `false`: off. */
+    redact: boolean | RedactFn;
+    /** Declared tool events, by tool name. */
+    toolRules: Map<string, ToolEventRule>;
+    /** Intent classification; `null` when off. */
+    classifier: ClassifierConfig | null;
   };
   contextStore: AsyncLocalStorage<AiContextValues>;
   interactionStore: AsyncLocalStorage<Interaction>;
@@ -36,6 +61,13 @@ interface State {
   recordedErrors: WeakSet<object>;
   /** Interactions not yet ended, by id, so finished spans can report into them. */
   openInteractions: Map<string, WeakRef<Interaction>>;
+  /** Set while the SDK makes its own model calls (the classifier): nothing inside is tracked. */
+  untracked: AsyncLocalStorage<boolean>;
+  /** Every RudderStack client the SDK sent through or was given, for `flush()`. */
+  clients: Set<WeakRef<object>>;
+  clientSeen: WeakSet<object>;
+  /** Provider streams the wrappers track, to the callbacks that run when each one finishes. */
+  trackedStreams: WeakMap<object, Array<() => void>>;
 }
 
 // Shared through globalThis so an app that loads both the ESM and the CJS build
@@ -43,11 +75,45 @@ interface State {
 const KEY = Symbol.for('@rudderstack/ai.state');
 const holder = globalThis as typeof globalThis & { [KEY]?: State };
 
-export const state: State = (holder[KEY] ??= {
-  config: { analytics: null, captureContent: false, emitLlmCalls: false },
+const fresh = (): State => ({
+  config: {
+    analytics: null,
+    captureContent: false,
+    emitLlmCalls: false,
+    toolBreakdown: false,
+    identityFromCookies: true,
+    redact: true,
+    toolRules: new Map(),
+    classifier: null,
+  },
   contextStore: new AsyncLocalStorage<AiContextValues>(),
   interactionStore: new AsyncLocalStorage<Interaction>(),
   prices: new Map<string, Price>(),
   recordedErrors: new WeakSet<object>(),
   openInteractions: new Map<string, WeakRef<Interaction>>(),
+  untracked: new AsyncLocalStorage<boolean>(),
+  clients: new Set<WeakRef<object>>(),
+  clientSeen: new WeakSet<object>(),
+  trackedStreams: new WeakMap<object, Array<() => void>>(),
 });
+
+/**
+ * The shared state, with any field an older copy of this package (another version loaded in the
+ * same process) did not create filled in, so neither copy breaks.
+ */
+function shared(): State {
+  const existing = holder[KEY] as
+    (Partial<State> & { config?: Partial<State['config']> }) | undefined;
+  if (!existing) return (holder[KEY] = fresh());
+  const defaults = fresh();
+  for (const [key, value] of Object.entries(defaults) as Array<[keyof State, unknown]>) {
+    if (key !== 'config') (existing as Record<string, unknown>)[key] ??= value;
+  }
+  existing.config ??= defaults.config;
+  for (const [key, value] of Object.entries(defaults.config)) {
+    (existing.config as Record<string, unknown>)[key] ??= value;
+  }
+  return existing as State;
+}
+
+export const state: State = shared();

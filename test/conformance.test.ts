@@ -1,6 +1,7 @@
 // Node.js driver for the shared cross-SDK conformance fixture (spec/fixtures/conformance-v0.2.json).
 // The Python SDK runs the same scenarios with its own driver; see spec/fixtures/FIXTURE-FORMAT.md.
-// UPDATE_CONFORMANCE=1 rewrites the expected events from this SDK's output, for review.
+// UPDATE_CONFORMANCE=1 rewrites the expected events from this SDK's output, for review;
+// UPDATE_CONFORMANCE=<name>,<name> rewrites only those scenarios.
 import { readFileSync, writeFileSync } from 'node:fs';
 import Anthropic from '@anthropic-ai/sdk';
 import {
@@ -9,40 +10,133 @@ import {
   type ScriptedReply,
   type ScriptRoute,
 } from '@internal/testkit';
+import { tool } from '@langchain/core/tools';
 import { ChatOpenAI } from '@langchain/openai';
 import OpenAI from 'openai';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import {
   aiContext,
   aiInteraction,
   aiTask,
   clearPrices,
   configure,
+  flush,
   registerPrice,
   trackAction,
   type ActionType,
+  type ClassifierOptions,
+  type ClassifyFn,
+  type EventRules,
   type Interaction,
   type ModelPrice,
+  type ToolEventRule,
   type Trigger,
 } from '../src/index.ts';
 import { wrapAnthropic } from '../src/anthropic/index.ts';
+import { trackedQuery } from '../src/claude-agent-sdk/index.ts';
 import { RudderStackCallbackHandler } from '../src/langchain/index.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
 import { setup } from './helpers.ts';
 
 type Json = Record<string, unknown>;
+
+// claude_messages: the Claude Agent SDK's query() replays scripted CLI frames instead of starting the CLI.
+const claude = vi.hoisted(() => ({ frames: [] as Array<Record<string, unknown>> }));
+vi.mock('@anthropic-ai/claude-agent-sdk', () => ({
+  query: ({ prompt }: { prompt: string | AsyncIterable<unknown> }) =>
+    (async function* replay() {
+      const input = typeof prompt === 'string' ? undefined : prompt[Symbol.asyncIterator]();
+      for (const frame of claude.frames) {
+        // The CLI reads the app's next user message here.
+        if (frame.type === 'prompt') await input?.next();
+        else yield frame;
+      }
+    })(),
+}));
 interface Scenario {
   name: string;
   description: string;
-  config: { capture_content?: boolean; emit_llm_calls?: boolean };
+  config: {
+    capture_content?: boolean;
+    emit_llm_calls?: boolean;
+    tool_breakdown?: boolean;
+    identity_from_cookies?: boolean;
+    redact?: boolean;
+    event_rules?: { tools: Record<string, string | FixtureToolRule> };
+    classifier?: {
+      intents?: string[];
+      outcomes?: string[];
+      classify: { intent?: string; outcome?: string; intent_summary?: string } | 'throw';
+      delay_ms?: number;
+    };
+  };
   replies: Partial<Record<ScriptRoute, ScriptedReply[]>>;
   steps: Json[];
   expected: Json[];
+  exact_numbers?: boolean;
+}
+
+/** A declared tool rule in fixture form: functions named by behaviour. */
+interface FixtureToolRule {
+  event: string;
+  properties_args?: string[];
+  properties?: 'throw';
+  when?: 'never' | 'throw';
+}
+
+const boom = () => {
+  throw new Error('rule failed');
+};
+
+/** Fixture tool rules as `configure({ eventRules })` takes them. */
+function eventRules(rules: Scenario['config']['event_rules']): EventRules | null {
+  if (!rules) return null;
+  const tools = Object.entries(rules.tools).map(
+    ([name, rule]): [string, string | ToolEventRule] => {
+      if (typeof rule === 'string') return [name, rule];
+      const keys = rule.properties_args;
+      return [
+        name,
+        {
+          event: rule.event,
+          properties:
+            rule.properties === 'throw'
+              ? boom
+              : keys
+                ? (args: Json) => Object.fromEntries(keys.map((k) => [k, args?.[k]]))
+                : undefined,
+          when: rule.when === 'throw' ? boom : rule.when === 'never' ? () => false : undefined,
+        },
+      ];
+    },
+  );
+  return { tools: Object.fromEntries(tools) };
+}
+
+/** The fixture's classifier: a deterministic classify() (a fixed result, or a failure), maybe delayed. */
+function classifier(spec: Scenario['config']['classifier']): ClassifierOptions | null {
+  if (!spec) return null;
+  const result = spec.classify;
+  const run: ClassifyFn = () => {
+    if (result === 'throw') return boom();
+    return { intent: result.intent, outcome: result.outcome, intentSummary: result.intent_summary };
+  };
+  const classify: ClassifyFn = spec.delay_ms
+    ? async (turn) => {
+        await new Promise((r) => setTimeout(r, spec.delay_ms));
+        return run(turn);
+      }
+    : run;
+  return { intents: spec.intents, outcomes: spec.outcomes, classify };
 }
 
 const FIXTURE_URL = new URL('../spec/fixtures/conformance-v0.2.json', import.meta.url);
 const fixture = JSON.parse(readFileSync(FIXTURE_URL, 'utf8')) as { scenarios: Scenario[] };
-const UPDATE = process.env.UPDATE_CONFORMANCE === '1';
+const UPDATE_ENV = process.env.UPDATE_CONFORMANCE;
+const UPDATE = UPDATE_ENV === '1';
+const UPDATE_ONLY = new Set(UPDATE_ENV && !UPDATE ? UPDATE_ENV.split(',') : []);
+const updated = new Map<string, Json[]>();
 
 let llm: MockLlmServer;
 beforeAll(async () => {
@@ -51,11 +145,17 @@ beforeAll(async () => {
 afterAll(async () => {
   await llm.close();
   if (UPDATE) writeFileSync(FIXTURE_URL, `${JSON.stringify(fixture, null, 2)}\n`);
+  if (updated.size) {
+    // Re-read, so only the named scenarios change even if the file changed meanwhile.
+    const current = JSON.parse(readFileSync(FIXTURE_URL, 'utf8')) as { scenarios: Scenario[] };
+    for (const s of current.scenarios) s.expected = updated.get(s.name) ?? s.expected;
+    writeFileSync(FIXTURE_URL, `${JSON.stringify(current, null, 2)}\n`);
+  }
 });
 
 // ------------------------------------------------------------ steps
 
-const camel = (s: string) => s.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
+const camel = (s: string) => s.replace(/_([a-z0-9])/g, (_, c: string) => c.toUpperCase());
 const camelKeys = (o: Json | undefined): Json =>
   Object.fromEntries(Object.entries(o ?? {}).map(([k, v]) => [camel(k), v]));
 const priceOf = (p: Json): ModelPrice => camelKeys(p) as unknown as ModelPrice;
@@ -75,7 +175,7 @@ async function swallow(fn: () => Promise<unknown>): Promise<void> {
   throw new Error('expected the step to raise, but it completed');
 }
 
-async function call(step: Json): Promise<void> {
+async function call(step: Json, run: RunState): Promise<void> {
   const params = step.params as Json;
   const timeout = typeof step.timeout_ms === 'number' ? step.timeout_ms : undefined;
   const controller = new AbortController();
@@ -83,8 +183,14 @@ async function call(step: Json): Promise<void> {
     setTimeout(() => controller.abort(), step.abort_after_ms);
   const options = { signal: controller.signal, ...(timeout ? { timeout } : {}) };
   const firstOnly = step.consume === 'first_chunk';
+  const during = step.during as Json[] | undefined;
   const drain = async (stream: AsyncIterable<unknown>) => {
-    for await (const _ of stream) if (firstOnly) break;
+    let first = true;
+    for await (const _ of stream) {
+      if (first && during) await runSteps(during, run);
+      first = false;
+      if (firstOnly) break;
+    }
   };
   const openai = wrapOpenAI(
     new OpenAI({ apiKey: 'sk-test', baseURL: llm.openaiBaseUrl, maxRetries: 0 }),
@@ -126,8 +232,8 @@ async function runSteps(steps: Json[], state: RunState): Promise<void> {
 async function runStep(step: Json, state: RunState): Promise<void> {
   switch (step.op) {
     case 'call':
-      if (step.expect_error) await swallow(() => call(step));
-      else await call(step);
+      if (step.expect_error) await swallow(() => call(step, state));
+      else await call(step, state);
       return;
     case 'interaction': {
       const run = () =>
@@ -143,6 +249,7 @@ async function runStep(step: Json, state: RunState): Promise<void> {
         });
       if (step.expect_error) await swallow(run);
       else await run();
+      await flush(); // classifications land before the next step
       return;
     }
     case 'task': {
@@ -159,10 +266,12 @@ async function runStep(step: Json, state: RunState): Promise<void> {
         });
       if (step.expect_error) await swallow(run);
       else await run();
+      await flush();
       return;
     }
     case 'context':
       await aiContext(camelKeys(step.values as Json), () => runSteps(step.steps as Json[], state));
+      if (!state.current) await flush();
       return;
     case 'raise':
       throw new Error(String(step.message));
@@ -176,8 +285,14 @@ async function runStep(step: Json, state: RunState): Promise<void> {
       state.current!.end({
         responseText: step.response_text as string,
         extraProperties: step.extra_properties as Json,
+        status: step.status as never,
       });
       return;
+    case 'record_call': {
+      const { op: _op, ...fields } = step;
+      state.current!.recordCall(camelKeys(fields));
+      return;
+    }
     case 'track_action': {
       const options = camelKeys(step.options as Json);
       if (options.interactionId === '$last') options.interactionId = state.last?.id;
@@ -204,16 +319,48 @@ async function runStep(step: Json, state: RunState): Promise<void> {
     case 'clear_prices':
       clearPrices();
       return;
-    case 'langchain_invoke': {
+    case 'langchain_tool': {
+      const fail = step.fail === true;
+      const run = tool(
+        () => {
+          if (fail) throw new Error('tool failed');
+          return 'ok';
+        },
+        { name: step.name as string, description: step.name as string, schema: z.object({}) },
+      );
+      const callbacks = [new RudderStackCallbackHandler()];
+      const input = step.tool_call_id
+        ? {
+            name: step.name as string,
+            args: {},
+            id: step.tool_call_id as string,
+            type: 'tool_call' as const,
+          }
+        : {};
+      const invoke = () => run.invoke(input, { callbacks });
+      if (fail) await swallow(invoke);
+      else await invoke();
+      return;
+    }
+    case 'langchain_invoke':
+    case 'langchain_stream': {
       const handler = step.handler as
         { emit_prompt?: boolean; trigger?: Trigger; agent_name?: string } | undefined;
-      const model = new ChatOpenAI({
+      const lsProvider = step.ls_provider as string | undefined;
+      // A model that reports another LangSmith provider, as AzureChatOpenAI or ChatBedrock do.
+      class FixtureChat extends ChatOpenAI {
+        override getLsParams(options: this['ParsedCallOptions']) {
+          const params = super.getLsParams(options);
+          return lsProvider ? { ...params, ls_provider: lsProvider } : params;
+        }
+      }
+      const model = new FixtureChat({
         model: step.model as string,
         apiKey: 'sk-test',
         maxRetries: 0,
         configuration: { baseURL: llm.openaiBaseUrl },
       });
-      await model.invoke(step.input as string, {
+      const config = {
         callbacks: [
           new RudderStackCallbackHandler({
             emitPrompt: handler?.emit_prompt,
@@ -223,7 +370,38 @@ async function runStep(step: Json, state: RunState): Promise<void> {
         ],
         ...(step.metadata ? { metadata: step.metadata as Json } : {}),
         ...(step.tags ? { tags: step.tags as string[] } : {}),
-      });
+      };
+      if (step.op === 'langchain_invoke') await model.invoke(step.input as string, config);
+      else
+        for await (const _ of await model.stream(step.input as string, config))
+          if (step.consume === 'first_chunk') break;
+      return;
+    }
+    case 'claude_messages': {
+      const frames = step.frames as Array<Record<string, unknown>>;
+      claude.frames = frames;
+      const prompts = frames.filter((f) => f.type === 'prompt');
+      const prompt =
+        typeof step.prompt === 'string'
+          ? step.prompt
+          : (async function* () {
+              for (const p of prompts)
+                yield {
+                  type: 'user' as const,
+                  message: { role: 'user' as const, content: String(p.text) },
+                  parent_tool_use_id: null,
+                  session_id: '',
+                };
+            })();
+      const { usage_baseline: usageBaseline, ...tracking } = (step.tracking ?? {}) as Json;
+      const options = camelKeys(step.options as Json | undefined);
+      for await (const _ of trackedQuery(
+        { prompt: prompt as never, options: options },
+        {
+          ...camelKeys(tracking),
+          ...(usageBaseline ? { usageBaseline: usageBaseline as never } : {}),
+        },
+      ));
       return;
     }
     default:
@@ -253,9 +431,19 @@ function normalise(events: Json[]): Json[] {
     if ('parent_interaction_id' in props)
       props.parent_interaction_id = symbol(props.parent_interaction_id, 'int');
     props.conversation_id = symbol(props.conversation_id, 'conv');
-    for (const k of ['latency_ms', 'time_to_first_token_ms']) {
-      if (k in props)
-        props[k] = typeof props[k] === 'number' && props[k] >= 0 ? '<number>' : props[k];
+    const measured = (v: unknown) => (typeof v === 'number' && v >= 0 ? '<number>' : v);
+    for (const k of [
+      'latency_ms',
+      'time_to_first_token_ms',
+      'tool_duration_ms',
+      'classifier_duration_ms',
+    ]) {
+      if (k in props) props[k] = measured(props[k]);
+    }
+    if (Array.isArray(props.tool_breakdown)) {
+      props.tool_breakdown = (props.tool_breakdown as Json[]).map((entry) =>
+        'duration_ms' in entry ? { ...entry, duration_ms: measured(entry.duration_ms) } : entry,
+      );
     }
     out.properties = props;
     const context = { ...(e.context as Json) };
@@ -267,22 +455,23 @@ function normalise(events: Json[]): Json[] {
   });
 }
 
-/** Paths where `actual` differs from `expected`; numbers compare by value. */
-function differences(expected: unknown, actual: unknown, path = ''): string[] {
+/** Paths where `actual` differs from `expected`; numbers compare by value (exactly with `exact`). */
+function differences(expected: unknown, actual: unknown, exact: boolean, path = ''): string[] {
   if (typeof expected === 'number' && typeof actual === 'number') {
-    return Math.abs(expected - actual) <= 1e-9 * Math.max(1, Math.abs(expected))
+    const tolerance = exact ? 0 : 1e-9 * Math.max(1, Math.abs(expected));
+    return Math.abs(expected - actual) <= tolerance
       ? []
       : [`${path}: expected ${expected}, got ${actual}`];
   }
   if (Array.isArray(expected) && Array.isArray(actual)) {
     if (expected.length !== actual.length)
       return [`${path}: expected ${expected.length} items, got ${actual.length}`];
-    return expected.flatMap((v, i) => differences(v, actual[i], `${path}[${i}]`));
+    return expected.flatMap((v, i) => differences(v, actual[i], exact, `${path}[${i}]`));
   }
   if (expected && actual && typeof expected === 'object' && typeof actual === 'object') {
     const keys = new Set([...Object.keys(expected), ...Object.keys(actual)]);
     return [...keys].flatMap((k) =>
-      differences((expected as Json)[k], (actual as Json)[k], path ? `${path}.${k}` : k),
+      differences((expected as Json)[k], (actual as Json)[k], exact, path ? `${path}.${k}` : k),
     );
   }
   return Object.is(expected, actual)
@@ -295,6 +484,11 @@ describe('cross-SDK conformance fixture', () => {
     const analytics = setup({
       captureContent: scenario.config.capture_content ?? false,
       emitLlmCalls: scenario.config.emit_llm_calls ?? false,
+      toolBreakdown: scenario.config.tool_breakdown ?? false,
+      identityFromCookies: scenario.config.identity_from_cookies ?? true,
+      redact: scenario.config.redact ?? true,
+      eventRules: eventRules(scenario.config.event_rules),
+      classifier: classifier(scenario.config.classifier),
     });
     llm.reset();
     for (const [route, replies] of Object.entries(scenario.replies))
@@ -307,6 +501,13 @@ describe('cross-SDK conformance fixture', () => {
     }
     const actual = normalise(analytics.events as unknown as Json[]);
     if (UPDATE) scenario.expected = actual;
-    expect(differences(scenario.expected, actual), scenario.description).toEqual([]);
+    if (UPDATE_ONLY.has(scenario.name)) {
+      updated.set(scenario.name, actual);
+      scenario.expected = actual;
+    }
+    expect(
+      differences(scenario.expected, actual, scenario.exact_numbers === true),
+      scenario.description,
+    ).toEqual([]);
   });
 });

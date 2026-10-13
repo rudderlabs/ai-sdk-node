@@ -18,7 +18,7 @@ import { createVercelAISDKSpanProcessor } from '../../src/tracing/vercel-ai-sdk/
 import { VERCEL_AI_SDK_PRESET } from '../../src/tracing/vercel-ai-sdk/preset.ts';
 import { OTEL_PRESET } from '../../src/tracing/mapper.ts';
 import { rudderstackMiddleware } from '../../src/vercel-ai-sdk/index.ts';
-import { setup } from '../helpers.ts';
+import { setup, type FakeAnalytics } from '../helpers.ts';
 import { fixtureToSpan, type FixtureSpan } from './helpers.ts';
 
 (globalThis as { AI_SDK_LOG_WARNINGS?: boolean }).AI_SDK_LOG_WARNINGS = false;
@@ -37,7 +37,13 @@ const lookupOrder = tool({
   execute: async ({ orderId }) => ({ orderId, status: 'shipped' }),
 });
 
-const sink = { track() {} };
+/** Product events only: span events go to the same configure() client. */
+const product = (analytics: FakeAnalytics) =>
+  analytics.events.filter((e) => e.event !== 'ai_otel_span');
+const productIntegrations = (analytics: FakeAnalytics) =>
+  product(analytics).map(
+    (e) => (e.context.wrapperLibrary as { integration?: unknown }).integration,
+  );
 
 /** A provider whose spans go through RudderStack's processor (Vercel preset) with productEvents. */
 function vercelProvider(productEvents = true) {
@@ -45,7 +51,7 @@ function vercelProvider(productEvents = true) {
   const traceIds = new Set<string>();
   const provider = new BasicTracerProvider({
     spanProcessors: [
-      createVercelAISDKSpanProcessor({ analytics: sink, processor: 'simple', productEvents }),
+      createVercelAISDKSpanProcessor({ processor: 'simple', productEvents }),
       {
         onStart() {},
         onEnd(span: ReadableSpan) {
@@ -68,7 +74,10 @@ const integrations = {
 
 describe.each(Object.entries(integrations))('Vercel AI SDK spans (%s)', (_, create) => {
   it('builds ai_response_received from spans without a wrapper', async () => {
-    const analytics = setup({ prices: { 'gpt-mock': { inputPerMtok: 1, outputPerMtok: 2 } } });
+    const analytics = setup({
+      prices: { 'gpt-mock': { inputPerMtok: 1, outputPerMtok: 2 } },
+      toolBreakdown: true,
+    });
     const { provider, spanNames, traceIds } = vercelProvider();
     const openai = createOpenAI({ baseURL: llm.openaiBaseUrl, apiKey: 'test-key' });
     await aiInteraction({ userId: 'user_1', conversationId: 'conv_1' }, () =>
@@ -95,7 +104,14 @@ describe.each(Object.entries(integrations))('Vercel AI SDK spans (%s)', (_, crea
     expect(response.total_input_tokens).toBeGreaterThan(0);
     expect(response.total_output_tokens).toBeGreaterThan(0);
     expect(response.total_cost_usd).toBeGreaterThan(0);
-    expect(analytics.integrations()).toEqual(['tracing/vercel-ai-sdk', 'tracing/vercel-ai-sdk']);
+    expect(productIntegrations(analytics)).toEqual([
+      'tracing/vercel-ai-sdk',
+      'tracing/vercel-ai-sdk',
+    ]);
+    // the tool span is one measured execution with a known outcome
+    expect(response.tool_breakdown).toEqual([
+      { tool_name: 'lookup_order', call_count: 1, error_count: 0, duration_ms: expect.any(Number) },
+    ]);
   });
 
   it('reports spans inside aiTask into the task, with its background fields', async () => {
@@ -119,11 +135,11 @@ describe.each(Object.entries(integrations))('Vercel AI SDK spans (%s)', (_, crea
       on_behalf_of: 'user_1',
       llm_call_count: 1,
     });
-    expect(analytics.integrations()).toEqual(['tracing/vercel-ai-sdk']);
+    expect(productIntegrations(analytics)).toEqual(['tracing/vercel-ai-sdk']);
   });
 
   it('counts a call the middleware also reported once', async () => {
-    const analytics = setup({ emitLlmCalls: true });
+    const analytics = setup({ emitLlmCalls: true, toolBreakdown: true });
     const { provider } = vercelProvider();
     const openai = createOpenAI({ baseURL: llm.openaiBaseUrl, apiKey: 'test-key' });
     await aiInteraction({ userId: 'user_1' }, () =>
@@ -140,9 +156,13 @@ describe.each(Object.entries(integrations))('Vercel AI SDK spans (%s)', (_, crea
     );
     await provider.shutdown();
     expect(analytics.response()).toMatchObject({ llm_call_count: 2, tool_call_count: 1 });
+    // middleware and tool span report the same tool-call ID: one call, timed by the span
+    expect(analytics.response().tool_breakdown).toEqual([
+      { tool_name: 'lookup_order', call_count: 1, error_count: 0, duration_ms: expect.any(Number) },
+    ]);
     expect(analytics.named('ai_llm_response_received')).toHaveLength(2);
     // The middleware reports each call before its span ends, so it tags the answer.
-    expect(new Set(analytics.integrations())).toEqual(new Set(['vercel-ai-sdk']));
+    expect(new Set(productIntegrations(analytics))).toEqual(new Set(['vercel-ai-sdk']));
   });
 
   it('reports time to first token and the answer text of a stream', async () => {
@@ -193,7 +213,7 @@ describe('productEvents off or outside an interaction', () => {
     });
     await provider.shutdown();
     expect(spanNames.length).toBeGreaterThan(0);
-    expect(analytics.events).toEqual([]);
+    expect(product(analytics)).toEqual([]);
   });
 });
 
@@ -236,9 +256,7 @@ describe('a wrapper outside an OpenTelemetry instrumentation', () => {
   it('counts each call once even though the span ends first', async () => {
     const analytics = setup();
     const provider = new BasicTracerProvider({
-      spanProcessors: [
-        createSpanProcessor({ analytics: sink, processor: 'simple', productEvents: true }),
-      ],
+      spanProcessors: [createSpanProcessor({ processor: 'simple', productEvents: true })],
     });
     const openai = wrapOpenAI(instrumented(provider));
     await aiInteraction({ userId: 'user_1' }, async () => {
@@ -254,15 +272,14 @@ describe('a wrapper outside an OpenTelemetry instrumentation', () => {
     await provider.shutdown();
     // Two sequential calls, each reported by the span and by the wrapper: two calls, not four or one.
     expect(analytics.response()).toMatchObject({ llm_call_count: 2 });
-    expect(analytics.integrations()).toEqual(['tracing', 'tracing']);
+    // The wrapper's call starts first, so it tags the interaction.
+    expect(productIntegrations(analytics)).toEqual(['openai', 'openai']);
   });
 
   it('counts parallel calls once each', async () => {
     const analytics = setup();
     const provider = new BasicTracerProvider({
-      spanProcessors: [
-        createSpanProcessor({ analytics: sink, processor: 'simple', productEvents: true }),
-      ],
+      spanProcessors: [createSpanProcessor({ processor: 'simple', productEvents: true })],
     });
     const openai = wrapOpenAI(instrumented(provider));
     await aiInteraction({ userId: 'user_1' }, () =>
@@ -277,6 +294,73 @@ describe('a wrapper outside an OpenTelemetry instrumentation', () => {
     );
     await provider.shutdown();
     expect(analytics.response()).toMatchObject({ llm_call_count: 3 });
+  });
+});
+
+describe("the tracing setup's client", () => {
+  it('sends span-built product events through the client given only to the processor', async () => {
+    const analytics = setup({ global: false });
+    const provider = new BasicTracerProvider({
+      spanProcessors: [
+        createSpanProcessor({ analytics, processor: 'simple', productEvents: true }),
+      ],
+    });
+    await aiInteraction({ userId: 'user_1' }, () => {
+      provider
+        .getTracer('app')
+        .startSpan('chat gpt-5', {
+          attributes: {
+            'gen_ai.operation.name': 'chat',
+            'gen_ai.provider.name': 'openai',
+            'gen_ai.request.model': 'gpt-5',
+            'gen_ai.usage.input_tokens': 10,
+            'gen_ai.usage.output_tokens': 2,
+          },
+        })
+        .end();
+    });
+    await provider.shutdown();
+    expect(product(analytics).map((e) => e.event)).toEqual([
+      'ai_user_prompt_created',
+      'ai_response_received',
+    ]);
+    expect(analytics.response()).toMatchObject({ llm_call_count: 1, total_input_tokens: 10 });
+  });
+});
+
+describe('span times', () => {
+  it('reads a whole-millisecond span start exactly, so a same-millisecond wrapper call is its twin', () => {
+    const analytics = setup();
+    const processor = createSpanProcessor({ processor: 'simple', productEvents: true });
+    const interaction = new Interaction({ userId: 'user_1' });
+    // A start that a BigInt nanosecond count turns into X.0002 ms.
+    const x = 1791901621958;
+    interaction.recordCall({
+      integration: 'openai',
+      provider: 'openai',
+      model: 'm',
+      responseId: 'r-1',
+      startedAt: x,
+      endedAt: x,
+    });
+    processor.onEnd(
+      fixtureToSpan({
+        traceId: '4bf92f3577b34da6a3ce929d0e0e4736',
+        spanId: '00f067aa0ba902b7',
+        name: 'chat m',
+        kind: 'client',
+        startTimeUnixNano: `${x}000000`,
+        endTimeUnixNano: `${x}300000`,
+        attributes: {
+          'rudderstack.interaction_id': interaction.id,
+          'gen_ai.operation.name': 'chat',
+          'gen_ai.provider.name': 'openai',
+          'gen_ai.request.model': 'm',
+        },
+      }),
+    );
+    interaction.end();
+    expect(analytics.response()).toMatchObject({ llm_call_count: 1 });
   });
 });
 
@@ -308,7 +392,7 @@ describe('double reporting rule (Interaction.recordCall)', () => {
     expect(analytics.response()).toMatchObject({ llm_call_count: 4 });
   });
 
-  it('matches a sub-millisecond call, never one after a gap', () => {
+  it('matches a sub-millisecond call, never one after a gap of more than 1 ms', () => {
     setup();
     const interaction = new Interaction({ userId: 'user_1' });
     const wrapper = { integration: 'anthropic' as const, provider: 'anthropic' };
@@ -316,7 +400,7 @@ describe('double reporting rule (Interaction.recordCall)', () => {
     interaction.recordCall({ ...wrapper, startedAt: 1000, endedAt: 1000 });
     expect(interaction.recordCall({ ...span, startedAt: 1000, endedAt: 1000.4 })).toBe(false);
     interaction.recordCall({ ...wrapper, startedAt: 2000, endedAt: 2100 });
-    expect(interaction.recordCall({ ...span, startedAt: 2100.5, endedAt: 2200 })).toBe(true);
+    expect(interaction.recordCall({ ...span, startedAt: 2102, endedAt: 2200 })).toBe(true);
     interaction.end();
   });
 });

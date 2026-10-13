@@ -9,9 +9,10 @@ import { assertSpanEventsConform, toWireEvent } from '@internal/testkit';
 import { describe, expect, it } from 'vitest';
 import { aiContext, Interaction } from '../../src/index.ts';
 import { isAiSpan } from '../../src/tracing/filter.ts';
+import { RudderStackSpanExporter } from '../../src/tracing/exporter.ts';
 import { spanToTrackMessage } from '../../src/tracing/mapper.ts';
 import { createSpanProcessor } from '../../src/tracing/setup.ts';
-import type { RudderStackTracingOptions } from '../../src/tracing/types.ts';
+import type { RudderStackTracingOptions, SpanTrackMessage } from '../../src/tracing/types.ts';
 import { fixtureToSpan, type FixtureSpan } from './helpers.ts';
 
 const FIXTURE = new URL('../../spec/fixtures/tracing-conformance-v0.1.json', import.meta.url);
@@ -20,7 +21,11 @@ interface Case {
   name: string;
   /** JSON-serialisable options (no functions). */
   options: Omit<RudderStackTracingOptions, 'analytics' | 'filter' | 'resolveIdentity'>;
-  span: FixtureSpan;
+  /** The span; a case with `spans` exports those in one batch through the exporter instead. */
+  span?: FixtureSpan;
+  spans?: FixtureSpan[];
+  /** `throw_on_span_id`: the client's track() throws for that span's message. */
+  client?: { throw_on_span_id: string };
   /**
    * `exact`: compare the whole message except context. `truncation`: the cut point depends on the
    * SDK-specific context size, so compare only identity, `truncated` and the size bound.
@@ -276,11 +281,76 @@ const CASES: Case[] = [
       attributes: { 'http.request.method': 'GET' },
     }),
   },
+  {
+    name: 'content_masked_with_capture',
+    options: { captureContent: true },
+    compare: 'exact',
+    span: span({
+      attributes: {
+        'gen_ai.operation.name': 'chat',
+        'gen_ai.input.messages':
+          '[{"role":"user","parts":[{"type":"text","content":"I am jane.doe@example.com, card 4111 1111 1111 1111"}]}]',
+        'gen_ai.request.model': 'gpt-5',
+      },
+      events: [
+        {
+          name: 'gen_ai.user.message',
+          timeUnixNano: '1760000000100000000',
+          attributes: { content: 'reach me at jane.doe@example.com' },
+        },
+      ],
+    }),
+  },
+  {
+    name: 'request_headers_never_exported',
+    options: {},
+    compare: 'exact',
+    span: span({
+      attributes: {
+        'gen_ai.operation.name': 'chat',
+        'ai.request.headers.authorization': 'Bearer gw-0123456789abcdef0123',
+        'ai.request.headers.x-tenant': 'acme',
+      },
+    }),
+  },
+  {
+    name: 'request_headers_never_exported_with_capture',
+    options: { captureContent: true },
+    compare: 'exact',
+    span: span({
+      attributes: {
+        'gen_ai.operation.name': 'chat',
+        'ai.request.headers.authorization': 'Bearer gw-0123456789abcdef0123',
+      },
+    }),
+  },
+  {
+    name: 'provider_metadata_is_content',
+    options: {},
+    compare: 'exact',
+    span: span({
+      attributes: {
+        'gen_ai.operation.name': 'chat',
+        'ai.response.providerMetadata':
+          '{"google":{"groundingMetadata":{"webSearchQueries":["x"]}}}',
+      },
+    }),
+  },
+  {
+    name: 'failing_track_keeps_the_batch',
+    options: {},
+    compare: 'exact',
+    client: { throw_on_span_id: '00000000000000b1' },
+    spans: [
+      span({ spanId: '00000000000000b1', attributes: { 'gen_ai.operation.name': 'chat' } }),
+      span({ spanId: '00000000000000b2', attributes: { 'gen_ai.operation.name': 'chat' } }),
+    ],
+  },
 ];
 
 /** The fixture span after the span processor's `onStart` ran under the case's AI context. */
 function startedSpan(c: Case): { span: ReadableSpan; interactionTraceId: string | undefined } {
-  const readable = fixtureToSpan({ ...c.span, attributes: { ...c.span.attributes } });
+  const readable = fixtureToSpan({ ...c.span!, attributes: { ...c.span!.attributes } });
   if (!c.aiContext && !c.interaction) return { span: readable, interactionTraceId: undefined };
   const attributes = readable.attributes as Record<string, unknown>;
   const span = {
@@ -300,11 +370,33 @@ function startedSpan(c: Case): { span: ReadableSpan; interactionTraceId: string 
   return { span: readable, interactionTraceId: interaction?.traceId };
 }
 
-function build(c: Case) {
-  const message = spanToTrackMessage(startedSpan(c).span, c.options);
-  if (!message) return null;
+const wire = (message: Parameters<typeof toWireEvent>[0]) => {
   const { context: _context, type: _type, ...rest } = toWireEvent(message);
   return rest;
+};
+
+/** A `spans` case: the messages the client received from one export of every span. */
+function exportBatch(c: Case) {
+  const received: Record<string, unknown>[] = [];
+  const exporter = new RudderStackSpanExporter({
+    ...c.options,
+    analytics: {
+      track(message: SpanTrackMessage) {
+        if (message.properties.span_id === c.client?.throw_on_span_id)
+          throw new Error('track failed');
+        received.push(wire(message));
+      },
+    },
+  });
+  let code: number | undefined;
+  exporter.export(c.spans!.map(fixtureToSpan), (result) => (code = result.code));
+  return { received, code };
+}
+
+function build(c: Case) {
+  if (c.spans) return exportBatch(c).received as unknown as ReturnType<typeof wire>;
+  const message = spanToTrackMessage(startedSpan(c).span, c.options);
+  return message ? wire(message) : null;
 }
 
 describe('cross-language conformance fixture', () => {
@@ -328,6 +420,11 @@ describe('cross-language conformance fixture', () => {
   for (const c of fixture.cases) {
     it(c.name, () => {
       const actual = build(c)!;
+      if (c.spans) {
+        expect(actual).toEqual(c.expected);
+        expect(exportBatch(c).code).toBe(c.client ? 1 : 0);
+        return;
+      }
       if (c.expectedInteractionTraceId !== undefined)
         expect(startedSpan(c).interactionTraceId).toBe(c.expectedInteractionTraceId);
       if (c.expectedExportedByDefault !== undefined)
@@ -338,7 +435,7 @@ describe('cross-language conformance fixture', () => {
         expect(actual.properties!.truncated).toBe(true);
         expect(actual.messageId).toBe(c.expected.messageId);
         expect(
-          Buffer.byteLength(JSON.stringify(spanToTrackMessage(fixtureToSpan(c.span), c.options))),
+          Buffer.byteLength(JSON.stringify(spanToTrackMessage(fixtureToSpan(c.span!), c.options))),
         ).toBeLessThanOrEqual(c.options.maxEventBytes!);
       }
       // A custom event name is outside the schema's `event` const.

@@ -3,11 +3,11 @@ import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { debug } from '../core/debug.js';
 import { errorTypeForError } from '../core/errors.js';
 import { openInteraction } from '../core/interaction.js';
-import type { Integration } from '../core/types.js';
+import { parseToolValue } from '../core/tool-rules.js';
+import type { AnalyticsClient, Integration } from '../core/types.js';
 import { asCount, asString } from './attributes.js';
 import { INTERACTION_ID_ATTRIBUTE } from './constants.js';
 import { summarizeGenAi } from './genai.js';
-import { hrTimeToNanos } from './otlp.js';
 import type { IntegrationPreset, SpanCall, SpanRole } from './types.js';
 
 /** GenAI `gen_ai.operation.name` values of one model request (not agents, tools or embeddings). */
@@ -112,6 +112,9 @@ export function spanCall(span: ReadableSpan, preset: IntegrationPreset): SpanCal
       str('gen_ai.completion.0.content') ??
       openInferenceOutputText(a),
     toolCallId: str('gen_ai.tool.call.id') ?? str('tool_call.id') ?? str('tool.id'),
+    toolName: str('gen_ai.tool.name') ?? str('tool.name'),
+    toolArgs: a['gen_ai.tool.call.arguments'] ?? a['input.value'],
+    toolResult: a['gen_ai.tool.call.result'] ?? a['output.value'],
   };
   return preset.spanCall ? preset.spanCall(span, call) : call;
 }
@@ -129,13 +132,20 @@ export function spanErrorType(span: ReadableSpan): string {
   });
 }
 
-const epochMs = (time: HrTime): number => Number(hrTimeToNanos(time)) / 1e6;
+// Not through a BigInt nanosecond count: above 2^53 it rounds, so an exact millisecond start
+// (what OTel stamps) would land a fraction after the wrapper's same-millisecond stamp.
+const epochMs = (time: HrTime): number => time[0] * 1e3 + time[1] / 1e6;
 
 /**
  * `productEvents`: records a finished LLM-call or tool span into the open interaction named by its
  * `rudderstack.interaction_id`. Other spans, and spans of unknown or ended interactions, are ignored.
+ * `analytics` is the tracing setup's client, used when the interaction names none of its own.
  */
-export function recordSpan(span: ReadableSpan, preset: IntegrationPreset): void {
+export function recordSpan(
+  span: ReadableSpan,
+  preset: IntegrationPreset,
+  analytics?: AnalyticsClient,
+): void {
   const role = spanRole(span, preset);
   if (!role) return;
   const id = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]);
@@ -145,13 +155,25 @@ export function recordSpan(span: ReadableSpan, preset: IntegrationPreset): void 
     debug('span of an unknown or ended interaction ignored', span.name, id);
     return;
   }
+  interaction.adoptAnalytics(analytics);
   const call = spanCall(span, preset);
-  if (role === 'tool') {
-    interaction.recordToolCall(1, [call.toolCallId]);
-    return;
-  }
   const startedAt = epochMs(span.startTime);
   const failed = span.status.code === SpanStatusCode.ERROR;
+  if (role === 'tool') {
+    // A finished tool span is one measured execution with a known outcome.
+    interaction.recordToolCall(1, [
+      {
+        id: call.toolCallId,
+        name: call.toolName,
+        error: failed,
+        durationMs: epochMs(span.endTime) - startedAt,
+        args: parseToolValue(call.toolArgs),
+        result: parseToolValue(call.toolResult),
+        span: true,
+      },
+    ]);
+    return;
+  }
   interaction.recordCall({
     integration: preset.integration as Integration,
     provider: call.provider,
@@ -169,5 +191,5 @@ export function recordSpan(span: ReadableSpan, preset: IntegrationPreset): void 
     outputText: call.outputText,
   });
   if (call.timeToFirstTokenMs !== undefined)
-    interaction.markFirstToken(startedAt + call.timeToFirstTokenMs);
+    interaction.firstTokenAt(startedAt + call.timeToFirstTokenMs);
 }

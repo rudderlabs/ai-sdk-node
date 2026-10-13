@@ -5,14 +5,14 @@ import { aiInteraction } from '../src/index.ts';
 import { wrapAnthropic } from '../src/anthropic/index.ts';
 import { checkedClient, setup } from './helpers.ts';
 
-const PRICES = {
-  'claude-sonnet-4-5': {
-    inputPerMtok: 3,
-    outputPerMtok: 15,
-    cachedInputPerMtok: 0.3,
-    cacheWritePerMtok: 3.75,
-  },
+const SONNET = {
+  inputPerMtok: 3,
+  outputPerMtok: 15,
+  cachedInputPerMtok: 0.3,
+  cacheWritePerMtok: 3.75,
 };
+// Exact model names: a registered name never prices another model of the family.
+const PRICES = { 'claude-sonnet-4-5': SONNET, 'claude-sonnet-4-5-cache': SONNET };
 const LOOKUP_TOOL = {
   name: 'lookup_order',
   description: 'Look up an order',
@@ -273,17 +273,58 @@ describe('parity rules', () => {
     },
   };
 
+  const named = [
+    { tool_name: 'lookup', call_count: 1 },
+    { tool_name: 'lookup_order', call_count: 1 },
+    { tool_name: 'web_search', call_count: 1 },
+  ];
+
   it('counts client, server and MCP tool uses', async () => {
-    const analytics = setup();
+    const analytics = setup({ toolBreakdown: true });
     llm.script('anthropic.messages', { json: message });
     await aiInteraction({ userId: 'u' }, () =>
       client().messages.create({ model: 'claude-haiku-4-5', max_tokens: 10, messages: ask('hi') }),
     );
     expect(analytics.response().tool_call_count).toBe(3);
+    expect(analytics.response().tool_breakdown).toEqual(named);
+  });
+
+  it('takes tool outcomes from the tool_result blocks the next request sends back', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const toolUse = (id: string) => ({ type: 'tool_use', id, name: 'lookup_order', input: {} });
+    llm.script(
+      'anthropic.messages',
+      { json: { ...message, id: 'msg_a', content: [toolUse('toolu_a'), toolUse('toolu_b')] } },
+      { json: { ...message, id: 'msg_b', content: [toolUse('toolu_c')] } },
+      { json: { ...message, id: 'msg_c', content: [{ type: 'text', text: 'done' }] } },
+    );
+    const result = (id: string, isError?: boolean) => ({
+      type: 'tool_result' as const,
+      tool_use_id: id,
+      content: 'x',
+      ...(isError === undefined ? {} : { is_error: isError }),
+    });
+    await aiInteraction({ userId: 'u' }, async () => {
+      const anthropic = client();
+      const create = (content: ReturnType<typeof result>[]) =>
+        anthropic.messages.create({
+          model: 'claude-haiku-4-5',
+          max_tokens: 10,
+          messages: [...ask('hi'), { role: 'user', content }],
+        });
+      // toolu_old is from an earlier turn: not this answer's call
+      await create([result('toolu_old', true)]);
+      await create([result('toolu_a', true), result('toolu_b')]);
+      await create([result('toolu_a', true), result('toolu_b'), result('toolu_c', false)]);
+    });
+    expect(analytics.response()).toMatchObject({
+      tool_call_count: 3,
+      tool_breakdown: [{ tool_name: 'lookup_order', call_count: 3, error_count: 1 }],
+    });
   });
 
   it('counts streamed client, server and MCP tool uses', async () => {
-    const analytics = setup();
+    const analytics = setup({ toolBreakdown: true });
     llm.script('anthropic.messages', {
       sse: [
         {
@@ -318,6 +359,7 @@ describe('parity rules', () => {
       for await (const _ of stream);
     });
     expect(analytics.response()).toMatchObject({ tool_call_count: 3, response_status: 'success' });
+    expect(analytics.response().tool_breakdown).toEqual(named);
   });
 
   it('reports a stream that ends without message_stop as api_error', async () => {
@@ -383,5 +425,143 @@ describe('setup', () => {
     expect(wrapped.unwrapped).toBe(original);
     expect(wrapped.messages).toBe(wrapped.messages);
     expect(wrapped.apiKey).toBe('test');
+  });
+
+  it('tracks clients made with withOptions()', async () => {
+    const analytics = setup();
+    const anthropic = client().withOptions({ timeout: 5000 });
+    await aiInteraction({ userId: 'u' }, () =>
+      anthropic.messages.create({
+        model: 'claude-sonnet-4-5',
+        max_tokens: 10,
+        messages: ask('hi'),
+      }),
+    );
+    expect(analytics.response().llm_call_count).toBe(1);
+  });
+});
+
+describe('cache writes and partial usage', () => {
+  // 1-hour cache writes cost 2x input, 5-minute ones 1.25x.
+  const PRICE_1H = { ...SONNET, cacheWrite1hPerMtok: 6 };
+
+  it.each([false, true])(
+    'prices 1-hour cache writes at their own rate (stream: %s)',
+    async (stream) => {
+      const analytics = setup({ prices: { 'claude-sonnet-4-5-cache-1h': PRICE_1H } });
+      const anthropic = client();
+      let input = 0;
+      let output = 0;
+      await aiInteraction({ userId: 'u' }, async () => {
+        if (!stream) {
+          const m = await anthropic.messages.create({
+            model: 'claude-sonnet-4-5-cache-1h',
+            max_tokens: 10,
+            messages: ask('hi'),
+          });
+          input = m.usage.input_tokens;
+          output = m.usage.output_tokens;
+          return;
+        }
+        const s = await anthropic.messages.create({
+          model: 'claude-sonnet-4-5-cache-1h',
+          max_tokens: 10,
+          messages: ask('hi'),
+          stream: true,
+        });
+        for await (const e of s) {
+          if (e.type === 'message_start') input = e.message.usage.input_tokens;
+          if (e.type === 'message_delta') output = e.usage.output_tokens;
+        }
+      });
+      expect(analytics.response().total_cost_usd).toBeCloseTo(
+        (input * 3 + 1000 * 0.3 + 200 * 6 + output * 15) / 1e6,
+        10,
+      );
+    },
+  );
+
+  it('keeps cache counts when message_delta carries input_tokens without them', async () => {
+    const analytics = setup({ prices: PRICES });
+    llm.script('anthropic.messages', {
+      sse: [
+        {
+          event: 'message_start',
+          data: {
+            type: 'message_start',
+            message: {
+              id: 'msg_partial',
+              type: 'message',
+              role: 'assistant',
+              model: 'claude-sonnet-4-5',
+              content: [],
+              stop_reason: null,
+              stop_sequence: null,
+              usage: { input_tokens: 10, cache_read_input_tokens: 1000, output_tokens: 1 },
+            },
+          },
+        },
+        {
+          event: 'message_delta',
+          data: {
+            type: 'message_delta',
+            delta: { stop_reason: 'end_turn', stop_sequence: null },
+            usage: { input_tokens: 10, output_tokens: 5 },
+          },
+        },
+        { event: 'message_stop', data: { type: 'message_stop' } },
+      ],
+    });
+    await aiInteraction({ userId: 'u' }, async () => {
+      const s = await client().messages.create({
+        model: 'claude-sonnet-4-5',
+        max_tokens: 10,
+        messages: ask('hi'),
+        stream: true,
+      });
+      for await (const _ of s);
+    });
+    expect(analytics.response()).toMatchObject({
+      total_input_tokens: 1010,
+      total_cached_input_tokens: 1000,
+      total_output_tokens: 5,
+    });
+  });
+});
+
+describe('a stream the handler returns', () => {
+  it('keeps messages.stream() working and the answer open until it is read', async () => {
+    const analytics = setup({ prices: PRICES });
+    const anthropic = client();
+    const stream = await aiInteraction({ userId: 'u' }, () =>
+      anthropic.messages.stream({
+        model: 'claude-sonnet-4-5',
+        max_tokens: 100,
+        messages: ask('hi'),
+      }),
+    );
+    const message = await stream.finalMessage();
+    expect(message.content.length).toBeGreaterThan(0);
+    expect(analytics.named('ai_response_received')).toHaveLength(1);
+    expect(analytics.response()).toMatchObject({ response_status: 'success', llm_call_count: 1 });
+    expect(analytics.response().total_cost_usd).toBeGreaterThan(0);
+  });
+
+  it('keeps a returned create({ stream: true }) working', async () => {
+    const analytics = setup({ prices: PRICES });
+    const anthropic = client();
+    const stream = await aiInteraction({ userId: 'u' }, () =>
+      anthropic.messages.create({
+        model: 'claude-sonnet-4-5',
+        max_tokens: 100,
+        messages: ask('hi'),
+        stream: true,
+      }),
+    );
+    expect(analytics.named('ai_response_received')).toEqual([]);
+    let events = 0;
+    for await (const _ of stream) events++;
+    expect(events).toBeGreaterThan(2);
+    expect(analytics.response()).toMatchObject({ response_status: 'success', llm_call_count: 1 });
   });
 });

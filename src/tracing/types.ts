@@ -126,4 +126,10 @@ export interface SpanCall {
   outputText?: string | undefined;
   /** Provider tool-call id of a tool span. */
   toolCallId?: string | undefined;
+  /** Tool name of a tool span. */
+  toolName?: string | undefined;
+  /** Arguments of a tool span (JSON text), for declared tool rules only. */
+  toolArgs?: unknown;
+  /** Result of a tool span, for declared tool rules only. */
+  toolResult?: unknown;
 }
