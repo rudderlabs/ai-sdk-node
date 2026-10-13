@@ -18,6 +18,7 @@ jobs:
   example:
     name: ${{ matrix.example }}
     runs-on: ubuntu-latest
+    environment: live-examples
     strategy:
       fail-fast: false
       matrix:
@@ -70,6 +71,8 @@ jobs:
       - name: Checkout
         if: steps.secrets.outputs.run == 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
       - name: Setup Node.js
         if: steps.secrets.outputs.run == 'true'
