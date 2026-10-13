@@ -19,21 +19,39 @@ interface ErrorLike {
   status?: unknown;
   statusCode?: unknown;
   lastError?: unknown;
+  cause?: unknown;
+  code?: unknown;
+  error?: { code?: unknown; error?: { code?: unknown } } | null;
+  body?: { error?: { code?: unknown } | null } | null;
   constructor?: { name?: unknown };
 }
+
+// Provider error codes of quota and rate limits, for errors without an HTTP status (stream events).
+const RATE_LIMIT_CODES = new Set(['insufficient_quota', 'rate_limit_exceeded']);
 
 /**
  * Maps a provider or framework error to a spec `error_type`: `rate_limit`, `timeout`,
  * `cancelled`, `auth_error`, `invalid_request`, `connection_error` or `api_error`.
  * Every HTTP 429 is `rate_limit`, including OpenAI `insufficient_quota` and other
- * quota or credit exhaustion errors; HTTP 408 and 504 are `timeout`.
+ * quota or credit exhaustion errors, and so is an error carrying the code `insufficient_quota` or
+ * `rate_limit_exceeded` without a status (a streamed error event); HTTP 408 and 504 are `timeout`.
  */
 export function errorTypeForError(err: unknown): string {
+  return errorType(err, 0);
+}
+
+function errorType(err: unknown, depth: number): string {
   const e = (err ?? {}) as ErrorLike;
   const name =
     `${typeof e.name === 'string' ? e.name : ''} ${typeof e.constructor?.name === 'string' ? e.constructor.name : ''}`.toLowerCase();
   const status = typeof e.status === 'number' ? e.status : e.statusCode;
-  if (status === 429 || name.includes('ratelimit')) return 'rate_limit';
+  const codes = [e.code, e.error?.code, e.error?.error?.code, e.body?.error?.code];
+  if (
+    status === 429 ||
+    name.includes('ratelimit') ||
+    codes.some((c) => typeof c === 'string' && RATE_LIMIT_CODES.has(c))
+  )
+    return 'rate_limit';
   if (status === 408 || status === 504 || name.includes('timeout')) return 'timeout';
   if (name.includes('abort') || name.includes('cancel')) return 'cancelled';
   if (
@@ -53,8 +71,11 @@ export function errorTypeForError(err: unknown): string {
     return 'invalid_request';
   }
   if (name.includes('connection')) return 'connection_error';
-  // Retry wrappers (the Vercel AI SDK's RetryError) carry the provider error that ended them.
-  if (e.lastError && e.lastError !== err) return errorTypeForError(e.lastError);
+  // Retry wrappers (the Vercel AI SDK's RetryError) carry the provider error that ended them, and
+  // framework errors (LangChain's ContextOverflowError) the provider error that caused them.
+  // Bounded: a cycle of causes must not recurse forever.
+  if (depth < 5 && e.lastError && e.lastError !== err) return errorType(e.lastError, depth + 1);
+  if (depth < 5 && e.cause && e.cause !== err) return errorType(e.cause, depth + 1);
   return 'api_error';
 }
 

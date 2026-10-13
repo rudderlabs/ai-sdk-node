@@ -6,7 +6,7 @@
 import { BaseCallbackHandler } from '@langchain/core/callbacks/base';
 import type { Serialized } from '@langchain/core/load/serializable';
 import type { LLMResult } from '@langchain/core/outputs';
-import { safe } from '../core/debug.js';
+import { safe, warnOnce } from '../core/debug.js';
 import {
   errorTypeForError,
   markRecorded,
@@ -16,6 +16,7 @@ import {
 } from '../core/errors.js';
 import { currentInteraction } from '../core/context.js';
 import { startInteraction, type EndOptions, type Interaction } from '../core/interaction.js';
+import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, Trigger } from '../core/types.js';
 
 /** Options for {@link RudderStackCallbackHandler}. */
@@ -54,8 +55,28 @@ function identityOf(metadata: Record<string, unknown> | undefined) {
     const value = scalar(metadata?.[key]);
     if (value !== undefined) ids[option] = value;
   }
+  // LangGraph copies a checkpointed chat's configurable.thread_id into run metadata.
+  const thread = scalar(metadata?.thread_id);
+  if (thread !== undefined) ids.conversationId ??= thread;
   return ids;
 }
+
+/** A LangGraph `Command` (a run resuming after `interrupt()`): no new prompt from the user. */
+const isCommand = (input: unknown): boolean =>
+  typeof input === 'object' &&
+  input !== null &&
+  (input as { lg_name?: unknown }).lg_name === 'Command';
+
+/** A provider response id, not one LangChain made up from its run id. */
+const responseIdOf = (v: unknown): string | undefined => {
+  const id = str(v);
+  return id && !id.startsWith('run-') && !id.startsWith('lc_run-') ? id : undefined;
+};
+
+// An owned interaction with no callback for this long was abandoned (a stream the consumer
+// broke out of or aborted fires nothing): it is ended as cancelled, so it does not leak.
+const STALE_MS = 10 * 60_000;
+const SWEEP_EVERY_MS = 60_000;
 
 function agentNameOf(metadata: Record<string, unknown> | undefined, tags: string[] | undefined) {
   for (const key of ['agent_name', 'lc_agent_name']) {
@@ -83,32 +104,56 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v 
 interface UsageMetadata {
   input_tokens?: number;
   output_tokens?: number;
-  input_token_details?: { cache_read?: number; cache_creation?: number };
+  input_token_details?: {
+    cache_read?: number;
+    cache_creation?: number;
+    ephemeral_5m_input_tokens?: number;
+    ephemeral_1h_input_tokens?: number;
+  };
 }
 interface Generation {
   message?: {
     id?: string;
     usage_metadata?: UsageMetadata;
     response_metadata?: Record<string, unknown>;
+    additional_kwargs?: Record<string, unknown>;
   };
   generationInfo?: Record<string, unknown>;
 }
 
-/** Sums usage over every generation (one per prompt in a batch). LangChain `input_tokens` include cache tokens. */
+/** Spec token fields of one LangChain `usage_metadata` (its `input_tokens` include cache tokens). */
+function tokensOf(usage: UsageMetadata) {
+  const details = usage.input_token_details;
+  const write1h = num(details?.ephemeral_1h_input_tokens);
+  // Some integrations move cache writes into per-TTL fields and leave cache_creation at 0.
+  const write = num(details?.cache_creation) || num(details?.ephemeral_5m_input_tokens) + write1h;
+  return {
+    inputTokens: num(usage.input_tokens),
+    outputTokens: num(usage.output_tokens),
+    cachedInputTokens: num(details?.cache_read),
+    cacheWriteTokens: write,
+    cacheWrite1hTokens: write1h,
+  };
+}
+
+/** Sums usage over every generation (one per prompt in a batch). */
 function usageOf(output: LLMResult) {
   let inputTokens = 0;
   let outputTokens = 0;
   let cachedInputTokens = 0;
   let cacheWriteTokens = 0;
+  let cacheWrite1hTokens = 0;
   let known = false;
   for (const gens of output.generations ?? []) {
     const usage = (gens?.[0] as Generation | undefined)?.message?.usage_metadata;
     if (!usage) continue;
     known = true;
-    inputTokens += num(usage.input_tokens);
-    outputTokens += num(usage.output_tokens);
-    cachedInputTokens += num(usage.input_token_details?.cache_read);
-    cacheWriteTokens += num(usage.input_token_details?.cache_creation);
+    const t = tokensOf(usage);
+    inputTokens += t.inputTokens;
+    outputTokens += t.outputTokens;
+    cachedInputTokens += t.cachedInputTokens;
+    cacheWriteTokens += t.cacheWriteTokens;
+    cacheWrite1hTokens += t.cacheWrite1hTokens;
   }
   const legacy = output.llmOutput?.tokenUsage as
     { promptTokens?: number; completionTokens?: number } | undefined;
@@ -118,6 +163,7 @@ function usageOf(output: LLMResult) {
       outputTokens: num(legacy.completionTokens),
       cachedInputTokens: 0,
       cacheWriteTokens: 0,
+      cacheWrite1hTokens: 0,
       known: true,
     };
   }
@@ -126,6 +172,7 @@ function usageOf(output: LLMResult) {
     outputTokens,
     cachedInputTokens,
     cacheWriteTokens,
+    cacheWrite1hTokens,
     known,
   };
 }
@@ -141,6 +188,10 @@ interface RunEntry {
   startedAt?: number | undefined;
   /** A tool run: the key its call is recorded under, and when it started (`performance.now()`). */
   tool?: { key: string; started: number } | undefined;
+  /** A model run that has not ended yet, with the usage streamed so far. */
+  open?: { usage: UsageMetadata | undefined } | undefined;
+  /** Last callback for this run (epoch ms). */
+  seen: number;
 }
 
 /**
@@ -169,6 +220,9 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
   readonly #emitPrompt: boolean;
   readonly #trigger: Trigger;
   readonly #runs = new Map<string, RunEntry>();
+  /** Interactions whose end hook is registered. */
+  readonly #hooked = new WeakSet<Interaction>();
+  #swept = 0;
 
   constructor(options: RudderStackCallbackHandlerOptions = {}) {
     super();
@@ -191,28 +245,89 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     parentRunId: string | undefined,
     metadata?: Record<string, unknown>,
     tags?: string[],
+    { model = false, resume = false }: { model?: boolean; resume?: boolean } = {},
   ): RunEntry {
+    this.#sweep();
     const parent = parentRunId ? this.#runs.get(parentRunId) : undefined;
     let entry: RunEntry;
-    if (parent) entry = { interaction: parent.interaction, owner: false };
+    if (parent) entry = { interaction: parent.interaction, owner: false, seen: Date.now() };
     else {
       const active = currentInteraction();
-      if (active && !active.ended) entry = { interaction: active, owner: false };
+      if (active && !active.ended) entry = { interaction: active, owner: false, seen: Date.now() };
       else {
+        // A model run inside a run the handler never saw: it sits on the model constructor only.
+        // (In JS the parent run id is often absent then; LangGraph still tags its node.)
+        if (model && (parentRunId || metadata?.langgraph_node !== undefined))
+          warnOnce(
+            'langchain-unknown-parent',
+            'RudderStackCallbackHandler saw a model run whose parent run it never saw; pass the handler in the invoke/stream config, not the model constructor',
+          );
         const interaction = startInteraction({
           ...identityOf(metadata),
           trigger: this.#trigger,
-          emitPrompt: this.#emitPrompt,
+          // A LangGraph resume (Command) continues an answer; the user sent no new prompt.
+          emitPrompt: this.#emitPrompt && !resume,
+          // Classified only when the app opens the interaction itself.
+          classify: false,
           adapterAnalytics: this.#analytics,
         });
-        entry = { interaction, owner: true };
+        entry = { interaction, owner: true, seen: Date.now() };
       }
-      entry.interaction.useAdapterAnalytics(this.#analytics);
+      entry.interaction.adoptAnalytics(this.#analytics);
       entry.interaction.integration ??= INTEGRATION;
+      this.#hook(entry.interaction);
     }
     entry.agentName = agentNameOf(metadata, tags) ?? parent?.agentName ?? this.#agentName;
     this.#runs.set(runId, entry);
     return entry;
+  }
+
+  /**
+   * When an interaction ends, its model runs still open (a stream the consumer stopped, which
+   * LangChain reports to no callback) are cancelled calls with the usage seen so far, and its
+   * runs are forgotten.
+   */
+  #hook(interaction: Interaction): void {
+    if (this.#hooked.has(interaction)) return;
+    this.#hooked.add(interaction);
+    interaction.beforeEnd(() => {
+      for (const [runId, entry] of this.#runs) {
+        if (entry.interaction !== interaction) continue;
+        this.#runs.delete(runId);
+        if (entry.open) this.#recordCancelled(entry);
+      }
+    });
+  }
+
+  #recordCancelled(entry: RunEntry): void {
+    const usage = entry.open?.usage;
+    entry.open = undefined;
+    entry.interaction.recordCall({
+      integration: INTEGRATION,
+      provider: entry.provider,
+      model: entry.model,
+      ...(usage ? tokensOf(usage) : {}),
+      agentName: entry.agentName,
+      errorType: 'cancelled',
+      usageKnown: false,
+      startedAt: entry.startedAt,
+    });
+  }
+
+  /** Ends owned interactions no callback has touched for {@link STALE_MS} (abandoned streams). */
+  #sweep(): void {
+    const now = Date.now();
+    if (now - this.#swept < SWEEP_EVERY_MS) return;
+    this.#swept = now;
+    const owned = new Set(
+      [...this.#runs.values()].filter((e) => e.owner).map((e) => e.interaction),
+    );
+    const lastSeen = new Map<Interaction, number>();
+    for (const { interaction, seen } of this.#runs.values())
+      if (owned.has(interaction))
+        lastSeen.set(interaction, Math.max(lastSeen.get(interaction) ?? 0, seen));
+    for (const [interaction, seen] of lastSeen)
+      if (now - seen > STALE_MS) interaction.end({ status: 'cancelled' });
   }
 
   #finish(runId: string, end?: EndOptions): void {
@@ -228,32 +343,31 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     tags?: string[],
     metadata?: Record<string, unknown>,
   ): void {
-    const entry = this.#attach(runId, parentRunId, metadata, tags);
+    const entry = this.#attach(runId, parentRunId, metadata, tags, { model: true });
     entry.startedAt = Date.now();
+    entry.open = { usage: undefined };
     const provider = str(metadata?.ls_provider);
     entry.provider = provider ? (PROVIDERS[provider] ?? provider) : undefined;
     const invocation = extraParams?.invocation_params as Record<string, unknown> | undefined;
     entry.model =
       str(invocation?.model) ?? str(invocation?.model_name) ?? str(metadata?.ls_model_name);
+    entry.interaction.callStarted(INTEGRATION);
   }
 
-  // The declared signature puts `runType` 4th and `parentRunId` 8th, but
-  // @langchain/core's CallbackManager passes `parentRunId` 4th. Accept either.
+  // @langchain/core's CallbackManager passes (chain, inputs, runId, parentRunId, tags, metadata,
+  // runType, runName), whatever the declared signature says.
   override handleChainStart(
     _chain: Serialized,
-    _inputs: unknown,
+    inputs: unknown,
     runId: string,
-    runTypeOrParent?: string,
+    parentRunId?: string,
     tags?: string[],
     metadata?: Record<string, unknown>,
-    _runName?: string,
-    parentRunId?: string,
   ): void {
     safe(() => {
-      const parent = [runTypeOrParent, parentRunId].find(
-        (id) => id !== undefined && this.#runs.has(id),
-      );
-      this.#attach(runId, parent, metadata, tags);
+      const parent =
+        parentRunId !== undefined && this.#runs.has(parentRunId) ? parentRunId : undefined;
+      this.#attach(runId, parent, metadata, tags, { resume: !parent && isCommand(inputs) });
     });
   }
 
@@ -272,14 +386,19 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
 
   override handleChatModelStart(
     _llm: Serialized,
-    _messages: unknown,
+    messages: unknown,
     runId: string,
     parentRunId?: string,
     extraParams?: Record<string, unknown>,
     tags?: string[],
     metadata?: Record<string, unknown>,
   ): void {
-    safe(() => this.#modelStart(runId, parentRunId, extraParams, tags, metadata));
+    safe(() => {
+      this.#modelStart(runId, parentRunId, extraParams, tags, metadata);
+      // One message list per prompt; the classifier reads the first.
+      if (Array.isArray(messages))
+        this.#runs.get(runId)?.interaction.keepMessages(messages[0] as unknown);
+    });
   }
 
   override handleLLMStart(
@@ -294,30 +413,56 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     safe(() => this.#modelStart(runId, parentRunId, extraParams, tags, metadata));
   }
 
-  override handleLLMNewToken(_token: string, _idx: unknown, runId: string): void {
-    safe(() => this.#runs.get(runId)?.interaction.markFirstToken());
+  override handleLLMNewToken(
+    token: string,
+    _idx: unknown,
+    runId: string,
+    _parentRunId?: string,
+    _tags?: string[],
+    fields?: { chunk?: unknown },
+  ): void {
+    safe(() => {
+      const entry = this.#runs.get(runId);
+      if (!entry) return;
+      entry.seen = Date.now();
+      const message = (fields?.chunk as { message?: Record<string, unknown> } | undefined)?.message;
+      const usage = message?.usage_metadata as UsageMetadata | undefined;
+      if (usage && entry.open) entry.open.usage = usage;
+      // An empty role-only chunk is not a token; a tool-call chunk is.
+      const toolChunks = message?.tool_call_chunks;
+      if (token || (Array.isArray(toolChunks) && toolChunks.length > 0))
+        entry.interaction.firstTokenAt();
+    });
   }
 
   override handleLLMEnd(output: LLMResult, runId: string): void {
     safe(() => {
       const entry = this.#runs.get(runId);
       if (!entry) return;
+      entry.open = undefined;
       const gen = output.generations?.[0]?.[0] as Generation | undefined;
       const meta = gen?.message?.response_metadata ?? {};
+      const kwargs = gen?.message?.additional_kwargs ?? {};
+      entry.interaction.keepAnswer((gen as { text?: unknown } | undefined)?.text);
       const u = usageOf(output);
       entry.interaction.recordCall({
         integration: INTEGRATION,
         provider: entry.provider,
-        model: str(meta.model_name) ?? str(meta.model) ?? entry.model,
+        model: str(meta.model_name) ?? str(meta.model) ?? str(kwargs.model) ?? entry.model,
         inputTokens: u.inputTokens,
         outputTokens: u.outputTokens,
         cachedInputTokens: u.cachedInputTokens,
         cacheWriteTokens: u.cacheWriteTokens,
+        cacheWrite1hTokens: u.cacheWrite1hTokens,
         agentName: entry.agentName,
-        responseId: str(meta.id) ?? str(gen?.message?.id),
+        responseId:
+          responseIdOf(meta.id) ??
+          responseIdOf(output.llmOutput?.id) ??
+          responseIdOf(gen?.message?.id),
         finishReason:
           str(meta.finish_reason) ??
           str(meta.stop_reason) ??
+          str(kwargs.stop_reason) ??
           str(gen?.generationInfo?.finish_reason),
         usageKnown: u.known,
         startedAt: entry.startedAt,
@@ -330,9 +475,15 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     safe(() => {
       const entry = this.#runs.get(runId);
       if (!entry) return;
-      const errorType = errorTypeForError(err);
-      // A provider wrapper underneath may have recorded this failed call already.
-      if (!wasRecorded(err)) {
+      entry.open = undefined;
+      // LangChain rejects a run aborted through its signal with a plain Error("Aborted") or,
+      // depending on where the abort lands, Error("AbortError").
+      const aborted = err?.message === 'Aborted' || err?.message === 'AbortError';
+      const errorType = aborted ? 'cancelled' : errorTypeForError(err);
+      // A provider wrapper underneath may have recorded this failed call already; LangChain
+      // can rethrow it wrapped (ContextOverflowError keeps it as `cause`).
+      const sources = [err, (err as { cause?: unknown }).cause, (err as { error?: unknown }).error];
+      if (!sources.some((e) => wasRecorded(e))) {
         markRecorded(err);
         entry.interaction.recordCall({
           integration: INTEGRATION,
@@ -349,7 +500,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
 
   override handleToolStart(
     tool: Serialized,
-    _input: string,
+    input: string,
     runId: string,
     parentRunId?: string,
     tags?: string[],
@@ -361,26 +512,44 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       const entry = this.#attach(runId, parentRunId, metadata, tags);
       // The provider's tool-call ID lets a wrapped client's count and this one agree; without
       // one, the run ID keys the call so its result can find it.
-      const key = str(toolCallId) ?? `langchain:${runId}`;
+      const id = str(toolCallId);
+      const key = id ?? `langchain:${runId}`;
       entry.tool = { key, started: performance.now() };
       const name = runName ?? str((tool as { name?: unknown } | undefined)?.name);
-      entry.interaction.recordToolCall(1, [{ id: key, name }]);
+      entry.interaction.recordToolCall(1, [
+        {
+          id: key,
+          localId: !id,
+          name,
+          args: parseToolValue(input),
+          agentName: entry.agentName,
+        },
+      ]);
     });
   }
 
-  #toolResult(runId: string, error: boolean): void {
+  #toolResult(runId: string, error: boolean, result?: unknown): void {
     const entry = this.#runs.get(runId);
     if (!entry?.tool) return;
     entry.interaction.recordToolResult(entry.tool.key, {
       error,
       durationMs: performance.now() - entry.tool.started,
+      result,
     });
   }
 
   override handleToolEnd(output: unknown, runId: string): void {
     safe(() => {
       // A tool can return its failure as a ToolMessage with status "error".
-      this.#toolResult(runId, (output as { status?: unknown } | null)?.status === 'error');
+      const message = output as { status?: unknown; content?: unknown } | null;
+      // A ToolMessage wraps the tool's own output in `content`.
+      const isMessage =
+        message !== null && typeof message === 'object' && 'tool_call_id' in message;
+      this.#toolResult(
+        runId,
+        message?.status === 'error',
+        parseToolValue(isMessage ? message.content : output),
+      );
       this.#finish(runId);
     });
   }

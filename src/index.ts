@@ -7,6 +7,7 @@
  * @packageDocumentation
  */
 export { trackAction, type TrackActionOptions } from './core/actions.js';
+// eslint-disable-next-line @typescript-eslint/no-deprecated -- 0.2.0 export, removed in 1.0
 export { configure, isCaptureContentEnabled, type ConfigureOptions } from './core/config.js';
 export { LIBRARY_NAME, SPEC_VERSION, SYSTEM_ANONYMOUS_ID } from './core/constants.js';
 export {
@@ -16,6 +17,7 @@ export {
   type AiContextValues,
 } from './core/context.js';
 export { errorTypeForError, statusForError } from './core/errors.js';
+/* eslint-disable @typescript-eslint/no-deprecated -- resolveInteractionForCall: 0.2.0 export, removed in 1.0 */
 export {
   Interaction,
   aiInteraction,
@@ -28,7 +30,18 @@ export {
   type ToolCall,
   type ToolResult,
 } from './core/interaction.js';
-export { aiTask, type TaskOptions } from './core/task.js';
+/* eslint-enable @typescript-eslint/no-deprecated */
+export type { CookieInput, RequestLike } from './core/cookies.js';
+export type { RedactFn } from './core/redact.js';
+export type { EventRules, ToolEventRule } from './core/tool-rules.js';
+export { aiTask, flush, type TaskOptions } from './core/task.js';
+export type {
+  ClassifierOptions,
+  ClassifyFn,
+  ClassifyResult,
+  ClassifyTurn,
+  TurnMessage,
+} from './core/classify.js';
 export {
   clearPrices,
   estimateCost,

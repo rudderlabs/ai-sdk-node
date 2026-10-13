@@ -2,6 +2,8 @@ import { SpanKind, SpanStatusCode, context, trace, type Attributes } from '@open
 import { assertSpanEventsConform, spanSchemaErrors } from '@internal/testkit';
 import { describe, expect, it } from 'vitest';
 import { spanToTrackMessage } from '../../src/tracing/mapper.ts';
+import type { SpanTrackMessage } from '../../src/tracing/types.ts';
+import { setup } from '../helpers.ts';
 import { VERSION } from '../../src/version.ts';
 import { fixtureToSpan, otlpSpan, setupTracing, type FixtureSpan } from './helpers.ts';
 
@@ -292,6 +294,93 @@ describe('content capture', () => {
     const span = otlpSpan(message);
     expect(span.attributes).toHaveLength(12);
     expect(span.events).toHaveLength(3);
+  });
+
+  const sensitive: FixtureSpan = {
+    ...base,
+    attributes: {
+      'gen_ai.operation.name': 'chat',
+      'gen_ai.input.messages':
+        '[{"role":"user","parts":[{"type":"text","content":"mail jane.doe@example.com, card 4111 1111 1111 1111"}]}]',
+      'llm.input_messages.0.message.content': 'call +1 415 555 0123',
+      'ai.prompt.tools': ['jane@example.com', 'plain'],
+      'ai.request.headers.authorization': 'Bearer abcdef0123456789ABCDEF',
+      'ai.request.headers.x-trace': 'abc',
+      'ai.response.providerMetadata': '{"citations":["jane@example.com"]}',
+      'gen_ai.request.model': 'jane@example.com',
+    },
+    events: [
+      {
+        name: 'gen_ai.user.message',
+        timeUnixNano: '1760000000200000000',
+        attributes: { content: 'ops@example.com', role: 'user' },
+      },
+      {
+        name: 'ai.stream.firstChunk',
+        timeUnixNano: '1760000000400000000',
+        attributes: { 'ai.response.text': 'ops@example.com', other: 'ops@example.com' },
+      },
+    ],
+  };
+  const attrs = (message: SpanTrackMessage) =>
+    Object.fromEntries(otlpSpan(message).attributes.map((a) => [a.key, a.value]));
+
+  it('masks captured content with the configured pipeline, never other attributes', () => {
+    setup({ global: false });
+    const message = spanToTrackMessage(fixtureToSpan(sensitive), { captureContent: true })!;
+    expect(attrs(message)).toEqual({
+      'gen_ai.operation.name': { stringValue: 'chat' },
+      'gen_ai.input.messages': {
+        stringValue:
+          '[{"role":"user","parts":[{"type":"text","content":"mail [email], card [card]"}]}]',
+      },
+      'llm.input_messages.0.message.content': { stringValue: 'call [phone]' },
+      'ai.prompt.tools': {
+        arrayValue: { values: [{ stringValue: '[email]' }, { stringValue: 'plain' }] },
+      },
+      'ai.response.providerMetadata': { stringValue: '{"citations":["[email]"]}' },
+      'gen_ai.request.model': { stringValue: 'jane@example.com' },
+    });
+    expect(otlpSpan(message).events.map((e) => e.attributes)).toEqual([
+      [
+        { key: 'content', value: { stringValue: '[email]' } },
+        { key: 'role', value: { stringValue: 'user' } },
+      ],
+      [
+        { key: 'ai.response.text', value: { stringValue: '[email]' } },
+        { key: 'other', value: { stringValue: 'ops@example.com' } },
+      ],
+    ]);
+  });
+
+  it('removes a value the masking pipeline withholds, and keeps it raw with redact: false', () => {
+    setup({
+      global: false,
+      redact: () => {
+        throw new Error('boom');
+      },
+    });
+    let message = spanToTrackMessage(fixtureToSpan(sensitive), { captureContent: true })!;
+    expect(Object.keys(attrs(message))).toEqual(['gen_ai.operation.name', 'gen_ai.request.model']);
+    setup({ global: false, redact: false });
+    message = spanToTrackMessage(fixtureToSpan(sensitive), { captureContent: true })!;
+    expect(attrs(message)['llm.input_messages.0.message.content']).toEqual({
+      stringValue: 'call +1 415 555 0123',
+    });
+    setup({ global: false });
+    const long = { ...sensitive, attributes: { 'input.value': 'a'.repeat(32_001) }, events: [] };
+    expect(attrs(spanToTrackMessage(fixtureToSpan(long), { captureContent: true })!)).toEqual({});
+  });
+
+  it('never exports ai.request.headers.*, and treats providerMetadata as content', () => {
+    setup({ global: false });
+    for (const captureContent of [false, true]) {
+      const keys = Object.keys(
+        attrs(spanToTrackMessage(fixtureToSpan(sensitive), { captureContent })!),
+      );
+      expect(keys.filter((k) => k.startsWith('ai.request.headers'))).toEqual([]);
+      expect(keys.includes('ai.response.providerMetadata')).toBe(captureContent);
+    }
   });
 });
 

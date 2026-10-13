@@ -1,5 +1,6 @@
 import { diag } from '@opentelemetry/api';
 import type { ReadableSpan, SpanExporter } from '@opentelemetry/sdk-trace-base';
+import { rememberClient } from '../core/emit.js';
 import { state } from '../core/state.js';
 import { isAiSpan } from './filter.js';
 import { OTEL_PRESET, spanToTrackMessage } from './mapper.js';
@@ -56,7 +57,7 @@ export class RudderStackSpanExporter implements SpanExporter {
 
   /**
    * @param options Exporter options; `analytics` defaults to the client passed to `configure()`.
-   * @param preset Integration hooks, used by framework integrations such as the Vercel AI SDK one.
+   * @param preset Deprecated: internal (framework integrations), removed in 1.0.
    */
   constructor(options: RudderStackTracingOptions = {}, preset: IntegrationPreset = OTEL_PRESET) {
     const analytics = options.analytics ?? state.config.analytics;
@@ -65,6 +66,13 @@ export class RudderStackSpanExporter implements SpanExporter {
         '[rudderstack-ai] tracing needs a RudderStack client: pass `analytics` or call `configure({ analytics })` first',
       );
     }
+    if (typeof (analytics as { track?: unknown }).track !== 'function') {
+      throw new TypeError(
+        '[rudderstack-ai] the RudderStack client passed to tracing has no track()',
+      );
+    }
+    // The SDK's flush() reaches this client too.
+    rememberClient(analytics);
     this.options = options;
     this.analytics = analytics;
     this.preset = preset;
@@ -87,6 +95,8 @@ export class RudderStackSpanExporter implements SpanExporter {
       ...this.options,
       captureContent: this.options.captureContent ?? state.config.captureContent,
     };
+    // One failing track() must not cost the rest of the batch.
+    let failure: Error | undefined;
     for (const span of spans) {
       let message;
       try {
@@ -101,14 +111,10 @@ export class RudderStackSpanExporter implements SpanExporter {
         this.analytics.track(message);
       } catch (error) {
         diag.error('[rudderstack-ai] RudderStack track call failed', error);
-        resultCallback({
-          code: FAILED,
-          error: error instanceof Error ? error : new Error(String(error)),
-        });
-        return;
+        failure ??= error instanceof Error ? error : new Error(String(error));
       }
     }
-    resultCallback({ code: SUCCESS });
+    resultCallback(failure ? { code: FAILED, error: failure } : { code: SUCCESS });
   }
 
   /** Flushes the RudderStack client's queue. */

@@ -9,7 +9,7 @@ A small full-stack chat app: the browser and the server both send to RudderStack
   - Serves the page from `public/`, flushes the RudderStack client on `SIGTERM`/`SIGINT`.
 - **Frontend** (`public/index.html`, `public/app.js`, no build step): loads the RudderStack JavaScript SDK v3 from the CDN, identifies a demo user (`demo_user_1`) and sends `x-user-id` (a stand-in for your signed-in user) with every request; the SDK's cookies go along on their own. Each answer gets thumbs up/down buttons that send its interaction ID back. If the browser SDK cannot load (blocked, offline or a bad key), the page still works after a few seconds, without browser identity.
 
-Content capture is on (`captureContent: true`), so events carry `prompt_text` and `response_text`; the library default is off, review for PII before enabling it in production. The page and the HTTP contract match the Python SDK's chat app.
+Content capture is on (`captureContent: true`), so events carry `prompt_text` and `response_text`, masked by the built-in patterns; the library default is off, review for PII before enabling it in production. A tool rule turns each `lookup_order` call into an `order_looked_up` event, and the classifier labels each answer with the app's own Anthropic key. The page and the HTTP contract match the Python SDK's chat app.
 
 ## Run
 
@@ -28,6 +28,8 @@ Open http://localhost:3000 and ask "Where is my order 1234?". Set `ANTHROPIC_MOD
 In the browser: `identify` (`demo_user_1`) and `page` from the JavaScript SDK. From the server, per answer, with the same `userId`, `anonymousId` and `context.sessionId`:
 
 - `ai_user_prompt_created` (`prompt_text`), then `ai_response_received` with `llm_call_count: 2` and `tool_call_count: 1` for an order question (the tool loop), tokens, `total_cost_usd` (the app registers a `claude-haiku-4-5` price), `response_text` and `context.wrapperLibrary.integration: vercel-ai-sdk`.
+- `order_looked_up` (`tool_name`, `tool_status`, `order_id`) for each `lookup_order` call, before the answer event.
+- `ai_interaction_classified` shortly after the answer: `intent` (`order_status`, `refund_request`, `product_question` or `other`), `outcome`, a masked one-sentence `intent_summary`, `classifier_model` and `classifier_cost_usd`. The classifier's own call is not counted in the answer.
 - `ai_user_action` (`feedback_given`, `feedback_value: true|false`) when you click a thumb.
 - A provider failure (for example a 429) gives `ai_response_received` with `response_status: error` and `error_type: rate_limit`.
 

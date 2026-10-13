@@ -1,6 +1,7 @@
 import { VERSION } from '../version.js';
 import { LIBRARY_NAME, SPEC_VERSION, SYSTEM_ANONYMOUS_ID } from './constants.js';
-import { debug, safe } from './debug.js';
+import { debug, warnOnce } from './debug.js';
+import { state } from './state.js';
 import type { AnalyticsClient, Integration, MessageContext, TrackMessage } from './types.js';
 
 /**
@@ -27,6 +28,13 @@ export interface EmitOptions {
   timestamp?: Date | undefined;
 }
 
+/** Remembers a client the SDK sent through, so `flush()` reaches it. */
+export function rememberClient(analytics: AnalyticsClient | null | undefined): void {
+  if (!analytics || typeof analytics !== 'object' || state.clientSeen.has(analytics)) return;
+  state.clientSeen.add(analytics);
+  state.clients.add(new WeakRef(analytics));
+}
+
 /** Sends one track call. Never throws. */
 export function emit(
   analytics: AnalyticsClient | null | undefined,
@@ -36,10 +44,15 @@ export function emit(
   properties: Record<string, unknown>,
   { context, integration, timestamp }: EmitOptions = {},
 ): void {
-  if (!analytics) {
-    debug('no analytics client; dropping', event);
+  if (!analytics || typeof analytics.track !== 'function') {
+    warnOnce(
+      'no-client',
+      'no RudderStack client configured (configure({ analytics })); AI events are dropped',
+    );
+    debug('dropped', event);
     return;
   }
+  rememberClient(analytics);
   const message: TrackMessage = {
     event,
     properties,
@@ -49,7 +62,17 @@ export function emit(
   if (userId) message.userId = userId;
   if (anonymousId) message.anonymousId = anonymousId;
   if (!userId && !anonymousId) message.anonymousId = SYSTEM_ANONYMOUS_ID;
-  const result = safe(() => analytics.track(message));
+  let result: unknown;
+  try {
+    result = analytics.track(message);
+  } catch (err) {
+    warnOnce(
+      'track-failed',
+      `RudderStack client track() failed (${err instanceof Error ? err.name : typeof err}); events may be lost`,
+    );
+    debug('track() threw', err);
+    return;
+  }
   // An async client's rejection must not become an unhandled rejection in the caller's process.
   if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
     (result as PromiseLike<unknown>).then(undefined, (err: unknown) => {
