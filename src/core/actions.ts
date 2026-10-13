@@ -1,4 +1,5 @@
 import { ACTION_TYPES } from './constants.js';
+import { resolveIdentity, withSessionId } from './cookies.js';
 import { safe, warn } from './debug.js';
 import { emit } from './emit.js';
 import { nonEmpty } from './interaction.js';
@@ -84,13 +85,21 @@ export function trackAction(options: TrackActionOptions): void {
         Object.entries(details).filter(([k]) => !invalid.has(k)),
       );
     }
+    // Cookies come only from the enclosing context (middleware or interaction).
+    const identity = resolveIdentity(
+      { userId: options.userId, anonymousId: options.anonymousId },
+      ctx,
+    );
     emit(
       options.analytics ?? ctx.analytics ?? state.config.analytics,
       'ai_user_action',
-      options.userId ?? ctx.userId,
-      options.anonymousId ?? ctx.anonymousId,
+      identity.userId,
+      identity.anonymousId,
       p,
-      { context: options.context ?? ctx.context, integration: 'manual' },
+      {
+        context: withSessionId(options.context ?? ctx.context, identity.sessionId),
+        integration: 'manual',
+      },
     );
   });
 }

@@ -90,6 +90,16 @@
         "default": "./dist/claude-agent-sdk.cjs"
       }
     },
+    "./middleware": {
+      "import": {
+        "types": "./dist/middleware.d.mts",
+        "default": "./dist/middleware.mjs"
+      },
+      "require": {
+        "types": "./dist/middleware.d.cts",
+        "default": "./dist/middleware.cjs"
+      }
+    },
     "./tracing": {
       "import": {
         "types": "./dist/tracing.d.mts",
@@ -230,5 +240,8 @@
       "prettier --write"
     ],
     "*.{json,md,yml,yaml}": "prettier --write"
+  },
+  "dependencies": {
+    "@rudderstack/analytics-js-cookies": "0.5.16"
   }
 }

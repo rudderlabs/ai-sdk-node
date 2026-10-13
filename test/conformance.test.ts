@@ -36,7 +36,12 @@ type Json = Record<string, unknown>;
 interface Scenario {
   name: string;
   description: string;
-  config: { capture_content?: boolean; emit_llm_calls?: boolean; tool_breakdown?: boolean };
+  config: {
+    capture_content?: boolean;
+    emit_llm_calls?: boolean;
+    tool_breakdown?: boolean;
+    identity_from_cookies?: boolean;
+  };
   replies: Partial<Record<ScriptRoute, ScriptedReply[]>>;
   steps: Json[];
   expected: Json[];
@@ -326,6 +331,7 @@ describe('cross-SDK conformance fixture', () => {
       captureContent: scenario.config.capture_content ?? false,
       emitLlmCalls: scenario.config.emit_llm_calls ?? false,
       toolBreakdown: scenario.config.tool_breakdown ?? false,
+      identityFromCookies: scenario.config.identity_from_cookies ?? true,
     });
     llm.reset();
     for (const [route, replies] of Object.entries(scenario.replies))

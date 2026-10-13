@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import type { CookieInput, RequestLike } from './cookies.js';
 import type { Interaction } from './interaction.js';
 import type { AnalyticsClient, MessageContext } from './types.js';
 
@@ -14,6 +15,18 @@ export interface AiContextValues {
   onBehalfOf?: string | undefined;
   analytics?: AnalyticsClient | undefined;
   context?: MessageContext | undefined;
+  /**
+   * The incoming request: its RudderStack JavaScript SDK cookies supply `anonymousId`,
+   * `context.sessionId` and a fallback `userId`. Explicit values always win.
+   */
+  request?: RequestLike | undefined;
+  /** The same cookies as a raw `Cookie` header or a name-to-value map. Wins over `request`. */
+  cookies?: CookieInput | undefined;
+  /**
+   * Overrides the global `identityFromCookies` for interactions inside.
+   * @internal
+   */
+  identityFromCookies?: boolean | undefined;
 }
 
 export interface Price {
@@ -29,6 +42,7 @@ interface State {
     captureContent: boolean;
     emitLlmCalls: boolean;
     toolBreakdown: boolean;
+    identityFromCookies: boolean;
   };
   contextStore: AsyncLocalStorage<AiContextValues>;
   interactionStore: AsyncLocalStorage<Interaction>;
@@ -45,7 +59,13 @@ const KEY = Symbol.for('@rudderstack/ai.state');
 const holder = globalThis as typeof globalThis & { [KEY]?: State };
 
 export const state: State = (holder[KEY] ??= {
-  config: { analytics: null, captureContent: false, emitLlmCalls: false, toolBreakdown: false },
+  config: {
+    analytics: null,
+    captureContent: false,
+    emitLlmCalls: false,
+    toolBreakdown: false,
+    identityFromCookies: true,
+  },
   contextStore: new AsyncLocalStorage<AiContextValues>(),
   interactionStore: new AsyncLocalStorage<Interaction>(),
   prices: new Map<string, Price>(),

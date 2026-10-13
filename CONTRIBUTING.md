@@ -49,7 +49,7 @@ scripts/            peer-version installer, npm pack check, branch cleanup
 
 ## Dependencies
 
-Everything we install ourselves is pinned exactly (`save-exact=true` in `.npmrc`): devDependencies, example dependencies and GitHub Actions (by full commit SHA with a version comment). Provider libraries are optional peer dependencies declared as tested ranges. The published package has no runtime dependencies.
+Everything we install ourselves is pinned exactly (`save-exact=true` in `.npmrc`): devDependencies, example dependencies and GitHub Actions (by full commit SHA with a version comment). Provider libraries are optional peer dependencies declared as tested ranges. The published package has one runtime dependency, `@rudderstack/analytics-js-cookies`, pinned exactly.
 
 ## Tooling choices
 

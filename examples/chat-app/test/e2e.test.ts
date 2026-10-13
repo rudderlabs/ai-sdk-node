@@ -1,4 +1,5 @@
 import { fileURLToPath } from 'node:url';
+import { getEncryptedValueBrowser } from '@rudderstack/analytics-js-cookies';
 import {
   assertEventsConform,
   assertSpanEventsConform,
@@ -14,6 +15,19 @@ import packageJson from '../../../package.json' with { type: 'json' };
 
 const cwd = fileURLToPath(new URL('..', import.meta.url));
 const ANONYMOUS_ID = '2f1c6b8e-3d4a-4b5c-9e7f-0a1b2c3d4e5f';
+const SESSION_ID = 1760342400123;
+// The cookies the browser SDK sets: encrypted with its own encoder, then URL-encoded.
+const cookie = (name: string, value: string | Record<string, unknown>) =>
+  `${name}=${encodeURIComponent(getEncryptedValueBrowser(value as never)!)}`;
+const COOKIES = [
+  cookie('rl_anonymous_id', ANONYMOUS_ID),
+  cookie('rl_session', {
+    id: SESSION_ID,
+    expiresAt: SESSION_ID + 1_800_000,
+    timeout: 1_800_000,
+    autoTrack: true,
+  }),
+].join('; ');
 let llm: MockLlmServer;
 let dataPlane: MockDataPlane;
 beforeAll(async () => {
@@ -29,12 +43,12 @@ const post = (base: string, path: string, body: unknown) =>
     headers: {
       'content-type': 'application/json',
       'x-user-id': 'demo_user_1',
-      'x-anonymous-id': ANONYMOUS_ID,
+      cookie: COOKIES,
     },
     body: JSON.stringify(body),
   });
 
-it('serves the page and config, streams an answer and records feedback, all stitched to the browser identity', async () => {
+it('serves the page and config, streams an answer and records feedback, all stitched to the browser identity and session from its cookies', async () => {
   dataPlane.events.length = 0;
   const run = start({
     RUDDERSTACK_JS_WRITE_KEY: 'test-js-write-key',
@@ -91,6 +105,7 @@ it('serves the page and config, streams an answer and records feedback, all stit
   for (const e of events) {
     expect(e.userId).toBe('demo_user_1');
     expect(e.anonymousId).toBe(ANONYMOUS_ID);
+    expect(e.context!.sessionId).toBe(SESSION_ID);
   }
   const [prompt, response, action] = events.map((e) => e.properties!);
   expect(prompt!.prompt_text).toBe('Where is my order 1234?');

@@ -68,7 +68,7 @@ Every answer your app gives produces one `ai_user_prompt_created` and one `ai_re
 npm install --save-exact @rudderstack/ai @rudderstack/rudder-sdk-node
 ```
 
-Then the framework you use (`openai`, `@anthropic-ai/sdk`, `ai`, `@langchain/core` or `@anthropic-ai/claude-agent-sdk`); they are optional peer dependencies, as are the OpenTelemetry packages [tracing](#tracing) needs. Node.js 24 or later. The package ships ESM and CommonJS builds with type declarations and has no runtime dependencies.
+Then the framework you use (`openai`, `@anthropic-ai/sdk`, `ai`, `@langchain/core` or `@anthropic-ai/claude-agent-sdk`); they are optional peer dependencies, as are the OpenTelemetry packages [tracing](#tracing) needs. Node.js 24 or later. The package ships ESM and CommonJS builds with type declarations; its one runtime dependency, `@rudderstack/analytics-js-cookies`, loads only when [browser cookies](#identity-from-the-browser) are read.
 
 ## Quick start
 
@@ -271,15 +271,54 @@ await aiInteraction(
 );
 ```
 
-- **Identity.** Every event needs `userId` or `anonymousId`. Pass both when you have them: forward the `anonymousId` your browser SDK generated (`rudderanalytics.getAnonymousId()`, e.g. in a request header) so AI events join the same user journey. The SDK never invents an `anonymousId` when `userId` is set; only runs with neither use `anonymousId: 'ai_system'`.
+- **Identity.** Every event needs `userId` or `anonymousId`. Pass both when you have them; the browser's `anonymousId` and session come from its cookies (see [Identity from the browser](#identity-from-the-browser)), so AI events join the same user journey. The SDK never invents an `anonymousId` when `userId` is set; only runs with neither use `anonymousId: 'ai_system'`.
 - **`intent` and `outcome`** are set by your app. An intent passed to `aiInteraction`, or set with `setIntent()` before the first model call, goes on both events (the prompt event is sent at the first call); one set later goes on `ai_response_received` only, like `outcome` and `trace_id`.
 - **Status: the last call decides.** If the interaction's final model call failed, `ai_response_received` has `response_status: error` (or `timeout` / `cancelled`) and that call's `error_type`, even after earlier successful calls and even when your code caught the error. A failed call followed by a successful retry is a success. `primary_model` and `primary_provider` name the last successful call; when no call succeeded, they name the last attempted one. An error thrown out of `aiInteraction` always fails the answer.
-- **`aiContext(values, fn)`** sets request-wide defaults (`userId`, `anonymousId`, `conversationId`, `feature`, `accountId`, `onBehalfOf`, `analytics`, `context`); nested contexts inherit.
+- **`aiContext(values, fn)`** sets request-wide defaults (`userId`, `anonymousId`, `conversationId`, `feature`, `accountId`, `onBehalfOf`, `analytics`, `context`, `request`, `cookies`); nested contexts inherit.
 - **Streaming.** Returning a `Response` with a body, or calling `interaction.bind(stream)` (async iterable, `ReadableStream` or `Response`), keeps the interaction open until the stream ends. A client that disconnects produces `response_status: cancelled`. A provider stream your code stops reading before it completes (`break`, an abort, or one still open when the interaction ends) is recorded as a cancelled call: its tokens are kept, it is unpriced, and if it was the last call the answer is `cancelled`.
 - **Calls outside an interaction** emit their own `ai_response_received` (`trigger: system` unless the context has an identity).
 - **Manual control.** `startInteraction(options)`, `interaction.run(fn)`, `interaction.end()`; `interaction.recordCall(...)` reports a call from a framework without an integration.
 - **Failure isolation.** Tracking never throws into your code: provider errors are recorded and rethrown unchanged, and a failing RudderStack client is ignored. Set `RUDDERSTACK_AI_DEBUG=1` to log what tracking dropped.
 - **No double counting.** A response ID seen twice from the same provider in an interaction is counted once. Use one integration per call path anyway (for example not a LangChain handler on top of a wrapped OpenAI client).
+
+## Identity from the browser
+
+When the page runs the RudderStack JavaScript SDK (v3), its cookies arrive with every same-origin request. The SDK reads them so server-side AI events carry the browser's `anonymousId` and session, with no identity plumbing in your app.
+
+**Middleware** (`@rudderstack/ai/middleware`, no framework dependency) covers every interaction, adapter call and `trackAction` in the request:
+
+```ts
+import { aiContextMiddleware, withAiContext } from '@rudderstack/ai/middleware';
+
+app.use(aiContextMiddleware()); // Express / Connect
+
+export const POST = withAiContext(async (request: Request) => { ... }); // Next.js App Router route handler
+serve({ fetch: withAiContext(app.fetch) }); // Hono, or any Fetch-style handler
+```
+
+**`request`**: pass the incoming request (Node `IncomingMessage`, Fetch `Request`, or anything with a `cookie` header) to `aiInteraction`, `startInteraction` or `aiContext`:
+
+```ts
+await aiInteraction({ request: req, userId: req.user?.id }, () => openai.responses.create(params));
+```
+
+**`cookies`**: a raw `Cookie` header or a name-to-value map, for queues, WebSockets or apps that read cookies elsewhere:
+
+```ts
+aiInteraction({ cookies: { rl_anonymous_id, rl_session } }, fn);
+```
+
+| Cookie            | Becomes             | Rule                                                                                 |
+| ----------------- | ------------------- | ------------------------------------------------------------------------------------ |
+| `rl_anonymous_id` | `anonymousId`       | Unless set explicitly                                                                |
+| `rl_session`      | `context.sessionId` | The session ID only (a number, as the JavaScript SDK sends it); never `sessionStart` |
+| `rl_user_id`      | `userId`            | Fallback only: your explicit `userId` always wins                                    |
+
+- **Precedence:** explicit interaction options, then explicit `aiContext` values, then cookies. A `context.sessionId` you set yourself wins too.
+- **Unreadable cookies** are skipped silently (logged with `RUDDERSTACK_AI_DEBUG=1`); tracking never throws.
+- **`aiTask` never reads cookies**, even inside a request that has them: background runs never act as the person.
+- **Opt out** with `configure({ identityFromCookies: false })`, or per interaction with `identityFromCookies: false` (which also overrides a global `false` with `true`). `request` and `cookies` are then ignored for identity.
+- **Decoding** uses [`@rudderstack/analytics-js-cookies`](https://www.npmjs.com/package/@rudderstack/analytics-js-cookies), loaded only the first time cookies are read. Legacy v1.1 SDK cookies (`RudderEncrypt:`, AES) are not supported; upgrade the browser SDK to v3.
 
 ## Background agents
 
@@ -321,16 +360,18 @@ configure({
   captureContent: false, // true: send prompt_text, response_text and feedback_text
   emitLlmCalls: false, // true: also send one ai_llm_response_received per model call
   toolBreakdown: false, // true: add tool_breakdown (calls, failures, duration per tool) to the answer
+  identityFromCookies: true, // false: ignore the browser SDK's cookies
 });
 ```
 
-| Option           | Default | Meaning                                                                                                                                   |
-| ---------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `analytics`      | none    | Default RudderStack client. Anything with `track(message)` works.                                                                         |
-| `prices`         | none    | Model prices in USD per million tokens, keyed by model-name prefix. Merged into the registered prices; `clearPrices()` empties the table. |
-| `captureContent` | `false` | Send prompt, answer and feedback text. Per interaction: `aiInteraction({ captureContent })`.                                              |
-| `emitLlmCalls`   | `false` | Also emit `ai_llm_response_received` for every model call.                                                                                |
-| `toolBreakdown`  | `false` | Add [`tool_breakdown`](#tool-breakdown) to `ai_response_received`. Per interaction: `aiInteraction({ toolBreakdown })`, `aiTask`.         |
+| Option                | Default | Meaning                                                                                                                                                                                                   |
+| --------------------- | ------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `analytics`           | none    | Default RudderStack client. Anything with `track(message)` works.                                                                                                                                         |
+| `prices`              | none    | Model prices in USD per million tokens, keyed by model-name prefix. Merged into the registered prices; `clearPrices()` empties the table.                                                                 |
+| `captureContent`      | `false` | Send prompt, answer and feedback text. Per interaction: `aiInteraction({ captureContent })`.                                                                                                              |
+| `emitLlmCalls`        | `false` | Also emit `ai_llm_response_received` for every model call.                                                                                                                                                |
+| `toolBreakdown`       | `false` | Add [`tool_breakdown`](#tool-breakdown) to `ai_response_received`. Per interaction: `aiInteraction({ toolBreakdown })`, `aiTask`.                                                                         |
+| `identityFromCookies` | `true`  | Read `anonymousId`, `context.sessionId` and a fallback `userId` from the RudderStack JavaScript SDK cookies of a `request` or `cookies` input. Per interaction: `aiInteraction({ identityFromCookies })`. |
 
 `configure` changes only the keys you pass.
 
@@ -767,6 +808,7 @@ The Python SDK, [`rudderstack-ai`](https://github.com/rudderlabs/ai-sdk-python),
 - Claude Agent SDK call counts come from the streamed assistant messages; with `emitLlmCalls`, `ai_llm_response_received` is per model and turn, not per API call.
 - A resumed Claude Agent SDK run without `usageBaseline` takes subagent output tokens from their streamed messages, which can undercount them; pass a baseline for exact figures.
 - MCP traffic, LiteLLM, the OpenAI Agents SDK and Mastra are not covered yet.
+- Identity from cookies supports the v3 JavaScript SDK's cookies only, not legacy v1.1 `RudderEncrypt:` cookies.
 
 ## Contributing and releases
 

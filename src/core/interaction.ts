@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { RESPONSE_STATUSES } from './constants.js';
 import { aiContext } from './context.js';
+import { resolveIdentity, withSessionId, type CookieInput, type RequestLike } from './cookies.js';
 import { debug, safe } from './debug.js';
 import { emit } from './emit.js';
 import { errorTypeForError, statusForError, statusForErrorType } from './errors.js';
@@ -53,6 +54,15 @@ export interface InteractionOptions {
   toolBreakdown?: boolean | undefined;
   /** Extra message context merged into every event of this interaction. */
   context?: MessageContext | undefined;
+  /**
+   * The incoming request: its RudderStack JavaScript SDK cookies supply `anonymousId`,
+   * `context.sessionId` and a fallback `userId`. Explicit values (here or in `aiContext`) win.
+   */
+  request?: RequestLike | undefined;
+  /** The same cookies as a raw `Cookie` header or a name-to-value map. Wins over `request`. */
+  cookies?: CookieInput | undefined;
+  /** Overrides the global `identityFromCookies` setting for this interaction. */
+  identityFromCookies?: boolean | undefined;
   /**
    * Client an adapter was set up with; used only when nothing more specific is set.
    * @internal
@@ -277,8 +287,9 @@ export class Interaction {
 
   constructor(options: InteractionOptions = {}) {
     const ctx = state.contextStore.getStore() ?? {};
-    this.userId = options.userId ?? ctx.userId;
-    this.anonymousId = options.anonymousId ?? ctx.anonymousId;
+    const identity = resolveIdentity(options, ctx);
+    this.userId = identity.userId;
+    this.anonymousId = identity.anonymousId;
     // Empty IDs would fail the spec (minLength 1): treat them as absent.
     const id = (v: string | undefined) => (v === '' ? undefined : v);
     this.conversationId = id(options.conversationId) ?? id(ctx.conversationId) ?? randomUUID();
@@ -296,7 +307,7 @@ export class Interaction {
     this.toolBreakdown = options.toolBreakdown ?? state.config.toolBreakdown;
     this.#explicitAnalytics = options.analytics ?? ctx.analytics;
     this.#adapterAnalytics = options.adapterAnalytics;
-    this.#context = options.context ?? ctx.context;
+    this.#context = withSessionId(options.context ?? ctx.context, identity.sessionId);
     state.openInteractions.set(this.id, new WeakRef(this));
   }
 
@@ -887,9 +898,24 @@ export async function aiInteraction<T>(
     onBehalfOf,
     analytics,
     context,
+    request,
+    cookies,
+    identityFromCookies,
   } = options ?? {};
   return aiContext(
-    { userId, anonymousId, conversationId, feature, accountId, onBehalfOf, analytics, context },
+    {
+      userId,
+      anonymousId,
+      conversationId,
+      feature,
+      accountId,
+      onBehalfOf,
+      analytics,
+      context,
+      request,
+      cookies,
+      identityFromCookies,
+    },
     async () => {
       const interaction = startInteraction(options);
       try {
@@ -923,7 +949,7 @@ export function resolveInteractionForCall({
     active.useAdapterAnalytics(analytics);
     return [active, false];
   }
-  const ctx = state.contextStore.getStore();
-  const trigger: Trigger = ctx?.userId || ctx?.anonymousId ? 'user' : 'system';
+  const { userId, anonymousId } = resolveIdentity({}, state.contextStore.getStore());
+  const trigger: Trigger = userId || anonymousId ? 'user' : 'system';
   return [new Interaction({ trigger, adapterAnalytics: analytics }), true];
 }

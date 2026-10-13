@@ -24,6 +24,7 @@
     "zod": "4.6.5"
   },
   "devDependencies": {
-    "@internal/testkit": "0.0.0"
+    "@internal/testkit": "0.0.0",
+    "@rudderstack/analytics-js-cookies": "0.5.16"
   }
 }

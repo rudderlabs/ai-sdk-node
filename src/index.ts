@@ -2,7 +2,7 @@
  * `@rudderstack/ai`: automatic RudderStack AI events (spec v0.2).
  *
  * Integrations live in sub-paths: `@rudderstack/ai/openai`, `/anthropic`,
- * `/vercel-ai-sdk`, `/langchain` and `/claude-agent-sdk`.
+ * `/vercel-ai-sdk`, `/langchain` and `/claude-agent-sdk`; request middleware in `/middleware`.
  *
  * @packageDocumentation
  */

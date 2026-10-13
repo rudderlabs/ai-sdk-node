@@ -6,8 +6,9 @@
 // POST /api/feedback  { interaction_id, conversation_id, helpful } -> 204
 // GET  /*             the static page in public/
 //
-// The page sends x-user-id and x-anonymous-id (the browser SDK's anonymousId), so the
-// server-side AI events land on the same profile as the browser events.
+// withAiContext reads the browser SDK's cookies on every request, so the server-side AI events carry
+// the browser's anonymousId and context.sessionId and land on the same profile and session. The page
+// sends only x-user-id (stand-in for your signed-in user).
 //
 // RUDDERSTACK_TRACING=1 also sends the AI SDK's OpenTelemetry spans as ai_otel_span events,
 // joined to the AI events: ai_response_received.trace_id is the spans' trace_id and every span
@@ -23,6 +24,7 @@ import { stepCountIs, streamText, tool, wrapLanguageModel, type ModelMessage } f
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { aiInteraction, configure, registerPrice, trackAction } from '@rudderstack/ai';
+import { withAiContext } from '@rudderstack/ai/middleware';
 import { rudderstackMiddleware } from '@rudderstack/ai/vercel-ai-sdk';
 
 function requireEnv(name: string): string {
@@ -111,7 +113,6 @@ app.post('/api/chat', async (c) => {
   return aiInteraction(
     {
       userId: c.req.header('x-user-id'),
-      anonymousId: c.req.header('x-anonymous-id'),
       conversationId,
       feature: 'chat',
       inputMethod: 'text',
@@ -172,7 +173,6 @@ app.post('/api/feedback', async (c) => {
   }
   trackAction({
     userId: c.req.header('x-user-id'),
-    anonymousId: c.req.header('x-anonymous-id'),
     interactionId,
     conversationId,
     actionType: 'feedback_given',
@@ -184,9 +184,12 @@ app.post('/api/feedback', async (c) => {
 const publicDir = fileURLToPath(new URL('../public', import.meta.url));
 app.use('/*', serveStatic({ root: relative(process.cwd(), publicDir) || '.' }));
 
-const server = serve({ fetch: app.fetch, port: Number(process.env.PORT ?? 3000) }, ({ port }) => {
-  console.log(`chat app listening on http://localhost:${port}`);
-});
+const server = serve(
+  { fetch: withAiContext(app.fetch), port: Number(process.env.PORT ?? 3000) },
+  ({ port }) => {
+    console.log(`chat app listening on http://localhost:${port}`);
+  },
+);
 
 // Flush queued events before exiting so nothing is lost on deploys and restarts.
 async function shutdown() {

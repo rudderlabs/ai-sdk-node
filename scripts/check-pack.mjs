@@ -1,7 +1,8 @@
 // Checks what `npm pack` would publish: every entry point's ESM, CJS and type files,
 // the spec schemas and the docs, and nothing else (no sources, tests or examples).
 // Then checks that only the tracing entries load OpenTelemetry: their built import graphs, and
-// the packed tarball installed without any optional peer. Run after `npm run build`.
+// the packed tarball installed without any optional peer; and that the cookie decoder loads only
+// when cookies are read. Run after `npm run build`.
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -13,7 +14,15 @@ const [{ files }] = JSON.parse(
 const paths = files.map((f) => f.path).sort();
 
 const tracingEntries = ['tracing', 'tracing-vercel-ai-sdk'];
-const entries = ['index', 'openai', 'anthropic', 'vercel-ai-sdk', 'langchain', 'claude-agent-sdk'];
+const entries = [
+  'index',
+  'openai',
+  'anthropic',
+  'vercel-ai-sdk',
+  'langchain',
+  'claude-agent-sdk',
+  'middleware',
+];
 const required = [
   'package.json',
   'README.md',
@@ -88,10 +97,17 @@ try {
   const smoke = `
     import { createRequire } from 'node:module';
     const require = createRequire(import.meta.url);
-    for (const entry of ['@rudderstack/ai', '@rudderstack/ai/openai', '@rudderstack/ai/anthropic', '@rudderstack/ai/vercel-ai-sdk']) {
+    for (const entry of ['@rudderstack/ai', '@rudderstack/ai/openai', '@rudderstack/ai/anthropic', '@rudderstack/ai/vercel-ai-sdk', '@rudderstack/ai/middleware']) {
       await import(entry);
       require(entry);
     }
+    const cookiesLoaded = () => Object.keys(require.cache).some((p) => p.includes('analytics-js-cookies'));
+    if (cookiesLoaded()) throw new Error('@rudderstack/analytics-js-cookies loaded without reading cookies');
+    for (const { startInteraction } of [await import('@rudderstack/ai'), require('@rudderstack/ai')]) {
+      const { anonymousId } = startInteraction({ cookies: 'rl_anonymous_id=RS_ENC_v3_ImFub24i', emitPrompt: false });
+      if (anonymousId !== 'anon') throw new Error('cookie identity not read: ' + anonymousId);
+    }
+    if (!cookiesLoaded()) throw new Error('@rudderstack/analytics-js-cookies not loaded on the cookie path');
     try {
       await import('@rudderstack/ai/tracing');
       throw new Error('@rudderstack/ai/tracing loaded without OpenTelemetry installed');
@@ -103,7 +119,7 @@ try {
     cwd: dir,
     stdio: 'inherit',
   });
-  console.log('entries without OpenTelemetry installed: OK');
+  console.log('entries without OpenTelemetry installed: OK; cookie decoder loaded only on use');
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

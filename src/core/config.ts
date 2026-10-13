@@ -24,6 +24,12 @@ export interface ConfigureOptions {
    * Off by default. Tool names only, never inputs or outputs.
    */
   toolBreakdown?: boolean;
+  /**
+   * Read identity from the RudderStack JavaScript SDK cookies of a `request` or `cookies` input
+   * (`rl_anonymous_id`, `rl_user_id`, `rl_session`). On by default; an interaction's own
+   * `identityFromCookies` overrides it.
+   */
+  identityFromCookies?: boolean;
 }
 
 /**
@@ -42,6 +48,8 @@ export function configure(options: ConfigureOptions = {}): void {
   if ('captureContent' in options) state.config.captureContent = Boolean(options.captureContent);
   if ('emitLlmCalls' in options) state.config.emitLlmCalls = Boolean(options.emitLlmCalls);
   if ('toolBreakdown' in options) state.config.toolBreakdown = Boolean(options.toolBreakdown);
+  if ('identityFromCookies' in options)
+    state.config.identityFromCookies = Boolean(options.identityFromCookies);
   if ('prices' in options) registerPrices(options.prices);
 }
 
