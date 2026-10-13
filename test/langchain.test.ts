@@ -1,19 +1,35 @@
 import { ChatAnthropic } from '@langchain/anthropic';
+import Anthropic from '@anthropic-ai/sdk';
+import { AIMessage } from '@langchain/core/messages';
 import { RunnableLambda } from '@langchain/core/runnables';
+import { BaseChatModel } from '@langchain/core/language_models/chat_models';
+import type { BaseMessage } from '@langchain/core/messages';
+import type { ChatResult } from '@langchain/core/outputs';
+import { FakeListChatModel } from '@langchain/core/utils/testing';
 import { tool } from '@langchain/core/tools';
-import { END, MessagesAnnotation, START, StateGraph } from '@langchain/langgraph';
+import {
+  Command,
+  END,
+  interrupt,
+  MemorySaver,
+  MessagesAnnotation,
+  START,
+  StateGraph,
+} from '@langchain/langgraph';
 import { ToolNode, toolsCondition } from '@langchain/langgraph/prebuilt';
 import { ChatOpenAI } from '@langchain/openai';
 import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { aiContext, aiInteraction } from '../src/index.ts';
+import { aiContext, aiInteraction, flush } from '../src/index.ts';
+import { wrapAnthropic } from '../src/anthropic/index.ts';
 import { markRecorded } from '../src/core/errors.ts';
 import { RudderStackCallbackHandler } from '../src/langchain/index.ts';
-import { checkedClient, setup } from './helpers.ts';
+import { captureWarnings, checkedClient, setup } from './helpers.ts';
 
 const PRICES = {
   'gpt-4o-mini': { inputPerMtok: 0.15, outputPerMtok: 0.6, cachedInputPerMtok: 0.075 },
+  'gpt-4o-mini-cache': { inputPerMtok: 0.15, outputPerMtok: 0.6, cachedInputPerMtok: 0.075 },
 };
 
 let llm: MockLlmServer;
@@ -36,6 +52,19 @@ const chatAnthropic = (model = 'claude-sonnet-4-5-cache') =>
     maxRetries: 0,
     anthropicApiUrl: llm.anthropicBaseUrl,
   });
+
+/** A chat model that answers with a fixed message, through BaseChatModel's own callbacks. */
+class FixedChatModel extends BaseChatModel {
+  constructor(private readonly reply: AIMessage) {
+    super({});
+  }
+  _llmType(): string {
+    return 'fixed';
+  }
+  async _generate(_messages: BaseMessage[]): Promise<ChatResult> {
+    return { generations: [{ text: String(this.reply.content), message: this.reply }] };
+  }
+}
 
 const lookupOrder = tool(async ({ orderId }) => JSON.stringify({ orderId, status: 'shipped' }), {
   name: 'lookup_order',
@@ -65,7 +94,7 @@ describe('RudderStackCallbackHandler', () => {
     expect(reply.content).toContain('How can I help');
     const p = analytics.response();
     expect(p).toMatchObject({
-      primary_model: 'gpt-4o-mini-cache-mock-2026',
+      primary_model: 'gpt-4o-mini-cache-2026-01-01',
       primary_provider: 'openai',
       finish_reason: 'stop',
       intent: 'greeting',
@@ -297,5 +326,188 @@ describe('RudderStackCallbackHandler', () => {
     const handler = new RudderStackCallbackHandler();
     expect(handler.copy()).toBe(handler);
     expect(handler.awaitHandlers).toBe(true);
+  });
+
+  it('records a stream the consumer breaks out of inside aiInteraction as a cancelled call', async () => {
+    const analytics = setup();
+    const handler = new RudderStackCallbackHandler();
+    await aiInteraction({ userId: 'u' }, async () => {
+      let chunks = 0;
+      // LangChain reports a chunk's token after yielding it: the second chunk has seen message_start.
+      for await (const _ of await chatAnthropic().stream('hi', { callbacks: [handler] }))
+        if (++chunks === 2) break;
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'cancelled',
+      error_type: 'cancelled',
+      llm_call_count: 1,
+      // message_start already carried the input tokens (incl. cache)
+      total_input_tokens: 1208,
+    });
+    expect(analytics.response()).not.toHaveProperty('total_cost_usd');
+  });
+
+  it('ends an owned interaction whose stream was broken off or aborted, instead of leaking it', async () => {
+    const analytics = setup();
+    const handler = new RudderStackCallbackHandler();
+    const meta = { metadata: { user_id: 'u' }, callbacks: [handler] };
+    for await (const _ of await chatOpenAI().stream('hi', meta)) break;
+    const controller = new AbortController();
+    await expect(async () => {
+      for await (const _ of await chatOpenAI().stream('hi', { ...meta, signal: controller.signal }))
+        controller.abort();
+    }).rejects.toThrow();
+    // LangChain reports neither to any callback.
+    expect(analytics.named('ai_response_received')).toEqual([]);
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 11 * 60_000);
+    try {
+      await chatOpenAI().invoke('again', meta);
+    } finally {
+      clock.mockRestore();
+    }
+    const answers = analytics.named('ai_response_received').map((e) => e.properties);
+    expect(answers.map((p) => p.response_status)).toEqual(['cancelled', 'cancelled', 'success']);
+    expect(answers[0]).toMatchObject({ llm_call_count: 1, error_type: 'cancelled' });
+  });
+
+  it('warns once when the handler only sits on the model constructor', async () => {
+    setup();
+    const handler = new RudderStackCallbackHandler();
+    const model = new ChatOpenAI({
+      model: 'gpt-4o-mini',
+      apiKey: 'test',
+      maxRetries: 0,
+      configuration: { baseURL: llm.openaiBaseUrl },
+      callbacks: [handler],
+    });
+    const input = { messages: [{ role: 'user', content: 'Where is order 1234?' }] };
+    const warnings = await captureWarnings(async () => {
+      await agentGraph(model).invoke(input, { metadata: { user_id: 'u' } });
+      await agentGraph(model).invoke(input, { metadata: { user_id: 'u' } });
+    });
+    expect(warnings).toEqual([
+      '[rudderstack-ai] RudderStackCallbackHandler saw a model run whose parent run it never saw; pass the handler in the invoke/stream config, not the model constructor',
+    ]);
+  });
+
+  it('takes model and stop reason of a streamed Anthropic call from the message', async () => {
+    const analytics = setup();
+    const handler = new RudderStackCallbackHandler();
+    await aiInteraction({ userId: 'u' }, async () => {
+      for await (const _ of await chatAnthropic().stream('hi', { callbacks: [handler] }));
+    });
+    expect(analytics.response()).toMatchObject({
+      primary_model: 'claude-sonnet-4-5-cache',
+      finish_reason: 'end_turn',
+    });
+  });
+
+  it('never sends a LangChain run id as response_id, and reads ephemeral cache writes', async () => {
+    const analytics = setup({
+      emitLlmCalls: true,
+      prices: {
+        fake: { inputPerMtok: 1, outputPerMtok: 1, cacheWritePerMtok: 2, cacheWrite1hPerMtok: 4 },
+      },
+    });
+    const handler = new RudderStackCallbackHandler();
+    const reply = new AIMessage({
+      content: 'ok',
+      response_metadata: { model_name: 'fake' },
+      usage_metadata: {
+        input_tokens: 100,
+        output_tokens: 0,
+        total_tokens: 100,
+        input_token_details: {
+          cache_creation: 0,
+          ephemeral_5m_input_tokens: 10,
+          ephemeral_1h_input_tokens: 20,
+        },
+      },
+    } as never);
+    await aiInteraction({ userId: 'u' }, async () => {
+      await new FixedChatModel(reply).invoke('hi', {
+        callbacks: [handler],
+      });
+      for await (const _ of await new FakeListChatModel({ responses: ['ok'] }).stream('hi', {
+        callbacks: [handler],
+      }));
+    });
+    const calls = analytics.named('ai_llm_response_received').map((e) => e.properties);
+    expect(calls.map((c) => c.response_id)).toEqual([undefined, undefined]);
+    // 70 uncached at 1, 10 five-minute writes at 2, 20 one-hour writes at 4
+    expect(calls[0]!.cost_usd).toBeCloseTo((70 + 20 + 80) / 1e6, 12);
+  });
+
+  it("counts a failed call once when LangChain rethrows the wrapped client's error", async () => {
+    const analytics = setup();
+    llm.script('anthropic.messages', {
+      status: 400,
+      json: {
+        type: 'error',
+        error: { type: 'invalid_request_error', message: 'prompt is too long: 300000 tokens' },
+      },
+    });
+    const model = new ChatAnthropic({
+      model: 'claude-sonnet-4-5',
+      apiKey: 'test',
+      maxRetries: 0,
+      anthropicApiUrl: llm.anthropicBaseUrl,
+      // LangChain bundles its own @anthropic-ai/sdk types; the client is the same at runtime.
+      createClient: (options) => wrapAnthropic(new Anthropic(options as never)) as never,
+    });
+    await expect(
+      aiInteraction({ userId: 'u' }, () =>
+        model.invoke('hi', { callbacks: [new RudderStackCallbackHandler()] }),
+      ),
+    ).rejects.toThrow(/too long/);
+    // Counted once: the handler sees ContextOverflowError, whose cause the wrapper recorded.
+    expect(analytics.response()).toMatchObject({ llm_call_count: 1, response_status: 'error' });
+  });
+
+  it('sends no prompt event when a LangGraph run resumes after interrupt()', async () => {
+    const analytics = setup();
+    const handler = new RudderStackCallbackHandler();
+    const model = chatOpenAI();
+    const graph = new StateGraph(MessagesAnnotation)
+      .addNode('ask', async (state) => {
+        const approved = interrupt('approve?');
+        return {
+          messages: [
+            await model.invoke(`${String(approved)} ${String(state.messages.at(-1)!.content)}`),
+          ],
+        };
+      })
+      .addEdge(START, 'ask')
+      .addEdge('ask', END)
+      .compile({ checkpointer: new MemorySaver() });
+    const config = {
+      callbacks: [handler],
+      configurable: { thread_id: 't1' },
+      metadata: { user_id: 'u' },
+    };
+    await graph.invoke({ messages: [{ role: 'user', content: 'refund' }] }, config);
+    await graph.invoke(new Command({ resume: 'yes' }), config);
+    expect(analytics.names()).toEqual([
+      'ai_user_prompt_created',
+      'ai_response_received',
+      'ai_response_received',
+    ]);
+    // the thread is the conversation
+    expect(
+      analytics.named('ai_response_received').map((e) => e.properties.conversation_id),
+    ).toEqual(['t1', 't1']);
+  });
+
+  it('never classifies an interaction the handler opens itself', async () => {
+    const analytics = setup({
+      classifier: { classify: () => ({ intent: 'x', outcome: 'resolved' }) },
+    });
+    await chatOpenAI().invoke('hi', {
+      callbacks: [new RudderStackCallbackHandler()],
+      metadata: { user_id: 'u' },
+    });
+    await flush();
+    expect(analytics.names()).toEqual(['ai_user_prompt_created', 'ai_response_received']);
   });
 });
