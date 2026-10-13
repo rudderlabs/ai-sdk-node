@@ -13,8 +13,8 @@ import {
 import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import { aiContext, aiInteraction } from '../src/index.ts';
-import { recordClaudeResult, trackedQuery } from '../src/claude-agent-sdk/index.ts';
+import { aiContext, aiInteraction, registerPrice } from '../src/index.ts';
+import { recordClaudeResult, trackedQuery, usageSnapshot } from '../src/claude-agent-sdk/index.ts';
 import { checkedClient, setup } from './helpers.ts';
 
 let llm: MockLlmServer;
@@ -24,6 +24,9 @@ beforeAll(async () => {
   configDir = mkdtempSync(join(tmpdir(), 'rudderstack-ai-claude-'));
 });
 afterAll(() => llm.close());
+
+const registerPriceForTest = () =>
+  registerPrice('claude-sonnet-4-5', { inputPerMtok: 3, outputPerMtok: 15, provider: 'anthropic' });
 
 const support = createSdkMcpServer({
   name: 'support',
@@ -242,6 +245,82 @@ describe('trackedQuery', () => {
     expect(analytics.response().response_status).toBe('cancelled');
   });
 
+  describe('resumed sessions (one query() per turn)', () => {
+    // A resumed query's first result carries the whole session's modelUsage and total_cost_usd.
+    async function twoTurns(
+      second: (resume: string, first: SDKResultMessage) => Parameters<typeof trackedQuery>[1],
+    ): Promise<[SDKResultMessage, SDKResultMessage]> {
+      const cwd = mkdtempSync(join(tmpdir(), 'rudderstack-ai-resume-'));
+      const run = async (
+        prompt: string,
+        extra: Partial<Options>,
+        tracking: Parameters<typeof trackedQuery>[1],
+      ) => {
+        let result: SDKResultMessage | undefined;
+        for await (const m of trackedQuery(
+          { prompt, options: options({ persistSession: true, cwd, ...extra }) },
+          tracking,
+        ))
+          if (m.type === 'result') result = m;
+        return result!;
+      };
+      const first = await run('Where is order 1234?', {}, { userId: 'u', conversationId: 'c' });
+      const last = await run(
+        'Thanks, anything else?',
+        { resume: first.session_id },
+        second(first.session_id, first),
+      );
+      return [first, last];
+    }
+
+    it('reports only the resumed turn: tokens from this run, cost unset without prices', async () => {
+      const analytics = setup();
+      const [, second] = await twoTurns(() => ({ userId: 'u', conversationId: 'c' }));
+      const [, turn2] = analytics.named('ai_response_received').map((e) => e.properties);
+      expect(turn2).toMatchObject({
+        response_status: 'success',
+        llm_call_count: 1,
+        total_input_tokens: second.usage.input_tokens,
+        total_output_tokens: second.usage.output_tokens,
+        primary_model: 'claude-sonnet-4-5',
+      });
+      expect(turn2!.total_cost_usd).toBeUndefined();
+    });
+
+    it('prices the resumed turn with registered prices when there is no baseline', async () => {
+      const analytics = setup();
+      registerPriceForTest();
+      const [, second] = await twoTurns(() => ({ userId: 'u', conversationId: 'c' }));
+      const [, turn2] = analytics.named('ai_response_received').map((e) => e.properties);
+      const expected =
+        (second.usage.input_tokens * 3 + second.usage.output_tokens * 15) / 1_000_000;
+      expect(turn2!.total_cost_usd).toBeCloseTo(expected, 8);
+    });
+
+    it('subtracts a usage baseline taken from the previous turn', async () => {
+      const analytics = setup();
+      const [first, second] = await twoTurns((_, prev) => ({
+        userId: 'u',
+        conversationId: 'c',
+        usageBaseline: usageSnapshot(prev),
+      }));
+      const [turn1, turn2] = analytics.named('ai_response_received').map((e) => e.properties);
+      expect(turn1!.total_cost_usd).toBeCloseTo(first.total_cost_usd, 8);
+      expect(turn2).toMatchObject({
+        llm_call_count: 1,
+        total_input_tokens: second.usage.input_tokens,
+        total_output_tokens: second.usage.output_tokens,
+      });
+      // SDK versions that restore usage on resume report the session total; older ones this run only
+      const restored =
+        second.modelUsage['claude-sonnet-4-5']!.inputTokens > second.usage.input_tokens;
+      expect(turn2!.total_cost_usd).toBeCloseTo(
+        restored ? second.total_cost_usd - first.total_cost_usd : second.total_cost_usd,
+        8,
+      );
+    });
+  });
+
   it('records an API failure as an error and rethrows the SDK error', async () => {
     const analytics = setup();
     await expect(async () => {
@@ -415,6 +494,47 @@ describe('recordClaudeResult', () => {
       response_status: 'error',
       error_type: 'during_execution',
     });
+  });
+
+  it('subtracts a usage baseline from a resumed session result', () => {
+    setup();
+    const earlier = result({
+      total_cost_usd: 0.2,
+      modelUsage: {
+        'claude-opus-4-1': {
+          ...result().modelUsage['claude-opus-4-1']!,
+          inputTokens: 1500,
+          outputTokens: 600,
+          cacheReadInputTokens: 8000,
+          cacheCreationInputTokens: 1000,
+          costUSD: 0.2,
+        },
+      },
+    });
+    const props = recordClaudeResult(result(), {
+      userId: 'u',
+      usageBaseline: usageSnapshot(earlier),
+    });
+    expect(props).toMatchObject({
+      total_input_tokens: 500 + 2000 + 1500,
+      total_output_tokens: 200 + 100,
+      total_cost_usd: 0.0415,
+    });
+  });
+
+  it('ignores a baseline the result does not carry (SDKs that do not restore usage on resume)', () => {
+    setup();
+    const opus = result().modelUsage['claude-opus-4-1']!;
+    // 13800 opus tokens now, below the baseline's 13000 plus this run's 950 main-loop tokens
+    const earlier = result({
+      total_cost_usd: 0.2,
+      modelUsage: { 'claude-opus-4-1': { ...opus, inputTokens: 1200, costUSD: 0.2 } },
+    });
+    const props = recordClaudeResult(result(), {
+      userId: 'u',
+      usageBaseline: usageSnapshot(earlier),
+    });
+    expect(props).toMatchObject({ total_input_tokens: 13000 + 1500, total_cost_usd: 0.2415 });
   });
 
   it('reports the result stop reason as the finish reason', () => {

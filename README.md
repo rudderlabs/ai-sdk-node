@@ -210,6 +210,21 @@ for await (const message of trackedQuery(
 
 `trackedQuery` is a drop-in for `query()` and keeps its control methods (`interrupt()`, `setPermissionMode()`…). Cost, tokens and models come from the SDK's result message, so no prices are needed. Outside `aiInteraction()` it owns one interaction per turn (streaming-input sessions get one per result, each with that turn's usage); inside one, it reports into it. Use `recordClaudeResult(resultMessage, options)` if you consume `query()` yourself.
 
+**One `query()` per turn with `options.resume`:** the SDK restores the session's usage and cost from its transcript, so the first result of a resumed query counts every earlier turn too. Store `usageSnapshot(result)` with the session ID and pass it to the next turn as `usageBaseline`; the turn then reports exactly its own tokens and the SDK's cost for it (SDK versions that do not restore usage on resume are detected and the baseline is ignored):
+
+```ts
+import { trackedQuery, usageSnapshot } from '@rudderstack/ai/claude-agent-sdk';
+
+for await (const message of trackedQuery(
+  { prompt, options: { resume: sessionId } },
+  { userId, conversationId, usageBaseline: saved.baseline },
+)) {
+  if (message.type === 'result') saved.baseline = usageSnapshot(message);
+}
+```
+
+Without a baseline, a resumed run reports the main loop's tokens from the result's per-turn `usage` and subagents' from their messages, priced with your registered prices (no `cost_usd` otherwise); models that appear only in the SDK's totals, such as its internal calls, are left out. `recordClaudeResult(result, { usageBaseline })` takes the same option.
+
 ### Feedback
 
 ```ts
@@ -699,6 +714,7 @@ The Python SDK, [`rudderstack-ai`](https://github.com/rudderlabs/ai-sdk-python),
 - OpenAI `Stream.tee()` bypasses tracking; iterate the stream or use `toReadableStream()`. A call consumed only through `.asResponse()` is not recorded.
 - The LangChain handler runs its callbacks inline (`awaitHandlers`), which tracking needs to keep the request context.
 - Claude Agent SDK call counts come from the streamed assistant messages; with `emitLlmCalls`, `ai_llm_response_received` is per model and turn, not per API call.
+- A resumed Claude Agent SDK run without `usageBaseline` takes subagent output tokens from their streamed messages, which can undercount them; pass a baseline for exact figures.
 - MCP traffic, LiteLLM, the OpenAI Agents SDK and Mastra are not covered yet.
 
 ## Contributing and releases
