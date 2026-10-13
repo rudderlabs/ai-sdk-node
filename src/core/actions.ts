@@ -3,6 +3,7 @@ import { resolveIdentity, withSessionId } from './cookies.js';
 import { safe, warn } from './debug.js';
 import { emit } from './emit.js';
 import { nonEmpty } from './interaction.js';
+import { redactText } from './redact.js';
 import { state } from './state.js';
 import type { ActionType, AnalyticsClient, MessageContext } from './types.js';
 
@@ -81,6 +82,11 @@ export function trackAction(options: TrackActionOptions): void {
         ),
       );
       for (const key of invalid) warn(`action_details.${key} must be a string; dropped`);
+      if (typeof details.feedback_text === 'string' && !invalid.has('feedback_text')) {
+        const text = redactText(details.feedback_text);
+        if (text === undefined) invalid.add('feedback_text');
+        else details.feedback_text = text;
+      }
       p.action_details = Object.fromEntries(
         Object.entries(details).filter(([k]) => !invalid.has(k)),
       );

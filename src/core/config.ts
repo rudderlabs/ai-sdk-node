@@ -1,4 +1,5 @@
 import { registerPrices, type ModelPrice } from './pricing.js';
+import type { RedactFn } from './redact.js';
 import { state } from './state.js';
 import type { AnalyticsClient } from './types.js';
 
@@ -30,6 +31,14 @@ export interface ConfigureOptions {
    * `identityFromCookies` overrides it.
    */
   identityFromCookies?: boolean;
+  /**
+   * Masking of the opt-in text fields (`prompt_text`, `response_text`, `feedback_text`,
+   * `intent_summary`). On by default: emails, phone numbers, payment cards, IP addresses and
+   * API keys/tokens become `[email]`, `[phone]`, `[card]`, `[ip]`, `[secret]`. A function
+   * `(text) => string` runs after the built-ins (if it throws, the field is dropped);
+   * `false` turns masking off. Names and addresses are not caught.
+   */
+  redact?: boolean | RedactFn;
 }
 
 /**
@@ -50,6 +59,8 @@ export function configure(options: ConfigureOptions = {}): void {
   if ('toolBreakdown' in options) state.config.toolBreakdown = Boolean(options.toolBreakdown);
   if ('identityFromCookies' in options)
     state.config.identityFromCookies = Boolean(options.identityFromCookies);
+  // Only an explicit `false` turns masking off.
+  if ('redact' in options) state.config.redact = options.redact ?? true;
   if ('prices' in options) registerPrices(options.prices);
 }
 

@@ -78,6 +78,7 @@ export function setup({
     emitLlmCalls: false,
     toolBreakdown: false,
     identityFromCookies: true,
+    redact: true,
     ...options,
   });
   checked.push(analytics);

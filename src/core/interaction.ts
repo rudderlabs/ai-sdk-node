@@ -6,6 +6,7 @@ import { debug, safe } from './debug.js';
 import { emit } from './emit.js';
 import { errorTypeForError, statusForError, statusForErrorType } from './errors.js';
 import { estimateCost, round8 } from './pricing.js';
+import { redactText } from './redact.js';
 import { state } from './state.js';
 import type {
   AnalyticsClient,
@@ -360,7 +361,9 @@ export class Interaction {
       const p = this.#base();
       if (inputMethod) p.input_method = inputMethod;
       if (this.intent) p.intent = this.intent;
-      if (promptText !== undefined && this.captureContent) p.prompt_text = promptText;
+      const text =
+        promptText !== undefined && this.captureContent ? redactText(promptText) : undefined;
+      if (text !== undefined) p.prompt_text = text;
       return p;
     });
   }
@@ -693,7 +696,9 @@ export class Interaction {
     const breakdown = this.#breakdown();
     if (breakdown.length) p.usage_breakdown = breakdown;
     if (this.toolBreakdown && this.#tools.length) p.tool_breakdown = toolBreakdown(this.#tools);
-    if (responseText !== undefined && this.captureContent) p.response_text = responseText;
+    const text =
+      responseText !== undefined && this.captureContent ? redactText(responseText) : undefined;
+    if (text !== undefined) p.response_text = text;
     if (this.traceId) p.trace_id = this.traceId;
     return p;
   }

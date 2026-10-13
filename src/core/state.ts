@@ -1,6 +1,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { CookieInput, RequestLike } from './cookies.js';
 import type { Interaction } from './interaction.js';
+import type { RedactFn } from './redact.js';
 import type { AnalyticsClient, MessageContext } from './types.js';
 
 /** Request-scoped defaults set with `aiContext()`. */
@@ -43,6 +44,8 @@ interface State {
     emitLlmCalls: boolean;
     toolBreakdown: boolean;
     identityFromCookies: boolean;
+    /** `true`: built-in masking; a function: built-ins then the hook; `false`: off. */
+    redact: boolean | RedactFn;
   };
   contextStore: AsyncLocalStorage<AiContextValues>;
   interactionStore: AsyncLocalStorage<Interaction>;
@@ -65,6 +68,7 @@ export const state: State = (holder[KEY] ??= {
     emitLlmCalls: false,
     toolBreakdown: false,
     identityFromCookies: true,
+    redact: true,
   },
   contextStore: new AsyncLocalStorage<AiContextValues>(),
   interactionStore: new AsyncLocalStorage<Interaction>(),

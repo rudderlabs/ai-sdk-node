@@ -361,6 +361,7 @@ configure({
   emitLlmCalls: false, // true: also send one ai_llm_response_received per model call
   toolBreakdown: false, // true: add tool_breakdown (calls, failures, duration per tool) to the answer
   identityFromCookies: true, // false: ignore the browser SDK's cookies
+  redact: true, // mask emails, phones, cards, IPs and keys in captured text; a function adds your own; false: off
 });
 ```
 
@@ -372,6 +373,7 @@ configure({
 | `emitLlmCalls`        | `false` | Also emit `ai_llm_response_received` for every model call.                                                                                                                                                |
 | `toolBreakdown`       | `false` | Add [`tool_breakdown`](#tool-breakdown) to `ai_response_received`. Per interaction: `aiInteraction({ toolBreakdown })`, `aiTask`.                                                                         |
 | `identityFromCookies` | `true`  | Read `anonymousId`, `context.sessionId` and a fallback `userId` from the RudderStack JavaScript SDK cookies of a `request` or `cookies` input. Per interaction: `aiInteraction({ identityFromCookies })`. |
+| `redact`              | `true`  | [Masking](#masking) of captured text: built-in patterns, plus your `(text) => string` hook when you pass one. `false` turns it off.                                                                       |
 
 `configure` changes only the keys you pass.
 
@@ -407,7 +409,32 @@ RudderStack warehouse destinations create a column with the type of the first va
 
 ## Privacy
 
-Prompt, answer and feedback text is personal data, so it is off by default. With `captureContent: true`, `prompt_text` (from `promptText`), `response_text` (where the integration knows the final answer, or `interaction.end({ responseText })`) and `action_details.feedback_text` are sent. Everything else is metadata: IDs, models, token counts, latency, cost, status. RudderStack's 32 KB event limit applies; very long captured text makes the client reject the event (logged with `RUDDERSTACK_AI_DEBUG=1`).
+Prompt, answer and feedback text is personal data, so it is off by default. With `captureContent: true`, `prompt_text` (from `promptText`), `response_text` (where the integration knows the final answer, or `interaction.end({ responseText })`) and `action_details.feedback_text` are sent, [masked](#masking). Everything else is metadata: IDs, models, token counts, latency, cost, status. RudderStack's 32 KB event limit applies; very long captured text makes the client reject the event (logged with `RUDDERSTACK_AI_DEBUG=1`).
+
+### Masking
+
+Captured text (`prompt_text`, `response_text`, `action_details.feedback_text` and the classifier's `intent_summary`) is masked before it is sent, by default:
+
+| Pattern                                                                                                                | Becomes    |
+| ---------------------------------------------------------------------------------------------------------------------- | ---------- |
+| Email addresses (including non-ASCII ones)                                                                             | `[email]`  |
+| Phone numbers: `+` and 9-15 digits, or 10-12 digits in groups such as `(555) 123-4567`                                 | `[phone]`  |
+| Payment cards: 13-19 digits, optionally separated by spaces or hyphens, that pass the Luhn check                       | `[card]`   |
+| IPv4 and IPv6 addresses                                                                                                | `[ip]`     |
+| API keys and tokens: `sk-…` (OpenAI, Anthropic), Slack `xox?-…`, GitHub `gh?_…`, AWS `AKIA…`/`ASIA…`, JWTs, `Bearer …` | `[secret]` |
+
+```ts
+configure({
+  captureContent: true,
+  // Runs after the built-in patterns, e.g. your NER or model-based masking. Must be synchronous.
+  redact: (text) => text.replace(/\b(?:Mr|Mrs|Ms)\. [A-Z][a-z]+/g, '[name]'),
+});
+```
+
+- If the hook throws (or returns something other than a string), that field is dropped: unmasked text is never sent. Set `RUDDERSTACK_AI_DEBUG=1` to see why.
+- `redact: false` turns masking off entirely; `redact: true` restores the built-ins only.
+- **Limits.** Patterns catch fixed shapes only. Names, postal addresses, free-form account or order IDs and anything else without a fixed shape are **not** caught; a digit run shaped like a phone number (some order numbers) is masked as one. Use the hook, or leave `captureContent` off, when that matters.
+- The patterns are shared with the Python SDK through [`spec/fixtures/redaction-v0.1.json`](spec/fixtures/redaction-v0.1.json), so both mask the same text the same way.
 
 ### AI analytics without personal data in events
 

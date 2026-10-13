@@ -41,6 +41,7 @@ interface Scenario {
     emit_llm_calls?: boolean;
     tool_breakdown?: boolean;
     identity_from_cookies?: boolean;
+    redact?: boolean;
   };
   replies: Partial<Record<ScriptRoute, ScriptedReply[]>>;
   steps: Json[];
@@ -332,6 +333,7 @@ describe('cross-SDK conformance fixture', () => {
       emitLlmCalls: scenario.config.emit_llm_calls ?? false,
       toolBreakdown: scenario.config.tool_breakdown ?? false,
       identityFromCookies: scenario.config.identity_from_cookies ?? true,
+      redact: scenario.config.redact ?? true,
     });
     llm.reset();
     for (const [route, replies] of Object.entries(scenario.replies))
