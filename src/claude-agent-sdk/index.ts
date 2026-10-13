@@ -103,6 +103,9 @@ function canonicalModelBase(model: string): string {
   }
 }
 
+/** Tools that run a subagent (`Agent` is the newer name of `Task`). */
+const SUBAGENT_TOOLS = new Set(['Task', 'Agent']);
+
 function modelIdsMatch(a: string, b: string): boolean {
   return canonicalModelBase(a) === canonicalModelBase(b);
 }
@@ -195,6 +198,10 @@ class ResultRecorder {
   #baselinePending = false;
   /** A result mapped without its message stream cannot identify CLI-only usage rows. */
   readonly #standalone: boolean;
+  /** This turn's subagent tool calls, those whose model is known, and the models they ran on. */
+  #subagentLaunches = new Set<string>();
+  #subagentsResolved = new Set<string>();
+  #subagentModels = new Set<string>();
 
   /**
    * `callsByModel` seeds per-model call counts when no assistant messages are observed.
@@ -241,31 +248,16 @@ class ResultRecorder {
     return this.#matchingApiModel(alias) ?? alias;
   }
 
-  #observedUsageByModel(): Map<string, UsageTotals> {
-    const rows = new Map<string, UsageTotals>();
-    for (const call of this.#turnMessages.values()) {
-      if (!call.hasUsage) continue;
-      const row = rows.get(call.model) ?? {
-        input: 0,
-        output: 0,
-        cacheRead: 0,
-        cacheWrite: 0,
-        cost: undefined,
-        provider: undefined,
-      };
-      row.input += call.input;
-      row.output += call.output;
-      row.cacheRead += call.cacheRead;
-      row.cacheWrite += call.cacheWrite;
-      rows.set(call.model, row);
-    }
-    return rows;
-  }
-
-  #observedModelByUsage(usage: ModelUsage, rows: Map<string, UsageTotals>): string | undefined {
-    const wanted = totalsOf(usage);
-    const matches = [...rows.entries()].filter(([, row]) => sameTokenUsage(wanted, row));
-    return matches.length === 1 ? matches[0]?.[0] : undefined;
+  /**
+   * A `modelUsage` row is the CLI's own bookkeeping call (e.g. its small-model haiku call) when
+   * this turn's stream shows no assistant message and no subagent on that model. Unknowable while
+   * a subagent's model is unknown, or without a stream: then every row is kept.
+   */
+  #isInternalRow(alias: string): boolean {
+    if (this.#standalone || !this.#callsByModel.size) return false;
+    if ([...this.#subagentLaunches].some((id) => !this.#subagentsResolved.has(id))) return false;
+    if (this.#matchingApiModel(alias)) return false;
+    return ![...this.#subagentModels].some((m) => modelIdsMatch(alias, m));
   }
 
   /** Observes a streamed message; returns true for a result message. */
@@ -284,16 +276,13 @@ class ResultRecorder {
           output: num(u.output_tokens),
           cacheRead: num(u.cache_read_input_tokens),
           cacheWrite: num(u.cache_creation_input_tokens),
-          hasUsage: m.usage != null,
         });
       } else if (m.id) {
         // streamed messages carry the message_start usage: keep the highest output count seen
         const seen = this.#turnMessages.get(m.id);
-        if (seen) {
-          if (m.usage != null) seen.hasUsage = true;
-          if (num(u.output_tokens) > seen.output) seen.output = num(u.output_tokens);
-        }
+        if (seen && num(u.output_tokens) > seen.output) seen.output = num(u.output_tokens);
       }
+      if (message.parent_tool_use_id) this.#subagentsResolved.add(message.parent_tool_use_id);
       if (m.model) this.#apiModels.add(m.model);
       if (!message.parent_tool_use_id) this.#mainModel = m.model ?? this.#mainModel;
       for (const block of m.content ?? []) {
@@ -304,6 +293,8 @@ class ResultRecorder {
         ) {
           if (!this.#seenTools.has(block.id)) {
             this.#seenTools.add(block.id);
+            if (block.type === 'tool_use' && SUBAGENT_TOOLS.has(block.name))
+              this.#subagentLaunches.add(block.id);
             this.#toolStarts.set(block.id, performance.now());
             interaction.recordToolCall(1, [{ id: block.id, name: block.name, args: block.input }]);
           }
@@ -324,8 +315,13 @@ class ResultRecorder {
       return;
     const content = message.message.content;
     if (!Array.isArray(content)) return;
+    // A finished subagent's result names the model it ran on; its calls are not streamed.
+    const resolved = (message.tool_use_result as { resolvedModel?: unknown } | undefined)
+      ?.resolvedModel;
+    if (typeof resolved === 'string' && resolved) this.#subagentModels.add(resolved);
     for (const block of content) {
       if (block.type !== 'tool_result') continue;
+      if (typeof resolved === 'string' && resolved) this.#subagentsResolved.add(block.tool_use_id);
       const started = this.#toolStarts.get(block.tool_use_id);
       if (started === undefined) continue;
       this.#toolStarts.delete(block.tool_use_id);
@@ -358,6 +354,9 @@ class ResultRecorder {
     this.#previousCost = costOf(result.total_cost_usd);
     this.#turnMessages.clear();
     this.#callsByModel.clear();
+    this.#subagentLaunches.clear();
+    this.#subagentsResolved.clear();
+    this.#subagentModels.clear();
     this.#mainModel = undefined;
     remember(result, interaction.conversationId);
   }
@@ -400,18 +399,11 @@ class ResultRecorder {
     const models = Object.entries(result.modelUsage ?? {}).sort(
       ([a], [b]) => Number(a === primaryAlias) - Number(b === primaryAlias),
     );
-    const observedCounts = this.#callsByModel;
-    const observedUsage = this.#observedUsageByModel();
     const providers = new Map<string, string | undefined>();
     for (const [alias, u] of models) {
-      let model = this.#apiModelFor(alias);
-      let observedModel: string | undefined;
-      if (!this.#standalone && observedCounts.size) {
-        observedModel =
-          this.#matchingApiModel(alias) ?? this.#observedModelByUsage(u, observedUsage);
-        if (!observedModel || !observedCounts.get(observedModel)) continue;
-        model = observedModel;
-      }
+      // The primary row is never dropped, whatever its alias looks like.
+      if (alias !== primaryAlias && this.#isInternalRow(alias)) continue;
+      const model = this.#apiModelFor(alias);
       providers.set(model, u.provider);
       const now = totalsOf(u);
       const before = this.#previous.get(alias);
@@ -421,7 +413,7 @@ class ResultRecorder {
         now.input < before.input ||
         now.output < before.output ||
         (now.cost !== undefined && before.cost !== undefined && now.cost < before.cost);
-      let d: UsageTotals = reset
+      const d: UsageTotals = reset
         ? now
         : {
             ...now,
@@ -434,21 +426,6 @@ class ResultRecorder {
                 ? undefined
                 : now.cost - before.cost,
           };
-      if (observedModel) {
-        let observed = observedUsage.get(observedModel);
-        const turnUsage = (result.usage ?? {}) as unknown as Record<string, unknown>;
-        if (observedModel === this.#mainModel && observed && Object.keys(turnUsage).length) {
-          observed = {
-            input: num(turnUsage.input_tokens),
-            output: num(turnUsage.output_tokens),
-            cacheRead: num(turnUsage.cache_read_input_tokens),
-            cacheWrite: num(turnUsage.cache_creation_input_tokens),
-            cost: undefined,
-            provider: undefined,
-          };
-        }
-        if (observed && !sameTokenUsage(d, observed)) d = { ...observed, provider: d.provider };
-      }
       // Restored from the transcript (or zeroed): no call this turn.
       if (!d.input && !d.output && !d.cacheRead && !d.cacheWrite && !d.cost) continue;
       interaction.recordCall({
@@ -589,15 +566,7 @@ interface ObservedCall {
   output: number;
   cacheRead: number;
   cacheWrite: number;
-  hasUsage: boolean;
 }
-
-const tokenCount = (value: number): number => Math.round(Math.max(value, 0));
-const sameTokenUsage = (a: UsageTotals, b: UsageTotals): boolean =>
-  tokenCount(a.input) === tokenCount(b.input) &&
-  tokenCount(a.output) === tokenCount(b.output) &&
-  tokenCount(a.cacheRead) === tokenCount(b.cacheRead) &&
-  tokenCount(a.cacheWrite) === tokenCount(b.cacheWrite);
 
 const totalsOf = (u: ModelUsage): UsageTotals => ({
   input: num(u.inputTokens),
