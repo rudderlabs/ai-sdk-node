@@ -23,7 +23,7 @@ const COOKIES = [
   cookie('rl_anonymous_id', ANONYMOUS_ID),
   cookie('rl_session', {
     id: SESSION_ID,
-    expiresAt: SESSION_ID + 1_800_000,
+    expiresAt: Date.now() + 1_800_000, // a live session: expired ones are ignored
     timeout: 1_800_000,
     autoTrack: true,
   }),
