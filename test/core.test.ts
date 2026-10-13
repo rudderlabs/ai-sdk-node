@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   aiContext,
   aiInteraction,
+  aiTask,
   clearPrices,
   configure,
   currentContext,
@@ -608,6 +609,122 @@ describe('emitLlmCalls', () => {
       i.recordCall({ provider: 'openai', model: 'm', inputTokens: 1, outputTokens: 1 }),
     );
     expect(quiet.named('ai_llm_response_received')).toHaveLength(0);
+  });
+});
+
+describe('tool_breakdown', () => {
+  const sum = (p: Record<string, unknown>) =>
+    (p.tool_breakdown as Array<{ call_count: number }>).reduce((a, e) => a + e.call_count, 0);
+
+  it('is off by default: nothing changes on the wire', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordToolCall(1, [{ id: 'c1', name: 'search', error: true, durationMs: 5 }]);
+    });
+    const p = analytics.response();
+    expect(p.tool_call_count).toBe(1);
+    expect(p).not.toHaveProperty('tool_breakdown');
+  });
+
+  it('groups by tool name, sorted, from the same deduplicated calls as tool_call_count', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordToolCall(3, [
+        { id: 'c1', name: 'search' },
+        { id: 'c2', name: 'get_weather' },
+        { id: 'c3', name: 'search' },
+      ]);
+      // a framework reporting the same IDs again (with outcomes) adds no calls
+      i.recordToolCall(1, [{ id: 'c1', name: 'search', error: false, durationMs: 12.4 }]);
+      i.recordToolCall(1, ['c2']);
+      i.recordToolCall(2);
+    });
+    const p = analytics.response();
+    expect(p.tool_call_count).toBe(5);
+    expect(p.tool_breakdown).toEqual([
+      { tool_name: 'get_weather', call_count: 1 },
+      { tool_name: 'search', call_count: 2, error_count: 0 },
+      { tool_name: 'unknown', call_count: 2 },
+    ]);
+    expect(sum(p)).toBe(p.tool_call_count);
+  });
+
+  it('fills a name a later source knows into a call first recorded by ID only', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordToolCall(1, ['c1']);
+      i.recordToolCall(1, [{ id: 'c1', name: 'lookup' }]);
+    });
+    expect(analytics.response().tool_breakdown).toEqual([{ tool_name: 'lookup', call_count: 1 }]);
+  });
+
+  it('counts known failures only; error_count only when some outcome is known', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordToolCall(5, [
+        { id: 'a1', name: 'a' },
+        { id: 'a2', name: 'a' },
+        { id: 'a3', name: 'a' },
+        { id: 'b1', name: 'b' },
+        { id: 'c1', name: 'c' },
+      ]);
+      i.recordToolResult('a1', { error: true });
+      i.recordToolResult('a2', { error: false });
+      // a failure from any source sticks
+      i.recordToolResult('a1', { error: false });
+      i.recordToolResult('c1', { error: false });
+      // an ID from an earlier turn is ignored
+      i.recordToolResult('old', { error: true });
+    });
+    expect(analytics.response().tool_breakdown).toEqual([
+      { tool_name: 'a', call_count: 3, error_count: 1 },
+      { tool_name: 'b', call_count: 1 },
+      { tool_name: 'c', call_count: 1, error_count: 0 },
+    ]);
+  });
+
+  it('sums duration only when every call of the tool was measured', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordToolCall(1, [{ id: 'a1', name: 'a', durationMs: 10.4 }]);
+      i.recordToolCall(1, [{ name: 'a', durationMs: 0.3 }]);
+      i.recordToolCall(1, [{ id: 'b1', name: 'b', durationMs: 7 }]);
+      i.recordToolCall(1, [{ id: 'b2', name: 'b' }]);
+      i.recordToolCall(1, [{ id: 'c1', name: 'c', durationMs: Number.NaN }]);
+      // the first measured duration wins
+      i.recordToolResult('a1', { durationMs: 99 });
+    });
+    expect(analytics.response().tool_breakdown).toEqual([
+      { tool_name: 'a', call_count: 2, duration_ms: 11 },
+      { tool_name: 'b', call_count: 2 },
+      { tool_name: 'c', call_count: 1 },
+    ]);
+  });
+
+  it('is omitted when no tool was called', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    await aiInteraction({ userId: 'u' }, () => undefined);
+    expect(analytics.response()).not.toHaveProperty('tool_breakdown');
+  });
+
+  it('per-interaction option overrides the global setting, also for aiTask', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    await aiInteraction({ userId: 'u', toolBreakdown: false }, (i) => i.recordToolCall(1));
+    configure({ toolBreakdown: false });
+    await aiInteraction({ userId: 'u', toolBreakdown: true }, (i) => i.recordToolCall(1));
+    await aiTask('job', { toolBreakdown: true }, (i) => i.recordToolCall(1));
+    const [off, on, task] = analytics.named('ai_response_received').map((e) => e.properties);
+    expect(off).not.toHaveProperty('tool_breakdown');
+    expect(on!.tool_breakdown).toEqual([{ tool_name: 'unknown', call_count: 1 }]);
+    expect(task!.tool_breakdown).toEqual([{ tool_name: 'unknown', call_count: 1 }]);
+  });
+
+  it('is SDK-owned: a custom tool_breakdown property is ignored', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.end({ extraProperties: { tool_breakdown: [{ tool_name: 'x', call_count: 1 }] } });
+    });
+    expect(analytics.response()).not.toHaveProperty('tool_breakdown');
   });
 });
 

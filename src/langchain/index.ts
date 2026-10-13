@@ -139,6 +139,8 @@ interface RunEntry {
   model?: string | undefined;
   /** When the model call started (epoch ms). */
   startedAt?: number | undefined;
+  /** A tool run: the key its call is recorded under, and when it started (`performance.now()`). */
+  tool?: { key: string; started: number } | undefined;
 }
 
 /**
@@ -346,28 +348,47 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
   }
 
   override handleToolStart(
-    _tool: Serialized,
+    tool: Serialized,
     _input: string,
     runId: string,
     parentRunId?: string,
     tags?: string[],
     metadata?: Record<string, unknown>,
-    _runName?: string,
+    runName?: string,
     toolCallId?: string,
   ): void {
-    // The provider's tool-call ID lets a wrapped client's count and this one agree.
-    safe(() =>
-      this.#attach(runId, parentRunId, metadata, tags).interaction.recordToolCall(1, [toolCallId]),
-    );
+    safe(() => {
+      const entry = this.#attach(runId, parentRunId, metadata, tags);
+      // The provider's tool-call ID lets a wrapped client's count and this one agree; without
+      // one, the run ID keys the call so its result can find it.
+      const key = str(toolCallId) ?? `langchain:${runId}`;
+      entry.tool = { key, started: performance.now() };
+      const name = runName ?? str((tool as { name?: unknown } | undefined)?.name);
+      entry.interaction.recordToolCall(1, [{ id: key, name }]);
+    });
   }
 
-  override handleToolEnd(_output: unknown, runId: string): void {
-    safe(() => this.#finish(runId));
+  #toolResult(runId: string, error: boolean): void {
+    const entry = this.#runs.get(runId);
+    if (!entry?.tool) return;
+    entry.interaction.recordToolResult(entry.tool.key, {
+      error,
+      durationMs: performance.now() - entry.tool.started,
+    });
+  }
+
+  override handleToolEnd(output: unknown, runId: string): void {
+    safe(() => {
+      // A tool can return its failure as a ToolMessage with status "error".
+      this.#toolResult(runId, (output as { status?: unknown } | null)?.status === 'error');
+      this.#finish(runId);
+    });
   }
 
   override handleToolError(err: Error, runId: string): void {
-    safe(() =>
-      this.#finish(runId, { status: statusForError(err), errorType: errorTypeForError(err) }),
-    );
+    safe(() => {
+      this.#toolResult(runId, true);
+      this.#finish(runId, { status: statusForError(err), errorType: errorTypeForError(err) });
+    });
   }
 }

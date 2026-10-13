@@ -9,9 +9,11 @@ import {
   type ScriptedReply,
   type ScriptRoute,
 } from '@internal/testkit';
+import { tool } from '@langchain/core/tools';
 import { ChatOpenAI } from '@langchain/openai';
 import OpenAI from 'openai';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
 import {
   aiContext,
   aiInteraction,
@@ -34,7 +36,7 @@ type Json = Record<string, unknown>;
 interface Scenario {
   name: string;
   description: string;
-  config: { capture_content?: boolean; emit_llm_calls?: boolean };
+  config: { capture_content?: boolean; emit_llm_calls?: boolean; tool_breakdown?: boolean };
   replies: Partial<Record<ScriptRoute, ScriptedReply[]>>;
   steps: Json[];
   expected: Json[];
@@ -204,6 +206,29 @@ async function runStep(step: Json, state: RunState): Promise<void> {
     case 'clear_prices':
       clearPrices();
       return;
+    case 'langchain_tool': {
+      const fail = step.fail === true;
+      const run = tool(
+        () => {
+          if (fail) throw new Error('tool failed');
+          return 'ok';
+        },
+        { name: step.name as string, description: step.name as string, schema: z.object({}) },
+      );
+      const callbacks = [new RudderStackCallbackHandler()];
+      const input = step.tool_call_id
+        ? {
+            name: step.name as string,
+            args: {},
+            id: step.tool_call_id as string,
+            type: 'tool_call' as const,
+          }
+        : {};
+      const invoke = () => run.invoke(input, { callbacks });
+      if (fail) await swallow(invoke);
+      else await invoke();
+      return;
+    }
     case 'langchain_invoke': {
       const handler = step.handler as
         { emit_prompt?: boolean; trigger?: Trigger; agent_name?: string } | undefined;
@@ -253,9 +278,14 @@ function normalise(events: Json[]): Json[] {
     if ('parent_interaction_id' in props)
       props.parent_interaction_id = symbol(props.parent_interaction_id, 'int');
     props.conversation_id = symbol(props.conversation_id, 'conv');
+    const measured = (v: unknown) => (typeof v === 'number' && v >= 0 ? '<number>' : v);
     for (const k of ['latency_ms', 'time_to_first_token_ms']) {
-      if (k in props)
-        props[k] = typeof props[k] === 'number' && props[k] >= 0 ? '<number>' : props[k];
+      if (k in props) props[k] = measured(props[k]);
+    }
+    if (Array.isArray(props.tool_breakdown)) {
+      props.tool_breakdown = (props.tool_breakdown as Json[]).map((entry) =>
+        'duration_ms' in entry ? { ...entry, duration_ms: measured(entry.duration_ms) } : entry,
+      );
     }
     out.properties = props;
     const context = { ...(e.context as Json) };
@@ -295,6 +325,7 @@ describe('cross-SDK conformance fixture', () => {
     const analytics = setup({
       captureContent: scenario.config.capture_content ?? false,
       emitLlmCalls: scenario.config.emit_llm_calls ?? false,
+      toolBreakdown: scenario.config.tool_breakdown ?? false,
     });
     llm.reset();
     for (const [route, replies] of Object.entries(scenario.replies))

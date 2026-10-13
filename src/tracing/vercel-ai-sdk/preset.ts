@@ -114,6 +114,7 @@ function vercelAISDKSpanCall(span: ReadableSpan, call: SpanCall): SpanCall {
       (typeof ttft === 'number' && Number.isFinite(ttft) && ttft >= 0 ? ttft : undefined),
     outputText: call.outputText ?? asString(a['ai.response.text']),
     toolCallId: call.toolCallId ?? asString(a['ai.toolCall.id']),
+    toolName: call.toolName ?? asString(a['ai.toolCall.name']),
   };
 }
 

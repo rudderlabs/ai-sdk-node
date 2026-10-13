@@ -25,6 +25,8 @@ export {
   type InteractionOptions,
   type LlmCall,
   type StartInteractionOptions,
+  type ToolCall,
+  type ToolResult,
 } from './core/interaction.js';
 export { aiTask, type TaskOptions } from './core/task.js';
 export {

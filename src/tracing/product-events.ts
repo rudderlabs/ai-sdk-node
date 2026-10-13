@@ -112,6 +112,7 @@ export function spanCall(span: ReadableSpan, preset: IntegrationPreset): SpanCal
       str('gen_ai.completion.0.content') ??
       openInferenceOutputText(a),
     toolCallId: str('gen_ai.tool.call.id') ?? str('tool_call.id') ?? str('tool.id'),
+    toolName: str('gen_ai.tool.name') ?? str('tool.name'),
   };
   return preset.spanCall ? preset.spanCall(span, call) : call;
 }
@@ -146,12 +147,20 @@ export function recordSpan(span: ReadableSpan, preset: IntegrationPreset): void 
     return;
   }
   const call = spanCall(span, preset);
-  if (role === 'tool') {
-    interaction.recordToolCall(1, [call.toolCallId]);
-    return;
-  }
   const startedAt = epochMs(span.startTime);
   const failed = span.status.code === SpanStatusCode.ERROR;
+  if (role === 'tool') {
+    // A finished tool span is one measured execution with a known outcome.
+    interaction.recordToolCall(1, [
+      {
+        id: call.toolCallId,
+        name: call.toolName,
+        error: failed,
+        durationMs: epochMs(span.endTime) - startedAt,
+      },
+    ]);
+    return;
+  }
   interaction.recordCall({
     integration: preset.integration as Integration,
     provider: call.provider,

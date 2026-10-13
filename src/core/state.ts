@@ -28,6 +28,7 @@ interface State {
     analytics: AnalyticsClient | null;
     captureContent: boolean;
     emitLlmCalls: boolean;
+    toolBreakdown: boolean;
   };
   contextStore: AsyncLocalStorage<AiContextValues>;
   interactionStore: AsyncLocalStorage<Interaction>;
@@ -44,7 +45,7 @@ const KEY = Symbol.for('@rudderstack/ai.state');
 const holder = globalThis as typeof globalThis & { [KEY]?: State };
 
 export const state: State = (holder[KEY] ??= {
-  config: { analytics: null, captureContent: false, emitLlmCalls: false },
+  config: { analytics: null, captureContent: false, emitLlmCalls: false, toolBreakdown: false },
   contextStore: new AsyncLocalStorage<AiContextValues>(),
   interactionStore: new AsyncLocalStorage<Interaction>(),
   prices: new Map<string, Price>(),

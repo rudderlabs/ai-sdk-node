@@ -36,7 +36,7 @@ interface Message {
   model?: string;
   stop_reason?: string | null;
   usage?: Usage | null;
-  content?: Array<{ type?: string; id?: string }>;
+  content?: Array<{ type?: string; id?: string; name?: string }>;
 }
 
 const INTEGRATION = 'anthropic' as const;
@@ -68,7 +68,7 @@ class MessagesObserver extends BaseStreamObserver {
       type?: string;
       message?: Message;
       index?: number;
-      content_block?: { type?: string; id?: string };
+      content_block?: { type?: string; id?: string; name?: string };
       delta?: { stop_reason?: string | null };
       usage?: Usage | null;
     };
@@ -83,7 +83,11 @@ class MessagesObserver extends BaseStreamObserver {
         break;
       case 'content_block_start':
         if (event.content_block?.type && TOOL_BLOCKS.has(event.content_block.type)) {
-          this.noteTool(String(event.index ?? this.tools.size), event.content_block.id);
+          this.noteTool(
+            String(event.index ?? this.tools.size),
+            event.content_block.id,
+            event.content_block.name,
+          );
         }
         break;
       case 'content_block_delta':
@@ -128,10 +132,27 @@ function recordMessage(
     usageKnown: usage != null,
     startedAt,
   });
-  const toolIds = (message.content ?? [])
+  const tools = (message.content ?? [])
     .filter((b) => b.type && TOOL_BLOCKS.has(b.type))
-    .map((b) => b.id);
-  if (recorded && toolIds.length) interaction.recordToolCall(toolIds.length, toolIds);
+    .map((b) => ({ id: b.id, name: b.name }));
+  if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
+}
+
+/** Outcomes of earlier tool calls: the `tool_result` blocks the next request sends back. */
+function recordToolResults(interaction: Interaction, params: Record<string, unknown>): void {
+  const messages = Array.isArray(params.messages) ? (params.messages as unknown[]) : [];
+  for (const m of messages) {
+    const content = (m as { content?: unknown } | null)?.content;
+    if (!Array.isArray(content)) continue;
+    for (const block of content as Array<{
+      type?: string;
+      tool_use_id?: string;
+      is_error?: boolean;
+    } | null>) {
+      if (block?.type === 'tool_result')
+        interaction.recordToolResult(block.tool_use_id, { error: block.is_error === true });
+    }
+  }
 }
 
 function messagesInterceptor(provider: string, analytics: AnalyticsClient | undefined) {
@@ -139,6 +160,7 @@ function messagesInterceptor(provider: string, analytics: AnalyticsClient | unde
     provider,
     integration: INTEGRATION,
     analytics,
+    onRequest: recordToolResults,
     onResponse: (interaction, message, requestedModel, startedAt) =>
       recordMessage(provider, interaction, message as Message, requestedModel, startedAt),
     makeObserver: (interaction, ephemeral, model) =>

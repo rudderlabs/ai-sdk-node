@@ -422,7 +422,7 @@ describe('parity rules', () => {
   });
 
   it('counts tool calls across every choice (n > 1), streamed or not', async () => {
-    const analytics = setup();
+    const analytics = setup({ toolBreakdown: true });
     const call = (id: string) => ({
       id,
       type: 'function',
@@ -486,6 +486,10 @@ describe('parity rules', () => {
       for await (const _ of stream);
     });
     expect(analytics.response().tool_call_count).toBe(5);
+    // names only: chat completions carry no tool outcome or timing
+    expect(analytics.response().tool_breakdown).toEqual([
+      { tool_name: 'lookup_order', call_count: 5 },
+    ]);
   });
 
   it('does not report a background (queued) response as a finished answer', async () => {
@@ -665,7 +669,7 @@ describe('parity rules', () => {
   });
 
   it('counts built-in Responses API tool calls', async () => {
-    const analytics = setup();
+    const analytics = setup({ toolBreakdown: true });
     const output = [
       {
         type: 'web_search_call',
@@ -713,6 +717,13 @@ describe('parity rules', () => {
       client().responses.create({ model: 'gpt-4.1-mini', input: 'hi' }),
     );
     expect(analytics.response().tool_call_count).toBe(4);
+    // built-in tools are named after their item type
+    expect(analytics.response().tool_breakdown).toEqual([
+      { tool_name: 'file_search', call_count: 1 },
+      { tool_name: 'lookup', call_count: 1 },
+      { tool_name: 'lookup_order', call_count: 1 },
+      { tool_name: 'web_search', call_count: 1 },
+    ]);
   });
 });
 

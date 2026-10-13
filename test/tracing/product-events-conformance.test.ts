@@ -32,7 +32,12 @@ type Step =
 interface Case {
   name: string;
   description: string;
-  config: { captureContent?: boolean; emitLlmCalls?: boolean; prices?: Record<string, ModelPrice> };
+  config: {
+    captureContent?: boolean;
+    emitLlmCalls?: boolean;
+    toolBreakdown?: boolean;
+    prices?: Record<string, ModelPrice>;
+  };
   interaction: StartInteractionOptions;
   steps: Step[];
 }
@@ -637,6 +642,60 @@ const CASES: Case[] = [
       end,
     ],
   },
+  {
+    name: 'tool_breakdown_from_tool_spans',
+    description:
+      'toolBreakdown on: tool spans name, time and settle the calls a wrapper counted by id; a failed span is an error; a call with no span stays unknown.',
+    config: { prices: PRICES, toolBreakdown: true },
+    interaction: INTERACTION,
+    steps: [
+      {
+        op: 'wrapper_call',
+        call: {
+          integration: 'openai',
+          provider: 'openai',
+          model: 'gpt-5-2026-08-01',
+          inputTokens: 1200,
+          outputTokens: 300,
+          responseId: 'chatcmpl-1',
+          finishReason: 'tool_calls',
+          startTimeUnixNano: ms(100),
+          endTimeUnixNano: ms(1600),
+          toolCallIds: ['call_1', 'call_2', 'call_3'],
+        },
+      },
+      span(
+        'execute_tool lookup_order',
+        1610,
+        1650,
+        {
+          'gen_ai.operation.name': 'execute_tool',
+          'gen_ai.tool.name': 'lookup_order',
+          'gen_ai.tool.call.id': 'call_1',
+        },
+        { kind: 'internal' },
+      ),
+      span(
+        'execute_tool refund',
+        1610,
+        1630,
+        {
+          'gen_ai.operation.name': 'execute_tool',
+          'gen_ai.tool.name': 'refund',
+          'gen_ai.tool.call.id': 'call_2',
+        },
+        { kind: 'internal', status: { code: 'error', message: 'backend down' } },
+      ),
+      span(
+        'lookup_order',
+        1660,
+        1670,
+        { 'openinference.span.kind': 'TOOL', 'tool.name': 'lookup_order' },
+        { kind: 'internal' },
+      ),
+      end,
+    ],
+  },
 ];
 
 /** Shifts fixture times (T0-based) onto the wall clock at which the interaction starts. */
@@ -663,6 +722,7 @@ function run(c: Case): Json[] {
   const analytics = setup({
     captureContent: c.config.captureContent ?? false,
     emitLlmCalls: c.config.emitLlmCalls ?? false,
+    toolBreakdown: c.config.toolBreakdown ?? false,
     prices: c.config.prices ?? {},
   });
   const processor = createSpanProcessor({

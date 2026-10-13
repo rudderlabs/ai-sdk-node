@@ -76,6 +76,7 @@ export function setup({
     analytics: global ? analytics : null,
     captureContent: false,
     emitLlmCalls: false,
+    toolBreakdown: false,
     ...options,
   });
   checked.push(analytics);

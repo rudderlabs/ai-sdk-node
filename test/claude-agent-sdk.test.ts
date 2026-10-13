@@ -56,7 +56,7 @@ const options = (extra: Partial<Options> = {}): Options => ({
 
 describe('trackedQuery', () => {
   it('maps the SDK result to one response event with SDK-reported cost', async () => {
-    const analytics = setup();
+    const analytics = setup({ toolBreakdown: true });
     const types: string[] = [];
     await aiContext({ userId: 'user_42', conversationId: 'conv_5' }, async () => {
       for await (const m of trackedQuery(
@@ -81,6 +81,39 @@ describe('trackedQuery', () => {
     });
     expect(p.total_cost_usd).toBeGreaterThan(0);
     expect(analytics.integrations()).toEqual(['claude-agent-sdk', 'claude-agent-sdk']);
+    expect(p.tool_breakdown).toEqual([
+      {
+        tool_name: 'mcp__support__lookup_order',
+        call_count: 1,
+        error_count: 0,
+        duration_ms: expect.any(Number),
+      },
+    ]);
+  });
+
+  it('counts a tool_result with is_error as a failed tool call', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const failing = createSdkMcpServer({
+      name: 'support',
+      tools: [
+        tool('lookup_order', 'Look up an order', { orderId: z.string() }, async () => ({
+          content: [{ type: 'text', text: 'backend down' }],
+          isError: true,
+        })),
+      ],
+    });
+    for await (const _ of trackedQuery(
+      { prompt: 'Where is order 1234?', options: options({ mcpServers: { support: failing } }) },
+      { userId: 'u' },
+    ));
+    expect(analytics.response().tool_breakdown).toEqual([
+      {
+        tool_name: 'mcp__support__lookup_order',
+        call_count: 1,
+        error_count: 1,
+        duration_ms: expect.any(Number),
+      },
+    ]);
   });
 
   it('reports into the enclosing aiInteraction with the adapter client and keeps trace_id', async () => {

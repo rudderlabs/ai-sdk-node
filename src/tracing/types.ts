@@ -126,4 +126,6 @@ export interface SpanCall {
   outputText?: string | undefined;
   /** Provider tool-call id of a tool span. */
   toolCallId?: string | undefined;
+  /** Tool name of a tool span. */
+  toolName?: string | undefined;
 }

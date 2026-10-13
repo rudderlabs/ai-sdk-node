@@ -85,6 +85,37 @@ const providerOf = (model: { provider?: unknown }): string | undefined =>
     ? aiSdkProviderName(model.provider)
     : undefined;
 
+/** Tool results in the prompt of the next step, and provider-executed ones in a response. */
+interface ToolResultPart {
+  type?: string;
+  toolCallId?: string;
+  output?: { type?: string };
+  isError?: boolean;
+  preliminary?: boolean;
+}
+
+// A denied call never ran: its outcome stays unknown.
+const ERROR_OUTPUTS = new Set(['error-text', 'error-json']);
+
+/** Outcomes of earlier tool calls: the `tool-result` parts the next step's prompt sends back. */
+function recordPromptToolResults(interaction: Interaction, prompt: unknown): void {
+  if (!Array.isArray(prompt)) return;
+  for (const message of prompt as Array<{ content?: unknown } | null>) {
+    if (!Array.isArray(message?.content)) continue;
+    for (const part of message.content as Array<ToolResultPart | null>) {
+      const type = part?.output?.type;
+      if (part?.type !== 'tool-result' || !type || type === 'execution-denied') continue;
+      interaction.recordToolResult(part.toolCallId, { error: ERROR_OUTPUTS.has(type) });
+    }
+  }
+}
+
+/** A provider-executed tool's result in the response itself. */
+function recordResponseToolResult(interaction: Interaction, part: ToolResultPart): void {
+  if (part.type === 'tool-result' && !part.preliminary)
+    interaction.recordToolResult(part.toolCallId, { error: part.isError === true });
+}
+
 interface ModelInfo {
   provider?: unknown;
   modelId?: unknown;
@@ -121,7 +152,8 @@ export function rudderstackMiddleware(
       finishReason?: unknown;
       responseId?: string | undefined;
       modelId?: string | undefined;
-      toolCallIds: string[];
+      toolCalls: Array<{ id: string; name: string }>;
+      toolResults: ToolResultPart[];
       cancelled: boolean;
       startedAt: number;
     },
@@ -140,8 +172,9 @@ export function rudderstackMiddleware(
       usageKnown: u !== undefined && !r.cancelled,
       startedAt: r.startedAt,
     });
-    if (recorded && r.toolCallIds.length) {
-      interaction.recordToolCall(r.toolCallIds.length, r.toolCallIds);
+    if (recorded && r.toolCalls.length) {
+      interaction.recordToolCall(r.toolCalls.length, r.toolCalls);
+      for (const part of r.toolResults) recordResponseToolResult(interaction, part);
     }
   };
 
@@ -175,9 +208,10 @@ export function rudderstackMiddleware(
   return {
     specificationVersion: 'v4',
 
-    async wrapGenerate({ doGenerate, model }) {
+    async wrapGenerate({ doGenerate, model, params }) {
       const startedAt = Date.now();
       const [interaction, ephemeral] = resolveInteractionForCall({ analytics });
+      safe(() => recordPromptToolResults(interaction, params.prompt));
       let result: Awaited<ReturnType<typeof doGenerate>>;
       try {
         result = await doGenerate();
@@ -186,15 +220,17 @@ export function rudderstackMiddleware(
         throw err;
       }
       safe(() => {
-        const toolCallIds = (result.content ?? []).flatMap((c) =>
-          c.type === 'tool-call' ? [c.toolCallId] : [],
+        const content = result.content ?? [];
+        const toolCalls = content.flatMap((c) =>
+          c.type === 'tool-call' ? [{ id: c.toolCallId, name: c.toolName }] : [],
         );
         record(interaction, model, {
           usage: result.usage,
           finishReason: result.finishReason,
           responseId: result.response?.id,
           modelId: result.response?.modelId,
-          toolCallIds,
+          toolCalls,
+          toolResults: content,
           cancelled: false,
           startedAt,
         });
@@ -203,9 +239,10 @@ export function rudderstackMiddleware(
       return result;
     },
 
-    async wrapStream({ doStream, model }) {
+    async wrapStream({ doStream, model, params }) {
       const startedAt = Date.now();
       const [interaction, ephemeral] = resolveInteractionForCall({ analytics });
+      safe(() => recordPromptToolResults(interaction, params.prompt));
       let result: Awaited<ReturnType<typeof doStream>>;
       try {
         result = await doStream();
@@ -218,9 +255,11 @@ export function rudderstackMiddleware(
         finishReason?: unknown;
         responseId?: string;
         modelId?: string;
-        toolCallIds: string[];
+        toolCalls: Array<{ id: string; name: string }>;
+        toolResults: ToolResultPart[];
       } = {
-        toolCallIds: [],
+        toolCalls: [],
+        toolResults: [],
       };
       let done = false;
       const finish = (cancelled: boolean): void => {
@@ -252,7 +291,10 @@ export function rudderstackMiddleware(
                 interaction.markFirstToken();
                 break;
               case 'tool-call':
-                seen.toolCallIds.push(part.toolCallId);
+                seen.toolCalls.push({ id: part.toolCallId, name: part.toolName });
+                break;
+              case 'tool-result':
+                seen.toolResults.push(part);
                 break;
               case 'finish':
                 seen.usage = part.usage;

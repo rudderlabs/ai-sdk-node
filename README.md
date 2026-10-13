@@ -320,6 +320,7 @@ configure({
   prices: { 'gpt-4.1-mini': { inputPerMtok: 0.4, outputPerMtok: 1.6, cachedInputPerMtok: 0.1 } },
   captureContent: false, // true: send prompt_text, response_text and feedback_text
   emitLlmCalls: false, // true: also send one ai_llm_response_received per model call
+  toolBreakdown: false, // true: add tool_breakdown (calls, failures, duration per tool) to the answer
 });
 ```
 
@@ -329,6 +330,7 @@ configure({
 | `prices`         | none    | Model prices in USD per million tokens, keyed by model-name prefix. Merged into the registered prices; `clearPrices()` empties the table. |
 | `captureContent` | `false` | Send prompt, answer and feedback text. Per interaction: `aiInteraction({ captureContent })`.                                              |
 | `emitLlmCalls`   | `false` | Also emit `ai_llm_response_received` for every model call.                                                                                |
+| `toolBreakdown`  | `false` | Add [`tool_breakdown`](#tool-breakdown) to `ai_response_received`. Per interaction: `aiInteraction({ toolBreakdown })`, `aiTask`.         |
 
 `configure` changes only the keys you pass.
 
@@ -464,6 +466,35 @@ A background task's `ai_response_received` (from `aiTask`) adds:
 ```
 
 `trigger_source` is free text; documented values are `schedule`, `webhook`, `slack`, `queue`, `agent`, `api` and `user`. These names are owned by the SDK: extra properties with them are ignored.
+
+### Tool breakdown
+
+With `configure({ toolBreakdown: true })` (or `toolBreakdown` on one `aiInteraction` / `aiTask`), `ai_response_received` adds one entry per tool name, sorted by name, so you can see which tools fail or are slow, in which answers, per customer or feature:
+
+```json
+"tool_breakdown": [
+  { "tool_name": "lookup_order", "call_count": 2, "error_count": 1, "duration_ms": 840 },
+  { "tool_name": "search_kb", "call_count": 3 }
+]
+```
+
+- Built from the same de-duplicated tool calls as `tool_call_count` (a call reported by a provider wrapper and a framework or span under one tool-call ID counts once), so the `call_count`s always add up to it. A call reported without a name is `unknown`.
+- `error_count`: calls known to have failed. Sent only when the outcome of at least one call of that tool is known; calls with an unknown outcome are not counted.
+- `duration_ms`: the sum of measured execution times, sent only when every call of that tool was measured. Never estimated from the gaps between model calls.
+- Names only: tool inputs and outputs are never sent. Off, nothing changes; `tool_breakdown` in extra properties is always ignored.
+
+What each integration can observe:
+
+| Integration                          | `error_count` from                                                                                          | `duration_ms` from                      |
+| ------------------------------------ | ----------------------------------------------------------------------------------------------------------- | --------------------------------------- |
+| OpenAI (Chat Completions, Responses) | not observed: tool results carry no error flag                                                              | not observed                            |
+| Anthropic                            | `tool_result` blocks a later request of the same interaction sends back (`is_error`)                        | not observed                            |
+| Vercel AI SDK middleware             | tool results in the next step's prompt (`error-text` / `error-json`), provider-executed results (`isError`) | not observed                            |
+| LangChain.js / LangGraph.js          | `handleToolError`, or a returned `ToolMessage` with `status: "error"`                                       | tool start to end                       |
+| Claude Agent SDK (`trackedQuery`)    | `tool_result` blocks (`is_error`)                                                                           | `tool_use` message to its `tool_result` |
+| Tracing `productEvents`              | tool span status (`ERROR`)                                                                                  | tool span start to end                  |
+
+Report your own tools with `interaction.recordToolCall(1, [{ id, name, error, durationMs }])`, or settle a call an integration already counted with `interaction.recordToolResult(id, { error, durationMs })`.
 
 `ai_user_action`: what the user did with the answer.
 

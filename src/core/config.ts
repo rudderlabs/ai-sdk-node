@@ -19,6 +19,11 @@ export interface ConfigureOptions {
   captureContent?: boolean;
   /** Also emit one `ai_llm_response_received` per model call. Off by default. */
   emitLlmCalls?: boolean;
+  /**
+   * Add `tool_breakdown` (calls, failures and duration per tool name) to `ai_response_received`.
+   * Off by default. Tool names only, never inputs or outputs.
+   */
+  toolBreakdown?: boolean;
 }
 
 /**
@@ -36,6 +41,7 @@ export function configure(options: ConfigureOptions = {}): void {
   if ('analytics' in options) state.config.analytics = options.analytics ?? null;
   if ('captureContent' in options) state.config.captureContent = Boolean(options.captureContent);
   if ('emitLlmCalls' in options) state.config.emitLlmCalls = Boolean(options.emitLlmCalls);
+  if ('toolBreakdown' in options) state.config.toolBreakdown = Boolean(options.toolBreakdown);
   if ('prices' in options) registerPrices(options.prices);
 }
 

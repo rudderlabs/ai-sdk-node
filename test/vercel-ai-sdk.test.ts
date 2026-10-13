@@ -187,6 +187,50 @@ describe('with mock language models', () => {
     expect((p.usage_breakdown as Array<Record<string, unknown>>)[0]!.agent_name).toBe('chat');
   });
 
+  it('takes tool outcomes from the next step: tool-error parts count as failures', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const refund = tool({
+      description: 'Refund',
+      inputSchema: jsonSchema<{ orderId?: string }>({ type: 'object', properties: {} }),
+      execute: (): Promise<string> => Promise.reject(new Error('backend down')),
+    });
+    const toolCall = (toolCallId: string, toolName: string) => ({
+      type: 'tool-call' as const,
+      toolCallId,
+      toolName,
+      input: toolName === 'lookupOrder' ? '{"orderId":"1"}' : '{}',
+    });
+    let step = 0;
+    const mock = new MockLanguageModelV4({
+      doGenerate: async () => {
+        step += 1;
+        const tools = step === 1 ? [toolCall('c1', 'lookupOrder'), toolCall('c2', 'refund')] : [];
+        const last = step === 2 ? [toolCall('c3', 'lookupOrder')] : [];
+        return {
+          content: step === 3 ? [{ type: 'text' as const, text: 'done' }] : [...tools, ...last],
+          finishReason: step === 3 ? stop : { unified: 'tool-calls' as const, raw: 'tool_calls' },
+          usage: usage(10, 2),
+          warnings: [],
+        };
+      },
+    });
+    await aiInteraction({ userId: 'u' }, () =>
+      generateText({
+        model: tracked(mock),
+        prompt: 'x',
+        tools: { lookupOrder, refund },
+        stopWhen: stepCountIs(3),
+      }),
+    );
+    const p = analytics.response();
+    expect(p.tool_call_count).toBe(3);
+    // names and outcomes only: the middleware never sees tool execution time
+    expect(p.tool_breakdown).toEqual([
+      { tool_name: 'lookupOrder', call_count: 2, error_count: 0 },
+      { tool_name: 'refund', call_count: 1, error_count: 1 },
+    ]);
+  });
+
   it('leaves a provider without usage unpriced instead of $0', async () => {
     const analytics = setup({ prices: PRICES });
     const none = {

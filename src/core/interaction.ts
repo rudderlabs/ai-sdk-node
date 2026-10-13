@@ -49,6 +49,8 @@ export interface InteractionOptions {
   analytics?: AnalyticsClient | undefined;
   /** Overrides the global `captureContent` setting for this interaction. */
   captureContent?: boolean | undefined;
+  /** Overrides the global `toolBreakdown` setting for this interaction. */
+  toolBreakdown?: boolean | undefined;
   /** Extra message context merged into every event of this interaction. */
   context?: MessageContext | undefined;
   /**
@@ -123,6 +125,32 @@ export interface EndOptions {
   extraProperties?: Record<string, unknown> | undefined;
 }
 
+/** One tool call the model made, for {@link Interaction.recordToolCall}. */
+export interface ToolCall {
+  /** Provider tool-call ID: a call already recorded under it is merged, not counted again. */
+  id?: string | null | undefined;
+  /** Tool name, for `tool_breakdown`. Never inputs or outputs. */
+  name?: string | null | undefined;
+  /** Whether the call failed, when known. */
+  error?: boolean | undefined;
+  /** Measured execution time; never an estimate. */
+  durationMs?: number | undefined;
+}
+
+/** The outcome of a tool call, for {@link Interaction.recordToolResult}. */
+export type ToolResult = Pick<ToolCall, 'error' | 'durationMs'>;
+
+interface RecordedTool {
+  name: string | undefined;
+  /** More than 1 only for calls counted without IDs. */
+  calls: number;
+  error: boolean | undefined;
+  durationMs: number | undefined;
+}
+
+/** Name of tool calls recorded without one, so `tool_breakdown` still sums to `tool_call_count`. */
+const UNKNOWN_TOOL = 'unknown';
+
 interface RecordedCall {
   provider: string | null | undefined;
   model: string | null | undefined;
@@ -167,6 +195,7 @@ const RESERVED_PROPERTIES = new Set([
   'intent',
   'outcome',
   'usage_breakdown',
+  'tool_breakdown',
   'response_text',
   'prompt_text',
   'input_method',
@@ -217,6 +246,8 @@ export class Interaction {
   readonly taskName: string | undefined;
   readonly parentInteractionId: string | undefined;
   readonly captureContent: boolean;
+  /** Whether `ai_response_received` carries `tool_breakdown`. */
+  readonly toolBreakdown: boolean;
   intent: string | undefined;
   outcome: string | undefined;
   traceId: string | undefined;
@@ -235,9 +266,9 @@ export class Interaction {
   #firstToken: number | undefined;
   readonly #calls: RecordedCall[] = [];
   readonly #seen = new Map<string, RecordedCall>();
-  readonly #seenToolCalls = new Set<string>();
+  readonly #tools: RecordedTool[] = [];
+  readonly #toolsById = new Map<string, RecordedTool>();
   #outcome: { status: ResponseStatus; errorType: string | undefined; calls: number } | undefined;
-  #toolCalls = 0;
   #primary: { model: string; provider?: string | undefined; calls: number } | undefined;
   #pending: Pending[] = [];
   #settled = false;
@@ -262,6 +293,7 @@ export class Interaction {
     this.taskName = nonEmpty(options.taskName);
     this.parentInteractionId = nonEmpty(options.parentInteractionId);
     this.captureContent = options.captureContent ?? state.config.captureContent;
+    this.toolBreakdown = options.toolBreakdown ?? state.config.toolBreakdown;
     this.#explicitAnalytics = options.analytics ?? ctx.analytics;
     this.#adapterAnalytics = options.adapterAnalytics;
     this.#context = options.context ?? ctx.context;
@@ -416,24 +448,39 @@ export class Interaction {
     return true;
   }
 
-  /** Counts tool calls the model made. */
   /**
    * Counts tool calls the model made. With provider tool-call IDs, a call already counted
    * under the same ID (by a provider wrapper and then a framework callback) is not counted
-   * again; `n` is used when no IDs are given.
+   * again, but its name and outcome fill in; `n` is used when no IDs are given.
    */
-  recordToolCall(n = 1, toolCallIds?: ReadonlyArray<string | null | undefined>): void {
-    if (!toolCallIds) {
-      this.#toolCalls += count(n);
+  recordToolCall(n = 1, toolCalls?: ReadonlyArray<string | null | undefined | ToolCall>): void {
+    if (!toolCalls) {
+      const calls = count(n);
+      if (calls)
+        this.#tools.push({ name: undefined, calls, error: undefined, durationMs: undefined });
       return;
     }
-    for (const id of toolCallIds) {
-      if (id) {
-        if (this.#seenToolCalls.has(id)) continue;
-        this.#seenToolCalls.add(id);
+    for (const item of toolCalls) {
+      const call: ToolCall = item !== null && typeof item === 'object' ? item : { id: item };
+      const id = nonEmpty(call.id);
+      let tool = id ? this.#toolsById.get(id) : undefined;
+      if (!tool) {
+        tool = { name: undefined, calls: 1, error: undefined, durationMs: undefined };
+        this.#tools.push(tool);
+        if (id) this.#toolsById.set(id, tool);
       }
-      this.#toolCalls += 1;
+      tool.name ??= nonEmpty(call.name);
+      mergeToolResult(tool, call);
     }
+  }
+
+  /**
+   * Reports how a tool call recorded under `id` went: failed or not, and its measured
+   * duration. Results for IDs this interaction never recorded (earlier turns) are ignored.
+   */
+  recordToolResult(id: string | null | undefined, result: ToolResult): void {
+    const tool = id ? this.#toolsById.get(id) : undefined;
+    if (tool) mergeToolResult(tool, result);
   }
 
   /**
@@ -622,7 +669,7 @@ export class Interaction {
     const sum = (k: 'callCount' | 'inputTokens' | 'outputTokens' | 'cachedInputTokens') =>
       calls.reduce((a, c) => a + c[k], 0);
     p.llm_call_count = sum('callCount');
-    p.tool_call_count = this.#toolCalls;
+    p.tool_call_count = this.#tools.reduce((a, t) => a + t.calls, 0);
     p.total_input_tokens = sum('inputTokens');
     p.total_output_tokens = sum('outputTokens');
     p.total_tokens = (p.total_input_tokens as number) + (p.total_output_tokens as number);
@@ -634,6 +681,7 @@ export class Interaction {
     if (this.outcome) p.outcome = this.outcome;
     const breakdown = this.#breakdown();
     if (breakdown.length) p.usage_breakdown = breakdown;
+    if (this.toolBreakdown && this.#tools.length) p.tool_breakdown = toolBreakdown(this.#tools);
     if (responseText !== undefined && this.captureContent) p.response_text = responseText;
     if (this.traceId) p.trace_id = this.traceId;
     return p;
@@ -752,6 +800,46 @@ function pricedTotal(calls: readonly RecordedCall[]): number | undefined {
   if (!priced.length || calls.some((c) => !c.errorType && c.costUsd === undefined))
     return undefined;
   return round8(priced.reduce((a, c) => a + (c.costUsd ?? 0), 0));
+}
+
+// A failure from any source sticks; the first measured duration wins.
+function mergeToolResult(tool: RecordedTool, result: ToolResult): void {
+  if (typeof result.error === 'boolean') tool.error = tool.error === true || result.error;
+  const ms = result.durationMs;
+  if (tool.durationMs === undefined && typeof ms === 'number' && Number.isFinite(ms) && ms >= 0)
+    tool.durationMs = ms;
+}
+
+/**
+ * One entry per tool name, sorted by name. `error_count` only when some call's outcome is known
+ * (it counts known failures); `duration_ms` only when every call of the tool was measured.
+ */
+function toolBreakdown(tools: readonly RecordedTool[]): Array<Record<string, unknown>> {
+  const groups = new Map<
+    string,
+    { calls: number; errors: number; known: boolean; ms: number; timed: boolean }
+  >();
+  for (const t of tools) {
+    const name = t.name ?? UNKNOWN_TOOL;
+    let g = groups.get(name);
+    if (!g) {
+      g = { calls: 0, errors: 0, known: false, ms: 0, timed: true };
+      groups.set(name, g);
+    }
+    g.calls += t.calls;
+    if (t.error !== undefined) g.known = true;
+    if (t.error) g.errors += t.calls;
+    if (t.durationMs === undefined) g.timed = false;
+    else g.ms += t.durationMs;
+  }
+  return [...groups]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([name, g]) => {
+      const entry: Record<string, unknown> = { tool_name: name, call_count: g.calls };
+      if (g.known) entry.error_count = g.errors;
+      if (g.timed) entry.duration_ms = Math.round(g.ms);
+      return entry;
+    });
 }
 
 interface UsageTotals {

@@ -110,6 +110,8 @@ class ResultRecorder {
   #callsByModel = new Map<string, number>();
   #seenMessages = new Set<string>();
   #seenTools = new Set<string>();
+  /** When each tool_use was seen (`performance.now()`), to time it to its tool_result. */
+  #toolStarts = new Map<string, number>();
   #mainModel: string | undefined;
   /** Exact model IDs seen in assistant messages (the API's dated IDs). */
   #apiModels = new Set<string>();
@@ -188,14 +190,36 @@ class ResultRecorder {
         ) {
           if (!this.#seenTools.has(block.id)) {
             this.#seenTools.add(block.id);
-            interaction.recordToolCall(1, [block.id]);
+            this.#toolStarts.set(block.id, performance.now());
+            interaction.recordToolCall(1, [{ id: block.id, name: block.name }]);
           }
         } else if (block.type === 'text' && block.text) interaction.markFirstToken();
       }
+    } else if (message.type === 'user') {
+      this.#observeToolResults(interaction, message);
     } else if (message.type === 'stream_event' && message.event.type === 'content_block_delta') {
       interaction.markFirstToken();
     }
     return message.type === 'result';
+  }
+
+  /** A tool_result answers a tool_use seen earlier in this run: its outcome and how long it took. */
+  #observeToolResults(interaction: Interaction, message: SDKUserMessage): void {
+    // A detached call is still running; its result arrives in a later turn.
+    if ((message.tool_use_result as { detachedToolCall?: unknown } | undefined)?.detachedToolCall)
+      return;
+    const content = message.message.content;
+    if (!Array.isArray(content)) return;
+    for (const block of content) {
+      if (block.type !== 'tool_result') continue;
+      const started = this.#toolStarts.get(block.tool_use_id);
+      if (started === undefined) continue;
+      this.#toolStarts.delete(block.tool_use_id);
+      interaction.recordToolResult(block.tool_use_id, {
+        error: block.is_error === true,
+        durationMs: performance.now() - started,
+      });
+    }
   }
 
   /** Records a result into `interaction`. */

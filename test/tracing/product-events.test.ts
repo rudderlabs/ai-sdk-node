@@ -68,7 +68,10 @@ const integrations = {
 
 describe.each(Object.entries(integrations))('Vercel AI SDK spans (%s)', (_, create) => {
   it('builds ai_response_received from spans without a wrapper', async () => {
-    const analytics = setup({ prices: { 'gpt-mock': { inputPerMtok: 1, outputPerMtok: 2 } } });
+    const analytics = setup({
+      prices: { 'gpt-mock': { inputPerMtok: 1, outputPerMtok: 2 } },
+      toolBreakdown: true,
+    });
     const { provider, spanNames, traceIds } = vercelProvider();
     const openai = createOpenAI({ baseURL: llm.openaiBaseUrl, apiKey: 'test-key' });
     await aiInteraction({ userId: 'user_1', conversationId: 'conv_1' }, () =>
@@ -96,6 +99,10 @@ describe.each(Object.entries(integrations))('Vercel AI SDK spans (%s)', (_, crea
     expect(response.total_output_tokens).toBeGreaterThan(0);
     expect(response.total_cost_usd).toBeGreaterThan(0);
     expect(analytics.integrations()).toEqual(['tracing/vercel-ai-sdk', 'tracing/vercel-ai-sdk']);
+    // the tool span is one measured execution with a known outcome
+    expect(response.tool_breakdown).toEqual([
+      { tool_name: 'lookup_order', call_count: 1, error_count: 0, duration_ms: expect.any(Number) },
+    ]);
   });
 
   it('reports spans inside aiTask into the task, with its background fields', async () => {
@@ -123,7 +130,7 @@ describe.each(Object.entries(integrations))('Vercel AI SDK spans (%s)', (_, crea
   });
 
   it('counts a call the middleware also reported once', async () => {
-    const analytics = setup({ emitLlmCalls: true });
+    const analytics = setup({ emitLlmCalls: true, toolBreakdown: true });
     const { provider } = vercelProvider();
     const openai = createOpenAI({ baseURL: llm.openaiBaseUrl, apiKey: 'test-key' });
     await aiInteraction({ userId: 'user_1' }, () =>
@@ -140,6 +147,10 @@ describe.each(Object.entries(integrations))('Vercel AI SDK spans (%s)', (_, crea
     );
     await provider.shutdown();
     expect(analytics.response()).toMatchObject({ llm_call_count: 2, tool_call_count: 1 });
+    // middleware and tool span report the same tool-call ID: one call, timed by the span
+    expect(analytics.response().tool_breakdown).toEqual([
+      { tool_name: 'lookup_order', call_count: 1, error_count: 0, duration_ms: expect.any(Number) },
+    ]);
     expect(analytics.named('ai_llm_response_received')).toHaveLength(2);
     // The middleware reports each call before its span ends, so it tags the answer.
     expect(new Set(analytics.integrations())).toEqual(new Set(['vercel-ai-sdk']));

@@ -29,14 +29,19 @@ interface ChatUsage {
   completion_tokens?: number;
   prompt_tokens_details?: { cached_tokens?: number } | null;
 }
+interface ChatToolCall {
+  id?: string;
+  function?: { name?: string };
+  custom?: { name?: string };
+}
 interface ChatChoice {
   index?: number;
   finish_reason?: string | null;
-  message?: { tool_calls?: Array<{ id?: string }> | null };
+  message?: { tool_calls?: ChatToolCall[] | null };
   delta?: {
     content?: string | null;
     refusal?: string | null;
-    tool_calls?: Array<{ index: number; id?: string }> | null;
+    tool_calls?: Array<ChatToolCall & { index: number }> | null;
   };
 }
 interface ChatResponse {
@@ -50,12 +55,18 @@ interface ResponsesUsage {
   output_tokens?: number;
   input_tokens_details?: { cached_tokens?: number } | null;
 }
+interface ResponsesItem {
+  type?: string;
+  id?: string;
+  call_id?: string;
+  name?: string;
+}
 interface ResponsesResponse {
   id?: string;
   model?: string;
   status?: string;
   usage?: ResponsesUsage | null;
-  output?: Array<{ type?: string; id?: string; call_id?: string }>;
+  output?: ResponsesItem[];
   incomplete_details?: { reason?: string } | null;
 }
 
@@ -64,6 +75,10 @@ const INTEGRATION = 'openai' as const;
 // tools plus built-in ones (web_search_call, file_search_call, code_interpreter_call,
 // mcp_call, computer_call, image_generation_call...).
 const isToolCall = (type: string | undefined): boolean => type?.endsWith('_call') ?? false;
+// Built-in tools have no name: `web_search_call` is the `web_search` tool.
+const itemToolName = (item: ResponsesItem): string | undefined =>
+  item.name ?? item.type?.slice(0, -'_call'.length);
+const chatToolName = (tc: ChatToolCall): string | undefined => tc.function?.name ?? tc.custom?.name;
 
 function chatInterceptor(provider: string, analytics: AnalyticsClient | undefined) {
   class ChatObserver extends BaseStreamObserver {
@@ -95,7 +110,11 @@ function chatInterceptor(provider: string, analytics: AnalyticsClient | undefine
         }
         // Tool indices are per choice: key by choice and tool index so n > 1 is not undercounted.
         for (const tc of choice.delta?.tool_calls ?? []) {
-          this.noteTool(`${String(choice.index ?? 0)}:${String(tc.index)}`, tc.id);
+          this.noteTool(
+            `${String(choice.index ?? 0)}:${String(tc.index)}`,
+            tc.id,
+            chatToolName(tc),
+          );
         }
         // the answer's finish reason is the first choice's
         if (choice.finish_reason && (choice.index ?? 0) === 0)
@@ -127,11 +146,11 @@ function chatInterceptor(provider: string, analytics: AnalyticsClient | undefine
         startedAt,
       });
       // every returned choice was generated: count the tool calls of all of them
-      const ids = (response.choices ?? []).flatMap((c) =>
-        (c.message?.tool_calls ?? []).map((t) => t.id),
+      const tools = (response.choices ?? []).flatMap((c) =>
+        (c.message?.tool_calls ?? []).map((t) => ({ id: t.id, name: chatToolName(t) })),
       );
       // a repeated response (same ID) must not add its tool calls again
-      if (recorded && ids.length) interaction.recordToolCall(ids.length, ids);
+      if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
     },
     // Ask for usage in the final chunk, without mutating the caller's params.
     prepareStream(params) {
@@ -163,9 +182,9 @@ function recordResponse(
   if (response.status === 'queued' || response.status === 'in_progress') return false;
   const usage = response.usage;
   const failed = response.status === 'failed';
-  const toolIds = (response.output ?? [])
+  const tools = (response.output ?? [])
     .filter((o) => isToolCall(o.type))
-    .map((o) => o.call_id ?? o.id);
+    .map((o) => ({ id: o.call_id ?? o.id, name: itemToolName(o) }));
   const recorded = interaction.recordCall({
     integration: INTEGRATION,
     provider,
@@ -184,7 +203,7 @@ function recordResponse(
     startedAt,
   });
   // a repeated response (same ID) must not add its tool calls again
-  if (recorded && toolIds.length) interaction.recordToolCall(toolIds.length, toolIds);
+  if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
   return true;
 }
 
@@ -198,13 +217,13 @@ function responsesInterceptor(provider: string, analytics: AnalyticsClient | und
       const event = raw as {
         type?: string;
         response?: ResponsesResponse;
-        item?: { type?: string; id?: string; call_id?: string };
+        item?: ResponsesItem;
       };
       if (event.type?.endsWith('.delta')) this.interaction.markFirstToken();
       // tool items count as they arrive, so a stream that fails later still reports them
       if (event.item && isToolCall(event.item.type)) {
         const id = event.item.call_id ?? event.item.id;
-        this.noteTool(event.item.id ?? id ?? String(this.tools.size), id);
+        this.noteTool(event.item.id ?? id ?? String(this.tools.size), id, itemToolName(event.item));
       }
       if (event.response) {
         this.model = event.response.model ?? this.model;

@@ -180,6 +180,8 @@ export interface InterceptorSpec {
   provider: string;
   integration: Integration;
   analytics: AnalyticsClient | undefined;
+  /** Sees the request, before it is sent (e.g. tool results of earlier calls). */
+  onRequest?: (interaction: Interaction, params: Record<string, unknown>) => void;
   /** Record a non-streaming response. */
   /** Returns `false` when the response is not a finished call (nothing was recorded). */
   onResponse(
@@ -225,6 +227,11 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
       const resolved = safe(() => resolveInteractionForCall({ analytics }));
       const [interaction, ephemeral] = resolved ?? [undefined, false];
       const model = typeof params?.model === 'string' ? params.model : undefined;
+      const onRequest = spec.onRequest;
+      if (interaction && params && onRequest) {
+        const request = params;
+        safe(() => onRequest(interaction, request));
+      }
       let failed = false;
       const onError = (err: unknown): void => {
         if (!interaction || failed || wasRecorded(err)) return;
@@ -284,8 +291,8 @@ export class BaseStreamObserver implements StreamObserver {
   cachedInputTokens = 0;
   cacheWriteTokens = 0;
   finishReason: string | undefined;
-  /** Tool calls seen so far: a local key (e.g. choice and index) to the provider's tool-call ID. */
-  readonly tools = new Map<string, string | undefined>();
+  /** Tool calls seen so far: a local key (e.g. choice and index) to the provider's tool-call ID and name. */
+  readonly tools = new Map<string, { id: string | undefined; name: string | undefined }>();
   /** Set when the stream ended without the provider's terminal event. */
   incomplete = false;
   /** When the call started (epoch ms). */
@@ -303,9 +310,14 @@ export class BaseStreamObserver implements StreamObserver {
     return true;
   }
 
-  /** Records a tool call; a later sighting with the provider ID fills it in. */
-  noteTool(key: string, id: string | undefined): void {
-    if (!this.tools.has(key) || (id && !this.tools.get(key))) this.tools.set(key, id);
+  /** Records a tool call; a later sighting with the provider ID or name fills it in. */
+  noteTool(key: string, id: string | undefined, name?: string): void {
+    const tool = this.tools.get(key);
+    if (!tool) this.tools.set(key, { id, name });
+    else {
+      if (id && !tool.id) tool.id = id;
+      if (name && !tool.name) tool.name = name;
+    }
   }
 
   #recordTools(): void {

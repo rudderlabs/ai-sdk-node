@@ -273,17 +273,58 @@ describe('parity rules', () => {
     },
   };
 
+  const named = [
+    { tool_name: 'lookup', call_count: 1 },
+    { tool_name: 'lookup_order', call_count: 1 },
+    { tool_name: 'web_search', call_count: 1 },
+  ];
+
   it('counts client, server and MCP tool uses', async () => {
-    const analytics = setup();
+    const analytics = setup({ toolBreakdown: true });
     llm.script('anthropic.messages', { json: message });
     await aiInteraction({ userId: 'u' }, () =>
       client().messages.create({ model: 'claude-haiku-4-5', max_tokens: 10, messages: ask('hi') }),
     );
     expect(analytics.response().tool_call_count).toBe(3);
+    expect(analytics.response().tool_breakdown).toEqual(named);
+  });
+
+  it('takes tool outcomes from the tool_result blocks the next request sends back', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const toolUse = (id: string) => ({ type: 'tool_use', id, name: 'lookup_order', input: {} });
+    llm.script(
+      'anthropic.messages',
+      { json: { ...message, id: 'msg_a', content: [toolUse('toolu_a'), toolUse('toolu_b')] } },
+      { json: { ...message, id: 'msg_b', content: [toolUse('toolu_c')] } },
+      { json: { ...message, id: 'msg_c', content: [{ type: 'text', text: 'done' }] } },
+    );
+    const result = (id: string, isError?: boolean) => ({
+      type: 'tool_result' as const,
+      tool_use_id: id,
+      content: 'x',
+      ...(isError === undefined ? {} : { is_error: isError }),
+    });
+    await aiInteraction({ userId: 'u' }, async () => {
+      const anthropic = client();
+      const create = (content: ReturnType<typeof result>[]) =>
+        anthropic.messages.create({
+          model: 'claude-haiku-4-5',
+          max_tokens: 10,
+          messages: [...ask('hi'), { role: 'user', content }],
+        });
+      // toolu_old is from an earlier turn: not this answer's call
+      await create([result('toolu_old', true)]);
+      await create([result('toolu_a', true), result('toolu_b')]);
+      await create([result('toolu_a', true), result('toolu_b'), result('toolu_c', false)]);
+    });
+    expect(analytics.response()).toMatchObject({
+      tool_call_count: 3,
+      tool_breakdown: [{ tool_name: 'lookup_order', call_count: 3, error_count: 1 }],
+    });
   });
 
   it('counts streamed client, server and MCP tool uses', async () => {
-    const analytics = setup();
+    const analytics = setup({ toolBreakdown: true });
     llm.script('anthropic.messages', {
       sse: [
         {
@@ -318,6 +359,7 @@ describe('parity rules', () => {
       for await (const _ of stream);
     });
     expect(analytics.response()).toMatchObject({ tool_call_count: 3, response_status: 'success' });
+    expect(analytics.response().tool_breakdown).toEqual(named);
   });
 
   it('reports a stream that ends without message_stop as api_error', async () => {

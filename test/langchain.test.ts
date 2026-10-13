@@ -253,6 +253,46 @@ describe('RudderStackCallbackHandler', () => {
     expect(analytics.response()).toMatchObject({ llm_call_count: 1, tool_call_count: 1 });
   });
 
+  it('measures tool runs and their failures for tool_breakdown, deduped by tool-call ID', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const handler = new RudderStackCallbackHandler();
+    const failing = tool(
+      () => {
+        throw new Error('backend down');
+      },
+      { name: 'refund', description: 'Refund', schema: z.object({}) },
+    );
+    const call = (id: string) => ({
+      name: 'lookup_order',
+      args: { orderId: '1' },
+      id,
+      type: 'tool_call' as const,
+    });
+    await aiInteraction({ userId: 'u' }, async (interaction) => {
+      // a provider wrapper already counted call_1 by ID
+      interaction.recordToolCall(1, [{ id: 'call_1', name: 'lookup_order' }]);
+      await lookupOrder.invoke(call('call_1'), { callbacks: [handler] });
+      await lookupOrder.invoke(call('call_2'), { callbacks: [handler] });
+      // no tool-call ID: still measured, keyed by its run
+      await lookupOrder.invoke({ orderId: '2' }, { callbacks: [handler] });
+      await expect(
+        failing.invoke(
+          { name: 'refund', args: {}, id: 'call_3', type: 'tool_call' },
+          {
+            callbacks: [handler],
+          },
+        ),
+      ).rejects.toThrow('backend down');
+    });
+    const p = analytics.response();
+    expect(p.tool_call_count).toBe(4);
+    const [lookup, refund] = p.tool_breakdown as Array<Record<string, unknown>>;
+    expect(lookup).toMatchObject({ tool_name: 'lookup_order', call_count: 3, error_count: 0 });
+    expect(lookup!.duration_ms).toEqual(expect.any(Number));
+    expect(refund).toMatchObject({ tool_name: 'refund', call_count: 1, error_count: 1 });
+    expect(refund!.duration_ms).toEqual(expect.any(Number));
+  });
+
   it('is shared, not copied', () => {
     const handler = new RudderStackCallbackHandler();
     expect(handler.copy()).toBe(handler);
