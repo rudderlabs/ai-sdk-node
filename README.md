@@ -366,6 +366,10 @@ RudderStack warehouse destinations create a column with the type of the first va
 
 Prompt, answer and feedback text is personal data, so it is off by default. With `captureContent: true`, `prompt_text` (from `promptText`), `response_text` (where the integration knows the final answer, or `interaction.end({ responseText })`) and `action_details.feedback_text` are sent. Everything else is metadata: IDs, models, token counts, latency, cost, status. RudderStack's 32 KB event limit applies; very long captured text makes the client reject the event (logged with `RUDDERSTACK_AI_DEBUG=1`).
 
+### AI analytics without personal data in events
+
+AI events carry IDs and metrics only: conversation and interaction IDs, models, tokens, latency, cost and status. Prompt, answer and feedback text is opt-in (`captureContent`), and no traits or email are copied into events. Identify users with the same RudderStack client's `identify` call, so the `users` and `identifies` tables stay the one governed place for personal data and a deletion request only has to touch that profile. The `userId` on every AI event joins each prompt, answer, cost and feedback to that profile, ready for segments and activation through Audiences or Reverse ETL.
+
 ## Events
 
 All events carry `conversation_id`, `interaction_id` and, when set, `feature`, `account_id`, `on_behalf_of`, `trigger_source`, `task_name` and `parent_interaction_id` (`ai_user_action`: `account_id` and `on_behalf_of`; see [Background agents](#background-agents)); the spec version travels in `context.wrapperLibrary.specVersion` (see below). Generated `interaction_id` values, and `conversation_id` values minted when you pass none, are UUID v4; IDs you pass are sent unchanged. See the [schema](spec/ai-events-v0.2.schema.json) for every field.
