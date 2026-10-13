@@ -1,6 +1,7 @@
 import { ACTION_TYPES } from './constants.js';
 import { safe, warn } from './debug.js';
 import { emit } from './emit.js';
+import { nonEmpty } from './interaction.js';
 import { state } from './state.js';
 import type { ActionType, AnalyticsClient, MessageContext } from './types.js';
 
@@ -22,6 +23,10 @@ export interface TrackActionOptions {
   actionDetails?: Record<string, unknown> | undefined;
   userId?: string | undefined;
   anonymousId?: string | undefined;
+  /** Customer, workspace or tenant (`account_id`). Falls back to the enclosing `aiContext`. */
+  accountId?: string | undefined;
+  /** The human who owns the work acted on (`on_behalf_of`). Falls back to the enclosing `aiContext`. */
+  onBehalfOf?: string | undefined;
   /** RudderStack client for this event. Falls back to the context, then the global client. */
   analytics?: AnalyticsClient | undefined;
   /** Extra message context for this event. */
@@ -57,6 +62,10 @@ export function trackAction(options: TrackActionOptions): void {
       interaction_id: interactionId,
       action_type: actionType,
     };
+    const accountId = nonEmpty(options.accountId) ?? nonEmpty(ctx.accountId);
+    const onBehalfOf = nonEmpty(options.onBehalfOf) ?? nonEmpty(ctx.onBehalfOf);
+    if (accountId) p.account_id = accountId;
+    if (onBehalfOf) p.on_behalf_of = onBehalfOf;
     if (actionDetails) {
       const details = { ...actionDetails };
       // free text is content: opt-in only

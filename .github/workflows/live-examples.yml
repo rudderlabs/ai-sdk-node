@@ -1,9 +1,10 @@
 name: Live examples
 
-# Runs the five command-line examples against the real OpenAI, Anthropic and RudderStack
-# APIs. chat-app is a long-running server with a browser page and is not included.
+# Runs the eight command-line examples against the real OpenAI, Anthropic and RudderStack
+# APIs. chat-app and tracing-express-chat are long-running servers and are not included.
 # Manual only; each example is skipped when its secrets are not configured.
-# vercel-ai-sdk and langchain default to Anthropic when ANTHROPIC_API_KEY is set.
+# vercel-ai-sdk and langchain default to Anthropic when ANTHROPIC_API_KEY is set;
+# tracing-vercel-ai-sdk uses Anthropic when it is the only provider key.
 on:
   workflow_dispatch:
 
@@ -30,6 +31,12 @@ jobs:
           - example: langchain
             provider_key: ANTHROPIC_API_KEY
           - example: claude-agent-sdk
+            provider_key: ANTHROPIC_API_KEY
+          - example: tracing-openai-instrumentation
+            provider_key: OPENAI_API_KEY
+          - example: tracing-vercel-ai-sdk
+            provider_key: ANTHROPIC_API_KEY
+          - example: background-agent
             provider_key: ANTHROPIC_API_KEY
     env:
       # Each job gets only the provider key its example uses.

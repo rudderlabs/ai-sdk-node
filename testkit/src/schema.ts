@@ -20,6 +20,8 @@ export const INTEGRATIONS = new Set([
   'langchain',
   'claude-agent-sdk',
   'manual',
+  'tracing',
+  'tracing/vercel-ai-sdk',
 ]);
 export const EVENT_NAMES = [
   'ai_user_prompt_created',

@@ -1,4 +1,4 @@
-// A local stand-in for the OpenAI and Anthropic HTTP APIs, so the real provider SDKs
+// A local stand-in for the OpenAI (chat, responses, embeddings) and Anthropic HTTP APIs, so the real provider SDKs
 // (and frameworks built on them) run end to end without keys or network access.
 //
 // Deterministic behaviour:
@@ -274,6 +274,23 @@ async function openaiChat(body: Json, res: ServerResponse, delayMs: number): Pro
     await sse.send({ ...base, object: 'chat.completion.chunk', choices: [], usage });
   await sse.send('[DONE]');
   sse.end();
+}
+
+// ---------------------------------------------------------------- OpenAI embeddings
+
+function openaiEmbeddings(body: Json, res: ServerResponse): void {
+  const inputs = Array.isArray(body.input) ? body.input : [body.input];
+  const promptTokens = tokens(inputs);
+  sendJson(res, 200, {
+    object: 'list',
+    model: String(body.model ?? 'text-embedding-mock'),
+    data: inputs.map((input, index) => ({
+      object: 'embedding',
+      index,
+      embedding: [0.1, 0.2, String(input).length / 100],
+    })),
+    usage: { prompt_tokens: promptTokens, total_tokens: promptTokens },
+  });
 }
 
 // ---------------------------------------------------------------- OpenAI responses
@@ -564,6 +581,8 @@ export async function startMockLlmServer(
       try {
         if (req.method === 'POST' && path.endsWith('/chat/completions'))
           return await openaiChat(body ?? {}, res, delayMs);
+        if (req.method === 'POST' && path.endsWith('/embeddings'))
+          return openaiEmbeddings(body ?? {}, res);
         if (req.method === 'POST' && path.endsWith('/responses'))
           return await openaiResponses(body ?? {}, res, delayMs);
         if (req.method === 'POST' && path.endsWith('/messages/count_tokens'))

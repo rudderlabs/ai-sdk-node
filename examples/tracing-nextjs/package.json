@@ -1,0 +1,40 @@
+{
+  "name": "@examples/tracing-nextjs",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Next.js App Router route on the Vercel AI SDK, traced with @vercel/otel plus RudderStack's span processor and joined to product events",
+  "type": "module",
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@ai-sdk/anthropic": "4.0.78",
+    "@ai-sdk/openai": "4.0.91",
+    "@ai-sdk/otel": "1.0.136",
+    "@opentelemetry/api": "1.9.1",
+    "@opentelemetry/api-logs": "0.223.0",
+    "@opentelemetry/instrumentation": "0.223.0",
+    "@opentelemetry/resources": "2.12.0",
+    "@opentelemetry/sdk-logs": "0.223.0",
+    "@opentelemetry/sdk-metrics": "2.12.0",
+    "@opentelemetry/sdk-trace-base": "2.12.0",
+    "@opentelemetry/sdk-trace-node": "2.12.0",
+    "@rudderstack/ai": "file:../..",
+    "@rudderstack/rudder-sdk-node": "3.0.14",
+    "@vercel/otel": "2.1.3",
+    "ai": "7.0.136",
+    "next": "16.3.8",
+    "react": "19.3.0",
+    "react-dom": "19.3.0",
+    "zod": "4.6.5"
+  },
+  "devDependencies": {
+    "@internal/testkit": "0.0.0",
+    "@types/react": "19.3.0"
+  }
+}

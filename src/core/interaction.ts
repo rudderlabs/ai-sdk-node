@@ -32,6 +32,19 @@ export interface InteractionOptions {
   traceId?: string | undefined;
   /** `user` (default) or `system` for app-initiated runs. */
   trigger?: Trigger | undefined;
+  /** Customer, workspace or tenant the work is for (`account_id`). Falls back to the enclosing `aiContext`. */
+  accountId?: string | undefined;
+  /**
+   * The human who requested or owns the work (`on_behalf_of`). Not the actor: leave `userId`
+   * unset for system runs. Falls back to the enclosing `aiContext`.
+   */
+  onBehalfOf?: string | undefined;
+  /** Why the run started (`trigger_source`): `schedule`, `webhook`, `slack`, `queue`, `agent`, `api`, `user`… */
+  triggerSource?: string | undefined;
+  /** The job or task being run (`task_name`), for example `alert-triage`. */
+  taskName?: string | undefined;
+  /** The interaction that started this one (`parent_interaction_id`): agent hand-offs, sub-tasks. */
+  parentInteractionId?: string | undefined;
   /** RudderStack client for this interaction. Wins over context, adapter and global clients. */
   analytics?: AnalyticsClient | undefined;
   /** Overrides the global `captureContent` setting for this interaction. */
@@ -83,6 +96,20 @@ export interface LlmCall {
   usageKnown?: boolean | undefined;
   /** Adapter reporting the call. The first one tags every event of the interaction. */
   integration?: Integration | undefined;
+  /**
+   * When the call started and ended (epoch ms), to match one call reported both by an adapter and
+   * by OpenTelemetry spans. `endedAt` defaults to now.
+   * @internal
+   */
+  startedAt?: number | undefined;
+  /** @internal */
+  endedAt?: number | undefined;
+  /**
+   * Output text of a call reported from a span; the last successful one is the answer's
+   * `response_text` when `end()` gets none.
+   * @internal
+   */
+  outputText?: string | undefined;
 }
 
 /** Options for {@link Interaction.end}. */
@@ -108,6 +135,11 @@ interface RecordedCall {
   finishReason: string | undefined;
   errorType: string | undefined;
   responseId: string | undefined;
+  fromSpan: boolean;
+  startedAt: number;
+  endedAt: number;
+  /** Already matched by a report of the same call from the other source. */
+  matched: boolean;
 }
 
 // Properties are built when the event is sent, so a held prompt event reflects state
@@ -139,12 +171,30 @@ const RESERVED_PROPERTIES = new Set([
   'prompt_text',
   'input_method',
   'trace_id',
+  'account_id',
+  'on_behalf_of',
+  'trigger_source',
+  'task_name',
+  'parent_interaction_id',
 ]);
+
+/** A non-empty string, or `undefined`: the spec sends these only when set, never null. */
+export const nonEmpty = (v: unknown): string | undefined =>
+  typeof v === 'string' && v !== '' ? v : undefined;
 
 type Pending = [event: string, properties: () => Record<string, unknown>, timestamp: Date];
 
 const count = (v: unknown): number =>
   typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.round(v) : 0;
+
+const isSpanIntegration = (integration: Integration | undefined): boolean =>
+  integration?.startsWith('tracing') ?? false;
+
+/** The open (not yet ended) interaction with this id, if any. */
+export function openInteraction(id: string): Interaction | undefined {
+  const interaction = state.openInteractions.get(id)?.deref();
+  return interaction && !interaction.ended ? interaction : undefined;
+}
 
 /**
  * One user prompt and the one answer it gets, however many model calls, tools or
@@ -161,6 +211,11 @@ export class Interaction {
   readonly conversationId: string;
   readonly feature: string | undefined;
   readonly trigger: Trigger;
+  readonly accountId: string | undefined;
+  readonly onBehalfOf: string | undefined;
+  readonly triggerSource: string | undefined;
+  readonly taskName: string | undefined;
+  readonly parentInteractionId: string | undefined;
   readonly captureContent: boolean;
   intent: string | undefined;
   outcome: string | undefined;
@@ -174,6 +229,9 @@ export class Interaction {
   #adapterAnalytics: AnalyticsClient | undefined;
   readonly #context: MessageContext | undefined;
   readonly #started = performance.now();
+  // Wall clock of #started, to place span times (epoch based) on the same timeline.
+  readonly #startedAt = Date.now();
+  #spanResponseText: string | undefined;
   #firstToken: number | undefined;
   readonly #calls: RecordedCall[] = [];
   readonly #seen = new Map<string, RecordedCall>();
@@ -198,10 +256,16 @@ export class Interaction {
     this.intent = options.intent;
     this.traceId = options.traceId;
     this.trigger = options.trigger ?? 'user';
+    this.accountId = nonEmpty(options.accountId) ?? nonEmpty(ctx.accountId);
+    this.onBehalfOf = nonEmpty(options.onBehalfOf) ?? nonEmpty(ctx.onBehalfOf);
+    this.triggerSource = nonEmpty(options.triggerSource);
+    this.taskName = nonEmpty(options.taskName);
+    this.parentInteractionId = nonEmpty(options.parentInteractionId);
     this.captureContent = options.captureContent ?? state.config.captureContent;
     this.#explicitAnalytics = options.analytics ?? ctx.analytics;
     this.#adapterAnalytics = options.adapterAnalytics;
     this.#context = options.context ?? ctx.context;
+    state.openInteractions.set(this.id, new WeakRef(this));
   }
 
   /** Alias of {@link Interaction.id}. */
@@ -269,6 +333,11 @@ export class Interaction {
     }
     this.#settled = true;
     this.integration ??= call.integration;
+    const fromSpan = isSpanIntegration(call.integration);
+    if (fromSpan && this.captureContent && !call.errorType)
+      this.#spanResponseText = call.outputText;
+    const endedAt = call.endedAt ?? Date.now();
+    const startedAt = Math.min(call.startedAt ?? endedAt, endedAt);
     let responseKey: string | undefined;
     if (call.responseId) {
       // Response IDs are unique per provider only.
@@ -280,6 +349,23 @@ export class Interaction {
         return false;
       }
       responseKey = key;
+    }
+    // The same call reported by an adapter and by a span, without a shared response id: the
+    // other source's overlapping call from the same provider (each matched once).
+    const twin = this.#calls.find(
+      (c) =>
+        c.fromSpan !== fromSpan &&
+        !c.matched &&
+        (c.provider ?? '') === (call.provider ?? '') &&
+        !(c.responseId && call.responseId) &&
+        // Inclusive: adapters stamp whole milliseconds, so a fast call can have a zero-length window.
+        c.startedAt <= endedAt &&
+        startedAt <= c.endedAt,
+    );
+    if (twin) {
+      twin.matched = true;
+      if (call.agentName && !twin.agentName) twin.agentName = call.agentName;
+      return false;
     }
     const inputTokens = count(call.inputTokens);
     const outputTokens = count(call.outputTokens);
@@ -315,6 +401,10 @@ export class Interaction {
       finishReason: call.finishReason,
       errorType: call.errorType,
       responseId: call.responseId,
+      fromSpan,
+      startedAt,
+      endedAt,
+      matched: false,
     };
     this.#calls.push(recorded);
     if (responseKey) this.#seen.set(responseKey, recorded);
@@ -355,9 +445,14 @@ export class Interaction {
     this.#outcome = { status, errorType, calls: this.#calls.length };
   }
 
-  /** Marks the first streamed token (for `time_to_first_token_ms`). Later calls are ignored. */
-  markFirstToken(): void {
-    this.#firstToken ??= performance.now();
+  /**
+   * Marks the first streamed token (for `time_to_first_token_ms`). The earliest mark wins.
+   * @param at When it arrived (epoch ms); defaults to now.
+   */
+  markFirstToken(at?: number): void {
+    const mark = at === undefined ? performance.now() : this.#started + (at - this.#startedAt);
+    if (mark < this.#started) return;
+    if (this.#firstToken === undefined || mark < this.#firstToken) this.#firstToken = mark;
   }
 
   /** Overrides `primary_model` / `primary_provider` (defaults to the last successful call). */
@@ -409,13 +504,18 @@ export class Interaction {
     if (this.ended) return undefined;
     for (const fn of this.#beforeEnd.splice(0)) safe(fn);
     this.ended = true;
+    if (state.openInteractions.get(this.id)?.deref() === this)
+      state.openInteractions.delete(this.id);
     this.#settled = true;
     // SDK-owned names are dropped from extra properties, so they cannot override computed
     // fields or bypass the content-capture and cost rules.
     const extras = Object.fromEntries(
       Object.entries(extraProperties ?? {}).filter(([key]) => !RESERVED_PROPERTIES.has(key)),
     );
-    const props = safe(() => ({ ...extras, ...this.#build(status, errorType, responseText) }));
+    const props = safe(() => ({
+      ...extras,
+      ...this.#build(status, errorType, responseText ?? this.#spanResponseText),
+    }));
     if (props) this.#send('ai_response_received', () => props);
     if (this.#pending.length) {
       debug(
@@ -454,6 +554,11 @@ export class Interaction {
       interaction_id: this.id,
     };
     if (this.feature) p.feature = this.feature;
+    if (this.accountId) p.account_id = this.accountId;
+    if (this.onBehalfOf) p.on_behalf_of = this.onBehalfOf;
+    if (this.triggerSource) p.trigger_source = this.triggerSource;
+    if (this.taskName) p.task_name = this.taskName;
+    if (this.parentInteractionId) p.parent_interaction_id = this.parentInteractionId;
     return p;
   }
 
@@ -681,9 +786,18 @@ export async function aiInteraction<T>(
   options: StartInteractionOptions,
   fn: (interaction: Interaction) => T | Promise<T>,
 ): Promise<T> {
-  const { userId, anonymousId, conversationId, feature, analytics, context } = options ?? {};
+  const {
+    userId,
+    anonymousId,
+    conversationId,
+    feature,
+    accountId,
+    onBehalfOf,
+    analytics,
+    context,
+  } = options ?? {};
   return aiContext(
-    { userId, anonymousId, conversationId, feature, analytics, context },
+    { userId, anonymousId, conversationId, feature, accountId, onBehalfOf, analytics, context },
     async () => {
       const interaction = startInteraction(options);
       try {

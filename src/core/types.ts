@@ -20,14 +20,24 @@ export interface TrackMessage {
  */
 export interface AnalyticsClient {
   track(message: TrackMessage): unknown;
+  /** Sends queued events now. `aiTask` calls it (and awaits it) when the task ends. */
+  flush?(): unknown;
 }
 
 /**
  * The adapter that produced an event, sent as `context.wrapperLibrary.integration`.
- * `manual` means no adapter recorded a model call (for example `trackAction`).
+ * `manual` means no adapter recorded a model call (for example `trackAction`); `tracing` and
+ * `tracing/vercel-ai-sdk` mean calls came from OpenTelemetry spans (`productEvents`).
  */
 export type Integration =
-  'openai' | 'anthropic' | 'vercel-ai-sdk' | 'langchain' | 'claude-agent-sdk' | 'manual';
+  | 'openai'
+  | 'anthropic'
+  | 'vercel-ai-sdk'
+  | 'langchain'
+  | 'claude-agent-sdk'
+  | 'manual'
+  | 'tracing'
+  | 'tracing/vercel-ai-sdk';
 
 /** Final status of an answer, sent as `response_status`. */
 export type ResponseStatus = 'success' | 'error' | 'timeout' | 'cancelled';

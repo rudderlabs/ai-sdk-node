@@ -8,6 +8,10 @@ export interface AiContextValues {
   anonymousId?: string | undefined;
   conversationId?: string | undefined;
   feature?: string | undefined;
+  /** Customer, workspace or tenant the work is for (`account_id`). */
+  accountId?: string | undefined;
+  /** The human who requested or owns the work (`on_behalf_of`); not the actor. */
+  onBehalfOf?: string | undefined;
   analytics?: AnalyticsClient | undefined;
   context?: MessageContext | undefined;
 }
@@ -30,6 +34,8 @@ interface State {
   prices: Map<string, Price>;
   /** Errors already recorded as a failed call, so a second observer of the same call skips them. */
   recordedErrors: WeakSet<object>;
+  /** Interactions not yet ended, by id, so finished spans can report into them. */
+  openInteractions: Map<string, WeakRef<Interaction>>;
 }
 
 // Shared through globalThis so an app that loads both the ESM and the CJS build
@@ -43,4 +49,5 @@ export const state: State = (holder[KEY] ??= {
   interactionStore: new AsyncLocalStorage<Interaction>(),
   prices: new Map<string, Price>(),
   recordedErrors: new WeakSet<object>(),
+  openInteractions: new Map<string, WeakRef<Interaction>>(),
 });

@@ -31,6 +31,10 @@ In the browser: `identify` (`demo_user_1`) and `page` from the JavaScript SDK. F
 - `ai_user_action` (`feedback_given`, `feedback_value: true|false`) when you click a thumb.
 - A provider failure (for example a 429) gives `ai_response_received` with `response_status: error` and `error_type: rate_limit`.
 
+## Tracing (optional)
+
+Set `RUDDERSTACK_TRACING=1` to also send the AI SDK's OpenTelemetry spans as `ai_otel_span` events. The server then loads `@rudderstack/ai/tracing/vercel-ai-sdk` and calls `registerVercelAISDKTracing()`, which uses the client and `captureContent` given to `configure()`; without the flag no OpenTelemetry code is loaded. Every span of an answer carries that answer's `interaction_id` and `conversation_id` and the same `userId` / `anonymousId`, and the answer's `ai_response_received.trace_id` is the spans' `trace_id`, so the two join in the warehouse. Pending spans are flushed on `SIGTERM`/`SIGINT`.
+
 ## Test without keys
 
-`npm run test:examples` from the repository root starts this server against the local mock LLM server and mock data plane, drives the HTTP API and checks every event against the spec. See [`../README.md`](../README.md).
+`npm run test:examples` from the repository root starts this server against the local mock LLM server and mock data plane, drives the HTTP API and checks every event against the spec, once more with `RUDDERSTACK_TRACING=1` to check the span events and the join. See [`../README.md`](../README.md).

@@ -15,14 +15,14 @@ export interface ExampleRun {
 }
 
 /**
- * Starts `node <entry>` in `cwd` with `env` added to the current environment.
+ * Starts `node <entry> ...args` in `cwd` with `env` added to the current environment.
  * Example entries are TypeScript run directly by Node's type stripping.
  */
 export function runExample(
   entry: string,
-  { cwd, env = {} }: { cwd: string; env?: Record<string, string> },
+  { cwd, env = {}, args = [] }: { cwd: string; env?: Record<string, string>; args?: string[] },
 ): ExampleRun {
-  const child = spawn(process.execPath, [entry], {
+  const child = spawn(process.execPath, [entry, ...args], {
     cwd,
     env: { ...process.env, ...env },
     stdio: ['ignore', 'pipe', 'pipe'],

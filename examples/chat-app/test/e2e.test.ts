@@ -1,6 +1,7 @@
 import { fileURLToPath } from 'node:url';
 import {
   assertEventsConform,
+  assertSpanEventsConform,
   mockEnv,
   runExample,
   startMockDataPlane,
@@ -112,6 +113,51 @@ it('serves the page and config, streams an answer and records feedback, all stit
     integration: 'vercel-ai-sdk',
     specVersion: '0.2.0',
   });
+});
+
+it('with RUDDERSTACK_TRACING=1 also sends spans joined to the AI events', async () => {
+  dataPlane.events.length = 0;
+  const run = start({ RUDDERSTACK_TRACING: '1' });
+  let interactionId: string;
+  try {
+    const [, port] = await run.waitForOutput(/listening on http:\/\/localhost:(\d+)/);
+    const chat = await post(`http://127.0.0.1:${port}`, '/api/chat', {
+      message: 'Where is my order 1234?',
+    });
+    expect(await chat.text()).toContain('shipped');
+    interactionId = chat.headers.get('x-interaction-id')!;
+  } finally {
+    expect(await run.stop(), run.output()).toBe(0);
+  }
+  const events = await dataPlane.waitFor(
+    (e) =>
+      e.some((x) => x.event === 'ai_response_received') &&
+      e.some((x) => String(x.properties?.span_name).startsWith('invoke_agent')),
+  );
+  const spans = events.filter((e) => e.event === 'ai_otel_span');
+  const aiEvents = events.filter((e) => e.event !== 'ai_otel_span');
+  assertEventsConform(aiEvents, packageJson.version);
+  assertSpanEventsConform(spans);
+  expect(spans.map((e) => e.properties!.span_name)).toEqual(
+    expect.arrayContaining(['invoke_agent claude-haiku-4-5', 'execute_tool lookup_order']),
+  );
+  const response = aiEvents.find((e) => e.event === 'ai_response_received')!.properties!;
+  expect(response.interaction_id).toBe(interactionId);
+  expect(response.trace_id).toMatch(/^[0-9a-f]{32}$/);
+  for (const span of spans) {
+    expect(span).toMatchObject({
+      userId: 'demo_user_1',
+      anonymousId: ANONYMOUS_ID,
+      context: {
+        wrapperLibrary: { name: '@rudderstack/ai', integration: 'tracing/vercel-ai-sdk' },
+      },
+      properties: {
+        trace_id: response.trace_id,
+        interaction_id: interactionId,
+        conversation_id: response.conversation_id,
+      },
+    });
+  }
 });
 
 it('shows a failing model call (429) in the chat and records it as an error answer', async () => {

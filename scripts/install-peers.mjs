@@ -15,8 +15,9 @@ const { peerDependencies } = JSON.parse(
 );
 const specs = Object.entries(peerDependencies).map(([name, range]) => {
   if (mode === 'latest') return `${name}@${range}`;
-  const lowest = /^>=\s*(\S+)/.exec(range)?.[1];
-  if (!lowest) throw new Error(`${name}: range "${range}" must start with ">=<version>"`);
+  const lowest = /^(?:>=|\^)\s*(\S+)/.exec(range)?.[1];
+  if (!lowest)
+    throw new Error(`${name}: range "${range}" must start with ">=<version>" or "^<version>"`);
   return `${name}@${lowest}`;
 });
 

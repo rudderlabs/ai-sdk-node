@@ -2,7 +2,7 @@
   "name": "@internal/testkit",
   "version": "0.0.0",
   "private": true,
-  "description": "Mock LLM server, mock RudderStack data plane and spec validator shared by unit tests and example e2e tests",
+  "description": "Mock LLM server, mock RudderStack data plane, spec and OTLP validators and an OpenTelemetry Collector client shared by unit tests and example e2e tests",
   "type": "module",
   "exports": {
     ".": "./src/index.ts"
