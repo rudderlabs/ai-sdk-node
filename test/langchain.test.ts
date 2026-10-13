@@ -388,14 +388,14 @@ describe('RudderStackCallbackHandler', () => {
   it('reports a run LangChain rejects as aborted as cancelled', async () => {
     const analytics = setup();
     const handler = new RudderStackCallbackHandler();
-    await aiInteraction({ userId: 'u' }, async () => {
-      handler.handleChatModelStart({ lc: 1, type: 'not_implemented', id: [] }, [[]], 'run_abort');
-      handler.handleLLMError(new Error('Aborted'), 'run_abort');
-    });
-    expect(analytics.response()).toMatchObject({
-      response_status: 'cancelled',
-      error_type: 'cancelled',
-    });
+    for (const message of ['Aborted', 'AbortError']) {
+      await aiInteraction({ userId: 'u' }, async () => {
+        handler.handleChatModelStart({ lc: 1, type: 'not_implemented', id: [] }, [[]], message);
+        handler.handleLLMError(new Error(message), message);
+      });
+    }
+    for (const e of analytics.named('ai_response_received'))
+      expect(e.properties).toMatchObject({ response_status: 'cancelled', error_type: 'cancelled' });
   });
 
   it('warns once when the handler only sits on the model constructor', async () => {

@@ -476,8 +476,10 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       const entry = this.#runs.get(runId);
       if (!entry) return;
       entry.open = undefined;
-      // LangChain rejects a run aborted through its signal with a plain Error("Aborted").
-      const errorType = err?.message === 'Aborted' ? 'cancelled' : errorTypeForError(err);
+      // LangChain rejects a run aborted through its signal with a plain Error("Aborted") or,
+      // depending on where the abort lands, Error("AbortError").
+      const aborted = err?.message === 'Aborted' || err?.message === 'AbortError';
+      const errorType = aborted ? 'cancelled' : errorTypeForError(err);
       // A provider wrapper underneath may have recorded this failed call already; LangChain
       // can rethrow it wrapped (ContextOverflowError keeps it as `cause`).
       const sources = [err, (err as { cause?: unknown }).cause, (err as { error?: unknown }).error];
