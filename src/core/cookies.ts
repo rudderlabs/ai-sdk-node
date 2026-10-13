@@ -90,6 +90,38 @@ export function decodeCookieValue(raw: string): unknown {
 
 const isSessionId = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) > 0;
 
+interface SessionCookie {
+  id?: unknown;
+  expiresAt?: unknown;
+  cutOff?: { enabled?: unknown; expiresAt?: unknown } | null;
+}
+
+/** An `rl_session` the browser SDK has already ended: past its expiry or its enabled cut-off. */
+function ended(session: SessionCookie): boolean {
+  const now = Date.now();
+  const past = (t: unknown) => typeof t === 'number' && t < now;
+  return (
+    past(session.expiresAt) || (session.cutOff?.enabled === true && past(session.cutOff.expiresAt))
+  );
+}
+
+/** The RudderStack JavaScript SDK cookies; the only ones kept from a request. */
+const RUDDERSTACK_COOKIES = ['rl_anonymous_id', 'rl_user_id', 'rl_session'] as const;
+
+/** Only the RudderStack cookies of a `Cookie` header or map (the app's own cookies are never kept). */
+export function rudderstackCookies(
+  input: CookieInput | null | undefined,
+): Record<string, string> | undefined {
+  if (!input) return undefined;
+  const raw = typeof input === 'string' ? parseCookieHeader(input) : input;
+  const out: Record<string, string> = {};
+  for (const name of RUDDERSTACK_COOKIES) {
+    const value = raw[name];
+    if (typeof value === 'string') out[name] = value;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
 /** Reads `rl_anonymous_id`, `rl_user_id` and the `rl_session` id. Unreadable cookies are skipped. */
 export function identityFromCookies(input: CookieInput | null | undefined): CookieIdentity {
   const identity: CookieIdentity = {};
@@ -106,10 +138,9 @@ export function identityFromCookies(input: CookieInput | null | undefined): Cook
   if (typeof anonymousId === 'string' && anonymousId !== '') identity.anonymousId = anonymousId;
   const userId = read('rl_user_id');
   if (typeof userId === 'string' && userId !== '') identity.userId = userId;
-  const session = read('rl_session');
-  const sessionId = (session as { id?: unknown } | null | undefined)?.id;
-  if (session && typeof session === 'object' && isSessionId(sessionId))
-    identity.sessionId = sessionId;
+  const session = read('rl_session') as SessionCookie | null | undefined;
+  if (session && typeof session === 'object' && isSessionId(session.id) && !ended(session))
+    identity.sessionId = session.id;
   return identity;
 }
 
@@ -122,7 +153,11 @@ export interface IdentityInputs {
   identityFromCookies?: boolean | undefined;
 }
 
-/** Explicit options > explicit `aiContext` values > cookies (the options' own, else the context's). */
+/**
+ * Explicit options > explicit `aiContext` values > cookies (the options' own, else the context's).
+ * Empty strings are absent. The cookie `userId` is only a fallback for a visitor nobody identified:
+ * an explicit anonymous visitor never takes a (possibly stale) cookie `userId`.
+ */
 export function resolveIdentity(
   options: IdentityInputs,
   ctx: AiContextValues = {},
@@ -133,9 +168,12 @@ export function resolveIdentity(
   let cookie: CookieIdentity = {};
   if (source && enabled) cookie = safe(() => identityFromCookies(source)) ?? {};
   else if (source) debug('identityFromCookies is off; cookies ignored');
+  const id = (v: unknown) => (typeof v === 'string' && v !== '' ? v : undefined);
+  const userId = id(options.userId) ?? id(ctx.userId);
+  const anonymousId = id(options.anonymousId) ?? id(ctx.anonymousId);
   return {
-    userId: options.userId ?? ctx.userId ?? cookie.userId,
-    anonymousId: options.anonymousId ?? ctx.anonymousId ?? cookie.anonymousId,
+    userId: userId ?? (anonymousId ? undefined : cookie.userId),
+    anonymousId: anonymousId ?? cookie.anonymousId,
     sessionId: cookie.sessionId,
   };
 }

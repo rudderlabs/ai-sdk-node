@@ -52,7 +52,7 @@ export function trackAction(options: TrackActionOptions): void {
   safe(() => {
     const { actionType, interactionId, actionDetails } = options ?? ({} as TrackActionOptions);
     const ctx = state.contextStore.getStore() ?? {};
-    const conversationId = options?.conversationId ?? ctx.conversationId;
+    const conversationId = nonEmpty(options?.conversationId) ?? nonEmpty(ctx.conversationId);
     if (!interactionId || !conversationId) {
       warn('ai_user_action dropped: interactionId and conversationId are required');
       return;
@@ -70,8 +70,7 @@ export function trackAction(options: TrackActionOptions): void {
     if (onBehalfOf) p.on_behalf_of = onBehalfOf;
     if (actionDetails) {
       const details = { ...actionDetails };
-      // free text is content: opt-in only
-      // the active interaction's capture setting wins over the global one
+      // feedback_text is content: sent only when capture is on (the interaction's setting wins).
       const capture =
         state.interactionStore.getStore()?.captureContent ?? state.config.captureContent;
       if (!capture) delete details.feedback_text;
@@ -87,9 +86,9 @@ export function trackAction(options: TrackActionOptions): void {
         if (text === undefined) invalid.add('feedback_text');
         else details.feedback_text = text;
       }
-      p.action_details = Object.fromEntries(
-        Object.entries(details).filter(([k]) => !invalid.has(k)),
-      );
+      const kept = Object.entries(details).filter(([k]) => !invalid.has(k));
+      // Absent rather than empty, like every other optional property.
+      if (kept.length) p.action_details = Object.fromEntries(kept);
     }
     // Cookies come only from the enclosing context (middleware or interaction).
     const identity = resolveIdentity(

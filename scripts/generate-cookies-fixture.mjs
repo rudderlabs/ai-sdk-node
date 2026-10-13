@@ -15,9 +15,10 @@ const { version } = JSON.parse(
 
 const ANONYMOUS_ID = '9f7e1c2a-4b3d-4e5f-8a6b-7c8d9e0f1a2b';
 const USER_ID = 'usér_42 ✓';
+// Far-future expiry, so the sessions stay live; EXPIRED_SESSION is in the past.
 const SESSION = {
   id: 1760342400123,
-  expiresAt: 1760344200123,
+  expiresAt: 4102444800000,
   timeout: 1800000,
   autoTrack: true,
   sessionStart: true,
@@ -25,10 +26,23 @@ const SESSION = {
 const MANUAL_SESSION = { id: 1760342499999, manualTrack: true };
 const CUTOFF_SESSION = {
   id: 1760342455555,
-  expiresAt: 1760344255555,
+  expiresAt: 4102444855555,
   timeout: 1800000,
   autoTrack: true,
-  cutOff: { enabled: true, duration: 43200000, expiresAt: 1760385655555 },
+  cutOff: { enabled: true, duration: 43200000, expiresAt: 4102488055555 },
+};
+const EXPIRED_SESSION = {
+  id: 1760342411111,
+  expiresAt: 1760344211111,
+  timeout: 1800000,
+  autoTrack: true,
+};
+const CUT_OFF_PASSED_SESSION = {
+  id: 1760342422222,
+  expiresAt: 4102444822222,
+  timeout: 1800000,
+  autoTrack: true,
+  cutOff: { enabled: true, duration: 43200000, expiresAt: 1760385622222 },
 };
 
 const enc = (v) => getEncryptedValue(v);
@@ -153,6 +167,24 @@ const identities = [
     ]),
   },
   {
+    name: 'session_expired',
+    description: 'A session whose expiresAt is in the past has ended: no sessionId.',
+    cookies: header([
+      ['rl_anonymous_id', browser(ANONYMOUS_ID)],
+      ['rl_session', browser(EXPIRED_SESSION)],
+    ]),
+  },
+  {
+    name: 'session_cut_off_passed',
+    description: 'A session past its enabled cut-off (cutOff.expiresAt) has ended: no sessionId.',
+    cookies: header([['rl_session', browser(CUT_OFF_PASSED_SESSION)]]),
+  },
+  {
+    name: 'session_manual_no_expiry',
+    description: 'A manual session has no expiresAt and stays valid.',
+    cookies: header([['rl_session', browser(MANUAL_SESSION)]]),
+  },
+  {
     name: 'session_without_id',
     description: 'A session object without an id gives no sessionId.',
     cookies: header([['rl_session', browser({ autoTrack: true, timeout: 1800000 })]]),
@@ -231,7 +263,19 @@ function identity(cookies) {
   const userId = read('rl_user_id');
   if (typeof userId === 'string' && userId) out.user_id = userId;
   const session = read('rl_session');
-  if (session && typeof session === 'object' && Number.isSafeInteger(session.id) && session.id > 0)
+  const now = Date.now();
+  const ended =
+    (typeof session?.expiresAt === 'number' && session.expiresAt < now) ||
+    (session?.cutOff?.enabled === true &&
+      typeof session.cutOff.expiresAt === 'number' &&
+      session.cutOff.expiresAt < now);
+  if (
+    session &&
+    typeof session === 'object' &&
+    Number.isSafeInteger(session.id) &&
+    session.id > 0 &&
+    !ended
+  )
     out.session_id = session.id;
   return out;
 }
@@ -239,7 +283,7 @@ function identity(cookies) {
 const fixture = {
   fixture_version: 1,
   description:
-    'RudderStack JavaScript SDK (v3) cookies: each `raw` value (as in a Cookie header) URL-decodes, then decrypts ("RS_ENC_v3_" + base64 of UTF-8 JSON, or plain JSON without the prefix) to `decoded`; null means unreadable. Each `cookies` input (a Cookie header or a name-to-value map) yields `expected`: anonymous_id from rl_anonymous_id, user_id from rl_user_id, session_id from rl_session.id. Legacy v1.1 "RudderEncrypt:" (AES) values are not supported.',
+    'RudderStack JavaScript SDK (v3) cookies: each `raw` value (as in a Cookie header) URL-decodes, then decrypts ("RS_ENC_v3_" + base64 of UTF-8 JSON, or plain JSON without the prefix) to `decoded`; null means unreadable. Each `cookies` input (a Cookie header or a name-to-value map) yields `expected`: anonymous_id from rl_anonymous_id, user_id from rl_user_id, session_id from rl_session.id unless the session has ended (a numeric expiresAt in the past, or an enabled cutOff whose numeric expiresAt is in the past). Legacy v1.1 "RudderEncrypt:" (AES) values are not supported.',
   generated_with: `@rudderstack/analytics-js-cookies@${version} getEncryptedValue / getDecryptedValue (scripts/generate-cookies-fixture.mjs)`,
   values,
   identities: identities.map((c) => ({ ...c, expected: identity(c.cookies) })),

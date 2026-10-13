@@ -119,7 +119,7 @@ describe('declared tool events', () => {
     expect(JSON.stringify(analytics.one('memory_captured'))).not.toMatch(/"x"|"y"|note|saved/);
   });
 
-  it('sends the event without custom properties when properties() or when() throws', async () => {
+  it('sends the event without custom properties when properties() throws, and none when when() throws', async () => {
     const analytics = setup({
       eventRules: {
         tools: {
@@ -146,8 +146,7 @@ describe('declared tool events', () => {
       ]);
     });
     expect(analytics.one('a_done').properties.tool_status).toBe('success');
-    expect(analytics.one('b_done').properties).not.toHaveProperty('extra');
-    expect(analytics.one('b_done').properties.tool_status).toBe('error');
+    expect(analytics.named('b_done')).toEqual([]);
   });
 
   it('rejects reserved and invalid rules at configure time, changing nothing', () => {

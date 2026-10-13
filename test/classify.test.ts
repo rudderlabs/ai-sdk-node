@@ -4,6 +4,7 @@ import { BasicTracerProvider } from '@opentelemetry/sdk-trace-base';
 import OpenAI from 'openai';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  aiContext,
   aiInteraction,
   aiTask,
   configure,
@@ -15,7 +16,9 @@ import { wrapAnthropic } from '../src/anthropic/index.ts';
 import { buildTurn, clip, summaryOf, TURN_CHAR_CAP } from '../src/core/classify.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
 import { createSpanProcessor } from '../src/tracing/setup.ts';
-import { setup } from './helpers.ts';
+import { captureWarnings, setup } from './helpers.ts';
+
+const anthropicLike = () => ({ messages: { create: () => ({}) } });
 
 let llm: MockLlmServer;
 beforeAll(async () => {
@@ -37,11 +40,13 @@ describe('ai_interaction_classified with classify()', () => {
   it('labels an answered interaction after ai_response_received, never blocking it', async () => {
     const turns: ClassifyTurn[] = [];
     const analytics = setup({
-      classifier: { intents },
-      classify: async (turn) => {
-        turns.push(turn);
-        await new Promise((r) => setTimeout(r, 20));
-        return { intent: 'refund_request', outcome: 'resolved' };
+      classifier: {
+        intents,
+        classify: async (turn) => {
+          turns.push(turn);
+          await new Promise((r) => setTimeout(r, 20));
+          return { intent: 'refund_request', outcome: 'resolved' };
+        },
       },
     });
     await ask();
@@ -74,8 +79,11 @@ describe('ai_interaction_classified with classify()', () => {
 
   it('maps off-list values to other and unclear', async () => {
     const analytics = setup({
-      classifier: { intents, outcomes: ['resolved', 'escalated'] },
-      classify: () => ({ intent: 'jane@example.com', outcome: 'happy' }),
+      classifier: {
+        intents,
+        outcomes: ['resolved', 'escalated'],
+        classify: () => ({ intent: 'jane@example.com', outcome: 'happy' }),
+      },
     });
     await ask();
     await flush();
@@ -93,7 +101,7 @@ describe('ai_interaction_classified with classify()', () => {
       () => new Promise<never>(() => {}),
       () => 'resolved' as never,
     ]) {
-      const analytics = setup({ classifier: { intents, timeoutMs: 50 }, classify });
+      const analytics = setup({ classifier: { intents, timeoutMs: 50, classify } });
       await ask();
       await flush();
       expect(analytics.named('ai_interaction_classified')).toHaveLength(0);
@@ -102,7 +110,9 @@ describe('ai_interaction_classified with classify()', () => {
 
   it('skips failed and cancelled answers', async () => {
     let calls = 0;
-    setup({ classify: () => ({ intent: 'x', outcome: 'resolved', ...{ n: calls++ } }) });
+    setup({
+      classifier: { classify: () => ({ intent: 'x', outcome: 'resolved', ...{ n: calls++ } }) },
+    });
     await aiInteraction({ userId: 'u1' }, (i) =>
       i.end({ status: 'error', errorType: 'api_error' }),
     );
@@ -113,7 +123,9 @@ describe('ai_interaction_classified with classify()', () => {
 
   it('is off inside aiTask unless the task opts in, and the task flush waits for it', async () => {
     let flushed = 0;
-    const analytics = setup({ classify: () => ({ intent: 'triage', outcome: 'resolved' }) });
+    const analytics = setup({
+      classifier: { classify: () => ({ intent: 'triage', outcome: 'resolved' }) },
+    });
     const client = Object.assign(analytics, {
       flush: () => {
         flushed = analytics.named('ai_interaction_classified').length;
@@ -132,7 +144,9 @@ describe('ai_interaction_classified with classify()', () => {
   });
 
   it('lets an interaction opt out', async () => {
-    const analytics = setup({ classify: () => ({ intent: 'x', outcome: 'resolved' }) });
+    const analytics = setup({
+      classifier: { classify: () => ({ intent: 'x', outcome: 'resolved' }) },
+    });
     await aiInteraction({ userId: 'u1', promptText: 'hi', classify: false }, () => {});
     await flush();
     expect(analytics.named('ai_interaction_classified')).toHaveLength(0);
@@ -140,11 +154,13 @@ describe('ai_interaction_classified with classify()', () => {
 
   it('masks intent_summary, caps it and withholds it when it still holds sensitive data', async () => {
     const analytics = setup({
-      classify: () => ({
-        intent: 'refund_request',
-        outcome: 'resolved',
-        intentSummary: 'User jane@example.com asked where their refund is. Then more.',
-      }),
+      classifier: {
+        classify: () => ({
+          intent: 'refund_request',
+          outcome: 'resolved',
+          intentSummary: 'User jane@example.com asked where their refund is. Then more.',
+        }),
+      },
     });
     await ask();
     await flush();
@@ -155,40 +171,90 @@ describe('ai_interaction_classified with classify()', () => {
       Array.from({ length: 25 }, (_, i) => `w${i}`).join(' '),
     );
     expect(summaryOf('x'.repeat(400))).toHaveLength(280);
+    // Code points, never a lone surrogate.
+    expect(summaryOf('😀'.repeat(300))).toBe('😀'.repeat(280));
+    // Masked before the cut, so a longer token cannot push it over 280.
+    expect(summaryOf(`${'x'.repeat(273)} a@b.co`)?.length).toBeLessThanOrEqual(280);
     configure({ redact: false });
     expect(summaryOf('Mail jane@example.com.')).toBeUndefined();
     configure({ redact: () => 'call +1 415 555 0123' });
     expect(summaryOf('Anything.')).toBeUndefined();
   });
 
-  it('caps concurrency and drops work beyond a small queue', async () => {
+  it('runs 16 at a time and queues the rest, up to 1000', async () => {
     let running = 0;
     let peak = 0;
     let calls = 0;
     const analytics = setup({
-      classify: async () => {
-        calls++;
-        running++;
-        peak = Math.max(peak, running);
-        await new Promise((r) => setTimeout(r, 30));
-        running--;
-        return { intent: 'x', outcome: 'resolved' };
+      classifier: {
+        classify: async () => {
+          calls++;
+          running++;
+          peak = Math.max(peak, running);
+          await new Promise((r) => setTimeout(r, 5));
+          running--;
+          return { intent: 'x', outcome: 'resolved' };
+        },
       },
     });
-    await Promise.all(Array.from({ length: 30 }, () => ask()));
-    await flush({ timeoutMs: 5000 });
-    expect(peak).toBe(4);
-    expect(calls).toBe(20);
-    expect(analytics.named('ai_interaction_classified')).toHaveLength(20);
+    await Promise.all(Array.from({ length: 200 }, () => ask()));
+    expect(await flush({ timeoutMs: 10_000 })).toBe(true);
+    expect(peak).toBe(16);
+    expect(calls).toBe(200);
+    expect(analytics.named('ai_interaction_classified')).toHaveLength(200);
+  });
+
+  it('drops work beyond the queue with a rate-limited warning', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((r) => {
+      release = r;
+    });
+    const analytics = setup({
+      classifier: {
+        classify: async () => {
+          await gate;
+          return { intent: 'x', outcome: 'resolved' };
+        },
+      },
+    });
+    const warnings = await captureWarnings(() =>
+      Promise.all(Array.from({ length: 1020 }, () => ask())),
+    );
+    release();
+    await flush({ timeoutMs: 10_000 });
+    expect(analytics.named('ai_interaction_classified')).toHaveLength(1016);
+    expect(warnings.filter((w) => w.includes('queue full'))).toHaveLength(1);
+  });
+
+  it('warns once on the first failure', async () => {
+    setup({
+      classifier: {
+        classify: () => {
+          throw new Error('bad model');
+        },
+      },
+    });
+    const warnings = await captureWarnings(async () => {
+      await ask();
+      await ask();
+      await flush();
+    });
+    expect(warnings.filter((w) => w.includes('bad model')).length).toBeLessThanOrEqual(1);
+  });
+
+  it('flush() resolves false when a classification is still running at the timeout', async () => {
+    setup({ classifier: { classify: () => new Promise<never>(() => {}), timeoutMs: 200 } });
+    await ask();
+    expect(await flush({ timeoutMs: 20 })).toBe(false);
+    expect(await flush()).toBe(true);
   });
 
   it('keeps spans started by the classifier out of tracing', async () => {
-    const spans: string[] = [];
     const analytics = setup();
     const provider = new BasicTracerProvider({
       spanProcessors: [
         createSpanProcessor({
-          analytics: { track: (m) => spans.push(String(m.properties?.span_name)) },
+          analytics,
           processor: 'simple',
           productEvents: true,
         }),
@@ -200,26 +266,75 @@ describe('ai_interaction_classified with classify()', () => {
         s.end(),
       );
     configure({
-      classify: () => {
-        chatSpan('classifier-call');
-        return { intent: 'x', outcome: 'resolved' };
+      classifier: {
+        classify: () => {
+          chatSpan('classifier-call');
+          return { intent: 'x', outcome: 'resolved' };
+        },
       },
     });
     await ask(() => chatSpan('app-call'));
     await flush();
     await provider.shutdown();
-    expect(spans).toEqual(['app-call']);
+    expect(analytics.named('ai_otel_span').map((e) => e.properties.span_name)).toEqual([
+      'app-call',
+    ]);
     expect(analytics.response().llm_call_count).toBe(1);
   });
 
-  it('rejects a classifier that can never classify', () => {
-    setup();
-    expect(() => configure({ classifier: { model: 'm', intents } })).toThrow(/client/);
-    expect(() => configure({ classifier: { client: {}, intents } })).toThrow(/model/);
-    expect(() => configure({ classifier: { client: {}, model: 'm' } })).toThrow(/intents/);
-    expect(() => configure({ classifier: { client: {}, model: 'm', intents: [] } })).toThrow(
-      /intents/,
+  it('turns a classifier that can never classify off, with a warning instead of a throw', async () => {
+    const client = { chat: { completions: { create: () => ({}) } } };
+    const fn = () => ({ intent: 'x', outcome: 'resolved' });
+    const invalid: unknown[] = [
+      { model: 'm', intents },
+      { client: {}, model: 'm', intents },
+      { client: anthropicLike(), intents },
+      { client, model: 'm' },
+      { client, model: 'm', intents: [] },
+      { client, model: 'm', intents, timeoutMs: 0 },
+      { client, model: 'm', intents, timeout_ms: 10 },
+      { classify: 'nope' },
+      { classify: fn, client, model: 'm' },
+      { classify: fn, intentSummary: true },
+    ];
+    for (const classifier of invalid) {
+      const analytics = setup({ classifier: { classify: fn } });
+      const warnings = await captureWarnings(() =>
+        configure({ classifier: classifier as never, captureContent: true }),
+      );
+      expect(warnings, JSON.stringify(classifier)).toHaveLength(1);
+      await ask();
+      await flush();
+      expect(analytics.named('ai_interaction_classified'), JSON.stringify(classifier)).toEqual([]);
+    }
+  });
+
+  it('classifier null turns classification off', async () => {
+    const analytics = setup({
+      classifier: { classify: () => ({ intent: 'x', outcome: 'resolved' }) },
+    });
+    configure({ classifier: null });
+    await ask();
+    await flush();
+    expect(analytics.named('ai_interaction_classified')).toEqual([]);
+  });
+
+  it('never classifies a call made outside an interaction, even with an identity in context', async () => {
+    const analytics = setup({
+      classifier: { classify: () => ({ intent: 'x', outcome: 'resolved' }) },
+    });
+    const openai = wrapOpenAI(
+      new OpenAI({ apiKey: 'sk-test', baseURL: llm.openaiBaseUrl, maxRetries: 0 }),
     );
+    await aiContext({ userId: 'u1' }, () =>
+      openai.chat.completions.create({
+        model: 'gpt-mock',
+        messages: [{ role: 'user', content: 'hi' }],
+      }),
+    );
+    await flush();
+    expect(analytics.names()).toEqual(['ai_response_received']);
+    expect(analytics.response().trigger).toBe('user');
   });
 });
 
@@ -227,6 +342,7 @@ describe('turn input', () => {
   const config = {
     client: undefined,
     model: undefined,
+    classify: undefined,
     intents,
     outcomes: ['resolved'],
     intentSummary: false,

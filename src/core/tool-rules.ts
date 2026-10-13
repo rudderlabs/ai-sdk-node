@@ -52,6 +52,20 @@ export function toolRules(rules: EventRules | null | undefined): Map<string, Too
   return out;
 }
 
+/**
+ * An Anthropic `tool_result` content as rules see it: a string or a single text block is parsed
+ * like an OpenAI tool output (JSON text becomes its value); other content (several blocks,
+ * images) stays as sent.
+ */
+export function toolResultValue(content: unknown): unknown {
+  if (typeof content === 'string') return parseToolValue(content);
+  if (Array.isArray(content) && content.length === 1) {
+    const block = content[0] as { type?: unknown; text?: unknown } | null;
+    if (block?.type === 'text' && typeof block.text === 'string') return parseToolValue(block.text);
+  }
+  return content;
+}
+
 /** A JSON-encoded tool argument or result, parsed; anything else as is. */
 export function parseToolValue(value: unknown): unknown {
   if (typeof value !== 'string') return value;

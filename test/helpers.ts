@@ -81,7 +81,6 @@ export function setup({
     redact: true,
     eventRules: null,
     classifier: null,
-    classify: null,
     ...options,
   });
   checked.push(analytics);

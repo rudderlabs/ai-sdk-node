@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { ClassifierConfig, ClassifierOptions, ClassifyFn } from './classify.js';
+import type { ClassifierConfig } from './classify.js';
 import type { CookieInput, RequestLike } from './cookies.js';
 import type { Interaction } from './interaction.js';
 import type { RedactFn } from './redact.js';
@@ -37,6 +37,7 @@ export interface Price {
   output: number;
   cachedInput?: number;
   cacheWrite?: number;
+  cacheWrite1h?: number;
 }
 
 interface State {
@@ -52,10 +53,6 @@ interface State {
     toolRules: Map<string, ToolEventRule>;
     /** Intent classification; `null` when off. */
     classifier: ClassifierConfig | null;
-    /** The customer's own classifier, used instead of the model client. */
-    classify: ClassifyFn | null;
-    /** The `classifier` options as passed, so `classify` can change on its own. */
-    classifierOptions: ClassifierOptions | null;
   };
   contextStore: AsyncLocalStorage<AiContextValues>;
   interactionStore: AsyncLocalStorage<Interaction>;
@@ -66,6 +63,11 @@ interface State {
   openInteractions: Map<string, WeakRef<Interaction>>;
   /** Set while the SDK makes its own model calls (the classifier): nothing inside is tracked. */
   untracked: AsyncLocalStorage<boolean>;
+  /** Every RudderStack client the SDK sent through or was given, for `flush()`. */
+  clients: Set<WeakRef<object>>;
+  clientSeen: WeakSet<object>;
+  /** Provider streams the wrappers track, to the callbacks that run when each one finishes. */
+  trackedStreams: WeakMap<object, Array<() => void>>;
 }
 
 // Shared through globalThis so an app that loads both the ESM and the CJS build
@@ -73,7 +75,7 @@ interface State {
 const KEY = Symbol.for('@rudderstack/ai.state');
 const holder = globalThis as typeof globalThis & { [KEY]?: State };
 
-export const state: State = (holder[KEY] ??= {
+const fresh = (): State => ({
   config: {
     analytics: null,
     captureContent: false,
@@ -83,8 +85,6 @@ export const state: State = (holder[KEY] ??= {
     redact: true,
     toolRules: new Map(),
     classifier: null,
-    classify: null,
-    classifierOptions: null,
   },
   contextStore: new AsyncLocalStorage<AiContextValues>(),
   interactionStore: new AsyncLocalStorage<Interaction>(),
@@ -92,4 +92,28 @@ export const state: State = (holder[KEY] ??= {
   recordedErrors: new WeakSet<object>(),
   openInteractions: new Map<string, WeakRef<Interaction>>(),
   untracked: new AsyncLocalStorage<boolean>(),
+  clients: new Set<WeakRef<object>>(),
+  clientSeen: new WeakSet<object>(),
+  trackedStreams: new WeakMap<object, Array<() => void>>(),
 });
+
+/**
+ * The shared state, with any field an older copy of this package (another version loaded in the
+ * same process) did not create filled in, so neither copy breaks.
+ */
+function shared(): State {
+  const existing = holder[KEY] as
+    (Partial<State> & { config?: Partial<State['config']> }) | undefined;
+  if (!existing) return (holder[KEY] = fresh());
+  const defaults = fresh();
+  for (const [key, value] of Object.entries(defaults) as Array<[keyof State, unknown]>) {
+    if (key !== 'config') (existing as Record<string, unknown>)[key] ??= value;
+  }
+  existing.config ??= defaults.config;
+  for (const [key, value] of Object.entries(defaults.config)) {
+    (existing.config as Record<string, unknown>)[key] ??= value;
+  }
+  return existing as State;
+}
+
+export const state: State = shared();

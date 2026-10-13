@@ -1,4 +1,5 @@
-import { classifierConfig, type ClassifierOptions, type ClassifyFn } from './classify.js';
+import { classifierConfig, type ClassifierOptions } from './classify.js';
+import { rearmWarning } from './debug.js';
 import { registerPrices, type ModelPrice } from './pricing.js';
 import type { RedactFn } from './redact.js';
 import { toolRules, type EventRules } from './tool-rules.js';
@@ -49,13 +50,12 @@ export interface ConfigureOptions {
    */
   eventRules?: EventRules | null;
   /**
-   * Intent classification (opt-in): after each answer, your own Anthropic or OpenAI client labels
-   * the interaction with one of your `intents` and an outcome, sent as `ai_interaction_classified`.
-   * Nothing waits for it. `null` turns it off.
+   * Intent classification (opt-in): after each answer of an interaction you open, your own
+   * Anthropic or OpenAI client (`{ client, model, intents }`) or your own function
+   * (`{ classify }`) labels it with an intent and an outcome, sent as `ai_interaction_classified`.
+   * Nothing waits for it. Invalid options log a warning and leave it off; `null` turns it off.
    */
   classifier?: ClassifierOptions | null;
-  /** Your own classifier instead of a model client: `(turn) => ({ intent, outcome, intentSummary? })`. */
-  classify?: ClassifyFn | null;
 }
 
 /**
@@ -70,16 +70,21 @@ export interface ConfigureOptions {
  * ```
  */
 export function configure(options: ConfigureOptions = {}): void {
-  // Validated first, so an invalid rule changes nothing.
+  // Validated first, so an invalid rule or redact value changes nothing.
   const rules = 'eventRules' in options ? toolRules(options.eventRules) : undefined;
-  const classifying = 'classifier' in options || 'classify' in options;
-  const classifier = classifying
-    ? classifierConfig(
-        'classifier' in options ? options.classifier : (state.config.classifierOptions ?? null),
-        'classify' in options ? options.classify : state.config.classify,
-      )
-    : undefined;
-  if ('analytics' in options) state.config.analytics = options.analytics ?? null;
+  const { redact } = options;
+  if (
+    redact !== undefined &&
+    redact !== null &&
+    typeof redact !== 'boolean' &&
+    typeof redact !== 'function'
+  )
+    throw new TypeError('redact must be a boolean or a function');
+  if ('analytics' in options) {
+    state.config.analytics = options.analytics ?? null;
+    rearmWarning('no-client');
+    rearmWarning('track-failed');
+  }
   if ('captureContent' in options) state.config.captureContent = Boolean(options.captureContent);
   if ('emitLlmCalls' in options) state.config.emitLlmCalls = Boolean(options.emitLlmCalls);
   if ('toolBreakdown' in options) state.config.toolBreakdown = Boolean(options.toolBreakdown);
@@ -88,15 +93,17 @@ export function configure(options: ConfigureOptions = {}): void {
   // Only an explicit `false` turns masking off.
   if ('redact' in options) state.config.redact = options.redact ?? true;
   if (rules) state.config.toolRules = rules;
-  if (classifying) {
-    if ('classifier' in options) state.config.classifierOptions = options.classifier ?? null;
-    if ('classify' in options) state.config.classify = options.classify ?? null;
-    state.config.classifier = classifier ?? null;
+  if ('classifier' in options) {
+    state.config.classifier = classifierConfig(options.classifier);
+    rearmWarning('classify-failed');
   }
   if ('prices' in options) registerPrices(options.prices);
 }
 
-/** Whether content capture is on globally. */
+/**
+ * Whether content capture is on globally.
+ * @deprecated Internal, removed in 1.0.
+ */
 export function isCaptureContentEnabled(): boolean {
   return state.config.captureContent;
 }
