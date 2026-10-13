@@ -160,6 +160,8 @@ for await (const message of trackedQuery(
 
 `trackedQuery` is a drop-in for `query()`. A session resumed or continued (`resume`, `continue`) in another process restores its cumulative usage, so store `usageSnapshot(result)` with the session ID and pass it as `usageBaseline` next turn; without it the turn reports its own tokens, priced with your registered prices, and no SDK cost. Turns it opens are not classified unless you pass `classify: true` or wrap the turn in `aiInteraction`.
 
+Internal Claude CLI bookkeeping calls that appear only in `ResultMessage.modelUsage` are excluded when the tracked message stream proves no assistant response used that model. A standalone `recordClaudeResult()` has no stream to distinguish them, so it maps every reported row.
+
 ### Tracing only
 
 ```ts

@@ -74,6 +74,39 @@ const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v)
 const costOf = (v: unknown): number | undefined =>
   typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 
+const MODEL_SUFFIX_PARTS = [
+  /[:@][0-9a-z._-]+$/,
+  /-[0-9]{4}-[0-9]{2}-[0-9]{2}$/,
+  /-[0-9]{8}$/,
+  /-[0-9]{3,4}$/,
+  /-v[0-9]+(?:\.[0-9]+)*$/,
+  /-latest$/,
+];
+
+/** Provider-neutral model ID used only to match SDK usage aliases to observed calls. */
+function canonicalModelId(model: string): string {
+  let value = model.toLowerCase();
+  if (value.includes('/')) value = value.slice(value.lastIndexOf('/') + 1);
+  return value.replace(/^(?:[a-z0-9-]+\.)*anthropic\./, '');
+}
+
+/** A Claude family name with provider prefixes and deploy/version suffixes removed. */
+function canonicalModelBase(model: string): string {
+  let value = canonicalModelId(model);
+  for (;;) {
+    const stripped = MODEL_SUFFIX_PARTS.reduce(
+      (current, pattern) => (pattern.test(current) ? current.replace(pattern, '') : current),
+      value,
+    );
+    if (stripped === value) return value;
+    value = stripped;
+  }
+}
+
+function modelIdsMatch(a: string, b: string): boolean {
+  return canonicalModelBase(a) === canonicalModelBase(b);
+}
+
 interface UsageTotals {
   input: number;
   output: number;
@@ -160,6 +193,8 @@ class ResultRecorder {
   #turnMessages = new Map<string, ObservedCall>();
   /** A baseline not yet checked against a result. */
   #baselinePending = false;
+  /** A result mapped without its message stream cannot identify CLI-only usage rows. */
+  readonly #standalone: boolean;
 
   /**
    * `callsByModel` seeds per-model call counts when no assistant messages are observed.
@@ -172,6 +207,7 @@ class ResultRecorder {
       resumed = false,
     }: { baseline?: ClaudeUsageBaseline | undefined; resumed?: boolean } = {},
   ) {
+    this.#standalone = callsByModel !== undefined;
     for (const [model, n] of Object.entries(callsByModel ?? {})) this.#callsByModel.set(model, n);
     if (baseline) this.#load(baseline);
     this.#resumed = resumed;
@@ -193,12 +229,43 @@ class ResultRecorder {
    * messages carry the API's ID (`claude-haiku-4-5-20251001`): report the API ID when one
    * was seen; models never seen in an assistant message keep their alias.
    */
-  #apiModelFor(alias: string): string {
+  #matchingApiModel(alias: string): string | undefined {
     if (this.#apiModels.has(alias)) return alias;
-    for (const id of this.#apiModels) {
-      if (id.startsWith(`${alias}-`) && /^\d{8}$/.test(id.slice(alias.length + 1))) return id;
+    return [...this.#apiModels]
+      .filter((model) => modelIdsMatch(alias, model))
+      .sort((a, b) => canonicalModelId(a).localeCompare(canonicalModelId(b)))
+      .at(-1);
+  }
+
+  #apiModelFor(alias: string): string {
+    return this.#matchingApiModel(alias) ?? alias;
+  }
+
+  #observedUsageByModel(): Map<string, UsageTotals> {
+    const rows = new Map<string, UsageTotals>();
+    for (const call of this.#turnMessages.values()) {
+      if (!call.hasUsage) continue;
+      const row = rows.get(call.model) ?? {
+        input: 0,
+        output: 0,
+        cacheRead: 0,
+        cacheWrite: 0,
+        cost: undefined,
+        provider: undefined,
+      };
+      row.input += call.input;
+      row.output += call.output;
+      row.cacheRead += call.cacheRead;
+      row.cacheWrite += call.cacheWrite;
+      rows.set(call.model, row);
     }
-    return alias;
+    return rows;
+  }
+
+  #observedModelByUsage(usage: ModelUsage, rows: Map<string, UsageTotals>): string | undefined {
+    const wanted = totalsOf(usage);
+    const matches = [...rows.entries()].filter(([, row]) => sameTokenUsage(wanted, row));
+    return matches.length === 1 ? matches[0]?.[0] : undefined;
   }
 
   /** Observes a streamed message; returns true for a result message. */
@@ -217,11 +284,15 @@ class ResultRecorder {
           output: num(u.output_tokens),
           cacheRead: num(u.cache_read_input_tokens),
           cacheWrite: num(u.cache_creation_input_tokens),
+          hasUsage: m.usage != null,
         });
       } else if (m.id) {
         // streamed messages carry the message_start usage: keep the highest output count seen
         const seen = this.#turnMessages.get(m.id);
-        if (seen && num(u.output_tokens) > seen.output) seen.output = num(u.output_tokens);
+        if (seen) {
+          if (m.usage != null) seen.hasUsage = true;
+          if (num(u.output_tokens) > seen.output) seen.output = num(u.output_tokens);
+        }
       }
       if (m.model) this.#apiModels.add(m.model);
       if (!message.parent_tool_use_id) this.#mainModel = m.model ?? this.#mainModel;
@@ -329,9 +400,18 @@ class ResultRecorder {
     const models = Object.entries(result.modelUsage ?? {}).sort(
       ([a], [b]) => Number(a === primaryAlias) - Number(b === primaryAlias),
     );
+    const observedCounts = this.#callsByModel;
+    const observedUsage = this.#observedUsageByModel();
     const providers = new Map<string, string | undefined>();
     for (const [alias, u] of models) {
-      const model = this.#apiModelFor(alias);
+      let model = this.#apiModelFor(alias);
+      let observedModel: string | undefined;
+      if (!this.#standalone && observedCounts.size) {
+        observedModel =
+          this.#matchingApiModel(alias) ?? this.#observedModelByUsage(u, observedUsage);
+        if (!observedModel || !observedCounts.get(observedModel)) continue;
+        model = observedModel;
+      }
       providers.set(model, u.provider);
       const now = totalsOf(u);
       const before = this.#previous.get(alias);
@@ -341,7 +421,7 @@ class ResultRecorder {
         now.input < before.input ||
         now.output < before.output ||
         (now.cost !== undefined && before.cost !== undefined && now.cost < before.cost);
-      const d: UsageTotals = reset
+      let d: UsageTotals = reset
         ? now
         : {
             ...now,
@@ -354,6 +434,21 @@ class ResultRecorder {
                 ? undefined
                 : now.cost - before.cost,
           };
+      if (observedModel) {
+        let observed = observedUsage.get(observedModel);
+        const turnUsage = (result.usage ?? {}) as unknown as Record<string, unknown>;
+        if (observedModel === this.#mainModel && observed && Object.keys(turnUsage).length) {
+          observed = {
+            input: num(turnUsage.input_tokens),
+            output: num(turnUsage.output_tokens),
+            cacheRead: num(turnUsage.cache_read_input_tokens),
+            cacheWrite: num(turnUsage.cache_creation_input_tokens),
+            cost: undefined,
+            provider: undefined,
+          };
+        }
+        if (observed && !sameTokenUsage(d, observed)) d = { ...observed, provider: d.provider };
+      }
       // Restored from the transcript (or zeroed): no call this turn.
       if (!d.input && !d.output && !d.cacheRead && !d.cacheWrite && !d.cost) continue;
       interaction.recordCall({
@@ -494,7 +589,15 @@ interface ObservedCall {
   output: number;
   cacheRead: number;
   cacheWrite: number;
+  hasUsage: boolean;
 }
+
+const tokenCount = (value: number): number => Math.round(Math.max(value, 0));
+const sameTokenUsage = (a: UsageTotals, b: UsageTotals): boolean =>
+  tokenCount(a.input) === tokenCount(b.input) &&
+  tokenCount(a.output) === tokenCount(b.output) &&
+  tokenCount(a.cacheRead) === tokenCount(b.cacheRead) &&
+  tokenCount(a.cacheWrite) === tokenCount(b.cacheWrite);
 
 const totalsOf = (u: ModelUsage): UsageTotals => ({
   input: num(u.inputTokens),
