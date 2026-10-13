@@ -350,6 +350,17 @@ describe('RudderStackCallbackHandler', () => {
   it('ends an owned interaction whose stream was broken off or aborted, instead of leaking it', async () => {
     const analytics = setup();
     const handler = new RudderStackCallbackHandler();
+    const errors: unknown[] = [];
+    const onError = handler.handleLLMError.bind(handler);
+    handler.handleLLMError = (err, runId) => {
+      errors.push({
+        name: err.name,
+        type: err.constructor.name,
+        message: err.message,
+        cause: String(err.cause),
+      });
+      onError(err, runId);
+    };
     const meta = { metadata: { user_id: 'u' }, callbacks: [handler] };
     for await (const _ of await chatOpenAI().stream('hi', meta)) break;
     const controller = new AbortController();
@@ -367,7 +378,10 @@ describe('RudderStackCallbackHandler', () => {
       clock.mockRestore();
     }
     const answers = analytics.named('ai_response_received').map((e) => e.properties);
-    expect(answers.map((p) => p.response_status)).toEqual(['cancelled', 'cancelled', 'success']);
+    expect(
+      answers.map((p) => p.response_status),
+      `errors LangChain reported: ${JSON.stringify(errors)}`,
+    ).toEqual(['cancelled', 'cancelled', 'success']);
     expect(answers[0]).toMatchObject({ llm_call_count: 1, error_type: 'cancelled' });
   });
 
