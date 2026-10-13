@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.2.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.1.2...v0.2.0) (2026-10-13)
+
+
+### Features
+
+* **tracing:** merge the OpenTelemetry tracing SDK into @rudderstack/ai ([#8](https://github.com/rudderlabs/ai-sdk-node/issues/8)) ([e9ea317](https://github.com/rudderlabs/ai-sdk-node/commit/e9ea317a21f086efc8c37c941860eeddd600e61c))
+
+
+### Bug Fixes
+
+* resumed Claude session usage, unknown costs, feedback retraction ([#11](https://github.com/rudderlabs/ai-sdk-node/issues/11)) ([a451702](https://github.com/rudderlabs/ai-sdk-node/commit/a451702e10a58c83b3227a95f0d5182dcf6ff573))
+
 ## [0.1.2](https://github.com/rudderlabs/ai-sdk-node/compare/v0.1.1...v0.1.2) (2026-10-09)
 
 
