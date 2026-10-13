@@ -90,7 +90,7 @@ export interface LlmCall {
   /** Provider response ID; a repeated ID is counted once. */
   responseId?: string | undefined;
   finishReason?: string | undefined;
-  /** Set for a failed call; failed calls cost 0 unless `costUsd` says otherwise. */
+  /** Set for a failed call; a failed call stays unpriced unless `costUsd` is given. */
   errorType?: string | undefined;
   /** `false` when tokens are unknown or partial, so the call stays unpriced. Defaults to `true`. */
   usageKnown?: boolean | undefined;
@@ -375,11 +375,10 @@ export class Interaction {
       typeof call.costUsd === 'number' && Number.isFinite(call.costUsd) && call.costUsd >= 0
         ? call.costUsd
         : undefined;
-    // failed calls are generally not billed; a cancelled call may be, partially: leave it unpriced
-    // A cancelled call is never priced; other failed calls cost 0 unless a cost is given.
+    // Never send a cost the SDK doesn't know: a cancelled call is never priced, another failed
+    // call only with a framework-reported cost (warehouses type a column from its first value).
     if (call.errorType === 'cancelled') costUsd = undefined;
-    else if (call.errorType && costUsd === undefined) costUsd = 0;
-    else if (costUsd === undefined && call.usageKnown !== false) {
+    else if (!call.errorType && costUsd === undefined && call.usageKnown !== false) {
       costUsd = estimateCost(
         call.provider,
         call.model,
@@ -628,10 +627,7 @@ export class Interaction {
     p.total_output_tokens = sum('outputTokens');
     p.total_tokens = (p.total_input_tokens as number) + (p.total_output_tokens as number);
     p.total_cached_input_tokens = sum('cachedInputTokens');
-    // Total cost only when EVERY call was priced: a partial total silently understates spend
-    if (calls.length && calls.every((c) => c.costUsd !== undefined)) {
-      p.total_cost_usd = round8(calls.reduce((a, c) => a + (c.costUsd ?? 0), 0));
-    }
+    if (pricedTotal(calls) !== undefined) p.total_cost_usd = pricedTotal(calls);
     if (lastOk?.finishReason) p.finish_reason = String(lastOk.finishReason);
     if (status !== 'success' && errorType) p.error_type = errorType;
     if (this.intent) p.intent = this.intent;
@@ -646,11 +642,7 @@ export class Interaction {
   #breakdown(): Array<Record<string, unknown>> {
     const groups = new Map<
       string,
-      {
-        entry: Record<string, unknown> & UsageTotals;
-        cost: number;
-        priced: boolean;
-      }
+      { entry: Record<string, unknown> & UsageTotals; calls: RecordedCall[] }
     >();
     for (const c of this.#calls) {
       const key = JSON.stringify([c.agentName ?? '', c.provider ?? '', c.model ?? '']);
@@ -665,24 +657,24 @@ export class Interaction {
           output_tokens: 0,
           cached_input_tokens: 0,
         };
-        g = { entry, cost: 0, priced: true };
+        g = { entry, calls: [] };
         groups.set(key, g);
       }
       g.entry.call_count += c.callCount;
       g.entry.input_tokens += c.inputTokens;
       g.entry.output_tokens += c.outputTokens;
       g.entry.cached_input_tokens += c.cachedInputTokens;
-      if (c.costUsd === undefined) g.priced = false;
-      else g.cost += c.costUsd;
+      g.calls.push(c);
     }
-    return [...groups.values()].map(({ entry, cost, priced }) => {
+    return [...groups.values()].map(({ entry, calls }) => {
+      const cost = pricedTotal(calls);
       const { cached_input_tokens, ...rest } = entry;
       const out: Record<string, unknown> = {
         ...rest,
         total_tokens: entry.input_tokens + entry.output_tokens,
         cached_input_tokens,
       };
-      if (priced) out.cost_usd = round8(cost);
+      if (cost !== undefined) out.cost_usd = cost;
       return out;
     });
   }
@@ -748,6 +740,18 @@ export class Interaction {
       },
     });
   }
+}
+
+/**
+ * Sum of the known call costs, or `undefined` when no call was priced or a successful call
+ * was not (a partial total would understate spend). Failed and cancelled calls add only a
+ * cost their framework reported.
+ */
+function pricedTotal(calls: readonly RecordedCall[]): number | undefined {
+  const priced = calls.filter((c) => c.costUsd !== undefined);
+  if (!priced.length || calls.some((c) => !c.errorType && c.costUsd === undefined))
+    return undefined;
+  return round8(priced.reduce((a, c) => a + (c.costUsd ?? 0), 0));
 }
 
 interface UsageTotals {

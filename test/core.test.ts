@@ -102,7 +102,34 @@ describe('interaction totals', () => {
     expect(p.total_tokens).toBe(15);
   });
 
-  it('omits total cost when any call is unpriced; failed calls cost 0', async () => {
+  it('never sends an unknown cost: failed calls are unpriced, a known 0 is kept', async () => {
+    const analytics = setup({ prices: PRICES, emitLlmCalls: true });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ provider: 'openai', model: 'gpt-4o-mini', errorType: 'rate_limit' });
+    });
+    const failed = analytics.one('ai_llm_response_received').properties;
+    expect(failed).not.toHaveProperty('cost_usd');
+    const p = analytics.response();
+    expect(p).not.toHaveProperty('total_cost_usd');
+    expect((p.usage_breakdown as Array<Record<string, unknown>>)[0]).not.toHaveProperty('cost_usd');
+
+    const a2 = setup({ prices: PRICES });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ provider: 'openai', model: 'gpt-4o-mini', errorType: 'rate_limit' });
+      i.recordCall({ provider: 'openai', model: 'gpt-4o-mini', inputTokens: 1e6, outputTokens: 0 });
+    });
+    const retried = a2.response();
+    expect(retried.total_cost_usd).toBe(0.15);
+    expect((retried.usage_breakdown as Array<Record<string, unknown>>)[0]!.cost_usd).toBe(0.15);
+
+    const a3 = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ provider: 'acme', model: 'm', inputTokens: 1, outputTokens: 1, costUsd: 0 });
+    });
+    expect(a3.response().total_cost_usd).toBe(0);
+  });
+
+  it('omits total cost when any successful call is unpriced; failed calls add nothing', async () => {
     const analytics = setup({ prices: PRICES });
     await aiInteraction({ userId: 'u' }, (i) => {
       i.recordCall({ provider: 'openai', model: 'gpt-4o-mini', inputTokens: 10, outputTokens: 5 });
@@ -570,7 +597,8 @@ describe('emitLlmCalls', () => {
       finish_reason: 'stop',
     });
     expect(first!.cost_usd).toBeGreaterThan(0);
-    expect(failed).toMatchObject({ error_type: 'rate_limit', cost_usd: 0 });
+    expect(failed).toMatchObject({ error_type: 'rate_limit' });
+    expect(failed).not.toHaveProperty('cost_usd');
     expect(first!.interaction_id).toBe(analytics.response().interaction_id);
   });
 
@@ -882,6 +910,26 @@ describe('trackAction', () => {
     );
     expect(warnings.join()).toMatch(/non-standard action_type liked/);
     expect(analytics.events).toHaveLength(1);
+  });
+
+  it('sends a feedback retraction as a standard action, without a warning', async () => {
+    const analytics = setup();
+    const warnings = await captureWarnings(() =>
+      trackAction({
+        userId: 'u',
+        conversationId: 'c',
+        interactionId: 'i',
+        actionType: 'feedback_retracted',
+        actionDetails: { feedback_type: 'thumbs', feedback_value: 1 },
+      }),
+    );
+    expect(warnings).toEqual([]);
+    expect(analytics.one('ai_user_action').properties).toEqual({
+      conversation_id: 'c',
+      interaction_id: 'i',
+      action_type: 'feedback_retracted',
+      action_details: { feedback_type: 'thumbs', feedback_value: 1 },
+    });
   });
 
   it('applies the active interaction capture setting to feedback text', async () => {
