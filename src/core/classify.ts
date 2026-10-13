@@ -552,7 +552,11 @@ export function scheduleClassification(
   }
   const turn = buildTurn(interaction, snapshot, config);
   if (!turn.prompt && !turn.answer) {
-    debug('nothing to classify', interaction.id);
+    warnOnce(
+      'classify-no-text',
+      'intent classification needs prompt or answer text (promptText, or captured content); interactions without either are left unclassified',
+      DROP_WARNING_EVERY_MS,
+    );
     return undefined;
   }
   let done!: () => void;

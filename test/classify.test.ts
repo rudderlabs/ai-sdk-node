@@ -226,6 +226,27 @@ describe('ai_interaction_classified with classify()', () => {
     expect(warnings.filter((w) => w.includes('queue full'))).toHaveLength(1);
   });
 
+  it('skips an interaction with no prompt or answer text, with a rate-limited warning', async () => {
+    let calls = 0;
+    const analytics = setup({
+      classifier: {
+        classify: () => {
+          calls++;
+          return { intent: 'x', outcome: 'resolved' };
+        },
+      },
+    });
+    const bare = () => aiInteraction({ userId: 'u1', conversationId: 'c1' }, (i) => void i.end({}));
+    const warnings = await captureWarnings(async () => {
+      await bare();
+      await bare();
+      await flush();
+    });
+    expect(calls).toBe(0);
+    expect(analytics.named('ai_interaction_classified')).toHaveLength(0);
+    expect(warnings.filter((w) => w.includes('needs prompt or answer text'))).toHaveLength(1);
+  });
+
   it('warns once on the first failure', async () => {
     setup({
       classifier: {
