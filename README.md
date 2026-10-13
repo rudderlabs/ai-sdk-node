@@ -147,6 +147,18 @@ await aiInteraction({ userId, conversationId: threadId }, () =>
 
 Pass the handler in the `invoke` / `stream` config, not the model constructor (it warns). Without `aiInteraction`, each top-level run opens its own interaction with identity from run `metadata` (`user_id`, `conversation_id`, else LangGraph's `thread_id`, ...), and is not classified.
 
+### OpenAI Agents SDK
+
+```ts
+const result = await trackedRun(agent, question, undefined, {
+  userId,
+  conversationId,
+  feature: 'support_agent',
+});
+```
+
+`trackedRun` returns the Agents SDK result unchanged and records every model response, agent label and tool call as one interaction. Pass `{ stream: true }` to stream normally; tracking observes `result.completed` without consuming events. For a custom model provider, set the tracking `provider`; pass `runner` to retain an existing `Runner`'s configuration and lifecycle listeners.
+
 ### Claude Agent SDK
 
 ```ts
@@ -397,6 +409,7 @@ Set `RUDDERSTACK_AI_DEBUG=1` to log everything tracking drops or ignores; tracki
 | `@anthropic-ai/sdk`                                 | `>=0.100.0 <1.0.0`                | 0.100.0 and latest       |
 | `ai` (Vercel AI SDK)                                | `>=7.0.0 <8.0.0`                  | 7.0.0 and latest 7.x     |
 | `@langchain/core`                                   | `>=1.2.14 <2.0.0`                 | 1.2.14 and latest 1.x    |
+| `@openai/agents`                                    | `>=0.20.0 <0.21.0`                | 0.20.0 and latest 0.20.x |
 | `@anthropic-ai/claude-agent-sdk`                    | `>=0.3.142 <0.4.0`                | 0.3.142 and latest 0.3.x |
 | `@opentelemetry/api` (tracing)                      | `^1.9.0`                          | 1.9.0 and latest 1.x     |
 | `@opentelemetry/sdk-trace-base` / `-node` (tracing) | `^2.0.0`                          | 2.0.0 and latest 2.x     |
@@ -423,7 +436,7 @@ No API was removed. Behaviour changes:
 - OpenAI background responses (`background: true`, not streamed) are not tracked: polling with `responses.retrieve` is not intercepted. `Stream.tee()` bypasses tracking; a call consumed only through `.asResponse()` is not recorded.
 - A cancelled stream from a provider that reports usage only at the end (OpenAI Chat Completions, the Vercel AI SDK) keeps 0 tokens.
 - Claude Agent SDK call counts come from streamed assistant messages; a resumed run without `usageBaseline` can undercount subagent output tokens.
-- MCP traffic, LiteLLM, the OpenAI Agents SDK and Mastra are not covered.
+- OpenAI Agents realtime sessions, LiteLLM and Mastra are not covered.
 - Node only: the Vercel AI SDK integration and `withAiContext`. Python only: Deep Agents, `aflush()`, the Django and Flask middleware.
 
 ## Contributing

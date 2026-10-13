@@ -20,6 +20,7 @@ const entries = [
   'anthropic',
   'vercel-ai-sdk',
   'langchain',
+  'openai-agents-sdk',
   'claude-agent-sdk',
   'middleware',
 ];

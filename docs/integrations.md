@@ -7,6 +7,7 @@ Setup, options and edge cases per integration. The rules every integration share
 - [Anthropic](#anthropic)
 - [Vercel AI SDK](#vercel-ai-sdk)
 - [LangChain and LangGraph](#langchain-and-langgraph)
+- [OpenAI Agents SDK](#openai-agents-sdk)
 - [Claude Agent SDK](#claude-agent-sdk)
 - [Tracing only](#tracing-only)
 - [Other frameworks](#other-frameworks)
@@ -151,6 +152,32 @@ Metadata keys: `user_id`, `anonymous_id`, `conversation_id` (else LangGraph's `t
 
 - **Stream cancellation**: LangChain does not tell callbacks when a consumer stops reading `model.stream()`. Inside `aiInteraction` the open call is recorded as cancelled when the interaction ends; an interaction the handler opened is ended as cancelled about 10 minutes later. A run aborted through its `signal` is recorded as cancelled.
 - Callbacks run inline (`awaitHandlers`), which tracking needs to keep the request context.
+
+## OpenAI Agents SDK
+
+```ts
+import { trackedRun } from '@rudderstack/ai/openai-agents-sdk';
+
+const result = await trackedRun(agent, question, undefined, {
+  userId,
+  conversationId,
+  feature: 'support_agent',
+});
+```
+
+`trackedRun` runs the complete workflow as one interaction and returns the SDK's `RunResult` or `StreamedRunResult` unchanged. Every raw model response contributes tokens, response/model IDs and the agent that produced it; local and hosted tool items contribute to the tool count and breakdown.
+
+| Tracking option | Default  | Meaning                                                                |
+| --------------- | -------- | ---------------------------------------------------------------------- |
+| `analytics`     | none     | Client for a run when no interaction or context names one              |
+| `interaction`   | active   | Explicit interaction to join                                           |
+| `provider`      | `openai` | Label for a custom model provider or compatible endpoint               |
+| `runner`        | new      | Existing `Runner` whose configuration and lifecycle listeners are kept |
+
+- **Streaming:** pass `{ stream: true }` as the run options and consume the result normally. Tracking waits on its public `completed` promise; it never iterates, tees or replaces the stream. An abort is recorded as cancelled.
+- **Inside `aiInteraction`:** the run joins it. **Outside one:** `trackedRun` opens one interaction, with identity and conversation from the tracking options.
+- The Agents SDK's normalized responses do not identify arbitrary model providers, so pass `provider` when it is not OpenAI. Costs come from registered prices; the SDK does not report cost.
+- Realtime agents are a separate API and are not supported by this integration.
 
 ## Claude Agent SDK
 

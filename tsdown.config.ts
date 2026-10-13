@@ -7,6 +7,7 @@ export default defineConfig({
     anthropic: 'src/anthropic/index.ts',
     'vercel-ai-sdk': 'src/vercel-ai-sdk/index.ts',
     langchain: 'src/langchain/index.ts',
+    'openai-agents-sdk': 'src/openai-agents-sdk/index.ts',
     'claude-agent-sdk': 'src/claude-agent-sdk/index.ts',
     middleware: 'src/middleware/index.ts',
     tracing: 'src/tracing/index.ts',

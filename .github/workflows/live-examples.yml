@@ -1,11 +1,13 @@
 name: Live examples
 
-# Runs the eight command-line examples against the real OpenAI, Anthropic and RudderStack
-# APIs. chat-app and tracing-express-chat are long-running servers and are not included.
-# Manual only; each example is skipped when its secrets are not configured.
+# Runs the command-line examples against the real OpenAI, Anthropic and RudderStack APIs.
+# chat-app and tracing-express-chat are long-running servers and are not included.
+# Runs nightly or manually; each example is visibly skipped when secrets are not configured.
 # vercel-ai-sdk and langchain default to Anthropic when ANTHROPIC_API_KEY is set;
 # tracing-vercel-ai-sdk uses Anthropic when it is the only provider key.
 on:
+  schedule:
+    - cron: '17 6 * * *'
   workflow_dispatch:
 
 permissions:
@@ -23,6 +25,8 @@ jobs:
       matrix:
         include:
           - example: openai
+            provider_key: OPENAI_API_KEY
+          - example: openai-agents-sdk
             provider_key: OPENAI_API_KEY
           - example: anthropic
             provider_key: ANTHROPIC_API_KEY
@@ -57,11 +61,13 @@ jobs:
           PROVIDER_KEY: ${{ matrix.provider_key }}
         run: |
           missing=""
-          for name in "$PROVIDER_KEY" RUDDERSTACK_WRITE_KEY RUDDERSTACK_DATA_PLANE_URL; do
+          for name in "$PROVIDER_KEY"; do
             if [ -z "${!name}" ]; then missing="$missing $name"; fi
           done
           if [ -n "$missing" ]; then
             echo "::warning::skipping ${{ matrix.example }}: missing secrets:$missing"
+            echo "### ${{ matrix.example }}" >> "$GITHUB_STEP_SUMMARY"
+            echo "skipped: no key ($missing)" >> "$GITHUB_STEP_SUMMARY"
             echo "run=false" >> "$GITHUB_OUTPUT"
           else
             echo "run=true" >> "$GITHUB_OUTPUT"
@@ -84,7 +90,6 @@ jobs:
           npm ci
           npm run build
 
-      - name: Run the example against the real APIs
+      - name: Run the example and validate emitted AI events
         if: steps.secrets.outputs.run == 'true'
-        working-directory: examples/${{ matrix.example }}
-        run: npm start
+        run: node scripts/validate-live-example.mjs ${{ matrix.example }}

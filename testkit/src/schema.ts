@@ -18,6 +18,7 @@ export const INTEGRATIONS = new Set([
   'anthropic',
   'vercel-ai-sdk',
   'langchain',
+  'openai-agents',
   'claude-agent-sdk',
   'manual',
   'tracing',

@@ -4,6 +4,7 @@
 // UPDATE_CONFORMANCE=<name>,<name> rewrites only those scenarios.
 import { readFileSync, writeFileSync } from 'node:fs';
 import Anthropic from '@anthropic-ai/sdk';
+import { Agent, setDefaultOpenAIClient, tool as agentTool } from '@openai/agents';
 import {
   startMockLlmServer,
   type MockLlmServer,
@@ -36,6 +37,7 @@ import {
 import { wrapAnthropic } from '../src/anthropic/index.ts';
 import { trackedQuery } from '../src/claude-agent-sdk/index.ts';
 import { RudderStackCallbackHandler } from '../src/langchain/index.ts';
+import { trackedRun } from '../src/openai-agents-sdk/index.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
 import { setup } from './helpers.ts';
 
@@ -375,6 +377,32 @@ async function runStep(step: Json, state: RunState): Promise<void> {
       else
         for await (const _ of await model.stream(step.input as string, config))
           if (step.consume === 'first_chunk') break;
+      return;
+    }
+    case 'openai_agents_run': {
+      setDefaultOpenAIClient(
+        new OpenAI({ apiKey: 'sk-test', baseURL: llm.openaiBaseUrl, maxRetries: 0 }),
+      );
+      const tools = step.tool
+        ? [
+            agentTool({
+              name: step.tool as string,
+              description: 'Conformance fixture tool',
+              parameters: z.object({ orderId: z.string() }),
+              execute: ({ orderId }) => JSON.stringify({ orderId, status: 'shipped' }),
+            }),
+          ]
+        : [];
+      const agent = new Agent({
+        name: step.agent_name as string,
+        model: step.model as string,
+        instructions: 'Help concisely.',
+        tools,
+      });
+      const run = () =>
+        trackedRun(agent, step.input as string, undefined, camelKeys(step.tracking as Json));
+      if (step.expect_error) await swallow(run);
+      else await run();
       return;
     }
     case 'claude_messages': {

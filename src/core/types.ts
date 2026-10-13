@@ -34,6 +34,7 @@ export type Integration =
   | 'anthropic'
   | 'vercel-ai-sdk'
   | 'langchain'
+  | 'openai-agents'
   | 'claude-agent-sdk'
   | 'manual'
   | 'tracing'
