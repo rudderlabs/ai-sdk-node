@@ -1,5 +1,5 @@
 import { pendingClassifications } from './classify.js';
-import { debug } from './debug.js';
+import { debugError } from './debug.js';
 import { rememberClient } from './emit.js';
 import {
   aiInteraction,
@@ -98,21 +98,27 @@ export async function aiTask<T>(
   }
 }
 
-/** Flushes one RudderStack client; promise- and callback-style clients both settle. */
+export type FlushErrorLogger = (error: unknown) => void;
+
+const logFlushError: FlushErrorLogger = (error) =>
+  debugError('analytics flush failed (ignored)', error);
+
+/** Flushes one RudderStack client; promise-, callback- and synchronous clients all settle. */
 export function flushClient(
-  client: { flush?: (...args: never[]) => unknown } | null | undefined,
+  client: { flush?: (callback?: (error?: unknown) => void) => unknown } | null | undefined,
+  onError: FlushErrorLogger = logFlushError,
 ): Promise<void> {
   return new Promise((resolve) => {
     let settled = false;
     const done = (error?: unknown): void => {
       if (settled) return;
       settled = true;
-      if (error) debug('analytics flush failed (ignored)', error);
+      if (error) onError(error);
       resolve();
     };
     if (typeof client?.flush !== 'function') return done();
     try {
-      const result = (client.flush as (cb: (error?: unknown) => void) => unknown)(done);
+      const result = client.flush(done);
       // rudder-sdk-node returns a promise and also calls the callback; either settles us.
       if (result && typeof (result as PromiseLike<unknown>).then === 'function')
         (result as PromiseLike<unknown>).then(() => done(), done);

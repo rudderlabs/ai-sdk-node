@@ -1,5 +1,5 @@
 /* eslint-disable @typescript-eslint/no-deprecated -- the 0.2.0 APIs keep working until 1.0 */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   aiContext,
   aiInteraction,
@@ -1381,6 +1381,83 @@ describe('production fixes: core', () => {
       await aiInteraction({ userId: 'u' }, () => 1);
     });
     expect(failing.filter((w) => w.includes('track() failed (TypeError)'))).toHaveLength(1);
+  });
+
+  it('handles client rejections without logging their secret-bearing errors', async () => {
+    const secret = 'WRITE_KEY_SENTINEL';
+    const error = Object.assign(new Error(`request failed with Basic ${secret}`), {
+      config: { auth: { username: secret }, headers: { Authorization: `Basic ${secret}` } },
+    });
+    const debug = vi.spyOn(console, 'debug').mockImplementation(() => undefined);
+    vi.stubEnv('RUDDERSTACK_AI_DEBUG', '1');
+    setup({ analytics: { track: () => Promise.reject(error) } });
+
+    await expect(aiInteraction({ userId: 'u' }, () => 1)).resolves.toBe(1);
+    await new Promise((resolve) => setImmediate(resolve));
+
+    const output = debug.mock.calls.flat().map(String).join(' ');
+    expect(output).toContain('analytics client rejected (ignored) (Error)');
+    expect(output).not.toContain(secret);
+    expect(output).not.toContain('Authorization');
+    expect(output).not.toContain('Basic');
+    vi.unstubAllEnvs();
+    debug.mockRestore();
+  });
+
+  it('guards structural flush clients against unhandled rejections and secret-bearing logs', async () => {
+    const secret = 'WRITE_KEY_SENTINEL';
+    const error = Object.assign(new Error(`request failed with Basic ${secret}`), {
+      config: { auth: { username: secret }, headers: { Authorization: `Basic ${secret}` } },
+    });
+    const debug = vi.spyOn(console, 'debug').mockImplementation(() => undefined);
+    vi.stubEnv('RUDDERSTACK_AI_DEBUG', '1');
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    class BaseAnalytics {
+      flush(): Promise<never> {
+        return Promise.reject(error);
+      }
+    }
+    class SubclassAnalytics extends BaseAnalytics {
+      track(): void {
+        void this.flush();
+      }
+    }
+    const delegate = { flush: () => Promise.reject(error) };
+    const clients = [
+      new SubclassAnalytics(),
+      {
+        flush: () => Promise.reject(error),
+        track() {
+          void this.flush();
+        },
+      },
+      {
+        flush: () => delegate.flush(),
+        track() {
+          void this.flush();
+        },
+      },
+    ];
+
+    try {
+      for (const analytics of clients) {
+        setup({ analytics });
+        await expect(aiInteraction({ userId: 'u' }, () => 1)).resolves.toBe(1);
+      }
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+      const output = debug.mock.calls.flat().map(String).join(' ');
+      expect(output.match(/analytics flush rejected \(ignored\) \(Error\)/g)).toHaveLength(6);
+      expect(output).not.toContain(secret);
+      expect(output).not.toContain('Authorization');
+      expect(output).not.toContain('Basic');
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      vi.unstubAllEnvs();
+      debug.mockRestore();
+    }
   });
 
   it('drops an event sent while no client is known; only the held prompt waits for one', async () => {

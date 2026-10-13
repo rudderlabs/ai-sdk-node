@@ -1,8 +1,18 @@
 const PREFIX = '[rudderstack-ai]';
 
+/** A non-secret description for failures that may contain request credentials or headers. */
+export function errorKind(error: unknown): string {
+  return error instanceof Error ? error.name : typeof error;
+}
+
 /** Logs only when `RUDDERSTACK_AI_DEBUG` is set. */
 export function debug(...args: unknown[]): void {
   if (process.env.RUDDERSTACK_AI_DEBUG) console.debug(PREFIX, ...args);
+}
+
+/** Logs a failure without passing its potentially secret-bearing value to the console. */
+export function debugError(message: string, error: unknown): void {
+  debug(`${message} (${errorKind(error)})`);
 }
 
 export function warn(message: string): void {
@@ -36,7 +46,7 @@ export function safe<T>(fn: () => T): T | undefined {
   try {
     return fn();
   } catch (err) {
-    debug('tracking error (ignored)', err);
+    debugError('tracking error (ignored)', err);
     return undefined;
   }
 }

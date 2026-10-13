@@ -44,7 +44,37 @@ describe('RudderStackSpanExporter', () => {
     const result = await exportSpans(exporter, [span({}, 'bad'), span({}, 'good')]);
     expect(sent).toEqual(['good']);
     expect(result.code).toBe(1);
-    expect(result.error?.message).toBe('invalid message');
+    expect(result.error?.message).toBe('RudderStack track call failed (Error)');
+  });
+
+  it('reports FAILED after async track rejection settles without exposing the rejection', async () => {
+    const diag = await import('@opentelemetry/api');
+    const diagnostic = vi.spyOn(diag.diag, 'error').mockImplementation(() => undefined);
+    const secret = 'WRITE_KEY_SENTINEL';
+    const exporter = new RudderStackSpanExporter({
+      analytics: {
+        track: () =>
+          Promise.reject(
+            Object.assign(new Error(`Basic ${secret}`), {
+              config: { headers: { Authorization: `Basic ${secret}` } },
+            }),
+          ),
+      },
+      exportAllSpans: true,
+    });
+
+    try {
+      const result = await exportSpans(exporter, [span({})]);
+      expect(result.code).toBe(1);
+      expect(result.error?.message).toBe('RudderStack track call failed (Error)');
+      const output = diagnostic.mock.calls.flat().map(String).join(' ');
+      expect(output).toContain('RudderStack track call failed (Error)');
+      expect(output).not.toContain(secret);
+      expect(output).not.toContain('Authorization');
+      expect(output).not.toContain('Basic');
+    } finally {
+      diagnostic.mockRestore();
+    }
   });
 
   it('exports only AI spans by default', async () => {
@@ -110,7 +140,7 @@ describe('RudderStackSpanExporter', () => {
     });
     const result = await exportSpans(exporter, [span({})]);
     expect(result.code).toBe(1);
-    expect(result.error?.message).toBe('queue full');
+    expect(result.error?.message).toBe('RudderStack track call failed (Error)');
   });
 
   it('flushes the client on forceFlush and shutdown, then rejects exports', async () => {
@@ -129,9 +159,12 @@ describe('RudderStackSpanExporter', () => {
   });
 
   it('settles flush when the client calls back with an error, throws, or only resolves', async () => {
+    const diag = await import('@opentelemetry/api');
+    const diagnostic = vi.spyOn(diag.diag, 'error').mockImplementation(() => undefined);
+    const secret = 'WRITE_KEY_SENTINEL';
     const errorClient = {
       track: vi.fn(),
-      flush: (cb?: (e?: unknown) => void) => cb?.(new Error('x')),
+      flush: (cb?: (e?: unknown) => void) => cb?.(new Error(`Basic ${secret}`)),
     };
     await expect(
       new RudderStackSpanExporter({ analytics: errorClient }).forceFlush(),
@@ -149,6 +182,15 @@ describe('RudderStackSpanExporter', () => {
     await expect(
       new RudderStackSpanExporter({ analytics: promiseOnly }).forceFlush(),
     ).resolves.toBeUndefined();
+    const synchronous = { track: vi.fn(), flush: () => undefined };
+    await expect(
+      new RudderStackSpanExporter({ analytics: synchronous }).forceFlush(),
+    ).resolves.toBeUndefined();
+    const output = diagnostic.mock.calls.flat().map(String).join(' ');
+    expect(output).toContain('RudderStack flush failed (Error)');
+    expect(output).not.toContain(secret);
+    expect(output).not.toContain('Basic');
+    diagnostic.mockRestore();
   });
 
   it('works inside a real tracer provider', () => {
