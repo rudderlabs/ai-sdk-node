@@ -178,7 +178,7 @@ const model = wrapLanguageModel({
 });
 ```
 
-AI SDK v7. Every model call through a wrapped model is reported, including each step of a tool loop and extra calls in the same interaction (a router, a classifier); `agentName` labels the model's `usage_breakdown` entries.
+AI SDK v5, v6 and v7 (the `@rudderstack/ai/tracing/vercel-ai-sdk` preset needs v7). Every model call through a wrapped model is reported, including each step of a tool loop and extra calls in the same interaction (a router, a classifier); `agentName` labels the model's `usage_breakdown` entries.
 
 **In a chat app** (`useChat`): the client sends the chat `id` and the whole message history on every request. Open one `aiInteraction` per request with `conversationId: id`, and return the streamed `Response` (see the [README](../README.md#vercel-ai-sdk)). With Express, the response is piped after your handler returns, so bind the stream:
 
@@ -198,7 +198,9 @@ app.post('/api/chat', (req, res) =>
 ```
 
 - A client that disconnects produces `response_status: cancelled`; a cancelled stream keeps 0 tokens (the AI SDK reports usage at the end).
-- Inside an interaction, an attempt the AI SDK retries successfully is not counted; outside one, each failed attempt is reported as it happens.
+- Inside an interaction, an attempt the AI SDK retries successfully is not counted; outside one, each failed attempt is reported as it happens. A fallback model that sends the same call to another model counts the failed call and the one that answered.
+- An `error` part mid-stream records a failed call; the tool calls it streamed before the error still count.
+- Tokens: cache reads and writes are reported where the provider gives them; reasoning tokens are counted in the output tokens once. With AI SDK v5, Anthropic cache tokens come from its provider metadata.
 - Tracing the AI SDK with OpenTelemetry instead (or as well): [docs/tracing.md](tracing.md#vercel-ai-sdk-v7).
 
 ## LangChain and LangGraph
