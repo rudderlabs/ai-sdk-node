@@ -912,6 +912,26 @@ describe('trackAction', () => {
     expect(analytics.events).toHaveLength(1);
   });
 
+  it('sends a feedback retraction as a standard action, without a warning', async () => {
+    const analytics = setup();
+    const warnings = await captureWarnings(() =>
+      trackAction({
+        userId: 'u',
+        conversationId: 'c',
+        interactionId: 'i',
+        actionType: 'feedback_retracted',
+        actionDetails: { feedback_type: 'thumbs', feedback_value: 1 },
+      }),
+    );
+    expect(warnings).toEqual([]);
+    expect(analytics.one('ai_user_action').properties).toEqual({
+      conversation_id: 'c',
+      interaction_id: 'i',
+      action_type: 'feedback_retracted',
+      action_details: { feedback_type: 'thumbs', feedback_value: 1 },
+    });
+  });
+
   it('applies the active interaction capture setting to feedback text', async () => {
     const analytics = setup({ captureContent: true });
     await aiInteraction({ userId: 'u', conversationId: 'c', captureContent: false }, (i) =>

@@ -47,7 +47,12 @@ export type Trigger = 'user' | 'system';
 
 /** Standard `ai_user_action` action types. */
 export type ActionType =
-  'feedback_given' | 'copied_response' | 'shared' | 'reported' | 'regenerated';
+  | 'feedback_given'
+  | 'feedback_retracted'
+  | 'copied_response'
+  | 'shared'
+  | 'reported'
+  | 'regenerated';
 
 /** Extra message context merged into every event, such as `{ app: { build: '7' } }`. */
 export type MessageContext = Record<string, unknown>;

@@ -244,7 +244,7 @@ app.post('/feedback', (req, res) => {
 });
 ```
 
-`actionType` is one of `feedback_given`, `copied_response`, `shared`, `reported`, `regenerated`. `interactionId` and `conversationId` are required (`conversationId` can also come from an enclosing `aiContext`); send both to your client with the answer. Without them the event is dropped with a warning. `trackAction` never throws.
+`actionType` is one of `feedback_given`, `feedback_retracted`, `copied_response`, `shared`, `reported`, `regenerated`. When a user takes their feedback back, send `feedback_retracted` with the same `feedback_type` (and the retracted `feedback_value`, for context): it clears the interaction's feedback, so the latest `feedback_given` or `feedback_retracted` per `interaction_id` is the final state. `interactionId` and `conversationId` are required (`conversationId` can also come from an enclosing `aiContext`); send both to your client with the answer. Without them the event is dropped with a warning. `trackAction` never throws.
 
 ## Interactions
 
