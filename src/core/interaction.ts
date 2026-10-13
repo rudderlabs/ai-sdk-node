@@ -969,10 +969,13 @@ export class Interaction {
       calls.reduce((a, c) => a + c[k], 0);
     p.llm_call_count = sum('callCount');
     p.tool_call_count = this.#tools.reduce((a, t) => a + t.calls, 0);
-    p.total_input_tokens = sum('inputTokens');
-    p.total_output_tokens = sum('outputTokens');
-    p.total_tokens = (p.total_input_tokens as number) + (p.total_output_tokens as number);
-    p.total_cached_input_tokens = sum('cachedInputTokens');
+    // A cancelled turn with no recorded call has unknown usage: omit it rather than report a free turn.
+    if (status !== 'cancelled' || calls.length > 0) {
+      p.total_input_tokens = sum('inputTokens');
+      p.total_output_tokens = sum('outputTokens');
+      p.total_tokens = (p.total_input_tokens as number) + (p.total_output_tokens as number);
+      p.total_cached_input_tokens = sum('cachedInputTokens');
+    }
     if (pricedTotal(calls) !== undefined) p.total_cost_usd = pricedTotal(calls);
     if (lastOk?.finishReason) p.finish_reason = String(lastOk.finishReason);
     if (status !== 'success' && errorType) p.error_type = errorType;
