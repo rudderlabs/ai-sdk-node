@@ -1,0 +1,173 @@
+import { SpanStatusCode, type Attributes, type HrTime } from '@opentelemetry/api';
+import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
+import { debug } from '../core/debug.js';
+import { errorTypeForError } from '../core/errors.js';
+import { openInteraction } from '../core/interaction.js';
+import type { Integration } from '../core/types.js';
+import { asCount, asString } from './attributes.js';
+import { INTERACTION_ID_ATTRIBUTE } from './constants.js';
+import { summarizeGenAi } from './genai.js';
+import { hrTimeToNanos } from './otlp.js';
+import type { IntegrationPreset, SpanCall, SpanRole } from './types.js';
+
+/** GenAI `gen_ai.operation.name` values of one model request (not agents, tools or embeddings). */
+const LLM_OPERATIONS = new Set(['chat', 'text_completion', 'generate_content']);
+/** Older OpenLLMetry `llm.request.type` values of one model request. */
+const OPENLLMETRY_LLM_REQUEST_TYPES = new Set(['chat', 'completion']);
+
+/**
+ * Whether a span is one model call (`llm`), one tool call (`tool`) or neither. The first convention
+ * the span carries decides: GenAI semconv, then OpenInference, then OpenLLMetry, then the preset.
+ */
+export function spanRole(span: ReadableSpan, preset: IntegrationPreset): SpanRole | undefined {
+  const a = span.attributes;
+  const operation = asString(a['gen_ai.operation.name']);
+  if (operation !== undefined) {
+    if (LLM_OPERATIONS.has(operation)) return 'llm';
+    return operation === 'execute_tool' ? 'tool' : undefined;
+  }
+  const kind = asString(a['openinference.span.kind'])?.toUpperCase();
+  if (kind !== undefined) return kind === 'LLM' ? 'llm' : kind === 'TOOL' ? 'tool' : undefined;
+  const requestType = asString(a['llm.request.type']);
+  if (requestType !== undefined)
+    return OPENLLMETRY_LLM_REQUEST_TYPES.has(requestType) ? 'llm' : undefined;
+  return preset.spanRole?.(span);
+}
+
+const seconds = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value * 1000 : undefined;
+
+/** Text parts of GenAI `gen_ai.output.messages` (a JSON string). */
+function genAiOutputText(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  let messages: unknown;
+  try {
+    messages = JSON.parse(value);
+  } catch {
+    return undefined;
+  }
+  if (!Array.isArray(messages)) return undefined;
+  const texts = messages.flatMap((m: { parts?: unknown }) =>
+    Array.isArray(m?.parts)
+      ? m.parts.flatMap((p: { type?: unknown; content?: unknown }) =>
+          p?.type === 'text' && typeof p.content === 'string' ? [p.content] : [],
+        )
+      : [],
+  );
+  return texts.length > 0 ? texts.join('') : undefined;
+}
+
+const CONTENT_TEXT = /^llm\.output_messages\.0\.message\.contents\.(\d+)\.message_content\.text$/;
+
+/** OpenInference output text: `message.content`, else the `message.contents.N` text parts. */
+function openInferenceOutputText(a: Attributes): string | undefined {
+  const content = asString(a['llm.output_messages.0.message.content']);
+  if (content !== undefined) return content;
+  const parts = Object.keys(a)
+    .map((key) => CONTENT_TEXT.exec(key))
+    .filter((m): m is RegExpExecArray => m !== null)
+    .sort((x, y) => Number(x[1]) - Number(y[1]))
+    .flatMap((m) => {
+      const text = asString(a[m[0]]);
+      return text === undefined ? [] : [text];
+    });
+  if (parts.length > 0) return parts.join('');
+  return a['output.mime_type'] === 'text/plain' ? asString(a['output.value']) : undefined;
+}
+
+/** Call fields from GenAI semconv (incl. OpenLLMetry) and OpenInference attributes, then the preset. */
+export function spanCall(span: ReadableSpan, preset: IntegrationPreset): SpanCall {
+  const a = span.attributes;
+  const genAi = summarizeGenAi(span);
+  const str = (key: string) => asString(a[key]);
+  const num = (key: string) => asCount(a[key]);
+  const call: SpanCall = {
+    provider: (genAi.provider_name ?? str('llm.provider') ?? str('llm.system'))?.toLowerCase(),
+    model:
+      genAi.response_model ??
+      str('llm.response.model_name') ??
+      str('llm.model_name') ??
+      genAi.request_model ??
+      str('llm.request.model_name'),
+    inputTokens: genAi.input_tokens ?? num('llm.token_count.prompt'),
+    outputTokens: genAi.output_tokens ?? num('llm.token_count.completion'),
+    cachedInputTokens:
+      num('gen_ai.usage.cache_read.input_tokens') ??
+      num('gen_ai.usage.cache_read_input_tokens') ??
+      num('llm.token_count.prompt_details.cache_read'),
+    cacheWriteTokens:
+      num('gen_ai.usage.cache_creation.input_tokens') ??
+      num('gen_ai.usage.cache_creation_input_tokens') ??
+      num('llm.token_count.prompt_details.cache_write'),
+    finishReason:
+      genAi.finish_reasons?.[0] ??
+      str('llm.finish_reason') ??
+      str('gen_ai.completion.0.finish_reason'),
+    responseId: str('gen_ai.response.id'),
+    timeToFirstTokenMs:
+      seconds(a['gen_ai.response.time_to_first_chunk']) ??
+      seconds(a['gen_ai.client.operation.time_to_first_chunk']),
+    outputText:
+      genAiOutputText(a['gen_ai.output.messages']) ??
+      str('gen_ai.completion.0.content') ??
+      openInferenceOutputText(a),
+    toolCallId: str('gen_ai.tool.call.id') ?? str('tool_call.id') ?? str('tool.id'),
+  };
+  return preset.spanCall ? preset.spanCall(span, call) : call;
+}
+
+/** Spec `error_type` of a failed span: HTTP status, `error.type`, then the exception event's type. */
+export function spanErrorType(span: ReadableSpan): string {
+  const a = span.attributes;
+  const errorType = asString(a['error.type']);
+  const exception = span.events.findLast((e) => e.name === 'exception');
+  const exceptionType = asString(exception?.attributes?.['exception.type']);
+  const code = Number(asString(a['http.response.status_code']) ?? errorType);
+  return errorTypeForError({
+    status: Number.isInteger(code) ? code : undefined,
+    name: [errorType, exceptionType].filter(Boolean).join(' '),
+  });
+}
+
+const epochMs = (time: HrTime): number => Number(hrTimeToNanos(time)) / 1e6;
+
+/**
+ * `productEvents`: records a finished LLM-call or tool span into the open interaction named by its
+ * `rudderstack.interaction_id`. Other spans, and spans of unknown or ended interactions, are ignored.
+ */
+export function recordSpan(span: ReadableSpan, preset: IntegrationPreset): void {
+  const role = spanRole(span, preset);
+  if (!role) return;
+  const id = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]);
+  if (!id) return;
+  const interaction = openInteraction(id);
+  if (!interaction) {
+    debug('span of an unknown or ended interaction ignored', span.name, id);
+    return;
+  }
+  const call = spanCall(span, preset);
+  if (role === 'tool') {
+    interaction.recordToolCall(1, [call.toolCallId]);
+    return;
+  }
+  const startedAt = epochMs(span.startTime);
+  const failed = span.status.code === SpanStatusCode.ERROR;
+  interaction.recordCall({
+    integration: preset.integration as Integration,
+    provider: call.provider,
+    model: call.model,
+    inputTokens: call.inputTokens,
+    outputTokens: call.outputTokens,
+    cachedInputTokens: call.cachedInputTokens,
+    cacheWriteTokens: call.cacheWriteTokens,
+    responseId: call.responseId,
+    finishReason: call.finishReason,
+    errorType: failed ? spanErrorType(span) : undefined,
+    usageKnown: call.inputTokens !== undefined || call.outputTokens !== undefined,
+    startedAt,
+    endedAt: epochMs(span.endTime),
+    outputText: call.outputText,
+  });
+  if (call.timeToFirstTokenMs !== undefined)
+    interaction.markFirstToken(startedAt + call.timeToFirstTokenMs);
+}

@@ -110,7 +110,7 @@ function chatInterceptor(provider: string, analytics: AnalyticsClient | undefine
     provider,
     integration: INTEGRATION,
     analytics,
-    onResponse(interaction, raw, requestedModel) {
+    onResponse(interaction, raw, requestedModel, startedAt) {
       const response = raw as ChatResponse;
       const usage = response.usage;
       const choice = response.choices?.[0];
@@ -124,6 +124,7 @@ function chatInterceptor(provider: string, analytics: AnalyticsClient | undefine
         responseId: response.id,
         finishReason: choice?.finish_reason ?? undefined,
         usageKnown: usage != null,
+        startedAt,
       });
       // every returned choice was generated: count the tool calls of all of them
       const ids = (response.choices ?? []).flatMap((c) =>
@@ -154,6 +155,7 @@ function recordResponse(
   interaction: Interaction,
   response: ResponsesResponse,
   requestedModel: string | undefined,
+  startedAt: number | undefined,
   usageKnown = true,
 ): boolean {
   // A background response (queued / in_progress) is not a finished call; responses.retrieve
@@ -179,6 +181,7 @@ function recordResponse(
     // A failed response arrives as a normal object, not an exception: keep its usage, record the error.
     errorType: failed ? 'api_error' : response.status === 'cancelled' ? 'cancelled' : undefined,
     usageKnown: usageKnown && usage != null,
+    startedAt,
   });
   // a repeated response (same ID) must not add its tool calls again
   if (recorded && toolIds.length) interaction.recordToolCall(toolIds.length, toolIds);
@@ -221,7 +224,7 @@ function responsesInterceptor(provider: string, analytics: AnalyticsClient | und
 
     override finish(end: StreamEnd, err?: unknown): void {
       if (this.#final && end !== 'error') {
-        recordResponse(provider, this.interaction, this.#final, this.model);
+        recordResponse(provider, this.interaction, this.#final, this.model, this.startedAt);
         if (this.ephemeral) this.interaction.end();
         return;
       }
@@ -233,8 +236,8 @@ function responsesInterceptor(provider: string, analytics: AnalyticsClient | und
     provider,
     integration: INTEGRATION,
     analytics,
-    onResponse: (interaction, raw, requestedModel) =>
-      recordResponse(provider, interaction, raw as ResponsesResponse, requestedModel),
+    onResponse: (interaction, raw, requestedModel, startedAt) =>
+      recordResponse(provider, interaction, raw as ResponsesResponse, requestedModel, startedAt),
     makeObserver: (interaction, ephemeral, model) =>
       new ResponsesObserver(provider, INTEGRATION, interaction, ephemeral, model),
   });

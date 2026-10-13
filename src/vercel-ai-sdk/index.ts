@@ -15,6 +15,7 @@ import {
 } from '../core/errors.js';
 import { resolveInteractionForCall, type Interaction } from '../core/interaction.js';
 import type { AnalyticsClient } from '../core/types.js';
+import { aiSdkProviderName } from '../internal/ai-sdk-provider.js';
 
 /** Options for {@link rudderstackMiddleware}. */
 export interface RudderStackMiddlewareOptions {
@@ -79,20 +80,10 @@ const finishReasonOf = (fr: unknown): string | undefined => {
   return typeof fr === 'string' ? fr : undefined;
 };
 
-// 'anthropic.messages' -> 'anthropic', 'openai.responses' -> 'openai'
-// AI SDK provider IDs whose first segment is not the OpenTelemetry gen_ai.provider.name.
-const PROVIDERS: Array<[prefix: string, name: string]> = [
-  ['google.generative-ai', 'gcp.gemini'],
-  ['google.vertex', 'gcp.vertex_ai'],
-  ['amazon-bedrock', 'aws.bedrock'],
-  ['azure', 'azure.ai.openai'],
-];
-const providerOf = (model: { provider?: unknown }): string | undefined => {
-  if (typeof model.provider !== 'string' || !model.provider) return undefined;
-  const id = model.provider;
-  const known = PROVIDERS.find(([prefix]) => id === prefix || id.startsWith(`${prefix}.`));
-  return known ? known[1] : id.split('.')[0];
-};
+const providerOf = (model: { provider?: unknown }): string | undefined =>
+  typeof model.provider === 'string' && model.provider
+    ? aiSdkProviderName(model.provider)
+    : undefined;
 
 interface ModelInfo {
   provider?: unknown;
@@ -132,6 +123,7 @@ export function rudderstackMiddleware(
       modelId?: string | undefined;
       toolCallIds: string[];
       cancelled: boolean;
+      startedAt: number;
     },
   ): void => {
     const u = normaliseUsage(r.usage);
@@ -146,6 +138,7 @@ export function rudderstackMiddleware(
       // a stream closed before it finished is a cancelled call: tokens kept, unpriced
       errorType: r.cancelled ? 'cancelled' : undefined,
       usageKnown: u !== undefined && !r.cancelled,
+      startedAt: r.startedAt,
     });
     if (recorded && r.toolCallIds.length) {
       interaction.recordToolCall(r.toolCallIds.length, r.toolCallIds);
@@ -157,6 +150,7 @@ export function rudderstackMiddleware(
     ephemeral: boolean,
     model: ModelInfo,
     err: unknown,
+    startedAt: number,
   ): void => {
     safe(() => {
       const errorType = errorTypeForError(err);
@@ -172,6 +166,7 @@ export function rudderstackMiddleware(
         model: typeof model.modelId === 'string' ? model.modelId : undefined,
         agentName,
         errorType,
+        startedAt,
       });
       if (ephemeral) interaction.end({ status: statusForErrorType(errorType), errorType });
     });
@@ -181,12 +176,13 @@ export function rudderstackMiddleware(
     specificationVersion: 'v4',
 
     async wrapGenerate({ doGenerate, model }) {
+      const startedAt = Date.now();
       const [interaction, ephemeral] = resolveInteractionForCall({ analytics });
       let result: Awaited<ReturnType<typeof doGenerate>>;
       try {
         result = await doGenerate();
       } catch (err) {
-        recordError(interaction, ephemeral, model, err);
+        recordError(interaction, ephemeral, model, err, startedAt);
         throw err;
       }
       safe(() => {
@@ -200,6 +196,7 @@ export function rudderstackMiddleware(
           modelId: result.response?.modelId,
           toolCallIds,
           cancelled: false,
+          startedAt,
         });
         if (ephemeral) interaction.end();
       });
@@ -207,12 +204,13 @@ export function rudderstackMiddleware(
     },
 
     async wrapStream({ doStream, model }) {
+      const startedAt = Date.now();
       const [interaction, ephemeral] = resolveInteractionForCall({ analytics });
       let result: Awaited<ReturnType<typeof doStream>>;
       try {
         result = await doStream();
       } catch (err) {
-        recordError(interaction, ephemeral, model, err);
+        recordError(interaction, ephemeral, model, err, startedAt);
         throw err;
       }
       const seen: {
@@ -229,7 +227,7 @@ export function rudderstackMiddleware(
         if (done) return;
         done = true;
         safe(() => {
-          record(interaction, model, { ...seen, cancelled });
+          record(interaction, model, { ...seen, cancelled, startedAt });
           if (ephemeral) interaction.end();
         });
       };
@@ -263,7 +261,7 @@ export function rudderstackMiddleware(
               case 'error':
                 if (!done) {
                   done = true;
-                  recordError(interaction, ephemeral, model, part.error);
+                  recordError(interaction, ephemeral, model, part.error, startedAt);
                 }
                 break;
               default:

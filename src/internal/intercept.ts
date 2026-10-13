@@ -186,6 +186,7 @@ export interface InterceptorSpec {
     interaction: Interaction,
     response: unknown,
     requestedModel: string | undefined,
+    startedAt: number,
   ): boolean | void;
   /** Observe a streaming response. `state` comes from `prepareStream`. */
   makeObserver(
@@ -220,6 +221,7 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         const prepared = safe(() => prepareStream(input));
         if (prepared) ({ params, state: streamState } = prepared);
       }
+      const startedAt = Date.now();
       const resolved = safe(() => resolveInteractionForCall({ analytics }));
       const [interaction, ephemeral] = resolved ?? [undefined, false];
       const model = typeof params?.model === 'string' ? params.model : undefined;
@@ -229,7 +231,7 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         failed = true;
         safe(() => {
           const errorType = errorTypeForError(err);
-          interaction.recordCall({ provider, model, errorType, integration });
+          interaction.recordCall({ provider, model, errorType, integration, startedAt });
           markRecorded(err);
           if (ephemeral)
             interaction.end({
@@ -244,10 +246,11 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
           const observer = safe(() =>
             spec.makeObserver(interaction, ephemeral, model, streamState),
           );
+          if (observer instanceof BaseStreamObserver) observer.startedAt = startedAt;
           return observer ? wrapStream(result, observer, interaction) : result;
         }
         safe(() => {
-          const recorded = spec.onResponse(interaction, result, model);
+          const recorded = spec.onResponse(interaction, result, model, startedAt);
           if (ephemeral && recorded !== false) interaction.end();
         });
         return result;
@@ -285,6 +288,8 @@ export class BaseStreamObserver implements StreamObserver {
   readonly tools = new Map<string, string | undefined>();
   /** Set when the stream ended without the provider's terminal event. */
   incomplete = false;
+  /** When the call started (epoch ms). */
+  startedAt: number | undefined;
 
   constructor(
     readonly provider: string,
@@ -324,6 +329,7 @@ export class BaseStreamObserver implements StreamObserver {
             responseId: this.responseId,
             errorType,
             integration: this.integration,
+            startedAt: this.startedAt,
           });
           markRecorded(err);
         }
@@ -350,6 +356,7 @@ export class BaseStreamObserver implements StreamObserver {
       // kept but left unpriced, since that is not what the provider bills.
       errorType: cancelled ? 'cancelled' : undefined,
       usageKnown: !cancelled && (this.inputTokens !== undefined || this.outputTokens !== undefined),
+      startedAt: this.startedAt,
     });
     if (recorded) this.#recordTools();
     if (this.ephemeral) this.interaction.end();

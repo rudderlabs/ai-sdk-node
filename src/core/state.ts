@@ -30,6 +30,8 @@ interface State {
   prices: Map<string, Price>;
   /** Errors already recorded as a failed call, so a second observer of the same call skips them. */
   recordedErrors: WeakSet<object>;
+  /** Interactions not yet ended, by id, so finished spans can report into them. */
+  openInteractions: Map<string, WeakRef<Interaction>>;
 }
 
 // Shared through globalThis so an app that loads both the ESM and the CJS build
@@ -43,4 +45,5 @@ export const state: State = (holder[KEY] ??= {
   interactionStore: new AsyncLocalStorage<Interaction>(),
   prices: new Map<string, Price>(),
   recordedErrors: new WeakSet<object>(),
+  openInteractions: new Map<string, WeakRef<Interaction>>(),
 });
