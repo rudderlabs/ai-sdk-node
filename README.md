@@ -390,18 +390,18 @@ Set `RUDDERSTACK_AI_DEBUG=1` to log everything tracking drops or ignores; tracki
 
 ## Compatibility
 
-| Package                                             | Supported                         | Tested in CI             |
-| --------------------------------------------------- | --------------------------------- | ------------------------ |
-| Node.js                                             | `>=24`                            | 24, 26                   |
-| `openai`                                            | `>=7.0.0 <8.0.0`                  | 7.0.0 and latest 7.x     |
-| `@anthropic-ai/sdk`                                 | `>=0.100.0 <1.0.0`                | 0.100.0 and latest       |
-| `ai` (Vercel AI SDK)                                | `>=7.0.0 <8.0.0`                  | 7.0.0 and latest 7.x     |
-| `@langchain/core`                                   | `>=1.2.14 <2.0.0`                 | 1.2.14 and latest 1.x    |
-| `@anthropic-ai/claude-agent-sdk`                    | `>=0.3.142 <0.4.0`                | 0.3.142 and latest 0.3.x |
-| `@opentelemetry/api` (tracing)                      | `^1.9.0`                          | 1.9.0 and latest 1.x     |
-| `@opentelemetry/sdk-trace-base` / `-node` (tracing) | `^2.0.0`                          | 2.0.0 and latest 2.x     |
-| `@ai-sdk/otel` (Vercel tracing)                     | `^1.0.0`                          | 1.0.0 and latest 1.x     |
-| `@rudderstack/rudder-sdk-node`                      | any version with `track(message)` | 3.x                      |
+| Package                                             | Supported                         | Tested in CI                               |
+| --------------------------------------------------- | --------------------------------- | ------------------------------------------ |
+| Node.js                                             | `>=24`                            | 24, 26                                     |
+| `openai`                                            | `>=7.0.0 <8.0.0`                  | 7.0.0 and latest 7.x                       |
+| `@anthropic-ai/sdk`                                 | `>=0.100.0 <1.0.0`                | 0.100.0 and latest                         |
+| `ai` (Vercel AI SDK)                                | `>=5.0.0 <8.0.0`                  | 5.0.0, 6.0.0, 7.0.0 and the latest of each |
+| `@langchain/core`                                   | `>=1.2.14 <2.0.0`                 | 1.2.14 and latest 1.x                      |
+| `@anthropic-ai/claude-agent-sdk`                    | `>=0.3.142 <0.4.0`                | 0.3.142 and latest 0.3.x                   |
+| `@opentelemetry/api` (tracing)                      | `^1.9.0`                          | 1.9.0 and latest 1.x                       |
+| `@opentelemetry/sdk-trace-base` / `-node` (tracing) | `^2.0.0`                          | 2.0.0 and latest 2.x                       |
+| `@ai-sdk/otel` (Vercel tracing)                     | `^1.0.0`                          | 1.0.0 and latest 1.x                       |
+| `@rudderstack/rudder-sdk-node`                      | any version with `track(message)` | 3.x                                        |
 
 The Python SDK, [`rudderstack-ai`](https://github.com/rudderlabs/ai-sdk-python), sends the same events: both run the shared fixtures in [`spec/fixtures/`](spec/fixtures).
 

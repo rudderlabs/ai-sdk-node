@@ -10,15 +10,32 @@ if (mode !== 'lowest' && mode !== 'latest') {
   process.exit(1);
 }
 
-const { peerDependencies } = JSON.parse(
+const { peerDependencies, devDependencies } = JSON.parse(
   readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
 );
-const specs = Object.entries(peerDependencies).map(([name, range]) => {
-  if (mode === 'latest') return `${name}@${range}`;
-  const lowest = /^(?:>=|\^)\s*(\S+)/.exec(range)?.[1];
+
+// Older majors of a peer are tested through `<name>-v<major>` npm aliases in devDependencies
+// (`ai-v5`: `npm:ai@5.0.269`); the peer itself then covers only the newest major of its range.
+const aliased = new Map();
+for (const [alias, spec] of Object.entries(devDependencies)) {
+  const name = /^npm:(.+)@\d/.exec(spec)?.[1];
+  const major = /-v(\d+)$/.exec(alias)?.[1];
+  if (!name || !major) continue;
+  aliased.set(name, [...(aliased.get(name) ?? []), Number(major)]);
+}
+
+const specs = Object.entries(peerDependencies).flatMap(([name, range]) => {
+  const majors = aliased.get(name) ?? [];
+  const old = majors.map(
+    (m) => `${name}-v${m}@npm:${name}@${mode === 'latest' ? '^' : ''}${m}.0.0`,
+  );
+  if (mode === 'latest') return [...old, `${name}@${range}`];
+  const lowest = majors.length
+    ? `${Math.max(...majors) + 1}.0.0`
+    : /^(?:>=|\^)\s*(\S+)/.exec(range)?.[1];
   if (!lowest)
     throw new Error(`${name}: range "${range}" must start with ">=<version>" or "^<version>"`);
-  return `${name}@${lowest}`;
+  return [...old, `${name}@${lowest}`];
 });
 
 console.log(`installing ${mode} peers: ${specs.join(' ')}`);

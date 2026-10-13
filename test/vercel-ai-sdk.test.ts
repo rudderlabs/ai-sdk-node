@@ -476,8 +476,37 @@ describe('normaliseUsage', () => {
       cachedInputTokens: 40,
       cacheWriteTokens: 0,
     });
-    // The flat pre-v7 shape is outside the supported range (ai >= 7).
-    expect(normaliseUsage({ inputTokens: 100, outputTokens: 10 })).toBeUndefined();
+    // AI SDK v5 provider usage (flat); reasoning already inside outputTokens
+    expect(
+      normaliseUsage({
+        inputTokens: 100,
+        outputTokens: 10,
+        totalTokens: 110,
+        reasoningTokens: 4,
+        cachedInputTokens: 40,
+      }),
+    ).toEqual({ inputTokens: 100, outputTokens: 10, cachedInputTokens: 40, cacheWriteTokens: 0 });
+    // generateText's result usage (v6 and v7): inputTokenDetails / outputTokenDetails
+    expect(
+      normaliseUsage({
+        inputTokens: 100,
+        inputTokenDetails: { noCacheTokens: 50, cacheReadTokens: 40, cacheWriteTokens: 10 },
+        outputTokens: 10,
+        outputTokenDetails: { textTokens: 6, reasoningTokens: 4 },
+        totalTokens: 110,
+      }),
+    ).toEqual({ inputTokens: 100, outputTokens: 10, cachedInputTokens: 40, cacheWriteTokens: 10 });
+    expect(
+      normaliseUsage({
+        inputTokens: undefined,
+        inputTokenDetails: { noCacheTokens: 50, cacheReadTokens: 40, cacheWriteTokens: 10 },
+        outputTokens: undefined,
+        outputTokenDetails: { textTokens: 6, reasoningTokens: 4 },
+      }),
+    ).toEqual({ inputTokens: 100, outputTokens: 10, cachedInputTokens: 40, cacheWriteTokens: 10 });
+    expect(
+      normaliseUsage({ inputTokens: undefined, outputTokens: undefined, totalTokens: undefined }),
+    ).toBeUndefined();
     expect(
       normaliseUsage({
         inputTokens: { noCache: 200, cacheRead: 300, cacheWrite: 500 },
