@@ -289,6 +289,8 @@ await aiContext({ accountId: job.workspaceId, onBehalfOf: job.createdBy }, () =>
 - **The fields work everywhere.** `aiInteraction` and `startInteraction` accept `accountId`, `onBehalfOf`, `triggerSource`, `taskName` and `parentInteractionId` too (no chaining or defaults there); `trackAction` accepts `accountId` and `onBehalfOf`, for example for a human's late feedback on a background run (the human is then the `userId`).
 - **No group call.** `account_id` is an event property only; the SDK does not set a group ID in the event context. Call `analytics.group()` yourself if a destination needs the account as a group.
 
+- **Tracing.** Spans started inside a task carry its `rudderstack.interaction_id`, and with `productEvents` their calls count toward the task's `ai_response_received`. The background fields are not span attributes: join spans to the task's events on `interaction_id`.
+
 See [`examples/background-agent`](examples/background-agent).
 
 ## Configuration

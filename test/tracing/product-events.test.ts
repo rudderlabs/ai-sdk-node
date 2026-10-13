@@ -10,7 +10,7 @@ import { generateText, stepCountIs, streamText, tool, wrapLanguageModel } from '
 import OpenAI from 'openai';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { z } from 'zod';
-import { aiInteraction, Interaction } from '../../src/index.ts';
+import { aiInteraction, aiTask, Interaction } from '../../src/index.ts';
 import { wrapOpenAI } from '../../src/openai/index.ts';
 import { createSpanProcessor } from '../../src/tracing/setup.ts';
 import { spanErrorType, spanRole } from '../../src/tracing/product-events.ts';
@@ -96,6 +96,30 @@ describe.each(Object.entries(integrations))('Vercel AI SDK spans (%s)', (_, crea
     expect(response.total_output_tokens).toBeGreaterThan(0);
     expect(response.total_cost_usd).toBeGreaterThan(0);
     expect(analytics.integrations()).toEqual(['tracing/vercel-ai-sdk', 'tracing/vercel-ai-sdk']);
+  });
+
+  it('reports spans inside aiTask into the task, with its background fields', async () => {
+    const analytics = setup();
+    const { provider } = vercelProvider();
+    const openai = createOpenAI({ baseURL: llm.openaiBaseUrl, apiKey: 'test-key' });
+    await aiTask('alert-triage', { accountId: 'acct_1', onBehalfOf: 'user_1' }, () =>
+      generateText({
+        model: openai.chat('gpt-mock'),
+        prompt: 'Triage this alert',
+        telemetry: { integrations: [create(provider)] },
+      }),
+    );
+    await provider.shutdown();
+    const event = analytics.one('ai_response_received');
+    expect(event.userId).toBeUndefined();
+    expect(event.properties).toMatchObject({
+      trigger: 'system',
+      task_name: 'alert-triage',
+      account_id: 'acct_1',
+      on_behalf_of: 'user_1',
+      llm_call_count: 1,
+    });
+    expect(analytics.integrations()).toEqual(['tracing/vercel-ai-sdk']);
   });
 
   it('counts a call the middleware also reported once', async () => {
