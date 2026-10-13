@@ -192,6 +192,21 @@ describe('middleware', () => {
     expect(analytics.events[0]!.context.sessionId).toBe(SESSION_ID);
   });
 
+  it('withAiContext keeps the request type of the handler (Next.js NextRequest)', async () => {
+    class NextRequest extends Request {
+      readonly nextUrl = new URL(this.url);
+    }
+    setup();
+    const handler = withAiContext(
+      async (req: NextRequest, ctx: { params: Promise<{ id: string }> }) =>
+        `${req.nextUrl.pathname}:${(await ctx.params).id}`,
+    );
+    const result: Promise<string> = handler(new NextRequest('http://x/a'), {
+      params: Promise.resolve({ id: '7' }),
+    });
+    expect(await result).toBe('/a:7');
+  });
+
   it('withAiContext covers a Fetch handler and its streamed body', async () => {
     const analytics = setup();
     const handler = withAiContext(async (_req: Request, tag: string) =>

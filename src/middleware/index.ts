@@ -33,8 +33,8 @@ export function aiContextMiddleware(): (
  * export const POST = withAiContext(async (request: Request) => { ... });
  * ```
  */
-export function withAiContext<A extends unknown[], R>(
-  handler: (request: Request, ...rest: A) => R,
-): (request: Request, ...rest: A) => R {
+export function withAiContext<Req extends Request, A extends unknown[], R>(
+  handler: (request: Req, ...rest: A) => R,
+): (request: Req, ...rest: A) => R {
   return (request, ...rest) => aiContext({ request }, () => handler(request, ...rest));
 }
