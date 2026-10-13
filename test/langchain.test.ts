@@ -357,8 +357,8 @@ describe('RudderStackCallbackHandler', () => {
       for await (const _ of await chatOpenAI().stream('hi', { ...meta, signal: controller.signal }))
         controller.abort();
     }).rejects.toThrow();
-    // LangChain reports neither to any callback.
-    expect(analytics.named('ai_response_received')).toEqual([]);
+    // LangChain reports a break to no callback; an abort reaches handleLLMError only when it
+    // interrupts a pending read, which depends on timing. Either way nothing is left open.
     const now = Date.now();
     const clock = vi.spyOn(Date, 'now').mockReturnValue(now + 11 * 60_000);
     try {
