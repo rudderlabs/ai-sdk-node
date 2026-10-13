@@ -8,6 +8,10 @@ export interface AiContextValues {
   anonymousId?: string | undefined;
   conversationId?: string | undefined;
   feature?: string | undefined;
+  /** Customer, workspace or tenant the work is for (`account_id`). */
+  accountId?: string | undefined;
+  /** The human who requested or owns the work (`on_behalf_of`); not the actor. */
+  onBehalfOf?: string | undefined;
   analytics?: AnalyticsClient | undefined;
   context?: MessageContext | undefined;
 }

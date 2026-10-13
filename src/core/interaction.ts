@@ -32,6 +32,19 @@ export interface InteractionOptions {
   traceId?: string | undefined;
   /** `user` (default) or `system` for app-initiated runs. */
   trigger?: Trigger | undefined;
+  /** Customer, workspace or tenant the work is for (`account_id`). Falls back to the enclosing `aiContext`. */
+  accountId?: string | undefined;
+  /**
+   * The human who requested or owns the work (`on_behalf_of`). Not the actor: leave `userId`
+   * unset for system runs. Falls back to the enclosing `aiContext`.
+   */
+  onBehalfOf?: string | undefined;
+  /** Why the run started (`trigger_source`): `schedule`, `webhook`, `slack`, `queue`, `agent`, `api`, `user`… */
+  triggerSource?: string | undefined;
+  /** The job or task being run (`task_name`), for example `alert-triage`. */
+  taskName?: string | undefined;
+  /** The interaction that started this one (`parent_interaction_id`): agent hand-offs, sub-tasks. */
+  parentInteractionId?: string | undefined;
   /** RudderStack client for this interaction. Wins over context, adapter and global clients. */
   analytics?: AnalyticsClient | undefined;
   /** Overrides the global `captureContent` setting for this interaction. */
@@ -158,7 +171,16 @@ const RESERVED_PROPERTIES = new Set([
   'prompt_text',
   'input_method',
   'trace_id',
+  'account_id',
+  'on_behalf_of',
+  'trigger_source',
+  'task_name',
+  'parent_interaction_id',
 ]);
+
+/** A non-empty string, or `undefined`: the spec sends these only when set, never null. */
+export const nonEmpty = (v: unknown): string | undefined =>
+  typeof v === 'string' && v !== '' ? v : undefined;
 
 type Pending = [event: string, properties: () => Record<string, unknown>, timestamp: Date];
 
@@ -189,6 +211,11 @@ export class Interaction {
   readonly conversationId: string;
   readonly feature: string | undefined;
   readonly trigger: Trigger;
+  readonly accountId: string | undefined;
+  readonly onBehalfOf: string | undefined;
+  readonly triggerSource: string | undefined;
+  readonly taskName: string | undefined;
+  readonly parentInteractionId: string | undefined;
   readonly captureContent: boolean;
   intent: string | undefined;
   outcome: string | undefined;
@@ -229,6 +256,11 @@ export class Interaction {
     this.intent = options.intent;
     this.traceId = options.traceId;
     this.trigger = options.trigger ?? 'user';
+    this.accountId = nonEmpty(options.accountId) ?? nonEmpty(ctx.accountId);
+    this.onBehalfOf = nonEmpty(options.onBehalfOf) ?? nonEmpty(ctx.onBehalfOf);
+    this.triggerSource = nonEmpty(options.triggerSource);
+    this.taskName = nonEmpty(options.taskName);
+    this.parentInteractionId = nonEmpty(options.parentInteractionId);
     this.captureContent = options.captureContent ?? state.config.captureContent;
     this.#explicitAnalytics = options.analytics ?? ctx.analytics;
     this.#adapterAnalytics = options.adapterAnalytics;
@@ -522,6 +554,11 @@ export class Interaction {
       interaction_id: this.id,
     };
     if (this.feature) p.feature = this.feature;
+    if (this.accountId) p.account_id = this.accountId;
+    if (this.onBehalfOf) p.on_behalf_of = this.onBehalfOf;
+    if (this.triggerSource) p.trigger_source = this.triggerSource;
+    if (this.taskName) p.task_name = this.taskName;
+    if (this.parentInteractionId) p.parent_interaction_id = this.parentInteractionId;
     return p;
   }
 
@@ -749,9 +786,18 @@ export async function aiInteraction<T>(
   options: StartInteractionOptions,
   fn: (interaction: Interaction) => T | Promise<T>,
 ): Promise<T> {
-  const { userId, anonymousId, conversationId, feature, analytics, context } = options ?? {};
+  const {
+    userId,
+    anonymousId,
+    conversationId,
+    feature,
+    accountId,
+    onBehalfOf,
+    analytics,
+    context,
+  } = options ?? {};
   return aiContext(
-    { userId, anonymousId, conversationId, feature, analytics, context },
+    { userId, anonymousId, conversationId, feature, accountId, onBehalfOf, analytics, context },
     async () => {
       const interaction = startInteraction(options);
       try {

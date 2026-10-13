@@ -26,6 +26,7 @@ export {
   type LlmCall,
   type StartInteractionOptions,
 } from './core/interaction.js';
+export { aiTask, type TaskOptions } from './core/task.js';
 export {
   clearPrices,
   estimateCost,

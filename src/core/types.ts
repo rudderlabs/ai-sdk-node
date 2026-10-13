@@ -20,6 +20,8 @@ export interface TrackMessage {
  */
 export interface AnalyticsClient {
   track(message: TrackMessage): unknown;
+  /** Sends queued events now. `aiTask` calls it (and awaits it) when the task ends. */
+  flush?(): unknown;
 }
 
 /**
