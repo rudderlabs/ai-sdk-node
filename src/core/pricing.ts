@@ -77,8 +77,9 @@ export function clearPrices(): void {
 // What may follow a registered name on the same model: dates, snapshot numbers, versions and
 // tags (`-2024-08-06`, `-20251001`, `-0613`, `-001`, `-v2`, `:0`, `@20241022`, `-latest`), never
 // a word such as `-mini`, which names another model. Shared with the Python SDK.
+// The alternatives never overlap and a `:`/`@` tag only ends the suffix, so matching is linear.
 const VERSION_SUFFIX =
-  /^(?:-[0-9]{4}-[0-9]{2}-[0-9]{2}|-[0-9]{8}|-[0-9]{3,4}|-v[0-9]+(?:\.[0-9]+)*|:[0-9a-z._-]+|@[0-9a-z._-]+|-latest)+$/;
+  /^(?:-[0-9]{4}-[0-9]{2}-[0-9]{2}|-[0-9]{8}|-[0-9]{3,4}|-v[0-9]+(?:\.[0-9]+)*|-latest)*(?:[:@][0-9a-z._-]+)?$/;
 
 /**
  * Finds the registered price for a call: a registered name matches the model exactly or

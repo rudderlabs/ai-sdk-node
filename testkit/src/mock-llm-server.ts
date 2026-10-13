@@ -625,8 +625,10 @@ export async function startMockLlmServer(
           error: { type: 'not_found_error', message: `mock: no route for ${req.method} ${path}` },
         });
       } catch (err) {
+        // Log the cause here; the client only needs a generic provider-shaped 500.
+        console.error('mock-llm-server:', err);
         if (!res.headersSent)
-          sendJson(res, 500, { error: { type: 'api_error', message: String(err) } });
+          sendJson(res, 500, { error: { type: 'api_error', message: 'mock: internal error' } });
         else res.end();
       }
     })();
