@@ -40,8 +40,8 @@ configure({
 
 No prices ship with the package: list prices change and many customers negotiate their own.
 
-1. **Framework-reported cost** wins (the Claude Agent SDK reports it).
-2. Otherwise **your prices**: `registerPrice(model, { inputPerMtok, outputPerMtok, cachedInputPerMtok?, cacheWritePerMtok?, provider? })`, `registerPrices({...})` or `configure({ prices })`, which all add to the same table (`clearPrices()` resets it). A registered name prices that exact model, or the same model with a version suffix (`gpt-4o` also prices `gpt-4o-2024-08-06`, `claude-3-5-sonnet` prices `claude-3-5-sonnet-v2@20241022`), never another model of the family: `gpt-4o` does not price `gpt-4o-mini`, so register each model you use. The longest matching name wins; a price with `provider` only matches that provider and beats a generic price for the same model, whatever the registration order. Cache reads and writes fall back to the input price; Anthropic 1-hour cache writes use `cacheWrite1hPerMtok`, falling back to `cacheWritePerMtok`. Costs are rounded half-up to 8 decimals.
+1. **Provider or gateway-reported cost** wins: OpenRouter `usage.cost`, Vercel AI Gateway `providerMetadata.gateway.cost`, LiteLLM proxy `x-litellm-response-cost`, and framework totals such as the Claude Agent SDK's.
+2. Otherwise **your prices**: `registerPrice(model, { inputPerMtok, outputPerMtok, cachedInputPerMtok?, cacheWritePerMtok?, provider? })`, `registerPrices({...})` or `configure({ prices })`, which all add to the same table (`clearPrices()` resets it). A registered name prices that exact model, the same model with a version suffix, or a vendor-prefixed served name (`gpt-4o` prices `gpt-4o-2024-08-06` and `openai/gpt-4o`). It never prices another model of the family: `gpt-4o` does not price `openai/gpt-4o-mini`, so register each model you use. The longest matching name wins; a price with `provider` only matches that provider and beats a generic price for the same model, whatever the registration order. Cache reads and writes fall back to the input price; Anthropic 1-hour cache writes use `cacheWrite1hPerMtok`, falling back to `cacheWritePerMtok`. Costs are rounded half-up to 8 decimals.
 3. Otherwise **tokens only**: no `cost_usd`.
 
 ### Cloud model IDs
@@ -55,6 +55,8 @@ Family members are never matched: `anthropic.claude-sonnet-4-5-mini-v1:0` is not
 The SDK never sends a cost it doesn't know: an unpriced, failed or cancelled call keeps its tokens but has no `cost_usd` and adds nothing to totals (a failed OpenAI Responses API response keeps its reported tokens). `total_cost_usd` is the sum of the priced calls, sent only when every successful call was priced, so a partial total never understates spend. A real priced `0` is sent as `0`.
 
 Token totals follow the spec: `input_tokens` includes cached and cache-write tokens for every provider (Anthropic and Claude Agent SDK counts are normalised), with cache reads also reported as `cached_input_tokens`.
+
+Gateways and routers (`openrouter`, `litellm`, `gateway`) may serve another model than the one requested. `model` / `primary_model` keep the full served name (`openai/gpt-4o`) and the call is reported under its vendor prefix (`openai`; the shared table in `spec/fixtures/providers-v0.1.json` names aliases such as `mistralai` → `mistral`); a served model without a prefix keeps the gateway's name. `requested_model`, on `usage_breakdown` entries and `ai_llm_response_received`, holds the requested model when another one served the call (not for a dated version of it).
 
 ### Warehouse column types
 

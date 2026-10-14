@@ -241,6 +241,14 @@ await aiInteraction({ userId, conversationId }, async (interaction) => {
 
 `inputTokens` includes cached and cache-write tokens; see [`LlmCall`](docs/integrations.md#other-frameworks) for every field.
 
+### Gateways and routers
+
+- **OpenRouter**: `wrapOpenAI(new OpenAI({ baseURL: 'https://openrouter.ai/api/v1' }), { provider: 'openrouter' })`. Its `usage.cost` is the call's cost.
+- **LiteLLM proxy**: `wrapOpenAI(new OpenAI({ baseURL: 'http://localhost:4000/v1' }), { provider: 'litellm' })`. The served deployment comes from the `x-litellm-model-name` header (the body's `model` is the alias you asked for), the cost from `x-litellm-response-cost`, or from `usage.cost` in a stream. Node.js reaches LiteLLM through its proxy only; the Python SDK also instruments the LiteLLM SDK.
+- **Vercel AI Gateway** (Node.js only): `rudderstackMiddleware` on a `gateway(...)` model reads `providerMetadata.gateway`: `cost` is the call's cost and `routing.finalProvider` the provider that served it.
+
+A gateway's call is reported under the served model's vendor (`openai/gpt-4o` → `openai`, full name in `model`). When a router or fallback served another model than the one asked for, `requested_model` (on `usage_breakdown` entries and `ai_llm_response_received`) holds the requested one; a dated version of the same model is not another model. Cost: the provider's or gateway's reported cost, then your registered price (which also matches the name after the vendor prefix: `gpt-4o` prices `openai/gpt-4o-2024-08-06`), otherwise none.
+
 ### Cloud model IDs and pricing
 
 Register the base model once; cloud model IDs find it:
@@ -459,14 +467,14 @@ Per-interaction overrides, client precedence, cost rules, warehouse column types
 
 ## Troubleshooting
 
-| Symptom                                    | Cause and fix                                                                                                                                                           |
-| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| No events, warning `no RudderStack client` | No client anywhere: call `configure({ analytics })`.                                                                                                                    |
-| Events missing from a Lambda or script     | The process exited before the client sent its batch: `await flush()`.                                                                                                   |
-| One answer split into many                 | Calls ran outside `aiInteraction`, a stream was read after it ended, or a LangChain handler is on the model constructor. Wrap each user turn; return or `bind` streams. |
-| No `total_cost_usd`                        | A model is not priced (register each model, see [Cost](docs/configuration.md#cost)), a call failed or was cancelled, or a streamed OpenAI-compatible call had no usage. |
-| No `ai_interaction_classified`             | No classifier, an interaction the SDK opened itself, an answer that failed, or a classifier error (logged once).                                                        |
-| Cost column is an integer in the warehouse | The first loaded value was `0`: see [warehouse column types](docs/configuration.md#warehouse-column-types).                                                             |
+| Symptom                                    | Cause and fix                                                                                                                                                                                |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| No events, warning `no RudderStack client` | No client anywhere: call `configure({ analytics })`.                                                                                                                                         |
+| Events missing from a Lambda or script     | The process exited before the client sent its batch: `await flush()`.                                                                                                                        |
+| One answer split into many                 | Calls ran outside `aiInteraction`, a stream was read after it ended, or a LangChain handler is on the model constructor. Wrap each user turn; return or `bind` streams.                      |
+| No `total_cost_usd`                        | The provider/gateway reported no cost and a model is not priced (see [Cost](docs/configuration.md#cost)), a call failed or was cancelled, or a streamed OpenAI-compatible call had no usage. |
+| No `ai_interaction_classified`             | No classifier, an interaction the SDK opened itself, an answer that failed, or a classifier error (logged once).                                                                             |
+| Cost column is an integer in the warehouse | The first loaded value was `0`: see [warehouse column types](docs/configuration.md#warehouse-column-types).                                                                                  |
 
 Set `RUDDERSTACK_AI_DEBUG=1` to log everything tracking drops or ignores; tracking never throws into your code. Tracing reports through OpenTelemetry's `diag` logger instead (`diag.setLogger(new DiagConsoleLogger(), DiagLogLevel.WARN)`).
 
@@ -506,8 +514,8 @@ No API was removed. Behaviour changes:
 - OpenAI background responses (`background: true`, not streamed) pass through untracked: they are only queued, and polling with `responses.retrieve` is not intercepted. `Stream.tee()` bypasses tracking; a call consumed only through `.asResponse()` is not recorded.
 - A cancelled stream from a provider that reports usage only at the end (OpenAI Chat Completions, the Vercel AI SDK) keeps 0 tokens.
 - Claude Agent SDK call counts come from streamed assistant messages; a resumed run without `usageBaseline` can undercount subagent output tokens.
-- MCP traffic, LiteLLM and Mastra are not covered.
-- Node only: the Vercel AI SDK integration and `withAiContext`. Python only: Deep Agents, `aflush()`, the Django and Flask middleware.
+- MCP traffic and Mastra are not covered.
+- Node only: the Vercel AI SDK integration (and with it the Vercel AI Gateway) and `withAiContext`. Python only: Deep Agents, the LiteLLM SDK integration (Node.js covers LiteLLM through its proxy), `aflush()`, the Django and Flask middleware.
 
 ## Contributing
 

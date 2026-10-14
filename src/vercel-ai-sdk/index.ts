@@ -15,6 +15,8 @@ import {
   wasRecorded,
 } from '../core/errors.js';
 import { interactionForCall, type Interaction, type ToolCall } from '../core/interaction.js';
+import { reportedCost } from '../core/pricing.js';
+import { normalizeProvider } from '../core/provider-normalization.js';
 import { state } from '../core/state.js';
 import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
@@ -54,6 +56,19 @@ interface Usage {
 const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
 const obj = (v: unknown): Record<string, unknown> | undefined =>
   v && typeof v === 'object' ? (v as Record<string, unknown>) : undefined;
+
+/** Vercel AI Gateway metadata: its cost (a decimal string) and the provider that served the call. */
+function gatewayOf(providerMetadata: unknown): {
+  costUsd: number | undefined;
+  provider: string | undefined;
+} {
+  const gateway = obj(obj(providerMetadata)?.gateway);
+  const served = obj(gateway?.routing)?.finalProvider;
+  return {
+    costUsd: reportedCost(gateway?.cost),
+    provider: typeof served === 'string' ? normalizeProvider(served) : undefined,
+  };
+}
 
 /**
  * Spec v0.2 token fields from AI SDK usage, in any of its shapes:
@@ -268,11 +283,15 @@ export function rudderstackMiddleware(
     },
   ): void => {
     const u = usageOf(r.usage, r.providerMetadata);
+    const gateway = gatewayOf(r.providerMetadata);
+    const requested = typeof model.modelId === 'string' ? model.modelId : undefined;
     const recorded = interaction.recordCall({
       integration: INTEGRATION,
-      provider: providerOf(model),
-      model: r.modelId ?? (typeof model.modelId === 'string' ? model.modelId : undefined),
+      provider: gateway.provider ?? providerOf(model),
+      model: r.modelId ?? requested,
+      requestedModel: requested,
       ...(u ?? {}),
+      costUsd: gateway.costUsd,
       agentName,
       responseId: r.responseId,
       finishReason: finishReasonOf(r.finishReason),

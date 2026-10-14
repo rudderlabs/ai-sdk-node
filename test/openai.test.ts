@@ -68,6 +68,119 @@ describe('chat.completions.create', () => {
     expect(p.total_cost_usd).toBeCloseTo(expected, 10);
   });
 
+  it('uses OpenRouter usage cost and records requested versus served models', async () => {
+    const analytics = setup({
+      prices: { 'gpt-4o': { inputPerMtok: 99, outputPerMtok: 99 } },
+      emitLlmCalls: true,
+    });
+    llm.script('openai.chat', {
+      json: {
+        id: 'or-1',
+        model: 'openai/gpt-4o',
+        choices: [
+          { index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } },
+        ],
+        usage: { prompt_tokens: 100, completion_tokens: 10, cost: 0.0042 },
+      },
+    });
+    await client({ provider: 'openrouter' }).chat.completions.create({
+      model: 'openai/auto',
+      messages: ask('hi'),
+    });
+    expect(analytics.response()).toMatchObject({
+      primary_provider: 'openai',
+      primary_model: 'openai/gpt-4o',
+      total_cost_usd: 0.0042,
+    });
+    expect(
+      (analytics.response().usage_breakdown as Array<Record<string, unknown>>)[0]!.requested_model,
+    ).toBe('openai/auto');
+    expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+      provider: 'openai',
+      model: 'openai/gpt-4o',
+      requested_model: 'openai/auto',
+      cost_usd: 0.0042,
+    });
+  });
+
+  it('uses LiteLLM response-header cost once and falls back to registered pricing when invalid or blank', async () => {
+    const reply = {
+      id: 'litellm-1',
+      model: 'openai/gpt-4o',
+      choices: [{ index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } }],
+      usage: { prompt_tokens: 100, completion_tokens: 10 },
+    };
+    const analytics = setup({
+      prices: { 'gpt-4o': { inputPerMtok: 1, outputPerMtok: 2, provider: 'openai' } },
+    });
+    llm.script('openai.chat', {
+      headers: { 'x-litellm-response-cost': '0.0123' },
+      json: reply,
+    });
+    const pending = client({ provider: 'litellm' }).chat.completions.create({
+      model: 'fallback-chain',
+      messages: ask('hi'),
+    });
+    const { data, response } = await pending.withResponse();
+    expect(response.headers.get('x-litellm-response-cost')).toBe('0.0123');
+    expect((await pending).id).toBe(data.id);
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 1,
+      primary_model: 'openai/gpt-4o',
+      total_cost_usd: 0.0123,
+    });
+    expect(
+      (analytics.response().usage_breakdown as Array<Record<string, unknown>>)[0]!.requested_model,
+    ).toBe('fallback-chain');
+
+    const fallback = setup({
+      prices: { 'gpt-4o': { inputPerMtok: 1, outputPerMtok: 2, provider: 'openai' } },
+    });
+    llm.script('openai.chat', {
+      headers: { 'x-litellm-response-cost': '-1' },
+      json: { ...reply, id: 'litellm-2' },
+    });
+    await client({ provider: 'litellm' }).chat.completions.create({
+      model: 'fallback-chain',
+      messages: ask('hi'),
+    });
+    expect(fallback.response().total_cost_usd).toBe(0.00012);
+
+    const blank = setup({
+      prices: { 'gpt-4o': { inputPerMtok: 1, outputPerMtok: 2, provider: 'openai' } },
+    });
+    llm.script('openai.chat', {
+      headers: { 'x-litellm-response-cost': '   ' },
+      json: { ...reply, id: 'litellm-3' },
+    });
+    await client({ provider: 'litellm' }).chat.completions.create({
+      model: 'fallback-chain',
+      messages: ask('hi'),
+    });
+    expect(blank.response().total_cost_usd).toBe(0.00012);
+  });
+
+  it('falls back to registered pricing when OpenRouter usage cost is blank', async () => {
+    const analytics = setup({
+      prices: { 'gpt-4o': { inputPerMtok: 1, outputPerMtok: 2, provider: 'openai' } },
+    });
+    llm.script('openai.chat', {
+      json: {
+        id: 'or-blank-cost',
+        model: 'openai/gpt-4o',
+        choices: [
+          { index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } },
+        ],
+        usage: { prompt_tokens: 100, completion_tokens: 10, cost: '' },
+      },
+    });
+    await client({ provider: 'openrouter' }).chat.completions.create({
+      model: 'openai/auto',
+      messages: ask('hi'),
+    });
+    expect(analytics.response().total_cost_usd).toBe(0.00012);
+  });
+
   it('injects include_usage with streamUsage: true, hides the usage chunk and leaves caller params intact', async () => {
     const analytics = setup();
     const openai = client({ streamUsage: true });
@@ -377,6 +490,18 @@ describe('chat.completions.create', () => {
     expect(analytics.response().llm_call_count).toBe(1);
   });
 
+  it('keeps .asResponse() working and records once', async () => {
+    const analytics = setup();
+    const openai = client();
+    await aiInteraction({ userId: 'u' }, async () => {
+      const pending = openai.chat.completions.create({ model: 'gpt-4o-mini', messages: ask('hi') });
+      const response = await pending.asResponse();
+      expect(response.status).toBe(200);
+      expect((await pending).id).toMatch(/^chatcmpl-/);
+    });
+    expect(analytics.response().llm_call_count).toBe(1);
+  });
+
   it('counts tool calls once when an APIPromise is consumed twice', async () => {
     const analytics = setup();
     const openai = client();
@@ -628,6 +753,69 @@ describe('responses.create', () => {
     expect(p.total_input_tokens).toBeGreaterThan(0);
     expect(p.time_to_first_token_ms).toBeGreaterThanOrEqual(0);
     expect(p.total_cost_usd).toBeGreaterThan(0);
+  });
+
+  it('uses LiteLLM response-header cost for a terminal Responses stream', async () => {
+    const analytics = setup({ prices: { 'gpt-4.1': { inputPerMtok: 99, outputPerMtok: 99 } } });
+    llm.script('openai.responses', {
+      headers: { 'x-litellm-response-cost': '0.0456' },
+      sse: [
+        {
+          event: 'response.completed',
+          data: {
+            type: 'response.completed',
+            response: {
+              id: 'resp-litellm-stream',
+              object: 'response',
+              created_at: 1,
+              model: 'openai/gpt-4.1',
+              status: 'completed',
+              output: [],
+              usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+            },
+          },
+        },
+      ],
+    });
+    const stream = await client({ provider: 'litellm' }).responses.create({
+      model: 'fallback-chain',
+      input: 'hi',
+      stream: true,
+    });
+    for await (const _ of stream) {
+      // consume the terminal event
+    }
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 1,
+      primary_provider: 'openai',
+      primary_model: 'openai/gpt-4.1',
+      total_cost_usd: 0.0456,
+    });
+    expect(
+      (analytics.response().usage_breakdown as Array<Record<string, unknown>>)[0]!.requested_model,
+    ).toBe('fallback-chain');
+  });
+
+  it('takes the LiteLLM proxy served model from x-litellm-model-name', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    llm.script('openai.responses', {
+      headers: { 'x-litellm-model-name': 'gemini/gemini-2.5-flash' },
+      json: {
+        id: 'resp-litellm-alias',
+        object: 'response',
+        created_at: 1,
+        model: 'fast',
+        status: 'completed',
+        output: [],
+        usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+      },
+    });
+    await client({ provider: 'litellm' }).responses.create({ model: 'fast', input: 'hi' });
+    expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+      provider: 'gcp.gemini',
+      model: 'gemini/gemini-2.5-flash',
+      requested_model: 'fast',
+    });
   });
 
   it('keeps a streamed response cut short unpriced', async () => {

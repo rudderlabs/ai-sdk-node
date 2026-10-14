@@ -117,6 +117,9 @@ function scrubValue(value: unknown, secrets: string[]): unknown {
   return value;
 }
 
+// Response headers a cassette keeps: the LiteLLM proxy's served model and cost.
+const KEPT_HEADERS = ['content-type', 'x-litellm-model-name', 'x-litellm-response-cost'];
+
 /** Returns a copy of `input` safe to commit; `env` stands in for the process environment. */
 export function scrub<T extends { interactions: unknown[] }>(
   input: T,
@@ -129,13 +132,10 @@ export function scrub<T extends { interactions: unknown[] }>(
     ...input,
     interactions: (input.interactions as Array<{ request: Json; response: Json }>).map(
       ({ request, response }) => {
-        const headers = Object.entries((response.headers as Json | undefined) ?? {}).filter(
-          ([name]) => name.toLowerCase() === 'content-type',
-        );
-        const out: Json = {
-          status: response.status,
-          headers: Object.fromEntries(headers.map(([, v]) => ['content-type', v])),
-        };
+        const headers = Object.entries((response.headers as Json | undefined) ?? {})
+          .map(([name, v]) => [name.toLowerCase(), v] as const)
+          .filter(([name]) => KEPT_HEADERS.includes(name));
+        const out: Json = { status: response.status, headers: Object.fromEntries(headers) };
         if ('body' in response) out.body = scrubValue(response.body, secrets);
         if ('events' in response) out.events = scrubValue(response.events, secrets);
         return {
@@ -215,6 +215,14 @@ function responsesFact(fact: CallFact, response: Json | undefined): void {
 }
 
 function callFact(api: ScriptRoute, response: CassetteInteraction['response']): CallFact {
+  const fact = bodyFact(api, response);
+  // The LiteLLM proxy names the served deployment in a header; its body has the requested alias.
+  const served = response.headers['x-litellm-model-name'];
+  if (api.startsWith('openai.') && served) fact.model = served;
+  return fact;
+}
+
+function bodyFact(api: ScriptRoute, response: CassetteInteraction['response']): CallFact {
   const fact: CallFact = {
     api,
     status: response.status >= 400 ? 'error' : 'success',
@@ -354,7 +362,7 @@ export function replayCassette(llm: MockLlmServer, cassette: Cassette): void {
   for (const { request, response } of cassette.interactions) {
     const route = routeOf(request.path);
     if (!route) continue;
-    const headers = { 'content-type': response.headers['content-type'] ?? 'application/json' };
+    const headers = { 'content-type': 'application/json', ...response.headers };
     llm.script(
       route,
       response.events
@@ -451,8 +459,14 @@ export async function startRecordingProxy(options: RecordingProxyOptions): Promi
             const contentType = String(upstreamRes.headers['content-type'] ?? '');
             const response: CassetteInteraction['response'] = {
               status: upstreamRes.statusCode ?? 0,
-              headers: { 'content-type': contentType },
+              headers: Object.fromEntries(
+                KEPT_HEADERS.flatMap((name) => {
+                  const value = upstreamRes.headers[name];
+                  return typeof value === 'string' ? [[name, value]] : [];
+                }),
+              ),
             };
+            response.headers['content-type'] = contentType;
             if (contentType.includes('text/event-stream')) response.events = parseSse(text);
             else response.body = parseJson(text);
             interactions[slot] = {

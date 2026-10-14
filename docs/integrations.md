@@ -63,12 +63,13 @@ Tracks `chat.completions.create`, `responses.create` and `beta.responses.create`
 | Option        | Default                   | Meaning                                                                                                          |
 | ------------- | ------------------------- | ---------------------------------------------------------------------------------------------------------------- |
 | `analytics`   | none                      | Client for calls when no interaction or context names one                                                        |
-| `provider`    | `openai`                  | Provider label for compatible endpoints (`openrouter`, `azure.ai.openai`, `vllm`, ...)                           |
+| `provider`    | `openai`                  | Provider label for compatible endpoints (`openrouter`, `litellm`, `azure.ai.openai`, `vllm`, ...)                |
 | `streamUsage` | every host, with fallback | Add `stream_options.include_usage` to streamed Chat Completions (the extra usage chunk is hidden from your code) |
 
 - By default `stream_options` is sent to every host. A request the endpoint rejects (HTTP 400 or 422 naming the parameter, or with no error code) is sent once more as you wrote it, so a working call never breaks; once a host names the parameter, that client and its `withOptions()` copies stop adding it there. Other rejections (a content filter, a prompt too long) are not resent. `streamUsage: true` always adds it (no resend); `false` never does. Without usage, a streamed call has no tokens and no cost.
 - `finish_reason` uses Chat Completions' terms on both APIs: a Responses output with only tool calls is `tool_calls`, `incomplete` at `max_output_tokens` is `length`, and a refusal (`message.refusal`, a Responses `refusal` part) is `refusal`; a streamed Chat Completions refusal keeps the wire's `stop`. Refusals and content filters are visible through `finish_reason`, not through status: a completed call is `response_status: success` even when the model refused, was filtered, or was cut off at `length` (structured output too), and it keeps its tokens and cost. Only an exception your code gets fails the answer: `chat.completions.parse()` throwing `LengthFinishReasonError` / `ContentFilterFinishReasonError` gives `response_status: error` with `error_type` `length` / `content_filter`. `responses.parse()` does not throw on an incomplete response, so that is a success.
 - In a chat app the Responses API's `previous_response_id` keeps history on OpenAI's side; nothing changes for tracking.
+- Gateways: with `provider: 'openrouter'` or `'litellm'`, the call is reported under the served model's vendor prefix, OpenRouter's and the LiteLLM proxy's `usage.cost` (or the proxy's `x-litellm-response-cost` header) is its cost, and the LiteLLM proxy's `x-litellm-model-name` header is its served model. See [Gateways and routers](../README.md#gateways-and-routers).
 - Not tracked: non-streamed `background: true` responses (only queued; they pass through, and polling is not intercepted), `Stream.tee()`, and a call consumed only through `.asResponse()`. OpenAI tool results carry no error flag, so `tool_breakdown` has no `error_count` for OpenAI.
 
 ## OpenAI Agents SDK
@@ -201,6 +202,7 @@ app.post('/api/chat', (req, res) =>
 - Inside an interaction, an attempt the AI SDK retries successfully is not counted; outside one, each failed attempt is reported as it happens. A fallback model that sends the same call to another model counts the failed call and the one that answered.
 - An `error` part mid-stream records a failed call; the tool calls it streamed before the error still count.
 - Tokens: cache reads and writes are reported where the provider gives them; reasoning tokens are counted in the output tokens once. With AI SDK v5, Anthropic cache tokens come from its provider metadata.
+- Vercel AI Gateway (`gateway('openai/gpt-4o')`, Node.js only): `providerMetadata.gateway.cost` (a decimal string) is the call's cost, ahead of registered prices, streamed or not; `routing.finalProvider` is the provider that served it (`bedrock` → `aws.bedrock`), else the model's vendor prefix. `model` is the served model and `requested_model` the gateway model ID when they differ.
 - Tracing the AI SDK with OpenTelemetry instead (or as well): [docs/tracing.md](tracing.md#vercel-ai-sdk-v7).
 
 ## LangChain and LangGraph

@@ -114,6 +114,8 @@ export type SpanRole = 'llm' | 'tool';
 export interface SpanCall {
   provider?: string | undefined;
   model?: string | undefined;
+  /** Requested model, when the span distinguishes it from the served model. */
+  requestedModel?: string | undefined;
   /** Including cache-read and cache-write tokens. */
   inputTokens?: number | undefined;
   outputTokens?: number | undefined;

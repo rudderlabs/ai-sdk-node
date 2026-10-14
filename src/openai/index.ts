@@ -5,6 +5,7 @@
  */
 import { errorTypeForError } from '../core/errors.js';
 import { nonEmpty, type Interaction } from '../core/interaction.js';
+import { reportedCost } from '../core/pricing.js';
 import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
 import {
@@ -21,7 +22,7 @@ export interface WrapOpenAIOptions {
   analytics?: AnalyticsClient | undefined;
   /**
    * Provider label sent as `provider`. Defaults to `openai`; set it for
-   * OpenAI-compatible endpoints (`openrouter`, `azure.ai.openai`, `vllm`…).
+   * OpenAI-compatible endpoints (`openrouter`, `litellm`, `azure.ai.openai`, `vllm`…).
    */
   provider?: string | undefined;
   /**
@@ -35,6 +36,7 @@ export interface WrapOpenAIOptions {
 }
 
 interface ChatUsage {
+  cost?: unknown;
   prompt_tokens?: number;
   completion_tokens?: number;
   prompt_tokens_details?: { cached_tokens?: number } | null;
@@ -66,6 +68,7 @@ interface ChatResponse {
   choices?: ChatChoice[];
 }
 interface ResponsesUsage {
+  cost?: unknown;
   input_tokens?: number;
   output_tokens?: number;
   input_tokens_details?: { cached_tokens?: number } | null;
@@ -95,6 +98,16 @@ interface ResponsesResponse {
 }
 
 const INTEGRATION = 'openai' as const;
+/** What a gateway reports in its response headers (the LiteLLM proxy). */
+interface GatewayHeaders {
+  costUsd?: number | undefined;
+  /** The deployment that served the call; the body's `model` is the alias the app asked for. */
+  model?: string | undefined;
+}
+const gatewayHeaders = (response: Response | undefined): GatewayHeaders => ({
+  costUsd: reportedCost(response?.headers.get('x-litellm-response-cost')),
+  model: nonEmpty(response?.headers.get('x-litellm-model-name') ?? undefined),
+});
 // Every tool the model invoked is an output item named `*_call`: function and custom
 // tools plus built-in ones (web_search_call, file_search_call, code_interpreter_call,
 // mcp_call, computer_call, image_generation_call...).
@@ -177,19 +190,23 @@ function chatInterceptor(
       model: string | undefined,
       injected: boolean,
     ) {
-      super(provider, INTEGRATION, interaction, ephemeral, model);
+      super(provider, INTEGRATION, interaction, ephemeral, model, model);
       this.#injected = injected;
     }
 
+    /** The served model a gateway named in its headers, which wins over the chunks' alias. */
+    servedModel: string | undefined;
+
     override onChunk(raw: unknown): boolean {
       const chunk = raw as ChatResponse;
-      this.model = chunk.model ?? this.model;
+      this.model = this.servedModel ?? chunk.model ?? this.model;
       this.responseId = chunk.id ?? this.responseId;
       if (chunk.usage) {
         this.inputTokens = chunk.usage.prompt_tokens ?? 0;
         this.outputTokens = chunk.usage.completion_tokens ?? 0;
         this.reasoningTokens = chunk.usage.completion_tokens_details?.reasoning_tokens;
         this.cachedInputTokens = chunk.usage.prompt_tokens_details?.cached_tokens ?? 0;
+        this.costUsd = reportedCost(chunk.usage.cost) ?? this.costUsd;
       }
       const choices = chunk.choices ?? [];
       for (const choice of choices) {
@@ -217,7 +234,8 @@ function chatInterceptor(
     integration: INTEGRATION,
     analytics,
     onRequest: recordChatToolResults,
-    onResponse(interaction, raw, requestedModel, startedAt, options) {
+    onResponse(interaction, raw, requestedModel, startedAt, options, httpResponse) {
+      const gateway = gatewayHeaders(httpResponse);
       const response = raw as ChatResponse;
       const usage = response.usage;
       const choice = response.choices?.[0];
@@ -228,11 +246,13 @@ function chatInterceptor(
       const recorded = interaction.recordCall({
         integration: INTEGRATION,
         provider,
-        model: response.model ?? requestedModel,
+        model: gateway.model ?? response.model ?? requestedModel,
+        requestedModel,
         inputTokens: usage?.prompt_tokens ?? 0, // includes cached tokens
         outputTokens: usage?.completion_tokens ?? 0,
         reasoningTokens: usage?.completion_tokens_details?.reasoning_tokens,
         cachedInputTokens: usage?.prompt_tokens_details?.cached_tokens ?? 0,
+        costUsd: reportedCost(usage?.cost) ?? gateway.costUsd,
         responseId: response.id,
         finishReason,
         usageKnown: usage != null,
@@ -274,8 +294,13 @@ function chatInterceptor(
               },
       };
     },
-    makeObserver: (interaction, ephemeral, model, injected) =>
-      new ChatObserver(interaction, ephemeral, model, injected === true),
+    makeObserver: (interaction, ephemeral, model, injected, httpResponse) => {
+      const observer = new ChatObserver(interaction, ephemeral, model, injected === true);
+      const gateway = gatewayHeaders(httpResponse);
+      observer.costUsd = gateway.costUsd;
+      observer.servedModel = gateway.model;
+      return observer;
+    },
   });
 }
 
@@ -296,6 +321,7 @@ function recordResponse(
   requestedModel: string | undefined,
   startedAt: number | undefined,
   usageKnown = true,
+  gateway: GatewayHeaders = {},
 ): boolean {
   // A background response (queued / in_progress) is not a finished call; responses.retrieve
   // polling is not tracked, so report nothing rather than a false successful answer.
@@ -330,11 +356,13 @@ function recordResponse(
   const recorded = interaction.recordCall({
     integration: INTEGRATION,
     provider,
-    model: response.model ?? requestedModel,
+    model: gateway.model ?? response.model ?? requestedModel,
+    requestedModel,
     inputTokens: usage?.input_tokens ?? 0, // includes cached tokens
     outputTokens: usage?.output_tokens ?? 0,
     reasoningTokens: usage?.output_tokens_details?.reasoning_tokens,
     cachedInputTokens: usage?.input_tokens_details?.cached_tokens ?? 0,
+    costUsd: errorType === 'cancelled' ? undefined : (reportedCost(usage?.cost) ?? gateway.costUsd),
     responseId: response.id,
     finishReason,
     // A failed response arrives as a normal object, not an exception: keep its usage, record the error.
@@ -351,6 +379,7 @@ function recordResponse(
 function responsesInterceptor(provider: string, analytics: AnalyticsClient | undefined) {
   class ResponsesObserver extends BaseStreamObserver {
     #final: ResponsesResponse | undefined;
+    gateway: GatewayHeaders = {};
     // Until a terminal event arrives, a stream that just stops is a cut-off answer.
     override incomplete = true;
 
@@ -375,7 +404,7 @@ function responsesInterceptor(provider: string, analytics: AnalyticsClient | und
         );
       }
       if (event.response) {
-        this.model = event.response.model ?? this.model;
+        this.model = this.gateway.model ?? event.response.model ?? this.model;
         this.responseId = event.response.id ?? this.responseId;
       }
       if (
@@ -392,7 +421,15 @@ function responsesInterceptor(provider: string, analytics: AnalyticsClient | und
 
     override finish(end: StreamEnd, err?: unknown): void {
       if (this.#final && end !== 'error') {
-        recordResponse(provider, this.interaction, this.#final, this.model, this.startedAt);
+        recordResponse(
+          provider,
+          this.interaction,
+          this.#final,
+          this.requestedModel,
+          this.startedAt,
+          true,
+          this.gateway,
+        );
         if (this.ephemeral) this.interaction.end();
         return;
       }
@@ -408,10 +445,28 @@ function responsesInterceptor(provider: string, analytics: AnalyticsClient | und
     // A non-streamed background response is only queued: its outcome comes from polling, which is
     // not tracked, so the call passes through rather than leave an answer that never ends.
     untracked: (params) => params.background === true && params.stream !== true,
-    onResponse: (interaction, raw, requestedModel, startedAt) =>
-      recordResponse(provider, interaction, raw as ResponsesResponse, requestedModel, startedAt),
-    makeObserver: (interaction, ephemeral, model) =>
-      new ResponsesObserver(provider, INTEGRATION, interaction, ephemeral, model),
+    onResponse: (interaction, raw, requestedModel, startedAt, _options, httpResponse) =>
+      recordResponse(
+        provider,
+        interaction,
+        raw as ResponsesResponse,
+        requestedModel,
+        startedAt,
+        true,
+        gatewayHeaders(httpResponse),
+      ),
+    makeObserver: (interaction, ephemeral, model, _state, httpResponse) => {
+      const observer = new ResponsesObserver(
+        provider,
+        INTEGRATION,
+        interaction,
+        ephemeral,
+        model,
+        model,
+      );
+      observer.gateway = gatewayHeaders(httpResponse);
+      return observer;
+    },
   });
 }
 

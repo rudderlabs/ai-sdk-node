@@ -1,14 +1,12 @@
+import { normalizeProvider } from '../core/provider-normalization.js';
+
 // 'anthropic.messages' -> 'anthropic', 'openai.responses' -> 'openai'
-// AI SDK provider IDs whose first segment is not the OpenTelemetry gen_ai.provider.name.
-const PROVIDERS: Array<[prefix: string, name: string]> = [
-  ['google.generative-ai', 'gcp.gemini'],
-  ['google.vertex', 'gcp.vertex_ai'],
-  ['amazon-bedrock', 'aws.bedrock'],
-  ['azure', 'azure.ai.openai'],
-];
+// AI SDK provider IDs whose first segment is not the OpenTelemetry gen_ai.provider.name;
+// the shared provider table names them.
+const PREFIXES = ['google.generative-ai', 'google.vertex', 'amazon-bedrock', 'azure'];
 
 /** Maps an AI SDK provider ID (`anthropic.messages`) to a `gen_ai.provider.name` value. */
 export function aiSdkProviderName(id: string): string {
-  const known = PROVIDERS.find(([prefix]) => id === prefix || id.startsWith(`${prefix}.`));
-  return known ? known[1] : (id.split('.')[0] ?? id);
+  const known = PREFIXES.find((prefix) => id === prefix || id.startsWith(`${prefix}.`));
+  return known ? normalizeProvider(known) : (id.split('.')[0] ?? id);
 }
