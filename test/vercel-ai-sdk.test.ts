@@ -522,7 +522,13 @@ describe('normaliseUsage', () => {
         reasoningTokens: 4,
         cachedInputTokens: 40,
       }),
-    ).toEqual({ inputTokens: 100, outputTokens: 10, cachedInputTokens: 40, cacheWriteTokens: 0 });
+    ).toEqual({
+      inputTokens: 100,
+      outputTokens: 10,
+      reasoningTokens: 4,
+      cachedInputTokens: 40,
+      cacheWriteTokens: 0,
+    });
     // generateText's result usage (v6 and v7): inputTokenDetails / outputTokenDetails
     expect(
       normaliseUsage({
@@ -532,7 +538,13 @@ describe('normaliseUsage', () => {
         outputTokenDetails: { textTokens: 6, reasoningTokens: 4 },
         totalTokens: 110,
       }),
-    ).toEqual({ inputTokens: 100, outputTokens: 10, cachedInputTokens: 40, cacheWriteTokens: 10 });
+    ).toEqual({
+      inputTokens: 100,
+      outputTokens: 10,
+      reasoningTokens: 4,
+      cachedInputTokens: 40,
+      cacheWriteTokens: 10,
+    });
     expect(
       normaliseUsage({
         inputTokens: undefined,
@@ -540,7 +552,13 @@ describe('normaliseUsage', () => {
         outputTokens: undefined,
         outputTokenDetails: { textTokens: 6, reasoningTokens: 4 },
       }),
-    ).toEqual({ inputTokens: 100, outputTokens: 10, cachedInputTokens: 40, cacheWriteTokens: 10 });
+    ).toEqual({
+      inputTokens: 100,
+      outputTokens: 10,
+      reasoningTokens: 4,
+      cachedInputTokens: 40,
+      cacheWriteTokens: 10,
+    });
     expect(
       normaliseUsage({ inputTokens: undefined, outputTokens: undefined, totalTokens: undefined }),
     ).toBeUndefined();

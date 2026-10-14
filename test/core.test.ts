@@ -972,7 +972,10 @@ describe('errors', () => {
   });
 
   it('accepts every central model error category as a tool error category', () => {
-    for (const [, errorType] of errorCases)
+    // length / content_filter come only from OpenAI parse helpers, never from a tool.
+    for (const [, errorType] of errorCases.filter(
+      ([, t]) => t !== 'length' && t !== 'content_filter',
+    ))
       expect(normalizeToolErrorType(errorType)).toBe(errorType);
     expect(normalizeToolErrorType('raw provider message')).toBe('api_error');
   });

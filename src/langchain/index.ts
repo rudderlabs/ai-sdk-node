@@ -150,6 +150,11 @@ type Tokens = ReturnType<typeof tokensOf>;
 const addTokens = (a: Tokens, b: Tokens): Tokens => ({
   inputTokens: a.inputTokens + b.inputTokens,
   outputTokens: a.outputTokens + b.outputTokens,
+  // Only a reported count: unreported on both stays absent, never 0.
+  reasoningTokens:
+    a.reasoningTokens === undefined && b.reasoningTokens === undefined
+      ? undefined
+      : num(a.reasoningTokens) + num(b.reasoningTokens),
   cachedInputTokens: a.cachedInputTokens + b.cachedInputTokens,
   cacheWriteTokens: a.cacheWriteTokens + b.cacheWriteTokens,
   cacheWrite1hTokens: a.cacheWrite1hTokens + b.cacheWrite1hTokens,
