@@ -1,7 +1,9 @@
 import { diag } from '@opentelemetry/api';
 import type { ReadableSpan, SpanExporter } from '@opentelemetry/sdk-trace-base';
+import { errorKind } from '../core/debug.js';
 import { rememberClient } from '../core/emit.js';
 import { state } from '../core/state.js';
+import { flushClient } from '../core/task.js';
 import { isAiSpan } from './filter.js';
 import { OTEL_PRESET, spanToTrackMessage } from './mapper.js';
 import type { IntegrationPreset, RudderStackClient, RudderStackTracingOptions } from './types.js';
@@ -13,28 +15,6 @@ type ExportResultCode = Parameters<ExportResultCallback>[0]['code'];
 const SUCCESS = 0 as ExportResultCode;
 const FAILED = 1 as ExportResultCode;
 /* eslint-enable @typescript-eslint/no-unsafe-enum-assignment */
-
-function flushClient(analytics: RudderStackClient): Promise<void> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const done = (error?: unknown): void => {
-      if (settled) return;
-      settled = true;
-      if (error) diag.error('[rudderstack-ai] RudderStack flush failed', error);
-      resolve();
-    };
-    if (!analytics.flush) return done();
-    try {
-      const result = analytics.flush(done);
-      // rudder-sdk-node returns a promise and also calls the callback; either settles us.
-      if (result && typeof (result as Promise<unknown>).then === 'function') {
-        (result as Promise<unknown>).then(() => done(), done);
-      }
-    } catch (error) {
-      done(error);
-    }
-  });
-}
 
 /**
  * OpenTelemetry `SpanExporter` that sends each finished AI span to RudderStack as one
@@ -97,6 +77,12 @@ export class RudderStackSpanExporter implements SpanExporter {
     };
     // One failing track() must not cost the rest of the batch.
     let failure: Error | undefined;
+    const failed = (error: unknown): void => {
+      const kind = errorKind(error);
+      diag.error(`[rudderstack-ai] RudderStack track call failed (${kind})`);
+      failure ??= new Error(`RudderStack track call failed (${kind})`);
+    };
+    const pending: Promise<void>[] = [];
     for (const span of spans) {
       let message;
       try {
@@ -108,24 +94,34 @@ export class RudderStackSpanExporter implements SpanExporter {
       }
       if (!message) continue;
       try {
-        this.analytics.track(message);
+        const result = this.analytics.track(message);
+        if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+          pending.push(Promise.resolve(result).then(() => undefined, failed));
+        }
       } catch (error) {
-        diag.error('[rudderstack-ai] RudderStack track call failed', error);
-        failure ??= error instanceof Error ? error : new Error(String(error));
+        failed(error);
       }
     }
-    resultCallback(failure ? { code: FAILED, error: failure } : { code: SUCCESS });
+    const done = (): void => {
+      resultCallback(failure ? { code: FAILED, error: failure } : { code: SUCCESS });
+    };
+    if (pending.length) void Promise.all(pending).then(done);
+    else done();
   }
 
   /** Flushes the RudderStack client's queue. */
   forceFlush(): Promise<void> {
-    return flushClient(this.analytics);
+    return flushClient(this.analytics, (error) =>
+      diag.error(`[rudderstack-ai] RudderStack flush failed (${errorKind(error)})`),
+    );
   }
 
   /** Flushes the RudderStack client and rejects further exports. Does not close the client. */
   async shutdown(): Promise<void> {
     if (this.isShutdown) return;
     this.isShutdown = true;
-    await flushClient(this.analytics);
+    await flushClient(this.analytics, (error) =>
+      diag.error(`[rudderstack-ai] RudderStack flush failed (${errorKind(error)})`),
+    );
   }
 }

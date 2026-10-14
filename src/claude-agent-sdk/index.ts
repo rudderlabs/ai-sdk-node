@@ -74,6 +74,42 @@ const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v)
 const costOf = (v: unknown): number | undefined =>
   typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 
+const MODEL_SUFFIX_PARTS = [
+  /[:@][0-9a-z._-]+$/,
+  /-[0-9]{4}-[0-9]{2}-[0-9]{2}$/,
+  /-[0-9]{8}$/,
+  /-[0-9]{3,4}$/,
+  /-v[0-9]+(?:\.[0-9]+)*$/,
+  /-latest$/,
+];
+
+/** Provider-neutral model ID used only to match SDK usage aliases to observed calls. */
+function canonicalModelId(model: string): string {
+  let value = model.toLowerCase();
+  if (value.includes('/')) value = value.slice(value.lastIndexOf('/') + 1);
+  return value.replace(/^(?:[a-z0-9-]+\.)*anthropic\./, '');
+}
+
+/** A Claude family name with provider prefixes and deploy/version suffixes removed. */
+function canonicalModelBase(model: string): string {
+  let value = canonicalModelId(model);
+  for (;;) {
+    const stripped = MODEL_SUFFIX_PARTS.reduce(
+      (current, pattern) => (pattern.test(current) ? current.replace(pattern, '') : current),
+      value,
+    );
+    if (stripped === value) return value;
+    value = stripped;
+  }
+}
+
+/** Tools that run a subagent (`Agent` is the newer name of `Task`). */
+const SUBAGENT_TOOLS = new Set(['Task', 'Agent']);
+
+function modelIdsMatch(a: string, b: string): boolean {
+  return canonicalModelBase(a) === canonicalModelBase(b);
+}
+
 interface UsageTotals {
   input: number;
   output: number;
@@ -160,6 +196,12 @@ class ResultRecorder {
   #turnMessages = new Map<string, ObservedCall>();
   /** A baseline not yet checked against a result. */
   #baselinePending = false;
+  /** A result mapped without its message stream cannot identify CLI-only usage rows. */
+  readonly #standalone: boolean;
+  /** This turn's subagent tool calls, those whose model is known, and the models they ran on. */
+  #subagentLaunches = new Set<string>();
+  #subagentsResolved = new Set<string>();
+  #subagentModels = new Set<string>();
 
   /**
    * `callsByModel` seeds per-model call counts when no assistant messages are observed.
@@ -172,6 +214,7 @@ class ResultRecorder {
       resumed = false,
     }: { baseline?: ClaudeUsageBaseline | undefined; resumed?: boolean } = {},
   ) {
+    this.#standalone = callsByModel !== undefined;
     for (const [model, n] of Object.entries(callsByModel ?? {})) this.#callsByModel.set(model, n);
     if (baseline) this.#load(baseline);
     this.#resumed = resumed;
@@ -193,12 +236,28 @@ class ResultRecorder {
    * messages carry the API's ID (`claude-haiku-4-5-20251001`): report the API ID when one
    * was seen; models never seen in an assistant message keep their alias.
    */
-  #apiModelFor(alias: string): string {
+  #matchingApiModel(alias: string): string | undefined {
     if (this.#apiModels.has(alias)) return alias;
-    for (const id of this.#apiModels) {
-      if (id.startsWith(`${alias}-`) && /^\d{8}$/.test(id.slice(alias.length + 1))) return id;
-    }
-    return alias;
+    return [...this.#apiModels]
+      .filter((model) => modelIdsMatch(alias, model))
+      .sort((a, b) => canonicalModelId(a).localeCompare(canonicalModelId(b)))
+      .at(-1);
+  }
+
+  #apiModelFor(alias: string): string {
+    return this.#matchingApiModel(alias) ?? alias;
+  }
+
+  /**
+   * A `modelUsage` row is the CLI's own bookkeeping call (e.g. its small-model haiku call) when
+   * this turn's stream shows no assistant message and no subagent on that model. Unknowable while
+   * a subagent's model is unknown, or without a stream: then every row is kept.
+   */
+  #isInternalRow(alias: string): boolean {
+    if (this.#standalone || !this.#callsByModel.size) return false;
+    if ([...this.#subagentLaunches].some((id) => !this.#subagentsResolved.has(id))) return false;
+    if (this.#matchingApiModel(alias)) return false;
+    return ![...this.#subagentModels].some((m) => modelIdsMatch(alias, m));
   }
 
   /** Observes a streamed message; returns true for a result message. */
@@ -223,6 +282,7 @@ class ResultRecorder {
         const seen = this.#turnMessages.get(m.id);
         if (seen && num(u.output_tokens) > seen.output) seen.output = num(u.output_tokens);
       }
+      if (message.parent_tool_use_id) this.#subagentsResolved.add(message.parent_tool_use_id);
       if (m.model) this.#apiModels.add(m.model);
       if (!message.parent_tool_use_id) this.#mainModel = m.model ?? this.#mainModel;
       for (const block of m.content ?? []) {
@@ -233,6 +293,8 @@ class ResultRecorder {
         ) {
           if (!this.#seenTools.has(block.id)) {
             this.#seenTools.add(block.id);
+            if (block.type === 'tool_use' && SUBAGENT_TOOLS.has(block.name))
+              this.#subagentLaunches.add(block.id);
             this.#toolStarts.set(block.id, performance.now());
             interaction.recordToolCall(1, [{ id: block.id, name: block.name, args: block.input }]);
           }
@@ -253,8 +315,13 @@ class ResultRecorder {
       return;
     const content = message.message.content;
     if (!Array.isArray(content)) return;
+    // A finished subagent's result names the model it ran on; its calls are not streamed.
+    const resolved = (message.tool_use_result as { resolvedModel?: unknown } | undefined)
+      ?.resolvedModel;
+    if (typeof resolved === 'string' && resolved) this.#subagentModels.add(resolved);
     for (const block of content) {
       if (block.type !== 'tool_result') continue;
+      if (typeof resolved === 'string' && resolved) this.#subagentsResolved.add(block.tool_use_id);
       const started = this.#toolStarts.get(block.tool_use_id);
       if (started === undefined) continue;
       this.#toolStarts.delete(block.tool_use_id);
@@ -287,6 +354,9 @@ class ResultRecorder {
     this.#previousCost = costOf(result.total_cost_usd);
     this.#turnMessages.clear();
     this.#callsByModel.clear();
+    this.#subagentLaunches.clear();
+    this.#subagentsResolved.clear();
+    this.#subagentModels.clear();
     this.#mainModel = undefined;
     remember(result, interaction.conversationId);
   }
@@ -331,6 +401,8 @@ class ResultRecorder {
     );
     const providers = new Map<string, string | undefined>();
     for (const [alias, u] of models) {
+      // The primary row is never dropped, whatever its alias looks like.
+      if (alias !== primaryAlias && this.#isInternalRow(alias)) continue;
       const model = this.#apiModelFor(alias);
       providers.set(model, u.provider);
       const now = totalsOf(u);
