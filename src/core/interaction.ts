@@ -12,7 +12,9 @@ import {
   statusForErrorType,
 } from './errors.js';
 import { estimateCost, round8 } from './pricing.js';
+import { normalizeProvider, providerForModel } from './provider-normalization.js';
 import { redactText } from './redact.js';
+
 import { state } from './state.js';
 import type {
   AnalyticsClient,
@@ -101,8 +103,10 @@ export interface StartInteractionOptions extends InteractionOptions {
 export interface LlmCall {
   /** Provider, as an OpenTelemetry `gen_ai.provider.name` value (`openai`, `anthropic`, `aws.bedrock`…). */
   provider?: string | null | undefined;
-  /** Model the provider reports (or the requested model). */
+  /** Model that served the call (or the requested model when the provider reports none). */
   model?: string | null | undefined;
+  /** Model requested by the application. Sent only when it differs from the served model. */
+  requestedModel?: string | null | undefined;
   /** Input tokens INCLUDING cached and cache-write tokens. */
   inputTokens?: number | undefined;
   outputTokens?: number | undefined;
@@ -112,7 +116,7 @@ export interface LlmCall {
   cacheWriteTokens?: number | undefined;
   /** Anthropic 1-hour cache writes (a subset of `cacheWriteTokens`), priced at `cacheWrite1hPerMtok`. */
   cacheWrite1hTokens?: number | undefined;
-  /** Cost reported by the framework. Wins over registered prices. */
+  /** Cost reported by the provider, gateway, or framework. Wins over registered prices. */
   costUsd?: number | undefined;
   /** Number of calls this record stands for. Defaults to 1. */
   callCount?: number | undefined;
@@ -224,6 +228,7 @@ const UNKNOWN_TOOL = 'unknown';
 interface RecordedCall {
   provider: string | null | undefined;
   model: string | null | undefined;
+  requestedModel: string | undefined;
   agentName: string | undefined;
   callCount: number;
   errorCount: number;
@@ -263,6 +268,7 @@ const RESERVED_PROPERTIES = new Set([
   'trigger',
   'primary_model',
   'primary_provider',
+  'requested_model',
   'latency_ms',
   'time_to_first_token_ms',
   'llm_call_count',
@@ -370,7 +376,14 @@ export class Interaction {
   readonly #tools: RecordedTool[] = [];
   readonly #toolsById = new Map<string, RecordedTool>();
   #outcome: { status: ResponseStatus; errorType: string | undefined; calls: number } | undefined;
-  #primary: { model: string; provider?: string | undefined; calls: number } | undefined;
+  #primary:
+    | {
+        model: string;
+        provider?: string | undefined;
+        requestedModel?: string | undefined;
+        calls: number;
+      }
+    | undefined;
   #pending: Pending[] = [];
   #settled = false;
   #bound = false;
@@ -534,6 +547,15 @@ export class Interaction {
       return false;
     }
     this.#settled = true;
+    const model = nonEmpty(call.model) ?? call.model;
+    const requestedModel = nonEmpty(call.requestedModel);
+    const responseIdProvider = normalizeProvider(call.provider) ?? '';
+    call = {
+      ...call,
+      model,
+      provider: providerForModel(call.provider, model),
+      requestedModel: requestedModel && requestedModel !== model ? requestedModel : undefined,
+    };
     this.integration ??= call.integration;
     const fromSpan = isSpanIntegration(call.integration);
     if (fromSpan && this.captureContent && !call.errorType)
@@ -544,7 +566,7 @@ export class Interaction {
     let responseKey: string | undefined;
     if (call.responseId) {
       // Response IDs are unique per provider only.
-      const key = JSON.stringify([call.provider ?? '', call.responseId]);
+      const key = JSON.stringify([responseIdProvider, call.responseId]);
       const earlier = this.#seen.get(key);
       if (earlier) {
         // A framework seeing a call its provider wrapper already reported adds its agent name.
@@ -581,6 +603,7 @@ export class Interaction {
     const recorded: RecordedCall = {
       provider: call.provider,
       model: call.model,
+      requestedModel: call.requestedModel ?? undefined,
       agentName: call.agentName,
       callCount,
       errorCount: Math.min(count(call.errorCount ?? (call.errorType ? callCount : 0)), callCount),
@@ -954,6 +977,7 @@ export class Interaction {
     if (c.agentName) p.agent_name = c.agentName;
     p.provider = c.provider ?? null;
     p.model = c.model ?? null;
+    if (c.requestedModel) p.requested_model = c.requestedModel;
     p.input_tokens = c.inputTokens;
     p.output_tokens = c.outputTokens;
     p.total_tokens = c.inputTokens + c.outputTokens;
@@ -1000,9 +1024,13 @@ export class Interaction {
         ? this.#primary
         : undefined;
     const primary =
-      override ?? (named ? { model: named.model, provider: named.provider } : undefined);
+      override ??
+      (named
+        ? { model: named.model, provider: named.provider, requestedModel: named.requestedModel }
+        : undefined);
     if (primary?.model) p.primary_model = primary.model;
     if (primary?.provider) p.primary_provider = primary.provider;
+    if (primary?.requestedModel) p.requested_model = primary.requestedModel;
     p.latency_ms = Math.round(performance.now() - this.#started);
     if (this.#firstToken !== undefined)
       p.time_to_first_token_ms = Math.round(this.#firstToken - this.#started);
@@ -1019,7 +1047,8 @@ export class Interaction {
       p.total_cached_input_tokens = sum('cachedInputTokens');
       p.total_cache_write_tokens = sum('cacheWriteTokens');
     }
-    if (pricedTotal(calls) !== undefined) p.total_cost_usd = pricedTotal(calls);
+    const totalCost = pricedTotal(calls);
+    if (totalCost !== undefined) p.total_cost_usd = totalCost;
     if (lastOk?.finishReason) p.finish_reason = String(lastOk.finishReason);
     if (status !== 'success' && errorType) p.error_type = errorType;
     if (this.intent) p.intent = this.intent;
@@ -1040,13 +1069,19 @@ export class Interaction {
       { entry: Record<string, unknown> & UsageTotals; calls: RecordedCall[] }
     >();
     for (const c of this.#calls) {
-      const key = JSON.stringify([c.agentName ?? '', c.provider ?? '', c.model ?? '']);
+      const key = JSON.stringify([
+        c.agentName ?? '',
+        c.provider ?? '',
+        c.model ?? '',
+        c.requestedModel ?? '',
+      ]);
       let g = groups.get(key);
       if (!g) {
         const entry: Record<string, unknown> & UsageTotals = {
           ...(c.agentName ? { agent_name: c.agentName } : {}),
           provider: c.provider ?? null,
           model: c.model ?? null,
+          ...(c.requestedModel ? { requested_model: c.requestedModel } : {}),
           call_count: 0,
           input_tokens: 0,
           output_tokens: 0,
@@ -1180,6 +1215,7 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
   if (kept.costUsd === undefined && !kept.errorType) kept.costUsd = later.costUsd;
   kept.errorCount = Math.max(kept.errorCount, later.errorCount);
   kept.model ??= later.model;
+  kept.requestedModel ??= later.requestedModel;
   kept.agentName ??= later.agentName;
   kept.responseId ??= later.responseId;
   kept.finishReason ??= later.finishReason;

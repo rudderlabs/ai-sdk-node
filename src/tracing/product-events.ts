@@ -3,6 +3,7 @@ import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { debug } from '../core/debug.js';
 import { errorTypeForError } from '../core/errors.js';
 import { openInteraction } from '../core/interaction.js';
+import { normalizeProvider } from '../core/provider-normalization.js';
 import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, Integration } from '../core/types.js';
 import { asCount, asString } from './attributes.js';
@@ -82,13 +83,14 @@ export function spanCall(span: ReadableSpan, preset: IntegrationPreset): SpanCal
   const str = (key: string) => asString(a[key]);
   const num = (key: string) => asCount(a[key]);
   const call: SpanCall = {
-    provider: (genAi.provider_name ?? str('llm.provider') ?? str('llm.system'))?.toLowerCase(),
+    provider: normalizeProvider(genAi.provider_name ?? str('llm.provider') ?? str('llm.system')),
     model:
       genAi.response_model ??
       str('llm.response.model_name') ??
       str('llm.model_name') ??
       genAi.request_model ??
       str('llm.request.model_name'),
+    requestedModel: genAi.request_model ?? str('llm.request.model_name'),
     inputTokens: genAi.input_tokens ?? num('llm.token_count.prompt'),
     outputTokens: genAi.output_tokens ?? num('llm.token_count.completion'),
     cachedInputTokens:
@@ -185,6 +187,7 @@ export function recordSpan(
     integration: preset.integration as Integration,
     provider: call.provider,
     model: call.model,
+    requestedModel: call.requestedModel,
     inputTokens: call.inputTokens,
     outputTokens: call.outputTokens,
     cachedInputTokens: call.cachedInputTokens,

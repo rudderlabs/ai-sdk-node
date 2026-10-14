@@ -195,6 +195,7 @@ async function call(step: Json, run: RunState): Promise<void> {
   };
   const openai = wrapOpenAI(
     new OpenAI({ apiKey: 'sk-test', baseURL: llm.openaiBaseUrl, maxRetries: 0 }),
+    { provider: typeof step.provider === 'string' ? step.provider : undefined },
   );
   const anthropic = wrapAnthropic(
     new Anthropic({ apiKey: 'sk-ant-test', baseURL: llm.anthropicBaseUrl, maxRetries: 0 }),

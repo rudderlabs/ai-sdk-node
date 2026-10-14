@@ -16,6 +16,7 @@ import {
 } from '../core/errors.js';
 import { currentInteraction } from '../core/context.js';
 import { startInteraction, type EndOptions, type Interaction } from '../core/interaction.js';
+import { normalizeProvider } from '../core/provider-normalization.js';
 import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, Trigger } from '../core/types.js';
 
@@ -86,16 +87,6 @@ function agentNameOf(metadata: Record<string, unknown> | undefined, tags: string
   const tag = tags?.find((t) => typeof t === 'string' && t.startsWith('agent:'));
   return tag?.slice('agent:'.length);
 }
-
-// LangChain ls_provider -> OpenTelemetry gen_ai.provider.name
-const PROVIDERS: Record<string, string> = {
-  amazon_bedrock: 'aws.bedrock',
-  bedrock: 'aws.bedrock',
-  google_vertexai: 'gcp.vertex_ai',
-  google_genai: 'gcp.gemini',
-  azure: 'azure.ai.openai',
-  azure_openai: 'azure.ai.openai',
-};
 
 const INTEGRATION = 'langchain' as const;
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
@@ -352,7 +343,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     entry.startedAt = Date.now();
     entry.open = { usage: undefined };
     const provider = str(metadata?.ls_provider);
-    entry.provider = provider ? (PROVIDERS[provider] ?? provider) : undefined;
+    entry.provider = normalizeProvider(provider);
     const invocation = extraParams?.invocation_params as Record<string, unknown> | undefined;
     entry.model =
       str(invocation?.model) ?? str(invocation?.model_name) ?? str(metadata?.ls_model_name);

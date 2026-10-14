@@ -46,8 +46,13 @@ export type ScriptRoute = 'openai.chat' | 'openai.responses' | 'anthropic.messag
  * request and never answer, so the client times out or aborts).
  */
 export type ScriptedReply =
-  | { status?: number; json: unknown }
-  | { status?: number; sse: Array<{ event?: string; data: unknown }>; hang_after?: boolean }
+  | { status?: number; headers?: Record<string, string>; json: unknown }
+  | {
+      status?: number;
+      headers?: Record<string, string>;
+      sse: Array<{ event?: string; data: unknown }>;
+      hang_after?: boolean;
+    }
   | { hang: true };
 
 export interface MockLlmServerOptions {
@@ -600,6 +605,8 @@ export async function startMockLlmServer(
       const scripted = route ? scripts.get(route)?.shift() : undefined;
       if (scripted) {
         if ('hang' in scripted) return; // never answer
+        for (const [name, value] of Object.entries(scripted.headers ?? {}))
+          res.setHeader(name, value);
         if ('json' in scripted) return sendJson(res, scripted.status ?? 200, scripted.json);
         const sse = new Sse(res, delayMs);
         for (const e of scripted.sse) await sse.send(e.data, e.event);

@@ -21,7 +21,7 @@ export interface WrapOpenAIOptions {
   analytics?: AnalyticsClient | undefined;
   /**
    * Provider label sent as `provider`. Defaults to `openai`; set it for
-   * OpenAI-compatible endpoints (`openrouter`, `azure.ai.openai`, `vllm`…).
+   * OpenAI-compatible endpoints (`openrouter`, `litellm`, `azure.ai.openai`, `vllm`…).
    */
   provider?: string | undefined;
   /**
@@ -42,6 +42,7 @@ function officialHost(client: object): boolean {
 }
 
 interface ChatUsage {
+  cost?: unknown;
   prompt_tokens?: number;
   completion_tokens?: number;
   prompt_tokens_details?: { cached_tokens?: number } | null;
@@ -68,6 +69,7 @@ interface ChatResponse {
   choices?: ChatChoice[];
 }
 interface ResponsesUsage {
+  cost?: unknown;
   input_tokens?: number;
   output_tokens?: number;
   input_tokens_details?: { cached_tokens?: number } | null;
@@ -96,6 +98,13 @@ interface ResponsesResponse {
 }
 
 const INTEGRATION = 'openai' as const;
+const costOf = (value: unknown): number | undefined => {
+  if (typeof value === 'string' && value.trim() === '') return undefined;
+  const cost = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : NaN;
+  return Number.isFinite(cost) && cost >= 0 ? cost : undefined;
+};
+const proxyCost = (response: Response | undefined): number | undefined =>
+  costOf(response?.headers.get('x-litellm-response-cost'));
 // Every tool the model invoked is an output item named `*_call`: function and custom
 // tools plus built-in ones (web_search_call, file_search_call, code_interpreter_call,
 // mcp_call, computer_call, image_generation_call...).
@@ -155,7 +164,7 @@ function chatInterceptor(
       model: string | undefined,
       injected: boolean,
     ) {
-      super(provider, INTEGRATION, interaction, ephemeral, model);
+      super(provider, INTEGRATION, interaction, ephemeral, model, model);
       this.#injected = injected;
     }
 
@@ -167,6 +176,7 @@ function chatInterceptor(
         this.inputTokens = chunk.usage.prompt_tokens ?? 0;
         this.outputTokens = chunk.usage.completion_tokens ?? 0;
         this.cachedInputTokens = chunk.usage.prompt_tokens_details?.cached_tokens ?? 0;
+        this.costUsd = costOf(chunk.usage.cost) ?? this.costUsd;
       }
       const choices = chunk.choices ?? [];
       for (const choice of choices) {
@@ -194,7 +204,7 @@ function chatInterceptor(
     integration: INTEGRATION,
     analytics,
     onRequest: recordChatToolResults,
-    onResponse(interaction, raw, requestedModel, startedAt) {
+    onResponse(interaction, raw, requestedModel, startedAt, httpResponse) {
       const response = raw as ChatResponse;
       const usage = response.usage;
       const choice = response.choices?.[0];
@@ -202,9 +212,11 @@ function chatInterceptor(
         integration: INTEGRATION,
         provider,
         model: response.model ?? requestedModel,
+        ...(response.model && response.model !== requestedModel ? { requestedModel } : {}),
         inputTokens: usage?.prompt_tokens ?? 0, // includes cached tokens
         outputTokens: usage?.completion_tokens ?? 0,
         cachedInputTokens: usage?.prompt_tokens_details?.cached_tokens ?? 0,
+        costUsd: costOf(usage?.cost) ?? proxyCost(httpResponse),
         responseId: response.id,
         finishReason: choice?.finish_reason ?? undefined,
         usageKnown: usage != null,
@@ -234,8 +246,11 @@ function chatInterceptor(
         state: true,
       };
     },
-    makeObserver: (interaction, ephemeral, model, injected) =>
-      new ChatObserver(interaction, ephemeral, model, injected === true),
+    makeObserver: (interaction, ephemeral, model, injected, httpResponse) => {
+      const observer = new ChatObserver(interaction, ephemeral, model, injected === true);
+      observer.costUsd = proxyCost(httpResponse);
+      return observer;
+    },
   });
 }
 
@@ -256,6 +271,8 @@ function recordResponse(
   requestedModel: string | undefined,
   startedAt: number | undefined,
   usageKnown = true,
+  httpResponse?: Response,
+  reportedCost?: number,
 ): boolean {
   // A background response (queued / in_progress) is not a finished call; responses.retrieve
   // polling is not tracked, so report nothing rather than a false successful answer.
@@ -274,9 +291,11 @@ function recordResponse(
     integration: INTEGRATION,
     provider,
     model: response.model ?? requestedModel,
+    ...(response.model && response.model !== requestedModel ? { requestedModel } : {}),
     inputTokens: usage?.input_tokens ?? 0, // includes cached tokens
     outputTokens: usage?.output_tokens ?? 0,
     cachedInputTokens: usage?.input_tokens_details?.cached_tokens ?? 0,
+    costUsd: costOf(usage?.cost) ?? reportedCost ?? proxyCost(httpResponse),
     responseId: response.id,
     finishReason:
       response.status === 'completed'
@@ -341,7 +360,16 @@ function responsesInterceptor(provider: string, analytics: AnalyticsClient | und
 
     override finish(end: StreamEnd, err?: unknown): void {
       if (this.#final && end !== 'error') {
-        recordResponse(provider, this.interaction, this.#final, this.model, this.startedAt);
+        recordResponse(
+          provider,
+          this.interaction,
+          this.#final,
+          this.requestedModel,
+          this.startedAt,
+          true,
+          undefined,
+          this.costUsd,
+        );
         if (this.ephemeral) this.interaction.end();
         return;
       }
@@ -354,10 +382,28 @@ function responsesInterceptor(provider: string, analytics: AnalyticsClient | und
     integration: INTEGRATION,
     analytics,
     onRequest: recordResponsesToolResults,
-    onResponse: (interaction, raw, requestedModel, startedAt) =>
-      recordResponse(provider, interaction, raw as ResponsesResponse, requestedModel, startedAt),
-    makeObserver: (interaction, ephemeral, model) =>
-      new ResponsesObserver(provider, INTEGRATION, interaction, ephemeral, model),
+    onResponse: (interaction, raw, requestedModel, startedAt, httpResponse) =>
+      recordResponse(
+        provider,
+        interaction,
+        raw as ResponsesResponse,
+        requestedModel,
+        startedAt,
+        true,
+        httpResponse,
+      ),
+    makeObserver: (interaction, ephemeral, model, _state, httpResponse) => {
+      const observer = new ResponsesObserver(
+        provider,
+        INTEGRATION,
+        interaction,
+        ephemeral,
+        model,
+        model,
+      );
+      observer.costUsd = proxyCost(httpResponse);
+      return observer;
+    },
   });
 }
 

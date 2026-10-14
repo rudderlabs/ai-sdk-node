@@ -91,11 +91,17 @@ spec:
     - id: primary_model
       name: primary_model
       type: string
-      description: Model of the last successful call, or of the last attempted one when none succeeded.
+      description: Served model of the last successful call, or of the last attempted one when none succeeded; falls back to the requested model when unavailable.
     - id: primary_provider
       name: primary_provider
       type: string
       description: Provider of the primary model, as an OpenTelemetry gen_ai.provider.name value.
+    - id: requested_model
+      name: requested_model
+      type: string
+      description: Model requested by the application; present only when it differs from the served model.
+      config:
+        min_length: 1
     - id: provider
       name: provider
       types: [string, 'null']
@@ -103,7 +109,7 @@ spec:
     - id: model
       name: model
       types: [string, 'null']
-      description: Model the provider reported, or the requested model.
+      description: Served model the provider reported, or the requested model when unavailable.
     - id: agent_name
       name: agent_name
       type: string

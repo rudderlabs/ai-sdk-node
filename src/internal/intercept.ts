@@ -176,7 +176,7 @@ function toReadableStream(
 }
 
 interface ApiPromiseLike {
-  _thenUnwrap(transform: (data: unknown) => unknown): unknown;
+  _thenUnwrap(transform: (data: unknown, props?: { response?: Response }) => unknown): unknown;
   responsePromise: PromiseLike<unknown>;
 }
 
@@ -197,6 +197,7 @@ export interface InterceptorSpec {
     response: unknown,
     requestedModel: string | undefined,
     startedAt: number,
+    httpResponse?: Response,
   ): boolean | void;
   /** Observe a streaming response. `state` comes from `prepareStream`. */
   makeObserver(
@@ -204,6 +205,7 @@ export interface InterceptorSpec {
     ephemeral: boolean,
     requestedModel: string | undefined,
     state: unknown,
+    httpResponse?: Response,
   ): StreamObserver;
   /** Adjust streaming params (must not mutate the input). */
   prepareStream?: (params: Record<string, unknown>) => {
@@ -255,7 +257,14 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         failed = true;
         safe(() => {
           const errorType = errorTypeForError(err);
-          interaction.recordCall({ provider, model, errorType, integration, startedAt });
+          interaction.recordCall({
+            provider,
+            model,
+            requestedModel: model,
+            errorType,
+            integration,
+            startedAt,
+          });
           markRecorded(err);
           if (ephemeral)
             interaction.end({
@@ -264,18 +273,18 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
             });
         });
       };
-      const onSuccess = (result: unknown): unknown => {
+      const onSuccess = (result: unknown, httpResponse?: Response): unknown => {
         if (!interaction) return result;
         if (isStream && result && typeof result === 'object') {
           const observer = safe(() =>
-            spec.makeObserver(interaction, ephemeral, model, streamState),
+            spec.makeObserver(interaction, ephemeral, model, streamState, httpResponse),
           );
           if (observer instanceof BaseStreamObserver) observer.startedAt = startedAt;
           if (observer) return wrapStream(result, observer, interaction, closeStream);
         }
         closeStream?.();
         safe(() => {
-          const recorded = spec.onResponse(interaction, result, model, startedAt);
+          const recorded = spec.onResponse(interaction, result, model, startedAt, httpResponse);
           if (ephemeral && recorded !== false) interaction.end();
         });
         return result;
@@ -291,8 +300,9 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
       if (isApiPromise(pending)) {
         // HTTP failures surface on responsePromise; the caller still gets the original rejection.
         pending.responsePromise.then(undefined, onError);
-        // No eager parse here: it would consume the body that `.asResponse()` callers read.
-        return pending._thenUnwrap((data) => onSuccess(data));
+        // The OpenAI SDK passes the raw response to this transform without consuming it separately,
+        // preserving `.withResponse()`, `.asResponse()` and repeated awaits.
+        return pending._thenUnwrap((data, props) => onSuccess(data, props?.response));
       }
       return Promise.resolve(pending).then(onSuccess, (err: unknown) => {
         onError(err);
@@ -329,6 +339,8 @@ export class BaseStreamObserver implements StreamObserver {
   startedAt: number | undefined;
   /** Answer text streamed so far, kept only for the classifier. */
   text = '';
+  /** Gateway/provider-reported cost, when exposed in the stream. */
+  costUsd: number | undefined;
 
   constructor(
     readonly provider: string,
@@ -336,6 +348,7 @@ export class BaseStreamObserver implements StreamObserver {
     readonly interaction: Interaction,
     readonly ephemeral: boolean,
     public model: string | undefined,
+    readonly requestedModel?: string,
   ) {}
 
   onChunk(_chunk: unknown): boolean | void {
@@ -394,6 +407,7 @@ export class BaseStreamObserver implements StreamObserver {
           this.interaction.recordCall({
             provider: this.provider,
             model: this.model,
+            requestedModel: this.requestedModel,
             responseId: this.responseId,
             errorType,
             integration: this.integration,
@@ -414,11 +428,13 @@ export class BaseStreamObserver implements StreamObserver {
       integration: this.integration,
       provider: this.provider,
       model: this.model,
+      requestedModel: this.requestedModel,
       inputTokens: this.inputTokens ?? 0,
       outputTokens: this.outputTokens ?? 0,
       cachedInputTokens: this.cachedInputTokens,
       cacheWriteTokens: this.cacheWriteTokens,
       cacheWrite1hTokens: this.cacheWrite1hTokens,
+      costUsd: this.costUsd,
       responseId: this.responseId,
       finishReason: this.finishReason,
       // A stream closed before it completed is a cancelled call: its partial tokens are

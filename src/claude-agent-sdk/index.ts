@@ -27,6 +27,7 @@ import {
   type StartInteractionOptions,
 } from '../core/interaction.js';
 import { round8 } from '../core/pricing.js';
+import { normalizeProvider } from '../core/provider-normalization.js';
 import { toolResultValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, ResponseStatus } from '../core/types.js';
 
@@ -59,15 +60,6 @@ export interface ClaudeTrackingOptions extends Omit<
   usageBaseline?: ClaudeUsageBaseline | undefined;
 }
 
-// ModelUsage.provider -> OpenTelemetry gen_ai.provider.name
-const PROVIDERS: Record<string, string> = {
-  firstParty: 'anthropic',
-  bedrock: 'aws.bedrock',
-  anthropicAws: 'aws.bedrock',
-  vertex: 'gcp.vertex_ai',
-  anthropicGoogleCloud: 'gcp.vertex_ai',
-  foundry: 'azure.ai.inference',
-};
 const INTEGRATION = 'claude-agent-sdk' as const;
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 /** A cost the SDK reported, or `undefined` when it reported none (never a placeholder 0). */
@@ -749,7 +741,7 @@ const totalsOf = (u: ModelUsage): UsageTotals => ({
   provider: u.provider,
 });
 
-const providerOf = (p: string | undefined): string => (p ? (PROVIDERS[p] ?? p) : 'anthropic');
+const providerOf = (p: string | undefined): string => normalizeProvider(p) ?? 'anthropic';
 
 function topModel(result: SDKResultMessage): string | undefined {
   let best: [string, number] | undefined;

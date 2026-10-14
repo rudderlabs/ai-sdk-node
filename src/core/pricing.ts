@@ -1,3 +1,4 @@
+import { bareModelName, normalizeProvider } from './provider-normalization.js';
 import { state, type Price } from './state.js';
 
 /** A model price in USD per one million tokens. */
@@ -24,7 +25,8 @@ const round8 = (n: number): number => Math.round(n * 1e8) / 1e8;
  * models you price.
  *
  * `model` prices calls to exactly that model, or to that model with a version suffix: `gpt-4o`
- * also prices `gpt-4o-2024-08-06`, but never `gpt-4o-mini` (register that one too).
+ * also prices `gpt-4o-2024-08-06` and vendor-prefixed `openai/gpt-4o`, but never
+ * `gpt-4o-mini` (register that one too).
  *
  * @example
  * ```ts
@@ -61,7 +63,7 @@ export function registerPrice(model: string, price: ModelPrice): void {
   if (cachedInputPerMtok !== undefined) entry.cachedInput = cachedInputPerMtok;
   if (cacheWritePerMtok !== undefined) entry.cacheWrite = cacheWritePerMtok;
   if (cacheWrite1hPerMtok !== undefined) entry.cacheWrite1h = cacheWrite1hPerMtok;
-  state.prices.set(`${(provider ?? '').toLowerCase()}|${model.toLowerCase()}`, entry);
+  state.prices.set(`${normalizeProvider(provider) ?? ''}|${model.toLowerCase()}`, entry);
 }
 
 /** Registers several prices at once, keeping the ones already registered. */
@@ -92,15 +94,23 @@ export function lookupPrice(
   model: string | null | undefined,
 ): Price | undefined {
   if (!model) return undefined;
-  const m = model.toLowerCase();
-  const p = (provider ?? '').toLowerCase();
+  const full = model.toLowerCase();
+  const bare = bareModelName(model).toLowerCase();
+  const candidates = full === bare ? [full] : [full, bare];
+  const p = normalizeProvider(provider) ?? '';
   let best: { len: number; specific: boolean; price: Price } | undefined;
   for (const [key, price] of state.prices) {
     const sep = key.indexOf('|');
     const kp = key.slice(0, sep);
     const km = key.slice(sep + 1);
-    if ((kp && kp !== p) || !m.startsWith(km)) continue;
-    if (m.length > km.length && !VERSION_SUFFIX.test(m.slice(km.length))) continue;
+    if (kp && kp !== p) continue;
+    if (
+      !candidates.some(
+        (m) =>
+          m.startsWith(km) && (m.length === km.length || VERSION_SUFFIX.test(m.slice(km.length))),
+      )
+    )
+      continue;
     const specific = kp !== '';
     if (!best || km.length > best.len || (km.length === best.len && specific && !best.specific)) {
       best = { len: km.length, specific, price };

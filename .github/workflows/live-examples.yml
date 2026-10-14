@@ -1,7 +1,6 @@
 name: Live examples
 
-# Runs the eight command-line examples against the real OpenAI, Anthropic and RudderStack
-# APIs. chat-app and tracing-express-chat are long-running servers and are not included.
+# Runs command-line examples against real OpenAI, OpenRouter, LiteLLM proxy, Anthropic and RudderStack APIs. chat-app and tracing-express-chat are long-running servers and are not included.
 # Manual only; each example is skipped when its secrets are not configured.
 # vercel-ai-sdk and langchain default to Anthropic when ANTHROPIC_API_KEY is set;
 # tracing-vercel-ai-sdk uses Anthropic when it is the only provider key.
@@ -25,6 +24,10 @@ jobs:
         include:
           - example: openai
             provider_key: OPENAI_API_KEY
+          - example: openrouter
+            provider_key: OPENROUTER_API_KEY
+          - example: litellm-proxy
+            provider_key: LITELLM_BASE_URL
           - example: anthropic
             provider_key: ANTHROPIC_API_KEY
           - example: vercel-ai-sdk
@@ -40,9 +43,13 @@ jobs:
           - example: background-agent
             provider_key: ANTHROPIC_API_KEY
     env:
-      # Each job gets only the provider key its example uses.
+      # Each job gets only the provider/proxy settings its example uses.
       OPENAI_API_KEY: ${{ matrix.provider_key == 'OPENAI_API_KEY' && secrets.OPENAI_API_KEY || '' }}
       ANTHROPIC_API_KEY: ${{ matrix.provider_key == 'ANTHROPIC_API_KEY' && secrets.ANTHROPIC_API_KEY || '' }}
+      OPENROUTER_API_KEY: ${{ matrix.provider_key == 'OPENROUTER_API_KEY' && secrets.OPENROUTER_API_KEY || '' }}
+      LITELLM_BASE_URL: ${{ matrix.provider_key == 'LITELLM_BASE_URL' && secrets.LITELLM_BASE_URL || '' }}
+      LITELLM_API_KEY: ${{ matrix.provider_key == 'LITELLM_BASE_URL' && secrets.LITELLM_API_KEY || '' }}
+      LITELLM_MODEL: ${{ matrix.provider_key == 'LITELLM_BASE_URL' && secrets.LITELLM_MODEL || '' }}
       RUDDERSTACK_WRITE_KEY: ${{ secrets.RUDDERSTACK_WRITE_KEY }}
       RUDDERSTACK_DATA_PLANE_URL: ${{ secrets.RUDDERSTACK_DATA_PLANE_URL }}
       RUDDERSTACK_AI_DEBUG: '1'

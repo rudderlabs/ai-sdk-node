@@ -32,7 +32,8 @@
       "properties": {
         "agent_name": { "type": "string" },
         "provider": { "type": ["string", "null"] },
-        "model": { "type": ["string", "null"] },
+        "model": { "type": ["string", "null"], "description": "Served model reported by the provider, or the requested model when unavailable." },
+        "requested_model": { "type": "string", "minLength": 1, "description": "Model requested by the application, present only when it differs from model." },
         "call_count": { "type": "integer", "minimum": 1 },
         "input_tokens": { "type": "integer", "minimum": 0, "description": "Includes cached and cache-write tokens." },
         "output_tokens": { "type": "integer", "minimum": 0 },
@@ -67,6 +68,7 @@
         "response_status": { "enum": ["success", "error", "timeout", "cancelled"] },
         "trigger": { "enum": ["user", "system"] },
         "primary_model": { "type": "string" },
+        "requested_model": { "type": "string", "minLength": 1, "description": "Model requested by the application, present only when it differs from primary_model." },
         "primary_provider": { "type": "string", "description": "OTel gen_ai.provider.name values." },
         "latency_ms": { "type": "integer", "minimum": 0 },
         "time_to_first_token_ms": { "type": "integer", "minimum": 0 },
@@ -95,7 +97,8 @@
       "properties": {
         "agent_name": { "type": "string" },
         "provider": { "type": ["string", "null"] },
-        "model": { "type": ["string", "null"] },
+        "model": { "type": ["string", "null"], "description": "Served model reported by the provider, or the requested model when unavailable." },
+        "requested_model": { "type": "string", "minLength": 1, "description": "Model requested by the application, present only when it differs from model." },
         "input_tokens": { "type": "integer", "minimum": 0 },
         "output_tokens": { "type": "integer", "minimum": 0 },
         "total_tokens": { "type": "integer", "minimum": 0 },

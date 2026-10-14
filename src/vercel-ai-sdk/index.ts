@@ -39,6 +39,18 @@ export interface NormalisedUsage {
 }
 
 const INTEGRATION = 'vercel-ai-sdk' as const;
+const costOf = (value: unknown): number | undefined => {
+  if (typeof value === 'string' && value.trim() === '') return undefined;
+  const cost = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : NaN;
+  return Number.isFinite(cost) && cost >= 0 ? cost : undefined;
+};
+const gatewayCost = (metadata: unknown): number | undefined => {
+  if (!metadata || typeof metadata !== 'object') return undefined;
+  const gateway = (metadata as Record<string, unknown>).gateway;
+  return gateway && typeof gateway === 'object'
+    ? costOf((gateway as Record<string, unknown>).cost)
+    : undefined;
+};
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 
 interface Usage {
@@ -180,6 +192,7 @@ export function rudderstackMiddleware(
       finishReason?: unknown;
       responseId?: string | undefined;
       modelId?: string | undefined;
+      providerMetadata?: unknown;
       toolCalls: ToolCall[];
       toolResults: ToolResultPart[];
       text?: string | undefined;
@@ -192,7 +205,9 @@ export function rudderstackMiddleware(
       integration: INTEGRATION,
       provider: providerOf(model),
       model: r.modelId ?? (typeof model.modelId === 'string' ? model.modelId : undefined),
+      requestedModel: typeof model.modelId === 'string' ? model.modelId : undefined,
       ...(u ?? {}),
+      costUsd: gatewayCost(r.providerMetadata),
       agentName,
       responseId: r.responseId,
       finishReason: finishReasonOf(r.finishReason),
@@ -260,6 +275,7 @@ export function rudderstackMiddleware(
         integration: INTEGRATION,
         provider: providerOf(model),
         model: typeof model.modelId === 'string' ? model.modelId : undefined,
+        requestedModel: typeof model.modelId === 'string' ? model.modelId : undefined,
         agentName,
         errorType,
         startedAt,
@@ -296,6 +312,7 @@ export function rudderstackMiddleware(
           finishReason: result.finishReason,
           responseId: result.response?.id,
           modelId: result.response?.modelId,
+          providerMetadata: result.providerMetadata,
           toolCalls,
           toolResults: content,
           text: content.map((c) => (c.type === 'text' ? c.text : '')).join(''),
@@ -326,6 +343,7 @@ export function rudderstackMiddleware(
         finishReason?: unknown;
         responseId?: string;
         modelId?: string;
+        providerMetadata?: unknown;
         toolCalls: ToolCall[];
         toolResults: ToolResultPart[];
         text: string;
@@ -375,6 +393,7 @@ export function rudderstackMiddleware(
               case 'finish':
                 seen.usage = part.usage;
                 seen.finishReason = part.finishReason;
+                seen.providerMetadata = part.providerMetadata;
                 break;
               case 'error':
                 if (!done) {

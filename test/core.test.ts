@@ -22,6 +22,8 @@ import {
 import { captureWarnings, checkedClient, FakeAnalytics, setup } from './helpers.ts';
 import packageJson from '../package.json' with { type: 'json' };
 import { markRecorded, normalizeToolErrorType, wasRecorded } from '../src/core/errors.ts';
+import { normalizeProvider } from '../src/core/provider-normalization.ts';
+import { aiSdkProviderName } from '../src/internal/ai-sdk-provider.ts';
 
 const PRICES = {
   'gpt-4o-mini': { inputPerMtok: 0.15, outputPerMtok: 0.6, cachedInputPerMtok: 0.075 },
@@ -102,6 +104,49 @@ describe('interaction totals', () => {
     expect(p.total_cost_usd).toBeUndefined();
     expect((p.usage_breakdown as Array<Record<string, unknown>>)[0]!.cost_usd).toBeUndefined();
     expect(p.total_tokens).toBe(15);
+  });
+
+  it('prices vendor-prefixed models and emits served, requested, and canonical provider names', async () => {
+    const analytics = setup({
+      prices: { 'gpt-4o': { inputPerMtok: 1, outputPerMtok: 2, provider: 'openai' } },
+      emitLlmCalls: true,
+    });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({
+        provider: 'openrouter',
+        model: 'openai/gpt-4o-2024-08-06',
+        requestedModel: 'openai/auto',
+        inputTokens: 1_000_000,
+        outputTokens: 500_000,
+      });
+    });
+    expect(analytics.response()).toMatchObject({
+      primary_provider: 'openai',
+      primary_model: 'openai/gpt-4o-2024-08-06',
+      requested_model: 'openai/auto',
+      total_cost_usd: 2,
+      usage_breakdown: [
+        {
+          provider: 'openai',
+          model: 'openai/gpt-4o-2024-08-06',
+          requested_model: 'openai/auto',
+          cost_usd: 2,
+        },
+      ],
+    });
+    expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+      provider: 'openai',
+      model: 'openai/gpt-4o-2024-08-06',
+      requested_model: 'openai/auto',
+      cost_usd: 2,
+    });
+  });
+
+  it('never broadens a bare price to another prefixed model family', async () => {
+    expect(() => {
+      setup({ prices: { 'gpt-4o': { inputPerMtok: 1, outputPerMtok: 2 } } });
+    }).not.toThrow();
+    expect(estimateCost('openrouter', 'openai/gpt-4o-mini', 1_000_000, 0)).toBeUndefined();
   });
 
   it('never sends an unknown cost: failed calls are unpriced, a known 0 is kept', async () => {
@@ -241,6 +286,31 @@ describe('interaction totals', () => {
       });
     });
     expect(analytics.response().llm_call_count).toBe(2);
+  });
+
+  it('deduplicates router response IDs in the original router namespace', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({
+        provider: 'openrouter',
+        model: 'openai/gpt-4o',
+        inputTokens: 1,
+        outputTokens: 1,
+        responseId: 'same-router-local-id',
+      });
+      i.recordCall({
+        provider: 'litellm',
+        model: 'openai/gpt-4o',
+        inputTokens: 1,
+        outputTokens: 1,
+        responseId: 'same-router-local-id',
+      });
+    });
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 2,
+      primary_provider: 'openai',
+      primary_model: 'openai/gpt-4o',
+    });
   });
 
   it('timestamps every message, including trackAction', () => {
@@ -1189,6 +1259,29 @@ describe('configure and pricing', () => {
     expect(other!.cost_usd).toBeUndefined();
     expect(estimateCost('acme', 'in-house', 1e6, 1e6)).toBe(2);
     expect(estimateCost('x', undefined, 1, 1)).toBeUndefined();
+  });
+
+  it('prefers exact vendor-prefixed price registrations before bare-name fallback', () => {
+    setup();
+    registerPrice('gpt-4o', { inputPerMtok: 99, outputPerMtok: 99, provider: 'openai' });
+    registerPrice('openai/gpt-4o', { inputPerMtok: 3, outputPerMtok: 7, provider: 'openai' });
+    expect(estimateCost('openai', 'openai/gpt-4o', 1e6, 1e6)).toBe(10);
+    expect(estimateCost('openai', 'openai/gpt-4o-2024-08-06', 1e6, 0)).toBe(3);
+    expect(estimateCost('openai', 'openai/gpt-4o-mini', 1e6, 0)).toBeUndefined();
+  });
+
+  it('normalizes canonical providers without merging Azure AI Inference into Azure OpenAI', () => {
+    expect(normalizeProvider('azure.ai.inference')).toBe('azure.ai.inference');
+    expect(normalizeProvider('foundry')).toBe('azure.ai.inference');
+    expect(normalizeProvider('azure')).toBe('azure.ai.openai');
+    expect(normalizeProvider('azure.openai')).toBe('azure.ai.openai');
+  });
+
+  it('normalizes unknown dotted AI SDK provider IDs to the provider segment', () => {
+    expect(aiSdkProviderName('groq.chat')).toBe('groq');
+    expect(aiSdkProviderName('deepseek.chat')).toBe('deepseek');
+    expect(aiSdkProviderName('google.generative-ai.chat')).toBe('gcp.gemini');
+    expect(aiSdkProviderName('azure.ai.inference')).toBe('azure.ai.inference');
   });
 
   it('prices cache writes at cacheWritePerMtok, falling back to the input price', async () => {

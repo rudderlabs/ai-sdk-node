@@ -5347,7 +5347,9 @@
             "conversation_id": "conv_langchain_outside_metadata",
             "intent": "x"
           },
-          "tags": ["agent:triage"]
+          "tags": [
+            "agent:triage"
+          ]
         }
       ],
       "expected": [
@@ -7249,7 +7251,9 @@
                   "type": "file_search_call",
                   "id": "fs_1",
                   "status": "completed",
-                  "queries": ["refund"],
+                  "queries": [
+                    "refund"
+                  ],
                   "results": null
                 },
                 {
@@ -11481,7 +11485,9 @@
             "lookup_order": "order_looked_up",
             "refund": {
               "event": "refund_issued",
-              "properties_args": ["amount"]
+              "properties_args": [
+                "amount"
+              ]
             }
           }
         }
@@ -11774,7 +11780,9 @@
             "lookup_order": "order_looked_up",
             "refund": {
               "event": "refund_issued",
-              "properties_args": ["amount"]
+              "properties_args": [
+                "amount"
+              ]
             }
           }
         }
@@ -12040,7 +12048,9 @@
             "lookup_order": "order_looked_up",
             "refund": {
               "event": "refund_issued",
-              "properties_args": ["amount"]
+              "properties_args": [
+                "amount"
+              ]
             }
           }
         }
@@ -12240,12 +12250,16 @@
             "refund": {
               "event": "refund_issued",
               "properties": "throw",
-              "properties_args": ["amount"]
+              "properties_args": [
+                "amount"
+              ]
             },
             "search_kb": {
               "event": "kb_searched",
               "when": "throw",
-              "properties_args": ["query"]
+              "properties_args": [
+                "query"
+              ]
             }
           }
         }
@@ -12427,7 +12441,9 @@
             "lookup_order": "order_looked_up",
             "refund": {
               "event": "refund_issued",
-              "properties_args": ["amount"]
+              "properties_args": [
+                "amount"
+              ]
             }
           }
         }
@@ -12584,7 +12600,11 @@
       "description": "With a classify function, every successful user interaction gets one ai_interaction_classified after its ai_response_received: intent and outcome from the closed lists, classifier custom, the interaction envelope and identity. No intent_summary unless returned.",
       "config": {
         "classifier": {
-          "intents": ["refund_request", "order_status", "bug_report"],
+          "intents": [
+            "refund_request",
+            "order_status",
+            "bug_report"
+          ],
           "classify": {
             "intent": "refund_request",
             "outcome": "resolved"
@@ -12681,8 +12701,15 @@
       "description": "An intent outside the configured intents becomes other; an outcome outside the outcomes (here a custom list) becomes unclear.",
       "config": {
         "classifier": {
-          "intents": ["refund_request", "order_status", "bug_report"],
-          "outcomes": ["resolved", "escalated"],
+          "intents": [
+            "refund_request",
+            "order_status",
+            "bug_report"
+          ],
+          "outcomes": [
+            "resolved",
+            "escalated"
+          ],
           "classify": {
             "intent": "jane@example.com",
             "outcome": "happy"
@@ -12771,7 +12798,11 @@
       "description": "A classify function that raises sends no ai_interaction_classified; ai_response_received is unchanged.",
       "config": {
         "classifier": {
-          "intents": ["refund_request", "order_status", "bug_report"],
+          "intents": [
+            "refund_request",
+            "order_status",
+            "bug_report"
+          ],
           "classify": "throw"
         }
       },
@@ -12838,7 +12869,11 @@
       "description": "Interactions that end with an error (or are cancelled) are not classified.",
       "config": {
         "classifier": {
-          "intents": ["refund_request", "order_status", "bug_report"],
+          "intents": [
+            "refund_request",
+            "order_status",
+            "bug_report"
+          ],
           "classify": {
             "intent": "refund_request",
             "outcome": "resolved"
@@ -12910,7 +12945,11 @@
       "description": "Inside aiTask classification is off by default (no person typed a prompt); the task option classify: true turns it on, and the event carries the task envelope.",
       "config": {
         "classifier": {
-          "intents": ["refund_request", "order_status", "bug_report"],
+          "intents": [
+            "refund_request",
+            "order_status",
+            "bug_report"
+          ],
           "classify": {
             "intent": "bug_report",
             "outcome": "partial"
@@ -13028,7 +13067,11 @@
       "description": "intent_summary is opt-in (classifier intent_summary, or returned by classify), cut to one sentence, and masked by the built-in patterns.",
       "config": {
         "classifier": {
-          "intents": ["refund_request", "order_status", "bug_report"],
+          "intents": [
+            "refund_request",
+            "order_status",
+            "bug_report"
+          ],
           "classify": {
             "intent": "refund_request",
             "outcome": "resolved",
@@ -13119,7 +13162,10 @@
       "description": "A wrapped call outside any interaction, with an identity in aiContext: trigger user, but never classified (only interactions the app opens are).",
       "config": {
         "classifier": {
-          "intents": ["order_status", "refund_request"],
+          "intents": [
+            "order_status",
+            "refund_request"
+          ],
           "classify": {
             "intent": "order_status",
             "outcome": "resolved"
@@ -13228,7 +13274,10 @@
       "description": "A wrapped call outside any interaction and identity: trigger system, not classified.",
       "config": {
         "classifier": {
-          "intents": ["order_status", "refund_request"],
+          "intents": [
+            "order_status",
+            "refund_request"
+          ],
           "classify": {
             "intent": "order_status",
             "outcome": "resolved"
@@ -13760,7 +13809,9 @@
       "description": "intent_summary is cut to 280 code points, never splitting a character.",
       "config": {
         "classifier": {
-          "intents": ["order_status"],
+          "intents": [
+            "order_status"
+          ],
           "classify": {
             "intent": "order_status",
             "outcome": "resolved",
@@ -13905,7 +13956,9 @@
       "description": "intent_summary is masked first, then cut to 280 code points, so a longer token never pushes it over the limit.",
       "config": {
         "classifier": {
-          "intents": ["order_status"],
+          "intents": [
+            "order_status"
+          ],
           "classify": {
             "intent": "order_status",
             "outcome": "resolved",
@@ -18587,7 +18640,9 @@
           "tools": {
             "lookup_order": {
               "event": "order_looked_up",
-              "properties_args": ["order_id"]
+              "properties_args": [
+                "order_id"
+              ]
             }
           }
         }
@@ -18941,6 +18996,7 @@
             "feature": "parity",
             "provider": "openai",
             "model": "gpt-4o-mini-2024-07-18",
+            "requested_model": "gpt-4o-mini",
             "input_tokens": 25,
             "output_tokens": 12,
             "total_tokens": 37,
@@ -18965,6 +19021,7 @@
             "feature": "parity",
             "provider": "openai",
             "model": "gpt-4o-2024-08-06",
+            "requested_model": "gpt-4o",
             "input_tokens": 25,
             "output_tokens": 12,
             "total_tokens": 37,
@@ -18991,6 +19048,7 @@
             "response_status": "success",
             "trigger": "user",
             "primary_model": "gpt-4o-2024-08-06",
+            "requested_model": "gpt-4o",
             "primary_provider": "openai",
             "latency_ms": "<number>",
             "llm_call_count": 2,
@@ -19005,6 +19063,7 @@
               {
                 "provider": "openai",
                 "model": "gpt-4o-mini-2024-07-18",
+                "requested_model": "gpt-4o-mini",
                 "call_count": 1,
                 "input_tokens": 25,
                 "output_tokens": 12,
@@ -19016,6 +19075,7 @@
               {
                 "provider": "openai",
                 "model": "gpt-4o-2024-08-06",
+                "requested_model": "gpt-4o",
                 "call_count": 1,
                 "input_tokens": 25,
                 "output_tokens": 12,
@@ -20517,6 +20577,607 @@
             "wrapperLibrary": {
               "specVersion": "0.2.0",
               "integration": "langchain"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "openrouter_gateway_cost_and_requested_model",
+      "description": "OpenRouter usage.cost wins over registered pricing; vendor-prefixed served models retain the full model, infer the vendor, and record the requested route.",
+      "config": {
+        "emit_llm_calls": true
+      },
+      "replies": {
+        "openai.chat": [
+          {
+            "json": {
+              "id": "or-cost-1",
+              "model": "openai/gpt-4o",
+              "choices": [
+                {
+                  "index": 0,
+                  "finish_reason": "stop",
+                  "message": {
+                    "role": "assistant",
+                    "content": "ok"
+                  }
+                }
+              ],
+              "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 10,
+                "cost": 0.0042
+              }
+            }
+          }
+        ]
+      },
+      "steps": [
+        {
+          "op": "register_price",
+          "model": "gpt-4o",
+          "provider": "openai",
+          "input_per_mtok": 99,
+          "output_per_mtok": 99
+        },
+        {
+          "op": "interaction",
+          "options": {
+            "user_id": "user_1",
+            "conversation_id": "conv_openrouter",
+            "feature": "parity"
+          },
+          "steps": [
+            {
+              "op": "call",
+              "api": "openai.chat",
+              "provider": "openrouter",
+              "params": {
+                "model": "openai/auto",
+                "messages": [
+                  {
+                    "role": "user",
+                    "content": "hi"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expected": [
+        {
+          "event": "ai_user_prompt_created",
+          "userId": "user_1",
+          "properties": {
+            "conversation_id": "conv_openrouter",
+            "interaction_id": "$int1",
+            "feature": "parity"
+          },
+          "context": {
+            "wrapperLibrary": {
+              "specVersion": "0.2.0",
+              "integration": "openai"
+            }
+          }
+        },
+        {
+          "event": "ai_llm_response_received",
+          "userId": "user_1",
+          "properties": {
+            "conversation_id": "conv_openrouter",
+            "interaction_id": "$int1",
+            "feature": "parity",
+            "provider": "openai",
+            "model": "openai/gpt-4o",
+            "requested_model": "openai/auto",
+            "input_tokens": 100,
+            "output_tokens": 10,
+            "total_tokens": 110,
+            "cached_input_tokens": 0,
+            "cache_write_tokens": 0,
+            "cost_usd": 0.0042,
+            "response_id": "or-cost-1",
+            "finish_reason": "stop"
+          },
+          "context": {
+            "wrapperLibrary": {
+              "specVersion": "0.2.0",
+              "integration": "openai"
+            }
+          }
+        },
+        {
+          "event": "ai_response_received",
+          "userId": "user_1",
+          "properties": {
+            "conversation_id": "conv_openrouter",
+            "interaction_id": "$int1",
+            "feature": "parity",
+            "response_status": "success",
+            "trigger": "user",
+            "primary_model": "openai/gpt-4o",
+            "primary_provider": "openai",
+            "requested_model": "openai/auto",
+            "latency_ms": "<number>",
+            "llm_call_count": 1,
+            "tool_call_count": 0,
+            "total_input_tokens": 100,
+            "total_output_tokens": 10,
+            "total_tokens": 110,
+            "total_cached_input_tokens": 0,
+            "total_cache_write_tokens": 0,
+            "total_cost_usd": 0.0042,
+            "finish_reason": "stop",
+            "usage_breakdown": [
+              {
+                "provider": "openai",
+                "model": "openai/gpt-4o",
+                "requested_model": "openai/auto",
+                "call_count": 1,
+                "input_tokens": 100,
+                "output_tokens": 10,
+                "total_tokens": 110,
+                "cached_input_tokens": 0,
+                "cache_write_tokens": 0,
+                "error_count": 0,
+                "cost_usd": 0.0042
+              }
+            ]
+          },
+          "context": {
+            "wrapperLibrary": {
+              "specVersion": "0.2.0",
+              "integration": "openai"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "invalid_gateway_cost_falls_back_to_price",
+      "description": "An invalid gateway cost is ignored and the registered bare-model price prices a vendor-prefixed served model without broadening the match.",
+      "config": {
+        "emit_llm_calls": true
+      },
+      "replies": {
+        "openai.chat": [
+          {
+            "json": {
+              "id": "or-invalid-1",
+              "model": "openai/gpt-4o",
+              "choices": [
+                {
+                  "index": 0,
+                  "finish_reason": "stop",
+                  "message": {
+                    "role": "assistant",
+                    "content": "ok"
+                  }
+                }
+              ],
+              "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 10,
+                "cost": "not-a-cost"
+              }
+            }
+          }
+        ]
+      },
+      "steps": [
+        {
+          "op": "register_price",
+          "model": "gpt-4o",
+          "provider": "openai",
+          "input_per_mtok": 1,
+          "output_per_mtok": 2
+        },
+        {
+          "op": "interaction",
+          "options": {
+            "user_id": "user_1",
+            "conversation_id": "conv_invalid_gateway_cost",
+            "feature": "parity"
+          },
+          "steps": [
+            {
+              "op": "call",
+              "api": "openai.chat",
+              "provider": "openrouter",
+              "params": {
+                "model": "openai/gpt-4o",
+                "messages": [
+                  {
+                    "role": "user",
+                    "content": "hi"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expected": [
+        {
+          "event": "ai_user_prompt_created",
+          "userId": "user_1",
+          "properties": {
+            "conversation_id": "conv_invalid_gateway_cost",
+            "interaction_id": "$int1",
+            "feature": "parity"
+          },
+          "context": {
+            "wrapperLibrary": {
+              "specVersion": "0.2.0",
+              "integration": "openai"
+            }
+          }
+        },
+        {
+          "event": "ai_llm_response_received",
+          "userId": "user_1",
+          "properties": {
+            "conversation_id": "conv_invalid_gateway_cost",
+            "interaction_id": "$int1",
+            "feature": "parity",
+            "provider": "openai",
+            "model": "openai/gpt-4o",
+            "input_tokens": 100,
+            "output_tokens": 10,
+            "total_tokens": 110,
+            "cached_input_tokens": 0,
+            "cache_write_tokens": 0,
+            "cost_usd": 0.00012,
+            "response_id": "or-invalid-1",
+            "finish_reason": "stop"
+          },
+          "context": {
+            "wrapperLibrary": {
+              "specVersion": "0.2.0",
+              "integration": "openai"
+            }
+          }
+        },
+        {
+          "event": "ai_response_received",
+          "userId": "user_1",
+          "properties": {
+            "conversation_id": "conv_invalid_gateway_cost",
+            "interaction_id": "$int1",
+            "feature": "parity",
+            "response_status": "success",
+            "trigger": "user",
+            "primary_model": "openai/gpt-4o",
+            "primary_provider": "openai",
+            "latency_ms": "<number>",
+            "llm_call_count": 1,
+            "tool_call_count": 0,
+            "total_input_tokens": 100,
+            "total_output_tokens": 10,
+            "total_tokens": 110,
+            "total_cached_input_tokens": 0,
+            "total_cache_write_tokens": 0,
+            "total_cost_usd": 0.00012,
+            "finish_reason": "stop",
+            "usage_breakdown": [
+              {
+                "provider": "openai",
+                "model": "openai/gpt-4o",
+                "call_count": 1,
+                "input_tokens": 100,
+                "output_tokens": 10,
+                "total_tokens": 110,
+                "cached_input_tokens": 0,
+                "cache_write_tokens": 0,
+                "error_count": 0,
+                "cost_usd": 0.00012
+              }
+            ]
+          },
+          "context": {
+            "wrapperLibrary": {
+              "specVersion": "0.2.0",
+              "integration": "openai"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "litellm_proxy_final_response_once",
+      "description": "The LiteLLM proxy final response header supplies cost and records only the observable successful fallback response once.",
+      "config": {
+        "emit_llm_calls": true
+      },
+      "replies": {
+        "openai.chat": [
+          {
+            "headers": {
+              "x-litellm-response-cost": "0.0123"
+            },
+            "json": {
+              "id": "litellm-final-1",
+              "model": "anthropic/claude-sonnet-4",
+              "choices": [
+                {
+                  "index": 0,
+                  "finish_reason": "stop",
+                  "message": {
+                    "role": "assistant",
+                    "content": "ok"
+                  }
+                }
+              ],
+              "usage": {
+                "prompt_tokens": 40,
+                "completion_tokens": 8
+              }
+            }
+          }
+        ]
+      },
+      "steps": [
+        {
+          "op": "register_price",
+          "model": "claude-sonnet-4",
+          "provider": "anthropic",
+          "input_per_mtok": 99,
+          "output_per_mtok": 99
+        },
+        {
+          "op": "interaction",
+          "options": {
+            "user_id": "user_1",
+            "conversation_id": "conv_litellm",
+            "feature": "parity"
+          },
+          "steps": [
+            {
+              "op": "call",
+              "api": "openai.chat",
+              "provider": "litellm",
+              "params": {
+                "model": "fallback-chain",
+                "messages": [
+                  {
+                    "role": "user",
+                    "content": "hi"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expected": [
+        {
+          "event": "ai_user_prompt_created",
+          "userId": "user_1",
+          "properties": {
+            "conversation_id": "conv_litellm",
+            "interaction_id": "$int1",
+            "feature": "parity"
+          },
+          "context": {
+            "wrapperLibrary": {
+              "specVersion": "0.2.0",
+              "integration": "openai"
+            }
+          }
+        },
+        {
+          "event": "ai_llm_response_received",
+          "userId": "user_1",
+          "properties": {
+            "conversation_id": "conv_litellm",
+            "interaction_id": "$int1",
+            "feature": "parity",
+            "provider": "anthropic",
+            "model": "anthropic/claude-sonnet-4",
+            "requested_model": "fallback-chain",
+            "input_tokens": 40,
+            "output_tokens": 8,
+            "total_tokens": 48,
+            "cached_input_tokens": 0,
+            "cache_write_tokens": 0,
+            "cost_usd": 0.0123,
+            "response_id": "litellm-final-1",
+            "finish_reason": "stop"
+          },
+          "context": {
+            "wrapperLibrary": {
+              "specVersion": "0.2.0",
+              "integration": "openai"
+            }
+          }
+        },
+        {
+          "event": "ai_response_received",
+          "userId": "user_1",
+          "properties": {
+            "conversation_id": "conv_litellm",
+            "interaction_id": "$int1",
+            "feature": "parity",
+            "response_status": "success",
+            "trigger": "user",
+            "primary_model": "anthropic/claude-sonnet-4",
+            "primary_provider": "anthropic",
+            "requested_model": "fallback-chain",
+            "latency_ms": "<number>",
+            "llm_call_count": 1,
+            "tool_call_count": 0,
+            "total_input_tokens": 40,
+            "total_output_tokens": 8,
+            "total_tokens": 48,
+            "total_cached_input_tokens": 0,
+            "total_cache_write_tokens": 0,
+            "total_cost_usd": 0.0123,
+            "finish_reason": "stop",
+            "usage_breakdown": [
+              {
+                "provider": "anthropic",
+                "model": "anthropic/claude-sonnet-4",
+                "requested_model": "fallback-chain",
+                "call_count": 1,
+                "input_tokens": 40,
+                "output_tokens": 8,
+                "total_tokens": 48,
+                "cached_input_tokens": 0,
+                "cache_write_tokens": 0,
+                "error_count": 0,
+                "cost_usd": 0.0123
+              }
+            ]
+          },
+          "context": {
+            "wrapperLibrary": {
+              "specVersion": "0.2.0",
+              "integration": "openai"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "name": "provider_alias_normalization",
+      "description": "Provider aliases use one canonical table, and router labels infer the real vendor only from vendor-prefixed models.",
+      "config": {},
+      "replies": {},
+      "steps": [
+        {
+          "op": "interaction",
+          "options": {
+            "user_id": "user_1",
+            "conversation_id": "conv_provider_aliases",
+            "feature": "parity"
+          },
+          "steps": [
+            {
+              "op": "record_call",
+              "provider": "mistralai",
+              "model": "mistral-large",
+              "input_tokens": 1,
+              "output_tokens": 1
+            },
+            {
+              "op": "record_call",
+              "provider": "gateway",
+              "model": "anthropic/claude-sonnet-4",
+              "requested_model": "anthropic/auto",
+              "input_tokens": 2,
+              "output_tokens": 1
+            },
+            {
+              "op": "record_call",
+              "provider": "openrouter",
+              "model": "openai/gpt-4o",
+              "requested_model": "openai/auto",
+              "input_tokens": 3,
+              "output_tokens": 1
+            },
+            {
+              "op": "record_call",
+              "provider": "litellm",
+              "model": "mistral/mistral-large",
+              "requested_model": "fallback-chain",
+              "input_tokens": 4,
+              "output_tokens": 1
+            }
+          ]
+        }
+      ],
+      "expected": [
+        {
+          "event": "ai_user_prompt_created",
+          "userId": "user_1",
+          "properties": {
+            "conversation_id": "conv_provider_aliases",
+            "interaction_id": "$int1",
+            "feature": "parity"
+          },
+          "context": {
+            "wrapperLibrary": {
+              "specVersion": "0.2.0",
+              "integration": "manual"
+            }
+          }
+        },
+        {
+          "event": "ai_response_received",
+          "userId": "user_1",
+          "properties": {
+            "conversation_id": "conv_provider_aliases",
+            "interaction_id": "$int1",
+            "feature": "parity",
+            "response_status": "success",
+            "trigger": "user",
+            "primary_model": "mistral/mistral-large",
+            "primary_provider": "mistral",
+            "requested_model": "fallback-chain",
+            "latency_ms": "<number>",
+            "llm_call_count": 4,
+            "tool_call_count": 0,
+            "total_input_tokens": 10,
+            "total_output_tokens": 4,
+            "total_tokens": 14,
+            "total_cached_input_tokens": 0,
+            "total_cache_write_tokens": 0,
+            "usage_breakdown": [
+              {
+                "provider": "mistral",
+                "model": "mistral-large",
+                "call_count": 1,
+                "input_tokens": 1,
+                "output_tokens": 1,
+                "total_tokens": 2,
+                "cached_input_tokens": 0,
+                "cache_write_tokens": 0,
+                "error_count": 0
+              },
+              {
+                "provider": "anthropic",
+                "model": "anthropic/claude-sonnet-4",
+                "requested_model": "anthropic/auto",
+                "call_count": 1,
+                "input_tokens": 2,
+                "output_tokens": 1,
+                "total_tokens": 3,
+                "cached_input_tokens": 0,
+                "cache_write_tokens": 0,
+                "error_count": 0
+              },
+              {
+                "provider": "openai",
+                "model": "openai/gpt-4o",
+                "requested_model": "openai/auto",
+                "call_count": 1,
+                "input_tokens": 3,
+                "output_tokens": 1,
+                "total_tokens": 4,
+                "cached_input_tokens": 0,
+                "cache_write_tokens": 0,
+                "error_count": 0
+              },
+              {
+                "provider": "mistral",
+                "model": "mistral/mistral-large",
+                "requested_model": "fallback-chain",
+                "call_count": 1,
+                "input_tokens": 4,
+                "output_tokens": 1,
+                "total_tokens": 5,
+                "cached_input_tokens": 0,
+                "cache_write_tokens": 0,
+                "error_count": 0
+              }
+            ]
+          },
+          "context": {
+            "wrapperLibrary": {
+              "specVersion": "0.2.0",
+              "integration": "manual"
             }
           }
         }
