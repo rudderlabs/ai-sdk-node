@@ -257,6 +257,18 @@
       "calls": [
         { "api": "anthropic.messages", "status": "success", "model": "claude-sonnet-4-5-20250929", "finish_reason": "tool_use", "usage": { "input": 500, "output": 40, "cached": 200, "cache_write": 0, "reasoning": 0 }, "tools": ["lookup_order"] }
       ]
+    },
+    {
+      "name": "anthropic thinking tokens are the call's reasoning tokens",
+      "cassette": {
+        "synthetic": true,
+        "interactions": [
+          { "request": { "method": "POST", "path": "/v1/messages" }, "response": { "status": 200, "headers": { "content-type": "application/json" }, "body": { "id": "msg_1", "type": "message", "role": "assistant", "model": "claude-haiku-4-5-20251001", "content": [{ "type": "thinking", "thinking": "Three days.", "signature": "sig_1" }, { "type": "text", "text": "Within three days." }], "stop_reason": "end_turn", "stop_sequence": null, "usage": { "input_tokens": 30, "output_tokens": 50, "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "output_tokens_details": { "thinking_tokens": 30 } } } } }
+        ]
+      },
+      "calls": [
+        { "api": "anthropic.messages", "status": "success", "model": "claude-haiku-4-5-20251001", "finish_reason": "end_turn", "usage": { "input": 30, "output": 50, "cached": 0, "cache_write": 0, "reasoning": 30 }, "tools": [] }
+      ]
     }
   ],
   "expected_interactions": [
@@ -342,8 +354,8 @@
       { "name": "missing reasoning tokens fail once the schema has them", "expected": { "usage": { "input": 172, "output": 31, "cached": 0, "cache_write": 0, "reasoning": 4 } }, "optional_fields": ["total_reasoning_tokens"], "error": "total_reasoning_tokens" },
       { "name": "breakdown reasoning tokens must sum too", "expected": { "usage": { "input": 172, "output": 31, "cached": 0, "cache_write": 0, "reasoning": 4 } }, "optional_fields": ["total_reasoning_tokens"], "set": { "1.properties.total_reasoning_tokens": 4 }, "error": "usage_breakdown" },
       { "name": "reasoning tokens in totals and rows pass", "expected": { "usage": { "input": 172, "output": 31, "cached": 0, "cache_write": 0, "reasoning": 4 } }, "optional_fields": ["total_reasoning_tokens"], "set": { "1.properties.total_reasoning_tokens": 4, "1.properties.usage_breakdown.0.reasoning_tokens": 4 }, "error": null },
-      { "name": "zero reasoning tokens may be absent", "optional_fields": ["total_reasoning_tokens", "total_cache_write_input_tokens"], "error": null },
-      { "name": "wrong cache-write tokens fail once the schema has them", "expected": { "usage": { "input": 172, "output": 31, "cached": 0, "cache_write": 50, "reasoning": 0 } }, "optional_fields": ["total_cache_write_input_tokens"], "error": "total_cache_write_input_tokens" },
+      { "name": "zero reasoning tokens may be absent", "optional_fields": ["total_reasoning_tokens", "total_cache_write_tokens"], "error": null },
+      { "name": "wrong cache-write tokens fail once the schema has them", "expected": { "usage": { "input": 172, "output": 31, "cached": 0, "cache_write": 50, "reasoning": 0 } }, "optional_fields": ["total_cache_write_tokens"], "error": "total_cache_write_tokens" },
       { "name": "a wrong cost fails", "set": { "1.properties.total_cost_usd": 0.0002 }, "error": "total_cost_usd" },
       { "name": "a cost within 1e-9 passes", "set": { "1.properties.total_cost_usd": 0.00011840000001 }, "error": null },
       { "name": "cost_usd null requires no cost", "expected": { "cost_usd": null }, "error": "total_cost_usd" },
@@ -357,6 +369,8 @@
       { "name": "a wrong tool_breakdown fails", "set": { "1.properties.tool_breakdown.0.call_count": 2 }, "error": "tool_breakdown" },
       { "name": "an extra tool in tool_breakdown fails", "set": { "1.properties.tool_breakdown": [{ "tool_name": "lookup_order", "call_count": 1 }, { "tool_name": "get_weather", "call_count": 0 }] }, "error": "tool_breakdown" },
       { "name": "tool_breakdown may be absent", "delete": ["1.properties.tool_breakdown"], "error": null },
+      { "name": "an MCP tool name matches the row of its tool on its server", "expected": { "tools": { "mcp__orders__lookup_order": 1 } }, "set": { "1.properties.tool_breakdown": [{ "tool_name": "lookup_order", "mcp_server": "orders", "call_count": 1 }] }, "error": null },
+      { "name": "an MCP tool name does not match a row on another server", "expected": { "tools": { "mcp__orders__lookup_order": 1 } }, "set": { "1.properties.tool_breakdown": [{ "tool_name": "lookup_order", "mcp_server": "crm", "call_count": 1 }] }, "error": "tool_breakdown" },
       { "name": "a wrong prompt_text fails", "set": { "0.properties.prompt_text": "Where is order 1?" }, "error": "prompt_text" },
       { "name": "a wrong response_text fails", "set": { "1.properties.response_text": "Shipped." }, "error": "response_text" }
     ]

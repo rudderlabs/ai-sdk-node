@@ -192,7 +192,7 @@ function anthropicUsage(u: Json | undefined): Usage {
     output: num(u?.output_tokens),
     cached: read,
     cache_write: write,
-    reasoning: 0,
+    reasoning: num(obj(u?.output_tokens_details)?.thinking_tokens),
   };
 }
 
@@ -408,6 +408,8 @@ export interface RecordingProxy {
   readonly url: string;
   /** The scrubbed recording so far. */
   cassette(): Cassette;
+  /** Resolves once every forwarded request is recorded (an aborted stream is read to its end). */
+  idle(): Promise<void>;
   close(): Promise<void>;
 }
 
@@ -424,7 +426,16 @@ export async function startRecordingProxy(options: RecordingProxyOptions): Promi
   const basePath = upstream.pathname.replace(/\/$/, '');
   const send = upstream.protocol === 'https:' ? httpsRequest : httpRequest;
   const interactions: Array<CassetteInteraction | undefined> = [];
+  let inFlight = 0;
+  let waiters: Array<() => void> = [];
+  const settle = () => {
+    inFlight--;
+    if (inFlight) return;
+    for (const resolve of waiters) resolve();
+    waiters = [];
+  };
   const server = createServer((req, res) => {
+    inFlight++;
     void (async () => {
       const slot = interactions.push(undefined) - 1;
       const path = req.url ?? '/';
@@ -449,9 +460,10 @@ export async function startRecordingProxy(options: RecordingProxyOptions): Promi
         (upstreamRes) => {
           res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
           const received: Buffer[] = [];
+          // A client that went away (an aborted stream) does not cut the recording.
           upstreamRes.on('data', (c: Buffer) => {
             received.push(c);
-            res.write(c);
+            if (!res.destroyed) res.write(c);
           });
           upstreamRes.on('end', () => {
             res.end();
@@ -473,6 +485,7 @@ export async function startRecordingProxy(options: RecordingProxyOptions): Promi
               request: { method: req.method ?? 'GET', path },
               response,
             };
+            settle();
           });
         },
       );
@@ -480,6 +493,7 @@ export async function startRecordingProxy(options: RecordingProxyOptions): Promi
         console.error('recording proxy:', err);
         if (!res.headersSent) res.writeHead(502);
         res.end();
+        settle();
       });
       upstreamReq.end(body);
     })();
@@ -497,6 +511,8 @@ export async function startRecordingProxy(options: RecordingProxyOptions): Promi
         },
         process.env,
       ),
+    idle: () =>
+      inFlight ? new Promise<void>((resolve) => waiters.push(resolve)) : Promise.resolve(),
     close: () =>
       new Promise<void>((resolve) => {
         server.closeAllConnections();
