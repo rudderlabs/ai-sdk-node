@@ -581,16 +581,42 @@ async function runStep(step: Json, state: RunState): Promise<void> {
       return;
     }
     case 'langchain_late_callbacks': {
+      // A root run with one model call ends; callbacks of its descendants keep arriving.
       const handler = new RudderStackCallbackHandler();
-      const metadata = step.metadata as Json | undefined;
-      handler.handleChainStart({} as never, {}, 'parent', undefined, [], metadata);
-      handler.handleChainEnd({}, 'parent');
-      handler.handleChatModelStart({} as never, [[]], 'late-model-child', 'parent', {}, [], {
-        ls_provider: 'openai',
-      });
-      handler.handleLLMEnd({ generations: [] }, 'late-model-child');
-      handler.handleChainStart({} as never, {}, 'late-chain-child', 'parent');
-      handler.handleChainEnd({}, 'late-chain-child');
+      const serialized = { lc: 1 as const, type: 'not_implemented' as const, id: ['fixture'] };
+      const modelRun = (runId: string, parentRunId: string, input: number, output: number) => {
+        handler.handleChatModelStart(serialized, [[]], runId, parentRunId, undefined, undefined, {
+          ls_provider: 'openai',
+          ls_model_name: step.model,
+        });
+        handler.handleLLMEnd(
+          {
+            generations: [
+              [
+                {
+                  text: 'ok',
+                  message: new AIMessage({
+                    content: 'ok',
+                    usage_metadata: {
+                      input_tokens: input,
+                      output_tokens: output,
+                      total_tokens: input + output,
+                    },
+                  } as never),
+                } as never,
+              ],
+            ],
+          },
+          runId,
+        );
+      };
+      handler.handleChainStart(serialized, {}, 'root', undefined, [], step.metadata as Json);
+      modelRun('model', 'root', 10, 2);
+      handler.handleChainEnd({}, 'root');
+      modelRun('late-model', 'root', 5, 1);
+      handler.handleChainStart(serialized, {}, 'late-chain', 'root');
+      modelRun('late-grandchild', 'late-chain', 5, 1);
+      handler.handleChainEnd({}, 'late-chain');
       return;
     }
     case 'langchain_multi_prompt_run': {
@@ -599,6 +625,7 @@ async function runStep(step: Json, state: RunState): Promise<void> {
       const prompts = step.prompts as Array<{
         input_tokens: number;
         output_tokens: number;
+        total_tokens?: number;
         reasoning?: number;
       }>;
       const candidates = typeof step.candidates === 'number' ? step.candidates : 1;
@@ -622,7 +649,7 @@ async function runStep(step: Json, state: RunState): Promise<void> {
                 usage_metadata: {
                   input_tokens: p.input_tokens,
                   output_tokens: p.output_tokens,
-                  total_tokens: p.input_tokens + p.output_tokens,
+                  total_tokens: p.total_tokens ?? p.input_tokens + p.output_tokens,
                   ...(p.reasoning === undefined
                     ? {}
                     : { output_token_details: { reasoning: p.reasoning } }),

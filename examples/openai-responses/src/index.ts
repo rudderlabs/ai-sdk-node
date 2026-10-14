@@ -1,8 +1,12 @@
+// @rudderstack/ai with the OpenAI Responses API and a reasoning model: a streamed function call,
+// its output sent back with previous_response_id, then a follow-up cut off at max_output_tokens
+// (status `incomplete`). Run with `npm start` (reads .env).
 import { randomUUID } from 'node:crypto';
 import Analytics from '@rudderstack/rudder-sdk-node';
 import OpenAI from 'openai';
 import { aiInteraction, configure, registerPrice } from '@rudderstack/ai';
 import { wrapOpenAI } from '@rudderstack/ai/openai';
+import { MODEL, PRICE } from './prices.ts';
 
 function requireEnv(name: string): string {
   const value = process.env[name];
@@ -16,82 +20,105 @@ function requireEnv(name: string): string {
 const analytics = new Analytics(requireEnv('RUDDERSTACK_WRITE_KEY'), {
   dataPlaneUrl: requireEnv('RUDDERSTACK_DATA_PLANE_URL'),
 });
-configure({ analytics, captureContent: true, toolBreakdown: true });
-registerPrice('o4-mini', {
-  inputPerMtok: 1.1,
-  outputPerMtok: 4.4,
-  cachedInputPerMtok: 0.275,
-  provider: 'openai',
-});
+// Content capture is opt-in: review prompts and answers for PII before enabling it in production.
+configure({ analytics, captureContent: true });
+const model = process.env.OPENAI_MODEL ?? MODEL;
+registerPrice(model, { ...PRICE, provider: 'openai' });
 
-const openai = wrapOpenAI(
-  new OpenAI({
-    apiKey: requireEnv('OPENAI_API_KEY'),
-    ...(process.env.OPENAI_BASE_URL ? { baseURL: process.env.OPENAI_BASE_URL } : {}),
-  }),
-);
-const model = process.env.OPENAI_RESPONSES_MODEL ?? 'o4-mini';
-const prompt = 'Look up order 12345 and summarize its shipping status.';
+requireEnv('OPENAI_API_KEY');
+const openai = wrapOpenAI(new OpenAI());
+
+const identity = {
+  userId: 'user_42',
+  anonymousId: '3f2b8c1e-7a4d-4e9b-b6c5-0d1e2f3a4b5c', // placeholder: forward your browser SDK's
+  conversationId: randomUUID(),
+  feature: 'responses_example',
+};
+const lookupOrderTool: OpenAI.Responses.FunctionTool = {
+  type: 'function',
+  name: 'lookup_order',
+  description: 'Look up an order by its ID.',
+  parameters: {
+    type: 'object',
+    properties: { orderId: { type: 'string' } },
+    required: ['orderId'],
+    additionalProperties: false,
+  },
+  strict: true,
+};
+
+function lookupOrder(orderId: string): string {
+  return JSON.stringify({ orderId, status: 'shipped', eta: 'in 2 days' });
+}
+
+/** Streams one response; returns its ID, text and function calls. */
+async function stream(params: Omit<OpenAI.Responses.ResponseCreateParamsStreaming, 'stream'>) {
+  let id = '';
+  let text = '';
+  const calls: OpenAI.Responses.ResponseFunctionToolCall[] = [];
+  for await (const event of await openai.responses.create({ ...params, stream: true })) {
+    if (event.type === 'response.output_text.delta') {
+      text += event.delta;
+      process.stdout.write(event.delta);
+    } else if (event.type === 'response.output_item.done' && event.item.type === 'function_call') {
+      calls.push(event.item);
+    } else if (event.type === 'response.completed') {
+      id = event.response.id;
+    }
+  }
+  return { id, text, calls };
+}
 
 try {
-  await aiInteraction(
-    {
-      userId: 'user_42',
-      anonymousId: '3f2b8c1e-7a4d-4e9b-b6c5-0d1e2f3a4b5c',
-      conversationId: randomUUID(),
-      feature: 'openai_responses_example',
-      promptText: prompt,
-    },
+  const question = 'Where is order 1234?';
+  const answered = await aiInteraction(
+    { ...identity, intent: 'order_status', promptText: question },
     async (interaction) => {
-      const first = await openai.responses.create({
+      const first = await stream({
         model,
-        input: prompt,
-        stream: true,
-        reasoning: { effort: 'medium' },
-        tools: [
-          {
-            type: 'function',
-            name: 'lookup_order',
-            description: 'Look up an order by ID.',
-            parameters: {
-              type: 'object',
-              properties: { orderId: { type: 'string' } },
-              required: ['orderId'],
-              additionalProperties: false,
-            },
-            strict: true,
-          },
-        ],
+        input: question,
+        tools: [lookupOrderTool],
+        reasoning: { effort: 'low' },
       });
-      let previousResponseId: string | undefined;
-      let callId: string | undefined;
-      for await (const event of first) {
-        if (event.type === 'response.completed') previousResponseId = event.response.id;
-        if (event.type === 'response.output_item.done' && event.item.type === 'function_call') {
-          callId = event.item.call_id;
-        }
-      }
-      if (!previousResponseId || !callId) throw new Error('The model did not request lookup_order');
+      const outputs = first.calls.map((call) => ({
+        type: 'function_call_output' as const,
+        call_id: call.call_id,
+        output: lookupOrder(String((JSON.parse(call.arguments) as { orderId: string }).orderId)),
+      }));
+      // The API keeps the conversation: only the tool output goes back, chained to the first response.
+      const second = await stream({
+        model,
+        previous_response_id: first.id,
+        input: outputs,
+        tools: [lookupOrderTool],
+        reasoning: { effort: 'low' },
+      });
+      process.stdout.write('\n');
+      interaction.end({ responseText: second.text });
+      return second.id;
+    },
+  );
 
-      const final = await openai.responses.create({
+  const followUp = 'Explain every delivery option in detail.';
+  await aiInteraction(
+    { ...identity, intent: 'delivery_options', promptText: followUp },
+    async (interaction) => {
+      // A reasoning model can spend the whole max_output_tokens on reasoning: status `incomplete`.
+      const response = await openai.responses.create({
         model,
-        previous_response_id: previousResponseId,
-        input: [
-          {
-            type: 'function_call_output',
-            call_id: callId,
-            output: JSON.stringify({ status: 'shipped', eta: 'Friday' }),
-          },
-        ],
-        reasoning: { effort: 'medium' },
+        previous_response_id: answered,
+        input: followUp,
         max_output_tokens: 16,
+        reasoning: { effort: 'low' },
       });
-      interaction.setOutcome('answered');
-      interaction.end({ responseText: final.output_text });
-      console.log(final.output_text);
+      console.log(
+        `status: ${response.status} (${response.incomplete_details?.reason ?? 'complete'})`,
+      );
+      interaction.end({ responseText: response.output_text });
     },
   );
 } catch (err) {
+  // The failure is already recorded: ai_response_received carries response_status and error_type.
   console.error(`AI request failed: ${err instanceof Error ? err.message : String(err)}`);
   process.exitCode = 1;
 } finally {

@@ -518,25 +518,22 @@ export class BaseStreamObserver implements StreamObserver {
       // An aborted request is the consumer going away, not a provider failure.
       if (errorType !== 'cancelled') {
         if (!wasRecorded(err)) {
+          // Tokens seen before a provider error or a cut-off are reported, unpriced.
           this.interaction.recordCall({
             provider: this.provider,
             model: this.model,
             requestedModel: this.requestedModel,
+            responseId: this.responseId,
+            errorType,
+            integration: this.integration,
+            startedAt: this.startedAt,
             inputTokens: this.inputTokens ?? 0,
             outputTokens: this.outputTokens ?? 0,
             reasoningTokens: this.reasoningTokens,
-            callCount: this.callCount,
             cachedInputTokens: this.cachedInputTokens,
             cacheWriteTokens: this.cacheWriteTokens,
             cacheWrite1hTokens: this.cacheWrite1hTokens,
-            // Partial usage is retained but remains unpriced unless the provider reported a cost.
-            costUsd: this.costUsd,
-            responseId: this.responseId,
-            finishReason: this.finishReason,
-            errorType,
             usageKnown: false,
-            integration: this.integration,
-            startedAt: this.startedAt,
           });
           markRecorded(err);
         }

@@ -102,6 +102,7 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v 
 interface UsageMetadata {
   input_tokens?: number;
   output_tokens?: number;
+  total_tokens?: number;
   output_token_details?: { reasoning?: number; reasoning_tokens?: number };
   output_tokens_details?: { reasoning_tokens?: number };
   completion_tokens_details?: { reasoning_tokens?: number };
@@ -122,26 +123,28 @@ interface Generation {
   generationInfo?: Record<string, unknown>;
 }
 
+const GEMINI = new Set(['gcp.gemini', 'gcp.vertex_ai']);
+
 /** Spec token fields of one LangChain `usage_metadata` (its `input_tokens` include cache tokens). */
-function tokensOf(usage: UsageMetadata, provider?: string, model?: string) {
+function tokensOf(usage: UsageMetadata, provider?: string) {
   const details = usage.input_token_details;
   const write1h = num(details?.ephemeral_1h_input_tokens);
   // Some integrations move cache writes into per-TTL fields and leave cache_creation at 0.
   const write = num(details?.cache_creation) || num(details?.ephemeral_5m_input_tokens) + write1h;
-  const reasoningTokens =
-    usage.output_token_details?.reasoning ??
-    usage.output_token_details?.reasoning_tokens ??
-    usage.output_tokens_details?.reasoning_tokens ??
-    usage.completion_tokens_details?.reasoning_tokens;
-  // LangChain JS exposes Gemini thinking separately from its visible output count. Anthropic on
-  // Vertex also reports provider `gcp.vertex_ai`, but its output count already includes thinking.
-  const gemini =
-    provider === 'gcp.gemini' ||
-    (provider === 'gcp.vertex_ai' && model?.toLowerCase().includes('gemini'));
+  // LangChain JS Gemini leaves thinking out of output_tokens but not out of total_tokens: the gap
+  // is the thinking, billed as output (as Python's langchain-google-genai reports it).
+  const thinking = GEMINI.has(provider ?? '')
+    ? Math.max(0, num(usage.total_tokens) - num(usage.input_tokens) - num(usage.output_tokens))
+    : 0;
   return {
     inputTokens: num(usage.input_tokens),
-    outputTokens: num(usage.output_tokens) + (gemini ? num(reasoningTokens) : 0),
-    reasoningTokens,
+    outputTokens: num(usage.output_tokens) + thinking,
+    reasoningTokens:
+      usage.output_token_details?.reasoning ??
+      usage.output_token_details?.reasoning_tokens ??
+      usage.output_tokens_details?.reasoning_tokens ??
+      usage.completion_tokens_details?.reasoning_tokens ??
+      (thinking || undefined),
     cachedInputTokens: num(details?.cache_read),
     cacheWriteTokens: write,
     cacheWrite1hTokens: write1h,
@@ -165,7 +168,7 @@ const addTokens = (a: Tokens, b: Tokens): Tokens => ({
 });
 
 /** Sums usage over every generation (one per prompt in a batch). */
-function usageOf(output: LLMResult, provider?: string, model?: string) {
+function usageOf(output: LLMResult, provider?: string) {
   let inputTokens = 0;
   let outputTokens = 0;
   let reasoningTokens: number | undefined;
@@ -177,7 +180,7 @@ function usageOf(output: LLMResult, provider?: string, model?: string) {
     const usage = (gens?.[0] as Generation | undefined)?.message?.usage_metadata;
     if (!usage) continue;
     known = true;
-    const t = tokensOf(usage, provider, model);
+    const t = tokensOf(usage, provider);
     inputTokens += t.inputTokens;
     outputTokens += t.outputTokens;
     if (t.reasoningTokens !== undefined)
@@ -290,7 +293,11 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
   ): RunEntry | undefined {
     this.#sweep();
     const parent = parentRunId ? this.#runs.get(parentRunId) : undefined;
-    if ((parentRunId && this.#closedRuns.has(parentRunId)) || parent?.interaction.ended) return;
+    if ((parentRunId && this.#closedRuns.has(parentRunId)) || parent?.interaction.ended) {
+      // Its own children are late too.
+      this.#rememberClosed(runId);
+      return;
+    }
     let entry: RunEntry;
     if (parent) entry = { interaction: parent.interaction, owner: false, seen: Date.now() };
     else {
@@ -493,7 +500,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       // Chunk usage adds up, as LangChain merges it: integrations send increments (Anthropic's
       // input on message_start, output on message_delta; Gemini's running totals as differences).
       if (usage && entry.open) {
-        const tokens = tokensOf(usage, entry.provider, entry.model);
+        const tokens = tokensOf(usage, entry.provider);
         entry.open.usage = entry.open.usage ? addTokens(entry.open.usage, tokens) : tokens;
       }
       // An empty role-only chunk is not a token; a tool-call chunk is.
@@ -512,12 +519,11 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       const meta = gen?.message?.response_metadata ?? {};
       const kwargs = gen?.message?.additional_kwargs ?? {};
       entry.interaction.keepAnswer((gen as { text?: unknown } | undefined)?.text);
-      const model = str(meta.model_name) ?? str(meta.model) ?? str(kwargs.model) ?? entry.model;
-      const u = usageOf(output, entry.provider, model);
+      const u = usageOf(output, entry.provider);
       entry.interaction.recordCall({
         integration: INTEGRATION,
         provider: entry.provider,
-        model,
+        model: str(meta.model_name) ?? str(meta.model) ?? str(kwargs.model) ?? entry.model,
         inputTokens: u.inputTokens,
         outputTokens: u.outputTokens,
         reasoningTokens: u.reasoningTokens,

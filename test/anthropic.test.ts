@@ -412,8 +412,8 @@ describe('parity rules', () => {
     expect(analytics.response().tool_breakdown).toEqual(streamed);
   });
 
-  it('reports a stream that ends without message_stop as api_error', async () => {
-    const analytics = setup();
+  it('reports a stream that ends without message_stop as api_error, keeping its tokens unpriced', async () => {
+    const analytics = setup({ prices: { 'claude-haiku-4-5': SONNET } });
     llm.script('anthropic.messages', {
       sse: [
         {

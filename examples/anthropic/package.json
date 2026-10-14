@@ -2,7 +2,7 @@
   "name": "@examples/anthropic",
   "version": "0.0.0",
   "private": true,
-  "description": "@rudderstack/ai Anthropic examples: extended thinking, prompt caching, Bedrock and Vertex",
+  "description": "Minimal @rudderstack/ai example: a wrapped Anthropic client with messages.stream()",
   "type": "module",
   "scripts": {
     "start": "node --env-file-if-exists=.env src/index.ts"
@@ -11,12 +11,9 @@
     "node": ">=24"
   },
   "dependencies": {
-    "@anthropic-ai/bedrock-sdk": "0.34.4",
     "@anthropic-ai/sdk": "0.132.1",
-    "@anthropic-ai/vertex-sdk": "0.20.4",
     "@rudderstack/ai": "file:../..",
-    "@rudderstack/rudder-sdk-node": "3.0.14",
-    "google-auth-library": "10.6.2"
+    "@rudderstack/rudder-sdk-node": "3.0.14"
   },
   "devDependencies": {
     "@internal/testkit": "0.0.0"

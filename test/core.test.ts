@@ -1442,28 +1442,22 @@ describe('configure and pricing', () => {
     expect(estimateCost('x', undefined, 1, 1)).toBeUndefined();
   });
 
-  it("shares Google Gemini and Vertex prices; the call's own provider wins", () => {
+  it("shares google and google.vertex prices; the call's own provider wins", () => {
     setup();
     registerPrice('gemini-2.5-flash', { inputPerMtok: 1, outputPerMtok: 0, provider: 'google' });
-    for (const provider of ['google', 'google.vertex', 'gcp.gemini', 'gcp.vertex_ai'])
-      expect(estimateCost(provider, 'gemini-2.5-flash-001', 1e6, 0)).toBe(1);
+    expect(estimateCost('google', 'gemini-2.5-flash-001', 1e6, 0)).toBe(1);
+    expect(estimateCost('google.vertex', 'gemini-2.5-flash-001', 1e6, 0)).toBe(1);
+    // LangChain's Gemini labels share them too.
+    expect(estimateCost('gcp.gemini', 'gemini-2.5-flash-001', 1e6, 0)).toBe(1);
+    expect(estimateCost('gcp.vertex_ai', 'gemini-2.5-flash-001', 1e6, 0)).toBe(1);
     expect(estimateCost('openai', 'gemini-2.5-flash', 1e6, 0)).toBeUndefined();
     registerPrice('gemini-2.5-flash', {
       inputPerMtok: 3,
       outputPerMtok: 0,
-      provider: 'gcp.gemini',
+      provider: 'google.vertex',
     });
-    expect(estimateCost('gcp.gemini', 'gemini-2.5-flash', 1e6, 0)).toBe(3);
+    expect(estimateCost('google.vertex', 'gemini-2.5-flash', 1e6, 0)).toBe(3);
     expect(estimateCost('google', 'gemini-2.5-flash', 1e6, 0)).toBe(1);
-  });
-
-  it('matches Anthropic Bedrock and Vertex model IDs against one generic price', () => {
-    setup();
-    registerPrice('claude-sonnet-4-5', { inputPerMtok: 3, outputPerMtok: 15 });
-    expect(
-      estimateCost('aws.bedrock', 'global.anthropic.claude-sonnet-4-5-20250929-v1:0', 1e6, 1e6),
-    ).toBe(18);
-    expect(estimateCost('gcp.vertex_ai', 'claude-sonnet-4-5@20250929', 1e6, 1e6)).toBe(18);
   });
 
   it('keeps a reported 0 and never more reasoning tokens than output tokens', async () => {

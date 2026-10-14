@@ -801,49 +801,6 @@ describe('responses.create', () => {
     expect(p.total_cost_usd).toBeGreaterThan(0);
   });
 
-  it('keeps usage from a Responses stream cut off before its terminal event', async () => {
-    const analytics = setup({ prices: PRICES });
-    llm.script('openai.responses', {
-      sse: [
-        {
-          event: 'response.created',
-          data: {
-            type: 'response.created',
-            response: {
-              id: 'resp-truncated',
-              object: 'response',
-              created_at: 1,
-              model: 'gpt-4.1',
-              status: 'in_progress',
-              output: [],
-              usage: {
-                input_tokens: 300,
-                output_tokens: 20,
-                total_tokens: 320,
-                input_tokens_details: { cached_tokens: 32 },
-                output_tokens_details: { reasoning_tokens: 6 },
-              },
-            },
-          },
-        },
-      ],
-    });
-    const stream = await client().responses.create({ model: 'gpt-4.1', input: 'hi', stream: true });
-    for await (const _ of stream) {
-      // consume the partial stream
-    }
-    const response = analytics.response();
-    expect(response).toMatchObject({
-      response_status: 'error',
-      error_type: 'api_error',
-      total_input_tokens: 300,
-      total_output_tokens: 20,
-      total_cached_input_tokens: 32,
-      total_reasoning_tokens: 6,
-    });
-    expect(response).not.toHaveProperty('total_cost_usd');
-  });
-
   it('uses LiteLLM response-header cost for a terminal Responses stream', async () => {
     const analytics = setup({ prices: { 'gpt-4.1': { inputPerMtok: 99, outputPerMtok: 99 } } });
     llm.script('openai.responses', {

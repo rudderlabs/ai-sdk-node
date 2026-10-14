@@ -1,6 +1,8 @@
 export {
   CASSETTES_DIR,
+  EVENT_STREAM,
   expectedInteractions,
+  parseEventStream,
   parseSse,
   providerFacts,
   readCassette,
@@ -22,7 +24,9 @@ export {
   assertCassetteEvents,
   assertCassetteRuns,
   EXAMPLE_IDENTITY,
+  expectedCost,
   type AssertAiEventsOptions,
+  type ExamplePrice,
   type ExpectedAiEvents,
 } from './event-assertions.ts';
 export { startMockDataPlane, type MockDataPlane } from './mock-data-plane.ts';

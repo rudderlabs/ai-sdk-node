@@ -407,14 +407,6 @@ function responsesInterceptor(provider: string, analytics: AnalyticsClient | und
       if (event.response) {
         this.model = this.gateway.model ?? event.response.model ?? this.model;
         this.responseId = event.response.id ?? this.responseId;
-        const usage = event.response.usage;
-        if (usage) {
-          this.inputTokens = usage.input_tokens ?? 0;
-          this.outputTokens = usage.output_tokens ?? 0;
-          this.reasoningTokens = usage.output_tokens_details?.reasoning_tokens;
-          this.cachedInputTokens = usage.input_tokens_details?.cached_tokens ?? 0;
-          this.costUsd = reportedCost(usage.cost) ?? this.costUsd;
-        }
       }
       if (
         event.type === 'response.completed' ||

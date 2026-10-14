@@ -2,7 +2,7 @@
   "name": "@examples/openai-responses",
   "version": "0.0.0",
   "private": true,
-  "description": "OpenAI Responses API example with tools, streaming, previous_response_id, reasoning usage and incomplete status",
+  "description": "OpenAI Responses API: tools, streaming, previous_response_id, reasoning usage and an incomplete answer",
   "type": "module",
   "scripts": {
     "start": "node --env-file-if-exists=.env src/index.ts"

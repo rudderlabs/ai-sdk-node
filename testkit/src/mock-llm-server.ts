@@ -61,26 +61,25 @@ export interface MockLlmServer {
 export type ScriptRoute =
   'openai.chat' | 'openai.responses' | 'anthropic.messages' | 'google.generate' | 'google.stream';
 
-interface ScriptPath {
-  path?: string | undefined;
-}
-
 /**
  * An exact reply: a JSON body, a server-sent event stream, or `hang` (accept the
- * request and never answer, so the client times out or aborts). `path` narrows a
- * route queue entry to a recorded request path; entries without it match any path.
+ * request and never answer, so the client times out or aborts).
  */
-export type ScriptedReply = ScriptPath &
-  (
-    | { status?: number; headers?: Record<string, string>; json: unknown }
-    | {
-        status?: number;
-        headers?: Record<string, string>;
-        sse: Array<{ event?: string; data: unknown }>;
-        hang_after?: boolean;
-      }
-    | { hang: true }
-  );
+export type ScriptedReply =
+  | { status?: number; headers?: Record<string, string>; json: unknown }
+  | {
+      status?: number;
+      headers?: Record<string, string>;
+      sse: Array<{ event?: string; data: unknown }>;
+      hang_after?: boolean;
+    }
+  | {
+      status?: number;
+      headers?: Record<string, string>;
+      /** AWS event-stream messages (Bedrock InvokeModel streams): `:event-type` and JSON payload. */
+      eventstream: Array<{ event: string; payload: unknown }>;
+    }
+  | { hang: true };
 
 export interface MockLlmServerOptions {
   port?: number;
@@ -835,7 +834,7 @@ export async function startMockLlmServer(
   const scripts = new Map<ScriptRoute, ScriptedReply[]>();
   const cassetteTurns = new Map<ScriptRoute, number>();
   const cassette = bedrockCassette();
-  // Replayed in order per route and exact path; once used up, a route answers 404.
+  // Replayed in order per route; once used up, a route answers 404.
   const bedrockCursor: Record<BedrockRoute, number> = { converse: 0, 'converse-stream': 0 };
   const handle = (req: IncomingMessage, res: ServerResponse): void => {
     void (async () => {
@@ -845,13 +844,17 @@ export async function startMockLlmServer(
       const auth = authFailure(body?.model, /\/messages(\/count_tokens)?$/.test(path));
       if (auth) return sendJson(res, ...auth);
       const route = req.method === 'POST' ? routeOf(path) : undefined;
-      const queue = route ? scripts.get(route) : undefined;
-      const scriptedIndex = queue?.findIndex((reply) => !reply.path || reply.path === path) ?? -1;
-      const scripted = scriptedIndex >= 0 ? queue?.splice(scriptedIndex, 1)[0] : undefined;
+      const scripted = route ? scripts.get(route)?.shift() : undefined;
       if (scripted) {
         if ('hang' in scripted) return; // never answer
         if ('json' in scripted)
           return sendJson(res, scripted.status ?? 200, scripted.json, scripted.headers);
+        if ('eventstream' in scripted) {
+          res.writeHead(scripted.status ?? 200, scripted.headers);
+          return res.end(
+            Buffer.concat(scripted.eventstream.map((e) => eventStreamFrame(e.event, e.payload))),
+          );
+        }
         const sse = new Sse(res, delayMs, scripted.status, scripted.headers);
         for (const e of scripted.sse) await sse.send(e.data, e.event);
         if (scripted.hang_after) return; // keep the stream open: the client aborts mid-stream

@@ -1,10 +1,11 @@
-// Azure OpenAI through the real OpenAI SDK: one streamed answer with usage and an explicit
-// deployment-to-model mapping for pricing. Run with `npm start` (reads .env).
+// @rudderstack/ai with Azure OpenAI: a streamed answer from a deployment, with its token usage
+// (stream_options.include_usage). Run with `npm start` (reads .env).
 import { randomUUID } from 'node:crypto';
 import Analytics from '@rudderstack/rudder-sdk-node';
 import { AzureOpenAI } from 'openai';
 import { aiInteraction, configure, registerPrice } from '@rudderstack/ai';
 import { wrapOpenAI } from '@rudderstack/ai/openai';
+import { BASE_MODEL, PRICE } from './prices.ts';
 
 function requireEnv(name: string): string {
   const value = process.env[name];
@@ -15,54 +16,43 @@ function requireEnv(name: string): string {
   return value;
 }
 
+const deployment = process.env.AZURE_OPENAI_DEPLOYMENT ?? 'support-chat';
+const baseModel = process.env.AZURE_OPENAI_BASE_MODEL ?? BASE_MODEL;
+
 const analytics = new Analytics(requireEnv('RUDDERSTACK_WRITE_KEY'), {
   dataPlaneUrl: requireEnv('RUDDERSTACK_DATA_PLANE_URL'),
 });
-const deployment = requireEnv('AZURE_OPENAI_DEPLOYMENT');
-const model = process.env.AZURE_OPENAI_MODEL ?? 'gpt-4o-mini';
-
-// Azure deployment names are arbitrary. Events retain `deployment`; the explicit mapping is used
-// only to match the base-model price. No prices or deployment guesses ship with the library.
+// Events carry the model Azure reports (the deployment's base model, e.g. gpt-4o-mini-2024-07-18).
+// The mapping prices a call by its deployment name when a response names no model.
 configure({
   analytics,
   captureContent: true,
-  azureDeploymentModels: { [deployment]: model },
+  azureDeploymentModels: { [deployment]: baseModel },
 });
-registerPrice(model, {
-  inputPerMtok: 0.15,
-  outputPerMtok: 0.6,
-  cachedInputPerMtok: 0.075,
-  provider: 'azure.ai.openai',
+registerPrice(baseModel, { ...PRICE, provider: 'azure.ai.openai' });
+
+const azure = new AzureOpenAI({
+  apiKey: requireEnv('AZURE_OPENAI_API_KEY'),
+  endpoint: requireEnv('AZURE_OPENAI_ENDPOINT'),
+  apiVersion: process.env.AZURE_OPENAI_API_VERSION ?? '2024-10-21',
+  deployment,
 });
+// streamUsage asks streamed calls for their usage; Azure supports it from API version 2024-10-21.
+const openai = wrapOpenAI(azure, { provider: 'azure.ai.openai', streamUsage: true });
 
-const azure = wrapOpenAI(
-  new AzureOpenAI({
-    apiKey: requireEnv('AZURE_OPENAI_API_KEY'),
-    apiVersion: process.env.OPENAI_API_VERSION ?? '2024-10-21',
-    deployment,
-    ...(process.env.AZURE_OPENAI_BASE_URL
-      ? { baseURL: process.env.AZURE_OPENAI_BASE_URL }
-      : { endpoint: requireEnv('AZURE_OPENAI_ENDPOINT') }),
-  }),
-  { provider: 'azure.ai.openai', streamUsage: true },
-);
-
-const question = 'How long does standard shipping usually take?';
-
+const question = 'Can I change the delivery address after ordering?';
 try {
   await aiInteraction(
     {
       userId: 'user_42',
-      // The anonymousId your browser SDK sent (placeholder), so AI events join the user journey.
-      anonymousId: '3f2b8c1e-7a4d-4e9b-b6c5-0d1e2f3a4b5c',
+      anonymousId: '3f2b8c1e-7a4d-4e9b-b6c5-0d1e2f3a4b5c', // placeholder: forward your browser SDK's
       conversationId: randomUUID(),
       feature: 'azure_openai_example',
       promptText: question,
     },
     async (interaction) => {
-      const stream = await azure.chat.completions.create({
-        // AzureOpenAI routes with its configured deployment; using it here also makes the
-        // requested model and the deployment retained in the event unambiguous.
+      // With a deployment client the model field names the deployment.
+      const stream = await openai.chat.completions.create({
         model: deployment,
         stream: true,
         messages: [
@@ -77,11 +67,11 @@ try {
         process.stdout.write(text);
       }
       process.stdout.write('\n');
-      interaction.setOutcome('answered');
       interaction.end({ responseText: answer });
     },
   );
 } catch (err) {
+  // The failure is already recorded: ai_response_received carries response_status and error_type.
   console.error(`AI request failed: ${err instanceof Error ? err.message : String(err)}`);
   process.exitCode = 1;
 } finally {

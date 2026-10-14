@@ -584,126 +584,6 @@ describe('RudderStackCallbackHandler', () => {
     expect(answers[0]).toMatchObject({ llm_call_count: 1, error_type: 'cancelled' });
   });
 
-  it('keeps the LangChain Gemini provider label while applying a Google price', async () => {
-    const analytics = setup({
-      prices: {
-        'gemini-2.5-flash': { inputPerMtok: 1, outputPerMtok: 2, provider: 'google' },
-      },
-    });
-    const handler = new RudderStackCallbackHandler();
-    const reply = new AIMessage({
-      content: 'answer',
-      response_metadata: { model_name: 'gemini-2.5-flash' },
-      usage_metadata: { input_tokens: 10, output_tokens: 7, total_tokens: 17 },
-    } as never);
-    await aiInteraction({ userId: 'u' }, async () => {
-      handler.handleChatModelStart({} as never, [[]], 'gemini-price', undefined, {}, [], {
-        ls_provider: 'google_genai',
-        ls_model_name: 'gemini-2.5-flash',
-      });
-      handler.handleLLMEnd(
-        { generations: [[{ text: 'answer', message: reply } as never]] },
-        'gemini-price',
-      );
-    });
-    expect(analytics.response()).toMatchObject({
-      primary_provider: 'gcp.gemini',
-      total_cost_usd: 24 / 1e6,
-    });
-  });
-
-  it('adds Gemini thinking tokens to visible output for invokes, streams and batches', async () => {
-    const analytics = setup();
-    const handler = new RudderStackCallbackHandler();
-    const usage = (input: number, output: number, reasoning: number) => ({
-      input_tokens: input,
-      output_tokens: output,
-      total_tokens: input + output,
-      output_token_details: { reasoning },
-    });
-    const message = (input: number, output: number, reasoning: number) =>
-      new AIMessage({ content: 'ok', usage_metadata: usage(input, output, reasoning) } as never);
-    await aiInteraction({ userId: 'u' }, async () => {
-      for (const runId of ['invoke', 'stream', 'batch'])
-        handler.handleChatModelStart({} as never, [[]], runId, undefined, {}, [], {
-          ls_provider: 'google_genai',
-          ls_model_name: 'gemini-2.5-flash',
-        });
-      handler.handleLLMEnd(
-        { generations: [[{ text: 'ok', message: message(10, 7, 5) } as never]] },
-        'invoke',
-      );
-      handler.handleLLMNewToken('', undefined, 'stream', undefined, undefined, {
-        chunk: { message: { usage_metadata: usage(3, 4, 2) } },
-      });
-      handler.handleLLMError(new Error('Aborted'), 'stream');
-      handler.handleLLMEnd(
-        {
-          generations: [
-            [{ text: 'ok', message: message(5, 2, 1) } as never],
-            [{ text: 'ok', message: message(6, 3, 2) } as never],
-          ],
-        },
-        'batch',
-      );
-    });
-    expect(analytics.response()).toMatchObject({
-      llm_call_count: 3,
-      total_input_tokens: 24,
-      total_output_tokens: 26,
-      total_reasoning_tokens: 10,
-      total_tokens: 50,
-    });
-  });
-
-  it('ignores late child callbacks after their parent interaction ended', () => {
-    const analytics = setup();
-    const handler = new RudderStackCallbackHandler();
-    handler.handleChainStart({} as never, {}, 'parent', undefined, [], { user_id: 'u' });
-    handler.handleChainEnd({}, 'parent');
-    handler.handleChatModelStart({} as never, [[]], 'late-model-child', 'parent', {}, [], {
-      ls_provider: 'openai',
-    });
-    handler.handleLLMEnd({ generations: [] }, 'late-model-child');
-    handler.handleChainStart({} as never, {}, 'late-chain-child', 'parent');
-    handler.handleChainEnd({}, 'late-chain-child');
-    expect(analytics.named('ai_response_received')).toHaveLength(1);
-    expect(analytics.response()).toMatchObject({ llm_call_count: 0 });
-  });
-
-  it('does not add reasoning tokens again for non-Gemini Vertex providers', async () => {
-    const analytics = setup();
-    const handler = new RudderStackCallbackHandler();
-    const reply = new AIMessage({
-      content: 'ok',
-      response_metadata: { model_name: 'claude-sonnet-4-5@20250929' },
-      usage_metadata: {
-        input_tokens: 10,
-        output_tokens: 12,
-        total_tokens: 22,
-        output_token_details: { reasoning: 5 },
-      },
-    } as never);
-    await aiInteraction({ userId: 'u' }, async () => {
-      handler.handleChatModelStart({} as never, [[]], 'anthropic-vertex', undefined, {}, [], {
-        ls_provider: 'google_vertexai',
-        ls_model_name: 'claude-sonnet-4-5@20250929',
-      });
-      handler.handleLLMEnd(
-        { generations: [[{ text: 'ok', message: reply } as never]] },
-        'anthropic-vertex',
-      );
-    });
-    expect(analytics.response()).toMatchObject({
-      primary_provider: 'gcp.vertex_ai',
-      primary_model: 'claude-sonnet-4-5@20250929',
-      total_input_tokens: 10,
-      total_output_tokens: 12,
-      total_reasoning_tokens: 5,
-      total_tokens: 22,
-    });
-  });
-
   it('sums usage over the prompts of a run; candidates of a prompt repeat it', async () => {
     const analytics = setup();
     const handler = new RudderStackCallbackHandler();
@@ -757,6 +637,51 @@ describe('RudderStackCallbackHandler', () => {
       response_status: 'cancelled',
       total_input_tokens: 25,
       total_output_tokens: 12,
+    });
+  });
+
+  it('counts Gemini thinking (total_tokens beyond input and output) as output, streamed or not', async () => {
+    const analytics = setup();
+    const handler = new RudderStackCallbackHandler();
+    // As @langchain/google-genai reports usage: output_tokens is candidatesTokenCount only.
+    const usage = (input: number, output: number, total: number) => ({
+      usage_metadata: { input_tokens: input, output_tokens: output, total_tokens: total },
+    });
+    const start = (runId: string, provider: string) =>
+      handler.handleChatModelStart(
+        { lc: 1, type: 'not_implemented', id: [] },
+        [[]],
+        runId,
+        undefined,
+        undefined,
+        undefined,
+        { ls_provider: provider, ls_model_name: 'gemini-2.5-flash' },
+      );
+    await aiInteraction({ userId: 'u' }, async () => {
+      start('stream', 'google_genai');
+      // Stream chunks carry the differences of Gemini's running totals.
+      handler.handleLLMNewToken('', undefined, 'stream', undefined, undefined, {
+        chunk: { message: usage(10, 2, 15) },
+      });
+      handler.handleLLMNewToken('', undefined, 'stream', undefined, undefined, {
+        chunk: { message: usage(0, 3, 5) },
+      });
+      handler.handleLLMError(new Error('Aborted'), 'stream');
+      start('invoke', 'google_vertexai');
+      handler.handleLLMEnd(
+        {
+          generations: [
+            [{ text: 'ok', message: new AIMessage({ content: 'ok', ...usage(4, 1, 8) } as never) } as never],
+          ],
+        },
+        'invoke',
+      );
+    });
+    expect(analytics.response()).toMatchObject({
+      total_input_tokens: 14,
+      // (2 + 3) + (3 + 2) streamed, 1 + 3 invoked
+      total_output_tokens: 14,
+      total_reasoning_tokens: 8,
     });
   });
 

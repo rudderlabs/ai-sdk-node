@@ -25,7 +25,7 @@ afterAll(() => Promise.all([llm.close(), dataPlane.close()]));
 const env = () => ({
   ...mockEnv(llm, dataPlane),
   OPENROUTER_API_KEY: 'test-openrouter-key',
-  OPENROUTER_BASE_URL: `${llm.url}/api/v1`,
+  OPENROUTER_BASE_URL: llm.openaiBaseUrl,
 });
 
 it('matches the provider traffic recorded in the node-openrouter cassette, with its usage.cost', async () => {

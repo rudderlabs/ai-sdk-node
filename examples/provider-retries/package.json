@@ -1,8 +1,8 @@
 {
-  "name": "@examples/openai-retry",
+  "name": "@examples/provider-retries",
   "version": "0.0.0",
   "private": true,
-  "description": "OpenAI SDK retry example: one explicitly configured retry after a 429",
+  "description": "A provider SDK retry (429, then success) counted and priced as one model call",
   "type": "module",
   "scripts": {
     "start": "node --env-file-if-exists=.env src/index.ts"
@@ -11,9 +11,9 @@
     "node": ">=24"
   },
   "dependencies": {
+    "@anthropic-ai/sdk": "0.132.1",
     "@rudderstack/ai": "file:../..",
-    "@rudderstack/rudder-sdk-node": "3.0.14",
-    "openai": "7.31.0"
+    "@rudderstack/rudder-sdk-node": "3.0.14"
   },
   "devDependencies": {
     "@internal/testkit": "0.0.0"

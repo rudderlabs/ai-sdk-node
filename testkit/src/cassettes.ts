@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { createServer, request as httpRequest, type IncomingHttpHeaders } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import type { AddressInfo } from 'node:net';
-import type { MockLlmServer, ScriptedReply, ScriptRoute } from './mock-llm-server.ts';
+import type { MockLlmServer, ScriptRoute } from './mock-llm-server.ts';
 import type { TrackedEvent } from './schema.ts';
 
 export const CASSETTES_DIR = new URL('../../spec/fixtures/cassettes/', import.meta.url);
@@ -98,6 +98,9 @@ const SECRET_ENV = [
   'AWS_SESSION_TOKEN',
   'GOOGLE_API_KEY',
   'GEMINI_API_KEY',
+  'AZURE_OPENAI_API_KEY',
+  'AWS_BEARER_TOKEN_BEDROCK',
+  'ANTHROPIC_VERTEX_ACCESS_TOKEN',
 ];
 const REDACTED = '<redacted>';
 
@@ -157,20 +160,30 @@ const obj = (v: unknown): Json | undefined =>
 const str = (v: unknown): string | null => (typeof v === 'string' ? v : null);
 const list = (v: unknown): Json[] => (Array.isArray(v) ? (v as Json[]) : []);
 
+// Anthropic Messages on Amazon Bedrock (InvokeModel) and Google Vertex AI (rawPredict); Vertex's
+// token counter is the `count-tokens` model, not a model call.
+const BEDROCK_INVOKE = /\/model\/[^/]+\/invoke(-with-response-stream)?$/;
+const VERTEX_PREDICT = /\/publishers\/anthropic\/models\/([^/:]+):(rawPredict|streamRawPredict)$/;
+
 /** Maps a path to its model route; other routes (`/embeddings`, `/models`, ...) are not model calls. */
 export function routeOf(path: string): ScriptRoute | undefined {
   const p = path.split('?')[0]!;
   if (p.endsWith('/chat/completions')) return 'openai.chat';
   if (p.endsWith('/responses')) return 'openai.responses';
-  if (
-    p.endsWith('/messages') ||
-    /\/model\/[^/]+\/invoke(?:-with-response-stream)?$/.test(p) ||
-    /\/publishers\/anthropic\/models\/[^/]+:(?:rawPredict|streamRawPredict)$/.test(p)
-  )
-    return 'anthropic.messages';
+  if (p.endsWith('/messages') || BEDROCK_INVOKE.test(p)) return 'anthropic.messages';
+  const vertex = VERTEX_PREDICT.exec(p);
+  if (vertex && vertex[1] !== 'count-tokens') return 'anthropic.messages';
   if (p.endsWith(':generateContent')) return 'google.generate';
   if (p.endsWith(':streamGenerateContent')) return 'google.stream';
   return undefined;
+}
+
+/** A Bedrock `chunk` message carries one Anthropic stream event, base64 JSON in `bytes`. */
+function bedrockChunk(event: StreamEvent): StreamEvent {
+  const bytes = obj(event.payload)?.bytes;
+  if (event.event !== 'chunk' || typeof bytes !== 'string') return event;
+  const payload = JSON.parse(Buffer.from(bytes, 'base64').toString('utf8')) as Json;
+  return { event: String(payload.type), payload };
 }
 
 function chatUsage(u: Json | undefined): Usage {
@@ -205,7 +218,8 @@ function anthropicUsage(u: Json | undefined): Usage {
   };
 }
 
-// Gemini bills thinking tokens as output; `promptTokenCount` already includes the cached tokens.
+// Gemini bills thinking tokens as output and tool-use prompt tokens as input; `promptTokenCount`
+// already includes the cached tokens.
 function geminiUsage(u: Json | undefined): Usage {
   const thoughts = num(u?.thoughtsTokenCount);
   return {
@@ -298,7 +312,9 @@ function bodyFact(api: ScriptRoute, response: CassetteInteraction['response']): 
     }
     return fact;
   }
-  const payloads = response.events.map((e) => ({ event: e.event, payload: obj(e.payload) }));
+  const payloads = response.events
+    .map(bedrockChunk)
+    .map((e) => ({ event: e.event, payload: obj(e.payload) }));
   if (api === 'openai.responses') {
     const done = payloads.find(({ payload }) =>
       ['response.completed', 'response.incomplete', 'response.failed'].includes(
@@ -316,8 +332,8 @@ function bodyFact(api: ScriptRoute, response: CassetteInteraction['response']): 
         fact.status = 'error';
         break;
       }
-      const model = str(payload.model);
-      if (!fact.model && model) fact.model = model;
+      // Azure's first chunk (prompt_filter_results) has an empty model.
+      if (fact.model === null && payload.model) fact.model = str(payload.model);
       const choice = list(payload.choices)[0];
       if (choice?.finish_reason != null) fact.finish_reason = str(choice.finish_reason);
       if (payload.usage != null) fact.usage = chatUsage(obj(payload.usage));
@@ -354,20 +370,9 @@ function bodyFact(api: ScriptRoute, response: CassetteInteraction['response']): 
 
 /** One fact per model call in the cassette, in order. */
 export function providerFacts(cassette: Cassette): CallFact[] {
-  const routed = cassette.interactions.flatMap((interaction) => {
-    const { request } = interaction;
+  return cassette.interactions.flatMap(({ request, response }) => {
     const api = routeOf(request.path);
-    return api ? [{ api, interaction }] : [];
-  });
-  return routed.flatMap(({ api, interaction }, index) => {
-    const { response } = interaction;
-    const next = routed[index + 1];
-    const retried =
-      response.status === 429 &&
-      response.headers['retry-after'] !== undefined &&
-      next?.api === api &&
-      next.interaction.response.status < 400;
-    return retried ? [] : [callFact(api, response)];
+    return api ? [callFact(api, response)] : [];
   });
 }
 
@@ -418,22 +423,27 @@ export function replayCassette(llm: MockLlmServer, cassette: Cassette): void {
     const route = routeOf(request.path);
     if (!route) continue;
     const headers = { 'content-type': 'application/json', ...response.headers };
-    const reply: ScriptedReply = response.events
-      ? {
-          path: request.path.split('?')[0]!,
-          status: response.status,
-          headers,
-          sse: response.events.map(({ event, payload }) =>
-            event ? { event, data: payload } : { data: payload },
-          ),
-        }
-      : {
-          path: request.path.split('?')[0]!,
-          status: response.status,
-          headers,
-          json: response.body,
-        };
-    llm.script(route, reply);
+    llm.script(
+      route,
+      response.events && headers['content-type'].includes(EVENT_STREAM)
+        ? {
+            status: response.status,
+            headers,
+            eventstream: response.events.map(({ event, payload }) => ({
+              event: event ?? '',
+              payload,
+            })),
+          }
+        : response.events
+          ? {
+              status: response.status,
+              headers,
+              sse: response.events.map(({ event, payload }) =>
+                event ? { event, data: payload } : { data: payload },
+              ),
+            }
+          : { status: response.status, headers, json: response.body },
+    );
   }
 }
 
@@ -452,6 +462,32 @@ export function parseSse(text: string): StreamEvent[] {
     const raw = data.join('\n');
     return [event ? { event, payload: parseJson(raw) } : { payload: parseJson(raw) }];
   });
+}
+
+export const EVENT_STREAM = 'application/vnd.amazon.eventstream';
+
+/** Parses an AWS event stream into `{ event: <:event-type>, payload }` entries. */
+export function parseEventStream(body: Buffer): StreamEvent[] {
+  const out: StreamEvent[] = [];
+  for (let at = 0; at + 16 <= body.length;) {
+    const total = body.readUInt32BE(at);
+    const headersEnd = at + 12 + body.readUInt32BE(at + 4);
+    let event: string | undefined;
+    for (let h = at + 12; h < headersEnd;) {
+      const name = body.toString('utf8', h + 1, h + 1 + body[h]!);
+      h += 1 + body[h]!;
+      const type = body[h++]!;
+      if (type !== 7) throw new Error(`event stream: header type ${type} is not supported`);
+      const length = body.readUInt16BE(h);
+      const value = body.toString('utf8', h + 2, h + 2 + length);
+      h += 2 + length;
+      if (name === ':event-type') event = value;
+    }
+    const raw = body.toString('utf8', headersEnd, at + total - 4);
+    out.push(event ? { event, payload: parseJson(raw) } : { payload: parseJson(raw) });
+    at += total;
+  }
+  return out;
 }
 
 function parseJson(raw: string): unknown {
@@ -531,7 +567,8 @@ export async function startRecordingProxy(options: RecordingProxyOptions): Promi
           });
           upstreamRes.on('end', () => {
             res.end();
-            const text = Buffer.concat(received).toString('utf8');
+            const raw = Buffer.concat(received);
+            const text = raw.toString('utf8');
             const contentType = String(upstreamRes.headers['content-type'] ?? '');
             const response: CassetteInteraction['response'] = {
               status: upstreamRes.statusCode ?? 0,
@@ -544,6 +581,7 @@ export async function startRecordingProxy(options: RecordingProxyOptions): Promi
             };
             response.headers['content-type'] = contentType;
             if (contentType.includes('text/event-stream')) response.events = parseSse(text);
+            else if (contentType.includes(EVENT_STREAM)) response.events = parseEventStream(raw);
             else response.body = parseJson(text);
             interactions[slot] = {
               request: { method: req.method ?? 'GET', path },

@@ -2,7 +2,7 @@
   "name": "@examples/azure-openai",
   "version": "0.0.0",
   "private": true,
-  "description": "Azure OpenAI example using the real OpenAI SDK, streamed usage and deployment-name pricing",
+  "description": "Azure OpenAI: a deployment, a streamed answer with usage (stream_options.include_usage)",
   "type": "module",
   "scripts": {
     "start": "node --env-file-if-exists=.env src/index.ts"
