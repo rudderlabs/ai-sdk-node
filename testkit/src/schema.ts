@@ -15,6 +15,7 @@ const Ajv2020 = require('ajv/dist/2020.js') as new (opts: Record<string, unknown
 export const SCHEMA_PATH = new URL('../../spec/ai-events-v0.2.schema.json', import.meta.url);
 export const INTEGRATIONS = new Set([
   'openai',
+  'openai-agents',
   'anthropic',
   'google-genai',
   'vercel-ai-sdk',

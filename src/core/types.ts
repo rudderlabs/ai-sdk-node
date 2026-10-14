@@ -31,6 +31,7 @@ export interface AnalyticsClient {
  */
 export type Integration =
   | 'openai'
+  | 'openai-agents'
   | 'anthropic'
   | 'google-genai'
   | 'vercel-ai-sdk'

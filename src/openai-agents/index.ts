@@ -1,0 +1,657 @@
+/**
+ * OpenAI Agents SDK integration: `@rudderstack/ai/openai-agents`.
+ *
+ * @packageDocumentation
+ */
+import { Readable } from 'node:stream';
+import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
+import {
+  AgentsError,
+  InputGuardrailTripwireTriggered,
+  ModelTimeoutError,
+  OutputGuardrailTripwireTriggered,
+  ToolInputGuardrailTripwireTriggered,
+  ToolOutputGuardrailTripwireTriggered,
+  addTraceProcessor,
+} from '@openai/agents';
+import type {
+  Agent,
+  AgentInputItem,
+  NonStreamRunOptions,
+  RunResult,
+  Runner,
+  RunState,
+  Span,
+  SpanData,
+  StreamedRunResult,
+  StreamRunOptions,
+  TracingProcessor,
+} from '@openai/agents';
+import { currentInteraction } from '../core/context.js';
+import { safe } from '../core/debug.js';
+import { errorTypeForError, statusForError, wasRecorded } from '../core/errors.js';
+import {
+  startInteraction,
+  type Interaction,
+  type StartInteractionOptions,
+} from '../core/interaction.js';
+import { parseToolValue } from '../core/tool-rules.js';
+import type { AnalyticsClient, ResponseStatus } from '../core/types.js';
+
+const INTEGRATION = 'openai-agents' as const;
+// The Agents SDK's default failure text for a function tool that threw (Node.js and Python alike).
+const TOOL_ERROR_PREFIX = 'An error occurred while running the tool.';
+const GUARDRAIL_ERRORS = [
+  InputGuardrailTripwireTriggered,
+  OutputGuardrailTripwireTriggered,
+  ToolInputGuardrailTripwireTriggered,
+  ToolOutputGuardrailTripwireTriggered,
+];
+
+const num = (value: unknown): number =>
+  typeof value === 'number' && Number.isFinite(value) ? value : 0;
+const text = (value: unknown): string | undefined =>
+  typeof value === 'string' && value ? value : undefined;
+const object = (value: unknown): Record<string, unknown> | undefined =>
+  value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : undefined;
+
+/** Tracking identity and product fields for one Agents SDK run. */
+export interface OpenAIAgentsTrackingOptions extends Omit<
+  StartInteractionOptions,
+  'analytics' | 'adapterAnalytics' | 'emitPrompt'
+> {
+  /** RudderStack client used when no active interaction or context names one. */
+  analytics?: AnalyticsClient | undefined;
+  /** Report into this interaction instead of the active one. */
+  interaction?: Interaction | undefined;
+  /** Send `ai_user_prompt_created` when this helper opens an interaction. Defaults to `true`. */
+  emitPrompt?: boolean | undefined;
+  /** Provider label for every model call, for OpenAI-compatible endpoints. Defaults to `openai`. */
+  provider?: string | undefined;
+}
+
+/** Per-run state shared by the run helpers, the runner listeners and the trace processor. */
+interface RunTracking {
+  provider: string;
+  runner: Runner;
+  startingAgent: AnyAgent;
+  currentAgent: AnyAgent;
+  toolStarts: Map<string, number>;
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any -- Agent's callback types are invariant.
+type AnyAgent = Agent<any, any>;
+const runs = new WeakMap<Interaction, RunTracking>();
+
+/** The model name the agent asked for: its own model, else the runner's (model objects expose none). */
+function configuredModel(agent: AnyAgent, runner: Runner): string | undefined {
+  return text(agent.model) ?? text(runner.config.model);
+}
+
+function usageFields(usage: Record<string, unknown> | undefined): {
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens?: number;
+  cachedInputTokens: number;
+} {
+  // A ModelResponse's Usage keeps details as an array of per-request records; span usage is the
+  // raw Responses or Chat Completions shape.
+  const details =
+    usage?.inputTokensDetails ?? usage?.input_tokens_details ?? usage?.prompt_tokens_details;
+  const entries = Array.isArray(details) ? details : [details];
+  const outDetails =
+    usage?.outputTokensDetails ?? usage?.output_tokens_details ?? usage?.completion_tokens_details;
+  const reasoning = (Array.isArray(outDetails) ? outDetails : [outDetails])
+    .map((entry) => object(entry)?.reasoning_tokens)
+    .filter((value) => typeof value === 'number');
+  return {
+    inputTokens: num(usage?.inputTokens ?? usage?.input_tokens ?? usage?.prompt_tokens),
+    outputTokens: num(usage?.outputTokens ?? usage?.output_tokens ?? usage?.completion_tokens),
+    // Absent when the provider reports no count; a reported 0 is kept.
+    ...(reasoning.length ? { reasoningTokens: reasoning.reduce((a, b) => a + num(b), 0) } : {}),
+    cachedInputTokens: entries.reduce<number>(
+      (total, entry) => total + num(object(entry)?.cached_tokens),
+      0,
+    ),
+  };
+}
+
+/** `stop` for a completed response, otherwise the Responses status (`incomplete`, `failed`). */
+function finishReason(status: unknown): string {
+  return text(status) && status !== 'completed' ? String(status) : 'stop';
+}
+
+const isToolCall = (type: string | undefined): boolean =>
+  type === 'hosted_tool_call' || (type?.endsWith('_call') ?? false);
+
+/** A function tool's name; a hosted tool's type without `_call` (`web_search`). */
+function toolName(item: Record<string, unknown>): string | undefined {
+  const type = text(item.type);
+  const name = text(item.name) ?? (type === 'hosted_tool_call' ? undefined : type);
+  return name?.endsWith('_call') ? name.slice(0, -'_call'.length) : name;
+}
+
+/** The agent whose run items came from this response (matched by item or call ID). */
+function responseAgent(
+  response: Record<string, unknown>,
+  items: ReadonlyArray<unknown>,
+): AnyAgent | undefined {
+  const output = Array.isArray(response.output) ? response.output : [];
+  const ids = new Set(
+    output.flatMap((value) => {
+      const item = object(value);
+      return [text(item?.id), text(item?.callId)].filter((id): id is string => id !== undefined);
+    }),
+  );
+  for (const value of items) {
+    const item = object(value);
+    const raw = object(item?.rawItem);
+    if (output.includes(raw) || [text(raw?.id), text(raw?.callId)].some((id) => id && ids.has(id)))
+      return object(item?.agent) as AnyAgent | undefined;
+  }
+  return undefined;
+}
+
+/** Records each top-level model response once (repeated response IDs are dropped by the core). */
+function recordResponses(
+  interaction: Interaction,
+  run: RunTracking,
+  responses: ReadonlyArray<unknown>,
+  items: ReadonlyArray<unknown>,
+): void {
+  // A response with no run items of its own (an empty turn) belongs to the agent before it.
+  let agent = run.startingAgent;
+  for (const value of responses) {
+    const response = object(value) ?? {};
+    const provider = object(response.providerData);
+    agent = responseAgent(response, items) ?? agent;
+    const agentName = agent.name;
+    const usage = object(response.usage);
+    interaction.recordCall({
+      integration: INTEGRATION,
+      provider: run.provider,
+      model: configuredModel(agent, run.runner) ?? text(provider?.model),
+      ...usageFields(usage),
+      responseId: text(response.responseId),
+      finishReason: finishReason(provider?.status),
+      usageKnown: usage !== undefined,
+      agentName,
+    });
+    const tools = (Array.isArray(response.output) ? response.output : [])
+      .map(object)
+      .filter((item): item is Record<string, unknown> => isToolCall(text(item?.type)));
+    if (tools.length)
+      interaction.recordToolCall(
+        tools.length,
+        tools.map((item) => ({
+          id: text(item.callId) ?? text(item.id),
+          name: toolName(item),
+          args: parseToolValue(item.arguments ?? item.input),
+          agentName,
+        })),
+      );
+  }
+}
+
+/**
+ * The model responses and items a failed run produced before it raised. `@openai/agents` exposes
+ * them only on the error's RunState's private fields, so a shape change skips them quietly.
+ */
+function partialState(error: unknown): { items: unknown[]; responses: unknown[] } {
+  const state = error instanceof AgentsError ? object(error.state) : undefined;
+  return {
+    items: Array.isArray(state?._generatedItems) ? state._generatedItems : [],
+    responses: Array.isArray(state?._modelResponses) ? state._modelResponses : [],
+  };
+}
+
+function outcome(error: unknown): { status: ResponseStatus; errorType: string } {
+  if (GUARDRAIL_ERRORS.some((type) => error instanceof type))
+    return { status: 'error', errorType: 'guardrail_trip' };
+  return { status: statusForError(error), errorType: errorTypeForError(error) };
+}
+
+/**
+ * Records a failed top-level model call for a provider or transport error (anything the Agents SDK
+ * did not raise itself), unless a wrapped OpenAI client already recorded that error.
+ */
+function recordFailedCall(interaction: Interaction, run: RunTracking, error: unknown): void {
+  if ((error instanceof AgentsError && !(error instanceof ModelTimeoutError)) || wasRecorded(error))
+    return;
+  interaction.recordCall({
+    integration: INTEGRATION,
+    provider: run.provider,
+    model: configuredModel(run.currentAgent, run.runner),
+    errorType: errorTypeForError(error),
+    usageKnown: false,
+    agentName: run.currentAgent.name,
+  });
+}
+
+const trackedRunners = new WeakSet<Runner>();
+
+/** Runner lifecycle listeners: the active agent, and each local tool's duration and outcome. */
+function listen(runner: Runner): void {
+  if (trackedRunners.has(runner)) return;
+  trackedRunners.add(runner);
+  const active = () => {
+    const interaction = currentInteraction();
+    const run = interaction ? runs.get(interaction) : undefined;
+    return interaction && run && !interaction.ended ? { interaction, run } : undefined;
+  };
+  runner.on('agent_start', (_context, agent) => {
+    const tracked = active();
+    if (tracked) tracked.run.currentAgent = agent as AnyAgent;
+  });
+  runner.on('agent_tool_start', (_context, agent, _tool, details) =>
+    safe(() => {
+      const tracked = active();
+      const call = object(details?.toolCall);
+      const id = text(call?.callId) ?? text(call?.id);
+      if (!tracked || !id || !call) return;
+      tracked.interaction.recordToolCall(1, [
+        {
+          id,
+          name: toolName(call),
+          args: parseToolValue(call.arguments ?? call.input),
+          agentName: agent.name,
+        },
+      ]);
+      tracked.run.toolStarts.set(id, performance.now());
+    }),
+  );
+  runner.on('agent_tool_end', (_context, _agent, _tool, result, details) =>
+    safe(() => {
+      const tracked = active();
+      const call = object(details?.toolCall);
+      const id = text(call?.callId) ?? text(call?.id);
+      if (!tracked || !id) return;
+      const started = tracked.run.toolStarts.get(id);
+      tracked.run.toolStarts.delete(id);
+      tracked.interaction.recordToolResult(id, {
+        error: typeof result === 'string' && result.startsWith(TOOL_ERROR_PREFIX),
+        durationMs: started === undefined ? undefined : performance.now() - started,
+        result: parseToolValue(result),
+      });
+    }),
+  );
+}
+
+interface SpanNode {
+  parentId: string | null;
+  type: string;
+  agentName: string | undefined;
+  interaction: Interaction | undefined;
+}
+
+/**
+ * Records each model call as its span ends, so calls made before a failure and calls of nested runs
+ * (agents used as tools, which never reach the parent's RunResult) are counted. The RunResult then
+ * fills in calls whose spans carried no usage; the core drops a response ID it already has.
+ * A failed top-level call is recorded from the error the run raises instead, for its error type.
+ * Registered process-wide by the run helpers; needs Agents SDK tracing enabled (the default).
+ */
+export class RudderStackAgentsTraceProcessor implements TracingProcessor {
+  readonly #spans = new Map<string, SpanNode>();
+  readonly #traces = new Map<string, Set<string>>();
+
+  onTraceStart(): Promise<void> {
+    return Promise.resolve();
+  }
+  onTraceEnd(trace: { traceId: string }): Promise<void> {
+    for (const id of this.#traces.get(trace.traceId) ?? []) this.#spans.delete(id);
+    this.#traces.delete(trace.traceId);
+    return Promise.resolve();
+  }
+  onSpanStart(span: Span<SpanData>): Promise<void> {
+    safe(() => {
+      const interaction = currentInteraction();
+      this.#spans.set(span.spanId, {
+        parentId: span.parentId,
+        type: span.spanData.type,
+        agentName: span.spanData.type === 'agent' ? span.spanData.name : undefined,
+        interaction: interaction && runs.has(interaction) ? interaction : undefined,
+      });
+      const ids = this.#traces.get(span.traceId) ?? new Set<string>();
+      ids.add(span.spanId);
+      this.#traces.set(span.traceId, ids);
+    });
+    return Promise.resolve();
+  }
+  onSpanEnd(span: Span<SpanData>): Promise<void> {
+    safe(() => this.#record(span));
+    return Promise.resolve();
+  }
+  shutdown(): Promise<void> {
+    this.#spans.clear();
+    this.#traces.clear();
+    return Promise.resolve();
+  }
+  forceFlush(): Promise<void> {
+    return Promise.resolve();
+  }
+
+  #record(span: Span<SpanData>): void {
+    const data = span.spanData;
+    const node = this.#spans.get(span.spanId);
+    const interaction = node?.interaction;
+    const run = interaction ? runs.get(interaction) : undefined;
+    if ((data.type !== 'generation' && data.type !== 'response') || !interaction || !run) return;
+    if (interaction.ended) return;
+    let nested = false;
+    let agentName: string | undefined;
+    for (let id = node.parentId; id; id = this.#spans.get(id)?.parentId ?? null) {
+      const parent = this.#spans.get(id);
+      if (parent?.type === 'function') nested = true;
+      agentName ??= parent?.agentName;
+    }
+    if (span.error && !nested) return;
+    // Response spans carry the response only while sensitive trace data is on (the default).
+    const raw = data.type === 'response' ? object(data._response) : object(data.output?.[0]);
+    const usage =
+      object(raw?.usage) ?? (data.type === 'generation' ? object(data.usage) : undefined);
+    if (!span.error && !usage) return;
+    const spanModel = data.type === 'generation' ? text(data.model) : text(raw?.model);
+    interaction.recordCall({
+      integration: INTEGRATION,
+      provider: run.provider,
+      // The configured name for the run's own agents, as the RunResult reports them.
+      model: (nested ? undefined : configuredModel(run.currentAgent, run.runner)) ?? spanModel,
+      ...usageFields(usage),
+      responseId: data.type === 'response' ? (data.response_id ?? text(raw?.id)) : text(raw?.id),
+      finishReason: span.error ? undefined : finishReason(raw?.status),
+      errorType: span.error ? errorTypeForError(span.error.data ?? span.error) : undefined,
+      usageKnown: usage !== undefined,
+      agentName,
+      startedAt: span.startedAt ? Date.parse(span.startedAt) : undefined,
+      endedAt: span.endedAt ? Date.parse(span.endedAt) : undefined,
+    });
+    // The run's own tool calls as the model makes them (a nested run's tools are not tracked).
+    if (!nested && !span.error) recordRawToolCalls(interaction, raw, agentName);
+  }
+}
+
+/** Tool calls in a raw provider response: Responses `*_call` items or Chat Completions `tool_calls`. */
+function recordRawToolCalls(
+  interaction: Interaction,
+  raw: Record<string, unknown> | undefined,
+  agentName: string | undefined,
+): void {
+  const message = object(object((Array.isArray(raw?.choices) ? raw.choices : [])[0])?.message);
+  const calls = [
+    ...(Array.isArray(raw?.output) ? raw.output : [])
+      .map(object)
+      .filter((item): item is Record<string, unknown> => isToolCall(text(item?.type)))
+      .map((item) => ({
+        id: text(item.call_id) ?? text(item.id),
+        name: toolName(item),
+        args: parseToolValue(item.arguments ?? item.input),
+      })),
+    ...(Array.isArray(message?.tool_calls) ? message.tool_calls : []).map((value) => {
+      const call = object(value);
+      const fn = object(call?.function) ?? object(call?.custom);
+      return {
+        id: text(call?.id),
+        name: text(fn?.name),
+        args: parseToolValue(fn?.arguments ?? fn?.input),
+      };
+    }),
+  ];
+  if (calls.length)
+    interaction.recordToolCall(
+      calls.length,
+      calls.map((call) => ({ ...call, agentName })),
+    );
+}
+
+let registered: RudderStackAgentsTraceProcessor | undefined;
+/** Registers and returns the process-wide RudderStack trace processor. Idempotent. */
+export function registerOpenAIAgentsTracing(): RudderStackAgentsTraceProcessor {
+  if (!registered) {
+    registered = new RudderStackAgentsTraceProcessor();
+    addTraceProcessor(registered);
+  }
+  return registered;
+}
+
+async function resolveInteraction(
+  options: OpenAIAgentsTrackingOptions,
+  runOptions: { conversationId?: string; session?: { getSessionId(): Promise<string> } },
+  input: unknown,
+): Promise<{ interaction: Interaction; owned: boolean }> {
+  const { interaction: given, analytics, provider: _provider, ...rest } = options;
+  const active = given ?? currentInteraction();
+  if (active && !active.ended) {
+    active.adoptAnalytics(analytics);
+    active.integration ??= INTEGRATION;
+    return { interaction: active, owned: false };
+  }
+  const sessionId = runOptions.session ? await runOptions.session.getSessionId() : undefined;
+  const interaction = startInteraction({
+    ...rest,
+    conversationId: rest.conversationId ?? runOptions.conversationId ?? sessionId,
+    promptText: rest.promptText ?? (typeof input === 'string' ? input : undefined),
+    emitPrompt: rest.emitPrompt ?? true,
+    classify: rest.classify ?? false,
+    adapterAnalytics: analytics,
+  });
+  interaction.integration = INTEGRATION;
+  return { interaction, owned: true };
+}
+
+async function begin(
+  runner: Runner,
+  agent: AnyAgent,
+  input: unknown,
+  runOptions: { conversationId?: string; session?: { getSessionId(): Promise<string> } },
+  tracking: OpenAIAgentsTrackingOptions,
+): Promise<{ interaction: Interaction; owned: boolean; run: RunTracking }> {
+  registerOpenAIAgentsTracing();
+  listen(runner);
+  const { interaction, owned } = await resolveInteraction(tracking, runOptions, input);
+  const run: RunTracking = {
+    provider: text(tracking.provider) ?? 'openai',
+    runner,
+    startingAgent: agent,
+    currentAgent: agent,
+    toolStarts: new Map(),
+  };
+  runs.set(interaction, run);
+  interaction.callStarted(INTEGRATION);
+  return { interaction, owned, run };
+}
+
+function finishOk(interaction: Interaction, owned: boolean, finalOutput: unknown): void {
+  runs.delete(interaction);
+  if (owned)
+    interaction.end({ responseText: typeof finalOutput === 'string' ? finalOutput : undefined });
+}
+
+function finishError(
+  interaction: Interaction,
+  owned: boolean,
+  run: RunTracking,
+  error: unknown,
+): void {
+  const { items, responses } = partialState(error);
+  recordResponses(interaction, run, responses, items);
+  recordFailedCall(interaction, run, error);
+  runs.delete(interaction);
+  const { status, errorType } = outcome(error);
+  interaction.hintOutcome(status, errorType);
+  if (owned) interaction.end({ status, errorType });
+}
+
+function streamEventHasOutput(event: unknown): boolean {
+  const data = object(object(event)?.data);
+  if (text(data?.type)?.includes('delta')) return true;
+  const raw = object(data?.event);
+  if (text(raw?.type)?.includes('delta')) return true;
+  const choices = Array.isArray(raw?.choices) ? raw.choices : [];
+  return choices.some((choice) => {
+    const delta = object(object(choice)?.delta);
+    return Boolean(delta?.content ?? delta?.refusal ?? delta?.tool_calls);
+  });
+}
+
+function wrapStreamedRunResult<TAgent extends AnyAgent, TContext>(
+  result: StreamedRunResult<TContext, TAgent>,
+  onEvent: (event: unknown) => void,
+  finalize: (status?: ResponseStatus, error?: unknown) => void,
+): StreamedRunResult<TContext, TAgent> {
+  const wrapIterable = (iterable: AsyncIterable<unknown>) =>
+    (async function* observed() {
+      let completed = false;
+      try {
+        for await (const event of iterable) {
+          onEvent(event);
+          yield event;
+        }
+        completed = true;
+      } catch (error) {
+        finalize(statusForError(error), error);
+        throw error;
+      } finally {
+        if (!completed) finalize('cancelled');
+      }
+    })();
+
+  return new Proxy(result, {
+    get(target, prop, receiver) {
+      if (prop === Symbol.asyncIterator) return () => wrapIterable(target);
+      if (prop === 'toStream') {
+        return () => {
+          const stream = target.toStream() as unknown as globalThis.ReadableStream<unknown>;
+          const reader = stream.getReader();
+          return new ReadableStream({
+            async pull(controller) {
+              try {
+                const { done, value } = await reader.read();
+                if (done) {
+                  controller.close();
+                  return;
+                }
+                onEvent(value);
+                controller.enqueue(value);
+              } catch (error) {
+                finalize(statusForError(error), error);
+                controller.error(error);
+              }
+            },
+            async cancel(reason) {
+              finalize('cancelled', reason);
+              await reader.cancel(reason);
+            },
+          });
+        };
+      }
+      if (prop === 'toTextStream') {
+        return (options?: { compatibleWithNodeStreams?: boolean }) => {
+          const stream = (
+            receiver as StreamedRunResult<TContext, TAgent>
+          ).toStream() as unknown as globalThis.ReadableStream<unknown>;
+          const textStream = stream.pipeThrough(
+            new TransformStream<unknown, string>({
+              transform(event, controller) {
+                const data = object(object(event)?.data);
+                if (text(data?.type) === 'output_text_delta')
+                  controller.enqueue(String(data?.delta));
+              },
+            }),
+          );
+          if (options?.compatibleWithNodeStreams)
+            return Readable.fromWeb(textStream as unknown as NodeReadableStream<string>);
+          return textStream;
+        };
+      }
+      // Accessors on the SDK result read private fields, so they must execute
+      // with the original result as their receiver rather than this proxy.
+      const value: unknown = Reflect.get(target, prop, target);
+      const method = value as (...args: unknown[]) => unknown;
+      return typeof value === 'function' ? method.bind(target) : value;
+    },
+  });
+}
+
+/**
+ * Runs one non-streamed Agents SDK workflow (`runner.run`) as one RudderStack interaction: every
+ * model call with its agent, function and hosted tools, handoffs, guardrail trips and failures.
+ * Inside an active interaction it reports into that one instead.
+ */
+export async function trackedRun<TAgent extends AnyAgent, TContext = undefined>(
+  runner: Runner,
+  agent: TAgent,
+  input: string | AgentInputItem[] | RunState<TContext, TAgent>,
+  runOptions: NonStreamRunOptions<TContext, TAgent> = {},
+  tracking: OpenAIAgentsTrackingOptions = {},
+): Promise<RunResult<TContext, TAgent>> {
+  const { interaction, owned, run } = await begin(runner, agent, input, runOptions, tracking);
+  let result: RunResult<TContext, TAgent>;
+  try {
+    result = await interaction.run(() => runner.run(agent, input, runOptions));
+  } catch (error) {
+    safe(() => finishError(interaction, owned, run, error));
+    throw error;
+  }
+  safe(() => {
+    recordResponses(interaction, run, result.rawResponses, result.newItems);
+    finishOk(interaction, owned, result.finalOutput);
+  });
+  return result;
+}
+
+/**
+ * Starts one streamed Agents SDK workflow (`runner.run(..., { stream: true })`). The interaction
+ * ends when the run completes, fails, or the caller stops consuming the stream (`cancelled`).
+ */
+export async function trackedRunStreamed<TAgent extends AnyAgent, TContext = undefined>(
+  runner: Runner,
+  agent: TAgent,
+  input: string | AgentInputItem[] | RunState<TContext, TAgent>,
+  runOptions: Omit<StreamRunOptions<TContext, TAgent>, 'stream'> = {},
+  tracking: OpenAIAgentsTrackingOptions = {},
+): Promise<StreamedRunResult<TContext, TAgent>> {
+  const options: StreamRunOptions<TContext, TAgent> = { ...runOptions, stream: true };
+  const { interaction, owned, run } = await begin(runner, agent, input, options, tracking);
+  let result: StreamedRunResult<TContext, TAgent>;
+  try {
+    result = await interaction.run(() => runner.run(agent, input, options));
+  } catch (error) {
+    safe(() => finishError(interaction, owned, run, error));
+    throw error;
+  }
+
+  const closeStream = interaction.streamOpened();
+  let finalized = false;
+  const finalize = (status?: ResponseStatus, error?: unknown) =>
+    safe(() => {
+      if (finalized) return;
+      finalized = true;
+      try {
+        if (error !== undefined && status !== 'cancelled') {
+          finishError(interaction, owned, run, error);
+          return;
+        }
+        recordResponses(interaction, run, result.rawResponses, result.newItems);
+        if (status === 'cancelled' || result.cancelled) {
+          runs.delete(interaction);
+          interaction.hintOutcome('cancelled', 'cancelled');
+          if (owned) interaction.end({ status: 'cancelled', errorType: 'cancelled' });
+        } else finishOk(interaction, owned, result.finalOutput);
+      } finally {
+        closeStream();
+      }
+    });
+  interaction.beforeEnd(() => finalize('cancelled'));
+  void result.completed.then(
+    () => finalize(result.cancelled ? 'cancelled' : undefined),
+    (error: unknown) => finalize(statusForError(error), error),
+  );
+  return wrapStreamedRunResult(
+    result,
+    (event) => {
+      if (streamEventHasOutput(event)) interaction.firstTokenAt();
+    },
+    finalize,
+  );
+}

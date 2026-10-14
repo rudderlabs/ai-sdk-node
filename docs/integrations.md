@@ -4,6 +4,7 @@ Setup, options and edge cases per integration. The rules every integration share
 
 - [Interactions](#interactions)
 - [OpenAI](#openai)
+- [OpenAI Agents SDK](#openai-agents-sdk)
 - [Anthropic](#anthropic)
 - [Google Gen AI](#google-gen-ai)
 - [Vercel AI SDK](#vercel-ai-sdk)
@@ -67,6 +68,39 @@ Tracks `chat.completions.create`, `responses.create` and `beta.responses.create`
 - Some compatible endpoints reject `stream_options`, so it is sent elsewhere only with `streamUsage: true`. Without usage, a streamed call has no tokens and no cost.
 - In a chat app the Responses API's `previous_response_id` keeps history on OpenAI's side; nothing changes for tracking.
 - Not tracked: non-streamed `background: true` responses (polling is not intercepted), `Stream.tee()`, and a call consumed only through `.asResponse()`. OpenAI tool results carry no error flag, so `tool_breakdown` has no `error_count` for OpenAI.
+
+## OpenAI Agents SDK
+
+```ts
+import { Runner } from '@openai/agents';
+import { trackedRun, trackedRunStreamed } from '@rudderstack/ai/openai-agents';
+
+const runner = new Runner();
+const result = await trackedRun(
+  runner,
+  triageAgent,
+  question,
+  { session },
+  {
+    userId,
+    feature: 'support_agent',
+  },
+);
+
+const stream = await trackedRunStreamed(runner, triageAgent, question, {}, { userId });
+for await (const event of stream) render(event);
+```
+
+`trackedRun(runner, agent, input, runOptions?, tracking?)` runs `runner.run` and reports the whole run, across handoffs, as one interaction; inside `aiInteraction` (or with `tracking.interaction`) it reports into that one instead. `tracking` takes the interaction options plus `analytics`, `emitPrompt` and `provider` (the label for every call, default `openai`, for OpenAI-compatible endpoints). Requires `@openai/agents` 0.20.
+
+- **Model calls:** each model response is one call, attributed to the agent that made it (`agent_name` in `usage_breakdown`), with the agent's configured model name (the runner's when the agent names none; the provider's when the model is an object), input, output and cached tokens, and `finish_reason: stop` for a completed response. A response that `wrapOpenAI` already recorded (the same provider response ID) is counted once and gains the agent name.
+- **Tools:** every tool the model requested is a tool call: function tools, hosted tools (`web_search`) and handoffs (`transfer_to_<agent>`). A local function tool also reports its duration and outcome; the Agents SDK's default failure output ("An error occurred while running the tool.") counts as a failure. Hosted tools and handoffs have no known outcome.
+- **Agents used as tools:** the nested run's model calls are recorded from Agents SDK trace spans and attributed to the nested agent, with the model name the provider reported. This needs Agents SDK tracing (on by default; `tracingDisabled` or `OPENAI_AGENTS_DISABLE_TRACING` turn it off, and then only the top-level calls are counted). The nested run's own tools are not tracked. The helpers register a process-wide trace processor once and leave exporters alone; if you replace processors with `setTraceProcessors`, include `registerOpenAIAgentsTracing()`'s processor.
+- **Failures:** a guardrail tripwire ends the run with `response_status: error` and `error_type: guardrail_trip`. A provider error fails the call in flight (attributed to the running agent) and the run; calls before it keep their usage (with tracing off, only when the Agents SDK raised the error).
+- **Conversation:** tracking `conversationId`, then `runOptions.conversationId`, then the session's ID, then a generated ID.
+- **Streaming:** the interaction ends when the run completes or fails, or when you stop consuming the stream (`cancelled`). Consume the returned result, `toStream()` or `toTextStream()`, or await `completed`; returned from `aiInteraction`, the outer interaction stays open until then.
+- **Classification:** interactions these helpers open are not classified unless you pass `classify: true`.
+- Not reported yet: reasoning tokens.
 
 ## Anthropic
 

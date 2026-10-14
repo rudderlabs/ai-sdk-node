@@ -17,6 +17,7 @@ const tracingEntries = ['tracing', 'tracing-vercel-ai-sdk'];
 const entries = [
   'index',
   'openai',
+  'openai-agents',
   'anthropic',
   'vercel-ai-sdk',
   'langchain',
