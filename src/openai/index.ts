@@ -117,9 +117,13 @@ const itemToolArgs = (item: ResponsesItem): unknown =>
  * or filtered): the app gets an exception, so the answer fails. A completed call otherwise succeeds.
  */
 function parseThrows(response: ChatResponse, options: unknown): string | undefined {
-  const meta = (options as { __metadata?: { helperMethod?: unknown } } | null | undefined)
-    ?.__metadata;
-  if (meta?.helperMethod !== 'chat.completions.parse') return undefined;
+  const opts = options as
+    | { __metadata?: { helperMethod?: unknown }; headers?: Record<string, unknown> }
+    | null
+    | undefined;
+  // Early openai 7.x marks the helper with a header instead of `__metadata`.
+  const helper = opts?.__metadata?.helperMethod ?? opts?.headers?.['X-Stainless-Helper-Method'];
+  if (helper !== 'chat.completions.parse') return undefined;
   return (
     (response.choices ?? [])
       .map((c) => c.finish_reason)

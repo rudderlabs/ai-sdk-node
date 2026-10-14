@@ -444,6 +444,33 @@ describe('helpers built on create()', () => {
     expect(analytics.response().total_cost_usd).toBeGreaterThan(0);
   });
 
+  it('fails a parse() marked by the X-Stainless-Helper-Method header, as early openai 7.x sends it', async () => {
+    const analytics = setup();
+    llm.reset();
+    llm.script('openai.chat', {
+      json: {
+        id: 'chatcmpl-hdr',
+        object: 'chat.completion',
+        created: 1,
+        model: 'gpt-4o-mini',
+        choices: [
+          { index: 0, message: { role: 'assistant', content: '{"a": "' }, finish_reason: 'length' },
+        ],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      },
+    });
+    // What the lowest supported openai's parse() sends to create(): a header, no __metadata.
+    await client().chat.completions.create(
+      { model: 'gpt-4o-mini', messages: ask('hi') },
+      { headers: { 'X-Stainless-Helper-Method': 'chat.completions.parse' } },
+    );
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'length',
+      finish_reason: 'length',
+    });
+  });
+
   it('fails a filtered parse(), which throws, but not the same answer from create()', async () => {
     const analytics = setup();
     const filtered = {
