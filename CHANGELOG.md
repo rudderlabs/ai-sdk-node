@@ -1,5 +1,29 @@
 # Changelog
 
+## [0.4.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.3.0...v0.4.0) (2026-10-14)
+
+
+### Features
+
+* add Bedrock Converse tracking and cloud model-ID pricing ([#20](https://github.com/rudderlabs/ai-sdk-node/issues/20)) ([f9192eb](https://github.com/rudderlabs/ai-sdk-node/commit/f9192eb7570c962856adaeddd212645bb5fde3d9))
+* add local-model and cassette example tiers ([#25](https://github.com/rudderlabs/ai-sdk-node/issues/25)) ([ceb4bc2](https://github.com/rudderlabs/ai-sdk-node/commit/ceb4bc23c668ac9916ab0c86e3771067cbd070d0))
+* add multi-agent AI event breakdowns ([#19](https://github.com/rudderlabs/ai-sdk-node/issues/19)) ([6f08395](https://github.com/rudderlabs/ai-sdk-node/commit/6f083956f14edb8b07e47fff6f511a80110943e6))
+* add reasoning tokens and Google Gen AI integration ([#22](https://github.com/rudderlabs/ai-sdk-node/issues/22)) ([7f962bb](https://github.com/rudderlabs/ai-sdk-node/commit/7f962bb892f9478ef9d234e8e49af806f3471fae))
+* **examples:** add agent, bot and stream-failure examples ([#30](https://github.com/rudderlabs/ai-sdk-node/issues/30)) ([68a3292](https://github.com/rudderlabs/ai-sdk-node/commit/68a329273a8b4a300ad6dde025251913a8e63422))
+* **openai-agents:** track OpenAI Agents SDK runs ([#21](https://github.com/rudderlabs/ai-sdk-node/issues/21)) ([3b015ec](https://github.com/rudderlabs/ai-sdk-node/commit/3b015ec2cbb534a31f7fbc22e03aaa8b5db2cb51))
+* support OpenRouter, LiteLLM proxy, and Vercel AI Gateway ([#29](https://github.com/rudderlabs/ai-sdk-node/issues/29)) ([e6156bd](https://github.com/rudderlabs/ai-sdk-node/commit/e6156bddef5527916f2cabcf7c2d75a6827756b7))
+
+
+### Bug Fixes
+
+* contain analytics failures and CLI-only usage ([#18](https://github.com/rudderlabs/ai-sdk-node/issues/18)) ([a839e97](https://github.com/rudderlabs/ai-sdk-node/commit/a839e9706fd905489d32e7ee6d18a6f66e9ac1f4))
+* correct AI SDK integration parity and usage handling ([#28](https://github.com/rudderlabs/ai-sdk-node/issues/28)) ([2c24066](https://github.com/rudderlabs/ai-sdk-node/commit/2c2406627f9f455ca8f276f388b831c6a8a118c9))
+
+
+### Miscellaneous
+
+* complete parked Node SDK follow-ups ([#17](https://github.com/rudderlabs/ai-sdk-node/issues/17)) ([58f6555](https://github.com/rudderlabs/ai-sdk-node/commit/58f6555375b3586281fbdd86ea2b8910caf7a1cc))
+
 ## [0.3.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.2.0...v0.3.0) (2026-10-13)
 
 

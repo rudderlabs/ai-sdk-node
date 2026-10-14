@@ -1,6 +1,6 @@
 {
   "name": "@rudderstack/ai",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Automatic RudderStack AI events (spec v0.2) for OpenAI, OpenAI Agents, Anthropic, Google Gen AI, Vercel AI SDK, LangChain.js and the Claude Agent SDK, plus OpenTelemetry AI tracing",
   "keywords": [
     "rudderstack",
