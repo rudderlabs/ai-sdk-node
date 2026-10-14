@@ -24,6 +24,7 @@ interface ErrorLike {
   error?: { code?: unknown; error?: { code?: unknown } } | null;
   body?: { error?: { code?: unknown } | null } | null;
   constructor?: { name?: unknown };
+  $metadata?: { httpStatusCode?: unknown } | null;
 }
 
 // Provider error codes of quota and rate limits, for errors without an HTTP status (stream events).
@@ -50,6 +51,8 @@ export function normalizeToolErrorType(value: unknown): string {
  * Every HTTP 429 is `rate_limit`, including OpenAI `insufficient_quota` and other
  * quota or credit exhaustion errors, and so is an error carrying the code `insufficient_quota` or
  * `rate_limit_exceeded` without a status (a streamed error event); HTTP 408 and 504 are `timeout`.
+ * AWS SDK errors: status from `$metadata.httpStatusCode`; `*Throttling*` is `rate_limit`, `AccessDenied*`
+ * `auth_error`, `ValidationException` `invalid_request`.
  */
 export function errorTypeForError(err: unknown): string {
   return errorType(err, 0);
@@ -59,11 +62,13 @@ function errorType(err: unknown, depth: number): string {
   const e = (err ?? {}) as ErrorLike;
   const name =
     `${typeof e.name === 'string' ? e.name : ''} ${typeof e.constructor?.name === 'string' ? e.constructor.name : ''}`.toLowerCase();
-  const status = typeof e.status === 'number' ? e.status : e.statusCode;
+  const status =
+    typeof e.status === 'number' ? e.status : (e.statusCode ?? e.$metadata?.httpStatusCode);
   const codes = [e.code, e.error?.code, e.error?.error?.code, e.body?.error?.code];
   if (
     status === 429 ||
     name.includes('ratelimit') ||
+    name.includes('throttling') ||
     codes.some((c) => typeof c === 'string' && RATE_LIMIT_CODES.has(c))
   )
     return 'rate_limit';
@@ -73,7 +78,8 @@ function errorType(err: unknown, depth: number): string {
     status === 401 ||
     status === 403 ||
     name.includes('authentication') ||
-    name.includes('permissiondenied')
+    name.includes('permissiondenied') ||
+    name.includes('accessdenied')
   ) {
     return 'auth_error';
   }
@@ -81,7 +87,8 @@ function errorType(err: unknown, depth: number): string {
     status === 400 ||
     status === 422 ||
     name.includes('badrequest') ||
-    name.includes('unprocessable')
+    name.includes('unprocessable') ||
+    name.includes('validationexception')
   ) {
     return 'invalid_request';
   }

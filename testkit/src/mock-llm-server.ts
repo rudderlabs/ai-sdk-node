@@ -1,6 +1,10 @@
-// A local stand-in for the OpenAI (chat, responses, embeddings), Anthropic and Google Gen AI HTTP APIs, so the
-// real provider SDKs (and frameworks built on them) run end to end without keys or network access. Gemini
-// requests replay spec/fixtures/cassettes/google-genai.json in order (a model containing `rate-limit` gets a 429).
+// A local stand-in for the OpenAI (chat, responses, embeddings), Anthropic, Google Gen AI and Bedrock Runtime
+// Converse HTTP APIs, so the real provider SDKs (and frameworks built on them) run end to end without keys or
+// network access. Gemini requests replay spec/fixtures/cassettes/google-genai.json in order (a model containing
+// `rate-limit` gets a 429).
+//
+// Bedrock (`POST /model/<id>/converse` and `/converse-stream`) replays the synthetic cassette
+// spec/fixtures/cassettes/bedrock-converse.json: each route serves its cassette interactions in order.
 //
 // Deterministic behaviour:
 //  * If a tool whose name matches /lookup_?order/i is offered, the conversation has no
@@ -13,11 +17,13 @@
 //  * Otherwise it replies with text (quoting the tool result when there is one).
 // The requested model name selects failure modes: `rate-limit` (429), `server-error`
 // (500), `insufficient-quota` (429, OpenAI quota exhausted, not retried by LangChain), `bad-request` (400), `overloaded` (529), `hang` (stream starts, never finishes) and `cache`
-// (reports cache-read tokens).
+// (reports cache-read tokens). For Bedrock only `rate-limit` applies (429 ThrottlingException).
 
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer as createHttp2Server, type Http2Session } from 'node:http2';
 import type { AddressInfo } from 'node:net';
+import { crc32 } from 'node:zlib';
 
 export interface RecordedRequest {
   method: string;
@@ -35,6 +41,8 @@ export interface MockLlmServer {
   readonly anthropicBaseUrl: string;
   /** For Google Gen AI clients (`httpOptions.baseUrl` / `GEMINI_BASE_URL`). */
   readonly googleBaseUrl: string;
+  /** For Bedrock Runtime clients (`AWS_ENDPOINT_URL_BEDROCK_RUNTIME`): an HTTP/2 cleartext endpoint. */
+  readonly bedrockUrl: string;
   readonly requests: RecordedRequest[];
   /** Queues exact replies for a route; each request takes the next one before the default behaviour applies. */
   script(route: ScriptRoute, ...replies: ScriptedReply[]): void;
@@ -572,14 +580,14 @@ async function anthropicMessages(body: Json, res: ServerResponse, delayMs: numbe
 
 // ---------------------------------------------------------------- Google Gen AI
 
-interface CassetteInteraction {
+interface GoogleCassetteInteraction {
   request: { method: string; path: string };
   response: { status: number; body?: unknown; events?: Array<{ payload: unknown }> };
 }
 // Gemini replies replay this cassette, shared byte for byte with rudderstack-ai (Python).
 const GOOGLE_CASSETTE = JSON.parse(
   readFileSync(new URL('../../spec/fixtures/cassettes/google-genai.json', import.meta.url), 'utf8'),
-) as { interactions: CassetteInteraction[] };
+) as { interactions: GoogleCassetteInteraction[] };
 
 /** The next cassette interaction for the route, in order; a 404 once they are used up. */
 async function googleGenerateContent(
@@ -611,6 +619,90 @@ async function googleGenerateContent(
   sse.end();
 }
 
+// ---------------------------------------------------------------- Bedrock Runtime Converse
+
+interface CassetteInteraction {
+  request: { method: string; path: string };
+  response: {
+    status: number;
+    headers: Record<string, string>;
+    body?: unknown;
+    events?: Array<{ event: string; payload: unknown }>;
+  };
+}
+
+type BedrockRoute = 'converse' | 'converse-stream';
+
+const BEDROCK_PATH = /^\/model\/([^/]+)\/(converse|converse-stream)$/;
+
+function bedrockCassette(): Record<BedrockRoute, CassetteInteraction[]> {
+  const cassette = JSON.parse(
+    readFileSync(
+      new URL('../../spec/fixtures/cassettes/bedrock-converse.json', import.meta.url),
+      'utf8',
+    ),
+  ) as { interactions: CassetteInteraction[] };
+  const byRoute: Record<BedrockRoute, CassetteInteraction[]> = {
+    converse: [],
+    'converse-stream': [],
+  };
+  for (const i of cassette.interactions)
+    byRoute[i.request.path.endsWith('/converse-stream') ? 'converse-stream' : 'converse'].push(i);
+  return byRoute;
+}
+
+/** One AWS event-stream message: prelude, prelude CRC, string headers, JSON payload, message CRC. */
+function eventStreamFrame(event: string, payload: unknown): Buffer {
+  const headers = Buffer.concat(
+    [
+      [':event-type', event],
+      [':content-type', 'application/json'],
+      [':message-type', 'event'],
+    ].map(([name, value]) => {
+      const n = Buffer.from(name!, 'utf8');
+      const v = Buffer.from(value!, 'utf8');
+      const h = Buffer.alloc(1 + n.length + 1 + 2 + v.length);
+      h.writeUInt8(n.length, 0);
+      n.copy(h, 1);
+      h.writeUInt8(7, 1 + n.length); // string
+      h.writeUInt16BE(v.length, 2 + n.length);
+      v.copy(h, 4 + n.length);
+      return h;
+    }),
+  );
+  const body = Buffer.from(JSON.stringify(payload), 'utf8');
+  const total = 12 + headers.length + body.length + 4;
+  const prelude = Buffer.alloc(12);
+  prelude.writeUInt32BE(total, 0);
+  prelude.writeUInt32BE(headers.length, 4);
+  prelude.writeUInt32BE(crc32(prelude.subarray(0, 8)), 8);
+  const message = Buffer.concat([prelude, headers, body]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(message), 0);
+  return Buffer.concat([message, crc]);
+}
+
+function bedrockReply(
+  modelId: string,
+  interaction: CassetteInteraction | undefined,
+  res: ServerResponse,
+): void {
+  if (modelId.includes('rate-limit')) {
+    res.writeHead(429, {
+      'content-type': 'application/json',
+      'x-amzn-ErrorType': 'ThrottlingException',
+    });
+    res.end(JSON.stringify({ message: 'Too many requests, please wait before trying again.' }));
+    return;
+  }
+  if (!interaction)
+    return sendJson(res, 404, { message: 'mock: no Bedrock cassette interaction left' });
+  const { status, headers, body, events } = interaction.response;
+  res.writeHead(status, headers);
+  if (events) res.end(Buffer.concat(events.map((e) => eventStreamFrame(e.event, e.payload))));
+  else res.end(JSON.stringify(body));
+}
+
 // ---------------------------------------------------------------- server
 
 async function readBody(req: IncomingMessage): Promise<Record<string, unknown> | undefined> {
@@ -632,6 +724,9 @@ export async function startMockLlmServer(
   const delayMs = options.chunkDelayMs ?? 0;
   const scripts = new Map<ScriptRoute, ScriptedReply[]>();
   const cassetteTurns = new Map<ScriptRoute, number>();
+  const cassette = bedrockCassette();
+  // Replayed in order per route; once used up, a route answers 404.
+  const bedrockCursor: Record<BedrockRoute, number> = { converse: 0, 'converse-stream': 0 };
   const routeOf = (path: string): ScriptRoute | undefined => {
     if (path.endsWith('/chat/completions')) return 'openai.chat';
     if (path.endsWith('/responses')) return 'openai.responses';
@@ -640,7 +735,7 @@ export async function startMockLlmServer(
     if (path.endsWith(':streamGenerateContent')) return 'google.stream';
     return undefined;
   };
-  const server = createServer((req, res) => {
+  const handle = (req: IncomingMessage, res: ServerResponse): void => {
     void (async () => {
       const path = (req.url ?? '/').split('?')[0] ?? '/';
       const body = await readBody(req);
@@ -656,6 +751,17 @@ export async function startMockLlmServer(
         return sse.end();
       }
       try {
+        const bedrock = req.method === 'POST' ? BEDROCK_PATH.exec(path) : null;
+        if (bedrock) {
+          // A literal key, never the request's own text, indexes the cursor.
+          const route: BedrockRoute = bedrock[2] === 'converse' ? 'converse' : 'converse-stream';
+          const modelId = decodeURIComponent(bedrock[1]!);
+          // A throttled request does not use up a cassette interaction.
+          const next = modelId.includes('rate-limit')
+            ? undefined
+            : cassette[route][bedrockCursor[route]++];
+          return bedrockReply(modelId, next, res);
+        }
         if (req.method === 'POST' && path.endsWith('/chat/completions'))
           return await openaiChat(body ?? {}, res, delayMs);
         if (req.method === 'POST' && path.endsWith('/embeddings'))
@@ -685,7 +791,18 @@ export async function startMockLlmServer(
         else res.end();
       }
     })();
+  };
+  const server = createServer(handle);
+  // The Bedrock Runtime client only speaks HTTP/2 (cleartext h2 to an http:// endpoint): same routes.
+  const h2 = createHttp2Server((req, res) =>
+    handle(req as unknown as IncomingMessage, res as unknown as ServerResponse),
+  );
+  const sessions = new Set<Http2Session>();
+  h2.on('session', (session) => {
+    sessions.add(session);
+    session.on('close', () => sessions.delete(session));
   });
+  await new Promise<void>((resolve) => h2.listen(0, '127.0.0.1', resolve));
   await new Promise<void>((resolve) => server.listen(options.port ?? 0, '127.0.0.1', resolve));
   const { port } = server.address() as AddressInfo;
   const url = `http://127.0.0.1:${port}`;
@@ -694,6 +811,7 @@ export async function startMockLlmServer(
     openaiBaseUrl: `${url}/v1`,
     anthropicBaseUrl: url,
     googleBaseUrl: url,
+    bedrockUrl: `http://127.0.0.1:${(h2.address() as AddressInfo).port}`,
     requests,
     script(route, ...replies) {
       scripts.set(route, [...(scripts.get(route) ?? []), ...replies]);
@@ -701,12 +819,20 @@ export async function startMockLlmServer(
     reset() {
       scripts.clear();
       cassetteTurns.clear();
+      bedrockCursor.converse = 0;
+      bedrockCursor['converse-stream'] = 0;
       requests.length = 0;
     },
     close: () =>
       new Promise<void>((resolve) => {
         server.closeAllConnections();
-        server.close(() => resolve());
+        for (const session of sessions) session.destroy();
+        let open = 2;
+        const closed = () => {
+          if (--open === 0) resolve();
+        };
+        server.close(closed);
+        h2.close(closed);
       }),
   };
 }

@@ -13,11 +13,16 @@ if (mode !== 'lowest' && mode !== 'latest') {
 const { peerDependencies } = JSON.parse(
   readFileSync(new URL('../package.json', import.meta.url), 'utf8'),
 );
+const EXACT = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
+
 const specs = Object.entries(peerDependencies).map(([name, range]) => {
+  if (EXACT.test(range)) return `${name}@${range}`;
   if (mode === 'latest') return `${name}@${range}`;
   const lowest = /^(?:>=|\^)\s*(\S+)/.exec(range)?.[1];
   if (!lowest)
-    throw new Error(`${name}: range "${range}" must start with ">=<version>" or "^<version>"`);
+    throw new Error(
+      `${name}: range "${range}" must be exact or start with ">=<version>" or "^<version>"`,
+    );
   return `${name}@${lowest}`;
 });
 

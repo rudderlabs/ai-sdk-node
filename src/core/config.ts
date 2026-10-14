@@ -19,6 +19,12 @@ export interface ConfigureOptions {
    * {@link clearPrices} first to start from an empty table.
    */
   prices?: Record<string, ModelPrice>;
+  /**
+   * Azure OpenAI deployment name to base model (`{ 'support-prod': 'gpt-4o' }`), used only to price
+   * calls with provider `azure.ai.openai`; events keep the deployment name. Nothing is inferred.
+   * Replaces the previous mapping; `{}` or `undefined` clears it. `clearPrices()` leaves it.
+   */
+  azureDeploymentModels?: Record<string, string> | undefined;
   /** Send `prompt_text`, `response_text` and `feedback_text`. Off by default: treat these as personal data. */
   captureContent?: boolean;
   /** Also emit one `ai_llm_response_received` per model call. Off by default. */
@@ -71,8 +77,17 @@ export interface ConfigureOptions {
  * ```
  */
 export function configure(options: ConfigureOptions = {}): void {
-  // Validated first, so an invalid rule or redact value changes nothing.
+  // Validated first, so an invalid option changes nothing.
   const rules = 'eventRules' in options ? toolRules(options.eventRules) : undefined;
+  let azureDeploymentModels: Map<string, string> | undefined;
+  if ('azureDeploymentModels' in options) {
+    azureDeploymentModels = new Map();
+    for (const [deployment, model] of Object.entries(options.azureDeploymentModels ?? {})) {
+      if (!deployment || typeof model !== 'string' || !model)
+        throw new TypeError('azureDeploymentModels must map non-empty deployment names to models');
+      azureDeploymentModels.set(deployment.toLowerCase(), model.toLowerCase());
+    }
+  }
   const { redact } = options;
   if (
     redact !== undefined &&
@@ -99,6 +114,7 @@ export function configure(options: ConfigureOptions = {}): void {
     rearmWarning('classify-failed');
   }
   if ('prices' in options) registerPrices(options.prices);
+  if (azureDeploymentModels) state.config.azureDeploymentModels = azureDeploymentModels;
 }
 
 /**

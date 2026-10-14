@@ -7,6 +7,7 @@ Setup, options and edge cases per integration. The rules every integration share
 - [OpenAI Agents SDK](#openai-agents-sdk)
 - [Anthropic](#anthropic)
 - [Google Gen AI](#google-gen-ai)
+- [Amazon Bedrock](#amazon-bedrock)
 - [Vercel AI SDK](#vercel-ai-sdk)
 - [LangChain and LangGraph](#langchain-and-langgraph)
 - [Claude Agent SDK](#claude-agent-sdk)
@@ -114,6 +115,28 @@ Tracks `messages.create` (with or without `stream: true`), `beta.messages.create
 
 - `input_tokens` includes cache reads and writes; 1-hour cache writes are priced with `cacheWrite1hPerMtok` when registered.
 - A tool's error status comes from the `tool_result` block (`is_error`) that a later request in the same interaction sends back: run the whole tool loop inside one `aiInteraction`.
+- A registered base price also prices Bedrock (`us.anthropic.claude-sonnet-4-5-20250929-v1:0`) and Vertex (`claude-sonnet-4-5@20250929`) model IDs: see [Cloud model IDs](configuration.md#cloud-model-ids).
+
+## Amazon Bedrock
+
+```ts
+import { BedrockRuntimeClient, ConverseCommand } from '@aws-sdk/client-bedrock-runtime';
+import { wrapBedrock } from '@rudderstack/ai/bedrock';
+
+const bedrock = wrapBedrock(new BedrockRuntimeClient({ region: 'us-east-1' }), { analytics });
+await bedrock.send(new ConverseCommand({ modelId, messages, toolConfig }));
+```
+
+Install `@aws-sdk/client-bedrock-runtime` (an optional peer dependency). The wrapper proxies the AWS SDK v3 client's `send()` without modifying the client and tracks `ConverseCommand` and `ConverseStreamCommand`; the aggregated `BedrockRuntime` client's `converse()` and `converseStream()` are tracked through the same `send()`. Other commands pass through. `wrapped.unwrapped` returns the original client. Provider `aws.bedrock`, integration `bedrock`; `model` is the request `modelId` (Converse responses carry none) and `response_id` the AWS request ID (`$metadata.requestId`), for streams too. This is also the API Strands agents call.
+
+- `input_tokens` = `inputTokens + cacheReadInputTokens + cacheWriteInputTokens` (AWS reports `inputTokens` without cache tokens); cache reads are also `cached_input_tokens`. Streams report usage in the `metadata` event only.
+- `finish_reason` from `stopReason`: `end_turn`, `stop_sequence` → `stop`; `tool_use` → `tool_calls`; `max_tokens` → `length`; `guardrail_intervened`, `content_filtered` → `content_filter`; anything else as sent.
+- Tool calls: every `toolUse` block; in a stream, `contentBlockStart.start.toolUse` plus the `toolUse.input` deltas of the same `contentBlockIndex`, parsed as JSON at the end. Tool outcomes: each `toolResult` block a later request in the same interaction sends back, `status: 'error'` a failure; its value is the single `json` block, the single `text` block (parsed when it is JSON), or the content as sent.
+- Errors: the AWS SDK's `ThrottlingException` is `rate_limit`, `ValidationException` `invalid_request`, `AccessDeniedException` `auth_error`, and `$metadata.httpStatusCode` is used as the status. The SDK throws modelled stream exceptions from the stream iterator: that call fails with the mapped type and the tools seen so far count. A stream that ends without `messageStop` is an `api_error`. A call outside an interaction ends its answer with the error; inside `aiInteraction` the answer stays open (you may retry in it).
+- A stream left early (`break`) or aborted with the `abortSignal` option of `send()` is a cancelled call: tokens kept, no cost.
+- Not tracked: callback-style `send(command, callback)` and `send(command, options, callback)`.
+
+The Python SDK wraps boto3's `converse` / `converse_stream`; there the stream is cancelled by closing it or stopping iteration.
 
 ## Google Gen AI
 

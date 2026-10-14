@@ -22,7 +22,7 @@ Use both and they join on `interaction_id` and `trace_id`. This is not an observ
 npm install --save-exact @rudderstack/ai @rudderstack/rudder-sdk-node
 ```
 
-Then the framework you use (`openai`, `@anthropic-ai/sdk`, `@google/genai`, `ai`, `@langchain/core`, `@anthropic-ai/claude-agent-sdk`); all are optional peer dependencies, as are the OpenTelemetry packages [tracing](#tracing) needs. Node.js 24 or later; ESM and CommonJS builds with type declarations.
+Then the framework you use (`openai`, `@anthropic-ai/sdk`, `@google/genai`, `@aws-sdk/client-bedrock-runtime`, `ai`, `@langchain/core`, `@anthropic-ai/claude-agent-sdk`); all are optional peer dependencies, as are the OpenTelemetry packages [tracing](#tracing) needs. Node.js 24 or later; ESM and CommonJS builds with type declarations.
 
 ## Quick start
 
@@ -70,6 +70,7 @@ This sends `ai_user_prompt_created`, `ai_response_received` (models, tokens, lat
 | [OpenAI Agents SDK](#openai-agents-sdk)             | `@rudderstack/ai/openai-agents`    | Agent runs, model turns, tools and handoffs; streaming or not         |
 | [Google Gen AI](docs/integrations.md#google-gen-ai) | `@rudderstack/ai/google-genai`     | Gemini API and Vertex generateContent, chats, tools, and streaming    |
 | [Anthropic](#anthropic)                             | `@rudderstack/ai/anthropic`        | Messages (also Bedrock and Vertex clients), helpers, beta tool runner |
+| [Amazon Bedrock](#amazon-bedrock)                   | `@rudderstack/ai/bedrock`          | Converse and ConverseStream, including tools and cache usage          |
 | [Vercel AI SDK](#vercel-ai-sdk)                     | `@rudderstack/ai/vercel-ai-sdk`    | Every model call and tool-loop step of a wrapped model                |
 | [LangChain and LangGraph](#langchain-and-langgraph) | `@rudderstack/ai/langchain`        | Every chat model call and tool run in a chain, agent or graph         |
 | [Claude Agent SDK](#claude-agent-sdk)               | `@rudderstack/ai/claude-agent-sdk` | Each turn of `query()`, with the SDK's own cost                       |
@@ -122,7 +123,7 @@ One run is one interaction (`trackedRunStreamed` for streamed runs): every model
 ### Anthropic
 
 ```ts
-const anthropic = wrapAnthropic(new Anthropic()); // or AnthropicBedrock / AnthropicVertex with { provider }
+const anthropic = wrapAnthropic(new Anthropic()); // AnthropicBedrock: { provider: 'aws.bedrock' }; AnthropicVertex: { provider: 'gcp.vertex_ai' }
 
 await aiInteraction({ userId, conversationId }, async () => {
   const stream = anthropic.messages.stream({
@@ -133,6 +134,35 @@ await aiInteraction({ userId, conversationId }, async () => {
   for await (const event of stream) send(event);
 });
 ```
+
+A registered Claude price also prices the Bedrock and Vertex model IDs: see [Cloud model IDs and pricing](#cloud-model-ids-and-pricing).
+
+### Amazon Bedrock
+
+```ts
+import { BedrockRuntimeClient, ConverseStreamCommand } from '@aws-sdk/client-bedrock-runtime';
+import { wrapBedrock } from '@rudderstack/ai/bedrock';
+
+const bedrock = wrapBedrock(new BedrockRuntimeClient({ region: 'us-east-1' }));
+
+await aiInteraction({ userId, conversationId }, async () => {
+  const { stream } = await bedrock.send(
+    new ConverseStreamCommand({ modelId, messages, toolConfig }),
+    { abortSignal: controller.signal }, // optional: an abort is a cancelled call
+  );
+  for await (const event of stream ?? []) send(event);
+});
+```
+
+Tracks `send()` of `ConverseCommand` and `ConverseStreamCommand`, and `converse()` / `converseStream()` of the aggregated `BedrockRuntime` client. Other commands and callback-style `send(command, callback)` pass through untracked. Provider `aws.bedrock`, integration `bedrock`, `model` the request `modelId`, `response_id` the AWS request ID.
+
+- Usage: AWS `inputTokens` excludes cache reads and writes, so `input_tokens` = `inputTokens + cacheReadInputTokens + cacheWriteInputTokens`. For 30 + 10 read + 5 written input and 8 output tokens at 3 / 15 / 0.3 / 3.75 USD per million: `input_tokens` 45, cost `(30×3 + 10×0.3 + 5×3.75 + 8×15) / 1e6` = 0.00023175.
+- `finish_reason` from `stopReason`: `end_turn` and `stop_sequence` → `stop`, `tool_use` → `tool_calls`, `max_tokens` → `length`, `guardrail_intervened` and `content_filtered` → `content_filter`; other values as sent.
+- Tool calls from `toolUse` blocks (streamed ones by content block index); outcomes from the `toolResult` blocks (`status: 'error'` is a failure) a later request in the same interaction sends back.
+- Errors: `ThrottlingException` is `rate_limit`, `ValidationException` `invalid_request`, `AccessDeniedException` `auth_error`, otherwise the HTTP status from `$metadata`. A stream that throws mid-way, or ends without `messageStop`, is a failed call; inside your own `aiInteraction` the answer stays open, so you can retry in it.
+- A stream you stop early (`break`, or `abortSignal`) is a cancelled call: tokens kept, no cost.
+
+The Python SDK wraps boto3's `converse` / `converse_stream` instead of `send()`.
 
 ### Vercel AI SDK
 
@@ -210,6 +240,23 @@ await aiInteraction({ userId, conversationId }, async (interaction) => {
 ```
 
 `inputTokens` includes cached and cache-write tokens; see [`LlmCall`](docs/integrations.md#other-frameworks) for every field.
+
+### Cloud model IDs and pricing
+
+Register the base model once; cloud model IDs find it:
+
+- Amazon Bedrock (provider `aws.bedrock`, from `wrapBedrock` or `wrapAnthropic(client, { provider: 'aws.bedrock' })`): `anthropic.claude-sonnet-4-5-20250929-v1:0`, inference profiles `us.`, `us-gov.`, `eu.`, `apac.`, `jp.`, `au.` and `global.` in front of it, and other vendors (`amazon.nova-pro-v1:0` → `nova-pro`). The profile, then the vendor prefix, is dropped; a price registered for the full ID still wins.
+- Vertex AI: `claude-sonnet-4-5@20250929` → `claude-sonnet-4-5` (an `@revision` is a version suffix).
+- Azure OpenAI deployment names are your own, so map them explicitly. Calls keep the deployment name; only the price lookup uses the base model.
+
+```ts
+const openai = wrapOpenAI(new AzureOpenAI({ deployment: 'support-prod' }), {
+  provider: 'azure.ai.openai',
+});
+configure({ azureDeploymentModels: { 'support-prod': 'gpt-4o' } });
+```
+
+Never guessed: an Azure deployment without a mapping, a profile or vendor prefix on any provider but `aws.bedrock`, and another model of the family (`anthropic.claude-sonnet-4-5-mini-v1:0` is not `claude-sonnet-4-5`).
 
 ## Identity
 
@@ -395,17 +442,18 @@ Sample payloads, every property, error types and `context.wrapperLibrary`: [docs
 
 `configure()` changes only the keys you pass.
 
-| Option                | Default | Meaning                                                                                      |
-| --------------------- | ------- | -------------------------------------------------------------------------------------------- |
-| `analytics`           | none    | Default RudderStack client (anything with `track(message)`)                                  |
-| `prices`              | none    | Model prices in USD per million tokens; no prices ship with the package                      |
-| `captureContent`      | `false` | Send prompt, answer and feedback text (masked)                                               |
-| `redact`              | `true`  | Masking: `true`, `false`, or a `(text) => string` hook run after the built-ins               |
-| `identityFromCookies` | `true`  | Read identity from RudderStack JavaScript SDK cookies of a `request` / `cookies` input       |
-| `toolBreakdown`       | `false` | Add `tool_breakdown` to `ai_response_received`                                               |
-| `emitLlmCalls`        | `false` | Also send `ai_llm_response_received` per model call                                          |
-| `eventRules`          | none    | Declared tool events                                                                         |
-| `classifier`          | none    | Intent classification: `{ client, model, intents, ... }` or `{ classify, ... }`; `null`: off |
+| Option                  | Default | Meaning                                                                                      |
+| ----------------------- | ------- | -------------------------------------------------------------------------------------------- |
+| `analytics`             | none    | Default RudderStack client (anything with `track(message)`)                                  |
+| `prices`                | none    | Model prices in USD per million tokens; no prices ship with the package                      |
+| `azureDeploymentModels` | none    | Azure OpenAI deployment name → base model, for [pricing](#cloud-model-ids-and-pricing) only  |
+| `captureContent`        | `false` | Send prompt, answer and feedback text (masked)                                               |
+| `redact`                | `true`  | Masking: `true`, `false`, or a `(text) => string` hook run after the built-ins               |
+| `identityFromCookies`   | `true`  | Read identity from RudderStack JavaScript SDK cookies of a `request` / `cookies` input       |
+| `toolBreakdown`         | `false` | Add `tool_breakdown` to `ai_response_received`                                               |
+| `emitLlmCalls`          | `false` | Also send `ai_llm_response_received` per model call                                          |
+| `eventRules`            | none    | Declared tool events                                                                         |
+| `classifier`            | none    | Intent classification: `{ client, model, intents, ... }` or `{ classify, ... }`; `null`: off |
 
 Per-interaction overrides, client precedence, cost rules, warehouse column types and the API reference: [docs/configuration.md](docs/configuration.md).
 
@@ -429,6 +477,7 @@ Set `RUDDERSTACK_AI_DEBUG=1` to log everything tracking drops or ignores; tracki
 | Node.js                                             | `>=24`                            | 24, 26                   |
 | `openai`                                            | `>=7.0.0 <8.0.0`                  | 7.0.0 and latest 7.x     |
 | `@anthropic-ai/sdk`                                 | `>=0.100.0 <1.0.0`                | 0.100.0 and latest       |
+| `@aws-sdk/client-bedrock-runtime`                   | `>=3.779.0 <4.0.0`                | 3.779.0 and latest 3.x   |
 | `@google/genai`                                     | `>=2.0.0 <3.0.0`                  | 2.0.0 and latest 2.x     |
 | `ai` (Vercel AI SDK)                                | `>=7.0.0 <8.0.0`                  | 7.0.0 and latest 7.x     |
 | `@langchain/core`                                   | `>=1.2.14 <2.0.0`                 | 1.2.14 and latest 1.x    |

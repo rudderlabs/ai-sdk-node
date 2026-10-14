@@ -83,31 +83,56 @@ const GOOGLE = new Set(['google', 'google.vertex']);
 const VERSION_SUFFIX =
   /^(?:-[0-9]{4}-[0-9]{2}-[0-9]{2}|-[0-9]{8}|-[0-9]{3,4}|-v[0-9]+(?:\.[0-9]+)*|-latest)*(?:[:@][0-9a-z._-]+)?$/;
 
+// Bedrock cross-region inference profile prefixes (`us.anthropic.claude-...`).
+const BEDROCK_PROFILES = ['us.', 'us-gov.', 'eu.', 'apac.', 'jp.', 'au.', 'global.'];
+
 /**
  * Finds the registered price for a call: a registered name matches the model exactly or
  * followed by a version suffix; the longest such name wins, and on equal names a price for
  * the call's provider beats one for its alias, which beats a generic one, whatever the
  * registration order. A provider-specific price only matches that provider and its alias:
  * `google` and `google.vertex` (the Gemini API and Vertex AI) share prices.
+ *
+ * Cloud model IDs: for `aws.bedrock` the model also matches without its inference-profile
+ * prefix and then without its vendor prefix (`us.anthropic.claude-sonnet-4-5-20250929-v1:0` as
+ * `claude-sonnet-4-5`; the literal ID wins a tie); for `azure.ai.openai` a deployment name
+ * mapped with `configure({ azureDeploymentModels })` is priced as its base model.
  */
 export function lookupPrice(
   provider: string | null | undefined,
   model: string | null | undefined,
 ): Price | undefined {
   if (!model) return undefined;
-  const m = model.toLowerCase();
   const p = (provider ?? '').toLowerCase();
-  let best: { len: number; rank: number; price: Price } | undefined;
+  let m = model.toLowerCase();
+  if (p === 'azure.ai.openai') m = state.config.azureDeploymentModels.get(m) ?? m;
+  const candidates = [m];
+  if (p === 'aws.bedrock') {
+    const profile = BEDROCK_PROFILES.find((prefix) => m.startsWith(prefix));
+    if (profile) {
+      m = m.slice(profile.length);
+      candidates.push(m);
+    }
+    const dot = m.indexOf('.');
+    if (dot >= 0) candidates.push(m.slice(dot + 1));
+  }
+  let best: { len: number; rank: number; index: number; price: Price } | undefined;
   for (const [key, price] of state.prices) {
     const sep = key.indexOf('|');
     const kp = key.slice(0, sep);
     const km = key.slice(sep + 1);
     const rank = kp === p ? 2 : kp && GOOGLE.has(kp) && GOOGLE.has(p) ? 1 : kp ? -1 : 0;
-    if (rank < 0 || !m.startsWith(km)) continue;
-    if (m.length > km.length && !VERSION_SUFFIX.test(m.slice(km.length))) continue;
-    if (!best || km.length > best.len || (km.length === best.len && rank > best.rank)) {
-      best = { len: km.length, rank, price };
-    }
+    if (rank < 0) continue;
+    candidates.forEach((c, index) => {
+      if (!c.startsWith(km)) return;
+      if (c.length > km.length && !VERSION_SUFFIX.test(c.slice(km.length))) return;
+      if (
+        !best ||
+        km.length > best.len ||
+        (km.length === best.len && (rank !== best.rank ? rank > best.rank : index < best.index))
+      )
+        best = { len: km.length, rank, index, price };
+    });
   }
   return best?.price;
 }

@@ -17,6 +17,7 @@ export const INTEGRATIONS = new Set([
   'openai',
   'openai-agents',
   'anthropic',
+  'bedrock',
   'google-genai',
   'vercel-ai-sdk',
   'langchain',

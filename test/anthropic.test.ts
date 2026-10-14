@@ -412,6 +412,30 @@ describe('parity rules', () => {
 });
 
 describe('setup', () => {
+  it.each([
+    ['aws.bedrock', 'global.anthropic.claude-sonnet-4-5-20250929-v1:0'],
+    ['gcp.vertex_ai', 'claude-sonnet-4-5@20250929'],
+  ])('prices Anthropic cloud clients with provider %s', async (provider, model) => {
+    const analytics = setup({ prices: PRICES });
+    llm.script('anthropic.messages', {
+      json: {
+        id: `msg_${provider}`,
+        type: 'message',
+        role: 'assistant',
+        model,
+        content: [{ type: 'text', text: 'done' }],
+        stop_reason: 'end_turn',
+        usage: { input_tokens: 100, output_tokens: 10 },
+      },
+    });
+    await client({ provider }).messages.create({ model, max_tokens: 10, messages: ask('hi') });
+    expect(analytics.response()).toMatchObject({
+      primary_provider: provider,
+      primary_model: model,
+    });
+    expect(analytics.response().total_cost_usd).toBeGreaterThan(0);
+  });
+
   it('uses the adapter client and provider label', async () => {
     setup({ global: false });
     const analytics = checkedClient();
