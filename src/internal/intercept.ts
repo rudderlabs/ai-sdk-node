@@ -190,6 +190,8 @@ export interface InterceptorSpec {
   analytics: AnalyticsClient | undefined;
   /** Sees the request, before it is sent (e.g. tool results of earlier calls). */
   onRequest?: (interaction: Interaction, params: Record<string, unknown>) => void;
+  /** A request passed through untracked (e.g. a background response that is only queued). */
+  untracked?: (params: Record<string, unknown>) => boolean;
   /** Record a non-streaming response. */
   /** Returns `false` when the response is not a finished call (nothing was recorded). */
   onResponse(
@@ -197,6 +199,7 @@ export interface InterceptorSpec {
     response: unknown,
     requestedModel: string | undefined,
     startedAt: number,
+    params: Record<string, unknown>,
   ): boolean | void;
   /** Observe a streaming response. `state` comes from `prepareStream`. */
   makeObserver(
@@ -204,13 +207,28 @@ export interface InterceptorSpec {
     ephemeral: boolean,
     requestedModel: string | undefined,
     state: unknown,
+    params: Record<string, unknown>,
   ): StreamObserver;
   /** Adjust streaming params (must not mutate the input). */
-  prepareStream?: (params: Record<string, unknown>) => {
-    params: Record<string, unknown>;
-    state: unknown;
-  };
+  prepareStream?: (params: Record<string, unknown>) => PreparedStream;
 }
+
+/** Streaming params after `prepareStream`. */
+export interface PreparedStream {
+  params: Record<string, unknown>;
+  state: unknown;
+  /**
+   * Set when params were added that a host may reject: a request rejected with HTTP 400 or 422
+   * is sent once more with these params (the caller's own), and `accepted()` runs when that works.
+   */
+  fallback?: { params: Record<string, unknown>; state: unknown; accepted: () => void } | undefined;
+}
+
+/** The host refused the request as invalid (the SDKs' errors carry the HTTP status). */
+const rejected = (err: unknown): boolean => {
+  const status = (err as { status?: unknown } | null)?.status;
+  return status === 400 || status === 422;
+};
 
 /**
  * Builds an interceptor for a provider `create(params, options)` method, streaming
@@ -223,13 +241,17 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
   return (original) =>
     function intercepted(...args: unknown[]): unknown {
       let params = args[0] as Record<string, unknown> | undefined;
+      const untracked = spec.untracked;
+      const request = params;
+      if (untracked && request && safe(() => untracked(request))) return original(...args);
       const isStream = params?.stream === true;
       let streamState: unknown;
+      let fallback: PreparedStream['fallback'];
       const prepareStream = spec.prepareStream;
       if (isStream && params && prepareStream) {
         const input = params;
         const prepared = safe(() => prepareStream(input));
-        if (prepared) ({ params, state: streamState } = prepared);
+        if (prepared) ({ params, state: streamState, fallback } = prepared);
       }
       const startedAt = Date.now();
       // The SDK's own calls (the classifier) are never tracked.
@@ -268,14 +290,14 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         if (!interaction) return result;
         if (isStream && result && typeof result === 'object') {
           const observer = safe(() =>
-            spec.makeObserver(interaction, ephemeral, model, streamState),
+            spec.makeObserver(interaction, ephemeral, model, streamState, params ?? {}),
           );
           if (observer instanceof BaseStreamObserver) observer.startedAt = startedAt;
           if (observer) return wrapStream(result, observer, interaction, closeStream);
         }
         closeStream?.();
         safe(() => {
-          const recorded = spec.onResponse(interaction, result, model, startedAt);
+          const recorded = spec.onResponse(interaction, result, model, startedAt, params ?? {});
           if (ephemeral && recorded !== false) interaction.end();
         });
         return result;
@@ -288,6 +310,11 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         onError(err);
         throw err;
       }
+      if (fallback && isApiPromise(pending))
+        return withFallback(pending, fallback, onSuccess, onError, (retry) => {
+          streamState = retry.state;
+          return original(retry.params, ...args.slice(1));
+        });
       if (isApiPromise(pending)) {
         // HTTP failures surface on responsePromise; the caller still gets the original rejection.
         pending.responsePromise.then(undefined, onError);
@@ -299,6 +326,68 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         throw err;
       });
     };
+}
+
+type ApiPromiseFull = ApiPromiseLike &
+  PromiseLike<unknown> & {
+    withResponse(): Promise<unknown>;
+    asResponse(): Promise<unknown>;
+    finally(onFinally?: () => void): Promise<unknown>;
+  };
+
+/**
+ * A request sent with params a host may reject: when the host answers HTTP 400 or 422, it is sent
+ * once more as the caller wrote it, and only the outcome of the request that answered is recorded.
+ * The caller gets the first request's APIPromise, with `then`, `withResponse()` and `asResponse()`
+ * settled by whichever request answered.
+ */
+function withFallback(
+  first: ApiPromiseLike,
+  fallback: NonNullable<PreparedStream['fallback']>,
+  onSuccess: (data: unknown) => unknown,
+  onError: (err: unknown) => void,
+  resend: (retry: NonNullable<PreparedStream['fallback']>) => unknown,
+): unknown {
+  // Boxed: an APIPromise is thenable, and resolving with it would parse it here.
+  const answered = first.responsePromise.then(
+    () => ({ promise: first }),
+    (err: unknown) => {
+      if (!rejected(err)) throw err;
+      const again = resend(fallback);
+      if (!isApiPromise(again)) throw err;
+      return again.responsePromise.then(() => {
+        safe(fallback.accepted);
+        return { promise: again };
+      });
+    },
+  );
+  answered.then(undefined, onError);
+  const chosen = answered.then(({ promise }) => ({
+    promise: promise._thenUnwrap((data) => onSuccess(data)) as ApiPromiseFull,
+  }));
+  chosen.then(undefined, () => undefined); // the caller sees the rejection when it awaits
+  const settled = () => chosen.then(({ promise }) => promise as PromiseLike<unknown>);
+  return new Proxy(first._thenUnwrap((data) => data) as ApiPromiseFull, {
+    get(obj, prop) {
+      switch (prop) {
+        case 'then':
+          return (ok?: (v: unknown) => unknown, ko?: (e: unknown) => unknown) =>
+            settled().then(ok, ko);
+        case 'catch':
+          return (ko?: (e: unknown) => unknown) => settled().then(undefined, ko);
+        case 'finally':
+          return (done?: () => void) => Promise.resolve(settled()).finally(done);
+        case 'withResponse':
+          return () => chosen.then(({ promise }) => promise.withResponse());
+        case 'asResponse':
+          return () => chosen.then(({ promise }) => promise.asResponse());
+        default: {
+          const value: unknown = Reflect.get(obj, prop, obj);
+          return typeof value === 'function' ? (value as AnyFn).bind(obj) : value;
+        }
+      }
+    },
+  });
 }
 
 /** Common stream bookkeeping: tokens seen so far, and recording when the stream ends. */
@@ -324,6 +413,8 @@ export class BaseStreamObserver implements StreamObserver {
   startedAt: number | undefined;
   /** Answer text streamed so far, kept only for the classifier. */
   text = '';
+  /** Set when a completed call still failed the answer (a refusal, a filter, cut-off structured output). */
+  failure: string | undefined;
 
   constructor(
     readonly provider: string,
@@ -416,7 +507,10 @@ export class BaseStreamObserver implements StreamObserver {
       startedAt: this.startedAt,
       outputText: this.text || undefined,
     });
-    if (recorded) this.#recordTools();
+    if (recorded) {
+      this.#recordTools();
+      if (!cancelled && this.failure) this.interaction.hintOutcome('error', this.failure);
+    }
     if (this.ephemeral) this.interaction.end();
   }
 }

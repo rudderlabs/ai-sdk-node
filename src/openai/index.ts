@@ -26,19 +26,11 @@ export interface WrapOpenAIOptions {
   provider?: string | undefined;
   /**
    * Ask streamed chat completions for usage (`stream_options.include_usage`), so tokens and cost
-   * are known. Default: only for `api.openai.com`, because some OpenAI-compatible endpoints reject
-   * the parameter; set `true` for endpoints that support it, `false` to never add it.
+   * are known. Default: asked on every host; a host that rejects the request (HTTP 400 or 422) gets
+   * it once more without the parameter, and this client stops adding it. `true` always adds it
+   * (no fallback), `false` never does.
    */
   streamUsage?: boolean | undefined;
-}
-
-/** Whether the client talks to the OpenAI API itself (which always accepts `stream_options`). */
-function officialHost(client: object): boolean {
-  try {
-    return new URL(String((client as { baseURL?: unknown }).baseURL)).hostname === 'api.openai.com';
-  } catch {
-    return false;
-  }
 }
 
 interface ChatUsage {
@@ -54,7 +46,11 @@ interface ChatToolCall {
 interface ChatChoice {
   index?: number;
   finish_reason?: string | null;
-  message?: { content?: string | null; tool_calls?: ChatToolCall[] | null };
+  message?: {
+    content?: string | null;
+    refusal?: string | null;
+    tool_calls?: ChatToolCall[] | null;
+  };
   delta?: {
     content?: string | null;
     refusal?: string | null;
@@ -81,6 +77,7 @@ interface ResponsesItem {
   input?: string;
   content?: Array<{ type?: string; text?: string }>;
 }
+type ResponseFormat = { type?: unknown } | null | undefined;
 interface ResponsesResponse {
   id?: string;
   output_text?: string;
@@ -90,6 +87,7 @@ interface ResponsesResponse {
   output?: ResponsesItem[];
   incomplete_details?: { reason?: string } | null;
   error?: { code?: string } | null;
+  text?: { format?: ResponseFormat } | null;
 }
 
 const INTEGRATION = 'openai' as const;
@@ -105,6 +103,22 @@ const chatToolArgs = (tc: ChatToolCall): unknown =>
   parseToolValue(tc.function?.arguments ?? tc.custom?.input);
 const itemToolArgs = (item: ResponsesItem): unknown =>
   parseToolValue(nonEmpty(item.arguments) ?? nonEmpty(item.input));
+
+/** JSON mode or a JSON schema: output the app parses, so a cut-off answer is unusable. */
+const isStructured = (format: ResponseFormat): boolean =>
+  format?.type === 'json_schema' || format?.type === 'json_object';
+
+/**
+ * A call that completed (and is billed) but failed the answer: a refusal, a content filter, or
+ * structured output cut off at the token limit. Plain text cut off at the limit is still an answer.
+ */
+function failureOf(finishReason: string | undefined, structured: boolean): string | undefined {
+  if (finishReason === 'refusal' || finishReason === 'content_filter') return finishReason;
+  return finishReason === 'length' && structured ? finishReason : undefined;
+}
+
+// Responses API incomplete reasons in Chat Completions' finish_reason terms.
+const INCOMPLETE: Record<string, string> = { max_output_tokens: 'length' };
 
 /** Outputs of earlier tool calls the next request sends back (no error flag: outcome unknown). */
 function recordChatToolResults(interaction: Interaction, params: Record<string, unknown>): void {
@@ -137,19 +151,32 @@ function recordResponsesToolResults(
 function chatInterceptor(
   provider: string,
   analytics: AnalyticsClient | undefined,
-  streamUsage: boolean,
+  streamUsage: boolean | undefined,
 ) {
+  // Set once the host rejected stream_options: this client stops adding it.
+  let usageRejected = false;
+
   class ChatObserver extends BaseStreamObserver {
     readonly #injected: boolean;
+    readonly #structured: boolean;
+    #refused = false;
 
     constructor(
       interaction: Interaction,
       ephemeral: boolean,
       model: string | undefined,
       injected: boolean,
+      structured: boolean,
     ) {
       super(provider, INTEGRATION, interaction, ephemeral, model);
       this.#injected = injected;
+      this.#structured = structured;
+    }
+
+    override finish(end: StreamEnd, err?: unknown): void {
+      if (this.#refused) this.finishReason = 'refusal';
+      this.failure = failureOf(this.finishReason, this.#structured);
+      super.finish(end, err);
     }
 
     override onChunk(raw: unknown): boolean {
@@ -166,7 +193,10 @@ function chatInterceptor(
         if (choice.delta?.content || choice.delta?.refusal || choice.delta?.tool_calls?.length) {
           this.interaction.firstTokenAt();
         }
-        if ((choice.index ?? 0) === 0) this.noteText(choice.delta?.content);
+        if ((choice.index ?? 0) === 0) {
+          this.noteText(choice.delta?.content);
+          if (choice.delta?.refusal) this.#refused = true;
+        }
         // Tool indices are per choice: key by choice and tool index so n > 1 is not undercounted.
         for (const tc of choice.delta?.tool_calls ?? []) {
           const key = `${String(choice.index ?? 0)}:${String(tc.index)}`;
@@ -187,10 +217,14 @@ function chatInterceptor(
     integration: INTEGRATION,
     analytics,
     onRequest: recordChatToolResults,
-    onResponse(interaction, raw, requestedModel, startedAt) {
+    onResponse(interaction, raw, requestedModel, startedAt, params) {
       const response = raw as ChatResponse;
       const usage = response.usage;
       const choice = response.choices?.[0];
+      // A refusal (structured outputs) finishes with stop on the wire; name it as Anthropic does.
+      const finishReason = choice?.message?.refusal
+        ? 'refusal'
+        : (choice?.finish_reason ?? undefined);
       const recorded = interaction.recordCall({
         integration: INTEGRATION,
         provider,
@@ -199,7 +233,7 @@ function chatInterceptor(
         outputTokens: usage?.completion_tokens ?? 0,
         cachedInputTokens: usage?.prompt_tokens_details?.cached_tokens ?? 0,
         responseId: response.id,
-        finishReason: choice?.finish_reason ?? undefined,
+        finishReason,
         usageKnown: usage != null,
         startedAt,
         outputText: choice?.message?.content ?? undefined,
@@ -214,21 +248,41 @@ function chatInterceptor(
       );
       // a repeated response (same ID) must not add its tool calls again
       if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
+      const failure = failureOf(
+        finishReason,
+        isStructured(params.response_format as ResponseFormat),
+      );
+      if (recorded && failure) interaction.hintOutcome('error', failure);
     },
     // Ask for usage in the final chunk, without mutating the caller's params.
     prepareStream(params) {
       const options = params.stream_options as { include_usage?: boolean } | null | undefined;
-      if (options?.include_usage || !streamUsage) return { params, state: false };
+      if (options?.include_usage || streamUsage === false || usageRejected)
+        return { params, state: false };
       return {
-        params: {
-          ...params,
-          stream_options: { ...(options ?? {}), include_usage: true },
-        },
+        params: { ...params, stream_options: { ...(options ?? {}), include_usage: true } },
         state: true,
+        // Some OpenAI-compatible hosts reject stream_options: never break the caller's request.
+        fallback:
+          streamUsage === true
+            ? undefined
+            : {
+                params,
+                state: false,
+                accepted: () => {
+                  usageRejected = true;
+                },
+              },
       };
     },
-    makeObserver: (interaction, ephemeral, model, injected) =>
-      new ChatObserver(interaction, ephemeral, model, injected === true),
+    makeObserver: (interaction, ephemeral, model, injected, params) =>
+      new ChatObserver(
+        interaction,
+        ephemeral,
+        model,
+        injected === true,
+        isStructured(params.response_format as ResponseFormat),
+      ),
   });
 }
 
@@ -255,9 +309,26 @@ function recordResponse(
   if (response.status === 'queued' || response.status === 'in_progress') return false;
   const usage = response.usage;
   const failed = response.status === 'failed';
-  const tools = (response.output ?? [])
+  const output = response.output ?? [];
+  const tools = output
     .filter((o) => isToolCall(o.type))
     .map((o) => ({ id: o.call_id ?? o.id, name: itemToolName(o), args: itemToolArgs(o) }));
+  const messages = output.filter((o) => o.type === 'message');
+  const errorType = failed
+    ? errorTypeForError({ code: response.error?.code })
+    : response.status === 'cancelled'
+      ? 'cancelled'
+      : undefined;
+  let finishReason: string | undefined;
+  if (response.status === 'completed') {
+    if (messages.some((m) => m.content?.some((c) => c.type === 'refusal')))
+      finishReason = 'refusal';
+    // Only tool calls: the model handed over to the app, as Chat Completions' tool_calls says.
+    else finishReason = tools.length && !messages.length ? 'tool_calls' : 'stop';
+  } else {
+    const reason = response.incomplete_details?.reason;
+    finishReason = (reason && INCOMPLETE[reason]) ?? reason ?? response.status;
+  }
   const recorded = interaction.recordCall({
     integration: INTEGRATION,
     provider,
@@ -266,22 +337,19 @@ function recordResponse(
     outputTokens: usage?.output_tokens ?? 0,
     cachedInputTokens: usage?.input_tokens_details?.cached_tokens ?? 0,
     responseId: response.id,
-    finishReason:
-      response.status === 'completed'
-        ? 'stop'
-        : (response.incomplete_details?.reason ?? response.status),
+    finishReason,
     // A failed response arrives as a normal object, not an exception: keep its usage, record the error.
-    errorType: failed
-      ? errorTypeForError({ code: response.error?.code })
-      : response.status === 'cancelled'
-        ? 'cancelled'
-        : undefined,
+    errorType,
     usageKnown: usageKnown && usage != null,
     startedAt,
     outputText: response.output_text ?? responsesText(response),
   });
   // a repeated response (same ID) must not add its tool calls again
   if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
+  const failure = errorType
+    ? undefined
+    : failureOf(finishReason, isStructured(response.text?.format));
+  if (recorded && failure) interaction.hintOutcome('error', failure);
   return true;
 }
 
@@ -341,6 +409,9 @@ function responsesInterceptor(provider: string, analytics: AnalyticsClient | und
     integration: INTEGRATION,
     analytics,
     onRequest: recordResponsesToolResults,
+    // A non-streamed background response is only queued: its outcome comes from polling, which is
+    // not tracked, so the call passes through rather than leave an answer that never ends.
+    untracked: (params) => params.background === true && params.stream !== true,
     onResponse: (interaction, raw, requestedModel, startedAt) =>
       recordResponse(provider, interaction, raw as ResponsesResponse, requestedModel, startedAt),
     makeObserver: (interaction, ephemeral, model) =>
@@ -375,11 +446,7 @@ export function wrapOpenAI<T extends object>(
   return wrapClient(
     client,
     {
-      'chat.completions.create': chatInterceptor(
-        provider,
-        options.analytics,
-        options.streamUsage ?? officialHost(client),
-      ),
+      'chat.completions.create': chatInterceptor(provider, options.analytics, options.streamUsage),
       'responses.create': responses,
       'beta.responses.create': responses,
     },

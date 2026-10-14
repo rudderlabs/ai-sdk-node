@@ -10,8 +10,14 @@ import {
   type ScriptedReply,
   type ScriptRoute,
 } from '@internal/testkit';
+import type { CallbackManagerForRetrieverRun } from '@langchain/core/callbacks/manager';
+import type { DocumentInterface } from '@langchain/core/documents';
+import type { BaseChatModel } from '@langchain/core/language_models/chat_models';
+import { BaseRetriever } from '@langchain/core/retrievers';
 import { tool } from '@langchain/core/tools';
+import { ChatAnthropic } from '@langchain/anthropic';
 import { ChatOpenAI } from '@langchain/openai';
+import { RetryError } from 'ai';
 import OpenAI from 'openai';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -192,12 +198,17 @@ async function call(step: Json, run: RunState): Promise<void> {
       if (firstOnly) break;
     }
   };
-  const openai = wrapOpenAI(
+  let openai = wrapOpenAI(
     new OpenAI({ apiKey: 'sk-test', baseURL: llm.openaiBaseUrl, maxRetries: 0 }),
   );
-  const anthropic = wrapAnthropic(
+  let anthropic = wrapAnthropic(
     new Anthropic({ apiKey: 'sk-ant-test', baseURL: llm.anthropicBaseUrl, maxRetries: 0 }),
   );
+  // A library wrapping a client the app already wrapped.
+  if (step.wrap_twice) {
+    openai = wrapOpenAI(openai);
+    anthropic = wrapAnthropic(anthropic);
+  }
   switch (step.api) {
     case 'openai.chat': {
       const result: unknown = await openai.chat.completions.create(params as never, options);
@@ -223,6 +234,48 @@ async function call(step: Json, run: RunState): Promise<void> {
     default:
       throw new Error(`unknown api ${String(step.api)}`);
   }
+}
+
+/** The fixture's LangChain model on the mock: ChatOpenAI (maybe reporting another LangSmith provider) or ChatAnthropic. */
+function langchainModel(step: Json): BaseChatModel {
+  if (step.provider === 'anthropic')
+    return new ChatAnthropic({
+      model: step.model as string,
+      apiKey: 'sk-ant-test',
+      maxRetries: 0,
+      anthropicApiUrl: llm.anthropicBaseUrl,
+    });
+  const lsProvider = step.ls_provider as string | undefined;
+  // A model that reports another LangSmith provider, as AzureChatOpenAI or ChatBedrock do.
+  class FixtureChat extends ChatOpenAI {
+    override getLsParams(options: this['ParsedCallOptions']) {
+      const params = super.getLsParams(options);
+      return lsProvider ? { ...params, ls_provider: lsProvider } : params;
+    }
+  }
+  return new FixtureChat({
+    model: step.model as string,
+    apiKey: 'sk-test',
+    maxRetries: 0,
+    configuration: { baseURL: llm.openaiBaseUrl },
+  });
+}
+
+/** One handler (options from `handler`) plus the step's run metadata and tags. */
+function langchainConfig(step: Json) {
+  const handler = step.handler as
+    { emit_prompt?: boolean; trigger?: Trigger; agent_name?: string } | undefined;
+  return {
+    callbacks: [
+      new RudderStackCallbackHandler({
+        emitPrompt: handler?.emit_prompt,
+        trigger: handler?.trigger,
+        agentName: handler?.agent_name,
+      }),
+    ],
+    ...(step.metadata ? { metadata: step.metadata as Json } : {}),
+    ...(step.tags ? { tags: step.tags as string[] } : {}),
+  };
 }
 
 async function runSteps(steps: Json[], state: RunState): Promise<void> {
@@ -273,8 +326,17 @@ async function runStep(step: Json, state: RunState): Promise<void> {
       await aiContext(camelKeys(step.values as Json), () => runSteps(step.steps as Json[], state));
       if (!state.current) await flush();
       return;
-    case 'raise':
-      throw new Error(String(step.message));
+    case 'raise': {
+      const retry = step.retry_error as { status: number } | undefined;
+      if (!retry) throw new Error(String(step.message));
+      // A retry wrapper that gave up: the provider's error is only its last attempt.
+      const attempt = Object.assign(new Error('provider error'), { status: retry.status });
+      throw new RetryError({
+        message: String(step.message),
+        reason: 'maxRetriesExceeded',
+        errors: [attempt],
+      });
+    }
     case 'set_intent':
       state.current!.setIntent(step.value as string);
       return;
@@ -343,38 +405,40 @@ async function runStep(step: Json, state: RunState): Promise<void> {
       return;
     }
     case 'langchain_invoke':
-    case 'langchain_stream': {
-      const handler = step.handler as
-        { emit_prompt?: boolean; trigger?: Trigger; agent_name?: string } | undefined;
-      const lsProvider = step.ls_provider as string | undefined;
-      // A model that reports another LangSmith provider, as AzureChatOpenAI or ChatBedrock do.
-      class FixtureChat extends ChatOpenAI {
-        override getLsParams(options: this['ParsedCallOptions']) {
-          const params = super.getLsParams(options);
-          return lsProvider ? { ...params, ls_provider: lsProvider } : params;
+    case 'langchain_stream':
+    case 'langchain_retrieve': {
+      const model = langchainModel(step);
+      const config = langchainConfig(step);
+      if (step.op === 'langchain_invoke') await model.invoke(step.input as string, config);
+      else if (step.op === 'langchain_retrieve') {
+        const calls = typeof step.model_calls === 'number' ? step.model_calls : 1;
+        // A retriever that asks the model, as multi-query and self-query retrievers do.
+        class FixtureRetriever extends BaseRetriever {
+          lc_namespace = ['rudderstack', 'conformance'];
+          override async _getRelevantDocuments(
+            query: string,
+            runManager?: CallbackManagerForRetrieverRun,
+          ): Promise<DocumentInterface[]> {
+            for (let i = 0; i < calls; i++)
+              await model.invoke(query, runManager ? { callbacks: runManager.getChild() } : {});
+            return [];
+          }
+        }
+        await new FixtureRetriever().invoke(step.input as string, config);
+      } else {
+        const controller = new AbortController();
+        if (typeof step.abort_after_ms === 'number')
+          setTimeout(() => controller.abort(), step.abort_after_ms);
+        try {
+          for await (const _ of await model.stream(step.input as string, {
+            ...config,
+            signal: controller.signal,
+          }))
+            if (step.consume === 'first_chunk') break;
+        } catch (err) {
+          if (!controller.signal.aborted) throw err; // an abort ends the run: swallowed
         }
       }
-      const model = new FixtureChat({
-        model: step.model as string,
-        apiKey: 'sk-test',
-        maxRetries: 0,
-        configuration: { baseURL: llm.openaiBaseUrl },
-      });
-      const config = {
-        callbacks: [
-          new RudderStackCallbackHandler({
-            emitPrompt: handler?.emit_prompt,
-            trigger: handler?.trigger,
-            agentName: handler?.agent_name,
-          }),
-        ],
-        ...(step.metadata ? { metadata: step.metadata as Json } : {}),
-        ...(step.tags ? { tags: step.tags as string[] } : {}),
-      };
-      if (step.op === 'langchain_invoke') await model.invoke(step.input as string, config);
-      else
-        for await (const _ of await model.stream(step.input as string, config))
-          if (step.consume === 'first_chunk') break;
       return;
     }
     case 'claude_messages': {

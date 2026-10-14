@@ -781,6 +781,8 @@ describe('errors', () => {
     [{ name: 'APIConnectionError' }, 'connection_error', 'error'],
     [{ status: 429, code: 'insufficient_quota' }, 'rate_limit', 'error'],
     [{ name: 'AI_RetryError', lastError: { statusCode: 429 } }, 'rate_limit', 'error'],
+    [{ name: 'LengthFinishReasonError' }, 'length', 'error'],
+    [{ name: 'ContentFilterFinishReasonError' }, 'content_filter', 'error'],
     [{ status: 408 }, 'timeout', 'timeout'],
     [{ statusCode: 504 }, 'timeout', 'timeout'],
     [{ status: 500 }, 'api_error', 'error'],

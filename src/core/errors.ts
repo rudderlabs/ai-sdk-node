@@ -71,6 +71,9 @@ function errorType(err: unknown, depth: number): string {
     return 'invalid_request';
   }
   if (name.includes('connection')) return 'connection_error';
+  // The OpenAI SDK's parse helpers throw these on a completed (billed) call: name the finish reason.
+  if (name.includes('lengthfinishreason')) return 'length';
+  if (name.includes('contentfilterfinishreason')) return 'content_filter';
   // Retry wrappers (the Vercel AI SDK's RetryError) carry the provider error that ended them, and
   // framework errors (LangChain's ContextOverflowError) the provider error that caused them.
   // Bounded: a cycle of causes must not recurse forever.

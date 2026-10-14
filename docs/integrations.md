@@ -61,11 +61,12 @@ Tracks `chat.completions.create`, `responses.create` and `beta.responses.create`
 | ------------- | ------------------------- | ---------------------------------------------------------------------------------------------------------------- |
 | `analytics`   | none                      | Client for calls when no interaction or context names one                                                        |
 | `provider`    | `openai`                  | Provider label for compatible endpoints (`openrouter`, `azure.ai.openai`, `vllm`, ...)                           |
-| `streamUsage` | only for `api.openai.com` | Add `stream_options.include_usage` to streamed Chat Completions (the extra usage chunk is hidden from your code) |
+| `streamUsage` | every host, with fallback | Add `stream_options.include_usage` to streamed Chat Completions (the extra usage chunk is hidden from your code) |
 
-- Some compatible endpoints reject `stream_options`, so it is sent elsewhere only with `streamUsage: true`. Without usage, a streamed call has no tokens and no cost.
+- By default `stream_options` is sent to every host. A compatible endpoint that rejects it (HTTP 400 or 422) gets the request once more as you wrote it, and that client stops adding it, so a working call never breaks. `streamUsage: true` always adds it (no resend); `false` never does. Without usage, a streamed call has no tokens and no cost.
+- `finish_reason` uses Chat Completions' terms on both APIs: a Responses output with only tool calls is `tool_calls`, `incomplete` at `max_output_tokens` is `length`, and a refusal is `refusal`. A refusal or a content filter fails the answer (`response_status: error`, `error_type` `refusal` / `content_filter`), and so does structured output (`response_format` / `text.format` with a JSON schema or JSON mode) cut off at `length`; the call keeps its tokens and cost, since it is billed. Plain text cut off at the limit is a success. A `parse()` helper that throws `LengthFinishReasonError` / `ContentFilterFinishReasonError` gives the same `error_type`.
 - In a chat app the Responses API's `previous_response_id` keeps history on OpenAI's side; nothing changes for tracking.
-- Not tracked: non-streamed `background: true` responses (polling is not intercepted), `Stream.tee()`, and a call consumed only through `.asResponse()`. OpenAI tool results carry no error flag, so `tool_breakdown` has no `error_count` for OpenAI.
+- Not tracked: non-streamed `background: true` responses (only queued; they pass through, and polling is not intercepted), `Stream.tee()`, and a call consumed only through `.asResponse()`. OpenAI tool results carry no error flag, so `tool_breakdown` has no `error_count` for OpenAI.
 
 ## Anthropic
 
@@ -149,7 +150,8 @@ await graph.invoke(input, {
 
 Metadata keys: `user_id`, `anonymous_id`, `conversation_id` (else LangGraph's `thread_id`), `interaction_id`, `feature`, `intent`, `trace_id`. `agent_name` comes from `agent_name` or `lc_agent_name` metadata, an `agent:<name>` tag, or the handler's `agentName`. These interactions are not classified, wrapped clients inside the run do not join them, and a LangGraph resume (`Command({ resume })`) sends no new prompt event.
 
-- **Stream cancellation**: LangChain does not tell callbacks when a consumer stops reading `model.stream()`. Inside `aiInteraction` the open call is recorded as cancelled when the interaction ends; an interaction the handler opened is ended as cancelled about 10 minutes later. A run aborted through its `signal` is recorded as cancelled.
+- **Stream cancellation**: LangChain does not tell callbacks when a consumer stops reading `model.stream()`. Inside `aiInteraction` the open call is recorded as cancelled when the interaction ends; an interaction the handler opened is ended as cancelled about 10 minutes later. A run aborted through its `signal` is recorded as cancelled. Either way the call keeps the tokens streamed so far (summed over chunks, as LangChain merges them), unpriced.
+- **Retrievers**: a retriever run attaches like a chain run, so model calls a retriever makes (multi-query, self-query) join its answer, and a retriever invoked on its own owns one.
 - Callbacks run inline (`awaitHandlers`), which tracking needs to keep the request context.
 
 ## Claude Agent SDK
