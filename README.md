@@ -60,7 +60,7 @@ trackAction({
 await flush(); // scripts, workers and serverless handlers: before exiting
 ```
 
-This sends `ai_user_prompt_created`, `ai_response_received` (models, tokens, latency, status, cost when [priced](docs/configuration.md#cost)) and `ai_user_action`. If the events load into a warehouse, set up the [cost column types](docs/configuration.md#warehouse-column-types) first. Runnable apps for every integration are in [`examples/`](examples).
+This sends `ai_user_prompt_created`, `ai_response_received` (models, tokens, latency, status, cost when [priced](docs/configuration.md#cost)) and `ai_user_action`. If the events load into a warehouse, set up the [cost column types](docs/configuration.md#warehouse-column-types) first. Runnable apps for every integration are in [`examples/`](examples), including [LangGraph interrupt and resume](examples/langgraph-checkpoint), [Deep Agents](examples/deep-agents), [Claude subagents](examples/claude-agent-sdk-subagents), a [cookieless bot](examples/cookieless-bot) and [stream failures](examples/streaming-failures).
 
 ## Choose your integration
 
@@ -197,7 +197,7 @@ await aiInteraction({ userId, conversationId: threadId }, () =>
 );
 ```
 
-Pass the handler in the `invoke` / `stream` config, not the model constructor (it warns). Without `aiInteraction`, each top-level run opens its own interaction with identity from run `metadata` (`user_id`, `conversation_id`, else LangGraph's `thread_id`, ...), and is not classified.
+Pass the handler in the `invoke` / `stream` config, not the model constructor (it warns). Without `aiInteraction`, each top-level run opens its own interaction with identity from run `metadata` (`user_id`, `conversation_id`, else LangGraph's `thread_id`, ...), and is not classified. A graph stopped at `interrupt()` ends its answer as `response_status: paused`; pass the same `interaction_id` metadata to the resume so it reports the same turn ([example](examples/langgraph-checkpoint)).
 
 ### Claude Agent SDK
 
@@ -309,7 +309,7 @@ await aiContext({ accountId: job.workspaceId, onBehalfOf: job.createdBy }, () =>
 );
 ```
 
-- **The system is the actor**: task events have no `userId` (`anonymousId: 'ai_system'`) and never inherit the person of an enclosing interaction, context, cookie or parent span. Put the customer in `accountId` and the human the work is for in `onBehalfOf`.
+- **The system is the actor**: task events have no `userId` (`anonymousId: 'ai_system'`) and never inherit the person of an enclosing interaction, context, cookie or parent span. Put the customer in `accountId` and the human the work is for in `onBehalfOf`. Always set a stable, scoped `conversationId` for bots and jobs; using only the shared `ai_system` identity can merge unrelated traffic ([cookieless bot example](examples/cookieless-bot)).
 - **Chaining**: inside another interaction or task, `parent_interaction_id`, `conversation_id` and `trigger_source: agent` default from it. Pass `parentInteractionId` to link a run started elsewhere, or `null` for none.
 - **Flush**: a top-level task flushes every client when it ends, so a cron script or Lambda can exit; a chained sub-agent does not (`flush: true` / `false` overrides).
 - No prompt event, and no classification unless you pass `classify: true`.
@@ -365,8 +365,8 @@ Each call sends one track event with `tool_name`, `tool_call_id`, `tool_status`,
 
 `usage_breakdown` has one entry per agent, provider and model, and `tool_breakdown` one per agent, MCP server, tool and parent tool, so the same model or tool used by several agents stays apart. Agents are named by:
 
-- LangChain.js / LangGraph.js: `agent_name` / `lc_agent_name` run metadata (Deep Agents subagents set it), an `agent:<name>` tag, the parent run's agent, the handler's `agentName`, else the root run's name (a LangGraph graph or Deep Agents agent).
-- Claude Agent SDK: a subagent's calls and tools take the `subagent_type` of the `Task` / `Agent` call that launched it, and its tools carry that call's name as `parent_tool`; main-loop calls have no `agent_name`. Each model's tokens and cost still add up to the SDK's `modelUsage`: when the streamed messages fall short of it, the difference is spread in proportion, and a model's cost is split between its agents by Claude's price ratios.
+- LangChain.js / LangGraph.js: `agent_name` / `lc_agent_name` run metadata (Deep Agents subagents set it), an `agent:<name>` tag, the parent run's agent, the handler's `agentName`, else the root run's name (a LangGraph graph or Deep Agents agent). A tool run inside another tool run (a Deep Agents subagent inside `task`) has that tool as `parent_tool` in `tool_breakdown`.
+- Claude Agent SDK: a subagent's calls and tools take the `subagent_type` of the `Task` / `Agent` call that launched it, and its tools carry that call's name as `parent_tool`; main-loop calls have no `agent_name`. Each model's tokens and cost still add up to the SDK's `modelUsage`: a subagent's answer, which is not streamed, counts from its tool result's usage; when the streamed messages still fall short, the main loop keeps the result's own usage and the subagents share the rest, and a model's cost is split between its agents by Claude's price ratios.
 - Vercel AI SDK middleware, `recordCall` and `recordToolCall`: the `agentName` you pass.
 
 Every `usage_breakdown` entry has `cache_write_tokens` (summed in `total_cache_write_tokens`) and `error_count` (failed calls, retries included). Nested `aiTask`s report separately; roll a run tree up by `parent_interaction_id` ([query](docs/events.md#nested-task-rollups)).
@@ -515,7 +515,7 @@ No API was removed. Behaviour changes:
 - A cancelled stream from a provider that reports usage only at the end (OpenAI Chat Completions, the Vercel AI SDK) keeps 0 tokens.
 - Claude Agent SDK call counts come from streamed assistant messages; a resumed run without `usageBaseline` can undercount subagent output tokens.
 - MCP traffic and Mastra are not covered.
-- Node only: the Vercel AI SDK integration (and with it the Vercel AI Gateway) and `withAiContext`. Python only: Deep Agents, the LiteLLM SDK integration (Node.js covers LiteLLM through its proxy), `aflush()`, the Django and Flask middleware.
+- Node only: the Vercel AI SDK integration (and with it the Vercel AI Gateway) and `withAiContext`. Python only: the LiteLLM SDK integration (Node.js covers LiteLLM through its proxy), `aflush()`, the Django and Flask middleware.
 
 ## Contributing
 

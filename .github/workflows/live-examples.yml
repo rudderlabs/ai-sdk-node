@@ -80,6 +80,8 @@ jobs:
             provider_key: AWS_ACCESS_KEY_ID
           - example: claude-agent-sdk
             provider_key: ANTHROPIC_API_KEY
+          - example: claude-agent-sdk-subagents
+            provider_key: ANTHROPIC_API_KEY
           - example: tracing-openai-instrumentation
             provider_key: OPENAI_API_KEY
           - example: tracing-vercel-ai-sdk

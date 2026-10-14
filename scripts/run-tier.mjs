@@ -1,10 +1,14 @@
 // Runs examples against a real model server through the recording proxy and checks every
 // emitted event against the recorded provider traffic (spec/fixtures/CASSETTE-FORMAT.md).
-//   node scripts/run-tier.mjs ollama|litellm|live
+//   node scripts/run-tier.mjs ollama|litellm|live [example ...]
+import { mkdtempSync } from 'node:fs';
 import { appendFile, mkdir, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   assertCassetteEvents,
+  assertCassetteRuns,
   assertEventsConform,
   providerFacts,
   runExample,
@@ -29,6 +33,32 @@ const EXAMPLES = {
   openrouter: { cassette: 'node-openrouter', provider: 'openrouter' },
   // LiteLLM tier only: the proxy falls back from a model Ollama lacks to the local model.
   'litellm-proxy': { cassette: 'node-litellm-proxy', provider: 'litellm', live: false },
+  'deep-agents': { cassette: 'node-deep-agents', provider: 'anthropic' },
+  // Two processes, one answer: paused at interrupt(), then resumed from the checkpoint.
+  'langgraph-checkpoint': {
+    cassette: 'node-langgraph-checkpoint',
+    provider: 'anthropic',
+    env: () => ({
+      LLM_PROVIDER: 'anthropic',
+      LANGGRAPH_CHECKPOINT_FILE: join(mkdtempSync(join(tmpdir(), 'langgraph-')), 'checkpoint.json'),
+    }),
+    runs: [[], ['resume']],
+    overrides: [{ status: 'paused' }, { status: 'success' }],
+  },
+  // `args`: passed to src/index.ts; `check`: the example's test/expected.ts, whose ready() and
+  // checkEvents() replace the defaults.
+  'cookieless-bot': {
+    cassette: 'node-cookieless-bot',
+    provider: 'anthropic',
+    check: 'cookieless-bot',
+  },
+  // Only the user abort runs live: a provider cannot be made to fail mid-stream on demand.
+  'streaming-failures': {
+    cassette: 'node-streaming-failures',
+    provider: 'anthropic',
+    args: ['abort'],
+    check: 'streaming-failures',
+  },
 };
 
 const LOCAL_MODEL = 'qwen3:1.7b';
@@ -45,7 +75,7 @@ const UPSTREAMS = {
 
 const TIERS = {
   ollama: {
-    examples: ['openai', 'vercel-ai-sdk', 'langchain'],
+    examples: ['openai', 'vercel-ai-sdk', 'langchain', 'langgraph-checkpoint'],
     upstream: () => 'http://127.0.0.1:11434',
     // qwen3 otherwise thinks for minutes per call on CPU runners.
     bodyOverride: { pathSuffix: '/chat/completions', body: { reasoning_effort: 'none' } },
@@ -86,7 +116,15 @@ const tier = TIERS[tierName];
 if (!tier) throw new Error(`usage: run-tier.mjs ${Object.keys(TIERS).join('|')}`);
 
 async function runOne(example) {
-  const { cassette: name, provider, env = {} } = EXAMPLES[example];
+  const spec = EXAMPLES[example];
+  const name = spec.cassette;
+  // Ollama serves the OpenAI API whatever the example records live.
+  const provider = tierName === 'ollama' ? 'openai' : spec.provider;
+  const env = typeof spec.env === 'function' ? spec.env() : (spec.env ?? {});
+  const expected = spec.check
+    ? await import(`../examples/${spec.check}/test/expected.ts`)
+    : undefined;
+  const ready = expected?.ready ?? ((e) => e.some((x) => x.event === 'ai_response_received'));
   if (tierName === 'live' && !process.env[KEYS[provider]]) {
     console.log(`${example}: skipped, no key (${KEYS[provider]})`);
     if (process.env.GITHUB_STEP_SUMMARY)
@@ -101,46 +139,62 @@ async function runOne(example) {
     startMockDataPlane(),
   ]);
   try {
-    const run = runExample('src/index.ts', {
-      cwd: fileURLToPath(new URL(`../examples/${example}/`, import.meta.url)),
-      env: {
-        RUDDERSTACK_WRITE_KEY: 'tier-write-key',
-        RUDDERSTACK_DATA_PLANE_URL: dataPlane.url,
-        ...env,
-        ...tier.env(proxy.url, provider),
-      },
-    });
-    const code = await run.exited;
-    console.log(run.output());
-    const cassette = proxy.cassette();
-    if (tierName === 'live') {
-      // Same name as the committed cassette, so promoting a recording is a copy.
-      await mkdir('artifacts/cassettes/examples', { recursive: true });
-      await writeFile(
-        `artifacts/cassettes/examples/${name}.json`,
-        `${JSON.stringify(cassette, null, 2)}\n`,
-      );
+    // Each process's events, checked on their own when an answer spans processes.
+    const runs = [];
+    for (const args of spec.runs ?? [spec.args ?? []]) {
+      const run = runExample('src/index.ts', {
+        cwd: fileURLToPath(new URL(`../examples/${example}/`, import.meta.url)),
+        args,
+        env: {
+          RUDDERSTACK_WRITE_KEY: 'tier-write-key',
+          RUDDERSTACK_DATA_PLANE_URL: dataPlane.url,
+          ...env,
+          ...tier.env(proxy.url, provider),
+        },
+      });
+      const code = await run.exited;
+      console.log(run.output());
+      if (code !== 0) {
+        throw new Error(`${example} ${args.join(' ')} exited ${code}`);
+      }
+      const seen = runs.flat().length;
+      const events = await dataPlane.waitFor((e) => ready(e.slice(seen)));
+      runs.push(events.slice(seen));
     }
-    if (code !== 0) throw new Error(`${example} exited ${code}`);
-    const events = await dataPlane.waitFor((e) =>
-      e.some((x) => x.event === 'ai_response_received'),
-    );
+    await proxy.idle();
+    const events = runs.flat();
+    const cassette = proxy.cassette();
     assertEventsConform(events);
     // A router's call is reported under its served model's vendor prefix (openai/... -> openai;
     // the served models here need no alias, see spec/fixtures/providers-v0.1.json).
     const served = providerFacts(cassette).at(-1)?.model ?? '';
     const routed = ['openrouter', 'litellm'].includes(provider) && served.indexOf('/') > 0;
-    assertCassetteEvents(events, cassette, routed ? served.split('/')[0] : provider);
+    const reported = routed ? served.split('/')[0] : provider;
+    if (expected) expected.checkEvents(events, cassette);
+    else if (spec.runs) assertCassetteRuns(runs, cassette, reported, spec.overrides);
+    else assertCassetteEvents(events, cassette, reported);
     console.log(
       `${example}: ${events.length} event(s) match ${cassette.interactions.length} recorded call(s)`,
     );
   } finally {
+    if (tierName === 'live') {
+      // Same name as the committed cassette, so promoting a recording is a copy; written for a
+      // failed run too, once an aborted stream has been recorded to its end.
+      await proxy.idle();
+      await mkdir('artifacts/cassettes/examples', { recursive: true });
+      await writeFile(
+        `artifacts/cassettes/examples/${name}.json`,
+        `${JSON.stringify(proxy.cassette(), null, 2)}\n`,
+      );
+    }
     await Promise.all([proxy.close(), dataPlane.close()]);
   }
 }
 
 const failures = [];
-for (const example of tier.examples) {
+// Optional example names after the tier run only those (e.g. to record one example).
+const only = process.argv.slice(3);
+for (const example of tier.examples.filter((e) => !only.length || only.includes(e))) {
   try {
     await runOne(example);
   } catch (err) {
