@@ -27,7 +27,7 @@ const fixture = JSON.parse(
 };
 
 describe('provider table', () => {
-  it('loads in the native source-mode example runner', () => {
+  it('loads directly with Node native TypeScript support', () => {
     execFileSync(
       process.execPath,
       ['--input-type=module', '--eval', "await import('./src/core/provider-normalization.ts')"],

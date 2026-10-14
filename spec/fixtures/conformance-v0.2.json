@@ -30642,6 +30642,202 @@
           }
         }
       ]
+    },
+    {
+      "name": "gateway_cancelled_stream_unpriced",
+      "description": "A LiteLLM proxy stream the app stops after its first chunk is a cancelled call: unpriced, although the proxy sent x-litellm-response-cost.",
+      "config": {
+        "emit_llm_calls": true
+      },
+      "replies": {
+        "openai.chat": [
+          {
+            "headers": {
+              "x-litellm-response-cost": "0.0004"
+            },
+            "sse": [
+              {
+                "data": {
+                  "id": "chatcmpl-10",
+                  "object": "chat.completion.chunk",
+                  "created": 1,
+                  "model": "fast",
+                  "choices": [
+                    {
+                      "index": 0,
+                      "delta": {
+                        "role": "assistant",
+                        "content": "Hi"
+                      },
+                      "finish_reason": null
+                    }
+                  ]
+                }
+              },
+              {
+                "data": {
+                  "id": "chatcmpl-10",
+                  "object": "chat.completion.chunk",
+                  "created": 1,
+                  "model": "fast",
+                  "choices": [
+                    {
+                      "index": 0,
+                      "delta": {
+                        "content": " there"
+                      },
+                      "finish_reason": null
+                    }
+                  ]
+                }
+              },
+              {
+                "data": {
+                  "id": "chatcmpl-10",
+                  "object": "chat.completion.chunk",
+                  "created": 1,
+                  "model": "fast",
+                  "choices": [
+                    {
+                      "index": 0,
+                      "delta": {},
+                      "finish_reason": "stop"
+                    }
+                  ]
+                }
+              },
+              {
+                "data": {
+                  "id": "chatcmpl-10",
+                  "object": "chat.completion.chunk",
+                  "created": 1,
+                  "model": "fast",
+                  "choices": [],
+                  "usage": {
+                    "prompt_tokens": 20,
+                    "completion_tokens": 5,
+                    "total_tokens": 25
+                  }
+                }
+              },
+              {
+                "data": "[DONE]"
+              }
+            ]
+          }
+        ]
+      },
+      "steps": [
+        {
+          "op": "interaction",
+          "options": {
+            "user_id": "user_1",
+            "conversation_id": "conv_gateway_cancelled",
+            "feature": "gateways"
+          },
+          "steps": [
+            {
+              "op": "call",
+              "api": "openai.chat",
+              "provider": "litellm",
+              "params": {
+                "model": "fast",
+                "messages": [
+                  {
+                    "role": "user",
+                    "content": "Where is my refund?"
+                  }
+                ],
+                "stream": true
+              },
+              "consume": "first_chunk"
+            }
+          ]
+        }
+      ],
+      "expected": [
+        {
+          "event": "ai_user_prompt_created",
+          "userId": "user_1",
+          "properties": {
+            "conversation_id": "conv_gateway_cancelled",
+            "interaction_id": "$int1",
+            "feature": "gateways"
+          },
+          "context": {
+            "wrapperLibrary": {
+              "specVersion": "0.2.0",
+              "integration": "openai"
+            }
+          }
+        },
+        {
+          "event": "ai_llm_response_received",
+          "userId": "user_1",
+          "properties": {
+            "conversation_id": "conv_gateway_cancelled",
+            "interaction_id": "$int1",
+            "feature": "gateways",
+            "provider": "litellm",
+            "model": "fast",
+            "input_tokens": 0,
+            "output_tokens": 0,
+            "total_tokens": 0,
+            "cached_input_tokens": 0,
+            "cache_write_tokens": 0,
+            "response_id": "chatcmpl-10",
+            "error_type": "cancelled"
+          },
+          "context": {
+            "wrapperLibrary": {
+              "specVersion": "0.2.0",
+              "integration": "openai"
+            }
+          }
+        },
+        {
+          "event": "ai_response_received",
+          "userId": "user_1",
+          "properties": {
+            "conversation_id": "conv_gateway_cancelled",
+            "interaction_id": "$int1",
+            "feature": "gateways",
+            "response_status": "cancelled",
+            "trigger": "user",
+            "primary_model": "fast",
+            "primary_provider": "litellm",
+            "latency_ms": "<number>",
+            "time_to_first_token_ms": "<number>",
+            "llm_call_count": 1,
+            "tool_call_count": 0,
+            "total_input_tokens": 0,
+            "total_output_tokens": 0,
+            "total_tokens": 0,
+            "total_cached_input_tokens": 0,
+            "total_cache_write_tokens": 0,
+            "error_type": "cancelled",
+            "usage_breakdown": [
+              {
+                "provider": "litellm",
+                "model": "fast",
+                "call_count": 1,
+                "input_tokens": 0,
+                "output_tokens": 0,
+                "total_tokens": 0,
+                "cached_input_tokens": 0,
+                "cache_write_tokens": 0,
+                "error_count": 1
+              }
+            ]
+          },
+          "context": {
+            "wrapperLibrary": {
+              "specVersion": "0.2.0",
+              "integration": "openai"
+            }
+          }
+        }
+      ]
     }
   ]
 }

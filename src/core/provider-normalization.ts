@@ -42,15 +42,14 @@ export function routedProvider<T extends string | null | undefined>(
 ): T | string {
   const slash = model?.indexOf('/') ?? -1;
   if (!provider || !model || slash <= 0) return provider;
-  if (!ROUTERS.includes(normalizeProvider(provider))) return provider;
+  if (!ROUTERS.includes(normalizeProvider(provider).trim().toLowerCase())) return provider;
   return normalizeProvider(model.slice(0, slash));
 }
 
 const bare = (model: string): string => model.slice(model.lastIndexOf('/') + 1).toLowerCase();
 
 // What may follow a model name without changing its identity: dates, snapshots, versions and
-// tags. Keep this dependency-free because scripts/run-tier.mjs loads this TypeScript module
-// directly with Node's type stripping before the package has been built.
+// tags. Pricing and router normalization share this definition without depending on each other.
 const VERSION_SUFFIX =
   /^(?:-[0-9]{4}-[0-9]{2}-[0-9]{2}|-[0-9]{8}|-[0-9]{3,4}|-v[0-9]+(?:\.[0-9]+)*|-latest)*(?:[:@][0-9a-z._-]+)?$/;
 

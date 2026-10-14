@@ -550,7 +550,8 @@ export class BaseStreamObserver implements StreamObserver {
       cachedInputTokens: this.cachedInputTokens,
       cacheWriteTokens: this.cacheWriteTokens,
       cacheWrite1hTokens: this.cacheWrite1hTokens,
-      costUsd: this.costUsd,
+      // A cut-off stream is unpriced, even when a gateway already named a cost.
+      costUsd: cancelled ? undefined : this.costUsd,
       responseId: this.responseId,
       finishReason: this.finishReason,
       // A stream closed before it completed is a cancelled call: its partial tokens are

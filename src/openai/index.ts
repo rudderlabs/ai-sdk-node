@@ -362,7 +362,7 @@ function recordResponse(
     outputTokens: usage?.output_tokens ?? 0,
     reasoningTokens: usage?.output_tokens_details?.reasoning_tokens,
     cachedInputTokens: usage?.input_tokens_details?.cached_tokens ?? 0,
-    costUsd: reportedCost(usage?.cost) ?? gateway.costUsd,
+    costUsd: errorType === 'cancelled' ? undefined : (reportedCost(usage?.cost) ?? gateway.costUsd),
     responseId: response.id,
     finishReason,
     // A failed response arrives as a normal object, not an exception: keep its usage, record the error.
