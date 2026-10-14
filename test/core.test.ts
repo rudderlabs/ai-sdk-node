@@ -127,6 +127,87 @@ describe('interaction totals', () => {
     expect(breakdown[1]!.cost_usd).toBeCloseTo((380 * 3 + 3200 * 0.3 + 430 * 15) / 1e6, 10);
   });
 
+  it('matches Bedrock, inference profile, Vertex and explicit Azure deployment model IDs', () => {
+    setup({
+      prices: {
+        'claude-sonnet-4-5': { inputPerMtok: 3, outputPerMtok: 15 },
+        'gpt-4o': { inputPerMtok: 2.5, outputPerMtok: 10 },
+      },
+      azureDeploymentModels: { 'support-production': 'gpt-4o' },
+    });
+    expect(estimateCost('aws.bedrock', 'anthropic.claude-sonnet-4-5-20250929-v1:0', 1e6, 0)).toBe(
+      3,
+    );
+    expect(
+      estimateCost('aws.bedrock', 'eu.anthropic.claude-sonnet-4-5-20250929-v1:0', 0, 1e6),
+    ).toBe(15);
+    expect(estimateCost('gcp.vertex_ai', 'claude-sonnet-4-5@20250929', 1e6, 0)).toBe(3);
+    expect(estimateCost('azure.ai.openai', 'support-production', 1e6, 0)).toBe(2.5);
+    expect(estimateCost('azure.ai.openai', 'unmapped-production', 1e6, 0)).toBeUndefined();
+    expect(
+      estimateCost('aws.bedrock', 'anthropic.claude-sonnet-4-5-mini-v1:0', 1e6, 0),
+    ).toBeUndefined();
+    configure({ azureDeploymentModels: {} });
+    expect(estimateCost('azure.ai.openai', 'support-production', 1e6, 0)).toBeUndefined();
+  });
+
+  it.each(['', 'us.', 'us-gov.', 'eu.', 'apac.', 'jp.', 'au.', 'global.'])(
+    'prices the Bedrock model ID with inference profile prefix %j',
+    (prefix) => {
+      setup({ prices: { 'claude-sonnet-4-5': { inputPerMtok: 3, outputPerMtok: 15 } } });
+      const model = `${prefix}anthropic.claude-sonnet-4-5-20250929-v1:0`;
+      expect(estimateCost('aws.bedrock', model, 1e6, 0)).toBe(3);
+      expect(estimateCost('AWS.Bedrock', model.toUpperCase(), 1e6, 0)).toBe(3);
+      // Prefixes are only stripped for aws.bedrock.
+      expect(estimateCost('anthropic', model, 1e6, 0)).toBeUndefined();
+    },
+  );
+
+  it('prefers a literal Bedrock ID price, then the stripped forms; never strips mid-name', () => {
+    setup({
+      prices: {
+        'nova-pro': { inputPerMtok: 0.8, outputPerMtok: 3.2 },
+        'claude-sonnet-4-5': { inputPerMtok: 3, outputPerMtok: 15 },
+        'anthropic.claude-sonnet-4-5': { inputPerMtok: 4, outputPerMtok: 15 },
+        'us.anthropic.claude-sonnet-4-5': { inputPerMtok: 5, outputPerMtok: 15 },
+      },
+    });
+    expect(estimateCost('aws.bedrock', 'amazon.nova-pro-v1:0', 1e6, 0)).toBe(0.8);
+    expect(estimateCost('aws.bedrock', 'us.amazon.nova-pro-v1:0', 1e6, 0)).toBe(0.8);
+    // Longest registered name wins first; on equal names the earlier (more literal) candidate.
+    expect(
+      estimateCost('aws.bedrock', 'us.anthropic.claude-sonnet-4-5-20250929-v1:0', 1e6, 0),
+    ).toBe(5);
+    expect(
+      estimateCost('aws.bedrock', 'eu.anthropic.claude-sonnet-4-5-20250929-v1:0', 1e6, 0),
+    ).toBe(4);
+    expect(estimateCost('aws.bedrock', 'claude-sonnet-4-5-20250929-v1:0', 1e6, 0)).toBe(3);
+    expect(
+      estimateCost('aws.bedrock', 'xx.anthropic.us.claude-sonnet-4-5', 1e6, 0),
+    ).toBeUndefined();
+  });
+
+  it('validates azureDeploymentModels before any other configure change', () => {
+    const analytics = setup({ azureDeploymentModels: { 'Support-Prod': 'GPT-4o' } });
+    registerPrice('gpt-4o', { inputPerMtok: 2.5, outputPerMtok: 10 });
+    for (const bad of [{ '': 'gpt-4o' }, { dep: '' }, { dep: 1 }])
+      expect(() =>
+        configure({ captureContent: true, azureDeploymentModels: bad as Record<string, string> }),
+      ).toThrow(TypeError);
+    expect(estimateCost('azure.ai.openai', 'support-prod', 1e6, 0)).toBe(2.5);
+    // Only for Azure OpenAI; clearPrices keeps the mapping.
+    expect(estimateCost('openai', 'support-prod', 1e6, 0)).toBeUndefined();
+    clearPrices();
+    registerPrice('gpt-4o', { inputPerMtok: 2.5, outputPerMtok: 10 });
+    expect(estimateCost('azure.ai.openai', 'SUPPORT-PROD', 1e6, 0)).toBe(2.5);
+    // Replaces the previous mapping; undefined clears it.
+    configure({ azureDeploymentModels: { other: 'gpt-4o' } });
+    expect(estimateCost('azure.ai.openai', 'support-prod', 1e6, 0)).toBeUndefined();
+    configure({ azureDeploymentModels: undefined });
+    expect(estimateCost('azure.ai.openai', 'other', 1e6, 0)).toBeUndefined();
+    expect(analytics.events).toEqual([]);
+  });
+
   it('ships no prices: tokens only, no total_cost_usd', async () => {
     const analytics = setup();
     await aiInteraction({ userId: 'u' }, (i) =>
@@ -864,6 +945,22 @@ describe('errors', () => {
     [{ status: 408 }, 'timeout', 'timeout'],
     [{ statusCode: 504 }, 'timeout', 'timeout'],
     [{ status: 500 }, 'api_error', 'error'],
+    // AWS SDK v3 errors: modeled names, status in $metadata
+    [{ name: 'ThrottlingException', $metadata: {} }, 'rate_limit', 'error'],
+    [{ name: 'ValidationException', $metadata: {} }, 'invalid_request', 'error'],
+    [{ name: 'AccessDeniedException', $metadata: {} }, 'auth_error', 'error'],
+    [{ name: 'ModelTimeoutException', $metadata: {} }, 'timeout', 'timeout'],
+    [
+      { name: 'ServiceQuotaExceededException', $metadata: { httpStatusCode: 429 } },
+      'rate_limit',
+      'error',
+    ],
+    [{ name: 'InternalServerException', $metadata: { httpStatusCode: 500 } }, 'api_error', 'error'],
+    [
+      { name: 'ServiceUnavailableException', $metadata: { httpStatusCode: 401 } },
+      'auth_error',
+      'error',
+    ],
     [undefined, 'api_error', 'error'],
   ] as const;
 

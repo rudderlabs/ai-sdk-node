@@ -1429,8 +1429,15 @@ const isPlainStream = (v: unknown): v is ReadableStream | AsyncGenerator =>
   (v instanceof ReadableStream && Object.getPrototypeOf(v) === ReadableStream.prototype);
 
 /** A stream object with its own API (an SDK stream, a helper): returned as is. */
-const isStreamLike = (v: unknown): boolean =>
-  v instanceof ReadableStream || (typeof v === 'object' && v !== null && Symbol.asyncIterator in v);
+const isStreamLike = (v: unknown): boolean => {
+  if (
+    v instanceof ReadableStream ||
+    (typeof v === 'object' && v !== null && Symbol.asyncIterator in v)
+  )
+    return true;
+  const stream = (v as { stream?: unknown } | null)?.stream;
+  return typeof stream === 'object' && stream !== null && Symbol.asyncIterator in stream;
+};
 
 /**
  * For adapters: the active interaction, or a new ephemeral one for a call made

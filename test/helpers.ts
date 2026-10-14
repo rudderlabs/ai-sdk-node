@@ -81,6 +81,7 @@ export function setup({
     redact: true,
     eventRules: null,
     classifier: null,
+    azureDeploymentModels: {},
     ...options,
   });
   checked.push(analytics);

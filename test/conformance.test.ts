@@ -4,6 +4,8 @@
 // UPDATE_CONFORMANCE=<name>,<name> rewrites only those scenarios.
 import { readFileSync, writeFileSync } from 'node:fs';
 import Anthropic from '@anthropic-ai/sdk';
+import * as BedrockSdk from '@aws-sdk/client-bedrock-runtime';
+import { ConverseCommand, ConverseStreamCommand } from '@aws-sdk/client-bedrock-runtime';
 import { GoogleGenAI } from '@google/genai';
 import {
   Agent,
@@ -46,6 +48,7 @@ import {
   type Trigger,
 } from '../src/index.ts';
 import { wrapAnthropic } from '../src/anthropic/index.ts';
+import { wrapBedrock } from '../src/bedrock/index.ts';
 import { trackedQuery } from '../src/claude-agent-sdk/index.ts';
 import { RudderStackCallbackHandler } from '../src/langchain/index.ts';
 import { wrapGoogleGenAI } from '../src/google-genai/index.ts';
@@ -78,6 +81,7 @@ interface Scenario {
     identity_from_cookies?: boolean;
     redact?: boolean;
     event_rules?: { tools: Record<string, string | FixtureToolRule> };
+    azure_deployment_models?: Record<string, string>;
     classifier?: {
       intents?: string[];
       outcomes?: string[];
@@ -177,6 +181,40 @@ const camel = (s: string) => s.replace(/_([a-z0-9])/g, (_, c: string) => c.toUpp
 const camelKeys = (o: Json | undefined): Json =>
   Object.fromEntries(Object.entries(o ?? {}).map(([k, v]) => [camel(k), v]));
 const priceOf = (p: Json): ModelPrice => camelKeys(p) as unknown as ModelPrice;
+
+/** An AWS SDK exception class by name (`ThrottlingException`), built as the SDK builds it. */
+function bedrockError(spec: Json, $metadata: Json): Error {
+  const Exception = (BedrockSdk as unknown as Record<string, new (o: object) => Error>)[
+    String(spec.code)
+  ];
+  if (!Exception) throw new Error(`unknown Bedrock exception ${String(spec.code)}`);
+  return new Exception({ message: spec.message, $metadata });
+}
+
+/** An in-memory v3 client: `send` answers the step's `response` / `stream`, or raises its `error`. */
+class FixtureBedrock {
+  readonly step: Json;
+  constructor(step: Json) {
+    this.step = step;
+  }
+  send(command: unknown): Promise<unknown> {
+    const { step } = this;
+    if (!(command instanceof ConverseCommand) && !(command instanceof ConverseStreamCommand))
+      throw new Error('expected a Converse command');
+    const error = step.error as Json | undefined;
+    if (error) return Promise.reject(bedrockError(error, { httpStatusCode: error.status }));
+    const $metadata = step.request_id ? { requestId: step.request_id } : {};
+    if (command instanceof ConverseCommand)
+      return Promise.resolve({ ...(step.response as Json), $metadata });
+    const events = step.stream as unknown[];
+    const streamError = step.stream_error as Json | undefined;
+    const stream = (async function* () {
+      yield* events;
+      if (streamError) throw bedrockError(streamError, {});
+    })();
+    return Promise.resolve({ stream, $metadata });
+  }
+}
 
 interface RunState {
   current?: Interaction | undefined;
@@ -287,6 +325,7 @@ async function call(step: Json, run: RunState): Promise<void> {
   );
   const anthropic = wrapAnthropic(
     new Anthropic({ apiKey: 'sk-ant-test', baseURL: llm.anthropicBaseUrl, maxRetries: 0 }),
+    { provider: typeof step.provider === 'string' ? step.provider : undefined },
   );
   // Vertex AI express mode (API key, no project) needs no Google Cloud credentials.
   const google = wrapGoogleGenAI(
@@ -326,6 +365,17 @@ async function call(step: Json, run: RunState): Promise<void> {
     case 'google.vertex.stream':
       await drain(await google.models.generateContentStream(params as never));
       return;
+    case 'bedrock.converse': {
+      await wrapBedrock(new FixtureBedrock(step)).send(new ConverseCommand(params as never));
+      return;
+    }
+    case 'bedrock.converse_stream': {
+      const result = await wrapBedrock(new FixtureBedrock(step)).send(
+        new ConverseStreamCommand(params as never),
+      );
+      await drain((result as { stream: AsyncIterable<unknown> }).stream);
+      return;
+    }
     default:
       throw new Error(`unknown api ${String(step.api)}`);
   }
@@ -616,6 +666,9 @@ describe('cross-SDK conformance fixture', () => {
       redact: scenario.config.redact ?? true,
       eventRules: eventRules(scenario.config.event_rules),
       classifier: classifier(scenario.config.classifier),
+      ...(scenario.config.azure_deployment_models
+        ? { azureDeploymentModels: scenario.config.azure_deployment_models }
+        : {}),
     });
     llm.reset();
     for (const [route, replies] of Object.entries(scenario.replies))

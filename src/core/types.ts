@@ -33,6 +33,7 @@ export type Integration =
   | 'openai'
   | 'openai-agents'
   | 'anthropic'
+  | 'bedrock'
   | 'google-genai'
   | 'vercel-ai-sdk'
   | 'langchain'

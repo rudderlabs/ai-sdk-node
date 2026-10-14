@@ -15,12 +15,17 @@ export interface ExampleRun {
 }
 
 /**
- * Starts `node <entry> ...args` in `cwd` with `env` added to the current environment.
+ * Starts `node <entry> ...args` in `cwd` with `env` added to the current environment; an
+ * `undefined` value removes an inherited variable.
  * Example entries are TypeScript run directly by Node's type stripping.
  */
 export function runExample(
   entry: string,
-  { cwd, env = {}, args = [] }: { cwd: string; env?: Record<string, string>; args?: string[] },
+  {
+    cwd,
+    env = {},
+    args = [],
+  }: { cwd: string; env?: Record<string, string | undefined>; args?: string[] },
 ): ExampleRun {
   const child = spawn(process.execPath, [entry, ...args], {
     cwd,
