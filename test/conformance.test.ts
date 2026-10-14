@@ -2,6 +2,7 @@
 // The Python SDK runs the same scenarios with its own driver; see spec/fixtures/FIXTURE-FORMAT.md.
 // UPDATE_CONFORMANCE=1 rewrites the expected events from this SDK's output, for review;
 // UPDATE_CONFORMANCE=<name>,<name> rewrites only those scenarios.
+import { randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import Anthropic from '@anthropic-ai/sdk';
 import * as BedrockSdk from '@aws-sdk/client-bedrock-runtime';
@@ -25,6 +26,7 @@ import {
 } from '@internal/testkit';
 import type { CallbackManagerForRetrieverRun } from '@langchain/core/callbacks/manager';
 import type { DocumentInterface } from '@langchain/core/documents';
+import { AIMessage } from '@langchain/core/messages';
 import type { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import { BaseRetriever } from '@langchain/core/retrievers';
 import { RunnableLambda } from '@langchain/core/runnables';
@@ -566,6 +568,41 @@ async function runStep(step: Json, state: RunState): Promise<void> {
       const invoke = () => run.invoke(input, { callbacks });
       if (fail) await swallow(invoke);
       else await invoke();
+      return;
+    }
+    case 'langchain_multi_prompt_run': {
+      // One model run over several prompts, as a batching integration reports it: one start, one end.
+      const handler = new RudderStackCallbackHandler();
+      const prompts = step.prompts as Array<{ input_tokens: number; output_tokens: number }>;
+      const candidates = typeof step.candidates === 'number' ? step.candidates : 1;
+      const runId = randomUUID();
+      handler.handleChatModelStart(
+        { lc: 1, type: 'not_implemented', id: ['fixture'] },
+        prompts.map(() => []),
+        runId,
+        undefined,
+        undefined,
+        undefined,
+        { ls_provider: step.ls_provider ?? 'openai', ls_model_name: step.model },
+      );
+      handler.handleLLMEnd(
+        {
+          generations: prompts.map((p) =>
+            Array.from({ length: candidates }, () => ({
+              text: 'ok',
+              message: new AIMessage({
+                content: 'ok',
+                usage_metadata: {
+                  input_tokens: p.input_tokens,
+                  output_tokens: p.output_tokens,
+                  total_tokens: p.input_tokens + p.output_tokens,
+                },
+              } as never),
+            })),
+          ),
+        },
+        runId,
+      );
       return;
     }
     case 'langchain_invoke':

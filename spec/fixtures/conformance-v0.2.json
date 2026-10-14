@@ -20489,6 +20489,94 @@
       ]
     },
     {
+      "name": "langchain_multi_prompt_run_sums_prompts",
+      "description": "One LangChain model run over two prompts (one generation list each, two candidates per prompt that repeat its usage): the call sums the prompts, counting each prompt once.",
+      "config": {},
+      "replies": {},
+      "steps": [
+        {
+          "op": "interaction",
+          "options": {
+            "user_id": "user_1",
+            "conversation_id": "conv_langchain_multi_prompt"
+          },
+          "steps": [
+            {
+              "op": "langchain_multi_prompt_run",
+              "model": "gpt-4.1-mini",
+              "ls_provider": "openai",
+              "candidates": 2,
+              "prompts": [
+                {
+                  "input_tokens": 10,
+                  "output_tokens": 2
+                },
+                {
+                  "input_tokens": 20,
+                  "output_tokens": 3
+                }
+              ]
+            }
+          ]
+        }
+      ],
+      "expected": [
+        {
+          "event": "ai_user_prompt_created",
+          "userId": "user_1",
+          "properties": {
+            "conversation_id": "conv_langchain_multi_prompt",
+            "interaction_id": "$int1"
+          },
+          "context": {
+            "wrapperLibrary": {
+              "specVersion": "0.2.0",
+              "integration": "langchain"
+            }
+          }
+        },
+        {
+          "event": "ai_response_received",
+          "userId": "user_1",
+          "properties": {
+            "conversation_id": "conv_langchain_multi_prompt",
+            "interaction_id": "$int1",
+            "response_status": "success",
+            "trigger": "user",
+            "primary_model": "gpt-4.1-mini",
+            "primary_provider": "openai",
+            "latency_ms": "<number>",
+            "llm_call_count": 1,
+            "tool_call_count": 0,
+            "total_input_tokens": 30,
+            "total_output_tokens": 5,
+            "total_tokens": 35,
+            "total_cached_input_tokens": 0,
+            "total_cache_write_tokens": 0,
+            "usage_breakdown": [
+              {
+                "provider": "openai",
+                "model": "gpt-4.1-mini",
+                "call_count": 1,
+                "input_tokens": 30,
+                "output_tokens": 5,
+                "total_tokens": 35,
+                "cached_input_tokens": 0,
+                "cache_write_tokens": 0,
+                "error_count": 0
+              }
+            ]
+          },
+          "context": {
+            "wrapperLibrary": {
+              "specVersion": "0.2.0",
+              "integration": "langchain"
+            }
+          }
+        }
+      ]
+    },
+    {
       "name": "app_error_retry_wrapper_rate_limit",
       "description": "An app error that is a retry wrapper giving up after a 429 (no chaining): the answer's error_type follows the wrapper to its last attempt.",
       "config": {},
