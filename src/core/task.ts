@@ -1,6 +1,7 @@
 import { pendingClassifications } from './classify.js';
 import { debugError } from './debug.js';
 import { rememberClient } from './emit.js';
+import { flushClient as settleFlush } from '../internal/flush.js';
 import {
   aiInteraction,
   nonEmpty,
@@ -108,25 +109,7 @@ export function flushClient(
   client: { flush?: (callback?: (error?: unknown) => void) => unknown } | null | undefined,
   onError: FlushErrorLogger = logFlushError,
 ): Promise<void> {
-  return new Promise((resolve) => {
-    let settled = false;
-    const done = (error?: unknown): void => {
-      if (settled) return;
-      settled = true;
-      if (error) onError(error);
-      resolve();
-    };
-    if (typeof client?.flush !== 'function') return done();
-    try {
-      const result = client.flush(done);
-      // rudder-sdk-node returns a promise and also calls the callback; either settles us.
-      if (result && typeof (result as PromiseLike<unknown>).then === 'function')
-        (result as PromiseLike<unknown>).then(() => done(), done);
-      else if (client.flush.length === 0) done();
-    } catch (err) {
-      done(err);
-    }
-  });
+  return settleFlush(client, onError, true);
 }
 
 /**

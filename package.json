@@ -243,5 +243,10 @@
   },
   "dependencies": {
     "@rudderstack/analytics-js-cookies": "0.5.16"
+  },
+  "overrides": {
+    "bull": {
+      "uuid": "11.1.1"
+    }
   }
 }

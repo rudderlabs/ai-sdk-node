@@ -3,7 +3,7 @@ import type { ReadableSpan, SpanExporter } from '@opentelemetry/sdk-trace-base';
 import { errorKind } from '../core/debug.js';
 import { rememberClient } from '../core/emit.js';
 import { state } from '../core/state.js';
-import { flushClient } from '../core/task.js';
+import { flushClient } from '../internal/flush.js';
 import { isAiSpan } from './filter.js';
 import { OTEL_PRESET, spanToTrackMessage } from './mapper.js';
 import type { IntegrationPreset, RudderStackClient, RudderStackTracingOptions } from './types.js';
@@ -15,6 +15,9 @@ type ExportResultCode = Parameters<ExportResultCallback>[0]['code'];
 const SUCCESS = 0 as ExportResultCode;
 const FAILED = 1 as ExportResultCode;
 /* eslint-enable @typescript-eslint/no-unsafe-enum-assignment */
+
+const logFlushError = (error: unknown): void =>
+  diag.error(`[rudderstack-ai] RudderStack flush failed (${errorKind(error)})`);
 
 /**
  * OpenTelemetry `SpanExporter` that sends each finished AI span to RudderStack as one
@@ -111,17 +114,17 @@ export class RudderStackSpanExporter implements SpanExporter {
 
   /** Flushes the RudderStack client's queue. */
   forceFlush(): Promise<void> {
-    return flushClient(this.analytics, (error) =>
-      diag.error(`[rudderstack-ai] RudderStack flush failed (${errorKind(error)})`),
-    );
+    return this.flush();
   }
 
   /** Flushes the RudderStack client and rejects further exports. Does not close the client. */
   async shutdown(): Promise<void> {
     if (this.isShutdown) return;
     this.isShutdown = true;
-    await flushClient(this.analytics, (error) =>
-      diag.error(`[rudderstack-ai] RudderStack flush failed (${errorKind(error)})`),
-    );
+    await this.flush();
+  }
+
+  private flush(): Promise<void> {
+    return flushClient(this.analytics, logFlushError, true);
   }
 }
