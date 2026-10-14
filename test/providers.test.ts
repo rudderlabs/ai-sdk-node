@@ -17,7 +17,11 @@ const fixture = JSON.parse(
   routers: string[];
   cases: Array<{ input: string; expected: string }>;
   router_cases: Array<{ provider: string; model: string; expected: string }>;
-  requested_model_cases: Array<{ requested: string; served: string | null; expected: string | null }>;
+  requested_model_cases: Array<{
+    requested: string;
+    served: string | null;
+    expected: string | null;
+  }>;
 };
 
 describe('provider table', () => {

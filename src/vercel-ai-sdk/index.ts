@@ -58,7 +58,10 @@ const obj = (v: unknown): Record<string, unknown> | undefined =>
   v && typeof v === 'object' ? (v as Record<string, unknown>) : undefined;
 
 /** Vercel AI Gateway metadata: its cost (a decimal string) and the provider that served the call. */
-function gatewayOf(providerMetadata: unknown): { costUsd?: number; provider?: string } {
+function gatewayOf(providerMetadata: unknown): {
+  costUsd: number | undefined;
+  provider: string | undefined;
+} {
   const gateway = obj(obj(providerMetadata)?.gateway);
   const served = obj(gateway?.routing)?.finalProvider;
   return {

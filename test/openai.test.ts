@@ -90,9 +90,11 @@ describe('chat.completions.create', () => {
     expect(analytics.response()).toMatchObject({
       primary_provider: 'openai',
       primary_model: 'openai/gpt-4o',
-      requested_model: 'openai/auto',
       total_cost_usd: 0.0042,
     });
+    expect(
+      (analytics.response().usage_breakdown as Array<Record<string, unknown>>)[0]!.requested_model,
+    ).toBe('openai/auto');
     expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
       provider: 'openai',
       model: 'openai/gpt-4o',
@@ -125,9 +127,11 @@ describe('chat.completions.create', () => {
     expect(analytics.response()).toMatchObject({
       llm_call_count: 1,
       primary_model: 'openai/gpt-4o',
-      requested_model: 'fallback-chain',
       total_cost_usd: 0.0123,
     });
+    expect(
+      (analytics.response().usage_breakdown as Array<Record<string, unknown>>)[0]!.requested_model,
+    ).toBe('fallback-chain');
 
     const fallback = setup({
       prices: { 'gpt-4o': { inputPerMtok: 1, outputPerMtok: 2, provider: 'openai' } },
@@ -785,8 +789,32 @@ describe('responses.create', () => {
       llm_call_count: 1,
       primary_provider: 'openai',
       primary_model: 'openai/gpt-4.1',
-      requested_model: 'fallback-chain',
       total_cost_usd: 0.0456,
+    });
+    expect(
+      (analytics.response().usage_breakdown as Array<Record<string, unknown>>)[0]!.requested_model,
+    ).toBe('fallback-chain');
+  });
+
+  it('takes the LiteLLM proxy served model from x-litellm-model-name', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    llm.script('openai.responses', {
+      headers: { 'x-litellm-model-name': 'gemini/gemini-2.5-flash' },
+      json: {
+        id: 'resp-litellm-alias',
+        object: 'response',
+        created_at: 1,
+        model: 'fast',
+        status: 'completed',
+        output: [],
+        usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+      },
+    });
+    await client({ provider: 'litellm' }).responses.create({ model: 'fast', input: 'hi' });
+    expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+      provider: 'gcp.gemini',
+      model: 'gemini/gemini-2.5-flash',
+      requested_model: 'fast',
     });
   });
 

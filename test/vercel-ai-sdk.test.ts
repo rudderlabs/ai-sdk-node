@@ -175,9 +175,11 @@ describe('with mock language models', () => {
     expect(analytics.response()).toMatchObject({
       primary_provider: 'openai',
       primary_model: 'openai/gpt-4o',
-      requested_model: 'openai/auto',
       total_cost_usd: 0.0075,
     });
+    expect(
+      (analytics.response().usage_breakdown as Array<Record<string, unknown>>)[0]!.requested_model,
+    ).toBe('openai/auto');
   });
 
   it('falls back to registered pricing when Vercel AI Gateway cost is blank', async () => {
@@ -200,6 +202,47 @@ describe('with mock language models', () => {
       generateText({ model: tracked(mock), prompt: 'hi' }),
     );
     expect(analytics.response().total_cost_usd).toBe(0.00012);
+  });
+
+  it('reports the Vercel AI Gateway routing.finalProvider and a streamed gateway cost', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const mock = new MockLanguageModelV4({
+      provider: 'gateway',
+      modelId: 'anthropic/claude-sonnet-4-5',
+      doStream: async () => ({
+        stream: convertArrayToReadableStream([
+          { type: 'stream-start', warnings: [] },
+          { type: 'response-metadata', id: 'gw-stream', modelId: 'anthropic/claude-sonnet-4-5' },
+          { type: 'text-start', id: 't1' },
+          { type: 'text-delta', id: 't1', delta: 'Hello' },
+          { type: 'text-end', id: 't1' },
+          {
+            type: 'finish',
+            finishReason: stop,
+            usage: usage(25, 2),
+            providerMetadata: {
+              gateway: {
+                cost: '0.000105',
+                routing: {
+                  originalModelId: 'anthropic/claude-sonnet-4-5',
+                  finalProvider: 'bedrock',
+                },
+              },
+            },
+          },
+        ]),
+      }),
+    });
+    await aiInteraction({ userId: 'u' }, async () => {
+      const result = streamText({ model: tracked(mock), prompt: 'hi' });
+      await result.consumeStream();
+    });
+    expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+      provider: 'aws.bedrock',
+      model: 'anthropic/claude-sonnet-4-5',
+      cost_usd: 0.000105,
+    });
+    expect(analytics.one('ai_llm_response_received').properties.requested_model).toBeUndefined();
   });
 
   it('closes in onFinish when the interaction is managed by hand', async () => {
