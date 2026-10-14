@@ -309,7 +309,9 @@ describe('wrapGoogleGenAI', () => {
     });
     expect(analytics.response()).toMatchObject({
       llm_call_count: 2,
-      tool_breakdown: [{ tool_name: 'get_weather', call_count: 1, error_count: 1 }],
+      tool_breakdown: [
+        { tool_name: 'get_weather', call_count: 1, error_count: 1, error_types: { api_error: 1 } },
+      ],
     });
   });
 

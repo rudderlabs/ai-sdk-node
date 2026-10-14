@@ -25,7 +25,11 @@ configure({ analytics, captureContent: true, toolBreakdown: true });
 
 // No prices ship with @rudderstack/ai. Register yours (USD per 1M tokens; Gemini bills thinking
 // tokens as output). A `google` price also applies to Vertex AI (`google.vertex`) calls.
-registerPrice('gemini-2.5-flash', { inputPerMtok: 0.3, outputPerMtok: 2.5, provider: 'google' });
+registerPrice('gemini-3.5-flash-lite', {
+  inputPerMtok: 0.3,
+  outputPerMtok: 2.5,
+  provider: 'google',
+});
 
 const baseUrl = process.env.GEMINI_BASE_URL;
 const google = wrapGoogleGenAI(
@@ -35,7 +39,7 @@ const google = wrapGoogleGenAI(
     ...(baseUrl ? { httpOptions: { baseUrl } } : {}),
   }),
 );
-const model = process.env.GEMINI_MODEL ?? 'gemini-2.5-flash';
+const model = process.env.GEMINI_MODEL ?? 'gemini-3.5-flash-lite';
 
 function getWeather(city: string): { city: string; conditions: string; temperatureC: number } {
   return { city, conditions: 'sunny', temperatureC: 20 };

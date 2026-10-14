@@ -59,6 +59,7 @@ interface Part {
   text?: string;
   thought?: boolean;
   functionCall?: FunctionCall;
+  executableCode?: unknown;
   functionResponse?: { id?: string; name?: string; response?: Record<string, unknown> };
 }
 interface Content {
@@ -124,6 +125,9 @@ function finishReasonOf(response: GenResponse, calledTool: boolean): string | un
   if (raw === 'STOP' && calledTool) return 'tool_calls';
   return FINISH_REASONS[raw] ?? raw;
 }
+
+/** Gemini's hosted code execution tool: each `executableCode` part is one call it ran. */
+const CODE_EXECUTION = 'code_execution';
 
 const hasCall = (parts: Part[]): boolean => parts.some((p) => p.functionCall);
 
@@ -198,7 +202,9 @@ function recordResponse(
   const calls = [...turns.flatMap(([call]) => partsOf(call)), ...parts].flatMap((p) =>
     p.functionCall
       ? [{ id: p.functionCall.id, name: p.functionCall.name, args: p.functionCall.args }]
-      : [],
+      : p.executableCode
+        ? [{ id: undefined, name: CODE_EXECUTION, args: undefined }]
+        : [],
   );
   if (calls.length) interaction.recordToolCall(calls.length, calls);
   for (const [, result] of turns) recordFunctionResponses(interaction, partsOf(result));
@@ -260,6 +266,8 @@ class GoogleStreamObserver extends BaseStreamObserver {
         this.interaction.firstTokenAt();
       if (!part.thought) this.noteText(part.text);
       if (part.functionCall) this.#noteCall(part.functionCall);
+      else if (part.executableCode)
+        this.noteTool(String(this.tools.size), undefined, CODE_EXECUTION);
     }
     if (hasCall(parts)) this.#requestCalledTool = true;
     const reason = finishReasonOf(chunk, this.#requestCalledTool);
