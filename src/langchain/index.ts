@@ -84,6 +84,7 @@ const responseIdOf = (v: unknown): string | undefined => {
 // broke out of or aborted fires nothing): it is ended as cancelled, so it does not leak.
 const STALE_MS = 10 * 60_000;
 const SWEEP_EVERY_MS = 60_000;
+const MAX_CLOSED_RUNS = 4096;
 
 function agentNameOf(metadata: Record<string, unknown> | undefined, tags: string[] | undefined) {
   for (const key of ['agent_name', 'lc_agent_name']) {
@@ -122,19 +123,25 @@ interface Generation {
 }
 
 /** Spec token fields of one LangChain `usage_metadata` (its `input_tokens` include cache tokens). */
-function tokensOf(usage: UsageMetadata) {
+function tokensOf(usage: UsageMetadata, provider?: string, model?: string) {
   const details = usage.input_token_details;
   const write1h = num(details?.ephemeral_1h_input_tokens);
   // Some integrations move cache writes into per-TTL fields and leave cache_creation at 0.
   const write = num(details?.cache_creation) || num(details?.ephemeral_5m_input_tokens) + write1h;
+  const reasoningTokens =
+    usage.output_token_details?.reasoning ??
+    usage.output_token_details?.reasoning_tokens ??
+    usage.output_tokens_details?.reasoning_tokens ??
+    usage.completion_tokens_details?.reasoning_tokens;
+  // LangChain JS exposes Gemini thinking separately from its visible output count. Anthropic on
+  // Vertex also reports provider `gcp.vertex_ai`, but its output count already includes thinking.
+  const gemini =
+    provider === 'gcp.gemini' ||
+    (provider === 'gcp.vertex_ai' && model?.toLowerCase().includes('gemini'));
   return {
     inputTokens: num(usage.input_tokens),
-    outputTokens: num(usage.output_tokens),
-    reasoningTokens:
-      usage.output_token_details?.reasoning ??
-      usage.output_token_details?.reasoning_tokens ??
-      usage.output_tokens_details?.reasoning_tokens ??
-      usage.completion_tokens_details?.reasoning_tokens,
+    outputTokens: num(usage.output_tokens) + (gemini ? num(reasoningTokens) : 0),
+    reasoningTokens,
     cachedInputTokens: num(details?.cache_read),
     cacheWriteTokens: write,
     cacheWrite1hTokens: write1h,
@@ -158,7 +165,7 @@ const addTokens = (a: Tokens, b: Tokens): Tokens => ({
 });
 
 /** Sums usage over every generation (one per prompt in a batch). */
-function usageOf(output: LLMResult) {
+function usageOf(output: LLMResult, provider?: string, model?: string) {
   let inputTokens = 0;
   let outputTokens = 0;
   let reasoningTokens: number | undefined;
@@ -170,7 +177,7 @@ function usageOf(output: LLMResult) {
     const usage = (gens?.[0] as Generation | undefined)?.message?.usage_metadata;
     if (!usage) continue;
     known = true;
-    const t = tokensOf(usage);
+    const t = tokensOf(usage, provider, model);
     inputTokens += t.inputTokens;
     outputTokens += t.outputTokens;
     if (t.reasoningTokens !== undefined)
@@ -248,6 +255,8 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
   readonly #emitPrompt: boolean;
   readonly #trigger: Trigger;
   readonly #runs = new Map<string, RunEntry>();
+  /** Recently finished run IDs: late descendants must not open empty root interactions. */
+  readonly #closedRuns = new Set<string>();
   /** Interactions whose end hook is registered. */
   readonly #hooked = new WeakSet<Interaction>();
   #swept = 0;
@@ -278,9 +287,10 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       resume = false,
       runName,
     }: { model?: boolean; resume?: boolean; runName?: string | undefined } = {},
-  ): RunEntry {
+  ): RunEntry | undefined {
     this.#sweep();
     const parent = parentRunId ? this.#runs.get(parentRunId) : undefined;
+    if ((parentRunId && this.#closedRuns.has(parentRunId)) || parent?.interaction.ended) return;
     let entry: RunEntry;
     if (parent) entry = { interaction: parent.interaction, owner: false, seen: Date.now() };
     else {
@@ -328,6 +338,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       for (const [runId, entry] of this.#runs) {
         if (entry.interaction !== interaction) continue;
         this.#runs.delete(runId);
+        this.#rememberClosed(runId);
         if (entry.open) this.#recordCancelled(entry);
       }
     });
@@ -364,10 +375,20 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       if (now - seen > STALE_MS) interaction.end({ status: 'cancelled' });
   }
 
+  #rememberClosed(runId: string): void {
+    this.#closedRuns.delete(runId);
+    this.#closedRuns.add(runId);
+    if (this.#closedRuns.size <= MAX_CLOSED_RUNS) return;
+    const oldest = this.#closedRuns.values().next().value;
+    if (oldest) this.#closedRuns.delete(oldest);
+  }
+
   #finish(runId: string, end?: EndOptions): void {
     const entry = this.#runs.get(runId);
     this.#runs.delete(runId);
-    if (entry?.owner) entry.interaction.end(end);
+    if (!entry) return;
+    this.#rememberClosed(runId);
+    if (entry.owner) entry.interaction.end(end);
   }
 
   #modelStart(
@@ -378,6 +399,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     metadata?: Record<string, unknown>,
   ): void {
     const entry = this.#attach(runId, parentRunId, metadata, tags, { model: true });
+    if (!entry) return;
     entry.startedAt = Date.now();
     entry.open = { usage: undefined };
     const provider = str(metadata?.ls_provider);
@@ -402,10 +424,8 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     runName?: string,
   ): void {
     safe(() => {
-      const parent =
-        parentRunId !== undefined && this.#runs.has(parentRunId) ? parentRunId : undefined;
-      this.#attach(runId, parent, metadata, tags, {
-        resume: !parent && isCommand(inputs),
+      this.#attach(runId, parentRunId, metadata, tags, {
+        resume: !(parentRunId && this.#runs.has(parentRunId)) && isCommand(inputs),
         runName,
       });
     });
@@ -473,7 +493,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       // Chunk usage adds up, as LangChain merges it: integrations send increments (Anthropic's
       // input on message_start, output on message_delta; Gemini's running totals as differences).
       if (usage && entry.open) {
-        const tokens = tokensOf(usage);
+        const tokens = tokensOf(usage, entry.provider, entry.model);
         entry.open.usage = entry.open.usage ? addTokens(entry.open.usage, tokens) : tokens;
       }
       // An empty role-only chunk is not a token; a tool-call chunk is.
@@ -492,11 +512,12 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       const meta = gen?.message?.response_metadata ?? {};
       const kwargs = gen?.message?.additional_kwargs ?? {};
       entry.interaction.keepAnswer((gen as { text?: unknown } | undefined)?.text);
-      const u = usageOf(output);
+      const model = str(meta.model_name) ?? str(meta.model) ?? str(kwargs.model) ?? entry.model;
+      const u = usageOf(output, entry.provider, model);
       entry.interaction.recordCall({
         integration: INTEGRATION,
         provider: entry.provider,
-        model: str(meta.model_name) ?? str(meta.model) ?? str(kwargs.model) ?? entry.model,
+        model,
         inputTokens: u.inputTokens,
         outputTokens: u.outputTokens,
         reasoningTokens: u.reasoningTokens,
@@ -585,6 +606,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
   ): void {
     safe(() => {
       const entry = this.#attach(runId, parentRunId, metadata, tags);
+      if (!entry) return;
       // The provider's tool-call ID lets a wrapped client's count and this one agree; without
       // one, the run ID keys the call so its result can find it.
       const id = str(toolCallId);

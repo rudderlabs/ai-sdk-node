@@ -19,7 +19,13 @@ export async function register(): Promise<void> {
     dataPlaneUrl: RUDDERSTACK_DATA_PLANE_URL,
   });
   // Product events (aiInteraction) and span events share one client.
-  configure({ analytics });
+  configure({
+    analytics,
+    classifier: {
+      // Replace this deterministic example classifier with your own model or function.
+      classify: async () => ({ intent: 'order_status', outcome: 'resolved' }),
+    },
+  });
   registerOTel({
     serviceName: 'nextjs-chat',
     // The processor, not an exporter: it tags spans with the active interaction for the join.

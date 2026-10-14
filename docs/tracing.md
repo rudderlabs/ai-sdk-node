@@ -67,7 +67,20 @@ export async function register() {
 }
 ```
 
-On Vercel, `@vercel/otel` flushes every processor at the end of each request (`waitUntil`), and RudderStack's `forceFlush()` also flushes the RudderStack client. `NodeSDK` from `@opentelemetry/sdk-node`, beside another vendor's processor:
+On Vercel, `@vercel/otel` flushes every processor at the end of each request. Also register the SDK's `flush()` with Vercel's request lifetime so asynchronous classifications and product events finish before the serverless invocation is frozen:
+
+```ts
+import { flush } from '@rudderstack/ai';
+import { waitUntil } from '@vercel/functions';
+
+export async function POST(request: Request) {
+  const response = await handleRequest(request);
+  waitUntil(flush());
+  return response;
+}
+```
+
+Call `waitUntil(flush())` after the interaction or AI SDK response has completed; it does not delay the HTTP response. See the complete [`tracing-nextjs`](../examples/tracing-nextjs) route. `NodeSDK` from `@opentelemetry/sdk-node`, beside another vendor's processor:
 
 ```ts
 const sdk = new NodeSDK({

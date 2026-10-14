@@ -79,7 +79,8 @@ export function clearPrices(): void {
 // What may follow a registered name on the same model: dates, snapshot numbers, versions and
 // tags (`-2024-08-06`, `-20251001`, `-0613`, `-001`, `-v2`, `:0`, `@20241022`, `-latest`), never
 // a word such as `-mini`, which names another model. Shared with the Python SDK.
-const GOOGLE = new Set(['google', 'google.vertex']);
+// Keep integration-specific emitted labels stable while sharing one Gemini price namespace.
+const GOOGLE_PRICE_PROVIDERS = new Set(['google', 'google.vertex', 'gcp.gemini', 'gcp.vertex_ai']);
 
 // Bedrock cross-region inference profile prefixes (`us.anthropic.claude-...`).
 const BEDROCK_PROFILES = ['us.', 'us-gov.', 'eu.', 'apac.', 'jp.', 'au.', 'global.'];
@@ -89,7 +90,7 @@ const BEDROCK_PROFILES = ['us.', 'us-gov.', 'eu.', 'apac.', 'jp.', 'au.', 'globa
  * followed by a version suffix; the longest such name wins, and on equal names a price for
  * the call's provider beats one for its alias, which beats a generic one, whatever the
  * registration order. A provider-specific price only matches that provider and its alias:
- * `google` and `google.vertex` (the Gemini API and Vertex AI) share prices.
+ * Google Gen AI and LangChain Gemini/Vertex provider labels share prices without being renamed.
  *
  * Cloud model IDs: for `aws.bedrock` the model also matches without its inference-profile
  * prefix and then without its vendor prefix (`us.anthropic.claude-sonnet-4-5-20250929-v1:0` as
@@ -122,7 +123,14 @@ export function lookupPrice(
     const sep = key.indexOf('|');
     const kp = key.slice(0, sep);
     const km = key.slice(sep + 1);
-    const rank = kp === p ? 2 : kp && GOOGLE.has(kp) && GOOGLE.has(p) ? 1 : kp ? -1 : 0;
+    const rank =
+      kp === p
+        ? 2
+        : kp && GOOGLE_PRICE_PROVIDERS.has(kp) && GOOGLE_PRICE_PROVIDERS.has(p)
+          ? 1
+          : kp
+            ? -1
+            : 0;
     if (rank < 0) continue;
     candidates.forEach((c, index) => {
       if (!isVersionOf(c, km)) return;

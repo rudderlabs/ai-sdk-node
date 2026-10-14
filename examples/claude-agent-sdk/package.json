@@ -2,7 +2,7 @@
   "name": "@examples/claude-agent-sdk",
   "version": "0.0.0",
   "private": true,
-  "description": "Minimal @rudderstack/ai example: Claude Agent SDK with a custom tool, tracked with trackedQuery",
+  "description": "Claude Agent SDK with a real local MCP server over stdio or Streamable HTTP, tracked with trackedQuery",
   "type": "module",
   "scripts": {
     "start": "node --env-file-if-exists=.env src/index.ts"

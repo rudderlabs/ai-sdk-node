@@ -435,11 +435,15 @@ describe('parity rules', () => {
       });
       for await (const _ of stream);
     });
-    expect(analytics.response()).toMatchObject({
+    const response = analytics.response();
+    expect(response).toMatchObject({
       response_status: 'error',
       error_type: 'api_error',
       tool_call_count: 1,
+      total_input_tokens: 20,
+      total_output_tokens: 12,
     });
+    expect(response).not.toHaveProperty('total_cost_usd');
   });
 
   it('counts a messages.stream() the app breaks out of as a cancelled call', async () => {

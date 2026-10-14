@@ -4,9 +4,9 @@ name: Live examples
 # the real OpenAI, Anthropic, OpenRouter (a :free model) and Gemini APIs behind the recording proxy; their events go to a local
 # data plane and are checked against the recorded calls, and the scrubbed recordings are
 # uploaded under the committed cassette names. An example without its key is skipped.
-# example (manual only): the other command-line examples against the real OpenAI, Anthropic,
-# Gemini, Bedrock and RudderStack APIs. chat-app and tracing-express-chat are long-running servers and are
-# not included. Each example is skipped when its secrets are not configured.
+# example (nightly and manual): the other command-line examples against the real OpenAI,
+# Anthropic, Gemini, Bedrock and RudderStack APIs. chat-app and tracing-express-chat are
+# long-running servers and are not included. Each example is skipped when its secrets are not configured.
 # tracing-vercel-ai-sdk uses Anthropic when it is the only provider key.
 on:
   schedule:
@@ -66,8 +66,7 @@ jobs:
           retention-days: 7
 
   example:
-    name: ${{ matrix.example }}
-    if: github.event_name == 'workflow_dispatch'
+    name: ${{ matrix.example }}${{ matrix.mode && format(' ({0})', matrix.mode) || '' }}
     runs-on: ubuntu-latest
     environment: live-examples
     strategy:
@@ -76,6 +75,10 @@ jobs:
         include:
           - example: openai-agents
             provider_key: OPENAI_API_KEY
+          - example: openai-retry
+            provider_key: OPENAI_API_KEY
+          - example: azure-openai
+            provider_key: AZURE_OPENAI_API_KEY
           - example: google-genai
             provider_key: GEMINI_API_KEY
           - example: bedrock-converse
@@ -90,6 +93,14 @@ jobs:
             provider_key: ANTHROPIC_API_KEY
           - example: background-agent
             provider_key: ANTHROPIC_API_KEY
+          - example: anthropic
+            mode: bedrock
+            provider_key: AWS_ACCESS_KEY_ID
+          - example: anthropic
+            mode: vertex
+            provider_key: GOOGLE_APPLICATION_CREDENTIALS_JSON
+          - example: lambda-handler
+            provider_key: OPENAI_API_KEY
     env:
       RUDDERSTACK_AI_DEBUG: '1'
     steps:
@@ -102,10 +113,16 @@ jobs:
         id: secrets
         env:
           PROVIDER_KEY: ${{ matrix.provider_key }}
-          HAS_PROVIDER_KEY: ${{ (matrix.provider_key == 'OPENAI_API_KEY' && secrets.OPENAI_API_KEY != '') || (matrix.provider_key == 'ANTHROPIC_API_KEY' && secrets.ANTHROPIC_API_KEY != '') || (matrix.provider_key == 'GEMINI_API_KEY' && secrets.GEMINI_API_KEY != '') || (matrix.provider_key == 'AWS_ACCESS_KEY_ID' && secrets.AWS_ACCESS_KEY_ID != '') }}
+          HAS_PROVIDER_KEY: ${{ (matrix.provider_key == 'OPENAI_API_KEY' && secrets.OPENAI_API_KEY != '') || (matrix.provider_key == 'AZURE_OPENAI_API_KEY' && secrets.AZURE_OPENAI_API_KEY != '') || (matrix.provider_key == 'ANTHROPIC_API_KEY' && secrets.ANTHROPIC_API_KEY != '') || (matrix.provider_key == 'GEMINI_API_KEY' && secrets.GEMINI_API_KEY != '') || (matrix.provider_key == 'AWS_ACCESS_KEY_ID' && secrets.AWS_ACCESS_KEY_ID != '') || (matrix.provider_key == 'GOOGLE_APPLICATION_CREDENTIALS_JSON' && secrets.GOOGLE_APPLICATION_CREDENTIALS_JSON != '') }}
+          HAS_AZURE_OPENAI_ENDPOINT: ${{ secrets.AZURE_OPENAI_ENDPOINT != '' }}
+          HAS_AZURE_OPENAI_DEPLOYMENT: ${{ secrets.AZURE_OPENAI_DEPLOYMENT != '' }}
           HAS_AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY != '' }}
           HAS_AWS_REGION: ${{ secrets.AWS_REGION != '' }}
           HAS_BEDROCK_MODEL_ID: ${{ secrets.BEDROCK_MODEL_ID != '' }}
+          HAS_ANTHROPIC_BEDROCK_MODEL: ${{ secrets.ANTHROPIC_BEDROCK_MODEL != '' }}
+          HAS_ANTHROPIC_VERTEX_PROJECT_ID: ${{ secrets.ANTHROPIC_VERTEX_PROJECT_ID != '' }}
+          HAS_ANTHROPIC_VERTEX_MODEL: ${{ secrets.ANTHROPIC_VERTEX_MODEL != '' }}
+          HAS_CLOUD_ML_REGION: ${{ secrets.CLOUD_ML_REGION != '' }}
           HAS_RUDDERSTACK_WRITE_KEY: ${{ secrets.RUDDERSTACK_WRITE_KEY != '' }}
           HAS_RUDDERSTACK_DATA_PLANE_URL: ${{ secrets.RUDDERSTACK_DATA_PLANE_URL != '' }}
         run: |
@@ -113,10 +130,23 @@ jobs:
           if [ "$HAS_PROVIDER_KEY" != "true" ]; then missing="$missing $PROVIDER_KEY"; fi
           if [ "$HAS_RUDDERSTACK_WRITE_KEY" != "true" ]; then missing="$missing RUDDERSTACK_WRITE_KEY"; fi
           if [ "$HAS_RUDDERSTACK_DATA_PLANE_URL" != "true" ]; then missing="$missing RUDDERSTACK_DATA_PLANE_URL"; fi
+          if [ "$PROVIDER_KEY" = "AZURE_OPENAI_API_KEY" ]; then
+            if [ "$HAS_AZURE_OPENAI_ENDPOINT" != "true" ]; then missing="$missing AZURE_OPENAI_ENDPOINT"; fi
+            if [ "$HAS_AZURE_OPENAI_DEPLOYMENT" != "true" ]; then missing="$missing AZURE_OPENAI_DEPLOYMENT"; fi
+          fi
           if [ "$PROVIDER_KEY" = "AWS_ACCESS_KEY_ID" ]; then
             if [ "$HAS_AWS_SECRET_ACCESS_KEY" != "true" ]; then missing="$missing AWS_SECRET_ACCESS_KEY"; fi
             if [ "$HAS_AWS_REGION" != "true" ]; then missing="$missing AWS_REGION"; fi
-            if [ "$HAS_BEDROCK_MODEL_ID" != "true" ]; then missing="$missing BEDROCK_MODEL_ID"; fi
+            if [ "${{ matrix.mode }}" = "bedrock" ]; then
+              if [ "$HAS_ANTHROPIC_BEDROCK_MODEL" != "true" ]; then missing="$missing ANTHROPIC_BEDROCK_MODEL"; fi
+            elif [ "$HAS_BEDROCK_MODEL_ID" != "true" ]; then
+              missing="$missing BEDROCK_MODEL_ID"
+            fi
+          fi
+          if [ "$PROVIDER_KEY" = "GOOGLE_APPLICATION_CREDENTIALS_JSON" ]; then
+            if [ "$HAS_ANTHROPIC_VERTEX_PROJECT_ID" != "true" ]; then missing="$missing ANTHROPIC_VERTEX_PROJECT_ID"; fi
+            if [ "$HAS_CLOUD_ML_REGION" != "true" ]; then missing="$missing CLOUD_ML_REGION"; fi
+            if [ "$HAS_ANTHROPIC_VERTEX_MODEL" != "true" ]; then missing="$missing ANTHROPIC_VERTEX_MODEL"; fi
           fi
           if [ -n "$missing" ]; then
             echo "::warning::skipping ${{ matrix.example }}: missing secrets:$missing"
@@ -144,11 +174,23 @@ jobs:
           npm ci
           npm run build
 
+      - name: Configure Google Application Default Credentials
+        if: steps.secrets.outputs.run == 'true' && matrix.provider_key == 'GOOGLE_APPLICATION_CREDENTIALS_JSON'
+        env:
+          GOOGLE_APPLICATION_CREDENTIALS_JSON: ${{ secrets.GOOGLE_APPLICATION_CREDENTIALS_JSON }}
+        run: |
+          printf '%s' "$GOOGLE_APPLICATION_CREDENTIALS_JSON" > "$RUNNER_TEMP/google-application-credentials.json"
+          chmod 600 "$RUNNER_TEMP/google-application-credentials.json"
+
       - name: Run the example against the real APIs
         if: steps.secrets.outputs.run == 'true'
         working-directory: examples/${{ matrix.example }}
         env:
           OPENAI_API_KEY: ${{ matrix.provider_key == 'OPENAI_API_KEY' && secrets.OPENAI_API_KEY || '' }}
+          AZURE_OPENAI_API_KEY: ${{ matrix.provider_key == 'AZURE_OPENAI_API_KEY' && secrets.AZURE_OPENAI_API_KEY || '' }}
+          AZURE_OPENAI_ENDPOINT: ${{ matrix.provider_key == 'AZURE_OPENAI_API_KEY' && secrets.AZURE_OPENAI_ENDPOINT || '' }}
+          AZURE_OPENAI_DEPLOYMENT: ${{ matrix.provider_key == 'AZURE_OPENAI_API_KEY' && secrets.AZURE_OPENAI_DEPLOYMENT || '' }}
+          AZURE_OPENAI_MODEL: ${{ matrix.provider_key == 'AZURE_OPENAI_API_KEY' && secrets.AZURE_OPENAI_MODEL || 'gpt-4o-mini' }}
           ANTHROPIC_API_KEY: ${{ matrix.provider_key == 'ANTHROPIC_API_KEY' && secrets.ANTHROPIC_API_KEY || '' }}
           GEMINI_API_KEY: ${{ matrix.provider_key == 'GEMINI_API_KEY' && secrets.GEMINI_API_KEY || '' }}
           AWS_ACCESS_KEY_ID: ${{ matrix.provider_key == 'AWS_ACCESS_KEY_ID' && secrets.AWS_ACCESS_KEY_ID || '' }}
@@ -156,6 +198,11 @@ jobs:
           AWS_SESSION_TOKEN: ${{ matrix.provider_key == 'AWS_ACCESS_KEY_ID' && secrets.AWS_SESSION_TOKEN || '' }}
           AWS_REGION: ${{ matrix.provider_key == 'AWS_ACCESS_KEY_ID' && secrets.AWS_REGION || '' }}
           BEDROCK_MODEL_ID: ${{ matrix.provider_key == 'AWS_ACCESS_KEY_ID' && secrets.BEDROCK_MODEL_ID || '' }}
+          ANTHROPIC_BEDROCK_MODEL: ${{ matrix.mode == 'bedrock' && secrets.ANTHROPIC_BEDROCK_MODEL || '' }}
+          GOOGLE_APPLICATION_CREDENTIALS: ${{ matrix.provider_key == 'GOOGLE_APPLICATION_CREDENTIALS_JSON' && format('{0}/google-application-credentials.json', runner.temp) || '' }}
+          ANTHROPIC_VERTEX_PROJECT_ID: ${{ matrix.mode == 'vertex' && secrets.ANTHROPIC_VERTEX_PROJECT_ID || '' }}
+          ANTHROPIC_VERTEX_MODEL: ${{ matrix.mode == 'vertex' && secrets.ANTHROPIC_VERTEX_MODEL || '' }}
+          CLOUD_ML_REGION: ${{ matrix.mode == 'vertex' && secrets.CLOUD_ML_REGION || '' }}
           RUDDERSTACK_WRITE_KEY: ${{ secrets.RUDDERSTACK_WRITE_KEY }}
           RUDDERSTACK_DATA_PLANE_URL: ${{ secrets.RUDDERSTACK_DATA_PLANE_URL }}
-        run: npm start
+        run: npm start -- ${{ matrix.mode }}

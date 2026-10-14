@@ -22,6 +22,7 @@ Shared, byte for byte, by the Node.js (`@rudderstack/ai`) and Python (`ruddersta
 
 - `synthetic: true`: written from the provider's documented response examples (`sources`), not recorded. A recording has `synthetic: false`, `recorded_at` and no `sources`.
 - `request`: `method` and `path` only (no query, headers or body), so credentials sent by the client are never stored.
+- `telemetry.logical_call: false` (optional): replay the transport interaction but exclude it from provider facts and event expectations. Use this for retry attempts that the provider SDK hides from the wrapped logical call.
 - `response`: `status`, `headers` and either `body` (parsed JSON, or a string when the body is not JSON) or `events`. `events` holds a streamed body: `[{ "event"?: string, "payload": any }]`. For `text/event-stream` each entry is one server-sent event (`event:` line when present, `payload` from the `data:` line, parsed JSON or a string such as `[DONE]`). For `application/vnd.amazon.eventstream` each entry is one AWS event-stream message (`:event-type` header and JSON payload).
 
 ## Recording
@@ -37,11 +38,11 @@ A recording proxy listens on `127.0.0.1` and forwards each request, unchanged, t
 
 ## Replay
 
-Replaying a cassette queues each interaction on a model route as an exact reply of the mock LLM server, in order, with its status and kept headers: `body` as JSON, `events` as server-sent events (`event:` line when present; a string payload such as `[DONE]` sent as is). The real provider clients and frameworks parse them. After the run, every queued reply must have been served.
+Replaying a cassette queues each interaction on its exact request path as a reply of the mock LLM server, in order, with its status and kept headers: `body` as JSON, `events` as server-sent events (`event:` line when present; a string payload such as `[DONE]` sent as is). Exact paths prevent direct, Bedrock, and Vertex calls normalized to the same Anthropic model route from consuming each other's replies. The real provider clients and frameworks parse them. After the run, every queued reply must have been served.
 
 ## Provider facts
 
-`provider_facts(cassette)` turns each interaction on a model route into one call fact; other interactions (`/embeddings`, `/messages/count_tokens`, `/models`, ...) are ignored. A route is the path's ending: `/chat/completions` → `openai.chat`, `/responses` → `openai.responses`, `/messages` → `anthropic.messages`, `:generateContent` → `google.generate`, `:streamGenerateContent` → `google.stream` (the Gemini API's `models/<model>:...`; the client's `?alt=sse` and any `key` query parameter are not part of the stored path).
+`provider_facts(cassette)` turns each model-route interaction whose `telemetry.logical_call` is not `false` into one call fact; other interactions (`/embeddings`, `/messages/count_tokens`, `/models`, retry attempts explicitly hidden by the SDK, ...) are ignored. A route is the path's ending: `/chat/completions` → `openai.chat`, `/responses` → `openai.responses`, `/messages` → `anthropic.messages`; the Anthropic SDK cloud equivalents `/model/<model>/invoke[-with-response-stream]` (Bedrock) and `/publishers/anthropic/models/<model>:rawPredict|streamRawPredict` (Vertex) also → `anthropic.messages`; `:generateContent` → `google.generate`, `:streamGenerateContent` → `google.stream` (the Gemini API's `models/<model>:...`; the client's `?alt=sse` and any `key` query parameter are not part of the stored path).
 
 ```json
 { "api": "openai.chat", "status": "success", "model": "gpt-4.1-mini-2025-04-14", "finish_reason": "stop",
@@ -53,7 +54,7 @@ Missing numbers are 0. On `openai.*` routes, a response's `x-litellm-model-name`
 | `api` | `model` | `finish_reason` | `usage` | `tools` |
 | --- | --- | --- | --- | --- |
 | `openai.chat` | `model` | `choices[0].finish_reason` | `input` `prompt_tokens`, `output` `completion_tokens`, `cached` `prompt_tokens_details.cached_tokens`, `reasoning` `completion_tokens_details.reasoning_tokens` | `choices[0].message.tool_calls[].function.name` |
-| `openai.chat`, streamed | first payload's `model` | last non-null `choices[0].finish_reason` | the last non-null `usage`, as above | each `delta.tool_calls[]` entry with a `function.name` |
+| `openai.chat`, streamed | first non-empty payload `model` (Azure may send a prompt-filter payload with an empty model first) | last non-null `choices[0].finish_reason` | the last non-null `usage`, as above | each `delta.tool_calls[]` entry with a `function.name` |
 | `openai.responses` | `model` | `tool_calls` when `output` has a `function_call` item, else `stop` for `status: completed`, `length` for `status: incomplete` with `incomplete_details.reason: max_output_tokens`, otherwise `status` | `input` `input_tokens`, `output` `output_tokens`, `cached` `input_tokens_details.cached_tokens`, `reasoning` `output_tokens_details.reasoning_tokens` | `output[]` items of type `function_call`: `name` |
 | `openai.responses`, streamed | as above, from the `response.completed` (or `response.incomplete` / `response.failed`) event's `response` | | | |
 | `anthropic.messages` | `model` | `stop_reason` | `input` `input_tokens + cache_read_input_tokens + cache_creation_input_tokens`, `output` `output_tokens`, `cached` `cache_read_input_tokens`, `cache_write` `cache_creation_input_tokens`, `reasoning` `output_tokens_details.thinking_tokens` | `content[]` blocks of type `tool_use`: `name` |

@@ -28,6 +28,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { createServer as createHttp2Server, type Http2Session } from 'node:http2';
 import type { AddressInfo } from 'node:net';
 import { crc32 } from 'node:zlib';
+import { routeOf } from './cassettes.ts';
 
 export interface RecordedRequest {
   method: string;
@@ -60,19 +61,26 @@ export interface MockLlmServer {
 export type ScriptRoute =
   'openai.chat' | 'openai.responses' | 'anthropic.messages' | 'google.generate' | 'google.stream';
 
+interface ScriptPath {
+  path?: string | undefined;
+}
+
 /**
  * An exact reply: a JSON body, a server-sent event stream, or `hang` (accept the
- * request and never answer, so the client times out or aborts).
+ * request and never answer, so the client times out or aborts). `path` narrows a
+ * route queue entry to a recorded request path; entries without it match any path.
  */
-export type ScriptedReply =
-  | { status?: number; headers?: Record<string, string>; json: unknown }
-  | {
-      status?: number;
-      headers?: Record<string, string>;
-      sse: Array<{ event?: string; data: unknown }>;
-      hang_after?: boolean;
-    }
-  | { hang: true };
+export type ScriptedReply = ScriptPath &
+  (
+    | { status?: number; headers?: Record<string, string>; json: unknown }
+    | {
+        status?: number;
+        headers?: Record<string, string>;
+        sse: Array<{ event?: string; data: unknown }>;
+        hang_after?: boolean;
+      }
+    | { hang: true }
+  );
 
 export interface MockLlmServerOptions {
   port?: number;
@@ -827,16 +835,8 @@ export async function startMockLlmServer(
   const scripts = new Map<ScriptRoute, ScriptedReply[]>();
   const cassetteTurns = new Map<ScriptRoute, number>();
   const cassette = bedrockCassette();
-  // Replayed in order per route; once used up, a route answers 404.
+  // Replayed in order per route and exact path; once used up, a route answers 404.
   const bedrockCursor: Record<BedrockRoute, number> = { converse: 0, 'converse-stream': 0 };
-  const routeOf = (path: string): ScriptRoute | undefined => {
-    if (path.endsWith('/chat/completions')) return 'openai.chat';
-    if (path.endsWith('/responses')) return 'openai.responses';
-    if (path.endsWith('/messages')) return 'anthropic.messages';
-    if (path.endsWith(':generateContent')) return 'google.generate';
-    if (path.endsWith(':streamGenerateContent')) return 'google.stream';
-    return undefined;
-  };
   const handle = (req: IncomingMessage, res: ServerResponse): void => {
     void (async () => {
       const path = (req.url ?? '/').split('?')[0] ?? '/';
@@ -845,7 +845,9 @@ export async function startMockLlmServer(
       const auth = authFailure(body?.model, /\/messages(\/count_tokens)?$/.test(path));
       if (auth) return sendJson(res, ...auth);
       const route = req.method === 'POST' ? routeOf(path) : undefined;
-      const scripted = route ? scripts.get(route)?.shift() : undefined;
+      const queue = route ? scripts.get(route) : undefined;
+      const scriptedIndex = queue?.findIndex((reply) => !reply.path || reply.path === path) ?? -1;
+      const scripted = scriptedIndex >= 0 ? queue?.splice(scriptedIndex, 1)[0] : undefined;
       if (scripted) {
         if ('hang' in scripted) return; // never answer
         if ('json' in scripted)

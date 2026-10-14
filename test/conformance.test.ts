@@ -580,6 +580,19 @@ async function runStep(step: Json, state: RunState): Promise<void> {
       else await invoke();
       return;
     }
+    case 'langchain_late_callbacks': {
+      const handler = new RudderStackCallbackHandler();
+      const metadata = step.metadata as Json | undefined;
+      handler.handleChainStart({} as never, {}, 'parent', undefined, [], metadata);
+      handler.handleChainEnd({}, 'parent');
+      handler.handleChatModelStart({} as never, [[]], 'late-model-child', 'parent', {}, [], {
+        ls_provider: 'openai',
+      });
+      handler.handleLLMEnd({ generations: [] }, 'late-model-child');
+      handler.handleChainStart({} as never, {}, 'late-chain-child', 'parent');
+      handler.handleChainEnd({}, 'late-chain-child');
+      return;
+    }
     case 'langchain_multi_prompt_run': {
       // One model run over several prompts, as a batching integration reports it: one start, one end.
       const handler = new RudderStackCallbackHandler();

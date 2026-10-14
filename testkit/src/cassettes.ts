@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { createServer, request as httpRequest, type IncomingHttpHeaders } from 'node:http';
 import { request as httpsRequest } from 'node:https';
 import type { AddressInfo } from 'node:net';
-import type { MockLlmServer, ScriptRoute } from './mock-llm-server.ts';
+import type { MockLlmServer, ScriptedReply, ScriptRoute } from './mock-llm-server.ts';
 import type { TrackedEvent } from './schema.ts';
 
 export const CASSETTES_DIR = new URL('../../spec/fixtures/cassettes/', import.meta.url);
@@ -17,6 +17,7 @@ export interface StreamEvent {
 
 export interface CassetteInteraction {
   request: { method: string; path: string };
+  telemetry?: { logical_call?: boolean };
   response: {
     status: number;
     headers: Record<string, string>;
@@ -162,7 +163,12 @@ export function routeOf(path: string): ScriptRoute | undefined {
   const p = path.split('?')[0]!;
   if (p.endsWith('/chat/completions')) return 'openai.chat';
   if (p.endsWith('/responses')) return 'openai.responses';
-  if (p.endsWith('/messages')) return 'anthropic.messages';
+  if (
+    p.endsWith('/messages') ||
+    /\/model\/[^/]+\/invoke(?:-with-response-stream)?$/.test(p) ||
+    /\/publishers\/anthropic\/models\/[^/]+:(?:rawPredict|streamRawPredict)$/.test(p)
+  )
+    return 'anthropic.messages';
   if (p.endsWith(':generateContent')) return 'google.generate';
   if (p.endsWith(':streamGenerateContent')) return 'google.stream';
   return undefined;
@@ -305,15 +311,14 @@ function bodyFact(api: ScriptRoute, response: CassetteInteraction['response']): 
     return fact;
   }
   if (api === 'openai.chat') {
-    let first = true;
     for (const { payload } of payloads) {
       if (!payload) continue;
       if (obj(payload.error)) {
         fact.status = 'error';
         break;
       }
-      if (first) fact.model = str(payload.model);
-      first = false;
+      const model = str(payload.model);
+      if (!fact.model && model) fact.model = model;
       const choice = list(payload.choices)[0];
       if (choice?.finish_reason != null) fact.finish_reason = str(choice.finish_reason);
       if (payload.usage != null) fact.usage = chatUsage(obj(payload.usage));
@@ -350,7 +355,8 @@ function bodyFact(api: ScriptRoute, response: CassetteInteraction['response']): 
 
 /** One fact per model call in the cassette, in order. */
 export function providerFacts(cassette: Cassette): CallFact[] {
-  return cassette.interactions.flatMap(({ request, response }) => {
+  return cassette.interactions.flatMap(({ request, response, telemetry }) => {
+    if (telemetry?.logical_call === false) return [];
     const api = routeOf(request.path);
     return api ? [callFact(api, response)] : [];
   });
@@ -403,18 +409,22 @@ export function replayCassette(llm: MockLlmServer, cassette: Cassette): void {
     const route = routeOf(request.path);
     if (!route) continue;
     const headers = { 'content-type': 'application/json', ...response.headers };
-    llm.script(
-      route,
-      response.events
-        ? {
-            status: response.status,
-            headers,
-            sse: response.events.map(({ event, payload }) =>
-              event ? { event, data: payload } : { data: payload },
-            ),
-          }
-        : { status: response.status, headers, json: response.body },
-    );
+    const reply: ScriptedReply = response.events
+      ? {
+          path: request.path.split('?')[0]!,
+          status: response.status,
+          headers,
+          sse: response.events.map(({ event, payload }) =>
+            event ? { event, data: payload } : { data: payload },
+          ),
+        }
+      : {
+          path: request.path.split('?')[0]!,
+          status: response.status,
+          headers,
+          json: response.body,
+        };
+    llm.script(route, reply);
   }
 }
 

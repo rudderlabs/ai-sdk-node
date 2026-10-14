@@ -19,7 +19,12 @@ import {
 
 const EXAMPLES = {
   openai: { cassette: 'node-openai', provider: 'openai' },
-  anthropic: { cassette: 'node-anthropic', provider: 'anthropic' },
+  'openai-responses': { cassette: 'node-openai-responses', provider: 'openai' },
+  anthropic: {
+    cassette: 'node-anthropic-advanced',
+    provider: 'anthropic',
+    args: ['advanced'],
+  },
   langchain: {
     cassette: 'node-langchain-openai',
     provider: 'openai',
