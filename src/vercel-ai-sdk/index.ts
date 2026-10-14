@@ -36,6 +36,7 @@ export interface NormalisedUsage {
   outputTokens: number;
   cachedInputTokens: number;
   cacheWriteTokens: number;
+  reasoningTokens?: number;
 }
 
 const INTEGRATION = 'vercel-ai-sdk' as const;
@@ -46,6 +47,7 @@ interface Usage {
   outputTokens: number;
   cachedInputTokens: number;
   cacheWriteTokens: number;
+  reasoningTokens?: number;
 }
 
 /**
@@ -66,6 +68,7 @@ function usageOf(usage: unknown): Usage | undefined {
   return {
     inputTokens: num(total),
     outputTokens: num(o.total),
+    ...(typeof o.reasoning === 'number' ? { reasoningTokens: num(o.reasoning) } : {}),
     cachedInputTokens: read,
     cacheWriteTokens: write,
   };

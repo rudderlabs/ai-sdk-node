@@ -306,6 +306,13 @@ export class BaseStreamObserver implements StreamObserver {
   responseId: string | undefined;
   inputTokens: number | undefined;
   outputTokens: number | undefined;
+  reasoningTokens: number | undefined;
+  /**
+   * Provider requests the stream spans: more with Google automatic function calling, where some
+   * of them may report no usage (`usageComplete` false).
+   */
+  callCount = 1;
+  usageComplete = true;
   cachedInputTokens = 0;
   cacheWriteTokens = 0;
   cacheWrite1hTokens = 0;
@@ -416,6 +423,8 @@ export class BaseStreamObserver implements StreamObserver {
       model: this.model,
       inputTokens: this.inputTokens ?? 0,
       outputTokens: this.outputTokens ?? 0,
+      reasoningTokens: this.reasoningTokens,
+      callCount: this.callCount,
       cachedInputTokens: this.cachedInputTokens,
       cacheWriteTokens: this.cacheWriteTokens,
       cacheWrite1hTokens: this.cacheWrite1hTokens,
@@ -424,7 +433,10 @@ export class BaseStreamObserver implements StreamObserver {
       // A stream closed before it completed is a cancelled call: its partial tokens are
       // kept but left unpriced, since that is not what the provider bills.
       errorType: cancelled ? 'cancelled' : undefined,
-      usageKnown: !cancelled && (this.inputTokens !== undefined || this.outputTokens !== undefined),
+      usageKnown:
+        !cancelled &&
+        this.usageComplete &&
+        (this.inputTokens !== undefined || this.outputTokens !== undefined),
       startedAt: this.startedAt,
       outputText: this.text || undefined,
     });

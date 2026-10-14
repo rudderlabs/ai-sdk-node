@@ -77,15 +77,18 @@ export function clearPrices(): void {
 // What may follow a registered name on the same model: dates, snapshot numbers, versions and
 // tags (`-2024-08-06`, `-20251001`, `-0613`, `-001`, `-v2`, `:0`, `@20241022`, `-latest`), never
 // a word such as `-mini`, which names another model. Shared with the Python SDK.
+const GOOGLE = new Set(['google', 'google.vertex']);
+
 // The alternatives never overlap and a `:`/`@` tag only ends the suffix, so matching is linear.
 const VERSION_SUFFIX =
   /^(?:-[0-9]{4}-[0-9]{2}-[0-9]{2}|-[0-9]{8}|-[0-9]{3,4}|-v[0-9]+(?:\.[0-9]+)*|-latest)*(?:[:@][0-9a-z._-]+)?$/;
 
 /**
  * Finds the registered price for a call: a registered name matches the model exactly or
- * followed by a version suffix; the longest such name wins, and on equal names a
- * provider-specific price beats a generic one, whatever the registration order. A
- * provider-specific price only matches that provider.
+ * followed by a version suffix; the longest such name wins, and on equal names a price for
+ * the call's provider beats one for its alias, which beats a generic one, whatever the
+ * registration order. A provider-specific price only matches that provider and its alias:
+ * `google` and `google.vertex` (the Gemini API and Vertex AI) share prices.
  */
 export function lookupPrice(
   provider: string | null | undefined,
@@ -94,16 +97,16 @@ export function lookupPrice(
   if (!model) return undefined;
   const m = model.toLowerCase();
   const p = (provider ?? '').toLowerCase();
-  let best: { len: number; specific: boolean; price: Price } | undefined;
+  let best: { len: number; rank: number; price: Price } | undefined;
   for (const [key, price] of state.prices) {
     const sep = key.indexOf('|');
     const kp = key.slice(0, sep);
     const km = key.slice(sep + 1);
-    if ((kp && kp !== p) || !m.startsWith(km)) continue;
+    const rank = kp === p ? 2 : kp && GOOGLE.has(kp) && GOOGLE.has(p) ? 1 : kp ? -1 : 0;
+    if (rank < 0 || !m.startsWith(km)) continue;
     if (m.length > km.length && !VERSION_SUFFIX.test(m.slice(km.length))) continue;
-    const specific = kp !== '';
-    if (!best || km.length > best.len || (km.length === best.len && specific && !best.specific)) {
-      best = { len: km.length, specific, price };
+    if (!best || km.length > best.len || (km.length === best.len && rank > best.rank)) {
+      best = { len: km.length, rank, price };
     }
   }
   return best?.price;

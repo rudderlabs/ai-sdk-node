@@ -1,0 +1,456 @@
+/**
+ * Google Gen AI client wrapper: `@rudderstack/ai/google-genai`.
+ *
+ * Token normalisation (spec v0.2), from `GenerateContentResponseUsageMetadata`:
+ * `totalTokenCount = promptTokenCount + toolUsePromptTokenCount + candidatesTokenCount +
+ * thoughtsTokenCount`, and `promptTokenCount` already includes `cachedContentTokenCount`. Input is
+ * prompt + tool-use prompt, output is candidates + thoughts, and thoughts are also reported as
+ * reasoning tokens, so input + output equals Google's total and nothing is priced twice.
+ *
+ * @packageDocumentation
+ */
+import { safe } from '../core/debug.js';
+import {
+  errorTypeForError,
+  markRecorded,
+  statusForErrorType,
+  wasRecorded,
+} from '../core/errors.js';
+import { interactionForCall, type Interaction } from '../core/interaction.js';
+import { state } from '../core/state.js';
+import type { AnalyticsClient } from '../core/types.js';
+import {
+  BaseStreamObserver,
+  wrapStream,
+  type StreamEnd,
+  type Wrapped,
+} from '../internal/intercept.js';
+
+/** Options for {@link wrapGoogleGenAI}. */
+export interface WrapGoogleGenAIOptions {
+  /** RudderStack client for calls made through this wrapper when no interaction or context names one. */
+  analytics?: AnalyticsClient | undefined;
+  /** Provider label sent as `provider`. Defaults to `google`, or `google.vertex` for a Vertex AI client. */
+  provider?: string | undefined;
+}
+
+interface UsageMetadata {
+  promptTokenCount?: number;
+  candidatesTokenCount?: number;
+  thoughtsTokenCount?: number;
+  cachedContentTokenCount?: number;
+  toolUsePromptTokenCount?: number;
+}
+interface PartialArg {
+  jsonPath?: string;
+  stringValue?: string;
+  numberValue?: number;
+  boolValue?: boolean;
+  nullValue?: string;
+}
+interface FunctionCall {
+  id?: string;
+  name?: string;
+  args?: unknown;
+  partialArgs?: PartialArg[];
+  willContinue?: boolean;
+}
+interface Part {
+  text?: string;
+  thought?: boolean;
+  functionCall?: FunctionCall;
+  functionResponse?: { id?: string; name?: string; response?: Record<string, unknown> };
+}
+interface Content {
+  role?: string;
+  parts?: Part[];
+}
+interface GenResponse {
+  responseId?: string;
+  modelVersion?: string;
+  usageMetadata?: UsageMetadata;
+  candidates?: Array<{ finishReason?: string; content?: Content }>;
+  promptFeedback?: { blockReason?: string };
+  automaticFunctionCallingHistory?: Content[];
+}
+interface Usage {
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number | undefined;
+  cachedInputTokens: number;
+}
+
+const INTEGRATION = 'google-genai' as const;
+
+const count = (v: unknown): number =>
+  typeof v === 'number' && Number.isFinite(v) && v > 0 ? Math.round(v) : 0;
+
+function usageOf(usage: UsageMetadata | undefined): Usage | undefined {
+  if (!usage) return undefined;
+  const thoughts = usage.thoughtsTokenCount;
+  return {
+    inputTokens: count(usage.promptTokenCount) + count(usage.toolUsePromptTokenCount),
+    outputTokens: count(usage.candidatesTokenCount) + count(thoughts),
+    reasoningTokens: typeof thoughts === 'number' ? count(thoughts) : undefined,
+    cachedInputTokens: count(usage.cachedContentTokenCount),
+  };
+}
+
+const partsOf = (content: Content | undefined): Part[] => content?.parts ?? [];
+const responseParts = (response: GenResponse): Part[] =>
+  (response.candidates ?? []).flatMap((c) => partsOf(c.content));
+
+const FINISH_REASONS: Record<string, string> = {
+  STOP: 'stop',
+  MAX_TOKENS: 'length',
+  SAFETY: 'content_filter',
+  RECITATION: 'content_filter',
+  BLOCKLIST: 'content_filter',
+  PROHIBITED_CONTENT: 'content_filter',
+  SPII: 'content_filter',
+  IMAGE_SAFETY: 'content_filter',
+  IMAGE_PROHIBITED_CONTENT: 'content_filter',
+  IMAGE_RECITATION: 'content_filter',
+};
+
+/**
+ * Gemini's `finishReason` as a spec `finish_reason`; unknown values pass through. Gemini says
+ * `STOP` for a function call too, so a call in the parts makes it `tool_calls`. A blocked
+ * prompt (no candidates, a `promptFeedback.blockReason`) is `content_filter`.
+ */
+function finishReasonOf(response: GenResponse, calledTool: boolean): string | undefined {
+  const raw = response.candidates?.[0]?.finishReason;
+  if (raw === undefined) return response.promptFeedback?.blockReason ? 'content_filter' : undefined;
+  if (raw === 'STOP' && calledTool) return 'tool_calls';
+  return FINISH_REASONS[raw] ?? raw;
+}
+
+const hasCall = (parts: Part[]): boolean => parts.some((p) => p.functionCall);
+
+/** Answer text, without thought summaries. */
+const textOf = (parts: Part[]): string =>
+  parts.map((p) => (typeof p.text === 'string' && !p.thought ? p.text : '')).join('');
+
+/** A function response's outcome: Google's convention is an `error` key for a failure. */
+function recordFunctionResponses(interaction: Interaction, parts: Part[]): void {
+  for (const part of parts) {
+    const fr = part.functionResponse;
+    if (!fr) continue;
+    const response = fr.response ?? {};
+    const error = response.error != null;
+    interaction.recordToolResult(fr.id, {
+      error,
+      result: error ? response.error : (response.output ?? response),
+    });
+  }
+}
+
+/** The `parts` of request contents: a string, a part, a content, or an array of those. */
+function requestParts(value: unknown): Part[] {
+  if (Array.isArray(value)) return value.flatMap(requestParts);
+  if (!value || typeof value !== 'object') return [];
+  const record = value as Content & Part;
+  return Array.isArray(record.parts) ? record.parts : [record];
+}
+
+/**
+ * The model turns automatic function calling ran before the final response: the trailing
+ * (model `functionCall`, user `functionResponse`) pairs of its history. Earlier turns are the
+ * caller's own contents (chat history included) and were counted when they happened.
+ */
+function afcTurns(response: GenResponse): Array<[Content, Content]> {
+  const history = response.automaticFunctionCallingHistory ?? [];
+  const turns: Array<[Content, Content]> = [];
+  for (let i = history.length - 2; i >= 0; i -= 2) {
+    const call = history[i];
+    const result = history[i + 1];
+    if (!call || !result || !partsOf(call).some((p) => p.functionCall)) break;
+    if (!partsOf(result).some((p) => p.functionResponse)) break;
+    turns.unshift([call, result]);
+  }
+  return turns;
+}
+
+function recordResponse(
+  provider: string,
+  interaction: Interaction,
+  response: GenResponse,
+  requestedModel: string | undefined,
+  startedAt: number,
+): void {
+  const usage = usageOf(response.usageMetadata);
+  const turns = afcTurns(response);
+  const parts = responseParts(response);
+  const recorded = interaction.recordCall({
+    integration: INTEGRATION,
+    provider,
+    model: response.modelVersion ?? requestedModel,
+    ...(usage ?? {}),
+    // Automatic function calling made more requests; only the last one's usage is returned.
+    callCount: turns.length + 1,
+    usageKnown: usage !== undefined && turns.length === 0,
+    responseId: response.responseId,
+    finishReason: finishReasonOf(response, hasCall(parts)),
+    startedAt,
+    outputText: textOf(parts) || undefined,
+  });
+  if (!recorded) return;
+  const calls = [...turns.flatMap(([call]) => partsOf(call)), ...parts].flatMap((p) =>
+    p.functionCall
+      ? [{ id: p.functionCall.id, name: p.functionCall.name, args: p.functionCall.args }]
+      : [],
+  );
+  if (calls.length) interaction.recordToolCall(calls.length, calls);
+  for (const [, result] of turns) recordFunctionResponses(interaction, partsOf(result));
+}
+
+/** Sets a streamed argument at a `$.a.b` path; strings that continue are appended. */
+function applyPartialArg(args: Record<string, unknown>, partial: PartialArg): void {
+  const keys = partial.jsonPath?.startsWith('$.') ? partial.jsonPath.slice(2).split('.') : [];
+  if (!keys.length || keys.some((k) => k === '')) return;
+  const value =
+    partial.stringValue ??
+    partial.numberValue ??
+    partial.boolValue ??
+    (partial.nullValue !== undefined ? null : undefined);
+  if (value === undefined) return;
+  let target = args;
+  for (const key of keys.slice(0, -1)) {
+    const next = target[key];
+    target =
+      next && typeof next === 'object' ? (next as Record<string, unknown>) : (target[key] = {});
+  }
+  const leaf = keys[keys.length - 1] ?? '';
+  const current = target[leaf];
+  target[leaf] = typeof value === 'string' && typeof current === 'string' ? current + value : value;
+}
+
+/**
+ * Gemini stream usage is a running total for the request: the last value wins, never a sum.
+ * Automatic function calling streams several requests in a row; a chunk with content after one
+ * that carried a finish reason starts the next request, whose usage is added to the earlier ones.
+ * Older SDK versions don't stream the requests that called a function; those come from the
+ * history on later chunks, their calls counted and their usage unknown.
+ */
+class GoogleStreamObserver extends BaseStreamObserver {
+  #done: Usage | undefined;
+  #current: Usage | undefined;
+  #requests = 1;
+  #requestFinished = false;
+  #requestCalledTool = false;
+  #open: string | undefined;
+  #historyTurns: Array<[Content, Content]> = [];
+
+  override onChunk(raw: unknown): boolean {
+    const chunk = raw as GenResponse;
+    // A usage-only chunk after the finish still belongs to the finished request.
+    if (this.#requestFinished && responseParts(chunk).length) {
+      this.#done = sumUsage(this.#done, this.#current);
+      this.#current = undefined;
+      this.#requests += 1;
+      this.#requestFinished = false;
+      this.#requestCalledTool = false;
+    }
+    this.model = chunk.modelVersion ?? this.model;
+    this.responseId = chunk.responseId ?? this.responseId;
+    this.#current = usageOf(chunk.usageMetadata) ?? this.#current;
+    const parts = responseParts(chunk);
+    for (const part of parts) {
+      if ((typeof part.text === 'string' && part.text !== '') || part.functionCall)
+        this.interaction.firstTokenAt();
+      if (!part.thought) this.noteText(part.text);
+      if (part.functionCall) this.#noteCall(part.functionCall);
+    }
+    if (hasCall(parts)) this.#requestCalledTool = true;
+    const reason = finishReasonOf(chunk, this.#requestCalledTool);
+    if (reason) {
+      this.finishReason = reason;
+      this.#requestFinished = true;
+    }
+    const turns = afcTurns(chunk);
+    if (turns.length > this.#historyTurns.length) this.#historyTurns = turns;
+    const total = sumUsage(this.#done, this.#current);
+    if (total) {
+      this.inputTokens = total.inputTokens;
+      this.outputTokens = total.outputTokens;
+      this.reasoningTokens = total.reasoningTokens;
+      this.cachedInputTokens = total.cachedInputTokens;
+    }
+    this.callCount = this.#requests;
+    return true;
+  }
+
+  override finish(end: StreamEnd, err?: unknown): void {
+    const unseen = this.#historyTurns.length + 1 - this.callCount;
+    if (unseen > 0) {
+      for (const [content] of this.#historyTurns.slice(0, unseen))
+        for (const part of partsOf(content))
+          if (part.functionCall)
+            this.noteTool(
+              `history:${String(this.tools.size)}`,
+              part.functionCall.id,
+              part.functionCall.name,
+              part.functionCall.args,
+            );
+      this.callCount += unseen;
+      this.usageComplete = false;
+    }
+    super.finish(end, err);
+  }
+
+  // Vertex can stream one call's arguments over several parts (`willContinue`); the parts after
+  // the first carry no name and continue it. Every other functionCall part is its own call.
+  #noteCall(call: FunctionCall): void {
+    const key = this.#open && !call.name ? this.#open : String(this.tools.size);
+    const tool = this.tools.get(key);
+    let args = call.args;
+    if (args === undefined && call.partialArgs?.length) {
+      const prior = tool?.args;
+      const merged = prior && typeof prior === 'object' ? (prior as Record<string, unknown>) : {};
+      for (const partial of call.partialArgs) applyPartialArg(merged, partial);
+      args = merged;
+    }
+    this.noteTool(key, call.id, call.name, args);
+    this.#open = call.willContinue ? key : undefined;
+  }
+}
+
+function sumUsage(a: Usage | undefined, b: Usage | undefined): Usage | undefined {
+  if (!a || !b) return a ?? b;
+  return {
+    inputTokens: a.inputTokens + b.inputTokens,
+    outputTokens: a.outputTokens + b.outputTokens,
+    reasoningTokens:
+      a.reasoningTokens === undefined && b.reasoningTokens === undefined
+        ? undefined
+        : (a.reasoningTokens ?? 0) + (b.reasoningTokens ?? 0),
+    cachedInputTokens: a.cachedInputTokens + b.cachedInputTokens,
+  };
+}
+
+type Method = (...args: unknown[]) => unknown;
+
+/**
+ * Returns a tracked view of an `@google/genai` client, for the Gemini API or Vertex AI. The
+ * original client is not modified; `wrapped.unwrapped` returns it.
+ *
+ * Tracks `models.generateContent`, `models.generateContentStream` and the `sendMessage` /
+ * `sendMessageStream` of chats from `chats.create`, including function calls (parallel ones and
+ * automatic function calling). `embedContent` and every other method pass through untracked.
+ */
+export function wrapGoogleGenAI<T extends object>(
+  client: T,
+  options: WrapGoogleGenAIOptions = {},
+): Wrapped<T> {
+  const provider =
+    options.provider ??
+    ((client as { vertexai?: unknown }).vertexai === true ? 'google.vertex' : 'google');
+
+  const tracked =
+    (original: Method, owner: object, stream: boolean, chatModel?: string): Method =>
+    (...args: unknown[]) => {
+      if (state.untracked.getStore()) return original.apply(owner, args);
+      const params = (args[0] ?? {}) as Record<string, unknown>;
+      const model = typeof params.model === 'string' ? params.model : chatModel;
+      const request = params.contents ?? params.message;
+      const startedAt = Date.now();
+      const [interaction, ephemeral] = interactionForCall({
+        analytics: options.analytics,
+        integration: INTEGRATION,
+      });
+      safe(() => {
+        interaction.keepMessages(request);
+        recordFunctionResponses(interaction, requestParts(request));
+      });
+      const fail = (error: unknown): never => {
+        safe(() => {
+          if (wasRecorded(error)) return;
+          const errorType = errorTypeForError(error);
+          interaction.recordCall({
+            integration: INTEGRATION,
+            provider,
+            model,
+            errorType,
+            startedAt,
+          });
+          markRecorded(error);
+          if (ephemeral) interaction.end({ status: statusForErrorType(errorType), errorType });
+        });
+        throw error;
+      };
+      let pending: unknown;
+      try {
+        pending = original.apply(owner, args);
+      } catch (error) {
+        return fail(error);
+      }
+      return Promise.resolve(pending).then((result) => {
+        if (stream && result && typeof result === 'object') {
+          const observer = new GoogleStreamObserver(
+            provider,
+            INTEGRATION,
+            interaction,
+            ephemeral,
+            model,
+          );
+          observer.startedAt = startedAt;
+          return wrapStream(result, observer, interaction);
+        }
+        safe(() => {
+          recordResponse(provider, interaction, result as GenResponse, model, startedAt);
+          if (ephemeral) interaction.end();
+        });
+        return result;
+      }, fail);
+    };
+
+  const proxy = (target: object, methods: Record<string, (value: Method) => unknown>): object =>
+    new Proxy(target, {
+      get(obj, prop) {
+        const value: unknown = Reflect.get(obj, prop, obj);
+        if (typeof value !== 'function') return value;
+        const wrap = typeof prop === 'string' ? methods[prop] : undefined;
+        return wrap ? wrap(value as Method) : (value as Method).bind(obj);
+      },
+    });
+
+  const wrapChat = (chat: object, model: string | undefined): object =>
+    proxy(chat, {
+      sendMessage: (fn) => tracked(fn, chat, false, model),
+      sendMessageStream: (fn) => tracked(fn, chat, true, model),
+    });
+
+  const resources = new WeakMap<object, object>();
+  const resource = (value: object, wrap: (value: object) => object): object => {
+    let cached = resources.get(value);
+    if (!cached) resources.set(value, (cached = wrap(value)));
+    return cached;
+  };
+
+  return new Proxy(client, {
+    get(target, prop) {
+      if (prop === 'unwrapped') return client;
+      const value: unknown = Reflect.get(target, prop, target);
+      if (prop === 'models' && value && typeof value === 'object')
+        return resource(value, (models) =>
+          proxy(models, {
+            generateContent: (fn) => tracked(fn, models, false),
+            generateContentStream: (fn) => tracked(fn, models, true),
+          }),
+        );
+      if (prop === 'chats' && value && typeof value === 'object')
+        return resource(value, (chats) =>
+          proxy(chats, {
+            create:
+              (fn) =>
+              (...args: unknown[]): object => {
+                const params = (args[0] ?? {}) as { model?: unknown };
+                const model = typeof params.model === 'string' ? params.model : undefined;
+                return wrapChat(fn.apply(chats, args) as object, model);
+              },
+          }),
+        );
+      return typeof value === 'function' ? (value as Method).bind(target) : value;
+    },
+  }) as Wrapped<T>;
+}

@@ -5,6 +5,7 @@ export default defineConfig({
     index: 'src/index.ts',
     openai: 'src/openai/index.ts',
     anthropic: 'src/anthropic/index.ts',
+    'google-genai': 'src/google-genai/index.ts',
     'vercel-ai-sdk': 'src/vercel-ai-sdk/index.ts',
     langchain: 'src/langchain/index.ts',
     'claude-agent-sdk': 'src/claude-agent-sdk/index.ts',
@@ -22,6 +23,7 @@ export default defineConfig({
   external: [
     /^openai/,
     /^@anthropic-ai\//,
+    /^@google\/genai/,
     /^ai$/,
     /^@ai-sdk\//,
     /^@langchain\//,

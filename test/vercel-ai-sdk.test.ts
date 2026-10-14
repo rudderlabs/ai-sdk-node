@@ -505,9 +505,11 @@ describe('provider names', () => {
 /* eslint-disable @typescript-eslint/no-deprecated -- tests the deprecated export */
 describe('normaliseUsage', () => {
   it('accepts the v7 nested shape; all-undefined usage is unknown', () => {
+    // A reported reasoning count, 0 included, is kept; it is part of outputTokens.
     expect(normaliseUsage(usage(100, 10, 40))).toEqual({
       inputTokens: 100,
       outputTokens: 10,
+      reasoningTokens: 0,
       cachedInputTokens: 40,
       cacheWriteTokens: 0,
     });

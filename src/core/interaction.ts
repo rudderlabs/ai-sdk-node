@@ -106,6 +106,8 @@ export interface LlmCall {
   /** Input tokens INCLUDING cached and cache-write tokens. */
   inputTokens?: number | undefined;
   outputTokens?: number | undefined;
+  /** Reasoning/thinking tokens (a subset of `outputTokens`). Omit when unavailable. */
+  reasoningTokens?: number | undefined;
   /** Cache-read input tokens (a subset of `inputTokens`). */
   cachedInputTokens?: number | undefined;
   /** Cache-write input tokens (a subset of `inputTokens`), priced at `cacheWritePerMtok`. */
@@ -229,6 +231,7 @@ interface RecordedCall {
   errorCount: number;
   inputTokens: number;
   outputTokens: number;
+  reasoningTokens: number | undefined;
   cachedInputTokens: number;
   cacheWriteTokens: number;
   costUsd: number | undefined;
@@ -269,6 +272,7 @@ const RESERVED_PROPERTIES = new Set([
   'tool_call_count',
   'total_input_tokens',
   'total_output_tokens',
+  'total_reasoning_tokens',
   'total_tokens',
   'total_cached_input_tokens',
   'total_cache_write_tokens',
@@ -556,6 +560,11 @@ export class Interaction {
     const twin = this.#twin(call, fromSpan, startedAt, endedAt);
     const inputTokens = count(call.inputTokens);
     const outputTokens = count(call.outputTokens);
+    // Unknown stays absent; a reported 0 is kept. Never more than output, which already holds it.
+    const reasoningTokens =
+      call.reasoningTokens == null
+        ? undefined
+        : Math.min(count(call.reasoningTokens), outputTokens);
     const cachedInputTokens = count(call.cachedInputTokens);
     const cacheWriteTokens = count(call.cacheWriteTokens);
     // An invalid framework cost is ignored, so registered prices can apply instead.
@@ -586,6 +595,7 @@ export class Interaction {
       errorCount: Math.min(count(call.errorCount ?? (call.errorType ? callCount : 0)), callCount),
       inputTokens,
       outputTokens,
+      reasoningTokens,
       cachedInputTokens,
       cacheWriteTokens,
       costUsd,
@@ -956,6 +966,7 @@ export class Interaction {
     p.model = c.model ?? null;
     p.input_tokens = c.inputTokens;
     p.output_tokens = c.outputTokens;
+    if (c.reasoningTokens !== undefined) p.reasoning_tokens = c.reasoningTokens;
     p.total_tokens = c.inputTokens + c.outputTokens;
     p.cached_input_tokens = c.cachedInputTokens;
     p.cache_write_tokens = c.cacheWriteTokens;
@@ -1015,6 +1026,8 @@ export class Interaction {
     if (status !== 'cancelled' || calls.length > 0) {
       p.total_input_tokens = sum('inputTokens');
       p.total_output_tokens = sum('outputTokens');
+      if (calls.some((c) => c.reasoningTokens !== undefined))
+        p.total_reasoning_tokens = calls.reduce((a, c) => a + (c.reasoningTokens ?? 0), 0);
       p.total_tokens = (p.total_input_tokens as number) + (p.total_output_tokens as number);
       p.total_cached_input_tokens = sum('cachedInputTokens');
       p.total_cache_write_tokens = sum('cacheWriteTokens');
@@ -1060,6 +1073,8 @@ export class Interaction {
       g.entry.call_count += c.callCount;
       g.entry.input_tokens += c.inputTokens;
       g.entry.output_tokens += c.outputTokens;
+      if (c.reasoningTokens !== undefined)
+        g.entry.reasoning_tokens = Number(g.entry.reasoning_tokens ?? 0) + c.reasoningTokens;
       g.entry.cached_input_tokens += c.cachedInputTokens;
       g.entry.cache_write_tokens += c.cacheWriteTokens;
       g.entry.error_count += c.errorCount;
@@ -1165,6 +1180,7 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
   if (adapter === later && later.usageKnown && !later.errorType) {
     kept.inputTokens = later.inputTokens;
     kept.outputTokens = later.outputTokens;
+    kept.reasoningTokens = later.reasoningTokens;
     kept.cachedInputTokens = later.cachedInputTokens;
     kept.cacheWriteTokens = later.cacheWriteTokens;
     kept.costUsd = later.costUsd ?? kept.costUsd;
@@ -1172,6 +1188,7 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
   } else if (!kept.usageKnown && later.usageKnown) {
     kept.inputTokens = later.inputTokens;
     kept.outputTokens = later.outputTokens;
+    kept.reasoningTokens = later.reasoningTokens;
     kept.cachedInputTokens = later.cachedInputTokens;
     kept.cacheWriteTokens = later.cacheWriteTokens;
     kept.costUsd = later.costUsd;

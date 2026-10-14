@@ -1,6 +1,6 @@
 name: Live examples
 
-# Runs the eight command-line examples against the real OpenAI, Anthropic and RudderStack
+# Runs the nine command-line examples against the real OpenAI, Anthropic, Gemini and RudderStack
 # APIs. chat-app and tracing-express-chat are long-running servers and are not included.
 # Manual only; each example is skipped when its secrets are not configured.
 # vercel-ai-sdk and langchain default to Anthropic when ANTHROPIC_API_KEY is set;
@@ -27,6 +27,8 @@ jobs:
             provider_key: OPENAI_API_KEY
           - example: anthropic
             provider_key: ANTHROPIC_API_KEY
+          - example: google-genai
+            provider_key: GEMINI_API_KEY
           - example: vercel-ai-sdk
             provider_key: ANTHROPIC_API_KEY
           - example: langchain
@@ -43,6 +45,7 @@ jobs:
       # Each job gets only the provider key its example uses.
       OPENAI_API_KEY: ${{ matrix.provider_key == 'OPENAI_API_KEY' && secrets.OPENAI_API_KEY || '' }}
       ANTHROPIC_API_KEY: ${{ matrix.provider_key == 'ANTHROPIC_API_KEY' && secrets.ANTHROPIC_API_KEY || '' }}
+      GEMINI_API_KEY: ${{ matrix.provider_key == 'GEMINI_API_KEY' && secrets.GEMINI_API_KEY || '' }}
       RUDDERSTACK_WRITE_KEY: ${{ secrets.RUDDERSTACK_WRITE_KEY }}
       RUDDERSTACK_DATA_PLANE_URL: ${{ secrets.RUDDERSTACK_DATA_PLANE_URL }}
       RUDDERSTACK_AI_DEBUG: '1'

@@ -5,6 +5,7 @@ Setup, options and edge cases per integration. The rules every integration share
 - [Interactions](#interactions)
 - [OpenAI](#openai)
 - [Anthropic](#anthropic)
+- [Google Gen AI](#google-gen-ai)
 - [Vercel AI SDK](#vercel-ai-sdk)
 - [LangChain and LangGraph](#langchain-and-langgraph)
 - [Claude Agent SDK](#claude-agent-sdk)
@@ -80,6 +81,32 @@ Tracks `messages.create` (with or without `stream: true`), `beta.messages.create
 
 - `input_tokens` includes cache reads and writes; 1-hour cache writes are priced with `cacheWrite1hPerMtok` when registered.
 - A tool's error status comes from the `tool_result` block (`is_error`) that a later request in the same interaction sends back: run the whole tool loop inside one `aiInteraction`.
+
+## Google Gen AI
+
+```ts
+import { GoogleGenAI } from '@google/genai';
+import { wrapGoogleGenAI } from '@rudderstack/ai/google-genai';
+
+const gemini = wrapGoogleGenAI(new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY }));
+const vertex = wrapGoogleGenAI(
+  new GoogleGenAI({
+    vertexai: true,
+    project: process.env.GOOGLE_CLOUD_PROJECT,
+    location: 'us-central1',
+  }),
+);
+```
+
+Tracks `models.generateContent`, `models.generateContentStream` and the `sendMessage` / `sendMessageStream` of chats from `chats.create`, including parallel function calls and automatic function calling. Provider is `google` for the Gemini API and `google.vertex` for a Vertex AI client (`vertexai: true`); pass `provider` to override it. A price registered for either label applies to both, one for the call's own provider first.
+
+- Tokens: input is `promptTokenCount` (which already includes `cachedContentTokenCount`) plus `toolUsePromptTokenCount`; output is `candidatesTokenCount` plus `thoughtsTokenCount`, and `thoughtsTokenCount` is also `reasoning_tokens`. So input + output equals Google's `totalTokenCount`, and thinking tokens are priced once, at the output rate. `cachedContentTokenCount` is `cached_input_tokens`. Without `thoughtsTokenCount` there is no `reasoning_tokens`.
+- Streamed `usageMetadata` is a running total: the last value wins, never a sum.
+- Tool calls come from the response's `functionCall` parts: Gemini reports `finishReason: STOP` for them too. `finish_reason` uses the same values as Bedrock: `STOP` is `stop`, or `tool_calls` when the response calls a function; `MAX_TOKENS` is `length`; `SAFETY`, `RECITATION`, `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII` and the image safety reasons are `content_filter`, and so is a blocked prompt (`promptFeedback.blockReason`, a successful call with no candidates). Other values pass through as Google sends them.
+- Automatic function calling (a `CallableTool` in `config.tools`) makes one request per round. Each counts in `llm_call_count` and its function calls in `tool_call_count`. Without streaming, Google returns only the last request's usage, so the call is reported with that usage and left unpriced; a stream reports every request's usage.
+- A function response tells its outcome by Google's convention: an `error` key is a failed tool call. The Gemini API sends no function call `id`, so a response can only be tied to its call (for `tool_breakdown` errors) when the model sent one.
+- Errors map by HTTP status: 429 `RESOURCE_EXHAUSTED` is `rate_limit`, 400 `INVALID_ARGUMENT` is `invalid_request`, 401 and 403 `PERMISSION_DENIED` are `auth_error`.
+- `embedContent` and every other method pass through untracked: AI events v0.2 has no embedding event.
 
 ## Vercel AI SDK
 
@@ -229,12 +256,13 @@ await aiInteraction({ userId, conversationId }, async (interaction) => {
 });
 ```
 
-| `LlmCall` field                                                                | Meaning                                                                                       |
-| ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------- |
-| `provider`, `model`                                                            | OpenTelemetry `gen_ai.provider.name` value (`openai`, `anthropic`, `aws.bedrock`, ...); model |
-| `inputTokens`, `outputTokens`                                                  | `inputTokens` includes cached and cache-write tokens                                          |
-| `cachedInputTokens`, `cacheWriteTokens`, `cacheWrite1hTokens`                  | Subsets of `inputTokens`, priced at their own rates                                           |
-| `costUsd`                                                                      | Cost the framework reported; wins over registered prices                                      |
-| `usageKnown`                                                                   | `false` when tokens are unknown or partial: the call stays unpriced                           |
-| `errorType`                                                                    | Set for a failed call (unpriced unless `costUsd` is given)                                    |
-| `callCount`, `agentName`, `responseId`, `finishReason`, `startedAt`, `endedAt` | Aggregated calls, breakdown label, de-duplication, timing                                     |
+| `LlmCall` field                                                                | Meaning                                                                                         |
+| ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------- |
+| `provider`, `model`                                                            | OpenTelemetry `gen_ai.provider.name` value (`openai`, `anthropic`, `aws.bedrock`, ...); model   |
+| `inputTokens`, `outputTokens`                                                  | `inputTokens` includes cached and cache-write tokens                                            |
+| `reasoningTokens`                                                              | Provider-reported reasoning/thinking tokens; a subset of `outputTokens`, omitted if unavailable |
+| `cachedInputTokens`, `cacheWriteTokens`, `cacheWrite1hTokens`                  | Subsets of `inputTokens`, priced at their own rates                                             |
+| `costUsd`                                                                      | Cost the framework reported; wins over registered prices                                        |
+| `usageKnown`                                                                   | `false` when tokens are unknown or partial: the call stays unpriced                             |
+| `errorType`                                                                    | Set for a failed call (unpriced unless `costUsd` is given)                                      |
+| `callCount`, `agentName`, `responseId`, `finishReason`, `startedAt`, `endedAt` | Aggregated calls, breakdown label, de-duplication, timing                                       |

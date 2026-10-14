@@ -1,5 +1,6 @@
-// A local stand-in for the OpenAI (chat, responses, embeddings) and Anthropic HTTP APIs, so the real provider SDKs
-// (and frameworks built on them) run end to end without keys or network access.
+// A local stand-in for the OpenAI (chat, responses, embeddings), Anthropic and Google Gen AI HTTP APIs, so the
+// real provider SDKs (and frameworks built on them) run end to end without keys or network access. Gemini
+// requests replay spec/fixtures/cassettes/google-genai.json in order (a model containing `rate-limit` gets a 429).
 //
 // Deterministic behaviour:
 //  * If a tool whose name matches /lookup_?order/i is offered, the conversation has no
@@ -14,6 +15,7 @@
 // (500), `insufficient-quota` (429, OpenAI quota exhausted, not retried by LangChain), `bad-request` (400), `overloaded` (529), `hang` (stream starts, never finishes) and `cache`
 // (reports cache-read tokens).
 
+import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
 import type { AddressInfo } from 'node:net';
 
@@ -31,6 +33,8 @@ export interface MockLlmServer {
   readonly openaiBaseUrl: string;
   /** For Anthropic clients (`baseURL` / `ANTHROPIC_BASE_URL`). */
   readonly anthropicBaseUrl: string;
+  /** For Google Gen AI clients (`httpOptions.baseUrl` / `GEMINI_BASE_URL`). */
+  readonly googleBaseUrl: string;
   readonly requests: RecordedRequest[];
   /** Queues exact replies for a route; each request takes the next one before the default behaviour applies. */
   script(route: ScriptRoute, ...replies: ScriptedReply[]): void;
@@ -39,7 +43,8 @@ export interface MockLlmServer {
   close(): Promise<void>;
 }
 
-export type ScriptRoute = 'openai.chat' | 'openai.responses' | 'anthropic.messages';
+export type ScriptRoute =
+  'openai.chat' | 'openai.responses' | 'anthropic.messages' | 'google.generate' | 'google.stream';
 
 /**
  * An exact reply: a JSON body, a server-sent event stream, or `hang` (accept the
@@ -565,6 +570,47 @@ async function anthropicMessages(body: Json, res: ServerResponse, delayMs: numbe
   sse.end();
 }
 
+// ---------------------------------------------------------------- Google Gen AI
+
+interface CassetteInteraction {
+  request: { method: string; path: string };
+  response: { status: number; body?: unknown; events?: Array<{ payload: unknown }> };
+}
+// Gemini replies replay this cassette, shared byte for byte with rudderstack-ai (Python).
+const GOOGLE_CASSETTE = JSON.parse(
+  readFileSync(new URL('../../spec/fixtures/cassettes/google-genai.json', import.meta.url), 'utf8'),
+) as { interactions: CassetteInteraction[] };
+
+/** The next cassette interaction for the route, in order; a 404 once they are used up. */
+async function googleGenerateContent(
+  path: string,
+  stream: boolean,
+  turns: Map<ScriptRoute, number>,
+  res: ServerResponse,
+  delayMs: number,
+): Promise<void> {
+  const model = path.split('/').at(-1)?.split(':')[0] ?? '';
+  if (model.includes('rate-limit'))
+    return sendJson(res, 429, {
+      error: { code: 429, message: 'slow down', status: 'RESOURCE_EXHAUSTED' },
+    });
+  const route: ScriptRoute = stream ? 'google.stream' : 'google.generate';
+  const n = turns.get(route) ?? 0;
+  turns.set(route, n + 1);
+  const interaction = GOOGLE_CASSETTE.interactions.filter(
+    (i) => (i.request.path.split('?')[0] ?? '').endsWith(':streamGenerateContent') === stream,
+  )[n];
+  if (!interaction)
+    return sendJson(res, 404, {
+      error: { code: 404, message: 'mock: no Google cassette interaction left' },
+    });
+  const { status, body, events } = interaction.response;
+  if (!events) return sendJson(res, status, body);
+  const sse = new Sse(res, delayMs);
+  for (const event of events) await sse.send(event.payload);
+  sse.end();
+}
+
 // ---------------------------------------------------------------- server
 
 async function readBody(req: IncomingMessage): Promise<Record<string, unknown> | undefined> {
@@ -585,10 +631,13 @@ export async function startMockLlmServer(
   const requests: RecordedRequest[] = [];
   const delayMs = options.chunkDelayMs ?? 0;
   const scripts = new Map<ScriptRoute, ScriptedReply[]>();
+  const cassetteTurns = new Map<ScriptRoute, number>();
   const routeOf = (path: string): ScriptRoute | undefined => {
     if (path.endsWith('/chat/completions')) return 'openai.chat';
     if (path.endsWith('/responses')) return 'openai.responses';
     if (path.endsWith('/messages')) return 'anthropic.messages';
+    if (path.endsWith(':generateContent')) return 'google.generate';
+    if (path.endsWith(':streamGenerateContent')) return 'google.stream';
     return undefined;
   };
   const server = createServer((req, res) => {
@@ -617,6 +666,10 @@ export async function startMockLlmServer(
           return sendJson(res, 200, { input_tokens: tokens(body?.messages) });
         if (req.method === 'POST' && path.endsWith('/messages'))
           return await anthropicMessages(body ?? {}, res, delayMs);
+        if (req.method === 'POST' && path.endsWith(':generateContent'))
+          return await googleGenerateContent(path, false, cassetteTurns, res, delayMs);
+        if (req.method === 'POST' && path.endsWith(':streamGenerateContent'))
+          return await googleGenerateContent(path, true, cassetteTurns, res, delayMs);
         if (req.method === 'GET' && path.endsWith('/models'))
           return sendJson(res, 200, { object: 'list', data: [], has_more: false });
         if (req.method === 'HEAD' || (req.method === 'GET' && path === '/'))
@@ -640,12 +693,14 @@ export async function startMockLlmServer(
     url,
     openaiBaseUrl: `${url}/v1`,
     anthropicBaseUrl: url,
+    googleBaseUrl: url,
     requests,
     script(route, ...replies) {
       scripts.set(route, [...(scripts.get(route) ?? []), ...replies]);
     },
     reset() {
       scripts.clear();
+      cassetteTurns.clear();
       requests.length = 0;
     },
     close: () =>
