@@ -942,6 +942,8 @@ describe('errors', () => {
     [{ name: 'APIConnectionError' }, 'connection_error', 'error'],
     [{ status: 429, code: 'insufficient_quota' }, 'rate_limit', 'error'],
     [{ name: 'AI_RetryError', lastError: { statusCode: 429 } }, 'rate_limit', 'error'],
+    [{ name: 'LengthFinishReasonError' }, 'length', 'error'],
+    [{ name: 'ContentFilterFinishReasonError' }, 'content_filter', 'error'],
     [{ status: 408 }, 'timeout', 'timeout'],
     [{ statusCode: 504 }, 'timeout', 'timeout'],
     [{ status: 500 }, 'api_error', 'error'],
@@ -970,7 +972,10 @@ describe('errors', () => {
   });
 
   it('accepts every central model error category as a tool error category', () => {
-    for (const [, errorType] of errorCases)
+    // length / content_filter come only from OpenAI parse helpers, never from a tool.
+    for (const [, errorType] of errorCases.filter(
+      ([, t]) => t !== 'length' && t !== 'content_filter',
+    ))
       expect(normalizeToolErrorType(errorType)).toBe(errorType);
     expect(normalizeToolErrorType('raw provider message')).toBe('api_error');
   });

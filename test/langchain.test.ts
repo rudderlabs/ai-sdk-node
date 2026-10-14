@@ -429,6 +429,62 @@ describe('RudderStackCallbackHandler', () => {
     expect(answers[0]).toMatchObject({ llm_call_count: 1, error_type: 'cancelled' });
   });
 
+  it('sums usage over the prompts of a run; candidates of a prompt repeat it', async () => {
+    const analytics = setup();
+    const handler = new RudderStackCallbackHandler();
+    const prompt = (input: number, output: number) => {
+      const message = new AIMessage({
+        content: 'ok',
+        usage_metadata: {
+          input_tokens: input,
+          output_tokens: output,
+          total_tokens: input + output,
+        },
+      } as never);
+      return [
+        { text: 'ok', message },
+        { text: 'ok', message },
+      ];
+    };
+    await aiInteraction({ userId: 'u' }, async () => {
+      handler.handleChatModelStart({ lc: 1, type: 'not_implemented', id: [] }, [[], []], 'run-b');
+      handler.handleLLMEnd({ generations: [prompt(10, 2), prompt(20, 3)] }, 'run-b');
+    });
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 1,
+      total_input_tokens: 30,
+      total_output_tokens: 5,
+    });
+  });
+
+  it('keeps the usage a stream broke off with, summed over chunks', async () => {
+    const analytics = setup();
+    const handler = new RudderStackCallbackHandler();
+    const chunk = (input: number, output: number) => ({
+      chunk: {
+        message: {
+          usage_metadata: {
+            input_tokens: input,
+            output_tokens: output,
+            total_tokens: input + output,
+          },
+        },
+      },
+    });
+    await aiInteraction({ userId: 'u' }, async () => {
+      handler.handleChatModelStart({ lc: 1, type: 'not_implemented', id: [] }, [[]], 'run-s');
+      // As @langchain/anthropic sends them: input on message_start, output on message_delta.
+      handler.handleLLMNewToken('', undefined, 'run-s', undefined, undefined, chunk(25, 0));
+      handler.handleLLMNewToken('', undefined, 'run-s', undefined, undefined, chunk(0, 12));
+      // the consumer stops here: LangChain reports nothing more
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'cancelled',
+      total_input_tokens: 25,
+      total_output_tokens: 12,
+    });
+  });
+
   it('reports a run LangChain rejects as aborted as cancelled', async () => {
     const analytics = setup();
     const handler = new RudderStackCallbackHandler();
