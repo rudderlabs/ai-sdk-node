@@ -112,13 +112,10 @@ function usageOf(usage: unknown, providerMetadata?: unknown): Usage | undefined 
     write = num(anthropic.cacheCreationInputTokens);
     input += read + write;
   }
-  // Some v5 providers (Google) leave reasoning out of outputTokens but in totalTokens.
+  // Some v5 providers (Google) leave reasoning out of outputTokens but in totalTokens. `>=`: Gemini's
+  // total also counts tool-use prompt tokens (search grounding, code execution).
   const reasoning = num(u.reasoningTokens);
-  if (
-    reasoning &&
-    isNum(u.totalTokens) &&
-    u.totalTokens === num(u.inputTokens) + output + reasoning
-  )
+  if (reasoning && isNum(u.totalTokens) && u.totalTokens >= num(u.inputTokens) + output + reasoning)
     output += reasoning;
   return {
     inputTokens: input,
