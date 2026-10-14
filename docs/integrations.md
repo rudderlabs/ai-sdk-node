@@ -237,6 +237,8 @@ await graph.invoke(input, {
 
 Metadata keys: `user_id`, `anonymous_id`, `conversation_id` (else LangGraph's `thread_id`), `interaction_id`, `feature`, `intent`, `trace_id`. `agent_name` comes from `agent_name` or `lc_agent_name` metadata, an `agent:<name>` tag, the handler's `agentName`, or the root run's name. These interactions are not classified, wrapped clients inside the run do not join them, and a LangGraph resume (`Command({ resume })`) sends no new prompt event.
 
+A graph that stops at `interrupt()` ends its answer with `response_status: paused` (inside `aiInteraction` too, unless a later call answers it), so nothing is left open while it waits, even across processes. To report the resume as the same turn, pass the same `interaction_id` in the metadata of both runs, for example one derived from the `thread_id`; Send branches and subgraphs stay in that interaction. See [examples/langgraph-checkpoint](../examples/langgraph-checkpoint).
+
 - **Stream cancellation**: LangChain does not tell callbacks when a consumer stops reading `model.stream()`. Inside `aiInteraction` the open call is recorded as cancelled when the interaction ends; an interaction the handler opened is ended as cancelled about 10 minutes later. A run aborted through its `signal` is recorded as cancelled. Either way the call keeps the tokens streamed so far (summed over chunks, as LangChain merges them), unpriced.
 - **Retrievers**: a retriever run attaches like a chain run, so model calls a retriever makes (multi-query, self-query) join its answer, and a retriever invoked on its own owns one.
 - Callbacks run inline (`awaitHandlers`), which tracking needs to keep the request context.

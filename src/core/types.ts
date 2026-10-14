@@ -43,7 +43,7 @@ export type Integration =
   | 'tracing/vercel-ai-sdk';
 
 /** Final status of an answer, sent as `response_status`. */
-export type ResponseStatus = 'success' | 'error' | 'timeout' | 'cancelled';
+export type ResponseStatus = 'success' | 'error' | 'timeout' | 'cancelled' | 'paused';
 
 /** Who started the interaction: a person (`user`) or the app itself (`system`). */
 export type Trigger = 'user' | 'system';
