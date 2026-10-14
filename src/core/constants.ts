@@ -23,4 +23,5 @@ export const RESPONSE_STATUSES: ReadonlySet<ResponseStatus> = new Set([
   'error',
   'timeout',
   'cancelled',
+  'paused',
 ]);

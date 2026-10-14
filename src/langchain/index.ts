@@ -68,6 +68,12 @@ const isCommand = (input: unknown): boolean =>
   input !== null &&
   (input as { lg_name?: unknown }).lg_name === 'Command';
 
+/** The error a LangGraph node raises at `interrupt()` (the graph run itself then ends normally). */
+const isInterrupt = (err: unknown): boolean => {
+  const name = (err as { name?: unknown } | null)?.name;
+  return name === 'GraphInterrupt' || name === 'NodeInterrupt';
+};
+
 /** A provider response id, not one LangChain made up from its run id. */
 const responseIdOf = (v: unknown): string | undefined => {
   const id = str(v);
@@ -207,7 +213,9 @@ interface RunEntry {
   /** When the model call started (epoch ms). */
   startedAt?: number | undefined;
   /** A tool run: the key its call is recorded under, and when it started (`performance.now()`). */
-  tool?: { key: string; started: number } | undefined;
+  tool?: { key: string; started: number; name?: string | undefined } | undefined;
+  /** The nearest enclosing tool run's name (a Deep Agents `task` running a subagent). */
+  parentTool?: string | undefined;
   /** A model run that has not ended yet, with the usage streamed so far. */
   open?: { usage: Tokens | undefined } | undefined;
   /** Last callback for this run (epoch ms). */
@@ -303,6 +311,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     }
     entry.agentName =
       agentNameOf(metadata, tags) ?? parent?.agentName ?? this.#agentName ?? scalar(runName);
+    entry.parentTool = parent?.tool?.name ?? parent?.parentTool;
     this.#runs.set(runId, entry);
     return entry;
   }
@@ -407,12 +416,15 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
   }
 
   override handleChainError(err: Error, runId: string): void {
-    safe(() =>
-      this.#finish(runId, {
-        status: statusForError(err),
-        errorType: errorTypeForError(err),
-      }),
-    );
+    safe(() => {
+      if (isInterrupt(err)) {
+        // The graph waits for a human: the answer is paused unless a later call answers it.
+        this.#runs.get(runId)?.interaction.hintOutcome('paused');
+        this.#finish(runId, { status: 'paused' });
+        return;
+      }
+      this.#finish(runId, { status: statusForError(err), errorType: errorTypeForError(err) });
+    });
   }
 
   override handleChatModelStart(
@@ -577,8 +589,8 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       // one, the run ID keys the call so its result can find it.
       const id = str(toolCallId);
       const key = id ?? `langchain:${runId}`;
-      entry.tool = { key, started: performance.now() };
       const name = runName ?? str((tool as { name?: unknown } | undefined)?.name);
+      entry.tool = { key, started: performance.now(), name };
       entry.interaction.recordToolCall(1, [
         {
           id: key,
@@ -586,6 +598,8 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
           name,
           args: parseToolValue(input),
           agentName: entry.agentName,
+          parentTool:
+            scalar(metadata?.parent_tool) ?? scalar(metadata?.parent_tool_name) ?? entry.parentTool,
         },
       ]);
     });

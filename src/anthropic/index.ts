@@ -33,6 +33,8 @@ interface Usage {
   cache_creation_input_tokens?: number | null;
   /** Cache writes per TTL; the 1-hour ones are priced at their own rate. */
   cache_creation?: { ephemeral_1h_input_tokens?: number | null } | null;
+  /** Extended thinking: the thinking part of output_tokens. */
+  output_tokens_details?: { thinking_tokens?: number | null } | null;
 }
 interface Message {
   id?: string;
@@ -63,6 +65,9 @@ function normalise(usage: Usage | null | undefined): {
   const write1h = usage?.cache_creation?.ephemeral_1h_input_tokens ?? 0;
   return { total: (usage?.input_tokens ?? 0) + read + write, read, write, write1h };
 }
+
+const thinkingTokens = (usage: Usage | null | undefined): number | undefined =>
+  usage?.output_tokens_details?.thinking_tokens ?? undefined;
 
 const USAGE_FIELDS = [
   'input_tokens',
@@ -111,6 +116,7 @@ class MessagesObserver extends BaseStreamObserver {
         if (event.message?.usage) {
           this.#setInput(event.message.usage);
           this.outputTokens = event.message.usage.output_tokens ?? 0;
+          this.reasoningTokens = thinkingTokens(event.message.usage) ?? this.reasoningTokens;
         }
         break;
       case 'content_block_start':
@@ -136,6 +142,7 @@ class MessagesObserver extends BaseStreamObserver {
         if (event.usage) {
           // message_delta usage is cumulative
           this.outputTokens = event.usage.output_tokens ?? this.outputTokens;
+          this.reasoningTokens = thinkingTokens(event.usage) ?? this.reasoningTokens;
           this.#setInput(event.usage);
         }
         this.finishReason = event.delta?.stop_reason ?? this.finishReason;
@@ -164,6 +171,7 @@ function recordMessage(
     model: message.model ?? requestedModel,
     inputTokens: total,
     outputTokens: usage?.output_tokens ?? 0,
+    reasoningTokens: thinkingTokens(usage),
     cachedInputTokens: read,
     cacheWriteTokens: write,
     cacheWrite1hTokens: write1h,

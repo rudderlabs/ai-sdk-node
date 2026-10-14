@@ -508,7 +508,8 @@ export class BaseStreamObserver implements StreamObserver {
   }
 
   finish(end: StreamEnd, err?: unknown): void {
-    if (end === 'completed' && this.incomplete) {
+    const truncated = end === 'completed' && this.incomplete;
+    if (truncated) {
       // The stream ended without the provider's terminal event: the answer was cut off.
       end = 'error';
       err = { name: 'APIError' };
@@ -518,6 +519,18 @@ export class BaseStreamObserver implements StreamObserver {
       // An aborted request is the consumer going away, not a provider failure.
       if (errorType !== 'cancelled') {
         if (!wasRecorded(err)) {
+          // Tokens seen before a provider error are reported, unpriced; a cut-off stream reports none.
+          const seen = truncated
+            ? {}
+            : {
+                inputTokens: this.inputTokens ?? 0,
+                outputTokens: this.outputTokens ?? 0,
+                reasoningTokens: this.reasoningTokens,
+                cachedInputTokens: this.cachedInputTokens,
+                cacheWriteTokens: this.cacheWriteTokens,
+                cacheWrite1hTokens: this.cacheWrite1hTokens,
+                usageKnown: false,
+              };
           this.interaction.recordCall({
             provider: this.provider,
             model: this.model,
@@ -526,6 +539,7 @@ export class BaseStreamObserver implements StreamObserver {
             errorType,
             integration: this.integration,
             startedAt: this.startedAt,
+            ...seen,
           });
           markRecorded(err);
         }

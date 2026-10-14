@@ -20,6 +20,7 @@ export {
 export {
   assertAiEvents,
   assertCassetteEvents,
+  assertCassetteRuns,
   EXAMPLE_IDENTITY,
   type AssertAiEventsOptions,
   type ExpectedAiEvents,

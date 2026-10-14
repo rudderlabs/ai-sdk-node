@@ -371,6 +371,52 @@ describe('chat.completions.create', () => {
     expect(chunks.at(-1)!.usage).toBeTruthy();
   });
 
+  it('ignores the empty model and id of Azure OpenAI content-filter chunks', async () => {
+    const analytics = setup();
+    const chunk = (extra: Record<string, unknown>) => ({
+      id: 'chatcmpl-1',
+      object: 'chat.completion.chunk',
+      created: 1,
+      model: 'gpt-4o-mini-2024-07-18',
+      ...extra,
+    });
+    const filter = {
+      choices: [],
+      created: 0,
+      id: '',
+      model: '',
+      object: '',
+      prompt_filter_results: [],
+    };
+    llm.script('openai.chat', {
+      sse: [
+        { data: filter },
+        { data: chunk({ choices: [{ index: 0, delta: { content: 'Hi' }, finish_reason: null }] }) },
+        { data: chunk({ choices: [{ index: 0, delta: {}, finish_reason: 'stop' }] }) },
+        {
+          data: chunk({
+            choices: [],
+            usage: { prompt_tokens: 5, completion_tokens: 1, total_tokens: 6 },
+          }),
+        },
+        { data: { ...filter, choices: [] } },
+        { data: '[DONE]' },
+      ],
+    });
+    await aiInteraction({ userId: 'u' }, async () => {
+      for await (const _ of await client({ provider: 'azure.ai.openai' }).chat.completions.create({
+        model: 'support-chat',
+        messages: ask('hi'),
+        stream: true,
+      }));
+    });
+    expect(analytics.response()).toMatchObject({
+      primary_provider: 'azure.ai.openai',
+      primary_model: 'gpt-4o-mini-2024-07-18',
+      total_input_tokens: 5,
+    });
+  });
+
   it('counts streamed tool calls', async () => {
     const analytics = setup();
     const openai = client();
@@ -816,6 +862,36 @@ describe('responses.create', () => {
       model: 'gemini/gemini-2.5-flash',
       requested_model: 'fast',
     });
+  });
+
+  it('reports an incomplete response (max_output_tokens) as length, with its tool calls', async () => {
+    const analytics = setup();
+    llm.script('openai.responses', {
+      json: {
+        id: 'resp_inc',
+        object: 'response',
+        created_at: 1,
+        model: 'gpt-4.1-2025-04-14',
+        status: 'incomplete',
+        incomplete_details: { reason: 'max_output_tokens' },
+        output: [{ type: 'function_call', id: 'fc_1', call_id: 'c1', name: 'f', arguments: '{}' }],
+        usage: {
+          input_tokens: 300,
+          output_tokens: 20,
+          total_tokens: 320,
+          input_tokens_details: { cached_tokens: 0 },
+          output_tokens_details: { reasoning_tokens: 0 },
+        },
+        parallel_tool_calls: true,
+        tool_choice: 'auto',
+        tools: [],
+      },
+    });
+    await aiInteraction({ userId: 'u' }, () =>
+      client().responses.create({ model: 'gpt-4.1', input: 'hi' }),
+    );
+    // Chat Completions' term, as for a chat completion cut off at max_tokens.
+    expect(analytics.response()).toMatchObject({ finish_reason: 'length', tool_call_count: 1 });
   });
 
   it('keeps a streamed response cut short unpriced', async () => {

@@ -101,9 +101,9 @@ export function assertAiEvents(
     ],
     [
       'cache_write',
-      'total_cache_write_input_tokens',
-      'cache_write_input_tokens',
-      optional.has('total_cache_write_input_tokens'),
+      'total_cache_write_tokens',
+      'cache_write_tokens',
+      optional.has('total_cache_write_tokens'),
     ],
   ] as const;
   if (usage) {
@@ -155,7 +155,14 @@ export function assertAiEvents(
     equal('tool_call_count', p.tool_call_count, count);
     const rows = p.tool_breakdown as Array<Record<string, unknown>> | undefined;
     if (rows) {
-      const actual = Object.fromEntries(rows.map((r) => [r.tool_name, r.call_count]));
+      // An MCP call `mcp__<server>__<tool>` is reported as `<tool>` on server `<server>`.
+      const nameOf = (r: Record<string, unknown>) => {
+        const mcp = `mcp__${String(r.mcp_server)}__${String(r.tool_name)}`;
+        return r.mcp_server !== undefined && !(String(r.tool_name) in tools) && mcp in tools
+          ? mcp
+          : r.tool_name;
+      };
+      const actual = Object.fromEntries(rows.map((r) => [nameOf(r), r.call_count]));
       const same =
         rows.length === Object.keys(tools).length &&
         Object.entries(tools).every(([name, n]) => actual[name] === n);
@@ -194,4 +201,31 @@ export function assertCassetteEvents(
       { ...expected[i]!, identity: EXAMPLE_IDENTITY, provider },
     );
   });
+}
+
+/**
+ * {@link assertCassetteEvents} for one answer spread over several processes (a LangGraph run
+ * paused at `interrupt()` and resumed elsewhere): each run's events are checked on their own, the
+ * cassette's calls are split among all runs' responses in order, and `overrides[i]` replaces
+ * expected values of the i-th response (e.g. `{ status: 'paused' }`).
+ */
+export function assertCassetteRuns(
+  runs: TrackedEvent[][],
+  cassette: Cassette,
+  provider: string,
+  overrides: Array<Partial<ExpectedAiEvents>> = [],
+): void {
+  const responses = runs.flat().filter((e) => e.event === 'ai_response_received');
+  const expected = expectedInteractions(providerFacts(cassette), responses);
+  let i = 0;
+  for (const events of runs) {
+    for (const response of events.filter((e) => e.event === 'ai_response_received')) {
+      const id = response.properties?.interaction_id;
+      assertAiEvents(
+        events.filter((e) => e.properties?.interaction_id === id),
+        { ...expected[i]!, identity: EXAMPLE_IDENTITY, provider, ...overrides[i] },
+      );
+      i += 1;
+    }
+  }
 }

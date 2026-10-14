@@ -1,4 +1,6 @@
 // The recording proxy in front of the mock LLM server, driven by the real provider clients.
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import Anthropic from '@anthropic-ai/sdk';
 import OpenAI from 'openai';
 import { afterAll, beforeAll, expect, it } from 'vitest';
@@ -100,4 +102,39 @@ it('forwards, streams back and records chat and messages calls', async () => {
       tools: [],
     },
   ]);
+});
+
+it('records a stream the client aborted to its end', async () => {
+  // An upstream that streams slowly, so the client leaves before it ends.
+  const events = ['one', 'two', 'three'];
+  const upstream = createServer((_req, res) => {
+    void (async () => {
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      for (const name of events) {
+        res.write(`event: ${name}\ndata: {"type":"${name}"}\n\n`);
+        await new Promise((resolve) => setTimeout(resolve, 50));
+      }
+      res.end();
+    })();
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const aborting = await startRecordingProxy({
+    upstream: `http://127.0.0.1:${(upstream.address() as AddressInfo).port}`,
+  });
+  try {
+    const controller = new AbortController();
+    const response = await fetch(`${aborting.url}/v1/messages`, {
+      method: 'POST',
+      signal: controller.signal,
+    });
+    await response.body!.getReader().read();
+    controller.abort();
+    await aborting.idle();
+    expect(aborting.cassette().interactions[0]!.response.events).toEqual(
+      events.map((name) => ({ event: name, payload: { type: name } })),
+    );
+  } finally {
+    await aborting.close();
+    await new Promise((resolve) => upstream.close(resolve));
+  }
 });

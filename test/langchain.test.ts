@@ -1,24 +1,29 @@
 import { ChatAnthropic } from '@langchain/anthropic';
 import Anthropic from '@anthropic-ai/sdk';
+import { Document } from '@langchain/core/documents';
 import { AIMessage } from '@langchain/core/messages';
-import { RunnableLambda } from '@langchain/core/runnables';
+import { RunnableLambda, RunnableSequence } from '@langchain/core/runnables';
 import { BaseChatModel } from '@langchain/core/language_models/chat_models';
+import { BaseRetriever } from '@langchain/core/retrievers';
 import type { BaseMessage } from '@langchain/core/messages';
 import type { ChatResult } from '@langchain/core/outputs';
 import { FakeListChatModel } from '@langchain/core/utils/testing';
 import { tool } from '@langchain/core/tools';
 import {
+  Annotation,
   Command,
   END,
   interrupt,
   MemorySaver,
   MessagesAnnotation,
+  Send,
   START,
   StateGraph,
 } from '@langchain/langgraph';
 import { ToolNode, toolsCondition } from '@langchain/langgraph/prebuilt';
 import { ChatOpenAI } from '@langchain/openai';
 import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
+import { createDeepAgent } from 'deepagents';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { aiContext, aiInteraction, flush } from '../src/index.ts';
@@ -63,6 +68,23 @@ class FixedChatModel extends BaseChatModel {
   }
   async _generate(_messages: BaseMessage[]): Promise<ChatResult> {
     return { generations: [{ text: String(this.reply.content), message: this.reply }] };
+  }
+}
+
+/** Replies with queued messages in order; binds tools (as agents need) without changing them. */
+class ScriptedChatModel extends BaseChatModel {
+  constructor(private readonly replies: AIMessage[]) {
+    super({});
+  }
+  _llmType(): string {
+    return 'scripted';
+  }
+  override bindTools(): this {
+    return this;
+  }
+  async _generate(_messages: BaseMessage[]): Promise<ChatResult> {
+    const message = this.replies.shift()!;
+    return { generations: [{ text: String(message.content), message }] };
   }
 }
 
@@ -151,6 +173,113 @@ describe('RudderStackCallbackHandler', () => {
     await chain.invoke('hello', { callbacks: [handler] });
     expect(analytics.response()).toMatchObject({ llm_call_count: 2, trigger: 'user' });
     expect(analytics.named('ai_user_prompt_created')).toHaveLength(1);
+  });
+
+  it('keeps nested and root retriever runs in one owned interaction each', async () => {
+    const analytics = setup();
+    const handler = new RudderStackCallbackHandler();
+    const retriever = new (class extends BaseRetriever {
+      lc_namespace = ['test', 'retriever'];
+      override async _getRelevantDocuments(query: string) {
+        return [new Document({ pageContent: `context for ${query}` })];
+      }
+    })();
+    const chain = RunnableSequence.from([
+      retriever,
+      (documents: Document[]) => documents[0]!.pageContent,
+      chatOpenAI(),
+    ]);
+
+    await chain.invoke('order 1234', { callbacks: [handler] });
+    await retriever.invoke('order 5678', { callbacks: [handler] });
+
+    expect(analytics.named('ai_response_received').map((event) => event.properties)).toEqual([
+      expect.objectContaining({ llm_call_count: 1, response_status: 'success' }),
+      expect.objectContaining({ llm_call_count: 0, response_status: 'success' }),
+    ]);
+  });
+
+  it('ends a root retriever error as one failed interaction', async () => {
+    const analytics = setup();
+    const handler = new RudderStackCallbackHandler();
+    const retriever = new (class extends BaseRetriever {
+      lc_namespace = ['test', 'failing-retriever'];
+      override async _getRelevantDocuments(): Promise<Document[]> {
+        throw Object.assign(new Error('retrieval failed'), { status: 500 });
+      }
+    })();
+
+    await expect(retriever.invoke('order', { callbacks: [handler] })).rejects.toThrow(
+      'retrieval failed',
+    );
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 0,
+      response_status: 'error',
+      error_type: 'api_error',
+    });
+  });
+
+  it('attributes Deep Agents subagent usage to the subagent', async () => {
+    const analytics = setup();
+    const call = (name: string, args: Record<string, unknown>, id: string) => [
+      { name, args, id, type: 'tool_call' as const },
+    ];
+    const reply = (id: string, input: number, output: number, fields: Record<string, unknown>) =>
+      new AIMessage({
+        content: '',
+        usage_metadata: {
+          input_tokens: input,
+          output_tokens: output,
+          total_tokens: input + output,
+        },
+        response_metadata: { model_name: 'gpt-4o', id },
+        ...fields,
+      } as never);
+    const model = new ScriptedChatModel([
+      reply('d1', 900, 20, {
+        tool_calls: call(
+          'task',
+          { description: 'check order 7', subagent_type: 'researcher' },
+          'c0',
+        ),
+      }),
+      reply('d2', 300, 10, { tool_calls: call('lookup_order', { orderId: '7' }, 'c1') }),
+      reply('d3', 350, 8, { content: 'order 7 refunded' }),
+      reply('d4', 1000, 15, { content: 'Your refund is done.' }),
+    ]);
+    const agent = createDeepAgent({
+      model,
+      tools: [lookupOrder],
+      systemPrompt: 'be brief',
+      name: 'support',
+      subagents: [
+        {
+          name: 'researcher',
+          description: 'looks things up',
+          systemPrompt: 'research',
+          tools: [lookupOrder],
+        },
+      ],
+    });
+    let id: string | undefined;
+    const result = await aiInteraction(
+      { userId: 'u', conversationId: 'c', feature: 'research_agent' },
+      (interaction) => {
+        id = interaction.id;
+        return agent.invoke(
+          { messages: [{ role: 'user', content: 'refund?' }] },
+          { callbacks: [new RudderStackCallbackHandler()] },
+        );
+      },
+    );
+    expect(String(result.messages.at(-1)!.content)).toBe('Your refund is done.');
+    const p = analytics.response();
+    expect(p).toMatchObject({ interaction_id: id, llm_call_count: 4, tool_call_count: 2 });
+    const byAgent = Object.fromEntries(
+      (p.usage_breakdown as Array<Record<string, unknown>>).map((e) => [e.agent_name, e]),
+    );
+    expect(byAgent.support).toMatchObject({ call_count: 2 });
+    expect(byAgent.researcher).toMatchObject({ call_count: 2, input_tokens: 650 });
   });
 
   it('records first token and usage of a streamed call', async () => {
@@ -364,6 +493,32 @@ describe('RudderStackCallbackHandler', () => {
     expect(lookup!.duration_ms).toEqual(expect.any(Number));
     expect(refund).toMatchObject({ tool_name: 'refund', call_count: 1, error_count: 1 });
     expect(refund!.duration_ms).toEqual(expect.any(Number));
+  });
+
+  it('names the enclosing tool run as parent_tool of the tools a subagent runs inside it', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const lookup = tool(async () => 'shipped', {
+      name: 'lookup_order',
+      description: 'Look up an order',
+      schema: z.object({}),
+    });
+    // A Deep Agents `task` tool: it runs a subagent whose own tool runs are its children.
+    const task = tool(
+      async (_input, config) =>
+        lookup.invoke({}, { ...config, metadata: { lc_agent_name: 'researcher' } }),
+      { name: 'task', description: 'Delegate to a subagent', schema: z.object({}) },
+    );
+    await aiInteraction({ userId: 'u' }, () =>
+      task.invoke({}, { callbacks: [new RudderStackCallbackHandler({ agentName: 'root' })] }),
+    );
+    expect(analytics.response().tool_breakdown).toEqual([
+      expect.objectContaining({
+        agent_name: 'researcher',
+        tool_name: 'lookup_order',
+        parent_tool: 'task',
+      }),
+      expect.not.objectContaining({ parent_tool: expect.anything() }),
+    ]);
   });
 
   it('is shared, not copied', () => {
@@ -624,6 +779,114 @@ describe('RudderStackCallbackHandler', () => {
     expect(
       analytics.named('ai_response_received').map((e) => e.properties.conversation_id),
     ).toEqual(['t1', 't1']);
+    // the interrupted run is paused, not a success; the resume answers
+    expect(analytics.named('ai_response_received').map((e) => e.properties)).toEqual([
+      expect.objectContaining({ response_status: 'paused', llm_call_count: 0 }),
+      expect.objectContaining({ response_status: 'success', llm_call_count: 1 }),
+    ]);
+    expect(analytics.named('ai_response_received')[0]!.properties).not.toHaveProperty('error_type');
+  });
+
+  it('pauses at interrupt() after Send branches and a subgraph, and resumes the same interaction', async () => {
+    const analytics = setup();
+    const handler = new RudderStackCallbackHandler();
+    const model = chatOpenAI();
+    const Section = Annotation.Root({
+      name: Annotation<string>(),
+      drafts: Annotation<string[]>({ reducer: (a, b) => a.concat(b), default: () => [] }),
+    });
+    const section = new StateGraph(Section)
+      .addNode('draft', async (s) => ({ drafts: [String((await model.invoke(s.name)).content)] }))
+      .addEdge(START, 'draft')
+      .addEdge('draft', END)
+      .compile();
+    const State = Annotation.Root({
+      drafts: Annotation<string[]>({ reducer: (a, b) => a.concat(b), default: () => [] }),
+      answer: Annotation<string>(),
+    });
+    const graph = new StateGraph(State)
+      .addNode('section', async (s: typeof Section.State) => ({
+        drafts: (await section.invoke({ name: s.name })).drafts,
+      }))
+      .addNode('approve', () => {
+        interrupt('approve?');
+        return {};
+      })
+      .addNode('finish', async (s) => ({
+        answer: String((await model.invoke(s.drafts.join(' '))).content),
+      }))
+      .addConditionalEdges(START, () => ['a', 'b'].map((name) => new Send('section', { name })))
+      .addEdge('section', 'approve')
+      .addEdge('approve', 'finish')
+      .addEdge('finish', END)
+      .compile({ checkpointer: new MemorySaver() });
+    const config = {
+      callbacks: [handler],
+      configurable: { thread_id: 't2' },
+      metadata: { user_id: 'u', interaction_id: 'turn-1' },
+    };
+    await graph.invoke({}, config);
+    await graph.invoke(new Command({ resume: true }), config);
+    expect(analytics.names()).toEqual([
+      'ai_user_prompt_created',
+      'ai_response_received',
+      'ai_response_received',
+    ]);
+    expect(analytics.named('ai_response_received').map((e) => e.properties)).toEqual([
+      expect.objectContaining({
+        interaction_id: 'turn-1',
+        response_status: 'paused',
+        llm_call_count: 2,
+      }),
+      expect.objectContaining({
+        interaction_id: 'turn-1',
+        response_status: 'success',
+        llm_call_count: 1,
+      }),
+    ]);
+  });
+
+  it('pauses an interrupt inside aiInteraction; the resume sends no prompt', async () => {
+    const analytics = setup();
+    const model = chatOpenAI();
+    const graph = new StateGraph(MessagesAnnotation)
+      .addNode('plan', async (state) => ({ messages: [await model.invoke(state.messages)] }))
+      .addNode('finish', async (state) => {
+        interrupt('approve?');
+        return { messages: [await model.invoke(state.messages)] };
+      })
+      .addEdge(START, 'plan')
+      .addEdge('plan', 'finish')
+      .addEdge('finish', END)
+      .compile({ checkpointer: new MemorySaver() });
+    const config = {
+      callbacks: [new RudderStackCallbackHandler()],
+      configurable: { thread_id: 't-app' },
+    };
+    const ids = { userId: 'u', conversationId: 't-app', interactionId: 'turn-1' };
+    await aiInteraction({ ...ids, promptText: 'hi' }, () =>
+      graph.invoke({ messages: [{ role: 'user', content: 'hi' }] }, config),
+    );
+    await aiInteraction({ ...ids, emitPrompt: false }, () =>
+      graph.invoke(new Command({ resume: true }), config),
+    );
+    expect(analytics.names()).toEqual([
+      'ai_user_prompt_created',
+      'ai_response_received',
+      'ai_response_received',
+    ]);
+    expect(analytics.named('ai_response_received').map((e) => e.properties)).toEqual([
+      expect.objectContaining({
+        interaction_id: 'turn-1',
+        response_status: 'paused',
+        llm_call_count: 1,
+      }),
+      expect.objectContaining({
+        interaction_id: 'turn-1',
+        response_status: 'success',
+        llm_call_count: 1,
+      }),
+    ]);
   });
 
   it('never classifies an interaction the handler opens itself', async () => {

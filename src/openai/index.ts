@@ -199,8 +199,9 @@ function chatInterceptor(
 
     override onChunk(raw: unknown): boolean {
       const chunk = raw as ChatResponse;
-      this.model = this.servedModel ?? chunk.model ?? this.model;
-      this.responseId = chunk.id ?? this.responseId;
+      // Azure OpenAI sends chunks with an empty model and id (prompt_filter_results).
+      this.model = this.servedModel ?? nonEmpty(chunk.model) ?? this.model;
+      this.responseId = nonEmpty(chunk.id) ?? this.responseId;
       if (chunk.usage) {
         this.inputTokens = chunk.usage.prompt_tokens ?? 0;
         this.outputTokens = chunk.usage.completion_tokens ?? 0;

@@ -1,0 +1,23 @@
+{
+  "name": "@examples/claude-agent-sdk-subagents",
+  "version": "0.0.0",
+  "private": true,
+  "description": "@rudderstack/ai example: Claude Agent SDK subagents (Agent tool) with per-subagent usage and tool attribution",
+  "type": "module",
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/index.ts"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@anthropic-ai/claude-agent-sdk": "0.3.295",
+    "@modelcontextprotocol/sdk": "1.32.1",
+    "@rudderstack/ai": "file:../..",
+    "@rudderstack/rudder-sdk-node": "3.0.14",
+    "zod": "4.6.5"
+  },
+  "devDependencies": {
+    "@internal/testkit": "0.0.0"
+  }
+}

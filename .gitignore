@@ -5,6 +5,7 @@ artifacts/
 .otel-out/
 *.tsbuildinfo
 *.tgz
+.langgraph-checkpoint.json
 .env
 .env.*
 !.env.example

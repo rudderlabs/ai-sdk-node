@@ -631,6 +631,143 @@ describe('trackedQuery', () => {
     ]);
   });
 
+  it('names a Task subagent from parent_tool_use_id and nests its tools under Task', async () => {
+    SESSION = randomUUID();
+    const analytics = setup({ toolBreakdown: true });
+    async function* messages() {
+      yield message('task_parent', 'claude-opus-4-1', [
+        {
+          type: 'tool_use',
+          id: 'task_1',
+          name: 'Task',
+          input: { subagent_type: 'researcher', description: 'Look up the order' },
+        },
+      ]);
+      yield message(
+        'task_child',
+        'claude-haiku-4-5',
+        [{ type: 'tool_use', id: 'lookup_1', name: 'lookup_order', input: {} }],
+        'task_1',
+      );
+      yield toolResults(
+        [{ type: 'tool_result', tool_use_id: 'lookup_1', content: 'ok' }],
+        'task_1',
+      );
+      yield toolResults([{ type: 'tool_result', tool_use_id: 'task_1', content: 'done' }]);
+      yield result({ session_id: SESSION });
+    }
+    for await (const _ of trackMessages(messages(), { userId: 'u' }));
+    const p = analytics.response();
+    const rows = byKey(p.usage_breakdown, 'model');
+    expect(rows['claude-haiku-4-5']).toMatchObject({ agent_name: 'researcher', call_count: 1 });
+    expect(byKey(p.tool_breakdown, 'tool_name').lookup_order).toMatchObject({
+      agent_name: 'researcher',
+      parent_tool: 'Task', // the launching tool, as named
+    });
+  });
+
+  it('times each tool from tool_use to tool_result, subagent tools included', async () => {
+    SESSION = randomUUID();
+    const analytics = setup({ toolBreakdown: true });
+    async function* messages() {
+      yield message('m1', 'claude-opus-4-1', [{ type: 'text', text: 'Checking the order.' }]);
+      yield message('m1', 'claude-opus-4-1', [
+        { type: 'tool_use', id: 't1', name: 'Task', input: {} },
+      ]);
+      // Task (t1) runs a subagent that calls lookup_order (t2), which fails
+      yield message(
+        'm2',
+        'claude-haiku-4-5',
+        [{ type: 'tool_use', id: 't2', name: 'lookup_order', input: {} }],
+        't1',
+      );
+      yield toolResults(
+        [{ type: 'tool_result', tool_use_id: 't2', content: 'boom', is_error: true }],
+        't1',
+      );
+      yield toolResults([{ type: 'tool_result', tool_use_id: 't1', content: 'done' }]);
+      // a server tool: no result block, so not measured
+      yield message('m4', 'claude-opus-4-1', [
+        { type: 'server_tool_use', id: 'srvtoolu_1', name: 'web_search', input: {} },
+      ]);
+      yield message('m3', 'claude-opus-4-1', [{ type: 'text', text: 'Refund issued.' }]);
+      yield result({ session_id: SESSION });
+    }
+    for await (const _ of trackMessages(messages(), { userId: 'u' }));
+    const p = analytics.response();
+    const rows = p.tool_breakdown as Array<Record<string, unknown>>;
+    expect(rows.map((e) => e.tool_name)).toEqual(['Task', 'lookup_order', 'web_search']);
+    const tools = byKey(rows, 'tool_name');
+    expect(tools.web_search).toEqual({ tool_name: 'web_search', call_count: 1 });
+    expect(tools.lookup_order).toMatchObject({ error_count: 1, duration_ms: expect.any(Number) });
+    expect(tools.Task).toMatchObject({ error_count: 0, duration_ms: expect.any(Number) });
+    expect(rows.reduce((a, e) => a + (e.call_count as number), 0)).toBe(p.tool_call_count);
+    expect(p.tool_call_count).toBe(3);
+  });
+
+  it('counts a resumed turn’s subagent tokens from its messages, the highest output per message', async () => {
+    SESSION = randomUUID();
+    const analytics = setup();
+    const haiku = 'claude-haiku-4-5-20251001';
+    const poet = 'claude-sonnet-5-5';
+    const usage = {
+      input_tokens: 10,
+      cache_creation_input_tokens: 668,
+      cache_read_input_tokens: 18664,
+      output_tokens: 125,
+    };
+    const withUsage = (m: SDKMessage, u: Record<string, number>): SDKMessage => {
+      (m as { message: { usage: unknown } }).message.usage = u;
+      return m;
+    };
+    const subUsage = { input_tokens: 2, output_tokens: 6, cache_creation_input_tokens: 3797 };
+    async function* messages() {
+      // one API response, two content blocks: the same message ID twice, stream-start usage
+      const main = () =>
+        withUsage(message('msg_t2', haiku, [{ type: 'text', text: 'Orange, green' }]), {
+          ...usage,
+          output_tokens: 4,
+        });
+      yield main();
+      yield withUsage(
+        message('msg_sub', poet, [{ type: 'text', text: 'A line.' }], 't1'),
+        subUsage,
+      );
+      // same call, a later block with a higher output count
+      yield withUsage(message('msg_sub', poet, [{ type: 'text', text: 'More.' }], 't1'), {
+        ...subUsage,
+        output_tokens: 9,
+      });
+      yield main();
+      const base = result().modelUsage;
+      yield result({
+        session_id: SESSION,
+        num_turns: 1,
+        usage: { ...result().usage, ...usage },
+        modelUsage: {
+          'claude-haiku-4-5': {
+            ...base['claude-opus-4-1']!,
+            inputTokens: 20,
+            outputTokens: 516,
+            cacheReadInputTokens: 18664,
+            cacheCreationInputTokens: 19332,
+            costUSD: 0.0286314,
+          },
+          [poet]: { ...base['claude-haiku-4-5']!, inputTokens: 99 },
+        },
+      });
+    }
+    for await (const _ of trackMessages(messages(), { userId: 'u', resumed: true }));
+    const rows = byKey(analytics.response().usage_breakdown, 'model');
+    expect(rows[poet]).toMatchObject({
+      input_tokens: 2 + 3797,
+      call_count: 1,
+      output_tokens: 9, // the highest count seen for the message
+      provider: 'aws.bedrock', // from the session's usage row
+    });
+    expect(rows[haiku]).toMatchObject({ input_tokens: 10 + 18664 + 668 });
+  });
+
   it('keeps native Claude Agent SDK MCP server names separate from tool names', async () => {
     const analytics = setup({ toolBreakdown: true });
     async function* messages() {
@@ -1017,3 +1154,37 @@ describe('recordClaudeResult', () => {
     expect(analytics.response().total_cost_usd).toBe(0.2415);
   });
 });
+
+// A fresh session per test: results of a session seen earlier in this process are differences.
+let SESSION = randomUUID();
+
+/** An assistant message as the SDK yields it, with any content blocks. */
+const message = (
+  id: string,
+  model: string,
+  content: Array<Record<string, unknown>>,
+  parentToolUseId: string | null = null,
+): SDKMessage =>
+  ({
+    type: 'assistant',
+    message: { id, model, role: 'assistant', content, stop_reason: null, stop_sequence: null },
+    parent_tool_use_id: parentToolUseId,
+    uuid: randomUUID(),
+    session_id: SESSION,
+  }) as unknown as SDKMessage;
+
+/** A user message carrying tool results, as the SDK yields it. */
+const toolResults = (
+  content: Array<Record<string, unknown>>,
+  parentToolUseId: string | null = null,
+): SDKMessage =>
+  ({
+    type: 'user',
+    message: { role: 'user', content },
+    parent_tool_use_id: parentToolUseId,
+    uuid: randomUUID(),
+    session_id: SESSION,
+  }) as unknown as SDKMessage;
+
+const byKey = (rows: unknown, key: string): Record<string, Record<string, unknown>> =>
+  Object.fromEntries((rows as Array<Record<string, unknown>>).map((r) => [String(r[key]), r]));

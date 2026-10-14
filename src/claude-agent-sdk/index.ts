@@ -235,6 +235,8 @@ class ResultRecorder {
   #subagentLaunches = new Set<string>();
   #subagentsResolved = new Set<string>();
   #subagentModels = new Set<string>();
+  /** Subagent tool-use ID to the ID of its last streamed assistant message. */
+  #lastSubagentMessage = new Map<string, string>();
 
   /**
    * `callsByModel` seeds per-model call counts when no assistant messages are observed.
@@ -325,7 +327,10 @@ class ResultRecorder {
         const seen = this.#turnMessages.get(m.id);
         if (seen && num(u.output_tokens) > seen.output) seen.output = num(u.output_tokens);
       }
-      if (message.parent_tool_use_id) this.#subagentsResolved.add(message.parent_tool_use_id);
+      if (message.parent_tool_use_id) {
+        this.#subagentsResolved.add(message.parent_tool_use_id);
+        if (m.id) this.#lastSubagentMessage.set(message.parent_tool_use_id, m.id);
+      }
       if (m.model) this.#apiModels.add(m.model);
       if (!message.parent_tool_use_id) this.#mainModel = m.model ?? this.#mainModel;
       for (const block of m.content ?? []) {
@@ -384,7 +389,10 @@ class ResultRecorder {
     if (typeof resolved === 'string' && resolved) this.#subagentModels.add(resolved);
     for (const block of content) {
       if (block.type !== 'tool_result') continue;
-      if (typeof resolved === 'string' && resolved) this.#subagentsResolved.add(block.tool_use_id);
+      if (typeof resolved === 'string' && resolved) {
+        this.#subagentsResolved.add(block.tool_use_id);
+        this.#observeSubagentAnswer(block.tool_use_id, resolved, message.tool_use_result);
+      }
       const started = this.#toolStarts.get(block.tool_use_id);
       if (started === undefined) continue;
       this.#toolStarts.delete(block.tool_use_id);
@@ -394,6 +402,38 @@ class ResultRecorder {
         result: toolResultValue(block.content),
       });
     }
+  }
+
+  /**
+   * A finished subagent's last call (its answer) is not streamed; its tool result carries that
+   * call's usage. Recorded as one more call of the subagent, unless it was streamed after all.
+   */
+  #observeSubagentAnswer(toolUseId: string, resolvedModel: string, detail: unknown): void {
+    if (!this.#subagentLaunches.has(toolUseId)) return;
+    const d = detail as { usage?: unknown; agentType?: unknown } | undefined;
+    if (typeof d?.usage !== 'object' || d.usage === null) return;
+    const u = d.usage as Record<string, unknown>;
+    const call: ObservedCall = {
+      model: this.#apiModelFor(resolvedModel),
+      main: false,
+      agentName: this.#taskAgents.get(toolUseId) ?? nonEmpty(d.agentType),
+      input: num(u.input_tokens),
+      output: num(u.output_tokens),
+      cacheRead: num(u.cache_read_input_tokens),
+      cacheWrite: num(u.cache_creation_input_tokens),
+    };
+    const last = this.#turnMessages.get(this.#lastSubagentMessage.get(toolUseId) ?? '');
+    // The same call: a request's input side is known from its first streamed message.
+    if (
+      last?.input === call.input &&
+      last.cacheRead === call.cacheRead &&
+      last.cacheWrite === call.cacheWrite
+    ) {
+      last.output = Math.max(last.output, call.output);
+      return;
+    }
+    this.#turnMessages.set(`result:${toolUseId}`, call);
+    this.#callsByModel.set(call.model, (this.#callsByModel.get(call.model) ?? 0) + 1);
   }
 
   /** Records a result into `interaction`. */
@@ -424,6 +464,7 @@ class ResultRecorder {
     this.#subagentLaunches.clear();
     this.#subagentsResolved.clear();
     this.#subagentModels.clear();
+    this.#lastSubagentMessage.clear();
     this.#mainModel = undefined;
     remember(result, interaction.conversationId);
   }
@@ -667,6 +708,7 @@ class ResultRecorder {
       main.output = num(u.output_tokens);
       main.cacheRead = num(u.cache_read_input_tokens);
       main.cacheWrite = num(u.cache_creation_input_tokens);
+      main.exact = true;
     }
     const byModel = new Map<string, ObservedGroup[]>();
     for (const group of groups.values()) {
@@ -691,10 +733,27 @@ interface ObservedCall {
 
 interface ObservedGroup extends ObservedCall {
   calls: number;
+  /** Tokens known exactly (the main loop's, from `result.usage`). */
+  exact?: boolean;
 }
 
 function splitModelTotals(groups: readonly ObservedGroup[], totals: UsageTotals): ObservedGroup[] {
   if (sameUsageTotals(groups, totals)) return groups.map((g) => ({ ...g }));
+  // The main loop's tokens are exact: the other groups (subagents) share the rest.
+  const exact = groups.filter((g) => g.exact);
+  const rest = groups.filter((g) => !g.exact);
+  if (exact.length && rest.length) {
+    const left: UsageTotals = {
+      ...totals,
+      input: totals.input - exact.reduce((a, g) => a + g.input, 0),
+      output: totals.output - exact.reduce((a, g) => a + g.output, 0),
+      cacheRead: totals.cacheRead - exact.reduce((a, g) => a + g.cacheRead, 0),
+      cacheWrite: totals.cacheWrite - exact.reduce((a, g) => a + g.cacheWrite, 0),
+    };
+    if (left.input >= 0 && left.output >= 0 && left.cacheRead >= 0 && left.cacheWrite >= 0) {
+      return [...exact.map((g) => ({ ...g })), ...splitModelTotals(rest, left)];
+    }
+  }
   const calls = groups.map((g) => g.calls);
   const input = allocate(
     totals.input,
