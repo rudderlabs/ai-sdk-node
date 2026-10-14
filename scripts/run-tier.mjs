@@ -11,6 +11,7 @@ import {
   assertCassetteRuns,
   assertEventsConform,
   providerFacts,
+  routeOf,
   runExample,
   startMockDataPlane,
   startRecordingProxy,
@@ -33,7 +34,13 @@ const EXAMPLES = {
   openrouter: { cassette: 'node-openrouter', provider: 'openrouter' },
   // LiteLLM tier only: the proxy falls back from a model Ollama lacks to the local model.
   'litellm-proxy': { cassette: 'node-litellm-proxy', provider: 'litellm', live: false },
-  'deep-agents': { cassette: 'node-deep-agents', provider: 'anthropic' },
+  // Claude orchestrator and billing subagent, Gemini researcher: live needs both keys.
+  'deep-agents': {
+    cassette: 'node-deep-agents',
+    provider: 'anthropic',
+    providers: ['anthropic', 'google'],
+    check: 'deep-agents',
+  },
   // Two processes, one answer: paused at interrupt(), then resumed from the checkpoint.
   'langgraph-checkpoint': {
     cassette: 'node-langgraph-checkpoint',
@@ -66,11 +73,13 @@ const KEYS = {
   openai: 'OPENAI_API_KEY',
   anthropic: 'ANTHROPIC_API_KEY',
   openrouter: 'OPENROUTER_API_KEY',
+  google: 'GOOGLE_API_KEY',
 };
 const UPSTREAMS = {
   openai: 'https://api.openai.com',
   anthropic: 'https://api.anthropic.com',
   openrouter: 'https://openrouter.ai',
+  google: 'https://generativelanguage.googleapis.com',
 };
 
 const TIERS = {
@@ -107,6 +116,7 @@ const TIERS = {
         openai: { OPENAI_BASE_URL: `${proxy}/v1` },
         anthropic: { ANTHROPIC_BASE_URL: proxy },
         openrouter: { OPENROUTER_BASE_URL: `${proxy}/api/v1` },
+        google: { GEMINI_BASE_URL: proxy },
       })[provider],
   },
 };
@@ -125,17 +135,23 @@ async function runOne(example) {
     ? await import(`../examples/${spec.check}/test/expected.ts`)
     : undefined;
   const ready = expected?.ready ?? ((e) => e.some((x) => x.event === 'ai_response_received'));
-  if (tierName === 'live' && !process.env[KEYS[provider]]) {
-    console.log(`${example}: skipped, no key (${KEYS[provider]})`);
+  // Live, an example calling several providers sends each model route to its own provider.
+  const providers = tierName === 'live' ? (spec.providers ?? [provider]) : [provider];
+  const missing = tierName === 'live' ? providers.filter((p) => !process.env[KEYS[p]]) : [];
+  if (missing.length) {
+    const keys = missing.map((p) => KEYS[p]).join(', ');
+    console.log(`${example}: skipped, no key (${keys})`);
     if (process.env.GITHUB_STEP_SUMMARY)
-      await appendFile(
-        process.env.GITHUB_STEP_SUMMARY,
-        `- ${example} skipped: no key (${KEYS[provider]})\n`,
-      );
+      await appendFile(process.env.GITHUB_STEP_SUMMARY, `- ${example} skipped: no key (${keys})\n`);
     return;
   }
+  const upstream =
+    providers.length > 1
+      ? (path) =>
+          tier.upstream(providers.find((p) => routeOf(path)?.startsWith(`${p}.`)) ?? provider)
+      : tier.upstream(provider);
   const [proxy, dataPlane] = await Promise.all([
-    startRecordingProxy({ upstream: tier.upstream(provider), bodyOverride: tier.bodyOverride }),
+    startRecordingProxy({ upstream, bodyOverride: tier.bodyOverride }),
     startMockDataPlane(),
   ]);
   try {
@@ -149,7 +165,7 @@ async function runOne(example) {
           RUDDERSTACK_WRITE_KEY: 'tier-write-key',
           RUDDERSTACK_DATA_PLANE_URL: dataPlane.url,
           ...env,
-          ...tier.env(proxy.url, provider),
+          ...Object.assign({}, ...providers.map((p) => tier.env(proxy.url, p))),
         },
       });
       const code = await run.exited;

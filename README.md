@@ -60,7 +60,7 @@ trackAction({
 await flush(); // scripts, workers and serverless handlers: before exiting
 ```
 
-This sends `ai_user_prompt_created`, `ai_response_received` (models, tokens, latency, status, cost when [priced](docs/configuration.md#cost)) and `ai_user_action`. If the events load into a warehouse, set up the [cost column types](docs/configuration.md#warehouse-column-types) first. Runnable apps for every integration are in [`examples/`](examples), including [LangGraph interrupt and resume](examples/langgraph-checkpoint), [Deep Agents](examples/deep-agents), [Claude subagents](examples/claude-agent-sdk-subagents), a [cookieless bot](examples/cookieless-bot) and [stream failures](examples/streaming-failures).
+This sends `ai_user_prompt_created`, `ai_response_received` (models, tokens, latency, status, cost when [priced](docs/configuration.md#cost)) and `ai_user_action`. If the events load into a warehouse, set up the [cost column types](docs/configuration.md#warehouse-column-types) first. Runnable apps for every integration are in [`examples/`](examples), including [LangGraph interrupt and resume](examples/langgraph-checkpoint), [Deep Agents across Claude and Gemini](examples/deep-agents), [Claude subagents](examples/claude-agent-sdk-subagents), a [cookieless bot](examples/cookieless-bot) and [stream failures](examples/streaming-failures).
 
 ## Choose your integration
 

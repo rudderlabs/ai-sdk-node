@@ -1,7 +1,7 @@
 name: Live examples
 
 # cassette-examples (nightly and manual): the examples with a committed cassette run against
-# the real OpenAI, Anthropic and OpenRouter (a :free model) APIs behind the recording proxy; their events go to a local
+# the real OpenAI, Anthropic, OpenRouter (a :free model) and Gemini APIs behind the recording proxy; their events go to a local
 # data plane and are checked against the recorded calls, and the scrubbed recordings are
 # uploaded under the committed cassette names. An example without its key is skipped.
 # example (manual only): the other command-line examples against the real OpenAI, Anthropic,
@@ -52,6 +52,8 @@ jobs:
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          # deep-agents' Gemini subagent (LangChain reads GOOGLE_API_KEY); falls back to the Gemini secret.
+          GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY || secrets.GEMINI_API_KEY }}
         run: npm run test:examples:live
 
       - name: Upload scrubbed recordings
