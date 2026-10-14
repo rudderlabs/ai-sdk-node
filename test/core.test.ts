@@ -219,6 +219,48 @@ describe('interaction totals', () => {
     expect(p.total_tokens).toBe(15);
   });
 
+  it('prices a router call by its bare model and reports the served vendor and requested model', async () => {
+    const analytics = setup({
+      prices: { 'gpt-4o': { inputPerMtok: 1, outputPerMtok: 2, provider: 'openai' } },
+      emitLlmCalls: true,
+    });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({
+        provider: 'openrouter',
+        model: 'openai/gpt-4o-2024-08-06',
+        requestedModel: 'openai/auto',
+        inputTokens: 1_000_000,
+        outputTokens: 500_000,
+      });
+    });
+    expect(analytics.response()).toMatchObject({
+      primary_provider: 'openai',
+      primary_model: 'openai/gpt-4o-2024-08-06',
+      total_cost_usd: 2,
+      usage_breakdown: [
+        {
+          provider: 'openai',
+          model: 'openai/gpt-4o-2024-08-06',
+          requested_model: 'openai/auto',
+          cost_usd: 2,
+        },
+      ],
+    });
+    expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+      provider: 'openai',
+      model: 'openai/gpt-4o-2024-08-06',
+      requested_model: 'openai/auto',
+      cost_usd: 2,
+    });
+  });
+
+  it('never broadens a bare price to another prefixed model family', async () => {
+    expect(() => {
+      setup({ prices: { 'gpt-4o': { inputPerMtok: 1, outputPerMtok: 2 } } });
+    }).not.toThrow();
+    expect(estimateCost('openrouter', 'openai/gpt-4o-mini', 1_000_000, 0)).toBeUndefined();
+  });
+
   it('never sends an unknown cost: failed calls are unpriced, a known 0 is kept', async () => {
     const analytics = setup({ prices: PRICES, emitLlmCalls: true });
     await aiInteraction({ userId: 'u' }, (i) => {
@@ -356,6 +398,44 @@ describe('interaction totals', () => {
       });
     });
     expect(analytics.response().llm_call_count).toBe(2);
+  });
+
+  it('counts a router call once when a wrapper and a framework both report it', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({
+        provider: 'openrouter',
+        model: 'openai/gpt-4o',
+        inputTokens: 1,
+        outputTokens: 1,
+        responseId: 'gen-1',
+      });
+      i.recordCall({
+        provider: 'openai',
+        model: 'openai/gpt-4o',
+        inputTokens: 1,
+        outputTokens: 1,
+        responseId: 'gen-1',
+      });
+    });
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 1,
+      primary_provider: 'openai',
+      primary_model: 'openai/gpt-4o',
+    });
+  });
+
+  it('omits requested_model when the served model is the requested one, or a version of it', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ provider: 'openai', model: 'gpt-4o-2024-08-06', requestedModel: 'gpt-4o' });
+      i.recordCall({ provider: 'openrouter', model: 'openai/gpt-4o', requestedModel: 'gpt-4o' });
+      i.recordCall({ provider: 'litellm', model: 'qwen3:1.7b', requestedModel: 'fast' });
+    });
+    expect(
+      analytics.named('ai_llm_response_received').map((e) => e.properties.requested_model),
+    ).toEqual([undefined, undefined, 'fast']);
+    expect(analytics.response().requested_model).toBeUndefined();
   });
 
   it('timestamps every message, including trackAction', () => {
@@ -1352,6 +1432,15 @@ describe('configure and pricing', () => {
       analytics.named('ai_llm_response_received').map((e) => e.properties.reasoning_tokens),
     ).toEqual([0, 5]);
     expect(analytics.response().total_reasoning_tokens).toBe(5);
+  });
+
+  it('prefers exact vendor-prefixed price registrations before bare-name fallback', () => {
+    setup();
+    registerPrice('gpt-4o', { inputPerMtok: 99, outputPerMtok: 99, provider: 'openai' });
+    registerPrice('openai/gpt-4o', { inputPerMtok: 3, outputPerMtok: 7, provider: 'openai' });
+    expect(estimateCost('openai', 'openai/gpt-4o', 1e6, 1e6)).toBe(10);
+    expect(estimateCost('openai', 'openai/gpt-4o-2024-08-06', 1e6, 0)).toBe(3);
+    expect(estimateCost('openai', 'openai/gpt-4o-mini', 1e6, 0)).toBeUndefined();
   });
 
   it('prices cache writes at cacheWritePerMtok, falling back to the input price', async () => {

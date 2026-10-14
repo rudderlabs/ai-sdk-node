@@ -11,3 +11,8 @@
 - Real dependency behavior can be tested locally when deterministic and credential-free, as in `test/unreachable-data-plane.test.ts`; live-provider tests remain opt-in.
 - Client interfaces intentionally describe structural subsets so real RudderStack clients and lightweight fakes are both assignable (`src/core/types.ts::AnalyticsClient`, `src/tracing/types.ts::RudderStackClient`).
 - Public event behavior is additionally checked through `test/conformance.test.ts` and schema validation helpers.
+
+## SDK-5586 — Routed model event semantics
+
+- Emit `requested_model` only when a non-empty requested model differs exactly from the served model. Include it on per-call events, usage breakdown entries, and the top-level answer for the selected primary call; include it in breakdown grouping so distinct fallback routes do not collapse.
+- Product-event field additions must update both `spec/fixtures/conformance-v0.2.json` and `spec/fixtures/tracing-product-events-v0.1.json`; regenerate the tracing fixture with `UPDATE_FIXTURES=1 npm exec vitest run test/tracing/product-events-conformance.test.ts`, then rerun that test normally.

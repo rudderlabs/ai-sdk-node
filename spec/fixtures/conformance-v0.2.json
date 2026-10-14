@@ -10905,7 +10905,7 @@
       "expected": [
         {
           "event": "ai_user_prompt_created",
-          "userId": "us\u00e9r_42 \u2713",
+          "userId": "usér_42 ✓",
           "anonymousId": "9f7e1c2a-4b3d-4e5f-8a6b-7c8d9e0f1a2b",
           "properties": {
             "conversation_id": "conv_cookies_user_1",
@@ -10920,7 +10920,7 @@
         },
         {
           "event": "ai_response_received",
-          "userId": "us\u00e9r_42 \u2713",
+          "userId": "usér_42 ✓",
           "anonymousId": "9f7e1c2a-4b3d-4e5f-8a6b-7c8d9e0f1a2b",
           "properties": {
             "conversation_id": "conv_cookies_user_1",
@@ -11052,7 +11052,7 @@
         },
         {
           "event": "ai_user_prompt_created",
-          "userId": "us\u00e9r_42 \u2713",
+          "userId": "usér_42 ✓",
           "anonymousId": "9f7e1c2a-4b3d-4e5f-8a6b-7c8d9e0f1a2b",
           "properties": {
             "conversation_id": "conv_cookies_off_2",
@@ -11068,7 +11068,7 @@
         },
         {
           "event": "ai_response_received",
-          "userId": "us\u00e9r_42 \u2713",
+          "userId": "usér_42 ✓",
           "anonymousId": "9f7e1c2a-4b3d-4e5f-8a6b-7c8d9e0f1a2b",
           "properties": {
             "conversation_id": "conv_cookies_off_2",
@@ -11248,7 +11248,7 @@
       "expected": [
         {
           "event": "ai_user_prompt_created",
-          "userId": "us\u00e9r_42 \u2713",
+          "userId": "usér_42 ✓",
           "properties": {
             "conversation_id": "conv_cookies_malformed",
             "interaction_id": "$int1"
@@ -11262,7 +11262,7 @@
         },
         {
           "event": "ai_response_received",
-          "userId": "us\u00e9r_42 \u2713",
+          "userId": "usér_42 ✓",
           "properties": {
             "conversation_id": "conv_cookies_malformed",
             "interaction_id": "$int1",
@@ -13826,7 +13826,7 @@
           "classify": {
             "intent": "order_status",
             "outcome": "resolved",
-            "intent_summary": "\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00"
+            "intent_summary": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀"
           }
         }
       },
@@ -13949,7 +13949,7 @@
             "trigger": "user",
             "intent": "order_status",
             "outcome": "resolved",
-            "intent_summary": "\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00\ud83d\ude00",
+            "intent_summary": "😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀😀",
             "classifier": "custom",
             "classifier_duration_ms": "<number>"
           },
@@ -29189,6 +29189,683 @@
           }
         }
       ]
+    },
+    {
+      "name": "gateway_openrouter_reported_cost",
+      "description": "OpenRouter through the OpenAI client: usage.cost wins over a registered price; the call is reported under the served model's vendor (openai) with the full model name, and the requested router model as requested_model.",
+      "config": {
+        "emit_llm_calls": true
+      },
+      "replies": {
+        "openai.chat": [
+          {
+            "json": {
+              "id": "gen-1",
+              "object": "chat.completion",
+              "created": 1,
+              "model": "openai/gpt-4o-2024-08-06",
+              "choices": [
+                {
+                  "index": 0,
+                  "message": {
+                    "role": "assistant",
+                    "content": "Mock answer"
+                  },
+                  "finish_reason": "stop"
+                }
+              ],
+              "usage": {
+                "prompt_tokens": 1000,
+                "completion_tokens": 100,
+                "total_tokens": 1100,
+                "cost": 0.00042,
+                "is_byok": false
+              }
+            }
+          }
+        ]
+      },
+      "steps": [
+        {
+          "op": "register_price",
+          "model": "gpt-4o",
+          "input_per_mtok": 2.5,
+          "output_per_mtok": 10
+        },
+        {
+          "op": "interaction",
+          "options": {
+            "user_id": "user_1",
+            "conversation_id": "conv_gateway_openrouter_cost",
+            "feature": "gateways"
+          },
+          "steps": [
+            {
+              "op": "call",
+              "api": "openai.chat",
+              "provider": "openrouter",
+              "params": {
+                "model": "openrouter/auto",
+                "messages": [
+                  {
+                    "role": "user",
+                    "content": "Where is my refund?"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expected": []
+    },
+    {
+      "name": "gateway_openrouter_stream_final_usage_chunk",
+      "description": "A streamed OpenRouter answer whose final usage chunk carries one choice with an empty delta repeating finish_reason: one call, finish_reason stop, its tool call counted once, cost from usage.cost.",
+      "config": {
+        "emit_llm_calls": true
+      },
+      "replies": {
+        "openai.chat": [
+          {
+            "sse": [
+              {
+                "data": {
+                  "id": "gen-2",
+                  "object": "chat.completion.chunk",
+                  "created": 1,
+                  "model": "anthropic/claude-sonnet-4-5",
+                  "choices": [
+                    {
+                      "index": 0,
+                      "delta": {
+                        "role": "assistant",
+                        "content": "Let me check"
+                      },
+                      "finish_reason": null
+                    }
+                  ]
+                }
+              },
+              {
+                "data": {
+                  "id": "gen-2",
+                  "object": "chat.completion.chunk",
+                  "created": 1,
+                  "model": "anthropic/claude-sonnet-4-5",
+                  "choices": [
+                    {
+                      "index": 0,
+                      "delta": {
+                        "tool_calls": [
+                          {
+                            "index": 0,
+                            "id": "call_1",
+                            "type": "function",
+                            "function": {
+                              "name": "lookup_order",
+                              "arguments": "{}"
+                            }
+                          }
+                        ]
+                      },
+                      "finish_reason": null
+                    }
+                  ]
+                }
+              },
+              {
+                "data": {
+                  "id": "gen-2",
+                  "object": "chat.completion.chunk",
+                  "created": 1,
+                  "model": "anthropic/claude-sonnet-4-5",
+                  "choices": [
+                    {
+                      "index": 0,
+                      "delta": {},
+                      "finish_reason": "tool_calls"
+                    }
+                  ]
+                }
+              },
+              {
+                "data": {
+                  "id": "gen-2",
+                  "object": "chat.completion.chunk",
+                  "created": 1,
+                  "model": "anthropic/claude-sonnet-4-5",
+                  "choices": [
+                    {
+                      "index": 0,
+                      "delta": {
+                        "content": ""
+                      },
+                      "finish_reason": "tool_calls"
+                    }
+                  ],
+                  "usage": {
+                    "prompt_tokens": 40,
+                    "completion_tokens": 12,
+                    "total_tokens": 52,
+                    "cost": 0.000123
+                  }
+                }
+              },
+              {
+                "data": "[DONE]"
+              }
+            ]
+          }
+        ]
+      },
+      "steps": [
+        {
+          "op": "interaction",
+          "options": {
+            "user_id": "user_1",
+            "conversation_id": "conv_gateway_openrouter_stream",
+            "feature": "gateways"
+          },
+          "steps": [
+            {
+              "op": "call",
+              "api": "openai.chat",
+              "provider": "openrouter",
+              "params": {
+                "model": "anthropic/claude-sonnet-4-5",
+                "messages": [
+                  {
+                    "role": "user",
+                    "content": "Where is my refund?"
+                  }
+                ],
+                "stream": true
+              }
+            }
+          ]
+        }
+      ],
+      "expected": []
+    },
+    {
+      "name": "gateway_unreported_cost_falls_back_to_price",
+      "description": "No usable gateway cost (OpenRouter usage.cost null; a blank or non-numeric x-litellm-response-cost header): the registered price applies, matched by the bare name after the vendor prefix.",
+      "config": {
+        "emit_llm_calls": true
+      },
+      "replies": {
+        "openai.chat": [
+          {
+            "json": {
+              "id": "gen-3",
+              "object": "chat.completion",
+              "created": 1,
+              "model": "openai/gpt-4o-mini",
+              "choices": [
+                {
+                  "index": 0,
+                  "message": {
+                    "role": "assistant",
+                    "content": "Mock answer"
+                  },
+                  "finish_reason": "stop"
+                }
+              ],
+              "usage": {
+                "prompt_tokens": 1000000,
+                "completion_tokens": 0,
+                "total_tokens": 1000000,
+                "cost": null
+              }
+            }
+          },
+          {
+            "headers": {
+              "x-litellm-response-cost": ""
+            },
+            "json": {
+              "id": "chatcmpl-4",
+              "object": "chat.completion",
+              "created": 1,
+              "model": "openai/gpt-4o-mini",
+              "choices": [
+                {
+                  "index": 0,
+                  "message": {
+                    "role": "assistant",
+                    "content": "Mock answer"
+                  },
+                  "finish_reason": "stop"
+                }
+              ],
+              "usage": {
+                "prompt_tokens": 1000000,
+                "completion_tokens": 0,
+                "total_tokens": 1000000
+              }
+            }
+          },
+          {
+            "headers": {
+              "x-litellm-response-cost": "n/a"
+            },
+            "json": {
+              "id": "chatcmpl-5",
+              "object": "chat.completion",
+              "created": 1,
+              "model": "openai/gpt-4o-mini",
+              "choices": [
+                {
+                  "index": 0,
+                  "message": {
+                    "role": "assistant",
+                    "content": "Mock answer"
+                  },
+                  "finish_reason": "stop"
+                }
+              ],
+              "usage": {
+                "prompt_tokens": 1000000,
+                "completion_tokens": 0,
+                "total_tokens": 1000000
+              }
+            }
+          }
+        ]
+      },
+      "steps": [
+        {
+          "op": "register_price",
+          "model": "gpt-4o-mini",
+          "input_per_mtok": 0.15,
+          "output_per_mtok": 0.6,
+          "provider": "openai"
+        },
+        {
+          "op": "interaction",
+          "options": {
+            "user_id": "user_1",
+            "conversation_id": "conv_gateway_price_fallback",
+            "feature": "gateways"
+          },
+          "steps": [
+            {
+              "op": "call",
+              "api": "openai.chat",
+              "provider": "openrouter",
+              "params": {
+                "model": "openai/gpt-4o-mini",
+                "messages": [
+                  {
+                    "role": "user",
+                    "content": "Where is my refund?"
+                  }
+                ]
+              }
+            },
+            {
+              "op": "call",
+              "api": "openai.chat",
+              "provider": "litellm",
+              "params": {
+                "model": "openai/gpt-4o-mini",
+                "messages": [
+                  {
+                    "role": "user",
+                    "content": "Where is my refund?"
+                  }
+                ]
+              }
+            },
+            {
+              "op": "call",
+              "api": "openai.chat",
+              "provider": "litellm",
+              "params": {
+                "model": "openai/gpt-4o-mini",
+                "messages": [
+                  {
+                    "role": "user",
+                    "content": "Where is my refund?"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expected": []
+    },
+    {
+      "name": "gateway_litellm_proxy_headers",
+      "description": "LiteLLM proxy through the OpenAI client: the body's model is the alias the app asked for; x-litellm-model-name names the served deployment (model, and its vendor as provider) and x-litellm-response-cost (scientific notation) is the cost.",
+      "config": {
+        "emit_llm_calls": true
+      },
+      "replies": {
+        "openai.chat": [
+          {
+            "headers": {
+              "x-litellm-response-cost": "1.5e-05",
+              "x-litellm-model-name": "anthropic/claude-sonnet-4-5-20250929"
+            },
+            "json": {
+              "id": "chatcmpl-6",
+              "object": "chat.completion",
+              "created": 1,
+              "model": "fast",
+              "choices": [
+                {
+                  "index": 0,
+                  "message": {
+                    "role": "assistant",
+                    "content": "Mock answer"
+                  },
+                  "finish_reason": "stop"
+                }
+              ],
+              "usage": {
+                "prompt_tokens": 30,
+                "completion_tokens": 10,
+                "total_tokens": 40
+              }
+            }
+          }
+        ]
+      },
+      "steps": [
+        {
+          "op": "register_price",
+          "model": "claude-sonnet-4-5",
+          "input_per_mtok": 3,
+          "output_per_mtok": 15
+        },
+        {
+          "op": "interaction",
+          "options": {
+            "user_id": "user_1",
+            "conversation_id": "conv_gateway_litellm_headers",
+            "feature": "gateways"
+          },
+          "steps": [
+            {
+              "op": "call",
+              "api": "openai.chat",
+              "provider": "litellm",
+              "params": {
+                "model": "fast",
+                "messages": [
+                  {
+                    "role": "user",
+                    "content": "Where is my refund?"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expected": []
+    },
+    {
+      "name": "gateway_litellm_proxy_stream_usage_cost",
+      "description": "A streamed LiteLLM proxy answer without the cost header: usage.cost on the usage chunk (include_cost_in_streaming_usage) is the cost; the served model still comes from x-litellm-model-name.",
+      "config": {
+        "emit_llm_calls": true
+      },
+      "replies": {
+        "openai.chat": [
+          {
+            "headers": {
+              "x-litellm-model-name": "gemini/gemini-2.5-flash"
+            },
+            "sse": [
+              {
+                "data": {
+                  "id": "chatcmpl-7",
+                  "object": "chat.completion.chunk",
+                  "created": 1,
+                  "model": "fast",
+                  "choices": [
+                    {
+                      "index": 0,
+                      "delta": {
+                        "role": "assistant",
+                        "content": "Hi"
+                      },
+                      "finish_reason": null
+                    }
+                  ]
+                }
+              },
+              {
+                "data": {
+                  "id": "chatcmpl-7",
+                  "object": "chat.completion.chunk",
+                  "created": 1,
+                  "model": "fast",
+                  "choices": [
+                    {
+                      "index": 0,
+                      "delta": {},
+                      "finish_reason": "stop"
+                    }
+                  ]
+                }
+              },
+              {
+                "data": {
+                  "id": "chatcmpl-7",
+                  "object": "chat.completion.chunk",
+                  "created": 1,
+                  "model": "fast",
+                  "choices": [],
+                  "usage": {
+                    "prompt_tokens": 20,
+                    "completion_tokens": 5,
+                    "total_tokens": 25,
+                    "cost": 0.0002
+                  }
+                }
+              },
+              {
+                "data": "[DONE]"
+              }
+            ]
+          }
+        ]
+      },
+      "steps": [
+        {
+          "op": "interaction",
+          "options": {
+            "user_id": "user_1",
+            "conversation_id": "conv_gateway_litellm_stream",
+            "feature": "gateways"
+          },
+          "steps": [
+            {
+              "op": "call",
+              "api": "openai.chat",
+              "provider": "litellm",
+              "params": {
+                "model": "fast",
+                "messages": [
+                  {
+                    "role": "user",
+                    "content": "Where is my refund?"
+                  }
+                ],
+                "stream": true
+              }
+            }
+          ]
+        }
+      ],
+      "expected": []
+    },
+    {
+      "name": "gateway_vendor_prefixed_price",
+      "description": "A router's vendor-prefixed model is priced by the bare name's provider-specific price (anthropic/claude-sonnet-4-5-20250929 as claude-sonnet-4-5 for anthropic); a bare price never prices another model of the family (gpt-4o does not price openai/gpt-4o-mini).",
+      "config": {
+        "emit_llm_calls": true
+      },
+      "replies": {
+        "openai.chat": [
+          {
+            "json": {
+              "id": "gen-8",
+              "object": "chat.completion",
+              "created": 1,
+              "model": "anthropic/claude-sonnet-4-5-20250929",
+              "choices": [
+                {
+                  "index": 0,
+                  "message": {
+                    "role": "assistant",
+                    "content": "Mock answer"
+                  },
+                  "finish_reason": "stop"
+                }
+              ],
+              "usage": {
+                "prompt_tokens": 1000000,
+                "completion_tokens": 100000,
+                "total_tokens": 1100000
+              }
+            }
+          },
+          {
+            "json": {
+              "id": "gen-9",
+              "object": "chat.completion",
+              "created": 1,
+              "model": "openai/gpt-4o-mini",
+              "choices": [
+                {
+                  "index": 0,
+                  "message": {
+                    "role": "assistant",
+                    "content": "Mock answer"
+                  },
+                  "finish_reason": "stop"
+                }
+              ],
+              "usage": {
+                "prompt_tokens": 1000,
+                "completion_tokens": 100,
+                "total_tokens": 1100
+              }
+            }
+          }
+        ]
+      },
+      "steps": [
+        {
+          "op": "register_price",
+          "model": "claude-sonnet-4-5",
+          "input_per_mtok": 3,
+          "output_per_mtok": 15,
+          "provider": "anthropic"
+        },
+        {
+          "op": "register_price",
+          "model": "gpt-4o",
+          "input_per_mtok": 2.5,
+          "output_per_mtok": 10
+        },
+        {
+          "op": "interaction",
+          "options": {
+            "user_id": "user_1",
+            "conversation_id": "conv_gateway_vendor_price",
+            "feature": "gateways"
+          },
+          "steps": [
+            {
+              "op": "call",
+              "api": "openai.chat",
+              "provider": "openrouter",
+              "params": {
+                "model": "anthropic/claude-sonnet-4-5",
+                "messages": [
+                  {
+                    "role": "user",
+                    "content": "Where is my refund?"
+                  }
+                ]
+              }
+            },
+            {
+              "op": "call",
+              "api": "openai.chat",
+              "provider": "openrouter",
+              "params": {
+                "model": "openai/gpt-4o-mini",
+                "messages": [
+                  {
+                    "role": "user",
+                    "content": "Where is my refund?"
+                  }
+                ]
+              }
+            }
+          ]
+        }
+      ],
+      "expected": []
+    },
+    {
+      "name": "gateway_requested_model_rules",
+      "description": "requested_model is sent only when a router or fallback served another model: not for a dated version or a vendor-prefixed name of the requested model. usage_breakdown keeps entries apart by requested model.",
+      "config": {
+        "emit_llm_calls": true
+      },
+      "steps": [
+        {
+          "op": "interaction",
+          "options": {
+            "user_id": "user_1",
+            "conversation_id": "conv_gateway_requested_model",
+            "feature": "gateways"
+          },
+          "steps": [
+            {
+              "op": "record_call",
+              "provider": "openai",
+              "model": "gpt-4o-2024-08-06",
+              "requested_model": "gpt-4o",
+              "input_tokens": 10,
+              "output_tokens": 1
+            },
+            {
+              "op": "record_call",
+              "provider": "openrouter",
+              "model": "openai/gpt-4o",
+              "requested_model": "gpt-4o",
+              "input_tokens": 10,
+              "output_tokens": 1
+            },
+            {
+              "op": "record_call",
+              "provider": "litellm",
+              "model": "qwen3:1.7b",
+              "requested_model": "bad-model",
+              "input_tokens": 10,
+              "output_tokens": 1
+            },
+            {
+              "op": "record_call",
+              "provider": "litellm",
+              "model": "qwen3:1.7b",
+              "input_tokens": 10,
+              "output_tokens": 1
+            }
+          ]
+        }
+      ],
+      "expected": []
     }
   ]
 }

@@ -89,6 +89,7 @@ export function spanCall(span: ReadableSpan, preset: IntegrationPreset): SpanCal
       str('llm.model_name') ??
       genAi.request_model ??
       str('llm.request.model_name'),
+    requestedModel: genAi.request_model ?? str('llm.request.model_name'),
     inputTokens: genAi.input_tokens ?? num('llm.token_count.prompt'),
     outputTokens: genAi.output_tokens ?? num('llm.token_count.completion'),
     cachedInputTokens:
@@ -185,6 +186,7 @@ export function recordSpan(
     integration: preset.integration as Integration,
     provider: call.provider,
     model: call.model,
+    requestedModel: call.requestedModel,
     inputTokens: call.inputTokens,
     outputTokens: call.outputTokens,
     cachedInputTokens: call.cachedInputTokens,

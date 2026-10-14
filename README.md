@@ -459,14 +459,14 @@ Per-interaction overrides, client precedence, cost rules, warehouse column types
 
 ## Troubleshooting
 
-| Symptom                                    | Cause and fix                                                                                                                                                           |
-| ------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| No events, warning `no RudderStack client` | No client anywhere: call `configure({ analytics })`.                                                                                                                    |
-| Events missing from a Lambda or script     | The process exited before the client sent its batch: `await flush()`.                                                                                                   |
-| One answer split into many                 | Calls ran outside `aiInteraction`, a stream was read after it ended, or a LangChain handler is on the model constructor. Wrap each user turn; return or `bind` streams. |
-| No `total_cost_usd`                        | A model is not priced (register each model, see [Cost](docs/configuration.md#cost)), a call failed or was cancelled, or a streamed OpenAI-compatible call had no usage. |
-| No `ai_interaction_classified`             | No classifier, an interaction the SDK opened itself, an answer that failed, or a classifier error (logged once).                                                        |
-| Cost column is an integer in the warehouse | The first loaded value was `0`: see [warehouse column types](docs/configuration.md#warehouse-column-types).                                                             |
+| Symptom                                    | Cause and fix                                                                                                                                                                                |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| No events, warning `no RudderStack client` | No client anywhere: call `configure({ analytics })`.                                                                                                                                         |
+| Events missing from a Lambda or script     | The process exited before the client sent its batch: `await flush()`.                                                                                                                        |
+| One answer split into many                 | Calls ran outside `aiInteraction`, a stream was read after it ended, or a LangChain handler is on the model constructor. Wrap each user turn; return or `bind` streams.                      |
+| No `total_cost_usd`                        | The provider/gateway reported no cost and a model is not priced (see [Cost](docs/configuration.md#cost)), a call failed or was cancelled, or a streamed OpenAI-compatible call had no usage. |
+| No `ai_interaction_classified`             | No classifier, an interaction the SDK opened itself, an answer that failed, or a classifier error (logged once).                                                                             |
+| Cost column is an integer in the warehouse | The first loaded value was `0`: see [warehouse column types](docs/configuration.md#warehouse-column-types).                                                                                  |
 
 Set `RUDDERSTACK_AI_DEBUG=1` to log everything tracking drops or ignores; tracking never throws into your code. Tracing reports through OpenTelemetry's `diag` logger instead (`diag.setLogger(new DiagConsoleLogger(), DiagLogLevel.WARN)`).
 

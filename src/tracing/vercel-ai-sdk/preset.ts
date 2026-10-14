@@ -99,6 +99,7 @@ function vercelAISDKSpanCall(span: ReadableSpan, call: SpanCall): SpanCall {
     // `gen_ai.system` holds the raw AI SDK provider id here (`anthropic.messages`).
     provider: rawProvider ? aiSdkProviderName(rawProvider) : call.provider,
     model: call.model ?? summary.response_model ?? summary.request_model,
+    requestedModel: call.requestedModel ?? summary.request_model,
     inputTokens: call.inputTokens ?? summary.input_tokens,
     outputTokens: call.outputTokens ?? summary.output_tokens,
     cachedInputTokens:

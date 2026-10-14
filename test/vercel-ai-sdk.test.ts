@@ -153,6 +153,55 @@ describe('with real providers against the mock server', () => {
 });
 
 describe('with mock language models', () => {
+  it('uses Vercel AI Gateway cost and records requested versus served models', async () => {
+    const analytics = setup({
+      prices: { 'gpt-4o': { inputPerMtok: 99, outputPerMtok: 99 } },
+    });
+    const mock = new MockLanguageModelV4({
+      provider: 'gateway',
+      modelId: 'openai/auto',
+      doGenerate: async () => ({
+        content: [{ type: 'text' as const, text: 'ok' }],
+        finishReason: stop,
+        usage: usage(100, 10),
+        warnings: [],
+        response: { id: 'gateway-1', timestamp: new Date(), modelId: 'openai/gpt-4o' },
+        providerMetadata: { gateway: { cost: '0.0075' } },
+      }),
+    });
+    await aiInteraction({ userId: 'u' }, () =>
+      generateText({ model: tracked(mock), prompt: 'hi' }),
+    );
+    expect(analytics.response()).toMatchObject({
+      primary_provider: 'openai',
+      primary_model: 'openai/gpt-4o',
+      requested_model: 'openai/auto',
+      total_cost_usd: 0.0075,
+    });
+  });
+
+  it('falls back to registered pricing when Vercel AI Gateway cost is blank', async () => {
+    const analytics = setup({
+      prices: { 'gpt-4o': { inputPerMtok: 1, outputPerMtok: 2, provider: 'openai' } },
+    });
+    const mock = new MockLanguageModelV4({
+      provider: 'gateway',
+      modelId: 'openai/auto',
+      doGenerate: async () => ({
+        content: [{ type: 'text' as const, text: 'ok' }],
+        finishReason: stop,
+        usage: usage(100, 10),
+        warnings: [],
+        response: { id: 'gateway-blank-cost', timestamp: new Date(), modelId: 'openai/gpt-4o' },
+        providerMetadata: { gateway: { cost: '   ' } },
+      }),
+    });
+    await aiInteraction({ userId: 'u' }, () =>
+      generateText({ model: tracked(mock), prompt: 'hi' }),
+    );
+    expect(analytics.response().total_cost_usd).toBe(0.00012);
+  });
+
   it('closes in onFinish when the interaction is managed by hand', async () => {
     const analytics = setup();
     const mock = new MockLanguageModelV4({

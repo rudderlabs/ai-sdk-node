@@ -24,7 +24,8 @@ const round8 = (n: number): number => Math.round(n * 1e8) / 1e8;
  * models you price.
  *
  * `model` prices calls to exactly that model, or to that model with a version suffix: `gpt-4o`
- * also prices `gpt-4o-2024-08-06`, but never `gpt-4o-mini` (register that one too).
+ * also prices `gpt-4o-2024-08-06` and a router's `openai/gpt-4o`, but never `gpt-4o-mini`
+ * (register that one too).
  *
  * @example
  * ```ts
@@ -83,6 +84,11 @@ const GOOGLE = new Set(['google', 'google.vertex']);
 const VERSION_SUFFIX =
   /^(?:-[0-9]{4}-[0-9]{2}-[0-9]{2}|-[0-9]{8}|-[0-9]{3,4}|-v[0-9]+(?:\.[0-9]+)*|-latest)*(?:[:@][0-9a-z._-]+)?$/;
 
+/** Whether `name` is `base`, or `base` followed by a version suffix. */
+export const isVersionOf = (name: string, base: string): boolean =>
+  name.startsWith(base) &&
+  (name.length === base.length || VERSION_SUFFIX.test(name.slice(base.length)));
+
 // Bedrock cross-region inference profile prefixes (`us.anthropic.claude-...`).
 const BEDROCK_PROFILES = ['us.', 'us-gov.', 'eu.', 'apac.', 'jp.', 'au.', 'global.'];
 
@@ -116,6 +122,9 @@ export function lookupPrice(
     const dot = m.indexOf('.');
     if (dot >= 0) candidates.push(m.slice(dot + 1));
   }
+  // A router's vendor-prefixed name (`openai/gpt-4o`) also matches the bare name's price.
+  const slash = m.lastIndexOf('/');
+  if (slash >= 0 && slash < m.length - 1) candidates.push(m.slice(slash + 1));
   let best: { len: number; rank: number; index: number; price: Price } | undefined;
   for (const [key, price] of state.prices) {
     const sep = key.indexOf('|');
@@ -124,8 +133,7 @@ export function lookupPrice(
     const rank = kp === p ? 2 : kp && GOOGLE.has(kp) && GOOGLE.has(p) ? 1 : kp ? -1 : 0;
     if (rank < 0) continue;
     candidates.forEach((c, index) => {
-      if (!c.startsWith(km)) return;
-      if (c.length > km.length && !VERSION_SUFFIX.test(c.slice(km.length))) return;
+      if (!isVersionOf(c, km)) return;
       if (
         !best ||
         km.length > best.len ||
@@ -135,6 +143,20 @@ export function lookupPrice(
     });
   }
   return best?.price;
+}
+
+/**
+ * A cost a provider or gateway reported, which wins over registered prices: a number, or a
+ * decimal string (`"0.0012"`, `"1.2e-05"`). Anything else (null, blank, negative) is no cost.
+ */
+export function reportedCost(value: unknown): number | undefined {
+  const cost =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && value.trim()
+        ? Number(value)
+        : Number.NaN;
+  return Number.isFinite(cost) && cost >= 0 ? cost : undefined;
 }
 
 /**

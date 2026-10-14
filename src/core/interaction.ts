@@ -12,6 +12,7 @@ import {
   statusForErrorType,
 } from './errors.js';
 import { estimateCost, round8 } from './pricing.js';
+import { routedModel, routedProvider } from './provider-normalization.js';
 import { redactText } from './redact.js';
 import { state } from './state.js';
 import type {
@@ -101,8 +102,10 @@ export interface StartInteractionOptions extends InteractionOptions {
 export interface LlmCall {
   /** Provider, as an OpenTelemetry `gen_ai.provider.name` value (`openai`, `anthropic`, `aws.bedrock`…). */
   provider?: string | null | undefined;
-  /** Model the provider reports (or the requested model). */
+  /** Model that served the call (or the requested model when the provider reports none). */
   model?: string | null | undefined;
+  /** Model the application requested. Sent only when a router or fallback served another model. */
+  requestedModel?: string | null | undefined;
   /** Input tokens INCLUDING cached and cache-write tokens. */
   inputTokens?: number | undefined;
   outputTokens?: number | undefined;
@@ -114,7 +117,7 @@ export interface LlmCall {
   cacheWriteTokens?: number | undefined;
   /** Anthropic 1-hour cache writes (a subset of `cacheWriteTokens`), priced at `cacheWrite1hPerMtok`. */
   cacheWrite1hTokens?: number | undefined;
-  /** Cost reported by the framework. Wins over registered prices. */
+  /** Cost reported by the provider, gateway, or framework. Wins over registered prices. */
   costUsd?: number | undefined;
   /** Number of calls this record stands for. Defaults to 1. */
   callCount?: number | undefined;
@@ -226,6 +229,7 @@ const UNKNOWN_TOOL = 'unknown';
 interface RecordedCall {
   provider: string | null | undefined;
   model: string | null | undefined;
+  requestedModel: string | undefined;
   agentName: string | undefined;
   callCount: number;
   errorCount: number;
@@ -538,6 +542,11 @@ export class Interaction {
       return false;
     }
     this.#settled = true;
+    call = {
+      ...call,
+      provider: routedProvider(call.provider, call.model),
+      requestedModel: routedModel(call.requestedModel, call.model),
+    };
     this.integration ??= call.integration;
     const fromSpan = isSpanIntegration(call.integration);
     if (fromSpan && this.captureContent && !call.errorType)
@@ -590,6 +599,7 @@ export class Interaction {
     const recorded: RecordedCall = {
       provider: call.provider,
       model: call.model,
+      requestedModel: call.requestedModel ?? undefined,
       agentName: call.agentName,
       callCount,
       errorCount: Math.min(count(call.errorCount ?? (call.errorType ? callCount : 0)), callCount),
@@ -964,6 +974,7 @@ export class Interaction {
     if (c.agentName) p.agent_name = c.agentName;
     p.provider = c.provider ?? null;
     p.model = c.model ?? null;
+    if (c.requestedModel) p.requested_model = c.requestedModel;
     p.input_tokens = c.inputTokens;
     p.output_tokens = c.outputTokens;
     if (c.reasoningTokens !== undefined) p.reasoning_tokens = c.reasoningTokens;
@@ -1053,13 +1064,19 @@ export class Interaction {
       { entry: Record<string, unknown> & UsageTotals; calls: RecordedCall[] }
     >();
     for (const c of this.#calls) {
-      const key = JSON.stringify([c.agentName ?? '', c.provider ?? '', c.model ?? '']);
+      const key = JSON.stringify([
+        c.agentName ?? '',
+        c.provider ?? '',
+        c.model ?? '',
+        c.requestedModel ?? '',
+      ]);
       let g = groups.get(key);
       if (!g) {
         const entry: Record<string, unknown> & UsageTotals = {
           ...(c.agentName ? { agent_name: c.agentName } : {}),
           provider: c.provider ?? null,
           model: c.model ?? null,
+          ...(c.requestedModel ? { requested_model: c.requestedModel } : {}),
           call_count: 0,
           input_tokens: 0,
           output_tokens: 0,
@@ -1197,6 +1214,7 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
   if (kept.costUsd === undefined && !kept.errorType) kept.costUsd = later.costUsd;
   kept.errorCount = Math.max(kept.errorCount, later.errorCount);
   kept.model ??= later.model;
+  kept.requestedModel ??= later.requestedModel;
   kept.agentName ??= later.agentName;
   kept.responseId ??= later.responseId;
   kept.finishReason ??= later.finishReason;
