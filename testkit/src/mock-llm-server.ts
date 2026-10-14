@@ -18,6 +18,10 @@
 // The requested model name selects failure modes: `rate-limit` (429), `server-error`
 // (500), `insufficient-quota` (429, OpenAI quota exhausted, not retried by LangChain), `bad-request` (400), `overloaded` (529), `hang` (stream starts, never finishes) and `cache`
 // (reports cache-read tokens). For Bedrock only `rate-limit` applies (429 ThrottlingException).
+// The edge modes shared with the Python mock (spec/fixtures/CASSETTE-FORMAT.md): models
+// `mock-unauthorized` (401), `mock-forbidden` (403) and `mock-stream-error` (Anthropic
+// mid-stream error), `retry-after: 1` on every 429/529, a thinking block when the request
+// enables thinking, and OpenAI reasoning tokens.
 
 import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
@@ -46,6 +50,8 @@ export interface MockLlmServer {
   readonly requests: RecordedRequest[];
   /** Queues exact replies for a route; each request takes the next one before the default behaviour applies. */
   script(route: ScriptRoute, ...replies: ScriptedReply[]): void;
+  /** Number of queued replies not served yet. */
+  pending(): number;
   /** Drops queued replies and recorded requests. */
   reset(): void;
   close(): Promise<void>;
@@ -59,8 +65,13 @@ export type ScriptRoute =
  * request and never answer, so the client times out or aborts).
  */
 export type ScriptedReply =
-  | { status?: number; json: unknown }
-  | { status?: number; sse: Array<{ event?: string; data: unknown }>; hang_after?: boolean }
+  | { status?: number; headers?: Record<string, string>; json: unknown }
+  | {
+      status?: number;
+      headers?: Record<string, string>;
+      sse: Array<{ event?: string; data: unknown }>;
+      hang_after?: boolean;
+    }
   | { hang: true };
 
 export interface MockLlmServerOptions {
@@ -172,13 +183,20 @@ function failure(
 class Sse {
   readonly res: ServerResponse;
   readonly delayMs: number;
-  constructor(res: ServerResponse, delayMs: number) {
+  constructor(
+    res: ServerResponse,
+    delayMs: number,
+    status = 200,
+    headers: Record<string, string> = {},
+  ) {
     this.res = res;
     this.delayMs = delayMs;
-    res.writeHead(200, {
+    res.writeHead(status, {
       'content-type': 'text/event-stream',
       'cache-control': 'no-cache',
       connection: 'keep-alive',
+      ...throttled(status),
+      ...headers,
     });
   }
   async send(data: unknown, event?: string): Promise<void> {
@@ -193,9 +211,54 @@ class Sse {
   }
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  res.writeHead(status, { 'content-type': 'application/json' });
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  headers: Record<string, string> = {},
+): void {
+  res.writeHead(status, { 'content-type': 'application/json', ...throttled(status), ...headers });
   res.end(JSON.stringify(body));
+}
+
+const throttled = (status: number): Record<string, string> =>
+  status === 429 || status === 529 ? { 'retry-after': '1' } : {};
+
+// Fixed auth failures for `mock-unauthorized` / `mock-forbidden`, shaped per provider.
+function authFailure(model: unknown, anthropic: boolean): [number, Json] | undefined {
+  if (model === 'mock-unauthorized')
+    return anthropic
+      ? [
+          401,
+          {
+            type: 'error',
+            error: { type: 'authentication_error', message: 'invalid x-api-key (mock)' },
+          },
+        ]
+      : [
+          401,
+          {
+            error: {
+              message: 'Incorrect API key provided (mock)',
+              type: 'invalid_request_error',
+              code: 'invalid_api_key',
+            },
+          },
+        ];
+  if (model === 'mock-forbidden')
+    return anthropic
+      ? [403, { type: 'error', error: { type: 'permission_error', message: 'Forbidden (mock)' } }]
+      : [
+          403,
+          {
+            error: {
+              message: 'Forbidden (mock)',
+              type: 'invalid_request_error',
+              code: 'permission_denied',
+            },
+          },
+        ];
+  return undefined;
 }
 
 // ---------------------------------------------------------------- OpenAI chat completions
@@ -230,6 +293,7 @@ async function openaiChat(body: Json, res: ServerResponse, delayMs: number): Pro
     prompt_tokens: promptTokens,
     completion_tokens: completionTokens,
     total_tokens: promptTokens + completionTokens,
+    completion_tokens_details: { reasoning_tokens: 4 },
     prompt_tokens_details: {
       cached_tokens: model.includes('cache') ? Math.floor(promptTokens / 2) : 0,
     },
@@ -357,7 +421,7 @@ async function openaiResponses(body: Json, res: ServerResponse, delayMs: number)
       cached_tokens: model.includes('cache') ? Math.floor(inputTokens / 2) : 0,
     },
     output_tokens: outputTokens,
-    output_tokens_details: { reasoning_tokens: 0 },
+    output_tokens_details: { reasoning_tokens: 4 },
     total_tokens: inputTokens + outputTokens,
   };
   const itemId = nextId(p.kind === 'tool' ? 'fc_' : 'msg_');
@@ -522,7 +586,14 @@ async function anthropicMessages(body: Json, res: ServerResponse, delayMs: numbe
     p.kind === 'tool'
       ? { type: 'tool_use', id: nextId('toolu_'), name: p.toolName, input: p.toolArgs }
       : undefined;
-  const content = toolBlock ? [toolBlock] : [{ type: 'text', text: p.text }];
+  const thinking =
+    (body.thinking as Json | undefined)?.type === 'enabled'
+      ? { type: 'thinking', thinking: 'I should answer concisely.', signature: 'mock-signature' }
+      : undefined;
+  const content = [
+    ...(thinking ? [thinking] : []),
+    ...(toolBlock ? [toolBlock] : [{ type: 'text', text: p.text }]),
+  ];
   const stopReason = toolBlock ? 'tool_use' : 'end_turn';
   const message = {
     id,
@@ -541,28 +612,59 @@ async function anthropicMessages(body: Json, res: ServerResponse, delayMs: numbe
     type: 'message_start',
     message: { ...message, content: [], stop_reason: null, usage: { ...usage, output_tokens: 1 } },
   });
+  await send({ type: 'ping' });
   if (model.includes('hang')) return;
+  if (model === 'mock-stream-error') {
+    await send({
+      type: 'error',
+      error: { type: 'overloaded_error', message: 'Overloaded (mock)' },
+    });
+    return sse.end();
+  }
+  let contentIndex = 0;
+  if (thinking) {
+    await send({
+      type: 'content_block_start',
+      index: contentIndex,
+      content_block: { type: 'thinking', thinking: '', signature: '' },
+    });
+    await send({
+      type: 'content_block_delta',
+      index: contentIndex,
+      delta: { type: 'thinking_delta', thinking: thinking.thinking },
+    });
+    await send({
+      type: 'content_block_delta',
+      index: contentIndex,
+      delta: { type: 'signature_delta', signature: thinking.signature },
+    });
+    await send({ type: 'content_block_stop', index: contentIndex++ });
+  }
   if (toolBlock) {
     await send({
       type: 'content_block_start',
-      index: 0,
+      index: contentIndex,
       content_block: { ...toolBlock, input: {} },
     });
     await send({
       type: 'content_block_delta',
-      index: 0,
+      index: contentIndex,
       delta: { type: 'input_json_delta', partial_json: JSON.stringify(toolBlock.input) },
     });
   } else {
     await send({
       type: 'content_block_start',
-      index: 0,
+      index: contentIndex,
       content_block: { type: 'text', text: '' },
     });
     for (const w of words(p.text))
-      await send({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: w } });
+      await send({
+        type: 'content_block_delta',
+        index: contentIndex,
+        delta: { type: 'text_delta', text: w },
+      });
   }
-  await send({ type: 'content_block_stop', index: 0 });
+  await send({ type: 'content_block_stop', index: contentIndex });
   await send({
     type: 'message_delta',
     delta: { stop_reason: stopReason, stop_sequence: null },
@@ -740,12 +842,15 @@ export async function startMockLlmServer(
       const path = (req.url ?? '/').split('?')[0] ?? '/';
       const body = await readBody(req);
       requests.push({ method: req.method ?? 'GET', path, headers: req.headers, body });
+      const auth = authFailure(body?.model, /\/messages(\/count_tokens)?$/.test(path));
+      if (auth) return sendJson(res, ...auth);
       const route = req.method === 'POST' ? routeOf(path) : undefined;
       const scripted = route ? scripts.get(route)?.shift() : undefined;
       if (scripted) {
         if ('hang' in scripted) return; // never answer
-        if ('json' in scripted) return sendJson(res, scripted.status ?? 200, scripted.json);
-        const sse = new Sse(res, delayMs);
+        if ('json' in scripted)
+          return sendJson(res, scripted.status ?? 200, scripted.json, scripted.headers);
+        const sse = new Sse(res, delayMs, scripted.status, scripted.headers);
         for (const e of scripted.sse) await sse.send(e.data, e.event);
         if (scripted.hang_after) return; // keep the stream open: the client aborts mid-stream
         return sse.end();
@@ -816,6 +921,7 @@ export async function startMockLlmServer(
     script(route, ...replies) {
       scripts.set(route, [...(scripts.get(route) ?? []), ...replies]);
     },
+    pending: () => [...scripts.values()].reduce((n, queue) => n + queue.length, 0),
     reset() {
       scripts.clear();
       cassetteTurns.clear();
