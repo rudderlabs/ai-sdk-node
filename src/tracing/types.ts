@@ -121,6 +121,8 @@ export interface SpanCall {
   cacheWriteTokens?: number | undefined;
   finishReason?: string | undefined;
   responseId?: string | undefined;
+  /** Agent or step label for usage and tool breakdowns. */
+  agentName?: string | undefined;
   /** From the span's start. */
   timeToFirstTokenMs?: number | undefined;
   outputText?: string | undefined;
@@ -128,6 +130,12 @@ export interface SpanCall {
   toolCallId?: string | undefined;
   /** Tool name of a tool span. */
   toolName?: string | undefined;
+  /** MCP server of a tool span, when available separately from its name. */
+  mcpServer?: string | undefined;
+  /** Inclusive parent tool name for nested tools, when available. */
+  parentTool?: string | undefined;
+  /** Fixed error category of a failed tool span. */
+  toolErrorType?: string | undefined;
   /** Arguments of a tool span (JSON text), for declared tool rules only. */
   toolArgs?: unknown;
   /** Result of a tool span, for declared tool rules only. */

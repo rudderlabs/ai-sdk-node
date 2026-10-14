@@ -21,7 +21,7 @@ import {
 } from '../src/index.ts';
 import { captureWarnings, checkedClient, FakeAnalytics, setup } from './helpers.ts';
 import packageJson from '../package.json' with { type: 'json' };
-import { markRecorded, wasRecorded } from '../src/core/errors.ts';
+import { markRecorded, normalizeToolErrorType, wasRecorded } from '../src/core/errors.ts';
 
 const PRICES = {
   'gpt-4o-mini': { inputPerMtok: 0.15, outputPerMtok: 0.6, cachedInputPerMtok: 0.075 },
@@ -622,6 +622,34 @@ describe('emitLlmCalls', () => {
   });
 });
 
+describe('usage_breakdown', () => {
+  it('uses an explicit model error count for aggregated calls', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) =>
+      i.recordCall({
+        provider: 'anthropic',
+        model: 'm',
+        callCount: 3,
+        errorCount: 1,
+        errorType: 'timeout',
+      }),
+    );
+    expect(analytics.response().usage_breakdown).toEqual([
+      {
+        provider: 'anthropic',
+        model: 'm',
+        call_count: 3,
+        input_tokens: 0,
+        output_tokens: 0,
+        total_tokens: 0,
+        cached_input_tokens: 0,
+        cache_write_tokens: 0,
+        error_count: 1,
+      },
+    ]);
+  });
+});
+
 describe('tool_breakdown', () => {
   const sum = (p: Record<string, unknown>) =>
     (p.tool_breakdown as Array<{ call_count: number }>).reduce((a, e) => a + e.call_count, 0);
@@ -653,7 +681,14 @@ describe('tool_breakdown', () => {
     expect(p.tool_call_count).toBe(5);
     expect(p.tool_breakdown).toEqual([
       { tool_name: 'get_weather', call_count: 1 },
-      { tool_name: 'search', call_count: 2, error_count: 0 },
+      {
+        tool_name: 'search',
+        call_count: 2,
+        error_count: 0,
+        duration_ms: 12,
+        measured_count: 1,
+        max_duration_ms: 12,
+      },
       { tool_name: 'unknown', call_count: 2 },
     ]);
     expect(sum(p)).toBe(p.tool_call_count);
@@ -687,13 +722,18 @@ describe('tool_breakdown', () => {
       i.recordToolResult('old', { error: true });
     });
     expect(analytics.response().tool_breakdown).toEqual([
-      { tool_name: 'a', call_count: 3, error_count: 1 },
+      {
+        tool_name: 'a',
+        call_count: 3,
+        error_count: 1,
+        error_types: { api_error: 1 },
+      },
       { tool_name: 'b', call_count: 1 },
       { tool_name: 'c', call_count: 1, error_count: 0 },
     ]);
   });
 
-  it('sums duration only when every call of the tool was measured', async () => {
+  it('sums every measured duration and reports partial coverage and maximum', async () => {
     const analytics = setup({ toolBreakdown: true });
     await aiInteraction({ userId: 'u' }, (i) => {
       i.recordToolCall(1, [{ id: 'a1', name: 'a', durationMs: 10.4 }]);
@@ -705,8 +745,14 @@ describe('tool_breakdown', () => {
       i.recordToolResult('a1', { durationMs: 99 });
     });
     expect(analytics.response().tool_breakdown).toEqual([
-      { tool_name: 'a', call_count: 2, duration_ms: 11 },
-      { tool_name: 'b', call_count: 2 },
+      {
+        tool_name: 'a',
+        call_count: 2,
+        duration_ms: 11,
+        measured_count: 2,
+        max_duration_ms: 10,
+      },
+      { tool_name: 'b', call_count: 2, duration_ms: 7, measured_count: 1, max_duration_ms: 7 },
       { tool_name: 'c', call_count: 1 },
     ]);
   });
@@ -765,7 +811,7 @@ describe('errors', () => {
     trackAction({ actionType: 'feedback_given', interactionId: 'int_x', conversationId: 'c' });
   });
 
-  it.each([
+  const errorCases = [
     [{ status: 429 }, 'rate_limit', 'error'],
     [{ statusCode: 429 }, 'rate_limit', 'error'],
     [{ name: 'APIConnectionTimeoutError' }, 'timeout', 'timeout'],
@@ -785,9 +831,17 @@ describe('errors', () => {
     [{ statusCode: 504 }, 'timeout', 'timeout'],
     [{ status: 500 }, 'api_error', 'error'],
     [undefined, 'api_error', 'error'],
-  ])('maps %j to %s', (err, errorType, status) => {
+  ] as const;
+
+  it.each(errorCases)('maps %j to %s', (err, errorType, status) => {
     expect(errorTypeForError(err)).toBe(errorType);
     expect(statusForError(err)).toBe(status);
+  });
+
+  it('accepts every central model error category as a tool error category', () => {
+    for (const [, errorType] of errorCases)
+      expect(normalizeToolErrorType(errorType)).toBe(errorType);
+    expect(normalizeToolErrorType('raw provider message')).toBe('api_error');
   });
 });
 
@@ -1636,6 +1690,23 @@ describe('production fixes: core', () => {
     expect(analytics.response().llm_call_count).toBe(1);
   });
 
+  it('completes a wrapper call without an agent from an agent-tagged tool span', async () => {
+    // The wrapper does not know the agent; the span does: one call, now attributed.
+    const analytics = setup({ toolBreakdown: true });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordToolCall(1, [{ id: 'call_1', name: 'search' }]);
+      i.recordToolCall(1, [
+        { name: 'search', agentName: 'researcher', parentTool: 'Task', span: true },
+      ]);
+    });
+    expect(analytics.response()).toMatchObject({
+      tool_call_count: 1,
+      tool_breakdown: [
+        { tool_name: 'search', call_count: 1, agent_name: 'researcher', parent_tool: 'Task' },
+      ],
+    });
+  });
+
   it('completes the wrapper-counted call of a tool span without a call id', async () => {
     const analytics = setup({
       toolBreakdown: true,
@@ -1647,7 +1718,16 @@ describe('production fixes: core', () => {
     });
     expect(analytics.response()).toMatchObject({
       tool_call_count: 1,
-      tool_breakdown: [{ tool_name: 'lookup', call_count: 1, error_count: 0, duration_ms: 12 }],
+      tool_breakdown: [
+        {
+          tool_name: 'lookup',
+          call_count: 1,
+          error_count: 0,
+          duration_ms: 12,
+          measured_count: 1,
+          max_duration_ms: 12,
+        },
+      ],
     });
     expect(analytics.one('looked_up').properties).toMatchObject({
       tool_call_id: 'call_1',

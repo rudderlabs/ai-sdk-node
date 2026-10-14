@@ -110,7 +110,14 @@ describe.each(Object.entries(integrations))('Vercel AI SDK spans (%s)', (_, crea
     ]);
     // the tool span is one measured execution with a known outcome
     expect(response.tool_breakdown).toEqual([
-      { tool_name: 'lookup_order', call_count: 1, error_count: 0, duration_ms: expect.any(Number) },
+      {
+        tool_name: 'lookup_order',
+        call_count: 1,
+        error_count: 0,
+        duration_ms: expect.any(Number),
+        measured_count: 1,
+        max_duration_ms: expect.any(Number),
+      },
     ]);
   });
 
@@ -158,7 +165,14 @@ describe.each(Object.entries(integrations))('Vercel AI SDK spans (%s)', (_, crea
     expect(analytics.response()).toMatchObject({ llm_call_count: 2, tool_call_count: 1 });
     // middleware and tool span report the same tool-call ID: one call, timed by the span
     expect(analytics.response().tool_breakdown).toEqual([
-      { tool_name: 'lookup_order', call_count: 1, error_count: 0, duration_ms: expect.any(Number) },
+      {
+        tool_name: 'lookup_order',
+        call_count: 1,
+        error_count: 0,
+        duration_ms: expect.any(Number),
+        measured_count: 1,
+        max_duration_ms: expect.any(Number),
+      },
     ]);
     expect(analytics.named('ai_llm_response_received')).toHaveLength(2);
     // The middleware reports each call before its span ends, so it tags the answer.
@@ -325,6 +339,49 @@ describe("the tracing setup's client", () => {
       'ai_response_received',
     ]);
     expect(analytics.response()).toMatchObject({ llm_call_count: 1, total_input_tokens: 10 });
+  });
+});
+
+describe('tool span metadata', () => {
+  it('propagates agent, MCP server, parent tool, and normalized error category', () => {
+    const analytics = setup({ toolBreakdown: true });
+    const interaction = new Interaction({ userId: 'user_1' });
+    const processor = createSpanProcessor({ processor: 'simple', productEvents: true });
+    processor.onEnd(
+      fixtureToSpan({
+        traceId: '4bf92f3577b34da6a3ce929d0e0e4736',
+        spanId: '00f067aa0ba902b7',
+        name: 'mcp tool',
+        kind: 'client',
+        startTimeUnixNano: '1760000000000000000',
+        endTimeUnixNano: '1760000000010000000',
+        status: { code: 'error' },
+        attributes: {
+          'rudderstack.interaction_id': interaction.id,
+          'gen_ai.operation.name': 'execute_tool',
+          'gen_ai.tool.name': 'search',
+          'gen_ai.agent.name': 'researcher',
+          'gen_ai.tool.mcp.server': 'github',
+          'gen_ai.tool.parent.name': 'task',
+          'error.type': 'TimeoutError',
+        },
+      }),
+    );
+    interaction.end();
+    expect(analytics.response().tool_breakdown).toEqual([
+      {
+        tool_name: 'search',
+        agent_name: 'researcher',
+        mcp_server: 'github',
+        parent_tool: 'task',
+        call_count: 1,
+        error_count: 1,
+        error_types: { timeout: 1 },
+        duration_ms: 10,
+        measured_count: 1,
+        max_duration_ms: 10,
+      },
+    ]);
   });
 });
 

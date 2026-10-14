@@ -110,6 +110,12 @@ function modelIdsMatch(a: string, b: string): boolean {
   return canonicalModelBase(a) === canonicalModelBase(b);
 }
 
+/**
+ * Relative token prices shared by every Claude model (input 1, cache read 0.1, cache write 1.25,
+ * output 5): the SDK prices each model, not each agent, so a model's cost is split by these.
+ */
+const PRICE_WEIGHTS = { input: 1, cacheRead: 0.1, cacheWrite: 1.25, output: 5 } as const;
+
 interface UsageTotals {
   input: number;
   output: number;
@@ -184,6 +190,12 @@ class ResultRecorder {
   #seenTools = new Set<string>();
   /** When each tool_use was seen (`performance.now()`), to time it to its tool_result. */
   #toolStarts = new Map<string, number>();
+  /**
+   * Tool-use ID to tool name, and subagent tool-use ID to its `subagent_type`: a subagent's
+   * messages name their launching call. Kept for the stream, as background subagents outlive turns.
+   */
+  #toolNamesById = new Map<string, string>();
+  #taskAgents = new Map<string, string>();
   #mainModel: string | undefined;
   /** Exact model IDs seen in assistant messages (the API's dated IDs). */
   #apiModels = new Set<string>();
@@ -206,20 +218,23 @@ class ResultRecorder {
   /**
    * `callsByModel` seeds per-model call counts when no assistant messages are observed.
    * `baseline` is the session's usage before this run; `resumed` says the run resumes a session.
+   * `remembered: false` (a fresh `trackedQuery`) skips the session lookup and restored-usage check:
+   * a new session has no earlier turns.
    */
   constructor(
     callsByModel?: Record<string, number>,
     {
       baseline,
       resumed = false,
-    }: { baseline?: ClaudeUsageBaseline | undefined; resumed?: boolean } = {},
+      remembered = true,
+    }: { baseline?: ClaudeUsageBaseline | undefined; resumed?: boolean; remembered?: boolean } = {},
   ) {
     this.#standalone = callsByModel !== undefined;
     for (const [model, n] of Object.entries(callsByModel ?? {})) this.#callsByModel.set(model, n);
     if (baseline) this.#load(baseline);
     this.#resumed = resumed;
     this.#unknownBaseline = resumed && !baseline;
-    this.#remembered = !baseline;
+    this.#remembered = remembered && !baseline;
   }
 
   #load(baseline: ClaudeUsageBaseline): void {
@@ -265,6 +280,12 @@ class ResultRecorder {
     if (message.type === 'assistant') {
       const m = message.message;
       const u = (m.usage ?? {}) as unknown as Record<string, unknown>;
+      const parentId = message.parent_tool_use_id ?? undefined;
+      // The launching call's subagent_type (as the Python SDK sees it), else the message's own.
+      const agentName = parentId
+        ? (this.#taskAgents.get(parentId) ?? nonEmpty(message.subagent_type))
+        : undefined;
+      const parentTool = parentId ? this.#toolNamesById.get(parentId) : undefined;
       // one API response can arrive as several assistant messages
       if (m.id && !this.#seenMessages.has(m.id)) {
         this.#seenMessages.add(m.id);
@@ -272,6 +293,7 @@ class ResultRecorder {
         this.#turnMessages.set(m.id, {
           model: m.model,
           main: !message.parent_tool_use_id,
+          agentName,
           input: num(u.input_tokens),
           output: num(u.output_tokens),
           cacheRead: num(u.cache_read_input_tokens),
@@ -296,7 +318,27 @@ class ResultRecorder {
             if (block.type === 'tool_use' && SUBAGENT_TOOLS.has(block.name))
               this.#subagentLaunches.add(block.id);
             this.#toolStarts.set(block.id, performance.now());
-            interaction.recordToolCall(1, [{ id: block.id, name: block.name, args: block.input }]);
+            const mcpServer =
+              block.type === 'mcp_tool_use'
+                ? nonEmpty((block as { server_name?: unknown }).server_name)
+                : undefined;
+            interaction.recordToolCall(1, [
+              {
+                id: block.id,
+                name: block.name,
+                mcpServer,
+                args: block.input,
+                agentName,
+                parentTool,
+              },
+            ]);
+            const toolName = nonEmpty(block.name);
+            if (toolName) this.#toolNamesById.set(block.id, toolName);
+            const subagent =
+              block.type === 'tool_use' && SUBAGENT_TOOLS.has(block.name)
+                ? nonEmpty((block.input as { subagent_type?: unknown } | null)?.subagent_type)
+                : undefined;
+            if (subagent) this.#taskAgents.set(block.id, subagent);
           }
         } else if (block.type === 'text' && block.text) interaction.firstTokenAt();
       }
@@ -395,6 +437,7 @@ class ResultRecorder {
         this.#previousCost = FRESH;
       }
     }
+    const { byModel: observedByModel } = this.#messageGroups(result);
     // The main model's call is recorded last and carries the result's stop reason.
     const models = Object.entries(result.modelUsage ?? {}).sort(
       ([a], [b]) => Number(a === primaryAlias) - Number(b === primaryAlias),
@@ -428,6 +471,42 @@ class ResultRecorder {
           };
       // Restored from the transcript (or zeroed): no call this turn.
       if (!d.input && !d.output && !d.cacheRead && !d.cacheWrite && !d.cost) continue;
+
+      const observed = observedByModel.get(model);
+      if (observed) {
+        const sorted = splitModelTotals(observed, d).sort(
+          (a, b) => Number(a.main) - Number(b.main),
+        );
+        const weights = sorted.map(priceWeight);
+        const totalWeight = weights.reduce((a, w) => a + w, 0);
+        let allocated = 0;
+        sorted.forEach((g, i) => {
+          // The last entry takes the rest, so the entries add up to the SDK's cost for the model.
+          const costUsd =
+            d.cost === undefined
+              ? undefined
+              : i === sorted.length - 1
+                ? round8(Math.max(d.cost - allocated, 0))
+                : round8(totalWeight ? (d.cost * (weights[i] ?? 0)) / totalWeight : 0);
+          if (costUsd !== undefined) allocated = round8(allocated + costUsd);
+          interaction.recordCall({
+            integration: INTEGRATION,
+            provider: providerOf(d.provider),
+            model,
+            inputTokens: g.input + g.cacheRead + g.cacheWrite,
+            outputTokens: g.output,
+            cachedInputTokens: g.cacheRead,
+            cacheWriteTokens: g.cacheWrite,
+            costUsd,
+            callCount: g.calls,
+            agentName: g.agentName,
+            finishReason:
+              g.main && alias === primaryAlias ? (result.stop_reason ?? undefined) : undefined,
+          });
+        });
+        continue;
+      }
+
       interaction.recordCall({
         integration: INTEGRATION,
         provider: providerOf(d.provider),
@@ -513,9 +592,33 @@ class ResultRecorder {
         Object.entries(result.modelUsage ?? {}).find(([a]) => this.#apiModelFor(a) === model)?.[1]
           ?.provider,
       );
-    const groups = new Map<string, ObservedCall & { calls: number }>();
+    const { groups, main } = this.#messageGroups(result);
+    // The main model's call is recorded last and carries the result's stop reason.
+    for (const g of [...groups.values()].sort((a, b) => Number(a === main) - Number(b === main))) {
+      interaction.recordCall({
+        integration: INTEGRATION,
+        provider: providerFor(g.model),
+        model: g.model,
+        inputTokens: g.input + g.cacheRead + g.cacheWrite,
+        outputTokens: g.output,
+        cachedInputTokens: g.cacheRead,
+        cacheWriteTokens: g.cacheWrite,
+        callCount: g.calls,
+        agentName: g.agentName,
+        finishReason: g === main ? (result.stop_reason ?? undefined) : undefined,
+      });
+    }
+    if (this.#mainModel) interaction.primaryModel(this.#mainModel, providerFor(this.#mainModel));
+  }
+
+  #messageGroups(result: SDKResultMessage): {
+    groups: Map<string, ObservedGroup>;
+    byModel: Map<string, ObservedGroup[]>;
+    main: ObservedGroup | undefined;
+  } {
+    const groups = new Map<string, ObservedGroup>();
     for (const c of this.#turnMessages.values()) {
-      const key = JSON.stringify([c.main, c.model]);
+      const key = JSON.stringify([c.agentName ?? '', c.main, c.model]);
       const g = groups.get(key) ?? {
         ...c,
         input: 0,
@@ -532,7 +635,7 @@ class ResultRecorder {
       groups.set(key, g);
     }
     const u = (result.usage ?? {}) as unknown as Record<string, unknown>;
-    const main = groups.get(JSON.stringify([true, this.#mainModel]));
+    const main = [...groups.values()].find((g) => g.main && g.model === this.#mainModel);
     if (main && Object.keys(u).length) {
       // result.usage covers every main-loop call of the turn with final output counts
       main.input = num(u.input_tokens);
@@ -540,21 +643,13 @@ class ResultRecorder {
       main.cacheRead = num(u.cache_read_input_tokens);
       main.cacheWrite = num(u.cache_creation_input_tokens);
     }
-    // The main model's call is recorded last and carries the result's stop reason.
-    for (const g of [...groups.values()].sort((a, b) => Number(a === main) - Number(b === main))) {
-      interaction.recordCall({
-        integration: INTEGRATION,
-        provider: providerFor(g.model),
-        model: g.model,
-        inputTokens: g.input + g.cacheRead + g.cacheWrite,
-        outputTokens: g.output,
-        cachedInputTokens: g.cacheRead,
-        cacheWriteTokens: g.cacheWrite,
-        callCount: g.calls,
-        finishReason: g === main ? (result.stop_reason ?? undefined) : undefined,
-      });
+    const byModel = new Map<string, ObservedGroup[]>();
+    for (const group of groups.values()) {
+      const sameModel = byModel.get(group.model) ?? [];
+      sameModel.push(group);
+      byModel.set(group.model, sameModel);
     }
-    if (this.#mainModel) interaction.primaryModel(this.#mainModel, providerFor(this.#mainModel));
+    return { groups, byModel, main };
   }
 }
 
@@ -562,10 +657,87 @@ interface ObservedCall {
   model: string;
   /** Main loop (no `parent_tool_use_id`) rather than a subagent. */
   main: boolean;
+  agentName?: string | undefined;
   input: number;
   output: number;
   cacheRead: number;
   cacheWrite: number;
+}
+
+interface ObservedGroup extends ObservedCall {
+  calls: number;
+}
+
+function splitModelTotals(groups: readonly ObservedGroup[], totals: UsageTotals): ObservedGroup[] {
+  if (sameUsageTotals(groups, totals)) return groups.map((g) => ({ ...g }));
+  const calls = groups.map((g) => g.calls);
+  const input = allocate(
+    totals.input,
+    groups.map((g) => g.input),
+    calls,
+  );
+  const output = allocate(
+    totals.output,
+    groups.map((g) => g.output),
+    calls,
+  );
+  const cacheRead = allocate(
+    totals.cacheRead,
+    groups.map((g) => g.cacheRead),
+    calls,
+  );
+  const cacheWrite = allocate(
+    totals.cacheWrite,
+    groups.map((g) => g.cacheWrite),
+    calls,
+  );
+  return groups.map((g, i) => ({
+    ...g,
+    input: input[i] ?? 0,
+    output: output[i] ?? 0,
+    cacheRead: cacheRead[i] ?? 0,
+    cacheWrite: cacheWrite[i] ?? 0,
+  }));
+}
+
+const priceWeight = (g: ObservedGroup): number =>
+  g.input * PRICE_WEIGHTS.input +
+  g.cacheRead * PRICE_WEIGHTS.cacheRead +
+  g.cacheWrite * PRICE_WEIGHTS.cacheWrite +
+  g.output * PRICE_WEIGHTS.output;
+
+function sameUsageTotals(groups: readonly ObservedGroup[], totals: UsageTotals): boolean {
+  const sum = (key: 'input' | 'output' | 'cacheRead' | 'cacheWrite') =>
+    groups.reduce((a, g) => a + g[key], 0);
+  return (
+    sum('input') === totals.input &&
+    sum('output') === totals.output &&
+    sum('cacheRead') === totals.cacheRead &&
+    sum('cacheWrite') === totals.cacheWrite
+  );
+}
+
+function allocate(total: number, preferredWeights: number[], fallbackWeights: number[]): number[] {
+  const rounded = Math.max(Math.round(total), 0);
+  if (!rounded || !preferredWeights.length) return preferredWeights.map(() => 0);
+  const weights = preferredWeights.some((w) => w > 0) ? preferredWeights : fallbackWeights;
+  const weightTotal = weights.reduce((a, w) => a + Math.max(w, 0), 0);
+  if (!weightTotal) {
+    const out = preferredWeights.map(() => 0);
+    out[0] = rounded;
+    return out;
+  }
+  const shares = weights.map((w, index) => {
+    const exact = (rounded * Math.max(w, 0)) / weightTotal;
+    return { index, value: Math.floor(exact), remainder: exact - Math.floor(exact) };
+  });
+  let remaining = rounded - shares.reduce((a, s) => a + s.value, 0);
+  for (const share of [...shares].sort((a, b) => b.remainder - a.remainder || a.index - b.index)) {
+    if (remaining <= 0) break;
+    share.value += 1;
+    remaining -= 1;
+  }
+  return shares.sort((a, b) => a.index - b.index).map((s) => s.value);
 }
 
 const totalsOf = (u: ModelUsage): UsageTotals => ({
@@ -741,6 +913,7 @@ export function trackedQuery(
   const messages = sdkQuery(
     watch && typeof prompt !== 'string' ? { ...params, prompt: watch.wrap(prompt) } : params,
   );
+  const resumed = !!options?.resume || options?.continue === true;
   const tracked = track(
     messages,
     {
@@ -755,7 +928,9 @@ export function trackedQuery(
         nonEmpty(options?.resume),
     },
     {
-      resumed: !!options?.resume || options?.continue === true,
+      resumed,
+      // A new session has no earlier turns: never read its first result as cumulative.
+      remembered: resumed,
       prompt: watch ?? 'string',
       aborted: () => options?.abortController?.signal.aborted === true,
     },
@@ -806,10 +981,12 @@ async function* track(
   tracking: ClaudeTrackingOptions,
   {
     resumed,
+    remembered = true,
     prompt,
     aborted = () => false,
   }: {
     resumed: boolean;
+    remembered?: boolean;
     /** How turns start: `string` (one prompt), a watched prompt stream, or unknown. */
     prompt: 'string' | PromptWatch | undefined;
     aborted?: () => boolean;
@@ -818,7 +995,11 @@ async function* track(
   const { interaction: given, analytics, usageBaseline, ...interactionOptions } = tracking;
   const outer = given ?? currentInteraction();
   const owned = !outer || outer.ended;
-  const recorder = new ResultRecorder(undefined, { baseline: usageBaseline, resumed });
+  const recorder = new ResultRecorder(undefined, {
+    baseline: usageBaseline,
+    resumed,
+    remembered,
+  });
   const options = { ...interactionOptions, classify: interactionOptions.classify ?? false };
   // Turns started and not yet answered, oldest first.
   const turns: Interaction[] = [];

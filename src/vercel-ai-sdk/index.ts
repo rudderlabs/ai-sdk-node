@@ -102,8 +102,7 @@ interface ToolResultPart {
   preliminary?: boolean;
 }
 
-// A denied call never ran: its outcome stays unknown.
-const ERROR_OUTPUTS = new Set(['error-text', 'error-json']);
+const ERROR_OUTPUTS = new Set(['error-text', 'error-json', 'execution-denied']);
 
 /** Outcomes of earlier tool calls: the `tool-result` parts the next step's prompt sends back. */
 function recordPromptToolResults(interaction: Interaction, prompt: unknown): void {
@@ -112,10 +111,11 @@ function recordPromptToolResults(interaction: Interaction, prompt: unknown): voi
     if (!Array.isArray(message?.content)) continue;
     for (const part of message.content as Array<ToolResultPart | null>) {
       const type = part?.output?.type;
-      if (part?.type !== 'tool-result' || !type || type === 'execution-denied') continue;
+      if (part?.type !== 'tool-result' || !type) continue;
       interaction.recordToolResult(part.toolCallId, {
         error: ERROR_OUTPUTS.has(type),
-        result: part.output?.value,
+        errorType: type === 'execution-denied' ? 'denied' : undefined,
+        result: type === 'execution-denied' ? undefined : part.output?.value,
       });
     }
   }
@@ -123,11 +123,14 @@ function recordPromptToolResults(interaction: Interaction, prompt: unknown): voi
 
 /** A provider-executed tool's result in the response itself. */
 function recordResponseToolResult(interaction: Interaction, part: ToolResultPart): void {
-  if (part.type === 'tool-result' && !part.preliminary)
+  if (part.type === 'tool-result' && !part.preliminary) {
+    const type = part.output?.type;
     interaction.recordToolResult(part.toolCallId, {
-      error: part.isError === true,
-      result: part.result,
+      error: part.isError === true || type === 'execution-denied',
+      errorType: type === 'execution-denied' ? 'denied' : undefined,
+      result: type === 'execution-denied' ? undefined : (part.result ?? part.output?.value),
     });
+  }
 }
 
 /** A `tool-call` content part; `input` is the arguments' JSON text. */

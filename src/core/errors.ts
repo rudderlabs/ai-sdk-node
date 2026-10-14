@@ -29,6 +29,21 @@ interface ErrorLike {
 // Provider error codes of quota and rate limits, for errors without an HTTP status (stream events).
 const RATE_LIMIT_CODES = new Set(['insufficient_quota', 'rate_limit_exceeded']);
 
+export const TOOL_ERROR_TYPES: ReadonlySet<string> = new Set([
+  'rate_limit',
+  'timeout',
+  'cancelled',
+  'denied',
+  'auth_error',
+  'invalid_request',
+  'connection_error',
+  'api_error',
+]);
+
+export function normalizeToolErrorType(value: unknown): string {
+  return typeof value === 'string' && TOOL_ERROR_TYPES.has(value) ? value : 'api_error';
+}
+
 /**
  * Maps a provider or framework error to a spec `error_type`: `rate_limit`, `timeout`,
  * `cancelled`, `auth_error`, `invalid_request`, `connection_error` or `api_error`.

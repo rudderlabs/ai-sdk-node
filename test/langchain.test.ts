@@ -255,6 +255,50 @@ describe('RudderStackCallbackHandler', () => {
     expect((p.usage_breakdown as Array<Record<string, unknown>>)[0]!.agent_name).toBe('researcher');
   });
 
+  it('uses the top-level run name as an agent fallback', async () => {
+    const analytics = setup();
+    const handler = new RudderStackCallbackHandler();
+    handler.handleChainStart({} as never, {}, 'root', undefined, [], {}, 'chain', 'Deep Agents');
+    handler.handleChatModelStart({} as never, [], 'model', 'root', {}, [], {
+      ls_provider: 'openai',
+    });
+    handler.handleLLMEnd(
+      {
+        generations: [[{ text: 'ok', message: new AIMessage('ok') } as never]],
+        llmOutput: { tokenUsage: { promptTokens: 1, completionTokens: 1 } },
+      },
+      'model',
+    );
+    handler.handleChainEnd({}, 'root');
+    expect(
+      (analytics.response().usage_breakdown as Array<Record<string, unknown>>)[0],
+    ).toMatchObject({
+      agent_name: 'Deep Agents',
+    });
+  });
+
+  it('keeps a configured agent name ahead of a generic root run name', async () => {
+    const analytics = setup();
+    const handler = new RudderStackCallbackHandler({ agentName: 'support_agent' });
+    handler.handleChainStart({} as never, {}, 'root', undefined, [], {}, 'chain', 'LangGraph');
+    handler.handleChatModelStart({} as never, [], 'model', 'root', {}, [], {
+      ls_provider: 'openai',
+    });
+    handler.handleLLMEnd(
+      {
+        generations: [[{ text: 'ok', message: new AIMessage('ok') } as never]],
+        llmOutput: { tokenUsage: { promptTokens: 1, completionTokens: 1 } },
+      },
+      'model',
+    );
+    handler.handleChainEnd({}, 'root');
+    expect(
+      (analytics.response().usage_breakdown as Array<Record<string, unknown>>)[0],
+    ).toMatchObject({
+      agent_name: 'support_agent',
+    });
+  });
+
   it('skips a failed call another adapter already recorded, and dedupes tool calls by ID', async () => {
     const analytics = setup();
     const handler = new RudderStackCallbackHandler();

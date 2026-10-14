@@ -104,6 +104,7 @@ export function spanCall(span: ReadableSpan, preset: IntegrationPreset): SpanCal
       str('llm.finish_reason') ??
       str('gen_ai.completion.0.finish_reason'),
     responseId: str('gen_ai.response.id'),
+    agentName: str('gen_ai.agent.name') ?? str('agent.name'),
     timeToFirstTokenMs:
       seconds(a['gen_ai.response.time_to_first_chunk']) ??
       seconds(a['gen_ai.client.operation.time_to_first_chunk']),
@@ -113,6 +114,8 @@ export function spanCall(span: ReadableSpan, preset: IntegrationPreset): SpanCal
       openInferenceOutputText(a),
     toolCallId: str('gen_ai.tool.call.id') ?? str('tool_call.id') ?? str('tool.id'),
     toolName: str('gen_ai.tool.name') ?? str('tool.name'),
+    mcpServer: str('gen_ai.tool.mcp.server') ?? str('mcp.server.name'),
+    parentTool: str('gen_ai.tool.parent.name') ?? str('tool.parent.name'),
     toolArgs: a['gen_ai.tool.call.arguments'] ?? a['input.value'],
     toolResult: a['gen_ai.tool.call.result'] ?? a['output.value'],
   };
@@ -165,7 +168,11 @@ export function recordSpan(
       {
         id: call.toolCallId,
         name: call.toolName,
+        agentName: call.agentName,
+        mcpServer: call.mcpServer,
+        parentTool: call.parentTool,
         error: failed,
+        errorType: failed ? (call.toolErrorType ?? spanErrorType(span)) : undefined,
         durationMs: epochMs(span.endTime) - startedAt,
         args: parseToolValue(call.toolArgs),
         result: parseToolValue(call.toolResult),
@@ -182,6 +189,7 @@ export function recordSpan(
     outputTokens: call.outputTokens,
     cachedInputTokens: call.cachedInputTokens,
     cacheWriteTokens: call.cacheWriteTokens,
+    agentName: call.agentName,
     responseId: call.responseId,
     finishReason: call.finishReason,
     errorType: failed ? spanErrorType(span) : undefined,

@@ -316,7 +316,12 @@ export class BaseStreamObserver implements StreamObserver {
    */
   readonly tools = new Map<
     string,
-    { id: string | undefined; name: string | undefined; args?: unknown }
+    {
+      id: string | undefined;
+      name: string | undefined;
+      mcpServer: string | undefined;
+      args?: unknown;
+    }
   >();
   /** Set when the stream ended without the provider's terminal event. */
   incomplete = false;
@@ -338,12 +343,19 @@ export class BaseStreamObserver implements StreamObserver {
   }
 
   /** Records a tool call; a later sighting with the provider ID or name fills it in. */
-  noteTool(key: string, id: string | undefined, name?: string, args?: unknown): void {
+  noteTool(
+    key: string,
+    id: string | undefined,
+    name?: string,
+    args?: unknown,
+    mcpServer?: string,
+  ): void {
     const tool = this.tools.get(key);
-    if (!tool) this.tools.set(key, { id, name, args });
+    if (!tool) this.tools.set(key, { id, name, mcpServer, args });
     else {
       if (id && !tool.id) tool.id = id;
       if (name && !tool.name) tool.name = name;
+      if (mcpServer && !tool.mcpServer) tool.mcpServer = mcpServer;
       if (args !== undefined) tool.args = args;
     }
   }

@@ -77,6 +77,9 @@ interface ResponsesItem {
   id?: string;
   call_id?: string;
   name?: string;
+  server_label?: string;
+  server_name?: string;
+  server?: string;
   arguments?: string;
   input?: string;
   content?: Array<{ type?: string; text?: string }>;
@@ -100,6 +103,10 @@ const isToolCall = (type: string | undefined): boolean => type?.endsWith('_call'
 // Built-in tools have no name: `web_search_call` is the `web_search` tool.
 const itemToolName = (item: ResponsesItem): string | undefined =>
   item.name ?? item.type?.slice(0, -'_call'.length);
+const itemMcpServer = (item: ResponsesItem): string | undefined =>
+  item.type === 'mcp_call'
+    ? (nonEmpty(item.server_label) ?? nonEmpty(item.server_name) ?? nonEmpty(item.server))
+    : undefined;
 const chatToolName = (tc: ChatToolCall): string | undefined => tc.function?.name ?? tc.custom?.name;
 const chatToolArgs = (tc: ChatToolCall): unknown =>
   parseToolValue(tc.function?.arguments ?? tc.custom?.input);
@@ -257,7 +264,12 @@ function recordResponse(
   const failed = response.status === 'failed';
   const tools = (response.output ?? [])
     .filter((o) => isToolCall(o.type))
-    .map((o) => ({ id: o.call_id ?? o.id, name: itemToolName(o), args: itemToolArgs(o) }));
+    .map((o) => ({
+      id: o.call_id ?? o.id,
+      name: itemToolName(o),
+      mcpServer: itemMcpServer(o),
+      args: itemToolArgs(o),
+    }));
   const recorded = interaction.recordCall({
     integration: INTEGRATION,
     provider,
@@ -308,6 +320,7 @@ function responsesInterceptor(provider: string, analytics: AnalyticsClient | und
           id,
           itemToolName(event.item),
           itemToolArgs(event.item),
+          itemMcpServer(event.item),
         );
       }
       if (event.response) {

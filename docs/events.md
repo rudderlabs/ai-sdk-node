@@ -78,7 +78,7 @@ One per answer, with totals across every call.
 }
 ```
 
-`response_status` is `success`, `error`, `timeout` or `cancelled`; on failure `error_type` is one of `rate_limit`, `timeout`, `cancelled`, `auth_error`, `invalid_request`, `connection_error`, `api_error` (or the Claude Agent SDK's own result subtypes: `max_turns`, `max_budget_usd`, `during_execution`, `max_structured_output_retries`, and `no_result` when the CLI exits without a result). Every HTTP 429 is `rate_limit`, including OpenAI `insufficient_quota` (exhausted credits), also when a stream reports it as an error event with that code. HTTP 408 and 504 are `timeout`. `tool_call_count` counts every tool the model invoked, including provider-hosted ones (Anthropic `server_tool_use` and `mcp_tool_use`, OpenAI Responses `web_search_call`, `file_search_call`, `code_interpreter_call`, `mcp_call` and other `*_call` items).
+`total_cache_write_tokens` is the sum of `cache_write_tokens` in `usage_breakdown`; each usage entry also has `error_count` (failed calls, retries included), and optional per-call events carry `cache_write_tokens`. `response_status` is `success`, `error`, `timeout` or `cancelled`; on failure `error_type` is one of `rate_limit`, `timeout`, `cancelled`, `auth_error`, `invalid_request`, `connection_error`, `api_error` (or the Claude Agent SDK's own result subtypes: `max_turns`, `max_budget_usd`, `during_execution`, `max_structured_output_retries`, and `no_result` when the CLI exits without a result). Every HTTP 429 is `rate_limit`, including OpenAI `insufficient_quota` (exhausted credits), also when a stream reports it as an error event with that code. HTTP 408 and 504 are `timeout`. `tool_call_count` counts every tool the model invoked, including provider-hosted ones (Anthropic `server_tool_use` and `mcp_tool_use`, OpenAI Responses `web_search_call`, `file_search_call`, `code_interpreter_call`, `mcp_call` and other `*_call` items).
 
 A background task's `ai_response_received` (from `aiTask`) adds:
 
@@ -101,19 +101,20 @@ A background task's `ai_response_received` (from `aiTask`) adds:
 
 ## Tool breakdown
 
-With `configure({ toolBreakdown: true })` (or `toolBreakdown` on one `aiInteraction` / `aiTask`), `ai_response_received` adds one entry per tool name, sorted by name, so you can see which tools fail or are slow, in which answers, per customer or feature:
+With `configure({ toolBreakdown: true })` (or `toolBreakdown` on one `aiInteraction` / `aiTask`), `ai_response_received` adds one entry per agent, MCP server, tool and parent-tool combination, so identically named tools from different agents do not collapse:
 
 ```json
 "tool_breakdown": [
-  { "tool_name": "lookup_order", "call_count": 2, "error_count": 1, "duration_ms": 840 },
-  { "tool_name": "search_kb", "call_count": 3 }
+  { "agent_name": "planner", "tool_name": "search", "mcp_server": "github", "parent_tool": "Task", "call_count": 2, "error_count": 1, "error_types": { "denied": 1 }, "duration_ms": 840, "measured_count": 1, "max_duration_ms": 840 },
+  { "agent_name": "writer", "tool_name": "search", "call_count": 3 }
 ]
 ```
 
-- Built from the same de-duplicated tool calls as `tool_call_count` (a call reported by a provider wrapper and a framework or span under one tool-call ID counts once), so the `call_count`s always add up to it. A call reported without a name is `unknown`.
-- `error_count`: calls known to have failed. Sent only when the outcome of at least one call of that tool is known; calls with an unknown outcome are not counted.
-- `duration_ms`: the sum of measured execution times, sent only when every call of that tool was measured. Never estimated from the gaps between model calls.
-- Names only: tool inputs and outputs are never sent. Off, nothing changes; `tool_breakdown` in extra properties is always ignored.
+- Built from the same de-duplicated tool calls as `tool_call_count`, so the `call_count`s always add up to it. A call without a name is `unknown`; flat `mcp__server__tool` names become `mcp_server: "server"` and `tool_name: "tool"` (a server the integration reports separately wins). Sorted by `agent_name`, `mcp_server`, `tool_name`, `parent_tool`.
+- `agent_name` and `parent_tool` follow the same attribution as `usage_breakdown` ([multi-agent](../README.md#multi-agent)); `parent_tool` is the tool that launched a Claude Agent SDK subagent (`Task` / `Agent`).
+- `error_count` counts known failures. `error_types` groups them into `rate_limit`, `timeout`, `cancelled`, `denied`, `auth_error`, `invalid_request`, `connection_error` or `api_error`; exception messages are never sent.
+- `duration_ms` sums every measured execution, even when only some calls were measured. `measured_count` states the coverage and `max_duration_ms` is the largest measurement. Nested `parent_tool` durations are inclusive: child time is not subtracted.
+- Names and aggregate metrics only: inputs and outputs are never sent. Off, nothing changes; `tool_breakdown` in extra properties is always ignored.
 
 What each integration can observe:
 
@@ -127,6 +128,29 @@ What each integration can observe:
 | Tracing `productEvents`              | tool span status (`ERROR`)                                                                                  | tool span start to end                  |
 
 Report your own tools with `interaction.recordToolCall(1, [{ id, name, error, durationMs }])`, or settle a call an integration already counted with `interaction.recordToolResult(id, { error, durationMs })`.
+
+## Nested task rollups
+
+Each `aiTask` sends its own `ai_response_received`; nothing is added into the parent's totals, so summing every event of a run tree counts each call once. A nested task sets `parent_interaction_id` to the interaction that started it (and keeps its `conversation_id`), so `interaction_id` and `parent_interaction_id` form the tree. Per-step totals for one run, in SQL over the `ai_response_received` table:
+
+```sql
+WITH RECURSIVE run_tree AS (
+  SELECT interaction_id FROM ai_response_received WHERE interaction_id = '<root interaction_id>'
+  UNION ALL
+  SELECT r.interaction_id
+  FROM ai_response_received r
+  JOIN run_tree t ON r.parent_interaction_id = t.interaction_id
+)
+SELECT r.task_name,
+       COUNT(*)              AS runs,
+       SUM(r.total_tokens)   AS total_tokens,
+       SUM(r.total_cost_usd) AS total_cost_usd
+FROM ai_response_received r
+JOIN run_tree t ON r.interaction_id = t.interaction_id
+GROUP BY r.task_name;
+```
+
+Drop the `GROUP BY` for the whole run's total. `parent_tool` in `tool_breakdown` is nesting inside one interaction (a subagent's tools under the tool that launched it), not this cross-interaction tree.
 
 ## Declared tool events
 

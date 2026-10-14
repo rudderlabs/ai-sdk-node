@@ -282,7 +282,17 @@ Each call sends one track event with `tool_name`, `tool_call_id`, `tool_status`,
 
 ### Tool breakdown
 
-`configure({ toolBreakdown: true })` adds `tool_breakdown` to `ai_response_received`: per tool name, `call_count`, `error_count` and `duration_ms` where the integration can observe them ([what each integration sees](docs/events.md#tool-breakdown)).
+`configure({ toolBreakdown: true })` adds multi-agent-safe `tool_breakdown` entries to `ai_response_received`: agent and MCP identity, call/error counts by fixed category, and partial/max measured durations where observable. Nested tool durations are inclusive ([details](docs/events.md#tool-breakdown)).
+
+### Multi-agent
+
+`usage_breakdown` has one entry per agent, provider and model, and `tool_breakdown` one per agent, MCP server, tool and parent tool, so the same model or tool used by several agents stays apart. Agents are named by:
+
+- LangChain.js / LangGraph.js: `agent_name` / `lc_agent_name` run metadata (Deep Agents subagents set it), an `agent:<name>` tag, the parent run's agent, the handler's `agentName`, else the root run's name (a LangGraph graph or Deep Agents agent).
+- Claude Agent SDK: a subagent's calls and tools take the `subagent_type` of the `Task` / `Agent` call that launched it, and its tools carry that call's name as `parent_tool`; main-loop calls have no `agent_name`. Each model's tokens and cost still add up to the SDK's `modelUsage`: when the streamed messages fall short of it, the difference is spread in proportion, and a model's cost is split between its agents by Claude's price ratios.
+- Vercel AI SDK middleware, `recordCall` and `recordToolCall`: the `agentName` you pass.
+
+Every `usage_breakdown` entry has `cache_write_tokens` (summed in `total_cache_write_tokens`) and `error_count` (failed calls, retries included). Nested `aiTask`s report separately; roll a run tree up by `parent_interaction_id` ([query](docs/events.md#nested-task-rollups)).
 
 ## Privacy
 
