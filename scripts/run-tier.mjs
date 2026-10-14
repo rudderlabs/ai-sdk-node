@@ -3,7 +3,6 @@
 //   node scripts/run-tier.mjs ollama|litellm|live
 import { appendFile, mkdir, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { routedProvider } from '../src/core/provider-normalization.ts';
 import {
   assertCassetteEvents,
   assertEventsConform,
@@ -127,9 +126,11 @@ async function runOne(example) {
       e.some((x) => x.event === 'ai_response_received'),
     );
     assertEventsConform(events);
-    // A router's call is reported under its served model's vendor.
-    const served = providerFacts(cassette).at(-1)?.model;
-    assertCassetteEvents(events, cassette, routedProvider(provider, served));
+    // A router's call is reported under its served model's vendor prefix (openai/... -> openai;
+    // the served models here need no alias, see spec/fixtures/providers-v0.1.json).
+    const served = providerFacts(cassette).at(-1)?.model ?? '';
+    const routed = ['openrouter', 'litellm'].includes(provider) && served.indexOf('/') > 0;
+    assertCassetteEvents(events, cassette, routed ? served.split('/')[0] : provider);
     console.log(
       `${example}: ${events.length} event(s) match ${cassette.interactions.length} recorded call(s)`,
     );
