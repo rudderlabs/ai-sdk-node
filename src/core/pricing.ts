@@ -1,3 +1,4 @@
+import { isVersionOf } from './provider-normalization.js';
 import { state, type Price } from './state.js';
 
 /** A model price in USD per one million tokens. */
@@ -79,15 +80,6 @@ export function clearPrices(): void {
 // tags (`-2024-08-06`, `-20251001`, `-0613`, `-001`, `-v2`, `:0`, `@20241022`, `-latest`), never
 // a word such as `-mini`, which names another model. Shared with the Python SDK.
 const GOOGLE = new Set(['google', 'google.vertex']);
-
-// The alternatives never overlap and a `:`/`@` tag only ends the suffix, so matching is linear.
-const VERSION_SUFFIX =
-  /^(?:-[0-9]{4}-[0-9]{2}-[0-9]{2}|-[0-9]{8}|-[0-9]{3,4}|-v[0-9]+(?:\.[0-9]+)*|-latest)*(?:[:@][0-9a-z._-]+)?$/;
-
-/** Whether `name` is `base`, or `base` followed by a version suffix. */
-export const isVersionOf = (name: string, base: string): boolean =>
-  name.startsWith(base) &&
-  (name.length === base.length || VERSION_SUFFIX.test(name.slice(base.length)));
 
 // Bedrock cross-region inference profile prefixes (`us.anthropic.claude-...`).
 const BEDROCK_PROFILES = ['us.', 'us-gov.', 'eu.', 'apac.', 'jp.', 'au.', 'global.'];

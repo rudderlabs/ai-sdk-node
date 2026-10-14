@@ -1,5 +1,3 @@
-import { isVersionOf } from './pricing.js';
-
 // Provider aliases -> canonical names. Same table as the Python SDK and
 // spec/fixtures/providers-v0.1.json (a test keeps them equal). Only aliases are listed: a name
 // already sent as a provider (`mistral`, `aws.bedrock`, `gcp.gemini`...) is never renamed. Used for
@@ -49,6 +47,17 @@ export function routedProvider<T extends string | null | undefined>(
 }
 
 const bare = (model: string): string => model.slice(model.lastIndexOf('/') + 1).toLowerCase();
+
+// What may follow a model name without changing its identity: dates, snapshots, versions and
+// tags. Keep this dependency-free because scripts/run-tier.mjs loads this TypeScript module
+// directly with Node's type stripping before the package has been built.
+const VERSION_SUFFIX =
+  /^(?:-[0-9]{4}-[0-9]{2}-[0-9]{2}|-[0-9]{8}|-[0-9]{3,4}|-v[0-9]+(?:\.[0-9]+)*|-latest)*(?:[:@][0-9a-z._-]+)?$/;
+
+/** Whether `name` is `base`, or `base` followed by a version suffix. */
+export const isVersionOf = (name: string, base: string): boolean =>
+  name.startsWith(base) &&
+  (name.length === base.length || VERSION_SUFFIX.test(name.slice(base.length)));
 
 /**
  * The requested model when a router or fallback served another one; `undefined` when the served

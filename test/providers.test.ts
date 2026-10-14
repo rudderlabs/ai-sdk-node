@@ -1,5 +1,7 @@
 // The shared provider table (spec/fixtures/providers-v0.1.json); the Python SDK checks the same file.
+import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import {
   normalizeProvider,
@@ -25,6 +27,14 @@ const fixture = JSON.parse(
 };
 
 describe('provider table', () => {
+  it('loads in the native source-mode example runner', () => {
+    execFileSync(
+      process.execPath,
+      ['--input-type=module', '--eval', "await import('./src/core/provider-normalization.ts')"],
+      { cwd: fileURLToPath(new URL('..', import.meta.url)) },
+    );
+  });
+
   it('embeds the shared table', () => {
     expect(PROVIDER_ALIASES).toEqual(fixture.aliases);
     expect([...ROUTERS]).toEqual(fixture.routers);
