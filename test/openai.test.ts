@@ -444,6 +444,53 @@ describe('helpers built on create()', () => {
     expect(analytics.response().total_cost_usd).toBeGreaterThan(0);
   });
 
+  it('fails a filtered parse(), which throws, but not the same answer from create()', async () => {
+    const analytics = setup();
+    const filtered = {
+      json: {
+        id: 'chatcmpl-cf',
+        object: 'chat.completion',
+        created: 1,
+        model: 'gpt-4o-mini',
+        choices: [
+          {
+            index: 0,
+            message: { role: 'assistant', content: '' },
+            finish_reason: 'content_filter',
+          },
+        ],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      },
+    };
+    llm.reset();
+    llm.script('openai.chat', filtered, { json: { ...filtered.json, id: 'chatcmpl-cf2' } });
+    const openai = client();
+    const format = {
+      type: 'json_schema' as const,
+      json_schema: { name: 'a', schema: { type: 'object' } },
+    };
+    await expect(
+      openai.chat.completions.parse({
+        model: 'gpt-4o-mini',
+        messages: ask('hi'),
+        response_format: format,
+      }),
+    ).rejects.toThrow(/content filter/i);
+    await openai.chat.completions.create({
+      model: 'gpt-4o-mini',
+      messages: ask('hi'),
+      response_format: format,
+    });
+    const [parsed, created] = analytics.named('ai_response_received').map((e) => e.properties);
+    expect(parsed).toMatchObject({
+      response_status: 'error',
+      error_type: 'content_filter',
+      finish_reason: 'content_filter',
+    });
+    expect(created).toMatchObject({ response_status: 'success', finish_reason: 'content_filter' });
+    expect(created).not.toHaveProperty('error_type');
+  });
+
   it('tracks chat.completions.parse()', async () => {
     const analytics = setup();
     const openai = client();

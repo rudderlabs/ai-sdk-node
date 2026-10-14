@@ -199,7 +199,8 @@ export interface InterceptorSpec {
     response: unknown,
     requestedModel: string | undefined,
     startedAt: number,
-    params: Record<string, unknown>,
+    /** The call's request options (e.g. the OpenAI SDK's `__metadata.helperMethod`). */
+    options: unknown,
   ): boolean | void;
   /** Observe a streaming response. `state` comes from `prepareStream`. */
   makeObserver(
@@ -207,7 +208,6 @@ export interface InterceptorSpec {
     ephemeral: boolean,
     requestedModel: string | undefined,
     state: unknown,
-    params: Record<string, unknown>,
   ): StreamObserver;
   /** Adjust streaming params (must not mutate the input). */
   prepareStream?: (params: Record<string, unknown>) => PreparedStream;
@@ -304,14 +304,14 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         if (!interaction) return result;
         if (isStream && result && typeof result === 'object') {
           const observer = safe(() =>
-            spec.makeObserver(interaction, ephemeral, model, streamState, params ?? {}),
+            spec.makeObserver(interaction, ephemeral, model, streamState),
           );
           if (observer instanceof BaseStreamObserver) observer.startedAt = startedAt;
           if (observer) return wrapStream(result, observer, interaction, closeStream);
         }
         closeStream?.();
         safe(() => {
-          const recorded = spec.onResponse(interaction, result, model, startedAt, params ?? {});
+          const recorded = spec.onResponse(interaction, result, model, startedAt, args[1]);
           if (ephemeral && recorded !== false) interaction.end();
         });
         return result;
@@ -428,8 +428,6 @@ export class BaseStreamObserver implements StreamObserver {
   startedAt: number | undefined;
   /** Answer text streamed so far, kept only for the classifier. */
   text = '';
-  /** Set when a completed call still failed the answer (a refusal, a filter, cut-off structured output). */
-  failure: string | undefined;
 
   constructor(
     readonly provider: string,
@@ -522,10 +520,7 @@ export class BaseStreamObserver implements StreamObserver {
       startedAt: this.startedAt,
       outputText: this.text || undefined,
     });
-    if (recorded) {
-      this.#recordTools();
-      if (!cancelled && this.failure) this.interaction.hintOutcome('error', this.failure);
-    }
+    if (recorded) this.#recordTools();
     if (this.ephemeral) this.interaction.end();
   }
 }
