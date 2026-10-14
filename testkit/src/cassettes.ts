@@ -96,6 +96,8 @@ const SECRET_ENV = [
   'AWS_ACCESS_KEY_ID',
   'AWS_SECRET_ACCESS_KEY',
   'AWS_SESSION_TOKEN',
+  'GOOGLE_API_KEY',
+  'GEMINI_API_KEY',
 ];
 const REDACTED = '<redacted>';
 
@@ -161,6 +163,8 @@ export function routeOf(path: string): ScriptRoute | undefined {
   if (p.endsWith('/chat/completions')) return 'openai.chat';
   if (p.endsWith('/responses')) return 'openai.responses';
   if (p.endsWith('/messages')) return 'anthropic.messages';
+  if (p.endsWith(':generateContent')) return 'google.generate';
+  if (p.endsWith(':streamGenerateContent')) return 'google.stream';
   return undefined;
 }
 
@@ -194,6 +198,38 @@ function anthropicUsage(u: Json | undefined): Usage {
     cache_write: write,
     reasoning: num(obj(u?.output_tokens_details)?.thinking_tokens),
   };
+}
+
+// Gemini bills thinking tokens as output; `promptTokenCount` already includes the cached tokens.
+function geminiUsage(u: Json | undefined): Usage {
+  const thoughts = num(u?.thoughtsTokenCount);
+  return {
+    input: num(u?.promptTokenCount),
+    output: num(u?.candidatesTokenCount) + thoughts,
+    cached: num(u?.cachedContentTokenCount),
+    cache_write: 0,
+    reasoning: thoughts,
+  };
+}
+
+/** Folds Gemini payloads (one body, or a stream's chunks) into `fact`. */
+function geminiFact(fact: CallFact, payloads: Array<Json | undefined>): void {
+  for (const payload of payloads) {
+    if (!payload) continue;
+    if (obj(payload.error)) {
+      fact.status = 'error';
+      break;
+    }
+    fact.model ??= str(payload.modelVersion);
+    const candidate = list(payload.candidates)[0];
+    if (candidate?.finishReason != null) fact.finish_reason = str(candidate.finishReason);
+    // A stream's usageMetadata is a running total: the last one is the call's.
+    if (payload.usageMetadata != null) fact.usage = geminiUsage(obj(payload.usageMetadata));
+    for (const part of list(obj(candidate?.content)?.parts)) {
+      const name = obj(part.functionCall)?.name;
+      if (typeof name === 'string') fact.tools.push(name);
+    }
+  }
 }
 
 function responsesFact(fact: CallFact, response: Json | undefined): void {
@@ -231,6 +267,10 @@ function bodyFact(api: ScriptRoute, response: CassetteInteraction['response']): 
     usage: { input: 0, output: 0, cached: 0, cache_write: 0, reasoning: 0 },
     tools: [],
   };
+  if (api.startsWith('google.')) {
+    geminiFact(fact, response.events?.map((e) => obj(e.payload)) ?? [obj(response.body)]);
+    return fact;
+  }
   if (!response.events) {
     const body = obj(response.body);
     if (!body) return fact;
@@ -414,17 +454,19 @@ export interface RecordingProxy {
 }
 
 export interface RecordingProxyOptions {
-  /** Base URL requests are forwarded to, e.g. `http://127.0.0.1:11434`. */
-  upstream: string;
+  /**
+   * Base URL requests are forwarded to, e.g. `http://127.0.0.1:11434`, or a function of the request
+   * path for an app that calls several providers.
+   */
+  upstream: string | ((path: string) => string);
   /** JSON merged into request bodies whose path ends with `pathSuffix`; never recorded. */
   bodyOverride?: { pathSuffix: string; body: Json };
 }
 
 /** Starts a proxy on 127.0.0.1 that forwards to `upstream`, streams replies back and records them. */
 export async function startRecordingProxy(options: RecordingProxyOptions): Promise<RecordingProxy> {
-  const upstream = new URL(options.upstream);
-  const basePath = upstream.pathname.replace(/\/$/, '');
-  const send = upstream.protocol === 'https:' ? httpsRequest : httpRequest;
+  const upstreamOf = (path: string) =>
+    new URL(typeof options.upstream === 'string' ? options.upstream : options.upstream(path));
   const interactions: Array<CassetteInteraction | undefined> = [];
   let inFlight = 0;
   let waiters: Array<() => void> = [];
@@ -439,6 +481,9 @@ export async function startRecordingProxy(options: RecordingProxyOptions): Promi
     void (async () => {
       const slot = interactions.push(undefined) - 1;
       const path = req.url ?? '/';
+      const upstream = upstreamOf(path);
+      const basePath = upstream.pathname.replace(/\/$/, '');
+      const send = upstream.protocol === 'https:' ? httpsRequest : httpRequest;
       const chunks: Buffer[] = [];
       for await (const c of req) chunks.push(c as Buffer);
       let body = Buffer.concat(chunks);
