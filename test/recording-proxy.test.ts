@@ -1,0 +1,103 @@
+// The recording proxy in front of the mock LLM server, driven by the real provider clients.
+import Anthropic from '@anthropic-ai/sdk';
+import OpenAI from 'openai';
+import { afterAll, beforeAll, expect, it } from 'vitest';
+import {
+  providerFacts,
+  startMockLlmServer,
+  startRecordingProxy,
+  type MockLlmServer,
+  type RecordingProxy,
+} from '@internal/testkit';
+
+let llm: MockLlmServer;
+let proxy: RecordingProxy;
+beforeAll(async () => {
+  llm = await startMockLlmServer();
+  proxy = await startRecordingProxy({
+    upstream: llm.url,
+    bodyOverride: { pathSuffix: '/chat/completions', body: { reasoning_effort: 'none' } },
+  });
+});
+afterAll(() => Promise.all([proxy.close(), llm.close()]));
+
+it('forwards, streams back and records chat and messages calls', async () => {
+  const openai = new OpenAI({ apiKey: 'sk-test-0123456789abcdefghij', baseURL: `${proxy.url}/v1` });
+  const anthropic = new Anthropic({ apiKey: 'test', baseURL: proxy.url });
+  const messages = [{ role: 'user' as const, content: 'Hello there' }];
+
+  const json = await openai.chat.completions.create({ model: 'gpt-mock', messages });
+  expect(json.choices[0]?.message.content).toContain('Thanks for reaching out');
+
+  const stream = await openai.chat.completions.create({
+    model: 'gpt-mock',
+    messages,
+    stream: true,
+    stream_options: { include_usage: true },
+  });
+  let text = '';
+  for await (const chunk of stream) text += chunk.choices[0]?.delta.content ?? '';
+  expect(text).toBe(json.choices[0]?.message.content);
+
+  const message = await anthropic.messages
+    .stream({ model: 'claude-mock', max_tokens: 30, messages })
+    .finalMessage();
+  expect(message.content[0]).toMatchObject({ type: 'text' });
+
+  // The override reaches the upstream on chat routes only; the client's encoding is replaced.
+  const [first, second, third] = llm.requests;
+  expect(first!.body).toMatchObject({ model: 'gpt-mock', reasoning_effort: 'none' });
+  expect(second!.body).toMatchObject({ stream: true, reasoning_effort: 'none' });
+  expect(third!.body).not.toHaveProperty('reasoning_effort');
+  expect(first!.headers['accept-encoding']).toBe('identity');
+
+  const cassette = proxy.cassette();
+  expect(cassette).toMatchObject({ synthetic: false, recorded_at: expect.any(String) });
+  expect(cassette.interactions.map((i) => i.request)).toEqual([
+    { method: 'POST', path: '/v1/chat/completions' },
+    { method: 'POST', path: '/v1/chat/completions' },
+    { method: 'POST', path: '/v1/messages' },
+  ]);
+  expect(cassette.interactions[1]!.response.events!.at(-1)).toEqual({ payload: '[DONE]' });
+  expect(cassette.interactions[2]!.response.events![1]).toEqual({
+    event: 'ping',
+    payload: { type: 'ping' },
+  });
+
+  const usage = json.usage!;
+  expect(providerFacts(cassette)).toEqual([
+    {
+      api: 'openai.chat',
+      status: 'success',
+      model: json.model,
+      finish_reason: 'stop',
+      usage: {
+        input: usage.prompt_tokens,
+        output: usage.completion_tokens,
+        cached: 0,
+        cache_write: 0,
+        reasoning: 4,
+      },
+      tools: [],
+    },
+    expect.objectContaining({
+      api: 'openai.chat',
+      status: 'success',
+      usage: expect.objectContaining({ input: usage.prompt_tokens, reasoning: 4 }),
+    }),
+    {
+      api: 'anthropic.messages',
+      status: 'success',
+      model: 'claude-mock',
+      finish_reason: 'end_turn',
+      usage: {
+        input: message.usage.input_tokens,
+        output: message.usage.output_tokens,
+        cached: 0,
+        cache_write: 0,
+        reasoning: 0,
+      },
+      tools: [],
+    },
+  ]);
+});

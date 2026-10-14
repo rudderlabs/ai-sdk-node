@@ -43,7 +43,8 @@ const baseModel =
     ? createAnthropic(anthropicBaseURL ? { baseURL: anthropicBaseURL } : {})(
         process.env.ANTHROPIC_MODEL ?? 'claude-haiku-4-5',
       )
-    : openai(process.env.OPENAI_MODEL ?? 'gpt-4.1-mini');
+    : // Chat Completions, which OpenAI-compatible servers (Ollama) also serve.
+      openai.chat(process.env.OPENAI_MODEL ?? 'gpt-4.1-mini');
 const model = wrapLanguageModel({
   model: baseModel,
   middleware: rudderstackMiddleware({ analytics }),

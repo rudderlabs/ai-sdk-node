@@ -1,7 +1,10 @@
 import { fileURLToPath } from 'node:url';
 import {
+  assertCassetteEvents,
   assertEventsConform,
   mockEnv,
+  readCassette,
+  replayCassette,
   runExample,
   startMockDataPlane,
   startMockLlmServer,
@@ -63,4 +66,15 @@ it('reports a provider error (429 insufficient_quota), exits 1 and still deliver
   assertEventsConform(events, packageJson.version);
   const response = events.find((e) => e.event === 'ai_response_received')!.properties!;
   expect(response).toMatchObject({ response_status: 'error', error_type: 'rate_limit' });
+});
+
+it('matches the provider traffic recorded in the node-anthropic cassette', async () => {
+  dataPlane.events.length = 0;
+  const cassette = readCassette('examples/node-anthropic.json');
+  replayCassette(llm, cassette);
+  const run = runExample('src/index.ts', { cwd, env: mockEnv(llm, dataPlane) });
+  expect(await run.exited, run.output()).toBe(0);
+  const events = await dataPlane.waitFor((e) => e.some((x) => x.event === 'ai_response_received'));
+  assertCassetteEvents(events, cassette, 'anthropic');
+  expect(llm.pending()).toBe(0);
 });

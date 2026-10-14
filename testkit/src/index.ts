@@ -1,3 +1,29 @@
+export {
+  CASSETTES_DIR,
+  expectedInteractions,
+  parseSse,
+  providerFacts,
+  readCassette,
+  replayCassette,
+  routeOf,
+  scrub,
+  startRecordingProxy,
+  type CallFact,
+  type Cassette,
+  type CassetteInteraction,
+  type ExpectedInteraction,
+  type RecordingProxy,
+  type RecordingProxyOptions,
+  type StreamEvent,
+  type Usage,
+} from './cassettes.ts';
+export {
+  assertAiEvents,
+  assertCassetteEvents,
+  EXAMPLE_IDENTITY,
+  type AssertAiEventsOptions,
+  type ExpectedAiEvents,
+} from './event-assertions.ts';
 export { startMockDataPlane, type MockDataPlane } from './mock-data-plane.ts';
 export {
   startMockLlmServer,

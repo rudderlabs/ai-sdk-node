@@ -24,7 +24,8 @@ configure({ analytics, captureContent: true });
 
 requireEnv('OPENAI_API_KEY');
 // The OpenAI client reads OPENAI_API_KEY (and OPENAI_BASE_URL, if set) itself.
-const openai = wrapOpenAI(new OpenAI());
+// streamUsage asks streamed calls for their token usage (stream_options.include_usage).
+const openai = wrapOpenAI(new OpenAI(), { streamUsage: true });
 const model = process.env.OPENAI_MODEL ?? 'gpt-4.1-mini';
 
 // Identity: your user ID plus the anonymousId your browser SDK sent with the request
