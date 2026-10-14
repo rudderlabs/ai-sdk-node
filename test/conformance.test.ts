@@ -550,9 +550,18 @@ async function runStep(step: Json, state: RunState): Promise<void> {
       return;
     case 'langchain_tool': {
       const fail = step.fail === true;
+      const inner = step.inner as { name: string; agent_name?: string } | undefined;
+      const nested = inner
+        ? tool(() => 'ok', { name: inner.name, description: inner.name, schema: z.object({}) })
+        : undefined;
       const run = tool(
-        () => {
+        async (_input, config) => {
           if (fail) throw new Error('tool failed');
+          if (nested)
+            await nested.invoke(
+              {},
+              { ...config, metadata: inner?.agent_name ? { lc_agent_name: inner.agent_name } : {} },
+            );
           return 'ok';
         },
         { name: step.name as string, description: step.name as string, schema: z.object({}) },

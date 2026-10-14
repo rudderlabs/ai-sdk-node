@@ -952,6 +952,41 @@ describe('tool_breakdown', () => {
     ]);
   });
 
+  it('groups by agent, MCP server and parent tool, with only known error types', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      const call = (id: string, name: string, mcpServer?: string) => ({
+        id,
+        name,
+        mcpServer,
+        agentName: 'researcher',
+        parentTool: 'task',
+      });
+      i.recordToolCall(3, [
+        call('a', 'search', 'docs'),
+        call('b', 'search', 'docs'),
+        call('c', 'lookup'),
+      ]);
+      i.recordToolResult('a', { error: true, errorType: 'timeout', durationMs: 10 });
+      i.recordToolResult('b', { error: true, errorType: 'provider said secret text' });
+    });
+    expect(analytics.response().tool_breakdown).toEqual([
+      { tool_name: 'lookup', call_count: 1, agent_name: 'researcher', parent_tool: 'task' },
+      {
+        tool_name: 'search',
+        call_count: 2,
+        agent_name: 'researcher',
+        mcp_server: 'docs',
+        parent_tool: 'task',
+        error_count: 2,
+        error_types: { api_error: 1, timeout: 1 },
+        duration_ms: 10,
+        max_duration_ms: 10,
+        measured_count: 1,
+      },
+    ]);
+  });
+
   it('is omitted when no tool was called', async () => {
     const analytics = setup({ toolBreakdown: true });
     await aiInteraction({ userId: 'u' }, () => undefined);

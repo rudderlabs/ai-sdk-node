@@ -1,6 +1,8 @@
 import Anthropic from '@anthropic-ai/sdk';
+import { betaZodTool } from '@anthropic-ai/sdk/helpers/beta/zod';
 import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { z } from 'zod';
 import { aiInteraction } from '../src/index.ts';
 import { wrapAnthropic } from '../src/anthropic/index.ts';
 import { checkedClient, setup } from './helpers.ts';
@@ -248,6 +250,49 @@ describe('helpers built on create()', () => {
       });
     });
     expect(analytics.response().llm_call_count).toBe(2);
+  });
+
+  it('tracks the beta tool runner', async () => {
+    const analytics = setup();
+    const lookupOrder = betaZodTool({
+      name: 'lookup_order',
+      description: 'Look up an order.',
+      inputSchema: z.object({ order_id: z.string() }),
+      run: () => 'shipped',
+    });
+    const reply = (id: string, content: unknown[], stopReason: string) => ({
+      json: {
+        id,
+        type: 'message',
+        role: 'assistant',
+        model: 'claude-haiku-4-5',
+        content,
+        stop_reason: stopReason,
+        stop_sequence: null,
+        usage: { input_tokens: 20, output_tokens: 12 },
+      },
+    });
+    llm.script(
+      'anthropic.messages',
+      reply(
+        'msg_r1',
+        [{ type: 'tool_use', id: 'toolu_r', name: 'lookup_order', input: { order_id: '7' } }],
+        'tool_use',
+      ),
+      reply('msg_r2', [{ type: 'text', text: 'It shipped.' }], 'end_turn'),
+    );
+    const final = await aiInteraction({ userId: 'u' }, () =>
+      client()
+        .beta.messages.toolRunner({
+          model: 'claude-haiku-4-5',
+          max_tokens: 100,
+          tools: [lookupOrder],
+          messages: ask('7?'),
+        })
+        .runUntilDone(),
+    );
+    expect(final.content[0]).toMatchObject({ type: 'text', text: 'It shipped.' });
+    expect(analytics.response()).toMatchObject({ llm_call_count: 2, tool_call_count: 1 });
   });
 });
 
