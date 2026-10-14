@@ -83,7 +83,6 @@ interface ResponsesItem {
   input?: string;
   content?: Array<{ type?: string; text?: string }>;
 }
-type ResponseFormat = { type?: unknown } | null | undefined;
 interface ResponsesResponse {
   id?: string;
   output_text?: string;
@@ -93,7 +92,6 @@ interface ResponsesResponse {
   output?: ResponsesItem[];
   incomplete_details?: { reason?: string } | null;
   error?: { code?: string } | null;
-  text?: { format?: ResponseFormat } | null;
 }
 
 const INTEGRATION = 'openai' as const;
@@ -114,17 +112,19 @@ const chatToolArgs = (tc: ChatToolCall): unknown =>
 const itemToolArgs = (item: ResponsesItem): unknown =>
   parseToolValue(nonEmpty(item.arguments) ?? nonEmpty(item.input));
 
-/** JSON mode or a JSON schema: output the app parses, so a cut-off answer is unusable. */
-const isStructured = (format: ResponseFormat): boolean =>
-  format?.type === 'json_schema' || format?.type === 'json_object';
-
 /**
- * A call that completed (and is billed) but failed the answer: a refusal, a content filter, or
- * structured output cut off at the token limit. Plain text cut off at the limit is still an answer.
+ * The finish reason `chat.completions.parse()` throws on after the call returned (any choice cut off
+ * or filtered): the app gets an exception, so the answer fails. A completed call otherwise succeeds.
  */
-function failureOf(finishReason: string | undefined, structured: boolean): string | undefined {
-  if (finishReason === 'refusal' || finishReason === 'content_filter') return finishReason;
-  return finishReason === 'length' && structured ? finishReason : undefined;
+function parseThrows(response: ChatResponse, options: unknown): string | undefined {
+  const meta = (options as { __metadata?: { helperMethod?: unknown } } | null | undefined)
+    ?.__metadata;
+  if (meta?.helperMethod !== 'chat.completions.parse') return undefined;
+  return (
+    (response.choices ?? [])
+      .map((c) => c.finish_reason)
+      .find((r) => r === 'length' || r === 'content_filter') ?? undefined
+  );
 }
 
 // Responses API incomplete reasons in Chat Completions' finish_reason terms.
@@ -166,25 +166,15 @@ function chatInterceptor(
 ) {
   class ChatObserver extends BaseStreamObserver {
     readonly #injected: boolean;
-    readonly #structured: boolean;
-    #refused = false;
 
     constructor(
       interaction: Interaction,
       ephemeral: boolean,
       model: string | undefined,
       injected: boolean,
-      structured: boolean,
     ) {
       super(provider, INTEGRATION, interaction, ephemeral, model);
       this.#injected = injected;
-      this.#structured = structured;
-    }
-
-    override finish(end: StreamEnd, err?: unknown): void {
-      if (this.#refused) this.finishReason = 'refusal';
-      this.failure = failureOf(this.finishReason, this.#structured);
-      super.finish(end, err);
     }
 
     override onChunk(raw: unknown): boolean {
@@ -202,10 +192,7 @@ function chatInterceptor(
         if (choice.delta?.content || choice.delta?.refusal || choice.delta?.tool_calls?.length) {
           this.interaction.firstTokenAt();
         }
-        if ((choice.index ?? 0) === 0) {
-          this.noteText(choice.delta?.content);
-          if (choice.delta?.refusal) this.#refused = true;
-        }
+        if ((choice.index ?? 0) === 0) this.noteText(choice.delta?.content);
         // Tool indices are per choice: key by choice and tool index so n > 1 is not undercounted.
         for (const tc of choice.delta?.tool_calls ?? []) {
           const key = `${String(choice.index ?? 0)}:${String(tc.index)}`;
@@ -226,7 +213,7 @@ function chatInterceptor(
     integration: INTEGRATION,
     analytics,
     onRequest: recordChatToolResults,
-    onResponse(interaction, raw, requestedModel, startedAt, params) {
+    onResponse(interaction, raw, requestedModel, startedAt, options) {
       const response = raw as ChatResponse;
       const usage = response.usage;
       const choice = response.choices?.[0];
@@ -258,11 +245,8 @@ function chatInterceptor(
       );
       // a repeated response (same ID) must not add its tool calls again
       if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
-      const failure = failureOf(
-        finishReason,
-        isStructured(params.response_format as ResponseFormat),
-      );
-      if (recorded && failure) interaction.hintOutcome('error', failure);
+      const thrown = parseThrows(response, options);
+      if (recorded && thrown) interaction.hintOutcome('error', thrown);
     },
     // Ask for usage in the final chunk, without mutating the caller's params.
     prepareStream(params) {
@@ -286,14 +270,8 @@ function chatInterceptor(
               },
       };
     },
-    makeObserver: (interaction, ephemeral, model, injected, params) =>
-      new ChatObserver(
-        interaction,
-        ephemeral,
-        model,
-        injected === true,
-        isStructured(params.response_format as ResponseFormat),
-      ),
+    makeObserver: (interaction, ephemeral, model, injected) =>
+      new ChatObserver(interaction, ephemeral, model, injected === true),
   });
 }
 
@@ -363,10 +341,6 @@ function recordResponse(
   });
   // a repeated response (same ID) must not add its tool calls again
   if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
-  const failure = errorType
-    ? undefined
-    : failureOf(finishReason, isStructured(response.text?.format));
-  if (recorded && failure) interaction.hintOutcome('error', failure);
   return true;
 }
 
