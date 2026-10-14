@@ -95,7 +95,7 @@ const stream = await aiInteraction({ userId, conversationId }, () =>
 for await (const chunk of stream) send(chunk); // the interaction ends when the stream does
 ```
 
-For streamed Chat Completions the wrapper requests usage (`stream_options.include_usage`) on every host, including OpenAI-compatible endpoints (Azure, Groq, OpenRouter, Ollama, vLLM). A host that rejects the request (HTTP 400 or 422) gets it once more without the parameter, and that client stops adding it; `streamUsage: false` never adds it. Without usage, a streamed call has no token counts or cost.
+For streamed Chat Completions the wrapper requests usage (`stream_options.include_usage`) on every host, including OpenAI-compatible endpoints (Azure, Groq, OpenRouter, Ollama, vLLM). A request the host rejects (HTTP 400 or 422 naming the parameter, or with no error code) is sent once more without it, and once a host names it that client stops adding it there; `streamUsage: false` never adds it. Without usage, a streamed call has no token counts or cost.
 
 ### Anthropic
 

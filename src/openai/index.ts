@@ -26,8 +26,9 @@ export interface WrapOpenAIOptions {
   provider?: string | undefined;
   /**
    * Ask streamed chat completions for usage (`stream_options.include_usage`), so tokens and cost
-   * are known. Default: asked on every host; a host that rejects the request (HTTP 400 or 422) gets
-   * it once more without the parameter, and this client stops adding it. `true` always adds it
+   * are known. Default: asked on every host; a request the host rejects (HTTP 400 or 422 naming the
+   * parameter, or with no error code) is sent once more without it, and once a host names it this
+   * client and its `withOptions()` copies stop adding it there. `true` always adds it
    * (no fallback), `false` never does.
    */
   streamUsage?: boolean | undefined;
@@ -152,10 +153,8 @@ function chatInterceptor(
   provider: string,
   analytics: AnalyticsClient | undefined,
   streamUsage: boolean | undefined,
+  usage: { rejected: boolean },
 ) {
-  // Set once the host rejected stream_options: this client stops adding it.
-  let usageRejected = false;
-
   class ChatObserver extends BaseStreamObserver {
     readonly #injected: boolean;
     readonly #structured: boolean;
@@ -257,7 +256,7 @@ function chatInterceptor(
     // Ask for usage in the final chunk, without mutating the caller's params.
     prepareStream(params) {
       const options = params.stream_options as { include_usage?: boolean } | null | undefined;
-      if (options?.include_usage || streamUsage === false || usageRejected)
+      if (options?.include_usage || streamUsage === false || usage.rejected)
         return { params, state: false };
       return {
         params: { ...params, stream_options: { ...(options ?? {}), include_usage: true } },
@@ -270,8 +269,9 @@ function chatInterceptor(
                 params,
                 state: false,
                 accepted: () => {
-                  usageRejected = true;
+                  usage.rejected = true;
                 },
+                names: ['stream_options', 'include_usage'],
               },
       };
     },
@@ -441,16 +441,34 @@ export function wrapOpenAI<T extends object>(
   client: T,
   options: WrapOpenAIOptions = {},
 ): Wrapped<T> {
+  return wrap(client, options, new Map());
+}
+
+/** `rejected`: per base URL, whether the host rejected stream_options, shared with `withOptions()` copies. */
+function wrap<T extends object>(
+  client: T,
+  options: WrapOpenAIOptions,
+  rejected: Map<string, { rejected: boolean }>,
+): Wrapped<T> {
   const provider = options.provider ?? 'openai';
   const responses = responsesInterceptor(provider, options.analytics);
+  const host = String((client as { baseURL?: unknown }).baseURL);
+  const usage = rejected.get(host) ?? { rejected: false };
+  rejected.set(host, usage);
   return wrapClient(
     client,
     {
-      'chat.completions.create': chatInterceptor(provider, options.analytics, options.streamUsage),
+      'chat.completions.create': chatInterceptor(
+        provider,
+        options.analytics,
+        options.streamUsage,
+        usage,
+      ),
       'responses.create': responses,
       'beta.responses.create': responses,
     },
-    (copy) => wrapOpenAI(copy, options),
+    // Apps often call withOptions() per request: a copy must not pay a rejected request again.
+    (copy) => wrap(copy, options, rejected),
   );
 }
 

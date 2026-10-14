@@ -161,6 +161,55 @@ describe('chat.completions.create', () => {
     });
   });
 
+  const drainStream = async (openai: ReturnType<typeof client>) => {
+    const stream = await openai.chat.completions.create({
+      model: 'gpt-4o-mini',
+      messages: ask('hello'),
+      stream: true,
+    });
+    for await (const _ of stream);
+  };
+
+  it('never resends a coded rejection (a content filter, a prompt too long)', async () => {
+    const analytics = setup();
+    llm.reset();
+    llm.script('openai.chat', {
+      status: 400,
+      json: { error: { message: 'Filtered', code: 'content_filter' } },
+    });
+    const sent = llm.requests.length;
+    await expect(aiInteraction({ userId: 'u' }, () => drainStream(client()))).rejects.toMatchObject(
+      { status: 400 },
+    );
+    expect(llm.requests.length - sent).toBe(1);
+    expect(analytics.response()).toMatchObject({ llm_call_count: 1, response_status: 'error' });
+  });
+
+  it('resends a rejection naming no parameter, but keeps asking for usage', async () => {
+    setup();
+    llm.reset();
+    // e.g. an upstream glitch behind a router: must not disable usage for the client
+    llm.script('openai.chat', { status: 400, json: { error: { message: 'Provider error' } } });
+    const sent = llm.requests.length;
+    const openai = client();
+    await drainStream(openai);
+    await drainStream(openai);
+    const options = llm.requests.slice(sent).map((r) => r.body!.stream_options);
+    expect(options).toEqual([{ include_usage: true }, undefined, { include_usage: true }]);
+  });
+
+  it('shares a rejected host with withOptions() copies', async () => {
+    setup();
+    llm.reset();
+    llm.script('openai.chat', REJECTED);
+    const sent = llm.requests.length;
+    const openai = client();
+    await drainStream(openai.withOptions({ timeout: 5000 }));
+    await drainStream(openai.withOptions({ timeout: 5000 }));
+    const options = llm.requests.slice(sent).map((r) => r.body!.stream_options);
+    expect(options).toEqual([{ include_usage: true }, undefined, undefined]);
+  });
+
   it('never resends with streamUsage: true', async () => {
     setup();
     llm.reset();

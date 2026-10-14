@@ -218,17 +218,31 @@ export interface PreparedStream {
   params: Record<string, unknown>;
   state: unknown;
   /**
-   * Set when params were added that a host may reject: a request rejected with HTTP 400 or 422
-   * is sent once more with these params (the caller's own), and `accepted()` runs when that works.
+   * Set when params were added that a host may reject: a request the host refuses (see `refusal`)
+   * is sent once more with these params (the caller's own), and `accepted()` runs when that works
+   * and the error named one of `names`.
    */
-  fallback?: { params: Record<string, unknown>; state: unknown; accepted: () => void } | undefined;
+  fallback?:
+    | {
+        params: Record<string, unknown>;
+        state: unknown;
+        accepted: () => void;
+        names: readonly string[];
+      }
+    | undefined;
 }
 
-/** The host refused the request as invalid (the SDKs' errors carry the HTTP status). */
-const rejected = (err: unknown): boolean => {
-  const status = (err as { status?: unknown } | null)?.status;
-  return status === 400 || status === 422;
-};
+/**
+ * `named`: an HTTP 400/422 naming a param we added. `unclear`: one with no error code, so possibly
+ * ours. Otherwise undefined: a coded error (a content filter, a prompt too long) is never sent twice.
+ */
+function refusal(err: unknown, names: readonly string[]): 'named' | 'unclear' | undefined {
+  const e = err as { status?: unknown; code?: unknown; message?: unknown; error?: unknown } | null;
+  if (e?.status !== 400 && e?.status !== 422) return undefined;
+  const text = `${String(e.message)} ${safe(() => JSON.stringify(e.error)) ?? ''}`;
+  if (names.some((name) => text.includes(name))) return 'named';
+  return e.code == null ? 'unclear' : undefined;
+}
 
 /**
  * Builds an interceptor for a provider `create(params, options)` method, streaming
@@ -336,7 +350,7 @@ type ApiPromiseFull = ApiPromiseLike &
   };
 
 /**
- * A request sent with params a host may reject: when the host answers HTTP 400 or 422, it is sent
+ * A request sent with params a host may reject: when the host refuses it (see `refusal`), it is sent
  * once more as the caller wrote it, and only the outcome of the request that answered is recorded.
  * The caller gets the first request's APIPromise, with `then`, `withResponse()` and `asResponse()`
  * settled by whichever request answered.
@@ -352,11 +366,12 @@ function withFallback(
   const answered = first.responsePromise.then(
     () => ({ promise: first }),
     (err: unknown) => {
-      if (!rejected(err)) throw err;
+      const why = refusal(err, fallback.names);
+      if (!why) throw err;
       const again = resend(fallback);
       if (!isApiPromise(again)) throw err;
       return again.responsePromise.then(() => {
-        safe(fallback.accepted);
+        if (why === 'named') safe(fallback.accepted);
         return { promise: again };
       });
     },
