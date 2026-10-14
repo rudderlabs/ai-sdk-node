@@ -39,7 +39,14 @@ interface Message {
   model?: string;
   stop_reason?: string | null;
   usage?: Usage | null;
-  content?: Array<{ type?: string; id?: string; name?: string; input?: unknown; text?: string }>;
+  content?: Array<{
+    type?: string;
+    id?: string;
+    name?: string;
+    server_name?: string;
+    input?: unknown;
+    text?: string;
+  }>;
 }
 
 const INTEGRATION = 'anthropic' as const;
@@ -87,7 +94,13 @@ class MessagesObserver extends BaseStreamObserver {
       type?: string;
       message?: Message;
       index?: number;
-      content_block?: { type?: string; id?: string; name?: string; input?: unknown };
+      content_block?: {
+        type?: string;
+        id?: string;
+        name?: string;
+        server_name?: string;
+        input?: unknown;
+      };
       delta?: { stop_reason?: string | null; type?: string; partial_json?: string; text?: string };
       usage?: Usage | null;
     };
@@ -107,6 +120,9 @@ class MessagesObserver extends BaseStreamObserver {
             event.content_block.id,
             event.content_block.name,
             event.content_block.input,
+            event.content_block.type === 'mcp_tool_use'
+              ? event.content_block.server_name
+              : undefined,
           );
         }
         break;
@@ -161,7 +177,12 @@ function recordMessage(
   });
   const tools = (message.content ?? [])
     .filter((b) => b.type && TOOL_BLOCKS.has(b.type))
-    .map((b) => ({ id: b.id, name: b.name, args: b.input }));
+    .map((b) => ({
+      id: b.id,
+      name: b.name,
+      mcpServer: b.type === 'mcp_tool_use' ? b.server_name : undefined,
+      args: b.input,
+    }));
   if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
 }
 

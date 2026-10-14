@@ -134,7 +134,7 @@ Works with any chat model, chain, agent or LangGraph.js graph, for every provide
 | `emitPrompt` | `true`  | Send `ai_user_prompt_created` for interactions the handler opens           |
 | `trigger`    | `user`  | Trigger of interactions the handler opens (`system` for background agents) |
 
-**Inside `aiInteraction`** (recommended) every model call reports into it, and wrapped clients called inside the run join the same answer. For LangGraph with a checkpointer, pass the `thread_id` as `conversationId`.
+**Inside `aiInteraction`** (recommended) every model call reports into it, and wrapped clients called inside the run join the same answer. For LangGraph with a checkpointer, pass the `thread_id` as `conversationId`. Agent attribution prefers `agent_name`/`lc_agent_name` metadata, then an `agent:<name>` tag, an inherited parent agent, the handler's `agentName`, and finally the top-level run name. That last fallback labels LangGraph/Deep Agents roots without relabeling their child runs.
 
 **Outside `aiInteraction`**, each top-level run opens its own interaction and reads identity from the run's `metadata`:
 
@@ -147,7 +147,7 @@ await graph.invoke(input, {
 });
 ```
 
-Metadata keys: `user_id`, `anonymous_id`, `conversation_id` (else LangGraph's `thread_id`), `interaction_id`, `feature`, `intent`, `trace_id`. `agent_name` comes from `agent_name` or `lc_agent_name` metadata, an `agent:<name>` tag, or the handler's `agentName`. These interactions are not classified, wrapped clients inside the run do not join them, and a LangGraph resume (`Command({ resume })`) sends no new prompt event.
+Metadata keys: `user_id`, `anonymous_id`, `conversation_id` (else LangGraph's `thread_id`), `interaction_id`, `feature`, `intent`, `trace_id`. `agent_name` comes from `agent_name` or `lc_agent_name` metadata, an `agent:<name>` tag, the handler's `agentName`, or the root run's name. These interactions are not classified, wrapped clients inside the run do not join them, and a LangGraph resume (`Command({ resume })`) sends no new prompt event.
 
 - **Stream cancellation**: LangChain does not tell callbacks when a consumer stops reading `model.stream()`. Inside `aiInteraction` the open call is recorded as cancelled when the interaction ends; an interaction the handler opened is ended as cancelled about 10 minutes later. A run aborted through its `signal` is recorded as cancelled.
 - Callbacks run inline (`awaitHandlers`), which tracking needs to keep the request context.
@@ -182,7 +182,7 @@ for await (const message of trackedQuery(
 }
 ```
 
-Without a baseline the turn reports the main loop's tokens from the result's per-turn usage and subagents' from their messages, priced with your registered prices, and no SDK cost; models that appear only in the SDK's totals (its internal calls) are left out.
+Without a baseline the turn reports the main loop's tokens from the result's per-turn usage and subagents' from their messages, priced with your registered prices, and no SDK cost; models that appear only in the SDK's totals (its internal calls) are left out. A subagent's calls and tools are attributed to the `subagent_type` of the `Task` / `Agent` call that launched it (else the message's own `subagent_type`), and its tools carry that call's name as `parent_tool`. Each model's tokens and cost add up to `modelUsage`; how they are split between agents: [multi-agent](../README.md#multi-agent).
 
 - **Your own `query()` loop**: `trackMessages(query(...), options)` passes the messages through and tracks them (`resumed: true` for a stream continuing a session this process has not seen and no baseline is known). `recordClaudeResult(result, options)` maps a single `result` message; it takes `usageBaseline`, `resumed`, `callsByModel` and `end`.
 - Error results map to `error_type` `max_turns`, `max_budget_usd`, `during_execution`, `max_structured_output_retries`, or `no_result` when the CLI exits without a result. With `emitLlmCalls`, `ai_llm_response_received` is per model and turn, not per API call. MCP tool names are `mcp__<server>__<tool>`.

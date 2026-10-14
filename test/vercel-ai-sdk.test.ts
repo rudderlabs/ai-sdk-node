@@ -227,7 +227,12 @@ describe('with mock language models', () => {
     // names and outcomes only: the middleware never sees tool execution time
     expect(p.tool_breakdown).toEqual([
       { tool_name: 'lookupOrder', call_count: 2, error_count: 0 },
-      { tool_name: 'refund', call_count: 1, error_count: 1 },
+      {
+        tool_name: 'refund',
+        call_count: 1,
+        error_count: 1,
+        error_types: { api_error: 1 },
+      },
     ]);
   });
 
@@ -313,6 +318,36 @@ describe('with mock language models', () => {
       error_type: 'api_error',
       trigger: 'system',
     });
+  });
+
+  it('counts execution-denied tool results as denied failures', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const mock = new MockLanguageModelV4({
+      doStream: async () => ({
+        stream: convertArrayToReadableStream([
+          { type: 'stream-start', warnings: [] },
+          { type: 'tool-call', toolCallId: 'deny_1', toolName: 'refund', input: '{}' },
+          {
+            type: 'tool-result',
+            toolCallId: 'deny_1',
+            toolName: 'refund',
+            result: 'should not be captured',
+            output: { type: 'execution-denied' as const, value: 'should not be captured' },
+          },
+          { type: 'finish', finishReason: stop, usage: usage(10, 2) },
+        ]),
+      }),
+    });
+    const result = streamText({ model: tracked(mock), prompt: 'x' });
+    await result.consumeStream();
+    expect(analytics.response().tool_breakdown).toEqual([
+      {
+        tool_name: 'refund',
+        call_count: 1,
+        error_count: 1,
+        error_types: { denied: 1 },
+      },
+    ]);
   });
 
   it('counts the in-flight call, unpriced, when the client disconnects mid-answer', async () => {

@@ -24,7 +24,8 @@ export interface ConfigureOptions {
   /** Also emit one `ai_llm_response_received` per model call. Off by default. */
   emitLlmCalls?: boolean;
   /**
-   * Add `tool_breakdown` (calls, failures and duration per tool name) to `ai_response_received`.
+   * Add `tool_breakdown` (calls, failures and durations per agent, MCP server, tool and parent
+   * tool) to `ai_response_received`.
    * Off by default. Tool names only, never inputs or outputs.
    */
   toolBreakdown?: boolean;

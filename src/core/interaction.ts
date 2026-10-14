@@ -5,7 +5,12 @@ import { aiContext } from './context.js';
 import { resolveIdentity, withSessionId, type CookieInput, type RequestLike } from './cookies.js';
 import { debug, safe, warnOnce } from './debug.js';
 import { emit } from './emit.js';
-import { errorTypeForError, statusForError, statusForErrorType } from './errors.js';
+import {
+  errorTypeForError,
+  normalizeToolErrorType,
+  statusForError,
+  statusForErrorType,
+} from './errors.js';
 import { estimateCost, round8 } from './pricing.js';
 import { redactText } from './redact.js';
 import { state } from './state.js';
@@ -111,6 +116,8 @@ export interface LlmCall {
   costUsd?: number | undefined;
   /** Number of calls this record stands for. Defaults to 1. */
   callCount?: number | undefined;
+  /** Failed calls represented by this aggregate. Defaults to `callCount` when `errorType` is set. */
+  errorCount?: number | undefined;
   /** Agent or step label for `usage_breakdown`. */
   agentName?: string | undefined;
   /** Provider response ID; a repeated ID is counted once. */
@@ -150,17 +157,23 @@ export interface EndOptions {
 export interface ToolCall {
   /** Provider tool-call ID: a call already recorded under it is merged, not counted again. */
   id?: string | null | undefined;
-  /** Tool name, for `tool_breakdown` and declared tool events. */
+  /** Tool name, for `tool_breakdown` and declared tool events. Flat `mcp__server__tool` names are split. */
   name?: string | null | undefined;
+  /** MCP server, when this is an MCP tool. Usually inferred from `mcp__server__tool`. */
+  mcpServer?: string | undefined;
+  /** Inclusive parent tool name for nested/sub-agent tools, when the integration exposes it. */
+  parentTool?: string | undefined;
   /** Whether the call failed, when known. */
   error?: boolean | undefined;
-  /** Measured execution time; never an estimate. */
+  /** Fixed error category; raw exception messages are never emitted. */
+  errorType?: string | undefined;
+  /** Measured execution time; never an estimate. Nested task durations include child tools. */
   durationMs?: number | undefined;
   /** The call's arguments, passed to declared tool rules only; never sent. */
   args?: unknown;
   /** The tool's output, passed to declared tool rules only; never sent. Seeing one settles the call. */
   result?: unknown;
-  /** Agent that made the call, sent as `agent_name` on its declared tool event. */
+  /** Agent that made the call, sent as `agent_name` on its declared tool event and breakdown. */
   agentName?: string | undefined;
   /**
    * `id` is a local key, not the provider's tool-call ID: not sent as `tool_call_id`.
@@ -175,13 +188,19 @@ export interface ToolCall {
 }
 
 /** The outcome of a tool call, for {@link Interaction.recordToolResult}. */
-export type ToolResult = Pick<ToolCall, 'error' | 'durationMs' | 'result'>;
+export type ToolResult = Pick<ToolCall, 'error' | 'errorType' | 'durationMs' | 'result'>;
 
 interface RecordedTool {
+  /** Original name, retained for declared tool event rule lookup. */
+  rawName: string | undefined;
+  /** Normalized tool-only name for MCP tools. */
   name: string | undefined;
+  mcpServer: string | undefined;
+  parentTool: string | undefined;
   /** More than 1 only for calls counted without IDs. */
   calls: number;
   error: boolean | undefined;
+  errorType: string | undefined;
   durationMs: number | undefined;
   /** Provider tool-call ID, for `tool_call_id`. */
   id?: string | undefined;
@@ -207,9 +226,11 @@ interface RecordedCall {
   model: string | null | undefined;
   agentName: string | undefined;
   callCount: number;
+  errorCount: number;
   inputTokens: number;
   outputTokens: number;
   cachedInputTokens: number;
+  cacheWriteTokens: number;
   costUsd: number | undefined;
   finishReason: string | undefined;
   errorType: string | undefined;
@@ -250,6 +271,7 @@ const RESERVED_PROPERTIES = new Set([
   'total_output_tokens',
   'total_tokens',
   'total_cached_input_tokens',
+  'total_cache_write_tokens',
   'total_cost_usd',
   'finish_reason',
   'error_type',
@@ -535,6 +557,7 @@ export class Interaction {
     const inputTokens = count(call.inputTokens);
     const outputTokens = count(call.outputTokens);
     const cachedInputTokens = count(call.cachedInputTokens);
+    const cacheWriteTokens = count(call.cacheWriteTokens);
     // An invalid framework cost is ignored, so registered prices can apply instead.
     let costUsd =
       typeof call.costUsd === 'number' && Number.isFinite(call.costUsd) && call.costUsd >= 0
@@ -550,18 +573,21 @@ export class Interaction {
         inputTokens,
         outputTokens,
         cachedInputTokens,
-        count(call.cacheWriteTokens),
+        cacheWriteTokens,
         count(call.cacheWrite1hTokens),
       );
     }
+    const callCount = Math.max(count(call.callCount), 1);
     const recorded: RecordedCall = {
       provider: call.provider,
       model: call.model,
       agentName: call.agentName,
-      callCount: Math.max(count(call.callCount), 1),
+      callCount,
+      errorCount: Math.min(count(call.errorCount ?? (call.errorType ? callCount : 0)), callCount),
       inputTokens,
       outputTokens,
       cachedInputTokens,
+      cacheWriteTokens,
       costUsd,
       finishReason: call.finishReason,
       errorType: call.errorType,
@@ -595,27 +621,41 @@ export class Interaction {
   recordToolCall(n = 1, toolCalls?: ReadonlyArray<string | null | undefined | ToolCall>): void {
     if (!toolCalls) {
       const calls = count(n);
-      if (calls)
-        this.#tools.push({ name: undefined, calls, error: undefined, durationMs: undefined });
+      if (calls) this.#tools.push(emptyTool(calls));
       return;
     }
     for (const item of toolCalls) {
       const call: ToolCall = item !== null && typeof item === 'object' ? item : { id: item };
       const id = nonEmpty(call.id);
+      const rawName = nonEmpty(call.name);
+      const normalized = normalizeTool(rawName, nonEmpty(call.mcpServer));
       let tool = id ? this.#toolsById.get(id) : undefined;
       // An id-less tool span is the execution of a call an adapter already counted.
+      // A side that does not know the agent or parent still matches (wrappers rarely know them).
       if (!tool && !id && call.span) {
-        const name = nonEmpty(call.name);
-        tool = this.#tools.find((t) => t.name === name && !t.settled && !t.spanMatched);
+        const agentName = nonEmpty(call.agentName);
+        const parentTool = nonEmpty(call.parentTool);
+        tool = this.#tools.find(
+          (t) =>
+            t.name === normalized.name &&
+            t.mcpServer === normalized.mcpServer &&
+            (!agentName || !t.agentName || t.agentName === agentName) &&
+            (!parentTool || !t.parentTool || t.parentTool === parentTool) &&
+            !t.settled &&
+            !t.spanMatched,
+        );
       }
       if (call.span && tool) tool.spanMatched = true;
       if (!tool) {
-        tool = { name: undefined, calls: 1, error: undefined, durationMs: undefined };
+        tool = emptyTool();
         this.#tools.push(tool);
         if (id) this.#toolsById.set(id, tool);
       }
       if (id && !call.localId) tool.id ??= id;
-      tool.name ??= nonEmpty(call.name);
+      tool.rawName ??= rawName;
+      tool.name ??= normalized.name;
+      tool.mcpServer ??= normalized.mcpServer;
+      tool.parentTool ??= nonEmpty(call.parentTool);
       tool.agentName ??= nonEmpty(call.agentName);
       if (tool.args === undefined) tool.args = call.args;
       mergeToolResult(tool, call);
@@ -845,7 +885,7 @@ export class Interaction {
   /** Sends the declared tool event of a settled call (any call when `final`), once. */
   #toolEvent(tool: RecordedTool, final = false): void {
     if (this.ended || tool.fired || !tool.name || (!tool.settled && !final)) return;
-    const rule = state.config.toolRules.get(tool.name);
+    const rule = state.config.toolRules.get(tool.rawName ?? tool.name);
     if (!rule) return;
     tool.fired = true;
     safe(() => {
@@ -918,6 +958,7 @@ export class Interaction {
     p.output_tokens = c.outputTokens;
     p.total_tokens = c.inputTokens + c.outputTokens;
     p.cached_input_tokens = c.cachedInputTokens;
+    p.cache_write_tokens = c.cacheWriteTokens;
     if (c.costUsd !== undefined) p.cost_usd = c.costUsd;
     if (c.responseId) p.response_id = c.responseId;
     if (c.finishReason) p.finish_reason = String(c.finishReason);
@@ -965,8 +1006,9 @@ export class Interaction {
     p.latency_ms = Math.round(performance.now() - this.#started);
     if (this.#firstToken !== undefined)
       p.time_to_first_token_ms = Math.round(this.#firstToken - this.#started);
-    const sum = (k: 'callCount' | 'inputTokens' | 'outputTokens' | 'cachedInputTokens') =>
-      calls.reduce((a, c) => a + c[k], 0);
+    const sum = (
+      k: 'callCount' | 'inputTokens' | 'outputTokens' | 'cachedInputTokens' | 'cacheWriteTokens',
+    ) => calls.reduce((a, c) => a + c[k], 0);
     p.llm_call_count = sum('callCount');
     p.tool_call_count = this.#tools.reduce((a, t) => a + t.calls, 0);
     // A cancelled turn with no recorded call has unknown usage: omit it rather than report a free turn.
@@ -975,6 +1017,7 @@ export class Interaction {
       p.total_output_tokens = sum('outputTokens');
       p.total_tokens = (p.total_input_tokens as number) + (p.total_output_tokens as number);
       p.total_cached_input_tokens = sum('cachedInputTokens');
+      p.total_cache_write_tokens = sum('cacheWriteTokens');
     }
     if (pricedTotal(calls) !== undefined) p.total_cost_usd = pricedTotal(calls);
     if (lastOk?.finishReason) p.finish_reason = String(lastOk.finishReason);
@@ -1008,6 +1051,8 @@ export class Interaction {
           input_tokens: 0,
           output_tokens: 0,
           cached_input_tokens: 0,
+          cache_write_tokens: 0,
+          error_count: 0,
         };
         g = { entry, calls: [] };
         groups.set(key, g);
@@ -1016,15 +1061,19 @@ export class Interaction {
       g.entry.input_tokens += c.inputTokens;
       g.entry.output_tokens += c.outputTokens;
       g.entry.cached_input_tokens += c.cachedInputTokens;
+      g.entry.cache_write_tokens += c.cacheWriteTokens;
+      g.entry.error_count += c.errorCount;
       g.calls.push(c);
     }
     return [...groups.values()].map(({ entry, calls }) => {
       const cost = pricedTotal(calls);
-      const { cached_input_tokens, ...rest } = entry;
+      const { cached_input_tokens, cache_write_tokens, error_count, ...rest } = entry;
       const out: Record<string, unknown> = {
         ...rest,
         total_tokens: entry.input_tokens + entry.output_tokens,
         cached_input_tokens,
+        cache_write_tokens,
+        error_count,
       };
       if (cost !== undefined) out.cost_usd = cost;
       return out;
@@ -1117,20 +1166,50 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.inputTokens = later.inputTokens;
     kept.outputTokens = later.outputTokens;
     kept.cachedInputTokens = later.cachedInputTokens;
+    kept.cacheWriteTokens = later.cacheWriteTokens;
     kept.costUsd = later.costUsd ?? kept.costUsd;
     kept.usageKnown = true;
   } else if (!kept.usageKnown && later.usageKnown) {
     kept.inputTokens = later.inputTokens;
     kept.outputTokens = later.outputTokens;
     kept.cachedInputTokens = later.cachedInputTokens;
+    kept.cacheWriteTokens = later.cacheWriteTokens;
     kept.costUsd = later.costUsd;
     kept.usageKnown = true;
   }
   if (kept.costUsd === undefined && !kept.errorType) kept.costUsd = later.costUsd;
+  kept.errorCount = Math.max(kept.errorCount, later.errorCount);
   kept.model ??= later.model;
   kept.agentName ??= later.agentName;
   kept.responseId ??= later.responseId;
   kept.finishReason ??= later.finishReason;
+}
+
+function emptyTool(calls = 1): RecordedTool {
+  return {
+    rawName: undefined,
+    name: undefined,
+    mcpServer: undefined,
+    parentTool: undefined,
+    calls,
+    error: undefined,
+    errorType: undefined,
+    durationMs: undefined,
+  };
+}
+
+/** Split Claude-style `mcp__server__tool` names once, at the core ingestion edge. */
+function normalizeTool(
+  name: string | undefined,
+  mcpServer: string | undefined,
+): { name: string | undefined; mcpServer: string | undefined } {
+  if (!name?.startsWith('mcp__')) return { name, mcpServer };
+  const separator = name.indexOf('__', 'mcp__'.length);
+  if (separator < 0) return { name, mcpServer };
+  const server = name.slice('mcp__'.length, separator);
+  const tool = name.slice(separator + 2);
+  // An explicit server wins over the one in the name.
+  return server && tool ? { name: tool, mcpServer: mcpServer ?? server } : { name, mcpServer };
 }
 
 // A failure from any source sticks; the first measured duration and output win.
@@ -1138,6 +1217,7 @@ function mergeToolResult(tool: RecordedTool, result: ToolResult): void {
   if (typeof result.error === 'boolean') {
     tool.error = tool.error === true || result.error;
     tool.settled = true;
+    if (result.error) tool.errorType ??= normalizeToolErrorType(result.errorType);
   }
   if (result.result !== undefined && tool.result === undefined) {
     tool.result = result.result;
@@ -1148,34 +1228,91 @@ function mergeToolResult(tool: RecordedTool, result: ToolResult): void {
     tool.durationMs = ms;
 }
 
-/**
- * One entry per tool name, sorted by name. `error_count` only when some call's outcome is known
- * (it counts known failures); `duration_ms` only when every call of the tool was measured.
- */
+interface ToolTotals {
+  name: string;
+  agentName: string | undefined;
+  mcpServer: string | undefined;
+  parentTool: string | undefined;
+  calls: number;
+  errors: number;
+  known: boolean;
+  ms: number;
+  measured: number;
+  maxMs: number;
+  errorTypes: Record<string, number>;
+}
+
+function toolIdentity(tool: {
+  agentName?: string | undefined;
+  mcpServer?: string | undefined;
+  name: string;
+  parentTool?: string | undefined;
+}): string[] {
+  return [tool.agentName ?? '', tool.mcpServer ?? '', tool.name, tool.parentTool ?? ''];
+}
+
+/** One entry per agent/tool identity; measured durations may cover only part of the calls. */
 function toolBreakdown(tools: readonly RecordedTool[]): Array<Record<string, unknown>> {
-  const groups = new Map<
-    string,
-    { calls: number; errors: number; known: boolean; ms: number; timed: boolean }
-  >();
+  const groups = new Map<string, ToolTotals>();
   for (const t of tools) {
     const name = t.name ?? UNKNOWN_TOOL;
-    let g = groups.get(name);
+    const key = JSON.stringify(toolIdentity({ ...t, name }));
+    let g = groups.get(key);
     if (!g) {
-      g = { calls: 0, errors: 0, known: false, ms: 0, timed: true };
-      groups.set(name, g);
+      g = {
+        name,
+        agentName: t.agentName,
+        mcpServer: t.mcpServer,
+        parentTool: t.parentTool,
+        calls: 0,
+        errors: 0,
+        known: false,
+        ms: 0,
+        measured: 0,
+        maxMs: 0,
+        errorTypes: {},
+      };
+      groups.set(key, g);
     }
     g.calls += t.calls;
     if (t.error !== undefined) g.known = true;
-    if (t.error) g.errors += t.calls;
-    if (t.durationMs === undefined) g.timed = false;
-    else g.ms += t.durationMs;
+    if (t.error) {
+      g.errors += t.calls;
+      const type = t.errorType ?? 'api_error';
+      g.errorTypes[type] = (g.errorTypes[type] ?? 0) + t.calls;
+    }
+    if (t.durationMs !== undefined) {
+      g.ms += t.durationMs;
+      g.measured += t.calls;
+      g.maxMs = Math.max(g.maxMs, t.durationMs);
+    }
   }
-  return [...groups]
-    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-    .map(([name, g]) => {
-      const entry: Record<string, unknown> = { tool_name: name, call_count: g.calls };
+  return [...groups.values()]
+    .sort((a, b) => {
+      const left = toolIdentity(a);
+      const right = toolIdentity(b);
+      // UTF-16 code-unit order, as the Python SDK sorts: not locale-dependent.
+      for (let i = 0; i < left.length; i += 1) {
+        const [l, r] = [left[i] ?? '', right[i] ?? ''];
+        if (l !== r) return l < r ? -1 : 1;
+      }
+      return 0;
+    })
+    .map((g) => {
+      const entry: Record<string, unknown> = { tool_name: g.name, call_count: g.calls };
+      if (g.agentName) entry.agent_name = g.agentName;
+      if (g.mcpServer) entry.mcp_server = g.mcpServer;
+      if (g.parentTool) entry.parent_tool = g.parentTool;
       if (g.known) entry.error_count = g.errors;
-      if (g.timed) entry.duration_ms = Math.round(g.ms);
+      if (g.errors)
+        entry.error_types = Object.fromEntries(
+          Object.entries(g.errorTypes).sort(([a], [b]) => (a < b ? -1 : 1)),
+        );
+      if (g.measured) {
+        entry.duration_ms = Math.round(g.ms);
+        entry.measured_count = g.measured;
+        entry.max_duration_ms = Math.round(g.maxMs);
+      }
       return entry;
     });
 }
@@ -1185,6 +1322,8 @@ interface UsageTotals {
   input_tokens: number;
   output_tokens: number;
   cached_input_tokens: number;
+  cache_write_tokens: number;
+  error_count: number;
 }
 
 /**

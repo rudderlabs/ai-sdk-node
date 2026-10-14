@@ -578,12 +578,12 @@ describe('parity rules', () => {
   });
 
   it('reports a Responses stream that ends without a terminal event as api_error, keeping its tool items', async () => {
-    const analytics = setup();
+    const analytics = setup({ toolBreakdown: true });
     const item = {
-      type: 'function_call',
-      id: 'fc_1',
-      call_id: 'call_1',
-      name: 'lookup_order',
+      type: 'mcp_call',
+      id: 'mcp_1',
+      name: 'lookup',
+      server_label: 'orders',
       arguments: '{}',
       status: 'completed',
     };
@@ -622,6 +622,7 @@ describe('parity rules', () => {
       response_status: 'error',
       error_type: 'api_error',
       tool_call_count: 1,
+      tool_breakdown: [{ tool_name: 'lookup', mcp_server: 'orders', call_count: 1 }],
     });
   });
 
@@ -788,9 +789,9 @@ describe('parity rules', () => {
     // built-in tools are named after their item type
     expect(analytics.response().tool_breakdown).toEqual([
       { tool_name: 'file_search', call_count: 1 },
-      { tool_name: 'lookup', call_count: 1 },
       { tool_name: 'lookup_order', call_count: 1 },
       { tool_name: 'web_search', call_count: 1 },
+      { tool_name: 'lookup', mcp_server: 's', call_count: 1 },
     ]);
   });
 });

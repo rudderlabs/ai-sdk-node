@@ -9,6 +9,7 @@ import {
   query,
   tool,
   type Options,
+  type SDKMessage,
   type SDKResultMessage,
   type SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
@@ -16,7 +17,12 @@ import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { aiContext, aiInteraction, flush, registerPrice } from '../src/index.ts';
-import { recordClaudeResult, trackedQuery, usageSnapshot } from '../src/claude-agent-sdk/index.ts';
+import {
+  recordClaudeResult,
+  trackedQuery,
+  trackMessages,
+  usageSnapshot,
+} from '../src/claude-agent-sdk/index.ts';
 import { checkedClient, setup } from './helpers.ts';
 
 let llm: MockLlmServer;
@@ -85,10 +91,13 @@ describe('trackedQuery', () => {
     expect(analytics.integrations()).toEqual(['claude-agent-sdk', 'claude-agent-sdk']);
     expect(p.tool_breakdown).toEqual([
       {
-        tool_name: 'mcp__support__lookup_order',
+        tool_name: 'lookup_order',
+        mcp_server: 'support',
         call_count: 1,
         error_count: 0,
         duration_ms: expect.any(Number),
+        measured_count: 1,
+        max_duration_ms: expect.any(Number),
       },
     ]);
   });
@@ -110,10 +119,14 @@ describe('trackedQuery', () => {
     ));
     expect(analytics.response().tool_breakdown).toEqual([
       {
-        tool_name: 'mcp__support__lookup_order',
+        tool_name: 'lookup_order',
+        mcp_server: 'support',
         call_count: 1,
         error_count: 1,
+        error_types: { api_error: 1 },
         duration_ms: expect.any(Number),
+        measured_count: 1,
+        max_duration_ms: expect.any(Number),
       },
     ]);
   });
@@ -488,6 +501,153 @@ describe('trackedQuery', () => {
     });
   });
 
+  it('attributes subagent model usage to the subagent_type of its launching call', async () => {
+    const analytics = setup();
+    const sessionId = randomUUID();
+    async function* messages() {
+      yield assistantMessage({
+        id: 'main',
+        input: 3,
+        output: 2,
+        toolId: 'task_1',
+        toolName: 'Agent',
+        toolInput: { subagent_type: 'researcher', prompt: 'look it up' },
+        sessionId,
+      });
+      yield assistantMessage({
+        id: 'sub',
+        input: 7,
+        output: 4,
+        parentToolUseId: 'task_1',
+        sessionId,
+      });
+      yield result({
+        session_id: sessionId,
+        usage: {
+          ...result().usage,
+          input_tokens: 3,
+          output_tokens: 2,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 0,
+        },
+        modelUsage: {
+          'claude-sonnet-4-5': {
+            ...result().modelUsage['claude-opus-4-1']!,
+            inputTokens: 10,
+            outputTokens: 6,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            costUSD: 0.00012,
+          },
+        },
+      });
+    }
+    for await (const _ of trackMessages(messages(), { userId: 'u' }));
+    const breakdown = analytics.response().usage_breakdown as Array<Record<string, unknown>>;
+    expect(breakdown).toEqual([
+      expect.objectContaining({
+        agent_name: 'researcher',
+        call_count: 1,
+        input_tokens: 7,
+        output_tokens: 4,
+      }),
+      expect.objectContaining({ call_count: 1, input_tokens: 3, output_tokens: 2 }),
+    ]);
+    expect(breakdown[1]).not.toHaveProperty('agent_name');
+    // the model's cost, split by Claude price ratios (7 + 4*5 : 3 + 2*5, i.e. 27 : 13), adds up to the SDK's
+    expect(breakdown.map((e) => e.cost_usd)).toEqual([0.000081, 0.000039]);
+  });
+
+  it('falls back to the message subagent_type when the launching call was not seen', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    async function* messages() {
+      yield assistantMessage({
+        id: 'sub',
+        agentName: 'researcher',
+        toolId: 'search_1',
+        toolName: 'search',
+        parentToolUseId: 'task_unseen',
+      });
+      yield result();
+    }
+    for await (const _ of trackMessages(messages(), { userId: 'u' }));
+    const [tool] = analytics.response().tool_breakdown as Array<Record<string, unknown>>;
+    expect(tool).toEqual(
+      expect.objectContaining({ agent_name: 'researcher', tool_name: 'search' }),
+    );
+    // the parent call's name is unknown: no parent_tool is guessed
+    expect(tool).not.toHaveProperty('parent_tool');
+  });
+
+  it('attributes subagent tools and nests them under the launching tool when resumed', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const sessionId = randomUUID();
+    async function* messages() {
+      yield assistantMessage({
+        id: 'main',
+        toolId: 'task_1',
+        toolName: 'Task',
+        toolInput: { subagent_type: 'researcher' },
+        sessionId,
+      });
+      yield assistantMessage({
+        id: 'sub',
+        toolId: 'search_1',
+        toolName: 'mcp__github__search',
+        parentToolUseId: 'task_1',
+        sessionId,
+      });
+      yield result({
+        session_id: sessionId,
+        usage: {
+          ...result().usage,
+          input_tokens: 10,
+          output_tokens: 5,
+          cache_read_input_tokens: 2,
+          cache_creation_input_tokens: 1,
+        },
+        modelUsage: {
+          'claude-sonnet-4-5': {
+            ...result().modelUsage['claude-opus-4-1']!,
+            inputTokens: 999,
+          },
+        },
+      });
+    }
+    for await (const _ of trackMessages(messages(), { userId: 'u', resumed: true }));
+    expect(analytics.response().usage_breakdown).toEqual([
+      expect.objectContaining({ agent_name: 'researcher', call_count: 1 }),
+      expect.objectContaining({ call_count: 1, input_tokens: 13 }),
+    ]);
+    expect(analytics.response().tool_breakdown).toEqual([
+      { tool_name: 'Task', call_count: 1 },
+      {
+        agent_name: 'researcher',
+        tool_name: 'search',
+        mcp_server: 'github',
+        parent_tool: 'Task',
+        call_count: 1,
+      },
+    ]);
+  });
+
+  it('keeps native Claude Agent SDK MCP server names separate from tool names', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    async function* messages() {
+      yield assistantMessage({
+        id: 'main',
+        toolId: 'search_1',
+        toolName: 'search',
+        mcpServer: 'github',
+      });
+      yield result();
+    }
+    for await (const _ of trackMessages(messages(), { userId: 'u' }));
+    expect(analytics.response().tool_breakdown).toEqual([
+      { tool_name: 'search', mcp_server: 'github', call_count: 1 },
+    ]);
+  });
+
   it('records an API failure as an error and rethrows the SDK error', async () => {
     const analytics = setup();
     await expect(async () => {
@@ -498,6 +658,58 @@ describe('trackedQuery', () => {
     }).rejects.toThrow(/400/);
     expect(analytics.response().response_status).toBe('error');
   });
+});
+
+const assistantMessage = ({
+  id,
+  agentName,
+  input = 3,
+  output = 2,
+  toolId = 'tool_1',
+  toolName = 'tool',
+  toolInput = {},
+  mcpServer,
+  parentToolUseId = null,
+  sessionId = randomUUID(),
+}: {
+  id: string;
+  agentName?: string;
+  input?: number;
+  output?: number;
+  toolId?: string;
+  toolName?: string;
+  toolInput?: Record<string, unknown>;
+  mcpServer?: string | undefined;
+  parentToolUseId?: string | null;
+  sessionId?: string;
+}): SDKMessage => ({
+  type: 'assistant' as const,
+  message: {
+    id,
+    model: 'claude-sonnet-4-5',
+    role: 'assistant' as const,
+    content: [
+      {
+        type: mcpServer ? 'mcp_tool_use' : 'tool_use',
+        id: toolId,
+        name: toolName,
+        server_name: mcpServer,
+        input: toolInput,
+      },
+    ],
+    stop_reason: null,
+    stop_sequence: null,
+    usage: {
+      input_tokens: input,
+      output_tokens: output,
+      cache_read_input_tokens: 0,
+      cache_creation_input_tokens: 0,
+    } as never,
+  } as never,
+  parent_tool_use_id: parentToolUseId,
+  ...(agentName ? { subagent_type: agentName } : {}),
+  uuid: randomUUID(),
+  session_id: sessionId,
 });
 
 const result = (overrides: Partial<SDKResultMessage> = {}): SDKResultMessage =>

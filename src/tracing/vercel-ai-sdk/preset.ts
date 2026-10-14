@@ -109,6 +109,10 @@ function vercelAISDKSpanCall(span: ReadableSpan, call: SpanCall): SpanCall {
       call.cacheWriteTokens ?? asCount(a['ai.usage.inputTokenDetails.cacheWriteTokens']),
     finishReason: call.finishReason ?? summary.finish_reasons?.[0],
     responseId: call.responseId ?? asString(a['ai.response.id']),
+    agentName:
+      call.agentName ??
+      asString(a['ai.settings.context.agentName']) ??
+      asString(a['ai.telemetry.metadata.agentName']),
     timeToFirstTokenMs:
       call.timeToFirstTokenMs ??
       (typeof ttft === 'number' && Number.isFinite(ttft) && ttft >= 0 ? ttft : undefined),

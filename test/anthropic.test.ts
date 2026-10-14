@@ -274,9 +274,14 @@ describe('parity rules', () => {
   };
 
   const named = [
-    { tool_name: 'lookup', call_count: 1 },
     { tool_name: 'lookup_order', call_count: 1 },
     { tool_name: 'web_search', call_count: 1 },
+    { tool_name: 'lookup', mcp_server: 's', call_count: 1 },
+  ];
+  const streamed = [
+    { tool_name: 'lookup_order', call_count: 1 },
+    { tool_name: 'web_search', call_count: 1 },
+    { tool_name: 'lookup', mcp_server: 's', call_count: 1 },
   ];
 
   it('counts client, server and MCP tool uses', async () => {
@@ -359,7 +364,7 @@ describe('parity rules', () => {
       for await (const _ of stream);
     });
     expect(analytics.response()).toMatchObject({ tool_call_count: 3, response_status: 'success' });
-    expect(analytics.response().tool_breakdown).toEqual(named);
+    expect(analytics.response().tool_breakdown).toEqual(streamed);
   });
 
   it('reports a stream that ends without message_stop as api_error', async () => {

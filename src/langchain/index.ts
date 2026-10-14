@@ -245,7 +245,11 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     parentRunId: string | undefined,
     metadata?: Record<string, unknown>,
     tags?: string[],
-    { model = false, resume = false }: { model?: boolean; resume?: boolean } = {},
+    {
+      model = false,
+      resume = false,
+      runName,
+    }: { model?: boolean; resume?: boolean; runName?: string | undefined } = {},
   ): RunEntry {
     this.#sweep();
     const parent = parentRunId ? this.#runs.get(parentRunId) : undefined;
@@ -277,7 +281,8 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       entry.interaction.integration ??= INTEGRATION;
       this.#hook(entry.interaction);
     }
-    entry.agentName = agentNameOf(metadata, tags) ?? parent?.agentName ?? this.#agentName;
+    entry.agentName =
+      agentNameOf(metadata, tags) ?? parent?.agentName ?? this.#agentName ?? scalar(runName);
     this.#runs.set(runId, entry);
     return entry;
   }
@@ -363,11 +368,16 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     parentRunId?: string,
     tags?: string[],
     metadata?: Record<string, unknown>,
+    _runType?: string,
+    runName?: string,
   ): void {
     safe(() => {
       const parent =
         parentRunId !== undefined && this.#runs.has(parentRunId) ? parentRunId : undefined;
-      this.#attach(runId, parent, metadata, tags, { resume: !parent && isCommand(inputs) });
+      this.#attach(runId, parent, metadata, tags, {
+        resume: !parent && isCommand(inputs),
+        runName,
+      });
     });
   }
 
@@ -528,11 +538,12 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     });
   }
 
-  #toolResult(runId: string, error: boolean, result?: unknown): void {
+  #toolResult(runId: string, error: boolean, result?: unknown, errorType?: string): void {
     const entry = this.#runs.get(runId);
     if (!entry?.tool) return;
     entry.interaction.recordToolResult(entry.tool.key, {
       error,
+      errorType,
       durationMs: performance.now() - entry.tool.started,
       result,
     });
@@ -556,8 +567,9 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
 
   override handleToolError(err: Error, runId: string): void {
     safe(() => {
-      this.#toolResult(runId, true);
-      this.#finish(runId, { status: statusForError(err), errorType: errorTypeForError(err) });
+      const errorType = errorTypeForError(err);
+      this.#toolResult(runId, true, undefined, errorType);
+      this.#finish(runId, { status: statusForError(err), errorType });
     });
   }
 }

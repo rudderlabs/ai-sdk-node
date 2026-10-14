@@ -10,6 +10,7 @@ import {
   type ScriptedReply,
   type ScriptRoute,
 } from '@internal/testkit';
+import { RunnableLambda } from '@langchain/core/runnables';
 import { tool } from '@langchain/core/tools';
 import { ChatOpenAI } from '@langchain/openai';
 import OpenAI from 'openai';
@@ -293,6 +294,14 @@ async function runStep(step: Json, state: RunState): Promise<void> {
       state.current!.recordCall(camelKeys(fields));
       return;
     }
+    case 'record_tool_call': {
+      const calls = (step.calls as Json[] | undefined)?.map(camelKeys);
+      state.current!.recordToolCall(typeof step.count === 'number' ? step.count : 1, calls);
+      return;
+    }
+    case 'record_tool_result':
+      state.current!.recordToolResult(String(step.id), camelKeys(step.result as Json));
+      return;
     case 'track_action': {
       const options = camelKeys(step.options as Json);
       if (options.interactionId === '$last') options.interactionId = state.last?.id;
@@ -371,7 +380,12 @@ async function runStep(step: Json, state: RunState): Promise<void> {
         ...(step.metadata ? { metadata: step.metadata as Json } : {}),
         ...(step.tags ? { tags: step.tags as string[] } : {}),
       };
-      if (step.op === 'langchain_invoke') await model.invoke(step.input as string, config);
+      if (step.op === 'langchain_invoke' && step.run_name)
+        // the model inside a named root runnable, as in a LangGraph graph or Deep Agents agent
+        await RunnableLambda.from((input: string, inner) => model.invoke(input, inner))
+          .withConfig({ runName: step.run_name as string })
+          .invoke(step.input as string, config);
+      else if (step.op === 'langchain_invoke') await model.invoke(step.input as string, config);
       else
         for await (const _ of await model.stream(step.input as string, config))
           if (step.consume === 'first_chunk') break;
@@ -441,9 +455,14 @@ function normalise(events: Json[]): Json[] {
       if (k in props) props[k] = measured(props[k]);
     }
     if (Array.isArray(props.tool_breakdown)) {
-      props.tool_breakdown = (props.tool_breakdown as Json[]).map((entry) =>
-        'duration_ms' in entry ? { ...entry, duration_ms: measured(entry.duration_ms) } : entry,
-      );
+      props.tool_breakdown = (props.tool_breakdown as Json[]).map((entry) => {
+        if (!('duration_ms' in entry)) return entry;
+        return {
+          ...entry,
+          duration_ms: measured(entry.duration_ms),
+          max_duration_ms: measured(entry.max_duration_ms),
+        };
+      });
     }
     out.properties = props;
     const context = { ...(e.context as Json) };
