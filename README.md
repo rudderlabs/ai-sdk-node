@@ -67,6 +67,7 @@ This sends `ai_user_prompt_created`, `ai_response_received` (models, tokens, lat
 | Integration                                         | Import                             | Tracks                                                                |
 | --------------------------------------------------- | ---------------------------------- | --------------------------------------------------------------------- |
 | [OpenAI](#openai)                                   | `@rudderstack/ai/openai`           | Chat Completions, Responses, their helpers; streaming or not          |
+| [OpenAI Agents SDK](#openai-agents-sdk)             | `@rudderstack/ai/openai-agents`    | Agent runs, model turns, tools and handoffs; streaming or not         |
 | [Google Gen AI](docs/integrations.md#google-gen-ai) | `@rudderstack/ai/google-genai`     | Gemini API and Vertex generateContent, chats, tools, and streaming    |
 | [Anthropic](#anthropic)                             | `@rudderstack/ai/anthropic`        | Messages (also Bedrock and Vertex clients), helpers, beta tool runner |
 | [Vercel AI SDK](#vercel-ai-sdk)                     | `@rudderstack/ai/vercel-ai-sdk`    | Every model call and tool-loop step of a wrapped model                |
@@ -97,6 +98,26 @@ for await (const chunk of stream) send(chunk); // the interaction ends when the 
 ```
 
 For streamed Chat Completions the wrapper requests usage (`stream_options.include_usage`) from `api.openai.com` only; for an OpenAI-compatible endpoint that supports it pass `wrapOpenAI(client, { provider: 'openrouter', streamUsage: true })`, otherwise streamed calls have no token counts or cost.
+
+### OpenAI Agents SDK
+
+```ts
+import { Runner } from '@openai/agents';
+import { trackedRun } from '@rudderstack/ai/openai-agents';
+
+const result = await trackedRun(
+  new Runner(),
+  triageAgent,
+  question,
+  { session },
+  {
+    userId,
+    feature: 'support_agent',
+  },
+);
+```
+
+One run is one interaction (`trackedRunStreamed` for streamed runs): every model call with the agent that made it (`agent_name` in `usage_breakdown`), function and hosted tools, handoffs, agents used as tools, guardrail trips (`error_type: guardrail_trip`) and failures. A session's ID becomes `conversation_id`. Calls that `wrapOpenAI` also sees are counted once. See [docs/integrations.md](docs/integrations.md#openai-agents-sdk) for what needs Agents SDK tracing.
 
 ### Anthropic
 
@@ -437,7 +458,7 @@ No API was removed. Behaviour changes:
 - OpenAI background responses (`background: true`, not streamed) are not tracked: polling with `responses.retrieve` is not intercepted. `Stream.tee()` bypasses tracking; a call consumed only through `.asResponse()` is not recorded.
 - A cancelled stream from a provider that reports usage only at the end (OpenAI Chat Completions, the Vercel AI SDK) keeps 0 tokens.
 - Claude Agent SDK call counts come from streamed assistant messages; a resumed run without `usageBaseline` can undercount subagent output tokens.
-- MCP traffic, LiteLLM, the OpenAI Agents SDK and Mastra are not covered.
+- MCP traffic, LiteLLM and Mastra are not covered.
 - Node only: the Vercel AI SDK integration and `withAiContext`. Python only: Deep Agents, `aflush()`, the Django and Flask middleware.
 
 ## Contributing

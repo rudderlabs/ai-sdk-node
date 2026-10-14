@@ -1,13 +1,14 @@
 {
   "name": "@rudderstack/ai",
   "version": "0.3.0",
-  "description": "Automatic RudderStack AI events (spec v0.2) for OpenAI, Anthropic, Google Gen AI, Vercel AI SDK, LangChain.js and the Claude Agent SDK, plus OpenTelemetry AI tracing",
+  "description": "Automatic RudderStack AI events (spec v0.2) for OpenAI, OpenAI Agents, Anthropic, Google Gen AI, Vercel AI SDK, LangChain.js and the Claude Agent SDK, plus OpenTelemetry AI tracing",
   "keywords": [
     "rudderstack",
     "analytics",
     "ai",
     "llm",
     "openai",
+    "openai-agents",
     "anthropic",
     "gemini",
     "google-genai",
@@ -50,6 +51,16 @@
       "require": {
         "types": "./dist/openai.d.cts",
         "default": "./dist/openai.cjs"
+      }
+    },
+    "./openai-agents": {
+      "import": {
+        "types": "./dist/openai-agents.d.mts",
+        "default": "./dist/openai-agents.mjs"
+      },
+      "require": {
+        "types": "./dist/openai-agents.d.cts",
+        "default": "./dist/openai-agents.cjs"
       }
     },
     "./anthropic": {
@@ -174,6 +185,7 @@
     "@anthropic-ai/sdk": ">=0.100.0 <1.0.0",
     "@google/genai": ">=2.0.0 <3.0.0",
     "@langchain/core": ">=1.2.14 <2.0.0",
+    "@openai/agents": ">=0.20.0 <0.21.0",
     "@opentelemetry/api": "^1.9.0",
     "@opentelemetry/sdk-trace-base": "^2.0.0",
     "@opentelemetry/sdk-trace-node": "^2.0.0",
@@ -194,6 +206,9 @@
       "optional": true
     },
     "@langchain/core": {
+      "optional": true
+    },
+    "@openai/agents": {
       "optional": true
     },
     "@opentelemetry/api": {
@@ -228,6 +243,7 @@
     "@langchain/core": "1.2.17",
     "@langchain/langgraph": "1.4.21",
     "@langchain/openai": "1.6.2",
+    "@openai/agents": "0.20.0",
     "@opentelemetry/api": "1.9.1",
     "@opentelemetry/resources": "2.12.0",
     "@opentelemetry/sdk-trace-base": "2.12.0",

@@ -1,6 +1,6 @@
 name: Live examples
 
-# Runs the nine command-line examples against the real OpenAI, Anthropic, Gemini and RudderStack
+# Runs the ten command-line examples against the real OpenAI, Anthropic, Gemini and RudderStack
 # APIs. chat-app and tracing-express-chat are long-running servers and are not included.
 # Manual only; each example is skipped when its secrets are not configured.
 # vercel-ai-sdk and langchain default to Anthropic when ANTHROPIC_API_KEY is set;
@@ -24,6 +24,8 @@ jobs:
       matrix:
         include:
           - example: openai
+            provider_key: OPENAI_API_KEY
+          - example: openai-agents
             provider_key: OPENAI_API_KEY
           - example: anthropic
             provider_key: ANTHROPIC_API_KEY

@@ -6,6 +6,16 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import Anthropic from '@anthropic-ai/sdk';
 import { GoogleGenAI } from '@google/genai';
 import {
+  Agent,
+  MemorySession,
+  OpenAIProvider,
+  Runner,
+  setTraceProcessors,
+  setTracingDisabled,
+  tool as agentTool,
+  webSearchTool,
+} from '@openai/agents';
+import {
   startMockLlmServer,
   type MockLlmServer,
   type ScriptedReply,
@@ -39,6 +49,7 @@ import { wrapAnthropic } from '../src/anthropic/index.ts';
 import { trackedQuery } from '../src/claude-agent-sdk/index.ts';
 import { RudderStackCallbackHandler } from '../src/langchain/index.ts';
 import { wrapGoogleGenAI } from '../src/google-genai/index.ts';
+import { trackedRun, trackedRunStreamed } from '../src/openai-agents/index.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
 import { setup } from './helpers.ts';
 
@@ -144,6 +155,10 @@ const updated = new Map<string, Json[]>();
 let llm: MockLlmServer;
 beforeAll(async () => {
   llm = await startMockLlmServer();
+  // Agents SDK tracing on (off by default under NODE_ENV=test) but never exported: the run
+  // helpers add RudderStack's processor.
+  setTracingDisabled(false);
+  setTraceProcessors([]);
 });
 afterAll(async () => {
   await llm.close();
@@ -176,6 +191,78 @@ async function swallow(fn: () => Promise<unknown>): Promise<void> {
     return; // the scenario expects this error
   }
   throw new Error('expected the step to raise, but it completed');
+}
+
+/** openai_agents_run: real Agents SDK agents and OpenAI model classes against the mock's replies. */
+async function openaiAgentsRun(step: Json): Promise<void> {
+  const specs = step.agents as Json[];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- agents of any context/output.
+  const agents = new Map<string, Agent<any, any>>();
+  const named = (names: unknown) =>
+    ((names as string[] | undefined) ?? []).map((n) => agents.get(n)!);
+  // Referenced agents come later in the list, so build from the end.
+  for (const spec of [...specs].reverse()) {
+    const functionTools = ((spec.tools as string[] | undefined) ?? []).map((name) =>
+      agentTool({
+        name,
+        description: 'Conformance fixture tool',
+        parameters: z.object({}),
+        execute: () => {
+          if (name.startsWith('fail_')) throw new Error('tool failed');
+          return JSON.stringify({ tool: name, ok: true });
+        },
+      }),
+    );
+    const hostedTools = ((spec.hosted_tools as string[] | undefined) ?? []).map(() =>
+      webSearchTool(),
+    );
+    const agentTools = named(spec.agent_tools).map((agent) =>
+      agent.asTool({ toolName: agent.name, toolDescription: `Ask ${agent.name}` }),
+    );
+    agents.set(
+      String(spec.name),
+      new Agent({
+        name: String(spec.name),
+        instructions: 'Conformance fixture agent.',
+        model: String(spec.model),
+        tools: [...functionTools, ...hostedTools, ...agentTools],
+        handoffs: named(spec.handoffs),
+        inputGuardrails:
+          spec.input_guardrail === 'trip'
+            ? [
+                {
+                  name: 'fixture_guardrail',
+                  runInParallel: false,
+                  execute: async () => ({ outputInfo: null, tripwireTriggered: true }),
+                },
+              ]
+            : [],
+      }),
+    );
+  }
+  const client = new OpenAI({ apiKey: 'sk-test', baseURL: llm.openaiBaseUrl, maxRetries: 0 });
+  const runner = new Runner({
+    modelProvider: new OpenAIProvider({ openAIClient: client, useResponses: step.api !== 'chat' }),
+    tracingDisabled: false,
+  });
+  const start = agents.get(String(specs[0]!.name))!;
+  const options = step.session_id
+    ? { session: new MemorySession({ sessionId: String(step.session_id) }) }
+    : {};
+  const tracking = camelKeys(step.tracking as Json | undefined);
+  const run = async () => {
+    if (!step.stream) {
+      await trackedRun(runner, start, String(step.input), options, tracking);
+      return;
+    }
+    const result = await trackedRunStreamed(runner, start, String(step.input), options, tracking);
+    for await (const _ of result);
+    await result.completed;
+  };
+  if (step.expect_error) await swallow(run);
+  else await run();
+  // A streamed run ends its interaction when `completed` settles.
+  await new Promise((resolve) => setImmediate(resolve));
 }
 
 async function call(step: Json, run: RunState): Promise<void> {
@@ -409,6 +496,9 @@ async function runStep(step: Json, state: RunState): Promise<void> {
           if (step.consume === 'first_chunk') break;
       return;
     }
+    case 'openai_agents_run':
+      await openaiAgentsRun(step);
+      return;
     case 'claude_messages': {
       const frames = step.frames as Array<Record<string, unknown>>;
       claude.frames = frames;

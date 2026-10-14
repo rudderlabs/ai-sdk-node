@@ -127,6 +127,7 @@ What each integration can observe:
 | Vercel AI SDK middleware             | tool results in the next step's prompt (`error-text` / `error-json`), provider-executed results (`isError`) | not observed                            |
 | LangChain.js / LangGraph.js          | `handleToolError`, or a returned `ToolMessage` with `status: "error"`                                       | tool start to end                       |
 | Claude Agent SDK (`trackedQuery`)    | `tool_result` blocks (`is_error`)                                                                           | `tool_use` message to its `tool_result` |
+| OpenAI Agents SDK (`trackedRun`)     | local function tools: the SDK's default failure output                                                      | local function tools: tool start to end |
 | Tracing `productEvents`              | tool span status (`ERROR`)                                                                                  | tool span start to end                  |
 
 Report your own tools with `interaction.recordToolCall(1, [{ id, name, error, durationMs }])`, or settle a call an integration already counted with `interaction.recordToolResult(id, { error, durationMs })`.
@@ -209,6 +210,7 @@ What each integration gives a rule (`tool_status` and `tool_duration_ms` follow 
 | Vercel AI SDK middleware             | the `tool-call` input                                           | the next step's `tool-result` output value; provider-executed `result` | the next step                   |
 | LangChain.js / LangGraph.js          | the tool input                                                  | the tool's output (a `ToolMessage`'s `content`)                        | tool end or error               |
 | Claude Agent SDK (`trackedQuery`)    | `tool_use.input`                                                | the `tool_result` block's `content`                                    | the `tool_result` message       |
+| OpenAI Agents SDK (`trackedRun`)     | the function tool's arguments                                   | the local function tool's output                                       | tool end                        |
 | Tracing `productEvents` (tool spans) | `gen_ai.tool.call.arguments`, `input.value`, `ai.toolCall.args` | `gen_ai.tool.call.result`, `output.value`, `ai.toolCall.result`        | the tool span ends              |
 | Manual                               | `recordToolCall(1, [{ id, name, args }])`                       | `recordToolResult(id, { error, result })`                              | the result, else the end        |
 
