@@ -671,7 +671,12 @@ describe('RudderStackCallbackHandler', () => {
       handler.handleLLMEnd(
         {
           generations: [
-            [{ text: 'ok', message: new AIMessage({ content: 'ok', ...usage(4, 1, 8) } as never) } as never],
+            [
+              {
+                text: 'ok',
+                message: new AIMessage({ content: 'ok', ...usage(4, 1, 8) } as never),
+              } as never,
+            ],
           ],
         },
         'invoke',
