@@ -1,5 +1,10 @@
-// A local stand-in for the OpenAI (chat, responses, embeddings) and Anthropic HTTP APIs, so the real provider SDKs
-// (and frameworks built on them) run end to end without keys or network access.
+// A local stand-in for the OpenAI (chat, responses, embeddings), Anthropic, Google Gen AI and Bedrock Runtime
+// Converse HTTP APIs, so the real provider SDKs (and frameworks built on them) run end to end without keys or
+// network access. Gemini requests replay spec/fixtures/cassettes/google-genai.json in order (a model containing
+// `rate-limit` gets a 429).
+//
+// Bedrock (`POST /model/<id>/converse` and `/converse-stream`) replays the synthetic cassette
+// spec/fixtures/cassettes/bedrock-converse.json: each route serves its cassette interactions in order.
 //
 // Deterministic behaviour:
 //  * If a tool whose name matches /lookup_?order/i is offered, the conversation has no
@@ -12,10 +17,17 @@
 //  * Otherwise it replies with text (quoting the tool result when there is one).
 // The requested model name selects failure modes: `rate-limit` (429), `server-error`
 // (500), `insufficient-quota` (429, OpenAI quota exhausted, not retried by LangChain), `bad-request` (400), `overloaded` (529), `hang` (stream starts, never finishes) and `cache`
-// (reports cache-read tokens).
+// (reports cache-read tokens). For Bedrock only `rate-limit` applies (429 ThrottlingException).
+// The edge modes shared with the Python mock (spec/fixtures/CASSETTE-FORMAT.md): models
+// `mock-unauthorized` (401), `mock-forbidden` (403) and `mock-stream-error` (Anthropic
+// mid-stream error), `retry-after: 1` on every 429/529, a thinking block when the request
+// enables thinking, and OpenAI reasoning tokens.
 
+import { readFileSync } from 'node:fs';
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http';
+import { createServer as createHttp2Server, type Http2Session } from 'node:http2';
 import type { AddressInfo } from 'node:net';
+import { crc32 } from 'node:zlib';
 
 export interface RecordedRequest {
   method: string;
@@ -31,15 +43,22 @@ export interface MockLlmServer {
   readonly openaiBaseUrl: string;
   /** For Anthropic clients (`baseURL` / `ANTHROPIC_BASE_URL`). */
   readonly anthropicBaseUrl: string;
+  /** For Google Gen AI clients (`httpOptions.baseUrl` / `GEMINI_BASE_URL`). */
+  readonly googleBaseUrl: string;
+  /** For Bedrock Runtime clients (`AWS_ENDPOINT_URL_BEDROCK_RUNTIME`): an HTTP/2 cleartext endpoint. */
+  readonly bedrockUrl: string;
   readonly requests: RecordedRequest[];
   /** Queues exact replies for a route; each request takes the next one before the default behaviour applies. */
   script(route: ScriptRoute, ...replies: ScriptedReply[]): void;
+  /** Number of queued replies not served yet. */
+  pending(): number;
   /** Drops queued replies and recorded requests. */
   reset(): void;
   close(): Promise<void>;
 }
 
-export type ScriptRoute = 'openai.chat' | 'openai.responses' | 'anthropic.messages';
+export type ScriptRoute =
+  'openai.chat' | 'openai.responses' | 'anthropic.messages' | 'google.generate' | 'google.stream';
 
 /**
  * An exact reply: a JSON body, a server-sent event stream, or `hang` (accept the
@@ -164,13 +183,20 @@ function failure(
 class Sse {
   readonly res: ServerResponse;
   readonly delayMs: number;
-  constructor(res: ServerResponse, delayMs: number) {
+  constructor(
+    res: ServerResponse,
+    delayMs: number,
+    status = 200,
+    headers: Record<string, string> = {},
+  ) {
     this.res = res;
     this.delayMs = delayMs;
-    res.writeHead(200, {
+    res.writeHead(status, {
       'content-type': 'text/event-stream',
       'cache-control': 'no-cache',
       connection: 'keep-alive',
+      ...throttled(status),
+      ...headers,
     });
   }
   async send(data: unknown, event?: string): Promise<void> {
@@ -185,9 +211,54 @@ class Sse {
   }
 }
 
-function sendJson(res: ServerResponse, status: number, body: unknown): void {
-  res.writeHead(status, { 'content-type': 'application/json' });
+function sendJson(
+  res: ServerResponse,
+  status: number,
+  body: unknown,
+  headers: Record<string, string> = {},
+): void {
+  res.writeHead(status, { 'content-type': 'application/json', ...throttled(status), ...headers });
   res.end(JSON.stringify(body));
+}
+
+const throttled = (status: number): Record<string, string> =>
+  status === 429 || status === 529 ? { 'retry-after': '1' } : {};
+
+// Fixed auth failures for `mock-unauthorized` / `mock-forbidden`, shaped per provider.
+function authFailure(model: unknown, anthropic: boolean): [number, Json] | undefined {
+  if (model === 'mock-unauthorized')
+    return anthropic
+      ? [
+          401,
+          {
+            type: 'error',
+            error: { type: 'authentication_error', message: 'invalid x-api-key (mock)' },
+          },
+        ]
+      : [
+          401,
+          {
+            error: {
+              message: 'Incorrect API key provided (mock)',
+              type: 'invalid_request_error',
+              code: 'invalid_api_key',
+            },
+          },
+        ];
+  if (model === 'mock-forbidden')
+    return anthropic
+      ? [403, { type: 'error', error: { type: 'permission_error', message: 'Forbidden (mock)' } }]
+      : [
+          403,
+          {
+            error: {
+              message: 'Forbidden (mock)',
+              type: 'invalid_request_error',
+              code: 'permission_denied',
+            },
+          },
+        ];
+  return undefined;
 }
 
 // ---------------------------------------------------------------- OpenAI chat completions
@@ -222,6 +293,7 @@ async function openaiChat(body: Json, res: ServerResponse, delayMs: number): Pro
     prompt_tokens: promptTokens,
     completion_tokens: completionTokens,
     total_tokens: promptTokens + completionTokens,
+    completion_tokens_details: { reasoning_tokens: 4 },
     prompt_tokens_details: {
       cached_tokens: model.includes('cache') ? Math.floor(promptTokens / 2) : 0,
     },
@@ -349,7 +421,7 @@ async function openaiResponses(body: Json, res: ServerResponse, delayMs: number)
       cached_tokens: model.includes('cache') ? Math.floor(inputTokens / 2) : 0,
     },
     output_tokens: outputTokens,
-    output_tokens_details: { reasoning_tokens: 0 },
+    output_tokens_details: { reasoning_tokens: 4 },
     total_tokens: inputTokens + outputTokens,
   };
   const itemId = nextId(p.kind === 'tool' ? 'fc_' : 'msg_');
@@ -514,7 +586,14 @@ async function anthropicMessages(body: Json, res: ServerResponse, delayMs: numbe
     p.kind === 'tool'
       ? { type: 'tool_use', id: nextId('toolu_'), name: p.toolName, input: p.toolArgs }
       : undefined;
-  const content = toolBlock ? [toolBlock] : [{ type: 'text', text: p.text }];
+  const thinking =
+    (body.thinking as Json | undefined)?.type === 'enabled'
+      ? { type: 'thinking', thinking: 'I should answer concisely.', signature: 'mock-signature' }
+      : undefined;
+  const content = [
+    ...(thinking ? [thinking] : []),
+    ...(toolBlock ? [toolBlock] : [{ type: 'text', text: p.text }]),
+  ];
   const stopReason = toolBlock ? 'tool_use' : 'end_turn';
   const message = {
     id,
@@ -533,28 +612,59 @@ async function anthropicMessages(body: Json, res: ServerResponse, delayMs: numbe
     type: 'message_start',
     message: { ...message, content: [], stop_reason: null, usage: { ...usage, output_tokens: 1 } },
   });
+  await send({ type: 'ping' });
   if (model.includes('hang')) return;
+  if (model === 'mock-stream-error') {
+    await send({
+      type: 'error',
+      error: { type: 'overloaded_error', message: 'Overloaded (mock)' },
+    });
+    return sse.end();
+  }
+  let contentIndex = 0;
+  if (thinking) {
+    await send({
+      type: 'content_block_start',
+      index: contentIndex,
+      content_block: { type: 'thinking', thinking: '', signature: '' },
+    });
+    await send({
+      type: 'content_block_delta',
+      index: contentIndex,
+      delta: { type: 'thinking_delta', thinking: thinking.thinking },
+    });
+    await send({
+      type: 'content_block_delta',
+      index: contentIndex,
+      delta: { type: 'signature_delta', signature: thinking.signature },
+    });
+    await send({ type: 'content_block_stop', index: contentIndex++ });
+  }
   if (toolBlock) {
     await send({
       type: 'content_block_start',
-      index: 0,
+      index: contentIndex,
       content_block: { ...toolBlock, input: {} },
     });
     await send({
       type: 'content_block_delta',
-      index: 0,
+      index: contentIndex,
       delta: { type: 'input_json_delta', partial_json: JSON.stringify(toolBlock.input) },
     });
   } else {
     await send({
       type: 'content_block_start',
-      index: 0,
+      index: contentIndex,
       content_block: { type: 'text', text: '' },
     });
     for (const w of words(p.text))
-      await send({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: w } });
+      await send({
+        type: 'content_block_delta',
+        index: contentIndex,
+        delta: { type: 'text_delta', text: w },
+      });
   }
-  await send({ type: 'content_block_stop', index: 0 });
+  await send({ type: 'content_block_stop', index: contentIndex });
   await send({
     type: 'message_delta',
     delta: { stop_reason: stopReason, stop_sequence: null },
@@ -568,6 +678,131 @@ async function anthropicMessages(body: Json, res: ServerResponse, delayMs: numbe
   });
   await send({ type: 'message_stop' });
   sse.end();
+}
+
+// ---------------------------------------------------------------- Google Gen AI
+
+interface GoogleCassetteInteraction {
+  request: { method: string; path: string };
+  response: { status: number; body?: unknown; events?: Array<{ payload: unknown }> };
+}
+// Gemini replies replay this cassette, shared byte for byte with rudderstack-ai (Python).
+const GOOGLE_CASSETTE = JSON.parse(
+  readFileSync(new URL('../../spec/fixtures/cassettes/google-genai.json', import.meta.url), 'utf8'),
+) as { interactions: GoogleCassetteInteraction[] };
+
+/** The next cassette interaction for the route, in order; a 404 once they are used up. */
+async function googleGenerateContent(
+  path: string,
+  stream: boolean,
+  turns: Map<ScriptRoute, number>,
+  res: ServerResponse,
+  delayMs: number,
+): Promise<void> {
+  const model = path.split('/').at(-1)?.split(':')[0] ?? '';
+  if (model.includes('rate-limit'))
+    return sendJson(res, 429, {
+      error: { code: 429, message: 'slow down', status: 'RESOURCE_EXHAUSTED' },
+    });
+  const route: ScriptRoute = stream ? 'google.stream' : 'google.generate';
+  const n = turns.get(route) ?? 0;
+  turns.set(route, n + 1);
+  const interaction = GOOGLE_CASSETTE.interactions.filter(
+    (i) => (i.request.path.split('?')[0] ?? '').endsWith(':streamGenerateContent') === stream,
+  )[n];
+  if (!interaction)
+    return sendJson(res, 404, {
+      error: { code: 404, message: 'mock: no Google cassette interaction left' },
+    });
+  const { status, body, events } = interaction.response;
+  if (!events) return sendJson(res, status, body);
+  const sse = new Sse(res, delayMs);
+  for (const event of events) await sse.send(event.payload);
+  sse.end();
+}
+
+// ---------------------------------------------------------------- Bedrock Runtime Converse
+
+interface CassetteInteraction {
+  request: { method: string; path: string };
+  response: {
+    status: number;
+    headers: Record<string, string>;
+    body?: unknown;
+    events?: Array<{ event: string; payload: unknown }>;
+  };
+}
+
+type BedrockRoute = 'converse' | 'converse-stream';
+
+const BEDROCK_PATH = /^\/model\/([^/]+)\/(converse|converse-stream)$/;
+
+function bedrockCassette(): Record<BedrockRoute, CassetteInteraction[]> {
+  const cassette = JSON.parse(
+    readFileSync(
+      new URL('../../spec/fixtures/cassettes/bedrock-converse.json', import.meta.url),
+      'utf8',
+    ),
+  ) as { interactions: CassetteInteraction[] };
+  const byRoute: Record<BedrockRoute, CassetteInteraction[]> = {
+    converse: [],
+    'converse-stream': [],
+  };
+  for (const i of cassette.interactions)
+    byRoute[i.request.path.endsWith('/converse-stream') ? 'converse-stream' : 'converse'].push(i);
+  return byRoute;
+}
+
+/** One AWS event-stream message: prelude, prelude CRC, string headers, JSON payload, message CRC. */
+function eventStreamFrame(event: string, payload: unknown): Buffer {
+  const headers = Buffer.concat(
+    [
+      [':event-type', event],
+      [':content-type', 'application/json'],
+      [':message-type', 'event'],
+    ].map(([name, value]) => {
+      const n = Buffer.from(name!, 'utf8');
+      const v = Buffer.from(value!, 'utf8');
+      const h = Buffer.alloc(1 + n.length + 1 + 2 + v.length);
+      h.writeUInt8(n.length, 0);
+      n.copy(h, 1);
+      h.writeUInt8(7, 1 + n.length); // string
+      h.writeUInt16BE(v.length, 2 + n.length);
+      v.copy(h, 4 + n.length);
+      return h;
+    }),
+  );
+  const body = Buffer.from(JSON.stringify(payload), 'utf8');
+  const total = 12 + headers.length + body.length + 4;
+  const prelude = Buffer.alloc(12);
+  prelude.writeUInt32BE(total, 0);
+  prelude.writeUInt32BE(headers.length, 4);
+  prelude.writeUInt32BE(crc32(prelude.subarray(0, 8)), 8);
+  const message = Buffer.concat([prelude, headers, body]);
+  const crc = Buffer.alloc(4);
+  crc.writeUInt32BE(crc32(message), 0);
+  return Buffer.concat([message, crc]);
+}
+
+function bedrockReply(
+  modelId: string,
+  interaction: CassetteInteraction | undefined,
+  res: ServerResponse,
+): void {
+  if (modelId.includes('rate-limit')) {
+    res.writeHead(429, {
+      'content-type': 'application/json',
+      'x-amzn-ErrorType': 'ThrottlingException',
+    });
+    res.end(JSON.stringify({ message: 'Too many requests, please wait before trying again.' }));
+    return;
+  }
+  if (!interaction)
+    return sendJson(res, 404, { message: 'mock: no Bedrock cassette interaction left' });
+  const { status, headers, body, events } = interaction.response;
+  res.writeHead(status, headers);
+  if (events) res.end(Buffer.concat(events.map((e) => eventStreamFrame(e.event, e.payload))));
+  else res.end(JSON.stringify(body));
 }
 
 // ---------------------------------------------------------------- server
@@ -590,30 +825,48 @@ export async function startMockLlmServer(
   const requests: RecordedRequest[] = [];
   const delayMs = options.chunkDelayMs ?? 0;
   const scripts = new Map<ScriptRoute, ScriptedReply[]>();
+  const cassetteTurns = new Map<ScriptRoute, number>();
+  const cassette = bedrockCassette();
+  // Replayed in order per route; once used up, a route answers 404.
+  const bedrockCursor: Record<BedrockRoute, number> = { converse: 0, 'converse-stream': 0 };
   const routeOf = (path: string): ScriptRoute | undefined => {
     if (path.endsWith('/chat/completions')) return 'openai.chat';
     if (path.endsWith('/responses')) return 'openai.responses';
     if (path.endsWith('/messages')) return 'anthropic.messages';
+    if (path.endsWith(':generateContent')) return 'google.generate';
+    if (path.endsWith(':streamGenerateContent')) return 'google.stream';
     return undefined;
   };
-  const server = createServer((req, res) => {
+  const handle = (req: IncomingMessage, res: ServerResponse): void => {
     void (async () => {
       const path = (req.url ?? '/').split('?')[0] ?? '/';
       const body = await readBody(req);
       requests.push({ method: req.method ?? 'GET', path, headers: req.headers, body });
+      const auth = authFailure(body?.model, /\/messages(\/count_tokens)?$/.test(path));
+      if (auth) return sendJson(res, ...auth);
       const route = req.method === 'POST' ? routeOf(path) : undefined;
       const scripted = route ? scripts.get(route)?.shift() : undefined;
       if (scripted) {
         if ('hang' in scripted) return; // never answer
-        for (const [name, value] of Object.entries(scripted.headers ?? {}))
-          res.setHeader(name, value);
-        if ('json' in scripted) return sendJson(res, scripted.status ?? 200, scripted.json);
-        const sse = new Sse(res, delayMs);
+        if ('json' in scripted)
+          return sendJson(res, scripted.status ?? 200, scripted.json, scripted.headers);
+        const sse = new Sse(res, delayMs, scripted.status, scripted.headers);
         for (const e of scripted.sse) await sse.send(e.data, e.event);
         if (scripted.hang_after) return; // keep the stream open: the client aborts mid-stream
         return sse.end();
       }
       try {
+        const bedrock = req.method === 'POST' ? BEDROCK_PATH.exec(path) : null;
+        if (bedrock) {
+          // A literal key, never the request's own text, indexes the cursor.
+          const route: BedrockRoute = bedrock[2] === 'converse' ? 'converse' : 'converse-stream';
+          const modelId = decodeURIComponent(bedrock[1]!);
+          // A throttled request does not use up a cassette interaction.
+          const next = modelId.includes('rate-limit')
+            ? undefined
+            : cassette[route][bedrockCursor[route]++];
+          return bedrockReply(modelId, next, res);
+        }
         if (req.method === 'POST' && path.endsWith('/chat/completions'))
           return await openaiChat(body ?? {}, res, delayMs);
         if (req.method === 'POST' && path.endsWith('/embeddings'))
@@ -624,6 +877,10 @@ export async function startMockLlmServer(
           return sendJson(res, 200, { input_tokens: tokens(body?.messages) });
         if (req.method === 'POST' && path.endsWith('/messages'))
           return await anthropicMessages(body ?? {}, res, delayMs);
+        if (req.method === 'POST' && path.endsWith(':generateContent'))
+          return await googleGenerateContent(path, false, cassetteTurns, res, delayMs);
+        if (req.method === 'POST' && path.endsWith(':streamGenerateContent'))
+          return await googleGenerateContent(path, true, cassetteTurns, res, delayMs);
         if (req.method === 'GET' && path.endsWith('/models'))
           return sendJson(res, 200, { object: 'list', data: [], has_more: false });
         if (req.method === 'HEAD' || (req.method === 'GET' && path === '/'))
@@ -639,7 +896,18 @@ export async function startMockLlmServer(
         else res.end();
       }
     })();
+  };
+  const server = createServer(handle);
+  // The Bedrock Runtime client only speaks HTTP/2 (cleartext h2 to an http:// endpoint): same routes.
+  const h2 = createHttp2Server((req, res) =>
+    handle(req as unknown as IncomingMessage, res as unknown as ServerResponse),
+  );
+  const sessions = new Set<Http2Session>();
+  h2.on('session', (session) => {
+    sessions.add(session);
+    session.on('close', () => sessions.delete(session));
   });
+  await new Promise<void>((resolve) => h2.listen(0, '127.0.0.1', resolve));
   await new Promise<void>((resolve) => server.listen(options.port ?? 0, '127.0.0.1', resolve));
   const { port } = server.address() as AddressInfo;
   const url = `http://127.0.0.1:${port}`;
@@ -647,18 +915,30 @@ export async function startMockLlmServer(
     url,
     openaiBaseUrl: `${url}/v1`,
     anthropicBaseUrl: url,
+    googleBaseUrl: url,
+    bedrockUrl: `http://127.0.0.1:${(h2.address() as AddressInfo).port}`,
     requests,
     script(route, ...replies) {
       scripts.set(route, [...(scripts.get(route) ?? []), ...replies]);
     },
+    pending: () => [...scripts.values()].reduce((n, queue) => n + queue.length, 0),
     reset() {
       scripts.clear();
+      cassetteTurns.clear();
+      bedrockCursor.converse = 0;
+      bedrockCursor['converse-stream'] = 0;
       requests.length = 0;
     },
     close: () =>
       new Promise<void>((resolve) => {
         server.closeAllConnections();
-        server.close(() => resolve());
+        for (const session of sessions) session.destroy();
+        let open = 2;
+        const closed = () => {
+          if (--open === 0) resolve();
+        };
+        server.close(closed);
+        h2.close(closed);
       }),
   };
 }

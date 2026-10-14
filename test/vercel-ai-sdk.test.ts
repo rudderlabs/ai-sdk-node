@@ -175,9 +175,11 @@ describe('with mock language models', () => {
     expect(analytics.response()).toMatchObject({
       primary_provider: 'openai',
       primary_model: 'openai/gpt-4o',
-      requested_model: 'openai/auto',
       total_cost_usd: 0.0075,
     });
+    expect(
+      (analytics.response().usage_breakdown as Array<Record<string, unknown>>)[0]!.requested_model,
+    ).toBe('openai/auto');
   });
 
   it('falls back to registered pricing when Vercel AI Gateway cost is blank', async () => {
@@ -200,6 +202,47 @@ describe('with mock language models', () => {
       generateText({ model: tracked(mock), prompt: 'hi' }),
     );
     expect(analytics.response().total_cost_usd).toBe(0.00012);
+  });
+
+  it('reports the Vercel AI Gateway routing.finalProvider and a streamed gateway cost', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const mock = new MockLanguageModelV4({
+      provider: 'gateway',
+      modelId: 'anthropic/claude-sonnet-4-5',
+      doStream: async () => ({
+        stream: convertArrayToReadableStream([
+          { type: 'stream-start', warnings: [] },
+          { type: 'response-metadata', id: 'gw-stream', modelId: 'anthropic/claude-sonnet-4-5' },
+          { type: 'text-start', id: 't1' },
+          { type: 'text-delta', id: 't1', delta: 'Hello' },
+          { type: 'text-end', id: 't1' },
+          {
+            type: 'finish',
+            finishReason: stop,
+            usage: usage(25, 2),
+            providerMetadata: {
+              gateway: {
+                cost: '0.000105',
+                routing: {
+                  originalModelId: 'anthropic/claude-sonnet-4-5',
+                  finalProvider: 'bedrock',
+                },
+              },
+            },
+          },
+        ]),
+      }),
+    });
+    await aiInteraction({ userId: 'u' }, async () => {
+      const result = streamText({ model: tracked(mock), prompt: 'hi' });
+      await result.consumeStream();
+    });
+    expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+      provider: 'aws.bedrock',
+      model: 'anthropic/claude-sonnet-4-5',
+      cost_usd: 0.000105,
+    });
+    expect(analytics.one('ai_llm_response_received').properties.requested_model).toBeUndefined();
   });
 
   it('closes in onFinish when the interaction is managed by hand', async () => {
@@ -554,14 +597,63 @@ describe('provider names', () => {
 /* eslint-disable @typescript-eslint/no-deprecated -- tests the deprecated export */
 describe('normaliseUsage', () => {
   it('accepts the v7 nested shape; all-undefined usage is unknown', () => {
+    // A reported reasoning count, 0 included, is kept; it is part of outputTokens.
     expect(normaliseUsage(usage(100, 10, 40))).toEqual({
       inputTokens: 100,
       outputTokens: 10,
+      reasoningTokens: 0,
       cachedInputTokens: 40,
       cacheWriteTokens: 0,
     });
-    // The flat pre-v7 shape is outside the supported range (ai >= 7).
-    expect(normaliseUsage({ inputTokens: 100, outputTokens: 10 })).toBeUndefined();
+    // AI SDK v5 provider usage (flat); reasoning already inside outputTokens
+    expect(
+      normaliseUsage({
+        inputTokens: 100,
+        outputTokens: 10,
+        totalTokens: 110,
+        reasoningTokens: 4,
+        cachedInputTokens: 40,
+      }),
+    ).toEqual({
+      inputTokens: 100,
+      outputTokens: 10,
+      reasoningTokens: 4,
+      cachedInputTokens: 40,
+      cacheWriteTokens: 0,
+    });
+    // generateText's result usage (v6 and v7): inputTokenDetails / outputTokenDetails
+    expect(
+      normaliseUsage({
+        inputTokens: 100,
+        inputTokenDetails: { noCacheTokens: 50, cacheReadTokens: 40, cacheWriteTokens: 10 },
+        outputTokens: 10,
+        outputTokenDetails: { textTokens: 6, reasoningTokens: 4 },
+        totalTokens: 110,
+      }),
+    ).toEqual({
+      inputTokens: 100,
+      outputTokens: 10,
+      reasoningTokens: 4,
+      cachedInputTokens: 40,
+      cacheWriteTokens: 10,
+    });
+    expect(
+      normaliseUsage({
+        inputTokens: undefined,
+        inputTokenDetails: { noCacheTokens: 50, cacheReadTokens: 40, cacheWriteTokens: 10 },
+        outputTokens: undefined,
+        outputTokenDetails: { textTokens: 6, reasoningTokens: 4 },
+      }),
+    ).toEqual({
+      inputTokens: 100,
+      outputTokens: 10,
+      reasoningTokens: 4,
+      cachedInputTokens: 40,
+      cacheWriteTokens: 10,
+    });
+    expect(
+      normaliseUsage({ inputTokens: undefined, outputTokens: undefined, totalTokens: undefined }),
+    ).toBeUndefined();
     expect(
       normaliseUsage({
         inputTokens: { noCache: 200, cacheRead: 300, cacheWrite: 500 },

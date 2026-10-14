@@ -3,7 +3,6 @@ import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { debug } from '../core/debug.js';
 import { errorTypeForError } from '../core/errors.js';
 import { openInteraction } from '../core/interaction.js';
-import { normalizeProvider } from '../core/provider-normalization.js';
 import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, Integration } from '../core/types.js';
 import { asCount, asString } from './attributes.js';
@@ -83,7 +82,7 @@ export function spanCall(span: ReadableSpan, preset: IntegrationPreset): SpanCal
   const str = (key: string) => asString(a[key]);
   const num = (key: string) => asCount(a[key]);
   const call: SpanCall = {
-    provider: normalizeProvider(genAi.provider_name ?? str('llm.provider') ?? str('llm.system')),
+    provider: (genAi.provider_name ?? str('llm.provider') ?? str('llm.system'))?.toLowerCase(),
     model:
       genAi.response_model ??
       str('llm.response.model_name') ??

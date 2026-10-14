@@ -1,0 +1,542 @@
+import {
+  Agent,
+  InputGuardrailTripwireTriggered,
+  OpenAIProvider,
+  RunContext,
+  Runner,
+  RunState,
+  Usage,
+  setTraceProcessors,
+  setTracingDisabled,
+  tool,
+  toolSearchTool,
+  type Model,
+  type ModelProvider,
+  type ModelResponse,
+  type StreamEvent,
+} from '@openai/agents';
+import {
+  ScriptedModel,
+  assistantMessage,
+  functionCall,
+  modelError,
+  modelStream,
+} from '@openai/agents/testing';
+import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
+import OpenAI from 'openai';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { z } from 'zod';
+import { aiInteraction } from '../src/index.ts';
+import { trackedRun, trackedRunStreamed } from '../src/openai-agents/index.ts';
+import { wrapOpenAI } from '../src/openai/index.ts';
+import { setup } from './helpers.ts';
+
+const response = (
+  id: string,
+  output: ModelResponse['output'],
+  usage = new Usage({
+    requests: 1,
+    inputTokens: 10,
+    outputTokens: 4,
+    inputTokensDetails: [{ cached_tokens: 3 }],
+  }),
+): ModelResponse => ({
+  responseId: id,
+  usage,
+  output,
+  providerData: {
+    id,
+    model: 'gpt-test-2026-01-01',
+    choices: [{ finish_reason: 'stop', message: { content: 'done' } }],
+  },
+});
+
+const responseWithoutProviderData = (
+  id: string,
+  output: ModelResponse['output'],
+): ModelResponse => {
+  const value = response(id, output);
+  delete value.providerData;
+  return value;
+};
+
+class NamedModelProvider implements ModelProvider {
+  constructor(
+    readonly model: Model,
+    readonly requested: string,
+  ) {}
+  getModel(modelName?: string): Model {
+    expect(modelName).toBe(this.requested);
+    return this.model;
+  }
+}
+
+const runner = (model: Model) => new Runner({ model, tracingDisabled: false });
+const tracking = { userId: 'user-1', conversationId: 'conversation-1' };
+
+let llm: MockLlmServer;
+beforeAll(async () => {
+  llm = await startMockLlmServer();
+  // Tracing is off by default under NODE_ENV=test; keep it on but never exported.
+  setTracingDisabled(false);
+  setTraceProcessors([]);
+});
+afterAll(() => llm.close());
+
+describe('OpenAI Agents SDK', () => {
+  it('tracks a single agent run with usage and agent attribution', async () => {
+    const analytics = setup({ captureContent: true, toolBreakdown: true });
+    const agent = new Agent({ name: 'triage', instructions: 'Help' });
+    const result = await trackedRun(
+      runner(new ScriptedModel([response('resp-1', [assistantMessage('done')])])),
+      agent,
+      'hello',
+      {},
+      tracking,
+    );
+
+    expect(result.finalOutput).toBe('done');
+    expect(analytics.one('ai_user_prompt_created').properties.prompt_text).toBe('hello');
+    expect(analytics.response()).toMatchObject({
+      conversation_id: 'conversation-1',
+      response_status: 'success',
+      response_text: 'done',
+      llm_call_count: 1,
+      total_input_tokens: 10,
+      total_output_tokens: 4,
+      total_cached_input_tokens: 3,
+      usage_breakdown: [{ agent_name: 'triage', call_count: 1 }],
+    });
+    expect(analytics.integrations()).toEqual(['openai-agents', 'openai-agents']);
+  });
+
+  it('supports resumed RunState input, structured output, and all cached-token detail entries', async () => {
+    const analytics = setup({ captureContent: true });
+    const agent = new Agent({
+      name: 'resumed',
+      instructions: 'Help',
+      outputType: z.object({ answer: z.string() }),
+    });
+    const state = new RunState(new RunContext(), 'original prompt', agent, 10);
+    const usage = new Usage({
+      requests: 1,
+      inputTokens: 10,
+      outputTokens: 4,
+      inputTokensDetails: [{ cached_tokens: 2 }, { cached_tokens: 3 }],
+    });
+
+    const result = await trackedRun(
+      runner(
+        new ScriptedModel([response('resp-state', [assistantMessage('{"answer":"done"}')], usage)]),
+      ),
+      agent,
+      state,
+      {},
+      tracking,
+    );
+
+    expect(result.finalOutput).toEqual({ answer: 'done' });
+    expect(analytics.one('ai_user_prompt_created').properties).not.toHaveProperty('prompt_text');
+    expect(analytics.response()).toMatchObject({ total_cached_input_tokens: 5 });
+    expect(analytics.response()).not.toHaveProperty('response_text');
+  });
+
+  it('deduplicates a response already reported by another OpenAI integration', async () => {
+    const analytics = setup();
+    const agent = new Agent({ name: 'triage', instructions: 'Help' });
+
+    await aiInteraction(tracking, async (interaction) => {
+      interaction.recordCall({
+        integration: 'openai',
+        provider: 'openai',
+        responseId: 'resp-deduped',
+        model: 'gpt-test',
+        inputTokens: 10,
+        outputTokens: 4,
+      });
+      await trackedRun(
+        runner(new ScriptedModel([response('resp-deduped', [assistantMessage('done')])])),
+        agent,
+        'hello',
+      );
+    });
+
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 1,
+      total_input_tokens: 10,
+      total_output_tokens: 4,
+      usage_breakdown: [expect.objectContaining({ agent_name: 'triage', call_count: 1 })],
+    });
+  });
+
+  it.each([
+    ['Chat Completions', false],
+    ['Responses', true],
+  ] as const)('tracks the real %s model adapter', async (_name, useResponses) => {
+    const analytics = setup();
+    const provider = new OpenAIProvider({
+      apiKey: 'test',
+      baseURL: llm.openaiBaseUrl,
+      useResponses,
+    });
+    const agent = new Agent({ name: 'support', instructions: 'Help', model: 'gpt-test-cache' });
+
+    try {
+      await trackedRun(
+        new Runner({ modelProvider: provider, tracingDisabled: false }),
+        agent,
+        'hello',
+        {},
+        tracking,
+      );
+    } finally {
+      await provider.close();
+    }
+
+    expect(analytics.response()).toMatchObject({
+      response_status: 'success',
+      // The agent's configured model name, in both SDKs.
+      primary_model: 'gpt-test-cache',
+      primary_provider: 'openai',
+      llm_call_count: 1,
+      usage_breakdown: [expect.objectContaining({ agent_name: 'support', call_count: 1 })],
+    });
+    // Chat Completions spans carry the raw prompt_tokens/completion_tokens usage shape.
+    expect(analytics.response().total_input_tokens).toBeGreaterThan(0);
+    expect(analytics.response().total_output_tokens).toBeGreaterThan(0);
+  });
+
+  it('attributes calls after a handoff to the specialist', async () => {
+    const analytics = setup();
+    const specialist = new Agent({ name: 'orders', instructions: 'Handle orders' });
+    const triage = new Agent({ name: 'triage', instructions: 'Route', handoffs: [specialist] });
+    const handoffName = `transfer_to_${specialist.name}`;
+    const model = new ScriptedModel([
+      response('resp-h1', [functionCall(handoffName, '{}', { callId: 'handoff-1' })]),
+      response('resp-h2', [assistantMessage('order found')]),
+    ]);
+
+    await trackedRun(runner(model), triage, 'where is order 123?', {}, tracking);
+
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 2,
+      usage_breakdown: expect.arrayContaining([
+        expect.objectContaining({ agent_name: 'triage', call_count: 1 }),
+        expect.objectContaining({ agent_name: 'orders', call_count: 1 }),
+      ]),
+    });
+  });
+
+  it('records function tools and agents-as-tools with the invoking agent', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const lookup = tool({
+      name: 'lookup_order',
+      description: 'Look up an order',
+      parameters: { type: 'object', properties: {}, additionalProperties: false, required: [] },
+      execute: () => 'shipped',
+    });
+    const specialist = new Agent({ name: 'orders', instructions: 'Answer order questions' });
+    const specialistTool = specialist.asTool({
+      toolName: 'ask_orders',
+      toolDescription: 'Ask orders',
+    });
+    const agent = new Agent({
+      name: 'triage',
+      instructions: 'Help',
+      tools: [lookup, specialistTool],
+    });
+    const model = new ScriptedModel([
+      response('resp-t1', [functionCall('lookup_order', '{}', { callId: 'call-1' })]),
+      response('resp-t2', [functionCall('ask_orders', '{}', { callId: 'call-2' })]),
+      response('resp-t3', [assistantMessage('done')]),
+    ]);
+
+    await trackedRun(runner(model), agent, 'help', {}, tracking);
+
+    expect(analytics.response()).toMatchObject({
+      tool_call_count: 2,
+      tool_breakdown: expect.arrayContaining([
+        expect.objectContaining({ tool_name: 'lookup_order', call_count: 1 }),
+        expect.objectContaining({ tool_name: 'ask_orders', call_count: 1 }),
+      ]),
+    });
+  });
+
+  it('maps guardrail trips and provider errors to run status', async () => {
+    const analytics = setup();
+    const blocked = new Agent({
+      name: 'guarded',
+      instructions: 'Help',
+      inputGuardrails: [
+        {
+          name: 'blocked input',
+          execute: async () => ({ outputInfo: {}, tripwireTriggered: true }),
+        },
+      ],
+    });
+
+    await expect(
+      trackedRun(runner(new ScriptedModel()), blocked, 'blocked', {}, tracking),
+    ).rejects.toBeInstanceOf(InputGuardrailTripwireTriggered);
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'guardrail_trip',
+      llm_call_count: 0,
+    });
+
+    const second = setup();
+    const failing = new Agent({ name: 'failing', instructions: 'Help' });
+    const error = Object.assign(new Error('rate limited'), { status: 429 });
+    await expect(
+      trackedRun(runner(new ScriptedModel([modelError(error)])), failing, 'hello', {}, tracking),
+    ).rejects.toBe(error);
+    expect(second.response()).toMatchObject({ response_status: 'error', error_type: 'rate_limit' });
+  });
+
+  it('tracks streamed runs, sessions, first-token timing, and model fallback', async () => {
+    const analytics = setup();
+    const agent = new Agent({
+      name: 'streamer',
+      instructions: 'Help',
+      model: 'gpt-stream-fallback',
+    });
+    const session = {
+      getSessionId: async () => 'session-42',
+      getItems: async () => [],
+      addItems: async () => {},
+      popItem: async () => undefined,
+      clearSession: async () => {},
+    };
+    const stream = await trackedRunStreamed(
+      new Runner({
+        modelProvider: new NamedModelProvider(
+          new ScriptedModel([
+            responseWithoutProviderData('resp-stream', [assistantMessage('streamed')]),
+          ]),
+          'gpt-stream-fallback',
+        ),
+        tracingDisabled: false,
+      }),
+      agent,
+      'hello',
+      { session },
+      { userId: 'user-1' },
+    );
+    for await (const _event of stream) {
+      // Consume the SDK stream to completion.
+    }
+    await stream.completed;
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(analytics.response()).toMatchObject({
+      conversation_id: 'session-42',
+      primary_model: 'gpt-stream-fallback',
+      llm_call_count: 1,
+      usage_breakdown: [expect.objectContaining({ model: 'gpt-stream-fallback' })],
+    });
+    expect(analytics.response().time_to_first_token_ms).toEqual(expect.any(Number));
+  });
+
+  it('keeps a joined streamed interaction open until delayed consumption completes', async () => {
+    const analytics = setup();
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    async function* delayedStream(): AsyncGenerator<StreamEvent> {
+      yield { type: 'response_started' };
+      await gate;
+      yield { type: 'output_text_delta', delta: 'joined' };
+      yield {
+        type: 'response_done',
+        response: {
+          id: 'resp-joined-stream',
+          usage: { inputTokens: 10, outputTokens: 4, totalTokens: 14 },
+          output: [assistantMessage('joined')],
+          providerData: { model: 'gpt-test-2026-01-01' },
+        },
+      };
+    }
+    const agent = new Agent({ name: 'streamer', instructions: 'Help' });
+
+    const stream = await aiInteraction(tracking, () =>
+      trackedRunStreamed(runner(new ScriptedModel([modelStream(delayedStream())])), agent, 'hello'),
+    );
+    expect(analytics.named('ai_response_received')).toHaveLength(0);
+
+    release();
+    for await (const _event of stream) {
+      // Consume after the aiInteraction callback has returned.
+    }
+    await stream.completed;
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 1,
+      total_input_tokens: 10,
+      total_output_tokens: 4,
+    });
+  });
+
+  it('finalizes owned streamed runs as cancelled when iteration stops early', async () => {
+    const analytics = setup();
+    const agent = new Agent({ name: 'streamer', instructions: 'Help' });
+    const stream = await trackedRunStreamed(
+      runner(new ScriptedModel([response('resp-cancelled', [assistantMessage('cancelled')])])),
+      agent,
+      'hello',
+      {},
+      tracking,
+    );
+
+    for await (const _event of stream) break;
+    await new Promise((resolve) => setImmediate(resolve));
+
+    expect(analytics.response()).toMatchObject({
+      response_status: 'cancelled',
+      error_type: 'cancelled',
+    });
+  });
+
+  it('records hosted tool-search calls in tool accounting', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const agent = new Agent({
+      name: 'searcher',
+      instructions: 'Search for tools.',
+      tools: [toolSearchTool({ execution: 'client' })],
+    });
+    const output = [
+      {
+        type: 'tool_search_call' as const,
+        id: 'tool-search-1',
+        callId: 'tool-search-call-1',
+        arguments: { query: 'orders' },
+        execution: 'client' as const,
+        status: 'completed',
+      },
+      {
+        type: 'tool_search_output' as const,
+        id: 'tool-search-output-1',
+        callId: 'tool-search-call-1',
+        tools: [{ name: 'lookup_order' }],
+        execution: 'client' as const,
+        status: 'completed',
+      },
+      assistantMessage('done'),
+    ] as ModelResponse['output'];
+
+    await trackedRun(
+      runner(new ScriptedModel([response('resp-search', output)])),
+      agent,
+      'hello',
+      {},
+      tracking,
+    );
+
+    expect(analytics.response()).toMatchObject({
+      tool_call_count: 1,
+      tool_breakdown: [expect.objectContaining({ tool_name: 'tool_search', call_count: 1 })],
+    });
+  });
+  it.each([
+    ['Chat Completions', false],
+    ['Responses', true],
+  ] as const)(
+    'counts each %s call once when the OpenAI client is also wrapped',
+    async (_name, useResponses) => {
+      const analytics = setup();
+      llm.reset();
+      const client = wrapOpenAI(new OpenAI({ apiKey: 'test', baseURL: llm.openaiBaseUrl }));
+      const agent = new Agent({ name: 'support', instructions: 'Help', model: 'gpt-test' });
+
+      await trackedRun(
+        new Runner({ modelProvider: new OpenAIProvider({ openAIClient: client, useResponses }) }),
+        agent,
+        'hello',
+        {},
+        tracking,
+      );
+
+      expect(analytics.response()).toMatchObject({
+        llm_call_count: 1,
+        usage_breakdown: [expect.objectContaining({ agent_name: 'support', call_count: 1 })],
+      });
+    },
+  );
+
+  it('records a provider error once when the OpenAI client is also wrapped', async () => {
+    const analytics = setup();
+    llm.reset();
+    llm.script('openai.responses', { status: 500, json: { error: { message: 'boom' } } });
+    const client = wrapOpenAI(
+      new OpenAI({ apiKey: 'test', baseURL: llm.openaiBaseUrl, maxRetries: 0 }),
+    );
+    const agent = new Agent({ name: 'support', instructions: 'Help', model: 'gpt-test' });
+
+    await expect(
+      trackedRun(
+        new Runner({ modelProvider: new OpenAIProvider({ openAIClient: client }) }),
+        agent,
+        'hello',
+        {},
+        tracking,
+      ),
+    ).rejects.toThrow();
+
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'api_error',
+      llm_call_count: 1,
+    });
+  });
+
+  it('marks a function tool that threw as failed', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const failing = tool({
+      name: 'lookup_order',
+      description: 'Look up an order',
+      parameters: { type: 'object', properties: {}, additionalProperties: false, required: [] },
+      execute: () => {
+        throw new Error('database down');
+      },
+    });
+    const agent = new Agent({ name: 'orders', instructions: 'Help', tools: [failing] });
+    const model = new ScriptedModel([
+      response('resp-f1', [functionCall('lookup_order', '{}', { callId: 'call-f1' })]),
+      response('resp-f2', [assistantMessage('sorry')]),
+    ]);
+
+    await trackedRun(runner(model), agent, 'help', {}, tracking);
+
+    expect(analytics.response().tool_breakdown).toEqual([
+      {
+        agent_name: 'orders',
+        tool_name: 'lookup_order',
+        call_count: 1,
+        error_count: 1,
+        error_types: { api_error: 1 },
+        duration_ms: expect.any(Number),
+        measured_count: 1,
+        max_duration_ms: expect.any(Number),
+      },
+    ]);
+  });
+
+  it('still counts every top-level call with Agents SDK tracing disabled', async () => {
+    const analytics = setup();
+    const lookup = tool({
+      name: 'lookup_order',
+      description: 'Look up an order',
+      parameters: { type: 'object', properties: {}, additionalProperties: false, required: [] },
+      execute: () => 'shipped',
+    });
+    const agent = new Agent({ name: 'triage', instructions: 'Help', tools: [lookup] });
+    const model = new ScriptedModel([
+      response('resp-d1', [functionCall('lookup_order', '{}', { callId: 'call-d1' })]),
+      response('resp-d2', [assistantMessage('done')]),
+    ]);
+
+    await trackedRun(new Runner({ model, tracingDisabled: true }), agent, 'hello', {}, tracking);
+
+    expect(analytics.response()).toMatchObject({ llm_call_count: 2, total_input_tokens: 20 });
+  });
+});

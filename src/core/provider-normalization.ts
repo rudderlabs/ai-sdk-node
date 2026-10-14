@@ -1,88 +1,66 @@
-const PROVIDER_ALIASES: Readonly<Record<string, string>> = {
-  'amazon-bedrock': 'aws.bedrock',
+import { isVersionOf } from './pricing.js';
+
+// Provider aliases -> canonical names. Same table as the Python SDK and
+// spec/fixtures/providers-v0.1.json (a test keeps them equal). Only aliases are listed: a name
+// already sent as a provider (`mistral`, `aws.bedrock`, `gcp.gemini`...) is never renamed. Used for
+// framework labels and router vendors only; user-supplied labels are sent as given.
+export const PROVIDER_ALIASES: Readonly<Record<string, string>> = {
   amazon_bedrock: 'aws.bedrock',
+  'amazon-bedrock': 'aws.bedrock',
   bedrock: 'aws.bedrock',
   anthropicaws: 'aws.bedrock',
-  azure: 'azure.ai.openai',
-  'azure.ai.openai': 'azure.ai.openai',
-  'azure.ai.inference': 'azure.ai.inference',
-  azure_openai: 'azure.ai.openai',
-  firstparty: 'anthropic',
-  foundry: 'azure.ai.inference',
-  'google.generative-ai': 'gcp.gemini',
-  google_genai: 'gcp.gemini',
-  'google.vertex': 'gcp.vertex_ai',
   google_vertexai: 'gcp.vertex_ai',
-  vertex: 'gcp.vertex_ai',
-  anthropicgooglecloud: 'gcp.vertex_ai',
-  mistralai: 'mistral',
-  'vercel-ai-gateway': 'gateway',
-  vercel_ai_gateway: 'gateway',
-  vercel: 'gateway',
-  gateway: 'gateway',
-  openrouter: 'openrouter',
-  litellm: 'litellm',
-};
-
-const PROVIDER_PREFIX_ALIASES: Readonly<Record<string, string>> = {
-  'amazon-bedrock': 'aws.bedrock',
-  azure: 'azure.ai.openai',
-  'google.generative-ai': 'gcp.gemini',
   'google.vertex': 'gcp.vertex_ai',
-  anthropic: 'anthropic',
-  gateway: 'gateway',
-  litellm: 'litellm',
-  mistral: 'mistral',
+  vertex: 'gcp.vertex_ai',
+  vertex_ai: 'gcp.vertex_ai',
+  anthropicgooglecloud: 'gcp.vertex_ai',
+  google_genai: 'gcp.gemini',
+  'google.generative-ai': 'gcp.gemini',
+  gemini: 'gcp.gemini',
+  azure: 'azure.ai.openai',
+  azure_openai: 'azure.ai.openai',
+  foundry: 'azure.ai.inference',
+  firstparty: 'anthropic',
   mistralai: 'mistral',
-  openai: 'openai',
-  openrouter: 'openrouter',
+  litellm_proxy: 'litellm',
 };
 
-const CANONICAL_PROVIDERS = new Set([
-  ...Object.values(PROVIDER_ALIASES),
-  ...Object.values(PROVIDER_PREFIX_ALIASES),
-]);
-const ROUTERS = new Set(['gateway', 'openrouter', 'litellm']);
+// Gateways and routers: a call's real vendor is the served model's prefix (`openai/gpt-4o`).
+export const ROUTERS: readonly string[] = ['openrouter', 'litellm', 'gateway'];
 
-/** Canonical OpenTelemetry `gen_ai.provider.name` for a provider/framework label. */
+/** A provider label's canonical name; an unknown label is returned unchanged. */
+export function normalizeProvider(provider: string): string;
+export function normalizeProvider(provider: string | null | undefined): string | undefined;
 export function normalizeProvider(provider: string | null | undefined): string | undefined {
   if (!provider) return undefined;
-  const value = provider.trim().toLowerCase();
-  if (!value) return undefined;
-  const exact = PROVIDER_ALIASES[value];
-  if (exact) return exact;
-  for (const [prefix, canonical] of Object.entries(PROVIDER_PREFIX_ALIASES)) {
-    if (value.startsWith(`${prefix}.`)) return canonical;
-  }
-  return value;
+  const key = provider.trim().toLowerCase();
+  return Object.hasOwn(PROVIDER_ALIASES, key) ? PROVIDER_ALIASES[key] : provider;
 }
 
-/** Whether a provider is already one of the canonical values this SDK knows. */
-export function isCanonicalProvider(provider: string | null | undefined): boolean {
-  const value = normalizeProvider(provider);
-  return (
-    value !== undefined &&
-    value === provider?.trim().toLowerCase() &&
-    CANONICAL_PROVIDERS.has(value)
-  );
+/** The vendor of a router's vendor-prefixed model (`openrouter` + `openai/gpt-4o` -> `openai`). */
+export function routedProvider<T extends string | null | undefined>(
+  provider: T,
+  model: string | null | undefined,
+): T | string {
+  const slash = model?.indexOf('/') ?? -1;
+  if (!provider || !model || slash <= 0) return provider;
+  if (!ROUTERS.includes(normalizeProvider(provider))) return provider;
+  return normalizeProvider(model.slice(0, slash));
 }
+
+const bare = (model: string): string => model.slice(model.lastIndexOf('/') + 1).toLowerCase();
 
 /**
- * Canonical provider for a served model. Routers retain their own name unless the served model
- * carries a vendor prefix (`openai/gpt-4o`), in which case the actual vendor is reported.
+ * The requested model when a router or fallback served another one; `undefined` when the served
+ * model is the requested one, with or without a vendor prefix or version suffix (`gpt-4o` served
+ * as `gpt-4o-2024-08-06` is the same model).
  */
-export function providerForModel(
-  provider: string | null | undefined,
-  model: string | null | undefined,
+export function routedModel(
+  requested: string | null | undefined,
+  served: string | null | undefined,
 ): string | undefined {
-  const canonical = normalizeProvider(provider);
-  if (!canonical || !ROUTERS.has(canonical) || !model?.includes('/')) return canonical;
-  const vendor = model.slice(0, model.indexOf('/'));
-  return normalizeProvider(vendor) ?? canonical;
-}
-
-/** Bare model name used only for registered-price lookup. Emitted model names stay unchanged. */
-export function bareModelName(model: string): string {
-  const slash = model.indexOf('/');
-  return slash >= 0 && slash < model.length - 1 ? model.slice(slash + 1) : model;
+  if (!requested || !served) return undefined;
+  const a = bare(requested);
+  const b = bare(served);
+  return isVersionOf(a, b) || isVersionOf(b, a) ? undefined : requested;
 }

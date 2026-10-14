@@ -1,10 +1,16 @@
 name: Live examples
 
-# Runs command-line examples against real OpenAI, OpenRouter, LiteLLM proxy, Anthropic and RudderStack APIs. chat-app and tracing-express-chat are long-running servers and are not included.
-# Manual only; each example is skipped when its secrets are not configured.
-# vercel-ai-sdk and langchain default to Anthropic when ANTHROPIC_API_KEY is set;
+# cassette-examples (nightly and manual): the examples with a committed cassette run against
+# the real OpenAI, Anthropic and OpenRouter (a :free model) APIs behind the recording proxy; their events go to a local
+# data plane and are checked against the recorded calls, and the scrubbed recordings are
+# uploaded under the committed cassette names. An example without its key is skipped.
+# example (manual only): the other command-line examples against the real OpenAI, Anthropic,
+# Gemini, Bedrock and RudderStack APIs. chat-app and tracing-express-chat are long-running servers and are
+# not included. Each example is skipped when its secrets are not configured.
 # tracing-vercel-ai-sdk uses Anthropic when it is the only provider key.
 on:
+  schedule:
+    - cron: '17 3 * * *'
   workflow_dispatch:
 
 permissions:
@@ -14,26 +20,64 @@ env:
   HUSKY: 0
 
 jobs:
+  cassette-examples:
+    name: Examples with cassettes
+    runs-on: ubuntu-latest
+    environment: live-examples
+    steps:
+      - name: Harden the runner (Audit all outbound calls)
+        uses: step-security/harden-runner@ccd8616d44fd3846e67624a50d5aad6d37bf2d25 # v2.22.1
+        with:
+          egress-policy: audit
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version-file: '.nvmrc'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build
+        run: npm run build
+
+      - name: Run the examples against the real APIs and check their events
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+        run: npm run test:examples:live
+
+      - name: Upload scrubbed recordings
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: provider-cassettes
+          path: artifacts/cassettes/**
+          if-no-files-found: ignore
+          retention-days: 7
+
   example:
     name: ${{ matrix.example }}
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     environment: live-examples
     strategy:
       fail-fast: false
       matrix:
         include:
-          - example: openai
+          - example: openai-agents
             provider_key: OPENAI_API_KEY
-          - example: openrouter
-            provider_key: OPENROUTER_API_KEY
-          - example: litellm-proxy
-            provider_key: LITELLM_BASE_URL
-          - example: anthropic
-            provider_key: ANTHROPIC_API_KEY
-          - example: vercel-ai-sdk
-            provider_key: ANTHROPIC_API_KEY
-          - example: langchain
-            provider_key: ANTHROPIC_API_KEY
+          - example: google-genai
+            provider_key: GEMINI_API_KEY
+          - example: bedrock-converse
+            provider_key: AWS_ACCESS_KEY_ID
           - example: claude-agent-sdk
             provider_key: ANTHROPIC_API_KEY
           - example: tracing-openai-instrumentation
@@ -43,15 +87,6 @@ jobs:
           - example: background-agent
             provider_key: ANTHROPIC_API_KEY
     env:
-      # Each job gets only the provider/proxy settings its example uses.
-      OPENAI_API_KEY: ${{ matrix.provider_key == 'OPENAI_API_KEY' && secrets.OPENAI_API_KEY || '' }}
-      ANTHROPIC_API_KEY: ${{ matrix.provider_key == 'ANTHROPIC_API_KEY' && secrets.ANTHROPIC_API_KEY || '' }}
-      OPENROUTER_API_KEY: ${{ matrix.provider_key == 'OPENROUTER_API_KEY' && secrets.OPENROUTER_API_KEY || '' }}
-      LITELLM_BASE_URL: ${{ matrix.provider_key == 'LITELLM_BASE_URL' && secrets.LITELLM_BASE_URL || '' }}
-      LITELLM_API_KEY: ${{ matrix.provider_key == 'LITELLM_BASE_URL' && secrets.LITELLM_API_KEY || '' }}
-      LITELLM_MODEL: ${{ matrix.provider_key == 'LITELLM_BASE_URL' && secrets.LITELLM_MODEL || '' }}
-      RUDDERSTACK_WRITE_KEY: ${{ secrets.RUDDERSTACK_WRITE_KEY }}
-      RUDDERSTACK_DATA_PLANE_URL: ${{ secrets.RUDDERSTACK_DATA_PLANE_URL }}
       RUDDERSTACK_AI_DEBUG: '1'
     steps:
       - name: Harden the runner (Audit all outbound calls)
@@ -63,11 +98,22 @@ jobs:
         id: secrets
         env:
           PROVIDER_KEY: ${{ matrix.provider_key }}
+          HAS_PROVIDER_KEY: ${{ (matrix.provider_key == 'OPENAI_API_KEY' && secrets.OPENAI_API_KEY != '') || (matrix.provider_key == 'ANTHROPIC_API_KEY' && secrets.ANTHROPIC_API_KEY != '') || (matrix.provider_key == 'GEMINI_API_KEY' && secrets.GEMINI_API_KEY != '') || (matrix.provider_key == 'AWS_ACCESS_KEY_ID' && secrets.AWS_ACCESS_KEY_ID != '') }}
+          HAS_AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_SECRET_ACCESS_KEY != '' }}
+          HAS_AWS_REGION: ${{ secrets.AWS_REGION != '' }}
+          HAS_BEDROCK_MODEL_ID: ${{ secrets.BEDROCK_MODEL_ID != '' }}
+          HAS_RUDDERSTACK_WRITE_KEY: ${{ secrets.RUDDERSTACK_WRITE_KEY != '' }}
+          HAS_RUDDERSTACK_DATA_PLANE_URL: ${{ secrets.RUDDERSTACK_DATA_PLANE_URL != '' }}
         run: |
           missing=""
-          for name in "$PROVIDER_KEY" RUDDERSTACK_WRITE_KEY RUDDERSTACK_DATA_PLANE_URL; do
-            if [ -z "${!name}" ]; then missing="$missing $name"; fi
-          done
+          if [ "$HAS_PROVIDER_KEY" != "true" ]; then missing="$missing $PROVIDER_KEY"; fi
+          if [ "$HAS_RUDDERSTACK_WRITE_KEY" != "true" ]; then missing="$missing RUDDERSTACK_WRITE_KEY"; fi
+          if [ "$HAS_RUDDERSTACK_DATA_PLANE_URL" != "true" ]; then missing="$missing RUDDERSTACK_DATA_PLANE_URL"; fi
+          if [ "$PROVIDER_KEY" = "AWS_ACCESS_KEY_ID" ]; then
+            if [ "$HAS_AWS_SECRET_ACCESS_KEY" != "true" ]; then missing="$missing AWS_SECRET_ACCESS_KEY"; fi
+            if [ "$HAS_AWS_REGION" != "true" ]; then missing="$missing AWS_REGION"; fi
+            if [ "$HAS_BEDROCK_MODEL_ID" != "true" ]; then missing="$missing BEDROCK_MODEL_ID"; fi
+          fi
           if [ -n "$missing" ]; then
             echo "::warning::skipping ${{ matrix.example }}: missing secrets:$missing"
             echo "run=false" >> "$GITHUB_OUTPUT"
@@ -97,4 +143,15 @@ jobs:
       - name: Run the example against the real APIs
         if: steps.secrets.outputs.run == 'true'
         working-directory: examples/${{ matrix.example }}
+        env:
+          OPENAI_API_KEY: ${{ matrix.provider_key == 'OPENAI_API_KEY' && secrets.OPENAI_API_KEY || '' }}
+          ANTHROPIC_API_KEY: ${{ matrix.provider_key == 'ANTHROPIC_API_KEY' && secrets.ANTHROPIC_API_KEY || '' }}
+          GEMINI_API_KEY: ${{ matrix.provider_key == 'GEMINI_API_KEY' && secrets.GEMINI_API_KEY || '' }}
+          AWS_ACCESS_KEY_ID: ${{ matrix.provider_key == 'AWS_ACCESS_KEY_ID' && secrets.AWS_ACCESS_KEY_ID || '' }}
+          AWS_SECRET_ACCESS_KEY: ${{ matrix.provider_key == 'AWS_ACCESS_KEY_ID' && secrets.AWS_SECRET_ACCESS_KEY || '' }}
+          AWS_SESSION_TOKEN: ${{ matrix.provider_key == 'AWS_ACCESS_KEY_ID' && secrets.AWS_SESSION_TOKEN || '' }}
+          AWS_REGION: ${{ matrix.provider_key == 'AWS_ACCESS_KEY_ID' && secrets.AWS_REGION || '' }}
+          BEDROCK_MODEL_ID: ${{ matrix.provider_key == 'AWS_ACCESS_KEY_ID' && secrets.BEDROCK_MODEL_ID || '' }}
+          RUDDERSTACK_WRITE_KEY: ${{ secrets.RUDDERSTACK_WRITE_KEY }}
+          RUDDERSTACK_DATA_PLANE_URL: ${{ secrets.RUDDERSTACK_DATA_PLANE_URL }}
         run: npm start

@@ -90,9 +90,11 @@ describe('chat.completions.create', () => {
     expect(analytics.response()).toMatchObject({
       primary_provider: 'openai',
       primary_model: 'openai/gpt-4o',
-      requested_model: 'openai/auto',
       total_cost_usd: 0.0042,
     });
+    expect(
+      (analytics.response().usage_breakdown as Array<Record<string, unknown>>)[0]!.requested_model,
+    ).toBe('openai/auto');
     expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
       provider: 'openai',
       model: 'openai/gpt-4o',
@@ -125,9 +127,11 @@ describe('chat.completions.create', () => {
     expect(analytics.response()).toMatchObject({
       llm_call_count: 1,
       primary_model: 'openai/gpt-4o',
-      requested_model: 'fallback-chain',
       total_cost_usd: 0.0123,
     });
+    expect(
+      (analytics.response().usage_breakdown as Array<Record<string, unknown>>)[0]!.requested_model,
+    ).toBe('fallback-chain');
 
     const fallback = setup({
       prices: { 'gpt-4o': { inputPerMtok: 1, outputPerMtok: 2, provider: 'openai' } },
@@ -201,18 +205,8 @@ describe('chat.completions.create', () => {
     expect(p.time_to_first_token_ms).toBeGreaterThanOrEqual(0);
   });
 
-  it('injects include_usage by default only for api.openai.com', async () => {
+  it('injects include_usage on every host by default', async () => {
     setup();
-    // The official host, served by the mock.
-    const official = wrapOpenAI(
-      new OpenAI({
-        apiKey: 'test',
-        baseURL: 'https://api.openai.com/v1',
-        maxRetries: 0,
-        fetch: (url, init) =>
-          fetch(String(url).replace('https://api.openai.com/v1', llm.openaiBaseUrl), init),
-      }),
-    );
     const drain = async (o: ReturnType<typeof client>) => {
       const stream = await o.chat.completions.create({
         model: 'gpt-4o-mini',
@@ -222,10 +216,127 @@ describe('chat.completions.create', () => {
       for await (const _ of stream);
       return lastBody().stream_options;
     };
-    expect(await drain(official)).toEqual({ include_usage: true });
-    // Any other endpoint may reject stream_options: left untouched unless asked for.
-    expect(await drain(client())).toBeUndefined();
+    expect(await drain(client())).toEqual({ include_usage: true });
     expect(await drain(client({ streamUsage: true }))).toEqual({ include_usage: true });
+    expect(await drain(client({ streamUsage: false }))).toBeUndefined();
+  });
+
+  const REJECTED = {
+    status: 400,
+    json: { error: { message: 'Unrecognized request argument supplied: stream_options' } },
+  };
+
+  it('resends a stream a host rejects without stream_options, then stops adding it', async () => {
+    const analytics = setup();
+    const openai = client();
+    llm.reset();
+    llm.script('openai.chat', REJECTED);
+    const sent = llm.requests.length;
+    await aiInteraction({ userId: 'u' }, async () => {
+      const { data, response } = await openai.chat.completions
+        .create({ model: 'gpt-4o-mini', messages: ask('hello'), stream: true })
+        .withResponse();
+      expect(response.status).toBe(200);
+      for await (const _ of data);
+    });
+    const bodies = llm.requests.slice(sent).map((r) => r.body!);
+    expect(bodies.map((b) => b.stream_options)).toEqual([{ include_usage: true }, undefined]);
+    expect(analytics.response()).toMatchObject({ llm_call_count: 1, response_status: 'success' });
+    // The same client no longer asks.
+    const stream = await openai.chat.completions.create({
+      model: 'gpt-4o-mini',
+      messages: ask('hello'),
+      stream: true,
+    });
+    for await (const _ of stream);
+    expect(lastBody()).not.toHaveProperty('stream_options');
+  });
+
+  it('records a stream rejected for another reason once, with the error the caller gets', async () => {
+    const analytics = setup();
+    llm.reset();
+    llm.script('openai.chat', REJECTED, REJECTED);
+    const openai = client();
+    await expect(
+      aiInteraction({ userId: 'u' }, async () => {
+        const stream = await openai.chat.completions.create({
+          model: 'gpt-4o-mini',
+          messages: ask('hello'),
+          stream: true,
+        });
+        for await (const _ of stream);
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 1,
+      response_status: 'error',
+      error_type: 'invalid_request',
+    });
+  });
+
+  const drainStream = async (openai: ReturnType<typeof client>) => {
+    const stream = await openai.chat.completions.create({
+      model: 'gpt-4o-mini',
+      messages: ask('hello'),
+      stream: true,
+    });
+    for await (const _ of stream);
+  };
+
+  it('never resends a coded rejection (a content filter, a prompt too long)', async () => {
+    const analytics = setup();
+    llm.reset();
+    llm.script('openai.chat', {
+      status: 400,
+      json: { error: { message: 'Filtered', code: 'content_filter' } },
+    });
+    const sent = llm.requests.length;
+    await expect(aiInteraction({ userId: 'u' }, () => drainStream(client()))).rejects.toMatchObject(
+      { status: 400 },
+    );
+    expect(llm.requests.length - sent).toBe(1);
+    expect(analytics.response()).toMatchObject({ llm_call_count: 1, response_status: 'error' });
+  });
+
+  it('resends a rejection naming no parameter, but keeps asking for usage', async () => {
+    setup();
+    llm.reset();
+    // e.g. an upstream glitch behind a router: must not disable usage for the client
+    llm.script('openai.chat', { status: 400, json: { error: { message: 'Provider error' } } });
+    const sent = llm.requests.length;
+    const openai = client();
+    await drainStream(openai);
+    await drainStream(openai);
+    const options = llm.requests.slice(sent).map((r) => r.body!.stream_options);
+    expect(options).toEqual([{ include_usage: true }, undefined, { include_usage: true }]);
+  });
+
+  it('shares a rejected host with withOptions() copies', async () => {
+    setup();
+    llm.reset();
+    llm.script('openai.chat', REJECTED);
+    const sent = llm.requests.length;
+    const openai = client();
+    await drainStream(openai.withOptions({ timeout: 5000 }));
+    await drainStream(openai.withOptions({ timeout: 5000 }));
+    const options = llm.requests.slice(sent).map((r) => r.body!.stream_options);
+    expect(options).toEqual([{ include_usage: true }, undefined, undefined]);
+  });
+
+  it('never resends with streamUsage: true', async () => {
+    setup();
+    llm.reset();
+    llm.script('openai.chat', REJECTED);
+    const sent = llm.requests.length;
+    const openai = client({ streamUsage: true });
+    await expect(
+      openai.chat.completions.create({
+        model: 'gpt-4o-mini',
+        messages: ask('hello'),
+        stream: true,
+      }),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(llm.requests.length - sent).toBe(1);
   });
 
   it('never injects with streamUsage: false; usage stays unknown and unpriced', async () => {
@@ -421,6 +532,117 @@ describe('chat.completions.create', () => {
 });
 
 describe('helpers built on create()', () => {
+  it('fails a parse() cut off at the token limit as length, keeping the billed call', async () => {
+    const analytics = setup({ prices: PRICES });
+    llm.reset();
+    llm.script('openai.chat', {
+      json: {
+        id: 'chatcmpl-len',
+        object: 'chat.completion',
+        created: 1,
+        model: 'gpt-4o-mini',
+        choices: [
+          { index: 0, message: { role: 'assistant', content: '{"a": "' }, finish_reason: 'length' },
+        ],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      },
+    });
+    const openai = client();
+    // Outside an interaction too: the helper throws after the call was recorded.
+    await expect(
+      openai.chat.completions.parse({
+        model: 'gpt-4o-mini',
+        messages: ask('hi'),
+        response_format: {
+          type: 'json_schema',
+          json_schema: { name: 'a', schema: { type: 'object' } },
+        },
+      }),
+    ).rejects.toThrow(/length/);
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'length',
+      finish_reason: 'length',
+      total_input_tokens: 10,
+      total_output_tokens: 5,
+    });
+    expect(analytics.response().total_cost_usd).toBeGreaterThan(0);
+  });
+
+  it('fails a parse() marked by the X-Stainless-Helper-Method header, as early openai 7.x sends it', async () => {
+    const analytics = setup();
+    llm.reset();
+    llm.script('openai.chat', {
+      json: {
+        id: 'chatcmpl-hdr',
+        object: 'chat.completion',
+        created: 1,
+        model: 'gpt-4o-mini',
+        choices: [
+          { index: 0, message: { role: 'assistant', content: '{"a": "' }, finish_reason: 'length' },
+        ],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      },
+    });
+    // What the lowest supported openai's parse() sends to create(): a header, no __metadata.
+    await client().chat.completions.create(
+      { model: 'gpt-4o-mini', messages: ask('hi') },
+      { headers: { 'X-Stainless-Helper-Method': 'chat.completions.parse' } },
+    );
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'length',
+      finish_reason: 'length',
+    });
+  });
+
+  it('fails a filtered parse(), which throws, but not the same answer from create()', async () => {
+    const analytics = setup();
+    const filtered = {
+      json: {
+        id: 'chatcmpl-cf',
+        object: 'chat.completion',
+        created: 1,
+        model: 'gpt-4o-mini',
+        choices: [
+          {
+            index: 0,
+            message: { role: 'assistant', content: '' },
+            finish_reason: 'content_filter',
+          },
+        ],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      },
+    };
+    llm.reset();
+    llm.script('openai.chat', filtered, { json: { ...filtered.json, id: 'chatcmpl-cf2' } });
+    const openai = client();
+    const format = {
+      type: 'json_schema' as const,
+      json_schema: { name: 'a', schema: { type: 'object' } },
+    };
+    await expect(
+      openai.chat.completions.parse({
+        model: 'gpt-4o-mini',
+        messages: ask('hi'),
+        response_format: format,
+      }),
+    ).rejects.toThrow(/content filter/i);
+    await openai.chat.completions.create({
+      model: 'gpt-4o-mini',
+      messages: ask('hi'),
+      response_format: format,
+    });
+    const [parsed, created] = analytics.named('ai_response_received').map((e) => e.properties);
+    expect(parsed).toMatchObject({
+      response_status: 'error',
+      error_type: 'content_filter',
+      finish_reason: 'content_filter',
+    });
+    expect(created).toMatchObject({ response_status: 'success', finish_reason: 'content_filter' });
+    expect(created).not.toHaveProperty('error_type');
+  });
+
   it('tracks chat.completions.parse()', async () => {
     const analytics = setup();
     const openai = client();
@@ -505,7 +727,8 @@ describe('responses.create', () => {
     expect(p).toMatchObject({
       primary_model: 'gpt-4.1-2026-01-01',
       tool_call_count: 1,
-      finish_reason: 'stop',
+      // only a function call: the model handed over to the app
+      finish_reason: 'tool_calls',
     });
     expect(p.total_cost_usd).toBeCloseTo(
       (response.usage!.input_tokens * 2 + response.usage!.output_tokens * 8) / 1e6,
@@ -566,8 +789,32 @@ describe('responses.create', () => {
       llm_call_count: 1,
       primary_provider: 'openai',
       primary_model: 'openai/gpt-4.1',
-      requested_model: 'fallback-chain',
       total_cost_usd: 0.0456,
+    });
+    expect(
+      (analytics.response().usage_breakdown as Array<Record<string, unknown>>)[0]!.requested_model,
+    ).toBe('fallback-chain');
+  });
+
+  it('takes the LiteLLM proxy served model from x-litellm-model-name', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    llm.script('openai.responses', {
+      headers: { 'x-litellm-model-name': 'gemini/gemini-2.5-flash' },
+      json: {
+        id: 'resp-litellm-alias',
+        object: 'response',
+        created_at: 1,
+        model: 'fast',
+        status: 'completed',
+        output: [],
+        usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+      },
+    });
+    await client({ provider: 'litellm' }).responses.create({ model: 'fast', input: 'hi' });
+    expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+      provider: 'gcp.gemini',
+      model: 'gemini/gemini-2.5-flash',
+      requested_model: 'fast',
     });
   });
 

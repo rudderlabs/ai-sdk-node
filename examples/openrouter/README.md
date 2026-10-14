@@ -1,6 +1,10 @@
 # OpenRouter through the OpenAI client
 
-Uses OpenAI's client against OpenRouter and wraps it with `provider: 'openrouter'`. The emitted response keeps the full served model, records the requested model when routing changes it, attributes a vendor-prefixed model to its real vendor, and uses OpenRouter's `usage.cost` ahead of registered prices.
+The OpenAI client against [OpenRouter](https://openrouter.ai), wrapped with `wrapOpenAI(client, { provider: 'openrouter' })`, streaming one answer. For the call:
+
+- `provider` is the served model's vendor (`openai/gpt-oss-20b` -> `openai`) and `model` the full served name;
+- `requested_model` (on `usage_breakdown` and `ai_llm_response_received`) is the model asked for, when OpenRouter served another one (`openrouter/auto`);
+- `cost_usd` is OpenRouter's `usage.cost`, ahead of any registered price (registered prices match the bare name, `gpt-oss-20b`).
 
 ## Run
 
@@ -11,6 +15,6 @@ cp .env.example .env
 npm start
 ```
 
-The default model is `deepseek/deepseek-chat-v3-0324:free`, so live runs use OpenRouter's free-model route by default. Set `OPENROUTER_MODEL` to another OpenRouter `:free` model if that one is unavailable. `OPENROUTER_BASE_URL` defaults to `https://openrouter.ai/api/v1`.
+The default model is the free `openai/gpt-oss-20b:free`; set `OPENROUTER_MODEL` for another one.
 
-`npm run test:examples` runs this example against deterministic scripted responses and verifies the emitted cost without credentials. The manual live workflow skips it when `OPENROUTER_API_KEY` or RudderStack credentials are absent.
+CI replays the `node-openrouter` cassette (`spec/fixtures/cassettes/examples/`) through the mock server. The nightly live workflow runs it against OpenRouter when `OPENROUTER_API_KEY` is set and uploads the recording.

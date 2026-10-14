@@ -53,6 +53,8 @@ interface State {
     toolRules: Map<string, ToolEventRule>;
     /** Intent classification; `null` when off. */
     classifier: ClassifierConfig | null;
+    /** Explicit Azure OpenAI deployment name to base model mappings for pricing. */
+    azureDeploymentModels: Map<string, string>;
   };
   contextStore: AsyncLocalStorage<AiContextValues>;
   interactionStore: AsyncLocalStorage<Interaction>;
@@ -85,6 +87,7 @@ const fresh = (): State => ({
     redact: true,
     toolRules: new Map(),
     classifier: null,
+    azureDeploymentModels: new Map(),
   },
   contextStore: new AsyncLocalStorage<AiContextValues>(),
   interactionStore: new AsyncLocalStorage<Interaction>(),

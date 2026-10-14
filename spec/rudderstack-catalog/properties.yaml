@@ -91,17 +91,11 @@ spec:
     - id: primary_model
       name: primary_model
       type: string
-      description: Served model of the last successful call, or of the last attempted one when none succeeded; falls back to the requested model when unavailable.
+      description: Model of the last successful call, or of the last attempted one when none succeeded.
     - id: primary_provider
       name: primary_provider
       type: string
       description: Provider of the primary model, as an OpenTelemetry gen_ai.provider.name value.
-    - id: requested_model
-      name: requested_model
-      type: string
-      description: Model requested by the application; present only when it differs from the served model.
-      config:
-        min_length: 1
     - id: provider
       name: provider
       types: [string, 'null']
@@ -109,7 +103,13 @@ spec:
     - id: model
       name: model
       types: [string, 'null']
-      description: Served model the provider reported, or the requested model when unavailable.
+      description: Model the provider reported, or the requested model.
+    - id: requested_model
+      name: requested_model
+      type: string
+      description: Model the application requested; present only when a router or fallback served another model.
+      config:
+        min_length: 1
     - id: agent_name
       name: agent_name
       type: string
@@ -170,6 +170,12 @@ spec:
       description: Output tokens of every call.
       config:
         minimum: 0
+    - id: total_reasoning_tokens
+      name: total_reasoning_tokens
+      type: integer
+      description: Provider-reported reasoning tokens, a subset of output tokens; absent when unavailable.
+      config:
+        minimum: 0
     - id: total_tokens
       name: total_tokens
       type: integer
@@ -200,6 +206,12 @@ spec:
       description: Output tokens.
       config:
         minimum: 0
+    - id: reasoning_tokens
+      name: reasoning_tokens
+      type: integer
+      description: Provider-reported reasoning or thinking tokens, a subset of output_tokens; absent when unavailable.
+      config:
+        minimum: 0
     - id: cached_input_tokens
       name: cached_input_tokens
       type: integer
@@ -222,7 +234,7 @@ spec:
     - id: cost_usd
       name: cost_usd
       type: number
-      description: Cost of a call or usage_breakdown entry in USD (decimal). Absent when unknown.
+      description: Cost of a call or usage_breakdown entry in USD (decimal), as the provider or gateway reported it, else from the registered price. Absent when unknown.
       config:
         minimum: 0
     - id: usage_breakdown

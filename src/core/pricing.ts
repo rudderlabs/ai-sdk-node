@@ -1,4 +1,3 @@
-import { bareModelName, normalizeProvider } from './provider-normalization.js';
 import { state, type Price } from './state.js';
 
 /** A model price in USD per one million tokens. */
@@ -25,8 +24,8 @@ const round8 = (n: number): number => Math.round(n * 1e8) / 1e8;
  * models you price.
  *
  * `model` prices calls to exactly that model, or to that model with a version suffix: `gpt-4o`
- * also prices `gpt-4o-2024-08-06` and vendor-prefixed `openai/gpt-4o`, but never
- * `gpt-4o-mini` (register that one too).
+ * also prices `gpt-4o-2024-08-06` and a router's `openai/gpt-4o`, but never `gpt-4o-mini`
+ * (register that one too).
  *
  * @example
  * ```ts
@@ -63,7 +62,7 @@ export function registerPrice(model: string, price: ModelPrice): void {
   if (cachedInputPerMtok !== undefined) entry.cachedInput = cachedInputPerMtok;
   if (cacheWritePerMtok !== undefined) entry.cacheWrite = cacheWritePerMtok;
   if (cacheWrite1hPerMtok !== undefined) entry.cacheWrite1h = cacheWrite1hPerMtok;
-  state.prices.set(`${normalizeProvider(provider) ?? ''}|${model.toLowerCase()}`, entry);
+  state.prices.set(`${(provider ?? '').toLowerCase()}|${model.toLowerCase()}`, entry);
 }
 
 /** Registers several prices at once, keeping the ones already registered. */
@@ -79,44 +78,85 @@ export function clearPrices(): void {
 // What may follow a registered name on the same model: dates, snapshot numbers, versions and
 // tags (`-2024-08-06`, `-20251001`, `-0613`, `-001`, `-v2`, `:0`, `@20241022`, `-latest`), never
 // a word such as `-mini`, which names another model. Shared with the Python SDK.
+const GOOGLE = new Set(['google', 'google.vertex']);
+
 // The alternatives never overlap and a `:`/`@` tag only ends the suffix, so matching is linear.
 const VERSION_SUFFIX =
   /^(?:-[0-9]{4}-[0-9]{2}-[0-9]{2}|-[0-9]{8}|-[0-9]{3,4}|-v[0-9]+(?:\.[0-9]+)*|-latest)*(?:[:@][0-9a-z._-]+)?$/;
 
+/** Whether `name` is `base`, or `base` followed by a version suffix. */
+export const isVersionOf = (name: string, base: string): boolean =>
+  name.startsWith(base) &&
+  (name.length === base.length || VERSION_SUFFIX.test(name.slice(base.length)));
+
+// Bedrock cross-region inference profile prefixes (`us.anthropic.claude-...`).
+const BEDROCK_PROFILES = ['us.', 'us-gov.', 'eu.', 'apac.', 'jp.', 'au.', 'global.'];
+
 /**
  * Finds the registered price for a call: a registered name matches the model exactly or
- * followed by a version suffix; the longest such name wins, and on equal names a
- * provider-specific price beats a generic one, whatever the registration order. A
- * provider-specific price only matches that provider.
+ * followed by a version suffix; the longest such name wins, and on equal names a price for
+ * the call's provider beats one for its alias, which beats a generic one, whatever the
+ * registration order. A provider-specific price only matches that provider and its alias:
+ * `google` and `google.vertex` (the Gemini API and Vertex AI) share prices.
+ *
+ * Cloud model IDs: for `aws.bedrock` the model also matches without its inference-profile
+ * prefix and then without its vendor prefix (`us.anthropic.claude-sonnet-4-5-20250929-v1:0` as
+ * `claude-sonnet-4-5`; the literal ID wins a tie); for `azure.ai.openai` a deployment name
+ * mapped with `configure({ azureDeploymentModels })` is priced as its base model.
  */
 export function lookupPrice(
   provider: string | null | undefined,
   model: string | null | undefined,
 ): Price | undefined {
   if (!model) return undefined;
-  const full = model.toLowerCase();
-  const bare = bareModelName(model).toLowerCase();
-  const candidates = full === bare ? [full] : [full, bare];
-  const p = normalizeProvider(provider) ?? '';
-  let best: { len: number; specific: boolean; price: Price } | undefined;
+  const p = (provider ?? '').toLowerCase();
+  let m = model.toLowerCase();
+  if (p === 'azure.ai.openai') m = state.config.azureDeploymentModels.get(m) ?? m;
+  const candidates = [m];
+  if (p === 'aws.bedrock') {
+    const profile = BEDROCK_PROFILES.find((prefix) => m.startsWith(prefix));
+    if (profile) {
+      m = m.slice(profile.length);
+      candidates.push(m);
+    }
+    const dot = m.indexOf('.');
+    if (dot >= 0) candidates.push(m.slice(dot + 1));
+  }
+  // A router's vendor-prefixed name (`openai/gpt-4o`) also matches the bare name's price.
+  const slash = m.lastIndexOf('/');
+  if (slash >= 0 && slash < m.length - 1) candidates.push(m.slice(slash + 1));
+  let best: { len: number; rank: number; index: number; price: Price } | undefined;
   for (const [key, price] of state.prices) {
     const sep = key.indexOf('|');
     const kp = key.slice(0, sep);
     const km = key.slice(sep + 1);
-    if (kp && kp !== p) continue;
-    if (
-      !candidates.some(
-        (m) =>
-          m.startsWith(km) && (m.length === km.length || VERSION_SUFFIX.test(m.slice(km.length))),
+    const rank = kp === p ? 2 : kp && GOOGLE.has(kp) && GOOGLE.has(p) ? 1 : kp ? -1 : 0;
+    if (rank < 0) continue;
+    candidates.forEach((c, index) => {
+      if (!isVersionOf(c, km)) return;
+      if (
+        !best ||
+        km.length > best.len ||
+        (km.length === best.len && (rank !== best.rank ? rank > best.rank : index < best.index))
       )
-    )
-      continue;
-    const specific = kp !== '';
-    if (!best || km.length > best.len || (km.length === best.len && specific && !best.specific)) {
-      best = { len: km.length, specific, price };
-    }
+        best = { len: km.length, rank, index, price };
+    });
   }
   return best?.price;
+}
+
+/**
+ * A cost a provider or gateway reported, which wins over registered prices: a number, or a
+ * decimal string (`"0.0012"`, `"1.2e-05"`). Anything else (null, blank, negative) is no cost.
+ */
+export function reportedCost(value: unknown): number | undefined {
+  const cost =
+    typeof value === 'number'
+      ? value
+      : typeof value === 'string' && value.trim()
+        ? Number(value)
+        : Number.NaN;
+  return Number.isFinite(cost) && cost >= 0 ? cost : undefined;
 }
 
 /**

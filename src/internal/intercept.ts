@@ -190,6 +190,8 @@ export interface InterceptorSpec {
   analytics: AnalyticsClient | undefined;
   /** Sees the request, before it is sent (e.g. tool results of earlier calls). */
   onRequest?: (interaction: Interaction, params: Record<string, unknown>) => void;
+  /** A request passed through untracked (e.g. a background response that is only queued). */
+  untracked?: (params: Record<string, unknown>) => boolean;
   /** Record a non-streaming response. */
   /** Returns `false` when the response is not a finished call (nothing was recorded). */
   onResponse(
@@ -197,6 +199,9 @@ export interface InterceptorSpec {
     response: unknown,
     requestedModel: string | undefined,
     startedAt: number,
+    /** The call's request options (e.g. the OpenAI SDK's `__metadata.helperMethod`). */
+    options: unknown,
+    /** The raw HTTP response, when the SDK exposes it (gateway headers). */
     httpResponse?: Response,
   ): boolean | void;
   /** Observe a streaming response. `state` comes from `prepareStream`. */
@@ -208,10 +213,38 @@ export interface InterceptorSpec {
     httpResponse?: Response,
   ): StreamObserver;
   /** Adjust streaming params (must not mutate the input). */
-  prepareStream?: (params: Record<string, unknown>) => {
-    params: Record<string, unknown>;
-    state: unknown;
-  };
+  prepareStream?: (params: Record<string, unknown>) => PreparedStream;
+}
+
+/** Streaming params after `prepareStream`. */
+export interface PreparedStream {
+  params: Record<string, unknown>;
+  state: unknown;
+  /**
+   * Set when params were added that a host may reject: a request the host refuses (see `refusal`)
+   * is sent once more with these params (the caller's own), and `accepted()` runs when that works
+   * and the error named one of `names`.
+   */
+  fallback?:
+    | {
+        params: Record<string, unknown>;
+        state: unknown;
+        accepted: () => void;
+        names: readonly string[];
+      }
+    | undefined;
+}
+
+/**
+ * `named`: an HTTP 400/422 naming a param we added. `unclear`: one with no error code, so possibly
+ * ours. Otherwise undefined: a coded error (a content filter, a prompt too long) is never sent twice.
+ */
+function refusal(err: unknown, names: readonly string[]): 'named' | 'unclear' | undefined {
+  const e = err as { status?: unknown; code?: unknown; message?: unknown; error?: unknown } | null;
+  if (e?.status !== 400 && e?.status !== 422) return undefined;
+  const text = `${String(e.message)} ${safe(() => JSON.stringify(e.error)) ?? ''}`;
+  if (names.some((name) => text.includes(name))) return 'named';
+  return e.code == null ? 'unclear' : undefined;
 }
 
 /**
@@ -225,13 +258,17 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
   return (original) =>
     function intercepted(...args: unknown[]): unknown {
       let params = args[0] as Record<string, unknown> | undefined;
+      const untracked = spec.untracked;
+      const request = params;
+      if (untracked && request && safe(() => untracked(request))) return original(...args);
       const isStream = params?.stream === true;
       let streamState: unknown;
+      let fallback: PreparedStream['fallback'];
       const prepareStream = spec.prepareStream;
       if (isStream && params && prepareStream) {
         const input = params;
         const prepared = safe(() => prepareStream(input));
-        if (prepared) ({ params, state: streamState } = prepared);
+        if (prepared) ({ params, state: streamState, fallback } = prepared);
       }
       const startedAt = Date.now();
       // The SDK's own calls (the classifier) are never tracked.
@@ -257,14 +294,7 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         failed = true;
         safe(() => {
           const errorType = errorTypeForError(err);
-          interaction.recordCall({
-            provider,
-            model,
-            requestedModel: model,
-            errorType,
-            integration,
-            startedAt,
-          });
+          interaction.recordCall({ provider, model, errorType, integration, startedAt });
           markRecorded(err);
           if (ephemeral)
             interaction.end({
@@ -284,7 +314,14 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         }
         closeStream?.();
         safe(() => {
-          const recorded = spec.onResponse(interaction, result, model, startedAt, httpResponse);
+          const recorded = spec.onResponse(
+            interaction,
+            result,
+            model,
+            startedAt,
+            args[1],
+            httpResponse,
+          );
           if (ephemeral && recorded !== false) interaction.end();
         });
         return result;
@@ -297,11 +334,16 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         onError(err);
         throw err;
       }
+      if (fallback && isApiPromise(pending))
+        return withFallback(pending, fallback, onSuccess, onError, (retry) => {
+          streamState = retry.state;
+          return original(retry.params, ...args.slice(1));
+        });
       if (isApiPromise(pending)) {
         // HTTP failures surface on responsePromise; the caller still gets the original rejection.
         pending.responsePromise.then(undefined, onError);
-        // The OpenAI SDK passes the raw response to this transform without consuming it separately,
-        // preserving `.withResponse()`, `.asResponse()` and repeated awaits.
+        // No eager parse here: it would consume the body that `.asResponse()` callers read. The
+        // transform also gets the raw response, for gateway headers.
         return pending._thenUnwrap((data, props) => onSuccess(data, props?.response));
       }
       return Promise.resolve(pending).then(onSuccess, (err: unknown) => {
@@ -311,11 +353,83 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
     };
 }
 
+type ApiPromiseFull = ApiPromiseLike &
+  PromiseLike<unknown> & {
+    withResponse(): Promise<unknown>;
+    asResponse(): Promise<unknown>;
+    finally(onFinally?: () => void): Promise<unknown>;
+  };
+
+/**
+ * A request sent with params a host may reject: when the host refuses it (see `refusal`), it is sent
+ * once more as the caller wrote it, and only the outcome of the request that answered is recorded.
+ * The caller gets the first request's APIPromise, with `then`, `withResponse()` and `asResponse()`
+ * settled by whichever request answered.
+ */
+function withFallback(
+  first: ApiPromiseLike,
+  fallback: NonNullable<PreparedStream['fallback']>,
+  onSuccess: (data: unknown, httpResponse?: Response) => unknown,
+  onError: (err: unknown) => void,
+  resend: (retry: NonNullable<PreparedStream['fallback']>) => unknown,
+): unknown {
+  // Boxed: an APIPromise is thenable, and resolving with it would parse it here.
+  const answered = first.responsePromise.then(
+    () => ({ promise: first }),
+    (err: unknown) => {
+      const why = refusal(err, fallback.names);
+      if (!why) throw err;
+      const again = resend(fallback);
+      if (!isApiPromise(again)) throw err;
+      return again.responsePromise.then(() => {
+        if (why === 'named') safe(fallback.accepted);
+        return { promise: again };
+      });
+    },
+  );
+  answered.then(undefined, onError);
+  const chosen = answered.then(({ promise }) => ({
+    promise: promise._thenUnwrap((data, props) =>
+      onSuccess(data, props?.response),
+    ) as ApiPromiseFull,
+  }));
+  chosen.then(undefined, () => undefined); // the caller sees the rejection when it awaits
+  const settled = () => chosen.then(({ promise }) => promise as PromiseLike<unknown>);
+  return new Proxy(first._thenUnwrap((data) => data) as ApiPromiseFull, {
+    get(obj, prop) {
+      switch (prop) {
+        case 'then':
+          return (ok?: (v: unknown) => unknown, ko?: (e: unknown) => unknown) =>
+            settled().then(ok, ko);
+        case 'catch':
+          return (ko?: (e: unknown) => unknown) => settled().then(undefined, ko);
+        case 'finally':
+          return (done?: () => void) => Promise.resolve(settled()).finally(done);
+        case 'withResponse':
+          return () => chosen.then(({ promise }) => promise.withResponse());
+        case 'asResponse':
+          return () => chosen.then(({ promise }) => promise.asResponse());
+        default: {
+          const value: unknown = Reflect.get(obj, prop, obj);
+          return typeof value === 'function' ? (value as AnyFn).bind(obj) : value;
+        }
+      }
+    },
+  });
+}
+
 /** Common stream bookkeeping: tokens seen so far, and recording when the stream ends. */
 export class BaseStreamObserver implements StreamObserver {
   responseId: string | undefined;
   inputTokens: number | undefined;
   outputTokens: number | undefined;
+  reasoningTokens: number | undefined;
+  /**
+   * Provider requests the stream spans: more with Google automatic function calling, where some
+   * of them may report no usage (`usageComplete` false).
+   */
+  callCount = 1;
+  usageComplete = true;
   cachedInputTokens = 0;
   cacheWriteTokens = 0;
   cacheWrite1hTokens = 0;
@@ -431,6 +545,8 @@ export class BaseStreamObserver implements StreamObserver {
       requestedModel: this.requestedModel,
       inputTokens: this.inputTokens ?? 0,
       outputTokens: this.outputTokens ?? 0,
+      reasoningTokens: this.reasoningTokens,
+      callCount: this.callCount,
       cachedInputTokens: this.cachedInputTokens,
       cacheWriteTokens: this.cacheWriteTokens,
       cacheWrite1hTokens: this.cacheWrite1hTokens,
@@ -440,7 +556,10 @@ export class BaseStreamObserver implements StreamObserver {
       // A stream closed before it completed is a cancelled call: its partial tokens are
       // kept but left unpriced, since that is not what the provider bills.
       errorType: cancelled ? 'cancelled' : undefined,
-      usageKnown: !cancelled && (this.inputTokens !== undefined || this.outputTokens !== undefined),
+      usageKnown:
+        !cancelled &&
+        this.usageComplete &&
+        (this.inputTokens !== undefined || this.outputTokens !== undefined),
       startedAt: this.startedAt,
       outputText: this.text || undefined,
     });

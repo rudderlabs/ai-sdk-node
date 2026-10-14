@@ -1,7 +1,8 @@
 /**
  * Vercel AI SDK language model middleware: `@rudderstack/ai/vercel-ai-sdk`.
  *
- * Targets AI SDK v7 (middleware `specificationVersion: 'v4'`, nested usage).
+ * Works with AI SDK v5, v6 and v7: `wrapLanguageModel` ignores the middleware's version field, and
+ * the stream parts read here are the same in all three. Usage shapes differ (see `usageOf`).
  *
  * @packageDocumentation
  */
@@ -14,6 +15,8 @@ import {
   wasRecorded,
 } from '../core/errors.js';
 import { interactionForCall, type Interaction, type ToolCall } from '../core/interaction.js';
+import { reportedCost } from '../core/pricing.js';
+import { normalizeProvider } from '../core/provider-normalization.js';
 import { state } from '../core/state.js';
 import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
@@ -36,21 +39,10 @@ export interface NormalisedUsage {
   outputTokens: number;
   cachedInputTokens: number;
   cacheWriteTokens: number;
+  reasoningTokens?: number;
 }
 
 const INTEGRATION = 'vercel-ai-sdk' as const;
-const costOf = (value: unknown): number | undefined => {
-  if (typeof value === 'string' && value.trim() === '') return undefined;
-  const cost = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : NaN;
-  return Number.isFinite(cost) && cost >= 0 ? cost : undefined;
-};
-const gatewayCost = (metadata: unknown): number | undefined => {
-  if (!metadata || typeof metadata !== 'object') return undefined;
-  const gateway = (metadata as Record<string, unknown>).gateway;
-  return gateway && typeof gateway === 'object'
-    ? costOf((gateway as Record<string, unknown>).cost)
-    : undefined;
-};
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 
 interface Usage {
@@ -58,33 +50,99 @@ interface Usage {
   outputTokens: number;
   cachedInputTokens: number;
   cacheWriteTokens: number;
+  reasoningTokens?: number;
+}
+
+const isNum = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v);
+const obj = (v: unknown): Record<string, unknown> | undefined =>
+  v && typeof v === 'object' ? (v as Record<string, unknown>) : undefined;
+
+/** Vercel AI Gateway metadata: its cost (a decimal string) and the provider that served the call. */
+function gatewayOf(providerMetadata: unknown): {
+  costUsd: number | undefined;
+  provider: string | undefined;
+} {
+  const gateway = obj(obj(providerMetadata)?.gateway);
+  const served = obj(gateway?.routing)?.finalProvider;
+  return {
+    costUsd: reportedCost(gateway?.cost),
+    provider: typeof served === 'string' ? normalizeProvider(served) : undefined,
+  };
 }
 
 /**
- * Spec v0.2 token fields from AI SDK v7 usage (`inputTokens.total`, `cacheRead`, `cacheWrite`).
+ * Spec v0.2 token fields from AI SDK usage, in any of its shapes:
+ * - v6/v7 provider usage (`inputTokens.total`, `cacheRead`, `cacheWrite`; `outputTokens.total`
+ *   includes reasoning);
+ * - v6/v7 `generateText` usage (`inputTokenDetails`, `outputTokenDetails`);
+ * - v5 provider usage (flat `inputTokens`, `cachedInputTokens`, `reasoningTokens`).
+ *
  * `undefined` when the provider reported no usage: unknown, not zero, so the call is never
- * priced at $0.
+ * priced at $0. `providerMetadata` fills what v5 usage lacks (Anthropic's cache tokens).
  */
-function usageOf(usage: unknown): Usage | undefined {
-  if (!usage || typeof usage !== 'object') return undefined;
-  const { inputTokens: input, outputTokens: output } = usage as Record<string, unknown>;
-  if (!input || typeof input !== 'object') return undefined;
-  const i = input as Record<string, unknown>;
-  const o = (output ?? {}) as Record<string, unknown>;
-  if ([i.total, i.noCache, o.total].every((v) => typeof v !== 'number')) return undefined;
-  const read = num(i.cacheRead);
-  const write = num(i.cacheWrite);
-  const total = typeof i.total === 'number' ? i.total : num(i.noCache) + read + write;
+function usageOf(usage: unknown, providerMetadata?: unknown): Usage | undefined {
+  const u = obj(usage);
+  if (!u) return undefined;
+  const nestedIn = obj(u.inputTokens);
+  if (nestedIn) {
+    const o = obj(u.outputTokens) ?? {};
+    if (![nestedIn.total, nestedIn.noCache, o.total].some(isNum)) return undefined;
+    const read = num(nestedIn.cacheRead);
+    const write = num(nestedIn.cacheWrite);
+    return {
+      inputTokens: isNum(nestedIn.total) ? nestedIn.total : num(nestedIn.noCache) + read + write,
+      outputTokens: num(o.total),
+      ...(isNum(o.reasoning) ? { reasoningTokens: o.reasoning } : {}),
+      cachedInputTokens: read,
+      cacheWriteTokens: write,
+    };
+  }
+  const inDetails = obj(u.inputTokenDetails);
+  const outDetails = obj(u.outputTokenDetails);
+  if (inDetails || outDetails) {
+    const i = inDetails ?? {};
+    const o = outDetails ?? {};
+    const read = num(i.cacheReadTokens);
+    const write = num(i.cacheWriteTokens);
+    const input = isNum(u.inputTokens) ? u.inputTokens : undefined;
+    const output = isNum(u.outputTokens) ? u.outputTokens : undefined;
+    if (input === undefined && output === undefined && ![i.noCacheTokens, o.textTokens].some(isNum))
+      return undefined;
+    return {
+      inputTokens: input ?? num(i.noCacheTokens) + read + write,
+      outputTokens: output ?? num(o.textTokens) + num(o.reasoningTokens),
+      ...(isNum(o.reasoningTokens) ? { reasoningTokens: o.reasoningTokens } : {}),
+      cachedInputTokens: read,
+      cacheWriteTokens: write,
+    };
+  }
+  if (!isNum(u.inputTokens) && !isNum(u.outputTokens)) return undefined;
+  let input = num(u.inputTokens);
+  let output = num(u.outputTokens);
+  const read = num(u.cachedInputTokens);
+  let write = 0;
+  // @ai-sdk/anthropic 2.x reports input without the cache, and cache writes only in metadata.
+  const anthropic = obj(obj(providerMetadata)?.anthropic);
+  if (anthropic) {
+    write = num(anthropic.cacheCreationInputTokens);
+    input += read + write;
+  }
+  // Some v5 providers (Google) leave reasoning out of outputTokens but in totalTokens. `>=`: Gemini's
+  // total also counts tool-use prompt tokens (search grounding, code execution).
+  const reasoning = num(u.reasoningTokens);
+  if (reasoning && isNum(u.totalTokens) && u.totalTokens >= num(u.inputTokens) + output + reasoning)
+    output += reasoning;
   return {
-    inputTokens: num(total),
-    outputTokens: num(o.total),
+    inputTokens: input,
+    outputTokens: output,
+    ...(isNum(u.reasoningTokens) ? { reasoningTokens: u.reasoningTokens } : {}),
     cachedInputTokens: read,
     cacheWriteTokens: write,
   };
 }
 
 /**
- * Normalises AI SDK v7 usage to spec v0.2 token fields; `undefined` when usage is unknown.
+ * Normalises AI SDK v5, v6 or v7 usage to spec v0.2 token fields; `undefined` when usage is unknown.
  * @deprecated Internal, removed in 1.0.
  */
 export function normaliseUsage(usage: unknown): Usage | undefined {
@@ -161,6 +219,30 @@ interface ModelInfo {
   modelId?: unknown;
 }
 
+// A failed attempt inside an interaction waits: the AI SDK may retry it, and a retried call counts
+// once, as with the provider wrappers. It is recorded when another call starts or the interaction
+// ends. Shared by every middleware instance, so a fallback model's call records it first.
+interface Attempt {
+  prompt: object;
+  model: object;
+  record: () => void;
+}
+const pending = new WeakMap<Interaction, Set<Attempt>>();
+
+// Retries of one call resend the same prompt: it identifies the attempts of that call.
+const attemptKey = (params: { prompt?: unknown }): object =>
+  params.prompt && typeof params.prompt === 'object' ? params.prompt : params;
+
+const begin = (interaction: Interaction, prompt: object, model: object): void => {
+  const waiting = pending.get(interaction);
+  if (!waiting) return;
+  for (const attempt of [...waiting]) {
+    // A retry resends the prompt to the same model; a fallback sends it to another one.
+    if (attempt.prompt === prompt && attempt.model === model) waiting.delete(attempt);
+    else attempt.record();
+  }
+};
+
 /**
  * Language model middleware that reports every model call, including each step of a
  * multi-step tool loop and any extra calls (a router, a classifier) in the same
@@ -189,10 +271,10 @@ export function rudderstackMiddleware(
     model: ModelInfo,
     r: {
       usage?: unknown;
+      providerMetadata?: unknown;
       finishReason?: unknown;
       responseId?: string | undefined;
       modelId?: string | undefined;
-      providerMetadata?: unknown;
       toolCalls: ToolCall[];
       toolResults: ToolResultPart[];
       text?: string | undefined;
@@ -200,14 +282,16 @@ export function rudderstackMiddleware(
       startedAt: number;
     },
   ): void => {
-    const u = usageOf(r.usage);
+    const u = usageOf(r.usage, r.providerMetadata);
+    const gateway = gatewayOf(r.providerMetadata);
+    const requested = typeof model.modelId === 'string' ? model.modelId : undefined;
     const recorded = interaction.recordCall({
       integration: INTEGRATION,
-      provider: providerOf(model),
-      model: r.modelId ?? (typeof model.modelId === 'string' ? model.modelId : undefined),
-      requestedModel: typeof model.modelId === 'string' ? model.modelId : undefined,
+      provider: gateway.provider ?? providerOf(model),
+      model: r.modelId ?? requested,
+      requestedModel: requested,
       ...(u ?? {}),
-      costUsd: gatewayCost(r.providerMetadata),
+      costUsd: gateway.costUsd,
       agentName,
       responseId: r.responseId,
       finishReason: finishReasonOf(r.finishReason),
@@ -223,37 +307,26 @@ export function rudderstackMiddleware(
     }
   };
 
-  // Retries of one call resend the same prompt: it identifies the attempts of that call.
-  const attemptKey = (params: { prompt?: unknown }): object =>
-    params.prompt && typeof params.prompt === 'object' ? params.prompt : params;
-  // A failed attempt inside an interaction waits: the AI SDK may retry it (with the same prompt),
-  // and a retried call counts once, as with the provider wrappers. It is recorded when another
-  // call starts or the interaction ends.
-  const pending = new WeakMap<Interaction, Map<object, () => void>>();
-  const begin = (interaction: Interaction, params: object): void => {
-    const waiting = pending.get(interaction);
-    if (!waiting) return;
-    waiting.delete(params); // a retry of that attempt
-    for (const record of [...waiting.values()]) record();
-  };
   const failed = (
     interaction: Interaction,
     ephemeral: boolean,
-    params: object,
+    prompt: object,
     model: ModelInfo,
     err: unknown,
     startedAt: number,
   ): void => {
     if (ephemeral) return recordError(interaction, ephemeral, model, err, startedAt);
     let waiting = pending.get(interaction);
-    if (!waiting) pending.set(interaction, (waiting = new Map<object, () => void>()));
-    const record = (): void => {
-      if (waiting.get(params) !== record) return;
-      waiting.delete(params);
-      recordError(interaction, ephemeral, model, err, startedAt);
+    if (!waiting) pending.set(interaction, (waiting = new Set<Attempt>()));
+    const attempt: Attempt = {
+      prompt,
+      model,
+      record: () => {
+        if (waiting.delete(attempt)) recordError(interaction, ephemeral, model, err, startedAt);
+      },
     };
-    waiting.set(params, record);
-    interaction.beforeEnd(record);
+    waiting.add(attempt);
+    interaction.beforeEnd(attempt.record);
   };
 
   const recordError = (
@@ -262,24 +335,27 @@ export function rudderstackMiddleware(
     model: ModelInfo,
     err: unknown,
     startedAt: number,
+    tools?: { toolCalls: ToolCall[]; toolResults: ToolResultPart[] },
   ): void => {
     safe(() => {
       const errorType = errorTypeForError(err);
-      if (wasRecorded(err)) {
-        // a provider wrapper underneath already recorded this failed call
-        if (ephemeral) interaction.end({ status: statusForErrorType(errorType), errorType });
-        return;
+      // skipped when a provider wrapper underneath already recorded this failed call
+      if (!wasRecorded(err)) {
+        markRecorded(err);
+        interaction.recordCall({
+          integration: INTEGRATION,
+          provider: providerOf(model),
+          model: typeof model.modelId === 'string' ? model.modelId : undefined,
+          agentName,
+          errorType,
+          startedAt,
+        });
       }
-      markRecorded(err);
-      interaction.recordCall({
-        integration: INTEGRATION,
-        provider: providerOf(model),
-        model: typeof model.modelId === 'string' ? model.modelId : undefined,
-        requestedModel: typeof model.modelId === 'string' ? model.modelId : undefined,
-        agentName,
-        errorType,
-        startedAt,
-      });
+      // tools the model already invoked still count
+      if (tools?.toolCalls.length) {
+        interaction.recordToolCall(tools.toolCalls.length, tools.toolCalls);
+        for (const part of tools.toolResults) recordResponseToolResult(interaction, part);
+      }
       if (ephemeral) interaction.end({ status: statusForErrorType(errorType), errorType });
     });
   };
@@ -292,7 +368,7 @@ export function rudderstackMiddleware(
       if (state.untracked.getStore()) return doGenerate();
       const startedAt = Date.now();
       const [interaction, ephemeral] = interactionForCall({ analytics, integration: INTEGRATION });
-      safe(() => begin(interaction, attemptKey(params)));
+      safe(() => begin(interaction, attemptKey(params), model));
       safe(() => recordPromptToolResults(interaction, params.prompt));
       interaction.keepMessages(params.prompt);
       let result: Awaited<ReturnType<typeof doGenerate>>;
@@ -309,10 +385,10 @@ export function rudderstackMiddleware(
         );
         record(interaction, model, {
           usage: result.usage,
+          providerMetadata: result.providerMetadata,
           finishReason: result.finishReason,
           responseId: result.response?.id,
           modelId: result.response?.modelId,
-          providerMetadata: result.providerMetadata,
           toolCalls,
           toolResults: content,
           text: content.map((c) => (c.type === 'text' ? c.text : '')).join(''),
@@ -328,7 +404,7 @@ export function rudderstackMiddleware(
       if (state.untracked.getStore()) return doStream();
       const startedAt = Date.now();
       const [interaction, ephemeral] = interactionForCall({ analytics, integration: INTEGRATION });
-      safe(() => begin(interaction, attemptKey(params)));
+      safe(() => begin(interaction, attemptKey(params), model));
       safe(() => recordPromptToolResults(interaction, params.prompt));
       interaction.keepMessages(params.prompt);
       let result: Awaited<ReturnType<typeof doStream>>;
@@ -340,10 +416,10 @@ export function rudderstackMiddleware(
       }
       const seen: {
         usage?: unknown;
+        providerMetadata?: unknown;
         finishReason?: unknown;
         responseId?: string;
         modelId?: string;
-        providerMetadata?: unknown;
         toolCalls: ToolCall[];
         toolResults: ToolResultPart[];
         text: string;
@@ -392,13 +468,13 @@ export function rudderstackMiddleware(
                 break;
               case 'finish':
                 seen.usage = part.usage;
-                seen.finishReason = part.finishReason;
                 seen.providerMetadata = part.providerMetadata;
+                seen.finishReason = part.finishReason;
                 break;
               case 'error':
                 if (!done) {
                   done = true;
-                  recordError(interaction, ephemeral, model, part.error, startedAt);
+                  recordError(interaction, ephemeral, model, part.error, startedAt, seen);
                 }
                 break;
               default:

@@ -22,8 +22,6 @@ import {
 import { captureWarnings, checkedClient, FakeAnalytics, setup } from './helpers.ts';
 import packageJson from '../package.json' with { type: 'json' };
 import { markRecorded, normalizeToolErrorType, wasRecorded } from '../src/core/errors.ts';
-import { normalizeProvider } from '../src/core/provider-normalization.ts';
-import { aiSdkProviderName } from '../src/internal/ai-sdk-provider.ts';
 
 const PRICES = {
   'gpt-4o-mini': { inputPerMtok: 0.15, outputPerMtok: 0.6, cachedInputPerMtok: 0.075 },
@@ -36,6 +34,40 @@ const PRICES = {
 };
 
 describe('interaction totals', () => {
+  it('reports reasoning tokens as an optional subset of output tokens', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    await aiInteraction({ userId: 'u' }, (interaction) => {
+      interaction.recordCall({
+        provider: 'openai',
+        model: 'reasoner',
+        inputTokens: 4,
+        outputTokens: 10,
+        reasoningTokens: 6,
+      });
+      interaction.recordCall({
+        provider: 'anthropic',
+        model: 'claude',
+        inputTokens: 2,
+        outputTokens: 3,
+      });
+    });
+    expect(analytics.response()).toMatchObject({
+      total_output_tokens: 13,
+      total_reasoning_tokens: 6,
+    });
+    expect(analytics.response().usage_breakdown).toEqual([
+      expect.objectContaining({ reasoning_tokens: 6 }),
+      expect.not.objectContaining({ reasoning_tokens: expect.anything() }),
+    ]);
+    expect(analytics.named('ai_llm_response_received')[0]!.properties).toHaveProperty(
+      'reasoning_tokens',
+      6,
+    );
+    expect(analytics.named('ai_llm_response_received')[1]!.properties).not.toHaveProperty(
+      'reasoning_tokens',
+    );
+  });
+
   it('emits one ai_response_received with flat totals and a per-model breakdown', async () => {
     const analytics = setup({ prices: PRICES });
     await aiContext({ userId: 'user_42', conversationId: 'conv_1', feature: 'support_bot' }, () =>
@@ -95,6 +127,87 @@ describe('interaction totals', () => {
     expect(breakdown[1]!.cost_usd).toBeCloseTo((380 * 3 + 3200 * 0.3 + 430 * 15) / 1e6, 10);
   });
 
+  it('matches Bedrock, inference profile, Vertex and explicit Azure deployment model IDs', () => {
+    setup({
+      prices: {
+        'claude-sonnet-4-5': { inputPerMtok: 3, outputPerMtok: 15 },
+        'gpt-4o': { inputPerMtok: 2.5, outputPerMtok: 10 },
+      },
+      azureDeploymentModels: { 'support-production': 'gpt-4o' },
+    });
+    expect(estimateCost('aws.bedrock', 'anthropic.claude-sonnet-4-5-20250929-v1:0', 1e6, 0)).toBe(
+      3,
+    );
+    expect(
+      estimateCost('aws.bedrock', 'eu.anthropic.claude-sonnet-4-5-20250929-v1:0', 0, 1e6),
+    ).toBe(15);
+    expect(estimateCost('gcp.vertex_ai', 'claude-sonnet-4-5@20250929', 1e6, 0)).toBe(3);
+    expect(estimateCost('azure.ai.openai', 'support-production', 1e6, 0)).toBe(2.5);
+    expect(estimateCost('azure.ai.openai', 'unmapped-production', 1e6, 0)).toBeUndefined();
+    expect(
+      estimateCost('aws.bedrock', 'anthropic.claude-sonnet-4-5-mini-v1:0', 1e6, 0),
+    ).toBeUndefined();
+    configure({ azureDeploymentModels: {} });
+    expect(estimateCost('azure.ai.openai', 'support-production', 1e6, 0)).toBeUndefined();
+  });
+
+  it.each(['', 'us.', 'us-gov.', 'eu.', 'apac.', 'jp.', 'au.', 'global.'])(
+    'prices the Bedrock model ID with inference profile prefix %j',
+    (prefix) => {
+      setup({ prices: { 'claude-sonnet-4-5': { inputPerMtok: 3, outputPerMtok: 15 } } });
+      const model = `${prefix}anthropic.claude-sonnet-4-5-20250929-v1:0`;
+      expect(estimateCost('aws.bedrock', model, 1e6, 0)).toBe(3);
+      expect(estimateCost('AWS.Bedrock', model.toUpperCase(), 1e6, 0)).toBe(3);
+      // Prefixes are only stripped for aws.bedrock.
+      expect(estimateCost('anthropic', model, 1e6, 0)).toBeUndefined();
+    },
+  );
+
+  it('prefers a literal Bedrock ID price, then the stripped forms; never strips mid-name', () => {
+    setup({
+      prices: {
+        'nova-pro': { inputPerMtok: 0.8, outputPerMtok: 3.2 },
+        'claude-sonnet-4-5': { inputPerMtok: 3, outputPerMtok: 15 },
+        'anthropic.claude-sonnet-4-5': { inputPerMtok: 4, outputPerMtok: 15 },
+        'us.anthropic.claude-sonnet-4-5': { inputPerMtok: 5, outputPerMtok: 15 },
+      },
+    });
+    expect(estimateCost('aws.bedrock', 'amazon.nova-pro-v1:0', 1e6, 0)).toBe(0.8);
+    expect(estimateCost('aws.bedrock', 'us.amazon.nova-pro-v1:0', 1e6, 0)).toBe(0.8);
+    // Longest registered name wins first; on equal names the earlier (more literal) candidate.
+    expect(
+      estimateCost('aws.bedrock', 'us.anthropic.claude-sonnet-4-5-20250929-v1:0', 1e6, 0),
+    ).toBe(5);
+    expect(
+      estimateCost('aws.bedrock', 'eu.anthropic.claude-sonnet-4-5-20250929-v1:0', 1e6, 0),
+    ).toBe(4);
+    expect(estimateCost('aws.bedrock', 'claude-sonnet-4-5-20250929-v1:0', 1e6, 0)).toBe(3);
+    expect(
+      estimateCost('aws.bedrock', 'xx.anthropic.us.claude-sonnet-4-5', 1e6, 0),
+    ).toBeUndefined();
+  });
+
+  it('validates azureDeploymentModels before any other configure change', () => {
+    const analytics = setup({ azureDeploymentModels: { 'Support-Prod': 'GPT-4o' } });
+    registerPrice('gpt-4o', { inputPerMtok: 2.5, outputPerMtok: 10 });
+    for (const bad of [{ '': 'gpt-4o' }, { dep: '' }, { dep: 1 }])
+      expect(() =>
+        configure({ captureContent: true, azureDeploymentModels: bad as Record<string, string> }),
+      ).toThrow(TypeError);
+    expect(estimateCost('azure.ai.openai', 'support-prod', 1e6, 0)).toBe(2.5);
+    // Only for Azure OpenAI; clearPrices keeps the mapping.
+    expect(estimateCost('openai', 'support-prod', 1e6, 0)).toBeUndefined();
+    clearPrices();
+    registerPrice('gpt-4o', { inputPerMtok: 2.5, outputPerMtok: 10 });
+    expect(estimateCost('azure.ai.openai', 'SUPPORT-PROD', 1e6, 0)).toBe(2.5);
+    // Replaces the previous mapping; undefined clears it.
+    configure({ azureDeploymentModels: { other: 'gpt-4o' } });
+    expect(estimateCost('azure.ai.openai', 'support-prod', 1e6, 0)).toBeUndefined();
+    configure({ azureDeploymentModels: undefined });
+    expect(estimateCost('azure.ai.openai', 'other', 1e6, 0)).toBeUndefined();
+    expect(analytics.events).toEqual([]);
+  });
+
   it('ships no prices: tokens only, no total_cost_usd', async () => {
     const analytics = setup();
     await aiInteraction({ userId: 'u' }, (i) =>
@@ -106,7 +219,7 @@ describe('interaction totals', () => {
     expect(p.total_tokens).toBe(15);
   });
 
-  it('prices vendor-prefixed models and emits served, requested, and canonical provider names', async () => {
+  it('prices a router call by its bare model and reports the served vendor and requested model', async () => {
     const analytics = setup({
       prices: { 'gpt-4o': { inputPerMtok: 1, outputPerMtok: 2, provider: 'openai' } },
       emitLlmCalls: true,
@@ -123,7 +236,6 @@ describe('interaction totals', () => {
     expect(analytics.response()).toMatchObject({
       primary_provider: 'openai',
       primary_model: 'openai/gpt-4o-2024-08-06',
-      requested_model: 'openai/auto',
       total_cost_usd: 2,
       usage_breakdown: [
         {
@@ -288,7 +400,7 @@ describe('interaction totals', () => {
     expect(analytics.response().llm_call_count).toBe(2);
   });
 
-  it('deduplicates router response IDs in the original router namespace', async () => {
+  it('counts a router call once when a wrapper and a framework both report it', async () => {
     const analytics = setup();
     await aiInteraction({ userId: 'u' }, (i) => {
       i.recordCall({
@@ -296,21 +408,34 @@ describe('interaction totals', () => {
         model: 'openai/gpt-4o',
         inputTokens: 1,
         outputTokens: 1,
-        responseId: 'same-router-local-id',
+        responseId: 'gen-1',
       });
       i.recordCall({
-        provider: 'litellm',
+        provider: 'openai',
         model: 'openai/gpt-4o',
         inputTokens: 1,
         outputTokens: 1,
-        responseId: 'same-router-local-id',
+        responseId: 'gen-1',
       });
     });
     expect(analytics.response()).toMatchObject({
-      llm_call_count: 2,
+      llm_call_count: 1,
       primary_provider: 'openai',
       primary_model: 'openai/gpt-4o',
     });
+  });
+
+  it('omits requested_model when the served model is the requested one, or a version of it', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ provider: 'openai', model: 'gpt-4o-2024-08-06', requestedModel: 'gpt-4o' });
+      i.recordCall({ provider: 'openrouter', model: 'openai/gpt-4o', requestedModel: 'gpt-4o' });
+      i.recordCall({ provider: 'litellm', model: 'qwen3:1.7b', requestedModel: 'fast' });
+    });
+    expect(
+      analytics.named('ai_llm_response_received').map((e) => e.properties.requested_model),
+    ).toEqual([undefined, undefined, 'fast']);
+    expect(analytics.response().requested_model).toBeUndefined();
   });
 
   it('timestamps every message, including trackAction', () => {
@@ -897,9 +1022,27 @@ describe('errors', () => {
     [{ name: 'APIConnectionError' }, 'connection_error', 'error'],
     [{ status: 429, code: 'insufficient_quota' }, 'rate_limit', 'error'],
     [{ name: 'AI_RetryError', lastError: { statusCode: 429 } }, 'rate_limit', 'error'],
+    [{ name: 'LengthFinishReasonError' }, 'length', 'error'],
+    [{ name: 'ContentFilterFinishReasonError' }, 'content_filter', 'error'],
     [{ status: 408 }, 'timeout', 'timeout'],
     [{ statusCode: 504 }, 'timeout', 'timeout'],
     [{ status: 500 }, 'api_error', 'error'],
+    // AWS SDK v3 errors: modeled names, status in $metadata
+    [{ name: 'ThrottlingException', $metadata: {} }, 'rate_limit', 'error'],
+    [{ name: 'ValidationException', $metadata: {} }, 'invalid_request', 'error'],
+    [{ name: 'AccessDeniedException', $metadata: {} }, 'auth_error', 'error'],
+    [{ name: 'ModelTimeoutException', $metadata: {} }, 'timeout', 'timeout'],
+    [
+      { name: 'ServiceQuotaExceededException', $metadata: { httpStatusCode: 429 } },
+      'rate_limit',
+      'error',
+    ],
+    [{ name: 'InternalServerException', $metadata: { httpStatusCode: 500 } }, 'api_error', 'error'],
+    [
+      { name: 'ServiceUnavailableException', $metadata: { httpStatusCode: 401 } },
+      'auth_error',
+      'error',
+    ],
     [undefined, 'api_error', 'error'],
   ] as const;
 
@@ -909,7 +1052,10 @@ describe('errors', () => {
   });
 
   it('accepts every central model error category as a tool error category', () => {
-    for (const [, errorType] of errorCases)
+    // length / content_filter come only from OpenAI parse helpers, never from a tool.
+    for (const [, errorType] of errorCases.filter(
+      ([, t]) => t !== 'length' && t !== 'content_filter',
+    ))
       expect(normalizeToolErrorType(errorType)).toBe(errorType);
     expect(normalizeToolErrorType('raw provider message')).toBe('api_error');
   });
@@ -1261,6 +1407,33 @@ describe('configure and pricing', () => {
     expect(estimateCost('x', undefined, 1, 1)).toBeUndefined();
   });
 
+  it("shares google and google.vertex prices; the call's own provider wins", () => {
+    setup();
+    registerPrice('gemini-2.5-flash', { inputPerMtok: 1, outputPerMtok: 0, provider: 'google' });
+    expect(estimateCost('google', 'gemini-2.5-flash-001', 1e6, 0)).toBe(1);
+    expect(estimateCost('google.vertex', 'gemini-2.5-flash-001', 1e6, 0)).toBe(1);
+    expect(estimateCost('openai', 'gemini-2.5-flash', 1e6, 0)).toBeUndefined();
+    registerPrice('gemini-2.5-flash', {
+      inputPerMtok: 3,
+      outputPerMtok: 0,
+      provider: 'google.vertex',
+    });
+    expect(estimateCost('google.vertex', 'gemini-2.5-flash', 1e6, 0)).toBe(3);
+    expect(estimateCost('google', 'gemini-2.5-flash', 1e6, 0)).toBe(1);
+  });
+
+  it('keeps a reported 0 and never more reasoning tokens than output tokens', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ provider: 'openai', model: 'a', outputTokens: 5, reasoningTokens: 0 });
+      i.recordCall({ provider: 'openai', model: 'b', outputTokens: 5, reasoningTokens: 9 });
+    });
+    expect(
+      analytics.named('ai_llm_response_received').map((e) => e.properties.reasoning_tokens),
+    ).toEqual([0, 5]);
+    expect(analytics.response().total_reasoning_tokens).toBe(5);
+  });
+
   it('prefers exact vendor-prefixed price registrations before bare-name fallback', () => {
     setup();
     registerPrice('gpt-4o', { inputPerMtok: 99, outputPerMtok: 99, provider: 'openai' });
@@ -1268,20 +1441,6 @@ describe('configure and pricing', () => {
     expect(estimateCost('openai', 'openai/gpt-4o', 1e6, 1e6)).toBe(10);
     expect(estimateCost('openai', 'openai/gpt-4o-2024-08-06', 1e6, 0)).toBe(3);
     expect(estimateCost('openai', 'openai/gpt-4o-mini', 1e6, 0)).toBeUndefined();
-  });
-
-  it('normalizes canonical providers without merging Azure AI Inference into Azure OpenAI', () => {
-    expect(normalizeProvider('azure.ai.inference')).toBe('azure.ai.inference');
-    expect(normalizeProvider('foundry')).toBe('azure.ai.inference');
-    expect(normalizeProvider('azure')).toBe('azure.ai.openai');
-    expect(normalizeProvider('azure.openai')).toBe('azure.ai.openai');
-  });
-
-  it('normalizes unknown dotted AI SDK provider IDs to the provider segment', () => {
-    expect(aiSdkProviderName('groq.chat')).toBe('groq');
-    expect(aiSdkProviderName('deepseek.chat')).toBe('deepseek');
-    expect(aiSdkProviderName('google.generative-ai.chat')).toBe('gcp.gemini');
-    expect(aiSdkProviderName('azure.ai.inference')).toBe('azure.ai.inference');
   });
 
   it('prices cache writes at cacheWritePerMtok, falling back to the input price', async () => {

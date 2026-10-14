@@ -46,7 +46,6 @@ spec:
           required: true
         - property: '#property:trigger'
         - property: '#property:primary_model'
-        - property: '#property:requested_model'
         - property: '#property:primary_provider'
         - property: '#property:latency_ms'
         - property: '#property:time_to_first_token_ms'
@@ -54,6 +53,7 @@ spec:
         - property: '#property:tool_call_count'
         - property: '#property:total_input_tokens'
         - property: '#property:total_output_tokens'
+        - property: '#property:total_reasoning_tokens'
         - property: '#property:total_tokens'
         - property: '#property:total_cached_input_tokens'
         - property: '#property:total_cache_write_tokens'
@@ -77,6 +77,7 @@ spec:
               required: true
             - property: '#property:output_tokens'
               required: true
+            - property: '#property:reasoning_tokens'
             - property: '#property:total_tokens'
               required: true
             - property: '#property:cached_input_tokens'
@@ -121,6 +122,7 @@ spec:
           required: true
         - property: '#property:output_tokens'
           required: true
+        - property: '#property:reasoning_tokens'
         - property: '#property:total_tokens'
         - property: '#property:cached_input_tokens'
         - property: '#property:cache_write_tokens'

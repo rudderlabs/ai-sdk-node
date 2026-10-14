@@ -4,7 +4,10 @@ export default defineConfig({
   entry: {
     index: 'src/index.ts',
     openai: 'src/openai/index.ts',
+    'openai-agents': 'src/openai-agents/index.ts',
     anthropic: 'src/anthropic/index.ts',
+    bedrock: 'src/bedrock/index.ts',
+    'google-genai': 'src/google-genai/index.ts',
     'vercel-ai-sdk': 'src/vercel-ai-sdk/index.ts',
     langchain: 'src/langchain/index.ts',
     'claude-agent-sdk': 'src/claude-agent-sdk/index.ts',
@@ -21,7 +24,10 @@ export default defineConfig({
   // Provider SDKs and OpenTelemetry are optional peers: never bundle them.
   external: [
     /^openai/,
+    /^@openai\/agents/,
     /^@anthropic-ai\//,
+    /^@aws-sdk\//,
+    /^@google\/genai/,
     /^ai$/,
     /^@ai-sdk\//,
     /^@langchain\//,

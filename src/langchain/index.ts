@@ -95,6 +95,9 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v 
 interface UsageMetadata {
   input_tokens?: number;
   output_tokens?: number;
+  output_token_details?: { reasoning?: number; reasoning_tokens?: number };
+  output_tokens_details?: { reasoning_tokens?: number };
+  completion_tokens_details?: { reasoning_tokens?: number };
   input_token_details?: {
     cache_read?: number;
     cache_creation?: number;
@@ -121,16 +124,38 @@ function tokensOf(usage: UsageMetadata) {
   return {
     inputTokens: num(usage.input_tokens),
     outputTokens: num(usage.output_tokens),
+    reasoningTokens:
+      usage.output_token_details?.reasoning ??
+      usage.output_token_details?.reasoning_tokens ??
+      usage.output_tokens_details?.reasoning_tokens ??
+      usage.completion_tokens_details?.reasoning_tokens,
     cachedInputTokens: num(details?.cache_read),
     cacheWriteTokens: write,
     cacheWrite1hTokens: write1h,
   };
 }
 
+type Tokens = ReturnType<typeof tokensOf>;
+
+/** Two usages added up, as LangChain merges chunk usage. */
+const addTokens = (a: Tokens, b: Tokens): Tokens => ({
+  inputTokens: a.inputTokens + b.inputTokens,
+  outputTokens: a.outputTokens + b.outputTokens,
+  // Only a reported count: unreported on both stays absent, never 0.
+  reasoningTokens:
+    a.reasoningTokens === undefined && b.reasoningTokens === undefined
+      ? undefined
+      : num(a.reasoningTokens) + num(b.reasoningTokens),
+  cachedInputTokens: a.cachedInputTokens + b.cachedInputTokens,
+  cacheWriteTokens: a.cacheWriteTokens + b.cacheWriteTokens,
+  cacheWrite1hTokens: a.cacheWrite1hTokens + b.cacheWrite1hTokens,
+});
+
 /** Sums usage over every generation (one per prompt in a batch). */
 function usageOf(output: LLMResult) {
   let inputTokens = 0;
   let outputTokens = 0;
+  let reasoningTokens: number | undefined;
   let cachedInputTokens = 0;
   let cacheWriteTokens = 0;
   let cacheWrite1hTokens = 0;
@@ -142,6 +167,8 @@ function usageOf(output: LLMResult) {
     const t = tokensOf(usage);
     inputTokens += t.inputTokens;
     outputTokens += t.outputTokens;
+    if (t.reasoningTokens !== undefined)
+      reasoningTokens = (reasoningTokens ?? 0) + num(t.reasoningTokens);
     cachedInputTokens += t.cachedInputTokens;
     cacheWriteTokens += t.cacheWriteTokens;
     cacheWrite1hTokens += t.cacheWrite1hTokens;
@@ -152,6 +179,7 @@ function usageOf(output: LLMResult) {
     return {
       inputTokens: num(legacy.promptTokens),
       outputTokens: num(legacy.completionTokens),
+      reasoningTokens: undefined,
       cachedInputTokens: 0,
       cacheWriteTokens: 0,
       cacheWrite1hTokens: 0,
@@ -161,6 +189,7 @@ function usageOf(output: LLMResult) {
   return {
     inputTokens,
     outputTokens,
+    reasoningTokens,
     cachedInputTokens,
     cacheWriteTokens,
     cacheWrite1hTokens,
@@ -180,7 +209,7 @@ interface RunEntry {
   /** A tool run: the key its call is recorded under, and when it started (`performance.now()`). */
   tool?: { key: string; started: number } | undefined;
   /** A model run that has not ended yet, with the usage streamed so far. */
-  open?: { usage: UsageMetadata | undefined } | undefined;
+  open?: { usage: Tokens | undefined } | undefined;
   /** Last callback for this run (epoch ms). */
   seen: number;
 }
@@ -302,7 +331,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       integration: INTEGRATION,
       provider: entry.provider,
       model: entry.model,
-      ...(usage ? tokensOf(usage) : {}),
+      ...usage,
       agentName: entry.agentName,
       errorType: 'cancelled',
       usageKnown: false,
@@ -343,6 +372,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     entry.startedAt = Date.now();
     entry.open = { usage: undefined };
     const provider = str(metadata?.ls_provider);
+    // LangChain ls_provider -> OpenTelemetry gen_ai.provider.name
     entry.provider = normalizeProvider(provider);
     const invocation = extraParams?.invocation_params as Record<string, unknown> | undefined;
     entry.model =
@@ -428,7 +458,12 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       entry.seen = Date.now();
       const message = (fields?.chunk as { message?: Record<string, unknown> } | undefined)?.message;
       const usage = message?.usage_metadata as UsageMetadata | undefined;
-      if (usage && entry.open) entry.open.usage = usage;
+      // Chunk usage adds up, as LangChain merges it: integrations send increments (Anthropic's
+      // input on message_start, output on message_delta; Gemini's running totals as differences).
+      if (usage && entry.open) {
+        const tokens = tokensOf(usage);
+        entry.open.usage = entry.open.usage ? addTokens(entry.open.usage, tokens) : tokens;
+      }
       // An empty role-only chunk is not a token; a tool-call chunk is.
       const toolChunks = message?.tool_call_chunks;
       if (token || (Array.isArray(toolChunks) && toolChunks.length > 0))
@@ -452,6 +487,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
         model: str(meta.model_name) ?? str(meta.model) ?? str(kwargs.model) ?? entry.model,
         inputTokens: u.inputTokens,
         outputTokens: u.outputTokens,
+        reasoningTokens: u.reasoningTokens,
         cachedInputTokens: u.cachedInputTokens,
         cacheWriteTokens: u.cacheWriteTokens,
         cacheWrite1hTokens: u.cacheWrite1hTokens,
@@ -476,6 +512,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     safe(() => {
       const entry = this.#runs.get(runId);
       if (!entry) return;
+      const streamed = entry.open?.usage;
       entry.open = undefined;
       // LangChain rejects a run aborted through its signal with a plain Error("Aborted") or,
       // depending on where the abort lands, Error("AbortError").
@@ -490,6 +527,8 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
           integration: INTEGRATION,
           provider: entry.provider,
           model: entry.model,
+          // A cancelled run keeps the usage streamed so far (unpriced); a failed one has none.
+          ...(errorType === 'cancelled' ? streamed : undefined),
           agentName: entry.agentName,
           errorType,
           startedAt: entry.startedAt,
@@ -497,6 +536,29 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       }
       this.#finish(runId, { status: statusForErrorType(errorType), errorType });
     });
+  }
+
+  // Retriever runs only keep the run tree intact: a model run a retriever makes (multi-query,
+  // self-query) joins the retriever's interaction, and a root retriever run owns its answer.
+  override handleRetrieverStart(
+    _retriever: Serialized,
+    _query: string,
+    runId: string,
+    parentRunId?: string,
+    tags?: string[],
+    metadata?: Record<string, unknown>,
+  ): void {
+    safe(() => this.#attach(runId, parentRunId, metadata, tags));
+  }
+
+  override handleRetrieverEnd(_documents: unknown, runId: string): void {
+    safe(() => this.#finish(runId));
+  }
+
+  override handleRetrieverError(err: Error, runId: string): void {
+    safe(() =>
+      this.#finish(runId, { status: statusForError(err), errorType: errorTypeForError(err) }),
+    );
   }
 
   override handleToolStart(

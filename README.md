@@ -22,7 +22,7 @@ Use both and they join on `interaction_id` and `trace_id`. This is not an observ
 npm install --save-exact @rudderstack/ai @rudderstack/rudder-sdk-node
 ```
 
-Then the framework you use (`openai`, `@anthropic-ai/sdk`, `ai`, `@langchain/core`, `@anthropic-ai/claude-agent-sdk`); all are optional peer dependencies, as are the OpenTelemetry packages [tracing](#tracing) needs. Node.js 24 or later; ESM and CommonJS builds with type declarations.
+Then the framework you use (`openai`, `@anthropic-ai/sdk`, `@google/genai`, `@aws-sdk/client-bedrock-runtime`, `ai`, `@langchain/core`, `@anthropic-ai/claude-agent-sdk`); all are optional peer dependencies, as are the OpenTelemetry packages [tracing](#tracing) needs. Node.js 24 or later; ESM and CommonJS builds with type declarations.
 
 ## Quick start
 
@@ -67,7 +67,10 @@ This sends `ai_user_prompt_created`, `ai_response_received` (models, tokens, lat
 | Integration                                         | Import                             | Tracks                                                                |
 | --------------------------------------------------- | ---------------------------------- | --------------------------------------------------------------------- |
 | [OpenAI](#openai)                                   | `@rudderstack/ai/openai`           | Chat Completions, Responses, their helpers; streaming or not          |
+| [OpenAI Agents SDK](#openai-agents-sdk)             | `@rudderstack/ai/openai-agents`    | Agent runs, model turns, tools and handoffs; streaming or not         |
+| [Google Gen AI](docs/integrations.md#google-gen-ai) | `@rudderstack/ai/google-genai`     | Gemini API and Vertex generateContent, chats, tools, and streaming    |
 | [Anthropic](#anthropic)                             | `@rudderstack/ai/anthropic`        | Messages (also Bedrock and Vertex clients), helpers, beta tool runner |
+| [Amazon Bedrock](#amazon-bedrock)                   | `@rudderstack/ai/bedrock`          | Converse and ConverseStream, including tools and cache usage          |
 | [Vercel AI SDK](#vercel-ai-sdk)                     | `@rudderstack/ai/vercel-ai-sdk`    | Every model call and tool-loop step of a wrapped model                |
 | [LangChain and LangGraph](#langchain-and-langgraph) | `@rudderstack/ai/langchain`        | Every chat model call and tool run in a chain, agent or graph         |
 | [Claude Agent SDK](#claude-agent-sdk)               | `@rudderstack/ai/claude-agent-sdk` | Each turn of `query()`, with the SDK's own cost                       |
@@ -95,12 +98,32 @@ const stream = await aiInteraction({ userId, conversationId }, () =>
 for await (const chunk of stream) send(chunk); // the interaction ends when the stream does
 ```
 
-For streamed Chat Completions the wrapper requests usage (`stream_options.include_usage`) from `api.openai.com` only; for an OpenAI-compatible endpoint that supports it pass `wrapOpenAI(client, { provider: 'openrouter', streamUsage: true })`, otherwise streamed calls have no token counts or cost.
+For streamed Chat Completions the wrapper requests usage (`stream_options.include_usage`) on every host, including OpenAI-compatible endpoints (Azure, Groq, OpenRouter, Ollama, vLLM). A request the host rejects (HTTP 400 or 422 naming the parameter, or with no error code) is sent once more without it, and once a host names it that client stops adding it there; `streamUsage: false` never adds it. Without usage, a streamed call has no token counts or cost.
+
+### OpenAI Agents SDK
+
+```ts
+import { Runner } from '@openai/agents';
+import { trackedRun } from '@rudderstack/ai/openai-agents';
+
+const result = await trackedRun(
+  new Runner(),
+  triageAgent,
+  question,
+  { session },
+  {
+    userId,
+    feature: 'support_agent',
+  },
+);
+```
+
+One run is one interaction (`trackedRunStreamed` for streamed runs): every model call with the agent that made it (`agent_name` in `usage_breakdown`), function and hosted tools, handoffs, agents used as tools, guardrail trips (`error_type: guardrail_trip`) and failures. A session's ID becomes `conversation_id`. Calls that `wrapOpenAI` also sees are counted once. See [docs/integrations.md](docs/integrations.md#openai-agents-sdk) for what needs Agents SDK tracing.
 
 ### Anthropic
 
 ```ts
-const anthropic = wrapAnthropic(new Anthropic()); // or AnthropicBedrock / AnthropicVertex with { provider }
+const anthropic = wrapAnthropic(new Anthropic()); // AnthropicBedrock: { provider: 'aws.bedrock' }; AnthropicVertex: { provider: 'gcp.vertex_ai' }
 
 await aiInteraction({ userId, conversationId }, async () => {
   const stream = anthropic.messages.stream({
@@ -111,6 +134,35 @@ await aiInteraction({ userId, conversationId }, async () => {
   for await (const event of stream) send(event);
 });
 ```
+
+A registered Claude price also prices the Bedrock and Vertex model IDs: see [Cloud model IDs and pricing](#cloud-model-ids-and-pricing).
+
+### Amazon Bedrock
+
+```ts
+import { BedrockRuntimeClient, ConverseStreamCommand } from '@aws-sdk/client-bedrock-runtime';
+import { wrapBedrock } from '@rudderstack/ai/bedrock';
+
+const bedrock = wrapBedrock(new BedrockRuntimeClient({ region: 'us-east-1' }));
+
+await aiInteraction({ userId, conversationId }, async () => {
+  const { stream } = await bedrock.send(
+    new ConverseStreamCommand({ modelId, messages, toolConfig }),
+    { abortSignal: controller.signal }, // optional: an abort is a cancelled call
+  );
+  for await (const event of stream ?? []) send(event);
+});
+```
+
+Tracks `send()` of `ConverseCommand` and `ConverseStreamCommand`, and `converse()` / `converseStream()` of the aggregated `BedrockRuntime` client. Other commands and callback-style `send(command, callback)` pass through untracked. Provider `aws.bedrock`, integration `bedrock`, `model` the request `modelId`, `response_id` the AWS request ID.
+
+- Usage: AWS `inputTokens` excludes cache reads and writes, so `input_tokens` = `inputTokens + cacheReadInputTokens + cacheWriteInputTokens`. For 30 + 10 read + 5 written input and 8 output tokens at 3 / 15 / 0.3 / 3.75 USD per million: `input_tokens` 45, cost `(30×3 + 10×0.3 + 5×3.75 + 8×15) / 1e6` = 0.00023175.
+- `finish_reason` from `stopReason`: `end_turn` and `stop_sequence` → `stop`, `tool_use` → `tool_calls`, `max_tokens` → `length`, `guardrail_intervened` and `content_filtered` → `content_filter`; other values as sent.
+- Tool calls from `toolUse` blocks (streamed ones by content block index); outcomes from the `toolResult` blocks (`status: 'error'` is a failure) a later request in the same interaction sends back.
+- Errors: `ThrottlingException` is `rate_limit`, `ValidationException` `invalid_request`, `AccessDeniedException` `auth_error`, otherwise the HTTP status from `$metadata`. A stream that throws mid-way, or ends without `messageStop`, is a failed call; inside your own `aiInteraction` the answer stays open, so you can retry in it.
+- A stream you stop early (`break`, or `abortSignal`) is a cancelled call: tokens kept, no cost.
+
+The Python SDK wraps boto3's `converse` / `converse_stream` instead of `send()`.
 
 ### Vercel AI SDK
 
@@ -188,6 +240,31 @@ await aiInteraction({ userId, conversationId }, async (interaction) => {
 ```
 
 `inputTokens` includes cached and cache-write tokens; see [`LlmCall`](docs/integrations.md#other-frameworks) for every field.
+
+### Gateways and routers
+
+- **OpenRouter**: `wrapOpenAI(new OpenAI({ baseURL: 'https://openrouter.ai/api/v1' }), { provider: 'openrouter' })`. Its `usage.cost` is the call's cost.
+- **LiteLLM proxy**: `wrapOpenAI(new OpenAI({ baseURL: 'http://localhost:4000/v1' }), { provider: 'litellm' })`. The served deployment comes from the `x-litellm-model-name` header (the body's `model` is the alias you asked for), the cost from `x-litellm-response-cost`, or from `usage.cost` in a stream. Node.js reaches LiteLLM through its proxy only; the Python SDK also instruments the LiteLLM SDK.
+- **Vercel AI Gateway** (Node.js only): `rudderstackMiddleware` on a `gateway(...)` model reads `providerMetadata.gateway`: `cost` is the call's cost and `routing.finalProvider` the provider that served it.
+
+A gateway's call is reported under the served model's vendor (`openai/gpt-4o` → `openai`, full name in `model`). When a router or fallback served another model than the one asked for, `requested_model` (on `usage_breakdown` entries and `ai_llm_response_received`) holds the requested one; a dated version of the same model is not another model. Cost: the provider's or gateway's reported cost, then your registered price (which also matches the name after the vendor prefix: `gpt-4o` prices `openai/gpt-4o-2024-08-06`), otherwise none.
+
+### Cloud model IDs and pricing
+
+Register the base model once; cloud model IDs find it:
+
+- Amazon Bedrock (provider `aws.bedrock`, from `wrapBedrock` or `wrapAnthropic(client, { provider: 'aws.bedrock' })`): `anthropic.claude-sonnet-4-5-20250929-v1:0`, inference profiles `us.`, `us-gov.`, `eu.`, `apac.`, `jp.`, `au.` and `global.` in front of it, and other vendors (`amazon.nova-pro-v1:0` → `nova-pro`). The profile, then the vendor prefix, is dropped; a price registered for the full ID still wins.
+- Vertex AI: `claude-sonnet-4-5@20250929` → `claude-sonnet-4-5` (an `@revision` is a version suffix).
+- Azure OpenAI deployment names are your own, so map them explicitly. Calls keep the deployment name; only the price lookup uses the base model.
+
+```ts
+const openai = wrapOpenAI(new AzureOpenAI({ deployment: 'support-prod' }), {
+  provider: 'azure.ai.openai',
+});
+configure({ azureDeploymentModels: { 'support-prod': 'gpt-4o' } });
+```
+
+Never guessed: an Azure deployment without a mapping, a profile or vendor prefix on any provider but `aws.bedrock`, and another model of the family (`anthropic.claude-sonnet-4-5-mini-v1:0` is not `claude-sonnet-4-5`).
 
 ## Identity
 
@@ -373,17 +450,18 @@ Sample payloads, every property, error types and `context.wrapperLibrary`: [docs
 
 `configure()` changes only the keys you pass.
 
-| Option                | Default | Meaning                                                                                      |
-| --------------------- | ------- | -------------------------------------------------------------------------------------------- |
-| `analytics`           | none    | Default RudderStack client (anything with `track(message)`)                                  |
-| `prices`              | none    | Model prices in USD per million tokens; no prices ship with the package                      |
-| `captureContent`      | `false` | Send prompt, answer and feedback text (masked)                                               |
-| `redact`              | `true`  | Masking: `true`, `false`, or a `(text) => string` hook run after the built-ins               |
-| `identityFromCookies` | `true`  | Read identity from RudderStack JavaScript SDK cookies of a `request` / `cookies` input       |
-| `toolBreakdown`       | `false` | Add `tool_breakdown` to `ai_response_received`                                               |
-| `emitLlmCalls`        | `false` | Also send `ai_llm_response_received` per model call                                          |
-| `eventRules`          | none    | Declared tool events                                                                         |
-| `classifier`          | none    | Intent classification: `{ client, model, intents, ... }` or `{ classify, ... }`; `null`: off |
+| Option                  | Default | Meaning                                                                                      |
+| ----------------------- | ------- | -------------------------------------------------------------------------------------------- |
+| `analytics`             | none    | Default RudderStack client (anything with `track(message)`)                                  |
+| `prices`                | none    | Model prices in USD per million tokens; no prices ship with the package                      |
+| `azureDeploymentModels` | none    | Azure OpenAI deployment name → base model, for [pricing](#cloud-model-ids-and-pricing) only  |
+| `captureContent`        | `false` | Send prompt, answer and feedback text (masked)                                               |
+| `redact`                | `true`  | Masking: `true`, `false`, or a `(text) => string` hook run after the built-ins               |
+| `identityFromCookies`   | `true`  | Read identity from RudderStack JavaScript SDK cookies of a `request` / `cookies` input       |
+| `toolBreakdown`         | `false` | Add `tool_breakdown` to `ai_response_received`                                               |
+| `emitLlmCalls`          | `false` | Also send `ai_llm_response_received` per model call                                          |
+| `eventRules`            | none    | Declared tool events                                                                         |
+| `classifier`            | none    | Intent classification: `{ client, model, intents, ... }` or `{ classify, ... }`; `null`: off |
 
 Per-interaction overrides, client precedence, cost rules, warehouse column types and the API reference: [docs/configuration.md](docs/configuration.md).
 
@@ -402,18 +480,20 @@ Set `RUDDERSTACK_AI_DEBUG=1` to log everything tracking drops or ignores; tracki
 
 ## Compatibility
 
-| Package                                             | Supported                         | Tested in CI             |
-| --------------------------------------------------- | --------------------------------- | ------------------------ |
-| Node.js                                             | `>=24`                            | 24, 26                   |
-| `openai`                                            | `>=7.0.0 <8.0.0`                  | 7.0.0 and latest 7.x     |
-| `@anthropic-ai/sdk`                                 | `>=0.100.0 <1.0.0`                | 0.100.0 and latest       |
-| `ai` (Vercel AI SDK)                                | `>=7.0.0 <8.0.0`                  | 7.0.0 and latest 7.x     |
-| `@langchain/core`                                   | `>=1.2.14 <2.0.0`                 | 1.2.14 and latest 1.x    |
-| `@anthropic-ai/claude-agent-sdk`                    | `>=0.3.142 <0.4.0`                | 0.3.142 and latest 0.3.x |
-| `@opentelemetry/api` (tracing)                      | `^1.9.0`                          | 1.9.0 and latest 1.x     |
-| `@opentelemetry/sdk-trace-base` / `-node` (tracing) | `^2.0.0`                          | 2.0.0 and latest 2.x     |
-| `@ai-sdk/otel` (Vercel tracing)                     | `^1.0.0`                          | 1.0.0 and latest 1.x     |
-| `@rudderstack/rudder-sdk-node`                      | any version with `track(message)` | 3.x                      |
+| Package                                             | Supported                         | Tested in CI                               |
+| --------------------------------------------------- | --------------------------------- | ------------------------------------------ |
+| Node.js                                             | `>=24`                            | 24, 26                                     |
+| `openai`                                            | `>=7.0.0 <8.0.0`                  | 7.0.0 and latest 7.x                       |
+| `@anthropic-ai/sdk`                                 | `>=0.100.0 <1.0.0`                | 0.100.0 and latest                         |
+| `@aws-sdk/client-bedrock-runtime`                   | `>=3.779.0 <4.0.0`                | 3.779.0 and latest 3.x                     |
+| `@google/genai`                                     | `>=2.0.0 <3.0.0`                  | 2.0.0 and latest 2.x                       |
+| `ai` (Vercel AI SDK)                                | `>=5.0.0 <8.0.0`                  | 5.0.0, 6.0.0, 7.0.0 and the latest of each |
+| `@langchain/core`                                   | `>=1.2.14 <2.0.0`                 | 1.2.14 and latest 1.x                      |
+| `@anthropic-ai/claude-agent-sdk`                    | `>=0.3.142 <0.4.0`                | 0.3.142 and latest 0.3.x                   |
+| `@opentelemetry/api` (tracing)                      | `^1.9.0`                          | 1.9.0 and latest 1.x                       |
+| `@opentelemetry/sdk-trace-base` / `-node` (tracing) | `^2.0.0`                          | 2.0.0 and latest 2.x                       |
+| `@ai-sdk/otel` (Vercel tracing)                     | `^1.0.0`                          | 1.0.0 and latest 1.x                       |
+| `@rudderstack/rudder-sdk-node`                      | any version with `track(message)` | 3.x                                        |
 
 The Python SDK, [`rudderstack-ai`](https://github.com/rudderlabs/ai-sdk-python), sends the same events: both run the shared fixtures in [`spec/fixtures/`](spec/fixtures).
 
@@ -425,18 +505,17 @@ No API was removed. Behaviour changes:
 - A registered price matches the exact model or the model plus a version suffix (`gpt-4o` prices `gpt-4o-2024-08-06`), never another model of the family (`gpt-4o` no longer prices `gpt-4o-mini`): register each model you use.
 - The span processor adds `user.id`, `rudderstack.anonymous_id` and the other AI-context attributes to AI spans only, and spans inside `aiTask` never take the requesting person's identity.
 - With `productEvents`, span-built events now go to the tracing setup's client (`registerTracing({ analytics })`), not only `configure()`'s.
-- Streamed Chat Completions ask for usage only from `api.openai.com`; pass `streamUsage: true` for compatible endpoints that support it.
 - A provider stream returned from `aiInteraction` keeps the interaction open until it is read, instead of being cancelled.
 - A missing RudderStack client or a throwing `track()` now logs one warning.
 - Internals exported in 0.2.0 still work but are deprecated and will be removed in 1.0: `resolveInteractionForCall`, `isCaptureContentEnabled`, `Interaction.interactionId` / `bound` / `useAdapterAnalytics` / `noteOutcome` / `markFirstToken` / `setPrimaryModel` / `onBeforeEnd`, `normaliseUsage`, the `IntegrationPreset` type and the tracing helpers (`asCount`, `asString`, `spanToTrackMessage`, `summarizeGenAi`, the attribute-name constants, `VERCEL_AI_SDK_PRESET`, `summarizeVercelAISDK`, `vercelAISDKIdentity`).
 
 ## Known limitations
 
-- OpenAI background responses (`background: true`, not streamed) are not tracked: polling with `responses.retrieve` is not intercepted. `Stream.tee()` bypasses tracking; a call consumed only through `.asResponse()` is not recorded.
+- OpenAI background responses (`background: true`, not streamed) pass through untracked: they are only queued, and polling with `responses.retrieve` is not intercepted. `Stream.tee()` bypasses tracking; a call consumed only through `.asResponse()` is not recorded.
 - A cancelled stream from a provider that reports usage only at the end (OpenAI Chat Completions, the Vercel AI SDK) keeps 0 tokens.
 - Claude Agent SDK call counts come from streamed assistant messages; a resumed run without `usageBaseline` can undercount subagent output tokens.
-- MCP traffic, LiteLLM, the OpenAI Agents SDK and Mastra are not covered.
-- Node only: the Vercel AI SDK integration and `withAiContext`. Python only: Deep Agents, `aflush()`, the Django and Flask middleware.
+- MCP traffic and Mastra are not covered.
+- Node only: the Vercel AI SDK integration (and with it the Vercel AI Gateway) and `withAiContext`. Python only: Deep Agents, the LiteLLM SDK integration (Node.js covers LiteLLM through its proxy), `aflush()`, the Django and Flask middleware.
 
 ## Contributing
 

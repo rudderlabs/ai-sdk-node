@@ -2,17 +2,38 @@
 // The Python SDK runs the same scenarios with its own driver; see spec/fixtures/FIXTURE-FORMAT.md.
 // UPDATE_CONFORMANCE=1 rewrites the expected events from this SDK's output, for review;
 // UPDATE_CONFORMANCE=<name>,<name> rewrites only those scenarios.
+import { randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import Anthropic from '@anthropic-ai/sdk';
+import * as BedrockSdk from '@aws-sdk/client-bedrock-runtime';
+import { ConverseCommand, ConverseStreamCommand } from '@aws-sdk/client-bedrock-runtime';
+import { GoogleGenAI } from '@google/genai';
+import {
+  Agent,
+  MemorySession,
+  OpenAIProvider,
+  Runner,
+  setTraceProcessors,
+  setTracingDisabled,
+  tool as agentTool,
+  webSearchTool,
+} from '@openai/agents';
 import {
   startMockLlmServer,
   type MockLlmServer,
   type ScriptedReply,
   type ScriptRoute,
 } from '@internal/testkit';
+import type { CallbackManagerForRetrieverRun } from '@langchain/core/callbacks/manager';
+import type { DocumentInterface } from '@langchain/core/documents';
+import { AIMessage } from '@langchain/core/messages';
+import type { BaseChatModel } from '@langchain/core/language_models/chat_models';
+import { BaseRetriever } from '@langchain/core/retrievers';
 import { RunnableLambda } from '@langchain/core/runnables';
 import { tool } from '@langchain/core/tools';
+import { ChatAnthropic } from '@langchain/anthropic';
 import { ChatOpenAI } from '@langchain/openai';
+import { RetryError } from 'ai';
 import OpenAI from 'openai';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -35,8 +56,11 @@ import {
   type Trigger,
 } from '../src/index.ts';
 import { wrapAnthropic } from '../src/anthropic/index.ts';
+import { wrapBedrock } from '../src/bedrock/index.ts';
 import { trackedQuery } from '../src/claude-agent-sdk/index.ts';
 import { RudderStackCallbackHandler } from '../src/langchain/index.ts';
+import { wrapGoogleGenAI } from '../src/google-genai/index.ts';
+import { trackedRun, trackedRunStreamed } from '../src/openai-agents/index.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
 import { setup } from './helpers.ts';
 
@@ -65,6 +89,7 @@ interface Scenario {
     identity_from_cookies?: boolean;
     redact?: boolean;
     event_rules?: { tools: Record<string, string | FixtureToolRule> };
+    azure_deployment_models?: Record<string, string>;
     classifier?: {
       intents?: string[];
       outcomes?: string[];
@@ -142,6 +167,10 @@ const updated = new Map<string, Json[]>();
 let llm: MockLlmServer;
 beforeAll(async () => {
   llm = await startMockLlmServer();
+  // Agents SDK tracing on (off by default under NODE_ENV=test) but never exported: the run
+  // helpers add RudderStack's processor.
+  setTracingDisabled(false);
+  setTraceProcessors([]);
 });
 afterAll(async () => {
   await llm.close();
@@ -161,6 +190,40 @@ const camelKeys = (o: Json | undefined): Json =>
   Object.fromEntries(Object.entries(o ?? {}).map(([k, v]) => [camel(k), v]));
 const priceOf = (p: Json): ModelPrice => camelKeys(p) as unknown as ModelPrice;
 
+/** An AWS SDK exception class by name (`ThrottlingException`), built as the SDK builds it. */
+function bedrockError(spec: Json, $metadata: Json): Error {
+  const Exception = (BedrockSdk as unknown as Record<string, new (o: object) => Error>)[
+    String(spec.code)
+  ];
+  if (!Exception) throw new Error(`unknown Bedrock exception ${String(spec.code)}`);
+  return new Exception({ message: spec.message, $metadata });
+}
+
+/** An in-memory v3 client: `send` answers the step's `response` / `stream`, or raises its `error`. */
+class FixtureBedrock {
+  readonly step: Json;
+  constructor(step: Json) {
+    this.step = step;
+  }
+  send(command: unknown): Promise<unknown> {
+    const { step } = this;
+    if (!(command instanceof ConverseCommand) && !(command instanceof ConverseStreamCommand))
+      throw new Error('expected a Converse command');
+    const error = step.error as Json | undefined;
+    if (error) return Promise.reject(bedrockError(error, { httpStatusCode: error.status }));
+    const $metadata = step.request_id ? { requestId: step.request_id } : {};
+    if (command instanceof ConverseCommand)
+      return Promise.resolve({ ...(step.response as Json), $metadata });
+    const events = step.stream as unknown[];
+    const streamError = step.stream_error as Json | undefined;
+    const stream = (async function* () {
+      yield* events;
+      if (streamError) throw bedrockError(streamError, {});
+    })();
+    return Promise.resolve({ stream, $metadata });
+  }
+}
+
 interface RunState {
   current?: Interaction | undefined;
   last?: Interaction | undefined;
@@ -174,6 +237,78 @@ async function swallow(fn: () => Promise<unknown>): Promise<void> {
     return; // the scenario expects this error
   }
   throw new Error('expected the step to raise, but it completed');
+}
+
+/** openai_agents_run: real Agents SDK agents and OpenAI model classes against the mock's replies. */
+async function openaiAgentsRun(step: Json): Promise<void> {
+  const specs = step.agents as Json[];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any -- agents of any context/output.
+  const agents = new Map<string, Agent<any, any>>();
+  const named = (names: unknown) =>
+    ((names as string[] | undefined) ?? []).map((n) => agents.get(n)!);
+  // Referenced agents come later in the list, so build from the end.
+  for (const spec of [...specs].reverse()) {
+    const functionTools = ((spec.tools as string[] | undefined) ?? []).map((name) =>
+      agentTool({
+        name,
+        description: 'Conformance fixture tool',
+        parameters: z.object({}),
+        execute: () => {
+          if (name.startsWith('fail_')) throw new Error('tool failed');
+          return JSON.stringify({ tool: name, ok: true });
+        },
+      }),
+    );
+    const hostedTools = ((spec.hosted_tools as string[] | undefined) ?? []).map(() =>
+      webSearchTool(),
+    );
+    const agentTools = named(spec.agent_tools).map((agent) =>
+      agent.asTool({ toolName: agent.name, toolDescription: `Ask ${agent.name}` }),
+    );
+    agents.set(
+      String(spec.name),
+      new Agent({
+        name: String(spec.name),
+        instructions: 'Conformance fixture agent.',
+        model: String(spec.model),
+        tools: [...functionTools, ...hostedTools, ...agentTools],
+        handoffs: named(spec.handoffs),
+        inputGuardrails:
+          spec.input_guardrail === 'trip'
+            ? [
+                {
+                  name: 'fixture_guardrail',
+                  runInParallel: false,
+                  execute: async () => ({ outputInfo: null, tripwireTriggered: true }),
+                },
+              ]
+            : [],
+      }),
+    );
+  }
+  const client = new OpenAI({ apiKey: 'sk-test', baseURL: llm.openaiBaseUrl, maxRetries: 0 });
+  const runner = new Runner({
+    modelProvider: new OpenAIProvider({ openAIClient: client, useResponses: step.api !== 'chat' }),
+    tracingDisabled: false,
+  });
+  const start = agents.get(String(specs[0]!.name))!;
+  const options = step.session_id
+    ? { session: new MemorySession({ sessionId: String(step.session_id) }) }
+    : {};
+  const tracking = camelKeys(step.tracking as Json | undefined);
+  const run = async () => {
+    if (!step.stream) {
+      await trackedRun(runner, start, String(step.input), options, tracking);
+      return;
+    }
+    const result = await trackedRunStreamed(runner, start, String(step.input), options, tracking);
+    for await (const _ of result);
+    await result.completed;
+  };
+  if (step.expect_error) await swallow(run);
+  else await run();
+  // A streamed run ends its interaction when `completed` settles.
+  await new Promise((resolve) => setImmediate(resolve));
 }
 
 async function call(step: Json, run: RunState): Promise<void> {
@@ -193,13 +328,27 @@ async function call(step: Json, run: RunState): Promise<void> {
       if (firstOnly) break;
     }
   };
-  const openai = wrapOpenAI(
+  let openai = wrapOpenAI(
     new OpenAI({ apiKey: 'sk-test', baseURL: llm.openaiBaseUrl, maxRetries: 0 }),
     { provider: typeof step.provider === 'string' ? step.provider : undefined },
   );
-  const anthropic = wrapAnthropic(
+  let anthropic = wrapAnthropic(
     new Anthropic({ apiKey: 'sk-ant-test', baseURL: llm.anthropicBaseUrl, maxRetries: 0 }),
+    { provider: typeof step.provider === 'string' ? step.provider : undefined },
   );
+  // Vertex AI express mode (API key, no project) needs no Google Cloud credentials.
+  const google = wrapGoogleGenAI(
+    new GoogleGenAI({
+      vertexai: String(step.api).startsWith('google.vertex.'),
+      apiKey: 'sk-google-test',
+      httpOptions: { baseUrl: llm.googleBaseUrl },
+    }),
+  );
+  // A library wrapping a client the app already wrapped.
+  if (step.wrap_twice) {
+    openai = wrapOpenAI(openai);
+    anthropic = wrapAnthropic(anthropic);
+  }
   switch (step.api) {
     case 'openai.chat': {
       const result: unknown = await openai.chat.completions.create(params as never, options);
@@ -222,9 +371,70 @@ async function call(step: Json, run: RunState): Promise<void> {
       if (!firstOnly) await stream.finalMessage();
       return;
     }
+    case 'google.generate':
+    case 'google.vertex.generate':
+      await google.models.generateContent(params as never);
+      return;
+    case 'google.stream':
+    case 'google.vertex.stream':
+      await drain(await google.models.generateContentStream(params as never));
+      return;
+    case 'bedrock.converse': {
+      await wrapBedrock(new FixtureBedrock(step)).send(new ConverseCommand(params as never));
+      return;
+    }
+    case 'bedrock.converse_stream': {
+      const result = await wrapBedrock(new FixtureBedrock(step)).send(
+        new ConverseStreamCommand(params as never),
+      );
+      await drain((result as { stream: AsyncIterable<unknown> }).stream);
+      return;
+    }
     default:
       throw new Error(`unknown api ${String(step.api)}`);
   }
+}
+
+/** The fixture's LangChain model on the mock: ChatOpenAI (maybe reporting another LangSmith provider) or ChatAnthropic. */
+function langchainModel(step: Json): BaseChatModel {
+  if (step.provider === 'anthropic')
+    return new ChatAnthropic({
+      model: step.model as string,
+      apiKey: 'sk-ant-test',
+      maxRetries: 0,
+      anthropicApiUrl: llm.anthropicBaseUrl,
+    });
+  const lsProvider = step.ls_provider as string | undefined;
+  // A model that reports another LangSmith provider, as AzureChatOpenAI or ChatBedrock do.
+  class FixtureChat extends ChatOpenAI {
+    override getLsParams(options: this['ParsedCallOptions']) {
+      const params = super.getLsParams(options);
+      return lsProvider ? { ...params, ls_provider: lsProvider } : params;
+    }
+  }
+  return new FixtureChat({
+    model: step.model as string,
+    apiKey: 'sk-test',
+    maxRetries: 0,
+    configuration: { baseURL: llm.openaiBaseUrl },
+  });
+}
+
+/** One handler (options from `handler`) plus the step's run metadata and tags. */
+function langchainConfig(step: Json) {
+  const handler = step.handler as
+    { emit_prompt?: boolean; trigger?: Trigger; agent_name?: string } | undefined;
+  return {
+    callbacks: [
+      new RudderStackCallbackHandler({
+        emitPrompt: handler?.emit_prompt,
+        trigger: handler?.trigger,
+        agentName: handler?.agent_name,
+      }),
+    ],
+    ...(step.metadata ? { metadata: step.metadata as Json } : {}),
+    ...(step.tags ? { tags: step.tags as string[] } : {}),
+  };
 }
 
 async function runSteps(steps: Json[], state: RunState): Promise<void> {
@@ -275,8 +485,17 @@ async function runStep(step: Json, state: RunState): Promise<void> {
       await aiContext(camelKeys(step.values as Json), () => runSteps(step.steps as Json[], state));
       if (!state.current) await flush();
       return;
-    case 'raise':
-      throw new Error(String(step.message));
+    case 'raise': {
+      const retry = step.retry_error as { status: number } | undefined;
+      if (!retry) throw new Error(String(step.message));
+      // A retry wrapper that gave up: the provider's error is only its last attempt.
+      const attempt = Object.assign(new Error('provider error'), { status: retry.status });
+      throw new RetryError({
+        message: String(step.message),
+        reason: 'maxRetriesExceeded',
+        errors: [attempt],
+      });
+    }
     case 'set_intent':
       state.current!.setIntent(step.value as string);
       return;
@@ -352,46 +571,93 @@ async function runStep(step: Json, state: RunState): Promise<void> {
       else await invoke();
       return;
     }
+    case 'langchain_multi_prompt_run': {
+      // One model run over several prompts, as a batching integration reports it: one start, one end.
+      const handler = new RudderStackCallbackHandler();
+      const prompts = step.prompts as Array<{
+        input_tokens: number;
+        output_tokens: number;
+        reasoning?: number;
+      }>;
+      const candidates = typeof step.candidates === 'number' ? step.candidates : 1;
+      const runId = randomUUID();
+      handler.handleChatModelStart(
+        { lc: 1, type: 'not_implemented', id: ['fixture'] },
+        prompts.map(() => []),
+        runId,
+        undefined,
+        undefined,
+        undefined,
+        { ls_provider: step.ls_provider ?? 'openai', ls_model_name: step.model },
+      );
+      handler.handleLLMEnd(
+        {
+          generations: prompts.map((p) =>
+            Array.from({ length: candidates }, () => ({
+              text: 'ok',
+              message: new AIMessage({
+                content: 'ok',
+                usage_metadata: {
+                  input_tokens: p.input_tokens,
+                  output_tokens: p.output_tokens,
+                  total_tokens: p.input_tokens + p.output_tokens,
+                  ...(p.reasoning === undefined
+                    ? {}
+                    : { output_token_details: { reasoning: p.reasoning } }),
+                },
+              } as never),
+            })),
+          ),
+        },
+        runId,
+      );
+      return;
+    }
     case 'langchain_invoke':
-    case 'langchain_stream': {
-      const handler = step.handler as
-        { emit_prompt?: boolean; trigger?: Trigger; agent_name?: string } | undefined;
-      const lsProvider = step.ls_provider as string | undefined;
-      // A model that reports another LangSmith provider, as AzureChatOpenAI or ChatBedrock do.
-      class FixtureChat extends ChatOpenAI {
-        override getLsParams(options: this['ParsedCallOptions']) {
-          const params = super.getLsParams(options);
-          return lsProvider ? { ...params, ls_provider: lsProvider } : params;
-        }
-      }
-      const model = new FixtureChat({
-        model: step.model as string,
-        apiKey: 'sk-test',
-        maxRetries: 0,
-        configuration: { baseURL: llm.openaiBaseUrl },
-      });
-      const config = {
-        callbacks: [
-          new RudderStackCallbackHandler({
-            emitPrompt: handler?.emit_prompt,
-            trigger: handler?.trigger,
-            agentName: handler?.agent_name,
-          }),
-        ],
-        ...(step.metadata ? { metadata: step.metadata as Json } : {}),
-        ...(step.tags ? { tags: step.tags as string[] } : {}),
-      };
+    case 'langchain_stream':
+    case 'langchain_retrieve': {
+      const model = langchainModel(step);
+      const config = langchainConfig(step);
       if (step.op === 'langchain_invoke' && step.run_name)
         // the model inside a named root runnable, as in a LangGraph graph or Deep Agents agent
         await RunnableLambda.from((input: string, inner) => model.invoke(input, inner))
           .withConfig({ runName: step.run_name as string })
           .invoke(step.input as string, config);
       else if (step.op === 'langchain_invoke') await model.invoke(step.input as string, config);
-      else
-        for await (const _ of await model.stream(step.input as string, config))
-          if (step.consume === 'first_chunk') break;
+      else if (step.op === 'langchain_retrieve') {
+        const calls = typeof step.model_calls === 'number' ? step.model_calls : 1;
+        // A retriever that asks the model, as multi-query and self-query retrievers do.
+        class FixtureRetriever extends BaseRetriever {
+          lc_namespace = ['rudderstack', 'conformance'];
+          override async _getRelevantDocuments(
+            query: string,
+            runManager?: CallbackManagerForRetrieverRun,
+          ): Promise<DocumentInterface[]> {
+            for (let i = 0; i < calls; i++)
+              await model.invoke(query, runManager ? { callbacks: runManager.getChild() } : {});
+            return [];
+          }
+        }
+        await new FixtureRetriever().invoke(step.input as string, config);
+      } else {
+        const controller = new AbortController();
+        if (typeof step.abort_after_ms === 'number')
+          setTimeout(() => controller.abort(), step.abort_after_ms);
+        try {
+          for await (const _ of await model.stream(step.input as string, {
+            ...config,
+            signal: controller.signal,
+          }))
+            if (step.consume === 'first_chunk') break;
+        } catch (err) {
+          if (!controller.signal.aborted) throw err; // an abort ends the run: swallowed
+        }
+      }
       return;
     }
+    case 'openai_agents_run':
+      await openaiAgentsRun(step);
+      return;
     case 'claude_messages': {
       const frames = step.frames as Array<Record<string, unknown>>;
       claude.frames = frames;
@@ -509,6 +775,9 @@ describe('cross-SDK conformance fixture', () => {
       redact: scenario.config.redact ?? true,
       eventRules: eventRules(scenario.config.event_rules),
       classifier: classifier(scenario.config.classifier),
+      ...(scenario.config.azure_deployment_models
+        ? { azureDeploymentModels: scenario.config.azure_deployment_models }
+        : {}),
     });
     llm.reset();
     for (const [route, replies] of Object.entries(scenario.replies))

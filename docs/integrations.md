@@ -4,7 +4,10 @@ Setup, options and edge cases per integration. The rules every integration share
 
 - [Interactions](#interactions)
 - [OpenAI](#openai)
+- [OpenAI Agents SDK](#openai-agents-sdk)
 - [Anthropic](#anthropic)
+- [Google Gen AI](#google-gen-ai)
+- [Amazon Bedrock](#amazon-bedrock)
 - [Vercel AI SDK](#vercel-ai-sdk)
 - [LangChain and LangGraph](#langchain-and-langgraph)
 - [Claude Agent SDK](#claude-agent-sdk)
@@ -60,12 +63,46 @@ Tracks `chat.completions.create`, `responses.create` and `beta.responses.create`
 | Option        | Default                   | Meaning                                                                                                          |
 | ------------- | ------------------------- | ---------------------------------------------------------------------------------------------------------------- |
 | `analytics`   | none                      | Client for calls when no interaction or context names one                                                        |
-| `provider`    | `openai`                  | Provider label for compatible endpoints (`openrouter`, `azure.ai.openai`, `vllm`, ...)                           |
-| `streamUsage` | only for `api.openai.com` | Add `stream_options.include_usage` to streamed Chat Completions (the extra usage chunk is hidden from your code) |
+| `provider`    | `openai`                  | Provider label for compatible endpoints (`openrouter`, `litellm`, `azure.ai.openai`, `vllm`, ...)                |
+| `streamUsage` | every host, with fallback | Add `stream_options.include_usage` to streamed Chat Completions (the extra usage chunk is hidden from your code) |
 
-- Some compatible endpoints reject `stream_options`, so it is sent elsewhere only with `streamUsage: true`. Without usage, a streamed call has no tokens and no cost.
+- By default `stream_options` is sent to every host. A request the endpoint rejects (HTTP 400 or 422 naming the parameter, or with no error code) is sent once more as you wrote it, so a working call never breaks; once a host names the parameter, that client and its `withOptions()` copies stop adding it there. Other rejections (a content filter, a prompt too long) are not resent. `streamUsage: true` always adds it (no resend); `false` never does. Without usage, a streamed call has no tokens and no cost.
+- `finish_reason` uses Chat Completions' terms on both APIs: a Responses output with only tool calls is `tool_calls`, `incomplete` at `max_output_tokens` is `length`, and a refusal (`message.refusal`, a Responses `refusal` part) is `refusal`; a streamed Chat Completions refusal keeps the wire's `stop`. Refusals and content filters are visible through `finish_reason`, not through status: a completed call is `response_status: success` even when the model refused, was filtered, or was cut off at `length` (structured output too), and it keeps its tokens and cost. Only an exception your code gets fails the answer: `chat.completions.parse()` throwing `LengthFinishReasonError` / `ContentFilterFinishReasonError` gives `response_status: error` with `error_type` `length` / `content_filter`. `responses.parse()` does not throw on an incomplete response, so that is a success.
 - In a chat app the Responses API's `previous_response_id` keeps history on OpenAI's side; nothing changes for tracking.
-- Not tracked: non-streamed `background: true` responses (polling is not intercepted), `Stream.tee()`, and a call consumed only through `.asResponse()`. OpenAI tool results carry no error flag, so `tool_breakdown` has no `error_count` for OpenAI.
+- Gateways: with `provider: 'openrouter'` or `'litellm'`, the call is reported under the served model's vendor prefix, OpenRouter's and the LiteLLM proxy's `usage.cost` (or the proxy's `x-litellm-response-cost` header) is its cost, and the LiteLLM proxy's `x-litellm-model-name` header is its served model. See [Gateways and routers](../README.md#gateways-and-routers).
+- Not tracked: non-streamed `background: true` responses (only queued; they pass through, and polling is not intercepted), `Stream.tee()`, and a call consumed only through `.asResponse()`. OpenAI tool results carry no error flag, so `tool_breakdown` has no `error_count` for OpenAI.
+
+## OpenAI Agents SDK
+
+```ts
+import { Runner } from '@openai/agents';
+import { trackedRun, trackedRunStreamed } from '@rudderstack/ai/openai-agents';
+
+const runner = new Runner();
+const result = await trackedRun(
+  runner,
+  triageAgent,
+  question,
+  { session },
+  {
+    userId,
+    feature: 'support_agent',
+  },
+);
+
+const stream = await trackedRunStreamed(runner, triageAgent, question, {}, { userId });
+for await (const event of stream) render(event);
+```
+
+`trackedRun(runner, agent, input, runOptions?, tracking?)` runs `runner.run` and reports the whole run, across handoffs, as one interaction; inside `aiInteraction` (or with `tracking.interaction`) it reports into that one instead. `tracking` takes the interaction options plus `analytics`, `emitPrompt` and `provider` (the label for every call, default `openai`, for OpenAI-compatible endpoints). Requires `@openai/agents` 0.20.
+
+- **Model calls:** each model response is one call, attributed to the agent that made it (`agent_name` in `usage_breakdown`), with the agent's configured model name (the runner's when the agent names none; the provider's when the model is an object), input, output, reasoning (when the provider reports them) and cached tokens, and `finish_reason: stop` for a completed response. A response that `wrapOpenAI` already recorded (the same provider response ID) is counted once and gains the agent name.
+- **Tools:** every tool the model requested is a tool call: function tools, hosted tools (`web_search`) and handoffs (`transfer_to_<agent>`). A local function tool also reports its duration and outcome; the Agents SDK's default failure output ("An error occurred while running the tool.") counts as a failure. Hosted tools and handoffs have no known outcome.
+- **Agents used as tools:** the nested run's model calls are recorded from Agents SDK trace spans and attributed to the nested agent, with the model name the provider reported. This needs Agents SDK tracing (on by default; `tracingDisabled` or `OPENAI_AGENTS_DISABLE_TRACING` turn it off, and then only the top-level calls are counted). The nested run's own tools are not tracked. The helpers register a process-wide trace processor once and leave exporters alone; if you replace processors with `setTraceProcessors`, include `registerOpenAIAgentsTracing()`'s processor.
+- **Failures:** a guardrail tripwire ends the run with `response_status: error` and `error_type: guardrail_trip`. A provider error fails the call in flight (attributed to the running agent) and the run; calls before it keep their usage (with tracing off, only when the Agents SDK raised the error).
+- **Conversation:** tracking `conversationId`, then `runOptions.conversationId`, then the session's ID, then a generated ID.
+- **Streaming:** the interaction ends when the run completes or fails, or when you stop consuming the stream (`cancelled`). Consume the returned result, `toStream()` or `toTextStream()`, or await `completed`; returned from `aiInteraction`, the outer interaction stays open until then.
+- **Classification:** interactions these helpers open are not classified unless you pass `classify: true`.
 
 ## Anthropic
 
@@ -80,6 +117,54 @@ Tracks `messages.create` (with or without `stream: true`), `beta.messages.create
 
 - `input_tokens` includes cache reads and writes; 1-hour cache writes are priced with `cacheWrite1hPerMtok` when registered.
 - A tool's error status comes from the `tool_result` block (`is_error`) that a later request in the same interaction sends back: run the whole tool loop inside one `aiInteraction`.
+- A registered base price also prices Bedrock (`us.anthropic.claude-sonnet-4-5-20250929-v1:0`) and Vertex (`claude-sonnet-4-5@20250929`) model IDs: see [Cloud model IDs](configuration.md#cloud-model-ids).
+
+## Amazon Bedrock
+
+```ts
+import { BedrockRuntimeClient, ConverseCommand } from '@aws-sdk/client-bedrock-runtime';
+import { wrapBedrock } from '@rudderstack/ai/bedrock';
+
+const bedrock = wrapBedrock(new BedrockRuntimeClient({ region: 'us-east-1' }), { analytics });
+await bedrock.send(new ConverseCommand({ modelId, messages, toolConfig }));
+```
+
+Install `@aws-sdk/client-bedrock-runtime` (an optional peer dependency). The wrapper proxies the AWS SDK v3 client's `send()` without modifying the client and tracks `ConverseCommand` and `ConverseStreamCommand`; the aggregated `BedrockRuntime` client's `converse()` and `converseStream()` are tracked through the same `send()`. Other commands pass through. `wrapped.unwrapped` returns the original client. Provider `aws.bedrock`, integration `bedrock`; `model` is the request `modelId` (Converse responses carry none) and `response_id` the AWS request ID (`$metadata.requestId`), for streams too. This is also the API Strands agents call.
+
+- `input_tokens` = `inputTokens + cacheReadInputTokens + cacheWriteInputTokens` (AWS reports `inputTokens` without cache tokens); cache reads are also `cached_input_tokens`. Streams report usage in the `metadata` event only.
+- `finish_reason` from `stopReason`: `end_turn`, `stop_sequence` → `stop`; `tool_use` → `tool_calls`; `max_tokens` → `length`; `guardrail_intervened`, `content_filtered` → `content_filter`; anything else as sent.
+- Tool calls: every `toolUse` block; in a stream, `contentBlockStart.start.toolUse` plus the `toolUse.input` deltas of the same `contentBlockIndex`, parsed as JSON at the end. Tool outcomes: each `toolResult` block a later request in the same interaction sends back, `status: 'error'` a failure; its value is the single `json` block, the single `text` block (parsed when it is JSON), or the content as sent.
+- Errors: the AWS SDK's `ThrottlingException` is `rate_limit`, `ValidationException` `invalid_request`, `AccessDeniedException` `auth_error`, and `$metadata.httpStatusCode` is used as the status. The SDK throws modelled stream exceptions from the stream iterator: that call fails with the mapped type and the tools seen so far count. A stream that ends without `messageStop` is an `api_error`. A call outside an interaction ends its answer with the error; inside `aiInteraction` the answer stays open (you may retry in it).
+- A stream left early (`break`) or aborted with the `abortSignal` option of `send()` is a cancelled call: tokens kept, no cost.
+- Not tracked: callback-style `send(command, callback)` and `send(command, options, callback)`.
+
+The Python SDK wraps boto3's `converse` / `converse_stream`; there the stream is cancelled by closing it or stopping iteration.
+
+## Google Gen AI
+
+```ts
+import { GoogleGenAI } from '@google/genai';
+import { wrapGoogleGenAI } from '@rudderstack/ai/google-genai';
+
+const gemini = wrapGoogleGenAI(new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY }));
+const vertex = wrapGoogleGenAI(
+  new GoogleGenAI({
+    vertexai: true,
+    project: process.env.GOOGLE_CLOUD_PROJECT,
+    location: 'us-central1',
+  }),
+);
+```
+
+Tracks `models.generateContent`, `models.generateContentStream` and the `sendMessage` / `sendMessageStream` of chats from `chats.create`, including parallel function calls and automatic function calling. Provider is `google` for the Gemini API and `google.vertex` for a Vertex AI client (`vertexai: true`); pass `provider` to override it. A price registered for either label applies to both, one for the call's own provider first.
+
+- Tokens: input is `promptTokenCount` (which already includes `cachedContentTokenCount`) plus `toolUsePromptTokenCount`; output is `candidatesTokenCount` plus `thoughtsTokenCount`, and `thoughtsTokenCount` is also `reasoning_tokens`. So input + output equals Google's `totalTokenCount`, and thinking tokens are priced once, at the output rate. `cachedContentTokenCount` is `cached_input_tokens`. Without `thoughtsTokenCount` there is no `reasoning_tokens`.
+- Streamed `usageMetadata` is a running total: the last value wins, never a sum.
+- Tool calls come from the response's `functionCall` parts: Gemini reports `finishReason: STOP` for them too. `finish_reason` uses the same values as Bedrock: `STOP` is `stop`, or `tool_calls` when the response calls a function; `MAX_TOKENS` is `length`; `SAFETY`, `RECITATION`, `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII` and the image safety reasons are `content_filter`, and so is a blocked prompt (`promptFeedback.blockReason`, a successful call with no candidates). Other values pass through as Google sends them.
+- Automatic function calling (a `CallableTool` in `config.tools`) makes one request per round. Each counts in `llm_call_count` and its function calls in `tool_call_count`. Without streaming, Google returns only the last request's usage, so the call is reported with that usage and left unpriced; a stream reports every request's usage.
+- A function response tells its outcome by Google's convention: an `error` key is a failed tool call. The Gemini API sends no function call `id`, so a response can only be tied to its call (for `tool_breakdown` errors) when the model sent one.
+- Errors map by HTTP status: 429 `RESOURCE_EXHAUSTED` is `rate_limit`, 400 `INVALID_ARGUMENT` is `invalid_request`, 401 and 403 `PERMISSION_DENIED` are `auth_error`.
+- `embedContent` and every other method pass through untracked: AI events v0.2 has no embedding event.
 
 ## Vercel AI SDK
 
@@ -94,7 +179,7 @@ const model = wrapLanguageModel({
 });
 ```
 
-AI SDK v7. Every model call through a wrapped model is reported, including each step of a tool loop and extra calls in the same interaction (a router, a classifier); `agentName` labels the model's `usage_breakdown` entries.
+AI SDK v5, v6 and v7 (the `@rudderstack/ai/tracing/vercel-ai-sdk` preset needs v7). Every model call through a wrapped model is reported, including each step of a tool loop and extra calls in the same interaction (a router, a classifier); `agentName` labels the model's `usage_breakdown` entries.
 
 **In a chat app** (`useChat`): the client sends the chat `id` and the whole message history on every request. Open one `aiInteraction` per request with `conversationId: id`, and return the streamed `Response` (see the [README](../README.md#vercel-ai-sdk)). With Express, the response is piped after your handler returns, so bind the stream:
 
@@ -114,7 +199,10 @@ app.post('/api/chat', (req, res) =>
 ```
 
 - A client that disconnects produces `response_status: cancelled`; a cancelled stream keeps 0 tokens (the AI SDK reports usage at the end).
-- Inside an interaction, an attempt the AI SDK retries successfully is not counted; outside one, each failed attempt is reported as it happens.
+- Inside an interaction, an attempt the AI SDK retries successfully is not counted; outside one, each failed attempt is reported as it happens. A fallback model that sends the same call to another model counts the failed call and the one that answered.
+- An `error` part mid-stream records a failed call; the tool calls it streamed before the error still count.
+- Tokens: cache reads and writes are reported where the provider gives them; reasoning tokens are counted in the output tokens once. With AI SDK v5, Anthropic cache tokens come from its provider metadata.
+- Vercel AI Gateway (`gateway('openai/gpt-4o')`, Node.js only): `providerMetadata.gateway.cost` (a decimal string) is the call's cost, ahead of registered prices, streamed or not; `routing.finalProvider` is the provider that served it (`bedrock` → `aws.bedrock`), else the model's vendor prefix. `model` is the served model and `requested_model` the gateway model ID when they differ.
 - Tracing the AI SDK with OpenTelemetry instead (or as well): [docs/tracing.md](tracing.md#vercel-ai-sdk-v7).
 
 ## LangChain and LangGraph
@@ -149,7 +237,8 @@ await graph.invoke(input, {
 
 Metadata keys: `user_id`, `anonymous_id`, `conversation_id` (else LangGraph's `thread_id`), `interaction_id`, `feature`, `intent`, `trace_id`. `agent_name` comes from `agent_name` or `lc_agent_name` metadata, an `agent:<name>` tag, the handler's `agentName`, or the root run's name. These interactions are not classified, wrapped clients inside the run do not join them, and a LangGraph resume (`Command({ resume })`) sends no new prompt event.
 
-- **Stream cancellation**: LangChain does not tell callbacks when a consumer stops reading `model.stream()`. Inside `aiInteraction` the open call is recorded as cancelled when the interaction ends; an interaction the handler opened is ended as cancelled about 10 minutes later. A run aborted through its `signal` is recorded as cancelled.
+- **Stream cancellation**: LangChain does not tell callbacks when a consumer stops reading `model.stream()`. Inside `aiInteraction` the open call is recorded as cancelled when the interaction ends; an interaction the handler opened is ended as cancelled about 10 minutes later. A run aborted through its `signal` is recorded as cancelled. Either way the call keeps the tokens streamed so far (summed over chunks, as LangChain merges them), unpriced.
+- **Retrievers**: a retriever run attaches like a chain run, so model calls a retriever makes (multi-query, self-query) join its answer, and a retriever invoked on its own owns one.
 - Callbacks run inline (`awaitHandlers`), which tracking needs to keep the request context.
 
 ## Claude Agent SDK
@@ -229,12 +318,13 @@ await aiInteraction({ userId, conversationId }, async (interaction) => {
 });
 ```
 
-| `LlmCall` field                                                                | Meaning                                                                                       |
-| ------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------- |
-| `provider`, `model`                                                            | OpenTelemetry `gen_ai.provider.name` value (`openai`, `anthropic`, `aws.bedrock`, ...); model |
-| `inputTokens`, `outputTokens`                                                  | `inputTokens` includes cached and cache-write tokens                                          |
-| `cachedInputTokens`, `cacheWriteTokens`, `cacheWrite1hTokens`                  | Subsets of `inputTokens`, priced at their own rates                                           |
-| `costUsd`                                                                      | Cost the framework reported; wins over registered prices                                      |
-| `usageKnown`                                                                   | `false` when tokens are unknown or partial: the call stays unpriced                           |
-| `errorType`                                                                    | Set for a failed call (unpriced unless `costUsd` is given)                                    |
-| `callCount`, `agentName`, `responseId`, `finishReason`, `startedAt`, `endedAt` | Aggregated calls, breakdown label, de-duplication, timing                                     |
+| `LlmCall` field                                                                | Meaning                                                                                         |
+| ------------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------- |
+| `provider`, `model`                                                            | OpenTelemetry `gen_ai.provider.name` value (`openai`, `anthropic`, `aws.bedrock`, ...); model   |
+| `inputTokens`, `outputTokens`                                                  | `inputTokens` includes cached and cache-write tokens                                            |
+| `reasoningTokens`                                                              | Provider-reported reasoning/thinking tokens; a subset of `outputTokens`, omitted if unavailable |
+| `cachedInputTokens`, `cacheWriteTokens`, `cacheWrite1hTokens`                  | Subsets of `inputTokens`, priced at their own rates                                             |
+| `costUsd`                                                                      | Cost the framework reported; wins over registered prices                                        |
+| `usageKnown`                                                                   | `false` when tokens are unknown or partial: the call stays unpriced                             |
+| `errorType`                                                                    | Set for a failed call (unpriced unless `costUsd` is given)                                      |
+| `callCount`, `agentName`, `responseId`, `finishReason`, `startedAt`, `endedAt` | Aggregated calls, breakdown label, de-duplication, timing                                       |

@@ -12,9 +12,8 @@ import {
   statusForErrorType,
 } from './errors.js';
 import { estimateCost, round8 } from './pricing.js';
-import { normalizeProvider, providerForModel } from './provider-normalization.js';
+import { routedModel, routedProvider } from './provider-normalization.js';
 import { redactText } from './redact.js';
-
 import { state } from './state.js';
 import type {
   AnalyticsClient,
@@ -105,11 +104,13 @@ export interface LlmCall {
   provider?: string | null | undefined;
   /** Model that served the call (or the requested model when the provider reports none). */
   model?: string | null | undefined;
-  /** Model requested by the application. Sent only when it differs from the served model. */
+  /** Model the application requested. Sent only when a router or fallback served another model. */
   requestedModel?: string | null | undefined;
   /** Input tokens INCLUDING cached and cache-write tokens. */
   inputTokens?: number | undefined;
   outputTokens?: number | undefined;
+  /** Reasoning/thinking tokens (a subset of `outputTokens`). Omit when unavailable. */
+  reasoningTokens?: number | undefined;
   /** Cache-read input tokens (a subset of `inputTokens`). */
   cachedInputTokens?: number | undefined;
   /** Cache-write input tokens (a subset of `inputTokens`), priced at `cacheWritePerMtok`. */
@@ -234,6 +235,7 @@ interface RecordedCall {
   errorCount: number;
   inputTokens: number;
   outputTokens: number;
+  reasoningTokens: number | undefined;
   cachedInputTokens: number;
   cacheWriteTokens: number;
   costUsd: number | undefined;
@@ -268,13 +270,13 @@ const RESERVED_PROPERTIES = new Set([
   'trigger',
   'primary_model',
   'primary_provider',
-  'requested_model',
   'latency_ms',
   'time_to_first_token_ms',
   'llm_call_count',
   'tool_call_count',
   'total_input_tokens',
   'total_output_tokens',
+  'total_reasoning_tokens',
   'total_tokens',
   'total_cached_input_tokens',
   'total_cache_write_tokens',
@@ -376,14 +378,7 @@ export class Interaction {
   readonly #tools: RecordedTool[] = [];
   readonly #toolsById = new Map<string, RecordedTool>();
   #outcome: { status: ResponseStatus; errorType: string | undefined; calls: number } | undefined;
-  #primary:
-    | {
-        model: string;
-        provider?: string | undefined;
-        requestedModel?: string | undefined;
-        calls: number;
-      }
-    | undefined;
+  #primary: { model: string; provider?: string | undefined; calls: number } | undefined;
   #pending: Pending[] = [];
   #settled = false;
   #bound = false;
@@ -547,14 +542,10 @@ export class Interaction {
       return false;
     }
     this.#settled = true;
-    const model = nonEmpty(call.model) ?? call.model;
-    const requestedModel = nonEmpty(call.requestedModel);
-    const responseIdProvider = normalizeProvider(call.provider) ?? '';
     call = {
       ...call,
-      model,
-      provider: providerForModel(call.provider, model),
-      requestedModel: requestedModel && requestedModel !== model ? requestedModel : undefined,
+      provider: routedProvider(call.provider, call.model),
+      requestedModel: routedModel(call.requestedModel, call.model),
     };
     this.integration ??= call.integration;
     const fromSpan = isSpanIntegration(call.integration);
@@ -566,7 +557,7 @@ export class Interaction {
     let responseKey: string | undefined;
     if (call.responseId) {
       // Response IDs are unique per provider only.
-      const key = JSON.stringify([responseIdProvider, call.responseId]);
+      const key = JSON.stringify([call.provider ?? '', call.responseId]);
       const earlier = this.#seen.get(key);
       if (earlier) {
         // A framework seeing a call its provider wrapper already reported adds its agent name.
@@ -578,6 +569,11 @@ export class Interaction {
     const twin = this.#twin(call, fromSpan, startedAt, endedAt);
     const inputTokens = count(call.inputTokens);
     const outputTokens = count(call.outputTokens);
+    // Unknown stays absent; a reported 0 is kept. Never more than output, which already holds it.
+    const reasoningTokens =
+      call.reasoningTokens == null
+        ? undefined
+        : Math.min(count(call.reasoningTokens), outputTokens);
     const cachedInputTokens = count(call.cachedInputTokens);
     const cacheWriteTokens = count(call.cacheWriteTokens);
     // An invalid framework cost is ignored, so registered prices can apply instead.
@@ -609,6 +605,7 @@ export class Interaction {
       errorCount: Math.min(count(call.errorCount ?? (call.errorType ? callCount : 0)), callCount),
       inputTokens,
       outputTokens,
+      reasoningTokens,
       cachedInputTokens,
       cacheWriteTokens,
       costUsd,
@@ -980,6 +977,7 @@ export class Interaction {
     if (c.requestedModel) p.requested_model = c.requestedModel;
     p.input_tokens = c.inputTokens;
     p.output_tokens = c.outputTokens;
+    if (c.reasoningTokens !== undefined) p.reasoning_tokens = c.reasoningTokens;
     p.total_tokens = c.inputTokens + c.outputTokens;
     p.cached_input_tokens = c.cachedInputTokens;
     p.cache_write_tokens = c.cacheWriteTokens;
@@ -1024,13 +1022,9 @@ export class Interaction {
         ? this.#primary
         : undefined;
     const primary =
-      override ??
-      (named
-        ? { model: named.model, provider: named.provider, requestedModel: named.requestedModel }
-        : undefined);
+      override ?? (named ? { model: named.model, provider: named.provider } : undefined);
     if (primary?.model) p.primary_model = primary.model;
     if (primary?.provider) p.primary_provider = primary.provider;
-    if (primary?.requestedModel) p.requested_model = primary.requestedModel;
     p.latency_ms = Math.round(performance.now() - this.#started);
     if (this.#firstToken !== undefined)
       p.time_to_first_token_ms = Math.round(this.#firstToken - this.#started);
@@ -1043,12 +1037,13 @@ export class Interaction {
     if (status !== 'cancelled' || calls.length > 0) {
       p.total_input_tokens = sum('inputTokens');
       p.total_output_tokens = sum('outputTokens');
+      if (calls.some((c) => c.reasoningTokens !== undefined))
+        p.total_reasoning_tokens = calls.reduce((a, c) => a + (c.reasoningTokens ?? 0), 0);
       p.total_tokens = (p.total_input_tokens as number) + (p.total_output_tokens as number);
       p.total_cached_input_tokens = sum('cachedInputTokens');
       p.total_cache_write_tokens = sum('cacheWriteTokens');
     }
-    const totalCost = pricedTotal(calls);
-    if (totalCost !== undefined) p.total_cost_usd = totalCost;
+    if (pricedTotal(calls) !== undefined) p.total_cost_usd = pricedTotal(calls);
     if (lastOk?.finishReason) p.finish_reason = String(lastOk.finishReason);
     if (status !== 'success' && errorType) p.error_type = errorType;
     if (this.intent) p.intent = this.intent;
@@ -1095,6 +1090,8 @@ export class Interaction {
       g.entry.call_count += c.callCount;
       g.entry.input_tokens += c.inputTokens;
       g.entry.output_tokens += c.outputTokens;
+      if (c.reasoningTokens !== undefined)
+        g.entry.reasoning_tokens = Number(g.entry.reasoning_tokens ?? 0) + c.reasoningTokens;
       g.entry.cached_input_tokens += c.cachedInputTokens;
       g.entry.cache_write_tokens += c.cacheWriteTokens;
       g.entry.error_count += c.errorCount;
@@ -1200,6 +1197,7 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
   if (adapter === later && later.usageKnown && !later.errorType) {
     kept.inputTokens = later.inputTokens;
     kept.outputTokens = later.outputTokens;
+    kept.reasoningTokens = later.reasoningTokens;
     kept.cachedInputTokens = later.cachedInputTokens;
     kept.cacheWriteTokens = later.cacheWriteTokens;
     kept.costUsd = later.costUsd ?? kept.costUsd;
@@ -1207,6 +1205,7 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
   } else if (!kept.usageKnown && later.usageKnown) {
     kept.inputTokens = later.inputTokens;
     kept.outputTokens = later.outputTokens;
+    kept.reasoningTokens = later.reasoningTokens;
     kept.cachedInputTokens = later.cachedInputTokens;
     kept.cacheWriteTokens = later.cacheWriteTokens;
     kept.costUsd = later.costUsd;
@@ -1448,8 +1447,15 @@ const isPlainStream = (v: unknown): v is ReadableStream | AsyncGenerator =>
   (v instanceof ReadableStream && Object.getPrototypeOf(v) === ReadableStream.prototype);
 
 /** A stream object with its own API (an SDK stream, a helper): returned as is. */
-const isStreamLike = (v: unknown): boolean =>
-  v instanceof ReadableStream || (typeof v === 'object' && v !== null && Symbol.asyncIterator in v);
+const isStreamLike = (v: unknown): boolean => {
+  if (
+    v instanceof ReadableStream ||
+    (typeof v === 'object' && v !== null && Symbol.asyncIterator in v)
+  )
+    return true;
+  const stream = (v as { stream?: unknown } | null)?.stream;
+  return typeof stream === 'object' && stream !== null && Symbol.asyncIterator in stream;
+};
 
 /**
  * For adapters: the active interaction, or a new ephemeral one for a call made
