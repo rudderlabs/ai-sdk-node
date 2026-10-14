@@ -90,6 +90,35 @@ function canonicalModelId(model: string): string {
   return value.replace(/^(?:[a-z0-9-]+\.)*anthropic\./, '');
 }
 
+/** A model ID's snapshot date (YYYYMMDD), '' when it has none. */
+const snapshotDate = (id: string): string =>
+  /[-@](\d{8}|\d{4}-\d{2}-\d{2})(?!\d)/.exec(id)?.[1]?.replaceAll('-', '') ?? '';
+
+/** Oldest snapshot first, ties in code-unit order (never locale collation, so Python sorts alike). */
+function byRecency(a: string, b: string): number {
+  const x = canonicalModelId(a);
+  const y = canonicalModelId(b);
+  const dx = snapshotDate(x);
+  const dy = snapshotDate(y);
+  if (dx !== dy) return dx < dy ? -1 : 1;
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
+/** A result reporting no models, no cost and no tokens: nothing is known about its calls. */
+function zeroed(result: SDKResultMessage): boolean {
+  const u = (result.usage ?? {}) as unknown as Record<string, unknown>;
+  return (
+    !Object.keys(result.modelUsage ?? {}).length &&
+    !num(result.total_cost_usd) &&
+    ![
+      'input_tokens',
+      'output_tokens',
+      'cache_read_input_tokens',
+      'cache_creation_input_tokens',
+    ].some((k) => num(u[k]))
+  );
+}
+
 /** A Claude family name with provider prefixes and deploy/version suffixes removed. */
 function canonicalModelBase(model: string): string {
   let value = canonicalModelId(model);
@@ -255,7 +284,7 @@ class ResultRecorder {
     if (this.#apiModels.has(alias)) return alias;
     return [...this.#apiModels]
       .filter((model) => modelIdsMatch(alias, model))
-      .sort((a, b) => canonicalModelId(a).localeCompare(canonicalModelId(b)))
+      .sort(byRecency)
       .at(-1);
   }
 
@@ -385,7 +414,11 @@ class ResultRecorder {
         this.#unknownBaseline = false;
       } else if (!this.#resumed && this.#looksCumulative(result)) this.#unknownBaseline = true;
     }
-    if (this.#unknownBaseline) {
+    if (zeroed(result)) {
+      // An interrupted or empty turn: no call whatever was streamed; the model that answered stays primary.
+      this.#unknownBaseline = false;
+      if (this.#mainModel) interaction.primaryModel(this.#mainModel, providerOf(undefined));
+    } else if (this.#unknownBaseline) {
       this.#unknownBaseline = false;
       this.#recordFromMessages(interaction, result);
     } else this.#recordDifferences(interaction, result);
@@ -608,7 +641,7 @@ class ResultRecorder {
         finishReason: g === main ? (result.stop_reason ?? undefined) : undefined,
       });
     }
-    if (this.#mainModel) interaction.primaryModel(this.#mainModel, providerFor(this.#mainModel));
+    if (this.#mainModel) interaction.primaryModel(this.#mainModel, providerOf(undefined));
   }
 
   #messageGroups(result: SDKResultMessage): {
