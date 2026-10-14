@@ -98,7 +98,7 @@ const stream = await aiInteraction({ userId, conversationId }, () =>
 for await (const chunk of stream) send(chunk); // the interaction ends when the stream does
 ```
 
-For streamed Chat Completions the wrapper requests usage (`stream_options.include_usage`) from `api.openai.com` only; for an OpenAI-compatible endpoint that supports it pass `wrapOpenAI(client, { provider: 'openrouter', streamUsage: true })`, otherwise streamed calls have no token counts or cost.
+For streamed Chat Completions the wrapper requests usage (`stream_options.include_usage`) on every host, including OpenAI-compatible endpoints (Azure, Groq, OpenRouter, Ollama, vLLM). A host that rejects the request (HTTP 400 or 422) gets it once more without the parameter, and that client stops adding it; `streamUsage: false` never adds it. Without usage, a streamed call has no token counts or cost.
 
 ### OpenAI Agents SDK
 
@@ -497,14 +497,13 @@ No API was removed. Behaviour changes:
 - A registered price matches the exact model or the model plus a version suffix (`gpt-4o` prices `gpt-4o-2024-08-06`), never another model of the family (`gpt-4o` no longer prices `gpt-4o-mini`): register each model you use.
 - The span processor adds `user.id`, `rudderstack.anonymous_id` and the other AI-context attributes to AI spans only, and spans inside `aiTask` never take the requesting person's identity.
 - With `productEvents`, span-built events now go to the tracing setup's client (`registerTracing({ analytics })`), not only `configure()`'s.
-- Streamed Chat Completions ask for usage only from `api.openai.com`; pass `streamUsage: true` for compatible endpoints that support it.
 - A provider stream returned from `aiInteraction` keeps the interaction open until it is read, instead of being cancelled.
 - A missing RudderStack client or a throwing `track()` now logs one warning.
 - Internals exported in 0.2.0 still work but are deprecated and will be removed in 1.0: `resolveInteractionForCall`, `isCaptureContentEnabled`, `Interaction.interactionId` / `bound` / `useAdapterAnalytics` / `noteOutcome` / `markFirstToken` / `setPrimaryModel` / `onBeforeEnd`, `normaliseUsage`, the `IntegrationPreset` type and the tracing helpers (`asCount`, `asString`, `spanToTrackMessage`, `summarizeGenAi`, the attribute-name constants, `VERCEL_AI_SDK_PRESET`, `summarizeVercelAISDK`, `vercelAISDKIdentity`).
 
 ## Known limitations
 
-- OpenAI background responses (`background: true`, not streamed) are not tracked: polling with `responses.retrieve` is not intercepted. `Stream.tee()` bypasses tracking; a call consumed only through `.asResponse()` is not recorded.
+- OpenAI background responses (`background: true`, not streamed) pass through untracked: they are only queued, and polling with `responses.retrieve` is not intercepted. `Stream.tee()` bypasses tracking; a call consumed only through `.asResponse()` is not recorded.
 - A cancelled stream from a provider that reports usage only at the end (OpenAI Chat Completions, the Vercel AI SDK) keeps 0 tokens.
 - Claude Agent SDK call counts come from streamed assistant messages; a resumed run without `usageBaseline` can undercount subagent output tokens.
 - MCP traffic, LiteLLM and Mastra are not covered.
