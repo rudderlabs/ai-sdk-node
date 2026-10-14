@@ -508,7 +508,16 @@ describe('OpenAI Agents SDK', () => {
     await trackedRun(runner(model), agent, 'help', {}, tracking);
 
     expect(analytics.response().tool_breakdown).toEqual([
-      { tool_name: 'lookup_order', call_count: 1, error_count: 1, duration_ms: expect.any(Number) },
+      {
+        agent_name: 'orders',
+        tool_name: 'lookup_order',
+        call_count: 1,
+        error_count: 1,
+        error_types: { api_error: 1 },
+        duration_ms: expect.any(Number),
+        measured_count: 1,
+        max_duration_ms: expect.any(Number),
+      },
     ]);
   });
 
