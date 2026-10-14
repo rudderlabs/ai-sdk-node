@@ -44,7 +44,7 @@ export function routedProvider<T extends string | null | undefined>(
 ): T | string {
   const slash = model?.indexOf('/') ?? -1;
   if (!provider || !model || slash <= 0) return provider;
-  if (!ROUTERS.includes(normalizeProvider(provider))) return provider;
+  if (!ROUTERS.includes(normalizeProvider(provider).trim().toLowerCase())) return provider;
   return normalizeProvider(model.slice(0, slash));
 }
 
