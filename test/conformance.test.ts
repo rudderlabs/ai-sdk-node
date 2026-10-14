@@ -573,7 +573,11 @@ async function runStep(step: Json, state: RunState): Promise<void> {
     case 'langchain_multi_prompt_run': {
       // One model run over several prompts, as a batching integration reports it: one start, one end.
       const handler = new RudderStackCallbackHandler();
-      const prompts = step.prompts as Array<{ input_tokens: number; output_tokens: number }>;
+      const prompts = step.prompts as Array<{
+        input_tokens: number;
+        output_tokens: number;
+        reasoning?: number;
+      }>;
       const candidates = typeof step.candidates === 'number' ? step.candidates : 1;
       const runId = randomUUID();
       handler.handleChatModelStart(
@@ -596,6 +600,9 @@ async function runStep(step: Json, state: RunState): Promise<void> {
                   input_tokens: p.input_tokens,
                   output_tokens: p.output_tokens,
                   total_tokens: p.input_tokens + p.output_tokens,
+                  ...(p.reasoning === undefined
+                    ? {}
+                    : { output_token_details: { reasoning: p.reasoning } }),
                 },
               } as never),
             })),
