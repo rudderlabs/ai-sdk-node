@@ -356,5 +356,23 @@ describe('AI SDK v5 provider usage quirks', () => {
     );
     expect(analytics.response()).toMatchObject({ total_input_tokens: 10, total_output_tokens: 25 });
   });
+
+  it('adds Gemini reasoning when totalTokens also counts tool-use prompt tokens', async () => {
+    const analytics = setup();
+    // Gemini totalTokenCount = prompt + candidates + thoughts + toolUsePrompt (grounding).
+    const model = new MockLanguageModelV2({
+      provider: 'google.generative-ai',
+      doGenerate: {
+        content: [{ type: 'text', text: 'ok' }],
+        finishReason: 'stop',
+        usage: { inputTokens: 10, outputTokens: 5, reasoningTokens: 20, totalTokens: 42 },
+        warnings: [],
+      },
+    });
+    await aiInteraction({ userId: 'u' }, () =>
+      v5.generateText({ model: tracked(model), prompt: 'x' }),
+    );
+    expect(analytics.response()).toMatchObject({ total_input_tokens: 10, total_output_tokens: 25 });
+  });
 });
 /* eslint-enable @typescript-eslint/no-explicit-any */
