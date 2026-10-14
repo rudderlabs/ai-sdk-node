@@ -1,7 +1,10 @@
 import { fileURLToPath } from 'node:url';
 import {
+  assertCassetteEvents,
   assertEventsConform,
   mockEnv,
+  readCassette,
+  replayCassette,
   runExample,
   startMockDataPlane,
   startMockLlmServer,
@@ -19,42 +22,23 @@ beforeAll(async () => {
 });
 afterAll(() => Promise.all([llm.close(), dataPlane.close()]));
 
-it('records the final observable LiteLLM fallback response and cost once', async () => {
-  llm.script('openai.chat', {
-    headers: { 'x-litellm-response-cost': '0.00123' },
-    json: {
-      id: 'litellm-final-1',
-      model: 'ollama/llama3.2',
-      choices: [
-        { index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'Hi!' } },
-      ],
-      usage: { prompt_tokens: 10, completion_tokens: 2 },
-    },
-  });
-  const env = mockEnv(llm, dataPlane);
+it('reports the fallback the proxy served as one call, with its served model and cost', async () => {
+  const cassette = readCassette('examples/node-litellm-proxy.json');
+  replayCassette(llm, cassette);
   const run = runExample('src/index.ts', {
     cwd,
-    env: {
-      ...env,
-      LITELLM_BASE_URL: llm.openaiBaseUrl,
-      LITELLM_API_KEY: 'test-litellm-key',
-      LITELLM_MODEL: 'fallback-chain',
-    },
+    env: { ...mockEnv(llm, dataPlane), LITELLM_BASE_URL: llm.openaiBaseUrl },
   });
   expect(await run.exited, run.output()).toBe(0);
-  expect(llm.requests.filter((request) => request.path.endsWith('/chat/completions'))).toHaveLength(
-    1,
-  );
-  const events = await dataPlane.waitFor((items) =>
-    items.some((event) => event.event === 'ai_response_received'),
-  );
+  expect(llm.pending()).toBe(0);
+  const events = await dataPlane.waitFor((e) => e.some((x) => x.event === 'ai_response_received'));
   assertEventsConform(events, packageJson.version);
-  expect(events.filter((event) => event.event === 'ai_response_received')).toHaveLength(1);
-  expect(events.find((event) => event.event === 'ai_response_received')?.properties).toMatchObject({
-    llm_call_count: 1,
-    primary_provider: 'ollama',
-    primary_model: 'ollama/llama3.2',
-    requested_model: 'fallback-chain',
-    total_cost_usd: 0.00123,
+  // x-litellm-model-name: openai/qwen3:1.7b, reported under its vendor prefix.
+  assertCassetteEvents(events, cassette, 'openai');
+  const response = events.find((e) => e.event === 'ai_response_received')!.properties!;
+  expect(response).toMatchObject({ llm_call_count: 1, total_cost_usd: 0 });
+  expect((response.usage_breakdown as Array<Record<string, unknown>>)[0]).toMatchObject({
+    model: 'openai/qwen3:1.7b',
+    requested_model: 'unavailable-model',
   });
 });

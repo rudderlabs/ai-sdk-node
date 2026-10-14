@@ -1,3 +1,7 @@
+// OpenRouter through the OpenAI client: one streamed answer. The call is reported under the
+// served model's vendor (`openai/...` -> `openai`) with OpenRouter's own `usage.cost`.
+// Run with `npm start` (reads .env).
+import { randomUUID } from 'node:crypto';
 import Analytics from '@rudderstack/rudder-sdk-node';
 import OpenAI from 'openai';
 import { aiInteraction, configure } from '@rudderstack/ai';
@@ -5,7 +9,10 @@ import { wrapOpenAI } from '@rudderstack/ai/openai';
 
 function requireEnv(name: string): string {
   const value = process.env[name];
-  if (!value) throw new Error(`Missing ${name}. Copy .env.example to .env and fill it in.`);
+  if (!value) {
+    console.error(`Missing ${name}. Copy .env.example to .env and fill it in.`);
+    process.exit(1);
+  }
   return value;
 }
 
@@ -21,26 +28,29 @@ const openrouter = wrapOpenAI(
   }),
   { provider: 'openrouter' },
 );
-const model = process.env.OPENROUTER_MODEL ?? 'deepseek/deepseek-chat-v3-0324:free';
+const model = process.env.OPENROUTER_MODEL ?? 'openai/gpt-oss-20b:free';
 
 try {
-  const response = await aiInteraction(
+  await aiInteraction(
     {
       userId: 'user_42',
-      conversationId: 'openrouter-example',
+      // The anonymousId your browser SDK sent (placeholder), so AI events join the user journey.
+      anonymousId: '3f2b8c1e-7a4d-4e9b-b6c5-0d1e2f3a4b5c',
+      conversationId: randomUUID(),
       feature: 'openrouter_example',
     },
-    () =>
-      openrouter.chat.completions.create({
+    async () => {
+      const stream = await openrouter.chat.completions.create({
         model,
-        messages: [{ role: 'user', content: 'Reply with one short greeting.' }],
-      }),
+        stream: true,
+        messages: [{ role: 'user', content: 'How long does standard shipping usually take?' }],
+      });
+      for await (const chunk of stream) process.stdout.write(chunk.choices[0]?.delta.content ?? '');
+      process.stdout.write('\n');
+    },
   );
-  console.log(response.choices[0]?.message.content ?? 'No response text');
-  const gatewayCost = (response.usage as { cost?: unknown } | null)?.cost;
-  console.log(`OpenRouter served ${response.model}; usage.cost=${String(gatewayCost)}`);
 } catch (err) {
-  console.error(`OpenRouter request failed: ${err instanceof Error ? err.message : String(err)}`);
+  console.error(`AI request failed: ${err instanceof Error ? err.message : String(err)}`);
   process.exitCode = 1;
 } finally {
   await analytics.flush();

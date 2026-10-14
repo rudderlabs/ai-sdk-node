@@ -3,9 +3,11 @@
 //   node scripts/run-tier.mjs ollama|litellm|live
 import { appendFile, mkdir, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
+import { routedProvider } from '../src/core/provider-normalization.ts';
 import {
   assertCassetteEvents,
   assertEventsConform,
+  providerFacts,
   runExample,
   startMockDataPlane,
   startRecordingProxy,
@@ -24,10 +26,23 @@ const EXAMPLES = {
     provider: 'openai',
     env: { LLM_PROVIDER: 'openai' },
   },
+  // Reported under the served model's vendor (openai/gpt-oss-20b -> openai).
+  openrouter: { cassette: 'node-openrouter', provider: 'openrouter' },
+  // LiteLLM tier only: the proxy falls back from a model Ollama lacks to the local model.
+  'litellm-proxy': { cassette: 'node-litellm-proxy', provider: 'litellm', live: false },
 };
 
 const LOCAL_MODEL = 'qwen3:1.7b';
-const KEYS = { openai: 'OPENAI_API_KEY', anthropic: 'ANTHROPIC_API_KEY' };
+const KEYS = {
+  openai: 'OPENAI_API_KEY',
+  anthropic: 'ANTHROPIC_API_KEY',
+  openrouter: 'OPENROUTER_API_KEY',
+};
+const UPSTREAMS = {
+  openai: 'https://api.openai.com',
+  anthropic: 'https://api.anthropic.com',
+  openrouter: 'https://openrouter.ai',
+};
 
 const TIERS = {
   ollama: {
@@ -43,20 +58,27 @@ const TIERS = {
     }),
   },
   litellm: {
-    examples: ['anthropic'],
+    examples: ['anthropic', 'litellm-proxy'],
     upstream: () => 'http://127.0.0.1:4000',
     env: (proxy) => ({
       ANTHROPIC_BASE_URL: proxy,
       ANTHROPIC_API_KEY: 'litellm',
       ANTHROPIC_MODEL: LOCAL_MODEL,
+      LITELLM_BASE_URL: `${proxy}/v1`,
+      LITELLM_API_KEY: 'litellm',
+      // testkit/litellm/config.yaml: fails over to the local model.
+      LITELLM_MODEL: 'unavailable-model',
     }),
   },
   live: {
-    examples: Object.keys(EXAMPLES),
-    upstream: (provider) =>
-      provider === 'openai' ? 'https://api.openai.com' : 'https://api.anthropic.com',
+    examples: Object.keys(EXAMPLES).filter((name) => EXAMPLES[name].live !== false),
+    upstream: (provider) => UPSTREAMS[provider],
     env: (proxy, provider) =>
-      provider === 'openai' ? { OPENAI_BASE_URL: `${proxy}/v1` } : { ANTHROPIC_BASE_URL: proxy },
+      ({
+        openai: { OPENAI_BASE_URL: `${proxy}/v1` },
+        anthropic: { ANTHROPIC_BASE_URL: proxy },
+        openrouter: { OPENROUTER_BASE_URL: `${proxy}/api/v1` },
+      })[provider],
   },
 };
 
@@ -105,7 +127,9 @@ async function runOne(example) {
       e.some((x) => x.event === 'ai_response_received'),
     );
     assertEventsConform(events);
-    assertCassetteEvents(events, cassette, provider);
+    // A router's call is reported under its served model's vendor.
+    const served = providerFacts(cassette).at(-1)?.model;
+    assertCassetteEvents(events, cassette, routedProvider(provider, served));
     console.log(
       `${example}: ${events.length} event(s) match ${cassette.interactions.length} recorded call(s)`,
     );
