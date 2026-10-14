@@ -16,6 +16,7 @@ export const SCHEMA_PATH = new URL('../../spec/ai-events-v0.2.schema.json', impo
 export const INTEGRATIONS = new Set([
   'openai',
   'anthropic',
+  'google-genai',
   'vercel-ai-sdk',
   'langchain',
   'claude-agent-sdk',

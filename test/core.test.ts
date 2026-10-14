@@ -34,6 +34,40 @@ const PRICES = {
 };
 
 describe('interaction totals', () => {
+  it('reports reasoning tokens as an optional subset of output tokens', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    await aiInteraction({ userId: 'u' }, (interaction) => {
+      interaction.recordCall({
+        provider: 'openai',
+        model: 'reasoner',
+        inputTokens: 4,
+        outputTokens: 10,
+        reasoningTokens: 6,
+      });
+      interaction.recordCall({
+        provider: 'anthropic',
+        model: 'claude',
+        inputTokens: 2,
+        outputTokens: 3,
+      });
+    });
+    expect(analytics.response()).toMatchObject({
+      total_output_tokens: 13,
+      total_reasoning_tokens: 6,
+    });
+    expect(analytics.response().usage_breakdown).toEqual([
+      expect.objectContaining({ reasoning_tokens: 6 }),
+      expect.not.objectContaining({ reasoning_tokens: expect.anything() }),
+    ]);
+    expect(analytics.named('ai_llm_response_received')[0]!.properties).toHaveProperty(
+      'reasoning_tokens',
+      6,
+    );
+    expect(analytics.named('ai_llm_response_received')[1]!.properties).not.toHaveProperty(
+      'reasoning_tokens',
+    );
+  });
+
   it('emits one ai_response_received with flat totals and a per-model breakdown', async () => {
     const analytics = setup({ prices: PRICES });
     await aiContext({ userId: 'user_42', conversationId: 'conv_1', feature: 'support_bot' }, () =>
@@ -1189,6 +1223,33 @@ describe('configure and pricing', () => {
     expect(other!.cost_usd).toBeUndefined();
     expect(estimateCost('acme', 'in-house', 1e6, 1e6)).toBe(2);
     expect(estimateCost('x', undefined, 1, 1)).toBeUndefined();
+  });
+
+  it("shares google and google.vertex prices; the call's own provider wins", () => {
+    setup();
+    registerPrice('gemini-2.5-flash', { inputPerMtok: 1, outputPerMtok: 0, provider: 'google' });
+    expect(estimateCost('google', 'gemini-2.5-flash-001', 1e6, 0)).toBe(1);
+    expect(estimateCost('google.vertex', 'gemini-2.5-flash-001', 1e6, 0)).toBe(1);
+    expect(estimateCost('openai', 'gemini-2.5-flash', 1e6, 0)).toBeUndefined();
+    registerPrice('gemini-2.5-flash', {
+      inputPerMtok: 3,
+      outputPerMtok: 0,
+      provider: 'google.vertex',
+    });
+    expect(estimateCost('google.vertex', 'gemini-2.5-flash', 1e6, 0)).toBe(3);
+    expect(estimateCost('google', 'gemini-2.5-flash', 1e6, 0)).toBe(1);
+  });
+
+  it('keeps a reported 0 and never more reasoning tokens than output tokens', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ provider: 'openai', model: 'a', outputTokens: 5, reasoningTokens: 0 });
+      i.recordCall({ provider: 'openai', model: 'b', outputTokens: 5, reasoningTokens: 9 });
+    });
+    expect(
+      analytics.named('ai_llm_response_received').map((e) => e.properties.reasoning_tokens),
+    ).toEqual([0, 5]);
+    expect(analytics.response().total_reasoning_tokens).toBe(5);
   });
 
   it('prices cache writes at cacheWritePerMtok, falling back to the input price', async () => {

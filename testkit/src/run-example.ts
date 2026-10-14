@@ -82,7 +82,7 @@ export function runExample(
  * instead of the real APIs. Variable names match the examples' `.env.example`.
  */
 export function mockEnv(
-  llm: { openaiBaseUrl: string; anthropicBaseUrl: string },
+  llm: { openaiBaseUrl: string; anthropicBaseUrl: string; googleBaseUrl: string },
   dataPlane: { url: string },
 ): Record<string, string> {
   return {
@@ -90,6 +90,8 @@ export function mockEnv(
     OPENAI_BASE_URL: llm.openaiBaseUrl,
     ANTHROPIC_API_KEY: 'test-anthropic-key',
     ANTHROPIC_BASE_URL: llm.anthropicBaseUrl,
+    GEMINI_API_KEY: 'test-gemini-key',
+    GEMINI_BASE_URL: llm.googleBaseUrl,
     RUDDERSTACK_WRITE_KEY: 'test-write-key',
     RUDDERSTACK_DATA_PLANE_URL: dataPlane.url,
     // Keeps the Claude Code process from calling anything but the mock API.

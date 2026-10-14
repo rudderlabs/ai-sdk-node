@@ -45,6 +45,7 @@ interface ChatUsage {
   prompt_tokens?: number;
   completion_tokens?: number;
   prompt_tokens_details?: { cached_tokens?: number } | null;
+  completion_tokens_details?: { reasoning_tokens?: number } | null;
 }
 interface ChatToolCall {
   id?: string;
@@ -71,6 +72,7 @@ interface ResponsesUsage {
   input_tokens?: number;
   output_tokens?: number;
   input_tokens_details?: { cached_tokens?: number } | null;
+  output_tokens_details?: { reasoning_tokens?: number } | null;
 }
 interface ResponsesItem {
   type?: string;
@@ -166,6 +168,7 @@ function chatInterceptor(
       if (chunk.usage) {
         this.inputTokens = chunk.usage.prompt_tokens ?? 0;
         this.outputTokens = chunk.usage.completion_tokens ?? 0;
+        this.reasoningTokens = chunk.usage.completion_tokens_details?.reasoning_tokens;
         this.cachedInputTokens = chunk.usage.prompt_tokens_details?.cached_tokens ?? 0;
       }
       const choices = chunk.choices ?? [];
@@ -204,6 +207,7 @@ function chatInterceptor(
         model: response.model ?? requestedModel,
         inputTokens: usage?.prompt_tokens ?? 0, // includes cached tokens
         outputTokens: usage?.completion_tokens ?? 0,
+        reasoningTokens: usage?.completion_tokens_details?.reasoning_tokens,
         cachedInputTokens: usage?.prompt_tokens_details?.cached_tokens ?? 0,
         responseId: response.id,
         finishReason: choice?.finish_reason ?? undefined,
@@ -276,6 +280,7 @@ function recordResponse(
     model: response.model ?? requestedModel,
     inputTokens: usage?.input_tokens ?? 0, // includes cached tokens
     outputTokens: usage?.output_tokens ?? 0,
+    reasoningTokens: usage?.output_tokens_details?.reasoning_tokens,
     cachedInputTokens: usage?.input_tokens_details?.cached_tokens ?? 0,
     responseId: response.id,
     finishReason:

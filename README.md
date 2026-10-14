@@ -22,7 +22,7 @@ Use both and they join on `interaction_id` and `trace_id`. This is not an observ
 npm install --save-exact @rudderstack/ai @rudderstack/rudder-sdk-node
 ```
 
-Then the framework you use (`openai`, `@anthropic-ai/sdk`, `ai`, `@langchain/core`, `@anthropic-ai/claude-agent-sdk`); all are optional peer dependencies, as are the OpenTelemetry packages [tracing](#tracing) needs. Node.js 24 or later; ESM and CommonJS builds with type declarations.
+Then the framework you use (`openai`, `@anthropic-ai/sdk`, `@google/genai`, `ai`, `@langchain/core`, `@anthropic-ai/claude-agent-sdk`); all are optional peer dependencies, as are the OpenTelemetry packages [tracing](#tracing) needs. Node.js 24 or later; ESM and CommonJS builds with type declarations.
 
 ## Quick start
 
@@ -67,6 +67,7 @@ This sends `ai_user_prompt_created`, `ai_response_received` (models, tokens, lat
 | Integration                                         | Import                             | Tracks                                                                |
 | --------------------------------------------------- | ---------------------------------- | --------------------------------------------------------------------- |
 | [OpenAI](#openai)                                   | `@rudderstack/ai/openai`           | Chat Completions, Responses, their helpers; streaming or not          |
+| [Google Gen AI](docs/integrations.md#google-gen-ai) | `@rudderstack/ai/google-genai`     | Gemini API and Vertex generateContent, chats, tools, and streaming    |
 | [Anthropic](#anthropic)                             | `@rudderstack/ai/anthropic`        | Messages (also Bedrock and Vertex clients), helpers, beta tool runner |
 | [Vercel AI SDK](#vercel-ai-sdk)                     | `@rudderstack/ai/vercel-ai-sdk`    | Every model call and tool-loop step of a wrapped model                |
 | [LangChain and LangGraph](#langchain-and-langgraph) | `@rudderstack/ai/langchain`        | Every chat model call and tool run in a chain, agent or graph         |
@@ -407,6 +408,7 @@ Set `RUDDERSTACK_AI_DEBUG=1` to log everything tracking drops or ignores; tracki
 | Node.js                                             | `>=24`                            | 24, 26                   |
 | `openai`                                            | `>=7.0.0 <8.0.0`                  | 7.0.0 and latest 7.x     |
 | `@anthropic-ai/sdk`                                 | `>=0.100.0 <1.0.0`                | 0.100.0 and latest       |
+| `@google/genai`                                     | `>=2.0.0 <3.0.0`                  | 2.0.0 and latest 2.x     |
 | `ai` (Vercel AI SDK)                                | `>=7.0.0 <8.0.0`                  | 7.0.0 and latest 7.x     |
 | `@langchain/core`                                   | `>=1.2.14 <2.0.0`                 | 1.2.14 and latest 1.x    |
 | `@anthropic-ai/claude-agent-sdk`                    | `>=0.3.142 <0.4.0`                | 0.3.142 and latest 0.3.x |

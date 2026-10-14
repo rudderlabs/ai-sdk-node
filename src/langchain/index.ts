@@ -104,6 +104,9 @@ const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v 
 interface UsageMetadata {
   input_tokens?: number;
   output_tokens?: number;
+  output_token_details?: { reasoning?: number; reasoning_tokens?: number };
+  output_tokens_details?: { reasoning_tokens?: number };
+  completion_tokens_details?: { reasoning_tokens?: number };
   input_token_details?: {
     cache_read?: number;
     cache_creation?: number;
@@ -130,6 +133,11 @@ function tokensOf(usage: UsageMetadata) {
   return {
     inputTokens: num(usage.input_tokens),
     outputTokens: num(usage.output_tokens),
+    reasoningTokens:
+      usage.output_token_details?.reasoning ??
+      usage.output_token_details?.reasoning_tokens ??
+      usage.output_tokens_details?.reasoning_tokens ??
+      usage.completion_tokens_details?.reasoning_tokens,
     cachedInputTokens: num(details?.cache_read),
     cacheWriteTokens: write,
     cacheWrite1hTokens: write1h,
@@ -140,6 +148,7 @@ function tokensOf(usage: UsageMetadata) {
 function usageOf(output: LLMResult) {
   let inputTokens = 0;
   let outputTokens = 0;
+  let reasoningTokens: number | undefined;
   let cachedInputTokens = 0;
   let cacheWriteTokens = 0;
   let cacheWrite1hTokens = 0;
@@ -151,6 +160,8 @@ function usageOf(output: LLMResult) {
     const t = tokensOf(usage);
     inputTokens += t.inputTokens;
     outputTokens += t.outputTokens;
+    if (t.reasoningTokens !== undefined)
+      reasoningTokens = (reasoningTokens ?? 0) + num(t.reasoningTokens);
     cachedInputTokens += t.cachedInputTokens;
     cacheWriteTokens += t.cacheWriteTokens;
     cacheWrite1hTokens += t.cacheWrite1hTokens;
@@ -161,6 +172,7 @@ function usageOf(output: LLMResult) {
     return {
       inputTokens: num(legacy.promptTokens),
       outputTokens: num(legacy.completionTokens),
+      reasoningTokens: undefined,
       cachedInputTokens: 0,
       cacheWriteTokens: 0,
       cacheWrite1hTokens: 0,
@@ -170,6 +182,7 @@ function usageOf(output: LLMResult) {
   return {
     inputTokens,
     outputTokens,
+    reasoningTokens,
     cachedInputTokens,
     cacheWriteTokens,
     cacheWrite1hTokens,
@@ -461,6 +474,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
         model: str(meta.model_name) ?? str(meta.model) ?? str(kwargs.model) ?? entry.model,
         inputTokens: u.inputTokens,
         outputTokens: u.outputTokens,
+        reasoningTokens: u.reasoningTokens,
         cachedInputTokens: u.cachedInputTokens,
         cacheWriteTokens: u.cacheWriteTokens,
         cacheWrite1hTokens: u.cacheWrite1hTokens,

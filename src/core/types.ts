@@ -32,6 +32,7 @@ export interface AnalyticsClient {
 export type Integration =
   | 'openai'
   | 'anthropic'
+  | 'google-genai'
   | 'vercel-ai-sdk'
   | 'langchain'
   | 'claude-agent-sdk'

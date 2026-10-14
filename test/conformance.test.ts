@@ -4,6 +4,7 @@
 // UPDATE_CONFORMANCE=<name>,<name> rewrites only those scenarios.
 import { readFileSync, writeFileSync } from 'node:fs';
 import Anthropic from '@anthropic-ai/sdk';
+import { GoogleGenAI } from '@google/genai';
 import {
   startMockLlmServer,
   type MockLlmServer,
@@ -37,6 +38,7 @@ import {
 import { wrapAnthropic } from '../src/anthropic/index.ts';
 import { trackedQuery } from '../src/claude-agent-sdk/index.ts';
 import { RudderStackCallbackHandler } from '../src/langchain/index.ts';
+import { wrapGoogleGenAI } from '../src/google-genai/index.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
 import { setup } from './helpers.ts';
 
@@ -199,6 +201,14 @@ async function call(step: Json, run: RunState): Promise<void> {
   const anthropic = wrapAnthropic(
     new Anthropic({ apiKey: 'sk-ant-test', baseURL: llm.anthropicBaseUrl, maxRetries: 0 }),
   );
+  // Vertex AI express mode (API key, no project) needs no Google Cloud credentials.
+  const google = wrapGoogleGenAI(
+    new GoogleGenAI({
+      vertexai: String(step.api).startsWith('google.vertex.'),
+      apiKey: 'sk-google-test',
+      httpOptions: { baseUrl: llm.googleBaseUrl },
+    }),
+  );
   switch (step.api) {
     case 'openai.chat': {
       const result: unknown = await openai.chat.completions.create(params as never, options);
@@ -221,6 +231,14 @@ async function call(step: Json, run: RunState): Promise<void> {
       if (!firstOnly) await stream.finalMessage();
       return;
     }
+    case 'google.generate':
+    case 'google.vertex.generate':
+      await google.models.generateContent(params as never);
+      return;
+    case 'google.stream':
+    case 'google.vertex.stream':
+      await drain(await google.models.generateContentStream(params as never));
+      return;
     default:
       throw new Error(`unknown api ${String(step.api)}`);
   }
