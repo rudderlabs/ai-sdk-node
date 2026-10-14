@@ -294,13 +294,7 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         failed = true;
         safe(() => {
           const errorType = errorTypeForError(err);
-          interaction.recordCall({
-            provider,
-            model,
-            errorType,
-            integration,
-            startedAt,
-          });
+          interaction.recordCall({ provider, model, errorType, integration, startedAt });
           markRecorded(err);
           if (ephemeral)
             interaction.end({
@@ -348,8 +342,8 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
       if (isApiPromise(pending)) {
         // HTTP failures surface on responsePromise; the caller still gets the original rejection.
         pending.responsePromise.then(undefined, onError);
-        // The OpenAI SDK passes the raw response to this transform without consuming it separately,
-        // preserving `.withResponse()`, `.asResponse()` and repeated awaits.
+        // No eager parse here: it would consume the body that `.asResponse()` callers read. The
+        // transform also gets the raw response, for gateway headers.
         return pending._thenUnwrap((data, props) => onSuccess(data, props?.response));
       }
       return Promise.resolve(pending).then(onSuccess, (err: unknown) => {

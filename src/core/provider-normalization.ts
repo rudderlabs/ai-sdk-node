@@ -2,7 +2,8 @@ import { isVersionOf } from './pricing.js';
 
 // Provider aliases -> canonical names. Same table as the Python SDK and
 // spec/fixtures/providers-v0.1.json (a test keeps them equal). Only aliases are listed: a name
-// already sent as a provider (`mistral`, `aws.bedrock`, `google`...) is never renamed.
+// already sent as a provider (`mistral`, `aws.bedrock`, `gcp.gemini`...) is never renamed. Used for
+// framework labels and router vendors only; user-supplied labels are sent as given.
 export const PROVIDER_ALIASES: Readonly<Record<string, string>> = {
   amazon_bedrock: 'aws.bedrock',
   'amazon-bedrock': 'aws.bedrock',
