@@ -8,7 +8,6 @@
   "interactions": [
     {
       "request": { "method": "POST", "path": "/v1/chat/completions" },
-      "telemetry": { "logical_call": false },
       "response": {
         "status": 429,
         "headers": { "content-type": "application/json", "retry-after": "0" },

@@ -17,7 +17,6 @@ export interface StreamEvent {
 
 export interface CassetteInteraction {
   request: { method: string; path: string };
-  telemetry?: { logical_call?: boolean };
   response: {
     status: number;
     headers: Record<string, string>;
@@ -210,7 +209,7 @@ function anthropicUsage(u: Json | undefined): Usage {
 function geminiUsage(u: Json | undefined): Usage {
   const thoughts = num(u?.thoughtsTokenCount);
   return {
-    input: num(u?.promptTokenCount),
+    input: num(u?.promptTokenCount) + num(u?.toolUsePromptTokenCount),
     output: num(u?.candidatesTokenCount) + thoughts,
     cached: num(u?.cachedContentTokenCount),
     cache_write: 0,
@@ -355,10 +354,20 @@ function bodyFact(api: ScriptRoute, response: CassetteInteraction['response']): 
 
 /** One fact per model call in the cassette, in order. */
 export function providerFacts(cassette: Cassette): CallFact[] {
-  return cassette.interactions.flatMap(({ request, response, telemetry }) => {
-    if (telemetry?.logical_call === false) return [];
+  const routed = cassette.interactions.flatMap((interaction) => {
+    const { request } = interaction;
     const api = routeOf(request.path);
-    return api ? [callFact(api, response)] : [];
+    return api ? [{ api, interaction }] : [];
+  });
+  return routed.flatMap(({ api, interaction }, index) => {
+    const { response } = interaction;
+    const next = routed[index + 1];
+    const retried =
+      response.status === 429 &&
+      response.headers['retry-after'] !== undefined &&
+      next?.api === api &&
+      next.interaction.response.status < 400;
+    return retried ? [] : [callFact(api, response)];
   });
 }
 

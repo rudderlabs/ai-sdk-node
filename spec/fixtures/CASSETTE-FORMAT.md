@@ -22,7 +22,6 @@ Shared, byte for byte, by the Node.js (`@rudderstack/ai`) and Python (`ruddersta
 
 - `synthetic: true`: written from the provider's documented response examples (`sources`), not recorded. A recording has `synthetic: false`, `recorded_at` and no `sources`.
 - `request`: `method` and `path` only (no query, headers or body), so credentials sent by the client are never stored.
-- `telemetry.logical_call: false` (optional): replay the transport interaction but exclude it from provider facts and event expectations. Use this for retry attempts that the provider SDK hides from the wrapped logical call.
 - `response`: `status`, `headers` and either `body` (parsed JSON, or a string when the body is not JSON) or `events`. `events` holds a streamed body: `[{ "event"?: string, "payload": any }]`. For `text/event-stream` each entry is one server-sent event (`event:` line when present, `payload` from the `data:` line, parsed JSON or a string such as `[DONE]`). For `application/vnd.amazon.eventstream` each entry is one AWS event-stream message (`:event-type` header and JSON payload).
 
 ## Recording
@@ -42,7 +41,7 @@ Replaying a cassette queues each interaction on its exact request path as a repl
 
 ## Provider facts
 
-`provider_facts(cassette)` turns each model-route interaction whose `telemetry.logical_call` is not `false` into one call fact; other interactions (`/embeddings`, `/messages/count_tokens`, `/models`, retry attempts explicitly hidden by the SDK, ...) are ignored. A route is the path's ending: `/chat/completions` → `openai.chat`, `/responses` → `openai.responses`, `/messages` → `anthropic.messages`; the Anthropic SDK cloud equivalents `/model/<model>/invoke[-with-response-stream]` (Bedrock) and `/publishers/anthropic/models/<model>:rawPredict|streamRawPredict` (Vertex) also → `anthropic.messages`; `:generateContent` → `google.generate`, `:streamGenerateContent` → `google.stream` (the Gemini API's `models/<model>:...`; the client's `?alt=sse` and any `key` query parameter are not part of the stored path).
+`provider_facts(cassette)` turns each interaction on a model route into one call fact; other interactions (`/embeddings`, `/messages/count_tokens`, `/models`, ...) are ignored. A route is the path's ending: `/chat/completions` → `openai.chat`, `/responses` → `openai.responses`, `/messages` → `anthropic.messages`; the Anthropic SDK cloud equivalents `/model/<model>/invoke[-with-response-stream]` (Bedrock) and `/publishers/anthropic/models/<model>:rawPredict|streamRawPredict` (Vertex) also → `anthropic.messages`; `:generateContent` → `google.generate`, `:streamGenerateContent` → `google.stream` (the Gemini API's `models/<model>:...`; the client's `?alt=sse` and any `key` query parameter are not part of the stored path).
 
 ```json
 { "api": "openai.chat", "status": "success", "model": "gpt-4.1-mini-2025-04-14", "finish_reason": "stop",

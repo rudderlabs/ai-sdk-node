@@ -4,7 +4,6 @@ import { randomUUID } from 'node:crypto';
 import { AnthropicBedrock } from '@anthropic-ai/bedrock-sdk';
 import Anthropic from '@anthropic-ai/sdk';
 import { AnthropicVertex } from '@anthropic-ai/vertex-sdk';
-import type { AuthClient } from 'google-auth-library';
 import Analytics from '@rudderstack/rudder-sdk-node';
 import { aiInteraction, configure, registerPrice } from '@rudderstack/ai';
 import { wrapAnthropic } from '@rudderstack/ai/anthropic';
@@ -76,7 +75,9 @@ function client() {
               authClient: {
                 projectId: process.env.ANTHROPIC_VERTEX_PROJECT_ID ?? 'example-project',
                 getRequestHeaders: async () => new Headers(),
-              } as AuthClient,
+              } as unknown as NonNullable<
+                ConstructorParameters<typeof AnthropicVertex>[0]
+              >['authClient'],
             }
           : {}),
         maxRetries: 0,

@@ -118,7 +118,6 @@
       "name": "node-openai-retry: retryable 429 transport attempt followed by success",
       "cassette": "examples/node-openai-retry.json",
       "calls": [
-        { "api": "openai.chat", "status": "error", "model": null, "finish_reason": null, "usage": { "input": 0, "output": 0, "cached": 0, "cache_write": 0, "reasoning": 0 }, "tools": [] },
         { "api": "openai.chat", "status": "success", "model": "gpt-4.1-mini-2025-04-14", "finish_reason": "stop", "usage": { "input": 18, "output": 11, "cached": 0, "cache_write": 0, "reasoning": 0 }, "tools": [] }
       ]
     },
@@ -463,7 +462,7 @@
               "headers": { "content-type": "text/event-stream" },
               "events": [
                 { "payload": { "candidates": [{ "content": { "parts": [{ "text": "Let me check." }], "role": "model" }, "index": 0 }], "usageMetadata": { "promptTokenCount": 40, "candidatesTokenCount": 3, "totalTokenCount": 43 }, "modelVersion": "gemini-x-001" } },
-                { "payload": { "candidates": [{ "content": { "parts": [{ "functionCall": { "name": "search_docs", "args": { "query": "refunds" } } }, { "functionCall": { "name": "lookup_invoice", "args": { "invoiceId": "INV-42" } } }], "role": "model" }, "finishReason": "STOP", "index": 0 }], "usageMetadata": { "promptTokenCount": 40, "candidatesTokenCount": 12, "cachedContentTokenCount": 32, "thoughtsTokenCount": 7, "totalTokenCount": 59 }, "modelVersion": "gemini-x-001" } }
+                { "payload": { "candidates": [{ "content": { "parts": [{ "functionCall": { "name": "search_docs", "args": { "query": "refunds" } } }, { "functionCall": { "name": "lookup_invoice", "args": { "invoiceId": "INV-42" } } }], "role": "model" }, "finishReason": "STOP", "index": 0 }], "usageMetadata": { "promptTokenCount": 40, "toolUsePromptTokenCount": 5, "candidatesTokenCount": 12, "cachedContentTokenCount": 32, "thoughtsTokenCount": 7, "totalTokenCount": 64 }, "modelVersion": "gemini-x-001" } }
               ]
             }
           },
@@ -489,7 +488,7 @@
         ]
       },
       "calls": [
-        { "api": "google.stream", "status": "success", "model": "gemini-x-001", "finish_reason": "STOP", "usage": { "input": 40, "output": 19, "cached": 32, "cache_write": 0, "reasoning": 7 }, "tools": ["search_docs", "lookup_invoice"] },
+        { "api": "google.stream", "status": "success", "model": "gemini-x-001", "finish_reason": "STOP", "usage": { "input": 45, "output": 19, "cached": 32, "cache_write": 0, "reasoning": 7 }, "tools": ["search_docs", "lookup_invoice"] },
         { "api": "google.generate", "status": "error", "model": null, "finish_reason": null, "usage": { "input": 0, "output": 0, "cached": 0, "cache_write": 0, "reasoning": 0 }, "tools": [] },
         { "api": "google.stream", "status": "error", "model": "gemini-x-001", "finish_reason": null, "usage": { "input": 10, "output": 1, "cached": 0, "cache_write": 0, "reasoning": 0 }, "tools": [] }
       ]
@@ -519,15 +518,15 @@
       "cassette": {
         "synthetic": true,
         "interactions": [
-          { "request": { "method": "POST", "path": "/v1/chat/completions" }, "response": { "status": 429, "headers": { "content-type": "application/json" }, "body": { "error": { "message": "slow down", "type": "requests" } } } },
+          { "request": { "method": "POST", "path": "/v1/chat/completions" }, "response": { "status": 429, "headers": { "content-type": "application/json", "retry-after": "0" }, "body": { "error": { "message": "slow down", "type": "requests" } } } },
           { "request": { "method": "POST", "path": "/v1/chat/completions" }, "response": { "status": 200, "headers": { "content-type": "application/json" }, "body": { "model": "gpt-4.1-mini-2025-04-14", "choices": [{ "index": 0, "message": { "role": "assistant", "content": "Hi" }, "finish_reason": "stop" }], "usage": { "prompt_tokens": 8, "completion_tokens": 2 } } } },
           { "request": { "method": "POST", "path": "/v1/chat/completions" }, "response": { "status": 200, "headers": { "content-type": "application/json" }, "body": { "model": "gpt-4.1-mini-2025-04-14", "choices": [{ "index": 0, "message": { "role": "assistant", "content": "Hello" }, "finish_reason": "stop" }], "usage": { "prompt_tokens": 9, "completion_tokens": 3 } } } },
           { "request": { "method": "POST", "path": "/v1/chat/completions" }, "response": { "status": 500, "headers": { "content-type": "application/json" }, "body": { "error": { "message": "boom", "type": "server_error" } } } }
         ]
       },
-      "llm_call_counts": [2, 2],
+      "llm_call_counts": [1, 2],
       "expected": [
-        { "status": "success", "model": "gpt-4.1-mini-2025-04-14", "finish_reason": "stop", "llm_call_count": 2, "usage": { "input": 8, "output": 2, "cached": 0, "cache_write": 0, "reasoning": 0 }, "tools": {} },
+        { "status": "success", "model": "gpt-4.1-mini-2025-04-14", "finish_reason": "stop", "llm_call_count": 1, "usage": { "input": 8, "output": 2, "cached": 0, "cache_write": 0, "reasoning": 0 }, "tools": {} },
         { "status": "error", "model": "gpt-4.1-mini-2025-04-14", "finish_reason": "stop", "llm_call_count": 2, "usage": { "input": 9, "output": 3, "cached": 0, "cache_write": 0, "reasoning": 0 }, "tools": {} }
       ]
     },
