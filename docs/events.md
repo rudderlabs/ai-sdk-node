@@ -1,8 +1,8 @@
 # Events
 
-Every event the SDK sends, with sample payloads. The JSON Schema is [`spec/ai-events-v0.2.schema.json`](../spec/ai-events-v0.2.schema.json) (shared byte for byte with the Python SDK); a RudderStack data catalog and tracking plan are in [`spec/rudderstack-catalog/`](../spec/rudderstack-catalog).
+Every event the SDK sends, with sample payloads. The JSON Schema is [`spec/ai-events-v0.3.schema.json`](../spec/ai-events-v0.3.schema.json) (shared byte for byte with the Python SDK); a RudderStack data catalog and tracking plan are in [`spec/rudderstack-catalog/`](../spec/rudderstack-catalog).
 
-All events carry `conversation_id`, `interaction_id` and, when set, `feature`, `account_id`, `on_behalf_of`, `trigger_source`, `task_name` and `parent_interaction_id` (`ai_user_action`: `account_id` and `on_behalf_of`; see [Background agents](../README.md#background-agents)); the spec version travels in `context.wrapperLibrary.specVersion` (see below). Generated `interaction_id` values, and `conversation_id` values minted when you pass none, are UUID v4; IDs you pass are sent unchanged. See the [schema](../spec/ai-events-v0.2.schema.json) for every field.
+All events carry `conversation_id`, `interaction_id` and, when set, `feature`, `account_id`, `on_behalf_of`, `trigger_source`, `task_name` and `parent_interaction_id` (`ai_user_action`: `account_id` and `on_behalf_of`; see [Background agents](../README.md#background-agents)); the spec version travels in `context.wrapperLibrary.specVersion` (see below). Generated `interaction_id` values, and `conversation_id` values minted when you pass none, are UUID v4; IDs you pass are sent unchanged. See the [schema](../spec/ai-events-v0.3.schema.json) for every field.
 
 ## ai_user_prompt_created
 

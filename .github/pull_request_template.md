@@ -9,7 +9,7 @@ Linear task link
 ## Checklist
 
 - [ ] Tests added or updated (unit tests, and the examples if behaviour visible to users changed)
-- [ ] Events still validate against `spec/ai-events-v0.2.schema.json`
+- [ ] Events still validate against `spec/ai-events-v0.3.schema.json`
 - [ ] Behaviour and event payloads match the Python SDK (`rudderlabs/ai-sdk-python`)
 - [ ] README updated if the public API changed
 

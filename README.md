@@ -1,6 +1,6 @@
 # @rudderstack/ai
 
-Standard AI product events for Node.js backends. Each answer your AI feature gives becomes a small set of RudderStack track events (prompt, answer with totals, feedback), sent through the RudderStack Node.js client you already use and following the [AI events spec v0.2](spec/ai-events-v0.2.schema.json). An optional OpenTelemetry exporter sends raw AI spans the same way.
+Standard AI product events for Node.js backends. Each answer your AI feature gives becomes a small set of RudderStack track events (prompt, answer with totals, feedback), sent through the RudderStack Node.js client you already use and following the [AI events spec v0.3](spec/ai-events-v0.3.schema.json). An optional OpenTelemetry exporter sends raw AI spans the same way.
 
 ## How it fits
 
@@ -445,7 +445,7 @@ const allClassified = await flush(); // false if a classification was still runn
 | Your declared tool events   | One per call of a tool listed in `eventRules`                               |
 | `ai_otel_span`              | One per exported span ([tracing](#tracing))                                 |
 
-Sample payloads, every property, error types and `context.wrapperLibrary`: [docs/events.md](docs/events.md). Schemas: [`spec/ai-events-v0.2.schema.json`](spec/ai-events-v0.2.schema.json), [`spec/ai-otel-span-v0.1.schema.json`](spec/ai-otel-span-v0.1.schema.json); tracking plan: [`spec/rudderstack-catalog/`](spec/rudderstack-catalog).
+Sample payloads, every property, error types and `context.wrapperLibrary`: [docs/events.md](docs/events.md). Schemas: [`spec/ai-events-v0.3.schema.json`](spec/ai-events-v0.3.schema.json), [`spec/ai-otel-span-v0.1.schema.json`](spec/ai-otel-span-v0.1.schema.json); tracking plan: [`spec/rudderstack-catalog/`](spec/rudderstack-catalog).
 
 ## Configuration
 

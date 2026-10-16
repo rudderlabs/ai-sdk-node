@@ -1,4 +1,4 @@
-// Validates emitted track messages against the AI events spec (spec/ai-events-v0.2.schema.json).
+// Validates emitted track messages against the AI events spec (spec/ai-events-v0.3.schema.json).
 
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -12,7 +12,7 @@ const Ajv2020 = require('ajv/dist/2020.js') as new (opts: Record<string, unknown
   ): (((data: unknown) => boolean) & { errors?: unknown[] | null }) | undefined;
 };
 
-export const SCHEMA_PATH = new URL('../../spec/ai-events-v0.2.schema.json', import.meta.url);
+export const SCHEMA_PATH = new URL('../../spec/ai-events-v0.3.schema.json', import.meta.url);
 export const INTEGRATIONS = new Set([
   'openai',
   'openai-agents',

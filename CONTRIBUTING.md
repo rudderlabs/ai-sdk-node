@@ -17,7 +17,7 @@ src/core/           accumulator (Interaction), context, pricing, trackAction, ev
 src/internal/       client proxy and stream wrapper shared by the provider wrappers
 src/<integration>/  one entry point per integration (openai, anthropic, vercel-ai-sdk, langchain, claude-agent-sdk)
 src/tracing/        OpenTelemetry span exporter (@rudderstack/ai/tracing); vercel-ai-sdk/ is the /tracing/vercel-ai-sdk preset
-spec/               AI events spec v0.2 and ai_otel_span v0.1 JSON Schemas (byte copies shared with the Python SDK; not formatted)
+spec/               AI events spec v0.3 and ai_otel_span v0.1 JSON Schemas (byte copies shared with the Python SDK; not formatted)
 spec/fixtures/      cross-SDK conformance scenarios shared with the Python SDK (see FIXTURE-FORMAT.md), plus tracing-conformance-v0.1.json
 testkit/            mock LLM server, mock RudderStack data plane, spec and OTLP validators, OTel Collector client and config (testkit/otel-collector/) (private workspace package)
 test/               unit tests; test/tracing/ for the tracing entries
