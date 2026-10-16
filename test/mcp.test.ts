@@ -177,27 +177,70 @@ describe('wrapMcpServer: clients', () => {
     await first.close();
     await connect(server);
     expect(analytics.named('mcp_client_seen')).toHaveLength(1);
-    // Another server instance (a replica) keeps its own window, even with the same name.
-    const { server: replica } = workspaceServer();
-    wrapMcpServer(replica, {});
-    await connect(replica);
-    expect(analytics.named('mcp_client_seen')).toHaveLength(2);
+    // Another instance with the same name shares the window.
+    const { server: other } = workspaceServer();
+    wrapMcpServer(other, {});
+    await connect(other);
+    expect(analytics.named('mcp_client_seen')).toHaveLength(1);
+    // A server with a different name has its own.
+    const { server: billing } = workspaceServer('billing-mcp');
+    wrapMcpServer(billing, {});
+    await connect(billing);
+    expect(analytics.named('mcp_client_seen').map((e) => e.properties.server_name)).toEqual([
+      'workspace-mcp',
+      'billing-mcp',
+    ]);
   });
 
-  it('keeps call counters per server instance', async () => {
+  it('keeps counting across servers rebuilt per request with the same name', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] });
     const analytics = setup();
     const _meta = { 'com.rudderstack/interaction_id': 'int_shared' };
-    for (let i = 0; i < 2; i++) {
+    for (let i = 0; i < 3; i++) {
       const { server } = workspaceServer();
+      wrapMcpServer(server);
+      const client = await connect(server);
+      await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' }, _meta });
+      vi.advanceTimersByTime(1_000);
+    }
+    expect(analytics.named('mcp_client_seen')).toHaveLength(1);
+    const calls = analytics.named('mcp_tool_called').map((e) => e.properties);
+    expect(calls.map((p) => [p.call_index, p.retry_count, p.ms_since_previous_call])).toEqual([
+      [0, 0, undefined],
+      [1, 1, 1_000],
+      [2, 2, 1_000],
+    ]);
+  });
+
+  it('keeps call counters apart for different server names', async () => {
+    const analytics = setup();
+    const _meta = { 'com.rudderstack/interaction_id': 'int_shared' };
+    for (const name of ['workspace-mcp', 'billing-mcp']) {
+      const { server } = workspaceServer(name);
       wrapMcpServer(server);
       const client = await connect(server);
       await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' }, _meta });
     }
     const calls = analytics.named('mcp_tool_called').map((e) => e.properties);
-    expect(calls.map((p) => [p.call_index, p.retry_count])).toEqual([
-      [0, 0],
-      [0, 0],
+    expect(calls.map((p) => [p.server_name, p.call_index, p.retry_count])).toEqual([
+      ['workspace-mcp', 0, 0],
+      ['billing-mcp', 0, 0],
     ]);
+  });
+
+  it('keeps state when a server is wrapped again, with the new options', async () => {
+    const { server } = workspaceServer();
+    const analytics = wrap(server);
+    const _meta = { 'com.rudderstack/interaction_id': 'int_shared' };
+    const first = await connect(server);
+    await first.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' }, _meta });
+    await first.close();
+    wrapMcpServer(server, { eventRules: { tools: { list_destinations: 'destinations_listed' } } });
+    const second = await connect(server);
+    await second.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' }, _meta });
+    expect(analytics.named('mcp_client_seen')).toHaveLength(1);
+    expect(analytics.named('mcp_tool_called').map((e) => e.properties.call_index)).toEqual([0, 1]);
+    expect(analytics.named('destinations_listed')).toHaveLength(1);
   });
 
   it('reports a client again once its window has passed', async () => {

@@ -120,7 +120,7 @@ export interface WrapMcpServerOptions {
    * it off.
    */
   requestContext?: McpRequestContextOptions | boolean | undefined;
-  /** Window in which this server reports a (client, OAuth client, user) once by `mcp_client_seen`. 24 hours by default. */
+  /** Window in which a server name reports a (client, OAuth client, user) once by `mcp_client_seen`. 24 hours by default. */
   clientSeenWindowMs?: number | undefined;
   /**
    * Send agent-written text: `call_reason` and `capability_detail`, masked and capped at
@@ -200,17 +200,10 @@ interface Scope {
   hashes: Map<string, number>;
 }
 
-/**
- * One wrapped server: its options, its low-level `Server`, and its own in-memory state, never
- * shared with another server instance.
- */
+/** One wrapped server: its options and its low-level `Server`. State lives in `memory`. */
 interface Wrapped {
   options: Options;
   low: McpLowLevelServerLike & Json;
-  /** `mcp_client_seen` keys to when their window ends. */
-  clientSeen: BoundedMap<string, number>;
-  /** Tool-call position, last activity and argument hashes per scope. */
-  scopes: BoundedMap<string, Scope>;
 }
 
 /** Everything known about one request, for the events it causes. */
@@ -235,7 +228,7 @@ interface Pending {
   props: Json;
 }
 
-/** Learned from list responses and shared by servers of the same name: definitions, not counters. */
+/** Learned from list responses, per server name. */
 interface ServerMemory {
   /** Original input schemas from `tools/list`, by tool name. */
   toolSchemas: Map<string, unknown>;
@@ -246,8 +239,16 @@ interface ServerMemory {
   templates: Array<{ template: string; matcher: RegExp }>;
 }
 
+/**
+ * Process-wide state keyed by server name, so a server rebuilt per request or connection (stateless
+ * HTTP, MCP SDK 2.x) keeps its client window and counters.
+ */
 const memory = {
   servers: new Map<string, ServerMemory>(),
+  /** `mcp_client_seen` keys to when their window ends. */
+  clientSeen: new BoundedMap<string, number>(MAX_ENTRIES),
+  /** Tool-call position, last activity and argument hashes per scope. */
+  scopes: new BoundedMap<string, Scope>(MAX_ENTRIES),
   /** 2026-07-28 `input_required` elicitations awaiting the client's retry. */
   inputRequired: new BoundedMap<string, { start: number; requestId: string; toolName: string }>(
     MAX_ENTRIES,
@@ -496,7 +497,7 @@ class Connection {
     const start = Date.now();
     if (ctx.scope) {
       const key = `${this.server.name}\0${ctx.scope}`;
-      const scope = this.wrapped.scopes.get(key) ?? {
+      const scope = memory.scopes.get(key) ?? {
         calls: 0,
         last: undefined,
         hashes: new Map<string, number>(),
@@ -510,7 +511,7 @@ class Connection {
         props.retry_count = earlier;
         scope.hashes.set(hash, earlier + 1);
       }
-      this.wrapped.scopes.set(key, scope);
+      memory.scopes.set(key, scope);
     }
     this.incoming.set(ctx.requestId, { ctx, method: 'tools/call', start, name, args, props });
     return { message: forwarded, ctx };
@@ -582,9 +583,9 @@ class Connection {
       .map((v) => v ?? '')
       .join('\0');
     const now = Date.now();
-    const until = this.wrapped.clientSeen.get(key);
+    const until = memory.clientSeen.get(key);
     if (until !== undefined && until > now) return;
-    this.wrapped.clientSeen.set(key, now + windowMs);
+    memory.clientSeen.set(key, now + windowMs);
     const p: Json = {};
     put(p, 'mcp_session_id', this.sessionId(extra));
     p.server_name = this.server.name;
@@ -776,7 +777,7 @@ class Connection {
     if (extra.time_to_cancel_ms === undefined) p.duration_ms = Math.round(end - pending.start);
     Object.assign(p, pending.props, extra);
     if (pending.method === 'tools/call' && pending.ctx.scope) {
-      const scope = this.wrapped.scopes.get(`${this.server.name}\0${pending.ctx.scope}`);
+      const scope = memory.scopes.get(`${this.server.name}\0${pending.ctx.scope}`);
       if (scope) scope.last = end;
     }
     send(pending.ctx, event, p);
@@ -1025,8 +1026,9 @@ function normalizeOptions(options: WrapMcpServerOptions): Options {
 
 /**
  * Tracks an MCP server: call once at startup, before `connect()`. Works with `McpServer` and the
- * low-level `Server`; returns the same server. Wrapping twice replaces the options. The
- * `mcp_client_seen` window and call counters are in memory, per wrapped server and process.
+ * low-level `Server`; returns the same server. Wrapping twice replaces the options. State (the
+ * `mcp_client_seen` window, call counters, learned tools) is in memory, per server name, per
+ * process: give each distinct server a unique name.
  *
  * @example
  * ```ts
@@ -1052,12 +1054,7 @@ export function wrapMcpServer<S extends McpServerLike>(
     wrappedServers.set(server, existing);
     return server;
   }
-  const wrapped: Wrapped = {
-    options: normalized,
-    low,
-    clientSeen: new BoundedMap(MAX_ENTRIES),
-    scopes: new BoundedMap(MAX_ENTRIES),
-  };
+  const wrapped: Wrapped = { options: normalized, low };
   wrappedServers.set(low, wrapped);
   wrappedServers.set(server, wrapped);
   const connect = low.connect.bind(low);
@@ -1274,12 +1271,14 @@ export function wrapMcpEventSender<
 }
 
 /**
- * Forgets the in-memory caches shared by servers of the same name (tool schemas, resource names,
- * pending `input_required` elicitations, subscription expiries).
+ * Forgets the per-server-name state (`mcp_client_seen` windows, call counters, argument hashes,
+ * tool schemas, resource names, pending `input_required` elicitations, subscription expiries).
  * @internal
  */
 export function resetMcpMemory(): void {
   memory.servers.clear();
+  memory.clientSeen.clear();
+  memory.scopes.clear();
   memory.inputRequired.clear();
   for (const timer of memory.expiries.values()) clearTimeout(timer);
   memory.expiries.clear();
