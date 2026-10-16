@@ -3,6 +3,7 @@ import type { TimedEvent } from '@opentelemetry/sdk-trace-base';
 import type { AttributeValue } from '@opentelemetry/api';
 import { redactText } from '../core/redact.js';
 import {
+  ALWAYS_STRIPPED_ATTRIBUTE_KEYS,
   ALWAYS_STRIPPED_ATTRIBUTE_PREFIXES,
   CONTENT_ATTRIBUTE_KEYS,
   CONTENT_ATTRIBUTE_PREFIXES,
@@ -25,7 +26,10 @@ export function isContentEvent(name: string): boolean {
   return CONTENT_EVENT_NAMES.includes(name) || CONTENT_EVENT_NAME_PATTERN.test(name);
 }
 
+const strippedKeys = new Set(ALWAYS_STRIPPED_ATTRIBUTE_KEYS);
+
 const alwaysStripped = (key: string): boolean =>
+  strippedKeys.has(key) ||
   ALWAYS_STRIPPED_ATTRIBUTE_PREFIXES.some((prefix) => key.startsWith(prefix));
 
 function stripAttributes(attributes: Attributes): Attributes {
