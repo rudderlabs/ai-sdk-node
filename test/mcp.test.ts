@@ -158,7 +158,7 @@ describe('wrapMcpServer: clients', () => {
   it('sends mcp_client_seen once per client at initialize (2025-06-18)', async () => {
     const { server } = workspaceServer();
     const analytics = wrap(server);
-    await connect(server, { capabilities: { elicitation: {}, roots: {} } });
+    const first = await connect(server, { capabilities: { elicitation: {}, roots: {} } });
     expect(analytics.one('mcp_client_seen')).toMatchObject({
       anonymousId: 'ai_system',
       context: { wrapperLibrary: { integration: 'mcp' } },
@@ -173,20 +173,41 @@ describe('wrapMcpServer: clients', () => {
         auth_method: 'none',
       },
     });
-    // The same client again inside the window: not reported again.
-    const { server: second } = workspaceServer();
-    wrapMcpServer(second, {});
-    await connect(second);
+    // The same client reconnecting inside the window: not reported again.
+    await first.close();
+    await connect(server);
     expect(analytics.named('mcp_client_seen')).toHaveLength(1);
+    // Another server instance (a replica) keeps its own window, even with the same name.
+    const { server: replica } = workspaceServer();
+    wrapMcpServer(replica, {});
+    await connect(replica);
+    expect(analytics.named('mcp_client_seen')).toHaveLength(2);
+  });
+
+  it('keeps call counters per server instance', async () => {
+    const analytics = setup();
+    const _meta = { 'com.rudderstack/interaction_id': 'int_shared' };
+    for (let i = 0; i < 2; i++) {
+      const { server } = workspaceServer();
+      wrapMcpServer(server);
+      const client = await connect(server);
+      await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' }, _meta });
+    }
+    const calls = analytics.named('mcp_tool_called').map((e) => e.properties);
+    expect(calls.map((p) => [p.call_index, p.retry_count])).toEqual([
+      [0, 0],
+      [0, 0],
+    ]);
   });
 
   it('reports a client again once its window has passed', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     const analytics = setup();
+    const { server } = workspaceServer();
+    wrapMcpServer(server, { clientSeenWindowMs: 60_000 });
     for (let i = 0; i < 3; i++) {
-      const { server } = workspaceServer();
-      wrapMcpServer(server, { clientSeenWindowMs: 60_000 });
-      await connect(server);
+      const client = await connect(server);
+      await client.close();
       vi.advanceTimersByTime(40_000);
     }
     // 0 s, 40 s (inside), 80 s (outside): two reports.
