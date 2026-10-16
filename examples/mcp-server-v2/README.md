@@ -35,6 +35,23 @@ npm run start:http      # Streamable HTTP on http://127.0.0.1:3006/mcp, Authoriz
 RUDDERSTACK_WRITE_KEY=<write key> RUDDERSTACK_DATA_PLANE_URL=<data plane URL> npm run demo -w examples/mcp-server-v2
 ```
 
-## Test without keys
+## Test against the mocks
 
-`npm run test:examples` runs `npm run demo` against the mock data plane and checks every event against the spec schema and field by field (`test/expected.ts`), including one `mcp_client_seen` per client per server process and `call_index` counting on across per-request servers. `npm run test:examples:live` runs it against the real data plane when `RUDDERSTACK_WRITE_KEY` and `RUDDERSTACK_DATA_PLANE_URL` are set, and prints `skipped, not set (...)` otherwise.
+From the repository root, after `npm run build`:
+
+```sh
+npx vitest run --config vitest.examples.config.ts examples/mcp-server-v2/
+```
+
+Runs `npm run demo` against the mock data plane and checks every event against the spec schema and field by field (`test/expected.ts`), including one `mcp_client_seen` per client per server process and `call_index` counting on across per-request servers. `npm run test:examples:live` (the nightly `Live examples` workflow) runs `npm run demo` against the real data plane when `RUDDERSTACK_WRITE_KEY` and `RUDDERSTACK_DATA_PLANE_URL` are set, and prints `skipped, not set (...)` otherwise.
+
+## Validate
+
+After `npm run demo`, in the source's **Live Events** view in RudderStack (or the test above), expect for each of the four sessions (stdio and Streamable HTTP, on 2025-06-18 and 2026-07-28):
+
+- `mcp_client_seen` once per client per server process, with `protocol_version`, `transport` and client details;
+- `mcp_tool_called` for `list_destinations`, `create_audience` and `delete_source`, with `intent`, `user_sentiment`, `interaction_id`, `trace_id` and a `call_index` that keeps counting across the per-request HTTP servers;
+- `audience_created` with `audience_type`;
+- `mcp_elicitation_completed` for the `delete_source` confirmation (not for stateless HTTP on 2025-06-18).
+
+No event carries tool arguments, results or elicitation messages.

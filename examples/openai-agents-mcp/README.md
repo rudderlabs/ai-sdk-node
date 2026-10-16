@@ -27,6 +27,20 @@ From the repository root, after `npm run build`:
 OPENAI_API_KEY=<key> RUDDERSTACK_WRITE_KEY=<write key> RUDDERSTACK_DATA_PLANE_URL=<data plane URL> npm start -w examples/openai-agents-mcp
 ```
 
-## Test without keys
+## Test against the mocks
 
-`npm run test:examples` runs the agent against the mock LLM server (scripted Chat Completions: a `list_destinations` call, then the answer, per question) and the mock data plane, and checks that each `ai_response_received` has exactly one `mcp_tool_called` with the same `interaction_id` and `trace_id` (`test/expected.ts`). `npm run test:examples:live` runs it against OpenAI and the real data plane when `OPENAI_API_KEY`, `RUDDERSTACK_WRITE_KEY` and `RUDDERSTACK_DATA_PLANE_URL` are set, and prints `skipped, not set (...)` otherwise.
+From the repository root, after `npm run build`:
+
+```sh
+npx vitest run --config vitest.examples.config.ts examples/openai-agents-mcp/
+```
+
+Runs the agent against the mock LLM server (scripted Chat Completions: a `list_destinations` call, then the answer, per question) and the mock data plane, and checks that each `ai_response_received` has exactly one `mcp_tool_called` with the same `interaction_id` and `trace_id` (`test/expected.ts`). `npm run test:examples:live` runs it against OpenAI and the real data plane when `OPENAI_API_KEY`, `RUDDERSTACK_WRITE_KEY` and `RUDDERSTACK_DATA_PLANE_URL` are set, and prints `skipped, not set (...)` otherwise.
+
+## Validate
+
+In the source's **Live Events** view in RudderStack (or the test above), expect, as `user_42`, two each of `ai_user_prompt_created`, `ai_response_received` and `mcp_tool_called`, plus the server's `mcp_client_seen`:
+
+- `ai_response_received`: `response_status: success`, `feature: workspace_assistant`, `llm_call_count: 2`, `tool_call_count: 1`, `tool_breakdown` with `list_destinations`.
+- `mcp_tool_called`: `argument_keys: [workspace_id]`, `intent: debug_delivery`, `call_index: 0`, never the argument values.
+- The join: each answer's `interaction_id` and `trace_id` equal those of exactly one `mcp_tool_called`.
