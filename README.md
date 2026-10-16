@@ -370,7 +370,7 @@ Sent by default: IDs, models, token counts, latency, cost, status, tool names. N
 | Phone numbers: `+` and 9-15 digits, or 10-12 digits in common groupings                                                                                                                             | `[phone]`  |
 | Payment card numbers that pass the Luhn check                                                                                                                                                       | `[card]`   |
 | IPv4 and IPv6 addresses                                                                                                                                                                             | `[ip]`     |
-| API keys and tokens (`sk-`, Stripe `sk_live_`/`rk_live_`, Google `AIza`, Slack, GitHub, AWS, JWTs, `Bearer`), passwords in connection URLs, values of `api_key=`, `token=`, `password=` and similar | `[secret]` |
+| PEM private keys, API keys and tokens (`sk-`, Stripe `sk_live_`/`rk_live_`, Google `AIza` and `ya29.`, Slack, GitHub, AWS, JWTs, `Bearer`), passwords in connection URLs, values of `api_key=`, `token=`, `password=` and similar | `[secret]` |
 | US Social Security numbers                                                                                                                                                                          | `[ssn]`    |
 | IBANs (checksum-validated)                                                                                                                                                                          | `[iban]`   |
 
