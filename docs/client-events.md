@@ -47,11 +47,11 @@ thumbsUp.onclick = () =>
 
 ## Which side sends what
 
-| Event                    | Server (this SDK)                       | Browser (`source: "client"`)                          |
-| ------------------------ | --------------------------------------- | ----------------------------------------------------- |
-| `ai_user_prompt_created` | Always                                  | Optional, for prompts the server never receives       |
-| `ai_response_received`   | Always                                  | Optional, for what only the browser sees; not counted |
-| `ai_user_action`         | `trackAction`, unless `serverFeedback: false` | Clicks, copies, feedback, `clicked_through`     |
+| Event                    | Server (this SDK)                             | Browser (`source: "client"`)                          |
+| ------------------------ | --------------------------------------------- | ----------------------------------------------------- |
+| `ai_user_prompt_created` | Always                                        | Optional, for prompts the server never receives       |
+| `ai_response_received`   | Always                                        | Optional, for what only the browser sees; not counted |
+| `ai_user_action`         | `trackAction`, unless `serverFeedback: false` | Clicks, copies, feedback, `clicked_through`           |
 
 When the browser sends the feedback itself, turn the server copy off with `configure({ serverFeedback: false })`: `trackAction` then sends nothing.
 
