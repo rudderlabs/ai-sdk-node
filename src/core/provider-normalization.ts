@@ -72,3 +72,32 @@ export function routedModel(
   const b = bare(served);
   return isVersionOf(a, b) || isVersionOf(b, a) ? undefined : requested;
 }
+
+/**
+ * A provider-reported service tier as a spec `service_tier`: `default`/`auto` are `standard`,
+ * `priority` is `fast` (a premium, faster tier) except at Anthropic, where Priority Tier is
+ * committed capacity (`other`); `scale` (reserved capacity) and anything unknown are `other`.
+ */
+export function normalizeServiceTier(
+  provider: string | null | undefined,
+  tier: unknown,
+): 'batch' | 'flex' | 'standard' | 'fast' | 'other' | undefined {
+  if (typeof tier !== 'string' || !tier.trim()) return undefined;
+  const t = tier.trim().toLowerCase();
+  switch (t) {
+    case 'batch':
+    case 'flex':
+    case 'standard':
+    case 'fast':
+    case 'other':
+      return t;
+    case 'default':
+    case 'auto':
+    case 'standard_only':
+      return 'standard';
+    case 'priority':
+      return normalizeProvider(provider)?.toLowerCase() === 'anthropic' ? 'other' : 'fast';
+    default:
+      return 'other';
+  }
+}

@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { scheduleClassification } from './classify.js';
-import { RESPONSE_STATUSES } from './constants.js';
+import { ATTACHMENT_TYPES, PAUSE_REASONS, RESPONSE_STATUSES, SURFACES } from './constants.js';
 import { aiContext } from './context.js';
 import { resolveIdentity, withSessionId, type CookieInput, type RequestLike } from './cookies.js';
 import { debug, safe, warnOnce } from './debug.js';
@@ -11,15 +11,20 @@ import {
   statusForError,
   statusForErrorType,
 } from './errors.js';
-import { estimateCost, round8 } from './pricing.js';
-import { routedModel, routedProvider } from './provider-normalization.js';
+import { priceCall, round8 } from './pricing.js';
+import { normalizeServiceTier, routedModel, routedProvider } from './provider-normalization.js';
 import { redactText } from './redact.js';
+import { scheduleEvaluation } from './score.js';
 import { state } from './state.js';
 import type {
   AnalyticsClient,
+  AttachmentType,
   Integration,
   MessageContext,
+  PauseReason,
   ResponseStatus,
+  ServiceTier,
+  Surface,
   Trigger,
 } from './types.js';
 
@@ -33,8 +38,13 @@ export interface InteractionOptions {
   conversationId?: string | undefined;
   /** Use your own interaction ID instead of a generated UUID. */
   interactionId?: string | undefined;
-  /** Product surface, for example `support_bot`. */
+  /** The AI feature, for example `support_bot`. */
   feature?: string | undefined;
+  /**
+   * Where the user met the AI (`surface`): `web`, `mobile`, `slack`, `teams`, `email`,
+   * `chatgpt_app`, `claude_app`, `ide`, `api` or `other`. Falls back to the enclosing `aiContext`.
+   */
+  surface?: Surface | undefined;
   /** What the user wants, when known up front, for example `refund_request`. */
   intent?: string | undefined;
   /** ID of the same interaction in a tracing tool (Langfuse, LangSmith, OpenTelemetry). */
@@ -52,6 +62,11 @@ export interface InteractionOptions {
   triggerSource?: string | undefined;
   /** The job or task being run (`task_name`), for example `alert-triage`. */
   taskName?: string | undefined;
+  /**
+   * The ID of the update that started the run (`trigger_event_id`), for example the `event_id`
+   * of an MCP Events delivery (with `triggerSource: 'mcp_event'`).
+   */
+  triggerEventId?: string | undefined;
   /** The interaction that started this one (`parent_interaction_id`): agent hand-offs, sub-tasks. */
   parentInteractionId?: string | undefined;
   /** RudderStack client for this interaction. Wins over context, adapter and global clients. */
@@ -96,6 +111,13 @@ export interface StartInteractionOptions extends InteractionOptions {
   promptText?: string | undefined;
   /** Emit `ai_user_prompt_created`. Defaults to `true` for user-triggered interactions. */
   emitPrompt?: boolean | undefined;
+  /** Files the user attached to the prompt (`attachment_count`). Never names or content. */
+  attachmentCount?: number | undefined;
+  /**
+   * Kinds attached (`attachment_types`): `image`, `audio`, `video`, `pdf`, or `file` for any
+   * other document (unknown kinds become `file`). Each kind is sent once.
+   */
+  attachmentTypes?: readonly string[] | undefined;
 }
 
 /** One model call (or several aggregated ones) reported into an interaction. */
@@ -119,6 +141,13 @@ export interface LlmCall {
   cacheWrite1hTokens?: number | undefined;
   /** Cost reported by the provider, gateway, or framework. Wins over registered prices. */
   costUsd?: number | undefined;
+  /**
+   * Service tier the provider reports (`default`, `flex`, `priority`, `batch`…), normalised to
+   * `batch`, `flex`, `standard`, `fast` or `other`.
+   */
+  serviceTier?: string | null | undefined;
+  /** Provider-hosted tool calls billed per call, by kind: `{ web_search: 2 }`. */
+  serverToolCalls?: Record<string, number> | undefined;
   /** Number of calls this record stands for. Defaults to 1. */
   callCount?: number | undefined;
   /** Failed calls represented by this aggregate. Defaults to `callCount` when `errorType` is set. */
@@ -152,6 +181,10 @@ export interface EndOptions {
   /** Final status. Derived from the recorded calls when omitted. */
   status?: ResponseStatus | undefined;
   errorType?: string | undefined;
+  /** With `status: 'paused'`: what the run waits for. Defaults to `other`. */
+  pauseReason?: PauseReason | undefined;
+  /** The client went away (request closed, stream aborted) before the answer finished. */
+  clientDisconnected?: boolean | undefined;
   /** The answer text. Sent as `response_text` only when content capture is on. */
   responseText?: string | undefined;
   /** Extra (custom) properties for `ai_response_received`. SDK-owned property names are ignored. */
@@ -238,6 +271,11 @@ interface RecordedCall {
   reasoningTokens: number | undefined;
   cachedInputTokens: number;
   cacheWriteTokens: number;
+  cacheWrite1hTokens: number;
+  serviceTier: ServiceTier | undefined;
+  serverToolCallCount: number;
+  /** Fees of the server-tool calls, when priced; included in `costUsd`. */
+  serverToolCostUsd: number | undefined;
   costUsd: number | undefined;
   finishReason: string | undefined;
   errorType: string | undefined;
@@ -296,6 +334,13 @@ const RESERVED_PROPERTIES = new Set([
   'trigger_source',
   'task_name',
   'parent_interaction_id',
+  'trigger_event_id',
+  'source',
+  'surface',
+  'pause_reason',
+  'client_disconnected',
+  'attachment_count',
+  'attachment_types',
 ]);
 
 // Customer properties on a declared tool event never override these either.
@@ -311,6 +356,26 @@ const TOOL_EVENT_RESERVED = new Set([
 /** A non-empty string, or `undefined`: the spec sends these only when set, never null. */
 export const nonEmpty = (v: unknown): string | undefined =>
   typeof v === 'string' && v !== '' ? v : undefined;
+
+/** A spec `surface`, or `undefined` (with a warning for a value outside the list). */
+export function surfaceOf(v: unknown): Surface | undefined {
+  if (v === undefined || v === null || v === '') return undefined;
+  if (SURFACES.has(v as Surface)) return v as Surface;
+  warnOnce('invalid-surface', `invalid surface ${JSON.stringify(v)}; not sent`);
+  return undefined;
+}
+
+/** `attachment_types` as sent: known kinds, anything else as `file`, each kind once. */
+function attachmentKinds(types: unknown): AttachmentType[] | undefined {
+  if (!Array.isArray(types)) return undefined;
+  const kinds = new Set<AttachmentType>();
+  for (const t of types as unknown[]) {
+    if (typeof t !== 'string' || !t) continue;
+    const kind = t.toLowerCase() as AttachmentType;
+    kinds.add(ATTACHMENT_TYPES.has(kind) ? kind : 'file');
+  }
+  return kinds.size ? [...kinds] : undefined;
+}
 
 type Pending = [event: string, properties: () => Record<string, unknown>, timestamp: Date];
 
@@ -346,11 +411,13 @@ export class Interaction {
   readonly anonymousId: string | undefined;
   readonly conversationId: string;
   readonly feature: string | undefined;
+  readonly surface: Surface | undefined;
   readonly trigger: Trigger;
   readonly accountId: string | undefined;
   readonly onBehalfOf: string | undefined;
   readonly triggerSource: string | undefined;
   readonly taskName: string | undefined;
+  readonly triggerEventId: string | undefined;
   readonly parentInteractionId: string | undefined;
   readonly captureContent: boolean;
   /** Whether `ai_response_received` carries `tool_breakdown`. */
@@ -377,7 +444,17 @@ export class Interaction {
   readonly #seen = new Map<string, RecordedCall>();
   readonly #tools: RecordedTool[] = [];
   readonly #toolsById = new Map<string, RecordedTool>();
-  #outcome: { status: ResponseStatus; errorType: string | undefined; calls: number } | undefined;
+  #outcome:
+    | {
+        status: ResponseStatus;
+        errorType: string | undefined;
+        pauseReason: PauseReason | undefined;
+        calls: number;
+      }
+    | undefined;
+  /** The client went away before the end (a bound stream was cancelled). */
+  #clientDisconnected = false;
+  readonly #disconnected: (() => boolean) | undefined;
   #primary: { model: string; provider?: string | undefined; calls: number } | undefined;
   #pending: Pending[] = [];
   #settled = false;
@@ -406,6 +483,7 @@ export class Interaction {
       nonEmpty(options.conversationId) ?? nonEmpty(ctx.conversationId) ?? randomUUID();
     this.id = nonEmpty(options.interactionId) ?? randomUUID();
     this.feature = nonEmpty(options.feature) ?? nonEmpty(ctx.feature);
+    this.surface = surfaceOf(options.surface) ?? surfaceOf(ctx.surface);
     this.intent = options.intent;
     this.traceId = options.traceId;
     this.trigger = options.trigger ?? 'user';
@@ -413,6 +491,8 @@ export class Interaction {
     this.onBehalfOf = nonEmpty(options.onBehalfOf) ?? nonEmpty(ctx.onBehalfOf);
     this.triggerSource = nonEmpty(options.triggerSource);
     this.taskName = nonEmpty(options.taskName);
+    this.triggerEventId = nonEmpty(options.triggerEventId);
+    this.#disconnected = ctx.disconnected;
     this.parentInteractionId = nonEmpty(options.parentInteractionId);
     this.captureContent = options.captureContent ?? state.config.captureContent;
     this.toolBreakdown = options.toolBreakdown ?? state.config.toolBreakdown;
@@ -461,9 +541,12 @@ export class Interaction {
     this.#flush();
   }
 
-  /** @internal Whether integrations should hand over prompt, history and answer text for the classifier. */
+  /** @internal Whether integrations should hand over prompt, history and answer text (classifier, evaluator). */
   get keepsText(): boolean {
-    return this.classify && !this.ended && state.config.classifier !== null;
+    return (
+      !this.ended &&
+      ((this.classify && state.config.classifier !== null) || state.config.evaluator !== null)
+    );
   }
 
   /** @internal The prompt, for the classifier (first one wins). */
@@ -517,13 +600,20 @@ export class Interaction {
   emitPrompt({
     inputMethod,
     promptText,
-  }: {
-    inputMethod?: string | undefined;
-    promptText?: string | undefined;
-  } = {}): void {
+    attachmentCount,
+    attachmentTypes,
+  }: Pick<
+    StartInteractionOptions,
+    'inputMethod' | 'promptText' | 'attachmentCount' | 'attachmentTypes'
+  > = {}): void {
+    const attachments = count(attachmentCount);
+    const kinds = attachmentKinds(attachmentTypes);
     this.#send('ai_user_prompt_created', () => {
       const p = this.#base();
       if (inputMethod) p.input_method = inputMethod;
+      // A reported 0 is kept; an invalid count is left out.
+      if (attachments || attachmentCount === 0) p.attachment_count = attachments;
+      if (kinds) p.attachment_types = kinds;
       if (this.intent) p.intent = this.intent;
       const text =
         promptText !== undefined && this.captureContent ? redactText(promptText) : undefined;
@@ -576,24 +666,34 @@ export class Interaction {
         : Math.min(count(call.reasoningTokens), outputTokens);
     const cachedInputTokens = count(call.cachedInputTokens);
     const cacheWriteTokens = count(call.cacheWriteTokens);
+    const cacheWrite1hTokens = Math.min(count(call.cacheWrite1hTokens), cacheWriteTokens);
+    const serviceTier = normalizeServiceTier(call.provider, call.serviceTier);
+    const serverToolCalls: Record<string, number> = {};
+    for (const [kind, n] of Object.entries(call.serverToolCalls ?? {}))
+      if (count(n)) serverToolCalls[kind] = count(n);
+    const serverToolCallCount = Object.values(serverToolCalls).reduce((a, n) => a + n, 0);
     // An invalid framework cost is ignored, so registered prices can apply instead.
     let costUsd =
       typeof call.costUsd === 'number' && Number.isFinite(call.costUsd) && call.costUsd >= 0
         ? call.costUsd
         : undefined;
+    let serverToolCostUsd: number | undefined;
     // Never send a cost the SDK doesn't know: a cancelled call is never priced, another failed
     // call only with a framework-reported cost (warehouses type a column from its first value).
     if (call.errorType === 'cancelled') costUsd = undefined;
     else if (!call.errorType && costUsd === undefined && call.usageKnown !== false) {
-      costUsd = estimateCost(
+      const priced = priceCall(
         call.provider,
         call.model,
         inputTokens,
         outputTokens,
         cachedInputTokens,
         cacheWriteTokens,
-        count(call.cacheWrite1hTokens),
+        cacheWrite1hTokens,
+        { serviceTier, serverToolCalls },
       );
+      costUsd = priced?.costUsd;
+      serverToolCostUsd = priced?.serverToolCostUsd;
     }
     const callCount = Math.max(count(call.callCount), 1);
     const recorded: RecordedCall = {
@@ -608,6 +708,10 @@ export class Interaction {
       reasoningTokens,
       cachedInputTokens,
       cacheWriteTokens,
+      cacheWrite1hTokens,
+      serviceTier,
+      serverToolCallCount,
+      serverToolCostUsd,
       costUsd,
       finishReason: call.finishReason,
       errorType: call.errorType,
@@ -703,9 +807,17 @@ export class Interaction {
     this.hintOutcome(status, errorType);
   }
 
-  /** @internal The status `end()` reports unless a call is recorded afterwards. */
-  hintOutcome(status: ResponseStatus, errorType?: string): void {
-    this.#outcome = { status, errorType, calls: this.#calls.length };
+  /**
+   * @internal The status `end()` reports unless a call is recorded afterwards; `pauseReason`
+   * says what a `paused` run waits for.
+   */
+  hintOutcome(status: ResponseStatus, errorType?: string, pauseReason?: PauseReason): void {
+    this.#outcome = { status, errorType, pauseReason, calls: this.#calls.length };
+  }
+
+  /** @internal The client went away (request closed, stream aborted) before the answer finished. */
+  clientDisconnected(): void {
+    if (!this.ended) this.#clientDisconnected = true;
   }
 
   /**
@@ -812,8 +924,14 @@ export class Interaction {
   }
 
   /** Emits `ai_response_received` once and returns its properties. Later calls are no-ops. */
-  end({ status, errorType, responseText, extraProperties }: EndOptions = {}):
-    Record<string, unknown> | undefined {
+  end({
+    status,
+    errorType,
+    responseText,
+    extraProperties,
+    pauseReason,
+    clientDisconnected,
+  }: EndOptions = {}): Record<string, unknown> | undefined {
     if (this.ended) return undefined;
     // Streams closed by the hooks below must not end the interaction a second time.
     this.#endAfterStreams = false;
@@ -825,6 +943,9 @@ export class Interaction {
       );
       status = undefined;
     }
+    if (clientDisconnected === true) this.#clientDisconnected = true;
+    if (!this.#clientDisconnected && this.#disconnected && safe(this.#disconnected) === true)
+      this.#clientDisconnected = true;
     for (const fn of this.#beforeEnd.splice(0)) safe(fn);
     // Calls whose outcome never arrived are sent now, as unknown.
     for (const tool of this.#tools) this.#toolEvent(tool, true);
@@ -839,27 +960,39 @@ export class Interaction {
     );
     const props = safe(() => ({
       ...extras,
-      ...this.#build(status, errorType, responseText ?? this.#spanResponseText),
+      ...this.#build(status, errorType, responseText ?? this.#spanResponseText, pauseReason),
     }));
     if (props) this.#send('ai_response_received', () => props);
-    // Classified after the answer is out, and only answers that succeeded.
+    const snapshot = {
+      prompt: this.#prompt,
+      answer: responseText ?? this.#answer,
+      messages: this.#messages,
+      toolNames: this.#tools.flatMap((t) => (t.name ? [t.name] : [])),
+    };
+    // Classified and scored after the answer is out, and only answers that succeeded.
     if (props?.response_status === 'success' && this.classify && state.config.classifier)
       safe(() => {
-        this.#classified = scheduleClassification(
-          this,
-          {
-            prompt: this.#prompt,
-            answer: responseText ?? this.#answer,
-            messages: this.#messages,
-            toolNames: this.#tools.flatMap((t) => (t.name ? [t.name] : [])),
-          },
-          (labels) =>
-            this.#send('ai_interaction_classified', () => ({
-              ...this.#base(),
-              trigger: this.trigger,
-              ...labels,
-            })),
+        this.#classified = scheduleClassification(this, snapshot, (labels) =>
+          this.#send('ai_interaction_classified', () => ({
+            ...this.#base(),
+            trigger: this.trigger,
+            ...labels,
+          })),
         );
+      });
+    if (props?.response_status === 'success' && state.config.evaluator)
+      safe(() => {
+        const scored = scheduleEvaluation(this, snapshot, (score) =>
+          this.#send('ai_interaction_scored', () => ({
+            ...this.#base(),
+            trigger: this.trigger,
+            ...score,
+          })),
+        );
+        if (scored) {
+          const classified = this.#classified;
+          this.#classified = Promise.all([classified, scored]).then(() => undefined);
+        }
       });
     this.#prompt = this.#answer = this.#messages = undefined;
     return props;
@@ -894,10 +1027,12 @@ export class Interaction {
       interaction_id: this.id,
     };
     if (this.feature) p.feature = this.feature;
+    if (this.surface) p.surface = this.surface;
     if (this.accountId) p.account_id = this.accountId;
     if (this.onBehalfOf) p.on_behalf_of = this.onBehalfOf;
     if (this.triggerSource) p.trigger_source = this.triggerSource;
     if (this.taskName) p.task_name = this.taskName;
+    if (this.triggerEventId) p.trigger_event_id = this.triggerEventId;
     if (this.parentInteractionId) p.parent_interaction_id = this.parentInteractionId;
     return p;
   }
@@ -981,6 +1116,10 @@ export class Interaction {
     p.total_tokens = c.inputTokens + c.outputTokens;
     p.cached_input_tokens = c.cachedInputTokens;
     p.cache_write_tokens = c.cacheWriteTokens;
+    if (c.cacheWrite1hTokens) p.cache_write_1h_tokens = c.cacheWrite1hTokens;
+    if (c.serviceTier) p.service_tier = c.serviceTier;
+    if (c.serverToolCallCount) p.server_tool_call_count = c.serverToolCallCount;
+    if (c.serverToolCostUsd !== undefined) p.server_tool_cost_usd = c.serverToolCostUsd;
     if (c.costUsd !== undefined) p.cost_usd = c.costUsd;
     if (c.responseId) p.response_id = c.responseId;
     if (c.finishReason) p.finish_reason = String(c.finishReason);
@@ -992,6 +1131,7 @@ export class Interaction {
     status: ResponseStatus | undefined,
     errorType: string | undefined,
     responseText: string | undefined,
+    pauseReason: PauseReason | undefined,
   ) {
     const calls = this.#calls;
     const ok = calls.filter((c) => !c.errorType);
@@ -1001,11 +1141,16 @@ export class Interaction {
     if (!status && this.#outcome && this.#outcome.calls === calls.length) {
       status = this.#outcome.status;
       errorType ??= this.#outcome.errorType;
+      pauseReason ??= this.#outcome.pauseReason;
     }
     if (!status) {
       if (last?.errorType) {
         status = statusForErrorType(last.errorType);
         errorType ??= last.errorType;
+      } else if (last?.finishReason === 'length' || last?.finishReason === 'content_filter') {
+        // A last answer cut off at the output-token limit, or filtered, did not finish.
+        errorType ??= last.finishReason;
+        status = statusForErrorType(last.finishReason);
       } else status = 'success';
     }
     // A cancelled answer always says so in error_type, as the derived status does.
@@ -1013,7 +1158,15 @@ export class Interaction {
 
     const p = this.#base();
     p.response_status = status;
+    if (status === 'paused') {
+      if (pauseReason !== undefined && !PAUSE_REASONS.has(pauseReason)) {
+        warnOnce('invalid-pause-reason', `invalid pause reason ${JSON.stringify(pauseReason)}`);
+        pauseReason = undefined;
+      }
+      p.pause_reason = pauseReason ?? 'other';
+    }
     p.trigger = this.trigger;
+    if (this.#clientDisconnected) p.client_disconnected = true;
     const lastOk = ok.at(-1);
     // The last successful call; when none succeeded, the last attempted one.
     const named = lastOk ?? last;
@@ -1069,6 +1222,7 @@ export class Interaction {
         c.provider ?? '',
         c.model ?? '',
         c.requestedModel ?? '',
+        c.serviceTier ?? '',
       ]);
       let g = groups.get(key);
       if (!g) {
@@ -1082,6 +1236,8 @@ export class Interaction {
           output_tokens: 0,
           cached_input_tokens: 0,
           cache_write_tokens: 0,
+          cache_write_1h_tokens: 0,
+          server_tool_call_count: 0,
           error_count: 0,
         };
         g = { entry, calls: [] };
@@ -1094,19 +1250,40 @@ export class Interaction {
         g.entry.reasoning_tokens = Number(g.entry.reasoning_tokens ?? 0) + c.reasoningTokens;
       g.entry.cached_input_tokens += c.cachedInputTokens;
       g.entry.cache_write_tokens += c.cacheWriteTokens;
+      g.entry.cache_write_1h_tokens += c.cacheWrite1hTokens;
+      g.entry.server_tool_call_count += c.serverToolCallCount;
       g.entry.error_count += c.errorCount;
       g.calls.push(c);
     }
     return [...groups.values()].map(({ entry, calls }) => {
       const cost = pricedTotal(calls);
-      const { cached_input_tokens, cache_write_tokens, error_count, ...rest } = entry;
+      const {
+        cached_input_tokens,
+        cache_write_tokens,
+        cache_write_1h_tokens,
+        server_tool_call_count,
+        error_count,
+        ...rest
+      } = entry;
       const out: Record<string, unknown> = {
         ...rest,
         total_tokens: entry.input_tokens + entry.output_tokens,
         cached_input_tokens,
         cache_write_tokens,
-        error_count,
       };
+      if (cache_write_1h_tokens) out.cache_write_1h_tokens = cache_write_1h_tokens;
+      const tier = calls[0]?.serviceTier;
+      if (tier) out.service_tier = tier;
+      if (server_tool_call_count) {
+        out.server_tool_call_count = server_tool_call_count;
+        const fees = calls.filter((c) => c.serverToolCallCount);
+        // Only when every call that used server tools had them priced.
+        if (fees.every((c) => c.serverToolCostUsd !== undefined))
+          out.server_tool_cost_usd = round8(
+            fees.reduce((a, c) => a + (c.serverToolCostUsd ?? 0), 0),
+          );
+      }
+      out.error_count = error_count;
       if (cost !== undefined) out.cost_usd = cost;
       return out;
     });
@@ -1136,6 +1313,8 @@ export class Interaction {
       } finally {
         if (completed) self.end();
         else {
+          // The consumer stopped reading early: the client went away.
+          self.clientDisconnected();
           self.end({ status: 'cancelled' });
           try {
             await iterator.return?.();
@@ -1168,6 +1347,7 @@ export class Interaction {
         } else controller.enqueue(result.value);
       },
       cancel: async (reason) => {
+        this.clientDisconnected();
         this.end({ status: 'cancelled' });
         await reader.cancel(reason);
       },
@@ -1200,6 +1380,9 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.reasoningTokens = later.reasoningTokens;
     kept.cachedInputTokens = later.cachedInputTokens;
     kept.cacheWriteTokens = later.cacheWriteTokens;
+    kept.cacheWrite1hTokens = later.cacheWrite1hTokens;
+    kept.serverToolCallCount = later.serverToolCallCount;
+    kept.serverToolCostUsd = later.serverToolCostUsd;
     kept.costUsd = later.costUsd ?? kept.costUsd;
     kept.usageKnown = true;
   } else if (!kept.usageKnown && later.usageKnown) {
@@ -1208,6 +1391,9 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.reasoningTokens = later.reasoningTokens;
     kept.cachedInputTokens = later.cachedInputTokens;
     kept.cacheWriteTokens = later.cacheWriteTokens;
+    kept.cacheWrite1hTokens = later.cacheWrite1hTokens;
+    kept.serverToolCallCount = later.serverToolCallCount;
+    kept.serverToolCostUsd = later.serverToolCostUsd;
     kept.costUsd = later.costUsd;
     kept.usageKnown = true;
   }
@@ -1218,6 +1404,7 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
   kept.agentName ??= later.agentName;
   kept.responseId ??= later.responseId;
   kept.finishReason ??= later.finishReason;
+  kept.serviceTier ??= later.serviceTier;
 }
 
 function emptyTool(calls = 1): RecordedTool {
@@ -1358,6 +1545,8 @@ interface UsageTotals {
   output_tokens: number;
   cached_input_tokens: number;
   cache_write_tokens: number;
+  cache_write_1h_tokens: number;
+  server_tool_call_count: number;
   error_count: number;
 }
 
@@ -1366,11 +1555,18 @@ interface UsageTotals {
  * (held until the first model call). Pair with `interaction.run(fn)` and `interaction.end()`.
  */
 export function startInteraction(options: StartInteractionOptions = {}): Interaction {
-  const { inputMethod, promptText, emitPrompt = true, ...rest } = options;
+  const {
+    inputMethod,
+    promptText,
+    emitPrompt = true,
+    attachmentCount,
+    attachmentTypes,
+    ...rest
+  } = options;
   const interaction = new Interaction(rest);
   interaction.keepPrompt(promptText);
   if (emitPrompt && interaction.trigger === 'user')
-    interaction.emitPrompt({ inputMethod, promptText });
+    interaction.emitPrompt({ inputMethod, promptText, attachmentCount, attachmentTypes });
   return interaction;
 }
 
@@ -1396,6 +1592,7 @@ export async function aiInteraction<T>(
     anonymousId,
     conversationId,
     feature,
+    surface,
     accountId,
     onBehalfOf,
     analytics,
@@ -1410,6 +1607,7 @@ export async function aiInteraction<T>(
       anonymousId,
       conversationId,
       feature,
+      surface,
       accountId,
       onBehalfOf,
       analytics,

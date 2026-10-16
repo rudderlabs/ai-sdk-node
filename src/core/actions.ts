@@ -2,10 +2,11 @@ import { ACTION_TYPES } from './constants.js';
 import { resolveIdentity, withSessionId } from './cookies.js';
 import { safe, warn } from './debug.js';
 import { emit } from './emit.js';
-import { nonEmpty } from './interaction.js';
+import { debug } from './debug.js';
+import { nonEmpty, surfaceOf } from './interaction.js';
 import { redactText } from './redact.js';
 import { state } from './state.js';
-import type { ActionType, AnalyticsClient, MessageContext } from './types.js';
+import type { ActionType, AnalyticsClient, MessageContext, Surface } from './types.js';
 
 /** Options for {@link trackAction}. */
 export interface TrackActionOptions {
@@ -19,8 +20,8 @@ export interface TrackActionOptions {
    */
   conversationId?: string | undefined;
   /**
-   * Details such as `{ feedback_type: 'thumbs', feedback_value: 1 }`. `feedback_text`
-   * is free text and is dropped unless content capture is on.
+   * Details such as `{ feedback_type: 'thumbs', feedback_value: 1 }`, or `{ card_kind, target_type }`
+   * for `clicked_through`. `feedback_text` is free text and is dropped unless content capture is on.
    */
   actionDetails?: Record<string, unknown> | undefined;
   userId?: string | undefined;
@@ -29,6 +30,8 @@ export interface TrackActionOptions {
   accountId?: string | undefined;
   /** The human who owns the work acted on (`on_behalf_of`). Falls back to the enclosing `aiContext`. */
   onBehalfOf?: string | undefined;
+  /** Where the user met the AI (`surface`). Falls back to the enclosing `aiContext`. */
+  surface?: Surface | undefined;
   /** RudderStack client for this event. Falls back to the context, then the global client. */
   analytics?: AnalyticsClient | undefined;
   /** Extra message context for this event. */
@@ -38,7 +41,8 @@ export interface TrackActionOptions {
 /**
  * Emits `ai_user_action` server-side, typically from a feedback endpoint. Never
  * throws: an event that cannot be made conformant (no `interactionId` or no
- * `conversationId`) is dropped with a warning.
+ * `conversationId`) is dropped with a warning. Sends nothing with `configure({ serverFeedback: false })`.
+ * Never sets `source`: a server copy has none.
  *
  * @example
  * ```ts
@@ -50,6 +54,10 @@ export interface TrackActionOptions {
  */
 export function trackAction(options: TrackActionOptions): void {
   safe(() => {
+    if (!state.config.serverFeedback) {
+      debug('ai_user_action not sent: serverFeedback is off');
+      return;
+    }
     const { actionType, interactionId, actionDetails } = options ?? ({} as TrackActionOptions);
     const ctx = state.contextStore.getStore() ?? {};
     const conversationId = nonEmpty(options?.conversationId) ?? nonEmpty(ctx.conversationId);
@@ -68,6 +76,8 @@ export function trackAction(options: TrackActionOptions): void {
     const onBehalfOf = nonEmpty(options.onBehalfOf) ?? nonEmpty(ctx.onBehalfOf);
     if (accountId) p.account_id = accountId;
     if (onBehalfOf) p.on_behalf_of = onBehalfOf;
+    const surface = surfaceOf(options.surface) ?? surfaceOf(ctx.surface);
+    if (surface) p.surface = surface;
     if (actionDetails) {
       const details = { ...actionDetails };
       // feedback_text is content: sent only when capture is on (the interaction's setting wins).
@@ -76,8 +86,11 @@ export function trackAction(options: TrackActionOptions): void {
       if (!capture) delete details.feedback_text;
       // The spec types these fields as strings: drop a wrong-typed value rather than send an invalid event.
       const invalid = new Set(
-        ['feedback_type', 'feedback_text'].filter(
-          (k) => k in details && typeof details[k] !== 'string',
+        ['feedback_type', 'feedback_text', 'card_kind', 'target_type'].filter(
+          (k) =>
+            k in details &&
+            (typeof details[k] !== 'string' ||
+              (details[k] === '' && (k === 'card_kind' || k === 'target_type'))),
         ),
       );
       for (const key of invalid) warn(`action_details.${key} must be a string; dropped`);

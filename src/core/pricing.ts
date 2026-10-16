@@ -1,5 +1,21 @@
 import { isVersionOf } from './provider-normalization.js';
-import { state, type Price } from './state.js';
+import { SERVICE_TIERS } from './constants.js';
+import { state, type Price, type TokenRates } from './state.js';
+import type { ServiceTier } from './types.js';
+
+/** Token rates in USD per one million tokens. */
+export interface TokenPrice {
+  /** Price of uncached input tokens. */
+  inputPerMtok: number;
+  /** Price of output tokens. */
+  outputPerMtok: number;
+  /** Price of cache-read input tokens. Defaults to `inputPerMtok`. */
+  cachedInputPerMtok?: number;
+  /** Price of cache-write input tokens. Defaults to `inputPerMtok`. */
+  cacheWritePerMtok?: number;
+  /** Price of Anthropic 1-hour cache-write input tokens. Defaults to `cacheWritePerMtok`. */
+  cacheWrite1hPerMtok?: number;
+}
 
 /** A model price in USD per one million tokens. */
 export interface ModelPrice {
@@ -15,6 +31,30 @@ export interface ModelPrice {
   cacheWrite1hPerMtok?: number;
   /** Only match calls from this provider (for example `anthropic`). Matches any provider when omitted. */
   provider?: string;
+  /**
+   * Token-cost multiplier per service tier, for example `{ batch: 0.5, flex: 0.5, fast: 2 }`.
+   * A tier without one is priced at 1.
+   */
+  tierMultipliers?: Partial<Record<ServiceTier, number>>;
+  /**
+   * Rates for every token of a call whose input tokens exceed `thresholdTokens` (long-context
+   * pricing, for example above 200K tokens). Its cache rates default to its own `inputPerMtok`
+   * (1-hour writes to its `cacheWritePerMtok`). The tier multiplier still applies.
+   */
+  longContext?: TokenPrice & { thresholdTokens: number };
+  /**
+   * USD per call of a provider-hosted tool, by tool kind: `{ web_search: 0.01 }`. Fees are added
+   * to the call's cost (`server_tool_cost_usd`) only when every kind the call used has one.
+   */
+  serverToolPerCall?: Record<string, number>;
+}
+
+/** Usage detail {@link estimateCost} prices beyond tokens. */
+export interface CostOptions {
+  /** Normalised service tier of the call; applies the price's `tierMultipliers`. */
+  serviceTier?: ServiceTier | undefined;
+  /** Provider-hosted tool calls by kind (`{ web_search: 2 }`), priced with `serverToolPerCall`. */
+  serverToolCalls?: Record<string, number> | undefined;
 }
 
 const round8 = (n: number): number => Math.round(n * 1e8) / 1e8;
@@ -37,18 +77,47 @@ const round8 = (n: number): number => Math.round(n * 1e8) / 1e8;
  */
 export function registerPrice(model: string, price: ModelPrice): void {
   if (typeof model !== 'string' || !model) throw new TypeError('registerPrice: model is required');
+  const { provider, tierMultipliers, longContext, serverToolPerCall } = price ?? ({} as ModelPrice);
+  const entry: Price = tokenRates(price ?? ({} as ModelPrice), '');
+  if (tierMultipliers !== undefined) {
+    entry.tiers = {};
+    for (const [tier, v] of Object.entries(tierMultipliers ?? {})) {
+      if (!SERVICE_TIERS.has(tier as ServiceTier))
+        throw new TypeError(`registerPrice: unknown service tier in tierMultipliers (${tier})`);
+      if (!valid(v)) throw new TypeError(`registerPrice: tierMultipliers.${tier} must be >= 0`);
+      entry.tiers[tier] = v;
+    }
+  }
+  if (longContext !== undefined) {
+    const { thresholdTokens } = longContext ?? {};
+    if (!valid(thresholdTokens))
+      throw new TypeError('registerPrice: longContext.thresholdTokens must be a number >= 0');
+    entry.longContext = { ...tokenRates(longContext, 'longContext.'), threshold: thresholdTokens };
+  }
+  if (serverToolPerCall !== undefined) {
+    entry.serverTools = {};
+    for (const [kind, v] of Object.entries(serverToolPerCall ?? {})) {
+      if (!valid(v)) throw new TypeError(`registerPrice: serverToolPerCall.${kind} must be >= 0`);
+      entry.serverTools[kind] = v;
+    }
+  }
+  state.prices.set(`${(provider ?? '').toLowerCase()}|${model.toLowerCase()}`, entry);
+}
+
+const valid = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+
+/** Validated token rates of a price (or of its long-context block, named by `prefix`). */
+function tokenRates(price: TokenPrice, prefix: string): TokenRates {
   const {
     inputPerMtok,
     outputPerMtok,
     cachedInputPerMtok,
     cacheWritePerMtok,
     cacheWrite1hPerMtok,
-    provider,
-  } = price ?? ({} as ModelPrice);
-  const valid = (v: unknown) => typeof v === 'number' && Number.isFinite(v) && v >= 0;
+  } = price;
   if (!valid(inputPerMtok) || !valid(outputPerMtok)) {
     throw new TypeError(
-      'registerPrice: inputPerMtok and outputPerMtok must be finite numbers >= 0',
+      `registerPrice: ${prefix}inputPerMtok and ${prefix}outputPerMtok must be finite numbers >= 0`,
     );
   }
   for (const [name, v] of Object.entries({
@@ -57,13 +126,13 @@ export function registerPrice(model: string, price: ModelPrice): void {
     cacheWrite1hPerMtok,
   })) {
     if (v !== undefined && !valid(v))
-      throw new TypeError(`registerPrice: ${name} must be a finite number >= 0`);
+      throw new TypeError(`registerPrice: ${prefix}${name} must be a finite number >= 0`);
   }
-  const entry: Price = { input: inputPerMtok, output: outputPerMtok };
-  if (cachedInputPerMtok !== undefined) entry.cachedInput = cachedInputPerMtok;
-  if (cacheWritePerMtok !== undefined) entry.cacheWrite = cacheWritePerMtok;
-  if (cacheWrite1hPerMtok !== undefined) entry.cacheWrite1h = cacheWrite1hPerMtok;
-  state.prices.set(`${(provider ?? '').toLowerCase()}|${model.toLowerCase()}`, entry);
+  const rates: TokenRates = { input: inputPerMtok, output: outputPerMtok };
+  if (cachedInputPerMtok !== undefined) rates.cachedInput = cachedInputPerMtok;
+  if (cacheWritePerMtok !== undefined) rates.cacheWrite = cacheWritePerMtok;
+  if (cacheWrite1hPerMtok !== undefined) rates.cacheWrite1h = cacheWrite1hPerMtok;
+  return rates;
 }
 
 /** Registers several prices at once, keeping the ones already registered. */
@@ -159,9 +228,10 @@ export function reportedCost(value: unknown): number | undefined {
 
 /**
  * Estimates the cost of a call in USD. `inputTokens` includes cached and cache-write
- * tokens (spec v0.2); `cacheWrite1hTokens` is the part of `cacheWriteTokens` written to the
- * 1-hour cache. Returns `undefined` for an unpriced model so totals are never silently
- * understated.
+ * tokens; `cacheWrite1hTokens` is the part of `cacheWriteTokens` written to the 1-hour cache.
+ * Applies the price's long-context rates, the service tier's multiplier and, when every kind
+ * used is priced, server-tool fees. Returns `undefined` for an unpriced model so totals are
+ * never silently understated.
  */
 export function estimateCost(
   provider: string | null | undefined,
@@ -171,20 +241,59 @@ export function estimateCost(
   cachedInputTokens = 0,
   cacheWriteTokens = 0,
   cacheWrite1hTokens = 0,
+  options: CostOptions = {},
 ): number | undefined {
+  return priceCall(
+    provider,
+    model,
+    inputTokens,
+    outputTokens,
+    cachedInputTokens,
+    cacheWriteTokens,
+    cacheWrite1hTokens,
+    options,
+  )?.costUsd;
+}
+
+/**
+ * @internal The cost of a call and, separately, its server-tool fees (`undefined` when it made
+ * no server-tool call or one of a kind without a fee); `undefined` for an unpriced model.
+ */
+export function priceCall(
+  provider: string | null | undefined,
+  model: string | null | undefined,
+  inputTokens: number,
+  outputTokens: number,
+  cachedInputTokens: number,
+  cacheWriteTokens: number,
+  cacheWrite1hTokens: number,
+  { serviceTier, serverToolCalls }: CostOptions,
+): { costUsd: number; serverToolCostUsd: number | undefined } | undefined {
   const price = lookupPrice(provider, model);
   if (!price) return undefined;
+  const rates: TokenRates =
+    price.longContext && inputTokens > price.longContext.threshold ? price.longContext : price;
   const uncached = Math.max(inputTokens - cachedInputTokens - cacheWriteTokens, 0);
   const write1h = Math.min(cacheWrite1hTokens, cacheWriteTokens);
-  const writeRate = price.cacheWrite ?? price.input;
-  const cost =
-    (uncached * price.input +
-      cachedInputTokens * (price.cachedInput ?? price.input) +
+  const writeRate = rates.cacheWrite ?? rates.input;
+  const tokens =
+    (uncached * rates.input +
+      cachedInputTokens * (rates.cachedInput ?? rates.input) +
       (cacheWriteTokens - write1h) * writeRate +
-      write1h * (price.cacheWrite1h ?? writeRate) +
-      outputTokens * price.output) /
+      write1h * (rates.cacheWrite1h ?? writeRate) +
+      outputTokens * rates.output) /
     1_000_000;
-  return round8(cost);
+  const multiplier = (serviceTier && price.tiers?.[serviceTier]) ?? 1;
+  let serverToolCostUsd: number | undefined;
+  const used = Object.entries(serverToolCalls ?? {}).filter(([, n]) => n > 0);
+  if (used.length && used.every(([kind]) => price.serverTools?.[kind] !== undefined))
+    serverToolCostUsd = round8(
+      used.reduce((sum, [kind, n]) => sum + n * (price.serverTools?.[kind] ?? 0), 0),
+    );
+  return {
+    costUsd: round8(tokens * multiplier + (serverToolCostUsd ?? 0)),
+    serverToolCostUsd,
+  };
 }
 
 export { round8 };

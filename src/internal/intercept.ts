@@ -455,6 +455,10 @@ export class BaseStreamObserver implements StreamObserver {
   text = '';
   /** Gateway/provider-reported cost, when exposed in the stream. */
   costUsd: number | undefined;
+  /** Service tier the provider reported (raw; the core normalises it). */
+  serviceTier: string | undefined;
+  /** Provider-hosted tool calls billed per call, by kind. */
+  serverToolCalls: Record<string, number> | undefined;
 
   constructor(
     readonly provider: string,
@@ -560,6 +564,8 @@ export class BaseStreamObserver implements StreamObserver {
       cacheWrite1hTokens: this.cacheWrite1hTokens,
       // A cut-off stream is unpriced, even when a gateway already named a cost.
       costUsd: cancelled ? undefined : this.costUsd,
+      serviceTier: this.serviceTier,
+      serverToolCalls: this.serverToolCalls,
       responseId: this.responseId,
       finishReason: this.finishReason,
       // A stream closed before it completed is a cancelled call: its partial tokens are

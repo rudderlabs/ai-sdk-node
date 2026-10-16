@@ -1,10 +1,11 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ClassifierConfig } from './classify.js';
+import type { EvaluateFn } from './score.js';
 import type { CookieInput, RequestLike } from './cookies.js';
 import type { Interaction } from './interaction.js';
 import type { RedactFn } from './redact.js';
 import type { ToolEventRule } from './tool-rules.js';
-import type { AnalyticsClient, MessageContext } from './types.js';
+import type { AnalyticsClient, MessageContext, Surface } from './types.js';
 
 /** Request-scoped defaults set with `aiContext()`. */
 export interface AiContextValues {
@@ -16,6 +17,8 @@ export interface AiContextValues {
   accountId?: string | undefined;
   /** The human who requested or owns the work (`on_behalf_of`); not the actor. */
   onBehalfOf?: string | undefined;
+  /** Where the user met the AI (`surface`): `web`, `mobile`, `slack`, `api`… */
+  surface?: Surface | undefined;
   analytics?: AnalyticsClient | undefined;
   context?: MessageContext | undefined;
   /**
@@ -30,14 +33,28 @@ export interface AiContextValues {
    * @internal
    */
   identityFromCookies?: boolean | undefined;
+  /**
+   * Whether the client went away (request closed, stream aborted); set by the middleware.
+   * @internal
+   */
+  disconnected?: (() => boolean) | undefined;
 }
 
-export interface Price {
+export interface TokenRates {
   input: number;
   output: number;
   cachedInput?: number;
   cacheWrite?: number;
   cacheWrite1h?: number;
+}
+
+export interface Price extends TokenRates {
+  /** Token-cost multiplier per normalised service tier. */
+  tiers?: Partial<Record<string, number>>;
+  /** Rates for every token of a call whose input exceeds `threshold` tokens. */
+  longContext?: TokenRates & { threshold: number };
+  /** USD per provider-hosted tool call, by tool kind (`web_search`). */
+  serverTools?: Record<string, number>;
 }
 
 interface State {
@@ -55,6 +72,10 @@ interface State {
     classifier: ClassifierConfig | null;
     /** Explicit Azure OpenAI deployment name to base model mappings for pricing. */
     azureDeploymentModels: Map<string, string>;
+    /** Send `ai_user_action` from `trackAction`; off when the browser sends its own copy. */
+    serverFeedback: boolean;
+    /** Scores ended interactions; `null` when off. */
+    evaluator: EvaluateFn | null;
   };
   contextStore: AsyncLocalStorage<AiContextValues>;
   interactionStore: AsyncLocalStorage<Interaction>;
@@ -88,6 +109,8 @@ const fresh = (): State => ({
     toolRules: new Map(),
     classifier: null,
     azureDeploymentModels: new Map(),
+    serverFeedback: true,
+    evaluator: null,
   },
   contextStore: new AsyncLocalStorage<AiContextValues>(),
   interactionStore: new AsyncLocalStorage<Interaction>(),

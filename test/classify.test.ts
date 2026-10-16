@@ -73,7 +73,7 @@ describe('ai_interaction_classified with classify()', () => {
       prompt: 'Where is my refund?',
       answer: 'It was sent yesterday.',
       intents,
-      outcomes: ['resolved', 'partial', 'unresolved', 'unclear'],
+      outcomes: ['resolved', 'partial', 'unresolved', 'escalated', 'unclear'],
     });
   });
 

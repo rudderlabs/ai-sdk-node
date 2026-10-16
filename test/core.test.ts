@@ -121,7 +121,7 @@ describe('interaction totals', () => {
     expect(breakdown.map((e) => e.call_count)).toEqual([2, 1]);
     expect(breakdown.map((e) => e.total_tokens)).toEqual([2110, 4010]);
     expect(p).not.toHaveProperty('spec_version');
-    expect(prompt.context.wrapperLibrary).toMatchObject({ specVersion: '0.2.0' });
+    expect(prompt.context.wrapperLibrary).toMatchObject({ specVersion: '0.3.0' });
     const sum = breakdown.reduce((a, e) => a + (e.cost_usd ?? 0), 0);
     expect(Math.round(sum * 1e8) / 1e8).toBe(p.total_cost_usd);
     expect(breakdown[1]!.cost_usd).toBeCloseTo((380 * 3 + 3200 * 0.3 + 430 * 15) / 1e6, 10);
@@ -1057,7 +1057,8 @@ describe('errors', () => {
     [{ name: 'APIConnectionError' }, 'connection_error', 'error'],
     [{ status: 429, code: 'insufficient_quota' }, 'rate_limit', 'error'],
     [{ name: 'AI_RetryError', lastError: { statusCode: 429 } }, 'rate_limit', 'error'],
-    [{ name: 'LengthFinishReasonError' }, 'length', 'error'],
+    [{ name: 'LengthFinishReasonError' }, 'length', 'incomplete'],
+    [{ name: 'MaxTurnsExceededError' }, 'max_turns', 'incomplete'],
     [{ name: 'ContentFilterFinishReasonError' }, 'content_filter', 'error'],
     [{ status: 408 }, 'timeout', 'timeout'],
     [{ statusCode: 504 }, 'timeout', 'timeout'],
@@ -1087,9 +1088,9 @@ describe('errors', () => {
   });
 
   it('accepts every central model error category as a tool error category', () => {
-    // length / content_filter come only from OpenAI parse helpers, never from a tool.
+    // length / content_filter / max_turns are run-level outcomes, never a tool's.
     for (const [, errorType] of errorCases.filter(
-      ([, t]) => t !== 'length' && t !== 'content_filter',
+      ([, t]) => t !== 'length' && t !== 'content_filter' && t !== 'max_turns',
     ))
       expect(normalizeToolErrorType(errorType)).toBe(errorType);
     expect(normalizeToolErrorType('raw provider message')).toBe('api_error');
@@ -1618,7 +1619,7 @@ describe('wrapperLibrary', () => {
     expect(analytics.events[0]!.context.wrapperLibrary).toEqual({
       name: '@rudderstack/ai',
       version: VERSION,
-      specVersion: '0.2.0',
+      specVersion: '0.3.0',
       integration: 'manual',
     });
   });
@@ -1666,7 +1667,7 @@ describe('wrapperLibrary', () => {
     expect(prompt!.context.wrapperLibrary).toEqual({
       name: '@rudderstack/ai',
       version: VERSION,
-      specVersion: '0.2.0',
+      specVersion: '0.3.0',
       integration: 'manual',
       wrapperLibrary: outer,
     });

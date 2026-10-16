@@ -8,7 +8,7 @@
 
 /** One tool rule: the event a call of the tool becomes, its extra properties and a filter. */
 export interface ToolEventRule {
-  /** The event name, for example `ticket_created`. Names starting with `ai_` are reserved. */
+  /** The event name, for example `ticket_created`. Names starting with `ai_` or `mcp_` are reserved. */
   event: string;
   /**
    * Extra properties from the call's arguments and result (as far as the integration saw them;
@@ -35,9 +35,9 @@ export function toolRules(rules: EventRules | null | undefined): Map<string, Too
     const rule: ToolEventRule = typeof value === 'string' ? { event: value } : { ...value };
     if (typeof rule.event !== 'string' || rule.event === '')
       throw new TypeError(`eventRules.tools.${tool}: event must be a non-empty string`);
-    if (rule.event.startsWith('ai_'))
+    if (rule.event.startsWith('ai_') || rule.event.startsWith('mcp_'))
       throw new TypeError(
-        `eventRules.tools.${tool}: event names starting with ai_ are reserved (${rule.event})`,
+        `eventRules.tools.${tool}: event names starting with ai_ or mcp_ are reserved (${rule.event})`,
       );
     for (const fn of ['properties', 'when'] as const) {
       if (rule[fn] !== undefined && typeof rule[fn] !== 'function')

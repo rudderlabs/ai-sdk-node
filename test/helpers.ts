@@ -81,6 +81,8 @@ export function setup({
     redact: true,
     eventRules: null,
     classifier: null,
+    evaluator: null,
+    serverFeedback: true,
     azureDeploymentModels: {},
     ...options,
   });

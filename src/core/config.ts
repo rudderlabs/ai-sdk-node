@@ -1,6 +1,7 @@
 import { classifierConfig, type ClassifierOptions } from './classify.js';
 import { rearmWarning } from './debug.js';
 import { registerPrices, type ModelPrice } from './pricing.js';
+import { evaluatorConfig, type EvaluateFn } from './score.js';
 import type { RedactFn } from './redact.js';
 import { toolRules, type EventRules } from './tool-rules.js';
 import { state } from './state.js';
@@ -63,6 +64,17 @@ export interface ConfigureOptions {
    * Nothing waits for it. Invalid options log a warning and leave it off; `null` turns it off.
    */
   classifier?: ClassifierOptions | null;
+  /**
+   * Production evaluation (opt-in): your function scores each successful answer after it is out,
+   * sent as `ai_interaction_scored`, one event per score. Nothing waits for it; its own model
+   * calls are never tracked. `null` turns it off.
+   */
+  evaluator?: EvaluateFn | null;
+  /**
+   * Send `ai_user_action` from `trackAction`. On by default; turn it off when the browser sends
+   * its own copy (`source: client`) and you want no server copy.
+   */
+  serverFeedback?: boolean;
 }
 
 /**
@@ -79,6 +91,7 @@ export interface ConfigureOptions {
 export function configure(options: ConfigureOptions = {}): void {
   // Validated first, so an invalid option changes nothing.
   const rules = 'eventRules' in options ? toolRules(options.eventRules) : undefined;
+  const evaluator = 'evaluator' in options ? evaluatorConfig(options.evaluator) : undefined;
   let azureDeploymentModels: Map<string, string> | undefined;
   if ('azureDeploymentModels' in options) {
     azureDeploymentModels = new Map();
@@ -113,6 +126,8 @@ export function configure(options: ConfigureOptions = {}): void {
     state.config.classifier = classifierConfig(options.classifier);
     rearmWarning('classify-failed');
   }
+  if (evaluator !== undefined) state.config.evaluator = evaluator;
+  if ('serverFeedback' in options) state.config.serverFeedback = options.serverFeedback ?? true;
   if ('prices' in options) registerPrices(options.prices);
   if (azureDeploymentModels) state.config.azureDeploymentModels = azureDeploymentModels;
 }

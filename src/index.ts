@@ -1,5 +1,5 @@
 /**
- * `@rudderstack/ai`: automatic RudderStack AI events (spec v0.2).
+ * `@rudderstack/ai`: automatic RudderStack AI events (spec v0.3).
  *
  * Integrations live in sub-paths: `@rudderstack/ai/openai`, `/anthropic`, `/bedrock`,
  * `/google-genai`, `/openai-agents`, `/vercel-ai-sdk`, `/langchain` and `/claude-agent-sdk`; request middleware in `/middleware`.
@@ -47,14 +47,28 @@ export {
   estimateCost,
   registerPrice,
   registerPrices,
+  type CostOptions,
   type ModelPrice,
+  type TokenPrice,
 } from './core/pricing.js';
+export {
+  trackScore,
+  type EvaluateFn,
+  type EvaluationTurn,
+  type Evaluator,
+  type Score,
+  type TrackScoreOptions,
+} from './core/score.js';
 export type {
   ActionType,
   AnalyticsClient,
+  AttachmentType,
   Integration,
   MessageContext,
+  PauseReason,
   ResponseStatus,
+  ServiceTier,
+  Surface,
   TrackMessage,
   Trigger,
 } from './core/types.js';
