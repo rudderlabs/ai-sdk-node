@@ -78,7 +78,11 @@ const EXAMPLES = {
     check: 'cookieless-bot',
   },
   // One handler invocation that flushes before returning.
-  'lambda-handler': { cassette: 'node-lambda-handler', provider: 'openai', check: 'lambda-handler' },
+  'lambda-handler': {
+    cassette: 'node-lambda-handler',
+    provider: 'openai',
+    check: 'lambda-handler',
+  },
   // The MCP tool on a real local server over stdio; the HTTP transport replays the same calls.
   'claude-agent-sdk': {
     cassette: 'node-claude-agent-sdk-mcp',
