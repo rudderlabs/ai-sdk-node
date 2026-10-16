@@ -2,6 +2,8 @@ import { fileURLToPath } from 'node:url';
 import {
   assertEventsConform,
   mockEnv,
+  readCassette,
+  replayCassette,
   runExample,
   startMockDataPlane,
   startMockLlmServer,
@@ -10,6 +12,7 @@ import {
 } from '@internal/testkit';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import packageJson from '../../../package.json' with { type: 'json' };
+import { checkEvents } from './expected.ts';
 
 const cwd = fileURLToPath(new URL('..', import.meta.url));
 let llm: MockLlmServer;
@@ -20,10 +23,13 @@ beforeAll(async () => {
 });
 afterAll(() => Promise.all([llm.close(), dataPlane.close()]));
 
-it('flushes the response and classification before the Lambda invocation exits', async () => {
+it('flushes the response and classification before the Lambda invocation exits (node-lambda-handler)', async () => {
   dataPlane.events.length = 0;
+  const cassette = readCassette('examples/node-lambda-handler.json');
+  replayCassette(llm, cassette);
   const run = runExample('src/index.ts', { cwd, env: mockEnv(llm, dataPlane) });
   expect(await run.exited, run.output()).toBe(0);
+  expect(llm.pending()).toBe(0);
   expect(run.output()).toContain('statusCode: 200');
   const events = await dataPlane.waitFor((received) => received.length >= 3);
   assertEventsConform(events, packageJson.version);
@@ -37,6 +43,8 @@ it('flushes the response and classification before the Lambda invocation exits',
     properties: { response_status: 'success', llm_call_count: 1, primary_provider: 'openai' },
   });
   expect(events[2]!.properties).toMatchObject({ intent: 'support', outcome: 'resolved' });
+  // Usage, model and finish reason of the recorded call, field by field.
+  checkEvents(events, cassette);
 });
 
 it('flushes error telemetry before rethrowing provider failures', async () => {

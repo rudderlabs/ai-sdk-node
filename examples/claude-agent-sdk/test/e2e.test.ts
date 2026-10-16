@@ -5,6 +5,8 @@ import { fileURLToPath } from 'node:url';
 import {
   assertEventsConform,
   mockEnv,
+  readCassette,
+  replayCassette,
   runExample,
   startMockDataPlane,
   startMockLlmServer,
@@ -13,6 +15,7 @@ import {
 } from '@internal/testkit';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import packageJson from '../../../package.json' with { type: 'json' };
+import { checkEvents } from './expected.ts';
 
 const cwd = fileURLToPath(new URL('..', import.meta.url));
 let llm: MockLlmServer;
@@ -28,9 +31,12 @@ const env = () => ({
 });
 
 it.each(['stdio', 'http'] as const)(
-  'runs a real local MCP server over %s and attributes its tool to mcp_server',
+  'runs a real local MCP server over %s and attributes its tool to mcp_server (node-claude-agent-sdk-mcp)',
   async (transport) => {
     dataPlane.events.length = 0;
+    // Both transports send the model the same requests, so they replay one recording.
+    const cassette = readCassette('examples/node-claude-agent-sdk-mcp.json');
+    replayCassette(llm, cassette);
     const runEnv: Record<string, string> = {
       ...env(),
       MCP_TRANSPORT: transport,
@@ -47,8 +53,11 @@ it.each(['stdio', 'http'] as const)(
     try {
       const run = runExample('src/index.ts', { cwd, env: runEnv });
       expect(await run.exited, run.output()).toBe(0);
+      expect(llm.pending()).toBe(0);
       const events = await dataPlane.waitFor((e) => e.length >= 2);
       assertEventsConform(events, packageJson.version);
+      // Usage, model, finish reason and tools of the recorded calls, field by field.
+      checkEvents(events, cassette);
       // identity forwarding and opt-in content capture
       for (const e of events.filter((e) => e.event !== 'ai_user_action')) {
         expect(e.userId).toBe('user_42');

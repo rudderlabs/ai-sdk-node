@@ -77,6 +77,19 @@ const EXAMPLES = {
     provider: 'anthropic',
     check: 'cookieless-bot',
   },
+  // One handler invocation that flushes before returning.
+  'lambda-handler': { cassette: 'node-lambda-handler', provider: 'openai', check: 'lambda-handler' },
+  // The MCP tool on a real local server over stdio; the HTTP transport replays the same calls.
+  'claude-agent-sdk': {
+    cassette: 'node-claude-agent-sdk-mcp',
+    provider: 'anthropic',
+    // No session-title call: the recording holds the agent's own calls only, as in replay.
+    env: () => ({
+      CLAUDE_CONFIG_DIR: mkdtempSync(join(tmpdir(), 'claude-example-')),
+      CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    }),
+    check: 'claude-agent-sdk',
+  },
   // Only the user abort runs live: a provider cannot be made to fail mid-stream on demand.
   'streaming-failures': {
     cassette: 'node-streaming-failures',

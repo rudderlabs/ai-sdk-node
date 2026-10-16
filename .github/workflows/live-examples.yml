@@ -100,8 +100,6 @@ jobs:
             provider_key: ANTHROPIC_API_KEY
           - example: background-agent
             provider_key: ANTHROPIC_API_KEY
-          - example: lambda-handler
-            provider_key: OPENAI_API_KEY
     env:
       RUDDERSTACK_AI_DEBUG: '1'
     steps:

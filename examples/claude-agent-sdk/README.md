@@ -46,4 +46,5 @@ Note that the provider calls a localhost HTTP MCP server directly here. OpenAI R
 
 ## Test without keys
 
-`npm run test:examples` from the repository root runs both transports against a local mock LLM server and mock data plane. Each test executes the real MCP SDK server and client, asserts `mcp_server: "orders"`, and checks every event against the spec. No external network or API key is needed. See [`../README.md`](../README.md).
+- `npm run test:examples` from the repository root runs both transports against `spec/fixtures/cassettes/examples/node-claude-agent-sdk-mcp.json`, a recording of a real run, replayed through a local mock LLM server, with a mock data plane. Each test executes the real MCP SDK server and client and checks every event field against the recorded calls, including `mcp_server: "orders"` on the tool. No external network or API key is needed. See [`../README.md`](../README.md).
+- `npm run test:examples:live` (nightly, when `ANTHROPIC_API_KEY` is set) runs it over stdio against the real API through the recording proxy and checks the events against that recording.
