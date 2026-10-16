@@ -750,13 +750,13 @@ describe('wrapMcpServer on SDK 2.x: Streamable HTTP', () => {
         oauth_client_id: 'mcpc_7Hq2Lx9P',
       },
     });
-    // The window and the counters are per wrapped server: each request has a new one.
-    expect(seen.length).toBeGreaterThan(1);
+    // The window and the counters are per server name: shared by every request's server.
+    expect(seen).toHaveLength(1);
     const calls = analytics.named('mcp_tool_called').map((e) => e.properties);
     expect(calls.map((p) => [p.tool_name, p.call_index, p.retry_count])).toEqual([
       ['list_destinations', 0, 0],
-      ['list_destinations', 0, 0],
-      ['delete_source', 0, undefined],
+      ['list_destinations', 1, 1],
+      ['delete_source', 3, undefined],
     ]);
     expect(calls[0]).toMatchObject({ client_name: 'test-client', protocol_version: MODERN });
     expect(calls[0]).not.toHaveProperty('mcp_session_id');

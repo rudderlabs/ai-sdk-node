@@ -1,9 +1,10 @@
 // Expected events of one `npm run demo` (src/demo.ts): four sessions, stdio and Streamable HTTP on
 // 2025-06-18 and 2026-07-28. Used by the e2e test.
 //
-// 2.x builds a server per stdio connection (plus a discarded probe) and per HTTP request, so how
-// often `mcp_client_seen` repeats and where `call_index` restarts depend on whether the client
-// window and counters live per wrapped server or per server name: neither is asserted exactly.
+// 2.x builds a server per stdio connection (plus a discarded probe) and per HTTP request. The client
+// window and call counters are per server name, per process: each stdio server process reports its
+// client once; the HTTP process reports the (client, user) once across both sessions, and
+// `call_index` counts on across each session's per-request servers.
 import assert from 'node:assert/strict';
 import type { TrackedEvent } from '@internal/testkit';
 
@@ -19,11 +20,13 @@ const OAUTH = {
 };
 
 const SESSIONS = [
-  { userId: LOCAL_USER, revision: LEGACY, transport: 'stdio', elicit: true },
-  { userId: LOCAL_USER, revision: MODERN, transport: 'stdio', elicit: true },
+  { userId: LOCAL_USER, revision: LEGACY, transport: 'stdio', elicit: true, seen: 1 },
+  // The client starts a short-lived server process to probe the revision first: two processes.
+  { userId: LOCAL_USER, revision: MODERN, transport: 'stdio', elicit: true, seen: 2 },
   // A stateless 2025-06-18 server cannot ask the client anything: the demo skips delete_source.
-  { userId: 'oauth|8812', revision: LEGACY, transport: 'streamable_http', elicit: false },
-  { userId: 'oauth|8812', revision: MODERN, transport: 'streamable_http', elicit: true },
+  { userId: 'oauth|8812', revision: LEGACY, transport: 'streamable_http', elicit: false, seen: 1 },
+  // Same process, client and user as the session before: inside its window, not reported again.
+  { userId: 'oauth|8812', revision: MODERN, transport: 'streamable_http', elicit: true, seen: 0 },
 ];
 
 export const ready = (events: TrackedEvent[]): boolean =>
@@ -31,7 +34,7 @@ export const ready = (events: TrackedEvent[]): boolean =>
 
 export function checkEvents(events: TrackedEvent[]): void {
   let checked = 0;
-  for (const { userId, revision, transport, elicit } of SESSIONS) {
+  for (const { userId, revision, transport, elicit, seen: seenCount } of SESSIONS) {
     const label = `${transport} ${revision}`;
     const session = events.filter(
       (e) => e.userId === userId && e.properties?.protocol_version === revision,
@@ -46,7 +49,7 @@ export function checkEvents(events: TrackedEvent[]): void {
       label,
     );
     const seen = session.filter((e) => e.event === 'mcp_client_seen');
-    assert.ok(seen.length >= 1, `${label}: no mcp_client_seen`);
+    assert.equal(seen.length, seenCount, `${label}: mcp_client_seen`);
     for (const e of seen)
       assert.partialDeepStrictEqual(e.properties, {
         server_name: 'workspace-mcp',
@@ -88,8 +91,9 @@ export function checkEvents(events: TrackedEvent[]): void {
       result_content_types: ['text', 'structured'],
       result_paginated: true,
     });
+    assert.equal(listed!.call_index, 0, label);
+    assert.equal(created!.call_index, 1, label);
     for (const p of [listed, created]) {
-      assert.equal(typeof p!.call_index, 'number', label);
       assert.equal(typeof p!.duration_ms, 'number', label);
       assert.equal(typeof p!.result_size_bytes, 'number', label);
     }
@@ -109,6 +113,8 @@ export function checkEvents(events: TrackedEvent[]): void {
       tool_name: 'delete_source',
     });
     assert.equal(typeof elicitation!.duration_ms, 'number', label);
+    // 2026-07-28: the input_required leg is a call of its own, so the retry is the fourth.
+    assert.equal(deleted!.call_index, revision === LEGACY ? 2 : 3, label);
     assert.partialDeepStrictEqual(deleted, {
       tool_name: 'delete_source',
       tool_status: 'success',

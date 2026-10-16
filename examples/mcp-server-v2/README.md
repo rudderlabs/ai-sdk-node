@@ -5,7 +5,7 @@ An MCP server on `@modelcontextprotocol/server` 2.x tracked with `wrapMcpServer`
 - **stdio** (`npm start`): `serveStdio` pins one server per connection to the revision the client opens with. No auth: `identify` returns the local user (`MCP_LOCAL_USER_ID`).
 - **Streamable HTTP** (`npm run start:http`): `createMcpHandler` builds a server per request, stateless, for both revisions. A demo bearer check (`MCP_DEMO_TOKEN`) stands in for your OAuth middleware and passes `authInfo`; `identify` maps the OAuth subject to `userId` and the workspace claim to `accountId`.
 
-Each factory call wraps its server with the same options. How often `mcp_client_seen` repeats and where `call_index` restarts depend on that per-request construction ([State](../../docs/mcp.md#setup)).
+Each factory call wraps its server with the same options. State is per server name, per process, so the servers built per request share it: one `mcp_client_seen` per client per window, and `call_index` counts on across requests ([State](../../docs/mcp.md#setup)).
 
 Events for an agent that calls `list_destinations`, `create_audience` and `delete_source`, which asks the user to confirm:
 
@@ -37,4 +37,4 @@ RUDDERSTACK_WRITE_KEY=<write key> RUDDERSTACK_DATA_PLANE_URL=<data plane URL> np
 
 ## Test without keys
 
-`npm run test:examples` runs `npm run demo` against the mock data plane and checks every event against the spec schema and field by field (`test/expected.ts`), with asserts that hold whether the client window and counters are kept per wrapped server or per server name. `npm run test:examples:live` runs it against the real data plane when `RUDDERSTACK_WRITE_KEY` and `RUDDERSTACK_DATA_PLANE_URL` are set, and prints `skipped, not set (...)` otherwise.
+`npm run test:examples` runs `npm run demo` against the mock data plane and checks every event against the spec schema and field by field (`test/expected.ts`), including one `mcp_client_seen` per client per server process and `call_index` counting on across per-request servers. `npm run test:examples:live` runs it against the real data plane when `RUDDERSTACK_WRITE_KEY` and `RUDDERSTACK_DATA_PLANE_URL` are set, and prints `skipped, not set (...)` otherwise.
