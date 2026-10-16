@@ -1,6 +1,6 @@
 # @rudderstack/ai
 
-Standard AI product events for Node.js backends. Each answer your AI feature gives becomes a small set of RudderStack track events (prompt, answer with totals, feedback), sent through the RudderStack Node.js client you already use and following the [AI events spec v0.3](spec/ai-events-v0.3.schema.json). An optional OpenTelemetry exporter sends raw AI spans the same way.
+Standard AI product events for Node.js backends. Each answer your AI feature gives becomes a small set of RudderStack track events (prompt, answer with totals, feedback), sent through the RudderStack Node.js client you already use and following the [AI events spec v0.3](spec/ai-events-v0.3.schema.json).
 
 ## How it fits
 
@@ -8,13 +8,7 @@ Standard AI product events for Node.js backends. Each answer your AI feature giv
 your app ─ provider wrapper / framework handler ─ aiInteraction() ─ your RudderStack client ─ RudderStack ─ warehouse, destinations
 ```
 
-|        | Product events (default)                                  | Tracing (`@rudderstack/ai/tracing`, optional)                |
-| ------ | --------------------------------------------------------- | ------------------------------------------------------------ |
-| Unit   | One `ai_response_received` per answer, however many calls | One `ai_otel_span` per OpenTelemetry AI span                 |
-| Source | Provider wrappers and framework integrations              | Your existing OpenTelemetry instrumentation                  |
-| Use it | Product analytics: usage, cost, intent, outcome, feedback | Debugging, per-call latency, forwarding to LLM observability |
-
-Use both and they join on `interaction_id` and `trace_id`. This is not an observability tool: it complements Langfuse, LangSmith or your APM by putting AI usage next to the rest of your customer data. It is private by default: no prompt or answer text is sent unless you turn content capture on, and captured text is masked.
+One answer is one `ai_response_received`, however many model calls it took, reported by provider wrappers and framework integrations, for product analytics: usage, cost, intent, outcome, feedback. This is not an observability tool: it complements Langfuse, LangSmith or your APM by putting AI usage next to the rest of your customer data. It is private by default: no prompt or answer text is sent unless you turn content capture on, and captured text is masked.
 
 ## Install
 
@@ -22,7 +16,7 @@ Use both and they join on `interaction_id` and `trace_id`. This is not an observ
 npm install --save-exact @rudderstack/ai @rudderstack/rudder-sdk-node
 ```
 
-Then the framework you use (`openai`, `@anthropic-ai/sdk`, `@google/genai`, `@aws-sdk/client-bedrock-runtime`, `ai`, `@langchain/core`, `@anthropic-ai/claude-agent-sdk`); all are optional peer dependencies, as are the OpenTelemetry packages [tracing](#tracing) needs. Node.js 24 or later; ESM and CommonJS builds with type declarations.
+Then the framework you use (`openai`, `@anthropic-ai/sdk`, `@google/genai`, `@aws-sdk/client-bedrock-runtime`, `ai`, `@langchain/core`, `@anthropic-ai/claude-agent-sdk`); all are optional peer dependencies. Node.js 24 or later; ESM and CommonJS builds with type declarations.
 
 ## Quick start
 
@@ -74,7 +68,6 @@ This sends `ai_user_prompt_created`, `ai_response_received` (models, tokens, lat
 | [Vercel AI SDK](#vercel-ai-sdk)                     | `@rudderstack/ai/vercel-ai-sdk`    | Every model call and tool-loop step of a wrapped model                |
 | [LangChain and LangGraph](#langchain-and-langgraph) | `@rudderstack/ai/langchain`        | Every chat model call and tool run in a chain, agent or graph         |
 | [Claude Agent SDK](#claude-agent-sdk)               | `@rudderstack/ai/claude-agent-sdk` | Each turn of `query()`, with the SDK's own cost                       |
-| [Tracing only](#tracing-only)                       | `@rudderstack/ai/tracing`          | Model and tool spans from any OpenTelemetry GenAI instrumentation     |
 | [Other frameworks](#other-frameworks)               | `@rudderstack/ai`                  | Calls you report with `interaction.recordCall()`                      |
 
 Rules that apply to all of them, because breaking them produces wrong numbers:
@@ -214,17 +207,6 @@ for await (const message of trackedQuery(
 
 Internal Claude CLI bookkeeping calls that appear only in `ResultMessage.modelUsage` are excluded when the tracked message stream proves no assistant response and no subagent used that model. A standalone `recordClaudeResult()` has no stream to distinguish them, so it maps every reported row.
 
-### Tracing only
-
-```ts
-configure({ analytics });
-registerTracing({ productEvents: true }); // plus your OpenTelemetry GenAI instrumentation
-
-await aiInteraction({ userId, conversationId }, () => generateText({ model, prompt }));
-```
-
-With `productEvents: true`, model and tool spans inside an `aiInteraction` count as its calls, so no wrapper is needed. See [Tracing](#tracing).
-
 ### Other frameworks
 
 ```ts
@@ -319,7 +301,11 @@ await aiContext({ accountId: job.workspaceId, onBehalfOf: job.createdBy }, () =>
 
 ### Feedback
 
-`trackAction({ userId, interactionId, conversationId, actionType, actionDetails })` sends `ai_user_action` ([quick start](#quick-start)). `actionType` is one of `feedback_given`, `feedback_retracted`, `copied_response`, `shared`, `reported`, `regenerated`. Send `feedback_retracted` with the same `feedback_type` when a user takes feedback back: the latest event per `interaction_id` is the final state. `interactionId` and `conversationId` are required (else the event is dropped with a warning); `action_details.feedback_text` is content, sent only with content capture on.
+`trackAction({ userId, interactionId, conversationId, actionType, actionDetails })` sends `ai_user_action` ([quick start](#quick-start)). `actionType` is one of `feedback_given`, `feedback_retracted`, `copied_response`, `shared`, `reported`, `regenerated`, `accepted`, `rejected`, `edited` (the user kept, discarded or changed an AI suggestion or artifact) and `clicked_through` (with `card_kind` and `target_type` in `actionDetails`). Send `feedback_retracted` with the same `feedback_type` when a user takes feedback back: the latest event per `interaction_id` is the final state. `interactionId` and `conversationId` are required (else the event is dropped with a warning); `action_details.feedback_text` is content, sent only with content capture on. When the browser sends its own copy of these events (`source: "client"`), `configure({ serverFeedback: false })` turns the server copy off.
+
+### Scores
+
+`trackScore({ interactionId, conversationId, evaluationName, scoreValue, scoreLabel, evaluator })` sends `ai_interaction_scored` for a score from elsewhere (a human review, an offline judge); `evaluator` is `model`, `code` or `human`. To score every successful answer as it happens, pass your own function: `configure({ evaluator: async (turn) => ({ evaluationName: 'groundedness', scoreValue, evaluator: 'model' }) })`. It runs after the answer is out and never blocks it. Details: [docs/events.md](docs/events.md#ai_interaction_scored).
 
 ### Intent classification
 
@@ -376,7 +362,7 @@ Every `usage_breakdown` entry has `cache_write_tokens` (summed in `total_cache_w
 
 Sent by default: IDs, models, token counts, latency, cost, status, tool names. Never sent by default: prompt, answer and feedback text, tool arguments and results, traits.
 
-`configure({ captureContent: true })` (or per interaction) adds `prompt_text` (from `promptText`), `response_text` and `action_details.feedback_text`. Captured text, the classifier's `intent_summary` and captured span content are masked before they leave the process:
+`configure({ captureContent: true })` (or per interaction) adds `prompt_text` (from `promptText`), `response_text` and `action_details.feedback_text`. Captured text, and the classifier's `intent_summary` are masked before they leave the process:
 
 | Pattern                                                                                                                                                                                             | Becomes    |
 | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
@@ -400,29 +386,6 @@ configure({
 - `redact: false` turns masking off; `redact: true` restores the built-ins only. Both SDKs share the patterns ([`spec/fixtures/redaction-v0.1.json`](spec/fixtures/redaction-v0.1.json)).
 - Keep personal data in RudderStack `identify` calls, not in AI events: the `userId` on every event joins it to that profile.
 
-## Tracing
-
-Use tracing when you also want each model and tool span (latency per call, raw OTLP for an LLM observability tool), or when you would rather instrument with OpenTelemetry than wrap clients. Each finished AI span becomes one `ai_otel_span` event whose `properties.otlp` is a complete OTLP/JSON request, forwardable as is.
-
-```sh
-npm install --save-exact @opentelemetry/api @opentelemetry/sdk-trace-base @opentelemetry/sdk-trace-node
-```
-
-```ts
-import { registerTracing } from '@rudderstack/ai/tracing';
-
-const tracing = registerTracing({ analytics }); // registers a global NodeTracerProvider
-// register your GenAI instrumentation (OpenInference, OpenLLMetry, @opentelemetry/instrumentation-openai, ...)
-await tracing.shutdown(); // on exit: exports pending spans, waits for classifications, flushes the client
-```
-
-- **Already running OpenTelemetry** (`NodeSDK`, `@vercel/otel`, another vendor): `registerTracing` throws rather than export nothing; add `createSpanProcessor({ analytics })` to your provider's `spanProcessors` instead.
-- **Vercel AI SDK v7**: `@rudderstack/ai/tracing/vercel-ai-sdk` has `registerVercelAISDKTracing()` and `createVercelAISDKSpanProcessor()`.
-- **The join**: spans started inside `aiInteraction` carry its `rudderstack.interaction_id`, and the answer's `trace_id` is theirs. Identity is added to AI spans only, never to HTTP or database spans.
-- **Privacy**: content attributes and events are stripped unless `captureContent` is on, and masked when it is. Vercel AI SDK request headers are never exported.
-
-Options, conventions, span fields and size limits: [docs/tracing.md](docs/tracing.md).
-
 ## Serverless and workers
 
 The RudderStack client batches in the background. Before a script, queue worker or serverless handler exits:
@@ -431,7 +394,7 @@ The RudderStack client batches in the background. Before a script, queue worker 
 const allClassified = await flush(); // false if a classification was still running at its timeout
 ```
 
-`flush()` waits for pending classifications (bounded by the classifier timeout), then flushes every RudderStack client the SDK has used: `configure()`'s and those given to interactions, contexts, wrappers, handlers and tracing. A top-level `aiTask` does it for you. With tracing, the span processor's `forceFlush()` also does both.
+`flush()` waits for pending classifications (bounded by the classifier timeout), then flushes every RudderStack client the SDK has used: `configure()`'s and those given to interactions, contexts, wrappers and handlers. A top-level `aiTask` does it for you.
 
 ## Events
 
@@ -441,11 +404,11 @@ const allClassified = await flush(); // false if a classification was still runn
 | `ai_response_received`      | The interaction ends: status, models, tokens, cost, latency, tool counts    |
 | `ai_user_action`            | `trackAction`: feedback, copy, share, report, regenerate                    |
 | `ai_interaction_classified` | After a classified answer, with `intent` and `outcome`                      |
+| `ai_interaction_scored`     | One per score: from your `evaluator`, or `trackScore`                       |
 | `ai_llm_response_received`  | One per model call, only with `emitLlmCalls: true`                          |
 | Your declared tool events   | One per call of a tool listed in `eventRules`                               |
-| `ai_otel_span`              | One per exported span ([tracing](#tracing))                                 |
 
-Sample payloads, every property, error types and `context.wrapperLibrary`: [docs/events.md](docs/events.md). Schemas: [`spec/ai-events-v0.3.schema.json`](spec/ai-events-v0.3.schema.json), [`spec/ai-otel-span-v0.1.schema.json`](spec/ai-otel-span-v0.1.schema.json); tracking plan: [`spec/rudderstack-catalog/`](spec/rudderstack-catalog).
+Sample payloads, every property, error types and `context.wrapperLibrary`: [docs/events.md](docs/events.md). Schema: [`spec/ai-events-v0.3.schema.json`](spec/ai-events-v0.3.schema.json); tracking plan: [`spec/rudderstack-catalog/`](spec/rudderstack-catalog).
 
 ## Configuration
 
@@ -463,8 +426,14 @@ Sample payloads, every property, error types and `context.wrapperLibrary`: [docs
 | `emitLlmCalls`          | `false` | Also send `ai_llm_response_received` per model call                                          |
 | `eventRules`            | none    | Declared tool events                                                                         |
 | `classifier`            | none    | Intent classification: `{ client, model, intents, ... }` or `{ classify, ... }`; `null`: off |
+| `evaluator`             | none    | Your scoring function, run after each successful answer; `null`: off                         |
+| `serverFeedback`        | `true`  | `false`: `trackAction` sends nothing (the browser sends `ai_user_action`)                    |
 
 Per-interaction overrides, client precedence, cost rules, warehouse column types and the API reference: [docs/configuration.md](docs/configuration.md).
+
+## Advanced: OpenTelemetry export
+
+To send each AI span from your OpenTelemetry instrumentation to RudderStack as well, or to build product events from spans instead of wrapping clients, see [docs/tracing.md](docs/tracing.md).
 
 ## Troubleshooting
 
@@ -477,39 +446,40 @@ Per-interaction overrides, client precedence, cost rules, warehouse column types
 | No `ai_interaction_classified`             | No classifier, an interaction the SDK opened itself, an answer that failed, or a classifier error (logged once).                                                                             |
 | Cost column is an integer in the warehouse | The first loaded value was `0`: see [warehouse column types](docs/configuration.md#warehouse-column-types).                                                                                  |
 
-Set `RUDDERSTACK_AI_DEBUG=1` to log everything tracking drops or ignores; tracking never throws into your code. Tracing reports through OpenTelemetry's `diag` logger instead (`diag.setLogger(new DiagConsoleLogger(), DiagLogLevel.WARN)`).
+Set `RUDDERSTACK_AI_DEBUG=1` to log everything tracking drops or ignores; tracking never throws into your code.
 
 ## Compatibility
 
-| Package                                             | Supported                         | Tested in CI                               |
-| --------------------------------------------------- | --------------------------------- | ------------------------------------------ |
-| Node.js                                             | `>=24`                            | 24, 26                                     |
-| `openai`                                            | `>=7.0.0 <8.0.0`                  | 7.0.0 and latest 7.x                       |
-| `@anthropic-ai/sdk`                                 | `>=0.100.0 <1.0.0`                | 0.100.0 and latest                         |
-| `@aws-sdk/client-bedrock-runtime`                   | `>=3.779.0 <4.0.0`                | 3.779.0 and latest 3.x                     |
-| `@google/genai`                                     | `>=2.0.0 <3.0.0`                  | 2.0.0 and latest 2.x                       |
-| `ai` (Vercel AI SDK)                                | `>=5.0.0 <8.0.0`                  | 5.0.0, 6.0.0, 7.0.0 and the latest of each |
-| `@langchain/core`                                   | `>=1.2.14 <2.0.0`                 | 1.2.14 and latest 1.x                      |
-| `@anthropic-ai/claude-agent-sdk`                    | `>=0.3.142 <0.4.0`                | 0.3.142 and latest 0.3.x                   |
-| `@opentelemetry/api` (tracing)                      | `^1.9.0`                          | 1.9.0 and latest 1.x                       |
-| `@opentelemetry/sdk-trace-base` / `-node` (tracing) | `^2.0.0`                          | 2.0.0 and latest 2.x                       |
-| `@ai-sdk/otel` (Vercel tracing)                     | `^1.0.0`                          | 1.0.0 and latest 1.x                       |
-| `@rudderstack/rudder-sdk-node`                      | any version with `track(message)` | 3.x                                        |
+| Package                           | Supported                         | Tested in CI                               |
+| --------------------------------- | --------------------------------- | ------------------------------------------ |
+| Node.js                           | `>=24`                            | 24, 26                                     |
+| `openai`                          | `>=7.0.0 <8.0.0`                  | 7.0.0 and latest 7.x                       |
+| `@anthropic-ai/sdk`               | `>=0.100.0 <1.0.0`                | 0.100.0 and latest                         |
+| `@aws-sdk/client-bedrock-runtime` | `>=3.779.0 <4.0.0`                | 3.779.0 and latest 3.x                     |
+| `@google/genai`                   | `>=2.0.0 <3.0.0`                  | 2.0.0 and latest 2.x                       |
+| `ai` (Vercel AI SDK)              | `>=5.0.0 <8.0.0`                  | 5.0.0, 6.0.0, 7.0.0 and the latest of each |
+| `@langchain/core`                 | `>=1.2.14 <2.0.0`                 | 1.2.14 and latest 1.x                      |
+| `@anthropic-ai/claude-agent-sdk`  | `>=0.3.142 <0.4.0`                | 0.3.142 and latest 0.3.x                   |
+| `@rudderstack/rudder-sdk-node`    | any version with `track(message)` | 3.x                                        |
 
 The Python SDK, [`rudderstack-ai`](https://github.com/rudderlabs/ai-sdk-python), sends the same events: both run the shared fixtures in [`spec/fixtures/`](spec/fixtures).
 
 ## Upgrading from 0.4.0
 
+Events follow spec v0.3 (`context.wrapperLibrary.specVersion` `0.3.0`); every new field is optional. Behaviour changes:
+
+- An answer whose last call was cut off at the output-token limit (`finish_reason` `length`) is `response_status: incomplete` with `error_type: length`; a filtered one (`content_filter`) is `error`. A run stopped at its turn or budget cap is `incomplete` (`max_turns`, `max_budget_usd`), no longer `error`.
+- `paused` answers carry `pause_reason`.
+- `trace_id` is sent only when you pass one: the tracing span processor no longer sets it from the first span unless you pass `linkTraceId: true`.
+- Declared tool event names starting with `mcp_` are rejected, like `ai_`.
 - `google` (Gemini API) and `google.vertex` (Vertex AI) prices are now separate. If your Vertex AI calls relied on a price registered for `google`, also register it with `provider: 'google.vertex'`. A `google` price still prices LangChain's `gcp.gemini`, and a `google.vertex` price `gcp.vertex_ai` ([Cloud model IDs and pricing](#cloud-model-ids-and-pricing)).
 
 ## Upgrading from 0.2.0
 
 No API was removed. Behaviour changes:
 
-- Captured text (`captureContent: true`) is masked by default, also inside exported spans; `redact: false` restores 0.2.0 behaviour.
+- Captured text (`captureContent: true`) is masked by default; `redact: false` restores 0.2.0 behaviour.
 - A registered price matches the exact model or the model plus a version suffix (`gpt-4o` prices `gpt-4o-2024-08-06`), never another model of the family (`gpt-4o` no longer prices `gpt-4o-mini`): register each model you use.
-- The span processor adds `user.id`, `rudderstack.anonymous_id` and the other AI-context attributes to AI spans only, and spans inside `aiTask` never take the requesting person's identity.
-- With `productEvents`, span-built events now go to the tracing setup's client (`registerTracing({ analytics })`), not only `configure()`'s.
 - A provider stream returned from `aiInteraction` keeps the interaction open until it is read, instead of being cancelled.
 - A missing RudderStack client or a throwing `track()` now logs one warning.
 - Internals exported in 0.2.0 still work but are deprecated and will be removed in 1.0: `resolveInteractionForCall`, `isCaptureContentEnabled`, `Interaction.interactionId` / `bound` / `useAdapterAnalytics` / `noteOutcome` / `markFirstToken` / `setPrimaryModel` / `onBeforeEnd`, `normaliseUsage`, the `IntegrationPreset` type and the tracing helpers (`asCount`, `asString`, `spanToTrackMessage`, `summarizeGenAi`, the attribute-name constants, `VERCEL_AI_SDK_PRESET`, `summarizeVercelAISDK`, `vercelAISDKIdentity`).
