@@ -16,7 +16,7 @@ One answer is one `ai_response_received`, however many model calls it took, repo
 npm install --save-exact @rudderstack/ai @rudderstack/rudder-sdk-node
 ```
 
-Then the framework you use (`openai`, `@anthropic-ai/sdk`, `@google/genai`, `@aws-sdk/client-bedrock-runtime`, `ai`, `@langchain/core`, `@anthropic-ai/claude-agent-sdk`); all are optional peer dependencies. Node.js 24 or later; ESM and CommonJS builds with type declarations.
+Then the framework you use (`openai`, `@openai/agents`, `@anthropic-ai/sdk`, `@google/genai`, `@aws-sdk/client-bedrock-runtime`, `ai`, `@langchain/core`, `@anthropic-ai/claude-agent-sdk`, `@modelcontextprotocol/sdk` 1.x or `@modelcontextprotocol/server` 2.x for MCP servers; `@opentelemetry/api`, `@opentelemetry/sdk-trace-base` and `@opentelemetry/sdk-trace-node`, plus `@ai-sdk/otel` for the Vercel AI SDK, for [tracing](docs/tracing.md)); all are optional peer dependencies. Node.js 24 or later; ESM and CommonJS builds with type declarations.
 
 ## Quick start
 
@@ -334,7 +334,7 @@ Options, every event and both protocol revisions: [docs/mcp.md](docs/mcp.md). Ru
 
 ### Feedback
 
-`trackAction({ userId, interactionId, conversationId, actionType, actionDetails })` sends `ai_user_action` ([quick start](#quick-start)). `actionType` is one of `feedback_given`, `feedback_retracted`, `copied_response`, `shared`, `reported`, `regenerated`, `accepted`, `rejected`, `edited` (the user kept, discarded or changed an AI suggestion or artifact) and `clicked_through` (with `card_kind` and `target_type` in `actionDetails`). Send `feedback_retracted` with the same `feedback_type` when a user takes feedback back: the latest event per `interaction_id` is the final state. `interactionId` and `conversationId` are required (else the event is dropped with a warning); `action_details.feedback_text` is content, sent only with content capture on. When the browser sends its own copy of these events (`source: "client"`), `configure({ serverFeedback: false })` turns the server copy off.
+`trackAction({ userId, interactionId, conversationId, actionType, actionDetails })` sends `ai_user_action` ([quick start](#quick-start)). `actionType` is one of `feedback_given`, `feedback_retracted`, `copied_response`, `shared`, `reported`, `regenerated`, `accepted`, `rejected`, `edited` (the user kept, discarded or changed an AI suggestion or artifact) and `clicked_through` (with `card_kind` and `target_type` in `actionDetails`). Send `feedback_retracted` with the same `feedback_type` when a user takes feedback back: the latest event per `interaction_id` is the final state. `interactionId` and `conversationId` are required (else the event is dropped with a warning); `action_details.feedback_text` is content, sent only with content capture on. When the browser sends its own copy of these events (`source: "client"`), `configure({ serverFeedback: false })` turns the server copy off; see [browser client events](docs/client-events.md).
 
 ### Scores
 
@@ -493,8 +493,12 @@ Set `RUDDERSTACK_AI_DEBUG=1` to log everything tracking drops or ignores; tracki
 | `ai` (Vercel AI SDK)                         | `>=5.0.0 <8.0.0`                  | 5.0.0, 6.0.0, 7.0.0 and the latest of each |
 | `@langchain/core`                            | `>=1.2.14 <2.0.0`                 | 1.2.14 and latest 1.x                      |
 | `@anthropic-ai/claude-agent-sdk`             | `>=0.3.142 <0.4.0`                | 0.3.142 and latest 0.3.x                   |
+| `@openai/agents` | `>=0.20.0 <0.21.0` | 0.20.0 and latest 0.20.x |
 | `@modelcontextprotocol/sdk` (MCP servers)    | `>=1.31.0 <2.0.0`                 | 1.31.0 and latest 1.x                      |
 | `@modelcontextprotocol/server` (MCP servers) | `>=2.0.0 <3.0.0`                  | 2.0.0 and latest 2.x                       |
+| `@opentelemetry/api` (tracing) | `^1.9.0` | 1.9.0 and latest 1.x |
+| `@opentelemetry/sdk-trace-base`, `@opentelemetry/sdk-trace-node` (tracing) | `^2.0.0` | 2.0.0 and latest 2.x |
+| `@ai-sdk/otel` (Vercel AI SDK tracing) | `^1.0.0` | 1.0.0 and latest 1.x |
 | `@rudderstack/rudder-sdk-node`               | any version with `track(message)` | 3.x                                        |
 
 The Python SDK, [`rudderstack-ai`](https://github.com/rudderlabs/ai-sdk-python), sends the same events: both run the shared fixtures in [`spec/fixtures/`](spec/fixtures).
