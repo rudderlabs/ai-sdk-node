@@ -19,7 +19,8 @@ export interface WrapBedrockOptions {
   analytics?: AnalyticsClient | undefined;
 }
 
-interface Sender {
+/** A Bedrock Runtime client, or anything with its `send(command)`. */
+export interface Sender {
   send(command: unknown, ...args: unknown[]): unknown;
 }
 interface Usage {

@@ -45,7 +45,8 @@ export interface NormalisedUsage {
 const INTEGRATION = 'vercel-ai-sdk' as const;
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 
-interface Usage {
+/** Token counts {@link normaliseUsage} returns. */
+export interface Usage {
   inputTokens: number;
   outputTokens: number;
   cachedInputTokens: number;
