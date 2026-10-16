@@ -364,15 +364,15 @@ Sent by default: IDs, models, token counts, latency, cost, status, tool names. N
 
 `configure({ captureContent: true })` (or per interaction) adds `prompt_text` (from `promptText`), `response_text` and `action_details.feedback_text`. Captured text, and the classifier's `intent_summary` are masked before they leave the process:
 
-| Pattern                                                                                                                                                                                             | Becomes    |
-| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
-| Email addresses                                                                                                                                                                                     | `[email]`  |
-| Phone numbers: `+` and 9-15 digits, or 10-12 digits in common groupings                                                                                                                             | `[phone]`  |
-| Payment card numbers that pass the Luhn check                                                                                                                                                       | `[card]`   |
-| IPv4 and IPv6 addresses                                                                                                                                                                             | `[ip]`     |
+| Pattern                                                                                                                                                                                                                           | Becomes    |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
+| Email addresses                                                                                                                                                                                                                   | `[email]`  |
+| Phone numbers: `+` and 9-15 digits, or 10-12 digits in common groupings                                                                                                                                                           | `[phone]`  |
+| Payment card numbers that pass the Luhn check                                                                                                                                                                                     | `[card]`   |
+| IPv4 and IPv6 addresses                                                                                                                                                                                                           | `[ip]`     |
 | PEM private keys, API keys and tokens (`sk-`, Stripe `sk_live_`/`rk_live_`, Google `AIza` and `ya29.`, Slack, GitHub, AWS, JWTs, `Bearer`), passwords in connection URLs, values of `api_key=`, `token=`, `password=` and similar | `[secret]` |
-| US Social Security numbers                                                                                                                                                                          | `[ssn]`    |
-| IBANs (checksum-validated)                                                                                                                                                                          | `[iban]`   |
+| US Social Security numbers                                                                                                                                                                                                        | `[ssn]`    |
+| IBANs (checksum-validated)                                                                                                                                                                                                        | `[iban]`   |
 
 ```ts
 configure({
