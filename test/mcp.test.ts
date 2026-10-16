@@ -17,8 +17,8 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
+import { resetMcpMemory } from '../src/mcp/memory.ts';
 import {
-  resetMcpMemory,
   trackMcpEventSubscription,
   wrapMcpEventSender,
   wrapMcpServer,
@@ -452,6 +452,86 @@ describe('wrapMcpServer: tool calls', () => {
     expect(p).not.toHaveProperty('duration_ms');
   });
 
+  it('maps MCP error codes like the other SDKs', async () => {
+    const server = new Server(
+      { name: 'low-mcp', version: '2.0.0' },
+      { capabilities: { tools: {} } },
+    );
+    const codes: Record<string, number> = {
+      header: -32020,
+      capability: -32021,
+      version: -32022,
+      sign_in: -32042,
+      closed: -32000,
+      timeout: -32001,
+      internal: -32603,
+    };
+    server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [] }));
+    server.setRequestHandler(CallToolRequestSchema, (request) => {
+      throw new McpError(codes[request.params.name]!, 'no');
+    });
+    const analytics = wrap(server);
+    const client = await connect(server);
+    for (const name of Object.keys(codes))
+      await expect(client.callTool({ name, arguments: {} })).rejects.toThrow();
+    expect(analytics.named('mcp_tool_called').map((e) => e.properties.error_type)).toEqual([
+      'invalid_request',
+      'invalid_request',
+      'invalid_request',
+      'auth_error',
+      'connection_error',
+      'timeout',
+      'api_error',
+    ]);
+  });
+
+  it('caps names and lists read off the wire', async () => {
+    const server = new Server(
+      { name: 'low-mcp', version: '2.0.0' },
+      { capabilities: { tools: {} } },
+    );
+    server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [] }));
+    server.setRequestHandler(CallToolRequestSchema, () => ({ content: [] }));
+    const analytics = wrap(server);
+    const call = await statelessClient(server);
+    const many = Object.fromEntries(
+      Array.from({ length: 100 }, (_, i) => [`${'k'.repeat(80)}${i}`, {}]),
+    );
+    await call(
+      'tools/call',
+      { name: 't'.repeat(300), arguments: many },
+      {
+        'io.modelcontextprotocol/clientInfo': { name: ` ${'c'.repeat(300)} `, version: '1' },
+        'io.modelcontextprotocol/clientCapabilities': { ...many, sampling: null },
+      },
+    );
+    const seen = props(analytics, 'mcp_client_seen');
+    expect(seen.client_name).toBe('c'.repeat(256));
+    expect(seen.client_capabilities).toHaveLength(64);
+    expect((seen.client_capabilities as string[]).every((c) => c.length === 64)).toBe(true);
+    const called = props(analytics, 'mcp_tool_called');
+    expect(called.tool_name).toBe('t'.repeat(256));
+    expect(called.argument_keys).toHaveLength(64);
+    expect((called.argument_keys as string[])[0]).toBe('k'.repeat(64));
+  });
+
+  it('forgets argument hashes past 1,000 per scope', async () => {
+    const { server } = workspaceServer();
+    const analytics = wrap(server);
+    const client = await connect(server);
+    const _meta = { 'com.rudderstack/interaction_id': 'int_hashes' };
+    const list = (id: string) =>
+      client.callTool({ name: 'list_destinations', arguments: { workspace_id: id }, _meta });
+    await list('w0');
+    await list('w0');
+    for (let i = 1; i <= 1000; i++) await list(`w${i}`);
+    await list('w0');
+    const retries = analytics.named('mcp_tool_called').map((e) => e.properties.retry_count);
+    expect(retries.slice(0, 2)).toEqual([0, 1]);
+    // w0 was the oldest of 1,001 hashes: forgotten, so not a retry.
+    expect(retries.at(-1)).toBe(0);
+  });
+
   it('maps JSON-RPC errors of a low-level Server to error_type', async () => {
     const server = new Server(
       { name: 'low-mcp', version: '2.0.0' },
@@ -841,9 +921,10 @@ describe('wrapMcpServer: elicitation (2025-06-18)', () => {
       throw new McpError(ErrorCode.InternalError, 'ui crashed');
     });
     await client.callTool({ name: 'create_audience', arguments: {} });
+    // The client refused: invalid_request unless its code says more, as in the Python SDK.
     expect(props(analytics, 'mcp_elicitation_completed')).toMatchObject({
       elicitation_action: 'cancel',
-      error_type: 'api_error',
+      error_type: 'invalid_request',
     });
   });
 
@@ -1073,7 +1154,92 @@ describe('wrapMcpServer: HTTP transports', () => {
   });
 });
 
+describe('wrapMcpServer: identify', () => {
+  it('waits for an async identify', async () => {
+    const { server } = workspaceServer();
+    const analytics = wrap(server, {
+      identify: async (auth) => {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        return { userId: auth?.extra?.sub as string, accountId: 'workspace_acme' };
+      },
+    });
+    const client = await connect(server, {
+      authInfo: { token: 't', clientId: 'mcpc_1', scopes: [], extra: { sub: 'oauth|8812' } },
+    });
+    await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' } });
+    await vi.waitFor(() => expect(analytics.named('mcp_tool_called')).toHaveLength(1));
+    expect(analytics.one('mcp_client_seen')).toMatchObject({
+      userId: 'oauth|8812',
+      properties: { account_id: 'workspace_acme', oauth_client_id: 'mcpc_1' },
+    });
+    expect(analytics.one('mcp_tool_called')).toMatchObject({
+      userId: 'oauth|8812',
+      properties: { account_id: 'workspace_acme' },
+    });
+  });
+
+  it.each([
+    [
+      'throws',
+      () => {
+        throw new Error('lookup failed');
+      },
+    ],
+    ['rejects', () => Promise.reject(new Error('lookup failed'))],
+  ])('sends the request anonymously when identify %s', async (_, identify) => {
+    const { server } = workspaceServer();
+    const analytics = wrap(server, { identify });
+    const client = await connect(server, {
+      authInfo: { token: 't', clientId: 'mcpc_1', scopes: ['read'] },
+    });
+    await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' } });
+    await vi.waitFor(() => expect(analytics.named('mcp_tool_called')).toHaveLength(1));
+    const seen = analytics.one('mcp_client_seen');
+    expect(seen.userId).toBeUndefined();
+    expect(seen.properties).toMatchObject({ auth_method: 'oauth' });
+    expect(seen.properties).not.toHaveProperty('oauth_client_id');
+    expect(seen.properties).not.toHaveProperty('token_scopes');
+  });
+});
+
 describe('MCP Events (experimental)', () => {
+  it('expires a subscription whose lifetime exceeds the timer limit only when it passes', () => {
+    vi.useFakeTimers();
+    const { server } = workspaceServer();
+    const analytics = wrap(server, { mcpEvents: true });
+    const ttlMs = 2 ** 31 + 1000;
+    trackMcpEventSubscription(server, {
+      action: 'created',
+      subscriptionId: 'sub_long',
+      eventName: 'e',
+      ttlMs,
+    });
+    vi.advanceTimersByTime(2 ** 31);
+    expect(analytics.named('mcp_event_subscription_changed')).toHaveLength(1);
+    vi.advanceTimersByTime(1000);
+    expect(
+      analytics
+        .named('mcp_event_subscription_changed')
+        .map((e) => e.properties.subscription_action),
+    ).toEqual(['created', 'expired']);
+  });
+
+  it('caps labels like the other SDKs', () => {
+    const { server } = workspaceServer();
+    const analytics = wrap(server, { mcpEvents: true });
+    trackMcpEventSubscription(server, {
+      action: 'callback_failed',
+      subscriptionId: 's',
+      eventName: 'e',
+      deliveryMode: 'd'.repeat(100),
+      failureReason: 'f'.repeat(100),
+    });
+    expect(props(analytics, 'mcp_event_subscription_changed')).toMatchObject({
+      delivery_mode: 'd'.repeat(64),
+      failure_reason: 'f'.repeat(64),
+    });
+  });
+
   it('records subscription changes and expires subscriptions that were not refreshed', async () => {
     vi.useFakeTimers();
     const { server } = workspaceServer();

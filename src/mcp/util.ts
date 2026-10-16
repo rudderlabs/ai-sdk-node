@@ -6,8 +6,12 @@ import { createHash, randomUUID } from 'node:crypto';
 
 export type Json = Record<string, any>;
 
-/** Longest `_meta` value copied into an event; longer values are cut. */
-export const MAX_META_LENGTH = 256;
+/** Longest ID or name read off the wire (`_meta` values, client, session, tool); longer values are cut. */
+export const MAX_ID_LENGTH = 256;
+/** Longest label (`delivery_mode`, `failure_reason`, an argument or capability name). */
+export const MAX_LABEL_LENGTH = 64;
+/** Most names sent in a list (`argument_keys`, `client_capabilities`). */
+export const MAX_LIST_ITEMS = 64;
 /** Longest agent-written text (`call_reason`, `capability_detail`) sent, in code points. */
 export const MAX_TEXT_LENGTH = 200;
 
@@ -30,11 +34,13 @@ export function cap(text: string, max: number): string {
   return Array.from(text).slice(0, max).join('');
 }
 
-/** An opaque `_meta` string, length-capped; anything else is ignored. */
-export const opaque = (v: unknown): string | undefined => {
-  const s = str(v);
-  return s === undefined ? undefined : cap(s, MAX_META_LENGTH);
-};
+/** An opaque wire string, trimmed and length-capped; anything else, or a blank, is ignored. */
+export const opaque = (v: unknown, max = MAX_ID_LENGTH): string | undefined =>
+  typeof v === 'string' ? cap(v.trim(), max) || undefined : undefined;
+
+/** Names for a list property: at most {@link MAX_LIST_ITEMS}, each capped at {@link MAX_LABEL_LENGTH}. */
+export const names = (keys: readonly string[]): string[] =>
+  keys.slice(0, MAX_LIST_ITEMS).map((k) => cap(k, MAX_LABEL_LENGTH));
 
 /** The trace-id of a W3C `traceparent` (`00-<32 hex>-<16 hex>-<2 hex>`), never the all-zero one. */
 export function traceIdFromTraceparent(value: unknown): string | undefined {
@@ -59,8 +65,13 @@ export function joinIds(meta: unknown): { interactionId?: string; traceId?: stri
 export const mintId = (): string => randomUUID();
 
 /** Capability names a client declared (`{ elicitation: {}, roots: {} }` → `['elicitation', 'roots']`). */
-export const capabilityNames = (caps: unknown): string[] | undefined =>
-  isObject(caps) ? Object.keys(caps) : undefined;
+export function capabilityNames(caps: unknown): string[] | undefined {
+  if (!isObject(caps)) return undefined;
+  const declared = names(
+    Object.keys(caps).filter((k) => caps[k] !== undefined && caps[k] !== null),
+  );
+  return declared.length ? declared : undefined;
+}
 
 /** JSON with object keys sorted at every level, so equal arguments hash equally. */
 export function canonicalJson(value: unknown): string {
@@ -169,11 +180,16 @@ export function errorTypeForCode(code: unknown): string {
     case -32600: // invalid request
     case -32601: // method not found
     case -32602: // invalid params
+    case -32020: // header mismatch
+    case -32021: // missing required client capability
+    case -32022: // unsupported protocol version
       return 'invalid_request';
     case -32001: // MCP request timeout
       return 'timeout';
     case -32000: // MCP connection closed
       return 'connection_error';
+    case -32042: // URL elicitation (e.g. sign-in) required first
+      return 'auth_error';
     default:
       return 'api_error';
   }

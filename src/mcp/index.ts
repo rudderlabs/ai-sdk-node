@@ -29,6 +29,7 @@ import {
 import type { AnalyticsClient } from '../core/types.js';
 import {
   BoundedMap,
+  MAX_LABEL_LENGTH,
   META_CLIENT_CAPABILITIES,
   META_CLIENT_INFO,
   META_PROTOCOL_VERSION,
@@ -43,11 +44,14 @@ import {
   isObject,
   joinIds,
   mintId,
+  names,
+  opaque,
   resultStats,
   str,
   templateMatcher,
   type Json,
 } from './util.js';
+import { MAX_CALLS_PER_SCOPE, memory, serverMemory } from './memory.js';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- JSON-RPC payloads are untyped wire data */
 
@@ -104,9 +108,15 @@ export interface WrapMcpServerOptions {
   analytics?: AnalyticsClient | null | undefined;
   /**
    * Maps a request's auth info (from the transport's auth middleware; `undefined` without one)
-   * to the user and workspace. Called once per request; if it throws, the request is anonymous.
+   * to the user and workspace. Called once per request; may be async (the request's events wait
+   * for it). If it throws or rejects, the request is anonymous. The MCP Events helpers use only a
+   * synchronous result.
    */
-  identify?: ((authInfo: McpAuthInfo | undefined) => McpIdentity | null | undefined) | undefined;
+  identify?:
+    | ((
+        authInfo: McpAuthInfo | undefined,
+      ) => McpIdentity | null | undefined | PromiseLike<McpIdentity | null | undefined>)
+    | undefined;
   /**
    * Declared tool events: `{ tools: { create_audience: 'audience_created' } }`. Rules see the
    * tool's arguments (without `request_context`) and its result (`structuredContent`, else the
@@ -139,8 +149,8 @@ export interface WrapMcpServerOptions {
 /** A transport as `@modelcontextprotocol/sdk` servers use it. */
 export interface McpTransportLike {
   start(): Promise<void>;
-  send(message: any, options?: any): Promise<void>;
-  onmessage?: ((message: any, extra?: any) => void) | undefined;
+  send(message: unknown, options?: unknown): Promise<void>;
+  onmessage?: ((message: unknown, extra?: unknown) => void) | undefined;
   sessionId?: string | undefined;
 }
 
@@ -166,7 +176,6 @@ const DAY_MS = 24 * 60 * 60 * 1000;
 const CAPABILITY_TOOL = 'request_capability';
 const REQUEST_CONTEXT = 'request_context';
 const SENTIMENTS = ['negative', 'neutral', 'positive'];
-const MAX_ENTRIES = 10_000;
 /** Properties the integration owns; a declared tool rule cannot override them. */
 const OWNED = new Set([
   'mcp_session_id',
@@ -194,12 +203,6 @@ interface Options {
   mcpEvents: boolean;
 }
 
-interface Scope {
-  calls: number;
-  last: number | undefined;
-  hashes: Map<string, number>;
-}
-
 /** One wrapped server: its options and its low-level `Server`. State lives in `memory`. */
 interface Wrapped {
   options: Options;
@@ -216,6 +219,8 @@ interface RequestCtx {
   requestId: string;
   /** `mcp_session_id`, else the caller's `interaction_id`; absent when the server minted it. */
   scope: string | undefined;
+  /** Set while an async `identify` runs: the request's events wait for it. */
+  ready?: Promise<void> | undefined;
   toolName?: string | undefined;
 }
 
@@ -228,55 +233,11 @@ interface Pending {
   props: Json;
 }
 
-/** Learned from list responses, per server name. */
-interface ServerMemory {
-  /** Original input schemas from `tools/list`, by tool name. */
-  toolSchemas: Map<string, unknown>;
-  /** Tools that define `request_context` themselves: never stripped. */
-  nativeContext: Set<string>;
-  nativeCapabilityTool: boolean;
-  resources: Map<string, string>;
-  templates: Array<{ template: string; matcher: RegExp }>;
-}
-
-/**
- * Process-wide state keyed by server name, so a server rebuilt per request or connection (stateless
- * HTTP, MCP SDK 2.x) keeps its client window and counters.
- */
-const memory = {
-  servers: new Map<string, ServerMemory>(),
-  /** `mcp_client_seen` keys to when their window ends. */
-  clientSeen: new BoundedMap<string, number>(MAX_ENTRIES),
-  /** Tool-call position, last activity and argument hashes per scope. */
-  scopes: new BoundedMap<string, Scope>(MAX_ENTRIES),
-  /** 2026-07-28 `input_required` elicitations awaiting the client's retry. */
-  inputRequired: new BoundedMap<string, { start: number; requestId: string; toolName: string }>(
-    MAX_ENTRIES,
-  ),
-  /** Expiry timers of MCP Events subscriptions. */
-  expiries: new Map<string, ReturnType<typeof setTimeout>>(),
-};
-
 const hookedTransports = new WeakSet<object>();
 const wrappedServers = new WeakMap<object, Wrapped>();
 const requestStore = new AsyncLocalStorage<RequestCtx>();
 /** Set while `elicitInput` runs, to tell whether its request reached the transport. */
 const elicitStore = new AsyncLocalStorage<{ sent: boolean }>();
-
-function serverMemory(name: string): ServerMemory {
-  let m = memory.servers.get(name);
-  if (!m) {
-    m = {
-      toolSchemas: new Map(),
-      nativeContext: new Set(),
-      nativeCapabilityTool: false,
-      resources: new Map(),
-      templates: [],
-    };
-    memory.servers.set(name, m);
-  }
-  return m;
-}
 
 function lowLevel(server: McpServerLike): McpLowLevelServerLike & Json {
   const s = server as Json;
@@ -287,7 +248,7 @@ function lowLevel(server: McpServerLike): McpLowLevelServerLike & Json {
 
 function serverInfo(low: Json): { name: string; version: string | undefined } {
   const info = isObject(low._serverInfo) ? low._serverInfo : {};
-  return { name: str(info.name) ?? 'unknown', version: str(info.version) };
+  return { name: opaque(info.name) ?? 'unknown', version: opaque(info.version) };
 }
 
 function transportKind(transport: object): string | undefined {
@@ -310,26 +271,63 @@ function header(extra: unknown, name: string): string | undefined {
     typeof (headers as Json).get === 'function'
       ? (headers as { get(n: string): unknown }).get(name)
       : (headers as Json)[name];
-  return str(Array.isArray(value) ? value[0] : value);
+  return opaque(Array.isArray(value) ? value[0] : value);
 }
 
-function identity(options: Options, authInfo: McpAuthInfo | undefined): McpIdentity {
-  let id: McpIdentity = {};
-  if (options.identify) {
-    try {
-      id = options.identify(authInfo) ?? {};
-    } catch (err) {
-      debug('mcp identify() threw; request is anonymous', err);
-    }
-  }
-  const scopes = id.tokenScopes ?? authInfo?.scopes;
+const ID_FIELDS = ['userId', 'anonymousId', 'accountId', 'oauthClientId', 'authMethod', 'country'];
+
+/** What `identify` returned, with the auth info's defaults; strings capped like other wire IDs. */
+function withDefaults(found: unknown, authInfo: McpAuthInfo | undefined): McpIdentity {
+  const id: Json = {};
+  if (isObject(found))
+    for (const key of ID_FIELDS)
+      if (found[key] !== undefined && found[key] !== null) id[key] = opaque(String(found[key]));
+  const given: unknown = isObject(found) ? found.tokenScopes : undefined;
+  const scopes: unknown = Array.isArray(given) ? given : authInfo?.scopes;
   return {
-    ...id,
-    oauthClientId: id.oauthClientId ?? str(authInfo?.clientId),
+    ...(id as McpIdentity),
+    oauthClientId: (id.oauthClientId as string | undefined) ?? opaque(authInfo?.clientId),
     tokenScopes: Array.isArray(scopes) ? scopes.filter((s) => typeof s === 'string') : undefined,
-    authMethod: id.authMethod ?? (authInfo ? 'oauth' : 'none'),
+    authMethod: (id.authMethod as string | undefined) ?? (authInfo ? 'oauth' : 'none'),
   };
 }
+
+/** A request whose `identify` failed is sent anonymously. */
+const anonymous = (authInfo: McpAuthInfo | undefined): McpIdentity => ({
+  authMethod: authInfo ? 'oauth' : 'none',
+});
+
+/** A request's identity; a promise of it when `identify` is async, unless `syncOnly`. */
+function identity(
+  options: Options,
+  authInfo: McpAuthInfo | undefined,
+  syncOnly = false,
+): McpIdentity | Promise<McpIdentity> {
+  if (!options.identify) return withDefaults(undefined, authInfo);
+  let found: unknown;
+  try {
+    found = options.identify(authInfo);
+  } catch (err) {
+    debug('mcp identify() threw; request is anonymous', err);
+    return anonymous(authInfo);
+  }
+  if (!isThenable(found)) return withDefaults(found, authInfo);
+  if (syncOnly) {
+    Promise.resolve(found).catch(() => undefined);
+    debug('mcp events: async identify() is not awaited here; pass userId and accountId');
+    return withDefaults(undefined, authInfo);
+  }
+  return Promise.resolve(found).then(
+    (resolved) => withDefaults(resolved, authInfo),
+    (err: unknown) => {
+      debug('mcp identify() rejected; request is anonymous', err);
+      return anonymous(authInfo);
+    },
+  );
+}
+
+const isThenable = (v: unknown): v is PromiseLike<unknown> =>
+  typeof v === 'object' && v !== null && typeof (v as Json).then === 'function';
 
 function put(target: Json, key: string, value: unknown): void {
   if (value !== undefined && value !== null && value !== '') target[key] = value;
@@ -388,7 +386,7 @@ class Connection {
   }
 
   sessionId(extra: unknown): string | undefined {
-    return str(this.transport.sessionId) ?? header(extra, 'mcp-session-id');
+    return opaque(this.transport.sessionId) ?? header(extra, 'mcp-session-id');
   }
 
   // ---- incoming --------------------------------------------------------------------------
@@ -413,13 +411,13 @@ class Connection {
     const base: Json = {};
     put(base, 'mcp_session_id', sessionId);
     put(base, 'server_name', this.server.name);
-    put(base, 'account_id', str(id.accountId));
-    put(base, 'client_name', str(client?.name));
-    put(base, 'client_version', str(client?.version));
+    put(base, 'account_id', opaque(id.accountId));
+    put(base, 'client_name', opaque(client?.name));
+    put(base, 'client_version', opaque(client?.version));
     put(
       base,
       'protocol_version',
-      str(meta[META_PROTOCOL_VERSION]) ??
+      opaque(meta[META_PROTOCOL_VERSION]) ??
         this.protocolVersion ??
         header(extra, 'mcp-protocol-version'),
     );
@@ -428,8 +426,8 @@ class Connection {
     return {
       wrapped: this.wrapped,
       base,
-      userId: str(id.userId),
-      anonymousId: str(id.anonymousId),
+      userId: opaque(id.userId),
+      anonymousId: opaque(id.anonymousId),
       requestId: String(message.id),
       scope: sessionId
         ? `session:${sessionId}`
@@ -438,15 +436,28 @@ class Connection {
   }
 
   private request(message: Json, extra: unknown): { message: Json; ctx?: RequestCtx } | null {
-    const id = identity(this.options, (extra as { authInfo?: McpAuthInfo } | undefined)?.authInfo);
+    const found = identity(
+      this.options,
+      (extra as { authInfo?: McpAuthInfo } | undefined)?.authInfo,
+    );
+    // Filled in place once an async identify resolves.
+    const id: McpIdentity = found instanceof Promise ? {} : found;
     const ctx = this.context(message, extra, id);
+    if (found instanceof Promise)
+      ctx.ready = found.then((resolved) => {
+        Object.assign(id, resolved);
+        ctx.userId = opaque(resolved.userId);
+        ctx.anonymousId = opaque(resolved.anonymousId);
+        put(ctx.base, 'account_id', opaque(resolved.accountId));
+        ctx.ready = undefined;
+      });
     const params: Json = isObject(message.params) ? message.params : {};
     const method = message.method as string;
     const meta: Json = isObject(params._meta) ? params._meta : {};
     if (method === 'initialize') {
       this.client = isObject(params.clientInfo) ? params.clientInfo : undefined;
       this.capabilities = capabilityNames(params.capabilities);
-      this.protocolVersion = str(params.protocolVersion);
+      this.protocolVersion = opaque(params.protocolVersion);
       this.initializing.set(ctx.requestId, { identity: id, extra, ctx });
       return { message, ctx };
     }
@@ -461,7 +472,9 @@ class Connection {
     if (method === 'tools/call') return this.toolCall(message, params, ctx);
     if (method === 'resources/read' || method === 'prompts/get') {
       const name =
-        method === 'prompts/get' ? (str(params.name) ?? 'unknown') : this.resourceName(params.uri);
+        method === 'prompts/get'
+          ? (opaque(params.name) ?? 'unknown')
+          : this.resourceName(params.uri);
       this.incoming.set(ctx.requestId, { ctx, method, start: Date.now(), name, props: {} });
     }
     return { message, ctx };
@@ -472,7 +485,7 @@ class Connection {
     params: Json,
     ctx: RequestCtx,
   ): { message: Json; ctx?: RequestCtx } | null {
-    const name = str(params.name) ?? 'unknown';
+    const name = opaque(params.name) ?? 'unknown';
     ctx.toolName = name;
     const mem = serverMemory(this.server.name);
     const options = this.options;
@@ -489,7 +502,7 @@ class Connection {
       forwarded = { ...message, params: { ...params, arguments: rest } };
       Object.assign(props, this.reportedContext(reported));
     }
-    if (args) props.argument_keys = Object.keys(args);
+    if (args) props.argument_keys = names(Object.keys(args));
     props.progress_requested = isObject(params._meta) && params._meta.progressToken !== undefined;
     // A 2026-07-28 retry answers the server's questions: its elicitations, never a retry_count.
     const answering = isObject(params.inputResponses);
@@ -500,7 +513,7 @@ class Connection {
       const scope = memory.scopes.get(key) ?? {
         calls: 0,
         last: undefined,
-        hashes: new Map<string, number>(),
+        hashes: new BoundedMap<string, number>(MAX_CALLS_PER_SCOPE),
       };
       props.call_index = scope.calls++;
       if (scope.last !== undefined) props.ms_since_previous_call = Math.max(0, start - scope.last);
@@ -573,10 +586,14 @@ class Connection {
     client: Json,
     capabilities: string[] | undefined,
   ): void {
+    if (ctx.ready) {
+      void ctx.ready.then(() => safe(() => this.clientSeen(ctx, id, extra, client, capabilities)));
+      return;
+    }
     const { windowMs } = this.options;
     const key = [
       this.server.name,
-      str(client.name),
+      opaque(client.name),
       id.oauthClientId,
       ctx.userId ?? ctx.anonymousId,
     ]
@@ -590,17 +607,17 @@ class Connection {
     put(p, 'mcp_session_id', this.sessionId(extra));
     p.server_name = this.server.name;
     put(p, 'server_version', this.server.version);
-    put(p, 'client_name', str(client.name));
-    put(p, 'client_title', str(client.title));
-    put(p, 'client_version', str(client.version));
+    put(p, 'client_name', opaque(client.name));
+    put(p, 'client_title', opaque(client.title));
+    put(p, 'client_version', opaque(client.version));
     if (capabilities) p.client_capabilities = capabilities;
     put(p, 'protocol_version', ctx.base.protocol_version);
     put(p, 'transport', this.kind);
-    put(p, 'auth_method', str(id.authMethod));
+    put(p, 'auth_method', opaque(id.authMethod));
     put(p, 'oauth_client_id', id.oauthClientId);
     if (id.tokenScopes) p.token_scopes = id.tokenScopes;
-    put(p, 'country', str(id.country));
-    put(p, 'account_id', str(id.accountId));
+    put(p, 'country', opaque(id.country));
+    put(p, 'account_id', opaque(id.accountId));
     send(ctx, 'mcp_client_seen', p);
   }
 
@@ -621,10 +638,12 @@ class Connection {
     this.elicitations.delete(id);
     const result: Json = isObject(message.result) ? message.result : {};
     const action = elicitAction(result.action);
-    const error = isObject(message.error) ? errorTypeForCode(message.error.code) : undefined;
+    // The client refused or answered malformed: invalid_request unless its code says more.
+    const code = isObject(message.error) ? errorTypeForCode(message.error.code) : undefined;
+    const error = code === 'api_error' ? 'invalid_request' : code;
     elicitationCompleted(pending.ctx, this.wrapped, {
       action: action ?? 'cancel',
-      errorType: error ?? (action ? undefined : 'api_error'),
+      errorType: error ?? (action ? undefined : 'invalid_request'),
       durationMs: Date.now() - pending.start,
       toolName: pending.toolName,
       requestId: pending.requestId,
@@ -703,7 +722,7 @@ class Connection {
     if (init) {
       this.initializing.delete(id);
       const result: Json = isObject(message.result) ? message.result : {};
-      this.protocolVersion = str(result.protocolVersion) ?? this.protocolVersion;
+      this.protocolVersion = opaque(result.protocolVersion) ?? this.protocolVersion;
       if (this.protocolVersion) init.ctx.base.protocol_version = this.protocolVersion;
       if (isObject(message.result))
         this.clientSeen(init.ctx, init.identity, init.extra, this.client ?? {}, this.capabilities);
@@ -861,7 +880,7 @@ class Connection {
     if (Array.isArray(result.resources)) {
       for (const r of result.resources as unknown[]) {
         if (isObject(r) && typeof r.uri === 'string' && typeof r.name === 'string')
-          mem.resources.set(r.uri, r.name);
+          mem.resources.set(r.uri, opaque(r.name) ?? 'unknown');
       }
     }
     if (Array.isArray(result.resourceTemplates)) {
@@ -957,12 +976,23 @@ function elicitationCompleted(
 }
 
 function send(
-  ctx: Pick<RequestCtx, 'wrapped' | 'userId' | 'anonymousId'>,
+  ctx: Pick<RequestCtx, 'wrapped' | 'userId' | 'anonymousId'> &
+    Partial<Pick<RequestCtx, 'base' | 'ready'>>,
   event: string,
   properties: Json,
 ): void {
-  const analytics = ctx.wrapped.options.analytics ?? state.config.analytics;
-  emit(analytics, event, ctx.userId, ctx.anonymousId, properties, { integration: INTEGRATION });
+  const deliver = () => {
+    const analytics = ctx.wrapped.options.analytics ?? state.config.analytics;
+    emit(analytics, event, ctx.userId, ctx.anonymousId, properties, { integration: INTEGRATION });
+  };
+  if (!ctx.ready) return deliver();
+  // An async identify: the user and workspace are known once it resolves.
+  void ctx.ready.then(() =>
+    safe(() => {
+      put(properties, 'account_id', properties.account_id ?? ctx.base?.account_id);
+      deliver();
+    }),
+  );
 }
 
 /** Hooks a transport before the server starts it, so no message is missed. */
@@ -1156,11 +1186,15 @@ function eventsCtx(
   wrapped: Wrapped,
   who: McpEventsIdentity,
 ): { ctx: Pick<RequestCtx, 'wrapped' | 'userId' | 'anonymousId'>; base: Json } {
-  const id = identity(wrapped.options, who.authInfo);
+  const id = identity(wrapped.options, who.authInfo, true) as McpIdentity;
   const base: Json = { server_name: serverInfo(wrapped.low).name };
-  put(base, 'account_id', str(who.accountId) ?? str(id.accountId));
+  put(base, 'account_id', opaque(who.accountId) ?? opaque(id.accountId));
   return {
-    ctx: { wrapped, userId: str(who.userId) ?? str(id.userId), anonymousId: str(id.anonymousId) },
+    ctx: {
+      wrapped,
+      userId: opaque(who.userId) ?? opaque(id.userId),
+      anonymousId: opaque(id.anonymousId),
+    },
     base,
   };
 }
@@ -1181,18 +1215,18 @@ export function trackMcpEventSubscription(
     const { ctx, base } = eventsCtx(wrapped, change);
     const p: Json = {
       subscription_action: change.action,
-      subscription_id: change.subscriptionId,
-      event_name: change.eventName,
+      subscription_id: opaque(change.subscriptionId),
+      event_name: opaque(change.eventName),
     };
-    if (isObject(change.arguments)) p.argument_keys = Object.keys(change.arguments);
-    put(p, 'delivery_mode', str(change.deliveryMode));
+    if (isObject(change.arguments)) p.argument_keys = names(Object.keys(change.arguments));
+    put(p, 'delivery_mode', opaque(change.deliveryMode, MAX_LABEL_LENGTH));
     if (typeof change.ttlMs === 'number' && change.ttlMs >= 0) p.ttl_ms = Math.round(change.ttlMs);
     if (typeof change.resumedFromCursor === 'boolean')
       p.resumed_from_cursor = change.resumedFromCursor;
     if (typeof change.historyTruncated === 'boolean') p.history_truncated = change.historyTruncated;
-    put(p, 'failure_reason', str(change.failureReason));
-    put(p, 'mcp_session_id', str(change.sessionId));
-    put(p, 'client_name', str(change.clientName));
+    put(p, 'failure_reason', opaque(change.failureReason, MAX_LABEL_LENGTH));
+    put(p, 'mcp_session_id', opaque(change.sessionId));
+    put(p, 'client_name', opaque(change.clientName));
     Object.assign(p, base);
     send(ctx, 'mcp_event_subscription_changed', p);
     const key = `${base.server_name as string}\0${change.subscriptionId}`;
@@ -1200,15 +1234,27 @@ export function trackMcpEventSubscription(
     if (timer) clearTimeout(timer);
     memory.expiries.delete(key);
     if ((change.action === 'created' || change.action === 'refreshed') && p.ttl_ms !== undefined) {
-      const expiry = setTimeout(() => {
-        memory.expiries.delete(key);
-        const { ttlMs: _ttl, resumedFromCursor: _r, historyTruncated: _h, ...rest } = change;
-        trackMcpEventSubscription(server, { ...rest, action: 'expired' });
-      }, p.ttl_ms as number);
-      expiry.unref();
-      memory.expiries.set(key, expiry);
+      const { ttlMs: _ttl, resumedFromCursor: _r, historyTruncated: _h, ...rest } = change;
+      expireAfter(key, p.ttl_ms as number, () =>
+        trackMcpEventSubscription(server, { ...rest, action: 'expired' }),
+      );
     }
   });
+}
+
+/** Longest delay `setTimeout` takes; a longer one fires after 1 ms. */
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
+/** Runs `expire` after `ms`, in steps `setTimeout` accepts. */
+function expireAfter(key: string, ms: number, expire: () => void): void {
+  const step = Math.min(ms, MAX_TIMER_MS);
+  const timer = setTimeout(() => {
+    memory.expiries.delete(key);
+    if (ms > step) expireAfter(key, ms - step, expire);
+    else expire();
+  }, step);
+  timer.unref();
+  memory.expiries.set(key, timer);
 }
 
 function deliveryStatus(outcome: McpEventDeliveryOutcome | undefined): string {
@@ -1235,9 +1281,9 @@ export function wrapMcpEventSender<
       if (!wrapped) return;
       const { ctx, base } = eventsCtx(wrapped, delivery);
       const p: Json = {
-        subscription_id: delivery.subscriptionId,
-        event_name: delivery.eventName,
-        event_id: delivery.eventId,
+        subscription_id: opaque(delivery.subscriptionId) ?? 'unknown',
+        event_name: opaque(delivery.eventName) ?? 'unknown',
+        event_id: opaque(delivery.eventId) ?? 'unknown',
         delivery_status: deliveryStatus(outcome),
       };
       if (typeof outcome?.httpStatus === 'number') p.http_status = outcome.httpStatus;
@@ -1268,18 +1314,4 @@ export function wrapMcpEventSender<
     record(delivery, outcome);
     return outcome;
   };
-}
-
-/**
- * Forgets the per-server-name state (`mcp_client_seen` windows, call counters, argument hashes,
- * tool schemas, resource names, pending `input_required` elicitations, subscription expiries).
- * @internal
- */
-export function resetMcpMemory(): void {
-  memory.servers.clear();
-  memory.clientSeen.clear();
-  memory.scopes.clear();
-  memory.inputRequired.clear();
-  for (const timer of memory.expiries.values()) clearTimeout(timer);
-  memory.expiries.clear();
 }
