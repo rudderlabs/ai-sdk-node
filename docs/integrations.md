@@ -156,7 +156,7 @@ const vertex = wrapGoogleGenAI(
 );
 ```
 
-Tracks `models.generateContent`, `models.generateContentStream` and the `sendMessage` / `sendMessageStream` of chats from `chats.create`, including parallel function calls and automatic function calling. Provider is `google` for the Gemini API and `google.vertex` for a Vertex AI client (`vertexai: true`); pass `provider` to override it. A price registered for either label, or for LangChain's Gemini labels `gcp.gemini` and `gcp.vertex_ai`, applies to all four, one for the call's own provider first.
+Tracks `models.generateContent`, `models.generateContentStream` and the `sendMessage` / `sendMessageStream` of chats from `chats.create`, including parallel function calls and automatic function calling. Provider is `google` for the Gemini API and `google.vertex` for a Vertex AI client (`vertexai: true`); pass `provider` to override it. The two are priced separately: register a price for each provider you call. A `google` price also prices LangChain's `gcp.gemini`, and a `google.vertex` price `gcp.vertex_ai`.
 
 - Tokens: input is `promptTokenCount` (which already includes `cachedContentTokenCount`) plus `toolUsePromptTokenCount`; output is `candidatesTokenCount` plus `thoughtsTokenCount`, and `thoughtsTokenCount` is also `reasoning_tokens`. So input + output equals Google's `totalTokenCount`, and thinking tokens are priced once, at the output rate. `cachedContentTokenCount` is `cached_input_tokens`. Without `thoughtsTokenCount` there is no `reasoning_tokens`.
 - Streamed `usageMetadata` is a running total: the last value wins, never a sum.

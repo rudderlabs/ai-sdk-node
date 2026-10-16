@@ -255,6 +255,7 @@ Register the base model once; cloud model IDs find it:
 
 - Amazon Bedrock (provider `aws.bedrock`, from `wrapBedrock` or `wrapAnthropic(client, { provider: 'aws.bedrock' })`): `anthropic.claude-sonnet-4-5-20250929-v1:0`, inference profiles `us.`, `us-gov.`, `eu.`, `apac.`, `jp.`, `au.` and `global.` in front of it, and other vendors (`amazon.nova-pro-v1:0` → `nova-pro`). The profile, then the vendor prefix, is dropped; a price registered for the full ID still wins.
 - Vertex AI: `claude-sonnet-4-5@20250929` → `claude-sonnet-4-5` (an `@revision` is a version suffix).
+- Gemini: the Gemini API and Vertex AI are priced separately, so register each provider you call. A price for `google` also prices LangChain's `gcp.gemini` (both the Gemini API); one for `google.vertex` also prices `gcp.vertex_ai` (both Vertex AI). A price with no provider prices every provider.
 - Azure OpenAI deployment names are your own, so map them explicitly. Calls keep the deployment name; only the price lookup uses the base model.
 
 ```ts

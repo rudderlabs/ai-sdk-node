@@ -14,7 +14,7 @@ cp .env.example .env    # fill in GEMINI_API_KEY, RUDDERSTACK_WRITE_KEY and RUDD
 npm start
 ```
 
-Set `GEMINI_MODEL` to use another model (default `gemini-3.5-flash-lite`). For Vertex AI, create the client with `new GoogleGenAI({ vertexai: true, project, location })`; its calls report provider `google.vertex`.
+Set `GEMINI_MODEL` to use another model (default `gemini-3.5-flash-lite`). For Vertex AI, create the client with `new GoogleGenAI({ vertexai: true, project, location })`; its calls report provider `google.vertex`, so register a price with `provider: 'google.vertex'` for them.
 
 ## Test without keys
 
