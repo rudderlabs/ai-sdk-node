@@ -7,9 +7,10 @@ import {
   ThrottlingException,
   ValidationException,
 } from '@aws-sdk/client-bedrock-runtime';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { aiInteraction } from '../src/index.ts';
 import { wrapBedrock } from '../src/bedrock/index.ts';
+import { Interaction } from '../src/core/interaction.ts';
 import { setup } from './helpers.ts';
 
 type Reply = unknown;
@@ -91,6 +92,23 @@ async function streamed(bedrock: { send(c: unknown, ...a: unknown[]): unknown },
 }
 
 describe('wrapBedrock: Converse', () => {
+  it('returns the raw stream, untracked, when wrapping it fails', async () => {
+    setup();
+    const spy = vi.spyOn(Interaction.prototype, 'beforeEnd').mockImplementation(() => {
+      throw new Error('tracking bug');
+    });
+    try {
+      const seen: unknown[] = [];
+      await aiInteraction({ userId: 'u' }, async () => {
+        for await (const event of await streamed(wrapBedrock(new FakeBedrock(streamOf(ending)))))
+          seen.push(event);
+      });
+      expect(seen).toEqual(ending);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('normalises usage (inputTokens excludes cache), prices it and records tools', async () => {
     const analytics = setup({ prices: PRICES, toolBreakdown: true, emitLlmCalls: true });
     const raw = new FakeBedrock({

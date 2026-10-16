@@ -29,7 +29,7 @@ import type {
   TracingProcessor,
 } from '@openai/agents';
 import { currentInteraction } from '../core/context.js';
-import { safe } from '../core/debug.js';
+import { debugError, errorKind, safe, warnOnce } from '../core/debug.js';
 import { errorTypeForError, statusForError, wasRecorded } from '../core/errors.js';
 import {
   startInteraction,
@@ -467,6 +467,22 @@ async function resolveInteraction(
   return { interaction, owned: true };
 }
 
+/** {@link begin}, or `undefined` (with a warning) when tracking cannot start: the run then goes untracked. */
+async function beginOrSkip(
+  ...args: Parameters<typeof begin>
+): Promise<Awaited<ReturnType<typeof begin>> | undefined> {
+  try {
+    return await begin(...args);
+  } catch (err) {
+    warnOnce(
+      'agents-tracking',
+      `could not track the run (${errorKind(err)}); running it untracked`,
+    );
+    debugError('tracking setup failed', err);
+    return undefined;
+  }
+}
+
 async function begin(
   runner: Runner,
   agent: AnyAgent,
@@ -624,7 +640,9 @@ export async function trackedRun<TAgent extends AnyAgent, TContext = undefined>(
   runOptions: NonStreamRunOptions<TContext, TAgent> = {},
   tracking: OpenAIAgentsTrackingOptions = {},
 ): Promise<RunResult<TContext, TAgent>> {
-  const { interaction, owned, run } = await begin(runner, agent, input, runOptions, tracking);
+  const begun = await beginOrSkip(runner, agent, input, runOptions, tracking);
+  if (!begun) return runner.run(agent, input, runOptions);
+  const { interaction, owned, run } = begun;
   let result: RunResult<TContext, TAgent>;
   try {
     result = await interaction.run(() => runner.run(agent, input, runOptions));
@@ -651,7 +669,9 @@ export async function trackedRunStreamed<TAgent extends AnyAgent, TContext = und
   tracking: OpenAIAgentsTrackingOptions = {},
 ): Promise<StreamedRunResult<TContext, TAgent>> {
   const options: StreamRunOptions<TContext, TAgent> = { ...runOptions, stream: true };
-  const { interaction, owned, run } = await begin(runner, agent, input, options, tracking);
+  const begun = await beginOrSkip(runner, agent, input, options, tracking);
+  if (!begun) return runner.run(agent, input, options);
+  const { interaction, owned, run } = begun;
   let result: StreamedRunResult<TContext, TAgent>;
   try {
     result = await interaction.run(() => runner.run(agent, input, options));

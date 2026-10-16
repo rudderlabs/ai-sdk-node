@@ -1,10 +1,11 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { betaZodTool } from '@anthropic-ai/sdk/helpers/beta/zod';
 import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { aiInteraction } from '../src/index.ts';
 import { wrapAnthropic } from '../src/anthropic/index.ts';
+import { Interaction } from '../src/core/interaction.ts';
 import { checkedClient, setup } from './helpers.ts';
 
 const SONNET = {
@@ -87,6 +88,28 @@ describe('messages.create', () => {
       error_type: 'length',
       finish_reason: 'max_tokens',
     });
+  });
+
+  it('returns the raw stream, untracked, when wrapping it fails', async () => {
+    setup();
+    const spy = vi.spyOn(Interaction.prototype, 'beforeEnd').mockImplementation(() => {
+      throw new Error('tracking bug');
+    });
+    try {
+      const kinds: string[] = [];
+      await aiInteraction({ userId: 'u' }, async () => {
+        const stream = await client().messages.create({
+          model: 'claude-haiku-4-5',
+          max_tokens: 10,
+          messages: ask('hi'),
+          stream: true,
+        });
+        for await (const e of stream) kinds.push(e.type);
+      });
+      expect(kinds.at(-1)).toBe('message_stop');
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('records a streamed message', async () => {

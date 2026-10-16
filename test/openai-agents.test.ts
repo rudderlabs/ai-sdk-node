@@ -117,6 +117,30 @@ describe('OpenAI Agents SDK', () => {
     expect(analytics.integrations()).toEqual(['openai-agents', 'openai-agents']);
   });
 
+  it('runs untracked, with a warning, when tracking cannot start', async () => {
+    const analytics = setup();
+    const agent = new Agent({ name: 'triage', instructions: 'Help' });
+    const broken = { interaction: {} } as unknown as typeof tracking;
+    const result = await trackedRun(
+      runner(new ScriptedModel([response('resp-1', [assistantMessage('done')])])),
+      agent,
+      'hello',
+      {},
+      broken,
+    );
+    expect(result.finalOutput).toBe('done');
+    expect(analytics.events).toEqual([]);
+    const streamed = await trackedRunStreamed(
+      runner(new ScriptedModel([response('resp-2', [assistantMessage('done')])])),
+      agent,
+      'hello',
+      {},
+      broken,
+    );
+    await streamed.completed;
+    expect(analytics.events).toEqual([]);
+  });
+
   it('supports resumed RunState input, structured output, and all cached-token detail entries', async () => {
     const analytics = setup({ captureContent: true });
     const agent = new Agent({

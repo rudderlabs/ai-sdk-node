@@ -310,7 +310,12 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
             spec.makeObserver(interaction, ephemeral, model, streamState, httpResponse),
           );
           if (observer instanceof BaseStreamObserver) observer.startedAt = startedAt;
-          if (observer) return wrapStream(result, observer, interaction, closeStream);
+          if (observer) {
+            const wrapped = safe(() => wrapStream(result, observer, interaction, closeStream));
+            if (wrapped) return wrapped;
+            closeStream?.();
+            return result; // the caller's stream, untracked
+          }
         }
         closeStream?.();
         safe(() => {
