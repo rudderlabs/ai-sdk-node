@@ -51,6 +51,11 @@ try {
 } catch (err) {
   console.error(`AI request failed: ${err instanceof Error ? err.message : String(err)}`);
   process.exitCode = 1;
-} finally {
+}
+
+try {
   await analytics.flush();
+} catch (err) {
+  console.error(`RudderStack flush failed: ${err instanceof Error ? err.message : String(err)}`);
+  process.exitCode = 1;
 }

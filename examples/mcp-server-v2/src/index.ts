@@ -140,8 +140,13 @@ if (process.argv[2] === 'http') {
   });
   const shutdown = async () => {
     await handler.close();
-    await analytics.flush();
-    process.exit(0);
+    await analytics.flush().catch((err: unknown) => {
+      console.error(
+        `RudderStack flush failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      process.exitCode = 1;
+    });
+    process.exit();
   };
   process.on('SIGTERM', () => void shutdown());
   process.on('SIGINT', () => void shutdown());
@@ -155,8 +160,13 @@ if (process.argv[2] === 'http') {
   const handle = serveStdio(buildServer);
   const shutdown = async () => {
     await handle.close();
-    await analytics.flush();
-    process.exit(0);
+    await analytics.flush().catch((err: unknown) => {
+      console.error(
+        `RudderStack flush failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      process.exitCode = 1;
+    });
+    process.exit();
   };
   process.on('SIGTERM', () => void shutdown());
   process.on('SIGINT', () => void shutdown());

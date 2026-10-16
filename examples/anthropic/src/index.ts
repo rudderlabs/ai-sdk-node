@@ -42,6 +42,8 @@ const model = process.env.ANTHROPIC_MODEL ?? 'claude-haiku-4-5';
 const userId = 'user_42';
 const anonymousId = '3f2b8c1e-7a4d-4e9b-b6c5-0d1e2f3a4b5c';
 const question = 'Can I change the delivery address after ordering?';
+// Printed only once the flush has delivered the events.
+let sent: string | undefined;
 
 try {
   const interactionId = await aiInteraction(
@@ -69,12 +71,18 @@ try {
       return interaction.id;
     },
   );
-  console.log(`Sent ai_user_prompt_created and ai_response_received for ${interactionId}`);
+  sent = `Sent ai_user_prompt_created and ai_response_received for ${interactionId}`;
 } catch (err) {
   // The failure is already recorded: ai_response_received carries response_status and error_type.
   console.error(`AI request failed: ${err instanceof Error ? err.message : String(err)}`);
   process.exitCode = 1;
-} finally {
-  // Flush before exiting, also after an error, so the events are delivered.
+}
+
+// Flush before exiting, also after an error, so the events are delivered.
+try {
   await analytics.flush();
+  if (sent) console.log(sent);
+} catch (err) {
+  console.error(`RudderStack flush failed: ${err instanceof Error ? err.message : String(err)}`);
+  process.exitCode = 1;
 }

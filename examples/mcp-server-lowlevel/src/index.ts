@@ -100,8 +100,11 @@ function buildServer(): Server {
 }
 
 async function shutdown(): Promise<void> {
-  await analytics.flush();
-  process.exit(0);
+  await analytics.flush().catch((err: unknown) => {
+    console.error(`RudderStack flush failed: ${err instanceof Error ? err.message : String(err)}`);
+    process.exitCode = 1;
+  });
+  process.exit();
 }
 process.on('SIGTERM', () => void shutdown());
 process.on('SIGINT', () => void shutdown());

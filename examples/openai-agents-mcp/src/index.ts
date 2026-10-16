@@ -105,5 +105,8 @@ try {
   // Closing the stdio connection stops the server, which flushes its events.
   await workspace.close();
   await provider.close();
-  await analytics.flush();
+  await analytics.flush().catch((err: unknown) => {
+    console.error(`RudderStack flush failed: ${err instanceof Error ? err.message : String(err)}`);
+    process.exitCode = 1;
+  });
 }
