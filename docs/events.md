@@ -331,7 +331,7 @@ trackScore({
 ```
 
 - **Fields.** `evaluation_name`, `evaluator` (`model`, `code` or `human`) and at least one of `score_value` and `score_label`; `sampled` when you say so. A score missing any of these is dropped with a warning; `trackScore` also needs `interactionId` and `conversationId`, and never throws.
-- **Evaluator.** Runs for every interaction that succeeded (user or system), after `ai_response_received`, with the same `turn` a classifier gets (`prompt`, `answer`, `toolNames`, `history`, IDs) and a 5-second timeout. It shares the classifier's queue and `flush()`; a throwing or timed-out evaluator sends nothing. Its own model calls are never tracked.
+- **Evaluator.** Runs for every interaction that succeeded (user or system), after `ai_response_received`, with the same `turn` a classifier gets (`prompt`, `answer`, `toolNames`, `history`, IDs) and a 5-second timeout. It shares the classifier's queue and `flush()`; a throwing or timed-out evaluator sends nothing. Its own model calls are never tracked. Its scores carry the answer's `context.wrapperLibrary.integration`; `trackScore` scores carry `manual`.
 - **Privacy.** `explanation` (why the score was given) is sent only with content capture on, [masked](../README.md#privacy) and capped at 280 characters.
 
 ## ai_user_action
