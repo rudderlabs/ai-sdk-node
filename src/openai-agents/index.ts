@@ -17,6 +17,7 @@ import {
 import type {
   Agent,
   AgentInputItem,
+  MCPToolMetaResolver,
   NonStreamRunOptions,
   RunResult,
   Runner,
@@ -37,6 +38,7 @@ import {
 } from '../core/interaction.js';
 import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, ResponseStatus } from '../core/types.js';
+import { mcpMeta } from '../internal/mcp-meta.js';
 
 const INTEGRATION = 'openai-agents' as const;
 // The Agents SDK's default failure text for a function tool that threw (Node.js and Python alike).
@@ -121,6 +123,30 @@ function finishReason(status: unknown): string {
   return text(status) && status !== 'completed' ? String(status) : 'stop';
 }
 
+// Hosted Responses API tools OpenAI bills per call; function, custom, MCP and computer calls are not.
+const SERVER_TOOLS: Record<string, string> = {
+  web_search_call: 'web_search',
+  file_search_call: 'file_search',
+  code_interpreter_call: 'code_interpreter',
+  image_generation_call: 'image_generation',
+};
+
+/** Service tier and per-call billed hosted tools of a raw Responses or Chat Completions response. */
+function billing(raw: Record<string, unknown> | undefined): {
+  serviceTier: string | undefined;
+  serverToolCalls: Record<string, number> | undefined;
+} {
+  const counts: Record<string, number> = {};
+  for (const value of Array.isArray(raw?.output) ? raw.output : []) {
+    const kind = SERVER_TOOLS[text(object(value)?.type) ?? ''];
+    if (kind) counts[kind] = (counts[kind] ?? 0) + 1;
+  }
+  return {
+    serviceTier: text(raw?.service_tier),
+    serverToolCalls: Object.keys(counts).length ? counts : undefined,
+  };
+}
+
 const isToolCall = (type: string | undefined): boolean =>
   type === 'hosted_tool_call' || (type?.endsWith('_call') ?? false);
 
@@ -172,6 +198,7 @@ function recordResponses(
       provider: run.provider,
       model: configuredModel(agent, run.runner) ?? text(provider?.model),
       ...usageFields(usage),
+      ...billing(provider),
       responseId: text(response.responseId),
       finishReason: finishReason(provider?.status),
       usageKnown: usage !== undefined,
@@ -358,6 +385,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       // The configured name for the run's own agents, as the RunResult reports them.
       model: (nested ? undefined : configuredModel(run.currentAgent, run.runner)) ?? spanModel,
       ...usageFields(usage),
+      ...billing(raw),
       responseId: data.type === 'response' ? (data.response_id ?? text(raw?.id)) : text(raw?.id),
       finishReason: span.error ? undefined : finishReason(raw?.status),
       errorType: span.error ? errorTypeForError(span.error.data ?? span.error) : undefined,
@@ -461,8 +489,19 @@ async function begin(
   return { interaction, owned, run };
 }
 
-function finishOk(interaction: Interaction, owned: boolean, finalOutput: unknown): void {
+function finishOk(
+  interaction: Interaction,
+  owned: boolean,
+  result: { finalOutput?: unknown; interruptions?: unknown[] },
+): void {
   runs.delete(interaction);
+  // A run stopped for human approval of a tool call resumes later from its RunState.
+  if (result.interruptions?.length) {
+    interaction.hintOutcome('paused', undefined, 'approval');
+    if (owned) interaction.end({ status: 'paused', pauseReason: 'approval' });
+    return;
+  }
+  const { finalOutput } = result;
   if (owned)
     interaction.end({ responseText: typeof finalOutput === 'string' ? finalOutput : undefined });
 }
@@ -595,7 +634,7 @@ export async function trackedRun<TAgent extends AnyAgent, TContext = undefined>(
   }
   safe(() => {
     recordResponses(interaction, run, result.rawResponses, result.newItems);
-    finishOk(interaction, owned, result.finalOutput);
+    finishOk(interaction, owned, result);
   });
   return result;
 }
@@ -637,7 +676,7 @@ export async function trackedRunStreamed<TAgent extends AnyAgent, TContext = und
           runs.delete(interaction);
           interaction.hintOutcome('cancelled', 'cancelled');
           if (owned) interaction.end({ status: 'cancelled', errorType: 'cancelled' });
-        } else finishOk(interaction, owned, result.finalOutput);
+        } else finishOk(interaction, owned, result);
       } finally {
         closeStream();
       }
@@ -654,4 +693,25 @@ export async function trackedRunStreamed<TAgent extends AnyAgent, TContext = und
     },
     finalize,
   );
+}
+
+/**
+ * An MCP server `toolMetaResolver` that adds `com.rudderstack/interaction_id` (and a W3C
+ * `traceparent` when an OpenTelemetry span is active) to each `tools/call` `_meta` made inside a
+ * tracked run. Keys from `resolver`, the app's own, win.
+ *
+ * @example
+ * ```ts
+ * new MCPServerStreamableHttp({ url, toolMetaResolver: rudderStackMcpToolMeta() });
+ * ```
+ */
+export function rudderStackMcpToolMeta<TContext = unknown>(
+  resolver?: MCPToolMetaResolver<TContext>,
+): MCPToolMetaResolver<TContext> {
+  return async (context) => {
+    const existing = resolver ? await resolver(context) : undefined;
+    const interaction = currentInteraction();
+    const tracked = interaction && runs.has(interaction) && !interaction.ended;
+    return safe(() => mcpMeta(tracked ? interaction : undefined, existing)) ?? existing;
+  };
 }

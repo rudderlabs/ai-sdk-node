@@ -446,8 +446,8 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     safe(() => {
       if (isInterrupt(err)) {
         // The graph waits for a human: the answer is paused unless a later call answers it.
-        this.#runs.get(runId)?.interaction.hintOutcome('paused');
-        this.#finish(runId, { status: 'paused' });
+        this.#runs.get(runId)?.interaction.hintOutcome('paused', undefined, 'human_input');
+        this.#finish(runId, { status: 'paused', pauseReason: 'human_input' });
         return;
       }
       this.#finish(runId, { status: statusForError(err), errorType: errorTypeForError(err) });

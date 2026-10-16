@@ -607,6 +607,81 @@ describe('cache writes and partial usage', () => {
   });
 });
 
+describe('service tier and server tools', () => {
+  const usage = (extra: Record<string, unknown>) => ({
+    input_tokens: 10,
+    output_tokens: 5,
+    cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 0,
+    ...extra,
+  });
+  const reply = (u: Record<string, unknown>) => ({
+    id: 'msg_tier',
+    type: 'message',
+    role: 'assistant',
+    model: 'claude-sonnet-4-5',
+    content: [{ type: 'text', text: 'ok' }],
+    stop_reason: 'end_turn',
+    stop_sequence: null,
+    usage: u,
+  });
+  const run = async (stream: boolean, u: Record<string, unknown>) => {
+    const analytics = setup();
+    if (stream) {
+      llm.script('anthropic.messages', {
+        sse: [
+          {
+            event: 'message_start',
+            data: {
+              type: 'message_start',
+              message: { ...reply(usage({ service_tier: u.service_tier })), content: [] },
+            },
+          },
+          {
+            event: 'message_delta',
+            data: {
+              type: 'message_delta',
+              delta: { stop_reason: 'end_turn', stop_sequence: null },
+              usage: usage(u),
+            },
+          },
+          { event: 'message_stop', data: { type: 'message_stop' } },
+        ],
+      });
+    } else llm.script('anthropic.messages', { json: reply(usage(u)) });
+    await aiInteraction({ userId: 'u' }, async () => {
+      const r = await client().messages.create({
+        model: 'claude-sonnet-4-5',
+        max_tokens: 10,
+        messages: ask('hi'),
+        ...(stream ? { stream: true as const } : {}),
+      });
+      if (stream) for await (const _ of r as AsyncIterable<unknown>);
+    });
+    return (analytics.response().usage_breakdown as Array<Record<string, unknown>>)[0];
+  };
+
+  it.each([false, true])(
+    'reports the service tier and server tool calls by kind (stream: %s)',
+    async (stream) => {
+      const entry = await run(stream, {
+        service_tier: 'batch',
+        server_tool_use: {
+          web_search_requests: 2,
+          web_fetch_requests: 1,
+          code_execution_requests: 1,
+        },
+      });
+      expect(entry).toMatchObject({ service_tier: 'batch', server_tool_call_count: 4 });
+    },
+  );
+
+  it.each([false, true])('reports fast mode as the fast tier (stream: %s)', async (stream) => {
+    const entry = await run(stream, { service_tier: 'standard', speed: 'fast' });
+    expect(entry).toMatchObject({ service_tier: 'fast' });
+  });
+});
+
 describe('a stream the handler returns', () => {
   it('keeps messages.stream() working and the answer open until it is read', async () => {
     const analytics = setup({ prices: PRICES });

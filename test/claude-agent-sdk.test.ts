@@ -945,7 +945,7 @@ describe('recordClaudeResult', () => {
     const [maxTurns, rateLimited, timedOut, failed, aborted] = analytics
       .named('ai_response_received')
       .map((e) => e.properties);
-    expect(maxTurns).toMatchObject({ response_status: 'error', error_type: 'max_turns' });
+    expect(maxTurns).toMatchObject({ response_status: 'incomplete', error_type: 'max_turns' });
     expect(rateLimited).toMatchObject({ response_status: 'error', error_type: 'rate_limit' });
     expect(timedOut).toMatchObject({ response_status: 'timeout', error_type: 'timeout' });
     expect(failed).toMatchObject({ response_status: 'error', error_type: 'api_error' });
@@ -972,9 +972,66 @@ describe('recordClaudeResult', () => {
       expect(interaction.ended).toBe(false);
     });
     expect(analytics.response()).toMatchObject({
-      response_status: 'error',
+      response_status: 'incomplete',
       error_type: 'max_turns',
       primary_model: 'claude-opus-4-1',
+    });
+  });
+
+  it('reports a run stopped at its budget as incomplete', () => {
+    setup();
+    const props = recordClaudeResult(
+      result({ subtype: 'error_max_budget_usd', is_error: true } as never),
+      { userId: 'u' },
+    );
+    expect(props).toMatchObject({ response_status: 'incomplete', error_type: 'max_budget_usd' });
+  });
+
+  it('reports a deferred tool call as paused, owned or inside an enclosing interaction', async () => {
+    const analytics = setup();
+    const deferred = () =>
+      result({
+        stop_reason: 'tool_use',
+        terminal_reason: 'tool_deferred',
+        deferred_tool_use: { id: 'toolu_1', name: 'approve', input: {} },
+      } as never);
+    expect(recordClaudeResult(deferred(), { userId: 'u' })).toMatchObject({
+      response_status: 'paused',
+      pause_reason: 'deferred_tool',
+    });
+    await aiInteraction({ userId: 'u' }, () => {
+      recordClaudeResult(deferred(), { end: false });
+    });
+    expect(analytics.named('ai_response_received').at(-1)!.properties).toMatchObject({
+      response_status: 'paused',
+      pause_reason: 'deferred_tool',
+    });
+  });
+
+  it('reports the main loop service tier, server tool calls and 1-hour cache writes', () => {
+    setup();
+    const props = recordClaudeResult(
+      result({
+        usage: {
+          input_tokens: 50,
+          output_tokens: 900,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 1000,
+          cache_creation: { ephemeral_1h_input_tokens: 400, ephemeral_5m_input_tokens: 600 },
+          service_tier: 'standard',
+          speed: 'fast',
+          server_tool_use: { web_search_requests: 2, web_fetch_requests: 1 },
+        },
+      } as never),
+      { userId: 'u' },
+    );
+    const opus = (props!.usage_breakdown as Array<Record<string, unknown>>).find(
+      (e) => e.model === 'claude-opus-4-1',
+    );
+    expect(opus).toMatchObject({
+      service_tier: 'fast',
+      server_tool_call_count: 3,
+      cache_write_1h_tokens: 400,
     });
   });
 

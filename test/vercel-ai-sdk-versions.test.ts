@@ -165,6 +165,33 @@ describe.each(SDKS)('AI SDK v$major ($pkg)', (sdk) => {
     expect(p.total_cost_usd).toBeCloseTo(cost(tokens), 12);
   });
 
+  it('fails an answer the content filter stopped, and leaves one cut at length incomplete', async () => {
+    const analytics = setup();
+    const finish = (reason: string) =>
+      new Mock({
+        doGenerate: {
+          ...ok(),
+          finishReason: sdk.major === 5 ? reason : { unified: reason, raw: reason },
+        },
+      });
+    for (const reason of ['content-filter', 'length'])
+      await aiInteraction({ userId: 'u' }, () =>
+        ai.generateText({ model: tracked(finish(reason)), prompt: 'x' }),
+      );
+    expect(analytics.named('ai_response_received').map((e) => e.properties)).toEqual([
+      expect.objectContaining({
+        response_status: 'error',
+        error_type: 'content_filter',
+        finish_reason: 'content_filter',
+      }),
+      expect.objectContaining({
+        response_status: 'incomplete',
+        error_type: 'length',
+        finish_reason: 'length',
+      }),
+    ]);
+  });
+
   it('records a streamed call with its tool calls', async () => {
     const analytics = setup({ prices: { 'mock-model': PRICE } });
     const model = new Mock({

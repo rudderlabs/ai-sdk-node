@@ -474,6 +474,98 @@ describe('with mock language models', () => {
     expect(p).toMatchObject({ response_status: 'cancelled', llm_call_count: 1 });
     expect(p.total_cost_usd).toBeUndefined();
   });
+
+  // A provider-executed tool (an OpenAI MCP tool) the provider holds until the user approves it.
+  const approvalContent = [
+    {
+      type: 'tool-call' as const,
+      toolCallId: 'mcp_1',
+      toolName: 'refund',
+      input: '{}',
+      providerExecuted: true,
+      dynamic: true,
+    },
+    { type: 'tool-approval-request' as const, approvalId: 'ap_1', toolCallId: 'mcp_1' },
+  ];
+
+  it('pauses for approval when the provider asks to approve a tool call (generateText)', async () => {
+    const analytics = setup();
+    const mock = new MockLanguageModelV4({
+      doGenerate: async () => ({
+        content: approvalContent,
+        finishReason: stop,
+        usage: usage(10, 2),
+        warnings: [],
+      }),
+    });
+    await generateText({ model: tracked(mock), prompt: 'refund' });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'paused',
+      pause_reason: 'approval',
+      llm_call_count: 1,
+    });
+  });
+
+  it('pauses for approval on a streamed approval request inside aiInteraction', async () => {
+    const analytics = setup();
+    const mock = new MockLanguageModelV4({
+      doStream: async () => ({
+        stream: convertArrayToReadableStream([
+          { type: 'stream-start', warnings: [] },
+          ...approvalContent,
+          { type: 'finish', finishReason: stop, usage: usage(10, 2) },
+        ]),
+      }),
+    });
+    await aiInteraction({ userId: 'u' }, async () => {
+      await streamText({ model: tracked(mock), prompt: 'refund' }).consumeStream();
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'paused',
+      pause_reason: 'approval',
+    });
+  });
+
+  it('lets a later call in the same interaction answer after an approval request', async () => {
+    const analytics = setup();
+    let step = 0;
+    const mock = new MockLanguageModelV4({
+      doGenerate: async () => ({
+        content: ++step === 1 ? approvalContent : [{ type: 'text' as const, text: 'done' }],
+        finishReason: stop,
+        usage: usage(10, 2),
+        warnings: [],
+      }),
+    });
+    await aiInteraction({ userId: 'u' }, async () => {
+      await generateText({ model: tracked(mock), prompt: 'refund' });
+      await generateText({ model: tracked(mock), prompt: 'refund' });
+    });
+    const p = analytics.response();
+    expect(p).toMatchObject({ response_status: 'success', llm_call_count: 2 });
+    expect(p).not.toHaveProperty('pause_reason');
+  });
+
+  it('passes the provider-reported service tier', async () => {
+    const analytics = setup();
+    const mock = new MockLanguageModelV4({
+      provider: 'openai.responses',
+      modelId: 'gpt-4o-mini',
+      doGenerate: async () => ({
+        content: [{ type: 'text' as const, text: 'ok' }],
+        finishReason: stop,
+        usage: usage(10, 2),
+        warnings: [],
+        providerMetadata: { openai: { serviceTier: 'flex' } },
+      }),
+    });
+    await aiInteraction({ userId: 'u' }, () =>
+      generateText({ model: tracked(mock), prompt: 'hi' }),
+    );
+    expect(
+      (analytics.response().usage_breakdown as Array<Record<string, unknown>>)[0]!.service_tier,
+    ).toBe('flex');
+  });
 });
 
 describe('retries and streams that outlive the handler', () => {

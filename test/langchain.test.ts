@@ -831,10 +831,17 @@ describe('RudderStackCallbackHandler', () => {
     ).toEqual(['t1', 't1']);
     // the interrupted run is paused, not a success; the resume answers
     expect(analytics.named('ai_response_received').map((e) => e.properties)).toEqual([
-      expect.objectContaining({ response_status: 'paused', llm_call_count: 0 }),
+      expect.objectContaining({
+        response_status: 'paused',
+        pause_reason: 'human_input',
+        llm_call_count: 0,
+      }),
       expect.objectContaining({ response_status: 'success', llm_call_count: 1 }),
     ]);
     expect(analytics.named('ai_response_received')[0]!.properties).not.toHaveProperty('error_type');
+    expect(analytics.named('ai_response_received')[1]!.properties).not.toHaveProperty(
+      'pause_reason',
+    );
   });
 
   it('pauses at interrupt() after Send branches and a subgraph, and resumes the same interaction', async () => {
@@ -929,6 +936,7 @@ describe('RudderStackCallbackHandler', () => {
       expect.objectContaining({
         interaction_id: 'turn-1',
         response_status: 'paused',
+        pause_reason: 'human_input',
         llm_call_count: 1,
       }),
       expect.objectContaining({

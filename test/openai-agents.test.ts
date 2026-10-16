@@ -1,6 +1,7 @@
 import {
   Agent,
   InputGuardrailTripwireTriggered,
+  MaxTurnsExceededError,
   OpenAIProvider,
   RunContext,
   Runner,
@@ -10,6 +11,7 @@ import {
   setTracingDisabled,
   tool,
   toolSearchTool,
+  type MCPServer,
   type Model,
   type ModelProvider,
   type ModelResponse,
@@ -27,7 +29,12 @@ import OpenAI from 'openai';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { z } from 'zod';
 import { aiInteraction } from '../src/index.ts';
-import { trackedRun, trackedRunStreamed } from '../src/openai-agents/index.ts';
+import { INTERACTION_ID_META } from '../src/internal/mcp-meta.ts';
+import {
+  rudderStackMcpToolMeta,
+  trackedRun,
+  trackedRunStreamed,
+} from '../src/openai-agents/index.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
 import { setup } from './helpers.ts';
 
@@ -538,5 +545,180 @@ describe('OpenAI Agents SDK', () => {
     await trackedRun(new Runner({ model, tracingDisabled: true }), agent, 'hello', {}, tracking);
 
     expect(analytics.response()).toMatchObject({ llm_call_count: 2, total_input_tokens: 20 });
+  });
+
+  it.each([false, true])(
+    'ends a run stopped at max turns as incomplete (streamed: %s)',
+    async (streamed) => {
+      const analytics = setup();
+      const lookup = tool({
+        name: 'lookup_order',
+        description: 'Look up an order',
+        parameters: { type: 'object', properties: {}, additionalProperties: false, required: [] },
+        execute: () => 'shipped',
+      });
+      const agent = new Agent({ name: 'looper', instructions: 'Help', tools: [lookup] });
+      const model = new ScriptedModel([
+        response('resp-m1', [functionCall('lookup_order', '{}', { callId: 'call-m1' })]),
+        response('resp-m2', [functionCall('lookup_order', '{}', { callId: 'call-m2' })]),
+      ]);
+      if (streamed) {
+        const stream = await trackedRunStreamed(
+          runner(model),
+          agent,
+          'help',
+          { maxTurns: 1 },
+          tracking,
+        );
+        await expect(
+          (async () => {
+            for await (const _event of stream);
+            await stream.completed;
+          })(),
+        ).rejects.toBeInstanceOf(MaxTurnsExceededError);
+        await new Promise((resolve) => setImmediate(resolve));
+      } else {
+        await expect(
+          trackedRun(runner(model), agent, 'help', { maxTurns: 1 }, tracking),
+        ).rejects.toBeInstanceOf(MaxTurnsExceededError);
+      }
+      expect(analytics.response()).toMatchObject({
+        response_status: 'incomplete',
+        error_type: 'max_turns',
+      });
+    },
+  );
+
+  it.each([false, true])(
+    'pauses a run waiting for tool approval (streamed: %s)',
+    async (streamed) => {
+      const analytics = setup();
+      const refund = tool({
+        name: 'refund',
+        description: 'Refund an order',
+        parameters: { type: 'object', properties: {}, additionalProperties: false, required: [] },
+        needsApproval: true,
+        execute: () => 'refunded',
+      });
+      const agent = new Agent({ name: 'billing', instructions: 'Help', tools: [refund] });
+      const model = new ScriptedModel([
+        response('resp-a1', [functionCall('refund', '{}', { callId: 'call-a1' })]),
+      ]);
+      let interruptions: unknown[];
+      if (streamed) {
+        const stream = await trackedRunStreamed(runner(model), agent, 'refund', {}, tracking);
+        for await (const _event of stream);
+        await stream.completed;
+        await new Promise((resolve) => setImmediate(resolve));
+        interruptions = stream.interruptions;
+      } else {
+        interruptions = (await trackedRun(runner(model), agent, 'refund', {}, tracking))
+          .interruptions;
+      }
+      expect(interruptions).toHaveLength(1);
+      expect(analytics.response()).toMatchObject({
+        response_status: 'paused',
+        pause_reason: 'approval',
+        llm_call_count: 1,
+      });
+      expect(analytics.response()).not.toHaveProperty('error_type');
+    },
+  );
+
+  it("hints a paused outcome into the caller's interaction", async () => {
+    const analytics = setup();
+    const refund = tool({
+      name: 'refund',
+      description: 'Refund an order',
+      parameters: { type: 'object', properties: {}, additionalProperties: false, required: [] },
+      needsApproval: true,
+      execute: () => 'refunded',
+    });
+    const agent = new Agent({ name: 'billing', instructions: 'Help', tools: [refund] });
+    const model = new ScriptedModel([
+      response('resp-a2', [functionCall('refund', '{}', { callId: 'call-a2' })]),
+    ]);
+    await aiInteraction(tracking, () => trackedRun(runner(model), agent, 'refund'));
+    expect(analytics.response()).toMatchObject({
+      response_status: 'paused',
+      pause_reason: 'approval',
+    });
+  });
+
+  it('reports the service tier and per-call billed server tools of each model response', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const raw = {
+      id: 'resp-tier',
+      model: 'gpt-test-2026-01-01',
+      status: 'completed',
+      service_tier: 'flex',
+      output: [
+        { type: 'web_search_call', id: 'ws_1', status: 'completed' },
+        { type: 'code_interpreter_call', id: 'ci_1', status: 'completed' },
+        { type: 'function_call', id: 'fc_1', call_id: 'c1', name: 'f', arguments: '{}' },
+      ],
+    };
+    const agent = new Agent({ name: 'searcher', instructions: 'Help' });
+    await trackedRun(
+      runner(
+        new ScriptedModel([
+          { ...response('resp-tier', [assistantMessage('done')]), providerData: raw },
+        ]),
+      ),
+      agent,
+      'hello',
+      {},
+      tracking,
+    );
+    expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+      service_tier: 'flex',
+      server_tool_call_count: 2,
+    });
+  });
+
+  it('adds the interaction ID to MCP tools/call _meta of a tracked run, keeping caller keys', async () => {
+    setup();
+    const metas: Array<Record<string, unknown> | null | undefined> = [];
+    const server: MCPServer = {
+      name: 'orders',
+      cacheToolsList: false,
+      toolMetaResolver: rudderStackMcpToolMeta(() => ({ tenant: 't1' })),
+      connect: async () => {},
+      close: async () => {},
+      invalidateToolsCache: async () => {},
+      listTools: async () => [
+        {
+          name: 'lookup_order',
+          description: 'Look up an order',
+          inputSchema: {
+            type: 'object',
+            properties: {},
+            required: [],
+            additionalProperties: false,
+          },
+        },
+      ],
+      callTool: async (_name, _args, meta) => {
+        metas.push(meta);
+        return [{ type: 'text', text: 'shipped' }];
+      },
+    };
+    const agent = new Agent({ name: 'orders', instructions: 'Help', mcpServers: [server] });
+    const model = new ScriptedModel([
+      response('resp-mcp1', [functionCall('lookup_order', '{}', { callId: 'call-mcp1' })]),
+      response('resp-mcp2', [assistantMessage('done')]),
+    ]);
+    let interactionId: string | undefined;
+    await aiInteraction(tracking, async (interaction) => {
+      interactionId = interaction.id;
+      await trackedRun(runner(model), agent, 'where is my order?');
+    });
+    expect(metas).toEqual([{ [INTERACTION_ID_META]: interactionId, tenant: 't1' }]);
+    // Outside a tracked run it passes the caller's _meta through unchanged.
+    expect(
+      await rudderStackMcpToolMeta(() => ({ tenant: 't1' }))(
+        {} as Parameters<ReturnType<typeof rudderStackMcpToolMeta>>[0],
+      ),
+    ).toEqual({ tenant: 't1' });
   });
 });

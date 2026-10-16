@@ -3,7 +3,7 @@
  *
  * @packageDocumentation
  */
-import { errorTypeForError } from '../core/errors.js';
+import { errorTypeForError, statusForErrorType } from '../core/errors.js';
 import { nonEmpty, type Interaction } from '../core/interaction.js';
 import { reportedCost } from '../core/pricing.js';
 import { parseToolValue } from '../core/tool-rules.js';
@@ -64,6 +64,7 @@ interface ChatChoice {
 interface ChatResponse {
   id?: string;
   model?: string;
+  service_tier?: string | null;
   usage?: ChatUsage | null;
   choices?: ChatChoice[];
 }
@@ -90,6 +91,7 @@ interface ResponsesResponse {
   id?: string;
   output_text?: string;
   model?: string;
+  service_tier?: string | null;
   status?: string;
   usage?: ResponsesUsage | null;
   output?: ResponsesItem[];
@@ -119,6 +121,21 @@ const itemMcpServer = (item: ResponsesItem): string | undefined =>
   item.type === 'mcp_call'
     ? (nonEmpty(item.server_label) ?? nonEmpty(item.server_name) ?? nonEmpty(item.server))
     : undefined;
+// Hosted tools OpenAI bills per call; function, custom, MCP and computer calls are not.
+const SERVER_TOOLS: Record<string, string> = {
+  web_search_call: 'web_search',
+  file_search_call: 'file_search',
+  code_interpreter_call: 'code_interpreter',
+  image_generation_call: 'image_generation',
+};
+function serverToolCalls(output: ResponsesItem[]): Record<string, number> | undefined {
+  const counts: Record<string, number> = {};
+  for (const item of output) {
+    const kind = item.type && SERVER_TOOLS[item.type];
+    if (kind) counts[kind] = (counts[kind] ?? 0) + 1;
+  }
+  return Object.keys(counts).length ? counts : undefined;
+}
 const chatToolName = (tc: ChatToolCall): string | undefined => tc.function?.name ?? tc.custom?.name;
 const chatToolArgs = (tc: ChatToolCall): unknown =>
   parseToolValue(tc.function?.arguments ?? tc.custom?.input);
@@ -202,6 +219,7 @@ function chatInterceptor(
       // Azure OpenAI sends chunks with an empty model and id (prompt_filter_results).
       this.model = this.servedModel ?? nonEmpty(chunk.model) ?? this.model;
       this.responseId = nonEmpty(chunk.id) ?? this.responseId;
+      this.serviceTier = chunk.service_tier ?? this.serviceTier;
       if (chunk.usage) {
         this.inputTokens = chunk.usage.prompt_tokens ?? 0;
         this.outputTokens = chunk.usage.completion_tokens ?? 0;
@@ -254,6 +272,7 @@ function chatInterceptor(
         reasoningTokens: usage?.completion_tokens_details?.reasoning_tokens,
         cachedInputTokens: usage?.prompt_tokens_details?.cached_tokens ?? 0,
         costUsd: reportedCost(usage?.cost) ?? gateway.costUsd,
+        serviceTier: response.service_tier,
         responseId: response.id,
         finishReason,
         usageKnown: usage != null,
@@ -271,7 +290,8 @@ function chatInterceptor(
       // a repeated response (same ID) must not add its tool calls again
       if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
       const thrown = parseThrows(response, options);
-      if (recorded && thrown) interaction.hintOutcome('error', thrown);
+      // length is a cap (incomplete), content_filter a failure (error).
+      if (recorded && thrown) interaction.hintOutcome(statusForErrorType(thrown), thrown);
     },
     // Ask for usage in the final chunk, without mutating the caller's params.
     prepareStream(params) {
@@ -364,6 +384,8 @@ function recordResponse(
     reasoningTokens: usage?.output_tokens_details?.reasoning_tokens,
     cachedInputTokens: usage?.input_tokens_details?.cached_tokens ?? 0,
     costUsd: errorType === 'cancelled' ? undefined : (reportedCost(usage?.cost) ?? gateway.costUsd),
+    serviceTier: response.service_tier,
+    serverToolCalls: serverToolCalls(output),
     responseId: response.id,
     finishReason,
     // A failed response arrives as a normal object, not an exception: keep its usage, record the error.
@@ -407,6 +429,7 @@ function responsesInterceptor(provider: string, analytics: AnalyticsClient | und
       if (event.response) {
         this.model = this.gateway.model ?? event.response.model ?? this.model;
         this.responseId = event.response.id ?? this.responseId;
+        this.serviceTier = event.response.service_tier ?? this.serviceTier;
       }
       if (
         event.type === 'response.completed' ||
