@@ -53,7 +53,7 @@ import {
   templateMatcher,
   type Json,
 } from './util.js';
-import { MAX_CALLS_PER_SCOPE, memory, serverMemory, type Scope } from './memory.js';
+import { MAX_CALLS_PER_SCOPE, MAX_ENTRIES, memory, serverMemory, type Scope } from './memory.js';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- JSON-RPC payloads are untyped wire data */
 
