@@ -19,6 +19,7 @@ import {
 import { normalizeServiceTier } from '../src/core/provider-normalization.ts';
 import { aiContextMiddleware, withAiContext } from '../src/middleware/index.ts';
 import { activeTraceparent, mcpMeta } from '../src/internal/mcp-meta.ts';
+import { fitProperties, MAX_PROPERTIES_BYTES } from '../src/core/emit.ts';
 import { captureWarnings, setup } from './helpers.ts';
 
 describe('spec version', () => {
@@ -696,5 +697,48 @@ describe('outbound MCP _meta', () => {
     });
     expect(activeTraceparent()).toBeUndefined();
     expect(mcpMeta(undefined)).toBeUndefined();
+  });
+});
+
+describe('event size budget', () => {
+  const size = (p: Record<string, unknown>) => Buffer.byteLength(JSON.stringify(p));
+
+  it('leaves an event within the budget unchanged', () => {
+    const p = { response_text: 'short', total_tokens: 3 };
+    expect(fitProperties('ai_response_received', p)).toBe(p);
+  });
+
+  it('drops captured text first, then breakdown entries from the end, and keeps the metrics', () => {
+    setup();
+    const entry = (i: number) => ({ tool_name: String(i).padEnd(200, 'x'), call_count: 1 });
+    const p = {
+      response_status: 'success',
+      total_tokens: 42,
+      response_text: 'a'.repeat(20_000),
+      tool_breakdown: Array.from({ length: 200 }, (_, i) => entry(i)),
+      usage_breakdown: [{ provider: 'openai', model: 'gpt-4.1-mini', call_count: 1 }],
+    };
+    const fitted = fitProperties('ai_response_received', p);
+    expect(size(fitted)).toBeLessThanOrEqual(MAX_PROPERTIES_BYTES);
+    expect(fitted).not.toHaveProperty('response_text');
+    expect(fitted).toMatchObject({ response_status: 'success', total_tokens: 42 });
+    const tools = fitted.tool_breakdown as unknown[];
+    expect(tools.length).toBeGreaterThan(0);
+    expect(tools.length).toBeLessThan(200);
+    expect(tools[0]).toEqual(entry(0));
+    expect(fitted.usage_breakdown).toEqual(p.usage_breakdown);
+    expect(p.tool_breakdown).toHaveLength(200); // the caller's object is not changed
+  });
+
+  it('drops feedback_text from action_details', () => {
+    setup();
+    const p = {
+      action_type: 'feedback_given',
+      action_details: { feedback_type: 'text', feedback_text: 'b'.repeat(31_000) },
+    };
+    expect(fitProperties('ai_user_action', p)).toEqual({
+      action_type: 'feedback_given',
+      action_details: { feedback_type: 'text' },
+    });
   });
 });

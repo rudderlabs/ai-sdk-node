@@ -31,6 +31,59 @@ export interface EmitOptions {
   timestamp?: Date | undefined;
 }
 
+/**
+ * Byte budget for an event's serialized `properties`. RudderStack rejects an event over 32 KiB, so
+ * the rest of the message (identity, context, timestamps) keeps about 2.7 KB. Identical in Python.
+ */
+export const MAX_PROPERTIES_BYTES = 30_000;
+
+const propertiesBytes = (p: Record<string, unknown>): number => {
+  try {
+    return Buffer.byteLength(JSON.stringify(p), 'utf8');
+  } catch {
+    return 0; // not serializable here (a cycle, a BigInt): left to the client, as before
+  }
+};
+
+/**
+ * `properties` within {@link MAX_PROPERTIES_BYTES}, so an oversized event keeps its metrics rather
+ * than being dropped whole: captured text goes first (`response_text`, `prompt_text`,
+ * `action_details.feedback_text`), then `tool_breakdown` and `usage_breakdown` entries from the end.
+ */
+export function fitProperties(
+  event: string,
+  properties: Record<string, unknown>,
+): Record<string, unknown> {
+  if (propertiesBytes(properties) <= MAX_PROPERTIES_BYTES) return properties;
+  const p = { ...properties };
+  const fits = (): boolean => propertiesBytes(p) <= MAX_PROPERTIES_BYTES;
+  const trimmed = (): Record<string, unknown> => {
+    warnOnce('event-too-large', `${event} was over ${MAX_PROPERTIES_BYTES} bytes; trimmed it`);
+    return p;
+  };
+  for (const key of ['response_text', 'prompt_text']) {
+    if (!(key in p)) continue;
+    Reflect.deleteProperty(p, key);
+    if (fits()) return trimmed();
+  }
+  const details = p.action_details;
+  if (details && typeof details === 'object' && 'feedback_text' in details) {
+    const { feedback_text: _dropped, ...rest } = details as Record<string, unknown>;
+    p.action_details = rest;
+    if (fits()) return trimmed();
+  }
+  for (const key of ['tool_breakdown', 'usage_breakdown']) {
+    const entries = p[key];
+    if (!Array.isArray(entries)) continue;
+    const kept: unknown[] = [...(entries as unknown[])];
+    p[key] = kept;
+    while (kept.length > 0 && !fits()) kept.pop();
+    if (kept.length === 0) Reflect.deleteProperty(p, key);
+    if (fits()) return trimmed();
+  }
+  return trimmed();
+}
+
 /** Marks a promise rejection handled without exposing its potentially secret-bearing reason. */
 export function ignoreRejection(result: unknown, message: string): void {
   if (!result || typeof (result as PromiseLike<unknown>).then !== 'function') return;
@@ -105,7 +158,7 @@ export function emit(
   rememberClient(analytics);
   const message: TrackMessage = {
     event,
-    properties,
+    properties: fitProperties(event, properties),
     context: messageContext(context, integration),
   };
   message.timestamp = timestamp ?? new Date();

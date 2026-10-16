@@ -4,6 +4,8 @@ Every event the SDK sends, with sample payloads. The JSON Schema is [`spec/ai-ev
 
 All events carry `conversation_id`, `interaction_id` and, when set, `feature`, `surface`, `account_id`, `on_behalf_of`, `trigger_source`, `trigger_event_id`, `task_name` and `parent_interaction_id` (`ai_user_action`: `account_id`, `on_behalf_of` and `surface`; see [Background agents](../README.md#background-agents)); the spec version travels in `context.wrapperLibrary.specVersion` (see below). Generated `interaction_id` values, and `conversation_id` values minted when you pass none, are UUID v4; IDs you pass are sent unchanged. See the [schema](../spec/ai-events-v0.3.schema.json) for every field.
 
+Every event's `properties` stay within 30,000 serialized bytes, since RudderStack rejects an event over 32 KiB. An event over that budget loses its captured text first (`response_text`, `prompt_text`, `action_details.feedback_text`), then `tool_breakdown` and `usage_breakdown` entries from the end, so its metrics still arrive.
+
 `surface` is where the user met the AI: `web`, `mobile`, `slack`, `teams`, `email`, `chatgpt_app`, `claude_app`, `ide`, `api` or `other`. The SDK cannot tell, so set it with `aiContext({ surface })`, `aiInteraction({ surface })`, `trackAction({ surface })` or `trackScore({ surface })`; a value outside the list is dropped with a warning. The SDK never sends `source`: its events are the server copies (absent means `server`), and only the browser sends `source: "client"`.
 
 ## ai_user_prompt_created
