@@ -24,7 +24,7 @@ configure({ analytics, captureContent: true });
 const apiKey = requireEnv('MISTRAL_API_KEY');
 const baseUrl = process.env.MISTRAL_BASE_URL ?? 'https://api.mistral.ai';
 const model = process.env.MISTRAL_MODEL ?? 'mistral-small-latest';
-const provider = 'mistral_ai'; // OpenTelemetry gen_ai.provider.name
+const provider = 'mistral'; // the name the SDKs use (spec/fixtures/providers-v0.1.json)
 
 // No prices ship with the library: register your own (USD per million tokens).
 registerPrice(model, { provider, inputPerMtok: 0.1, outputPerMtok: 0.3 });

@@ -57,7 +57,7 @@ it('reports the fetched call with its tokens and the registered price', async ()
   expect(response).toMatchObject({
     response_status: 'success',
     llm_call_count: 1,
-    primary_provider: 'mistral_ai',
+    primary_provider: 'mistral',
     primary_model: 'mistral-small-latest',
     total_input_tokens: 1200,
     total_output_tokens: 300,
