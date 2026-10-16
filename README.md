@@ -328,7 +328,7 @@ await server.connect(transport);
 - **State is in memory, per server name, per process**: the `mcp_client_seen` window and the call counters survive servers rebuilt per request; give each distinct server a unique name. Replicas and restarts each emit their own `mcp_client_seen` and restart their counters.
 - **Opt-in**: `capabilityRequests` adds a `request_capability` tool for unmet demand (`mcp_capability_requested`); `mcpEvents: true` enables the experimental MCP Events helpers.
 
-Options, every event and both protocol revisions: [docs/mcp.md](docs/mcp.md). Runnable server over stdio and Streamable HTTP: [`examples/mcp-server`](examples/mcp-server).
+Options, every event and both protocol revisions: [docs/mcp.md](docs/mcp.md). Runnable servers over stdio and Streamable HTTP: [`examples/mcp-server`](examples/mcp-server) (`McpServer`), [`examples/mcp-server-lowlevel`](examples/mcp-server-lowlevel) (low-level `Server`) and [`examples/mcp-server-v2`](examples/mcp-server-v2) (SDK 2.x, both protocol revisions); an agent joined to its server: [`examples/openai-agents-mcp`](examples/openai-agents-mcp).
 
 ## Product signals
 

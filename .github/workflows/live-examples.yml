@@ -5,6 +5,9 @@ name: Live examples
 # (access token) APIs behind the recording proxy; their events go to a local
 # data plane and are checked against the recorded calls, and the scrubbed recordings are
 # uploaded under the committed cassette names. An example without its key is skipped.
+# The same job runs the MCP examples (mcp-server, mcp-server-lowlevel, mcp-server-v2 and
+# openai-agents-mcp) against the real data plane in RUDDERSTACK_WRITE_KEY / RUDDERSTACK_DATA_PLANE_URL;
+# without them (or OPENAI_API_KEY for the agent) each is skipped with the missing names in the summary.
 # example (manual only): the other command-line examples against the real OpenAI, Anthropic,
 # Gemini, Bedrock and RudderStack APIs. chat-app and tracing-express-chat are long-running servers and are
 # not included. Each example is skipped when its secrets are not configured.
@@ -64,6 +67,9 @@ jobs:
           ANTHROPIC_VERTEX_ACCESS_TOKEN: ${{ secrets.ANTHROPIC_VERTEX_ACCESS_TOKEN }}
           ANTHROPIC_VERTEX_PROJECT_ID: ${{ secrets.ANTHROPIC_VERTEX_PROJECT_ID }}
           CLOUD_ML_REGION: ${{ secrets.CLOUD_ML_REGION }}
+          # MCP examples only; the cassette examples send to a local data plane.
+          RUDDERSTACK_WRITE_KEY: ${{ secrets.RUDDERSTACK_WRITE_KEY }}
+          RUDDERSTACK_DATA_PLANE_URL: ${{ vars.RUDDERSTACK_DATA_PLANE_URL || secrets.RUDDERSTACK_DATA_PLANE_URL }}
         run: npm run test:examples:live
 
       - name: Upload scrubbed recordings

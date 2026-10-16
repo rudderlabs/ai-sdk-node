@@ -1,5 +1,6 @@
 // Runs examples against a real model server through the recording proxy and checks every
 // emitted event against the recorded provider traffic (spec/fixtures/CASSETTE-FORMAT.md).
+// The live tier also runs the MCP examples against the real data plane (DATA_PLANE_EXAMPLES).
 //   node scripts/run-tier.mjs ollama|litellm|live [example ...]
 import { mkdtempSync } from 'node:fs';
 import { appendFile, mkdir, writeFile } from 'node:fs/promises';
@@ -103,6 +104,16 @@ const EXAMPLES = {
   },
 };
 
+// Live tier only: these send to the RudderStack source in RUDDERSTACK_WRITE_KEY /
+// RUDDERSTACK_DATA_PLANE_URL, not to a local data plane, and must exit 0. Their events are
+// checked field by field against the mock data plane in `npm run test:examples`.
+const DATA_PLANE_EXAMPLES = {
+  'mcp-server': { entry: 'src/demo.ts' },
+  'mcp-server-lowlevel': { entry: 'src/demo.ts' },
+  'mcp-server-v2': { entry: 'src/demo.ts' },
+  'openai-agents-mcp': { entry: 'src/index.ts', keys: ['OPENAI_API_KEY'] },
+};
+
 const LOCAL_MODEL = 'qwen3:1.7b';
 // The settings a live run needs; the first is the provider's key.
 const KEYS = {
@@ -174,6 +185,31 @@ const TIERS = {
 const tierName = process.argv[2];
 const tier = TIERS[tierName];
 if (!tier) throw new Error(`usage: run-tier.mjs ${Object.keys(TIERS).join('|')}`);
+
+/** Logs a visible skip, naming the variables that are not set, also in the job summary. */
+async function skip(example, missing) {
+  console.log(`${example}: skipped, not set (${missing.join(', ')})`);
+  if (process.env.GITHUB_STEP_SUMMARY)
+    await appendFile(
+      process.env.GITHUB_STEP_SUMMARY,
+      `- ${example} skipped: not set (${missing.join(', ')})\n`,
+    );
+}
+
+async function runAgainstDataPlane(example) {
+  const { entry, keys = [] } = DATA_PLANE_EXAMPLES[example];
+  const missing = ['RUDDERSTACK_WRITE_KEY', 'RUDDERSTACK_DATA_PLANE_URL', ...keys].filter(
+    (name) => !process.env[name],
+  );
+  if (missing.length) return skip(example, missing);
+  const run = runExample(entry, {
+    cwd: fileURLToPath(new URL(`../examples/${example}/`, import.meta.url)),
+  });
+  const code = await run.exited;
+  console.log(run.output());
+  if (code !== 0) throw new Error(`${example} exited ${code}`);
+  console.log(`${example}: sent to the data plane`);
+}
 
 async function runOne(example) {
   const spec = EXAMPLES[example];
@@ -261,9 +297,16 @@ async function runOne(example) {
 const failures = [];
 // Optional example names after the tier run only those (e.g. to record one example).
 const only = process.argv.slice(3);
-for (const example of tier.examples.filter((e) => !only.length || only.includes(e))) {
+const queue = [
+  ...tier.examples.map((e) => [e, runOne]),
+  ...(tierName === 'live' ? Object.keys(DATA_PLANE_EXAMPLES) : []).map((e) => [
+    e,
+    runAgainstDataPlane,
+  ]),
+];
+for (const [example, run] of queue.filter(([e]) => !only.length || only.includes(e))) {
   try {
-    await runOne(example);
+    await run(example);
   } catch (err) {
     console.error(`${example} failed:`, err);
     failures.push(example);
