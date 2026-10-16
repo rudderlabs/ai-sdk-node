@@ -85,7 +85,7 @@ One per answer, with totals across every call.
 }
 ```
 
-`trace_id` is sent only when you pass one (`aiInteraction({ traceId })`, `interaction.setTraceId()`), or with the tracing processor's opt-in `linkTraceId`; the SDK never sets it on its own.
+`trace_id` is optional. Pass your tracing tool's ID (`aiInteraction({ traceId })`, `interaction.setTraceId()`); without one, the [tracing span processor](tracing.md#the-join) sets it to the trace id of the first span started inside the interaction. A value you pass always wins.
 
 `reasoning_tokens` (on call events and `usage_breakdown` entries) and `total_reasoning_tokens` are the reasoning or thinking tokens the provider reported: OpenAI `reasoning_tokens` (Chat Completions and Responses, and OpenAI-compatible gateways that send it), Gemini `thoughtsTokenCount`, Anthropic `output_tokens_details.thinking_tokens` (extended thinking), and the Vercel AI SDK's and LangChain's reasoning counts. They are part of the output tokens, so totals and cost already include them. A reported `0` is sent; a provider that reports no separate count (Anthropic without it, Bedrock, the Claude Agent SDK) has no field. `total_reasoning_tokens` sums the calls that reported one.
 

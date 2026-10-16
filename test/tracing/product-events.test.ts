@@ -51,7 +51,7 @@ function vercelProvider(productEvents = true) {
   const traceIds = new Set<string>();
   const provider = new BasicTracerProvider({
     spanProcessors: [
-      createVercelAISDKSpanProcessor({ processor: 'simple', productEvents, linkTraceId: true }),
+      createVercelAISDKSpanProcessor({ processor: 'simple', productEvents }),
       {
         onStart() {},
         onEnd(span: ReadableSpan) {

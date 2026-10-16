@@ -8,7 +8,7 @@
 | Source     | Provider wrappers and framework integrations              | Your existing OpenTelemetry instrumentation                        |
 | Use it for | Product analytics: usage, cost, intent, outcome, feedback | Debugging, per-call latency, forwarding to LLM observability tools |
 
-Use both and they join on `interaction_id`, and on `trace_id` with `linkTraceId` ([the join](#the-join)).
+Use both and they join on `interaction_id` and `trace_id` ([the join](#the-join)).
 
 Install the OpenTelemetry peers (OpenTelemetry JS 2.x: `@opentelemetry/api` `^1.9.0`, `@opentelemetry/sdk-trace-base` and `-node` `^2.0.0`):
 
@@ -50,7 +50,7 @@ provider.register();
 
 AI SDK v7 moved OpenTelemetry into `@ai-sdk/otel`: once an integration (`OpenTelemetry` or `LegacyOpenTelemetry`) is registered with `registerTelemetry`, every `generateText` / `streamText` / `embed` / tool call is traced through the global tracer provider.
 
-Add RudderStack's **span processor**, not only its exporter. Its `onStart` tags each span with the active `aiContext` / `aiInteraction` (`user.id`, `rudderstack.anonymous_id`, `gen_ai.conversation.id`, `rudderstack.interaction_id`), and with `linkTraceId: true` sets the interaction's `trace_id`: that is [the join](#the-join).
+Add RudderStack's **span processor**, not only its exporter. Its `onStart` tags each span with the active `aiContext` / `aiInteraction` (`user.id`, `rudderstack.anonymous_id`, `gen_ai.conversation.id`, `rudderstack.interaction_id`) and sets the interaction's `trace_id`: that is [the join](#the-join).
 
 **Already running OpenTelemetry** (an observability vendor's processor or exporter, `@vercel/otel`, `NodeSDK`): add `createVercelAISDKSpanProcessor()` next to your existing processors and keep your AI SDK integration. Next.js `instrumentation.ts` with `@vercel/otel` ([`examples/tracing-nextjs`](../examples/tracing-nextjs)):
 
@@ -122,22 +122,21 @@ Both integrations work. The preset fills the `gen_ai` summary from GenAI semconv
 
 Accepted by `RudderStackSpanExporter`, `createSpanProcessor` (`SpanProcessorOptions`) and `registerTracing` (`RegisterTracingOptions`), and their Vercel equivalents:
 
-| Option                                    | Default                                    | Description                                                                                                                                                                 |
-| ----------------------------------------- | ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `analytics`                               | `configure()`'s client                     | RudderStack client. Registration throws when neither is set. Without `flush()`, nothing is flushed.                                                                         |
-| `captureContent`                          | `configure()`'s `captureContent` (`false`) | Keep prompts, completions, tool arguments/results and content span events. An explicit value wins.                                                                          |
-| `exportAllSpans`                          | `false`                                    | Export every span, not only AI spans.                                                                                                                                       |
-| `filter`                                  | `isAiSpan`                                 | Custom `(span) => boolean`; replaces the default filter and `exportAllSpans`.                                                                                               |
-| `resolveIdentity`                         | see [Identity](#identity)                  | `(span) => ({ userId?, anonymousId? })`.                                                                                                                                    |
-| `maxEventBytes`                           | `32000`                                    | Serialized event budget; longer attribute values get truncated.                                                                                                             |
-| `eventName`                               | `ai_otel_span`                             | Track event name.                                                                                                                                                           |
-| `extraProperties`                         | -                                          | Object or `(span) => object` merged into `properties` (cannot override SDK keys).                                                                                           |
-| `processor`                               | `batch`                                    | Processor/setup only. `simple` exports each span as it ends (serverless).                                                                                                   |
-| `batchConfig`                             | OTel defaults                              | Processor/setup only. `BatchSpanProcessor` tuning.                                                                                                                          |
-| `propagateIdentity`                       | `true`                                     | Processor/setup only. Copy `user.id`/`session.id` from parent to child spans at start.                                                                                      |
-| `linkTraceId`                             | `false`                                    | Processor/setup only. Set the interaction's `trace_id` from the first span started in it, when the app passed none. Off by default: `trace_id` is the app's own tracing ID. |
-| `productEvents`                           | `false`                                    | Processor/setup only. Product events from spans, see [below](#product-events-from-spans).                                                                                   |
-| `resource`, `spanProcessors`, `setGlobal` | -, `[]`, `true`                            | Setup only. Provider resource, extra processors, global registration.                                                                                                       |
+| Option                                    | Default                                    | Description                                                                                         |
+| ----------------------------------------- | ------------------------------------------ | --------------------------------------------------------------------------------------------------- |
+| `analytics`                               | `configure()`'s client                     | RudderStack client. Registration throws when neither is set. Without `flush()`, nothing is flushed. |
+| `captureContent`                          | `configure()`'s `captureContent` (`false`) | Keep prompts, completions, tool arguments/results and content span events. An explicit value wins.  |
+| `exportAllSpans`                          | `false`                                    | Export every span, not only AI spans.                                                               |
+| `filter`                                  | `isAiSpan`                                 | Custom `(span) => boolean`; replaces the default filter and `exportAllSpans`.                       |
+| `resolveIdentity`                         | see [Identity](#identity)                  | `(span) => ({ userId?, anonymousId? })`.                                                            |
+| `maxEventBytes`                           | `32000`                                    | Serialized event budget; longer attribute values get truncated.                                     |
+| `eventName`                               | `ai_otel_span`                             | Track event name.                                                                                   |
+| `extraProperties`                         | -                                          | Object or `(span) => object` merged into `properties` (cannot override SDK keys).                   |
+| `processor`                               | `batch`                                    | Processor/setup only. `simple` exports each span as it ends (serverless).                           |
+| `batchConfig`                             | OTel defaults                              | Processor/setup only. `BatchSpanProcessor` tuning.                                                  |
+| `propagateIdentity`                       | `true`                                     | Processor/setup only. Copy `user.id`/`session.id` from parent to child spans at start.              |
+| `productEvents`                           | `false`                                    | Processor/setup only. Product events from spans, see [below](#product-events-from-spans).           |
+| `resource`, `spanProcessors`, `setGlobal` | -, `[]`, `true`                            | Setup only. Provider resource, extra processors, global registration.                               |
 
 **AI spans** (default filter): spans with any `gen_ai.*` attribute (GenAI semantic conventions), an OpenInference `openinference.span.kind` attribute, or an AI SDK `ai.operationId` attribute.
 
@@ -166,7 +165,7 @@ When a span starts inside `aiContext()` or an interaction, the span processor ad
 - `gen_ai.conversation.id` from its `conversationId`, on AI spans only (so HTTP or database spans do not start passing the AI-span filter);
 - `rudderstack.interaction_id` from the active interaction.
 
-Each span event carries `properties.interaction_id` and `properties.conversation_id`: join on them in the warehouse. With `linkTraceId: true` on the processor (`registerTracing`, `createSpanProcessor` and the Vercel AI SDK variants), the interaction's `trace_id` is also set to the first such span's trace id unless you set one (`traceId` or `setTraceId()`), so `ai_response_received.trace_id` matches the spans' `trace_id`. [`examples/chat-app`](../examples/chat-app) shows it with `RUDDERSTACK_TRACING=1`, and [`examples/tracing-nextjs`](../examples/tracing-nextjs) in a Next.js route handler.
+The interaction's `trace_id` is set to the first such span's trace id unless you set one (`traceId` or `setTraceId()`), so `ai_response_received.trace_id` matches the spans' `trace_id`, and each span event carries `properties.interaction_id` and `properties.conversation_id`. Join on either in the warehouse. [`examples/chat-app`](../examples/chat-app) shows it with `RUDDERSTACK_TRACING=1`, and [`examples/tracing-nextjs`](../examples/tracing-nextjs) in a Next.js route handler.
 
 ## Product events from spans
 

@@ -470,7 +470,6 @@ Events follow spec v0.3 (`context.wrapperLibrary.specVersion` `0.3.0`); every ne
 
 - An answer whose last call was cut off at the output-token limit (`finish_reason` `length`) is `response_status: incomplete` with `error_type: length`; a filtered one (`content_filter`) is `error`. A run stopped at its turn or budget cap is `incomplete` (`max_turns`, `max_budget_usd`), no longer `error`.
 - `paused` answers carry `pause_reason`.
-- `trace_id` is sent only when you pass one: the tracing span processor no longer sets it from the first span unless you pass `linkTraceId: true`.
 - Declared tool event names starting with `mcp_` are rejected, like `ai_`.
 - `google` (Gemini API) and `google.vertex` (Vertex AI) prices are now separate. If your Vertex AI calls relied on a price registered for `google`, also register it with `provider: 'google.vertex'`. A `google` price still prices LangChain's `gcp.gemini`, and a `google.vertex` price `gcp.vertex_ai` ([Cloud model IDs and pricing](#cloud-model-ids-and-pricing)).
 

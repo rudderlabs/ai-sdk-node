@@ -45,11 +45,6 @@ export interface SpanProcessorOptions extends RudderStackTracingOptions {
    * by a wrapper and by a span counts once. Default `false`.
    */
   productEvents?: boolean;
-  /**
-   * Set the interaction's `trace_id` from the first span started inside it, when the app passed
-   * none. Off by default: `trace_id` is the app's own tracing ID, never set automatically.
-   */
-  linkTraceId?: boolean;
 }
 
 /** Identity attributes copied from parent to child spans by the span processor. */
@@ -76,7 +71,6 @@ export function createSpanProcessor(
     batchConfig,
     propagateIdentity = true,
     productEvents = false,
-    linkTraceId = false,
     ...exporterOptions
   } = options;
   const exporter = new RudderStackSpanExporter(exporterOptions, preset);
@@ -96,7 +90,6 @@ export function createSpanProcessor(
     identityKeys,
     preset,
     productEvents ? analytics : false,
-    linkTraceId,
   );
 }
 
@@ -116,9 +109,9 @@ function contextIdentity(ctx: AiContextValues): CookieIdentity {
 
 /**
  * Attributes the active interaction (or, outside one, the `aiContext` and its cookies) gives a
- * span, and (with `linkTraceId`) links the interaction to the span's trace.
+ * span, and links the interaction to the span's trace for the join.
  */
-function aiContextAttributes(span: Span, linkTraceId: boolean): Identity {
+function aiContextAttributes(span: Span): Identity {
   const ctx = currentContext();
   const interaction = currentInteraction();
   const out: Identity = {};
@@ -130,7 +123,7 @@ function aiContextAttributes(span: Span, linkTraceId: boolean): Identity {
     put(ANONYMOUS_ID_ATTRIBUTE, interaction.anonymousId);
     put('gen_ai.conversation.id', interaction.conversationId);
     put(INTERACTION_ID_ATTRIBUTE, interaction.id);
-    if (linkTraceId) interaction.traceId ??= span.spanContext().traceId;
+    interaction.traceId ??= span.spanContext().traceId;
   } else if (ctx) {
     const identity = contextIdentity(ctx);
     put('user.id', identity.userId);
@@ -153,7 +146,6 @@ class RudderStackSpanProcessor implements SpanProcessor {
     private readonly preset: IntegrationPreset,
     /** `productEvents` off: `false`; on: the setup's client (if any) for span-built events. */
     private readonly analytics: AnalyticsClient | undefined | false,
-    private readonly linkTraceId: boolean,
   ) {}
 
   // Spans of the SDK's own calls (the classifier): neither exported nor recorded.
@@ -176,7 +168,7 @@ class RudderStackSpanProcessor implements SpanProcessor {
    * the parent span. A system run (`aiTask`) inherits nothing personal from its parent.
    */
   #tag(span: Span, parentContext: Context): void {
-    const values = aiContextAttributes(span, this.linkTraceId);
+    const values = aiContextAttributes(span);
     const system = currentInteraction()?.trigger === 'system';
     if (!system && this.identityKeys.length > 0) {
       // SDK spans expose their attributes; foreign Span implementations simply yield nothing.
