@@ -31,7 +31,7 @@ export interface RudderStackMiddlewareOptions {
 }
 
 /**
- * Spec v0.2 token fields derived from AI SDK usage.
+ * Spec v0.3 token fields derived from AI SDK usage.
  * @deprecated Internal, removed in 1.0.
  */
 export interface NormalisedUsage {
@@ -71,7 +71,7 @@ function gatewayOf(providerMetadata: unknown): {
 }
 
 /**
- * Spec v0.2 token fields from AI SDK usage, in any of its shapes:
+ * Spec v0.3 token fields from AI SDK usage, in any of its shapes:
  * - v6/v7 provider usage (`inputTokens.total`, `cacheRead`, `cacheWrite`; `outputTokens.total`
  *   includes reasoning);
  * - v6/v7 `generateText` usage (`inputTokenDetails`, `outputTokenDetails`);
@@ -142,7 +142,7 @@ function usageOf(usage: unknown, providerMetadata?: unknown): Usage | undefined 
 }
 
 /**
- * Normalises AI SDK v5, v6 or v7 usage to spec v0.2 token fields; `undefined` when usage is unknown.
+ * Normalises AI SDK v5, v6 or v7 usage to spec v0.3 token fields; `undefined` when usage is unknown.
  * @deprecated Internal, removed in 1.0.
  */
 export function normaliseUsage(usage: unknown): Usage | undefined {

@@ -391,10 +391,10 @@ configure({
 The RudderStack client batches in the background. Before a script, queue worker or serverless handler exits:
 
 ```ts
-const allClassified = await flush(); // false if a classification was still running at its timeout
+const done = await flush(); // false if a classification or a client flush did not finish in time
 ```
 
-`flush()` waits for pending classifications (bounded by the classifier timeout), then flushes every RudderStack client the SDK has used: `configure()`'s and those given to interactions, contexts, wrappers and handlers. A top-level `aiTask` does it for you.
+`flush()` waits for pending classifications (bounded by the classifier timeout), then flushes every RudderStack client the SDK has used: `configure()`'s and those given to interactions, contexts, wrappers and handlers. It waits at most 10 seconds for the clients, so a data plane that never answers cannot hang the handler. A top-level `aiTask` does it for you, with the same limit.
 
 ## Events
 
@@ -464,7 +464,7 @@ Set `RUDDERSTACK_AI_DEBUG=1` to log everything tracking drops or ignores; tracki
 
 The Python SDK, [`rudderstack-ai`](https://github.com/rudderlabs/ai-sdk-python), sends the same events: both run the shared fixtures in [`spec/fixtures/`](spec/fixtures).
 
-## Upgrading from 0.4.0
+## Upgrading from 0.4.0 to 0.5.0
 
 Events follow spec v0.3 (`context.wrapperLibrary.specVersion` `0.3.0`); every new field is optional. Behaviour changes:
 

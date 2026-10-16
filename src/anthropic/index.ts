@@ -1,7 +1,7 @@
 /**
  * Anthropic client wrapper: `@rudderstack/ai/anthropic`.
  *
- * Token normalisation (spec v0.2): Anthropic reports cache reads and writes
+ * Token normalisation (spec v0.3): Anthropic reports cache reads and writes
  * separately from `input_tokens`. Events report input as the total (uncached +
  * cache read + cache write), with cache reads also counted as cached input, so
  * totals mean the same for every provider.

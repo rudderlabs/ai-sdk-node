@@ -598,7 +598,7 @@ class ResultRecorder {
         integration: INTEGRATION,
         provider: providerOf(d.provider),
         model,
-        // SDK inputTokens excludes cache reads and writes: normalise to spec v0.2
+        // SDK inputTokens excludes cache reads and writes: normalise to spec v0.3
         inputTokens: d.input + d.cacheRead + d.cacheWrite,
         outputTokens: d.output,
         cachedInputTokens: d.cacheRead,
