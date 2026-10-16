@@ -449,10 +449,10 @@ describe('wrapMcpServer: tool calls', () => {
   it('rejects declared tool events with reserved names and bad options', () => {
     const { server } = workspaceServer();
     expect(() => wrapMcpServer(server, { eventRules: { tools: { a: 'mcp_thing' } } })).toThrow(
-      /mcp_ are reserved/,
+      /ai_ or mcp_ are reserved/,
     );
     expect(() => wrapMcpServer(server, { eventRules: { tools: { a: 'ai_thing' } } })).toThrow(
-      /ai_ are reserved/,
+      /ai_ or mcp_ are reserved/,
     );
     expect(() => wrapMcpServer(server, { clientSeenWindowMs: -1 })).toThrow(/clientSeenWindowMs/);
     expect(() => wrapMcpServer(server, { capabilityRequests: {} as any })).toThrow(/capabilities/);

@@ -995,12 +995,6 @@ function hookTransport(wrapped: Wrapped, transport: McpTransportLike, started: b
 
 function normalizeOptions(options: WrapMcpServerOptions): Options {
   const rules = toolRules(options.eventRules);
-  for (const [tool, rule] of rules) {
-    if (rule.event.startsWith('mcp_'))
-      throw new TypeError(
-        `eventRules.tools.${tool}: event names starting with mcp_ are reserved (${rule.event})`,
-      );
-  }
   const rc = options.requestContext ?? true;
   const rcOptions: McpRequestContextOptions = typeof rc === 'object' ? rc : {};
   const windowMs = options.clientSeenWindowMs ?? DAY_MS;
