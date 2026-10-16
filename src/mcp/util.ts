@@ -1,0 +1,202 @@
+/** Pure helpers for the MCP server integration: `_meta` reading, result sizes, schema checks. */
+
+import { createHash, randomUUID } from 'node:crypto';
+
+/* eslint-disable @typescript-eslint/no-explicit-any -- JSON-RPC payloads are untyped wire data */
+
+export type Json = Record<string, any>;
+
+/** Longest `_meta` value copied into an event; longer values are cut. */
+export const MAX_META_LENGTH = 256;
+/** Longest agent-written text (`call_reason`, `capability_detail`) sent, in code points. */
+export const MAX_TEXT_LENGTH = 200;
+
+export const META_INTERACTION_ID = 'com.rudderstack/interaction_id';
+export const META_TRACE_ID = 'com.rudderstack/trace_id';
+export const META_TRACEPARENT = 'traceparent';
+export const META_PROTOCOL_VERSION = 'io.modelcontextprotocol/protocolVersion';
+export const META_CLIENT_INFO = 'io.modelcontextprotocol/clientInfo';
+export const META_CLIENT_CAPABILITIES = 'io.modelcontextprotocol/clientCapabilities';
+
+export const isObject = (v: unknown): v is Json =>
+  typeof v === 'object' && v !== null && !Array.isArray(v);
+
+export const str = (v: unknown): string | undefined =>
+  typeof v === 'string' && v !== '' ? v : undefined;
+
+/** Cuts a string to `max` code points. */
+export function cap(text: string, max: number): string {
+  if (text.length <= max) return text;
+  return Array.from(text).slice(0, max).join('');
+}
+
+/** An opaque `_meta` string, length-capped; anything else is ignored. */
+export const opaque = (v: unknown): string | undefined => {
+  const s = str(v);
+  return s === undefined ? undefined : cap(s, MAX_META_LENGTH);
+};
+
+/** The trace-id of a W3C `traceparent` (`00-<32 hex>-<16 hex>-<2 hex>`), never the all-zero one. */
+export function traceIdFromTraceparent(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const m = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})(?:-|$)/.exec(value.trim());
+  const [, version, traceId = '', parentId = ''] = m ?? [];
+  if (!m || version === 'ff' || /^0+$/.test(traceId) || /^0+$/.test(parentId)) return undefined;
+  return traceId;
+}
+
+/** `interaction_id` and `trace_id` from a request's `_meta`; nothing else is read. */
+export function joinIds(meta: unknown): { interactionId?: string; traceId?: string } {
+  if (!isObject(meta)) return {};
+  const out: { interactionId?: string; traceId?: string } = {};
+  const interactionId = opaque(meta[META_INTERACTION_ID]);
+  if (interactionId) out.interactionId = interactionId;
+  const traceId = traceIdFromTraceparent(meta[META_TRACEPARENT]) ?? opaque(meta[META_TRACE_ID]);
+  if (traceId) out.traceId = traceId;
+  return out;
+}
+
+export const mintId = (): string => randomUUID();
+
+/** Capability names a client declared (`{ elicitation: {}, roots: {} }` → `['elicitation', 'roots']`). */
+export const capabilityNames = (caps: unknown): string[] | undefined =>
+  isObject(caps) ? Object.keys(caps) : undefined;
+
+/** JSON with object keys sorted at every level, so equal arguments hash equally. */
+export function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
+  if (isObject(value)) {
+    const keys = Object.keys(value).sort();
+    return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalJson(value[k])}`).join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+export const argumentsHash = (tool: string, args: unknown): string =>
+  createHash('sha256')
+    .update(`${tool}\0${canonicalJson(args ?? {})}`)
+    .digest('hex');
+
+const CONTENT_TYPES = new Set(['text', 'image', 'audio', 'resource_link', 'resource']);
+
+export const byteSize = (value: unknown): number =>
+  Buffer.byteLength(JSON.stringify(value ?? null) ?? 'null', 'utf8');
+
+/** Size, rough token count, content types and pagination of a `tools/call` result. Never its content. */
+export function resultStats(result: Json): Json {
+  const size = byteSize(result);
+  const types: string[] = [];
+  for (const block of Array.isArray(result.content) ? result.content : []) {
+    const type: unknown = (block as Json | null)?.type;
+    if (typeof type === 'string' && CONTENT_TYPES.has(type) && !types.includes(type))
+      types.push(type);
+  }
+  if (result.structuredContent !== undefined) types.push('structured');
+  const structured = isObject(result.structuredContent) ? result.structuredContent : {};
+  return {
+    result_size_bytes: size,
+    result_tokens_estimate: Math.floor(size / 4),
+    result_content_types: types,
+    result_paginated: Boolean(
+      str(result.nextCursor) ?? str(structured.nextCursor) ?? str(structured.next_cursor),
+    ),
+  };
+}
+
+function typeMatches(type: unknown, value: unknown): boolean {
+  if (Array.isArray(type)) return type.some((t) => typeMatches(t, value));
+  switch (type) {
+    case 'string':
+      return typeof value === 'string';
+    case 'number':
+      return typeof value === 'number' && Number.isFinite(value);
+    case 'integer':
+      return typeof value === 'number' && Number.isInteger(value);
+    case 'boolean':
+      return typeof value === 'boolean';
+    case 'array':
+      return Array.isArray(value);
+    case 'object':
+      return isObject(value);
+    case 'null':
+      return value === null;
+    default:
+      return true;
+  }
+}
+
+/**
+ * Names of the supplied or required arguments that fail the tool's input schema, checked one
+ * level deep (presence, `type`, `enum`, `const`, `additionalProperties: false`). Never values.
+ */
+export function invalidArguments(schema: unknown, args: unknown): string[] {
+  if (!isObject(schema)) return [];
+  const supplied = isObject(args) ? args : {};
+  const props = isObject(schema.properties) ? schema.properties : {};
+  const out = new Set<string>();
+  for (const key of Array.isArray(schema.required) ? schema.required : []) {
+    if (typeof key === 'string' && !(key in supplied)) out.add(key);
+  }
+  for (const [key, value] of Object.entries(supplied)) {
+    const prop: unknown = props[key];
+    if (!isObject(prop)) {
+      if (schema.additionalProperties === false) out.add(key);
+      continue;
+    }
+    const json = JSON.stringify(value);
+    if (
+      ('type' in prop && !typeMatches(prop.type, value)) ||
+      (Array.isArray(prop.enum) && !prop.enum.some((e) => JSON.stringify(e) === json)) ||
+      ('const' in prop && JSON.stringify(prop.const) !== json)
+    )
+      out.add(key);
+  }
+  return [...out];
+}
+
+/** A matcher for an RFC 6570 URI template: every `{…}` expression matches one or more characters. */
+export function templateMatcher(template: string): RegExp {
+  const literal = template
+    .split(/\{[^}]*\}/)
+    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  return new RegExp(`^${literal.join('.+?')}$`);
+}
+
+/** The `error_type` of a JSON-RPC error code. */
+export function errorTypeForCode(code: unknown): string {
+  switch (code) {
+    case -32700: // parse error
+    case -32600: // invalid request
+    case -32601: // method not found
+    case -32602: // invalid params
+      return 'invalid_request';
+    case -32001: // MCP request timeout
+      return 'timeout';
+    case -32000: // MCP connection closed
+      return 'connection_error';
+    default:
+      return 'api_error';
+  }
+}
+
+/** A list of short names (intents, capabilities) without blanks or duplicates, plus `other`. */
+export function closedList(values: readonly unknown[] | undefined): string[] {
+  const out: string[] = [];
+  for (const v of values ?? []) if (typeof v === 'string' && v && !out.includes(v)) out.push(v);
+  if (!out.includes('other')) out.push('other');
+  return out;
+}
+
+/** A `Map` that forgets its oldest entries past `max`. */
+export class BoundedMap<K, V> extends Map<K, V> {
+  constructor(private readonly max: number) {
+    super();
+  }
+
+  override set(key: K, value: V): this {
+    if (this.has(key)) this.delete(key);
+    super.set(key, value);
+    while (this.size > this.max) this.delete(this.keys().next().value as K);
+    return this;
+  }
+}
