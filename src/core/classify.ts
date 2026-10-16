@@ -506,6 +506,7 @@ export function withTimeout<T>(work: (signal: AbortSignal) => Promise<T>, ms: nu
         controller.abort();
         reject(new Error(`classification timed out after ${String(ms)} ms`));
       }, ms);
+      timer.unref?.(); // a pending classification never keeps the process alive, as in Python
     }),
   ]).finally(() => clearTimeout(timer));
 }
