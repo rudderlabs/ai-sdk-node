@@ -65,6 +65,30 @@ describe('messages.create', () => {
     );
   });
 
+  it('reports an answer cut off at max_tokens as incomplete with error_type length', async () => {
+    const analytics = setup();
+    llm.script('anthropic.messages', {
+      json: {
+        id: 'msg_cap',
+        type: 'message',
+        role: 'assistant',
+        model: 'claude-haiku-4-5',
+        content: [{ type: 'text', text: 'Once upon' }],
+        stop_reason: 'max_tokens',
+        stop_sequence: null,
+        usage: { input_tokens: 5, output_tokens: 2 },
+      },
+    });
+    await aiInteraction({ userId: 'u' }, () =>
+      client().messages.create({ model: 'claude-haiku-4-5', max_tokens: 2, messages: ask('hi') }),
+    );
+    expect(analytics.response()).toMatchObject({
+      response_status: 'incomplete',
+      error_type: 'length',
+      finish_reason: 'max_tokens',
+    });
+  });
+
   it('records a streamed message', async () => {
     const analytics = setup({ prices: PRICES });
     const anthropic = client();

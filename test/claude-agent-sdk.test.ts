@@ -987,6 +987,23 @@ describe('recordClaudeResult', () => {
     expect(props).toMatchObject({ response_status: 'incomplete', error_type: 'max_budget_usd' });
   });
 
+  it('reports a last answer cut off at max_tokens as incomplete, owned or enclosed', async () => {
+    const analytics = setup();
+    const capped = () => result({ stop_reason: 'max_tokens' });
+    const owned = recordClaudeResult(capped(), { userId: 'u' });
+    await aiInteraction({ userId: 'u' }, () => {
+      recordClaudeResult(capped(), { end: false });
+    });
+    const enclosed = analytics.named('ai_response_received').at(-1)!.properties;
+    for (const props of [owned, enclosed]) {
+      expect(props).toMatchObject({
+        response_status: 'incomplete',
+        error_type: 'length',
+        finish_reason: 'max_tokens',
+      });
+    }
+  });
+
   it('reports a deferred tool call as paused, owned or inside an enclosing interaction', async () => {
     const analytics = setup();
     const deferred = () =>

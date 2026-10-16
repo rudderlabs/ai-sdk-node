@@ -153,6 +153,20 @@ describe('wrapBedrock: Converse', () => {
     expect(analytics.response().finish_reason).toBe(finish);
   });
 
+  it('reports an answer cut off at max_tokens as incomplete with error_type length', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, () =>
+      wrapBedrock(new FakeBedrock(answer('max_tokens'))).send(
+        new ConverseCommand({ modelId, messages }),
+      ),
+    );
+    expect(analytics.response()).toMatchObject({
+      response_status: 'incomplete',
+      error_type: 'length',
+      finish_reason: 'length',
+    });
+  });
+
   it('records tool results: json block, text block (JSON or not), error status', async () => {
     const analytics = setup({ toolBreakdown: true });
     const toolUse = (id: string, name: string) => ({ toolUse: { toolUseId: id, name, input: {} } });

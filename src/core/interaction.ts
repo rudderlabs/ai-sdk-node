@@ -259,6 +259,13 @@ const TOOL_STATUS = (error: boolean | undefined) =>
 /** Name of tool calls recorded without one, so `tool_breakdown` still sums to `tool_call_count`. */
 const UNKNOWN_TOOL = 'unknown';
 
+/** Last-call `finish_reason`s that end the answer, as their `error_type`; one value for the output-token cap. */
+const FINISH_ERRORS: ReadonlyMap<string, string> = new Map([
+  ['length', 'length'],
+  ['max_tokens', 'length'], // Anthropic, Claude Agent SDK
+  ['content_filter', 'content_filter'],
+]);
+
 interface RecordedCall {
   provider: string | null | undefined;
   model: string | null | undefined;
@@ -1144,13 +1151,14 @@ export class Interaction {
       pauseReason ??= this.#outcome.pauseReason;
     }
     if (!status) {
+      // A last answer cut off at the output-token limit, or filtered, did not finish.
+      const finished = last && FINISH_ERRORS.get(String(last.finishReason));
       if (last?.errorType) {
         status = statusForErrorType(last.errorType);
         errorType ??= last.errorType;
-      } else if (last?.finishReason === 'length' || last?.finishReason === 'content_filter') {
-        // A last answer cut off at the output-token limit, or filtered, did not finish.
-        errorType ??= last.finishReason;
-        status = statusForErrorType(last.finishReason);
+      } else if (finished) {
+        errorType ??= finished;
+        status = statusForErrorType(finished);
       } else status = 'success';
     }
     // A cancelled answer always says so in error_type, as the derived status does.

@@ -41,17 +41,20 @@ describe('response status', () => {
     finishReason,
   });
 
-  it('is incomplete with error_type length when the last answer hit the output-token limit', async () => {
-    const analytics = setup();
-    await aiInteraction({ userId: 'u' }, (i) => {
-      i.recordCall(call('length'));
-    });
-    expect(analytics.response()).toMatchObject({
-      response_status: 'incomplete',
-      error_type: 'length',
-      finish_reason: 'length',
-    });
-  });
+  it.each(['length', 'max_tokens'])(
+    'is incomplete with error_type length when the last answer hit the output-token limit (%s)',
+    async (finishReason) => {
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, (i) => {
+        i.recordCall(call(finishReason));
+      });
+      expect(analytics.response()).toMatchObject({
+        response_status: 'incomplete',
+        error_type: 'length',
+        finish_reason: finishReason,
+      });
+    },
+  );
 
   it('is an error with error_type content_filter when the last answer was filtered', async () => {
     const analytics = setup();

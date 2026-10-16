@@ -468,7 +468,7 @@ The Python SDK, [`rudderstack-ai`](https://github.com/rudderlabs/ai-sdk-python),
 
 Events follow spec v0.3 (`context.wrapperLibrary.specVersion` `0.3.0`); every new field is optional. Behaviour changes:
 
-- An answer whose last call was cut off at the output-token limit (`finish_reason` `length`) is `response_status: incomplete` with `error_type: length`; a filtered one (`content_filter`) is `error`. A run stopped at its turn or budget cap is `incomplete` (`max_turns`, `max_budget_usd`), no longer `error`.
+- An answer whose last call was cut off at the output-token limit (`finish_reason` `length`, or Anthropic's and the Claude Agent SDK's `max_tokens`) is `response_status: incomplete` with `error_type: length`; a filtered one (`content_filter`) is `error`. A run stopped at its turn or budget cap is `incomplete` (`max_turns`, `max_budget_usd`), no longer `error`.
 - `paused` answers carry `pause_reason`.
 - Declared tool event names starting with `mcp_` are rejected, like `ai_`.
 - `google` (Gemini API) and `google.vertex` (Vertex AI) prices are now separate. If your Vertex AI calls relied on a price registered for `google`, also register it with `provider: 'google.vertex'`. A `google` price still prices LangChain's `gcp.gemini`, and a `google.vertex` price `gcp.vertex_ai` ([Cloud model IDs and pricing](#cloud-model-ids-and-pricing)).

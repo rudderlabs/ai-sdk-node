@@ -173,7 +173,11 @@ function statusOf(result: SDKResultMessage): {
   ) {
     return { status: 'paused', pauseReason: 'deferred_tool' };
   }
-  if (!result.is_error) return { status: 'success' };
+  if (!result.is_error) {
+    // The last answer was cut off at the output-token cap: incomplete, as `length` elsewhere.
+    if (result.stop_reason === 'max_tokens') return { status: 'incomplete', errorType: 'length' };
+    return { status: 'success' };
+  }
   const subtype = String(result.subtype ?? '');
   // subtype "success" with is_error means the final API call failed
   const errorType = subtype.startsWith('error_')
