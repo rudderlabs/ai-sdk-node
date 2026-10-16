@@ -1,32 +1,49 @@
 # Next.js tracing example
 
-A Next.js App Router route, `POST /api/chat`, that answers with the Vercel AI SDK (with an order-lookup tool) inside `aiInteraction`. `src/instrumentation.ts` sets up tracing the way apps with an AI observability vendor already do:
-
-- `registerOTel` from `@vercel/otel` with `spanProcessors: ['auto', createVercelAISDKSpanProcessor({ analytics })]`: RudderStack's processor next to `@vercel/otel`'s defaults (add other vendors' processors to the same list);
-- `registerTelemetry(new LegacyOpenTelemetry())`, as the AI SDK observability provider guides do.
-
-Each answer produces `ai_user_prompt_created` and `ai_response_received` (through `rudderstackMiddleware`), an asynchronous `ai_interaction_classified`, plus one `ai_otel_span` per AI SDK span. The spans carry the interaction's `interaction_id`, user and conversation; `ai_response_received.trace_id` is their trace id.
+A Next.js App Router route, `POST /api/chat`, that answers with the Vercel AI SDK (with a `lookup_order` tool) inside `aiInteraction`, with `rudderstackMiddleware` for the product events. `src/instrumentation.ts` sets up tracing the way apps with an AI observability vendor already do: `registerOTel` from `@vercel/otel` with `spanProcessors: ['auto', createVercelAISDKSpanProcessor({ analytics })]` (add other vendors' processors to the same list), and `registerTelemetry(new LegacyOpenTelemetry())`, as the AI SDK observability provider guides do. The spans carry the interaction's `interaction_id`, user and conversation; `ai_response_received.trace_id` is their trace ID.
 
 ## Run
 
-From the repository root:
+From the repository root, build the package once (`npm run build`), then:
 
-```bash
-npm ci
-npm run build
+```sh
 cd examples/tracing-nextjs
-cp .env.example .env    # then fill it in
-npm run dev             # or: npm run build && npm start
+cp .env.example .env    # fill in OPENAI_API_KEY or ANTHROPIC_API_KEY, RUDDERSTACK_WRITE_KEY and RUDDERSTACK_DATA_PLANE_URL
+npm run dev             # or: npm run build, then npm start
 ```
 
-```bash
+```sh
 curl http://localhost:3000/api/chat \
   -H 'content-type: application/json' -H 'x-user-id: user_42' \
   -d '{"message": "Where is my order 98765?", "conversationId": "chat_7"}'
 ```
 
-The route calls `waitUntil(flush())` from `@vercel/functions` after the answer is complete. This lets the response return immediately while Vercel keeps the invocation alive until RudderStack has finished the asynchronous classification and flushed all clients, so `ai_response_received` and `ai_interaction_classified` are not lost when the serverless handler returns. `@vercel/otel` separately flushes every tracing processor at the end of each Vercel request, preserving the joined span events. In local Next.js development, `waitUntil` has no runtime hook, so the normal client and span-processor timers still deliver events.
+OpenAI is used when `OPENAI_API_KEY` is set (`OPENAI_MODEL`, default `gpt-5-mini`), Anthropic when only `ANTHROPIC_API_KEY` is (`ANTHROPIC_MODEL`, default `claude-sonnet-4-5`). `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` point at another endpoint.
 
 ## Test without keys
 
-`npm run test:examples` (repo root) starts `next dev` against a local mock LLM server and mock data plane, sends a chat request and validates the events and the join.
+From the repository root:
+
+```sh
+npx vitest run --config vitest.examples.config.ts examples/tracing-nextjs/
+```
+
+Runs against the mock LLM server's scripted OpenAI responses and the mock data plane (no cassette): calls the route handler directly to check that `waitUntil(flush())` delivers the product events, then starts `next dev` and checks the span events and their join to `ai_response_received`.
+
+## Validate
+
+| Event                       | When                                     | Key properties to check                                                                                                                                                                                                                 |
+| --------------------------- | ---------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ai_user_prompt_created`    | `POST /api/chat`                         | `userId` = the `x-user-id` header, `conversation_id` = the body's `conversationId`, `feature` = `support_chat`                                                                                                                          |
+| `ai_response_received`      | The answer is complete                   | `response_status` = `success`, `interaction_id`, `trace_id`, `conversation_id`                                                                                                                                                          |
+| `ai_interaction_classified` | After the answer, flushed by `waitUntil` | `intent` = `order_status`, `outcome` = `resolved`, `classifier` = `custom`                                                                                                                                                              |
+| `ai_otel_span`              | Each AI SDK span                         | `span_name` (`ai.generateText` once, `ai.generateText.doGenerate`, `ai.toolCall`; no `invoke_agent`), `trace_id` and `interaction_id` = the answer's, `conversation_id`, `context.wrapperLibrary.integration` = `tracing/vercel-ai-sdk` |
+
+No live run: the example is not in the live tier (`scripts/run-tier.mjs`).
+
+## Notes
+
+- The route calls `waitUntil(flush())` from `@vercel/functions` after the answer is complete, so the response returns immediately while Vercel keeps the invocation alive until the asynchronous classification has finished and all clients are flushed; `ai_response_received` and `ai_interaction_classified` are not lost when the serverless handler returns. `@vercel/otel` separately flushes every tracing processor at the end of each Vercel request. In local `next dev`, `waitUntil` has no runtime hook, so the normal client and span-processor timers still deliver events.
+- The classifier is a deterministic stand-in (`classify` always returns `order_status` / `resolved`); replace it with your own model or function.
+- `register()` skips the Edge runtime: the tracing SDK needs Node.js APIs.
+- A request without `message` answers 400.

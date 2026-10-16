@@ -4,7 +4,7 @@ The Anthropic client retries a throttled call (429, then success) inside one `me
 
 ## Run
 
-From the repository root, build the package once, then:
+From the repository root, build the package once (`npm run build`), then:
 
 ```sh
 cd examples/provider-retries
@@ -12,22 +12,32 @@ cp .env.example .env    # fill in ANTHROPIC_API_KEY, RUDDERSTACK_WRITE_KEY and R
 npm start
 ```
 
+`ANTHROPIC_BASE_URL` points the client at another Anthropic API endpoint.
+
 ## Test without keys
 
+From the repository root:
+
 ```sh
-npx vitest run --config vitest.examples.config.ts examples/provider-retries
+npx vitest run --config vitest.examples.config.ts examples/provider-retries/
 ```
 
-From the repository root: the mock LLM server answers with a 429 first, then the recorded answer from `spec/fixtures/cassettes/examples/node-provider-retries.json`; every event field and the cost are checked against the cassette. A second test returns 429s until the retries are used up.
+The mock LLM server answers with a 429 first, then the recorded answer from `spec/fixtures/cassettes/examples/node-provider-retries.json`; every event field and the cost are checked against the cassette. A second test returns 429s until the retries are used up.
 
 ## Validate
 
-After a retry, `ai_response_received` has `response_status: success`, `llm_call_count: 1`, the answering reply's tokens, and `total_cost_usd` priced once. With the retries used up, it has `response_status: error` and `error_type: rate_limit`, and the script exits with code 1.
+| Event                    | When                                 | Key properties to check                                                                                         |
+| ------------------------ | ------------------------------------ | --------------------------------------------------------------------------------------------------------------- |
+| `ai_user_prompt_created` | The question is asked                | `prompt_text`, `feature` = `provider_retries_example`                                                           |
+| `ai_response_received`   | The answer arrives after a retry     | `response_status` = `success`, `llm_call_count` = 1, the answering reply's tokens, `total_cost_usd` priced once |
+| `ai_response_received`   | The retries are used up (three 429s) | `response_status` = `error`, `error_type` = `rate_limit`, `llm_call_count` = 1; the script exits 1              |
 
-Against the real API, through the recording proxy, with the events checked against that recording (nightly in CI; a real run is usually not throttled):
+Live, against the real API through the recording proxy, with every event checked against the recording (nightly in CI; a real run is usually not throttled, so the recording is the one successful call):
 
 ```sh
 npm run test:examples:live -- provider-retries
 ```
 
-Content capture is on, so events carry prompt and answer text. The library default is off: review for PII before enabling it in production.
+## Notes
+
+- Content capture is on, so events carry prompt and answer text. The library default is off: review for PII before enabling it in production.

@@ -1,19 +1,10 @@
 # Chat app example
 
-A small full-stack chat app: the browser and the server both send to RudderStack, and the server-side AI events land on the same profile as the browser events.
-
-- **Backend** (`src/server.ts`, Hono): the Vercel AI SDK with an Anthropic model, wrapped with `rudderstackMiddleware`, plus a tiny `lookup_order` tool. `withAiContext(app.fetch)` (from `@rudderstack/ai/middleware`) reads the browser SDK's cookies on every request, so each AI event carries the browser's `anonymousId` and `context.sessionId`.
-  - `GET /config`: the browser SDK settings (a write key is public by design): `RUDDERSTACK_JS_WRITE_KEY` (a JavaScript source's key; the browser SDK rejects a server source's key) falling back to `RUDDERSTACK_WRITE_KEY`, the data plane URL, and `RUDDERSTACK_CONFIG_URL` as the SDK's `configUrl` when set.
-  - `POST /api/chat` `{ message, conversation_id? }`: streams the answer as plain text. The `x-interaction-id` and `x-conversation-id` response headers name the answer. A failing model call is shown in the chat as `[The model provider failed: ...]`.
-  - `POST /api/feedback` `{ interaction_id, conversation_id, helpful }`: sends `ai_user_action` (thumbs) from the server; answers 204.
-  - Serves the page from `public/`, flushes the RudderStack client on `SIGTERM`/`SIGINT`.
-- **Frontend** (`public/index.html`, `public/app.js`, no build step): loads the RudderStack JavaScript SDK v3 from the CDN, identifies a demo user (`demo_user_1`) and sends `x-user-id` (a stand-in for your signed-in user) with every request; the SDK's cookies go along on their own. Each answer gets thumbs up/down buttons that send its interaction ID back. If the browser SDK cannot load (blocked, offline or a bad key), the page still works after a few seconds, without browser identity.
-
-Content capture is on (`captureContent: true`), so events carry `prompt_text` and `response_text`, masked by the built-in patterns; the library default is off, review for PII before enabling it in production. A tool rule turns each `lookup_order` call into an `order_looked_up` event, and the classifier labels each answer with the app's own Anthropic key. The page and the HTTP contract match the Python SDK's chat app.
+A small full-stack chat app: a Hono backend (`src/server.ts`) runs the Vercel AI SDK with an Anthropic model wrapped in `rudderstackMiddleware`, plus a `lookup_order` tool, and a static page (`public/`) loads the RudderStack JavaScript SDK. `withAiContext(app.fetch)` reads the browser SDK's cookies on every request, so the server-side AI events carry the browser's `anonymousId` and `context.sessionId` and land on the same profile as the browser events.
 
 ## Run
 
-From the repository root, build the package once, then:
+From the repository root, build the package once (`npm run build`), then:
 
 ```sh
 cd examples/chat-app
@@ -21,22 +12,44 @@ cp .env.example .env    # fill in ANTHROPIC_API_KEY, RUDDERSTACK_WRITE_KEY and R
 npm start
 ```
 
-Open http://localhost:3000 and ask "Where is my order 1234?". Set `ANTHROPIC_MODEL` (default `claude-haiku-4-5`) or `PORT` (default `3000`) as needed.
+Open http://localhost:3000 and ask "Where is my order 1234?".
 
-## Events to expect
-
-In the browser: `identify` (`demo_user_1`) and `page` from the JavaScript SDK. From the server, per answer, with the same `userId`, `anonymousId` and `context.sessionId`:
-
-- `ai_user_prompt_created` (`prompt_text`), then `ai_response_received` with `llm_call_count: 2` and `tool_call_count: 1` for an order question (the tool loop), tokens, `total_cost_usd` (the app registers a `claude-haiku-4-5` price), `response_text` and `context.wrapperLibrary.integration: vercel-ai-sdk`.
-- `order_looked_up` (`tool_name`, `tool_status`, `order_id`) for each `lookup_order` call, before the answer event.
-- `ai_interaction_classified` shortly after the answer: `intent` (`order_status`, `refund_request`, `product_question` or `other`), `outcome`, a masked one-sentence `intent_summary`, `classifier_model` and `classifier_cost_usd`. The classifier's own call is not counted in the answer.
-- `ai_user_action` (`feedback_given`, `feedback_value: true|false`) when you click a thumb.
-- A provider failure (for example a 429) gives `ai_response_received` with `response_status: error` and `error_type: rate_limit`.
-
-## Tracing (optional)
-
-Set `RUDDERSTACK_TRACING=1` to also send the AI SDK's OpenTelemetry spans as `ai_otel_span` events. The server then loads `@rudderstack/ai/tracing/vercel-ai-sdk` and calls `registerVercelAISDKTracing()`, which uses the client and `captureContent` given to `configure()`; without the flag no OpenTelemetry code is loaded. Every span of an answer carries that answer's `interaction_id` and `conversation_id` and the same `userId` / `anonymousId`, and the answer's `ai_response_received.trace_id` is the spans' `trace_id`, so the two join in the warehouse. Pending spans are flushed on `SIGTERM`/`SIGINT`.
+- `ANTHROPIC_MODEL` (default `claude-haiku-4-5`), `ANTHROPIC_BASE_URL`, `PORT` (default `3000`).
+- `RUDDERSTACK_JS_WRITE_KEY`: a JavaScript source's key for the browser SDK (it rejects a server source's key); falls back to `RUDDERSTACK_WRITE_KEY`. `RUDDERSTACK_CONFIG_URL` sets the browser SDK's `configUrl`.
+- `RUDDERSTACK_TRACING=1`: also send the AI SDK's OpenTelemetry spans as `ai_otel_span` events (see Notes).
 
 ## Test without keys
 
-`npm run test:examples` from the repository root starts this server against the local mock LLM server and mock data plane, drives the HTTP API and checks every event against the spec, once more with `RUDDERSTACK_TRACING=1` to check the span events and the join. See [`../README.md`](../README.md).
+From the repository root:
+
+```sh
+npx vitest run --config vitest.examples.config.ts examples/chat-app/
+```
+
+Starts the server against the mock LLM server's scripted responses and the mock data plane (no cassette), drives the HTTP API with browser SDK cookies, and runs it again with `RUDDERSTACK_TRACING=1` and with a failing model (429).
+
+## Validate
+
+Every server event carries the same `userId` (`demo_user_1`), `anonymousId` and `context.sessionId` as the browser.
+
+| Event                       | When                                         | Key properties to check                                                                                                                                                                                     |
+| --------------------------- | -------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `identify`, `page`          | Page load (browser SDK)                      | `userId` = `demo_user_1`                                                                                                                                                                                    |
+| `ai_user_prompt_created`    | `POST /api/chat`                             | `prompt_text`, `feature` = `chat`, `interaction_id` = the `x-interaction-id` header                                                                                                                         |
+| `order_looked_up`           | Each `lookup_order` call, before the answer  | `tool_name` = `lookup_order`, `tool_status` = `success`, `order_id` = `1234`                                                                                                                                |
+| `ai_response_received`      | The streamed answer ends                     | `response_status` = `success`, `llm_call_count` = 2, `tool_call_count` = 1, `primary_provider` = `anthropic`, `total_cost_usd` > 0, `response_text`, `context.wrapperLibrary.integration` = `vercel-ai-sdk` |
+| `ai_response_received`      | The model call fails (for example a 429)     | `response_status` = `error`, `error_type` = `rate_limit`; the chat shows `[The model provider failed: ...]`                                                                                                 |
+| `ai_interaction_classified` | Shortly after the answer                     | `intent` (`order_status`, `refund_request`, `product_question` or `other`), `outcome`, `intent_summary`, `classifier` = `model`, `classifier_model`, `classifier_cost_usd`                                  |
+| `ai_user_action`            | A thumb click (`POST /api/feedback`)         | `action_type` = `feedback_given`, `action_details.feedback_type` = `thumbs`, `action_details.feedback_value` = `true` or `false`                                                                            |
+| `ai_otel_span`              | Each span, with `RUDDERSTACK_TRACING=1` only | `span_name` (`invoke_agent claude-haiku-4-5`, `execute_tool lookup_order`), `trace_id` = the answer's `trace_id`, `interaction_id`, `conversation_id`                                                       |
+
+No live run: the example is not in the live tier (`scripts/run-tier.mjs`).
+
+## Notes
+
+- Endpoints: `GET /config` (browser SDK settings; a write key is public by design), `POST /api/chat` `{ message, conversation_id? }` streams plain text with `x-interaction-id` and `x-conversation-id` headers, `POST /api/feedback` `{ interaction_id, conversation_id, helpful }` answers 204; static files from `public/`.
+- The page identifies a demo user (`demo_user_1`) and sends `x-user-id` (a stand-in for your signed-in user) with every request; the SDK's cookies go along on their own. If the browser SDK cannot load (blocked, offline or a bad key), the page still works after a few seconds, without browser identity.
+- Content capture is on (`captureContent: true`), so events carry `prompt_text` and `response_text`, masked by the built-in patterns. The library default is off: review for PII before enabling it in production.
+- The classifier labels each answer with the app's own Anthropic key; its call is never counted in the answer. `intent_summary` is free text: masked, but treat it as personal data.
+- With tracing, the server loads `@rudderstack/ai/tracing/vercel-ai-sdk` and calls `registerVercelAISDKTracing()`, which uses the client and `captureContent` given to `configure()`; without the flag no OpenTelemetry code is loaded.
+- The RudderStack client is flushed on `SIGTERM`/`SIGINT`. The page and the HTTP contract match the Python SDK's chat app.

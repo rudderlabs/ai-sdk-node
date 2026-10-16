@@ -1,21 +1,40 @@
 # OpenAI + OpenTelemetry instrumentation example
 
-The official `openai` client instrumented by `@opentelemetry/instrumentation-openai`, exported to RudderStack with `@rudderstack/ai/tracing`. The `user.id` / `session.id` set on the request span are copied to the OpenAI span and become the event's `userId` / `anonymousId`.
-
-`@opentelemetry/instrumentation-openai` 0.21 supports `openai` `>=4.19.0 <7`, so this example pins `openai` 6.x. The instrumentation patches `require('openai')`: register it first, then load the client with `createRequire` (a static ESM `import` would bypass the patch).
+The official `openai` client instrumented by `@opentelemetry/instrumentation-openai`, exported to RudderStack with `registerTracing()` from `@rudderstack/ai/tracing`: one chat completion inside a request span becomes one `ai_otel_span` event. The `user.id` / `session.id` set on the request span are copied to the OpenAI span and become the event's `userId` / `anonymousId`.
 
 ## Run
 
-From the repository root:
+From the repository root, build the package once (`npm run build`), then:
 
-```bash
-npm ci
-npm run build
+```sh
 cd examples/tracing-openai-instrumentation
-cp .env.example .env    # then fill it in
+cp .env.example .env    # fill in OPENAI_API_KEY, RUDDERSTACK_WRITE_KEY and RUDDERSTACK_DATA_PLANE_URL
 npm start
 ```
 
+`OPENAI_MODEL` (default `gpt-5-mini`) and `OPENAI_BASE_URL` are optional.
+
 ## Test without keys
 
-`npm run test:examples` (repo root) runs this example against a local mock OpenAI server and a mock RudderStack data plane.
+From the repository root:
+
+```sh
+npx vitest run --config vitest.examples.config.ts examples/tracing-openai-instrumentation/
+```
+
+Runs the script against the mock LLM server's scripted OpenAI response and the mock data plane (no cassette), and checks the span event against the span schema.
+
+## Validate
+
+| Event          | When                                     | Key properties to check                                                                                                                                                                                                                                                        |
+| -------------- | ---------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `ai_otel_span` | The chat completion span ends (only one) | `span_name` = `chat gpt-5-mini`, `span_kind` = `client`, `gen_ai.provider_name` = `openai`, `gen_ai.operation_name` = `chat`, `gen_ai.request_model`, `parent_span_id`; `userId` = `user_123`, `anonymousId` = `session_456`, `context.wrapperLibrary.integration` = `tracing` |
+
+No live run: the example is not in the live tier (`scripts/run-tier.mjs`).
+
+## Notes
+
+- The request span has no `gen_ai.*` attributes, so only the OpenAI span is exported.
+- `@opentelemetry/instrumentation-openai` 0.21 supports `openai` `>=4.19.0 <7`, so this example pins `openai` 6.x.
+- The instrumentation patches `require('openai')`: register it first, then load the client with `createRequire` (a static ESM `import` would bypass the patch).
+- `tracing.shutdown()` flushes the span and the RudderStack client before exit.

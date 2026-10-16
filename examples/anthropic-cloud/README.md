@@ -4,11 +4,11 @@ Claude Haiku 4.5 through the Anthropic SDK's cloud clients, `AnthropicBedrock` (
 
 ## Run
 
-From the repository root, build the package once, then:
+From the repository root, build the package once (`npm run build`), then:
 
 ```sh
 cd examples/anthropic-cloud
-cp .env.example .env    # ANTHROPIC_CLOUD=bedrock or vertex, and that cloud's settings
+cp .env.example .env    # ANTHROPIC_CLOUD=bedrock or vertex, that cloud's settings, RUDDERSTACK_WRITE_KEY and RUDDERSTACK_DATA_PLANE_URL
 npm start
 ```
 
@@ -17,20 +17,28 @@ npm start
 
 ## Test without keys
 
+From the repository root:
+
 ```sh
-npx vitest run --config vitest.examples.config.ts examples/anthropic-cloud
+npx vitest run --config vitest.examples.config.ts examples/anthropic-cloud/
 ```
 
-From the repository root: replays `spec/fixtures/cassettes/examples/node-anthropic-cloud-bedrock.json` (AWS event streams for the streamed answer) and `node-anthropic-cloud-vertex.json` through the mock LLM server, once per cloud, and checks every event field against them.
+Replays `spec/fixtures/cassettes/examples/node-anthropic-cloud-bedrock.json` (AWS event streams for the streamed answer) and `node-anthropic-cloud-vertex.json` through the mock LLM server, once per cloud, and checks every event field against them; then runs a throttled (429) Vertex call.
 
 ## Validate
 
-Each question sends `ai_user_prompt_created` and `ai_response_received`. Check that `primary_provider` and `usage_breakdown[].provider` are `aws.bedrock` or `gcp.vertex_ai`, `primary_model` is the cloud model ID (`us.anthropic.claude-haiku-4-5-...` or `claude-haiku-4-5@...`), and `total_cost_usd` is set from the `claude-haiku-4-5` price.
+| Event                    | When                                        | Key properties to check                                                                                                                                                                                                                           |
+| ------------------------ | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ai_user_prompt_created` | Each of the two questions                   | `prompt_text`, `feature` = `anthropic_cloud_example`                                                                                                                                                                                              |
+| `ai_response_received`   | Each answer (one plain, one streamed)       | `primary_provider` and `usage_breakdown[].provider` = `aws.bedrock` or `gcp.vertex_ai`; `primary_model` is the cloud model ID (`us.anthropic.claude-haiku-4-5-...` or `claude-haiku-4-5@...`); `total_cost_usd` from the `claude-haiku-4-5` price |
+| `ai_response_received`   | The provider call fails (429 after retries) | `response_status` = `error`, `error_type` = `rate_limit`; the script exits 1                                                                                                                                                                      |
 
-Against the real clouds, through the recording proxy, with the events checked against that recording (nightly in CI):
+Live, against the real clouds through the recording proxy, with every event checked against the recording (nightly in CI):
 
 ```sh
 npm run test:examples:live -- anthropic-cloud-bedrock anthropic-cloud-vertex
 ```
 
-Content capture is on, so events carry prompt and answer text. The library default is off: review for PII before enabling it in production.
+## Notes
+
+- Content capture is on, so events carry prompt and answer text. The library default is off: review for PII before enabling it in production.
