@@ -19,7 +19,7 @@
     "@opentelemetry/sdk-trace-node": "2.12.0",
     "@rudderstack/ai": "file:../..",
     "@rudderstack/rudder-sdk-node": "3.0.14",
-    "openai": "6.49.0"
+    "openai": "7.31.0"
   },
   "devDependencies": {
     "@internal/testkit": "0.0.0"
