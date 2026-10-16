@@ -19,6 +19,7 @@ import {
   type Transport,
 } from '@modelcontextprotocol/server';
 import { StdioServerTransport, serveStdio } from '@modelcontextprotocol/server/stdio';
+import { McpServer as V1McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
@@ -769,17 +770,27 @@ describe('wrapMcpServer on SDK 2.x: Streamable HTTP', () => {
 
   it('records a 2026-07-28 call cancelled by closing its request stream', async () => {
     const analytics = setup();
-    const url = await statelessHttp({});
+    let started!: () => void;
+    const running = new Promise<void>((resolve) => (started = resolve));
+    const url = await statelessHttp({}, () => {
+      const server = workspaceServer();
+      server.registerTool('wait', { inputSchema: z.object({}) }, async (_args, ctx) => {
+        started();
+        await new Promise((resolve) => ctx.mcpReq.signal.addEventListener('abort', resolve));
+        return { content: [] };
+      });
+      return server;
+    });
     const client = await httpClient(url, { revision: MODERN });
     const controller = new AbortController();
-    const call = client.callTool({ name: 'slow', arguments: {} }, { signal: controller.signal });
-    await vi.waitFor(() => expect(analytics.named('mcp_client_seen').length).toBeGreaterThan(1));
-    await new Promise((resolve) => setTimeout(resolve, 20));
+    const call = client.callTool({ name: 'wait', arguments: {} }, { signal: controller.signal });
+    // A call still running has not reported its client: only answered requests do.
+    await running;
     controller.abort('user stopped');
     await expect(call).rejects.toThrow();
     await vi.waitFor(() => expect(analytics.named('mcp_tool_called')).toHaveLength(1));
     expect(props(analytics, 'mcp_tool_called')).toMatchObject({
-      tool_name: 'slow',
+      tool_name: 'wait',
       tool_status: 'error',
       error_type: 'cancelled',
     });
@@ -799,5 +810,44 @@ describe('MCP Events (experimental) on SDK 2.x', () => {
       server_name: 'workspace-mcp',
       subscription_action: 'created',
     });
+  });
+});
+
+describe('wrapMcpServer: a 2.x client probing a stateful server with 2026-07-28', () => {
+  // A client that supports the latest revision first sends a 2026-07-28 request; a stateful
+  // server rejects it and the client falls back to initialize. Only the handshake that succeeds
+  // is the client: one mcp_client_seen, on the negotiated revision.
+  async function probe(server: { connect(t: any): Promise<void> }): Promise<FakeAnalytics> {
+    const analytics = setup();
+    wrapMcpServer(server as any);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await server.connect(serverTransport);
+    const client = new Client(CLIENT_INFO, { versionNegotiation: { mode: 'auto' } });
+    closers.push(() => client.close());
+    await client.connect(clientTransport);
+    await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' } });
+    return analytics;
+  }
+
+  function expectOneClientSeen(analytics: FakeAnalytics): void {
+    const seen = analytics.named('mcp_client_seen').map((e) => e.properties);
+    const call = props(analytics, 'mcp_tool_called');
+    expect(seen).toHaveLength(1);
+    expect(seen[0]!.protocol_version).not.toBe(MODERN);
+    expect(seen[0]!.protocol_version).toBe(call.protocol_version);
+  }
+
+  it('on SDK 1.x', async () => {
+    const server = new V1McpServer({ name: 'workspace-mcp', version: '1.4.0' });
+    server.registerTool(
+      'list_destinations',
+      { inputSchema: { workspace_id: z.string() } },
+      async () => ({ content: [{ type: 'text', text: 'ok' }] }),
+    );
+    expectOneClientSeen(await probe(server));
+  });
+
+  it('on SDK 2.x, connected directly', async () => {
+    expectOneClientSeen(await probe(workspaceServer()));
   });
 });

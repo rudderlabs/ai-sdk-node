@@ -355,6 +355,21 @@ class Connection {
     string,
     { identity: McpIdentity; extra: unknown; ctx: RequestCtx }
   >();
+  /**
+   * 2026-07-28 requests awaiting their response, with the details for `mcp_client_seen`: a
+   * stateful server rejects a latest-revision client's probe before the client falls back to
+   * `initialize`, so only a request that succeeds reports the client.
+   */
+  readonly seenPending = new BoundedMap<
+    string,
+    {
+      ctx: RequestCtx;
+      identity: McpIdentity;
+      extra: unknown;
+      client: Json;
+      capabilities?: string[];
+    }
+  >(MAX_ENTRIES);
   /** Elicitation requests the server sent (2025-06-18), by JSON-RPC id. */
   readonly elicitations = new Map<
     string,
@@ -465,7 +480,14 @@ class Connection {
     if (META_PROTOCOL_VERSION in meta || META_CLIENT_INFO in meta) {
       // 2026-07-28: no initialize; every request names its client.
       const client: Json = isObject(meta[META_CLIENT_INFO]) ? meta[META_CLIENT_INFO] : {};
-      this.clientSeen(ctx, id, extra, client, capabilityNames(meta[META_CLIENT_CAPABILITIES]));
+      const capabilities = capabilityNames(meta[META_CLIENT_CAPABILITIES]);
+      this.seenPending.set(ctx.requestId, {
+        ctx,
+        identity: id,
+        extra,
+        client,
+        ...(capabilities && { capabilities }),
+      });
     }
     if (method === 'tools/list') this.listing.add(ctx.requestId);
     if (method === 'resources/list' || method === 'resources/templates/list')
@@ -491,6 +513,8 @@ class Connection {
     const mem = serverMemory(this.server.name);
     const options = this.options;
     if (name === CAPABILITY_TOOL && options.capabilities && !mem.nativeCapabilityTool) {
+      // Answered here, so it succeeds.
+      this.seenAnswered(ctx.requestId, true);
       this.capabilityRequested(message, params, ctx);
       return null;
     }
@@ -624,6 +648,21 @@ class Connection {
     send(ctx, 'mcp_client_seen', p);
   }
 
+  /** A 2026-07-28 request was answered: its client is seen if the request succeeded. */
+  private seenAnswered(requestId: string, ok: boolean): void {
+    const pending = this.seenPending.get(requestId);
+    if (!pending) return;
+    this.seenPending.delete(requestId);
+    if (ok)
+      this.clientSeen(
+        pending.ctx,
+        pending.identity,
+        pending.extra,
+        pending.client,
+        pending.capabilities,
+      );
+  }
+
   private cancelled(params: unknown): void {
     if (!isObject(params)) return;
     const id = String(params.requestId);
@@ -727,6 +766,7 @@ class Connection {
 
   private response(message: Json): Json | undefined {
     const id = String(message.id);
+    this.seenAnswered(id, isObject(message.result));
     const init = this.initializing.get(id);
     if (init) {
       this.initializing.delete(id);
