@@ -287,7 +287,9 @@ function withDefaults(found: unknown, authInfo: McpAuthInfo | undefined): McpIde
   return {
     ...(id as McpIdentity),
     oauthClientId: (id.oauthClientId as string | undefined) ?? opaque(authInfo?.clientId),
-    tokenScopes: Array.isArray(scopes) ? scopes.filter((s) => typeof s === 'string') : undefined,
+    tokenScopes: Array.isArray(scopes)
+      ? names(scopes.filter((s): s is string => typeof s === 'string'))
+      : undefined,
     authMethod: (id.authMethod as string | undefined) ?? (authInfo ? 'oauth' : 'none'),
   };
 }
@@ -760,7 +762,7 @@ class Connection {
         serverMemory(this.server.name).toolSchemas.get(pending.name),
         pending.args,
       );
-      if (invalid.length) props.invalid_arguments = invalid;
+      if (invalid.length) props.invalid_arguments = names(invalid);
       props.error_type = invalid.length ? 'invalid_request' : 'api_error';
     }
     this.finish(pending, props, result, failed ? 'error' : 'success');

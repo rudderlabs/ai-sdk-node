@@ -104,7 +104,7 @@ The server reads exactly these keys from a request's `_meta`:
 - `com.rudderstack/interaction_id` becomes `interaction_id`;
 - the W3C `traceparent` trace-id becomes `trace_id`, else `com.rudderstack/trace_id`.
 
-Values are opaque strings, trimmed and capped at 256 characters, like every ID and name read off the wire (client, session, tool, resource, subscription); labels (`delivery_mode`, `failure_reason`) are capped at 64, and `argument_keys` and `client_capabilities` at 64 names of 64 characters. No other `_meta` content is copied. Without them the server mints a random `interaction_id` per request and sends no `trace_id`. An agent tracked with this SDK can pass its interaction's ID so each `mcp_tool_called` joins the `ai_response_received` that made the call.
+Values are opaque strings, trimmed and capped at 256 characters, like every ID and name read off the wire (client, session, tool, resource, subscription); labels (`delivery_mode`, `failure_reason`) are capped at 64, and `argument_keys`, `invalid_arguments`, `client_capabilities` and `token_scopes` at 100 names of 64 characters. No other `_meta` content is copied. Without them the server mints a random `interaction_id` per request and sends no `trace_id`. An agent tracked with this SDK can pass its interaction's ID so each `mcp_tool_called` joins the `ai_response_received` that made the call.
 
 ## Agent-reported context
 

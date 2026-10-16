@@ -10,8 +10,8 @@ export type Json = Record<string, any>;
 export const MAX_ID_LENGTH = 256;
 /** Longest label (`delivery_mode`, `failure_reason`, an argument or capability name). */
 export const MAX_LABEL_LENGTH = 64;
-/** Most names sent in a list (`argument_keys`, `client_capabilities`). */
-export const MAX_LIST_ITEMS = 64;
+/** Most names sent in a list (`argument_keys`, `invalid_arguments`, `client_capabilities`, `token_scopes`). */
+export const MAX_LIST_ITEMS = 100;
 /** Longest agent-written text (`call_reason`, `capability_detail`) sent, in code points. */
 export const MAX_TEXT_LENGTH = 200;
 

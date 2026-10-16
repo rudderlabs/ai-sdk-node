@@ -495,7 +495,7 @@ describe('wrapMcpServer: tool calls', () => {
     const analytics = wrap(server);
     const call = await statelessClient(server);
     const many = Object.fromEntries(
-      Array.from({ length: 100 }, (_, i) => [`${'k'.repeat(80)}${i}`, {}]),
+      Array.from({ length: 150 }, (_, i) => [`${'k'.repeat(80)}${i}`, {}]),
     );
     await call(
       'tools/call',
@@ -507,11 +507,11 @@ describe('wrapMcpServer: tool calls', () => {
     );
     const seen = props(analytics, 'mcp_client_seen');
     expect(seen.client_name).toBe('c'.repeat(256));
-    expect(seen.client_capabilities).toHaveLength(64);
+    expect(seen.client_capabilities).toHaveLength(100);
     expect((seen.client_capabilities as string[]).every((c) => c.length === 64)).toBe(true);
     const called = props(analytics, 'mcp_tool_called');
     expect(called.tool_name).toBe('t'.repeat(256));
-    expect(called.argument_keys).toHaveLength(64);
+    expect(called.argument_keys).toHaveLength(100);
     expect((called.argument_keys as string[])[0]).toBe('k'.repeat(64));
   });
 
@@ -1164,7 +1164,12 @@ describe('wrapMcpServer: identify', () => {
       },
     });
     const client = await connect(server, {
-      authInfo: { token: 't', clientId: 'mcpc_1', scopes: [], extra: { sub: 'oauth|8812' } },
+      authInfo: {
+        token: 't',
+        clientId: 'mcpc_1',
+        scopes: Array.from({ length: 150 }, (_, i) => `${'s'.repeat(80)}${i}`),
+        extra: { sub: 'oauth|8812' },
+      },
     });
     await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' } });
     await vi.waitFor(() => expect(analytics.named('mcp_tool_called')).toHaveLength(1));
@@ -1172,6 +1177,9 @@ describe('wrapMcpServer: identify', () => {
       userId: 'oauth|8812',
       properties: { account_id: 'workspace_acme', oauth_client_id: 'mcpc_1' },
     });
+    const scopes = analytics.one('mcp_client_seen').properties.token_scopes as string[];
+    expect(scopes).toHaveLength(100);
+    expect(scopes[0]).toBe('s'.repeat(64));
     expect(analytics.one('mcp_tool_called')).toMatchObject({
       userId: 'oauth|8812',
       properties: { account_id: 'workspace_acme' },
