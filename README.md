@@ -325,6 +325,7 @@ await server.connect(transport);
 - **Both protocol revisions**: 2025-06-18 (client details from `initialize`, `Mcp-Session-Id` as `mcp_session_id`) and the stateless 2026-07-28 (client details from each request's `_meta`). Transport (`stdio`, `streamable_http`, `sse`) is detected.
 - **Joins**: `com.rudderstack/interaction_id` and the W3C `traceparent` in a request's `_meta` become `interaction_id` and `trace_id`, so a call joins the agent's answer that made it.
 - **Why it was called**: an optional `request_context` argument (`intent` from your list, `user_sentiment`) is added to each tool's schema and removed before the tool runs; `requestContext: false` turns it off.
+- **State is in memory, per wrapped server, per process**: the `mcp_client_seen` window and the call counters are not shared between server instances, so replicas and restarts each emit their own `mcp_client_seen` (one per client per instance per window) and restart their counters.
 - **Opt-in**: `capabilityRequests` adds a `request_capability` tool for unmet demand (`mcp_capability_requested`); `mcpEvents: true` enables the experimental MCP Events helpers.
 
 Options, every event and both protocol revisions: [docs/mcp.md](docs/mcp.md). Runnable server over stdio and Streamable HTTP: [`examples/mcp-server`](examples/mcp-server).
@@ -521,7 +522,7 @@ No API was removed. Behaviour changes:
 - OpenAI background responses (`background: true`, not streamed) pass through untracked: they are only queued, and polling with `responses.retrieve` is not intercepted. `Stream.tee()` bypasses tracking; a call consumed only through `.asResponse()` is not recorded.
 - A cancelled stream from a provider that reports usage only at the end (OpenAI Chat Completions, the Vercel AI SDK) keeps 0 tokens.
 - Claude Agent SDK call counts come from streamed assistant messages; a resumed run without `usageBaseline` can undercount subagent output tokens.
-- Mastra is not covered. MCP: only servers are tracked (not MCP clients), on `@modelcontextprotocol/sdk` 1.x; its windows and counters are in memory per process ([details](docs/mcp.md#limits)).
+- Mastra is not covered. MCP: only servers are tracked (not MCP clients), on `@modelcontextprotocol/sdk` 1.x; its windows and counters are in memory per wrapped server and process ([details](docs/mcp.md#limits)).
 - Node only: the Vercel AI SDK integration (and with it the Vercel AI Gateway) and `withAiContext`. Python only: the LiteLLM SDK integration (Node.js covers LiteLLM through its proxy), `aflush()`, the Django and Flask middleware.
 
 ## Contributing

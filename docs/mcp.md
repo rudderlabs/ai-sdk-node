@@ -41,7 +41,9 @@ wrapMcpServer(server, {
 await server.connect(transport);
 ```
 
-A server already connected is tracked from the next message. A server built per request (stateless HTTP) is wrapped per instance; instances with the same server name share the in-memory windows and counters. Wrapping a server again replaces its options. Flush the RudderStack client when the process stops (`await analytics.flush()` on `SIGTERM`, and on stdin `end` for a stdio server).
+A server already connected is tracked from the next message. Wrapping a server again replaces its options and keeps its state.
+
+**State is in memory, per wrapped server, per process.** The `mcp_client_seen` window and the call counters (`call_index`, `retry_count`, `ms_since_previous_call`) belong to the server instance you wrapped and are never shared with another instance, even one with the same name. Each replica, and each restart, emits its own `mcp_client_seen` and starts its counters again: a deployment of several instances sees one `mcp_client_seen` per client per instance per window. A server built per request (stateless HTTP) starts fresh on every request, so it reports `mcp_client_seen` on every request and `call_index` 0; reuse one wrapped server across requests where the transport allows it. Flush the RudderStack client when the process stops (`await analytics.flush()` on `SIGTERM`, and on stdin `end` for a stdio server).
 
 ## Options
 
@@ -51,7 +53,7 @@ A server already connected is tracked from the next message. A server built per 
 | `identify`           | none                            | `(authInfo) => ({ userId, anonymousId, accountId, oauthClientId, tokenScopes, authMethod, country })`, called once per request with the transport's auth info (`undefined` without). |
 | `eventRules`         | none                            | Declared tool events, the same rules as `configure({ eventRules })`. Names starting with `ai_` or `mcp_` throw.                                                                      |
 | `requestContext`     | on                              | `{ intents, userSentiment }` for the injected `request_context` argument; `false` turns it off.                                                                                      |
-| `clientSeenWindowMs` | 24 hours                        | Window in which a (client, OAuth client, user) is reported once by `mcp_client_seen`.                                                                                                |
+| `clientSeenWindowMs` | 24 hours                        | Window in which this server instance reports a (client, OAuth client, user) once by `mcp_client_seen`.                                                                               |
 | `captureContent`     | `configure({ captureContent })` | Sends `call_reason` and `capability_detail`, masked and capped at 200 characters.                                                                                                    |
 | `capabilityRequests` | off                             | `{ capabilities: ['bulk_export', ...] }` adds the `request_capability` tool.                                                                                                         |
 | `mcpEvents`          | off                             | Enables the experimental [MCP Events](#mcp-events-experimental) helpers.                                                                                                             |
@@ -159,5 +161,5 @@ A run the update starts on the receiving side is an `aiTask` with `triggerSource
 
 - Only MCP servers are tracked. Calls an agent makes through an MCP client are reported by the agent's own integration (`tool_breakdown` names their MCP server).
 - `@modelcontextprotocol/sdk` 1.x only. Its 1.x line negotiates up to 2025-11-25: the 2026-07-28 behaviour is read from the request shape (`_meta` envelope, `input_required`, `inputResponses`), and its Streamable HTTP transport rejects a 2026-07-28 `Mcp-Protocol-Version` header before the integration sees the request. The 2.x packages (`@modelcontextprotocol/server`) are not supported yet.
-- Windows, counters, argument hashes, tool schemas and pending `input_required` elicitations are kept in memory per process (at most 10,000 entries each): several server processes each report a client once per window, and counters restart with the process.
+- The `mcp_client_seen` window, call counters and argument hashes are kept in memory per wrapped server instance (at most 10,000 entries each): replicas and restarts each report a client once per window and restart their counters ([State](#setup)). Tool schemas, resource names and pending `input_required` elicitations are learned per process and shared by servers of the same name.
 - `resource_name` needs the resource list or template list from a `resources/list` or `resources/templates/list` this process answered; otherwise it is `unknown`.
