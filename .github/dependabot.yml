@@ -38,6 +38,11 @@ updates:
     commit-message:
       prefix: 'chore'
       include: 'scope'
+    # typescript-eslint 8.71.1 does not support TypeScript 7 yet.
+    ignore:
+      - dependency-name: 'typescript'
+        versions:
+          - '>=7.0.0'
     groups:
       npm-security:
         applies-to: 'security-updates'
