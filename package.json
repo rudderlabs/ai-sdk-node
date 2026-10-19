@@ -300,11 +300,11 @@
     "globals": "17.13.0",
     "husky": "9.1.7",
     "lint-staged": "17.6.0",
-    "openai": "7.31.0",
+    "openai": "7.32.0",
     "prettier": "3.9.9",
     "publint": "0.3.25",
     "tsdown": "0.23.0",
-    "typescript": "6.0.3",
+    "typescript": "7.0.2",
     "typescript-eslint": "8.71.1",
     "vitest": "5.0.3",
     "zod": "4.6.5"
