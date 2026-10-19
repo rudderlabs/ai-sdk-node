@@ -68,7 +68,7 @@ const handler = createMcpHandler(buildServer); // one server per HTTP request
 
 | SDK line                           | Servers                                                                     | Protocol revisions served                                                                                                  | `transport` detected                                                                                                      |
 | ---------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
-| `@modelcontextprotocol/sdk` 1.x    | `McpServer`, `Server`                                                       | 2025-06-18 (and the other 2025 revisions it negotiates, up to 2025-11-25)                                                  | `stdio`, `streamable_http`, `sse`                                                                                         |
+| `@modelcontextprotocol/sdk` 1.x    | `McpServer`, `Server`                                                       | 2025-06-18 (and the other 2025 revisions it negotiates, up to 2025-11-25)                                                  | `stdio`, `streamable_http` (`StreamableHTTPServerTransport`, `WebStandardStreamableHTTPServerTransport`), `sse`           |
 | `@modelcontextprotocol/server` 2.x | `McpServer`, `Server`, from `connect()`, `createMcpHandler` or `serveStdio` | 2025-06-18 (and 2025-11-25), and 2026-07-28: stateless, over Streamable HTTP (`createMcpHandler`) and stdio (`serveStdio`) | `stdio`, `streamable_http` (`WebStandardStreamableHTTPServerTransport`, `NodeStreamableHTTPServerTransport`, per request) |
 
 Both lines connect a server to a transport, and the integration reads the messages there, so what is recorded does not depend on how handlers are registered. The differences are in the transports: 2.x passes the HTTP request as a web `Request`, `serveStdio` puts a channel in front of its stdio transport, and a 2026-07-28 HTTP request has its own transport, whose stream the client closes to cancel the call.
@@ -135,6 +135,14 @@ The server reads exactly these keys from a request's `_meta`:
 - the W3C `traceparent` trace-id becomes `trace_id`, else `com.rudderstack/trace_id`.
 
 Values are opaque strings, trimmed and capped at 256 characters, like every ID and name read off the wire (client, session, tool, resource, subscription); labels (`delivery_mode`, `failure_reason`) are capped at 64, and `argument_keys`, `invalid_arguments`, `client_capabilities` and `token_scopes` at 100 names of 64 characters. No other `_meta` content is copied. Without them the server mints a random `interaction_id` per request and sends no `trace_id`. An agent tracked with this SDK can pass its interaction's ID so each `mcp_tool_called` joins the `ai_response_received` that made the call.
+
+On the agent side, the OpenAI Agents SDK's `toolMetaResolver: rudderStackMcpToolMeta()` ([integrations](integrations.md#openai-agents-sdk)) sends, inside a tracked run:
+
+- `com.rudderstack/interaction_id`: always;
+- `com.rudderstack/trace_id`: the interaction's `trace_id`, when it has one (`traceId`, `setTraceId()`, or linked from spans with `linkTraceId: true`);
+- `traceparent`: only when a span processor registered with `linkTraceId: true` linked the interaction and the active span is in that trace.
+
+By default (no `trace_id` set, no `linkTraceId`) neither trace key is sent, so the answer and its MCP tool calls both have no `trace_id`.
 
 ## Agent-reported context
 

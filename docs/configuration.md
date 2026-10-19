@@ -35,7 +35,7 @@ configure({
 
 **Which client is used:** `aiInteraction({ analytics })` or `aiContext({ analytics })`, then the client passed to the integration (`wrapOpenAI(client, { analytics })`, `rudderstackMiddleware({ analytics })`, `new RudderStackCallbackHandler({ analytics })`, `trackedQuery(params, { analytics })`), then `configure({ analytics })`.
 
-**Serverless and scripts:** call `await flush()` from `@rudderstack/ai` before the process or handler exits. It waits for pending classifications, then flushes every RudderStack client the SDK has used (the configured one and those given to interactions, contexts, integrations and tracing), and resolves to `false` when a classification was still running at its timeout. A top-level `aiTask` flushes for you; a task that chains to the interaction it runs in (a sub-agent) does not, so it never waits on the network before returning (pass `flush: true` to change that).
+**Serverless and scripts:** call `await flush()` from `@rudderstack/ai` before the process or handler exits. It waits for pending classifications, then flushes every RudderStack client the SDK has used (the configured one and those given to interactions, contexts, integrations and tracing), and resolves to `false` when a classification was still running at its timeout or a client flush did not finish within 10 seconds. A top-level `aiTask` flushes for you; a task that chains to the interaction it runs in (a sub-agent) does not, so it never waits on the network before returning (pass `flush: true` to change that).
 
 **No client:** events with no RudderStack client anywhere are dropped, with one warning per process; so is a failing client's first `track()` error.
 

@@ -238,7 +238,7 @@ Register the base model once; cloud model IDs find it:
 
 - Amazon Bedrock (provider `aws.bedrock`, from `wrapBedrock` or `wrapAnthropic(client, { provider: 'aws.bedrock' })`): `anthropic.claude-sonnet-4-5-20250929-v1:0`, inference profiles `us.`, `us-gov.`, `eu.`, `apac.`, `jp.`, `au.` and `global.` in front of it, and other vendors (`amazon.nova-pro-v1:0` → `nova-pro`). The profile, then the vendor prefix, is dropped; a price registered for the full ID still wins.
 - Vertex AI: `claude-sonnet-4-5@20250929` → `claude-sonnet-4-5` (an `@revision` is a version suffix).
-- Gemini: the Gemini API and Vertex AI are priced separately, so register each provider you call. A price for `google` also prices LangChain's `gcp.gemini` (both the Gemini API); one for `google.vertex` also prices `gcp.vertex_ai` (both Vertex AI). A price with no provider prices every provider.
+- Gemini: the Gemini API (`gcp.gemini`) and Vertex AI (`gcp.vertex_ai`) are priced separately, so register each provider you call. `google` and `google.vertex` are accepted aliases: a price for `google` prices `gcp.gemini` calls, one for `google.vertex` prices `gcp.vertex_ai` calls. A price with no provider prices every provider.
 - Azure OpenAI deployment names are your own, so map them explicitly. Calls keep the deployment name; only the price lookup uses the base model.
 
 ```ts
@@ -323,7 +323,7 @@ await server.connect(transport);
 
 - **Events**: `mcp_client_seen` (once per client, OAuth client and user per 24 hours), `mcp_tool_called` (status, error type, duration, argument names, invalid arguments, retries, result size), `mcp_elicitation_completed`, `mcp_resource_read`, `mcp_prompt_used` and your declared tool events. Never arguments, results, resource contents, prompt text or elicitation answers.
 - **Both SDK lines, both protocol revisions**: 1.x serves 2025-06-18 (client details from `initialize`, `Mcp-Session-Id` as `mcp_session_id`); 2.x serves 2025-06-18 and the stateless 2026-07-28 (client details from each request's `_meta`, elicitation by `input_required` and the client's retry). Same options and events on both. Transport (`stdio`, `streamable_http`, `sse`) is detected.
-- **Joins**: `com.rudderstack/interaction_id` and the W3C `traceparent` in a request's `_meta` become `interaction_id` and `trace_id`, so a call joins the agent's answer that made it.
+- **Joins**: `com.rudderstack/interaction_id` and the W3C `traceparent` (else `com.rudderstack/trace_id`) in a request's `_meta` become `interaction_id` and `trace_id`, so a call joins the agent's answer that made it. An OpenAI Agents SDK client sends them with `rudderStackMcpToolMeta()`: `trace_id` only when the interaction has one, `traceparent` only with `linkTraceId: true` ([details](docs/mcp.md#joining-the-calling-agent)).
 - **Why it was called**: an optional `request_context` argument (`intent` from your list, `user_sentiment`) is added to each tool's schema and removed before the tool runs; `requestContext: false` turns it off.
 - **State is in memory, per server name, per process**: the `mcp_client_seen` window and the call counters survive servers rebuilt per request; give each distinct server a unique name. Replicas and restarts each emit their own `mcp_client_seen` and restart their counters.
 - **Opt-in**: `capabilityRequests` adds a `request_capability` tool for unmet demand (`mcp_capability_requested`); `mcpEvents: true` enables the experimental MCP Events helpers.
@@ -355,7 +355,7 @@ configure({
 // Or your own function: configure({ classifier: { classify: async (turn) => ({ intent, outcome }) } })
 ```
 
-Calls outside any interaction, and interactions an integration opened on its own (a LangChain run or `trackedQuery` turn outside `aiInteraction`), are never classified: wrap the request in `aiInteraction` to get labels, or pass `classify: true` to `trackedQuery`. `aiInteraction({ classify: false })` skips one. An interaction with neither prompt nor answer text is skipped with a warning: classification needs prompt or answer text (`promptText`, or `captureContent` for the answer). Input, limits, cost and privacy: [docs/events.md](docs/events.md#ai_interaction_classified).
+Calls outside any interaction, and interactions an integration opened on its own (a LangChain run or `trackedQuery` turn outside `aiInteraction`), are never classified: wrap the request in `aiInteraction` to get labels, or pass `classify: true` to `trackedQuery`. `aiInteraction({ classify: false })` skips one. `intent` is `other` and `outcome` is `unclear` when the label is not in your lists, so both values are always possible, even with your own `intents` and `outcomes`. An interaction with neither prompt nor answer text is skipped with a warning: classification needs prompt or answer text (`promptText`, or `captureContent` for the answer). Input, limits, cost and privacy: [docs/events.md](docs/events.md#ai_interaction_classified).
 
 ### Declared tool events
 
@@ -375,7 +375,7 @@ configure({
 });
 ```
 
-Each call sends one track event with `tool_name`, `tool_call_id`, `tool_status`, the interaction's IDs and whatever `properties()` returns; tool arguments and results are never sent otherwise. Names starting with `ai_` are reserved. Details: [docs/events.md](docs/events.md#declared-tool-events).
+Each call sends one track event with `tool_name`, `tool_call_id`, `tool_status`, the interaction's IDs and whatever `properties()` returns; tool arguments and results are never sent otherwise. Names starting with `ai_` or `mcp_` are reserved. Details: [docs/events.md](docs/events.md#declared-tool-events).
 
 ### Tool breakdown
 
@@ -479,7 +479,7 @@ To send each AI span from your OpenTelemetry instrumentation to RudderStack as w
 | No `ai_interaction_classified`             | No classifier, an interaction the SDK opened itself, an answer that failed, or a classifier error (logged once).                                                                             |
 | Cost column is an integer in the warehouse | The first loaded value was `0`: see [warehouse column types](docs/configuration.md#warehouse-column-types).                                                                                  |
 
-Set `RUDDERSTACK_AI_DEBUG=1` to log everything tracking drops or ignores; tracking never throws into your code.
+Set `RUDDERSTACK_AI_DEBUG=1` (any non-empty value turns it on; it is read on every log call) to log everything tracking drops or ignores with `console.debug`, prefixed `[rudderstack-ai]`: errors by type only, never event payloads or captured text. Warnings (`console.warn`, same prefix) are logged once each without it. Tracking never throws into your code.
 
 ## Compatibility
 
@@ -511,7 +511,11 @@ Events follow spec v0.3 (`context.wrapperLibrary.specVersion` `0.3.0`); every ne
 - `paused` answers carry `pause_reason`.
 - `trace_id` from spans is opt-in. In 0.4.0 the tracing span processor set it automatically from the first span started inside the interaction; now `trace_id` is sent only when you pass one (`traceId`, `setTraceId()`) or register the processor with `linkTraceId: true` (`registerTracing({ linkTraceId: true })`, and likewise `createSpanProcessor` and the Vercel AI SDK variants). A value you pass always wins.
 - Declared tool event names starting with `mcp_` are rejected, like `ai_`.
-- `google` (Gemini API) and `google.vertex` (Vertex AI) prices are now separate. If your Vertex AI calls relied on a price registered for `google`, also register it with `provider: 'google.vertex'`. A `google` price still prices LangChain's `gcp.gemini`, and a `google.vertex` price `gcp.vertex_ai` ([Cloud model IDs and pricing](#cloud-model-ids-and-pricing)).
+- `wrapGoogleGenAI` events now send `provider` `gcp.gemini` (Gemini API) and `gcp.vertex_ai` (Vertex AI) instead of `google` and `google.vertex`, the labels every other integration already sent. Update queries and dashboards that filter on the old values; prices registered under `google` / `google.vertex` still apply.
+- Gemini API and Vertex AI prices are now separate. If your Vertex AI calls relied on a price registered for `google`, also register it with `provider: 'gcp.vertex_ai'` ([Cloud model IDs and pricing](#cloud-model-ids-and-pricing)).
+- OpenAI Agents SDK: a run cut off at the output-token limit (Responses `incomplete` with `max_output_tokens`, Chat Completions `finish_reason: length`) is `response_status: incomplete` with `error_type: length`, and the call keeps its usage; before, a Chat Completions run reported `success` and a Responses run an `api_error` without the call.
+- `rudderStackMcpToolMeta()` sends `com.rudderstack/trace_id` when the interaction has a `trace_id`, and `traceparent` only with `linkTraceId: true` (before: whenever an OpenTelemetry span was active).
+- A declared tool event whose `properties()` output takes it over the 30,000-byte budget is sent without that output.
 
 ## Upgrading from 0.2.0
 
