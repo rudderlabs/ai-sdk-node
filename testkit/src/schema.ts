@@ -1,4 +1,4 @@
-// Validates emitted track messages against the AI events spec (spec/ai-events-v0.2.schema.json).
+// Validates emitted track messages against the AI events spec (spec/ai-events-v0.3.schema.json).
 
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -12,7 +12,7 @@ const Ajv2020 = require('ajv/dist/2020.js') as new (opts: Record<string, unknown
   ): (((data: unknown) => boolean) & { errors?: unknown[] | null }) | undefined;
 };
 
-export const SCHEMA_PATH = new URL('../../spec/ai-events-v0.2.schema.json', import.meta.url);
+export const SCHEMA_PATH = new URL('../../spec/ai-events-v0.3.schema.json', import.meta.url);
 export const INTEGRATIONS = new Set([
   'openai',
   'openai-agents',
@@ -32,6 +32,7 @@ export const EVENT_NAMES = [
   'ai_llm_response_received',
   'ai_user_action',
   'ai_interaction_classified',
+  'ai_interaction_scored',
 ];
 
 const ajv = new Ajv2020({ strict: false, allErrors: true });
@@ -63,7 +64,7 @@ export function schemaErrors(event: TrackedEvent, expectedVersion?: string): str
   const w = event.context?.wrapperLibrary as Record<string, unknown> | undefined;
   if (event.properties && 'spec_version' in event.properties)
     errors.push('spec_version must not be a property');
-  if (w?.specVersion !== '0.2.0')
+  if (w?.specVersion !== '0.3.0')
     errors.push(`wrapperLibrary.specVersion is ${String(w?.specVersion)}`);
   if (w?.name !== '@rudderstack/ai') errors.push(`wrapperLibrary.name is ${String(w?.name)}`);
   if (typeof w?.version !== 'string' || (expectedVersion && w.version !== expectedVersion)) {

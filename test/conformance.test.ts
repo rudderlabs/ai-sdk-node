@@ -1,4 +1,4 @@
-// Node.js driver for the shared cross-SDK conformance fixture (spec/fixtures/conformance-v0.2.json).
+// Node.js driver for the shared cross-SDK conformance fixture (spec/fixtures/conformance-v0.3.json).
 // The Python SDK runs the same scenarios with its own driver; see spec/fixtures/FIXTURE-FORMAT.md.
 // UPDATE_CONFORMANCE=1 rewrites the expected events from this SDK's output, for review;
 // UPDATE_CONFORMANCE=<name>,<name> rewrites only those scenarios.
@@ -46,7 +46,10 @@ import {
   flush,
   registerPrice,
   trackAction,
+  trackScore,
   type ActionType,
+  type EvaluateFn,
+  type Score,
   type ClassifierOptions,
   type ClassifyFn,
   type EventRules,
@@ -96,6 +99,8 @@ interface Scenario {
       classify: { intent?: string; outcome?: string; intent_summary?: string } | 'throw';
       delay_ms?: number;
     };
+    server_feedback?: boolean;
+    evaluator?: { scores: Json[] } | 'throw';
   };
   replies: Partial<Record<ScriptRoute, ScriptedReply[]>>;
   steps: Json[];
@@ -157,7 +162,14 @@ function classifier(spec: Scenario['config']['classifier']): ClassifierOptions |
   return { intents: spec.intents, outcomes: spec.outcomes, classify };
 }
 
-const FIXTURE_URL = new URL('../spec/fixtures/conformance-v0.2.json', import.meta.url);
+/** The fixture's evaluator: returns fixed scores (snake_case keys), or throws. */
+function evaluator(spec: Scenario['config']['evaluator']): EvaluateFn | null {
+  if (!spec) return null;
+  if (spec === 'throw') return boom;
+  return () => spec.scores.map((score) => camelKeys(score) as unknown as Score);
+}
+
+const FIXTURE_URL = new URL('../spec/fixtures/conformance-v0.3.json', import.meta.url);
 const fixture = JSON.parse(readFileSync(FIXTURE_URL, 'utf8')) as { scenarios: Scenario[] };
 const UPDATE_ENV = process.env.UPDATE_CONFORMANCE;
 const UPDATE = UPDATE_ENV === '1';
@@ -188,7 +200,12 @@ afterAll(async () => {
 const camel = (s: string) => s.replace(/_([a-z0-9])/g, (_, c: string) => c.toUpperCase());
 const camelKeys = (o: Json | undefined): Json =>
   Object.fromEntries(Object.entries(o ?? {}).map(([k, v]) => [camel(k), v]));
-const priceOf = (p: Json): ModelPrice => camelKeys(p) as unknown as ModelPrice;
+// Nested keys: long_context rates are camelCased; tier and tool kind names are kept.
+const priceOf = (p: Json): ModelPrice => {
+  const price = camelKeys(p);
+  if (price.longContext) price.longContext = camelKeys(price.longContext as Json);
+  return price as unknown as ModelPrice;
+};
 
 /** An AWS SDK exception class by name (`ThrottlingException`), built as the SDK builds it. */
 function bedrockError(spec: Json, $metadata: Json): Error {
@@ -507,6 +524,9 @@ async function runStep(step: Json, state: RunState): Promise<void> {
         responseText: step.response_text as string,
         extraProperties: step.extra_properties as Json,
         status: step.status as never,
+        errorType: step.error_type as string,
+        pauseReason: step.pause_reason as never,
+        clientDisconnected: step.client_disconnected as boolean,
       });
       return;
     case 'record_call': {
@@ -530,6 +550,13 @@ async function runStep(step: Json, state: RunState): Promise<void> {
         actionType: options.actionType as ActionType,
         interactionId: options.interactionId as string,
       });
+      return;
+    }
+    case 'track_score': {
+      const options = camelKeys(step.options as Json);
+      if (options.interactionId === '$last') options.interactionId = state.last?.id;
+      if (options.conversationId === '$last') options.conversationId = state.last?.conversationId;
+      trackScore(options as never);
       return;
     }
     case 'register_price': {
@@ -824,6 +851,8 @@ describe('cross-SDK conformance fixture', () => {
       redact: scenario.config.redact ?? true,
       eventRules: eventRules(scenario.config.event_rules),
       classifier: classifier(scenario.config.classifier),
+      evaluator: evaluator(scenario.config.evaluator),
+      serverFeedback: scenario.config.server_feedback ?? true,
       ...(scenario.config.azure_deployment_models
         ? { azureDeploymentModels: scenario.config.azure_deployment_models }
         : {}),

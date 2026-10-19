@@ -1,6 +1,6 @@
 import { fileURLToPath } from 'node:url';
 import {
-  assertCassetteEvents,
+  assertCassetteRuns,
   assertEventsConform,
   expectedCost,
   mockEnv,
@@ -42,7 +42,8 @@ it('matches the node-openai-responses cassette: tools, chaining, reasoning token
     'ai_user_prompt_created',
     'ai_response_received',
   ]);
-  assertCassetteEvents(events, cassette, 'openai');
+  // The follow-up is cut off at max_output_tokens: incomplete under spec v0.3.
+  assertCassetteRuns([events], cassette, 'openai', [{}, { status: 'incomplete' }]);
   expect(llm.pending()).toBe(0);
 
   // Cost: the registered price x each call's usage in the cassette.
@@ -50,6 +51,10 @@ it('matches the node-openai-responses cassette: tools, chaining, reasoning token
   const [answer, followUp] = events.filter((e) => e.event === 'ai_response_received');
   expect(answer!.properties!.total_cost_usd).toBe(expectedCost(calls.slice(0, 2), PRICE));
   expect(followUp!.properties!.total_cost_usd).toBe(expectedCost(calls.slice(2), PRICE));
+  expect(followUp!.properties).toMatchObject({
+    response_status: 'incomplete',
+    error_type: 'length',
+  });
 
   // The requests chain each response to the previous one; the tool output answers the cassette's call.
   const responses = cassette.interactions.map(({ response }) => {

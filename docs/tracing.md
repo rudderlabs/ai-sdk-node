@@ -1,12 +1,14 @@
 # Tracing
 
-`@rudderstack/ai/tracing` is an OpenTelemetry span exporter. Keep your normal OpenTelemetry instrumentation (official `gen_ai` instrumentations, OpenInference, OpenLLMetry, the Vercel AI SDK's `@ai-sdk/otel`); each finished AI span becomes one `ai_otel_span` track event, following [`spec/ai-otel-span-v0.1.schema.json`](../spec/ai-otel-span-v0.1.schema.json). `properties.otlp` is a complete OTLP/JSON `ExportTraceServiceRequest`, so a RudderStack destination can forward it verbatim to Langfuse, Braintrust or any OTLP `/v1/traces` endpoint.
+`@rudderstack/ai/tracing` is an optional OpenTelemetry span exporter. Use it when you also want each model and tool span (latency per call, raw OTLP for an LLM observability tool), or when you would rather instrument with OpenTelemetry than wrap clients. Keep your normal OpenTelemetry instrumentation (official `gen_ai` instrumentations, OpenInference, OpenLLMetry, the Vercel AI SDK's `@ai-sdk/otel`); each finished AI span becomes one `ai_otel_span` track event, following [`spec/ai-otel-span-v0.1.schema.json`](../spec/ai-otel-span-v0.1.schema.json). `properties.otlp` is a complete OTLP/JSON `ExportTraceServiceRequest`, so a RudderStack destination can forward it verbatim to Langfuse, Braintrust or any OTLP `/v1/traces` endpoint.
 
-|            | Product events                                   | Tracing                                                                  |
-| ---------- | ------------------------------------------------ | ------------------------------------------------------------------------ |
-| Unit       | One event per answer (`ai_response_received`, …) | One event per OpenTelemetry span                                         |
-| Source     | Provider and framework integrations              | Your existing OpenTelemetry instrumentation                              |
-| Use it for | Product analytics: intent, outcome, feedback     | Debugging, latency, cost per call, forwarding to LLM observability tools |
+|            | Product events (default)                                  | Tracing (`@rudderstack/ai/tracing`)                                |
+| ---------- | --------------------------------------------------------- | ------------------------------------------------------------------ |
+| Unit       | One `ai_response_received` per answer, however many calls | One `ai_otel_span` per OpenTelemetry AI span                       |
+| Source     | Provider wrappers and framework integrations              | Your existing OpenTelemetry instrumentation                        |
+| Use it for | Product analytics: usage, cost, intent, outcome, feedback | Debugging, per-call latency, forwarding to LLM observability tools |
+
+Use both and they join on `interaction_id` and `trace_id` ([the join](#the-join)).
 
 Install the OpenTelemetry peers (OpenTelemetry JS 2.x: `@opentelemetry/api` `^1.9.0`, `@opentelemetry/sdk-trace-base` and `-node` `^2.0.0`):
 
@@ -24,10 +26,12 @@ import { registerTracing } from '@rudderstack/ai/tracing';
 configure({ analytics });
 const tracing = registerTracing(); // or registerTracing({ analytics, resource, spanProcessors })
 
-// ... register your GenAI instrumentation and run your app ...
+// ... register your GenAI instrumentation (OpenInference, OpenLLMetry, @opentelemetry/instrumentation-openai, ...) and run your app ...
 
-await tracing.shutdown(); // exports pending spans and flushes the RudderStack client
+await tracing.shutdown(); // on exit: exports pending spans, waits for classifications, flushes the client
 ```
+
+`flush()` from `@rudderstack/ai` also flushes the tracing setup's client; the span processor's `forceFlush()` waits for classifications and flushes the client too.
 
 `registerTracing` creates a `NodeTracerProvider` with RudderStack's span processor and registers it globally; it returns a `TracingHandle` (`tracerProvider`, `spanProcessor`, `forceFlush()`, `shutdown()`). It throws when a global tracer provider is already registered (another vendor's, or its own from an earlier call), because OpenTelemetry keeps the first one and the new provider would export nothing; pass `setGlobal: false` to skip global registration. Already building a tracer provider (or using `NodeSDK`)? Add the processor instead; OpenTelemetry JS 2.x providers take processors at construction:
 
@@ -213,12 +217,27 @@ Content capture is off by default. Before export, the exporter removes the attri
 
 - GenAI semantic conventions: `gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.system_instructions`, `gen_ai.tool.call.arguments` / `.result`, `gen_ai.retrieval.*`, legacy `gen_ai.prompt*` / `gen_ai.completion*`, and the `gen_ai.<role>.message`, `gen_ai.choice` and `gen_ai.client.inference.operation.details` events;
 - OpenInference: `input.value`, `output.value`, `llm.input_messages*`, `llm.output_messages*`, `llm.prompts*`, `llm.prompt_template.*`, retrieval, embedding and reranker documents;
-- Vercel AI SDK: `ai.prompt*`, `ai.response.text` / `.object` / `.reasoning` / `.toolCalls` / `.files`, `ai.toolCall.args` / `.result`, `ai.value(s)`, `ai.embedding(s)` and similar.
+- Vercel AI SDK: `ai.prompt*`, `ai.response.text` / `.object` / `.reasoning` / `.toolCalls` / `.files`, `ai.toolCall.args` / `.result`, `ai.value(s)`, `ai.embedding(s)` and similar;
+- OpenLLMetry: `traceloop.entity.input`, `traceloop.entity.output`.
 
-Other events keep their non-content attributes. Set `captureContent: true` (or `configure({ captureContent: true })`) to keep content. With capture on, captured content is [masked](../README.md#privacy) like product-event text. Per-call HTTP headers the Vercel AI SDK records (`ai.request.headers.*`, which can hold API keys) are never exported, and `ai.response.providerMetadata` counts as content. Identity attributes (`user.id`, `session.id`, `rudderstack.anonymous_id`, `rudderstack.interaction_id`, `gen_ai.conversation.id`, AI SDK runtime context you opt in to) are not content and are kept. The span processor adds them only to AI spans, never to HTTP, database or other spans that may go to other exporters; inside `aiTask`, spans never take the requesting person's identity from a parent span; outside an interaction, AI spans take the browser cookie identity of the `aiContext`.
+Other events keep their non-content attributes. Set `captureContent: true` (or `configure({ captureContent: true })`) to keep content. With capture on, captured content is [masked](../README.md#privacy) like product-event text. Per-call HTTP headers the Vercel AI SDK records (`ai.request.headers.*`, which can hold API keys) are never exported; neither are HTTP headers (`http.request.header.*`, `http.response.header.*`), client addresses (`client.address`, `network.peer.address`, `http.client_ip`, `net.peer.ip`), user agents (`user_agent.original`, `http.user_agent`) or URLs (`url.full`, `url.path`, `url.query`, `http.url`, `http.target`; `http.route` is kept), which HTTP spans carry with `exportAllSpans`. `ai.response.providerMetadata` counts as content. Identity attributes (`user.id`, `session.id`, `rudderstack.anonymous_id`, `rudderstack.interaction_id`, `gen_ai.conversation.id`, AI SDK runtime context you opt in to) are not content and are kept. The span processor adds them only to AI spans, never to HTTP, database or other spans that may go to other exporters; inside `aiTask`, spans never take the requesting person's identity from a parent span; outside an interaction, AI spans take the browser cookie identity of the `aiContext`.
 
 ## Size limits, forwarding and diagnostics
 
 - The exporter keeps each event within `maxEventBytes` (default 32000, leaving room for fields the RudderStack client adds). When the serialized event exceeds it, the exporter repeatedly shortens the longest attribute string value inside `otlp` (UTF-8 safe, suffixed `...[truncated]`) and sets `truncated: true`. A span that still does not fit is dropped with a diagnostic warning.
 - `properties.otlp` is standard OTLP/JSON (hex ids, nanosecond timestamps and int64 values as strings), forwardable as is: `POST <endpoint>/v1/traces` with `content-type: application/json`. Tests can post every payload to a real OpenTelemetry Collector.
 - Tracing never throws into your app. Mapping errors are logged through OpenTelemetry's `diag` logger (`diag.setLogger(new DiagConsoleLogger(), DiagLogLevel.WARN)`), and a failing RudderStack client produces a `FAILED` export result (delivery errors themselves go to the client's `errorHandler` option).
+
+## Compatibility
+
+| Package                                   | Supported | Tested in CI         |
+| ----------------------------------------- | --------- | -------------------- |
+| `@opentelemetry/api`                      | `^1.9.0`  | 1.9.0 and latest 1.x |
+| `@opentelemetry/sdk-trace-base` / `-node` | `^2.0.0`  | 2.0.0 and latest 2.x |
+| `@ai-sdk/otel` (Vercel AI SDK v7 preset)  | `^1.0.0`  | 1.0.0 and latest 1.x |
+
+## Upgrading from 0.2.0
+
+- With `captureContent: true`, content inside exported spans is masked by default; `redact: false` restores 0.2.0 behaviour.
+- The span processor adds `user.id`, `rudderstack.anonymous_id` and the other AI-context attributes to AI spans only, and spans inside `aiTask` never take the requesting person's identity.
+- With `productEvents`, span-built events now go to the tracing setup's client (`registerTracing({ analytics })`), not only `configure()`'s.

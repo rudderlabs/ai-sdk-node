@@ -31,7 +31,7 @@ Replays `spec/fixtures/cassettes/examples/node-openai-responses.json` (synthetic
 | ------------------------ | ----------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------- |
 | `ai_user_prompt_created` | Each question (two)                       | `prompt_text`, `intent` = `order_status` / `delivery_options`, `feature` = `responses_example`                                         |
 | `ai_response_received`   | Tool-call answer (two model calls)        | `llm_call_count` = 2, `tool_call_count` = 1, `tool_breakdown[].tool_name` = `lookup_order`, `total_reasoning_tokens`, `total_cost_usd` |
-| `ai_response_received`   | Follow-up cut off at `max_output_tokens`  | `response_status` = `success`, `finish_reason` = `length`, `total_reasoning_tokens`, `total_cost_usd`                                  |
+| `ai_response_received`   | Follow-up cut off at `max_output_tokens`  | `response_status` = `incomplete`, `error_type` = `length`, `finish_reason` = `length`, `total_reasoning_tokens`, `total_cost_usd`      |
 | `ai_response_received`   | Provider error (429 `insufficient_quota`) | `response_status` = `error`, `error_type` = `rate_limit`                                                                               |
 
 `total_cost_usd` is the registered price (`src/prices.ts`) times each call's usage.

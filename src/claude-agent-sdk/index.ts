@@ -19,17 +19,18 @@ import type {
 } from '@anthropic-ai/claude-agent-sdk';
 import { currentContext, currentInteraction } from '../core/context.js';
 import { safe } from '../core/debug.js';
-import { errorTypeForError, statusForError } from '../core/errors.js';
+import { errorTypeForError, statusForError, statusForErrorType } from '../core/errors.js';
 import {
   nonEmpty,
   startInteraction,
   type Interaction,
+  type LlmCall,
   type StartInteractionOptions,
 } from '../core/interaction.js';
 import { round8 } from '../core/pricing.js';
 import { normalizeProvider } from '../core/provider-normalization.js';
 import { toolResultValue } from '../core/tool-rules.js';
-import type { AnalyticsClient, ResponseStatus } from '../core/types.js';
+import type { AnalyticsClient, PauseReason, ResponseStatus } from '../core/types.js';
 
 /**
  * The session's cumulative usage after a turn: `modelUsage` and `total_cost_usd` of its
@@ -157,18 +158,37 @@ const HTTP_ERRORS: Record<number, string> = {
   504: 'timeout',
 };
 
-function statusOf(result: SDKResultMessage): { status: ResponseStatus; errorType?: string } {
+function statusOf(result: SDKResultMessage): {
+  status: ResponseStatus;
+  errorType?: string;
+  pauseReason?: PauseReason;
+} {
   if (String(result.terminal_reason ?? '').startsWith('aborted')) {
     return { status: 'cancelled', errorType: 'cancelled' };
   }
-  if (!result.is_error) return { status: 'success' };
+  // A PreToolUse hook deferred a tool call: the turn waits for the app to resume it.
+  if (
+    result.terminal_reason === 'tool_deferred' ||
+    (result as { deferred_tool_use?: unknown }).deferred_tool_use
+  ) {
+    return { status: 'paused', pauseReason: 'deferred_tool' };
+  }
+  if (!result.is_error) {
+    // The last answer was cut off at the output-token cap: incomplete, as `length` elsewhere.
+    if (result.stop_reason === 'max_tokens') return { status: 'incomplete', errorType: 'length' };
+    return { status: 'success' };
+  }
   const subtype = String(result.subtype ?? '');
   // subtype "success" with is_error means the final API call failed
   const errorType = subtype.startsWith('error_')
     ? subtype.slice('error_'.length) || 'api_error'
     : (HTTP_ERRORS[(result as { api_error_status?: number | null }).api_error_status ?? 0] ??
       'api_error');
-  return { status: errorType.includes('timeout') ? 'timeout' : 'error', errorType };
+  // error_max_turns / error_max_budget_usd stopped at a cap: incomplete, not failed
+  return {
+    status: errorType.includes('timeout') ? 'timeout' : statusForErrorType(errorType),
+    errorType,
+  };
 }
 
 // The last result of each session seen in this process (least recently used first), so a
@@ -568,6 +588,7 @@ class ResultRecorder {
             agentName: g.agentName,
             finishReason:
               g.main && alias === primaryAlias ? (result.stop_reason ?? undefined) : undefined,
+            ...(g.main && alias === primaryAlias ? mainLoopExtras(result) : {}),
           });
         });
         continue;
@@ -577,7 +598,7 @@ class ResultRecorder {
         integration: INTEGRATION,
         provider: providerOf(d.provider),
         model,
-        // SDK inputTokens excludes cache reads and writes: normalise to spec v0.2
+        // SDK inputTokens excludes cache reads and writes: normalise to spec v0.3
         inputTokens: d.input + d.cacheRead + d.cacheWrite,
         outputTokens: d.output,
         cachedInputTokens: d.cacheRead,
@@ -586,6 +607,7 @@ class ResultRecorder {
         costUsd: d.cost === undefined ? undefined : round8(d.cost),
         callCount: this.#callsByModel.get(model) ?? 1,
         finishReason: alias === primaryAlias ? (result.stop_reason ?? undefined) : undefined,
+        ...(alias === primaryAlias ? mainLoopExtras(result) : {}),
       });
     }
     if (models.length === 0) this.#recordMainLoop(interaction, result);
@@ -623,6 +645,7 @@ class ResultRecorder {
       callCount: Math.max(num(result.num_turns), 1),
       finishReason: result.stop_reason ?? undefined,
       usageKnown: known,
+      ...mainLoopExtras(result),
     });
   }
 
@@ -672,6 +695,7 @@ class ResultRecorder {
         callCount: g.calls,
         agentName: g.agentName,
         finishReason: g === main ? (result.stop_reason ?? undefined) : undefined,
+        ...(g === main ? mainLoopExtras(result) : {}),
       });
     }
     if (this.#mainModel) interaction.primaryModel(this.#mainModel, providerOf(undefined));
@@ -833,6 +857,28 @@ const totalsOf = (u: ModelUsage): UsageTotals => ({
   provider: u.provider,
 });
 
+/** Tier, server tool runs and 1-hour cache writes: only the main loop's `result.usage` has them. */
+function mainLoopExtras(
+  result: SDKResultMessage,
+): Pick<LlmCall, 'serviceTier' | 'serverToolCalls' | 'cacheWrite1hTokens'> {
+  const u = (result.usage ?? {}) as unknown as {
+    service_tier?: string | null;
+    speed?: string | null;
+    server_tool_use?: Record<string, unknown> | null;
+    cache_creation?: { ephemeral_1h_input_tokens?: number | null } | null;
+  };
+  const serverToolCalls: Record<string, number> = {};
+  // web_search_requests -> web_search
+  for (const [key, n] of Object.entries(u.server_tool_use ?? {}))
+    if (key.endsWith('_requests') && num(n) > 0)
+      serverToolCalls[key.slice(0, -'_requests'.length)] = num(n);
+  return {
+    serviceTier: u.speed === 'fast' ? 'fast' : (u.service_tier ?? undefined),
+    serverToolCalls: Object.keys(serverToolCalls).length ? serverToolCalls : undefined,
+    cacheWrite1hTokens: num(u.cache_creation?.ephemeral_1h_input_tokens),
+  };
+}
+
 // ModelUsage.provider -> OpenTelemetry gen_ai.provider.name
 const providerOf = (p: string | undefined): string => normalizeProvider(p) ?? 'anthropic';
 
@@ -846,18 +892,19 @@ function topModel(result: SDKResultMessage): string | undefined {
 
 /** Inside a caller's interaction, a failed result sets the status its end() reports. */
 function noteFailure(interaction: Interaction, result: SDKResultMessage): void {
-  const { status, errorType } = statusOf(result);
-  if (status !== 'success') interaction.hintOutcome(status, errorType);
+  const { status, errorType, pauseReason } = statusOf(result);
+  if (status !== 'success') interaction.hintOutcome(status, errorType, pauseReason);
 }
 
 function endWithResult(
   interaction: Interaction,
   result: SDKResultMessage,
 ): Record<string, unknown> | undefined {
-  const { status, errorType } = statusOf(result);
+  const { status, errorType, pauseReason } = statusOf(result);
   return interaction.end({
     status,
     errorType,
+    pauseReason,
     responseText: result.subtype === 'success' && !result.is_error ? result.result : undefined,
   });
 }

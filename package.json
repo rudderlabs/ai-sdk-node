@@ -1,7 +1,7 @@
 {
   "name": "@rudderstack/ai",
   "version": "0.4.0",
-  "description": "Automatic RudderStack AI events (spec v0.2) for OpenAI, OpenAI Agents, Anthropic, Google Gen AI, Vercel AI SDK, LangChain.js and the Claude Agent SDK, plus OpenTelemetry AI tracing",
+  "description": "Automatic RudderStack AI product events and MCP server events for Node.js AI apps: OpenAI, OpenAI Agents, Anthropic, Google Gen AI, Amazon Bedrock, Vercel AI SDK, LangChain.js and the Claude Agent SDK",
   "keywords": [
     "rudderstack",
     "analytics",
@@ -16,8 +16,8 @@
     "langchain",
     "langgraph",
     "claude-agent-sdk",
-    "opentelemetry",
-    "tracing",
+    "mcp",
+    "model-context-protocol",
     "product-analytics"
   ],
   "homepage": "https://github.com/rudderlabs/ai-sdk-node#readme",
@@ -160,7 +160,7 @@
   "types": "./dist/index.d.cts",
   "files": [
     "dist",
-    "spec/ai-events-v0.2.schema.json",
+    "spec/ai-events-v0.3.schema.json",
     "spec/ai-otel-span-v0.1.schema.json"
   ],
   "workspaces": [

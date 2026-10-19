@@ -1,7 +1,7 @@
 /**
  * Anthropic client wrapper: `@rudderstack/ai/anthropic`.
  *
- * Token normalisation (spec v0.2): Anthropic reports cache reads and writes
+ * Token normalisation (spec v0.3): Anthropic reports cache reads and writes
  * separately from `input_tokens`. Events report input as the total (uncached +
  * cache read + cache write), with cache reads also counted as cached input, so
  * totals mean the same for every provider.
@@ -35,6 +35,11 @@ interface Usage {
   cache_creation?: { ephemeral_1h_input_tokens?: number | null } | null;
   /** Extended thinking: the thinking part of output_tokens. */
   output_tokens_details?: { thinking_tokens?: number | null } | null;
+  service_tier?: string | null;
+  /** `fast` mode is reported here, not in `service_tier`. */
+  speed?: string | null;
+  /** Server-side tool runs by kind: `web_search_requests`, `web_fetch_requests`, … */
+  server_tool_use?: Record<string, unknown> | null;
 }
 interface Message {
   id?: string;
@@ -69,6 +74,18 @@ function normalise(usage: Usage | null | undefined): {
 const thinkingTokens = (usage: Usage | null | undefined): number | undefined =>
   usage?.output_tokens_details?.thinking_tokens ?? undefined;
 
+const serviceTier = (usage: Usage | null | undefined): string | undefined =>
+  usage?.speed === 'fast' ? 'fast' : (usage?.service_tier ?? undefined);
+
+/** `server_tool_use` counts keyed by kind: `web_search_requests` becomes `web_search`. */
+function serverToolCalls(usage: Usage | null | undefined): Record<string, number> | undefined {
+  const out: Record<string, number> = {};
+  for (const [key, n] of Object.entries(usage?.server_tool_use ?? {}))
+    if (key.endsWith('_requests') && typeof n === 'number' && n > 0)
+      out[key.slice(0, -'_requests'.length)] = n;
+  return Object.keys(out).length ? out : undefined;
+}
+
 const USAGE_FIELDS = [
   'input_tokens',
   'cache_read_input_tokens',
@@ -92,6 +109,8 @@ class MessagesObserver extends BaseStreamObserver {
     this.cachedInputTokens = read;
     this.cacheWriteTokens = write;
     this.cacheWrite1hTokens = write1h;
+    this.serviceTier = serviceTier(usage) ?? this.serviceTier;
+    this.serverToolCalls = serverToolCalls(usage) ?? this.serverToolCalls;
   }
 
   override onChunk(raw: unknown): boolean {
@@ -175,6 +194,8 @@ function recordMessage(
     cachedInputTokens: read,
     cacheWriteTokens: write,
     cacheWrite1hTokens: write1h,
+    serviceTier: serviceTier(usage),
+    serverToolCalls: serverToolCalls(usage),
     responseId: message.id,
     finishReason: message.stop_reason ?? undefined,
     usageKnown: usage != null,

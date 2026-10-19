@@ -145,7 +145,7 @@ it('serves the page and config, streams an answer and records feedback, all stit
   });
   expect(events[1]!.context!.wrapperLibrary).toMatchObject({
     integration: 'vercel-ai-sdk',
-    specVersion: '0.2.0',
+    specVersion: '0.3.0',
   });
 });
 

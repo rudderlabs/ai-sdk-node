@@ -10,7 +10,13 @@ import { state } from './state.js';
  * client (or their `classify` function) and send the labels as `ai_interaction_classified`.
  */
 
-export const DEFAULT_OUTCOMES = ['resolved', 'partial', 'unresolved', 'unclear'] as const;
+export const DEFAULT_OUTCOMES = [
+  'resolved',
+  'partial',
+  'unresolved',
+  'escalated',
+  'unclear',
+] as const;
 const DEFAULT_TIMEOUT_MS = 5000;
 /** Turn text sent to the classifier, whatever the conversation's length. */
 export const TURN_CHAR_CAP = 12_000;
@@ -34,7 +40,7 @@ export interface ClassifierOptions {
   classify?: ClassifyFn | undefined;
   /** Your intents. Anything else becomes `other`. Required with `client`. */
   intents?: readonly string[] | undefined;
-  /** Outcomes; anything else becomes `unclear`. Default `resolved`, `partial`, `unresolved`, `unclear`. */
+  /** Outcomes; anything else becomes `unclear`. Default `resolved`, `partial`, `unresolved`, `escalated`, `unclear`. */
   outcomes?: readonly string[] | undefined;
   /** With `client`: also send `intent_summary`, one masked sentence about what the user tried to do. Default `false`. */
   intentSummary?: boolean | undefined;
@@ -490,7 +496,7 @@ export async function pendingClassifications(timeoutMs?: number): Promise<boolea
   return !pending.size && !queue.length;
 }
 
-function withTimeout<T>(work: (signal: AbortSignal) => Promise<T>, ms: number): Promise<T> {
+export function withTimeout<T>(work: (signal: AbortSignal) => Promise<T>, ms: number): Promise<T> {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   return Promise.race([
@@ -500,6 +506,7 @@ function withTimeout<T>(work: (signal: AbortSignal) => Promise<T>, ms: number): 
         controller.abort();
         reject(new Error(`classification timed out after ${String(ms)} ms`));
       }, ms);
+      timer.unref?.(); // a pending classification never keeps the process alive, as in Python
     }),
   ]).finally(() => clearTimeout(timer));
 }
@@ -511,6 +518,43 @@ interface OtelApi {
   };
 }
 let otel: OtelApi | null | undefined;
+
+/**
+ * Runs `fn` outside any interaction, untracked and untraced: no wrapper, span or event sees the
+ * SDK's own work (the classifier's or an evaluator's model calls).
+ */
+export function isolated<T>(fn: () => T): T {
+  return state.untracked.run(true, () => state.interactionStore.exit(() => untraced(fn)));
+}
+
+/**
+ * Queues background work after an answer (classification, evaluation), sharing one concurrency
+ * cap and queue. Never blocks or throws; beyond the queue the work is dropped with a warning.
+ * The promise settles when the work is done.
+ */
+export function enqueue(job: () => Promise<void>): Promise<void> | undefined {
+  if (queue.length >= MAX_QUEUED) {
+    warnOnce(
+      'classify-dropped',
+      `classification and evaluation queue full (${String(MAX_QUEUED)} waiting); interactions are left unlabelled`,
+      DROP_WARNING_EVERY_MS,
+    );
+    return undefined;
+  }
+  let done!: () => void;
+  const settled = new Promise<void>((resolve) => {
+    done = resolve;
+  });
+  queue.push(async () => {
+    try {
+      await job();
+    } finally {
+      done();
+    }
+  });
+  pump();
+  return settled;
+}
 
 /**
  * Runs `fn` with OpenTelemetry tracing suppressed (when the API is installed), so no
@@ -542,14 +586,6 @@ export function scheduleClassification(
 ): Promise<void> | undefined {
   const config = state.config.classifier;
   if (!config) return undefined;
-  if (queue.length >= MAX_QUEUED) {
-    warnOnce(
-      'classify-dropped',
-      `intent classification queue full (${String(MAX_QUEUED)} waiting); interactions are left unclassified`,
-      DROP_WARNING_EVERY_MS,
-    );
-    return undefined;
-  }
   const turn = buildTurn(interaction, snapshot, config);
   if (!turn.prompt && !turn.answer) {
     warnOnce(
@@ -559,19 +595,7 @@ export function scheduleClassification(
     );
     return undefined;
   }
-  let done!: () => void;
-  const settled = new Promise<void>((resolve) => {
-    done = resolve;
-  });
-  queue.push(async () => {
-    try {
-      await classify(interaction, turn, config, send);
-    } finally {
-      done();
-    }
-  });
-  pump();
-  return settled;
+  return enqueue(() => classify(interaction, turn, config, send));
 }
 
 async function classify(
@@ -583,20 +607,12 @@ async function classify(
   const started = performance.now();
   const custom = config.classify;
   // Outside the interaction and untracked: no wrapper, span or event sees the classifier's call.
-  const outcome = await state.untracked.run(true, () =>
-    state.interactionStore.exit(() =>
-      untraced(() =>
-        withTimeout(async (signal): Promise<{ parsed: unknown; reply?: ModelReply }> => {
-          if (custom) return { parsed: await custom(turn) };
-          const reply = await callModel(
-            config,
-            classifierPrompt(turn, config.intentSummary),
-            signal,
-          );
-          return { parsed: parseReply(reply.text), reply };
-        }, config.timeoutMs),
-      ),
-    ),
+  const outcome = await isolated(() =>
+    withTimeout(async (signal): Promise<{ parsed: unknown; reply?: ModelReply }> => {
+      if (custom) return { parsed: await custom(turn) };
+      const reply = await callModel(config, classifierPrompt(turn, config.intentSummary), signal);
+      return { parsed: parseReply(reply.text), reply };
+    }, config.timeoutMs),
   );
   const parsed = outcome.parsed as ClassifyResult | undefined;
   if (!parsed || typeof parsed !== 'object') {

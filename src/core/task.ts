@@ -1,5 +1,5 @@
 import { pendingClassifications } from './classify.js';
-import { debugError } from './debug.js';
+import { debugError, warnOnce } from './debug.js';
 import { rememberClient } from './emit.js';
 import { flushClient as settleFlush } from '../internal/flush.js';
 import {
@@ -104,19 +104,44 @@ export type FlushErrorLogger = (error: unknown) => void;
 const logFlushError: FlushErrorLogger = (error) =>
   debugError('analytics flush failed (ignored)', error);
 
-/** Flushes one RudderStack client; promise-, callback- and synchronous clients all settle. */
-export function flushClient(
+/**
+ * Longest wait for a client's flush. rudder-sdk-node sets no HTTP timeout, so a hung data plane
+ * would never settle it and `flush()` / `aiTask` would never return; the flush itself goes on.
+ */
+export const CLIENT_FLUSH_TIMEOUT_MS = 10_000;
+
+/**
+ * Flushes one RudderStack client; promise-, callback- and synchronous clients all settle.
+ * Resolves `false` when the flush did not settle within {@link CLIENT_FLUSH_TIMEOUT_MS}.
+ */
+export async function flushClient(
   client: { flush?: (callback?: (error?: unknown) => void) => unknown } | null | undefined,
   onError: FlushErrorLogger = logFlushError,
-): Promise<void> {
-  return settleFlush(client, onError, true);
+): Promise<boolean> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<false>((resolve) => {
+    timer = setTimeout(() => resolve(false), CLIENT_FLUSH_TIMEOUT_MS);
+    timer.unref?.(); // never keeps the process alive
+  });
+  try {
+    const flushed = await Promise.race([
+      settleFlush(client, onError, true).then(() => true),
+      expired,
+    ]);
+    if (!flushed) warnOnce('flush-timeout', 'analytics flush did not finish in time; not waiting');
+    return flushed;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
  * Waits for pending intent classifications (at most `timeoutMs`, default the classifier timeout
  * plus a second), then flushes every RudderStack client the SDK has used: the configured one,
  * and those given to interactions, contexts, wrappers, handlers and tracing. Call it before a
- * script, worker or serverless handler exits. Resolves to whether every classification finished.
+ * script, worker or serverless handler exits. Each client flush is awaited for at most
+ * {@link CLIENT_FLUSH_TIMEOUT_MS}. Resolves to whether every classification and every client flush
+ * finished in time.
  */
 export async function flush({ timeoutMs }: { timeoutMs?: number } = {}): Promise<boolean> {
   const finished = await pendingClassifications(timeoutMs);
@@ -127,6 +152,6 @@ export async function flush({ timeoutMs }: { timeoutMs?: number } = {}): Promise
     if (client) clients.push(client);
     else state.clients.delete(ref);
   }
-  await Promise.all(clients.map((c) => flushClient(c as Interaction['analytics'])));
-  return finished;
+  const flushed = await Promise.all(clients.map((c) => flushClient(c as Interaction['analytics'])));
+  return finished && flushed.every(Boolean);
 }

@@ -578,7 +578,7 @@ describe('chat.completions.create', () => {
 });
 
 describe('helpers built on create()', () => {
-  it('fails a parse() cut off at the token limit as length, keeping the billed call', async () => {
+  it('ends a parse() cut off at the token limit as incomplete (length), keeping the billed call', async () => {
     const analytics = setup({ prices: PRICES });
     llm.reset();
     llm.script('openai.chat', {
@@ -606,7 +606,7 @@ describe('helpers built on create()', () => {
       }),
     ).rejects.toThrow(/length/);
     expect(analytics.response()).toMatchObject({
-      response_status: 'error',
+      response_status: 'incomplete',
       error_type: 'length',
       finish_reason: 'length',
       total_input_tokens: 10,
@@ -615,7 +615,7 @@ describe('helpers built on create()', () => {
     expect(analytics.response().total_cost_usd).toBeGreaterThan(0);
   });
 
-  it('fails a parse() marked by the X-Stainless-Helper-Method header, as early openai 7.x sends it', async () => {
+  it('ends a parse() marked by the X-Stainless-Helper-Method header, as early openai 7.x sends it', async () => {
     const analytics = setup();
     llm.reset();
     llm.script('openai.chat', {
@@ -636,13 +636,13 @@ describe('helpers built on create()', () => {
       { headers: { 'X-Stainless-Helper-Method': 'chat.completions.parse' } },
     );
     expect(analytics.response()).toMatchObject({
-      response_status: 'error',
+      response_status: 'incomplete',
       error_type: 'length',
       finish_reason: 'length',
     });
   });
 
-  it('fails a filtered parse(), which throws, but not the same answer from create()', async () => {
+  it('fails a filtered answer from parse() and from create()', async () => {
     const analytics = setup();
     const filtered = {
       json: {
@@ -685,8 +685,12 @@ describe('helpers built on create()', () => {
       error_type: 'content_filter',
       finish_reason: 'content_filter',
     });
-    expect(created).toMatchObject({ response_status: 'success', finish_reason: 'content_filter' });
-    expect(created).not.toHaveProperty('error_type');
+    // A filtered answer fails from create() too: the core derives it from the finish reason.
+    expect(created).toMatchObject({
+      response_status: 'error',
+      error_type: 'content_filter',
+      finish_reason: 'content_filter',
+    });
   });
 
   it('tracks chat.completions.parse()', async () => {
@@ -1439,5 +1443,173 @@ describe('errorTypeForError', () => {
     });
     expect(errorTypeForError(overflow)).toBe('invalid_request');
     expect(errorTypeForError({ cause: { name: 'Something' } })).toBe('api_error');
+  });
+});
+
+describe('spec v0.3 call fields and outcomes', () => {
+  const chatJson = (id: string, choice: Record<string, unknown>, extra: object = {}) => ({
+    json: {
+      id,
+      object: 'chat.completion',
+      created: 1,
+      model: 'gpt-4o-mini',
+      choices: [{ index: 0, message: { role: 'assistant', content: 'a' }, ...choice }],
+      usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
+      ...extra,
+    },
+  });
+  const chatSse = (id: string, finishReason: string, extra: object = {}) => {
+    const base = {
+      id,
+      object: 'chat.completion.chunk',
+      created: 1,
+      model: 'gpt-4o-mini',
+      ...extra,
+    };
+    return {
+      sse: [
+        {
+          data: { ...base, choices: [{ index: 0, delta: { content: 'a' }, finish_reason: null }] },
+        },
+        { data: { ...base, choices: [{ index: 0, delta: {}, finish_reason: finishReason }] } },
+        {
+          data: {
+            ...base,
+            choices: [],
+            usage: { prompt_tokens: 3, completion_tokens: 2, total_tokens: 5 },
+          },
+        },
+        { data: '[DONE]' },
+      ],
+    };
+  };
+  const response = (id: string, fields: Record<string, unknown>) => ({
+    id,
+    object: 'response',
+    created_at: 1,
+    model: 'gpt-4.1',
+    status: 'completed',
+    output: [],
+    usage: { input_tokens: 10, output_tokens: 2, total_tokens: 12 },
+    ...fields,
+  });
+  const terminal = (type: string, body: Record<string, unknown>) => ({
+    sse: [{ event: type, data: { type, response: body } }],
+  });
+  const chat = async (stream: boolean) => {
+    const openai = client({ streamUsage: true });
+    if (!stream)
+      return openai.chat.completions.create({ model: 'gpt-4o-mini', messages: ask('hi') });
+    for await (const _ of await openai.chat.completions.create({
+      model: 'gpt-4o-mini',
+      messages: ask('hi'),
+      stream: true,
+    }));
+  };
+  const responses = async (stream: boolean) => {
+    const openai = client();
+    if (!stream) return openai.responses.create({ model: 'gpt-4.1', input: 'hi' });
+    for await (const _ of await openai.responses.create({
+      model: 'gpt-4.1',
+      input: 'hi',
+      stream: true,
+    }));
+  };
+
+  it('reports the Chat Completions service tier, streamed or not', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    llm.script(
+      'openai.chat',
+      chatJson('chatcmpl-tier', { finish_reason: 'stop' }, { service_tier: 'priority' }),
+      chatSse('chatcmpl-tier-s', 'stop', { service_tier: 'flex' }),
+    );
+    await chat(false);
+    await chat(true);
+    expect(
+      analytics.named('ai_llm_response_received').map((e) => e.properties.service_tier),
+    ).toEqual(['fast', 'flex']);
+  });
+
+  it('reports the Responses service tier and per-call billed server tools, streamed or not', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const output = [
+      { type: 'web_search_call', id: 'ws_1', status: 'completed' },
+      { type: 'web_search_call', id: 'ws_2', status: 'completed' },
+      { type: 'file_search_call', id: 'fs_1', status: 'completed', queries: [] },
+      { type: 'code_interpreter_call', id: 'ci_1', status: 'completed' },
+      { type: 'image_generation_call', id: 'ig_1', status: 'completed' },
+      // not billed per call
+      { type: 'function_call', id: 'fc_1', call_id: 'c1', name: 'f', arguments: '{}' },
+      { type: 'mcp_call', id: 'mcp_1', name: 'm', server_label: 's', arguments: '{}' },
+    ];
+    const body = response('resp_tier', { service_tier: 'default', output });
+    llm.script(
+      'openai.responses',
+      { json: body },
+      terminal('response.completed', { ...body, id: 'resp_tier_s', service_tier: 'flex' }),
+    );
+    await responses(false);
+    await responses(true);
+    const calls = analytics.named('ai_llm_response_received').map((e) => e.properties);
+    expect(calls).toMatchObject([
+      { service_tier: 'standard', server_tool_call_count: 5 },
+      { service_tier: 'flex', server_tool_call_count: 5 },
+    ]);
+  });
+
+  it('ends a chat answer cut off at the token limit as incomplete and a filtered one as error', async () => {
+    const analytics = setup();
+    llm.script(
+      'openai.chat',
+      chatJson('chatcmpl-l', { finish_reason: 'length' }),
+      chatSse('chatcmpl-ls', 'length'),
+      chatJson('chatcmpl-f', { finish_reason: 'content_filter' }),
+      chatSse('chatcmpl-fs', 'content_filter'),
+    );
+    for (const stream of [false, true, false, true]) await chat(stream);
+    expect(
+      analytics
+        .named('ai_response_received')
+        .map((e) => [e.properties.response_status, e.properties.error_type]),
+    ).toEqual([
+      ['incomplete', 'length'],
+      ['incomplete', 'length'],
+      ['error', 'content_filter'],
+      ['error', 'content_filter'],
+    ]);
+  });
+
+  it('ends an incomplete Responses answer as incomplete (token limit) or error (content filter)', async () => {
+    const analytics = setup();
+    const cut = response('resp_l', {
+      status: 'incomplete',
+      incomplete_details: { reason: 'max_output_tokens' },
+    });
+    const filtered = response('resp_f', {
+      status: 'incomplete',
+      incomplete_details: { reason: 'content_filter' },
+    });
+    llm.script(
+      'openai.responses',
+      { json: cut },
+      terminal('response.incomplete', { ...cut, id: 'resp_ls' }),
+      { json: filtered },
+      terminal('response.incomplete', { ...filtered, id: 'resp_fs' }),
+    );
+    for (const stream of [false, true, false, true]) await responses(stream);
+    expect(
+      analytics
+        .named('ai_response_received')
+        .map((e) => [
+          e.properties.response_status,
+          e.properties.error_type,
+          e.properties.finish_reason,
+        ]),
+    ).toEqual([
+      ['incomplete', 'length', 'length'],
+      ['incomplete', 'length', 'length'],
+      ['error', 'content_filter', 'content_filter'],
+      ['error', 'content_filter', 'content_filter'],
+    ]);
   });
 });

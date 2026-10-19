@@ -1,7 +1,14 @@
-import type { ActionType, ResponseStatus } from './types.js';
+import type {
+  ActionType,
+  AttachmentType,
+  PauseReason,
+  ResponseStatus,
+  ServiceTier,
+  Surface,
+} from './types.js';
 
 /** Version of the AI events spec the events follow, sent as `context.wrapperLibrary.specVersion`. */
-export const SPEC_VERSION = '0.2.0';
+export const SPEC_VERSION = '0.3.0';
 
 /** `anonymousId` used for system-triggered events that have no user identity. */
 export const SYSTEM_ANONYMOUS_ID = 'ai_system';
@@ -16,6 +23,10 @@ export const ACTION_TYPES: ReadonlySet<ActionType> = new Set([
   'shared',
   'reported',
   'regenerated',
+  'accepted',
+  'rejected',
+  'edited',
+  'clicked_through',
 ]);
 
 export const RESPONSE_STATUSES: ReadonlySet<ResponseStatus> = new Set([
@@ -24,4 +35,42 @@ export const RESPONSE_STATUSES: ReadonlySet<ResponseStatus> = new Set([
   'timeout',
   'cancelled',
   'paused',
+  'incomplete',
+]);
+
+export const PAUSE_REASONS: ReadonlySet<PauseReason> = new Set([
+  'approval',
+  'human_input',
+  'deferred_tool',
+  'auth_required',
+  'other',
+]);
+
+export const SURFACES: ReadonlySet<Surface> = new Set([
+  'web',
+  'mobile',
+  'slack',
+  'teams',
+  'email',
+  'chatgpt_app',
+  'claude_app',
+  'ide',
+  'api',
+  'other',
+]);
+
+export const SERVICE_TIERS: ReadonlySet<ServiceTier> = new Set([
+  'batch',
+  'flex',
+  'standard',
+  'fast',
+  'other',
+]);
+
+export const ATTACHMENT_TYPES: ReadonlySet<AttachmentType> = new Set([
+  'image',
+  'audio',
+  'video',
+  'pdf',
+  'file',
 ]);

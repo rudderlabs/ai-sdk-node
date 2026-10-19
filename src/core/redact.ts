@@ -49,6 +49,13 @@ export interface RuleSource {
 // Applied in this order; each replaces matches in the output of the previous one. Every rule
 // starts a match only where its lookbehind says a token begins, so masking stays linear.
 export const RULE_SOURCES: readonly RuleSource[] = [
+  {
+    // The body stops at the next `-----`, so an unterminated key is masked to there and never rescanned.
+    name: 'pem_private_key',
+    pattern:
+      '-----BEGIN[A-Z0-9 ]*PRIVATE KEY-----(?:[^-]|-(?!----))*(?:-----END[A-Z0-9 ]*PRIVATE KEY-----)?',
+    token: 'secret',
+  },
   { name: 'bearer', pattern: `${TOKEN}[Bb]earer[ \\t]+[A-Za-z0-9._~+/-]{16,}=*`, token: 'secret' },
   {
     name: 'jwt',
@@ -66,6 +73,7 @@ export const RULE_SOURCES: readonly RuleSource[] = [
     pattern: `${TOKEN}AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])`,
     token: 'secret',
   },
+  { name: 'google_oauth_token', pattern: `${TOKEN}ya29\\.[0-9A-Za-z_-]{20,}`, token: 'secret' },
   { name: 'slack_token', pattern: `${TOKEN}xox[abposr]-[A-Za-z0-9-]{10,}`, token: 'secret' },
   { name: 'github_token', pattern: `${TOKEN}gh[pousr]_[A-Za-z0-9]{20,}`, token: 'secret' },
   {

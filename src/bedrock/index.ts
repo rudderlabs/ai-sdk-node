@@ -216,16 +216,21 @@ export function wrapBedrock<T extends Sender>(
     const observe = (result: unknown): unknown => {
       const output = (result ?? {}) as ConverseOutput;
       if (streaming && output.stream) {
-        const observer = new ConverseStreamObserver(
-          PROVIDER,
-          INTEGRATION,
-          interaction,
-          ephemeral,
-          model,
-        );
-        observer.startedAt = startedAt;
-        observer.responseId = output.$metadata?.requestId;
-        output.stream = wrapStream(output.stream, observer, interaction, close);
+        const stream = output.stream;
+        const wrapped = safe(() => {
+          const observer = new ConverseStreamObserver(
+            PROVIDER,
+            INTEGRATION,
+            interaction,
+            ephemeral,
+            model,
+          );
+          observer.startedAt = startedAt;
+          observer.responseId = output.$metadata?.requestId;
+          return wrapStream(stream, observer, interaction, close);
+        });
+        if (wrapped) output.stream = wrapped;
+        else close?.(); // the caller's stream, untracked
         return result;
       }
       close?.();

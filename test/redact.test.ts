@@ -40,6 +40,8 @@ describe('masking cost', () => {
     urlish: `x://${'a'.repeat(100_000)}`,
     keyish: `token=${'a'.repeat(100_000)}`,
     upper: 'AB12'.repeat(25_000),
+    pemBegins: '-----BEGIN PRIVATE KEY-----'.repeat(3_700),
+    dashes: '-'.repeat(100_000),
   };
   it.each(Object.entries(adversarial))('%s (100 KB) masks in linear time', (_name, text) => {
     const started = performance.now();

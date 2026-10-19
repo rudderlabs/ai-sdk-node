@@ -42,8 +42,35 @@ export type Integration =
   | 'tracing'
   | 'tracing/vercel-ai-sdk';
 
-/** Final status of an answer, sent as `response_status`. */
-export type ResponseStatus = 'success' | 'error' | 'timeout' | 'cancelled' | 'paused';
+/**
+ * Final status of an answer, sent as `response_status`. `paused`: the run waits for something
+ * outside it (see {@link PauseReason}). `incomplete`: it stopped at a cap (max turns, max output
+ * tokens, a budget); `error_type` names the cap.
+ */
+export type ResponseStatus =
+  'success' | 'error' | 'timeout' | 'cancelled' | 'paused' | 'incomplete';
+
+/** What a `paused` run waits for, sent as `pause_reason`. */
+export type PauseReason = 'approval' | 'human_input' | 'deferred_tool' | 'auth_required' | 'other';
+
+/** Where the user met the AI, sent as `surface`. Set by the app: the SDK cannot tell. */
+export type Surface =
+  | 'web'
+  | 'mobile'
+  | 'slack'
+  | 'teams'
+  | 'email'
+  | 'chatgpt_app'
+  | 'claude_app'
+  | 'ide'
+  | 'api'
+  | 'other';
+
+/** The tier that served a model call, sent as `service_tier`. */
+export type ServiceTier = 'batch' | 'flex' | 'standard' | 'fast' | 'other';
+
+/** Kinds of files attached to a prompt, sent as `attachment_types`. */
+export type AttachmentType = 'image' | 'audio' | 'video' | 'pdf' | 'file';
 
 /** Who started the interaction: a person (`user`) or the app itself (`system`). */
 export type Trigger = 'user' | 'system';
@@ -55,7 +82,11 @@ export type ActionType =
   | 'copied_response'
   | 'shared'
   | 'reported'
-  | 'regenerated';
+  | 'regenerated'
+  | 'accepted'
+  | 'rejected'
+  | 'edited'
+  | 'clicked_through';
 
 /** Extra message context merged into every event, such as `{ app: { build: '7' } }`. */
 export type MessageContext = Record<string, unknown>;

@@ -31,7 +31,7 @@ export interface RudderStackMiddlewareOptions {
 }
 
 /**
- * Spec v0.2 token fields derived from AI SDK usage.
+ * Spec v0.3 token fields derived from AI SDK usage.
  * @deprecated Internal, removed in 1.0.
  */
 export interface NormalisedUsage {
@@ -71,7 +71,7 @@ function gatewayOf(providerMetadata: unknown): {
 }
 
 /**
- * Spec v0.2 token fields from AI SDK usage, in any of its shapes:
+ * Spec v0.3 token fields from AI SDK usage, in any of its shapes:
  * - v6/v7 provider usage (`inputTokens.total`, `cacheRead`, `cacheWrite`; `outputTokens.total`
  *   includes reasoning);
  * - v6/v7 `generateText` usage (`inputTokenDetails`, `outputTokenDetails`);
@@ -142,7 +142,7 @@ function usageOf(usage: unknown, providerMetadata?: unknown): Usage | undefined 
 }
 
 /**
- * Normalises AI SDK v5, v6 or v7 usage to spec v0.2 token fields; `undefined` when usage is unknown.
+ * Normalises AI SDK v5, v6 or v7 usage to spec v0.3 token fields; `undefined` when usage is unknown.
  * @deprecated Internal, removed in 1.0.
  */
 export function normaliseUsage(usage: unknown): Usage | undefined {
@@ -150,12 +150,27 @@ export function normaliseUsage(usage: unknown): Usage | undefined {
 }
 
 const finishReasonOf = (fr: unknown): string | undefined => {
+  let reason = fr;
   if (fr && typeof fr === 'object') {
     const { unified, raw } = fr as { unified?: string; raw?: string };
-    return unified ?? raw;
+    reason = unified ?? raw;
   }
-  return typeof fr === 'string' ? fr : undefined;
+  // The spec's term, so the core fails a filtered answer.
+  return reason === 'content-filter'
+    ? 'content_filter'
+    : typeof reason === 'string'
+      ? reason
+      : undefined;
 };
+
+/** The service tier a provider reports in its metadata (`providerMetadata.openai.serviceTier`). */
+function serviceTierOf(providerMetadata: unknown): string | undefined {
+  for (const meta of Object.values(obj(providerMetadata) ?? {})) {
+    const tier = obj(meta)?.serviceTier;
+    if (typeof tier === 'string') return tier;
+  }
+  return undefined;
+}
 
 const providerOf = (model: { provider?: unknown }): string | undefined =>
   typeof model.provider === 'string' && model.provider
@@ -278,6 +293,7 @@ export function rudderstackMiddleware(
       toolCalls: ToolCall[];
       toolResults: ToolResultPart[];
       text?: string | undefined;
+      approval?: boolean;
       cancelled: boolean;
       startedAt: number;
     },
@@ -292,6 +308,7 @@ export function rudderstackMiddleware(
       requestedModel: requested,
       ...(u ?? {}),
       costUsd: gateway.costUsd,
+      serviceTier: serviceTierOf(r.providerMetadata),
       agentName,
       responseId: r.responseId,
       finishReason: finishReasonOf(r.finishReason),
@@ -305,6 +322,9 @@ export function rudderstackMiddleware(
       interaction.recordToolCall(r.toolCalls.length, r.toolCalls);
       for (const part of r.toolResults) recordResponseToolResult(interaction, part);
     }
+    // The provider holds a tool call for the user's approval: the run stops here unless a
+    // later call in the interaction answers.
+    if (r.approval && !r.cancelled) interaction.hintOutcome('paused', undefined, 'approval');
   };
 
   const failed = (
@@ -392,6 +412,7 @@ export function rudderstackMiddleware(
           toolCalls,
           toolResults: content,
           text: content.map((c) => (c.type === 'text' ? c.text : '')).join(''),
+          approval: content.some((c) => c.type === 'tool-approval-request'),
           cancelled: false,
           startedAt,
         });
@@ -423,6 +444,7 @@ export function rudderstackMiddleware(
         toolCalls: ToolCall[];
         toolResults: ToolResultPart[];
         text: string;
+        approval?: boolean;
       } = {
         toolCalls: [],
         toolResults: [],
@@ -465,6 +487,9 @@ export function rudderstackMiddleware(
                 break;
               case 'tool-result':
                 seen.toolResults.push(part);
+                break;
+              case 'tool-approval-request':
+                seen.approval = true;
                 break;
               case 'finish':
                 seen.usage = part.usage;

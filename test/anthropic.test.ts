@@ -1,10 +1,11 @@
 import Anthropic from '@anthropic-ai/sdk';
 import { betaZodTool } from '@anthropic-ai/sdk/helpers/beta/zod';
 import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { aiInteraction } from '../src/index.ts';
 import { wrapAnthropic } from '../src/anthropic/index.ts';
+import { Interaction } from '../src/core/interaction.ts';
 import { checkedClient, setup } from './helpers.ts';
 
 const SONNET = {
@@ -63,6 +64,52 @@ describe('messages.create', () => {
       (u.input_tokens * 3 + 1000 * 0.3 + 200 * 3.75 + u.output_tokens * 15) / 1e6,
       10,
     );
+  });
+
+  it('reports an answer cut off at max_tokens as incomplete with error_type length', async () => {
+    const analytics = setup();
+    llm.script('anthropic.messages', {
+      json: {
+        id: 'msg_cap',
+        type: 'message',
+        role: 'assistant',
+        model: 'claude-haiku-4-5',
+        content: [{ type: 'text', text: 'Once upon' }],
+        stop_reason: 'max_tokens',
+        stop_sequence: null,
+        usage: { input_tokens: 5, output_tokens: 2 },
+      },
+    });
+    await aiInteraction({ userId: 'u' }, () =>
+      client().messages.create({ model: 'claude-haiku-4-5', max_tokens: 2, messages: ask('hi') }),
+    );
+    expect(analytics.response()).toMatchObject({
+      response_status: 'incomplete',
+      error_type: 'length',
+      finish_reason: 'max_tokens',
+    });
+  });
+
+  it('returns the raw stream, untracked, when wrapping it fails', async () => {
+    setup();
+    const spy = vi.spyOn(Interaction.prototype, 'beforeEnd').mockImplementation(() => {
+      throw new Error('tracking bug');
+    });
+    try {
+      const kinds: string[] = [];
+      await aiInteraction({ userId: 'u' }, async () => {
+        const stream = await client().messages.create({
+          model: 'claude-haiku-4-5',
+          max_tokens: 10,
+          messages: ask('hi'),
+          stream: true,
+        });
+        for await (const e of stream) kinds.push(e.type);
+      });
+      expect(kinds.at(-1)).toBe('message_stop');
+    } finally {
+      spy.mockRestore();
+    }
   });
 
   it('records a streamed message', async () => {
@@ -604,6 +651,81 @@ describe('cache writes and partial usage', () => {
       total_cached_input_tokens: 1000,
       total_output_tokens: 5,
     });
+  });
+});
+
+describe('service tier and server tools', () => {
+  const usage = (extra: Record<string, unknown>) => ({
+    input_tokens: 10,
+    output_tokens: 5,
+    cache_read_input_tokens: 0,
+    cache_creation_input_tokens: 0,
+    ...extra,
+  });
+  const reply = (u: Record<string, unknown>) => ({
+    id: 'msg_tier',
+    type: 'message',
+    role: 'assistant',
+    model: 'claude-sonnet-4-5',
+    content: [{ type: 'text', text: 'ok' }],
+    stop_reason: 'end_turn',
+    stop_sequence: null,
+    usage: u,
+  });
+  const run = async (stream: boolean, u: Record<string, unknown>) => {
+    const analytics = setup();
+    if (stream) {
+      llm.script('anthropic.messages', {
+        sse: [
+          {
+            event: 'message_start',
+            data: {
+              type: 'message_start',
+              message: { ...reply(usage({ service_tier: u.service_tier })), content: [] },
+            },
+          },
+          {
+            event: 'message_delta',
+            data: {
+              type: 'message_delta',
+              delta: { stop_reason: 'end_turn', stop_sequence: null },
+              usage: usage(u),
+            },
+          },
+          { event: 'message_stop', data: { type: 'message_stop' } },
+        ],
+      });
+    } else llm.script('anthropic.messages', { json: reply(usage(u)) });
+    await aiInteraction({ userId: 'u' }, async () => {
+      const r = await client().messages.create({
+        model: 'claude-sonnet-4-5',
+        max_tokens: 10,
+        messages: ask('hi'),
+        ...(stream ? { stream: true as const } : {}),
+      });
+      if (stream) for await (const _ of r as AsyncIterable<unknown>);
+    });
+    return (analytics.response().usage_breakdown as Array<Record<string, unknown>>)[0];
+  };
+
+  it.each([false, true])(
+    'reports the service tier and server tool calls by kind (stream: %s)',
+    async (stream) => {
+      const entry = await run(stream, {
+        service_tier: 'batch',
+        server_tool_use: {
+          web_search_requests: 2,
+          web_fetch_requests: 1,
+          code_execution_requests: 1,
+        },
+      });
+      expect(entry).toMatchObject({ service_tier: 'batch', server_tool_call_count: 4 });
+    },
+  );
+
+  it.each([false, true])('reports fast mode as the fast tier (stream: %s)', async (stream) => {
+    const entry = await run(stream, { service_tier: 'standard', speed: 'fast' });
+    expect(entry).toMatchObject({ service_tier: 'fast' });
   });
 });
 

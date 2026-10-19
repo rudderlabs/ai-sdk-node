@@ -17,7 +17,7 @@ src/core/           accumulator (Interaction), context, pricing, trackAction, ev
 src/internal/       client proxy and stream wrapper shared by the provider wrappers
 src/<integration>/  one entry point per integration (openai, anthropic, vercel-ai-sdk, langchain, claude-agent-sdk)
 src/tracing/        OpenTelemetry span exporter (@rudderstack/ai/tracing); vercel-ai-sdk/ is the /tracing/vercel-ai-sdk preset
-spec/               AI events spec v0.2 and ai_otel_span v0.1 JSON Schemas (byte copies shared with the Python SDK; not formatted)
+spec/               AI events spec v0.3 and ai_otel_span v0.1 JSON Schemas (byte copies shared with the Python SDK; not formatted)
 spec/fixtures/      cross-SDK conformance scenarios shared with the Python SDK (see FIXTURE-FORMAT.md), plus tracing-conformance-v0.1.json
 testkit/            mock LLM server, mock RudderStack data plane, spec and OTLP validators, OTel Collector client and config (testkit/otel-collector/) (private workspace package)
 test/               unit tests; test/tracing/ for the tracing entries
@@ -41,7 +41,7 @@ scripts/            peer-version installer, npm pack check, branch cleanup
 
 - Tests use the real provider SDKs and frameworks. Only the network is replaced: clients point at the local mock LLM server (`testkit/src/mock-llm-server.ts`), which speaks the OpenAI and Anthropic HTTP APIs well enough for the SDKs, LangChain, the Vercel AI SDK and the real Claude Code binary. Extend the mock instead of stubbing an SDK.
 - Every event emitted in a test is validated against the spec schema (see `test/helpers.ts`).
-- `spec/fixtures/conformance-v0.2.json` holds declarative scenarios both SDKs must pass (`test/conformance.test.ts` is the Node.js driver). When behaviour changes on purpose, update the expected events there (`UPDATE_CONFORMANCE=1 npm test -- conformance`, then review the diff) and in the Python SDK's copy.
+- `spec/fixtures/conformance-v0.3.json` holds declarative scenarios both SDKs must pass (`test/conformance.test.ts` is the Node.js driver). When behaviour changes on purpose, update the expected events there (`UPDATE_CONFORMANCE=1 npm test -- conformance`, then review the diff) and in the Python SDK's copy.
 - Keep behaviour and payloads identical to the Python SDK (`rudderlabs/ai-sdk-python`): event and property names, integration tags, `context.wrapperLibrary`, error types and option semantics (camelCase here, snake_case there).
 - `spec/fixtures/tracing-conformance-v0.1.json` holds span inputs and the exact `ai_otel_span` message both SDKs must produce (`test/tracing/conformance.test.ts` generates and checks it). After an intended change, regenerate it with `UPDATE_FIXTURES=1 npx vitest run test/tracing/conformance`, review the diff and copy the file byte for byte to the Python SDK.
 - Span events' `properties.otlp` can also be checked against a real OpenTelemetry Collector: `./testkit/otel-collector/start.sh` (Docker) prints `OTEL_COLLECTOR_URL` and `OTEL_COLLECTOR_OUTPUT`; export them and the collector tests run instead of being skipped.

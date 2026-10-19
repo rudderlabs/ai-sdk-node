@@ -71,6 +71,9 @@ export const CONTENT_ATTRIBUTE_KEYS: readonly string[] = [
   'ai.decision.state',
   'ai.decision.questions',
   'ai.decision.answers',
+  // OpenLLMetry (Traceloop) workflow and task spans
+  'traceloop.entity.input',
+  'traceloop.entity.output',
 ];
 
 /** Attribute key prefixes (plain `startsWith`) that hold content. Identical to the Python SDK. */
@@ -92,10 +95,33 @@ export const CONTENT_ATTRIBUTE_PREFIXES: readonly string[] = [
 
 /**
  * Attribute key prefixes that are never exported, whatever `captureContent` says: the Vercel AI SDK
- * records every per-call request header (`Authorization`, API keys) under `ai.request.headers.`.
+ * records every per-call request header (`Authorization`, API keys) under `ai.request.headers.`,
+ * and HTTP instrumentations record headers under `http.request.header.` / `http.response.header.`.
  * Identical to the Python SDK.
  */
-export const ALWAYS_STRIPPED_ATTRIBUTE_PREFIXES: readonly string[] = ['ai.request.headers.'];
+export const ALWAYS_STRIPPED_ATTRIBUTE_PREFIXES: readonly string[] = [
+  'ai.request.headers.',
+  'http.request.header.',
+  'http.response.header.',
+];
+
+/**
+ * Attribute keys that are never exported: the client's address, user agent and full URLs (with
+ * `exportAllSpans`, HTTP server spans carry them). `http.route` stays. Identical to the Python SDK.
+ */
+export const ALWAYS_STRIPPED_ATTRIBUTE_KEYS: readonly string[] = [
+  'client.address',
+  'http.client_ip',
+  'net.peer.ip',
+  'network.peer.address',
+  'user_agent.original',
+  'http.user_agent',
+  'url.full',
+  'url.path',
+  'url.query',
+  'http.url',
+  'http.target',
+];
 
 /** Span event names that carry content and are dropped unless `captureContent` is true. */
 export const CONTENT_EVENT_NAMES: readonly string[] = [

@@ -93,6 +93,8 @@ function errorType(err: unknown, depth: number): string {
     return 'invalid_request';
   }
   if (name.includes('connection')) return 'connection_error';
+  // The OpenAI Agents SDK stops a run at its turn limit.
+  if (name.includes('maxturnsexceeded')) return 'max_turns';
   // The OpenAI SDK's parse helpers throw these on a completed (billed) call: name the finish reason.
   if (name.includes('lengthfinishreason')) return 'length';
   if (name.includes('contentfilterfinishreason')) return 'content_filter';
@@ -109,8 +111,12 @@ export function statusForError(err: unknown): ResponseStatus {
   return statusForErrorType(errorTypeForError(err));
 }
 
+/** Caps a run stops at before finishing: its answer is `incomplete`, not failed. */
+const CAPS: ReadonlySet<string> = new Set(['max_turns', 'max_budget_usd', 'length']);
+
 export function statusForErrorType(errorType: string): ResponseStatus {
   if (errorType === 'timeout') return 'timeout';
   if (errorType === 'cancelled') return 'cancelled';
+  if (CAPS.has(errorType)) return 'incomplete';
   return 'error';
 }

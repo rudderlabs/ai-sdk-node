@@ -4,10 +4,12 @@ import {
   aiInteraction,
   aiTask,
   currentContext,
+  flush,
   startInteraction,
   trackAction,
   type TrackMessage,
 } from '../src/index.ts';
+import { CLIENT_FLUSH_TIMEOUT_MS } from '../src/core/task.ts';
 import { checkedClient, FakeAnalytics, setup } from './helpers.ts';
 
 const BACKGROUND = ['account_id', 'on_behalf_of', 'trigger_source', 'task_name'];
@@ -265,6 +267,22 @@ describe('aiTask', () => {
     });
     await expect(aiTask('t', { analytics: rejecting }, () => 1)).resolves.toBe(1);
     await expect(aiTask('t', { analytics: throwing }, () => 2)).resolves.toBe(2);
+  });
+
+  it('stops waiting for a client flush that never settles: aiTask returns, flush() is false', async () => {
+    setup({ global: false });
+    const hung = Object.assign(checkedClient(), { flush: () => new Promise<void>(() => {}) });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const task = aiTask('t', { analytics: hung }, () => 'done');
+      await vi.advanceTimersByTimeAsync(CLIENT_FLUSH_TIMEOUT_MS);
+      await expect(task).resolves.toBe('done');
+      const flushed = flush({ timeoutMs: 0 });
+      await vi.advanceTimersByTimeAsync(CLIENT_FLUSH_TIMEOUT_MS);
+      await expect(flushed).resolves.toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('works with a client that has no flush', async () => {
