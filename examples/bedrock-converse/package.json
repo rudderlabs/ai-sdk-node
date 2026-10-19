@@ -11,7 +11,7 @@
     "node": ">=24"
   },
   "dependencies": {
-    "@aws-sdk/client-bedrock-runtime": "3.1148.0",
+    "@aws-sdk/client-bedrock-runtime": "3.1149.0",
     "@rudderstack/ai": "file:../..",
     "@rudderstack/rudder-sdk-node": "3.0.14"
   },

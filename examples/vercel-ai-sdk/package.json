@@ -15,8 +15,8 @@
     "@ai-sdk/openai": "4.0.91",
     "@rudderstack/ai": "file:../..",
     "@rudderstack/rudder-sdk-node": "3.0.14",
-    "ai": "7.0.136",
-    "zod": "4.6.5"
+    "ai": "7.0.137",
+    "zod": "4.6.6"
   },
   "devDependencies": {
     "@internal/testkit": "0.0.0"

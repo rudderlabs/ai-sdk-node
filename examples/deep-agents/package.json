@@ -18,7 +18,7 @@
     "@rudderstack/rudder-sdk-node": "3.0.14",
     "deepagents": "1.14.2",
     "langchain": "1.5.16",
-    "zod": "4.6.5"
+    "zod": "4.6.6"
   },
   "devDependencies": {
     "@internal/testkit": "0.0.0"

@@ -14,7 +14,7 @@
     "@openai/agents": "0.20.0",
     "@rudderstack/ai": "file:../..",
     "@rudderstack/rudder-sdk-node": "3.0.14",
-    "zod": "4.6.5"
+    "zod": "4.6.6"
   },
   "devDependencies": {
     "@internal/testkit": "0.0.0"
