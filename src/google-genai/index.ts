@@ -30,7 +30,7 @@ import {
 export interface WrapGoogleGenAIOptions {
   /** RudderStack client for calls made through this wrapper when no interaction or context names one. */
   analytics?: AnalyticsClient | undefined;
-  /** Provider label sent as `provider`. Defaults to `google`, or `google.vertex` for a Vertex AI client. */
+  /** Provider label sent as `provider`. Defaults to `gcp.gemini`, or `gcp.vertex_ai` for a Vertex AI client. */
   provider?: string | undefined;
 }
 
@@ -352,7 +352,7 @@ export function wrapGoogleGenAI<T extends object>(
 ): Wrapped<T> {
   const provider =
     options.provider ??
-    ((client as { vertexai?: unknown }).vertexai === true ? 'google.vertex' : 'google');
+    ((client as { vertexai?: unknown }).vertexai === true ? 'gcp.vertex_ai' : 'gcp.gemini');
 
   const tracked =
     (original: Method, owner: object, stream: boolean, chatModel?: string): Method =>

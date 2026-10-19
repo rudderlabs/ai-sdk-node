@@ -42,7 +42,7 @@ it('reports the chat tool turn and the streamed answer as one priced answer', as
   // Cassette: call 1 = 55 prompt, 16 candidates; call 2 = 99 prompt, 16 candidates. No thinking tokens.
   expect(response).toMatchObject({
     response_status: 'success',
-    primary_provider: 'google',
+    primary_provider: 'gcp.gemini',
     primary_model: 'gemini-3.5-flash-lite',
     finish_reason: 'stop',
     llm_call_count: 2,
@@ -53,7 +53,7 @@ it('reports the chat tool turn and the streamed answer as one priced answer', as
     total_tokens: 186,
     usage_breakdown: [
       {
-        provider: 'google',
+        provider: 'gcp.gemini',
         model: 'gemini-3.5-flash-lite',
         call_count: 2,
         input_tokens: 154,
@@ -86,7 +86,7 @@ it('reports a 429 RESOURCE_EXHAUSTED as rate_limit, exits 1 and still delivers t
   expect(response).toMatchObject({
     response_status: 'error',
     error_type: 'rate_limit',
-    primary_provider: 'google',
+    primary_provider: 'gcp.gemini',
     llm_call_count: 1,
   });
 });

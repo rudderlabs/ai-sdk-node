@@ -24,11 +24,11 @@ const analytics = new Analytics(requireEnv('RUDDERSTACK_WRITE_KEY'), {
 configure({ analytics, captureContent: true, toolBreakdown: true });
 
 // No prices ship with @rudderstack/ai. Register yours (USD per 1M tokens; Gemini bills thinking
-// tokens as output). Vertex AI (`google.vertex`) calls need their own price.
+// tokens as output). Vertex AI (`gcp.vertex_ai`) calls need their own price.
 registerPrice('gemini-3.5-flash-lite', {
   inputPerMtok: 0.3,
   outputPerMtok: 2.5,
-  provider: 'google',
+  provider: 'gcp.gemini',
 });
 
 const baseUrl = process.env.GEMINI_BASE_URL;
