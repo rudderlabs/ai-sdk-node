@@ -148,8 +148,9 @@ export function clearPrices(): void {
 // What may follow a registered name on the same model: dates, snapshot numbers, versions and
 // tags (`-2024-08-06`, `-20251001`, `-0613`, `-001`, `-v2`, `:0`, `@20241022`, `-latest`), never
 // a word such as `-mini`, which names another model. Shared with the Python SDK.
-// Labels naming the same service share prices; the emitted labels stay as they are. The Gemini
-// API (`google`) and Vertex AI (`google.vertex`) are priced separately.
+// Labels naming the same service share prices: `google` and `google.vertex` (the Google Gen AI
+// labels before 0.5.0) stay accepted for `gcp.gemini` and `gcp.vertex_ai`. The Gemini API and
+// Vertex AI are priced separately.
 const SAME_SERVICE = new Map([
   ['gcp.gemini', 'google'],
   ['gcp.vertex_ai', 'google.vertex'],
@@ -164,7 +165,8 @@ const BEDROCK_PROFILES = ['us.', 'us-gov.', 'eu.', 'apac.', 'jp.', 'au.', 'globa
  * followed by a version suffix; the longest such name wins, and on equal names a price for
  * the call's provider beats one for its alias, which beats a generic one, whatever the
  * registration order. A provider-specific price only matches that provider and its alias:
- * `google` and `gcp.gemini` (the Gemini API), `google.vertex` and `gcp.vertex_ai` (Vertex AI).
+ * `gcp.gemini` and its alias `google` (the Gemini API), `gcp.vertex_ai` and its alias
+ * `google.vertex` (Vertex AI).
  *
  * Cloud model IDs: for `aws.bedrock` the model also matches without its inference-profile
  * prefix and then without its vendor prefix (`us.anthropic.claude-sonnet-4-5-20250929-v1:0` as

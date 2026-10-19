@@ -17,8 +17,8 @@
  * @packageDocumentation
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { debug, safe } from '../core/debug.js';
-import { emit } from '../core/emit.js';
+import { debug, safe, warnOnce } from '../core/debug.js';
+import { emit, fitToolEventProperties } from '../core/emit.js';
 import { hasSensitive, redactText } from '../core/redact.js';
 import { state } from '../core/state.js';
 import {
@@ -53,7 +53,14 @@ import {
   templateMatcher,
   type Json,
 } from './util.js';
-import { MAX_CALLS_PER_SCOPE, MAX_ENTRIES, memory, serverMemory, type Scope } from './memory.js';
+import {
+  MAX_CALLS_PER_SCOPE,
+  MAX_ENTRIES,
+  memory,
+  serverMemory,
+  type Position,
+  type Scope,
+} from './memory.js';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- JSON-RPC payloads are untyped wire data */
 
@@ -531,7 +538,8 @@ class Connection {
     props.progress_requested = isObject(params._meta) && params._meta.progressToken !== undefined;
     // A 2026-07-28 retry answers the server's questions: its elicitations, never a retry_count.
     const answering = isObject(params.inputResponses);
-    if (answering) this.inputResponses(params, ctx, name);
+    // It continues the input_required leg (which sent no event) at that leg's position.
+    const continued = answering ? this.inputResponses(params, ctx, name) : undefined;
     const start = Date.now();
     if (ctx.scope) {
       const key = `${this.server.name}\0${ctx.scope}`;
@@ -540,8 +548,14 @@ class Connection {
         last: undefined,
         hashes: new BoundedMap<string, number>(MAX_CALLS_PER_SCOPE),
       };
-      props.call_index = scope.calls++;
-      if (scope.last !== undefined) props.ms_since_previous_call = Math.max(0, start - scope.last);
+      if (continued) {
+        props.call_index = continued.callIndex;
+        put(props, 'ms_since_previous_call', continued.msSincePreviousCall);
+      } else {
+        props.call_index = scope.calls++;
+        if (scope.last !== undefined)
+          props.ms_since_previous_call = Math.max(0, start - scope.last);
+      }
       scope.last = start;
       if (!answering) {
         const hash = argumentsHash(name, args);
@@ -698,15 +712,20 @@ class Connection {
     });
   }
 
-  /** Elicitations a 2026-07-28 retry answers with `inputResponses`. */
-  private inputResponses(params: Json, ctx: RequestCtx, toolName: string): void {
+  /**
+   * Elicitations a 2026-07-28 retry answers with `inputResponses`. Returns the position of the
+   * `input_required` leg it continues, when known.
+   */
+  private inputResponses(params: Json, ctx: RequestCtx, toolName: string): Position | undefined {
     const state = str(params.requestState);
+    let position: Position | undefined;
     for (const [key, response] of Object.entries(params.inputResponses as Json)) {
       const action = isObject(response) ? elicitAction(response.action) : undefined;
       if (!action) continue;
       const pendingKey = this.inputKey(ctx, toolName, key, state);
       const pending = memory.inputRequired.get(pendingKey);
       memory.inputRequired.delete(pendingKey);
+      position ??= pending?.position;
       elicitationCompleted(ctx, this.wrapped, {
         action,
         errorType: undefined,
@@ -715,6 +734,7 @@ class Connection {
         requestId: pending?.requestId,
       });
     }
+    return position;
   }
 
   private inputKey(
@@ -821,9 +841,21 @@ class Connection {
     if (!isObject(result.inputRequests)) return;
     for (const [key, request] of Object.entries(result.inputRequests)) {
       if ((request as Json | null)?.method !== 'elicitation/create') continue;
+      const callIndex: unknown = pending.props.call_index;
       memory.inputRequired.set(
         this.inputKey(pending.ctx, pending.name, key, str(result.requestState)),
-        { start: Date.now(), requestId: pending.ctx.requestId, toolName: pending.name },
+        {
+          start: Date.now(),
+          requestId: pending.ctx.requestId,
+          toolName: pending.name,
+          position:
+            typeof callIndex === 'number'
+              ? {
+                  callIndex,
+                  msSincePreviousCall: pending.props.ms_since_previous_call as number | undefined,
+                }
+              : undefined,
+        },
       );
     }
   }
@@ -881,8 +913,9 @@ class Connection {
       }
     }
     const p: Json = Object.fromEntries(Object.entries(custom).filter(([k]) => !OWNED.has(k)));
+    const customKeys = Object.keys(p);
     Object.assign(p, pending.ctx.base, { tool_name: pending.name, tool_status: status });
-    send(pending.ctx, rule.event, p);
+    send(pending.ctx, rule.event, fitToolEventProperties(rule.event, p, customKeys));
   }
 
   /** Records the tools and adds `request_context` and `request_capability` to a `tools/list` page. */
@@ -1340,11 +1373,20 @@ export function wrapMcpEventSender<
     safe(() => {
       const wrapped = eventsTarget(server);
       if (!wrapped) return;
+      const subscriptionId = opaque(delivery.subscriptionId);
+      const eventId = opaque(delivery.eventId);
+      if (!subscriptionId || !eventId) {
+        warnOnce(
+          'mcp-event-missing-id',
+          'mcp_event_delivered dropped: subscriptionId and eventId are required',
+        );
+        return;
+      }
       const { ctx, base } = eventsCtx(wrapped, delivery);
       const p: Json = {
-        subscription_id: opaque(delivery.subscriptionId) ?? 'unknown',
+        subscription_id: subscriptionId,
         event_name: opaque(delivery.eventName) ?? 'unknown',
-        event_id: opaque(delivery.eventId) ?? 'unknown',
+        event_id: eventId,
         delivery_status: deliveryStatus(outcome),
       };
       if (typeof outcome?.httpStatus === 'number') p.http_status = outcome.httpStatus;

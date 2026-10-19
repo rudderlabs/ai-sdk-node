@@ -26,6 +26,8 @@ const EXAMPLES = {
   // Live, the provider rarely throttles: the recording is then the one successful call.
   'provider-retries': { cassette: 'node-provider-retries', provider: 'anthropic' },
   'azure-openai': { cassette: 'node-azure-openai', provider: 'azure.ai.openai' },
+  // Gemini API through wrapGoogleGenAI (the mock tier replays spec/fixtures/cassettes/google-genai.json).
+  'google-genai': { cassette: 'node-google-genai', provider: 'gcp.gemini' },
   // `dir`: the example directory, when one example records several cassettes.
   'anthropic-cloud-bedrock': {
     dir: 'anthropic-cloud',
@@ -121,6 +123,7 @@ const KEYS = {
   anthropic: ['ANTHROPIC_API_KEY'],
   openrouter: ['OPENROUTER_API_KEY'],
   google: ['GOOGLE_API_KEY'],
+  'gcp.gemini': ['GEMINI_API_KEY'],
   'azure.ai.openai': ['AZURE_OPENAI_API_KEY', 'AZURE_OPENAI_ENDPOINT'],
   // A Bedrock API key: the proxy changes the host, which would break a SigV4 signature.
   'aws.bedrock': ['AWS_BEARER_TOKEN_BEDROCK', 'AWS_REGION'],
@@ -135,6 +138,7 @@ const UPSTREAMS = {
   anthropic: () => 'https://api.anthropic.com',
   openrouter: () => 'https://openrouter.ai',
   google: () => 'https://generativelanguage.googleapis.com',
+  'gcp.gemini': () => 'https://generativelanguage.googleapis.com',
   'azure.ai.openai': () => process.env.AZURE_OPENAI_ENDPOINT,
   'aws.bedrock': () => `https://bedrock-runtime.${process.env.AWS_REGION}.amazonaws.com`,
   'gcp.vertex_ai': () => `https://${process.env.CLOUD_ML_REGION}-aiplatform.googleapis.com`,
@@ -175,6 +179,7 @@ const TIERS = {
         anthropic: { ANTHROPIC_BASE_URL: proxy },
         openrouter: { OPENROUTER_BASE_URL: `${proxy}/api/v1` },
         google: { GEMINI_BASE_URL: proxy },
+        'gcp.gemini': { GEMINI_BASE_URL: proxy },
         'azure.ai.openai': { AZURE_OPENAI_ENDPOINT: proxy },
         'aws.bedrock': { ANTHROPIC_BEDROCK_BASE_URL: proxy },
         'gcp.vertex_ai': { ANTHROPIC_VERTEX_BASE_URL: `${proxy}/v1` },

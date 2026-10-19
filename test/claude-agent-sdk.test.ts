@@ -1196,6 +1196,34 @@ describe('recordClaudeResult', () => {
     });
   });
 
+  it('reports thinkingTokens as reasoning tokens, as the difference from the earlier result', () => {
+    setup();
+    const session_id = randomUUID();
+    const opus = result().modelUsage['claude-opus-4-1']!;
+    const withThinking = (outputTokens: number, thinkingTokens: number, costUSD: number) =>
+      result({
+        session_id,
+        total_cost_usd: costUSD,
+        // This turn's main-loop usage, so the later result reads as cumulative.
+        usage: { ...result().usage, input_tokens: 0, output_tokens: 200 },
+        modelUsage: {
+          'claude-opus-4-1': { ...opus, outputTokens, costUSD, thinkingTokens },
+        },
+      });
+    expect(recordClaudeResult(withThinking(600, 200, 0.2), { userId: 'u' })).toMatchObject({
+      total_output_tokens: 600,
+      total_reasoning_tokens: 200,
+    });
+    expect(recordClaudeResult(withThinking(800, 260, 0.3), { userId: 'u' })).toMatchObject({
+      total_output_tokens: 200,
+      total_reasoning_tokens: 60,
+    });
+    // No thinkingTokens recorded: no reasoning field.
+    expect(recordClaudeResult(result(), { userId: 'u' })).not.toHaveProperty(
+      'total_reasoning_tokens',
+    );
+  });
+
   it('with resumed and no known session, reports no session-wide cost', () => {
     setup();
     const props = recordClaudeResult(result(), { userId: 'u', resumed: true });

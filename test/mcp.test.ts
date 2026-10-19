@@ -675,6 +675,26 @@ describe('wrapMcpServer: declared tool events and capability requests', () => {
     });
   });
 
+  it('drops properties() output that takes a declared event over the 30,000-byte budget', async () => {
+    const { server } = workspaceServer();
+    const analytics = wrap(server, {
+      eventRules: {
+        tools: {
+          create_audience: {
+            event: 'audience_created',
+            properties: () => ({ note: 'x'.repeat(31_000), audience_type: 'computed' }),
+          },
+        },
+      },
+    });
+    const client = await connect(server);
+    await client.callTool({ name: 'create_audience', arguments: { type: 'computed' } });
+    const p = props(analytics, 'audience_created');
+    expect(p).toMatchObject({ tool_name: 'create_audience', tool_status: 'success' });
+    expect(p).not.toHaveProperty('note');
+    expect(p).not.toHaveProperty('audience_type');
+  });
+
   it('keeps sending a declared event when its properties() throws, and skips it when when() throws', async () => {
     const { server } = workspaceServer();
     const analytics = wrap(server, {
@@ -1188,6 +1208,24 @@ describe('MCP Events (experimental)', () => {
     expect(sent[1]).not.toHaveProperty('delivery_latency_ms');
     expect(analytics.named('mcp_event_delivered')[0]!.userId).toBe('oauth|8812');
     expect(JSON.stringify(analytics.events)).not.toContain('secret-payload');
+  });
+
+  it('drops a delivery without a subscriptionId or eventId and warns once', async () => {
+    const { server } = workspaceServer();
+    const analytics = wrap(server, { mcpEvents: true });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const sender = wrapMcpEventSender(server, async () => ({ httpStatus: 200 }));
+    const delivery = { subscriptionId: 'sub_1', eventName: 'comment.created', eventId: 'evt_1' };
+    expect(await sender({ ...delivery, eventId: '' })).toEqual({ httpStatus: 200 });
+    await sender({ ...delivery, subscriptionId: undefined as unknown as string });
+    await sender(delivery);
+    expect(analytics.named('mcp_event_delivered').map((e) => e.properties.event_id)).toEqual([
+      'evt_1',
+    ]);
+    expect(warn.mock.calls.filter(([m]) => String(m).includes('mcp_event_delivered'))).toHaveLength(
+      1,
+    );
+    warn.mockRestore();
   });
 
   it('sends nothing unless the server was wrapped with mcpEvents: true', async () => {

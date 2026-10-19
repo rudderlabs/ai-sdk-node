@@ -15,7 +15,8 @@ export interface ConfigureOptions {
    */
   analytics?: AnalyticsClient | null;
   /**
-   * Model prices in USD per one million tokens, keyed by model name prefix. Merged into
+   * Model prices in USD per one million tokens, keyed by model name: a name prices that exact model
+   * or the model plus a version suffix (`gpt-4o` prices `gpt-4o-2024-08-06`, not `gpt-4o-mini`). Merged into
    * the registered prices (same as {@link registerPrice} for each); call
    * {@link clearPrices} first to start from an empty table.
    */
@@ -44,8 +45,9 @@ export interface ConfigureOptions {
   identityFromCookies?: boolean;
   /**
    * Masking of the opt-in text fields (`prompt_text`, `response_text`, `feedback_text`,
-   * `intent_summary`). On by default: emails, phone numbers, payment cards, IP addresses and
-   * API keys/tokens become `[email]`, `[phone]`, `[card]`, `[ip]`, `[secret]`. A function
+   * `intent_summary`). On by default: emails, phone numbers, payment cards, IP addresses, API
+   * keys/tokens, US Social Security numbers and IBANs become `[email]`, `[phone]`, `[card]`, `[ip]`,
+   * `[secret]`, `[ssn]`, `[iban]`. A function
    * `(text) => string` runs after the built-ins (if it throws, the field is dropped);
    * `false` turns masking off. Names and addresses are not caught.
    */
@@ -54,7 +56,7 @@ export interface ConfigureOptions {
    * Declared tool events: `{ tools: { save_memory: 'memory_captured', create_ticket: { event,
    * properties, when } } }`. Each call of a listed tool sends one track event with that name,
    * `tool_name`, `tool_call_id`, `tool_status` and `tool_duration_ms` plus the interaction's IDs.
-   * Replaces earlier rules; event names starting with `ai_` throw.
+   * Replaces earlier rules; event names starting with `ai_` or `mcp_` throw.
    */
   eventRules?: EventRules | null;
   /**

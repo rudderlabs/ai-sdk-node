@@ -91,6 +91,8 @@ interface State {
   clientSeen: WeakSet<object>;
   /** Provider streams the wrappers track, to the callbacks that run when each one finishes. */
   trackedStreams: WeakMap<object, Array<() => void>>;
+  /** Interactions a span processor with `linkTraceId` linked to their spans' trace. */
+  traceLinked: WeakSet<object>;
 }
 
 // Shared through globalThis so an app that loads both the ESM and the CJS build
@@ -121,6 +123,7 @@ const fresh = (): State => ({
   clients: new Set<WeakRef<object>>(),
   clientSeen: new WeakSet<object>(),
   trackedStreams: new WeakMap<object, Array<() => void>>(),
+  traceLinked: new WeakSet<object>(),
 });
 
 /**

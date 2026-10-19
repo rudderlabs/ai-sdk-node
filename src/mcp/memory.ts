@@ -13,6 +13,12 @@ export interface Scope {
   hashes: BoundedMap<string, number>;
 }
 
+/** A tool call's place in its scope; the 2026-07-28 retry that completes the call keeps it. */
+export interface Position {
+  callIndex: number;
+  msSincePreviousCall: number | undefined;
+}
+
 /** Learned from list responses, per server name. */
 export interface ServerMemory {
   /** Original input schemas from `tools/list`, by tool name. */
@@ -35,9 +41,10 @@ export const memory = {
   /** Tool-call position, last activity and argument hashes per scope. */
   scopes: new BoundedMap<string, Scope>(MAX_ENTRIES),
   /** 2026-07-28 `input_required` elicitations awaiting the client's retry. */
-  inputRequired: new BoundedMap<string, { start: number; requestId: string; toolName: string }>(
-    MAX_ENTRIES,
-  ),
+  inputRequired: new BoundedMap<
+    string,
+    { start: number; requestId: string; toolName: string; position?: Position | undefined }
+  >(MAX_ENTRIES),
   /** Expiry timers of MCP Events subscriptions. */
   expiries: new Map<string, ReturnType<typeof setTimeout>>(),
 };

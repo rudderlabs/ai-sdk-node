@@ -13,7 +13,7 @@ npm start
 ```
 
 - `GEMINI_MODEL` overrides the model (default `gemini-3.5-flash-lite`); `GEMINI_BASE_URL` points at another endpoint, such as a local mock.
-- For Vertex AI, create the client with `new GoogleGenAI({ vertexai: true, project, location })`; its calls report provider `google.vertex`, so register a price with `provider: 'google.vertex'` for them.
+- For Vertex AI, create the client with `new GoogleGenAI({ vertexai: true, project, location })`; its calls report provider `gcp.vertex_ai`, so register a price with `provider: 'gcp.vertex_ai'` for them.
 
 ## Test without keys
 
@@ -27,10 +27,10 @@ Runs the real `@google/genai` client against the mock LLM server, which serves t
 
 ## Validate
 
-| Event                    | When                     | Key properties to check                                                                                                                                                                                                                                                   |
-| ------------------------ | ------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `ai_user_prompt_created` | The question is asked    | `prompt_text`; `userId` = `user_42`                                                                                                                                                                                                                                       |
-| `ai_response_received`   | The streamed answer ends | `response_status` = `success`, `primary_provider` = `google`, `primary_model`, `finish_reason` = `stop`, `llm_call_count` = 2, `tool_call_count` = 1, `tool_breakdown` = `get_weather` x1, `usage_breakdown`, `total_cost_usd`, `time_to_first_token_ms`, `response_text` |
+| Event                    | When                     | Key properties to check                                                                                                                                                                                                                                                       |
+| ------------------------ | ------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `ai_user_prompt_created` | The question is asked    | `prompt_text`; `userId` = `user_42`                                                                                                                                                                                                                                           |
+| `ai_response_received`   | The streamed answer ends | `response_status` = `success`, `primary_provider` = `gcp.gemini`, `primary_model`, `finish_reason` = `stop`, `llm_call_count` = 2, `tool_call_count` = 1, `tool_breakdown` = `get_weather` x1, `usage_breakdown`, `total_cost_usd`, `time_to_first_token_ms`, `response_text` |
 
 Every event carries `context.wrapperLibrary.integration` = `google-genai`. A thinking model's thinking tokens appear as `total_reasoning_tokens`.
 

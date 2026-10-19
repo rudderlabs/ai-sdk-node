@@ -1,5 +1,5 @@
 // An OpenAI Agents SDK agent calling the examples/mcp-server MCP server over stdio. The agent's
-// interaction ID and trace context travel in each tools/call `_meta` (rudderStackMcpToolMeta), so
+// interaction ID and trace_id travel in each tools/call `_meta` (rudderStackMcpToolMeta), so
 // the server's mcp_tool_called joins the agent's ai_response_received on interaction_id and
 // trace_id.
 import { fileURLToPath } from 'node:url';
@@ -25,7 +25,7 @@ const analytics = new Analytics(writeKey, { dataPlaneUrl });
 // Content capture is opt-in (off by default): review prompts and answers for PII before production use.
 configure({ analytics, captureContent: true, toolBreakdown: true });
 
-// Your app's OpenTelemetry setup: the active span becomes the traceparent sent to the server.
+// Your app's OpenTelemetry setup: each answer's span gives it a trace_id.
 new NodeTracerProvider().register();
 
 const baseURL = process.env.OPENAI_BASE_URL;
@@ -76,7 +76,8 @@ const tracer = trace.getTracer('openai-agents-mcp');
 await workspace.connect();
 try {
   for (const question of QUESTIONS)
-    // One span per answer: its trace is the answer's trace_id and the traceparent the server gets.
+    // One span per answer: its trace is the answer's trace_id, sent to the server as
+    // com.rudderstack/trace_id (traceparent only with registerTracing({ linkTraceId: true })).
     await tracer.startActiveSpan('answer', async (span) => {
       try {
         const result = await trackedRun(

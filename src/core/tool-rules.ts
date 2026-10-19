@@ -12,11 +12,11 @@ export interface ToolEventRule {
   event: string;
   /**
    * Extra properties from the call's arguments and result (as far as the integration saw them;
-   * `undefined` otherwise). SDK-owned property names are ignored. If it throws, the event is sent
-   * without them.
+   * `undefined` otherwise). SDK-owned property names are ignored. If it throws, or its output would
+   * take the event over the 30,000-byte properties budget, the event is sent without them.
    */
   properties?: ((args: any, result: any) => Record<string, unknown> | null | undefined) | undefined;
-  /** Send the event only when this returns true. If it throws, the event is sent (without extra properties). */
+  /** Send the event only when this returns true. If it throws, the event is not sent. */
   when?: ((args: any, result: any) => unknown) | undefined;
 }
 

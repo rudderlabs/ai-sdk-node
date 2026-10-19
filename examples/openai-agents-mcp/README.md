@@ -2,7 +2,7 @@
 
 An OpenAI Agents SDK agent (`trackedRun`) that uses the [`mcp-server`](../mcp-server) example as its MCP server, started over stdio (`MCPServerStdio`) and kept open for the whole run. It asks two questions; each is one RudderStack interaction.
 
-`toolMetaResolver: rudderStackMcpToolMeta()` adds the interaction's `com.rudderstack/interaction_id`, and the active OpenTelemetry span's `traceparent`, to each `tools/call` `_meta`. The server reads them into `mcp_tool_called`, so every answer joins its tool call:
+`toolMetaResolver: rudderStackMcpToolMeta()` adds the interaction's `com.rudderstack/interaction_id` and, since the app passes one, its `com.rudderstack/trace_id` to each `tools/call` `_meta` (a W3C `traceparent` only with `linkTraceId: true`). The server reads them into `mcp_tool_called`, so every answer joins its tool call:
 
 - `ai_response_received.interaction_id` = `mcp_tool_called.interaction_id`;
 - `ai_response_received.trace_id` = `mcp_tool_called.trace_id`: each answer runs in its own span, passed as `traceId`.

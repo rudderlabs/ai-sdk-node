@@ -55,8 +55,6 @@ it('attributes the subagent calls and tools recorded in node-claude-agent-sdk-su
   );
   assertAiEvents(events, {
     ...expected!,
-    // The Claude Agent SDK reports no thinking-token count (docs/events.md), so none is summed.
-    usage: { ...expected!.usage, reasoning: 0 },
     tools,
     identity: EXAMPLE_IDENTITY,
     provider: 'anthropic',

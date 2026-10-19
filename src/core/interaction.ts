@@ -4,7 +4,7 @@ import { ATTACHMENT_TYPES, PAUSE_REASONS, RESPONSE_STATUSES, SURFACES } from './
 import { aiContext } from './context.js';
 import { resolveIdentity, withSessionId, type CookieInput, type RequestLike } from './cookies.js';
 import { debug, safe, warnOnce } from './debug.js';
-import { emit } from './emit.js';
+import { emit, fitToolEventProperties } from './emit.js';
 import {
   errorTypeForError,
   normalizeToolErrorType,
@@ -1069,6 +1069,7 @@ export class Interaction {
       const p: Record<string, unknown> = Object.fromEntries(
         Object.entries(custom).filter(([key]) => !TOOL_EVENT_RESERVED.has(key)),
       );
+      const customKeys = Object.keys(p);
       Object.assign(p, this.#base());
       p.trigger = this.trigger;
       if (tool.agentName) p.agent_name = tool.agentName;
@@ -1078,7 +1079,7 @@ export class Interaction {
       // An unknown outcome never reports a 0 duration.
       if (tool.durationMs !== undefined && !(tool.error === undefined && tool.durationMs === 0))
         p.tool_duration_ms = Math.round(tool.durationMs);
-      this.#send(rule.event, () => p);
+      this.#send(rule.event, () => fitToolEventProperties(rule.event, p, customKeys));
     });
   }
 

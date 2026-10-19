@@ -17,8 +17,6 @@ export function checkEvents(events: TrackedEvent[], cassette: Cassette): void {
   const [expected] = expectedInteractions(providerFacts(cassette), responses);
   assertAiEvents(events, {
     ...expected!,
-    // The Claude Agent SDK reports no thinking-token count (docs/events.md), so none is summed.
-    usage: { ...expected!.usage, reasoning: 0 },
     // `mcp__orders__lookup_order` matches the `lookup_order` row whose mcp_server is `orders`.
     tools: expected!.tools,
     identity: EXAMPLE_IDENTITY,

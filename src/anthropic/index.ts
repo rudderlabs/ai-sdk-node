@@ -188,6 +188,7 @@ function recordMessage(
     integration: INTEGRATION,
     provider,
     model: message.model ?? requestedModel,
+    requestedModel,
     inputTokens: total,
     outputTokens: usage?.output_tokens ?? 0,
     reasoningTokens: thinkingTokens(usage),

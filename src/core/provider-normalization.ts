@@ -73,6 +73,25 @@ export function routedModel(
   return isVersionOf(a, b) || isVersionOf(b, a) ? undefined : requested;
 }
 
+// Gemini `finishReason` values (Gemini API and Vertex AI) in Chat Completions' terms.
+const GEMINI_FINISH_REASONS: ReadonlyMap<string, string> = new Map([
+  ['STOP', 'stop'],
+  ['MAX_TOKENS', 'length'],
+  ['SAFETY', 'content_filter'],
+  ['RECITATION', 'content_filter'],
+  ['BLOCKLIST', 'content_filter'],
+  ['PROHIBITED_CONTENT', 'content_filter'],
+  ['SPII', 'content_filter'],
+  ['IMAGE_SAFETY', 'content_filter'],
+  ['IMAGE_PROHIBITED_CONTENT', 'content_filter'],
+  ['IMAGE_RECITATION', 'content_filter'],
+]);
+
+/** A Gemini `finishReason` as a spec `finish_reason`; unknown values pass through. */
+export function geminiFinishReason<T extends string | undefined>(raw: T): T | string {
+  return (raw === undefined ? undefined : GEMINI_FINISH_REASONS.get(raw)) ?? raw;
+}
+
 /**
  * A provider-reported service tier as a spec `service_tier`: `default`/`auto` are `standard`,
  * `priority` is `fast` (a premium, faster tier) except at Anthropic, where Priority Tier is

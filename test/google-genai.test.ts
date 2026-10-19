@@ -91,8 +91,9 @@ describe('wrapGoogleGenAI', () => {
     await aiInteraction({ userId: 'u' }, () =>
       wrapGoogleGenAI(client()).models.generateContent({ model: MODEL, contents: 'Weather?' }),
     );
+    // Priced from the `google` alias of `gcp.gemini`.
     expect(analytics.response()).toMatchObject({
-      primary_provider: 'google',
+      primary_provider: 'gcp.gemini',
       total_input_tokens: 45,
       total_output_tokens: 20,
       total_reasoning_tokens: 12,
@@ -117,6 +118,24 @@ describe('wrapGoogleGenAI', () => {
     expect(analytics.response()).not.toHaveProperty('total_reasoning_tokens');
     expect(analytics.response().usage_breakdown).toEqual([
       expect.not.objectContaining({ reasoning_tokens: expect.anything() }),
+    ]);
+  });
+
+  it('sends requested_model when Gemini serves another model for an alias', async () => {
+    const analytics = setup();
+    llm.script(
+      'google.generate',
+      json({
+        ...reply([{ text: 'Hi' }], { promptTokenCount: 3, candidatesTokenCount: 1 }),
+        modelVersion: 'gemini-3.6-flash',
+      }),
+    );
+    await wrapGoogleGenAI(client()).models.generateContent({
+      model: 'gemini-3.5-flash',
+      contents: 'Hi',
+    });
+    expect(analytics.response().usage_breakdown).toEqual([
+      expect.objectContaining({ model: 'gemini-3.6-flash', requested_model: 'gemini-3.5-flash' }),
     ]);
   });
 
@@ -154,10 +173,10 @@ describe('wrapGoogleGenAI', () => {
     });
   });
 
-  it('labels a Vertex AI chat google.vertex and prices it from a google.vertex price', async () => {
+  it('labels a Vertex AI chat gcp.vertex_ai and prices it from a gcp.vertex_ai price', async () => {
     const analytics = setup();
-    registerPrice(MODEL, { inputPerMtok: 9, outputPerMtok: 9, provider: 'google' });
-    registerPrice(MODEL, { inputPerMtok: 1, outputPerMtok: 2, provider: 'google.vertex' });
+    registerPrice(MODEL, { inputPerMtok: 9, outputPerMtok: 9, provider: 'gcp.gemini' });
+    registerPrice(MODEL, { inputPerMtok: 1, outputPerMtok: 2, provider: 'gcp.vertex_ai' });
     llm.script(
       'google.generate',
       json(reply([{ text: 'Hi' }], { promptTokenCount: 4, candidatesTokenCount: 1 })),
@@ -165,7 +184,7 @@ describe('wrapGoogleGenAI', () => {
     const chat = wrapGoogleGenAI(client(true)).chats.create({ model: MODEL });
     await chat.sendMessage({ message: 'hello' });
     expect(analytics.response()).toMatchObject({
-      primary_provider: 'google.vertex',
+      primary_provider: 'gcp.vertex_ai',
       total_cost_usd: 6 / 1e6,
     });
     expect(llm.requests[0]!.path).toBe(

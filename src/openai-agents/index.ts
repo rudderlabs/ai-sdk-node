@@ -8,6 +8,7 @@ import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import {
   AgentsError,
   InputGuardrailTripwireTriggered,
+  ModelBehaviorError,
   ModelTimeoutError,
   OutputGuardrailTripwireTriggered,
   ToolInputGuardrailTripwireTriggered,
@@ -30,7 +31,12 @@ import type {
 } from '@openai/agents';
 import { currentInteraction } from '../core/context.js';
 import { debugError, errorKind, safe, warnOnce } from '../core/debug.js';
-import { errorTypeForError, statusForError, wasRecorded } from '../core/errors.js';
+import {
+  errorTypeForError,
+  statusForError,
+  statusForErrorType,
+  wasRecorded,
+} from '../core/errors.js';
 import {
   startInteraction,
   type Interaction,
@@ -79,6 +85,8 @@ interface RunTracking {
   startingAgent: AnyAgent;
   currentAgent: AnyAgent;
   toolStarts: Map<string, number>;
+  /** Set when a top-level response was cut off at the output-token limit. */
+  truncated?: boolean;
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Agent's callback types are invariant.
@@ -118,9 +126,21 @@ function usageFields(usage: Record<string, unknown> | undefined): {
   };
 }
 
-/** `stop` for a completed response, otherwise the Responses status (`incomplete`, `failed`). */
-function finishReason(status: unknown): string {
-  return text(status) && status !== 'completed' ? String(status) : 'stop';
+// Chat Completions `finish_reason`s kept as sent; the rest of a completed response is `stop`.
+const CHAT_FINISH = new Set(['length', 'content_filter']);
+
+/**
+ * Chat Completions' terms for a raw Responses or Chat Completions response: `stop` when completed,
+ * `length` when cut off at the output-token limit (Responses `incomplete` with `max_output_tokens`,
+ * Chat `length`), otherwise the Responses incomplete reason or status (`content_filter`, `failed`).
+ */
+function finishReason(raw: Record<string, unknown> | undefined): string {
+  const chat = text(object((Array.isArray(raw?.choices) ? raw.choices : [])[0])?.finish_reason);
+  if (chat) return CHAT_FINISH.has(chat) ? chat : 'stop';
+  const status = text(raw?.status);
+  if (!status || status === 'completed') return 'stop';
+  const reason = text(object(raw?.incomplete_details)?.reason);
+  return reason === 'max_output_tokens' ? 'length' : (reason ?? status);
 }
 
 // Hosted Responses API tools OpenAI bills per call; function, custom, MCP and computer calls are not.
@@ -200,7 +220,7 @@ function recordResponses(
       ...usageFields(usage),
       ...billing(provider),
       responseId: text(response.responseId),
-      finishReason: finishReason(provider?.status),
+      finishReason: finishReason(provider),
       usageKnown: usage !== undefined,
       agentName,
     });
@@ -372,12 +392,16 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       if (parent?.type === 'function') nested = true;
       agentName ??= parent?.agentName;
     }
-    if (span.error && !nested) return;
     // Response spans carry the response only while sensitive trace data is on (the default).
     const raw = data.type === 'response' ? object(data._response) : object(data.output?.[0]);
+    // The Agents SDK raises on a response cut off at the token limit: still a billed call.
+    const truncated = Boolean(span.error) && raw !== undefined && finishReason(raw) === 'length';
+    const failed = Boolean(span.error) && !truncated;
+    if (failed && !nested) return;
+    if (truncated && !nested) run.truncated = true;
     const usage =
       object(raw?.usage) ?? (data.type === 'generation' ? object(data.usage) : undefined);
-    if (!span.error && !usage) return;
+    if (!failed && !usage) return;
     const spanModel = data.type === 'generation' ? text(data.model) : text(raw?.model);
     interaction.recordCall({
       integration: INTEGRATION,
@@ -387,15 +411,16 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       ...usageFields(usage),
       ...billing(raw),
       responseId: data.type === 'response' ? (data.response_id ?? text(raw?.id)) : text(raw?.id),
-      finishReason: span.error ? undefined : finishReason(raw?.status),
-      errorType: span.error ? errorTypeForError(span.error.data ?? span.error) : undefined,
+      finishReason: failed ? undefined : finishReason(raw),
+      errorType:
+        failed && span.error ? errorTypeForError(span.error.data ?? span.error) : undefined,
       usageKnown: usage !== undefined,
       agentName,
       startedAt: span.startedAt ? Date.parse(span.startedAt) : undefined,
       endedAt: span.endedAt ? Date.parse(span.endedAt) : undefined,
     });
     // The run's own tool calls as the model makes them (a nested run's tools are not tracked).
-    if (!nested && !span.error) recordRawToolCalls(interaction, raw, agentName);
+    if (!nested && !failed) recordRawToolCalls(interaction, raw, agentName);
   }
 }
 
@@ -532,7 +557,11 @@ function finishError(
   recordResponses(interaction, run, responses, items);
   recordFailedCall(interaction, run, error);
   runs.delete(interaction);
-  const { status, errorType } = outcome(error);
+  // A run that raised because its last response hit the token limit is incomplete, not an error.
+  const { status, errorType } =
+    run.truncated && error instanceof ModelBehaviorError
+      ? { status: statusForErrorType('length'), errorType: 'length' }
+      : outcome(error);
   interaction.hintOutcome(status, errorType);
   if (owned) interaction.end({ status, errorType });
 }
@@ -716,9 +745,10 @@ export async function trackedRunStreamed<TAgent extends AnyAgent, TContext = und
 }
 
 /**
- * An MCP server `toolMetaResolver` that adds `com.rudderstack/interaction_id` (and a W3C
- * `traceparent` when an OpenTelemetry span is active) to each `tools/call` `_meta` made inside a
- * tracked run. Keys from `resolver`, the app's own, win.
+ * An MCP server `toolMetaResolver` that adds `com.rudderstack/interaction_id` to each `tools/call`
+ * `_meta` made inside a tracked run, plus `com.rudderstack/trace_id` when the interaction has a
+ * trace id and the W3C `traceparent` only when a `linkTraceId` span processor linked it. Keys from
+ * `resolver`, the app's own, win.
  *
  * @example
  * ```ts

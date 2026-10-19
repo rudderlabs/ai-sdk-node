@@ -90,6 +90,33 @@ describe('messages.create', () => {
     });
   });
 
+  it('sends requested_model only when another model served the request', async () => {
+    const analytics = setup();
+    const message = (model: string) => ({
+      json: {
+        id: `msg_${model}`,
+        type: 'message',
+        role: 'assistant',
+        model,
+        content: [{ type: 'text', text: 'Hi' }],
+        stop_reason: 'end_turn',
+        stop_sequence: null,
+        usage: { input_tokens: 5, output_tokens: 1 },
+      },
+    });
+    llm.script('anthropic.messages', message('claude-haiku-4-5-20251001'), message('claude-x'));
+    await aiInteraction({ userId: 'u' }, async () => {
+      for (let i = 0; i < 2; i++)
+        await client().messages.create({
+          model: 'claude-haiku-4-5',
+          max_tokens: 2,
+          messages: ask('hi'),
+        });
+    });
+    const entries = analytics.response().usage_breakdown as Array<Record<string, unknown>>;
+    expect(entries.map((u) => u.requested_model)).toEqual([undefined, 'claude-haiku-4-5']);
+  });
+
   it('returns the raw stream, untracked, when wrapping it fails', async () => {
     setup();
     const spy = vi.spyOn(Interaction.prototype, 'beforeEnd').mockImplementation(() => {
