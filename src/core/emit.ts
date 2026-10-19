@@ -84,6 +84,26 @@ export function fitProperties(
   return trimmed();
 }
 
+/**
+ * A declared tool event's `properties` within {@link MAX_PROPERTIES_BYTES}: when over, the rule's
+ * `properties()` output (`custom` keys) is dropped and the SDK-owned fields are kept, as when
+ * `properties()` throws. {@link fitProperties} has nothing of its own to trim on these events.
+ */
+export function fitToolEventProperties(
+  event: string,
+  properties: Record<string, unknown>,
+  custom: Iterable<string>,
+): Record<string, unknown> {
+  if (propertiesBytes(properties) <= MAX_PROPERTIES_BYTES) return properties;
+  const p = { ...properties };
+  for (const key of custom) Reflect.deleteProperty(p, key);
+  warnOnce(
+    'tool-event-too-large',
+    `${event} was over ${MAX_PROPERTIES_BYTES} bytes; sent without its properties() output`,
+  );
+  return p;
+}
+
 /** Marks a promise rejection handled without exposing its potentially secret-bearing reason. */
 export function ignoreRejection(result: unknown, message: string): void {
   if (!result || typeof (result as PromiseLike<unknown>).then !== 'function') return;

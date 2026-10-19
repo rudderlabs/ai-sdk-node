@@ -18,7 +18,7 @@
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { debug, safe } from '../core/debug.js';
-import { emit } from '../core/emit.js';
+import { emit, fitToolEventProperties } from '../core/emit.js';
 import { hasSensitive, redactText } from '../core/redact.js';
 import { state } from '../core/state.js';
 import {
@@ -881,8 +881,9 @@ class Connection {
       }
     }
     const p: Json = Object.fromEntries(Object.entries(custom).filter(([k]) => !OWNED.has(k)));
+    const customKeys = Object.keys(p);
     Object.assign(p, pending.ctx.base, { tool_name: pending.name, tool_status: status });
-    send(pending.ctx, rule.event, p);
+    send(pending.ctx, rule.event, fitToolEventProperties(rule.event, p, customKeys));
   }
 
   /** Records the tools and adds `request_context` and `request_capability` to a `tools/list` page. */

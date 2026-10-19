@@ -675,6 +675,26 @@ describe('wrapMcpServer: declared tool events and capability requests', () => {
     });
   });
 
+  it('drops properties() output that takes a declared event over the 30,000-byte budget', async () => {
+    const { server } = workspaceServer();
+    const analytics = wrap(server, {
+      eventRules: {
+        tools: {
+          create_audience: {
+            event: 'audience_created',
+            properties: () => ({ note: 'x'.repeat(31_000), audience_type: 'computed' }),
+          },
+        },
+      },
+    });
+    const client = await connect(server);
+    await client.callTool({ name: 'create_audience', arguments: { type: 'computed' } });
+    const p = props(analytics, 'audience_created');
+    expect(p).toMatchObject({ tool_name: 'create_audience', tool_status: 'success' });
+    expect(p).not.toHaveProperty('note');
+    expect(p).not.toHaveProperty('audience_type');
+  });
+
   it('keeps sending a declared event when its properties() throws, and skips it when when() throws', async () => {
     const { server } = workspaceServer();
     const analytics = wrap(server, {
