@@ -123,6 +123,16 @@
         "default": "./dist/claude-agent-sdk.cjs"
       }
     },
+    "./mcp": {
+      "import": {
+        "types": "./dist/mcp.d.mts",
+        "default": "./dist/mcp.mjs"
+      },
+      "require": {
+        "types": "./dist/mcp.d.cts",
+        "default": "./dist/mcp.cjs"
+      }
+    },
     "./middleware": {
       "import": {
         "types": "./dist/middleware.d.mts",
@@ -199,6 +209,7 @@
     "@aws-sdk/client-bedrock-runtime": ">=3.779.0 <4.0.0",
     "@google/genai": ">=2.0.0 <3.0.0",
     "@langchain/core": ">=1.2.14 <2.0.0",
+    "@modelcontextprotocol/sdk": ">=1.31.0 <2.0.0",
     "@openai/agents": ">=0.20.0 <0.21.0",
     "@opentelemetry/api": "^1.9.0",
     "@opentelemetry/sdk-trace-base": "^2.0.0",
@@ -223,6 +234,9 @@
       "optional": true
     },
     "@langchain/core": {
+      "optional": true
+    },
+    "@modelcontextprotocol/sdk": {
       "optional": true
     },
     "@openai/agents": {
@@ -262,6 +276,7 @@
     "@langchain/core": "1.2.17",
     "@langchain/langgraph": "1.4.21",
     "@langchain/openai": "1.6.2",
+    "@modelcontextprotocol/sdk": "1.31.0",
     "@openai/agents": "0.20.0",
     "@opentelemetry/api": "1.9.1",
     "@opentelemetry/resources": "2.12.0",

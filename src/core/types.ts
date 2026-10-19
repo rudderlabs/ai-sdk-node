@@ -26,7 +26,8 @@ export interface AnalyticsClient {
 
 /**
  * The adapter that produced an event, sent as `context.wrapperLibrary.integration`.
- * `manual` means no adapter recorded a model call (for example `trackAction`); `tracing` and
+ * `manual` means no adapter recorded a model call (for example `trackAction`); `mcp` means an MCP
+ * server wrapped with `wrapMcpServer`; `tracing` and
  * `tracing/vercel-ai-sdk` mean calls came from OpenTelemetry spans (`productEvents`).
  */
 export type Integration =
@@ -38,6 +39,7 @@ export type Integration =
   | 'vercel-ai-sdk'
   | 'langchain'
   | 'claude-agent-sdk'
+  | 'mcp'
   | 'manual'
   | 'tracing'
   | 'tracing/vercel-ai-sdk';

@@ -128,7 +128,7 @@ jobs:
       # npm ls would flag the swapped versions as invalid against package.json, so read them directly.
       - name: Show installed peer versions
         run: |
-          for p in openai @openai/agents @anthropic-ai/sdk @aws-sdk/client-bedrock-runtime ai ai-v5 ai-v6 @langchain/core @anthropic-ai/claude-agent-sdk \
+          for p in openai @openai/agents @anthropic-ai/sdk @aws-sdk/client-bedrock-runtime ai ai-v5 ai-v6 @langchain/core @anthropic-ai/claude-agent-sdk @modelcontextprotocol/sdk \
             @opentelemetry/api @opentelemetry/sdk-trace-base @opentelemetry/sdk-trace-node @ai-sdk/otel; do
             echo "$p $(node -p "require('./node_modules/$p/package.json').version")"
           done

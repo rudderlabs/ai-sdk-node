@@ -22,6 +22,7 @@ export const INTEGRATIONS = new Set([
   'vercel-ai-sdk',
   'langchain',
   'claude-agent-sdk',
+  'mcp',
   'manual',
   'tracing',
   'tracing/vercel-ai-sdk',
@@ -57,8 +58,14 @@ export function schemaErrors(event: TrackedEvent, expectedVersion?: string): str
   const errors: string[] = [];
   const name = event.event ?? '';
   // Customer-named declared tool events carry the SDK-owned tool_status.
-  const declared = !name.startsWith('ai_') && name !== '' && !!event.properties?.tool_status;
-  const validate = ajv.getSchema(`ai-events#/$defs/${declared ? 'declared_tool_event' : name}`);
+  const declared =
+    !name.startsWith('ai_') &&
+    !name.startsWith('mcp_') &&
+    name !== '' &&
+    !!event.properties?.tool_status;
+  const mcp = (event.context?.wrapperLibrary as Record<string, unknown> | undefined)?.integration;
+  const def = declared ? (mcp === 'mcp' ? 'mcp_declared_tool_event' : 'declared_tool_event') : name;
+  const validate = ajv.getSchema(`ai-events#/$defs/${def}`);
   if (!validate) return [`unknown event ${name}`];
   if (!event.userId && !event.anonymousId) errors.push('missing userId/anonymousId');
   const w = event.context?.wrapperLibrary as Record<string, unknown> | undefined;

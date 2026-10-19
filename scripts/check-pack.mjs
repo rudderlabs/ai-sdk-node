@@ -22,6 +22,7 @@ const entries = [
   'vercel-ai-sdk',
   'langchain',
   'claude-agent-sdk',
+  'mcp',
   'middleware',
 ];
 const required = [
@@ -98,7 +99,7 @@ try {
   const smoke = `
     import { createRequire } from 'node:module';
     const require = createRequire(import.meta.url);
-    for (const entry of ['@rudderstack/ai', '@rudderstack/ai/openai', '@rudderstack/ai/anthropic', '@rudderstack/ai/vercel-ai-sdk', '@rudderstack/ai/middleware']) {
+    for (const entry of ['@rudderstack/ai', '@rudderstack/ai/openai', '@rudderstack/ai/anthropic', '@rudderstack/ai/vercel-ai-sdk', '@rudderstack/ai/mcp', '@rudderstack/ai/middleware']) {
       await import(entry);
       require(entry);
     }

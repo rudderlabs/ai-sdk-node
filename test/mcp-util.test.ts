@@ -1,0 +1,161 @@
+import { describe, expect, it } from 'vitest';
+import {
+  BoundedMap,
+  argumentsHash,
+  canonicalJson,
+  cap,
+  closedList,
+  errorTypeForCode,
+  invalidArguments,
+  joinIds,
+  resultStats,
+  templateMatcher,
+  traceIdFromTraceparent,
+} from '../src/mcp/util.ts';
+
+describe('mcp util', () => {
+  it('reads the trace-id of a valid traceparent only', () => {
+    const id = '4bf92f3577b34da6a3ce929d0e0e4736';
+    expect(traceIdFromTraceparent(`00-${id}-00f067aa0ba902b7-01`)).toBe(id);
+    expect(traceIdFromTraceparent(`01-${id}-00f067aa0ba902b7-01-extra`)).toBe(id);
+    for (const bad of [
+      `ff-${id}-00f067aa0ba902b7-01`,
+      `00-${id}-0000000000000000-01`,
+      `00-${id.toUpperCase()}-00f067aa0ba902b7-01`,
+      'garbage',
+      42,
+    ])
+      expect(traceIdFromTraceparent(bad)).toBeUndefined();
+  });
+
+  it('copies only the RudderStack join keys from _meta', () => {
+    expect(joinIds(undefined)).toEqual({});
+    expect(joinIds({ 'com.rudderstack/interaction_id': '', other: 'x' })).toEqual({});
+    expect(joinIds({ 'com.rudderstack/trace_id': 't' })).toEqual({ traceId: 't' });
+  });
+
+  it('names invalid arguments one level deep', () => {
+    const schema = {
+      type: 'object',
+      properties: {
+        s: { type: 'string' },
+        n: { type: 'number' },
+        i: { type: 'integer' },
+        b: { type: 'boolean' },
+        a: { type: 'array' },
+        o: { type: 'object' },
+        z: { type: 'null' },
+        u: { type: ['string', 'null'] },
+        e: { enum: ['x', 'y'] },
+        c: { const: 1 },
+        any: {},
+        custom: { type: 'unknown-type' },
+      },
+      required: ['s', 'missing'],
+      additionalProperties: false,
+    };
+    const valid = {
+      s: 'a',
+      n: 1.5,
+      i: 2,
+      b: true,
+      a: [],
+      o: {},
+      z: null,
+      u: null,
+      e: 'x',
+      c: 1,
+      any: 'v',
+      custom: 3,
+    };
+    expect(invalidArguments(schema, valid)).toEqual(['missing']);
+    const invalid = {
+      s: 1,
+      n: Infinity,
+      i: 1.5,
+      b: 'no',
+      a: {},
+      o: [],
+      z: 0,
+      u: 2,
+      e: 'q',
+      c: 2,
+      extra: 1,
+    };
+    expect(invalidArguments(schema, invalid)).toEqual([
+      'missing',
+      's',
+      'n',
+      'i',
+      'b',
+      'a',
+      'o',
+      'z',
+      'u',
+      'e',
+      'c',
+      'extra',
+    ]);
+    expect(invalidArguments(undefined, { a: 1 })).toEqual([]);
+    expect(invalidArguments({ properties: [], required: 'x' }, 'not-an-object')).toEqual([]);
+  });
+
+  it('describes a result without its content', () => {
+    expect(
+      resultStats({
+        content: [{ type: 'image' }, { type: 'text' }, { type: 'image' }, { type: 'bogus' }, null],
+        structuredContent: { next_cursor: 'c2' },
+      }),
+    ).toMatchObject({
+      result_content_types: ['image', 'text', 'structured'],
+      result_paginated: true,
+    });
+    expect(resultStats({ nextCursor: '' })).toMatchObject({
+      result_content_types: [],
+      result_paginated: false,
+    });
+  });
+
+  it('hashes arguments regardless of key order', () => {
+    expect(canonicalJson({ b: [1, { d: 1, c: 2 }], a: undefined })).toBe(
+      '{"a":null,"b":[1,{"c":2,"d":1}]}',
+    );
+    expect(argumentsHash('t', { a: 1, b: 2 })).toBe(argumentsHash('t', { b: 2, a: 1 }));
+    expect(argumentsHash('t', undefined)).toBe(argumentsHash('t', {}));
+  });
+
+  it('matches URI templates', () => {
+    const m = templateMatcher('destinations://{id}/runs{?page}');
+    expect(m.test('destinations://d1/runs?page=2')).toBe(true);
+    expect(m.test('destinations://d1/other')).toBe(false);
+    expect(templateMatcher('file:///{+path}').test('file:///a/b.c')).toBe(true);
+  });
+
+  it('maps JSON-RPC error codes', () => {
+    expect(
+      [-32700, -32600, -32601, -32602, -32001, -32000, -32603, 'x'].map(errorTypeForCode),
+    ).toEqual([
+      'invalid_request',
+      'invalid_request',
+      'invalid_request',
+      'invalid_request',
+      'timeout',
+      'connection_error',
+      'api_error',
+      'api_error',
+    ]);
+  });
+
+  it('builds closed lists and caps text by code point', () => {
+    expect(closedList(['a', '', 'a', 3, 'other', 'b'])).toEqual(['a', 'other', 'b']);
+    expect(closedList(undefined)).toEqual(['other']);
+    expect(cap('😀😀😀', 2)).toBe('😀😀');
+    expect(cap('abc', 5)).toBe('abc');
+  });
+
+  it('forgets the oldest entries past its size', () => {
+    const m = new BoundedMap<string, number>(2);
+    m.set('a', 1).set('b', 2).set('a', 3).set('c', 4);
+    expect([...m.keys()]).toEqual(['a', 'c']);
+  });
+});
