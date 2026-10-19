@@ -295,6 +295,7 @@ describe.each([
         createVercelAISDKSpanProcessor({
           ...(client ? { analytics: client } : {}),
           processor: 'simple',
+          linkTraceId: true,
         }),
       ],
     });

@@ -174,9 +174,22 @@ it('never copies the person onto spans of a background task', async () => {
 });
 
 describe('interaction join', () => {
-  it('links ai_response_received.trace_id and span interaction_id', async () => {
+  it('sets no trace_id by default, but tags spans with the interaction', async () => {
     const analytics = setup();
     handle = registerTracing({ processor: 'simple' });
+    await aiInteraction({ userId: 'u-1', conversationId: 'c-1' }, () => {
+      chat('first');
+    });
+    await handle.forceFlush();
+    expect(analytics.response()).not.toHaveProperty('trace_id');
+    expect(analytics.one('ai_otel_span').properties.interaction_id).toBe(
+      analytics.response().interaction_id,
+    );
+  });
+
+  it('links ai_response_received.trace_id and span interaction_id with linkTraceId', async () => {
+    const analytics = setup();
+    handle = registerTracing({ processor: 'simple', linkTraceId: true });
     await aiInteraction({ userId: 'u-1', conversationId: 'c-1' }, () => {
       chat('first');
       // A second trace inside the same interaction keeps the first trace id.
@@ -197,7 +210,7 @@ describe('interaction join', () => {
 
   it('never overwrites a trace id the caller set', async () => {
     const analytics = setup();
-    handle = registerTracing({ processor: 'simple' });
+    handle = registerTracing({ processor: 'simple', linkTraceId: true });
     const interaction = startInteraction({ userId: 'u-1', traceId: 'langfuse-trace' });
     interaction.run(() => chat());
     interaction.end();

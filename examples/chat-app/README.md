@@ -16,7 +16,7 @@ Open http://localhost:3000 and ask "Where is my order 1234?".
 
 - `ANTHROPIC_MODEL` (default `claude-haiku-4-5`), `ANTHROPIC_BASE_URL`, `PORT` (default `3000`).
 - `RUDDERSTACK_JS_WRITE_KEY`: a JavaScript source's key for the browser SDK (it rejects a server source's key); falls back to `RUDDERSTACK_WRITE_KEY`. `RUDDERSTACK_CONFIG_URL` sets the browser SDK's `configUrl`.
-- `RUDDERSTACK_TRACING=1`: also send the AI SDK's OpenTelemetry spans as `ai_otel_span` events (see Notes).
+- `RUDDERSTACK_TRACING=1`: also send the AI SDK's OpenTelemetry spans as `ai_otel_span` events (see Notes); with `linkTraceId: true`, `ai_response_received.trace_id` is the spans' `trace_id`.
 
 ## Test without keys
 
@@ -51,5 +51,5 @@ No live run: the example is not in the live tier (`scripts/run-tier.mjs`).
 - The page identifies a demo user (`demo_user_1`) and sends `x-user-id` (a stand-in for your signed-in user) with every request; the SDK's cookies go along on their own. If the browser SDK cannot load (blocked, offline or a bad key), the page still works after a few seconds, without browser identity.
 - Content capture is on (`captureContent: true`), so events carry `prompt_text` and `response_text`, masked by the built-in patterns. The library default is off: review for PII before enabling it in production.
 - The classifier labels each answer with the app's own Anthropic key; its call is never counted in the answer. `intent_summary` is free text: masked, but treat it as personal data.
-- With tracing, the server loads `@rudderstack/ai/tracing/vercel-ai-sdk` and calls `registerVercelAISDKTracing()`, which uses the client and `captureContent` given to `configure()`; without the flag no OpenTelemetry code is loaded.
+- With tracing, the server loads `@rudderstack/ai/tracing/vercel-ai-sdk` and calls `registerVercelAISDKTracing({ linkTraceId: true })`, which uses the client and `captureContent` given to `configure()`; without the flag no OpenTelemetry code is loaded.
 - The RudderStack client is flushed on `SIGTERM`/`SIGINT`. The page and the HTTP contract match the Python SDK's chat app.

@@ -29,7 +29,7 @@ export async function register(): Promise<void> {
   registerOTel({
     serviceName: 'nextjs-chat',
     // The processor, not an exporter: it tags spans with the active interaction for the join.
-    spanProcessors: ['auto', createVercelAISDKSpanProcessor({ analytics })],
+    spanProcessors: ['auto', createVercelAISDKSpanProcessor({ analytics, linkTraceId: true })],
   });
   // The AI SDK side, as the AI SDK observability provider guides register it.
   registerTelemetry(new LegacyOpenTelemetry());

@@ -466,7 +466,7 @@ Per-interaction overrides, client precedence, cost rules, warehouse column types
 
 ## Advanced: OpenTelemetry export
 
-To send each AI span from your OpenTelemetry instrumentation to RudderStack as well, or to build product events from spans instead of wrapping clients, see [docs/tracing.md](docs/tracing.md).
+To send each AI span from your OpenTelemetry instrumentation to RudderStack as well, or to build product events from spans instead of wrapping clients, see [docs/tracing.md](docs/tracing.md). The span events join `ai_response_received` on `interaction_id`; `trace_id` is set from the spans only when you register the processor with `linkTraceId: true` ([the join](docs/tracing.md#the-join)).
 
 ## Troubleshooting
 
@@ -509,6 +509,7 @@ Events follow spec v0.3 (`context.wrapperLibrary.specVersion` `0.3.0`); every ne
 
 - An answer whose last call was cut off at the output-token limit (`finish_reason` `length`, or Anthropic's and the Claude Agent SDK's `max_tokens`) is `response_status: incomplete` with `error_type: length`; a filtered one (`content_filter`) is `error`. A run stopped at its turn or budget cap is `incomplete` (`max_turns`, `max_budget_usd`), no longer `error`.
 - `paused` answers carry `pause_reason`.
+- `trace_id` from spans is opt-in. In 0.4.0 the tracing span processor set it automatically from the first span started inside the interaction; now `trace_id` is sent only when you pass one (`traceId`, `setTraceId()`) or register the processor with `linkTraceId: true` (`registerTracing({ linkTraceId: true })`, and likewise `createSpanProcessor` and the Vercel AI SDK variants). A value you pass always wins.
 - Declared tool event names starting with `mcp_` are rejected, like `ai_`.
 - `google` (Gemini API) and `google.vertex` (Vertex AI) prices are now separate. If your Vertex AI calls relied on a price registered for `google`, also register it with `provider: 'google.vertex'`. A `google` price still prices LangChain's `gcp.gemini`, and a `google.vertex` price `gcp.vertex_ai` ([Cloud model IDs and pricing](#cloud-model-ids-and-pricing)).
 

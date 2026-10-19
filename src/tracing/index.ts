@@ -3,8 +3,8 @@
  * track events. Needs the optional peers `@opentelemetry/api`, `@opentelemetry/sdk-trace-base`
  * and `@opentelemetry/sdk-trace-node`.
  *
- * Spans started inside `aiContext` / an interaction carry its identity and `interaction_id`,
- * and the interaction's `ai_response_received` carries the span's `trace_id`.
+ * Spans started inside `aiContext` / an interaction carry its identity and `interaction_id`.
+ * With `linkTraceId`, the interaction's `ai_response_received` also carries the span's `trace_id`.
  *
  * @packageDocumentation
  */
