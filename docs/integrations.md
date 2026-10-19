@@ -278,7 +278,7 @@ A graph that stops at `interrupt()` ends its answer with `response_status: pause
 - **Stream cancellation**: LangChain does not tell callbacks when a consumer stops reading `model.stream()`. Inside `aiInteraction` the open call is recorded as cancelled when the interaction ends; an interaction the handler opened is ended as cancelled about 10 minutes later. A run aborted through its `signal` is recorded as cancelled. Either way the call keeps the tokens streamed so far (summed over chunks, as LangChain merges them), unpriced.
 - **Retrievers**: a retriever run attaches like a chain run, so model calls a retriever makes (multi-query, self-query) join its answer, and a retriever invoked on its own owns one.
 - Callbacks run inline (`awaitHandlers`), which tracking needs to keep the request context.
-- `finish_reason` is the provider's as LangChain passes it (`finish_reason` or `stop_reason` in the response metadata), and the provider is LangChain's `ls_provider` as an OpenTelemetry name.
+- `finish_reason` is the provider's as LangChain passes it (`finish_reason` or `stop_reason` in the response metadata, else the generation info's `finish_reason` / `finishReason`), and the provider is LangChain's `ls_provider` as an OpenTelemetry name. A Gemini model's (`gcp.gemini`, `gcp.vertex_ai`) reasons are mapped as for [Google Gen AI](#google-gen-ai): `STOP` `stop`, `MAX_TOKENS` `length` (an `incomplete` answer), the safety and other blocked reasons `content_filter` (an `error`).
 - Outbound MCP calls (`@langchain/mcp-adapters`) get no RudderStack `_meta` keys: the handler only sees callbacks, not the MCP client's requests.
 
 ## Claude Agent SDK
