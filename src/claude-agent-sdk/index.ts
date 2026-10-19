@@ -143,6 +143,8 @@ interface UsageTotals {
   output: number;
   cacheRead: number;
   cacheWrite: number;
+  /** `thinkingTokens`, part of `output`; undefined when the CLI did not record it. */
+  thinking?: number | undefined;
   cost: number | undefined;
   provider: string | undefined;
 }
@@ -550,6 +552,10 @@ class ResultRecorder {
             output: now.output - before.output,
             cacheRead: Math.max(now.cacheRead - before.cacheRead, 0),
             cacheWrite: Math.max(now.cacheWrite - before.cacheWrite, 0),
+            thinking:
+              now.thinking === undefined
+                ? undefined
+                : Math.max(now.thinking - (before.thinking ?? 0), 0),
             cost:
               now.cost === undefined || before.cost === undefined
                 ? undefined
@@ -565,6 +571,15 @@ class ResultRecorder {
         );
         const weights = sorted.map(priceWeight);
         const totalWeight = weights.reduce((a, w) => a + w, 0);
+        // The model's thinking tokens follow each group's output tokens.
+        const thinking =
+          d.thinking === undefined
+            ? undefined
+            : allocate(
+                d.thinking,
+                sorted.map((g) => g.output),
+                sorted.map((g) => g.calls),
+              );
         let allocated = 0;
         sorted.forEach((g, i) => {
           // The last entry takes the rest, so the entries add up to the SDK's cost for the model.
@@ -581,6 +596,7 @@ class ResultRecorder {
             model,
             inputTokens: g.input + g.cacheRead + g.cacheWrite,
             outputTokens: g.output,
+            ...(thinking ? { reasoningTokens: Math.min(thinking[i] ?? 0, g.output) } : {}),
             cachedInputTokens: g.cacheRead,
             cacheWriteTokens: g.cacheWrite,
             costUsd,
@@ -601,6 +617,7 @@ class ResultRecorder {
         // SDK inputTokens excludes cache reads and writes: normalise to spec v0.3
         inputTokens: d.input + d.cacheRead + d.cacheWrite,
         outputTokens: d.output,
+        ...(d.thinking === undefined ? {} : { reasoningTokens: Math.min(d.thinking, d.output) }),
         cachedInputTokens: d.cacheRead,
         cacheWriteTokens: d.cacheWrite,
         // SDK-reported cost wins over registered prices; none reported leaves it to them
@@ -848,11 +865,18 @@ function allocate(total: number, preferredWeights: number[], fallbackWeights: nu
   return shares.sort((a, b) => a.index - b.index).map((s) => s.value);
 }
 
+// `thinkingTokens` is only on CLI versions that record it: absent means no count, never 0.
+const thinkingOf = (u: ModelUsage): number | undefined => {
+  const value = (u as { thinkingTokens?: unknown }).thinkingTokens;
+  return typeof value === 'number' && Number.isFinite(value) ? num(value) : undefined;
+};
+
 const totalsOf = (u: ModelUsage): UsageTotals => ({
   input: num(u.inputTokens),
   output: num(u.outputTokens),
   cacheRead: num(u.cacheReadInputTokens),
   cacheWrite: num(u.cacheCreationInputTokens),
+  thinking: thinkingOf(u),
   cost: costOf(u.costUSD),
   provider: u.provider,
 });
