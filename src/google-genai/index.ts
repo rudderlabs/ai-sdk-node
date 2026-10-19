@@ -389,6 +389,7 @@ export function wrapGoogleGenAI<T extends object>(
             interaction,
             ephemeral,
             model,
+            model,
           );
           observer.startedAt = startedAt;
           return wrapStream(result, observer, interaction);

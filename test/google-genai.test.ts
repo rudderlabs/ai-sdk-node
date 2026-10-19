@@ -139,6 +139,32 @@ describe('wrapGoogleGenAI', () => {
     ]);
   });
 
+  it.each([false, true])(
+    'sends requested_model on a streamed call served by another model (vertexai: %s)',
+    async (vertexai) => {
+      const analytics = setup({ emitLlmCalls: true });
+      llm.script(
+        'google.stream',
+        sse({
+          ...reply([{ text: 'Hi' }], { promptTokenCount: 3, candidatesTokenCount: 1 }),
+          modelVersion: 'gemini-3.6-flash',
+        }),
+      );
+      const stream = await wrapGoogleGenAI(client(vertexai)).models.generateContentStream({
+        model: 'gemini-3.5-flash',
+        contents: 'Hi',
+      });
+      for await (const _ of stream);
+      expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+        model: 'gemini-3.6-flash',
+        requested_model: 'gemini-3.5-flash',
+      });
+      expect(analytics.response().usage_breakdown).toEqual([
+        expect.objectContaining({ model: 'gemini-3.6-flash', requested_model: 'gemini-3.5-flash' }),
+      ]);
+    },
+  );
+
   it('takes the last running usage total of a stream, never the sum', async () => {
     const analytics = setup();
     llm.script(
