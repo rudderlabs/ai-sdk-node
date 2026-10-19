@@ -1207,7 +1207,7 @@ describe('recordClaudeResult', () => {
         // This turn's main-loop usage, so the later result reads as cumulative.
         usage: { ...result().usage, input_tokens: 0, output_tokens: 200 },
         modelUsage: {
-          'claude-opus-4-1': { ...opus, outputTokens, costUSD, thinkingTokens } as never,
+          'claude-opus-4-1': { ...opus, outputTokens, costUSD, thinkingTokens },
         },
       });
     expect(recordClaudeResult(withThinking(600, 200, 0.2), { userId: 'u' })).toMatchObject({

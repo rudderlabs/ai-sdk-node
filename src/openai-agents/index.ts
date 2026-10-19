@@ -745,9 +745,10 @@ export async function trackedRunStreamed<TAgent extends AnyAgent, TContext = und
 }
 
 /**
- * An MCP server `toolMetaResolver` that adds `com.rudderstack/interaction_id` (and a W3C
- * `traceparent` when an OpenTelemetry span is active) to each `tools/call` `_meta` made inside a
- * tracked run. Keys from `resolver`, the app's own, win.
+ * An MCP server `toolMetaResolver` that adds `com.rudderstack/interaction_id` to each `tools/call`
+ * `_meta` made inside a tracked run, plus `com.rudderstack/trace_id` when the interaction has a
+ * trace id and the W3C `traceparent` only when a `linkTraceId` span processor linked it. Keys from
+ * `resolver`, the app's own, win.
  *
  * @example
  * ```ts

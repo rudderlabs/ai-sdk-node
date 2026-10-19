@@ -18,7 +18,7 @@ export function checkJoin(events: TrackedEvent[]): void {
       (answer.context?.wrapperLibrary as { integration?: string } | undefined)?.integration,
       'openai-agents',
     );
-    // The answer's trace: its OpenTelemetry span, sent to the server as `traceparent`.
+    // The answer's trace: its OpenTelemetry span, sent to the server as `com.rudderstack/trace_id`.
     assert.match(String(p.trace_id), /^[0-9a-f]{32}$/);
     const joined = calls.filter((c) => c.properties!.interaction_id === p.interaction_id);
     assert.equal(joined.length, 1, `one mcp_tool_called for ${String(p.interaction_id)}`);
