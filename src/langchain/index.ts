@@ -16,7 +16,7 @@ import {
 } from '../core/errors.js';
 import { currentInteraction } from '../core/context.js';
 import { startInteraction, type EndOptions, type Interaction } from '../core/interaction.js';
-import { normalizeProvider } from '../core/provider-normalization.js';
+import { geminiFinishReason, normalizeProvider } from '../core/provider-normalization.js';
 import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, Trigger } from '../core/types.js';
 
@@ -124,6 +124,11 @@ interface Generation {
 }
 
 const GEMINI = new Set(['gcp.gemini', 'gcp.vertex_ai']);
+
+// Gemini models report Gemini's own finish reasons (`MAX_TOKENS`, `SAFETY`): map them as the
+// google-genai integration does, so a truncated or filtered answer is incomplete or an error.
+const finishReasonOf = (provider: string | undefined, raw: string | undefined) =>
+  GEMINI.has(provider ?? '') ? geminiFinishReason(raw) : raw;
 
 /** Spec token fields of one LangChain `usage_metadata` (its `input_tokens` include cache tokens). */
 function tokensOf(usage: UsageMetadata, provider?: string) {
@@ -535,11 +540,15 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
           responseIdOf(meta.id) ??
           responseIdOf(output.llmOutput?.id) ??
           responseIdOf(gen?.message?.id),
-        finishReason:
+        finishReason: finishReasonOf(
+          entry.provider,
           str(meta.finish_reason) ??
-          str(meta.stop_reason) ??
-          str(kwargs.stop_reason) ??
-          str(gen?.generationInfo?.finish_reason),
+            str(meta.stop_reason) ??
+            str(kwargs.stop_reason) ??
+            str(gen?.generationInfo?.finish_reason) ??
+            // @langchain/google-genai keeps Gemini's camelCase candidate fields
+            str(gen?.generationInfo?.finishReason),
+        ),
         usageKnown: u.known,
         startedAt: entry.startedAt,
       });

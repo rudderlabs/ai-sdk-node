@@ -17,6 +17,7 @@ import {
   wasRecorded,
 } from '../core/errors.js';
 import { interactionForCall, type Interaction } from '../core/interaction.js';
+import { geminiFinishReason } from '../core/provider-normalization.js';
 import { state } from '../core/state.js';
 import type { AnalyticsClient } from '../core/types.js';
 import {
@@ -101,19 +102,6 @@ const partsOf = (content: Content | undefined): Part[] => content?.parts ?? [];
 const responseParts = (response: GenResponse): Part[] =>
   (response.candidates ?? []).flatMap((c) => partsOf(c.content));
 
-const FINISH_REASONS: Record<string, string> = {
-  STOP: 'stop',
-  MAX_TOKENS: 'length',
-  SAFETY: 'content_filter',
-  RECITATION: 'content_filter',
-  BLOCKLIST: 'content_filter',
-  PROHIBITED_CONTENT: 'content_filter',
-  SPII: 'content_filter',
-  IMAGE_SAFETY: 'content_filter',
-  IMAGE_PROHIBITED_CONTENT: 'content_filter',
-  IMAGE_RECITATION: 'content_filter',
-};
-
 /**
  * Gemini's `finishReason` as a spec `finish_reason`; unknown values pass through. Gemini says
  * `STOP` for a function call too, so a call in the parts makes it `tool_calls`. A blocked
@@ -123,7 +111,7 @@ function finishReasonOf(response: GenResponse, calledTool: boolean): string | un
   const raw = response.candidates?.[0]?.finishReason;
   if (raw === undefined) return response.promptFeedback?.blockReason ? 'content_filter' : undefined;
   if (raw === 'STOP' && calledTool) return 'tool_calls';
-  return FINISH_REASONS[raw] ?? raw;
+  return geminiFinishReason(raw);
 }
 
 /** Gemini's hosted code execution tool: each `executableCode` part is one call it ran. */
