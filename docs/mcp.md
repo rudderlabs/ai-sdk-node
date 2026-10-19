@@ -5,6 +5,7 @@
 - [Setup](#setup)
 - [SDK lines](#sdk-lines)
 - [Options](#options)
+- [Exports](#exports)
 - [Events](#events)
 - [Protocol revisions](#protocol-revisions)
 - [Identity](#identity)
@@ -64,7 +65,7 @@ const handler = createMcpHandler(buildServer); // one server per HTTP request
 
 ## SDK lines
 
-`wrapMcpServer` tells the lines apart by the server's API and tracks both the same way: same options, defaults, events and properties.
+`wrapMcpServer` tells the lines apart by the server's API and tracks both the same way: same options, defaults, events and properties. Both are optional peer dependencies: `@modelcontextprotocol/sdk` `>=1.31.0 <2.0.0` and `@modelcontextprotocol/server` `>=2.0.0 <3.0.0`; install the one your server uses.
 
 | SDK line                           | Servers                                                                     | Protocol revisions served                                                                                                  | `transport` detected                                                                                                      |
 | ---------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
@@ -77,18 +78,34 @@ Both lines connect a server to a transport, and the integration reads the messag
 
 | Option               | Default                         | What it does                                                                                                                                                                                       |
 | -------------------- | ------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `analytics`          | `configure({ analytics })`      | The RudderStack client.                                                                                                                                                                            |
+| `analytics`          | `configure({ analytics })`      | The RudderStack client. Without one, events are dropped with a one-time warning.                                                                                                                   |
 | `identify`           | none                            | `(authInfo) => ({ userId, anonymousId, accountId, oauthClientId, tokenScopes, authMethod, country })`, called once per request with the transport's auth info (`undefined` without); may be async. |
 | `eventRules`         | none                            | Declared tool events, the same rules as `configure({ eventRules })`. Names starting with `ai_` or `mcp_` throw.                                                                                    |
-| `requestContext`     | on                              | `{ intents, userSentiment }` for the injected `request_context` argument; `false` turns it off.                                                                                                    |
-| `clientSeenWindowMs` | 24 hours                        | Window in which a server name reports a (client, OAuth client, user) once by `mcp_client_seen`.                                                                                                    |
+| `requestContext`     | on                              | `{ intents, userSentiment }` for the injected `request_context` argument (`userSentiment` defaults to `true`; no `intents`, no `intent`); `false` turns it off.                                    |
+| `clientSeenWindowMs` | 24 hours                        | Window in which a server name reports a (client, OAuth client, user) once by `mcp_client_seen`. Not a non-negative number: throws `TypeError`.                                                     |
 | `captureContent`     | `configure({ captureContent })` | Sends `call_reason` and `capability_detail`, masked and capped at 200 characters.                                                                                                                  |
-| `capabilityRequests` | off                             | `{ capabilities: ['bulk_export', ...] }` adds the `request_capability` tool.                                                                                                                       |
+| `capabilityRequests` | off                             | `{ capabilities: ['bulk_export', ...] }` adds the `request_capability` tool; `other` is always added. `capabilities` not an array: throws `TypeError`.                                             |
 | `mcpEvents`          | off                             | Enables the experimental [MCP Events](#mcp-events-experimental) helpers.                                                                                                                           |
+
+`wrapMcpServer` throws `TypeError` when given neither an `McpServer` nor a low-level `Server`. After that, tracking never throws into the server: a failure inside the integration is logged with `RUDDERSTACK_AI_DEBUG=1` and the message passes through unchanged.
+
+## Exports
+
+`@rudderstack/ai/mcp` exports:
+
+| Export                                                                                      | What it is                                                                                                    |
+| ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------- |
+| `wrapMcpServer(server, options?)`                                                           | Tracks the server; returns it. [Setup](#setup), [Options](#options).                                          |
+| `trackMcpEventSubscription(server, change)`                                                 | Experimental: records `mcp_event_subscription_changed`. [MCP Events](#mcp-events-experimental).               |
+| `wrapMcpEventSender(server, sender)`                                                        | Experimental: wraps a webhook sender to record `mcp_event_delivered`. [MCP Events](#mcp-events-experimental). |
+| `WrapMcpServerOptions`, `McpRequestContextOptions`, `McpCapabilityRequestOptions`           | Option types.                                                                                                 |
+| `McpAuthInfo`, `McpIdentity`                                                                | What `identify` receives and returns.                                                                         |
+| `McpSubscriptionChange`, `McpEventDelivery`, `McpEventDeliveryOutcome`, `McpEventsIdentity` | MCP Events helper types.                                                                                      |
+| `McpServerLike`, `McpHighLevelServerLike`, `McpLowLevelServerLike`, `McpTransportLike`      | The server and transport shapes accepted, so the package needs neither SDK line at type level.                |
 
 ## Events
 
-Every event is a track call with `context.wrapperLibrary.integration: "mcp"` and, when known, `server_name`, `account_id`, `mcp_session_id`, `client_name`, `client_version`, `protocol_version`, `interaction_id` and `trace_id`. Schemas: [`spec/ai-events-v0.3.schema.json`](../spec/ai-events-v0.3.schema.json).
+Every event is a track call with `context.wrapperLibrary.integration: "mcp"`, the `userId` / `anonymousId` from `identify` (`anonymousId: ai_system` when it returns neither) and `server_name`. The events of a request also carry, when known, `account_id`, `mcp_session_id`, `client_name`, `client_version`, `protocol_version`, `interaction_id` and `trace_id`; `mcp_client_seen` carries no `interaction_id` or `trace_id`, and the MCP Events events only `account_id` and what you pass. Schemas: [`spec/ai-events-v0.3.schema.json`](../spec/ai-events-v0.3.schema.json).
 
 | Event                            | When                                                                   | Main properties                                                                                                                                                                                                                                                                                                                                                        |
 | -------------------------------- | ---------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -97,9 +114,9 @@ Every event is a track call with `context.wrapperLibrary.integration: "mcp"` and
 | `mcp_elicitation_completed`      | The client answered (or failed to answer) a question the server asked  | `elicitation_action`, `tool_name`, `request_id`, `duration_ms`, `error_type`                                                                                                                                                                                                                                                                                           |
 | `mcp_resource_read`              | A `resources/read` completes or fails                                  | `request_id`, `resource_name` (the registered name or URI template, never the URI), `tool_status`, `error_type`, `duration_ms`, `result_size_bytes`                                                                                                                                                                                                                    |
 | `mcp_prompt_used`                | A `prompts/get` completes or fails                                     | `request_id`, `prompt_name`, `tool_status`, `error_type`, `duration_ms`, `result_size_bytes`                                                                                                                                                                                                                                                                           |
-| Declared tool events             | A call of a tool with a rule                                           | `tool_name`, `tool_status` and the rule's properties                                                                                                                                                                                                                                                                                                                   |
+| Declared tool events             | A call of a tool with a rule, after its `mcp_tool_called`              | `tool_name`, `tool_status` (`success` or `error`) and the rule's properties                                                                                                                                                                                                                                                                                            |
 | `mcp_capability_requested`       | The agent called `request_capability` (opt-in)                         | `capability`, `capability_detail`                                                                                                                                                                                                                                                                                                                                      |
-| `mcp_event_subscription_changed` | You record an MCP Events subscription change (experimental)            | `subscription_action`, `subscription_id`, `event_name`, `argument_keys`, `delivery_mode`, `ttl_ms`, `failure_reason`                                                                                                                                                                                                                                                   |
+| `mcp_event_subscription_changed` | You record an MCP Events subscription change (experimental)            | `subscription_action`, `subscription_id`, `event_name`, `argument_keys`, `delivery_mode`, `ttl_ms`, `resumed_from_cursor`, `history_truncated`, `failure_reason`, `mcp_session_id`, `client_name`                                                                                                                                                                      |
 | `mcp_event_delivered`            | A wrapped sender finishes one delivery (experimental)                  | `subscription_id`, `event_name`, `event_id`, `delivery_status`, `http_status`, `attempt_count`, `delivery_latency_ms`, `payload_size_bytes`                                                                                                                                                                                                                            |
 
 How the `mcp_tool_called` signals are derived:
@@ -121,11 +138,11 @@ How the `mcp_tool_called` signals are derived:
 
 The `input_required` leg of a call sends no `mcp_tool_called`; the retry that completes it does, without `retry_count`. The elicitation's `request_id` is the original request's and `duration_ms` runs from the `input_required` result to the retry. The retry may reach another server instance (2.x builds one per request): pending elicitations are kept per process and server name.
 
-On 2.x, a tool that returns `inputRequired(...)` serves both revisions: on 2025-06-18 the SDK sends the `elicitation/create` itself and calls the tool again, and that elicitation is recorded like any other. A client without elicitation support makes `elicitInput` fail before anything is sent: that is recorded as `elicitation_action: cancel`, `error_type: invalid_request`. A client that answers with an error is `cancel` with its code's `error_type`, `invalid_request` when the code names nothing more; a server-side timeout is `cancel` with `error_type: timeout`. For an `inputRequired(...)` tool and such a client, the 2.x SDK answers the call with an error result without asking: only `mcp_tool_called` (`api_error`) is sent.
+On 2.x, a tool that returns `inputRequired(...)` serves both revisions: on 2025-06-18 the SDK sends the `elicitation/create` itself and calls the tool again, and that elicitation is recorded like any other. A client without elicitation support makes `elicitInput` fail before anything is sent: that is recorded as `elicitation_action: cancel`, `error_type: invalid_request`. A client that answers with an error is `cancel` with its code's `error_type`, `invalid_request` when the code names nothing more; a server-side timeout is `cancel` with `error_type: timeout`, and a server-side abort `cancel` with `error_type: cancelled`. An answer whose `action` is not `accept`, `decline` or `cancel` is `cancel` with `error_type: invalid_request`. For an `inputRequired(...)` tool and such a client, the 2.x SDK answers the call with an error result without asking: only `mcp_tool_called` (`api_error`) is sent.
 
 ## Identity
 
-`identify(authInfo)` receives what the transport's auth middleware verified (for Streamable HTTP, `req.auth`; `undefined` over stdio or without auth) and returns the user and workspace. `userId` should be the OAuth subject and `accountId` the workspace. Defaults: `oauthClientId` from `authInfo.clientId`, `tokenScopes` from `authInfo.scopes`, `authMethod` `oauth` with auth info, else `none`. The token itself and the client's IP address are never sent; return a coarse `country` if you derive one. `identify` may return a promise: the request's events wait for it. If it throws or rejects, the request is sent anonymously (`anonymousId: ai_system`, no OAuth client or scopes). `trackMcpEventSubscription` and `wrapMcpEventSender` use only a synchronous result; pass `userId` and `accountId` to them otherwise.
+`identify(authInfo)` receives what the transport's auth middleware verified (for Streamable HTTP, `req.auth`; `undefined` over stdio or without auth) and returns the user and workspace. `userId` should be the OAuth subject and `accountId` the workspace. Defaults: `oauthClientId` from `authInfo.clientId`, `tokenScopes` from `authInfo.scopes`, `authMethod` `oauth` with auth info, else `none`. The token itself and the client's IP address are never sent; return a coarse `country` if you derive one. Returned strings are trimmed and capped at 256 characters, `tokenScopes` at 100 names of 64 characters. `identify` may return a promise: the request's events wait for it. If it throws or rejects, the request is sent anonymously (`anonymousId: ai_system`, no OAuth client or scopes). `trackMcpEventSubscription` and `wrapMcpEventSender` use only a synchronous result; pass `userId` and `accountId` to them otherwise.
 
 ## Joining the calling agent
 
@@ -136,13 +153,13 @@ The server reads exactly these keys from a request's `_meta`:
 
 Values are opaque strings, trimmed and capped at 256 characters, like every ID and name read off the wire (client, session, tool, resource, subscription); labels (`delivery_mode`, `failure_reason`) are capped at 64, and `argument_keys`, `invalid_arguments`, `client_capabilities` and `token_scopes` at 100 names of 64 characters. No other `_meta` content is copied. Without them the server mints a random `interaction_id` per request and sends no `trace_id`. An agent tracked with this SDK can pass its interaction's ID so each `mcp_tool_called` joins the `ai_response_received` that made the call.
 
-On the agent side, the OpenAI Agents SDK's `toolMetaResolver: rudderStackMcpToolMeta()` ([integrations](integrations.md#openai-agents-sdk)) sends, inside a tracked run:
+On the agent side, the OpenAI Agents SDK's `toolMetaResolver: rudderStackMcpToolMeta()` from `@rudderstack/ai/openai-agents` ([integrations](integrations.md#openai-agents-sdk)) adds to each `tools/call`'s `_meta`, inside a `trackedRun` that has not ended:
 
 - `com.rudderstack/interaction_id`: always;
 - `com.rudderstack/trace_id`: the interaction's `trace_id`, when it has one (`traceId`, `setTraceId()`, or linked from spans with `linkTraceId: true`);
 - `traceparent`: only when a span processor registered with `linkTraceId: true` linked the interaction and the active span is in that trace.
 
-By default (no `trace_id` set, no `linkTraceId`) neither trace key is sent, so the answer and its MCP tool calls both have no `trace_id`.
+By default (no `trace_id` set, no `linkTraceId`) neither trace key is sent, so the answer and its MCP tool calls both have no `trace_id`. Outside a `trackedRun` nothing is added. `rudderStackMcpToolMeta(resolver)` wraps your own resolver: its keys win over these.
 
 ## Agent-reported context
 
@@ -157,6 +174,8 @@ A tool that already has a `request_context` argument keeps its own and receives 
 ## Declared tool events
 
 `eventRules` takes the same rules as [chat declared tool events](events.md#declared-tool-events): an event name, or `{ event, properties(args, result), when(args, result) }`. `args` are the call's arguments without `request_context`; `result` is the tool's `structuredContent`, else its single text block parsed as JSON. The event carries `tool_name`, `tool_status`, the common MCP fields and the rule's properties (it cannot override the integration's own). Names starting with `ai_` or `mcp_` are reserved and throw.
+
+`when()` returning false or throwing sends nothing; `properties()` throwing sends the event without its output. The event's properties have a 30,000-byte budget (serialized JSON, UTF-8), as every event does: when `properties()` output takes it over, the event is sent without that output and a warning is logged once.
 
 ## Unmet demand: request_capability
 
@@ -190,8 +209,9 @@ const deliver = wrapMcpEventSender(server, async (delivery) => {
 await deliver({ subscriptionId, eventName, eventId, payload, occurredAt, accountId });
 ```
 
-- `trackMcpEventSubscription` actions: `created`, `refreshed`, `unsubscribed`, `revoked`, `expired`, `callback_failed` (with `failureReason`). With `ttlMs` on `created` or `refreshed`, an `expired` change is sent when the lifetime passes without a refresh, unsubscribe or revoke in this process.
-- `wrapMcpEventSender` keeps the sender's signature and result. `delivery_status` comes from `httpStatus` (2xx `acknowledged`, 410 and 413 `rejected`, anything else `gave_up`) unless the sender returns `deliveryStatus`; a sender that throws is `gave_up` and the error is rethrown. `delivery_latency_ms` (acknowledged only) runs from `occurredAt`; `payload_size_bytes` is the payload's size, never the payload.
+- Both helpers send nothing (logged with `RUDDERSTACK_AI_DEBUG=1`) unless the server was wrapped with `mcpEvents: true`. Identity: `userId` and `accountId` you pass win; otherwise `authInfo` goes through a synchronous `identify`.
+- `trackMcpEventSubscription(server, change)`: `action` (`created`, `refreshed`, `unsubscribed`, `revoked`, `expired`, `callback_failed`), `subscriptionId` and `eventName` (both required, else nothing is sent), and optional `arguments` (names only), `deliveryMode`, `ttlMs`, `resumedFromCursor`, `historyTruncated`, `failureReason` (for `callback_failed`), `sessionId` and `clientName`. With `ttlMs` on `created` or `refreshed`, an `expired` change is sent when the lifetime passes without another change to that subscription in this process; the timer does not keep the process alive.
+- `wrapMcpEventSender(server, sender)` keeps the sender's signature and result. The sender gets `{ subscriptionId, eventName, eventId, payload?, occurredAt?, userId?, accountId?, authInfo? }` and may return `{ httpStatus?, attemptCount?, deliveryStatus? }`. `delivery_status` comes from `httpStatus` (2xx `acknowledged`, 410 and 413 `rejected`, anything else `gave_up`) unless the sender returns `deliveryStatus`; a sender that throws is `gave_up` and the error is rethrown. `delivery_latency_ms` (acknowledged only) runs from `occurredAt` (a `Date` or epoch milliseconds); `payload_size_bytes` is the payload's size in bytes (a string's UTF-8 length, a `Uint8Array`'s length, else its JSON), never the payload. A missing ID is sent as `unknown`.
 
 A run the update starts on the receiving side is an `aiTask` with `triggerSource: 'mcp_event'` and `triggerEventId` set to the update's `eventId`.
 
@@ -200,5 +220,5 @@ A run the update starts on the receiving side is an `aiTask` with `triggerSource
 - Only MCP servers are tracked. Calls an agent makes through an MCP client are reported by the agent's own integration (`tool_breakdown` names their MCP server).
 - 2026-07-28 needs `@modelcontextprotocol/server` 2.x. The 1.x line negotiates up to 2025-11-25, and its Streamable HTTP transport rejects a 2026-07-28 `Mcp-Protocol-Version` header before the integration sees the request.
 - `serveStdio` passes no auth info to its servers: over stdio `identify` receives `undefined`, as on 1.x.
-- State is kept in memory per server name, per process (at most 10,000 entries each for windows, counters and pending elicitations): replicas and restarts each report a client once per window and restart their counters ([State](#setup)).
+- State is kept in memory per server name, per process: at most 10,000 entries each for `mcp_client_seen` windows, call-counter scopes and pending 2026-07-28 elicitations (the oldest is dropped first), and 1,000 argument hashes per scope for `retry_count`. Tool schemas, resource names and templates learned from list responses are kept for the life of the process. Replicas and restarts each report a client once per window and restart their counters ([Setup](#setup)).
 - `resource_name` needs the resource list or template list from a `resources/list` or `resources/templates/list` this process answered; otherwise it is `unknown`.

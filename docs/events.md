@@ -2,7 +2,14 @@
 
 Every event the SDK sends, with sample payloads. The JSON Schema is [`spec/ai-events-v0.3.schema.json`](../spec/ai-events-v0.3.schema.json) (shared byte for byte with the Python SDK); a RudderStack data catalog and tracking plan are in [`spec/rudderstack-catalog/`](../spec/rudderstack-catalog).
 
-All events carry `conversation_id`, `interaction_id` and, when set, `feature`, `surface`, `account_id`, `on_behalf_of`, `trigger_source`, `trigger_event_id`, `task_name` and `parent_interaction_id` (`ai_user_action`: `account_id`, `on_behalf_of` and `surface`; see [Background agents](../README.md#background-agents)); the spec version travels in `context.wrapperLibrary.specVersion` (see below). Generated `interaction_id` values, and `conversation_id` values minted when you pass none, are UUID v4; IDs you pass are sent unchanged. See the [schema](../spec/ai-events-v0.3.schema.json) for every field.
+- [`ai_user_prompt_created`](#ai_user_prompt_created) and [`ai_response_received`](#ai_response_received): one pair per interaction.
+- [`ai_user_action`](#ai_user_action): `trackAction`.
+- [`ai_llm_response_received`](#ai_llm_response_received): one per model call, opt-in.
+- [`ai_interaction_classified`](#ai_interaction_classified) and [`ai_interaction_scored`](#ai_interaction_scored): opt-in.
+- [Declared tool events](#declared-tool-events): names you choose, opt-in.
+- [MCP server events](#mcp-server-events) (`mcp_*`): `wrapMcpServer` from `@rudderstack/ai/mcp`.
+
+All `ai_*` and chat declared tool events carry `conversation_id`, `interaction_id` and, when set, `feature`, `surface`, `account_id`, `on_behalf_of`, `trigger_source`, `trigger_event_id`, `task_name` and `parent_interaction_id` (`ai_user_action`: `account_id`, `on_behalf_of` and `surface`; see [Background agents](../README.md#background-agents)); the spec version travels in `context.wrapperLibrary.specVersion` (see below). Generated `interaction_id` values, and `conversation_id` values minted when you pass none, are UUID v4; IDs you pass are sent unchanged. See the [schema](../spec/ai-events-v0.3.schema.json) for every field.
 
 Every event's `properties` stay within 30,000 serialized bytes, since RudderStack rejects an event over 32 KiB. An event over that budget loses its captured text first (`response_text`, `prompt_text`, `action_details.feedback_text`), then `tool_breakdown` and `usage_breakdown` entries from the end, so its metrics still arrive. A [declared tool event](#declared-tool-events) over it (on chat integrations or an MCP server) is sent without its `properties()` output. The budget covers the `mcp_*` events too.
 
@@ -28,7 +35,7 @@ The user asked something.
 }
 ```
 
-`attachment_count` and `attachment_types` come from `aiInteraction({ attachmentCount, attachmentTypes })`: kinds are `image`, `audio`, `video`, `pdf`, or `file` for any other document (unknown kinds become `file`), each sent once. Never file names or content.
+`attachment_count` and `attachment_types` come from `aiInteraction({ attachmentCount, attachmentTypes })`: kinds are `image`, `audio`, `video`, `pdf`, or `file` for any other document (unknown kinds become `file`), each sent once. Never file names or content. `input_method` comes from `inputMethod`; `intent` is sent when set before the first model call (`aiInteraction({ intent })`, `interaction.setIntent()`); `prompt_text` (`promptText`) only with content capture on, [masked](../README.md#privacy). `aiTask` sends no prompt event. The schema's `prompt_source`, `suggestion_id` and `prompt_length` are for [browser copies](client-events.md) only.
 
 ## ai_response_received
 
@@ -89,7 +96,9 @@ One per answer, with totals across every call.
 
 `trace_id` is sent only when you pass one (`aiInteraction({ traceId })`, `interaction.setTraceId()`) or opt in to taking it from spans with the [tracing span processor](tracing.md#the-join)'s `linkTraceId: true`. A value you pass always wins.
 
-`reasoning_tokens` (on call events and `usage_breakdown` entries) and `total_reasoning_tokens` are the reasoning or thinking tokens the provider reported: OpenAI `reasoning_tokens` (Chat Completions and Responses, and OpenAI-compatible gateways that send it), Gemini `thoughtsTokenCount`, Anthropic `output_tokens_details.thinking_tokens` (extended thinking), and the Vercel AI SDK's and LangChain's reasoning counts. They are part of the output tokens, so totals and cost already include them. A reported `0` is sent; a provider that reports no separate count (Anthropic without it, Bedrock, the Claude Agent SDK) has no field. `total_reasoning_tokens` sums the calls that reported one.
+`provider` and `primary_provider` use OpenTelemetry `gen_ai.provider.name` values: `openai`, `anthropic`, `aws.bedrock` (Bedrock), `gcp.gemini` (Google Gen AI with the Gemini API) or `gcp.vertex_ai` (Google Gen AI with a Vertex AI client), `azure.ai.openai`, and so on. A `provider` option you pass to a wrapper is sent as given. Framework labels are normalised with the shared table in [`spec/fixtures/providers-v0.1.json`](../spec/fixtures/providers-v0.1.json) (`google_genai` → `gcp.gemini`, `bedrock` → `aws.bedrock`); gateway calls are reported under the served model's vendor (see [Cost](configuration.md#cost)).
+
+`reasoning_tokens` (on call events and `usage_breakdown` entries) and `total_reasoning_tokens` are the reasoning or thinking tokens the provider reported: OpenAI `reasoning_tokens` (Chat Completions and Responses, and OpenAI-compatible gateways that send it), Gemini `thoughtsTokenCount`, Anthropic `output_tokens_details.thinking_tokens` (extended thinking), Claude Agent SDK `modelUsage.thinkingTokens`, and the Vercel AI SDK's and LangChain's reasoning counts. They are part of the output tokens, so totals and cost already include them. A reported `0` is sent; a provider that reports no separate count (Anthropic without `thinking_tokens`, Bedrock, a Claude Agent SDK CLI that does not record it) has no field: the SDK never estimates one. `total_reasoning_tokens` sums the calls that reported one.
 
 `total_cache_write_tokens` is the sum of `cache_write_tokens` in `usage_breakdown`; each usage entry also has `error_count` (failed calls, retries included), and optional per-call events carry `cache_write_tokens`. `response_status` is `success`, `error`, `timeout`, `cancelled`, `paused` or `incomplete`. `paused`: the run stopped to wait for something outside it, and `pause_reason` says what: `approval` (OpenAI Agents SDK interruptions, a Vercel AI SDK tool-approval request), `human_input` (LangGraph `interrupt()`), `deferred_tool` (a Claude Agent SDK deferred tool), `auth_required` or `other` (the default); the resumed run reports the same `interaction_id` without a new prompt event. `incomplete`: the run stopped at a cap, named by `error_type`: `max_turns` (Claude Agent SDK, OpenAI Agents SDK), `max_budget_usd` (Claude Agent SDK) or `length` (the last answer was cut off at the output-token limit: Chat Completions `finish_reason: length`, Responses `incomplete_details.reason: max_output_tokens`, including when `chat.completions.parse()` throws on it, Anthropic and Claude Agent SDK `stop_reason: max_tokens`, Bedrock Converse `stopReason: max_tokens`, Gemini `MAX_TOKENS`). A last answer the provider filtered (`finish_reason: content_filter`) is an `error` with `error_type` `content_filter`. On failure `error_type` is otherwise one of `rate_limit`, `timeout`, `cancelled`, `auth_error`, `invalid_request`, `connection_error`, `api_error`, `guardrail_trip` (OpenAI Agents SDK) or the Claude Agent SDK's `during_execution`, `max_structured_output_retries` and `no_result` (the CLI exited without a result). `client_disconnected: true` is added when the SDK saw the client go away before the answer finished: a bound stream cancelled or abandoned early (`interaction.bind()`, a returned streaming `Response`), a request closed under `aiContextMiddleware()` / `withAiContext()`, or `end({ clientDisconnected: true })`. It is absent otherwise. An error from a retry or framework wrapper (the AI SDK's `RetryError`, an error with a `cause`) maps to the error behind it. Every HTTP 429 is `rate_limit`, including OpenAI `insufficient_quota` (exhausted credits), also when a stream reports it as an error event with that code. HTTP 408 and 504 are `timeout`. `tool_call_count` counts every tool the model invoked, including provider-hosted ones (Anthropic `server_tool_use` and `mcp_tool_use`, OpenAI Responses `web_search_call`, `file_search_call`, `code_interpreter_call`, `mcp_call` and other `*_call` items).
 
@@ -116,7 +125,7 @@ A background task's `ai_response_received` (from `aiTask`) adds:
 
 Each `usage_breakdown` entry is one agent, provider, model and service tier, and may add:
 
-- `service_tier`: the tier that served the calls, as the provider reports it: `batch`, `flex`, `standard` (OpenAI `default`), `fast` (OpenAI `priority`, Anthropic fast mode) or `other` (OpenAI `scale`, Anthropic Priority Tier).
+- `service_tier`: the tier that served the calls, as the provider reports it: `batch`, `flex`, `standard` (OpenAI `default` and `auto`), `fast` (OpenAI `priority`, Anthropic fast mode) or `other` (OpenAI `scale`, Anthropic Priority Tier, any unknown tier).
 - `cache_write_1h_tokens`: the part of `cache_write_tokens` written with a 1-hour lifetime (Anthropic `ephemeral_1h_input_tokens`), when there was any.
 - `server_tool_call_count` and `server_tool_cost_usd`: provider-hosted tool calls billed per call (Anthropic `server_tool_use`, OpenAI Responses `web_search_call`, `file_search_call`, `code_interpreter_call`, `image_generation_call`) and their fees, included in `cost_usd`. The fees are sent only when every kind used has a registered fee.
 
@@ -351,11 +360,25 @@ What the user did with the answer (`trackAction`).
 }
 ```
 
-`action_type` is `feedback_given`, `feedback_retracted`, `copied_response`, `shared`, `reported`, `regenerated`, `accepted`, `rejected` or `edited` (the user kept an AI suggestion or artifact unchanged, discarded it, or kept it after changing it), or `clicked_through` with `action_details.card_kind` and `target_type` (never a URL). When the browser sends its own copies (`source: "client"`), turn the server copy off with `configure({ serverFeedback: false })`: `trackAction` then sends nothing.
+`action_type` is `feedback_given`, `feedback_retracted`, `copied_response`, `shared`, `reported`, `regenerated`, `accepted`, `rejected` or `edited` (the user kept an AI suggestion or artifact unchanged, discarded it, or kept it after changing it), or `clicked_through` with `action_details.card_kind` and `target_type` (never a URL). `feedback_retracted` clears the feedback: the latest `feedback_given` or `feedback_retracted` per `interaction_id` is the final state. A non-standard `action_type` is sent with a warning.
+
+- `trackAction` needs `interactionId` and a `conversationId` (its own or the enclosing `aiContext`'s); without them the event is dropped with a warning. It never throws.
+- `action_details.feedback_type`, `feedback_text`, `card_kind` and `target_type` must be strings; a wrong-typed one is dropped with a warning. `feedback_text` is sent only with content capture on, [masked](../README.md#privacy).
+- `account_id`, `on_behalf_of` and `surface` come from the options or the enclosing `aiContext`; identity likewise, including its cookies.
+- When the browser sends its own copies (`source: "client"`, see [Browser client events](client-events.md)), turn the server copy off with `configure({ serverFeedback: false })`: `trackAction` then sends nothing.
 
 ## ai_llm_response_received
 
-(only with `emitLlmCalls: true`): one per model call with `provider`, `model`, `input_tokens`, `output_tokens`, `total_tokens`, `cached_input_tokens`, `cache_write_tokens`, and when known `reasoning_tokens`, `requested_model`, `agent_name`, `cache_write_1h_tokens`, `service_tier`, `server_tool_call_count`, `server_tool_cost_usd`, `cost_usd`, `response_id`, `finish_reason`, `error_type`. Totals belong on `ai_response_received`; don't add these to it.
+Only with `configure({ emitLlmCalls: true })`: one per recorded model call, sent as the call is recorded. A call reported twice (a repeated response ID, or the same call from a wrapper and a span) is sent once.
+
+- Always: the interaction's IDs and background fields (as on every event), `provider` and `model` (`null` when unknown), `input_tokens`, `output_tokens`, `total_tokens`, `cached_input_tokens`, `cache_write_tokens`.
+- When known: `agent_name`, `requested_model`, `reasoning_tokens`, `cache_write_1h_tokens`, `service_tier`, `server_tool_call_count`, `server_tool_cost_usd`, `cost_usd`, `response_id`, `finish_reason`, `error_type`.
+
+Totals belong on `ai_response_received`; don't add these to it.
+
+## MCP server events
+
+An MCP server wrapped with `wrapMcpServer` (`@rudderstack/ai/mcp`) sends its own events, with `context.wrapperLibrary.integration: "mcp"`: `mcp_client_seen`, `mcp_tool_called`, `mcp_elicitation_completed`, `mcp_resource_read`, `mcp_prompt_used`, `mcp_capability_requested` (opt-in), declared tool events from its own `eventRules`, and, with the experimental MCP Events helpers, `mcp_event_subscription_changed` and `mcp_event_delivered`. They follow the same 30,000-byte properties budget. Fields, options and how each signal is derived: [docs/mcp.md](mcp.md#events).
 
 ## context.wrapperLibrary
 

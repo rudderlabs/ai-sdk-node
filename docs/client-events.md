@@ -43,7 +43,19 @@ thumbsUp.onclick = () =>
   });
 ```
 
-`ai_user_action` needs `interaction_id` and `conversation_id`. A client copy of `ai_user_prompt_created` may leave out `conversation_id` on the first message of a thread the server has not created yet. Use the same `userId` (or `anonymousId`) the server uses, so both copies land on one user. `clicked_through` is client-only: send `action_details.card_kind` and `target_type`, never the URL.
+`ai_user_action` and `ai_response_received` need `interaction_id` and `conversation_id`. A client copy of `ai_user_prompt_created` needs `interaction_id` and may leave out `conversation_id` on the first message of a thread the server has not created yet. Use the same `userId` (or `anonymousId`) the server uses, so both copies land on one user. `clicked_through` is sent from the browser: `action_details.card_kind` and `target_type`, never the URL (`trackAction` accepts it too). To undo feedback, send `feedback_retracted`: the latest `feedback_given` or `feedback_retracted` per `interaction_id` is the final state.
+
+Fields only a client copy carries (the SDK never sends them):
+
+| Event                    | Field                     | Values                                                                                                                                    |
+| ------------------------ | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `ai_user_prompt_created` | `prompt_source`           | `composer`, `starter_suggestion`, `follow_up_action` or `retry`                                                                           |
+| `ai_user_prompt_created` | `suggestion_id`           | The starter suggestion used, with `prompt_source: "starter_suggestion"`                                                                   |
+| `ai_user_prompt_created` | `prompt_length`           | Characters typed, measured before any truncation                                                                                          |
+| `ai_response_received`   | `client_error_kind`       | On error, the browser's view: `offline`, `interrupted`, `http_4xx`, `http_5xx`, `agent_error` or `unknown` (the server's is `error_type`) |
+| `ai_response_received`   | `time_to_first_render_ms` | From submit until the user saw anything                                                                                                   |
+
+Send prompt text or feedback text from the browser only if you would capture it on the server: the SDK sends `prompt_text` and `feedback_text` only with content capture on, masked.
 
 ## Which side sends what
 
