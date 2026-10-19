@@ -151,6 +151,12 @@ try {
 } catch (error) {
   console.error(`AI request failed: ${error instanceof Error ? error.message : String(error)}`);
   process.exitCode = 1;
-} finally {
+}
+
+// Flush before exiting, also after an error, so the events are delivered.
+try {
   await analytics.flush();
+} catch (err) {
+  console.error(`RudderStack flush failed: ${err instanceof Error ? err.message : String(err)}`);
+  process.exitCode = 1;
 }

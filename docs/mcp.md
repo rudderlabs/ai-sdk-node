@@ -1,8 +1,9 @@
 # MCP servers
 
-`@rudderstack/ai/mcp` tracks an MCP server built on [`@modelcontextprotocol/sdk`](https://www.npmjs.com/package/@modelcontextprotocol/sdk) 1.x: which AI clients call it, which tools they call, whether calls succeed, and for which customer. The agents are the users. Events are sent from the server; they never carry tool arguments, results, resource contents, prompt text or elicitation answers.
+`@rudderstack/ai/mcp` tracks an MCP server built on either line of the MCP TypeScript SDK, [`@modelcontextprotocol/sdk`](https://www.npmjs.com/package/@modelcontextprotocol/sdk) 1.x or [`@modelcontextprotocol/server`](https://www.npmjs.com/package/@modelcontextprotocol/server) 2.x: which AI clients call it, which tools they call, whether calls succeed, and for which customer. The agents are the users. Events are sent from the server; they never carry tool arguments, results, resource contents, prompt text or elicitation answers.
 
 - [Setup](#setup)
+- [SDK lines](#sdk-lines)
 - [Options](#options)
 - [Events](#events)
 - [Protocol revisions](#protocol-revisions)
@@ -16,7 +17,7 @@
 
 ## Setup
 
-Call `wrapMcpServer` once, before `connect()`. It works with `McpServer` and with the low-level `Server`, over stdio, Streamable HTTP and the deprecated HTTP+SSE transport, and returns the same server.
+Call `wrapMcpServer` once, before `connect()`. It works with `McpServer` and with the low-level `Server` of both SDK lines, over stdio, Streamable HTTP and the deprecated HTTP+SSE transport (1.x), and returns the same server.
 
 ```ts
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -43,7 +44,34 @@ await server.connect(transport);
 
 A server already connected is tracked from the next message. Wrapping a server again replaces its options and keeps its state.
 
-**State is in memory, per server name, per process.** The `mcp_client_seen` window, the call counters (`call_index`, `retry_count`, `ms_since_previous_call`) and what the server learned (tool schemas, resource names, pending `input_required` elicitations, subscription expiries) belong to the server name, not to the instance you wrapped. A server built per request or per connection (stateless HTTP) keeps reporting `mcp_client_seen` once per client per window and keeps counting. Give each distinct server in a process a unique name: two servers with the same name share this state. Each replica, and each restart, keeps its own: a deployment of several processes sees one `mcp_client_seen` per client per process per window. Flush the RudderStack client when the process stops (`await analytics.flush()` on `SIGTERM`, and on stdin `end` for a stdio server).
+On 2.x, `createMcpHandler` (Streamable HTTP) and `serveStdio` build servers from a factory: wrap each server the factory returns, with the same options. The same factory serves both protocol revisions.
+
+```ts
+import { McpServer, createMcpHandler } from '@modelcontextprotocol/server';
+import { wrapMcpServer } from '@rudderstack/ai/mcp';
+
+function buildServer(): McpServer {
+  const server = new McpServer({ name: 'workspace-mcp', version: '1.4.0' });
+  server.registerTool('create_audience', { inputSchema }, createAudience);
+  return wrapMcpServer(server, { analytics, identify, eventRules });
+}
+
+const handler = createMcpHandler(buildServer); // one server per HTTP request
+// handler.fetch(request, { authInfo }) from your HTTP framework
+```
+
+**State is in memory, per server name, per process.** The `mcp_client_seen` window, the call counters (`call_index`, `retry_count`, `ms_since_previous_call`) and what the server learned (tool schemas, resource names, pending `input_required` elicitations, subscription expiries) belong to the server name, not to the instance you wrapped. A server built per request or per connection (stateless HTTP, every server `createMcpHandler` or `serveStdio` builds) keeps reporting `mcp_client_seen` once per client per window and keeps counting. Give each distinct server in a process a unique name: two servers with the same name share this state. Each replica, and each restart, keeps its own: a deployment of several processes sees one `mcp_client_seen` per client per process per window. Flush the RudderStack client when the process stops (`await analytics.flush()` on `SIGTERM`, and on stdin `end` for a stdio server).
+
+## SDK lines
+
+`wrapMcpServer` tells the lines apart by the server's API and tracks both the same way: same options, defaults, events and properties.
+
+| SDK line                           | Servers                                                                     | Protocol revisions served                                                                                                  | `transport` detected                                                                                                      |
+| ---------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------- |
+| `@modelcontextprotocol/sdk` 1.x    | `McpServer`, `Server`                                                       | 2025-06-18 (and the other 2025 revisions it negotiates, up to 2025-11-25)                                                  | `stdio`, `streamable_http`, `sse`                                                                                         |
+| `@modelcontextprotocol/server` 2.x | `McpServer`, `Server`, from `connect()`, `createMcpHandler` or `serveStdio` | 2025-06-18 (and 2025-11-25), and 2026-07-28: stateless, over Streamable HTTP (`createMcpHandler`) and stdio (`serveStdio`) | `stdio`, `streamable_http` (`WebStandardStreamableHTTPServerTransport`, `NodeStreamableHTTPServerTransport`, per request) |
+
+Both lines connect a server to a transport, and the integration reads the messages there, so what is recorded does not depend on how handlers are registered. The differences are in the transports: 2.x passes the HTTP request as a web `Request`, `serveStdio` puts a channel in front of its stdio transport, and a 2026-07-28 HTTP request has its own transport, whose stream the client closes to cancel the call.
 
 ## Options
 
@@ -76,7 +104,7 @@ Every event is a track call with `context.wrapperLibrary.integration: "mcp"` and
 
 How the `mcp_tool_called` signals are derived:
 
-- **`tool_status` and `error_type`**: a result with `isError: true` is `error` with `is_error_result: true` (`McpServer` turns a thrown handler error into one); its `error_type` is `invalid_request` when arguments failed the schema, else `api_error`. A JSON-RPC error maps by code, as in the Python and Go SDKs: parse error, invalid request, method not found, invalid params, header mismatch (-32020), missing client capability (-32021) and unsupported protocol version (-32022) are `invalid_request`; request timeout (-32001) `timeout`; connection closed (-32000) `connection_error`; URL elicitation required (-32042) `auth_error`; others `api_error`. A `notifications/cancelled` from the client is `cancelled` with `time_to_cancel_ms` instead of `duration_ms`.
+- **`tool_status` and `error_type`**: a result with `isError: true` is `error` with `is_error_result: true` (`McpServer` turns a thrown handler error into one); its `error_type` is `invalid_request` when arguments failed the schema, else `api_error`. A JSON-RPC error maps by code, as in the Python and Go SDKs: parse error, invalid request, method not found, invalid params, header mismatch (-32020), missing client capability (-32021) and unsupported protocol version (-32022) are `invalid_request`; request timeout (-32001) `timeout`; connection closed (-32000) `connection_error`; URL elicitation required (-32042) `auth_error`; others `api_error`. A `notifications/cancelled` from the client, or on 2026-07-28 over HTTP the client closing the request's stream, is `cancelled` with `time_to_cancel_ms` instead of `duration_ms`.
 - **`invalid_arguments`**: on a failed call, the names of the arguments that fail the tool's input schema one level deep (missing required, wrong `type`, not in `enum`, not `const`, unexpected when `additionalProperties: false`). Needs the schema from a `tools/list` this process answered.
 - **`call_index`, `ms_since_previous_call` and `retry_count`**: counted per `mcp_session_id`, else per caller-sent `interaction_id`. `call_index` starts at 0; `ms_since_previous_call` is the gap since the previous call in the scope ended; `retry_count` counts earlier calls of the same tool with the same arguments (a SHA-256 hash of their canonical JSON, kept in memory: the latest 1,000 per scope). Without either scope (a minted `interaction_id`) the three are left out.
 - **Result**: `result_size_bytes` is the UTF-8 size of the result's JSON, `result_tokens_estimate` that size divided by 4 (rounded down), `result_content_types` the content block types plus `structured` for `structuredContent`, `result_paginated` whether the result or its `structuredContent` carries a `nextCursor` (or `next_cursor`).
@@ -87,11 +115,13 @@ How the `mcp_tool_called` signals are derived:
 | ------------------------------ | ------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Client name, version, features | The `initialize` request                                            | Each request's `_meta`: `io.modelcontextprotocol/clientInfo`, `io.modelcontextprotocol/clientCapabilities`                                                                                                            |
 | `protocol_version`             | Negotiated in `initialize` (else the `Mcp-Protocol-Version` header) | `io.modelcontextprotocol/protocolVersion` of each request                                                                                                                                                             |
-| `mcp_client_seen`              | At `initialize`                                                     | At the first request in the window                                                                                                                                                                                    |
+| `mcp_client_seen`              | At `initialize`                                                     | At the first request in the window that succeeds (a probe a stateful server rejects is not reported)                                                                                                                  |
 | `mcp_session_id`               | The `Mcp-Session-Id` (Streamable HTTP) or the SSE session           | Absent                                                                                                                                                                                                                |
 | Elicitation                    | The server's `elicitation/create` request and the client's response | A `tools/call` result with `resultType: "input_required"` carrying an elicitation in `inputRequests`, answered by the client's retry with `inputResponses` (matched by `requestState`, else by client, user and tool) |
 
-The `input_required` leg of a call sends no `mcp_tool_called`; the retry that completes it does, without `retry_count`. The elicitation's `request_id` is the original request's and `duration_ms` runs from the `input_required` result to the retry. A client without elicitation support makes `elicitInput` fail before anything is sent: that is recorded as `elicitation_action: cancel`, `error_type: invalid_request`. A client that answers with an error is `cancel` with its code's `error_type`, `invalid_request` when the code names nothing more; a server-side timeout is `cancel` with `error_type: timeout`.
+The `input_required` leg of a call sends no `mcp_tool_called`; the retry that completes it does, without `retry_count`. The elicitation's `request_id` is the original request's and `duration_ms` runs from the `input_required` result to the retry. The retry may reach another server instance (2.x builds one per request): pending elicitations are kept per process and server name.
+
+On 2.x, a tool that returns `inputRequired(...)` serves both revisions: on 2025-06-18 the SDK sends the `elicitation/create` itself and calls the tool again, and that elicitation is recorded like any other. A client without elicitation support makes `elicitInput` fail before anything is sent: that is recorded as `elicitation_action: cancel`, `error_type: invalid_request`. A client that answers with an error is `cancel` with its code's `error_type`, `invalid_request` when the code names nothing more; a server-side timeout is `cancel` with `error_type: timeout`. For an `inputRequired(...)` tool and such a client, the 2.x SDK answers the call with an error result without asking: only `mcp_tool_called` (`api_error`) is sent.
 
 ## Identity
 
@@ -126,7 +156,7 @@ With `capabilityRequests: { capabilities: ['bulk_export', 'edit_permissions'] }`
 
 ## MCP Events (experimental)
 
-MCP Events is a draft extension: an agent subscribes to server updates, delivered by signed webhook. `@modelcontextprotocol/sdk` has no hooks for it, so with `mcpEvents: true` the integration offers two helpers to call from your own subscription handling and webhook sender. Both may change with the draft.
+MCP Events is a draft extension: an agent subscribes to server updates, delivered by signed webhook. Neither SDK line has hooks for it, so with `mcpEvents: true` the integration offers two helpers to call from your own subscription handling and webhook sender. Both may change with the draft.
 
 ```ts
 import { trackMcpEventSubscription, wrapMcpEventSender } from '@rudderstack/ai/mcp';
@@ -160,6 +190,7 @@ A run the update starts on the receiving side is an `aiTask` with `triggerSource
 ## Limits
 
 - Only MCP servers are tracked. Calls an agent makes through an MCP client are reported by the agent's own integration (`tool_breakdown` names their MCP server).
-- `@modelcontextprotocol/sdk` 1.x only. Its 1.x line negotiates up to 2025-11-25: the 2026-07-28 behaviour is read from the request shape (`_meta` envelope, `input_required`, `inputResponses`), and its Streamable HTTP transport rejects a 2026-07-28 `Mcp-Protocol-Version` header before the integration sees the request. The 2.x packages (`@modelcontextprotocol/server`) are not supported yet.
+- 2026-07-28 needs `@modelcontextprotocol/server` 2.x. The 1.x line negotiates up to 2025-11-25, and its Streamable HTTP transport rejects a 2026-07-28 `Mcp-Protocol-Version` header before the integration sees the request.
+- `serveStdio` passes no auth info to its servers: over stdio `identify` receives `undefined`, as on 1.x.
 - State is kept in memory per server name, per process (at most 10,000 entries each for windows, counters and pending elicitations): replicas and restarts each report a client once per window and restart their counters ([State](#setup)).
 - `resource_name` needs the resource list or template list from a `resources/list` or `resources/templates/list` this process answered; otherwise it is `unknown`.

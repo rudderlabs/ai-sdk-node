@@ -30,6 +30,9 @@ import { checkedClient, setup, type FakeAnalytics } from './helpers.ts';
 /* eslint-disable @typescript-eslint/no-explicit-any */
 /* eslint-disable @typescript-eslint/no-deprecated -- the low-level Server and HTTP+SSE are covered on purpose */
 
+// `@modelcontextprotocol/sdk` 1.x, on the 2025 revisions it serves. The 2.x line and 2026-07-28
+// are covered in mcp-v2.test.ts.
+
 const CLIENT_INFO = { name: 'test-client', title: 'Test Client', version: '1.2.3' };
 const TRACEPARENT = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
 const closers: Array<() => Promise<unknown>> = [];
@@ -98,52 +101,6 @@ async function connect(
   await client.connect(clientTransport);
   closers.push(() => client.close());
   return client;
-}
-
-/**
- * A stateless 2026-07-28 client simulated at the transport layer: no initialize, every request
- * carries the `io.modelcontextprotocol/*` envelope in `_meta` (`@modelcontextprotocol/sdk` 1.x has
- * no 2026-07-28 client).
- */
-async function statelessClient(
-  server: { connect(t: any): Promise<void> },
-  authInfo?: McpAuthInfo,
-): Promise<
-  (method: string, params?: Record<string, any>, meta?: Record<string, unknown>) => Promise<any>
-> {
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  const waiting = new Map<number, (message: any) => void>();
-  clientTransport.onmessage = (message: any) => waiting.get(message.id)?.(message);
-  await clientTransport.start();
-  await server.connect(serverTransport);
-  closers.push(() => clientTransport.close());
-  let id = 100;
-  return (method, params = {}, meta = {}) => {
-    const requestId = ++id;
-    const response = new Promise<any>((resolve) => waiting.set(requestId, resolve));
-    void clientTransport.send(
-      {
-        jsonrpc: '2.0',
-        id: requestId,
-        method,
-        params: {
-          ...params,
-          _meta: {
-            'io.modelcontextprotocol/protocolVersion': '2026-07-28',
-            'io.modelcontextprotocol/clientInfo': {
-              name: 'claude-ai',
-              title: 'Claude',
-              version: '0.9.2',
-            },
-            'io.modelcontextprotocol/clientCapabilities': { elicitation: {} },
-            ...meta,
-          },
-        },
-      },
-      { authInfo } as any,
-    );
-    return response;
-  };
 }
 
 function wrap(server: object, options: WrapMcpServerOptions = {}): FakeAnalytics {
@@ -493,18 +450,27 @@ describe('wrapMcpServer: tool calls', () => {
     server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: [] }));
     server.setRequestHandler(CallToolRequestSchema, () => ({ content: [] }));
     const analytics = wrap(server);
-    const call = await statelessClient(server);
     const many = Object.fromEntries(
       Array.from({ length: 150 }, (_, i) => [`${'k'.repeat(80)}${i}`, {}]),
     );
-    await call(
-      'tools/call',
-      { name: 't'.repeat(300), arguments: many },
-      {
-        'io.modelcontextprotocol/clientInfo': { name: ` ${'c'.repeat(300)} `, version: '1' },
-        'io.modelcontextprotocol/clientCapabilities': { ...many, sampling: null },
-      },
-    );
+    // A raw client: the SDK's own one would not send these names.
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    const replies = new Map<number, (message: unknown) => void>();
+    clientTransport.onmessage = (message: any) => replies.get(message.id)?.(message);
+    await clientTransport.start();
+    await server.connect(serverTransport);
+    closers.push(() => clientTransport.close());
+    const rpc = (id: number, method: string, params: Record<string, unknown>) => {
+      const reply = new Promise((resolve) => replies.set(id, resolve));
+      void clientTransport.send({ jsonrpc: '2.0', id, method, params });
+      return reply;
+    };
+    await rpc(1, 'initialize', {
+      protocolVersion: '2025-06-18',
+      clientInfo: { name: ` ${'c'.repeat(300)} `, version: '1' },
+      capabilities: many,
+    });
+    await rpc(2, 'tools/call', { name: 't'.repeat(300), arguments: many });
     const seen = props(analytics, 'mcp_client_seen');
     expect(seen.client_name).toBe('c'.repeat(256));
     expect(seen.client_capabilities).toHaveLength(100);
@@ -946,142 +912,6 @@ describe('wrapMcpServer: elicitation (2025-06-18)', () => {
     expect(props(analytics, 'mcp_elicitation_completed')).toMatchObject({
       elicitation_action: 'cancel',
       error_type: 'timeout',
-    });
-  });
-});
-
-describe('wrapMcpServer: stateless 2026-07-28 (simulated _meta envelope)', () => {
-  /**
-   * A low-level server whose tool first asks for confirmation with an input_required result.
-   * The 1.x SDK strips `inputResponses` from the params a handler sees, so it answers by turn.
-   */
-  function inputRequiredServer() {
-    let turn = 0;
-    const server = new Server(
-      { name: 'stateless-mcp', version: '3.0.0' },
-      { capabilities: { tools: {} } },
-    );
-    server.setRequestHandler(ListToolsRequestSchema, () => ({
-      tools: [
-        {
-          name: 'delete_source',
-          inputSchema: { type: 'object', properties: { id: { type: 'string' } } },
-        },
-      ],
-    }));
-    server.setRequestHandler(CallToolRequestSchema, () => {
-      if (turn++ % 2 === 0)
-        return {
-          resultType: 'input_required',
-          inputRequests: {
-            confirm: {
-              method: 'elicitation/create',
-              params: { message: 'Delete secret-source?', requestedSchema: { type: 'object' } },
-            },
-          },
-          requestState: 'state-1',
-        };
-      return { content: [{ type: 'text', text: 'answered' }] };
-    });
-    return server;
-  }
-
-  it('reads client details per request and reports the client once per window', async () => {
-    const { server } = workspaceServer();
-    const analytics = wrap(server);
-    const request = await statelessClient(server, { clientId: 'mcpc_1', scopes: ['read'] });
-    await request('tools/list');
-    const response = await request('tools/call', {
-      name: 'list_destinations',
-      arguments: { workspace_id: 'w' },
-    });
-    expect(response.result.structuredContent.items).toEqual(['a', 'b']);
-    expect(analytics.names()).toEqual(['mcp_client_seen', 'mcp_tool_called']);
-    expect(props(analytics, 'mcp_client_seen')).toMatchObject({
-      client_name: 'claude-ai',
-      client_title: 'Claude',
-      client_version: '0.9.2',
-      client_capabilities: ['elicitation'],
-      protocol_version: '2026-07-28',
-      oauth_client_id: 'mcpc_1',
-      token_scopes: ['read'],
-      auth_method: 'oauth',
-    });
-    const p = props(analytics, 'mcp_tool_called');
-    expect(p).toMatchObject({
-      client_name: 'claude-ai',
-      client_version: '0.9.2',
-      protocol_version: '2026-07-28',
-    });
-    expect(p).not.toHaveProperty('mcp_session_id');
-  });
-
-  it('records an input_required elicitation answered by the retry', async () => {
-    const server = inputRequiredServer();
-    const analytics = wrap(server);
-    const request = await statelessClient(server);
-    const meta = { 'com.rudderstack/interaction_id': 'int_2026' };
-    const first = await request(
-      'tools/call',
-      { name: 'delete_source', arguments: { id: 's1' } },
-      meta,
-    );
-    expect(first.result.resultType).toBe('input_required');
-    expect(analytics.named('mcp_tool_called')).toHaveLength(0);
-    const retry = await request(
-      'tools/call',
-      {
-        name: 'delete_source',
-        arguments: { id: 's1' },
-        inputResponses: { confirm: { action: 'decline' } },
-        requestState: 'state-1',
-      },
-      meta,
-    );
-    expect(retry.result.content[0].text).toBe('answered');
-    expect(props(analytics, 'mcp_elicitation_completed')).toMatchObject({
-      elicitation_action: 'decline',
-      tool_name: 'delete_source',
-      request_id: String(first.id),
-      interaction_id: 'int_2026',
-      protocol_version: '2026-07-28',
-    });
-    expect(props(analytics, 'mcp_elicitation_completed').duration_ms).toBeGreaterThanOrEqual(0);
-    // The retry is the same call answering a question, not a retry of a failed one.
-    expect(props(analytics, 'mcp_tool_called')).toMatchObject({
-      request_id: String(retry.id),
-      tool_status: 'success',
-      call_index: 1,
-    });
-    expect(props(analytics, 'mcp_tool_called')).not.toHaveProperty('retry_count');
-    expect(JSON.stringify(analytics.events)).not.toContain('secret-source');
-  });
-
-  it('matches a retry without requestState by client, user and tool', async () => {
-    const server = inputRequiredServer();
-    let turn = 0;
-    server.setRequestHandler(CallToolRequestSchema, () =>
-      turn++ > 0
-        ? { content: [] }
-        : ({
-            resultType: 'input_required',
-            inputRequests: {
-              confirm: { method: 'elicitation/create', params: {} },
-              roots: { method: 'roots/list', params: {} },
-            },
-          } as any),
-    );
-    const analytics = wrap(server);
-    const request = await statelessClient(server);
-    const first = await request('tools/call', { name: 'delete_source', arguments: {} });
-    await request('tools/call', {
-      name: 'delete_source',
-      arguments: {},
-      inputResponses: { confirm: { action: 'accept', content: {} }, roots: { roots: [] } },
-    });
-    expect(props(analytics, 'mcp_elicitation_completed')).toMatchObject({
-      elicitation_action: 'accept',
-      request_id: String(first.id),
     });
   });
 });

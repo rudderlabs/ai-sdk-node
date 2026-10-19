@@ -48,6 +48,9 @@ const orders: McpServerConfig =
         url: requireEnv('MCP_HTTP_URL'),
       };
 
+// Printed only once the flush has delivered the events.
+let sent: string | undefined;
+
 try {
   const messages = trackedQuery(
     {
@@ -76,12 +79,18 @@ try {
   for await (const message of messages) {
     if (message.type === 'result' && message.subtype === 'success') console.log(message.result);
   }
-  console.log('Sent ai_user_prompt_created and ai_response_received');
+  sent = 'Sent ai_user_prompt_created and ai_response_received';
 } catch (err) {
   // The failure is already recorded: ai_response_received carries response_status and error_type.
   console.error(`AI request failed: ${err instanceof Error ? err.message : String(err)}`);
   process.exitCode = 1;
-} finally {
-  // Flush before exiting, also after an error, so the events are delivered.
+}
+
+// Flush before exiting, also after an error, so the events are delivered.
+try {
   await analytics.flush();
+  if (sent) console.log(sent);
+} catch (err) {
+  console.error(`RudderStack flush failed: ${err instanceof Error ? err.message : String(err)}`);
+  process.exitCode = 1;
 }

@@ -16,7 +16,7 @@ One answer is one `ai_response_received`, however many model calls it took, repo
 npm install --save-exact @rudderstack/ai @rudderstack/rudder-sdk-node
 ```
 
-Then the framework you use (`openai`, `@anthropic-ai/sdk`, `@google/genai`, `@aws-sdk/client-bedrock-runtime`, `ai`, `@langchain/core`, `@anthropic-ai/claude-agent-sdk`); all are optional peer dependencies. Node.js 24 or later; ESM and CommonJS builds with type declarations.
+Then the framework you use (`openai`, `@openai/agents`, `@anthropic-ai/sdk`, `@google/genai`, `@aws-sdk/client-bedrock-runtime`, `ai`, `@langchain/core`, `@anthropic-ai/claude-agent-sdk`, `@modelcontextprotocol/sdk` 1.x or `@modelcontextprotocol/server` 2.x for MCP servers; `@opentelemetry/api`, `@opentelemetry/sdk-trace-base` and `@opentelemetry/sdk-trace-node`, plus `@ai-sdk/otel` for the Vercel AI SDK, for [tracing](docs/tracing.md)); all are optional peer dependencies. Node.js 24 or later; ESM and CommonJS builds with type declarations.
 
 ## Quick start
 
@@ -300,7 +300,7 @@ await aiContext({ accountId: job.workspaceId, onBehalfOf: job.createdBy }, () =>
 
 ## MCP servers
 
-For an MCP server built on `@modelcontextprotocol/sdk` (`McpServer` or the low-level `Server`), call `wrapMcpServer` once, before `connect()`. Tools stay untouched:
+For an MCP server built on either MCP TypeScript SDK line, `@modelcontextprotocol/sdk` 1.x or `@modelcontextprotocol/server` 2.x (`McpServer` or the low-level `Server`), call `wrapMcpServer` once, before `connect()`. On 2.x, wrap each server your `createMcpHandler` or `serveStdio` factory returns. Tools stay untouched:
 
 ```ts
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -322,19 +322,19 @@ await server.connect(transport);
 ```
 
 - **Events**: `mcp_client_seen` (once per client, OAuth client and user per 24 hours), `mcp_tool_called` (status, error type, duration, argument names, invalid arguments, retries, result size), `mcp_elicitation_completed`, `mcp_resource_read`, `mcp_prompt_used` and your declared tool events. Never arguments, results, resource contents, prompt text or elicitation answers.
-- **Both protocol revisions**: 2025-06-18 (client details from `initialize`, `Mcp-Session-Id` as `mcp_session_id`) and the stateless 2026-07-28 (client details from each request's `_meta`). Transport (`stdio`, `streamable_http`, `sse`) is detected.
+- **Both SDK lines, both protocol revisions**: 1.x serves 2025-06-18 (client details from `initialize`, `Mcp-Session-Id` as `mcp_session_id`); 2.x serves 2025-06-18 and the stateless 2026-07-28 (client details from each request's `_meta`, elicitation by `input_required` and the client's retry). Same options and events on both. Transport (`stdio`, `streamable_http`, `sse`) is detected.
 - **Joins**: `com.rudderstack/interaction_id` and the W3C `traceparent` in a request's `_meta` become `interaction_id` and `trace_id`, so a call joins the agent's answer that made it.
 - **Why it was called**: an optional `request_context` argument (`intent` from your list, `user_sentiment`) is added to each tool's schema and removed before the tool runs; `requestContext: false` turns it off.
 - **State is in memory, per server name, per process**: the `mcp_client_seen` window and the call counters survive servers rebuilt per request; give each distinct server a unique name. Replicas and restarts each emit their own `mcp_client_seen` and restart their counters.
 - **Opt-in**: `capabilityRequests` adds a `request_capability` tool for unmet demand (`mcp_capability_requested`); `mcpEvents: true` enables the experimental MCP Events helpers.
 
-Options, every event and both protocol revisions: [docs/mcp.md](docs/mcp.md). Runnable server over stdio and Streamable HTTP: [`examples/mcp-server`](examples/mcp-server).
+Options, every event and both protocol revisions: [docs/mcp.md](docs/mcp.md). Runnable servers over stdio and Streamable HTTP: [`examples/mcp-server`](examples/mcp-server) (`McpServer`), [`examples/mcp-server-lowlevel`](examples/mcp-server-lowlevel) (low-level `Server`) and [`examples/mcp-server-v2`](examples/mcp-server-v2) (SDK 2.x, both protocol revisions); an agent joined to its server: [`examples/openai-agents-mcp`](examples/openai-agents-mcp).
 
 ## Product signals
 
 ### Feedback
 
-`trackAction({ userId, interactionId, conversationId, actionType, actionDetails })` sends `ai_user_action` ([quick start](#quick-start)). `actionType` is one of `feedback_given`, `feedback_retracted`, `copied_response`, `shared`, `reported`, `regenerated`, `accepted`, `rejected`, `edited` (the user kept, discarded or changed an AI suggestion or artifact) and `clicked_through` (with `card_kind` and `target_type` in `actionDetails`). Send `feedback_retracted` with the same `feedback_type` when a user takes feedback back: the latest event per `interaction_id` is the final state. `interactionId` and `conversationId` are required (else the event is dropped with a warning); `action_details.feedback_text` is content, sent only with content capture on. When the browser sends its own copy of these events (`source: "client"`), `configure({ serverFeedback: false })` turns the server copy off.
+`trackAction({ userId, interactionId, conversationId, actionType, actionDetails })` sends `ai_user_action` ([quick start](#quick-start)). `actionType` is one of `feedback_given`, `feedback_retracted`, `copied_response`, `shared`, `reported`, `regenerated`, `accepted`, `rejected`, `edited` (the user kept, discarded or changed an AI suggestion or artifact) and `clicked_through` (with `card_kind` and `target_type` in `actionDetails`). Send `feedback_retracted` with the same `feedback_type` when a user takes feedback back: the latest event per `interaction_id` is the final state. `interactionId` and `conversationId` are required (else the event is dropped with a warning); `action_details.feedback_text` is content, sent only with content capture on. When the browser sends its own copy of these events (`source: "client"`), `configure({ serverFeedback: false })` turns the server copy off; see [browser client events](docs/client-events.md).
 
 ### Scores
 
@@ -483,18 +483,23 @@ Set `RUDDERSTACK_AI_DEBUG=1` to log everything tracking drops or ignores; tracki
 
 ## Compatibility
 
-| Package                                   | Supported                         | Tested in CI                               |
-| ----------------------------------------- | --------------------------------- | ------------------------------------------ |
-| Node.js                                   | `>=24`                            | 24, 26                                     |
-| `openai`                                  | `>=7.0.0 <8.0.0`                  | 7.0.0 and latest 7.x                       |
-| `@anthropic-ai/sdk`                       | `>=0.100.0 <1.0.0`                | 0.100.0 and latest                         |
-| `@aws-sdk/client-bedrock-runtime`         | `>=3.779.0 <4.0.0`                | 3.779.0 and latest 3.x                     |
-| `@google/genai`                           | `>=2.0.0 <3.0.0`                  | 2.0.0 and latest 2.x                       |
-| `ai` (Vercel AI SDK)                      | `>=5.0.0 <8.0.0`                  | 5.0.0, 6.0.0, 7.0.0 and the latest of each |
-| `@langchain/core`                         | `>=1.2.14 <2.0.0`                 | 1.2.14 and latest 1.x                      |
-| `@anthropic-ai/claude-agent-sdk`          | `>=0.3.142 <0.4.0`                | 0.3.142 and latest 0.3.x                   |
-| `@modelcontextprotocol/sdk` (MCP servers) | `>=1.31.0 <2.0.0`                 | 1.31.0 and latest 1.x                      |
-| `@rudderstack/rudder-sdk-node`            | any version with `track(message)` | 3.x                                        |
+| Package                                                                    | Supported                         | Tested in CI                               |
+| -------------------------------------------------------------------------- | --------------------------------- | ------------------------------------------ |
+| Node.js                                                                    | `>=24`                            | 24, 26                                     |
+| `openai`                                                                   | `>=7.0.0 <8.0.0`                  | 7.0.0 and latest 7.x                       |
+| `@anthropic-ai/sdk`                                                        | `>=0.100.0 <1.0.0`                | 0.100.0 and latest                         |
+| `@aws-sdk/client-bedrock-runtime`                                          | `>=3.779.0 <4.0.0`                | 3.779.0 and latest 3.x                     |
+| `@google/genai`                                                            | `>=2.0.0 <3.0.0`                  | 2.0.0 and latest 2.x                       |
+| `ai` (Vercel AI SDK)                                                       | `>=5.0.0 <8.0.0`                  | 5.0.0, 6.0.0, 7.0.0 and the latest of each |
+| `@langchain/core`                                                          | `>=1.2.14 <2.0.0`                 | 1.2.14 and latest 1.x                      |
+| `@anthropic-ai/claude-agent-sdk`                                           | `>=0.3.142 <0.4.0`                | 0.3.142 and latest 0.3.x                   |
+| `@openai/agents`                                                           | `>=0.20.0 <0.21.0`                | 0.20.0 and latest 0.20.x                   |
+| `@modelcontextprotocol/sdk` (MCP servers)                                  | `>=1.31.0 <2.0.0`                 | 1.31.0 and latest 1.x                      |
+| `@modelcontextprotocol/server` (MCP servers)                               | `>=2.0.0 <3.0.0`                  | 2.0.0 and latest 2.x                       |
+| `@opentelemetry/api` (tracing)                                             | `^1.9.0`                          | 1.9.0 and latest 1.x                       |
+| `@opentelemetry/sdk-trace-base`, `@opentelemetry/sdk-trace-node` (tracing) | `^2.0.0`                          | 2.0.0 and latest 2.x                       |
+| `@ai-sdk/otel` (Vercel AI SDK tracing)                                     | `^1.0.0`                          | 1.0.0 and latest 1.x                       |
+| `@rudderstack/rudder-sdk-node`                                             | any version with `track(message)` | 3.x                                        |
 
 The Python SDK, [`rudderstack-ai`](https://github.com/rudderlabs/ai-sdk-python), sends the same events: both run the shared fixtures in [`spec/fixtures/`](spec/fixtures).
 
@@ -522,7 +527,7 @@ No API was removed. Behaviour changes:
 - OpenAI background responses (`background: true`, not streamed) pass through untracked: they are only queued, and polling with `responses.retrieve` is not intercepted. `Stream.tee()` bypasses tracking; a call consumed only through `.asResponse()` is not recorded.
 - A cancelled stream from a provider that reports usage only at the end (OpenAI Chat Completions, the Vercel AI SDK) keeps 0 tokens.
 - Claude Agent SDK call counts come from streamed assistant messages; a resumed run without `usageBaseline` can undercount subagent output tokens.
-- Mastra is not covered. MCP: only servers are tracked (not MCP clients), on `@modelcontextprotocol/sdk` 1.x; its windows and counters are in memory per server name, per process ([details](docs/mcp.md#limits)).
+- Mastra is not covered. MCP: only servers are tracked (not MCP clients), on `@modelcontextprotocol/sdk` 1.x and `@modelcontextprotocol/server` 2.x (2026-07-28 on 2.x only); windows and counters are in memory per server name, per process ([details](docs/mcp.md#limits)).
 - Node only: the Vercel AI SDK integration (and with it the Vercel AI Gateway) and `withAiContext`. Python only: the LiteLLM SDK integration (Node.js covers LiteLLM through its proxy), `aflush()`, the Django and Flask middleware.
 
 ## Contributing

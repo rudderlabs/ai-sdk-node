@@ -15,6 +15,7 @@ import {
 } from '@internal/testkit';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import packageJson from '../../../package.json' with { type: 'json' };
+import { checkEvents as checkDemoEvents, ready as demoReady } from './expected.ts';
 
 const cwd = fileURLToPath(new URL('..', import.meta.url));
 const INTERACTION = '3b9e5d0a-7c2f-4e18-9a6b-2c4d6e8f0a1b';
@@ -151,4 +152,20 @@ it('tracks an OAuth-identified agent over Streamable HTTP', async () => {
     mcp_session_id: expect.any(String),
   });
   expect(events[1]!.properties!.mcp_session_id).toBe(events[0]!.properties!.mcp_session_id);
+});
+
+it('npm run demo: the same session over stdio and Streamable HTTP', async () => {
+  dataPlane.events.length = 0;
+  const run = runExample('src/demo.ts', {
+    cwd,
+    env: {
+      RUDDERSTACK_WRITE_KEY: 'test-write-key',
+      RUDDERSTACK_DATA_PLANE_URL: dataPlane.url,
+      MCP_LOCAL_USER_ID: undefined,
+    },
+  });
+  expect(await run.exited, run.output()).toBe(0);
+  const events = await dataPlane.waitFor(demoReady);
+  assertEventsConform(events, packageJson.version);
+  checkDemoEvents(events);
 });

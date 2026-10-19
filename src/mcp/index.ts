@@ -4,9 +4,10 @@
  * {@link wrapMcpServer} hooks the server's transport, so every MCP request and response passes
  * through it unchanged except for two opt-out additions: the `request_context` argument (added to
  * each tool's input schema and removed before the tool runs) and, when enabled, the
- * `request_capability` tool. It works with `McpServer` and the low-level `Server` of
- * `@modelcontextprotocol/sdk`, on protocol revisions 2025-06-18 (initialize, sessions) and
- * 2026-07-28 (stateless, client details in each request's `_meta`).
+ * `request_capability` tool. It works with `McpServer` and the low-level `Server` of both SDK
+ * lines: `@modelcontextprotocol/sdk` 1.x, which serves protocol revision 2025-06-18 (initialize,
+ * sessions), and `@modelcontextprotocol/server` 2.x, which also serves 2026-07-28 (stateless,
+ * client details in each request's `_meta`).
  *
  * Events: `mcp_client_seen`, `mcp_tool_called`, `mcp_elicitation_completed`, `mcp_resource_read`,
  * `mcp_prompt_used`, declared tool events, opt-in `mcp_capability_requested`, and the experimental
@@ -27,6 +28,7 @@ import {
   type ToolEventRule,
 } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
+import { adapterFor, type SdkAdapter } from './adapters.js';
 import {
   BoundedMap,
   MAX_LABEL_LENGTH,
@@ -51,7 +53,7 @@ import {
   templateMatcher,
   type Json,
 } from './util.js';
-import { MAX_CALLS_PER_SCOPE, memory, serverMemory } from './memory.js';
+import { MAX_CALLS_PER_SCOPE, MAX_ENTRIES, memory, serverMemory, type Scope } from './memory.js';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- JSON-RPC payloads are untyped wire data */
 
@@ -146,15 +148,16 @@ export interface WrapMcpServerOptions {
   mcpEvents?: boolean | undefined;
 }
 
-/** A transport as `@modelcontextprotocol/sdk` servers use it. */
+/** A transport as the servers of both SDK lines use it. */
 export interface McpTransportLike {
   start(): Promise<void>;
   send(message: unknown, options?: unknown): Promise<void>;
   onmessage?: ((message: unknown, extra?: unknown) => void) | undefined;
+  onclose?: (() => void) | undefined;
   sessionId?: string | undefined;
 }
 
-/** The low-level `Server` of `@modelcontextprotocol/sdk` (or anything with the same shape). */
+/** The low-level `Server` of either SDK line (or anything with the same shape). */
 export interface McpLowLevelServerLike {
   connect(transport: any): Promise<void>;
   transport?: unknown;
@@ -203,10 +206,29 @@ interface Options {
   mcpEvents: boolean;
 }
 
-/** One wrapped server: its options and its low-level `Server`. State lives in `memory`. */
+/** The `mcp_client_seen` window and the tool-call counters. */
+interface CallState {
+  /** `mcp_client_seen` keys to when their window ends. */
+  clientSeen: BoundedMap<string, number>;
+  /** Tool-call position, last activity and argument hashes per scope. */
+  scopes: BoundedMap<string, Scope>;
+}
+
+/**
+ * The call state of a server being wrapped, for both SDK lines: the process-wide registry, whose
+ * keys start with the server name, so every instance of a name (a server built per request or
+ * connection) shares it.
+ */
+function callStateFor(_serverName: string): CallState {
+  return memory;
+}
+
+/** One wrapped server: its options, its low-level `Server`, its SDK line and its call state. */
 interface Wrapped {
   options: Options;
   low: McpLowLevelServerLike & Json;
+  adapter: SdkAdapter;
+  state: CallState;
 }
 
 /** Everything known about one request, for the events it causes. */
@@ -249,29 +271,6 @@ function lowLevel(server: McpServerLike): McpLowLevelServerLike & Json {
 function serverInfo(low: Json): { name: string; version: string | undefined } {
   const info = isObject(low._serverInfo) ? low._serverInfo : {};
   return { name: opaque(info.name) ?? 'unknown', version: opaque(info.version) };
-}
-
-function transportKind(transport: object): string | undefined {
-  const name = (transport as { constructor?: { name?: unknown } }).constructor?.name;
-  if (name === 'StdioServerTransport') return 'stdio';
-  if (
-    name === 'StreamableHTTPServerTransport' ||
-    name === 'WebStandardStreamableHTTPServerTransport'
-  )
-    return 'streamable_http';
-  if (name === 'SSEServerTransport') return 'sse';
-  return undefined;
-}
-
-function header(extra: unknown, name: string): string | undefined {
-  const info: unknown = (extra as Json | undefined)?.requestInfo;
-  const headers: unknown = isObject(info) ? info.headers : undefined;
-  if (!headers) return undefined;
-  const value: unknown =
-    typeof (headers as Json).get === 'function'
-      ? (headers as { get(n: string): unknown }).get(name)
-      : (headers as Json)[name];
-  return opaque(Array.isArray(value) ? value[0] : value);
 }
 
 const ID_FIELDS = ['userId', 'anonymousId', 'accountId', 'oauthClientId', 'authMethod', 'country'];
@@ -356,6 +355,21 @@ class Connection {
     string,
     { identity: McpIdentity; extra: unknown; ctx: RequestCtx }
   >();
+  /**
+   * 2026-07-28 requests awaiting their response, with the details for `mcp_client_seen`: a
+   * stateful server rejects a latest-revision client's probe before the client falls back to
+   * `initialize`, so only a request that succeeds reports the client.
+   */
+  readonly seenPending = new BoundedMap<
+    string,
+    {
+      ctx: RequestCtx;
+      identity: McpIdentity;
+      extra: unknown;
+      client: Json;
+      capabilities?: string[];
+    }
+  >(MAX_ENTRIES);
   /** Elicitation requests the server sent (2025-06-18), by JSON-RPC id. */
   readonly elicitations = new Map<
     string,
@@ -376,7 +390,7 @@ class Connection {
     readonly transport: McpTransportLike,
     readonly send: (message: unknown, options?: unknown) => Promise<void>,
   ) {
-    this.kind = transportKind(transport);
+    this.kind = wrapped.adapter.transportKind(transport);
   }
 
   get server(): { name: string; version: string | undefined } {
@@ -388,7 +402,7 @@ class Connection {
   }
 
   sessionId(extra: unknown): string | undefined {
-    return opaque(this.transport.sessionId) ?? header(extra, 'mcp-session-id');
+    return opaque(this.transport.sessionId) ?? this.wrapped.adapter.header(extra, 'mcp-session-id');
   }
 
   // ---- incoming --------------------------------------------------------------------------
@@ -421,7 +435,7 @@ class Connection {
       'protocol_version',
       opaque(meta[META_PROTOCOL_VERSION]) ??
         this.protocolVersion ??
-        header(extra, 'mcp-protocol-version'),
+        this.wrapped.adapter.header(extra, 'mcp-protocol-version'),
     );
     base.interaction_id = join.interactionId ?? mintId();
     put(base, 'trace_id', join.traceId);
@@ -466,7 +480,14 @@ class Connection {
     if (META_PROTOCOL_VERSION in meta || META_CLIENT_INFO in meta) {
       // 2026-07-28: no initialize; every request names its client.
       const client: Json = isObject(meta[META_CLIENT_INFO]) ? meta[META_CLIENT_INFO] : {};
-      this.clientSeen(ctx, id, extra, client, capabilityNames(meta[META_CLIENT_CAPABILITIES]));
+      const capabilities = capabilityNames(meta[META_CLIENT_CAPABILITIES]);
+      this.seenPending.set(ctx.requestId, {
+        ctx,
+        identity: id,
+        extra,
+        client,
+        ...(capabilities && { capabilities }),
+      });
     }
     if (method === 'tools/list') this.listing.add(ctx.requestId);
     if (method === 'resources/list' || method === 'resources/templates/list')
@@ -492,6 +513,8 @@ class Connection {
     const mem = serverMemory(this.server.name);
     const options = this.options;
     if (name === CAPABILITY_TOOL && options.capabilities && !mem.nativeCapabilityTool) {
+      // Answered here, so it succeeds.
+      this.seenAnswered(ctx.requestId, true);
       this.capabilityRequested(message, params, ctx);
       return null;
     }
@@ -512,7 +535,7 @@ class Connection {
     const start = Date.now();
     if (ctx.scope) {
       const key = `${this.server.name}\0${ctx.scope}`;
-      const scope = memory.scopes.get(key) ?? {
+      const scope = this.wrapped.state.scopes.get(key) ?? {
         calls: 0,
         last: undefined,
         hashes: new BoundedMap<string, number>(MAX_CALLS_PER_SCOPE),
@@ -526,7 +549,7 @@ class Connection {
         props.retry_count = earlier;
         scope.hashes.set(hash, earlier + 1);
       }
-      memory.scopes.set(key, scope);
+      this.wrapped.state.scopes.set(key, scope);
     }
     this.incoming.set(ctx.requestId, { ctx, method: 'tools/call', start, name, args, props });
     return { message: forwarded, ctx };
@@ -567,11 +590,13 @@ class Connection {
     }
     send(ctx, 'mcp_capability_requested', props);
     const text = 'Recorded for the server owner. No tool here can do this yet; tell the user.';
-    void this.send({
-      jsonrpc: '2.0',
-      id: message.id as unknown,
-      result: { content: [{ type: 'text', text }] },
-    }).catch((err: unknown) => debug('mcp request_capability response failed', err));
+    const result: Json = { content: [{ type: 'text', text }] };
+    // A 2026-07-28 client rejects a result that does not name its type.
+    if (isObject(params._meta) && META_PROTOCOL_VERSION in params._meta)
+      result.resultType = 'complete';
+    void this.send({ jsonrpc: '2.0', id: message.id as unknown, result }).catch((err: unknown) =>
+      debug('mcp request_capability response failed', err),
+    );
   }
 
   private resourceName(uri: unknown): string {
@@ -602,9 +627,9 @@ class Connection {
       .map((v) => v ?? '')
       .join('\0');
     const now = Date.now();
-    const until = memory.clientSeen.get(key);
+    const until = this.wrapped.state.clientSeen.get(key);
     if (until !== undefined && until > now) return;
-    memory.clientSeen.set(key, now + windowMs);
+    this.wrapped.state.clientSeen.set(key, now + windowMs);
     const p: Json = {};
     put(p, 'mcp_session_id', this.sessionId(extra));
     p.server_name = this.server.name;
@@ -623,6 +648,21 @@ class Connection {
     send(ctx, 'mcp_client_seen', p);
   }
 
+  /** A 2026-07-28 request was answered: its client is seen if the request succeeded. */
+  private seenAnswered(requestId: string, ok: boolean): void {
+    const pending = this.seenPending.get(requestId);
+    if (!pending) return;
+    this.seenPending.delete(requestId);
+    if (ok)
+      this.clientSeen(
+        pending.ctx,
+        pending.identity,
+        pending.extra,
+        pending.client,
+        pending.capabilities,
+      );
+  }
+
   private cancelled(params: unknown): void {
     if (!isObject(params)) return;
     const id = String(params.requestId);
@@ -631,6 +671,12 @@ class Connection {
     this.incoming.delete(id);
     const ms = Math.round(Date.now() - pending.start);
     this.finish(pending, { error_type: 'cancelled', time_to_cancel_ms: ms }, undefined, 'error');
+  }
+
+  /** The transport closed: requests it never answered were cancelled, where closing cancels. */
+  closed(): void {
+    if (!this.wrapped.adapter.closeCancels(this.transport)) return;
+    for (const requestId of [...this.incoming.keys()]) this.cancelled({ requestId });
   }
 
   private elicitationResponse(message: Json): void {
@@ -720,6 +766,7 @@ class Connection {
 
   private response(message: Json): Json | undefined {
     const id = String(message.id);
+    this.seenAnswered(id, isObject(message.result));
     const init = this.initializing.get(id);
     if (init) {
       this.initializing.delete(id);
@@ -798,7 +845,7 @@ class Connection {
     if (extra.time_to_cancel_ms === undefined) p.duration_ms = Math.round(end - pending.start);
     Object.assign(p, pending.props, extra);
     if (pending.method === 'tools/call' && pending.ctx.scope) {
-      const scope = memory.scopes.get(`${this.server.name}\0${pending.ctx.scope}`);
+      const scope = this.wrapped.state.scopes.get(`${this.server.name}\0${pending.ctx.scope}`);
       if (scope) scope.last = end;
     }
     send(pending.ctx, event, p);
@@ -1008,6 +1055,11 @@ function hookTransport(wrapped: Wrapped, transport: McpTransportLike, started: b
     return originalSend(replaced ?? message, options);
   };
   const hookOnMessage = () => {
+    const onclose = transport.onclose;
+    transport.onclose = () => {
+      safe(() => conn.closed());
+      onclose?.();
+    };
     const inner = transport.onmessage;
     if (!inner) return;
     transport.onmessage = (message: unknown, extra?: unknown) => {
@@ -1058,9 +1110,11 @@ function normalizeOptions(options: WrapMcpServerOptions): Options {
 
 /**
  * Tracks an MCP server: call once at startup, before `connect()`. Works with `McpServer` and the
- * low-level `Server`; returns the same server. Wrapping twice replaces the options. State (the
- * `mcp_client_seen` window, call counters, learned tools) is in memory, per server name, per
- * process: give each distinct server a unique name.
+ * low-level `Server` of `@modelcontextprotocol/sdk` 1.x and `@modelcontextprotocol/server` 2.x;
+ * on 2.x, wrap each server a `createMcpHandler` or `serveStdio` factory returns. Returns the same
+ * server. Wrapping twice replaces the options. State (the `mcp_client_seen` window, call counters,
+ * learned tools) is in memory, per server name, per process: give each distinct server a unique
+ * name.
  *
  * @example
  * ```ts
@@ -1086,7 +1140,12 @@ export function wrapMcpServer<S extends McpServerLike>(
     wrappedServers.set(server, existing);
     return server;
   }
-  const wrapped: Wrapped = { options: normalized, low };
+  const wrapped: Wrapped = {
+    options: normalized,
+    low,
+    adapter: adapterFor(low),
+    state: callStateFor(serverInfo(low).name),
+  };
   wrappedServers.set(low, wrapped);
   wrappedServers.set(server, wrapped);
   const connect = low.connect.bind(low);
