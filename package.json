@@ -1,6 +1,6 @@
 {
   "name": "@rudderstack/ai",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Automatic RudderStack AI product events and MCP server events for Node.js AI apps: OpenAI, OpenAI Agents, Anthropic, Google Gen AI, Amazon Bedrock, Vercel AI SDK, LangChain.js and the Claude Agent SDK",
   "keywords": [
     "rudderstack",
