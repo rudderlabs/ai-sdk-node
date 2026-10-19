@@ -1,6 +1,6 @@
 # Next.js tracing example
 
-A Next.js App Router route, `POST /api/chat`, that answers with the Vercel AI SDK (with a `lookup_order` tool) inside `aiInteraction`, with `rudderstackMiddleware` for the product events. `src/instrumentation.ts` sets up tracing the way apps with an AI observability vendor already do: `registerOTel` from `@vercel/otel` with `spanProcessors: ['auto', createVercelAISDKSpanProcessor({ analytics })]` (add other vendors' processors to the same list), and `registerTelemetry(new LegacyOpenTelemetry())`, as the AI SDK observability provider guides do. The spans carry the interaction's `interaction_id`, user and conversation; `ai_response_received.trace_id` is their trace ID.
+A Next.js App Router route, `POST /api/chat`, that answers with the Vercel AI SDK (with a `lookup_order` tool) inside `aiInteraction`, with `rudderstackMiddleware` for the product events. `src/instrumentation.ts` sets up tracing the way apps with an AI observability vendor already do: `registerOTel` from `@vercel/otel` with `spanProcessors: ['auto', createVercelAISDKSpanProcessor({ analytics, linkTraceId: true })]` (add other vendors' processors to the same list), and `registerTelemetry(new LegacyOpenTelemetry())`, as the AI SDK observability provider guides do. The spans carry the interaction's `interaction_id`, user and conversation; with `linkTraceId: true`, `ai_response_received.trace_id` is their trace ID.
 
 ## Run
 

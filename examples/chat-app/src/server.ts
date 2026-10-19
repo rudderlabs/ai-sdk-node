@@ -73,7 +73,9 @@ configure({
 // Loaded only when enabled, so the app needs no OpenTelemetry otherwise. Uses configure()'s client.
 const tracing =
   process.env.RUDDERSTACK_TRACING === '1'
-    ? (await import('@rudderstack/ai/tracing/vercel-ai-sdk')).registerVercelAISDKTracing()
+    ? (await import('@rudderstack/ai/tracing/vercel-ai-sdk')).registerVercelAISDKTracing({
+        linkTraceId: true,
+      })
     : undefined;
 // Your prices, USD per 1M tokens; without them events carry tokens only.
 registerPrice('claude-haiku-4-5', {
