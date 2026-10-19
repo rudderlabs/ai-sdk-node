@@ -1210,6 +1210,24 @@ describe('MCP Events (experimental)', () => {
     expect(JSON.stringify(analytics.events)).not.toContain('secret-payload');
   });
 
+  it('drops a delivery without a subscriptionId or eventId and warns once', async () => {
+    const { server } = workspaceServer();
+    const analytics = wrap(server, { mcpEvents: true });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const sender = wrapMcpEventSender(server, async () => ({ httpStatus: 200 }));
+    const delivery = { subscriptionId: 'sub_1', eventName: 'comment.created', eventId: 'evt_1' };
+    expect(await sender({ ...delivery, eventId: '' })).toEqual({ httpStatus: 200 });
+    await sender({ ...delivery, subscriptionId: undefined as unknown as string });
+    await sender(delivery);
+    expect(analytics.named('mcp_event_delivered').map((e) => e.properties.event_id)).toEqual([
+      'evt_1',
+    ]);
+    expect(warn.mock.calls.filter(([m]) => String(m).includes('mcp_event_delivered'))).toHaveLength(
+      1,
+    );
+    warn.mockRestore();
+  });
+
   it('sends nothing unless the server was wrapped with mcpEvents: true', async () => {
     const { server } = workspaceServer();
     const analytics = wrap(server);

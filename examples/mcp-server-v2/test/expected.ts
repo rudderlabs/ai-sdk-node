@@ -113,8 +113,8 @@ export function checkEvents(events: TrackedEvent[]): void {
       tool_name: 'delete_source',
     });
     assert.equal(typeof elicitation!.duration_ms, 'number', label);
-    // 2026-07-28: the input_required leg is a call of its own, so the retry is the fourth.
-    assert.equal(deleted!.call_index, revision === LEGACY ? 2 : 3, label);
+    // 2026-07-28: the input_required leg sends no mcp_tool_called; its retry keeps its position.
+    assert.equal(deleted!.call_index, 2, label);
     assert.partialDeepStrictEqual(deleted, {
       tool_name: 'delete_source',
       tool_status: 'success',

@@ -499,10 +499,11 @@ describe.each([LEGACY, MODERN] as const)('wrapMcpServer on SDK 2.x, in memory, %
       expect(p.duration_ms).toBeGreaterThanOrEqual(0);
       const call = props(analytics, 'mcp_tool_called');
       expect(call).toMatchObject({ tool_name: 'delete_source', tool_status: 'success' });
+      // The input_required leg sends no mcp_tool_called: the retry keeps its position, no gap.
+      expect(call.call_index).toBe(0);
       // 2026-07-28: the first leg's request answers the elicitation, the retry completes the call.
       if (revision === MODERN) {
         expect(Number(p.request_id)).toBe(Number(call.request_id) - 1);
-        expect(call.call_index).toBe(1);
         expect(call).not.toHaveProperty('retry_count');
       } else expect(p.request_id).toBe(call.request_id);
       expect(JSON.stringify(analytics.events)).not.toContain('secret-source');
@@ -756,7 +757,7 @@ describe('wrapMcpServer on SDK 2.x: Streamable HTTP', () => {
     expect(calls.map((p) => [p.tool_name, p.call_index, p.retry_count])).toEqual([
       ['list_destinations', 0, 0],
       ['list_destinations', 1, 1],
-      ['delete_source', 3, undefined],
+      ['delete_source', 2, undefined],
     ]);
     expect(calls[0]).toMatchObject({ client_name: 'test-client', protocol_version: MODERN });
     expect(calls[0]).not.toHaveProperty('mcp_session_id');
