@@ -246,7 +246,7 @@ function messagesInterceptor(provider: string, analytics: AnalyticsClient | unde
     onResponse: (interaction, message, requestedModel, startedAt) =>
       recordMessage(provider, interaction, message as Message, requestedModel, startedAt),
     makeObserver: (interaction, ephemeral, model) =>
-      new MessagesObserver(provider, INTEGRATION, interaction, ephemeral, model),
+      new MessagesObserver(provider, INTEGRATION, interaction, ephemeral, model, model),
   });
 }
 

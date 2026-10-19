@@ -117,6 +117,56 @@ describe('messages.create', () => {
     expect(entries.map((u) => u.requested_model)).toEqual([undefined, 'claude-haiku-4-5']);
   });
 
+  it('sends requested_model on a streamed call only when another model served it', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const stream = (model: string) => ({
+      sse: [
+        {
+          event: 'message_start',
+          data: {
+            type: 'message_start',
+            message: {
+              id: `msg_${model}`,
+              type: 'message',
+              role: 'assistant',
+              model,
+              content: [],
+              stop_reason: null,
+              stop_sequence: null,
+              usage: { input_tokens: 5, output_tokens: 1 },
+            },
+          },
+        },
+        {
+          event: 'message_delta',
+          data: {
+            type: 'message_delta',
+            delta: { stop_reason: 'end_turn', stop_sequence: null },
+            usage: { output_tokens: 1 },
+          },
+        },
+        { event: 'message_stop', data: { type: 'message_stop' } },
+      ],
+    });
+    llm.script('anthropic.messages', stream('claude-haiku-4-5-20251001'), stream('claude-x'));
+    await aiInteraction({ userId: 'u' }, async () => {
+      for (let i = 0; i < 2; i++) {
+        const s = await client().messages.create({
+          model: 'claude-haiku-4-5',
+          max_tokens: 2,
+          messages: ask('hi'),
+          stream: true,
+        });
+        for await (const _ of s);
+      }
+    });
+    expect(
+      analytics.named('ai_llm_response_received').map((e) => e.properties.requested_model),
+    ).toEqual([undefined, 'claude-haiku-4-5']);
+    const entries = analytics.response().usage_breakdown as Array<Record<string, unknown>>;
+    expect(entries.map((u) => u.requested_model)).toEqual([undefined, 'claude-haiku-4-5']);
+  });
+
   it('returns the raw stream, untracked, when wrapping it fails', async () => {
     setup();
     const spy = vi.spyOn(Interaction.prototype, 'beforeEnd').mockImplementation(() => {
