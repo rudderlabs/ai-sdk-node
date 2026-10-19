@@ -1442,18 +1442,28 @@ describe('configure and pricing', () => {
     expect(estimateCost('x', undefined, 1, 1)).toBeUndefined();
   });
 
-  it("shares google and google.vertex prices; the call's own provider wins", () => {
+  it("prices the Gemini API and Vertex AI separately; each shares with LangChain's label", () => {
     setup();
     registerPrice('gemini-2.5-flash', { inputPerMtok: 1, outputPerMtok: 0, provider: 'google' });
     expect(estimateCost('google', 'gemini-2.5-flash-001', 1e6, 0)).toBe(1);
-    expect(estimateCost('google.vertex', 'gemini-2.5-flash-001', 1e6, 0)).toBe(1);
+    expect(estimateCost('gcp.gemini', 'gemini-2.5-flash-001', 1e6, 0)).toBe(1);
+    expect(estimateCost('google.vertex', 'gemini-2.5-flash-001', 1e6, 0)).toBeUndefined();
+    expect(estimateCost('gcp.vertex_ai', 'gemini-2.5-flash-001', 1e6, 0)).toBeUndefined();
     expect(estimateCost('openai', 'gemini-2.5-flash', 1e6, 0)).toBeUndefined();
     registerPrice('gemini-2.5-flash', {
       inputPerMtok: 3,
       outputPerMtok: 0,
-      provider: 'google.vertex',
+      provider: 'gcp.vertex_ai',
     });
     expect(estimateCost('google.vertex', 'gemini-2.5-flash', 1e6, 0)).toBe(3);
+    expect(estimateCost('google', 'gemini-2.5-flash', 1e6, 0)).toBe(1);
+    // The call's own provider beats its alias.
+    registerPrice('gemini-2.5-flash', {
+      inputPerMtok: 5,
+      outputPerMtok: 0,
+      provider: 'gcp.gemini',
+    });
+    expect(estimateCost('gcp.gemini', 'gemini-2.5-flash', 1e6, 0)).toBe(5);
     expect(estimateCost('google', 'gemini-2.5-flash', 1e6, 0)).toBe(1);
   });
 

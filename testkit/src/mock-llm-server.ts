@@ -28,6 +28,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { createServer as createHttp2Server, type Http2Session } from 'node:http2';
 import type { AddressInfo } from 'node:net';
 import { crc32 } from 'node:zlib';
+import { routeOf } from './cassettes.ts';
 
 export interface RecordedRequest {
   method: string;
@@ -71,6 +72,12 @@ export type ScriptedReply =
       headers?: Record<string, string>;
       sse: Array<{ event?: string; data: unknown }>;
       hang_after?: boolean;
+    }
+  | {
+      status?: number;
+      headers?: Record<string, string>;
+      /** AWS event-stream messages (Bedrock InvokeModel streams): `:event-type` and JSON payload. */
+      eventstream: Array<{ event: string; payload: unknown }>;
     }
   | { hang: true };
 
@@ -829,14 +836,6 @@ export async function startMockLlmServer(
   const cassette = bedrockCassette();
   // Replayed in order per route; once used up, a route answers 404.
   const bedrockCursor: Record<BedrockRoute, number> = { converse: 0, 'converse-stream': 0 };
-  const routeOf = (path: string): ScriptRoute | undefined => {
-    if (path.endsWith('/chat/completions')) return 'openai.chat';
-    if (path.endsWith('/responses')) return 'openai.responses';
-    if (path.endsWith('/messages')) return 'anthropic.messages';
-    if (path.endsWith(':generateContent')) return 'google.generate';
-    if (path.endsWith(':streamGenerateContent')) return 'google.stream';
-    return undefined;
-  };
   const handle = (req: IncomingMessage, res: ServerResponse): void => {
     void (async () => {
       const path = (req.url ?? '/').split('?')[0] ?? '/';
@@ -850,6 +849,12 @@ export async function startMockLlmServer(
         if ('hang' in scripted) return; // never answer
         if ('json' in scripted)
           return sendJson(res, scripted.status ?? 200, scripted.json, scripted.headers);
+        if ('eventstream' in scripted) {
+          res.writeHead(scripted.status ?? 200, scripted.headers);
+          return res.end(
+            Buffer.concat(scripted.eventstream.map((e) => eventStreamFrame(e.event, e.payload))),
+          );
+        }
         const sse = new Sse(res, delayMs, scripted.status, scripted.headers);
         for (const e of scripted.sse) await sse.send(e.data, e.event);
         if (scripted.hang_after) return; // keep the stream open: the client aborts mid-stream

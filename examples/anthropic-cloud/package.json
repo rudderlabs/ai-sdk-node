@@ -1,0 +1,24 @@
+{
+  "name": "@examples/anthropic-cloud",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Anthropic models on Amazon Bedrock and Google Vertex AI: provider names and prices",
+  "type": "module",
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/index.ts"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@anthropic-ai/bedrock-sdk": "0.34.0",
+    "@anthropic-ai/sdk": "0.132.1",
+    "@anthropic-ai/vertex-sdk": "0.20.0",
+    "@rudderstack/ai": "file:../..",
+    "@rudderstack/rudder-sdk-node": "3.0.14",
+    "google-auth-library": "10.9.1"
+  },
+  "devDependencies": {
+    "@internal/testkit": "0.0.0"
+  }
+}

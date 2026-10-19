@@ -154,9 +154,10 @@ describe('wrapGoogleGenAI', () => {
     });
   });
 
-  it('labels a Vertex AI chat google.vertex and prices it from a google price', async () => {
+  it('labels a Vertex AI chat google.vertex and prices it from a google.vertex price', async () => {
     const analytics = setup();
-    registerPrice(MODEL, { inputPerMtok: 1, outputPerMtok: 2, provider: 'google' });
+    registerPrice(MODEL, { inputPerMtok: 9, outputPerMtok: 9, provider: 'google' });
+    registerPrice(MODEL, { inputPerMtok: 1, outputPerMtok: 2, provider: 'google.vertex' });
     llm.script(
       'google.generate',
       json(reply([{ text: 'Hi' }], { promptTokenCount: 4, candidatesTokenCount: 1 })),

@@ -640,6 +640,56 @@ describe('RudderStackCallbackHandler', () => {
     });
   });
 
+  it('counts Gemini thinking (total_tokens beyond input and output) as output, streamed or not', async () => {
+    const analytics = setup();
+    const handler = new RudderStackCallbackHandler();
+    // As @langchain/google-genai reports usage: output_tokens is candidatesTokenCount only.
+    const usage = (input: number, output: number, total: number) => ({
+      usage_metadata: { input_tokens: input, output_tokens: output, total_tokens: total },
+    });
+    const start = (runId: string, provider: string) =>
+      handler.handleChatModelStart(
+        { lc: 1, type: 'not_implemented', id: [] },
+        [[]],
+        runId,
+        undefined,
+        undefined,
+        undefined,
+        { ls_provider: provider, ls_model_name: 'gemini-2.5-flash' },
+      );
+    await aiInteraction({ userId: 'u' }, async () => {
+      start('stream', 'google_genai');
+      // Stream chunks carry the differences of Gemini's running totals.
+      handler.handleLLMNewToken('', undefined, 'stream', undefined, undefined, {
+        chunk: { message: usage(10, 2, 15) },
+      });
+      handler.handleLLMNewToken('', undefined, 'stream', undefined, undefined, {
+        chunk: { message: usage(0, 3, 5) },
+      });
+      handler.handleLLMError(new Error('Aborted'), 'stream');
+      start('invoke', 'google_vertexai');
+      handler.handleLLMEnd(
+        {
+          generations: [
+            [
+              {
+                text: 'ok',
+                message: new AIMessage({ content: 'ok', ...usage(4, 1, 8) } as never),
+              } as never,
+            ],
+          ],
+        },
+        'invoke',
+      );
+    });
+    expect(analytics.response()).toMatchObject({
+      total_input_tokens: 14,
+      // (2 + 3) + (3 + 2) streamed, 1 + 3 invoked
+      total_output_tokens: 14,
+      total_reasoning_tokens: 8,
+    });
+  });
+
   it('reports a run LangChain rejects as aborted as cancelled', async () => {
     const analytics = setup();
     const handler = new RudderStackCallbackHandler();

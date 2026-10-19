@@ -1,0 +1,21 @@
+{
+  "name": "@examples/azure-openai",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Azure OpenAI: a deployment, a streamed answer with usage (stream_options.include_usage)",
+  "type": "module",
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/index.ts"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@rudderstack/ai": "file:../..",
+    "@rudderstack/rudder-sdk-node": "3.0.14",
+    "openai": "7.31.0"
+  },
+  "devDependencies": {
+    "@internal/testkit": "0.0.0"
+  }
+}

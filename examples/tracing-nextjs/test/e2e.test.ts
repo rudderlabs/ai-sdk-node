@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createRequire } from 'node:module';
 import { createServer, type AddressInfo } from 'node:net';
 import { fileURLToPath } from 'node:url';
@@ -10,7 +11,6 @@ import {
   runExample,
   startMockDataPlane,
   startMockLlmServer,
-  type MockDataPlane,
   type MockLlmServer,
 } from '@internal/testkit';
 import { afterAll, beforeAll, expect, it } from 'vitest';
@@ -18,7 +18,13 @@ import { afterAll, beforeAll, expect, it } from 'vitest';
 const cwd = fileURLToPath(new URL('..', import.meta.url));
 const nextBin = createRequire(import.meta.url).resolve('next/dist/bin/next');
 let llm: MockLlmServer;
-let dataPlane: MockDataPlane;
+
+const requestContext = new AsyncLocalStorage<{
+  waitUntil: (promise: Promise<unknown>) => void;
+}>();
+Reflect.set(globalThis, Symbol.for('@vercel/request-context'), {
+  get: () => requestContext.getStore(),
+});
 
 const freePort = () =>
   new Promise<number>((resolve) => {
@@ -30,14 +36,89 @@ const freePort = () =>
 
 beforeAll(async () => {
   llm = await startMockLlmServer();
-  dataPlane = await startMockDataPlane();
 });
-afterAll(async () => {
-  await llm.close();
-  await dataPlane.close();
+afterAll(() => llm.close());
+
+it('registers flush with Vercel waitUntil and delivers response and classification events', async () => {
+  const dataPlane = await startMockDataPlane();
+  process.env.OPENAI_API_KEY = 'test-key';
+  process.env.OPENAI_BASE_URL = llm.openaiBaseUrl;
+  const [{ POST }, { configure }, { default: Analytics }] = await Promise.all([
+    import('../src/app/api/chat/route.ts'),
+    import('@rudderstack/ai'),
+    import('@rudderstack/rudder-sdk-node'),
+  ]);
+  const analytics = new Analytics('test-write-key', {
+    dataPlaneUrl: dataPlane.url,
+    flushAt: 100,
+    flushInterval: 60_000,
+  });
+  // The client eagerly sends its first event; wait for that request so only the remaining events
+  // prove that the waitUntil promise performed a final flush.
+  analytics.track({
+    anonymousId: 'setup',
+    event: 'test_setup',
+    properties: {},
+  });
+  await dataPlane.waitFor((events) => events.some((event) => event.event === 'test_setup'));
+  dataPlane.events.length = 0;
+  try {
+    let releaseClassification!: () => void;
+    const classification = new Promise<{ intent: string; outcome: string }>((resolve) => {
+      releaseClassification = () => resolve({ intent: 'order_status', outcome: 'resolved' });
+    });
+    configure({
+      analytics,
+      classifier: { classify: () => classification },
+    });
+    const pending: Promise<unknown>[] = [];
+    const response = await requestContext.run(
+      { waitUntil: (promise) => pending.push(promise) },
+      () =>
+        POST(
+          new Request('http://localhost/api/chat', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json', 'x-user-id': 'serverless_user' },
+            body: JSON.stringify({
+              message: 'Where is my order 98765?',
+              conversationId: 'conv_wait',
+            }),
+          }),
+        ),
+    );
+
+    expect(response.status).toBe(200);
+    expect(((await response.json()) as { text: string }).text).toContain('shipped');
+    expect(pending).toHaveLength(1);
+    // The client timer is deliberately long, and classification is still blocked: nothing can
+    // reach the mock until the waitUntil promise resumes and flushes the complete interaction.
+    expect(dataPlane.events).toHaveLength(0);
+    releaseClassification();
+    await Promise.all(pending);
+    const events = await dataPlane.waitFor((received) => received.length >= 3);
+    const productEvents = events.filter(
+      (event) => event.properties?.conversation_id === 'conv_wait',
+    );
+    expect(productEvents.map((event) => event.event)).toEqual([
+      'ai_user_prompt_created',
+      'ai_response_received',
+      'ai_interaction_classified',
+    ]);
+    expect(productEvents[1]).toMatchObject({
+      userId: 'serverless_user',
+      properties: { response_status: 'success' },
+    });
+    expect(productEvents[2]).toMatchObject({
+      userId: 'serverless_user',
+      properties: { intent: 'order_status', outcome: 'resolved' },
+    });
+  } finally {
+    await dataPlane.close();
+  }
 });
 
 it('joins the route handler spans to its ai_response_received', async () => {
+  const dataPlane = await startMockDataPlane();
   const port = await freePort();
   const run = runExample(nextBin, {
     cwd,
@@ -99,5 +180,6 @@ it('joins the route handler spans to its ai_response_received', async () => {
     }
   } finally {
     await run.stop();
+    await dataPlane.close();
   }
 });

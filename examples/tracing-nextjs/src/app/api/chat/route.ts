@@ -1,7 +1,8 @@
 import { createAnthropic } from '@ai-sdk/anthropic';
 import { createOpenAI } from '@ai-sdk/openai';
-import { aiInteraction } from '@rudderstack/ai';
+import { aiInteraction, flush } from '@rudderstack/ai';
 import { rudderstackMiddleware } from '@rudderstack/ai/vercel-ai-sdk';
+import { waitUntil } from '@vercel/functions';
 import { generateText, stepCountIs, tool, wrapLanguageModel } from 'ai';
 import { z } from 'zod';
 
@@ -50,5 +51,8 @@ export async function POST(req: Request): Promise<Response> {
         telemetry: { functionId: 'support-chat' },
       }),
   );
+  // Serverless runtimes may freeze as soon as this handler returns. Keep the invocation alive until
+  // the response, its asynchronous classification, and the RudderStack client queue are flushed.
+  waitUntil(flush());
   return Response.json({ text: result.text });
 }

@@ -229,3 +229,41 @@ export function assertCassetteRuns(
     }
   }
 }
+
+/** A model price as an example registers it (USD per 1M tokens). */
+export interface ExamplePrice {
+  inputPerMtok: number;
+  outputPerMtok: number;
+  cachedInputPerMtok?: number;
+  cacheWritePerMtok?: number;
+  cacheWrite1hPerMtok?: number;
+}
+
+const round8 = (n: number): number => Math.round(n * 1e8) / 1e8;
+
+/**
+ * `total_cost_usd` of `calls` at `price`, each call rounded to 8 decimals as the SDKs price it.
+ * `input` includes cached and cache-write tokens; `cache_write_1h` is the part of `cache_write`
+ * written to Anthropic's 1-hour cache.
+ */
+export function expectedCost(
+  calls: Array<Partial<Usage> & { cache_write_1h?: number }>,
+  price: ExamplePrice,
+): number {
+  const write = price.cacheWritePerMtok ?? price.inputPerMtok;
+  return round8(
+    calls.reduce((total, u) => {
+      const [input, output, cached, cacheWrite] = [u.input, u.output, u.cached, u.cache_write].map(
+        (n) => n ?? 0,
+      ) as [number, number, number, number];
+      const write1h = u.cache_write_1h ?? 0;
+      const cost =
+        (input - cached - cacheWrite) * price.inputPerMtok +
+        cached * (price.cachedInputPerMtok ?? price.inputPerMtok) +
+        (cacheWrite - write1h) * write +
+        write1h * (price.cacheWrite1hPerMtok ?? write) +
+        output * price.outputPerMtok;
+      return total + round8(cost / 1_000_000);
+    }, 0),
+  );
+}

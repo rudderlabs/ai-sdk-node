@@ -1,7 +1,8 @@
 name: Live examples
 
 # cassette-examples (nightly and manual): the examples with a committed cassette run against
-# the real OpenAI, Anthropic, OpenRouter (a :free model) and Gemini APIs behind the recording proxy; their events go to a local
+# the real OpenAI, Anthropic, OpenRouter (a :free model), Gemini, Azure OpenAI, Bedrock (Bedrock API key) and Vertex AI
+# (access token) APIs behind the recording proxy; their events go to a local
 # data plane and are checked against the recorded calls, and the scrubbed recordings are
 # uploaded under the committed cassette names. An example without its key is skipped.
 # example (manual only): the other command-line examples against the real OpenAI, Anthropic,
@@ -54,6 +55,15 @@ jobs:
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           # deep-agents' Gemini subagent (LangChain reads GOOGLE_API_KEY); falls back to the Gemini secret.
           GOOGLE_API_KEY: ${{ secrets.GOOGLE_API_KEY || secrets.GEMINI_API_KEY }}
+          AZURE_OPENAI_API_KEY: ${{ secrets.AZURE_OPENAI_API_KEY }}
+          AZURE_OPENAI_ENDPOINT: ${{ secrets.AZURE_OPENAI_ENDPOINT }}
+          AZURE_OPENAI_DEPLOYMENT: ${{ secrets.AZURE_OPENAI_DEPLOYMENT }}
+          AZURE_OPENAI_BASE_MODEL: ${{ secrets.AZURE_OPENAI_BASE_MODEL }}
+          AWS_BEARER_TOKEN_BEDROCK: ${{ secrets.AWS_BEARER_TOKEN_BEDROCK }}
+          AWS_REGION: ${{ secrets.AWS_REGION }}
+          ANTHROPIC_VERTEX_ACCESS_TOKEN: ${{ secrets.ANTHROPIC_VERTEX_ACCESS_TOKEN }}
+          ANTHROPIC_VERTEX_PROJECT_ID: ${{ secrets.ANTHROPIC_VERTEX_PROJECT_ID }}
+          CLOUD_ML_REGION: ${{ secrets.CLOUD_ML_REGION }}
         run: npm run test:examples:live
 
       - name: Upload scrubbed recordings

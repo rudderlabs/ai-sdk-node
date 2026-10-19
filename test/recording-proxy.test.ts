@@ -2,10 +2,13 @@
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import Anthropic from '@anthropic-ai/sdk';
+import { AnthropicBedrock } from '@anthropic-ai/bedrock-sdk';
 import OpenAI from 'openai';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import {
   providerFacts,
+  readCassette,
+  replayCassette,
   startMockLlmServer,
   startRecordingProxy,
   type MockLlmServer,
@@ -137,4 +140,27 @@ it('records a stream the client aborted to its end', async () => {
     await aborting.close();
     await new Promise((resolve) => upstream.close(resolve));
   }
+});
+
+it('replays and records a Bedrock event stream for the real AnthropicBedrock client', async () => {
+  const cassette = readCassette('examples/node-anthropic-cloud-bedrock.json');
+  replayCassette(llm, cassette);
+  const bedrock = new AnthropicBedrock({
+    apiKey: 'test-bedrock-key',
+    awsRegion: 'us-east-1',
+    baseURL: proxy.url,
+    maxRetries: 0,
+  });
+  const model = 'us.anthropic.claude-haiku-4-5-20251001-v1:0';
+  const messages = [{ role: 'user' as const, content: 'Hello there' }];
+  await bedrock.messages.create({ model, max_tokens: 30, messages });
+  const message = await bedrock.messages.stream({ model, max_tokens: 30, messages }).finalMessage();
+  expect(message.content[0]).toMatchObject({ type: 'text', text: 'Hello there, happy to help!' });
+
+  await proxy.idle();
+  const recorded = proxy.cassette().interactions.slice(-2);
+  expect(recorded.map((i) => i.response)).toEqual(cassette.interactions.map((i) => i.response));
+  expect(providerFacts({ synthetic: false, interactions: recorded })).toEqual(
+    providerFacts(cassette),
+  );
 });
