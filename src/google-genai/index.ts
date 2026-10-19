@@ -177,6 +177,7 @@ function recordResponse(
     integration: INTEGRATION,
     provider,
     model: response.modelVersion ?? requestedModel,
+    requestedModel,
     ...(usage ?? {}),
     // Automatic function calling made more requests; only the last one's usage is returned.
     callCount: turns.length + 1,

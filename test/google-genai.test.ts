@@ -121,6 +121,24 @@ describe('wrapGoogleGenAI', () => {
     ]);
   });
 
+  it('sends requested_model when Gemini serves another model for an alias', async () => {
+    const analytics = setup();
+    llm.script(
+      'google.generate',
+      json({
+        ...reply([{ text: 'Hi' }], { promptTokenCount: 3, candidatesTokenCount: 1 }),
+        modelVersion: 'gemini-3.6-flash',
+      }),
+    );
+    await wrapGoogleGenAI(client()).models.generateContent({
+      model: 'gemini-3.5-flash',
+      contents: 'Hi',
+    });
+    expect(analytics.response().usage_breakdown).toEqual([
+      expect.objectContaining({ model: 'gemini-3.6-flash', requested_model: 'gemini-3.5-flash' }),
+    ]);
+  });
+
   it('takes the last running usage total of a stream, never the sum', async () => {
     const analytics = setup();
     llm.script(
