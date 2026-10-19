@@ -14,6 +14,7 @@ import {
   ToolInputGuardrailTripwireTriggered,
   ToolOutputGuardrailTripwireTriggered,
   addTraceProcessor,
+  getCurrentSpan,
 } from '@openai/agents';
 import type {
   Agent,
@@ -275,6 +276,16 @@ function recordFailedCall(interaction: Interaction, run: RunTracking, error: unk
   });
 }
 
+/**
+ * The MCP server an MCP tool's invoke set on its function span: `{ server }` at runtime, though
+ * typed `mcp_data?: string`. The span is still current when `agent_tool_end` fires.
+ */
+function spanMcpServer(span: Span<SpanData> | null): string | undefined {
+  if (span?.spanData.type !== 'function') return undefined;
+  const data: unknown = span.spanData.mcp_data;
+  return text(data) ?? text(object(data)?.server);
+}
+
 const trackedRunners = new WeakSet<Runner>();
 
 /** Runner lifecycle listeners: the active agent, and each local tool's duration and outcome. */
@@ -313,6 +324,9 @@ function listen(runner: Runner): void {
       const call = object(details?.toolCall);
       const id = text(call?.callId) ?? text(call?.id);
       if (!tracked || !id) return;
+      // Before the result, so the settled call already carries its server.
+      const mcpServer = spanMcpServer(getCurrentSpan());
+      if (mcpServer) tracked.interaction.recordToolCall(1, [{ id, mcpServer }]);
       const started = tracked.run.toolStarts.get(id);
       tracked.run.toolStarts.delete(id);
       tracked.interaction.recordToolResult(id, {

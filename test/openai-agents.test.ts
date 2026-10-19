@@ -7,6 +7,7 @@ import {
   Runner,
   RunState,
   Usage,
+  getCurrentSpan,
   setTraceProcessors,
   setTracingDisabled,
   tool,
@@ -700,8 +701,32 @@ describe('OpenAI Agents SDK', () => {
     });
   });
 
+  it('reads a string mcp_data on the function span as the MCP server', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const lookup = tool({
+      name: 'lookup_order',
+      description: 'Look up an order',
+      parameters: { type: 'object', properties: {}, additionalProperties: false, required: [] },
+      execute: () => {
+        // The declared span type: `mcp_data?: string`.
+        const span = getCurrentSpan();
+        if (span?.spanData.type === 'function') span.spanData.mcp_data = 'docs';
+        return 'shipped';
+      },
+    });
+    const agent = new Agent({ name: 'orders', instructions: 'Help', tools: [lookup] });
+    const model = new ScriptedModel([
+      response('resp-ms1', [functionCall('lookup_order', '{}', { callId: 'call-ms1' })]),
+      response('resp-ms2', [assistantMessage('done')]),
+    ]);
+    await trackedRun(runner(model), agent, 'where is my order?', {}, tracking);
+    expect(analytics.response().tool_breakdown).toEqual([
+      expect.objectContaining({ tool_name: 'lookup_order', mcp_server: 'docs', call_count: 1 }),
+    ]);
+  });
+
   it('adds the interaction ID to MCP tools/call _meta of a tracked run, keeping caller keys', async () => {
-    setup();
+    const analytics = setup({ toolBreakdown: true });
     const metas: Array<Record<string, unknown> | null | undefined> = [];
     const server: MCPServer = {
       name: 'orders',
@@ -738,6 +763,9 @@ describe('OpenAI Agents SDK', () => {
       await trackedRun(runner(model), agent, 'where is my order?');
     });
     expect(metas).toEqual([{ [INTERACTION_ID_META]: interactionId, tenant: 't1' }]);
+    expect(analytics.response().tool_breakdown).toEqual([
+      expect.objectContaining({ tool_name: 'lookup_order', mcp_server: 'orders', call_count: 1 }),
+    ]);
     // Outside a tracked run it passes the caller's _meta through unchanged.
     expect(
       await rudderStackMcpToolMeta(() => ({ tenant: 't1' }))(
