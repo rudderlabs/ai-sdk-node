@@ -130,7 +130,10 @@ function aiContextAttributes(span: Span, linkTraceId: boolean): Identity {
     put(ANONYMOUS_ID_ATTRIBUTE, interaction.anonymousId);
     put('gen_ai.conversation.id', interaction.conversationId);
     put(INTERACTION_ID_ATTRIBUTE, interaction.id);
-    if (linkTraceId) interaction.traceId ??= span.spanContext().traceId;
+    if (linkTraceId) {
+      interaction.traceId ??= span.spanContext().traceId;
+      state.traceLinked.add(interaction);
+    }
   } else if (ctx) {
     const identity = contextIdentity(ctx);
     put('user.id', identity.userId);

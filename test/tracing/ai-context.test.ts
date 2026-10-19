@@ -9,6 +9,7 @@ import {
   startInteraction,
   VERSION,
 } from '../../src/index.ts';
+import { mcpMeta } from '../../src/internal/mcp-meta.ts';
 import { registerTracing, type TracingHandle } from '../../src/tracing/index.ts';
 import { setup } from '../helpers.ts';
 
@@ -217,5 +218,53 @@ describe('interaction join', () => {
     await handle.forceFlush();
     expect(analytics.response().trace_id).toBe('langfuse-trace');
     expect(analytics.one('ai_otel_span').properties.interaction_id).toBe(interaction.id);
+  });
+});
+
+describe('outbound MCP _meta trace keys', () => {
+  // `_meta` inside an active span of the interaction, with that span's ids.
+  const metaInSpan = (interaction: Parameters<typeof mcpMeta>[0]) =>
+    trace.getTracer('app').startActiveSpan('chat', (span) => {
+      const meta = mcpMeta(interaction);
+      span.end();
+      return { meta, ctx: span.spanContext() };
+    });
+
+  it('sends neither trace key by default, even with an active span', async () => {
+    setup();
+    handle = registerTracing({ processor: 'simple' });
+    const { meta } = await aiInteraction({ userId: 'u' }, (i) => metaInSpan(i));
+    expect(Object.keys(meta!)).toEqual(['com.rudderstack/interaction_id']);
+  });
+
+  it('sends an app-set trace_id, but no traceparent without linkTraceId', async () => {
+    setup();
+    handle = registerTracing({ processor: 'simple' });
+    const { meta } = await aiInteraction({ userId: 'u', traceId: 'lf-1' }, (i) => metaInSpan(i));
+    expect(meta).toEqual({
+      'com.rudderstack/interaction_id': expect.any(String),
+      'com.rudderstack/trace_id': 'lf-1',
+    });
+  });
+
+  it('sends the linked trace_id and traceparent with linkTraceId', async () => {
+    setup();
+    handle = registerTracing({ processor: 'simple', linkTraceId: true });
+    const { meta, ctx } = await aiInteraction({ userId: 'u' }, (i) => metaInSpan(i));
+    expect(meta).toEqual({
+      'com.rudderstack/interaction_id': expect.any(String),
+      'com.rudderstack/trace_id': ctx.traceId,
+      traceparent: `00-${ctx.traceId}-${ctx.spanId}-01`,
+    });
+  });
+
+  it('keeps an app-set trace_id and sends no traceparent from another trace', async () => {
+    setup();
+    handle = registerTracing({ processor: 'simple', linkTraceId: true });
+    const { meta } = await aiInteraction({ userId: 'u', traceId: 'lf-2' }, (i) => metaInSpan(i));
+    expect(meta).toEqual({
+      'com.rudderstack/interaction_id': expect.any(String),
+      'com.rudderstack/trace_id': 'lf-2',
+    });
   });
 });
