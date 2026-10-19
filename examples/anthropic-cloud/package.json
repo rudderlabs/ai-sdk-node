@@ -16,7 +16,7 @@
     "@anthropic-ai/vertex-sdk": "0.20.4",
     "@rudderstack/ai": "file:../..",
     "@rudderstack/rudder-sdk-node": "3.0.14",
-    "google-auth-library": "11.2.0"
+    "google-auth-library": "10.9.1"
   },
   "devDependencies": {
     "@internal/testkit": "0.0.0"
