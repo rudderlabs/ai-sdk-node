@@ -1,5 +1,37 @@
 # Changelog
 
+## [0.5.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.4.0...v0.5.0) (2026-10-19)
+
+
+### ⚠ BREAKING CHANGES
+
+* apply the cross-SDK parity round-up fixes ([#44](https://github.com/rudderlabs/ai-sdk-node/issues/44))
+* make trace_id from spans opt-in ([#40](https://github.com/rudderlabs/ai-sdk-node/issues/40))
+* align AI events with spec v0.3 ([#32](https://github.com/rudderlabs/ai-sdk-node/issues/32))
+
+### Features
+
+* add provider and serverless examples, LangChain and Gemini fixes ([#31](https://github.com/rudderlabs/ai-sdk-node/issues/31)) ([f4a90f4](https://github.com/rudderlabs/ai-sdk-node/commit/f4a90f4c5c7a35b33dc7291e26ae17559595a9f5))
+* align AI events with spec v0.3 ([#32](https://github.com/rudderlabs/ai-sdk-node/issues/32)) ([aa8883b](https://github.com/rudderlabs/ai-sdk-node/commit/aa8883beacb021c74fecec575199eeded006e45c))
+* make trace_id from spans opt-in ([#40](https://github.com/rudderlabs/ai-sdk-node/issues/40)) ([50afb54](https://github.com/rudderlabs/ai-sdk-node/commit/50afb54944b8a0c9aa207b210924fb152adee982))
+* **mcp:** add MCP server events with wrapMcpServer ([#33](https://github.com/rudderlabs/ai-sdk-node/issues/33)) ([e447262](https://github.com/rudderlabs/ai-sdk-node/commit/e447262f454a9fe9ebf45faeb52c904110cb023f))
+* **mcp:** support the MCP TypeScript SDK 2.x ([#34](https://github.com/rudderlabs/ai-sdk-node/issues/34)) ([76c2a2f](https://github.com/rudderlabs/ai-sdk-node/commit/76c2a2f36cecc9cf250109e63d22be6e0e2047a5))
+
+
+### Bug Fixes
+
+* apply the cross-SDK parity round-up fixes ([#44](https://github.com/rudderlabs/ai-sdk-node/issues/44)) ([5d6ff37](https://github.com/rudderlabs/ai-sdk-node/commit/5d6ff37b475e3161a0ad2e05d491f23aa2820445))
+* send requested_model when streaming and mcp_server for Agents MCP ([#45](https://github.com/rudderlabs/ai-sdk-node/issues/45)) ([d9724d1](https://github.com/rudderlabs/ai-sdk-node/commit/d9724d1a9913ee5440cc3a6fa0cf4b8737eb022a))
+
+
+### Miscellaneous
+
+* **deps:** bump actions/create-github-app-token from 3.2.0 to 3.3.0 ([#41](https://github.com/rudderlabs/ai-sdk-node/issues/41)) ([478aaf8](https://github.com/rudderlabs/ai-sdk-node/commit/478aaf81e80bf0be7e604c313dafada8c1563f7a))
+* **deps:** bump the npm-major group across 2 directories with 2 updates ([#43](https://github.com/rudderlabs/ai-sdk-node/issues/43)) ([8f1f5cf](https://github.com/rudderlabs/ai-sdk-node/commit/8f1f5cf6f5607e9e36fa4a689a11c615a082f1a1))
+* **deps:** bump the npm-non-major group across 4 directories with 16 updates ([#42](https://github.com/rudderlabs/ai-sdk-node/issues/42)) ([922d9c0](https://github.com/rudderlabs/ai-sdk-node/commit/922d9c0b8ceefd9f57ece1ec7d35e97e2ebd15a0))
+* **deps:** bump the npm-non-major group across 4 directories with 5 updates ([#35](https://github.com/rudderlabs/ai-sdk-node/issues/35)) ([5a3fbfa](https://github.com/rudderlabs/ai-sdk-node/commit/5a3fbfad4bf521cd520e9060ef03836b4628c527))
+* **deps:** skip TypeScript 7 until typescript-eslint supports it ([#39](https://github.com/rudderlabs/ai-sdk-node/issues/39)) ([585d7bc](https://github.com/rudderlabs/ai-sdk-node/commit/585d7bc8ba4c6e0cae95a46104814b2abb927761))
+
 ## [0.4.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.3.0...v0.4.0) (2026-10-14)
 
 
