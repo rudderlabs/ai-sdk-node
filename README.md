@@ -448,10 +448,18 @@ configure({
 The RudderStack client batches in the background. Before a script, queue worker or serverless handler exits:
 
 ```ts
-const done = await flush(); // false if a classification or a client flush did not finish in time
+const done = await flush(); // false if it ran out of time (reported as flush_timeout)
 ```
 
-`flush()` waits for pending classifications and evaluations (at most the classifier timeout plus a second, or `flush({ timeoutMs })`), then flushes every RudderStack client the SDK has used: `configure()`'s and those given to interactions, contexts, wrappers, handlers and tracing. It waits at most 10 seconds for each client, so a data plane that never answers cannot hang the handler, and resolves `false` when a classification or a client flush did not finish in time. It never throws. A top-level `aiTask` does it for you, with the same limits. In a long-lived server, flush once at shutdown.
+`flush()` waits for pending classifications and evaluations, then sends everything queued in every RudderStack client the SDK has used (`configure()`'s and those given to interactions, contexts, wrappers, handlers and tracing) until their queues are empty, all within one `flush({ timeoutMs })` (default 10 s). A data plane that never answers cannot hang the handler. It never throws. A top-level `aiTask` flushes for you, waiting at most 2 s (`aiTask(name, { flush: { timeoutMs } }, fn)` changes it, `flush: false` skips it).
+
+## Production
+
+- **Shutdown.** `shutdown({ timeoutMs })` ends every open interaction as `response_status: incomplete` with `end_reason: shutdown`, then flushes. It never closes your RudderStack client. The SDK installs no signal handlers, so call it from yours: `process.once('SIGTERM', async () => { await shutdown(); process.exit(0); })`.
+- **Process exit.** With `flushOnExit` (on by default), a process whose event loop empties (`beforeExit`) with events sent since the last flush flushes for at most 2 s first. `configure({ flushOnExit: false })` turns it off.
+- **Serverless.** AWS Lambda: `await flush()` before returning. Vercel: `waitUntil(flush())`. Cloud Run and containers: `shutdown()` on SIGTERM.
+- **Client.** Use `@rudderstack/rudder-sdk-node` 3.0.16 or later. Older versions slow down bursts of events (the SDK warns once, as `client_outdated`). For bursty servers, set `flushAt` to 100–200 so each request carries more events.
+- **Memory and errors.** [Limits](docs/configuration.md#limits) keep memory bounded. [Errors](docs/configuration.md#errors) explains `onError`: nothing the SDK does throws into your code.
 
 ## Events
 
@@ -490,6 +498,7 @@ Sample payloads, every property, error types and `context.wrapperLibrary`: [docs
 | `serverFeedback`        | `true`   | `false`: `trackAction` sends nothing (the browser sends `ai_user_action`)                                                                                                    |
 | `onError`               | none     | `(error, { kind, where }) => void` for failures the SDK contained; default: one `console.warn` per kind, never the error message                                             |
 | `limits`                | see docs | Memory limits: `maxOpenInteractions` (10000), `interactionTtlMs` (1 h), `maxCallsPerInteraction` (1000), `maxMapEntries` (10000); see [Limits](docs/configuration.md#limits) |
+| `flushOnExit`           | `true`   | Flush for at most 2 s on `beforeExit` when events were sent since the last flush                                                                                             |
 
 Per-interaction overrides, client precedence, cost rules, warehouse column types and the API reference: [docs/configuration.md](docs/configuration.md).
 
@@ -515,23 +524,23 @@ Set `RUDDERSTACK_AI_DEBUG` to any non-empty value (read on every log call) to lo
 
 ## Compatibility
 
-| Package                                                                    | Supported                         | Tested in CI                               |
-| -------------------------------------------------------------------------- | --------------------------------- | ------------------------------------------ |
-| Node.js                                                                    | `>=24`                            | 24, 26                                     |
-| `openai`                                                                   | `>=7.0.0 <8.0.0`                  | 7.0.0 and latest 7.x                       |
-| `@anthropic-ai/sdk`                                                        | `>=0.100.0 <1.0.0`                | 0.100.0 and latest                         |
-| `@aws-sdk/client-bedrock-runtime`                                          | `>=3.779.0 <4.0.0`                | 3.779.0 and latest 3.x                     |
-| `@google/genai`                                                            | `>=2.0.0 <3.0.0`                  | 2.0.0 and latest 2.x                       |
-| `ai` (Vercel AI SDK)                                                       | `>=5.0.0 <8.0.0`                  | 5.0.0, 6.0.0, 7.0.0 and the latest of each |
-| `@langchain/core`                                                          | `>=1.2.14 <2.0.0`                 | 1.2.14 and latest 1.x                      |
-| `@anthropic-ai/claude-agent-sdk`                                           | `>=0.3.142 <0.4.0`                | 0.3.142 and latest 0.3.x                   |
-| `@openai/agents`                                                           | `>=0.20.0 <0.21.0`                | 0.20.0 and latest 0.20.x                   |
-| `@modelcontextprotocol/sdk` (MCP servers)                                  | `>=1.31.0 <2.0.0`                 | 1.31.0 and latest 1.x                      |
-| `@modelcontextprotocol/server` (MCP servers)                               | `>=2.0.0 <3.0.0`                  | 2.0.0 and latest 2.x                       |
-| `@opentelemetry/api` (tracing)                                             | `^1.9.0`                          | 1.9.0 and latest 1.x                       |
-| `@opentelemetry/sdk-trace-base`, `@opentelemetry/sdk-trace-node` (tracing) | `^2.0.0`                          | 2.0.0 and latest 2.x                       |
-| `@ai-sdk/otel` (Vercel AI SDK tracing)                                     | `^1.0.0`                          | 1.0.0 and latest 1.x                       |
-| `@rudderstack/rudder-sdk-node`                                             | any version with `track(message)` | 3.x                                        |
+| Package                                                                    | Supported                                                          | Tested in CI                               |
+| -------------------------------------------------------------------------- | ------------------------------------------------------------------ | ------------------------------------------ |
+| Node.js                                                                    | `>=24`                                                             | 24, 26                                     |
+| `openai`                                                                   | `>=7.0.0 <8.0.0`                                                   | 7.0.0 and latest 7.x                       |
+| `@anthropic-ai/sdk`                                                        | `>=0.100.0 <1.0.0`                                                 | 0.100.0 and latest                         |
+| `@aws-sdk/client-bedrock-runtime`                                          | `>=3.779.0 <4.0.0`                                                 | 3.779.0 and latest 3.x                     |
+| `@google/genai`                                                            | `>=2.0.0 <3.0.0`                                                   | 2.0.0 and latest 2.x                       |
+| `ai` (Vercel AI SDK)                                                       | `>=5.0.0 <8.0.0`                                                   | 5.0.0, 6.0.0, 7.0.0 and the latest of each |
+| `@langchain/core`                                                          | `>=1.2.14 <2.0.0`                                                  | 1.2.14 and latest 1.x                      |
+| `@anthropic-ai/claude-agent-sdk`                                           | `>=0.3.142 <0.4.0`                                                 | 0.3.142 and latest 0.3.x                   |
+| `@openai/agents`                                                           | `>=0.20.0 <0.21.0`                                                 | 0.20.0 and latest 0.20.x                   |
+| `@modelcontextprotocol/sdk` (MCP servers)                                  | `>=1.31.0 <2.0.0`                                                  | 1.31.0 and latest 1.x                      |
+| `@modelcontextprotocol/server` (MCP servers)                               | `>=2.0.0 <3.0.0`                                                   | 2.0.0 and latest 2.x                       |
+| `@opentelemetry/api` (tracing)                                             | `^1.9.0`                                                           | 1.9.0 and latest 1.x                       |
+| `@opentelemetry/sdk-trace-base`, `@opentelemetry/sdk-trace-node` (tracing) | `^2.0.0`                                                           | 2.0.0 and latest 2.x                       |
+| `@ai-sdk/otel` (Vercel AI SDK tracing)                                     | `^1.0.0`                                                           | 1.0.0 and latest 1.x                       |
+| `@rudderstack/rudder-sdk-node`                                             | `>=3.0.16` (optional peer; any client with `track(message)` works) | 3.0.16                                     |
 
 The Python SDK, [`rudderstack-ai`](https://github.com/rudderlabs/ai-sdk-python), sends the same events: both run the shared fixtures in [`spec/fixtures/`](spec/fixtures).
 

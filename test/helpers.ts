@@ -85,6 +85,8 @@ export function setup({
     serverFeedback: true,
     azureDeploymentModels: {},
     onError: null,
+    // Tests flush explicitly; an exit flush would only delay the worker.
+    flushOnExit: false,
     ...options,
   });
   checked.push(analytics);

@@ -488,6 +488,7 @@ export async function pendingClassifications(timeoutMs?: number): Promise<boolea
       Promise.allSettled([...pending]),
       new Promise((resolve) => {
         timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
+        timer.unref?.(); // never keeps the process alive
       }),
     ]);
     clearTimeout(timer);

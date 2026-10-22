@@ -8,6 +8,7 @@ import {
   RudderStackAiError,
   warnOnce,
 } from './debug.js';
+import { armExitFlush } from './exit.js';
 import { state } from './state.js';
 import type { AnalyticsClient, Integration, MessageContext, TrackMessage } from './types.js';
 
@@ -156,11 +157,31 @@ function guardFlush(analytics: AnalyticsClient): void {
   }
 }
 
+/**
+ * Warns once about `@rudderstack/rudder-sdk-node` before 3.0.15: it re-serialises its whole queue
+ * on every event (a burst of N events costs O(N²) on the host's event loop) and sends one batch
+ * per flush. Detected by its in-memory `queue` without the `queueBytes` that 3.0.15 added.
+ */
+function outdated(client: object): void {
+  if (state.outdatedClientReported) return;
+  if (!Array.isArray((client as { queue?: unknown }).queue) || 'queueBytes' in client) return;
+  state.outdatedClientReported = true;
+  reportError(
+    'client_outdated',
+    'client',
+    new RudderStackAiError(
+      '@rudderstack/rudder-sdk-node is older than 3.0.15, which slows bursts of events; upgrade to 3.0.16 or later',
+    ),
+  );
+}
+
 /** Remembers and guards a client the SDK sent through, so `flush()` reaches it safely. */
 export function rememberClient(analytics: AnalyticsClient | null | undefined): void {
   if (!analytics || typeof analytics !== 'object') return;
   guardFlush(analytics);
   if (state.clientSeen.has(analytics)) return;
+  armExitFlush();
+  outdated(analytics);
   const max = state.config.limits.maxMapEntries;
   if (state.clients.size >= max)
     for (const ref of state.clients) if (!ref.deref()) state.clients.delete(ref);
@@ -222,6 +243,7 @@ export function emit(
     debugError('track() threw', err);
     return;
   }
+  state.unflushed = true;
   // An async client's rejection must not become an unhandled rejection in the caller's process.
   ignoreRejection(result, 'analytics client rejected (ignored)');
 }

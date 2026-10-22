@@ -93,6 +93,12 @@ export interface ConfigureOptions {
    * `limit_reached` (see `onError`).
    */
   limits?: Partial<Limits> | null;
+  /**
+   * On by default: when the event loop empties (`beforeExit`) with events sent since the last
+   * flush, flush for at most 2 s, so a script that just ends still delivers. No signal handlers:
+   * call `shutdown()` from your own SIGTERM handler.
+   */
+  flushOnExit?: boolean;
 }
 
 /** `configure({ limits })` validated: the new limits, or a `TypeError`. */
@@ -172,6 +178,7 @@ export function configure(options: ConfigureOptions = {}): void {
     for (const kind of ERROR_KINDS) rearmError(kind);
   }
   if (limits) state.config.limits = limits;
+  if ('flushOnExit' in options) state.config.flushOnExit = options.flushOnExit ?? true;
   if ('serverFeedback' in options) state.config.serverFeedback = options.serverFeedback ?? true;
   if ('prices' in options) registerPrices(options.prices);
   if (azureDeploymentModels) state.config.azureDeploymentModels = azureDeploymentModels;

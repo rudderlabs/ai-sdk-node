@@ -81,6 +81,8 @@ interface State {
     onError: OnErrorFn | null;
     /** Memory limits. */
     limits: Limits;
+    /** Flush (2 s at most) on `beforeExit` when events were sent since the last flush. */
+    flushOnExit: boolean;
   };
   contextStore: AsyncLocalStorage<AiContextValues>;
   interactionStore: AsyncLocalStorage<Interaction>;
@@ -98,6 +100,12 @@ interface State {
   trackedStreams: WeakMap<object, Array<() => void>>;
   /** Interactions a span processor with `linkTraceId` linked to their spans' trace. */
   traceLinked: WeakSet<object>;
+  /** Events were sent since the last flush: the exit hook has something to do. */
+  unflushed: boolean;
+  /** The `beforeExit` hook is registered (once per process). */
+  exitHook: boolean;
+  /** `client_outdated` was reported (once per process). */
+  outdatedClientReported: boolean;
 }
 
 /** Memory limits, all configurable with `configure({ limits })`. */
@@ -139,6 +147,7 @@ const fresh = (): State => ({
     evaluator: null,
     onError: null,
     limits: { ...DEFAULT_LIMITS },
+    flushOnExit: true,
   },
   contextStore: new AsyncLocalStorage<AiContextValues>(),
   interactionStore: new AsyncLocalStorage<Interaction>(),
@@ -150,6 +159,9 @@ const fresh = (): State => ({
   clientSeen: new WeakSet<object>(),
   trackedStreams: new WeakMap<object, Array<() => void>>(),
   traceLinked: new WeakSet<object>(),
+  unflushed: false,
+  exitHook: false,
+  outdatedClientReported: false,
 });
 
 /**
