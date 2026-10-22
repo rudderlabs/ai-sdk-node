@@ -15,6 +15,11 @@ const { peerDependencies, devDependencies } = JSON.parse(
 );
 const EXACT = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 
+// Caps for latest mode where the newest release breaks the rest of the latest set; drop once upstream
+// catches up. @opentelemetry/api 1.10.0 is outside the `<1.10.0` peer of @opentelemetry/sdk-trace-* 2.12.0,
+// and npm loops on that ERESOLVE until CI times out.
+const LATEST_CAP = { '@opentelemetry/api': '<1.10.0' };
+
 // Older majors of a peer are tested through `<name>-v<major>` npm aliases in devDependencies
 // (`ai-v5`: `npm:ai@5.0.269`); the peer itself then covers only the newest major of its range.
 const aliased = new Map();
@@ -31,7 +36,8 @@ const specs = Object.entries(peerDependencies).flatMap(([name, range]) => {
   const old = majors.map(
     (m) => `${name}-v${m}@npm:${name}@${mode === 'latest' ? '^' : ''}${m}.0.0`,
   );
-  if (mode === 'latest') return [...old, `${name}@${range}`];
+  if (mode === 'latest')
+    return [...old, `${name}@${range}${LATEST_CAP[name] ? ` ${LATEST_CAP[name]}` : ''}`];
   const lowest = majors.length
     ? `${Math.max(...majors) + 1}.0.0`
     : /^(?:>=|\^)\s*(\S+)/.exec(range)?.[1];

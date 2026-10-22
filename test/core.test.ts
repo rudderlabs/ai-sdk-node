@@ -151,7 +151,7 @@ describe('interaction totals', () => {
     expect(estimateCost('azure.ai.openai', 'support-production', 1e6, 0)).toBeUndefined();
   });
 
-  it.each(['', 'us.', 'us-gov.', 'eu.', 'apac.', 'jp.', 'au.', 'global.'])(
+  it.each(['', 'us.', 'us-gov.', 'eu.', 'apac.', 'jp.', 'au.', 'in.', 'global.'])(
     'prices the Bedrock model ID with inference profile prefix %j',
     (prefix) => {
       setup({ prices: { 'claude-sonnet-4-5': { inputPerMtok: 3, outputPerMtok: 15 } } });

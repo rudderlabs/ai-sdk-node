@@ -58,6 +58,8 @@ const options = (extra: Partial<Options> = {}): Options => ({
     ANTHROPIC_API_KEY: 'test',
     CLAUDE_CONFIG_DIR: configDir,
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    // 0.3.304+ defers MCP tools behind ToolSearch, which the mock LLM never calls.
+    ENABLE_TOOL_SEARCH: 'false',
   },
   ...extra,
 });
