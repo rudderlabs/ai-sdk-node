@@ -289,6 +289,8 @@ describe('declared tool events per integration', () => {
             ANTHROPIC_API_KEY: 'test',
             CLAUDE_CONFIG_DIR: mkdtempSync(join(tmpdir(), 'rudderstack-ai-claude-')),
             CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+            // 0.3.304+ defers MCP tools behind ToolSearch, which the mock LLM never calls.
+            ENABLE_TOOL_SEARCH: 'false',
           },
         },
       },
