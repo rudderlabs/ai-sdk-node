@@ -47,6 +47,7 @@ import {
   joinIds,
   mintId,
   names,
+  sortedNames,
   opaque,
   resultStats,
   str,
@@ -534,7 +535,7 @@ class Connection {
       forwarded = { ...message, params: { ...params, arguments: rest } };
       Object.assign(props, this.reportedContext(reported));
     }
-    if (args) props.argument_keys = names(Object.keys(args));
+    if (args) props.argument_keys = sortedNames(Object.keys(args));
     props.progress_requested = isObject(params._meta) && params._meta.progressToken !== undefined;
     // A 2026-07-28 retry answers the server's questions: its elicitations, never a retry_count.
     const answering = isObject(params.inputResponses);
@@ -1312,7 +1313,7 @@ export function trackMcpEventSubscription(
       subscription_id: opaque(change.subscriptionId),
       event_name: opaque(change.eventName),
     };
-    if (isObject(change.arguments)) p.argument_keys = names(Object.keys(change.arguments));
+    if (isObject(change.arguments)) p.argument_keys = sortedNames(Object.keys(change.arguments));
     put(p, 'delivery_mode', opaque(change.deliveryMode, MAX_LABEL_LENGTH));
     if (typeof change.ttlMs === 'number' && change.ttlMs >= 0) p.ttl_ms = Math.round(change.ttlMs);
     if (typeof change.resumedFromCursor === 'boolean')
