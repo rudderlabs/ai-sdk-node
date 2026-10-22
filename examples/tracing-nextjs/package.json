@@ -25,7 +25,7 @@
     "@opentelemetry/sdk-trace-base": "2.12.0",
     "@opentelemetry/sdk-trace-node": "2.12.0",
     "@rudderstack/ai": "file:../..",
-    "@rudderstack/rudder-sdk-node": "3.0.14",
+    "@rudderstack/rudder-sdk-node": "3.0.16",
     "@vercel/functions": "3.9.11",
     "@vercel/otel": "2.1.3",
     "ai": "7.0.137",

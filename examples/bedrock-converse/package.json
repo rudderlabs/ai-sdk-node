@@ -13,7 +13,7 @@
   "dependencies": {
     "@aws-sdk/client-bedrock-runtime": "3.1149.0",
     "@rudderstack/ai": "file:../..",
-    "@rudderstack/rudder-sdk-node": "3.0.14"
+    "@rudderstack/rudder-sdk-node": "3.0.16"
   },
   "devDependencies": {
     "@internal/testkit": "0.0.0"
