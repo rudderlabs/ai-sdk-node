@@ -14,10 +14,13 @@ import {
   type SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
 import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
-import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { aiContext, aiInteraction, flush, Interaction, registerPrice } from '../src/index.ts';
+import { configure, startInteraction, type ErrorInfo } from '../src/index.ts';
 import {
+  PromptWatch,
+  ResultRecorder,
   recordClaudeResult,
   trackedQuery,
   trackMessages,
@@ -1348,5 +1351,47 @@ describe('containment', () => {
       }));
     };
     await expect(read()).rejects.toBe(hostile);
+  });
+});
+
+describe('limits: per-stream maps', () => {
+  afterEach(() => configure({ limits: null }));
+
+  it('holds at most maxMapEntries prompts sent before a turn listens', async () => {
+    const calls: ErrorInfo[] = [];
+    setup({ onError: (_e, info) => calls.push(info), limits: { maxMapEntries: 2 } });
+    const watch = new PromptWatch();
+    const sent = (async function* () {
+      for (const text of ['a', 'b', 'c'])
+        yield { type: 'user', message: { role: 'user', content: text } } as never;
+    })();
+    for await (const _ of watch.wrap(sent)) {
+      // the SDK reads the prompts
+    }
+    const heard: Array<string | undefined> = [];
+    watch.listen((p) => heard.push(p.text));
+    expect(heard).toEqual(['b', 'c']);
+    expect(calls).toEqual([{ kind: 'limit_reached', where: 'claude-agent-sdk.pendingPrompts' }]);
+  });
+
+  it('keeps at most maxMapEntries assistant messages and tool calls per stream', () => {
+    const calls: ErrorInfo[] = [];
+    setup({ onError: (_e, info) => calls.push(info), limits: { maxMapEntries: 2 } });
+    const recorder = new ResultRecorder();
+    const interaction = startInteraction({ userId: 'u' });
+    for (let i = 0; i < 3; i++)
+      recorder.observe(interaction, {
+        type: 'assistant',
+        parent_tool_use_id: null,
+        message: {
+          id: `m${String(i)}`,
+          model: 'claude-sonnet-4-5',
+          usage: { input_tokens: 1, output_tokens: 1 },
+          content: [{ type: 'tool_use', id: `t${String(i)}`, name: 'Read', input: {} }],
+        },
+      } as never);
+    expect(recorder.sizes).toEqual({ seenMessages: 2, seenTools: 2, turnMessages: 2 });
+    expect(calls).toEqual([{ kind: 'limit_reached', where: 'claude-agent-sdk.seenMessages' }]);
+    interaction.end();
   });
 });

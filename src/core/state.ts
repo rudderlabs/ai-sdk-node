@@ -79,6 +79,8 @@ interface State {
     evaluator: EvaluateFn | null;
     /** Told about contained failures; `null`: one console warning per kind. */
     onError: OnErrorFn | null;
+    /** Memory limits. */
+    limits: Limits;
   };
   contextStore: AsyncLocalStorage<AiContextValues>;
   interactionStore: AsyncLocalStorage<Interaction>;
@@ -97,6 +99,25 @@ interface State {
   /** Interactions a span processor with `linkTraceId` linked to their spans' trace. */
   traceLinked: WeakSet<object>;
 }
+
+/** Memory limits, all configurable with `configure({ limits })`. */
+export interface Limits {
+  /** Interactions open at once; past it new ones run untracked. */
+  maxOpenInteractions: number;
+  /** An interaction open longer than this is ended as `incomplete` (`end_reason: ttl_expired`). */
+  interactionTtlMs: number;
+  /** Model calls, and tool calls, stored per interaction; past it only the totals grow. */
+  maxCallsPerInteraction: number;
+  /** Entries in each integration map (MCP, OpenAI Agents, Claude Agent SDK, clients). */
+  maxMapEntries: number;
+}
+
+export const DEFAULT_LIMITS: Readonly<Limits> = Object.freeze({
+  maxOpenInteractions: 10_000,
+  interactionTtlMs: 3_600_000,
+  maxCallsPerInteraction: 1_000,
+  maxMapEntries: 10_000,
+});
 
 // Shared through globalThis so an app that loads both the ESM and the CJS build
 // (dual package hazard) still has one config, one price table and one context.
@@ -117,6 +138,7 @@ const fresh = (): State => ({
     serverFeedback: true,
     evaluator: null,
     onError: null,
+    limits: { ...DEFAULT_LIMITS },
   },
   contextStore: new AsyncLocalStorage<AiContextValues>(),
   interactionStore: new AsyncLocalStorage<Interaction>(),

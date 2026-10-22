@@ -474,21 +474,22 @@ Sample payloads, every property, error types and `context.wrapperLibrary`: [docs
 
 `configure()` changes only the keys you pass; an invalid `eventRules`, `evaluator`, `azureDeploymentModels` or `redact` throws and changes nothing.
 
-| Option                  | Default | Meaning                                                                                                                                         |
-| ----------------------- | ------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |
-| `analytics`             | none    | Default RudderStack client (anything with `track(message)`); a client passed to an interaction, context or wrapper wins; `null` clears it       |
-| `prices`                | none    | `{ model: { inputPerMtok, outputPerMtok, ... } }` in USD per million tokens, merged into the registered prices (`registerPrice`, `clearPrices`) |
-| `azureDeploymentModels` | none    | Azure OpenAI deployment name → base model, for [pricing](#cloud-model-ids-and-pricing) only; replaces the previous map                          |
-| `captureContent`        | `false` | Send prompt, answer and feedback text (masked)                                                                                                  |
-| `redact`                | `true`  | Masking: `true` (built-ins), `false` (off), or a `(text) => string` hook run after the built-ins                                                |
-| `identityFromCookies`   | `true`  | Read identity from RudderStack JavaScript SDK cookies of a `request` / `cookies` input                                                          |
-| `toolBreakdown`         | `false` | Add `tool_breakdown` to `ai_response_received`                                                                                                  |
-| `emitLlmCalls`          | `false` | Also send `ai_llm_response_received` per model call                                                                                             |
-| `eventRules`            | none    | `{ tools: { name: rule } }`: declared tool events; replaces earlier rules; `null` clears them                                                   |
-| `classifier`            | none    | Intent classification: `{ client, model, intents, outcomes, intentSummary, timeoutMs }` or `{ classify, ... }`; `null`: off                     |
-| `evaluator`             | none    | Your scoring function, run after each successful answer; `null`: off                                                                            |
-| `serverFeedback`        | `true`  | `false`: `trackAction` sends nothing (the browser sends `ai_user_action`)                                                                       |
-| `onError`               | none    | `(error, { kind, where }) => void` for failures the SDK contained; default: one `console.warn` per kind, never the error message                |
+| Option                  | Default  | Meaning                                                                                                                                                                      |
+| ----------------------- | -------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `analytics`             | none     | Default RudderStack client (anything with `track(message)`); a client passed to an interaction, context or wrapper wins; `null` clears it                                    |
+| `prices`                | none     | `{ model: { inputPerMtok, outputPerMtok, ... } }` in USD per million tokens, merged into the registered prices (`registerPrice`, `clearPrices`)                              |
+| `azureDeploymentModels` | none     | Azure OpenAI deployment name → base model, for [pricing](#cloud-model-ids-and-pricing) only; replaces the previous map                                                       |
+| `captureContent`        | `false`  | Send prompt, answer and feedback text (masked)                                                                                                                               |
+| `redact`                | `true`   | Masking: `true` (built-ins), `false` (off), or a `(text) => string` hook run after the built-ins                                                                             |
+| `identityFromCookies`   | `true`   | Read identity from RudderStack JavaScript SDK cookies of a `request` / `cookies` input                                                                                       |
+| `toolBreakdown`         | `false`  | Add `tool_breakdown` to `ai_response_received`                                                                                                                               |
+| `emitLlmCalls`          | `false`  | Also send `ai_llm_response_received` per model call                                                                                                                          |
+| `eventRules`            | none     | `{ tools: { name: rule } }`: declared tool events; replaces earlier rules; `null` clears them                                                                                |
+| `classifier`            | none     | Intent classification: `{ client, model, intents, outcomes, intentSummary, timeoutMs }` or `{ classify, ... }`; `null`: off                                                  |
+| `evaluator`             | none     | Your scoring function, run after each successful answer; `null`: off                                                                                                         |
+| `serverFeedback`        | `true`   | `false`: `trackAction` sends nothing (the browser sends `ai_user_action`)                                                                                                    |
+| `onError`               | none     | `(error, { kind, where }) => void` for failures the SDK contained; default: one `console.warn` per kind, never the error message                                             |
+| `limits`                | see docs | Memory limits: `maxOpenInteractions` (10000), `interactionTtlMs` (1 h), `maxCallsPerInteraction` (1000), `maxMapEntries` (10000); see [Limits](docs/configuration.md#limits) |
 
 Per-interaction overrides, client precedence, cost rules, warehouse column types and the API reference: [docs/configuration.md](docs/configuration.md).
 

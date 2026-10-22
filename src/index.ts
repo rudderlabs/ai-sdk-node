@@ -8,8 +8,13 @@
  * @packageDocumentation
  */
 export { trackAction, type TrackActionOptions } from './core/actions.js';
-// eslint-disable-next-line @typescript-eslint/no-deprecated -- 0.2.0 export, removed in 1.0
-export { configure, isCaptureContentEnabled, type ConfigureOptions } from './core/config.js';
+export {
+  configure,
+  // eslint-disable-next-line @typescript-eslint/no-deprecated -- 0.2.0 export, removed in 1.0
+  isCaptureContentEnabled,
+  type ConfigureOptions,
+  type Limits,
+} from './core/config.js';
 export { LIBRARY_NAME, SPEC_VERSION, SYSTEM_ANONYMOUS_ID } from './core/constants.js';
 export {
   aiContext,

@@ -29,8 +29,8 @@ import {
 } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
 import { adapterFor, type SdkAdapter } from './adapters.js';
+import { BoundedMap, BoundedSet } from '../core/bounded.js';
 import {
-  BoundedMap,
   MAX_LABEL_LENGTH,
   META_CLIENT_CAPABILITIES,
   META_CLIENT_INFO,
@@ -41,6 +41,7 @@ import {
   cap,
   capabilityNames,
   closedList,
+  dropOlderThan,
   errorTypeForCode,
   invalidArguments,
   isObject,
@@ -55,10 +56,10 @@ import {
   type Json,
 } from './util.js';
 import {
-  MAX_CALLS_PER_SCOPE,
-  MAX_ENTRIES,
+  callState,
   memory,
   serverMemory,
+  type CallState,
   type Position,
   type Scope,
 } from './memory.js';
@@ -214,22 +215,8 @@ interface Options {
   mcpEvents: boolean;
 }
 
-/** The `mcp_client_seen` window and the tool-call counters. */
-interface CallState {
-  /** `mcp_client_seen` keys to when their window ends. */
-  clientSeen: BoundedMap<string, number>;
-  /** Tool-call position, last activity and argument hashes per scope. */
-  scopes: BoundedMap<string, Scope>;
-}
-
-/**
- * The call state of a server being wrapped, for both SDK lines: the process-wide registry, whose
- * keys start with the server name, so every instance of a name (a server built per request or
- * connection) shares it.
- */
-function callStateFor(_serverName: string): CallState {
-  return memory;
-}
+/** Pending elicitations are forgotten after this long without an answer. */
+const ELICITATION_TTL_MS = 3_600_000;
 
 /** One wrapped server: its options, its low-level `Server`, its SDK line and its call state. */
 interface Wrapped {
@@ -357,12 +344,12 @@ class Connection {
   protocolVersion: string | undefined;
   readonly kind: string | undefined;
   /** Requests from the client still awaiting their response, by JSON-RPC id. */
-  readonly incoming = new Map<string, Pending>();
+  readonly incoming = new BoundedMap<string, Pending>('mcp.incoming');
   /** `initialize` requests awaiting their response, with the details for `mcp_client_seen`. */
-  readonly initializing = new Map<
+  readonly initializing = new BoundedMap<
     string,
     { identity: McpIdentity; extra: unknown; ctx: RequestCtx }
-  >();
+  >('mcp.initializing');
   /**
    * 2026-07-28 requests awaiting their response, with the details for `mcp_client_seen`: a
    * stateful server rejects a latest-revision client's probe before the client falls back to
@@ -377,9 +364,9 @@ class Connection {
       client: Json;
       capabilities?: string[];
     }
-  >(MAX_ENTRIES);
+  >('mcp.seenPending');
   /** Elicitation requests the server sent (2025-06-18), by JSON-RPC id. */
-  readonly elicitations = new Map<
+  readonly elicitations = new BoundedMap<
     string,
     {
       ctx: RequestCtx | undefined;
@@ -387,11 +374,11 @@ class Connection {
       toolName: string | undefined;
       requestId: string | undefined;
     }
-  >();
+  >('mcp.elicitations');
   /** `tools/list` requests, so the response knows which page it is. */
-  readonly listing = new Set<string>();
+  readonly listing = new BoundedSet<string>('mcp.listing');
   /** `resources/list` and `resources/templates/list` requests, to learn resource names. */
-  readonly resourceListing = new Set<string>();
+  readonly resourceListing = new BoundedSet<string>('mcp.resourceListing');
 
   constructor(
     readonly wrapped: Wrapped,
@@ -551,11 +538,7 @@ class Connection {
     const start = Date.now();
     if (ctx.scope) {
       const key = `${this.server.name}\0${ctx.scope}`;
-      const scope = this.wrapped.state.scopes.get(key) ?? {
-        calls: 0,
-        last: undefined,
-        hashes: new BoundedMap<string, number>(MAX_CALLS_PER_SCOPE),
-      };
+      const scope: Scope = this.wrapped.state.scopes.get(key) ?? { calls: 0, last: undefined };
       if (continued) {
         props.call_index = continued.callIndex;
         put(props, 'ms_since_previous_call', continued.msSincePreviousCall);
@@ -566,10 +549,10 @@ class Connection {
       }
       scope.last = start;
       if (!answering) {
-        const hash = argumentsHash(name, args);
-        const earlier = scope.hashes.get(hash) ?? 0;
+        const hashKey = `${key}\0${argumentsHash(name, args)}`;
+        const earlier = this.wrapped.state.argHashes.get(hashKey) ?? 0;
         props.retry_count = earlier;
-        scope.hashes.set(hash, earlier + 1);
+        this.wrapped.state.argHashes.set(hashKey, earlier + 1);
       }
       this.wrapped.state.scopes.set(key, scope);
     }
@@ -770,6 +753,7 @@ class Connection {
       const ctx = requestStore.getStore();
       const flag = elicitStore.getStore();
       if (flag) flag.sent = true;
+      dropOlderThan(this.elicitations, ELICITATION_TTL_MS, Date.now());
       this.elicitations.set(String(message.id), {
         ctx,
         start: Date.now(),
@@ -980,8 +964,10 @@ class Connection {
       for (const t of result.resourceTemplates as unknown[]) {
         if (!isObject(t) || typeof t.uriTemplate !== 'string') continue;
         const template = t.uriTemplate;
-        if (!mem.templates.some((x) => x.template === template))
-          mem.templates.push({ template, matcher: templateMatcher(template) });
+        if (mem.templates.some((x) => x.template === template)) continue;
+        mem.templates.push({ template, matcher: templateMatcher(template) });
+        // The oldest template goes past the cap.
+        if (mem.templates.length > state.config.limits.maxMapEntries) mem.templates.shift();
       }
     }
   }
@@ -1190,7 +1176,7 @@ export function wrapMcpServer<S extends McpServerLike>(
     options: normalized,
     low,
     adapter: adapterFor(low),
-    state: callStateFor(serverInfo(low).name),
+    state: callState(serverInfo(low).name),
   };
   wrappedServers.set(low, wrapped);
   wrappedServers.set(server, wrapped);

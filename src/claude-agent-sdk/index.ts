@@ -17,8 +17,9 @@ import type {
   SDKResultMessage,
   SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
+import { BoundedMap, BoundedSet } from '../core/bounded.js';
 import { currentContext, currentInteraction } from '../core/context.js';
-import { safe } from '../core/debug.js';
+import { reportError, RudderStackAiError, safe } from '../core/debug.js';
 import { errorTypeForError, statusForError, statusForErrorType } from '../core/errors.js';
 import {
   nonEmpty,
@@ -28,6 +29,7 @@ import {
   type StartInteractionOptions,
 } from '../core/interaction.js';
 import { round8 } from '../core/pricing.js';
+import { state } from '../core/state.js';
 import { normalizeProvider } from '../core/provider-normalization.js';
 import { toolResultValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, PauseReason, ResponseStatus } from '../core/types.js';
@@ -224,41 +226,51 @@ const FRESH = 'fresh';
  * caller's baseline, the session's last result in this process, or the previous result
  * of the same stream).
  */
-class ResultRecorder {
-  #previous = new Map<string, UsageTotals>();
+/** @internal Exported for tests. */
+export class ResultRecorder {
+  #previous = new BoundedMap<string, UsageTotals>('claude-agent-sdk.previous');
   /** Total cost before this result; `undefined` when unknown (the SDK reported none). */
   #previousCost: number | undefined | typeof FRESH = FRESH;
-  #callsByModel = new Map<string, number>();
-  #seenMessages = new Set<string>();
-  #seenTools = new Set<string>();
+  #callsByModel = new BoundedMap<string, number>('claude-agent-sdk.callsByModel');
+  #seenMessages = new BoundedSet<string>('claude-agent-sdk.seenMessages');
+  #seenTools = new BoundedSet<string>('claude-agent-sdk.seenTools');
   /** When each tool_use was seen (`performance.now()`), to time it to its tool_result. */
-  #toolStarts = new Map<string, number>();
+  #toolStarts = new BoundedMap<string, number>('claude-agent-sdk.toolStarts');
   /**
    * Tool-use ID to tool name, and subagent tool-use ID to its `subagent_type`: a subagent's
    * messages name their launching call. Kept for the stream, as background subagents outlive turns.
    */
-  #toolNamesById = new Map<string, string>();
-  #taskAgents = new Map<string, string>();
+  #toolNamesById = new BoundedMap<string, string>('claude-agent-sdk.toolNamesById');
+  #taskAgents = new BoundedMap<string, string>('claude-agent-sdk.taskAgents');
   #mainModel: string | undefined;
   /** Exact model IDs seen in assistant messages (the API's dated IDs). */
-  #apiModels = new Set<string>();
+  #apiModels = new BoundedSet<string>('claude-agent-sdk.apiModels');
   /** Resumed without a baseline: the next result's cumulative figures include restored turns. */
   #unknownBaseline: boolean;
   /** Look up the session's last result in this process on the first result. */
   #remembered: boolean;
   #resumed: boolean;
   /** This turn's assistant messages by ID: their usage, for resumed runs without a baseline. */
-  #turnMessages = new Map<string, ObservedCall>();
+  #turnMessages = new BoundedMap<string, ObservedCall>('claude-agent-sdk.turnMessages');
   /** A baseline not yet checked against a result. */
   #baselinePending = false;
   /** A result mapped without its message stream cannot identify CLI-only usage rows. */
   readonly #standalone: boolean;
   /** This turn's subagent tool calls, those whose model is known, and the models they ran on. */
-  #subagentLaunches = new Set<string>();
-  #subagentsResolved = new Set<string>();
-  #subagentModels = new Set<string>();
+  #subagentLaunches = new BoundedSet<string>('claude-agent-sdk.subagentLaunches');
+  #subagentsResolved = new BoundedSet<string>('claude-agent-sdk.subagentsResolved');
+  #subagentModels = new BoundedSet<string>('claude-agent-sdk.subagentModels');
   /** Subagent tool-use ID to the ID of its last streamed assistant message. */
-  #lastSubagentMessage = new Map<string, string>();
+  #lastSubagentMessage = new BoundedMap<string, string>('claude-agent-sdk.lastSubagentMessage');
+
+  /** @internal Assistant messages and tool calls held, for tests. */
+  get sizes(): { seenMessages: number; seenTools: number; turnMessages: number } {
+    return {
+      seenMessages: this.#seenMessages.size,
+      seenTools: this.#seenTools.size,
+      turnMessages: this.#turnMessages.size,
+    };
+  }
 
   /**
    * `callsByModel` seeds per-model call counts when no assistant messages are observed.
@@ -1007,7 +1019,8 @@ interface SentPrompt {
 }
 
 /** User messages of a streaming-input prompt, as the SDK reads them. */
-class PromptWatch {
+/** @internal Exported for tests. */
+export class PromptWatch {
   readonly #pending: SentPrompt[] = [];
   #listener: ((prompt: SentPrompt) => void) | undefined;
 
@@ -1027,8 +1040,21 @@ class PromptWatch {
   }
 
   #sent(prompt: SentPrompt): void {
-    if (this.#listener) this.#listener(prompt);
-    else this.#pending.push(prompt);
+    if (this.#listener) {
+      this.#listener(prompt);
+      return;
+    }
+    this.#pending.push(prompt);
+    const max = state.config.limits.maxMapEntries;
+    if (this.#pending.length <= max) return;
+    this.#pending.splice(0, this.#pending.length - max);
+    reportError(
+      'limit_reached',
+      'claude-agent-sdk.pendingPrompts',
+      new RudderStackAiError(
+        `claude-agent-sdk.pendingPrompts reached limits.maxMapEntries (${String(max)}); dropped its oldest entries`,
+      ),
+    );
   }
 
   /** Delivers prompts sent so far, then each one as it is sent. */
