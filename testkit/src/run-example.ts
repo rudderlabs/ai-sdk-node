@@ -101,5 +101,7 @@ export function mockEnv(
     RUDDERSTACK_DATA_PLANE_URL: dataPlane.url,
     // Keeps the Claude Code process from calling anything but the mock API.
     CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
+    // 0.3.304+ defers MCP tools behind ToolSearch, which the mock LLM never calls.
+    ENABLE_TOOL_SEARCH: 'false',
   };
 }
