@@ -1179,17 +1179,19 @@ async function* track(
     turns.push(interaction);
     return interaction;
   };
-  if (owned) {
-    if (prompt instanceof PromptWatch) {
-      // Turns start as the app's prompt stream sends each user message, in this context.
-      const snapshot = AsyncLocalStorage.snapshot();
-      prompt.listen((sent) => safe(() => snapshot(() => start(sent))));
-    } else start(undefined);
-  } else {
-    outer.adoptAnalytics(analytics);
-    outer.integration ??= INTEGRATION;
-    outer.keepPrompt(interactionOptions.promptText);
-  }
+  safe(() => {
+    if (owned) {
+      if (prompt instanceof PromptWatch) {
+        // Turns start as the app's prompt stream sends each user message, in this context.
+        const snapshot = AsyncLocalStorage.snapshot();
+        prompt.listen((sent) => safe(() => snapshot(() => start(sent)), 'claude-agent-sdk'));
+      } else start(undefined);
+    } else {
+      outer.adoptAnalytics(analytics);
+      outer.integration ??= INTEGRATION;
+      outer.keepPrompt(interactionOptions.promptText);
+    }
+  }, 'claude-agent-sdk');
   let completed = false;
   let sawResult = false;
   try {
@@ -1213,23 +1215,28 @@ async function* track(
             turns.shift();
           } else noteFailure(interaction, result);
         }
-      });
+      }, 'claude-agent-sdk');
       yield message;
     }
     completed = true;
   } catch (err) {
-    const [status, errorType]: [ResponseStatus, string] = aborted()
-      ? ['cancelled', 'cancelled']
-      : [statusForError(err), errorTypeForError(err)];
-    if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
-    else if (!sawResult) finish(outer, false, status, errorType);
+    // The stream's error is rethrown as is, whatever recording it does.
+    safe(() => {
+      const [status, errorType]: [ResponseStatus, string] = aborted()
+        ? ['cancelled', 'cancelled']
+        : [statusForError(err), errorTypeForError(err)];
+      if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
+      else if (!sawResult) finish(outer, false, status, errorType);
+    }, 'claude-agent-sdk');
     sawResult = true;
     throw err;
   } finally {
     // Stopped early (cancelled), or the CLI exited without a result for a turn.
-    const [status, errorType]: [ResponseStatus, string] =
-      completed && !aborted() ? ['error', 'no_result'] : ['cancelled', 'cancelled'];
-    if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
-    else if (!sawResult) finish(outer, false, status, errorType);
+    safe(() => {
+      const [status, errorType]: [ResponseStatus, string] =
+        completed && !aborted() ? ['error', 'no_result'] : ['cancelled', 'cancelled'];
+      if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
+      else if (!sawResult) finish(outer, false, status, errorType);
+    }, 'claude-agent-sdk');
   }
 }

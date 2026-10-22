@@ -3,7 +3,7 @@ import { scheduleClassification } from './classify.js';
 import { ATTACHMENT_TYPES, PAUSE_REASONS, RESPONSE_STATUSES, SURFACES } from './constants.js';
 import { aiContext } from './context.js';
 import { resolveIdentity, withSessionId, type CookieInput, type RequestLike } from './cookies.js';
-import { debug, safe, warnOnce } from './debug.js';
+import { debug, reportError, safe, warnOnce } from './debug.js';
 import { emit, fitToolEventProperties } from './emit.js';
 import {
   errorTypeForError,
@@ -364,11 +364,20 @@ const TOOL_EVENT_RESERVED = new Set([
 export const nonEmpty = (v: unknown): string | undefined =>
   typeof v === 'string' && v !== '' ? v : undefined;
 
+/** A value for a warning: JSON when it can be, else its type (a BigInt, a cycle). Never throws. */
+export function shown(v: unknown): string {
+  try {
+    return JSON.stringify(v) ?? typeof v;
+  } catch {
+    return typeof v;
+  }
+}
+
 /** A spec `surface`, or `undefined` (with a warning for a value outside the list). */
 export function surfaceOf(v: unknown): Surface | undefined {
   if (v === undefined || v === null || v === '') return undefined;
   if (SURFACES.has(v as Surface)) return v as Surface;
-  warnOnce('invalid-surface', `invalid surface ${JSON.stringify(v)}; not sent`);
+  warnOnce('invalid-surface', `invalid surface ${shown(v)}; not sent`);
   return undefined;
 }
 
@@ -402,6 +411,47 @@ const forgotten = new FinalizationRegistry<string>((id) => {
 export function openInteraction(id: string): Interaction | undefined {
   const interaction = state.openInteractions.get(id)?.deref();
   return interaction && !interaction.ended ? interaction : undefined;
+}
+
+/** An interaction's fields resolved from its options and the active `aiContext`. */
+function resolveOptions(options: InteractionOptions) {
+  const now = Date.now();
+  const startedAt = typeof options.startedAt === 'number' ? options.startedAt : now;
+  const ctx = state.contextStore.getStore() ?? {};
+  const identity = resolveIdentity(options, ctx);
+  const trigger: Trigger = options.trigger ?? 'user';
+  const context = options.context ?? ctx.context;
+  return {
+    startedAt: Math.min(startedAt, now),
+    userId: identity.userId,
+    anonymousId: identity.anonymousId,
+    // Empty IDs would fail the spec (minLength 1): treat them as absent.
+    conversationId:
+      nonEmpty(options.conversationId) ?? nonEmpty(ctx.conversationId) ?? randomUUID(),
+    id: nonEmpty(options.interactionId) ?? randomUUID(),
+    feature: nonEmpty(options.feature) ?? nonEmpty(ctx.feature),
+    surface: surfaceOf(options.surface) ?? surfaceOf(ctx.surface),
+    intent: options.intent,
+    traceId: options.traceId,
+    trigger,
+    accountId: nonEmpty(options.accountId) ?? nonEmpty(ctx.accountId),
+    onBehalfOf: nonEmpty(options.onBehalfOf) ?? nonEmpty(ctx.onBehalfOf),
+    triggerSource: nonEmpty(options.triggerSource),
+    taskName: nonEmpty(options.taskName),
+    triggerEventId: nonEmpty(options.triggerEventId),
+    disconnected: ctx.disconnected,
+    parentInteractionId: nonEmpty(options.parentInteractionId),
+    captureContent: options.captureContent ?? state.config.captureContent,
+    toolBreakdown: options.toolBreakdown ?? state.config.toolBreakdown,
+    // No person typed a prompt in a system run.
+    classify: options.classify ?? trigger === 'user',
+    explicitAnalytics: options.analytics ?? ctx.analytics,
+    adapterAnalytics: options.adapterAnalytics,
+    context: withSessionId(
+      context && typeof context === 'object' ? context : undefined,
+      identity.sessionId,
+    ),
+  };
 }
 
 /**
@@ -478,36 +528,33 @@ export class Interaction {
   #classified: Promise<void> | undefined;
 
   constructor(options: InteractionOptions = {}) {
-    const now = Date.now();
-    this.#startedAt = Math.min(options.startedAt ?? now, now);
-    this.#started = performance.now() - (now - this.#startedAt);
-    const ctx = state.contextStore.getStore() ?? {};
-    const identity = resolveIdentity(options, ctx);
-    this.userId = identity.userId;
-    this.anonymousId = identity.anonymousId;
-    // Empty IDs would fail the spec (minLength 1): treat them as absent.
-    this.conversationId =
-      nonEmpty(options.conversationId) ?? nonEmpty(ctx.conversationId) ?? randomUUID();
-    this.id = nonEmpty(options.interactionId) ?? randomUUID();
-    this.feature = nonEmpty(options.feature) ?? nonEmpty(ctx.feature);
-    this.surface = surfaceOf(options.surface) ?? surfaceOf(ctx.surface);
-    this.intent = options.intent;
-    this.traceId = options.traceId;
-    this.trigger = options.trigger ?? 'user';
-    this.accountId = nonEmpty(options.accountId) ?? nonEmpty(ctx.accountId);
-    this.onBehalfOf = nonEmpty(options.onBehalfOf) ?? nonEmpty(ctx.onBehalfOf);
-    this.triggerSource = nonEmpty(options.triggerSource);
-    this.taskName = nonEmpty(options.taskName);
-    this.triggerEventId = nonEmpty(options.triggerEventId);
-    this.#disconnected = ctx.disconnected;
-    this.parentInteractionId = nonEmpty(options.parentInteractionId);
-    this.captureContent = options.captureContent ?? state.config.captureContent;
-    this.toolBreakdown = options.toolBreakdown ?? state.config.toolBreakdown;
-    // No person typed a prompt in a system run.
-    this.classify = options.classify ?? this.trigger === 'user';
-    this.#explicitAnalytics = options.analytics ?? ctx.analytics;
-    this.#adapterAnalytics = options.adapterAnalytics;
-    this.#context = withSessionId(options.context ?? ctx.context, identity.sessionId);
+    // Options the SDK cannot read (a throwing getter, a context that is not an object) are dropped
+    // whole rather than thrown at the caller: the interaction is still tracked.
+    const o = safe(() => resolveOptions(options ?? {}), 'Interaction') ?? resolveOptions({});
+    this.#startedAt = o.startedAt;
+    this.#started = performance.now() - (Date.now() - this.#startedAt);
+    this.userId = o.userId;
+    this.anonymousId = o.anonymousId;
+    this.conversationId = o.conversationId;
+    this.id = o.id;
+    this.feature = o.feature;
+    this.surface = o.surface;
+    this.intent = o.intent;
+    this.traceId = o.traceId;
+    this.trigger = o.trigger;
+    this.accountId = o.accountId;
+    this.onBehalfOf = o.onBehalfOf;
+    this.triggerSource = o.triggerSource;
+    this.taskName = o.taskName;
+    this.triggerEventId = o.triggerEventId;
+    this.#disconnected = o.disconnected;
+    this.parentInteractionId = o.parentInteractionId;
+    this.captureContent = o.captureContent;
+    this.toolBreakdown = o.toolBreakdown;
+    this.classify = o.classify;
+    this.#explicitAnalytics = o.explicitAnalytics;
+    this.#adapterAnalytics = o.adapterAnalytics;
+    this.#context = o.context;
     state.openInteractions.set(this.id, new WeakRef(this));
     forgotten.register(this, this.id);
   }
@@ -614,7 +661,7 @@ export class Interaction {
     'inputMethod' | 'promptText' | 'attachmentCount' | 'attachmentTypes'
   > = {}): void {
     const attachments = count(attachmentCount);
-    const kinds = attachmentKinds(attachmentTypes);
+    const kinds = safe(() => attachmentKinds(attachmentTypes), 'emitPrompt');
     this.#send('ai_user_prompt_created', () => {
       const p = this.#base();
       if (inputMethod) p.input_method = inputMethod;
@@ -634,15 +681,28 @@ export class Interaction {
    * call was ignored: a repeated provider response ID, or the interaction already ended.
    */
   recordCall(call: LlmCall): boolean {
+    try {
+      return this.#recordCall(call);
+    } catch (err) {
+      reportError('internal', 'recordCall', err);
+      return false;
+    }
+  }
+
+  #recordCall(input: LlmCall): boolean {
     if (this.ended) {
       debug('call reported after interaction ended', this.id);
       return false;
     }
     this.#settled = true;
+    // A model or provider that is not a string is dropped, not thrown on; the call still counts.
+    const text = (v: unknown): string | null | undefined =>
+      typeof v === 'string' || v === null ? v : undefined;
+    let call: LlmCall = { ...input, model: text(input.model), provider: text(input.provider) };
     call = {
       ...call,
       provider: routedProvider(call.provider, call.model),
-      requestedModel: routedModel(call.requestedModel, call.model),
+      requestedModel: routedModel(text(call.requestedModel), call.model),
     };
     this.integration ??= call.integration;
     const fromSpan = isSpanIntegration(call.integration);
@@ -750,6 +810,13 @@ export class Interaction {
    * again, but its name and outcome fill in; `n` is used when no IDs are given.
    */
   recordToolCall(n = 1, toolCalls?: ReadonlyArray<string | null | undefined | ToolCall>): void {
+    safe(() => this.#recordToolCall(n, toolCalls), 'recordToolCall');
+  }
+
+  #recordToolCall(
+    n: number,
+    toolCalls?: ReadonlyArray<string | null | undefined | ToolCall>,
+  ): void {
     if (!toolCalls) {
       const calls = count(n);
       if (calls) this.#tools.push(emptyTool(calls));
@@ -799,10 +866,12 @@ export class Interaction {
    * duration. Results for IDs this interaction never recorded (earlier turns) are ignored.
    */
   recordToolResult(id: string | null | undefined, result: ToolResult): void {
-    const tool = id ? this.#toolsById.get(id) : undefined;
-    if (!tool) return;
-    mergeToolResult(tool, result);
-    this.#toolEvent(tool);
+    safe(() => {
+      const tool = typeof id === 'string' && id ? this.#toolsById.get(id) : undefined;
+      if (!tool || !result || typeof result !== 'object') return;
+      mergeToolResult(tool, result);
+      this.#toolEvent(tool);
+    }, 'recordToolResult');
   }
 
   /**
@@ -917,7 +986,7 @@ export class Interaction {
     this.#bound = true;
     if (source instanceof Response) {
       if (!source.body) {
-        this.end();
+        safe(() => this.end(), 'bind');
         return source;
       }
       return new Response(this.bind(source.body), {
@@ -930,15 +999,32 @@ export class Interaction {
     return this.#bindIterable(source);
   }
 
-  /** Emits `ai_response_received` once and returns its properties. Later calls are no-ops. */
-  end({
+  /** Emits `ai_response_received` once and returns its properties. Later calls are no-ops. Never throws. */
+  end(options: EndOptions = {}): Record<string, unknown> | undefined {
+    try {
+      return this.#end(options ?? {});
+    } catch (err) {
+      reportError('internal', 'end', err);
+      this.#close();
+      return undefined;
+    }
+  }
+
+  /** Marks the interaction ended and forgets it; idempotent. */
+  #close(): void {
+    this.ended = true;
+    if (state.openInteractions.get(this.id)?.deref() === this)
+      state.openInteractions.delete(this.id);
+  }
+
+  #end({
     status,
     errorType,
     responseText,
     extraProperties,
     pauseReason,
     clientDisconnected,
-  }: EndOptions = {}): Record<string, unknown> | undefined {
+  }: EndOptions): Record<string, unknown> | undefined {
     if (this.ended) return undefined;
     // Streams closed by the hooks below must not end the interaction a second time.
     this.#endAfterStreams = false;
@@ -946,29 +1032,35 @@ export class Interaction {
       // A typo must not lose the answer: derive the status from the calls instead.
       warnOnce(
         'invalid-status',
-        `end(): invalid status ${JSON.stringify(status)}; using the status derived from the calls`,
+        `end(): invalid status ${shown(status)}; using the status derived from the calls`,
       );
       status = undefined;
     }
     if (clientDisconnected === true) this.#clientDisconnected = true;
     if (!this.#clientDisconnected && this.#disconnected && safe(this.#disconnected) === true)
       this.#clientDisconnected = true;
-    for (const fn of this.#beforeEnd.splice(0)) safe(fn);
+    for (const fn of this.#beforeEnd.splice(0)) safe(fn, 'end');
     // Calls whose outcome never arrived are sent now, as unknown.
-    for (const tool of this.#tools) this.#toolEvent(tool, true);
-    this.ended = true;
-    if (state.openInteractions.get(this.id)?.deref() === this)
-      state.openInteractions.delete(this.id);
+    for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'end');
+    this.#close();
     this.#settled = true;
     // SDK-owned names are dropped from extra properties, so they cannot override computed
-    // fields or bypass the content-capture and cost rules.
-    const extras = Object.fromEntries(
-      Object.entries(extraProperties ?? {}).filter(([key]) => !RESERVED_PROPERTIES.has(key)),
+    // fields or bypass the content-capture and cost rules. Unreadable extras are dropped.
+    const extras =
+      safe(
+        () =>
+          Object.fromEntries(
+            Object.entries(extraProperties ?? {}).filter(([key]) => !RESERVED_PROPERTIES.has(key)),
+          ),
+        'end',
+      ) ?? {};
+    const props = safe(
+      () => ({
+        ...extras,
+        ...this.#build(status, errorType, responseText ?? this.#spanResponseText, pauseReason),
+      }),
+      'end',
     );
-    const props = safe(() => ({
-      ...extras,
-      ...this.#build(status, errorType, responseText ?? this.#spanResponseText, pauseReason),
-    }));
     if (props) this.#send('ai_response_received', () => props);
     const snapshot = {
       prompt: this.#prompt,
@@ -1055,7 +1147,7 @@ export class Interaction {
       try {
         if (rule.when && !rule.when(tool.args, tool.result)) return;
       } catch (err) {
-        debug('tool rule when() threw; event not sent', tool.name, err);
+        reportError('user_callback', 'eventRules.when', err);
         return;
       }
       if (rule.properties) {
@@ -1063,7 +1155,7 @@ export class Interaction {
           const extra = rule.properties(tool.args, tool.result);
           if (extra && typeof extra === 'object' && !Array.isArray(extra)) custom = extra;
         } catch (err) {
-          debug('tool rule properties() threw; sending without them', tool.name, err);
+          reportError('user_callback', 'eventRules.properties', err);
         }
       }
       const p: Record<string, unknown> = Object.fromEntries(
@@ -1169,7 +1261,7 @@ export class Interaction {
     p.response_status = status;
     if (status === 'paused') {
       if (pauseReason !== undefined && !PAUSE_REASONS.has(pauseReason)) {
-        warnOnce('invalid-pause-reason', `invalid pause reason ${JSON.stringify(pauseReason)}`);
+        warnOnce('invalid-pause-reason', `invalid pause reason ${shown(pauseReason)}`);
         pauseReason = undefined;
       }
       p.pause_reason = pauseReason ?? 'other';
@@ -1314,17 +1406,18 @@ export class Interaction {
         }
         completed = true;
       } catch (err) {
-        self.end({
-          status: statusForError(err),
-          errorType: errorTypeForError(err),
-        });
+        // The source's error is rethrown as is, whatever ending the interaction does.
+        safe(
+          () => self.end({ status: statusForError(err), errorType: errorTypeForError(err) }),
+          'bind',
+        );
         throw err;
       } finally {
-        if (completed) self.end();
+        if (completed) safe(() => self.end(), 'bind');
         else {
           // The consumer stopped reading early: the client went away.
           self.clientDisconnected();
-          self.end({ status: 'cancelled' });
+          safe(() => self.end({ status: 'cancelled' }), 'bind');
           try {
             await iterator.return?.();
           } catch (err) {
@@ -1343,21 +1436,21 @@ export class Interaction {
         try {
           result = await state.interactionStore.run(this, () => reader.read());
         } catch (err) {
-          this.end({
-            status: statusForError(err),
-            errorType: errorTypeForError(err),
-          });
+          safe(
+            () => this.end({ status: statusForError(err), errorType: errorTypeForError(err) }),
+            'bind',
+          );
           controller.error(err);
           return;
         }
         if (result.done) {
-          this.end();
+          safe(() => this.end(), 'bind');
           controller.close();
         } else controller.enqueue(result.value);
       },
       cancel: async (reason) => {
         this.clientDisconnected();
-        this.end({ status: 'cancelled' });
+        safe(() => this.end({ status: 'cancelled' }), 'bind');
         await reader.cancel(reason);
       },
     });
@@ -1627,23 +1720,30 @@ export async function aiInteraction<T>(
     },
     async () => {
       const interaction = startInteraction(options);
+      let result: Awaited<T>;
       try {
-        let result = await interaction.run(() => fn(interaction));
-        if (!interaction.isBound) {
-          // A returned stream is read after the handler returns: the answer ends with it.
-          if ((result instanceof Response && result.body) || isPlainStream(result))
-            result = interaction.bind(result as Response) as Awaited<T>;
-          else if (isStreamLike(result)) interaction.endAfterStreams();
-        }
-        if (!interaction.isBound) interaction.end();
-        return result;
+        result = await interaction.run(() => fn(interaction));
       } catch (err) {
-        interaction.end({
-          status: statusForError(err),
-          errorType: errorTypeForError(err),
-        });
+        // The caller's error is rethrown as is, whatever ending the interaction does.
+        safe(
+          () => interaction.end({ status: statusForError(err), errorType: errorTypeForError(err) }),
+          'aiInteraction',
+        );
         throw err;
       }
+      return (
+        safe(() => {
+          let tracked = result;
+          if (!interaction.isBound) {
+            // A returned stream is read after the handler returns: the answer ends with it.
+            if ((result instanceof Response && result.body) || isPlainStream(result))
+              tracked = interaction.bind(result as Response) as Awaited<T>;
+            else if (isStreamLike(result)) interaction.endAfterStreams();
+          }
+          if (!interaction.isBound) interaction.end();
+          return { tracked };
+        }, 'aiInteraction') ?? { tracked: result }
+      ).tracked;
     },
   );
 }

@@ -286,6 +286,8 @@ function spanMcpServer(span: Span<SpanData> | null): string | undefined {
   return text(data) ?? text(object(data)?.server);
 }
 
+const WHERE = 'openai-agents';
+
 const trackedRunners = new WeakSet<Runner>();
 
 /** Runner lifecycle listeners: the active agent, and each local tool's duration and outcome. */
@@ -297,10 +299,12 @@ function listen(runner: Runner): void {
     const run = interaction ? runs.get(interaction) : undefined;
     return interaction && run && !interaction.ended ? { interaction, run } : undefined;
   };
-  runner.on('agent_start', (_context, agent) => {
-    const tracked = active();
-    if (tracked) tracked.run.currentAgent = agent as AnyAgent;
-  });
+  runner.on('agent_start', (_context, agent) =>
+    safe(() => {
+      const tracked = active();
+      if (tracked) tracked.run.currentAgent = agent as AnyAgent;
+    }, WHERE),
+  );
   runner.on('agent_tool_start', (_context, agent, _tool, details) =>
     safe(() => {
       const tracked = active();
@@ -360,8 +364,10 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     return Promise.resolve();
   }
   onTraceEnd(trace: { traceId: string }): Promise<void> {
-    for (const id of this.#traces.get(trace.traceId) ?? []) this.#spans.delete(id);
-    this.#traces.delete(trace.traceId);
+    safe(() => {
+      for (const id of this.#traces.get(trace.traceId) ?? []) this.#spans.delete(id);
+      this.#traces.delete(trace.traceId);
+    }, WHERE);
     return Promise.resolve();
   }
   onSpanStart(span: Span<SpanData>): Promise<void> {
@@ -597,20 +603,23 @@ function wrapStreamedRunResult<TAgent extends AnyAgent, TContext>(
   onEvent: (event: unknown) => void,
   finalize: (status?: ResponseStatus, error?: unknown) => void,
 ): StreamedRunResult<TContext, TAgent> {
+  // Observation never changes what the caller reads: events pass through, errors as is.
+  const observe = (event: unknown) => safe(() => onEvent(event), WHERE);
+  const fail = (error: unknown) => safe(() => finalize(statusForError(error), error), WHERE);
   const wrapIterable = (iterable: AsyncIterable<unknown>) =>
     (async function* observed() {
       let completed = false;
       try {
         for await (const event of iterable) {
-          onEvent(event);
+          observe(event);
           yield event;
         }
         completed = true;
       } catch (error) {
-        finalize(statusForError(error), error);
+        fail(error);
         throw error;
       } finally {
-        if (!completed) finalize('cancelled');
+        if (!completed) safe(() => finalize('cancelled'), WHERE);
       }
     })();
 
@@ -629,15 +638,15 @@ function wrapStreamedRunResult<TAgent extends AnyAgent, TContext>(
                   controller.close();
                   return;
                 }
-                onEvent(value);
+                observe(value);
                 controller.enqueue(value);
               } catch (error) {
-                finalize(statusForError(error), error);
+                fail(error);
                 controller.error(error);
               }
             },
             async cancel(reason) {
-              finalize('cancelled', reason);
+              safe(() => finalize('cancelled', reason), WHERE);
               await reader.cancel(reason);
             },
           });
@@ -723,6 +732,16 @@ export async function trackedRunStreamed<TAgent extends AnyAgent, TContext = und
     throw error;
   }
 
+  // Tracking that cannot be set up hands back the SDK's result untouched.
+  return safe(() => observeStreamedRun(interaction, owned, run, result), WHERE) ?? result;
+}
+
+function observeStreamedRun<TAgent extends AnyAgent, TContext>(
+  interaction: Interaction,
+  owned: boolean,
+  run: RunTracking,
+  result: StreamedRunResult<TContext, TAgent>,
+): StreamedRunResult<TContext, TAgent> {
   const closeStream = interaction.streamOpened();
   let finalized = false;
   const finalize = (status?: ResponseStatus, error?: unknown) =>
@@ -747,7 +766,7 @@ export async function trackedRunStreamed<TAgent extends AnyAgent, TContext = und
   interaction.beforeEnd(() => finalize('cancelled'));
   void result.completed.then(
     () => finalize(result.cancelled ? 'cancelled' : undefined),
-    (error: unknown) => finalize(statusForError(error), error),
+    (error: unknown) => safe(() => finalize(statusForError(error), error), WHERE),
   );
   return wrapStreamedRunResult(
     result,

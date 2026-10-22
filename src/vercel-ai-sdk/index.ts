@@ -249,6 +249,8 @@ const pending = new WeakMap<Interaction, Set<Attempt>>();
 const attemptKey = (params: { prompt?: unknown }): object =>
   params.prompt && typeof params.prompt === 'object' ? params.prompt : params;
 
+const WHERE = 'vercel-ai-sdk';
+
 const begin = (interaction: Interaction, prompt: object, model: object): void => {
   const waiting = pending.get(interaction);
   if (!waiting) return;
@@ -388,15 +390,25 @@ export function rudderstackMiddleware(
       // The SDK's own calls (the classifier) are never tracked.
       if (state.untracked.getStore()) return doGenerate();
       const startedAt = Date.now();
-      const [interaction, ephemeral] = interactionForCall({ analytics, integration: INTEGRATION });
-      safe(() => begin(interaction, attemptKey(params), model));
-      safe(() => recordPromptToolResults(interaction, params.prompt));
-      interaction.keepMessages(params.prompt);
+      // Setup that fails leaves the call untracked; the caller still gets the provider's result.
+      const resolved = safe(
+        () => interactionForCall({ analytics, integration: INTEGRATION }),
+        WHERE,
+      );
+      if (!resolved) return doGenerate();
+      const [interaction, ephemeral] = resolved;
+      safe(() => begin(interaction, attemptKey(params), model), WHERE);
+      safe(() => recordPromptToolResults(interaction, params.prompt), WHERE);
+      safe(() => interaction.keepMessages(params.prompt), WHERE);
       let result: Awaited<ReturnType<typeof doGenerate>>;
       try {
         result = await doGenerate();
       } catch (err) {
-        failed(interaction, ephemeral, attemptKey(params), model, err, startedAt);
+        // The provider's error is rethrown as is, whatever recording it does.
+        safe(
+          () => failed(interaction, ephemeral, attemptKey(params), model, err, startedAt),
+          WHERE,
+        );
         throw err;
       }
       safe(() => {
@@ -425,100 +437,113 @@ export function rudderstackMiddleware(
     async wrapStream({ doStream, model, params }) {
       if (state.untracked.getStore()) return doStream();
       const startedAt = Date.now();
-      const [interaction, ephemeral] = interactionForCall({ analytics, integration: INTEGRATION });
-      safe(() => begin(interaction, attemptKey(params), model));
-      safe(() => recordPromptToolResults(interaction, params.prompt));
-      interaction.keepMessages(params.prompt);
+      const resolved = safe(
+        () => interactionForCall({ analytics, integration: INTEGRATION }),
+        WHERE,
+      );
+      if (!resolved) return doStream();
+      const [interaction, ephemeral] = resolved;
+      safe(() => begin(interaction, attemptKey(params), model), WHERE);
+      safe(() => recordPromptToolResults(interaction, params.prompt), WHERE);
+      safe(() => interaction.keepMessages(params.prompt), WHERE);
       let result: Awaited<ReturnType<typeof doStream>>;
       try {
         result = await doStream();
       } catch (err) {
-        failed(interaction, ephemeral, attemptKey(params), model, err, startedAt);
+        safe(
+          () => failed(interaction, ephemeral, attemptKey(params), model, err, startedAt),
+          WHERE,
+        );
         throw err;
       }
-      const seen: {
-        usage?: unknown;
-        providerMetadata?: unknown;
-        finishReason?: unknown;
-        responseId?: string;
-        modelId?: string;
-        toolCalls: ToolCall[];
-        toolResults: ToolResultPart[];
-        text: string;
-        approval?: boolean;
-      } = {
-        toolCalls: [],
-        toolResults: [],
-        text: '',
-      };
-      let done = false;
-      const finish = (cancelled: boolean): void => {
-        if (done) return;
-        done = true;
-        safe(() => {
-          record(interaction, model, { ...seen, cancelled, startedAt });
-          if (ephemeral) interaction.end();
-        });
-      };
-      // The AI SDK does not always cancel the model stream when its consumer goes away:
-      // if the interaction ends first, this call counts as cancelled rather than vanishing.
-      interaction.beforeEnd(() => finish(true));
-      type StreamPart = typeof result.stream extends ReadableStream<infer P> ? P : never;
-      // `cancel` is part of the Streams spec and Node's TransformStream; the DOM lib types lag behind.
-      const transformer: Transformer<StreamPart, StreamPart> & {
-        cancel(): void;
-      } = {
-        transform(part, controller) {
+      // Tracking that cannot be set up hands back the provider's stream untouched.
+      return safe(() => observe(result), WHERE) ?? result;
+
+      function observe(result: Awaited<ReturnType<typeof doStream>>) {
+        const seen: {
+          usage?: unknown;
+          providerMetadata?: unknown;
+          finishReason?: unknown;
+          responseId?: string;
+          modelId?: string;
+          toolCalls: ToolCall[];
+          toolResults: ToolResultPart[];
+          text: string;
+          approval?: boolean;
+        } = {
+          toolCalls: [],
+          toolResults: [],
+          text: '',
+        };
+        let done = false;
+        const finish = (cancelled: boolean): void => {
+          if (done) return;
+          done = true;
           safe(() => {
-            switch (part.type) {
-              case 'response-metadata':
-                if (part.id) seen.responseId = part.id;
-                if (part.modelId) seen.modelId = part.modelId;
-                break;
-              case 'text-delta':
-                interaction.firstTokenAt();
-                if (interaction.keepsText) seen.text += part.delta;
-                break;
-              case 'reasoning-delta':
-              case 'tool-input-start':
-                interaction.firstTokenAt();
-                break;
-              case 'tool-call':
-                seen.toolCalls.push(toolCallOf(part, agentName));
-                break;
-              case 'tool-result':
-                seen.toolResults.push(part);
-                break;
-              case 'tool-approval-request':
-                seen.approval = true;
-                break;
-              case 'finish':
-                seen.usage = part.usage;
-                seen.providerMetadata = part.providerMetadata;
-                seen.finishReason = part.finishReason;
-                break;
-              case 'error':
-                if (!done) {
-                  done = true;
-                  recordError(interaction, ephemeral, model, part.error, startedAt, seen);
-                }
-                break;
-              default:
-            }
+            record(interaction, model, { ...seen, cancelled, startedAt });
+            if (ephemeral) interaction.end();
           });
-          controller.enqueue(part);
-        },
-        flush() {
-          finish(false);
-        },
-        cancel() {
-          finish(true);
-        },
-      };
-      return {
-        ...result,
-        stream: result.stream.pipeThrough(new TransformStream(transformer)),
-      };
+        };
+        // The AI SDK does not always cancel the model stream when its consumer goes away:
+        // if the interaction ends first, this call counts as cancelled rather than vanishing.
+        interaction.beforeEnd(() => finish(true));
+        type StreamPart = typeof result.stream extends ReadableStream<infer P> ? P : never;
+        // `cancel` is part of the Streams spec and Node's TransformStream; the DOM lib types lag behind.
+        const transformer: Transformer<StreamPart, StreamPart> & {
+          cancel(): void;
+        } = {
+          transform(part, controller) {
+            safe(() => {
+              switch (part.type) {
+                case 'response-metadata':
+                  if (part.id) seen.responseId = part.id;
+                  if (part.modelId) seen.modelId = part.modelId;
+                  break;
+                case 'text-delta':
+                  interaction.firstTokenAt();
+                  if (interaction.keepsText) seen.text += part.delta;
+                  break;
+                case 'reasoning-delta':
+                case 'tool-input-start':
+                  interaction.firstTokenAt();
+                  break;
+                case 'tool-call':
+                  seen.toolCalls.push(toolCallOf(part, agentName));
+                  break;
+                case 'tool-result':
+                  seen.toolResults.push(part);
+                  break;
+                case 'tool-approval-request':
+                  seen.approval = true;
+                  break;
+                case 'finish':
+                  seen.usage = part.usage;
+                  seen.providerMetadata = part.providerMetadata;
+                  seen.finishReason = part.finishReason;
+                  break;
+                case 'error':
+                  if (!done) {
+                    done = true;
+                    recordError(interaction, ephemeral, model, part.error, startedAt, seen);
+                  }
+                  break;
+                default:
+              }
+            });
+            controller.enqueue(part);
+          },
+          flush() {
+            finish(false);
+          },
+          cancel() {
+            finish(true);
+          },
+        };
+        return {
+          ...result,
+          stream: result.stream.pipeThrough(new TransformStream(transformer)),
+        };
+      }
     },
   };
 }

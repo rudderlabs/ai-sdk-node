@@ -109,6 +109,46 @@ describe('wrapBedrock: Converse', () => {
     }
   });
 
+  it('passes the stream through untracked when opening it fails', async () => {
+    setup();
+    vi.spyOn(Interaction.prototype, 'streamOpened').mockImplementation(() => {
+      throw new Error('tracking bug');
+    });
+    try {
+      const seen: unknown[] = [];
+      await aiInteraction({ userId: 'u' }, async () => {
+        for await (const event of await streamed(wrapBedrock(new FakeBedrock(streamOf(ending)))))
+          seen.push(event);
+      });
+      expect(seen).toEqual(ending);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it('returns a frozen output and rethrows provider errors unchanged when tracking fails', async () => {
+    setup();
+    const frozen = Object.freeze({ stream: chunks(ending) });
+    const result = (await wrapBedrock(new FakeBedrock(frozen)).send(
+      new ConverseStreamCommand({ modelId, messages }),
+    )) as { stream: AsyncIterable<unknown> };
+    expect(result).toBe(frozen);
+    const seen: unknown[] = [];
+    for await (const event of result.stream) seen.push(event);
+    expect(seen).toEqual(ending);
+    vi.spyOn(Interaction.prototype, 'recordCall').mockImplementation(() => {
+      throw new Error('tracking bug');
+    });
+    try {
+      const mine = new Error('throttled');
+      await expect(
+        wrapBedrock(new FakeBedrock(mine)).send(new ConverseCommand({ modelId, messages })),
+      ).rejects.toBe(mine);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
   it('normalises usage (inputTokens excludes cache), prices it and records tools', async () => {
     const analytics = setup({ prices: PRICES, toolBreakdown: true, emitLlmCalls: true });
     const raw = new FakeBedrock({

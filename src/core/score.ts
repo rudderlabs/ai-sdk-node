@@ -1,7 +1,7 @@
 import { buildTurn, DEFAULT_OUTCOMES, enqueue, isolated, withTimeout } from './classify.js';
 import type { TurnMessage, TurnSnapshot } from './classify.js';
 import { resolveIdentity, withSessionId } from './cookies.js';
-import { debug, safe, warn, warnOnce } from './debug.js';
+import { reportError, safe, warn } from './debug.js';
 import { emit } from './emit.js';
 import { nonEmpty, surfaceOf } from './interaction.js';
 import { redactText } from './redact.js';
@@ -131,9 +131,7 @@ export function scheduleEvaluation(
     try {
       result = await isolated(() => withTimeout(async () => evaluate(turn), EVALUATE_TIMEOUT_MS));
     } catch (err) {
-      const reason = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
-      warnOnce('evaluate-failed', `evaluation failed (${reason}); no score is sent`);
-      debug('evaluation failed (no event)', err);
+      reportError('user_callback', 'evaluation', err);
       return;
     }
     const scores: readonly Score[] = Array.isArray(result)

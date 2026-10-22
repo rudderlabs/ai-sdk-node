@@ -1060,6 +1060,37 @@ describe('wrapMcpServer: identify', () => {
   });
 });
 
+describe('wrapMcpServer: containment', () => {
+  it('never leaves an unhandled rejection when processing an async identity fails', async () => {
+    const unhandled: unknown[] = [];
+    const listener = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', listener);
+    try {
+      const { server } = workspaceServer();
+      const hostile = {
+        toString() {
+          throw new Error('sdk cannot read this');
+        },
+      };
+      wrap(server, { identify: async () => ({ userId: hostile as never }) });
+      const client = await connect(server, {
+        authInfo: { token: 't', clientId: 'mcpc_1', scopes: ['read'] },
+      });
+      const result = await client.callTool({
+        name: 'list_destinations',
+        arguments: { workspace_id: 'w' },
+      });
+      expect(result.isError).toBeFalsy();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', listener);
+    }
+  });
+});
+
 describe('MCP Events (experimental)', () => {
   it('expires a subscription whose lifetime exceeds the timer limit only when it passes', () => {
     vi.useFakeTimers();

@@ -84,6 +84,7 @@ export function setup({
     evaluator: null,
     serverFeedback: true,
     azureDeploymentModels: {},
+    onError: null,
     ...options,
   });
   checked.push(analytics);

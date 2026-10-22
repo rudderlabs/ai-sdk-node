@@ -27,9 +27,9 @@ import {
 } from '@openai/agents/testing';
 import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
 import OpenAI from 'openai';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { aiInteraction } from '../src/index.ts';
+import { aiInteraction, Interaction } from '../src/index.ts';
 import { INTERACTION_ID_META } from '../src/internal/mcp-meta.ts';
 import {
   rudderStackMcpToolMeta,
@@ -772,5 +772,79 @@ describe('OpenAI Agents SDK', () => {
         {} as Parameters<ReturnType<typeof rudderStackMcpToolMeta>>[0],
       ),
     ).toEqual({ tenant: 't1' });
+  });
+});
+
+describe('containment: SDK failures never reach the caller', () => {
+  afterEach(() => vi.restoreAllMocks());
+  const fault = () => {
+    throw new Error('sdk bug');
+  };
+  async function* textStream(id: string): AsyncGenerator<StreamEvent> {
+    yield { type: 'output_text_delta', delta: 'hi' };
+    yield {
+      type: 'response_done',
+      response: {
+        id,
+        usage: { inputTokens: 1, outputTokens: 1, totalTokens: 2 },
+        output: [assistantMessage('hi')],
+        providerData: { model: 'gpt-test-2026-01-01' },
+      },
+    };
+  }
+  const agent = new Agent({ name: 'streamer', instructions: 'Help' });
+
+  it('streams every event when observing them throws', async () => {
+    setup();
+    vi.spyOn(Interaction.prototype, 'firstTokenAt').mockImplementation(fault);
+    const stream = await trackedRunStreamed(
+      runner(new ScriptedModel([modelStream(textStream('resp-c1'))])),
+      agent,
+      'hello',
+      {},
+      tracking,
+    );
+    const types: string[] = [];
+    for await (const event of stream) types.push(event.type);
+    await stream.completed;
+    expect(types.length).toBeGreaterThan(0);
+    expect(stream.finalOutput).toBe('hi');
+    const viaStream = await trackedRunStreamed(
+      runner(new ScriptedModel([modelStream(textStream('resp-c2'))])),
+      agent,
+      'hello',
+      {},
+      tracking,
+    );
+    const reader = (viaStream.toStream() as unknown as ReadableStream<unknown>).getReader();
+    let read = 0;
+    while (!(await reader.read()).done) read++;
+    expect(read).toBeGreaterThan(0);
+  });
+
+  it('returns the streamed result when stream tracking cannot be set up', async () => {
+    setup();
+    vi.spyOn(Interaction.prototype, 'streamOpened').mockImplementation(fault);
+    const stream = await trackedRunStreamed(
+      runner(new ScriptedModel([modelStream(textStream('resp-c3'))])),
+      agent,
+      'hello',
+      {},
+      tracking,
+    );
+    for await (const _ of stream) {
+      // drain
+    }
+    await stream.completed;
+    expect(stream.finalOutput).toBe('hi');
+  });
+
+  it('rethrows the run error as is when recording it throws', async () => {
+    setup();
+    vi.spyOn(Interaction.prototype, 'hintOutcome').mockImplementation(fault);
+    const err = new Error('provider down');
+    await expect(
+      trackedRun(runner(new ScriptedModel([modelError(err)])), agent, 'hello', {}, tracking),
+    ).rejects.toBe(err);
   });
 });

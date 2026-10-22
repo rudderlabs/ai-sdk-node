@@ -11,7 +11,7 @@ import { NodeTracerProvider, type NodeTracerConfig } from '@opentelemetry/sdk-tr
 import { pendingClassifications } from '../core/classify.js';
 import { currentContext, currentInteraction } from '../core/context.js';
 import { resolveIdentity, type CookieIdentity } from '../core/cookies.js';
-import { safe } from '../core/debug.js';
+import { reportError, safe } from '../core/debug.js';
 import { state, type AiContextValues } from '../core/state.js';
 import type { AnalyticsClient } from '../core/types.js';
 import { ANONYMOUS_ID_ATTRIBUTE, INTERACTION_ID_ATTRIBUTE } from './constants.js';
@@ -291,7 +291,9 @@ export function registerTracing(
     // OpenTelemetry JS keeps the first global provider and 2.x providers cannot take processors
     // later, so losing this race would silently export nothing.
     if (globalProvider() !== tracerProvider) {
-      void tracerProvider.shutdown();
+      tracerProvider.shutdown().catch((err: unknown) => {
+        reportError('internal', 'tracing', err);
+      });
       throw new Error(
         ownProviders.has(previous)
           ? '[rudderstack-ai] tracing is already registered; reuse the TracingHandle instead of registering again'

@@ -1,5 +1,5 @@
 import { pendingClassifications } from './classify.js';
-import { debugError, warnOnce } from './debug.js';
+import { debugError, reportError, warnOnce } from './debug.js';
 import { rememberClient } from './emit.js';
 import { flushClient as settleFlush } from '../internal/flush.js';
 import {
@@ -91,10 +91,15 @@ export async function aiTask<T>(
     );
   } finally {
     if (flush) {
-      // An opted-in classification goes out with the flush (bounded by its timeout).
-      await task?.classification();
-      // Resolved at the end, so a client an adapter supplied during the task is flushed too.
-      await flushClient(task?.analytics);
+      try {
+        // An opted-in classification goes out with the flush (bounded by its timeout).
+        await task?.classification();
+        // Resolved at the end, so a client an adapter supplied during the task is flushed too.
+        await flushClient(task?.analytics);
+      } catch (err) {
+        // Never replaces the task's result or error.
+        reportError('internal', 'aiTask', err);
+      }
     }
   }
 }

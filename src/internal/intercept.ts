@@ -1,7 +1,7 @@
 // Shared machinery for the provider client wrappers. Nothing here modifies the
 // customer's client: a Proxy swaps in interceptors at specific method paths.
 
-import { debug, safe } from '../core/debug.js';
+import { debug, reportError, safe } from '../core/debug.js';
 import {
   errorTypeForError,
   markRecorded,
@@ -119,8 +119,8 @@ export function wrapStream<S extends object>(
   const finish = (end: StreamEnd, err?: unknown): void => {
     if (finished) return;
     finished = true;
-    safe(() => observer.finish(end, err));
-    closed();
+    safe(() => observer.finish(end, err), 'stream');
+    safe(closed, 'stream');
   };
   // An answer that ends while this stream is still open (never read, or read later) counts
   // this call as cancelled. The stream itself is the caller's: it is never closed here.
@@ -130,7 +130,7 @@ export function wrapStream<S extends object>(
     let completed = false;
     try {
       for await (const chunk of stream as AsyncIterable<unknown>) {
-        const keep = safe(() => observer.onChunk(chunk));
+        const keep = safe(() => observer.onChunk(chunk), 'stream');
         if (keep !== false) yield chunk;
       }
       completed = true;
@@ -139,7 +139,10 @@ export function wrapStream<S extends object>(
       throw err;
     } finally {
       // The SDKs end an aborted stream quietly instead of throwing.
-      const aborted = (stream as { controller?: AbortController }).controller?.signal.aborted;
+      const aborted = safe(
+        () => (stream as { controller?: AbortController }).controller?.signal.aborted,
+        'stream',
+      );
       finish(completed && !aborted ? 'completed' : 'cancelled');
     }
   }
@@ -240,11 +243,19 @@ export interface PreparedStream {
  * ours. Otherwise undefined: a coded error (a content filter, a prompt too long) is never sent twice.
  */
 function refusal(err: unknown, names: readonly string[]): 'named' | 'unclear' | undefined {
-  const e = err as { status?: unknown; code?: unknown; message?: unknown; error?: unknown } | null;
-  if (e?.status !== 400 && e?.status !== 422) return undefined;
-  const text = `${String(e.message)} ${safe(() => JSON.stringify(e.error)) ?? ''}`;
-  if (names.some((name) => text.includes(name))) return 'named';
-  return e.code == null ? 'unclear' : undefined;
+  // An error the SDK cannot read is not a refusal: the caller gets it unchanged.
+  return safe(() => {
+    const e = err as {
+      status?: unknown;
+      code?: unknown;
+      message?: unknown;
+      error?: unknown;
+    } | null;
+    if (e?.status !== 400 && e?.status !== 422) return undefined;
+    const text = `${String(e.message)} ${safe(() => JSON.stringify(e.error)) ?? ''}`;
+    if (names.some((name) => text.includes(name))) return 'named';
+    return e.code == null ? 'unclear' : undefined;
+  }, 'intercept');
 }
 
 /**
@@ -258,41 +269,59 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
   return (original) =>
     function intercepted(...args: unknown[]): unknown {
       let params = args[0] as Record<string, unknown> | undefined;
-      const untracked = spec.untracked;
-      const request = params;
-      if (untracked && request && safe(() => untracked(request))) return original(...args);
-      const isStream = params?.stream === true;
+      let isStream = false;
       let streamState: unknown;
       let fallback: PreparedStream['fallback'];
-      const prepareStream = spec.prepareStream;
-      if (isStream && params && prepareStream) {
-        const input = params;
-        const prepared = safe(() => prepareStream(input));
-        if (prepared) ({ params, state: streamState, fallback } = prepared);
-      }
+      let interaction: Interaction | undefined;
+      let ephemeral = false;
+      let model: string | undefined;
+      let opened: (() => void) | undefined;
       const startedAt = Date.now();
-      // The SDK's own calls (the classifier) are never tracked.
-      const resolved = safe(() =>
-        state.untracked.getStore() ? undefined : interactionForCall({ analytics, integration }),
-      );
-      const [interaction, ephemeral] = resolved ?? [undefined, false];
-      const model = typeof params?.model === 'string' ? params.model : undefined;
-      const onRequest = spec.onRequest;
-      if (interaction && params) {
+      try {
+        const untracked = spec.untracked;
         const request = params;
-        if (onRequest) safe(() => onRequest(interaction, request));
-        interaction.keepMessages(request.messages ?? request.input);
+        if (untracked && request && safe(() => untracked(request), 'intercept'))
+          return original(...args);
+        isStream = params?.stream === true;
+        const prepareStream = spec.prepareStream;
+        if (isStream && params && prepareStream) {
+          const input = params;
+          const prepared = safe(() => prepareStream(input), 'intercept');
+          if (prepared) ({ params, state: streamState, fallback } = prepared);
+        }
+        // The SDK's own calls (the classifier) are never tracked.
+        const resolved = safe(
+          () =>
+            state.untracked.getStore() ? undefined : interactionForCall({ analytics, integration }),
+          'intercept',
+        );
+        [interaction, ephemeral] = resolved ?? [undefined, false];
+        model = typeof params?.model === 'string' ? params.model : undefined;
+        const onRequest = spec.onRequest;
+        if (interaction && params) {
+          const tracked = interaction;
+          const request = params;
+          if (onRequest) safe(() => onRequest(tracked, request), 'intercept');
+          safe(() => tracked.keepMessages(request.messages ?? request.input), 'intercept');
+        }
+        // A streaming request counts as an open stream from the start, so an answer whose handler
+        // returns a helper built on it (e.g. `messages.stream()`) stays open until it is read.
+        const tracked = interaction;
+        opened = tracked && isStream ? safe(() => tracked.streamOpened(), 'intercept') : undefined;
+      } catch (err) {
+        // Nothing the SDK does before the request may stop it: sent as the caller wrote it.
+        reportError('internal', 'intercept', err);
+        safe(() => opened?.(), 'intercept');
+        return original(...args);
       }
-      // A streaming request counts as an open stream from the start, so an answer whose handler
-      // returns a helper built on it (e.g. `messages.stream()`) stays open until it is read.
-      const closeStream =
-        interaction && isStream ? safe(() => interaction.streamOpened()) : undefined;
+      const closeStream = opened && (() => safe(() => opened?.(), 'intercept'));
       let failed = false;
+      // Runs on a provider error, which the caller then gets unchanged: never throws.
       const onError = (err: unknown): void => {
-        closeStream?.();
-        if (!interaction || failed || wasRecorded(err)) return;
-        failed = true;
         safe(() => {
+          closeStream?.();
+          if (!interaction || failed || wasRecorded(err)) return;
+          failed = true;
           const errorType = errorTypeForError(err);
           interaction.recordCall({ provider, model, errorType, integration, startedAt });
           markRecorded(err);
@@ -301,17 +330,22 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
               status: statusForErrorType(errorType),
               errorType,
             });
-        });
+        }, 'intercept');
       };
       const onSuccess = (result: unknown, httpResponse?: Response): unknown => {
-        if (!interaction) return result;
+        const tracked = interaction;
+        if (!tracked) return result;
         if (isStream && result && typeof result === 'object') {
-          const observer = safe(() =>
-            spec.makeObserver(interaction, ephemeral, model, streamState, httpResponse),
+          const observer = safe(
+            () => spec.makeObserver(tracked, ephemeral, model, streamState, httpResponse),
+            'intercept',
           );
           if (observer instanceof BaseStreamObserver) observer.startedAt = startedAt;
           if (observer) {
-            const wrapped = safe(() => wrapStream(result, observer, interaction, closeStream));
+            const wrapped = safe(
+              () => wrapStream(result, observer, tracked, closeStream),
+              'intercept',
+            );
             if (wrapped) return wrapped;
             closeStream?.();
             return result; // the caller's stream, untracked
@@ -320,15 +354,15 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         closeStream?.();
         safe(() => {
           const recorded = spec.onResponse(
-            interaction,
+            tracked,
             result,
             model,
             startedAt,
             args[1],
             httpResponse,
           );
-          if (ephemeral && recorded !== false) interaction.end();
-        });
+          if (ephemeral && recorded !== false) tracked.end();
+        }, 'intercept');
         return result;
       };
 

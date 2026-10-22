@@ -16,8 +16,8 @@ import {
   type LanguageModel,
 } from 'ai';
 import { convertArrayToReadableStream, MockLanguageModelV4 } from 'ai/test';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
-import { aiContext, aiInteraction, startInteraction } from '../src/index.ts';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import { aiContext, aiInteraction, Interaction, startInteraction } from '../src/index.ts';
 import { normaliseUsage, rudderstackMiddleware } from '../src/vercel-ai-sdk/index.ts';
 import { captureWarnings, checkedClient, setup } from './helpers.ts';
 
@@ -765,3 +765,69 @@ describe('normaliseUsage', () => {
   });
 });
 /* eslint-enable @typescript-eslint/no-deprecated */
+
+describe('containment: SDK failures never reach the caller', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  type Middleware = ReturnType<typeof rudderstackMiddleware>;
+  type GenerateArgs = Parameters<NonNullable<Middleware['wrapGenerate']>>[0];
+  type StreamArgs = Parameters<NonNullable<Middleware['wrapStream']>>[0];
+  const model = { provider: 'openai', modelId: 'gpt-4o-mini' };
+  const params = { prompt: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }] };
+  const generate = async (doGenerate: () => Promise<unknown>): Promise<unknown> =>
+    rudderstackMiddleware().wrapGenerate!({ doGenerate, model, params } as unknown as GenerateArgs);
+  const stream = async (doStream: () => Promise<unknown>): Promise<unknown> =>
+    rudderstackMiddleware().wrapStream!({ doStream, model, params } as unknown as StreamArgs);
+  const fault = () => {
+    throw new Error('sdk bug');
+  };
+
+  it('returns the provider result when interaction setup or keepMessages throws', async () => {
+    setup();
+    const result = { content: [{ type: 'text', text: 'ok' }], finishReason: stop };
+    vi.spyOn(Interaction.prototype, 'callStarted').mockImplementation(fault);
+    await expect(aiInteraction({ userId: 'u' }, () => generate(async () => result))).resolves.toBe(
+      result,
+    );
+    vi.restoreAllMocks();
+    vi.spyOn(Interaction.prototype, 'keepMessages').mockImplementation(fault);
+    await expect(aiInteraction({ userId: 'u' }, () => generate(async () => result))).resolves.toBe(
+      result,
+    );
+    const streamed = { stream: convertArrayToReadableStream([{ type: 'text-delta', delta: 'x' }]) };
+    const out = (await aiInteraction({ userId: 'u' }, () => stream(async () => streamed))) as {
+      stream: ReadableStream;
+    };
+    const parts: unknown[] = [];
+    for await (const part of out.stream as unknown as AsyncIterable<unknown>) parts.push(part);
+    expect(parts).toEqual([{ type: 'text-delta', delta: 'x' }]);
+  });
+
+  it('rethrows the provider error as is when recording the failure throws', async () => {
+    setup();
+    vi.spyOn(Interaction.prototype, 'beforeEnd').mockImplementation(fault);
+    const err = new Error('provider down');
+    await expect(
+      aiInteraction({ userId: 'u' }, () =>
+        generate(async () => {
+          throw err;
+        }),
+      ),
+    ).rejects.toBe(err);
+    await expect(
+      aiInteraction({ userId: 'u' }, () =>
+        stream(async () => {
+          throw err;
+        }),
+      ),
+    ).rejects.toBe(err);
+  });
+
+  it('returns the provider stream untouched when stream tracking cannot be set up', async () => {
+    setup();
+    vi.spyOn(Interaction.prototype, 'beforeEnd').mockImplementation(fault);
+    const streamed = { stream: convertArrayToReadableStream([{ type: 'text-delta', delta: 'x' }]) };
+    const out = await aiInteraction({ userId: 'u' }, () => stream(async () => streamed));
+    expect(out).toBe(streamed);
+  });
+});

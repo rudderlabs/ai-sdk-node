@@ -1,4 +1,4 @@
-import { debug } from './debug.js';
+import { debug, reportError } from './debug.js';
 import { state } from './state.js';
 
 /**
@@ -254,7 +254,7 @@ export function redactText(text: string): string | undefined {
     if (typeof result === 'string') return result;
     debug('redact hook returned a non-string; dropping the text field');
   } catch (err) {
-    debug('redact hook threw; dropping the text field', err);
+    reportError('user_callback', 'redact', err);
   }
   return undefined;
 }

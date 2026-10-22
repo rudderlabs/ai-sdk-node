@@ -7,9 +7,10 @@ import {
   type Part,
 } from '@google/genai';
 import { startMockLlmServer, type MockLlmServer, type ScriptedReply } from '@internal/testkit';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { aiInteraction, registerPrice } from '../src/index.ts';
 import { wrapGoogleGenAI } from '../src/google-genai/index.ts';
+import { Interaction } from '../src/core/interaction.ts';
 import { setup } from './helpers.ts';
 
 let llm: MockLlmServer;
@@ -17,6 +18,9 @@ beforeAll(async () => {
   llm = await startMockLlmServer();
 });
 beforeEach(() => llm.reset());
+afterEach(() => {
+  vi.restoreAllMocks();
+});
 afterAll(() => llm.close());
 
 const MODEL = 'gemini-2.5-flash';
@@ -396,6 +400,88 @@ describe('wrapGoogleGenAI', () => {
       tool_call_count: 1,
       tool_breakdown: [{ tool_name: 'get_weather', call_count: 1 }],
     });
+  });
+
+  it('never writes through __proto__, constructor or prototype in streamed partial arguments', async () => {
+    const args: unknown[] = [];
+    setup({
+      eventRules: {
+        tools: { get_weather: { event: 'weather_checked', properties: (a) => (args.push(a), {}) } },
+      },
+    });
+    llm.script(
+      'google.stream',
+      sse(
+        reply(
+          [
+            {
+              functionCall: {
+                name: 'get_weather',
+                partialArgs: [
+                  { jsonPath: '$.__proto__.polluted', stringValue: 'yes' },
+                  { jsonPath: '$.constructor.prototype.polluted', stringValue: 'yes' },
+                  { jsonPath: '$.city', stringValue: 'Paris' },
+                ],
+              },
+            },
+          ],
+          { promptTokenCount: 4, candidatesTokenCount: 2 },
+        ),
+      ),
+    );
+    await aiInteraction({ userId: 'u' }, async () => {
+      const stream = await wrapGoogleGenAI(client(true)).models.generateContentStream({
+        model: MODEL,
+        contents: 'Hi',
+      });
+      for await (const _ of stream);
+    });
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect(args).toEqual([{ city: 'Paris' }]);
+  });
+
+  it('returns the result untracked when the SDK fails to resolve the interaction', async () => {
+    setup();
+    vi.spyOn(Interaction.prototype, 'callStarted').mockImplementation(() => {
+      throw new Error('tracking bug');
+    });
+    llm.script('google.generate', json(reply([{ text: 'Hi' }], { promptTokenCount: 1 })));
+    const result = await aiInteraction({ userId: 'u' }, () =>
+      wrapGoogleGenAI(client()).models.generateContent({ model: MODEL, contents: 'Hi' }),
+    );
+    expect(result.text).toBe('Hi');
+  });
+
+  it('returns the raw stream when wrapping it fails', async () => {
+    setup();
+    vi.spyOn(Interaction.prototype, 'streamOpened').mockImplementation(() => {
+      throw new Error('tracking bug');
+    });
+    llm.script('google.stream', sse(reply([{ text: 'Hi' }], { promptTokenCount: 1 })));
+    const texts: unknown[] = [];
+    await aiInteraction({ userId: 'u' }, async () => {
+      const stream = await wrapGoogleGenAI(client()).models.generateContentStream({
+        model: MODEL,
+        contents: 'Hi',
+      });
+      for await (const chunk of stream) texts.push(chunk.text);
+    });
+    expect(texts).toEqual(['Hi']);
+  });
+
+  it('rethrows the provider error unchanged even when recording it fails', async () => {
+    setup();
+    vi.spyOn(Interaction.prototype, 'recordCall').mockImplementation(() => {
+      throw new Error('tracking bug');
+    });
+    llm.script('google.generate', {
+      status: 429,
+      json: { error: { code: 429, message: 'quota', status: 'RESOURCE_EXHAUSTED' } },
+    });
+    const error = await wrapGoogleGenAI(client())
+      .models.generateContent({ model: MODEL, contents: 'Hi' })
+      .catch((e: unknown) => e);
+    expect(error).toBeInstanceOf(ApiError);
   });
 
   it('records a provider error and rethrows the SDK error unchanged', async () => {

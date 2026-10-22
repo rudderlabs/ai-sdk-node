@@ -1,4 +1,5 @@
 import { cookieHeader, rudderstackCookies } from './cookies.js';
+import { safe } from './debug.js';
 import { state, type AiContextValues } from './state.js';
 import type { Interaction } from './interaction.js';
 
@@ -16,15 +17,21 @@ export type { AiContextValues };
  * ```
  */
 export function aiContext<T>(ctx: AiContextValues, fn: () => T): T {
-  const merged: AiContextValues = { ...(state.contextStore.getStore() ?? {}) };
-  const { request, ...values } = ctx ?? {};
-  // Only the RudderStack cookies are kept, never the request or the app's own cookies.
-  values.cookies = rudderstackCookies(values.cookies ?? cookieHeader(request));
-  for (const [key, value] of Object.entries(values)) {
-    // Unset, null and empty values inherit (empty IDs would fail the spec).
-    if (value !== undefined && value !== null && value !== '')
-      (merged as Record<string, unknown>)[key] = value;
-  }
+  const outer = state.contextStore.getStore() ?? {};
+  // Values the SDK cannot read are dropped: `fn` always runs.
+  const merged =
+    safe(() => {
+      const next: AiContextValues = { ...outer };
+      const { request, ...values } = ctx ?? {};
+      // Only the RudderStack cookies are kept, never the request or the app's own cookies.
+      values.cookies = rudderstackCookies(values.cookies ?? cookieHeader(request));
+      for (const [key, value] of Object.entries(values)) {
+        // Unset, null and empty values inherit (empty IDs would fail the spec).
+        if (value !== undefined && value !== null && value !== '')
+          (next as Record<string, unknown>)[key] = value;
+      }
+      return next;
+    }, 'aiContext') ?? outer;
   return state.contextStore.run(merged, fn);
 }
 
