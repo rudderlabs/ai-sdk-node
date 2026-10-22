@@ -46,7 +46,14 @@ export function routedProvider<T extends string | null | undefined>(
   return normalizeProvider(model.slice(0, slash));
 }
 
-const bare = (model: string): string => model.slice(model.lastIndexOf('/') + 1).toLowerCase();
+// Bedrock's `[region.]anthropic.` prefix and `-v1:0` suffix, and Vertex's `@<date>`, name the same
+// model Anthropic serves as `claude-…-<date>`.
+const bare = (model: string): string =>
+  model
+    .slice(model.lastIndexOf('/') + 1)
+    .toLowerCase()
+    .replace(/^(?:[a-z-]+\.)?anthropic\.(claude-.*?)(?:-v[0-9]+:[0-9]+)?$/, '$1')
+    .replace(/^(claude-.*)@([0-9]{8})$/, '$1-$2');
 
 // What may follow a model name without changing its identity: dates, snapshots, versions and
 // tags. Pricing and router normalization share this definition without depending on each other.
