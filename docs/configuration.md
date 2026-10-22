@@ -105,7 +105,7 @@ No prices ship with the package: list prices change and many customers negotiate
 
 ### Cloud model IDs
 
-- Provider `aws.bedrock`: the model ID is tried as is, then without an inference-profile prefix (`us.`, `us-gov.`, `eu.`, `apac.`, `jp.`, `au.`, `global.`), then without the vendor prefix (`anthropic.`, `amazon.`, `meta.`, ...). `global.anthropic.claude-sonnet-4-5-20250929-v1:0` is priced by `claude-sonnet-4-5`, `amazon.nova-pro-v1:0` by `nova-pro`; on equal names the literal ID wins. Prefixes are dropped only from the start, and only for `aws.bedrock`.
+- Provider `aws.bedrock`: the model ID is tried as is, then without an inference-profile prefix (`us.`, `us-gov.`, `eu.`, `apac.`, `jp.`, `au.`, `in.`, `global.`), then without the vendor prefix (`anthropic.`, `amazon.`, `meta.`, ...). `global.anthropic.claude-sonnet-4-5-20250929-v1:0` is priced by `claude-sonnet-4-5`, `amazon.nova-pro-v1:0` by `nova-pro`; on equal names the literal ID wins. Prefixes are dropped only from the start, and only for `aws.bedrock`.
 - Vertex AI: `claude-sonnet-4-5@20250929` matches `claude-sonnet-4-5`, as any `@<version>` suffix does.
 - Azure OpenAI: deployment names are arbitrary, so nothing is inferred. Map them with `configure({ azureDeploymentModels: { 'support-prod': 'gpt-4o' } })`; an unmapped deployment is unpriced.
 

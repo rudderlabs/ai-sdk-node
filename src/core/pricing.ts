@@ -158,7 +158,7 @@ const SAME_SERVICE = new Map([
 const service = (provider: string): string => SAME_SERVICE.get(provider) ?? provider;
 
 // Bedrock cross-region inference profile prefixes (`us.anthropic.claude-...`).
-const BEDROCK_PROFILES = ['us.', 'us-gov.', 'eu.', 'apac.', 'jp.', 'au.', 'global.'];
+const BEDROCK_PROFILES = ['us.', 'us-gov.', 'eu.', 'apac.', 'jp.', 'au.', 'in.', 'global.'];
 
 /**
  * Finds the registered price for a call: a registered name matches the model exactly or
