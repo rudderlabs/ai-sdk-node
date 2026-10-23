@@ -488,6 +488,7 @@ Sample payloads, every property, error types and `context.wrapperLibrary`: [docs
 | `classifier`            | none    | Intent classification: `{ client, model, intents, outcomes, intentSummary, timeoutMs }` or `{ classify, ... }`; `null`: off                     |
 | `evaluator`             | none    | Your scoring function, run after each successful answer; `null`: off                                                                            |
 | `serverFeedback`        | `true`  | `false`: `trackAction` sends nothing (the browser sends `ai_user_action`)                                                                       |
+| `onError`               | none    | `(error, { kind, where }) => void` for failures the SDK contained; default: one `console.warn` per kind, never the error message                |
 
 Per-interaction overrides, client precedence, cost rules, warehouse column types and the API reference: [docs/configuration.md](docs/configuration.md).
 
@@ -509,7 +510,7 @@ To send each AI span from your OpenTelemetry instrumentation to RudderStack as w
 | Prompt event arrives late                  | It is held until the first model call starts, so it carries that call's integration; it keeps its original timestamp.                                                                        |
 | Declared tool event without its properties | `properties()` threw, or its output took the event over the 30,000-byte budget (warning logged).                                                                                             |
 
-Set `RUDDERSTACK_AI_DEBUG` to any non-empty value (read on every log call) to log everything tracking drops or ignores with `console.debug`, prefixed `[rudderstack-ai]`: errors by type only, never event payloads or captured text. Warnings (`console.warn`, same prefix) print without it, most once per process. Tracking never throws into your code.
+Set `RUDDERSTACK_AI_DEBUG` to any non-empty value (read on every log call) to log everything tracking drops or ignores with `console.debug`, prefixed `[rudderstack-ai]`: errors by type only, never event payloads or captured text. Warnings (`console.warn`, same prefix) print without it, most once per process. Tracking never throws into your code: failures it contained go to `configure({ onError })` when set ([Errors](docs/configuration.md#errors)).
 
 ## Compatibility
 

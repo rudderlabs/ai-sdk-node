@@ -199,10 +199,13 @@ function recordResponse(
   for (const [, result] of turns) recordFunctionResponses(interaction, partsOf(result));
 }
 
+const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 /** Sets a streamed argument at a `$.a.b` path; strings that continue are appended. */
 function applyPartialArg(args: Record<string, unknown>, partial: PartialArg): void {
   const keys = partial.jsonPath?.startsWith('$.') ? partial.jsonPath.slice(2).split('.') : [];
-  if (!keys.length || keys.some((k) => k === '')) return;
+  // A path through an object's prototype would write onto every object (prototype pollution).
+  if (!keys.length || keys.some((k) => k === '' || UNSAFE_KEYS.has(k))) return;
   const value =
     partial.stringValue ??
     partial.numberValue ??
@@ -211,12 +214,12 @@ function applyPartialArg(args: Record<string, unknown>, partial: PartialArg): vo
   if (value === undefined) return;
   let target = args;
   for (const key of keys.slice(0, -1)) {
-    const next = target[key];
+    const next = Object.hasOwn(target, key) ? target[key] : undefined;
     target =
       next && typeof next === 'object' ? (next as Record<string, unknown>) : (target[key] = {});
   }
   const leaf = keys[keys.length - 1] ?? '';
-  const current = target[leaf];
+  const current = Object.hasOwn(target, leaf) ? target[leaf] : undefined;
   target[leaf] = typeof value === 'string' && typeof current === 'string' ? current + value : value;
 }
 
@@ -347,18 +350,24 @@ export function wrapGoogleGenAI<T extends object>(
     (original: Method, owner: object, stream: boolean, chatModel?: string): Method =>
     (...args: unknown[]) => {
       if (state.untracked.getStore()) return original.apply(owner, args);
-      const params = (args[0] ?? {}) as Record<string, unknown>;
-      const model = typeof params.model === 'string' ? params.model : chatModel;
-      const request = params.contents ?? params.message;
       const startedAt = Date.now();
-      const [interaction, ephemeral] = interactionForCall({
-        analytics: options.analytics,
-        integration: INTEGRATION,
-      });
+      // Anything the SDK cannot do here sends the call untracked.
+      const resolved = safe(() => {
+        const params = (args[0] ?? {}) as Record<string, unknown>;
+        const model = typeof params.model === 'string' ? params.model : chatModel;
+        const request = params.contents ?? params.message;
+        const [interaction, ephemeral] = interactionForCall({
+          analytics: options.analytics,
+          integration: INTEGRATION,
+        });
+        return { model, request, interaction, ephemeral };
+      }, 'google-genai');
+      if (!resolved) return original.apply(owner, args);
+      const { model, request, interaction, ephemeral } = resolved;
       safe(() => {
         interaction.keepMessages(request);
         recordFunctionResponses(interaction, requestParts(request));
-      });
+      }, 'google-genai');
       const fail = (error: unknown): never => {
         safe(() => {
           if (wasRecorded(error)) return;
@@ -372,7 +381,7 @@ export function wrapGoogleGenAI<T extends object>(
           });
           markRecorded(error);
           if (ephemeral) interaction.end({ status: statusForErrorType(errorType), errorType });
-        });
+        }, 'google-genai');
         throw error;
       };
       let pending: unknown;
@@ -383,21 +392,26 @@ export function wrapGoogleGenAI<T extends object>(
       }
       return Promise.resolve(pending).then((result) => {
         if (stream && result && typeof result === 'object') {
-          const observer = new GoogleStreamObserver(
-            provider,
-            INTEGRATION,
-            interaction,
-            ephemeral,
-            model,
-            model,
+          // The caller's stream, untracked, when it cannot be observed.
+          return (
+            safe(() => {
+              const observer = new GoogleStreamObserver(
+                provider,
+                INTEGRATION,
+                interaction,
+                ephemeral,
+                model,
+                model,
+              );
+              observer.startedAt = startedAt;
+              return wrapStream(result, observer, interaction);
+            }, 'google-genai') ?? result
           );
-          observer.startedAt = startedAt;
-          return wrapStream(result, observer, interaction);
         }
         safe(() => {
           recordResponse(provider, interaction, result as GenResponse, model, startedAt);
           if (ephemeral) interaction.end();
-        });
+        }, 'google-genai');
         return result;
       }, fail);
     };
@@ -442,9 +456,15 @@ export function wrapGoogleGenAI<T extends object>(
             create:
               (fn) =>
               (...args: unknown[]): object => {
-                const params = (args[0] ?? {}) as { model?: unknown };
-                const model = typeof params.model === 'string' ? params.model : undefined;
-                return wrapChat(fn.apply(chats, args) as object, model);
+                const chat = fn.apply(chats, args) as object;
+                // An unreadable model or chat leaves the chat untracked.
+                return (
+                  safe(() => {
+                    const params = (args[0] ?? {}) as { model?: unknown };
+                    const model = typeof params.model === 'string' ? params.model : undefined;
+                    return chat && typeof chat === 'object' ? wrapChat(chat, model) : chat;
+                  }, 'google-genai') ?? chat
+                );
               },
           }),
         );

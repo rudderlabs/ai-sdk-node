@@ -1,5 +1,5 @@
 import { classifierConfig, type ClassifierOptions } from './classify.js';
-import { rearmWarning } from './debug.js';
+import { ERROR_KINDS, rearmError, rearmWarning, type OnErrorFn } from './debug.js';
 import { registerPrices, type ModelPrice } from './pricing.js';
 import { evaluatorConfig, type EvaluateFn } from './score.js';
 import type { RedactFn } from './redact.js';
@@ -77,6 +77,13 @@ export interface ConfigureOptions {
    * its own copy (`source: client`) and you want no server copy.
    */
   serverFeedback?: boolean;
+  /**
+   * Told about every failure the SDK contained (it never throws into your code), as
+   * `(error, { kind, where })`; at most one call per kind per minute, and a hook that throws is
+   * ignored. Without it, the SDK logs one console warning per kind, never the error's message.
+   * `null` restores the warnings.
+   */
+  onError?: OnErrorFn | null;
 }
 
 /**
@@ -111,6 +118,12 @@ export function configure(options: ConfigureOptions = {}): void {
     typeof redact !== 'function'
   )
     throw new TypeError('redact must be a boolean or a function');
+  if (
+    options.onError !== undefined &&
+    options.onError !== null &&
+    typeof options.onError !== 'function'
+  )
+    throw new TypeError('onError must be a function');
   if ('analytics' in options) {
     state.config.analytics = options.analytics ?? null;
     rearmWarning('no-client');
@@ -126,9 +139,13 @@ export function configure(options: ConfigureOptions = {}): void {
   if (rules) state.config.toolRules = rules;
   if ('classifier' in options) {
     state.config.classifier = classifierConfig(options.classifier);
-    rearmWarning('classify-failed');
+    rearmError('user_callback');
   }
   if (evaluator !== undefined) state.config.evaluator = evaluator;
+  if ('onError' in options) {
+    state.config.onError = options.onError ?? null;
+    for (const kind of ERROR_KINDS) rearmError(kind);
+  }
   if ('serverFeedback' in options) state.config.serverFeedback = options.serverFeedback ?? true;
   if ('prices' in options) registerPrices(options.prices);
   if (azureDeploymentModels) state.config.azureDeploymentModels = azureDeploymentModels;

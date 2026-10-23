@@ -1,3 +1,5 @@
+import { state } from './state.js';
+
 const PREFIX = '[rudderstack-ai]';
 
 /** A non-secret description for failures that may contain request credentials or headers. */
@@ -41,12 +43,89 @@ export function warnOnce(key: string, message: string, everyMs = Infinity): void
   warn(message);
 }
 
+/**
+ * What failed, for `onError`: `internal` (an SDK bug or a value it could not handle),
+ * `user_callback` (your redact, classifier, evaluator or event-rule function threw),
+ * `limit_reached` (a memory cap refused or dropped data), `redaction_timeout`, `flush_timeout`
+ * (a flush or shutdown gave up waiting) and `client_outdated` (the RudderStack client is too old).
+ */
+export type ErrorKind =
+  | 'internal'
+  | 'user_callback'
+  | 'limit_reached'
+  | 'redaction_timeout'
+  | 'flush_timeout'
+  | 'client_outdated';
+
+export const ERROR_KINDS: readonly ErrorKind[] = [
+  'internal',
+  'user_callback',
+  'limit_reached',
+  'redaction_timeout',
+  'flush_timeout',
+  'client_outdated',
+];
+
+/** The second argument of `onError`: the failure kind and the SDK step that failed. */
+export interface ErrorInfo {
+  kind: ErrorKind;
+  where: string;
+}
+
+/** `configure({ onError })`: called at most once per kind per minute, never allowed to throw. */
+export type OnErrorFn = (error: unknown, info: ErrorInfo) => void;
+
+/** An error the SDK raises itself (a cap, a timeout): its message holds no user data. */
+export class RudderStackAiError extends Error {
+  override name = 'RudderStackAiError';
+}
+
+/** Shortest gap between two `onError` calls of the same kind. */
+export const ON_ERROR_EVERY_MS = 60_000;
+
+const reported = new Map<ErrorKind, number>();
+
+/** Lets the default warning (or the hook) of `kind` fire again. */
+export function rearmError(kind: ErrorKind): void {
+  reported.delete(kind);
+  warned.delete(`error:${kind}`);
+}
+
+/**
+ * Reports a contained failure: to `onError` when configured (rate-limited per kind), otherwise as
+ * one console warning per kind. Default warnings never include the error's message, which can
+ * hold secrets; only SDK-made errors ({@link RudderStackAiError}) print theirs. Never throws.
+ */
+export function reportError(kind: ErrorKind, where: string, error: unknown): void {
+  try {
+    debugError(`${kind} in ${where}`, error);
+    const hook = state.config.onError;
+    if (typeof hook === 'function') {
+      const now = Date.now();
+      const last = reported.get(kind);
+      if (last !== undefined && now - last < ON_ERROR_EVERY_MS) return;
+      reported.set(kind, now);
+      try {
+        hook(error, { kind, where });
+      } catch (err) {
+        debugError('onError threw (ignored)', err);
+      }
+      return;
+    }
+    const detail =
+      error instanceof RudderStackAiError ? error.message : `${where} failed (${errorKind(error)})`;
+    warnOnce(`error:${kind}`, `${detail} [${kind}]; your code is unaffected`);
+  } catch {
+    // Reporting must never be the failure.
+  }
+}
+
 /** Runs tracking logic and swallows any failure: tracking must never break the caller. */
-export function safe<T>(fn: () => T): T | undefined {
+export function safe<T>(fn: () => T, where = 'tracking'): T | undefined {
   try {
     return fn();
   } catch (err) {
-    debugError('tracking error (ignored)', err);
+    reportError('internal', where, err);
     return undefined;
   }
 }

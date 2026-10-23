@@ -2,6 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ClassifierConfig } from './classify.js';
 import type { EvaluateFn } from './score.js';
 import type { CookieInput, RequestLike } from './cookies.js';
+import type { OnErrorFn } from './debug.js';
 import type { Interaction } from './interaction.js';
 import type { RedactFn } from './redact.js';
 import type { ToolEventRule } from './tool-rules.js';
@@ -76,6 +77,8 @@ interface State {
     serverFeedback: boolean;
     /** Scores ended interactions; `null` when off. */
     evaluator: EvaluateFn | null;
+    /** Told about contained failures; `null`: one console warning per kind. */
+    onError: OnErrorFn | null;
   };
   contextStore: AsyncLocalStorage<AiContextValues>;
   interactionStore: AsyncLocalStorage<Interaction>;
@@ -113,6 +116,7 @@ const fresh = (): State => ({
     azureDeploymentModels: new Map(),
     serverFeedback: true,
     evaluator: null,
+    onError: null,
   },
   contextStore: new AsyncLocalStorage<AiContextValues>(),
   interactionStore: new AsyncLocalStorage<Interaction>(),

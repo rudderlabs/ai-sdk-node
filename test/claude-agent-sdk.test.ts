@@ -14,9 +14,9 @@ import {
   type SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
 import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
-import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { aiContext, aiInteraction, flush, registerPrice } from '../src/index.ts';
+import { aiContext, aiInteraction, flush, Interaction, registerPrice } from '../src/index.ts';
 import {
   recordClaudeResult,
   trackedQuery,
@@ -1292,3 +1292,61 @@ const toolResults = (
 
 const byKey = (rows: unknown, key: string): Record<string, Record<string, unknown>> =>
   Object.fromEntries((rows as Array<Record<string, unknown>>).map((r) => [String(r[key]), r]));
+
+describe('containment', () => {
+  const stream = async function* (items: SDKMessage[], fail?: unknown): AsyncGenerator<SDKMessage> {
+    for (const item of items) yield item;
+    // eslint-disable-next-line @typescript-eslint/only-throw-error -- a hostile non-Error value on purpose
+    if (fail !== undefined) throw fail;
+  };
+
+  it('passes messages through when starting a turn fails', async () => {
+    setup();
+    const spy = vi.spyOn(Interaction.prototype, 'keepPrompt').mockImplementation(() => {
+      throw new Error('sdk bug');
+    });
+    const items = [assistantMessage({ id: 'm1' }), result()];
+    const seen: SDKMessage[] = [];
+    try {
+      for await (const m of trackMessages(stream(items), { userId: 'u' })) seen.push(m);
+    } finally {
+      spy.mockRestore();
+    }
+    expect(seen).toEqual(items);
+  });
+
+  it('passes messages through when adopting the outer interaction fails', async () => {
+    setup();
+    const spy = vi.spyOn(Interaction.prototype, 'adoptAnalytics').mockImplementation(() => {
+      throw new Error('sdk bug');
+    });
+    const items = [assistantMessage({ id: 'm1' }), result()];
+    const seen: SDKMessage[] = [];
+    try {
+      await aiInteraction({ userId: 'u' }, async () => {
+        for await (const m of trackMessages(stream(items))) seen.push(m);
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(seen).toEqual(items);
+  });
+
+  it('rethrows the stream error unchanged even when the SDK cannot classify it', async () => {
+    setup();
+    const hostile = new Proxy(
+      {},
+      {
+        get() {
+          throw new Error('sdk bug');
+        },
+      },
+    );
+    const read = async (): Promise<void> => {
+      for await (const _ of trackMessages(stream([assistantMessage({ id: 'm1' })], hostile), {
+        userId: 'u',
+      }));
+    };
+    await expect(read()).rejects.toBe(hostile);
+  });
+});

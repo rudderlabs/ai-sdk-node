@@ -184,21 +184,26 @@ export function wrapBedrock<T extends Sender>(
     )
       return send(command, ...args);
     const startedAt = Date.now();
-    const input = (command as { input?: { modelId?: unknown; messages?: unknown } }).input;
-    const model = typeof input?.modelId === 'string' ? input.modelId : undefined;
-    const resolved = safe(() =>
-      interactionForCall({ analytics: options.analytics, integration: INTEGRATION }),
-    );
+    // Anything the SDK cannot do here sends the command untracked.
+    const resolved = safe(() => {
+      const input = (command as { input?: { modelId?: unknown; messages?: unknown } }).input;
+      const model = typeof input?.modelId === 'string' ? input.modelId : undefined;
+      const [interaction, ephemeral] = interactionForCall({
+        analytics: options.analytics,
+        integration: INTEGRATION,
+      });
+      return { input, model, interaction, ephemeral };
+    }, 'bedrock');
     if (!resolved) return send(command, ...args);
-    const [interaction, ephemeral] = resolved;
+    const { input, model, interaction, ephemeral } = resolved;
     safe(() => {
       recordToolResults(interaction, input?.messages);
       interaction.keepMessages(input?.messages);
-    });
+    }, 'bedrock');
     // Open from the start, so an answer whose handler returns the stream stays open until it is read.
-    const close = streaming ? interaction.streamOpened() : undefined;
+    const close = streaming ? safe(() => interaction.streamOpened(), 'bedrock') : undefined;
     const fail = (error: unknown): never => {
-      close?.();
+      safe(() => close?.(), 'bedrock');
       if (!wasRecorded(error))
         safe(() => {
           const errorType = errorTypeForError(error);
@@ -211,34 +216,38 @@ export function wrapBedrock<T extends Sender>(
           });
           markRecorded(error);
           if (ephemeral) interaction.end({ status: statusForErrorType(errorType), errorType });
-        });
+        }, 'bedrock');
       throw error;
     };
     const observe = (result: unknown): unknown => {
       const output = (result ?? {}) as ConverseOutput;
-      if (streaming && output.stream) {
+      // The caller's output is returned as is whatever tracking does; a stream that cannot be
+      // observed (or swapped in, on a frozen output) stays untracked.
+      const tracked = safe(() => {
+        if (!streaming || !output.stream) return false;
         const stream = output.stream;
-        const wrapped = safe(() => {
-          const observer = new ConverseStreamObserver(
-            PROVIDER,
-            INTEGRATION,
-            interaction,
-            ephemeral,
-            model,
-          );
-          observer.startedAt = startedAt;
-          observer.responseId = output.$metadata?.requestId;
-          return wrapStream(stream, observer, interaction, close);
-        });
-        if (wrapped) output.stream = wrapped;
-        else close?.(); // the caller's stream, untracked
-        return result;
-      }
-      close?.();
+        if (!close) return false;
+        output.stream = stream; // throws on a frozen output, before anything is observed
+        const observer = new ConverseStreamObserver(
+          PROVIDER,
+          INTEGRATION,
+          interaction,
+          ephemeral,
+          model,
+        );
+        observer.startedAt = startedAt;
+        observer.responseId = output.$metadata?.requestId;
+        const wrapped = wrapStream(stream, observer, interaction, close);
+        output.stream = wrapped;
+        return true;
+      }, 'bedrock');
+      if (tracked) return result;
+      safe(() => close?.(), 'bedrock');
+      if (streaming && safe(() => output.stream, 'bedrock')) return result;
       safe(() => {
         recordResponse(interaction, output, model, startedAt);
         if (ephemeral) interaction.end();
-      });
+      }, 'bedrock');
       return result;
     };
     let pending: unknown;

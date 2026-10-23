@@ -17,6 +17,12 @@ export {
   currentInteraction,
   type AiContextValues,
 } from './core/context.js';
+export {
+  RudderStackAiError,
+  type ErrorInfo,
+  type ErrorKind,
+  type OnErrorFn,
+} from './core/debug.js';
 export { errorTypeForError, statusForError } from './core/errors.js';
 /* eslint-disable @typescript-eslint/no-deprecated -- resolveInteractionForCall: 0.2.0 export, removed in 1.0 */
 export {

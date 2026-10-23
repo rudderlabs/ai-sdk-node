@@ -13,6 +13,7 @@ configure({
   redact: true, // mask emails, phones, cards, IPs and keys in captured text; a function adds your own; false: off
   azureDeploymentModels: { 'support-prod': 'gpt-4o' }, // Azure OpenAI deployment -> base model, for pricing
   serverFeedback: true, // false: trackAction sends nothing (the browser sends its own ai_user_action)
+  onError: (error, { kind, where }) => logger.warn({ kind, where }, 'rudderstack-ai'), // default: one console warning per kind
 });
 ```
 
@@ -30,6 +31,7 @@ configure({
 | `classifier`            | none    | [Intent classification](events.md#ai_interaction_classified) with your own model client, `{ client, model, intents, outcomes?, intentSummary?, timeoutMs? }`, or your own function, `{ classify, intents?, outcomes?, timeoutMs? }`. Invalid options log a warning and leave classification off; `null` turns it off.                                                                                             |
 | `evaluator`             | none    | [Production evaluation](events.md#ai_interaction_scored): `(turn) => score \| score[] \| undefined` (sync or async), run after each successful answer; each score is sent as `ai_interaction_scored`. A non-function throws a `TypeError`; `null` turns it off.                                                                                                                                                   |
 | `serverFeedback`        | `true`  | Send `ai_user_action` from `trackAction`. `false` when the browser sends its own copies (`source: "client"`) and you want no server copy.                                                                                                                                                                                                                                                                         |
+| `onError`               | none    | `(error, { kind, where }) => void`: told about every failure the SDK contained (see [Errors](#errors)). Called at most once per kind per minute; a hook that throws is ignored. A non-function throws a `TypeError`; `null` restores the default warnings.                                                                                                                                                        |
 
 `configure` changes only the keys you pass. Invalid `eventRules`, `evaluator`, `azureDeploymentModels` or `redact` throw before anything changes. Settings live on `globalThis`, so the ESM and CommonJS builds loaded in one process share them.
 
@@ -39,11 +41,26 @@ configure({
 
 **No client:** events with no RudderStack client anywhere are dropped, with one warning per process; so is a failing client's first `track()` error. Both warnings come back after `configure({ analytics })`.
 
+## Errors
+
+Tracking never throws into your code: an SDK failure inside a wrapper, handler, stream or `end()` is contained, the provider's result or error reaches you unchanged, and when your own code failed your error is the one rethrown. Bad input (a non-string `model` in `recordCall`, a `surface` that cannot be serialized) drops that field, not the event.
+
+Each contained failure is reported once per kind as a `console.warn` naming the step and the error's type, never its message. Pass `configure({ onError })` to route them to your own logger instead: it gets the error object and `{ kind, where }`, at most once per kind per minute.
+
+| `kind`              | Meaning                                                                                                             |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `internal`          | An SDK step failed (a bug, or a value it could not handle); tracking goes on                                        |
+| `user_callback`     | Your `redact`, `classifier`, `evaluator` or `eventRules` function threw or timed out                                |
+| `limit_reached`     | A memory limit refused or dropped data                                                                              |
+| `redaction_timeout` | Shared with the other AI SDKs; never reported here, as masking in Node.js cannot time out (input is capped instead) |
+| `flush_timeout`     | A flush or shutdown gave up waiting                                                                                 |
+| `client_outdated`   | The RudderStack client is older than the SDK supports                                                               |
+
 ## Debug logging
 
 Set the environment variable `RUDDERSTACK_AI_DEBUG` to any non-empty value (`RUDDERSTACK_AI_DEBUG=1`) to log what tracking drops, skips or ignores with `console.debug`, prefixed `[rudderstack-ai]`. It is read on every log call, so it can be turned on in a running process. Errors are logged by type only (`TypeError`), never their message, event payloads or captured text, since they can hold credentials or personal data.
 
-Warnings (a dropped event, an invalid option, a flush timeout) go to `console.warn` with the same prefix whether or not the variable is set. Process-wide ones (no client, a failing client, a flush timeout, a classifier failure, an invalid value) are logged once per process, with repeats at debug level; a full classification queue warns at most once a minute; per-call ones, such as a dropped `trackAction`, each time.
+Warnings (a dropped event, an invalid option, a flush timeout) go to `console.warn` with the same prefix whether or not the variable is set; contained failures go to `onError` instead when you configure one ([Errors](#errors)). Process-wide ones (no client, a failing client, a flush timeout, a classifier failure, an invalid value) are logged once per process, with repeats at debug level; a full classification queue warns at most once a minute; per-call ones, such as a dropped `trackAction`, each time.
 
 ## Interaction options
 

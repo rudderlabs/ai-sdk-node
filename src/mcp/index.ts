@@ -17,7 +17,7 @@
  * @packageDocumentation
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { debug, safe, warnOnce } from '../core/debug.js';
+import { debug, reportError, safe, warnOnce } from '../core/debug.js';
 import { emit, fitToolEventProperties } from '../core/emit.js';
 import { hasSensitive, redactText } from '../core/redact.js';
 import { state } from '../core/state.js';
@@ -317,7 +317,7 @@ function identity(
   try {
     found = options.identify(authInfo);
   } catch (err) {
-    debug('mcp identify() threw; request is anonymous', err);
+    reportError('user_callback', 'mcp.identify', err);
     return anonymous(authInfo);
   }
   if (!isThenable(found)) return withDefaults(found, authInfo);
@@ -329,7 +329,7 @@ function identity(
   return Promise.resolve(found).then(
     (resolved) => withDefaults(resolved, authInfo),
     (err: unknown) => {
-      debug('mcp identify() rejected; request is anonymous', err);
+      reportError('user_callback', 'mcp.identify', err);
       return anonymous(authInfo);
     },
   );
@@ -468,13 +468,20 @@ class Connection {
     const id: McpIdentity = found instanceof Promise ? {} : found;
     const ctx = this.context(message, extra, id);
     if (found instanceof Promise)
-      ctx.ready = found.then((resolved) => {
-        Object.assign(id, resolved);
-        ctx.userId = opaque(resolved.userId);
-        ctx.anonymousId = opaque(resolved.anonymousId);
-        put(ctx.base, 'account_id', opaque(resolved.accountId));
-        ctx.ready = undefined;
-      });
+      // Never rejects: the request's events go out (anonymously) whatever the identity was.
+      ctx.ready = found
+        .then((resolved) => {
+          Object.assign(id, resolved);
+          ctx.userId = opaque(resolved.userId);
+          ctx.anonymousId = opaque(resolved.anonymousId);
+          put(ctx.base, 'account_id', opaque(resolved.accountId));
+        })
+        .catch((err: unknown) => {
+          reportError('internal', 'mcp', err);
+        })
+        .finally(() => {
+          ctx.ready = undefined;
+        });
     const params: Json = isObject(message.params) ? message.params : {};
     const method = message.method as string;
     const meta: Json = isObject(params._meta) ? params._meta : {};
@@ -629,7 +636,10 @@ class Connection {
     capabilities: string[] | undefined,
   ): void {
     if (ctx.ready) {
-      void ctx.ready.then(() => safe(() => this.clientSeen(ctx, id, extra, client, capabilities)));
+      ctx.ready.then(
+        () => safe(() => this.clientSeen(ctx, id, extra, client, capabilities), 'mcp'),
+        (err: unknown) => reportError('internal', 'mcp', err),
+      );
       return;
     }
     const { windowMs } = this.options;
@@ -1070,11 +1080,13 @@ function send(
   };
   if (!ctx.ready) return deliver();
   // An async identify: the user and workspace are known once it resolves.
-  void ctx.ready.then(() =>
-    safe(() => {
-      put(properties, 'account_id', properties.account_id ?? ctx.base?.account_id);
-      deliver();
-    }),
+  ctx.ready.then(
+    () =>
+      safe(() => {
+        put(properties, 'account_id', properties.account_id ?? ctx.base?.account_id);
+        deliver();
+      }, 'mcp'),
+    (err: unknown) => reportError('internal', 'mcp', err),
   );
 }
 

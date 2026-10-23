@@ -155,6 +155,36 @@ describe('registerTracing', () => {
     await other.shutdown();
   });
 
+  it('leaves no unhandled rejection when the refused provider fails to shut down', async () => {
+    const unhandled: unknown[] = [];
+    const listener = (reason: unknown): void => {
+      unhandled.push(reason);
+    };
+    process.on('unhandledRejection', listener);
+    try {
+      const capture = createCapture();
+      const handle = registerTracing({ analytics: capture.client, processor: 'simple' });
+      const failing = {
+        onStart: () => undefined,
+        onEnd: () => undefined,
+        forceFlush: () => Promise.resolve(),
+        shutdown: () => Promise.reject(new Error('exporter down')),
+      };
+      expect(() =>
+        registerTracing({
+          analytics: capture.client,
+          processor: 'simple',
+          spanProcessors: [failing],
+        }),
+      ).toThrow(/already/);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      expect(unhandled).toEqual([]);
+      await handle.shutdown();
+    } finally {
+      process.off('unhandledRejection', listener);
+    }
+  });
+
   it('refuses a second registration instead of exporting nothing', async () => {
     const capture = createCapture();
     const handle = registerTracing({ analytics: capture.client, processor: 'simple' });

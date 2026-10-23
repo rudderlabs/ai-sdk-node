@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module';
-import { debug, safe, warn, warnOnce } from './debug.js';
+import { reportError, safe, warn, warnOnce } from './debug.js';
 import type { Interaction } from './interaction.js';
 import { estimateCost } from './pricing.js';
 import { hasSensitive, redactText } from './redact.js';
@@ -454,10 +454,9 @@ const pending = new Set<Promise<void>>();
 const queue: Array<() => Promise<void>> = [];
 let inFlight = 0;
 
+// Reported without the error's message: a model client's error can carry request details.
 function failed(err: unknown): void {
-  const reason = err instanceof Error ? `${err.name}: ${err.message}` : String(err);
-  warnOnce('classify-failed', `intent classification failed (${reason}); no label is sent`);
-  debug('classification failed (no event)', err);
+  reportError('user_callback', 'classification', err);
 }
 
 function pump(): void {
