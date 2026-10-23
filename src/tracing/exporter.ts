@@ -3,7 +3,7 @@ import type { ReadableSpan, SpanExporter } from '@opentelemetry/sdk-trace-base';
 import { errorKind } from '../core/debug.js';
 import { rememberClient } from '../core/emit.js';
 import { state } from '../core/state.js';
-import { flushClient } from '../internal/flush.js';
+import { flushClient } from '../core/task.js';
 import { isAiSpan } from './filter.js';
 import { OTEL_PRESET, spanToTrackMessage } from './mapper.js';
 import type { IntegrationPreset, RudderStackClient, RudderStackTracingOptions } from './types.js';
@@ -125,6 +125,7 @@ export class RudderStackSpanExporter implements SpanExporter {
   }
 
   private flush(): Promise<void> {
-    return flushClient(this.analytics, logFlushError, true);
+    // Drains the queue, bounded: a hung data plane cannot hang forceFlush() or shutdown().
+    return flushClient(this.analytics, logFlushError).then(() => undefined);
   }
 }

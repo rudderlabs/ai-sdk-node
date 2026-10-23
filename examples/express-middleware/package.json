@@ -12,7 +12,7 @@
   },
   "dependencies": {
     "@rudderstack/ai": "file:../..",
-    "@rudderstack/rudder-sdk-node": "3.0.14",
+    "@rudderstack/rudder-sdk-node": "3.0.16",
     "express": "5.3.0",
     "openai": "7.32.0"
   },

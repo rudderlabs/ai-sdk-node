@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module';
-import { reportError, safe, warn, warnOnce } from './debug.js';
+import { debug, reportError, safe, warn, warnOnce } from './debug.js';
 import type { Interaction } from './interaction.js';
 import { estimateCost } from './pricing.js';
 import { hasSensitive, redactText } from './redact.js';
@@ -488,6 +488,7 @@ export async function pendingClassifications(timeoutMs?: number): Promise<boolea
       Promise.allSettled([...pending]),
       new Promise((resolve) => {
         timer = setTimeout(resolve, Math.max(0, deadline - Date.now()));
+        timer.unref?.(); // never keeps the process alive
       }),
     ]);
     clearTimeout(timer);
@@ -532,6 +533,10 @@ export function isolated<T>(fn: () => T): T {
  * The promise settles when the work is done.
  */
 export function enqueue(job: () => Promise<void>): Promise<void> | undefined {
+  if (state.shuttingDown) {
+    debug('shutting down; background work dropped');
+    return undefined;
+  }
   if (queue.length >= MAX_QUEUED) {
     warnOnce(
       'classify-dropped',

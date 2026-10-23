@@ -15,7 +15,7 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.1",
     "@rudderstack/ai": "file:../..",
-    "@rudderstack/rudder-sdk-node": "3.0.14",
+    "@rudderstack/rudder-sdk-node": "3.0.16",
     "zod": "4.6.6"
   },
   "devDependencies": {

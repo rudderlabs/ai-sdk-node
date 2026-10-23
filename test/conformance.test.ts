@@ -44,6 +44,7 @@ import {
   clearPrices,
   configure,
   flush,
+  shutdown,
   registerPrice,
   trackAction,
   trackScore,
@@ -528,6 +529,9 @@ async function runStep(step: Json, state: RunState): Promise<void> {
         pauseReason: step.pause_reason as never,
         clientDisconnected: step.client_disconnected as boolean,
       });
+      return;
+    case 'shutdown':
+      await shutdown();
       return;
     case 'record_call': {
       const { op: _op, ...fields } = step;

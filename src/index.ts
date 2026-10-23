@@ -46,7 +46,7 @@ export {
 export type { CookieInput, RequestLike } from './core/cookies.js';
 export type { RedactFn } from './core/redact.js';
 export type { EventRules, ToolEventRule } from './core/tool-rules.js';
-export { aiTask, flush, type TaskOptions } from './core/task.js';
+export { aiTask, flush, shutdown, type FlushOptions, type TaskOptions } from './core/task.js';
 export type {
   ClassifierOptions,
   ClassifyFn,

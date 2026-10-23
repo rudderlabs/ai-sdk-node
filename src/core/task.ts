@@ -1,5 +1,5 @@
 import { pendingClassifications } from './classify.js';
-import { debugError, reportError, warnOnce } from './debug.js';
+import { debugError, reportError, RudderStackAiError, safe } from './debug.js';
 import { rememberClient } from './emit.js';
 import { flushClient as settleFlush } from '../internal/flush.js';
 import {
@@ -21,11 +21,12 @@ export interface TaskOptions extends Omit<
    */
   parentInteractionId?: string | null | undefined;
   /**
-   * Flush the analytics client when the task ends, for workers and Lambdas that exit right after.
-   * Default `true`, except for a task that chains to the interaction it runs in (a sub-agent),
+   * Flush the analytics client when the task ends, for workers and Lambdas that exit right after,
+   * waiting at most 2 s for the classification and the flush together (`{ timeoutMs }` changes
+   * it). Default on, except for a task that chains to the interaction it runs in (a sub-agent),
    * which should not wait on the network before returning to its caller.
    */
-  flush?: boolean | undefined;
+  flush?: boolean | { timeoutMs?: number | undefined } | undefined;
 }
 
 /**
@@ -91,14 +92,29 @@ export async function aiTask<T>(
     );
   } finally {
     if (flush) {
+      // Classification and flush share one short deadline: a task never waits long on them.
+      const ms = validTimeout(
+        typeof flush === 'object' ? flush.timeoutMs : undefined,
+        TASK_FLUSH_TIMEOUT_MS,
+      );
+      const until = deadline(ms);
       try {
-        // An opted-in classification goes out with the flush (bounded by its timeout).
-        await task?.classification();
+        // An opted-in classification goes out with the flush.
+        await Promise.race([task?.classification(), until.wait]);
         // Resolved at the end, so a client an adapter supplied during the task is flushed too.
-        await flushClient(task?.analytics);
+        if (!(await drainClient(task?.analytics, until)))
+          reportError(
+            'flush_timeout',
+            'aiTask',
+            new RudderStackAiError(
+              `aiTask's flush did not finish within ${String(ms)} ms; not waiting`,
+            ),
+          );
       } catch (err) {
         // Never replaces the task's result or error.
         reportError('internal', 'aiTask', err);
+      } finally {
+        until.clear();
       }
     }
   }
@@ -109,54 +125,153 @@ export type FlushErrorLogger = (error: unknown) => void;
 const logFlushError: FlushErrorLogger = (error) =>
   debugError('analytics flush failed (ignored)', error);
 
-/**
- * Longest wait for a client's flush. rudder-sdk-node sets no HTTP timeout, so a hung data plane
- * would never settle it and `flush()` / `aiTask` would never return; the flush itself goes on.
- */
+/** Default for `flush()` and `shutdown()`: one deadline for classifications and every client. */
 export const CLIENT_FLUSH_TIMEOUT_MS = 10_000;
+/** Longest an `aiTask` waits on its classification and flush when it ends. */
+export const TASK_FLUSH_TIMEOUT_MS = 2_000;
+/** Pause before flushing again when a flush left the queue as it was (a failing data plane). */
+const RETRY_DELAY_MS = 50;
+
+/** One timer for a whole flush: `expired` turns true when it fires; `wait` settles then. */
+export interface Deadline {
+  readonly expired: boolean;
+  readonly wait: Promise<false>;
+  clear(): void;
+}
+
+export function deadline(ms: number): Deadline {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const d = {
+    expired: false,
+    wait: new Promise<false>((resolve) => {
+      timer = setTimeout(
+        () => {
+          d.expired = true;
+          resolve(false);
+        },
+        Math.max(0, ms),
+      );
+      timer.unref?.(); // never keeps the process alive
+    }),
+    clear: () => clearTimeout(timer),
+  };
+  return d;
+}
+
+const queued = (client: unknown): number | undefined => {
+  const queue = (client as { queue?: unknown } | null | undefined)?.queue;
+  return Array.isArray(queue) ? queue.length : undefined;
+};
 
 /**
- * Flushes one RudderStack client; promise-, callback- and synchronous clients all settle.
- * Resolves `false` when the flush did not settle within {@link CLIENT_FLUSH_TIMEOUT_MS}.
+ * Flushes one RudderStack client until its queue is empty, by `until`: rudder-sdk-node before
+ * 3.0.16 sends one batch per `flush()`, so it is called again while events are queued. Promise-,
+ * callback- and synchronous clients all settle. Never rejects; `false` when the deadline came first
+ * (the flush itself goes on).
+ */
+export async function drainClient(
+  client: { flush?: (callback?: (error?: unknown) => void) => unknown } | null | undefined,
+  until: Deadline,
+  onError: FlushErrorLogger = logFlushError,
+): Promise<boolean> {
+  for (;;) {
+    if (until.expired) return false;
+    const before = queued(client);
+    const settled = await Promise.race([
+      settleFlush(client, onError, true).then(() => true),
+      until.wait,
+    ]);
+    if (!settled) return false;
+    const left = queued(client);
+    if (!left) return true;
+    if (before !== undefined && left >= before)
+      await Promise.race([
+        new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS)),
+        until.wait,
+      ]);
+  }
+}
+
+/**
+ * Flushes one client within `timeoutMs` (default {@link CLIENT_FLUSH_TIMEOUT_MS}), draining its
+ * queue. Resolves `false` when it did not finish in time.
  */
 export async function flushClient(
   client: { flush?: (callback?: (error?: unknown) => void) => unknown } | null | undefined,
   onError: FlushErrorLogger = logFlushError,
+  timeoutMs = CLIENT_FLUSH_TIMEOUT_MS,
 ): Promise<boolean> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const expired = new Promise<false>((resolve) => {
-    timer = setTimeout(() => resolve(false), CLIENT_FLUSH_TIMEOUT_MS);
-    timer.unref?.(); // never keeps the process alive
-  });
+  const until = deadline(timeoutMs);
   try {
-    const flushed = await Promise.race([
-      settleFlush(client, onError, true).then(() => true),
-      expired,
-    ]);
-    if (!flushed) warnOnce('flush-timeout', 'analytics flush did not finish in time; not waiting');
-    return flushed;
+    return await drainClient(client, until, onError);
   } finally {
-    clearTimeout(timer);
+    until.clear();
+  }
+}
+
+/** Options for {@link flush} and {@link shutdown}. */
+export interface FlushOptions {
+  /** Longest wait, for classifications and every client together. Default 10,000 ms. */
+  timeoutMs?: number | undefined;
+}
+
+/**
+ * Waits for pending classifications and evaluations, then sends everything queued in every
+ * RudderStack client the SDK has used (the configured one, and those given to interactions,
+ * contexts, wrappers, handlers and tracing) until their queues are empty, all within one
+ * `timeoutMs` (default 10 s). Call it before a script, worker or serverless handler exits.
+ * Does not end open interactions (see {@link shutdown}). Never throws; resolves `false` when it
+ * ran out of time (reported as `flush_timeout`).
+ */
+export async function flush({ timeoutMs }: FlushOptions = {}): Promise<boolean> {
+  const ms = validTimeout(timeoutMs, CLIENT_FLUSH_TIMEOUT_MS);
+  const until = deadline(ms);
+  try {
+    state.unflushed = false;
+    const finished = await Promise.race([pendingClassifications(ms), until.wait]);
+    rememberClient(state.config.analytics);
+    const clients: object[] = [];
+    for (const ref of state.clients) {
+      const client = ref.deref();
+      if (client) clients.push(client);
+      else state.clients.delete(ref);
+    }
+    const flushed = await Promise.all(
+      clients.map((c) => drainClient(c as Interaction['analytics'], until)),
+    );
+    const done = finished && flushed.every(Boolean);
+    if (!done)
+      reportError(
+        'flush_timeout',
+        'flush',
+        new RudderStackAiError(
+          `flush did not finish within ${String(ms)} ms; events still queued are sent later`,
+        ),
+      );
+    return done;
+  } catch (err) {
+    reportError('internal', 'flush', err);
+    return false;
+  } finally {
+    until.clear();
   }
 }
 
 /**
- * Waits for pending intent classifications (at most `timeoutMs`, default the classifier timeout
- * plus a second), then flushes every RudderStack client the SDK has used: the configured one,
- * and those given to interactions, contexts, wrappers, handlers and tracing. Call it before a
- * script, worker or serverless handler exits. Each client flush is awaited for at most
- * {@link CLIENT_FLUSH_TIMEOUT_MS}. Resolves to whether every classification and every client flush
- * finished in time.
+ * For a process that is about to stop (a SIGTERM handler): stops queueing classifications and
+ * evaluations, ends every open interaction as `response_status: incomplete` with
+ * `end_reason: shutdown`, then {@link flush}es, within `timeoutMs` (default 10 s). Never closes
+ * your RudderStack client, and never throws; safe to call more than once.
  */
-export async function flush({ timeoutMs }: { timeoutMs?: number } = {}): Promise<boolean> {
-  const finished = await pendingClassifications(timeoutMs);
-  rememberClient(state.config.analytics);
-  const clients: object[] = [];
-  for (const ref of state.clients) {
-    const client = ref.deref();
-    if (client) clients.push(client);
-    else state.clients.delete(ref);
+export async function shutdown({ timeoutMs }: FlushOptions = {}): Promise<boolean> {
+  state.shuttingDown = true;
+  for (const ref of [...state.openInteractions.values()]) {
+    const interaction = ref.deref();
+    if (interaction && !interaction.ended)
+      safe(() => interaction.end({ status: 'incomplete', endReason: 'shutdown' }), 'shutdown');
   }
-  const flushed = await Promise.all(clients.map((c) => flushClient(c as Interaction['analytics'])));
-  return finished && flushed.every(Boolean);
+  return flush({ timeoutMs });
 }
+
+const validTimeout = (ms: unknown, fallback: number): number =>
+  typeof ms === 'number' && Number.isFinite(ms) && ms >= 0 ? ms : fallback;

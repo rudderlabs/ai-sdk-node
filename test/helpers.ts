@@ -7,6 +7,7 @@ import {
   type TrackMessage,
   VERSION,
 } from '../src/index.ts';
+import { state } from '../src/core/state.ts';
 
 /** A message as this package emits it: properties and context are always set. */
 export type Emitted = TrackMessage & Required<Pick<TrackMessage, 'properties' | 'context'>>;
@@ -72,6 +73,7 @@ export function setup({
 }: ConfigureOptions & { global?: boolean } = {}): FakeAnalytics {
   const analytics = new FakeAnalytics();
   clearPrices();
+  state.shuttingDown = false;
   configure({
     analytics: global ? analytics : null,
     captureContent: false,
@@ -85,6 +87,8 @@ export function setup({
     serverFeedback: true,
     azureDeploymentModels: {},
     onError: null,
+    // Tests flush explicitly; an exit flush would only delay the worker.
+    flushOnExit: false,
     ...options,
   });
   checked.push(analytics);
