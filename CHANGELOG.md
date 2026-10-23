@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.6.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.5.0...v0.6.0) (2026-10-23)
+
+
+### Features
+
+* bound the SDK's memory with configurable limits ([#50](https://github.com/rudderlabs/ai-sdk-node/issues/50)) ([01fdebd](https://github.com/rudderlabs/ai-sdk-node/commit/01fdebd0ac21dd76d8c8cc4f2335b326d00e1b00))
+* drain clients on flush, add shutdown() and an exit flush ([#51](https://github.com/rudderlabs/ai-sdk-node/issues/51)) ([9663273](https://github.com/rudderlabs/ai-sdk-node/commit/9663273596461ebc69fe538ad75c24287c82ba5c))
+
+
+### Bug Fixes
+
+* contain every SDK failure and add an onError hook ([#49](https://github.com/rudderlabs/ai-sdk-node/issues/49)) ([698d5c7](https://github.com/rudderlabs/ai-sdk-node/commit/698d5c786179ae8639aabb40caec995c9e9354f7))
+* match Bedrock/Vertex model IDs and sort MCP name lists ([#48](https://github.com/rudderlabs/ai-sdk-node/issues/48)) ([47a1c69](https://github.com/rudderlabs/ai-sdk-node/commit/47a1c69380fcdaf417383b199166e586ce1db130))
+* **pricing:** price India-region Bedrock inference profiles ([#46](https://github.com/rudderlabs/ai-sdk-node/issues/46)) ([52fa555](https://github.com/rudderlabs/ai-sdk-node/commit/52fa555efe7f7a2b4303c79d9ec787e33fe3241f))
+
 ## [0.5.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.4.0...v0.5.0) (2026-10-19)
 
 
