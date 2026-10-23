@@ -937,7 +937,8 @@ export class Interaction {
     if (this.#untracked) return;
     if (!toolCalls) {
       const calls = count(n);
-      if (calls) this.#addTool(emptyTool(calls));
+      const tool = emptyTool(calls);
+      if (calls && !this.#addTool(tool)) this.#foldTool(tool);
       return;
     }
     for (const item of toolCalls) {
@@ -962,11 +963,18 @@ export class Interaction {
         );
       }
       if (call.span && tool) tool.spanMatched = true;
-      let folded = false;
       if (!tool) {
         tool = emptyTool();
-        folded = !this.#addTool(tool);
-        if (id && !folded) this.#toolsById.set(id, tool);
+        if (!this.#addTool(tool)) {
+          // Past the cap: its identity is counted, its outcome and event dropped (as Python and Go).
+          tool.name = normalized.name;
+          tool.mcpServer = normalized.mcpServer;
+          tool.parentTool = nonEmpty(call.parentTool);
+          tool.agentName = nonEmpty(call.agentName);
+          this.#foldTool(tool);
+          continue;
+        }
+        if (id) this.#toolsById.set(id, tool);
       }
       if (id && !call.localId) tool.id ??= id;
       tool.rawName ??= rawName;
@@ -977,7 +985,6 @@ export class Interaction {
       if (tool.args === undefined) tool.args = call.args;
       mergeToolResult(tool, call);
       this.#toolEvent(tool);
-      if (folded) this.#foldTool(tool);
     }
   }
 
@@ -996,15 +1003,8 @@ export class Interaction {
   #foldTool(tool: RecordedTool): void {
     const key = JSON.stringify(toolIdentity({ ...tool, name: tool.name ?? UNKNOWN_TOOL }));
     const folded = this.#toolOverflow.get(key);
-    if (!folded) {
-      this.#toolOverflow.set(key, { ...tool, fired: true, settled: true });
-      return;
-    }
-    folded.calls += tool.calls;
-    if (tool.error !== undefined) folded.error = folded.error === true || tool.error;
-    if (tool.error) folded.errorType ??= tool.errorType;
-    if (tool.durationMs !== undefined)
-      folded.durationMs = (folded.durationMs ?? 0) + tool.durationMs;
+    if (folded) folded.calls += tool.calls;
+    else this.#toolOverflow.set(key, { ...tool, fired: true, settled: true });
   }
 
   /**

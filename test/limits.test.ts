@@ -165,6 +165,45 @@ describe('maxCallsPerInteraction', () => {
       expect.objectContaining({ model: 'claude-x', call_count: 1, error_count: 1 }),
     ]);
   });
+
+  it('sends no tool event for a tool call past the cap', () => {
+    const analytics = setup({
+      limits: { maxCallsPerInteraction: 1 },
+      eventRules: { tools: { a: 'a_done' } },
+    });
+    const interaction = startInteraction({ userId: 'u' });
+    interaction.recordToolCall(1, [{ id: 't1', name: 'a', error: false }]);
+    interaction.recordToolCall(1, [{ id: 't2', name: 'a', error: false }]);
+    interaction.recordToolResult('t2', { error: true });
+    interaction.end();
+    expect(analytics.named('a_done')).toHaveLength(1);
+  });
+
+  it('keeps only the count of tool calls past the cap in tool_breakdown', () => {
+    const analytics = setup({ limits: { maxCallsPerInteraction: 1 }, toolBreakdown: true });
+    const interaction = startInteraction({ userId: 'u' });
+    interaction.recordToolCall(1, [{ id: 't1', name: 'a', error: false }]);
+    interaction.recordToolCall(1, [{ id: 't2', name: 'a', error: true, durationMs: 5 }]);
+    interaction.recordToolCall(1, [{ id: 't3', name: 'a', error: true, durationMs: 7 }]);
+    interaction.end();
+    expect(analytics.response().tool_breakdown).toEqual([
+      { tool_name: 'a', call_count: 3, error_count: 0 },
+    ]);
+  });
+
+  it('counts count-only tool calls past the cap in tool_call_count', () => {
+    const analytics = setup({ limits: { maxCallsPerInteraction: 1 }, toolBreakdown: true });
+    const interaction = startInteraction({ userId: 'u' });
+    interaction.recordToolCall(1, [{ id: 't1', name: 'a' }]);
+    interaction.recordToolCall(2);
+    interaction.end();
+    const p = analytics.response();
+    expect(p.tool_call_count).toBe(3);
+    expect(p.tool_breakdown).toEqual([
+      { tool_name: 'a', call_count: 1 },
+      { tool_name: 'unknown', call_count: 2 },
+    ]);
+  });
 });
 
 describe('bounded maps', () => {
