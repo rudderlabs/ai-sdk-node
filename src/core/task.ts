@@ -93,17 +93,23 @@ export async function aiTask<T>(
   } finally {
     if (flush) {
       // Classification and flush share one short deadline: a task never waits long on them.
-      const until = deadline(
-        validTimeout(
-          typeof flush === 'object' ? flush.timeoutMs : undefined,
-          TASK_FLUSH_TIMEOUT_MS,
-        ),
+      const ms = validTimeout(
+        typeof flush === 'object' ? flush.timeoutMs : undefined,
+        TASK_FLUSH_TIMEOUT_MS,
       );
+      const until = deadline(ms);
       try {
         // An opted-in classification goes out with the flush.
         await Promise.race([task?.classification(), until.wait]);
         // Resolved at the end, so a client an adapter supplied during the task is flushed too.
-        await drainClient(task?.analytics, until);
+        if (!(await drainClient(task?.analytics, until)))
+          reportError(
+            'flush_timeout',
+            'aiTask',
+            new RudderStackAiError(
+              `aiTask's flush did not finish within ${String(ms)} ms; not waiting`,
+            ),
+          );
       } catch (err) {
         // Never replaces the task's result or error.
         reportError('internal', 'aiTask', err);

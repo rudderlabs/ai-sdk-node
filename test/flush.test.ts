@@ -118,6 +118,18 @@ describe('aiTask auto-flush', () => {
     await short;
     expect(quick).toBe(true);
   });
+
+  it('reports flush_timeout when the flush runs out of time, and nothing when it finishes', async () => {
+    const { calls, onError } = reports();
+    const hung = Object.assign(checkedClient(), { flush: () => new Promise<void>(() => {}) });
+    setup({ analytics: hung, onError });
+    await expect(aiTask('t', { flush: { timeoutMs: 50 } }, () => 'ok')).resolves.toBe('ok');
+    expect(calls).toEqual([{ kind: 'flush_timeout', where: 'aiTask' }]);
+    calls.length = 0;
+    setup({ analytics: oldClient(1).client, onError });
+    await aiTask('t', {}, () => 'ok');
+    expect(calls).toEqual([]);
+  });
 });
 
 describe('flushOnExit', () => {
