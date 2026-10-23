@@ -102,6 +102,8 @@ interface State {
   traceLinked: WeakSet<object>;
   /** Events were sent since the last flush: the exit hook has something to do. */
   unflushed: boolean;
+  /** `shutdown()` ran: new background work (classification, evaluation) is dropped. */
+  shuttingDown: boolean;
   /** The `beforeExit` hook is registered (once per process). */
   exitHook: boolean;
   /** `client_outdated` was reported (once per process). */
@@ -160,6 +162,7 @@ const fresh = (): State => ({
   trackedStreams: new WeakMap<object, Array<() => void>>(),
   traceLinked: new WeakSet<object>(),
   unflushed: false,
+  shuttingDown: false,
   exitHook: false,
   outdatedClientReported: false,
 });

@@ -88,6 +88,28 @@ describe('shutdown()', () => {
     expect(client.named('ai_response_received')).toHaveLength(1);
   });
 
+  it('stops new classifications and evaluations, but interactions are still tracked', async () => {
+    let classified = 0;
+    let evaluated = 0;
+    const analytics = setup({
+      classifier: {
+        classify: () => {
+          classified++;
+          return { intent: 'x', outcome: 'resolved' };
+        },
+      },
+      evaluator: () => {
+        evaluated++;
+        return [{ evaluationName: 'e', scoreValue: 1, evaluator: 'code' }];
+      },
+    });
+    await shutdown();
+    await aiInteraction({ userId: 'u', promptText: 'hi' }, (i) => i.end({ responseText: 'ok' }));
+    await expect(flush()).resolves.toBe(true);
+    expect(analytics.named('ai_response_received')).toHaveLength(1);
+    expect([classified, evaluated]).toEqual([0, 0]);
+  });
+
   it('never closes the client', async () => {
     const client = Object.assign(checkedClient(), { flush: vi.fn(), close: vi.fn() });
     setup({ analytics: client });

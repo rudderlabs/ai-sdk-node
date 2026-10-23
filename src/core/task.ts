@@ -258,12 +258,13 @@ export async function flush({ timeoutMs }: FlushOptions = {}): Promise<boolean> 
 }
 
 /**
- * For a process that is about to stop (a SIGTERM handler): ends every open interaction as
- * `response_status: incomplete` with `end_reason: shutdown`, then {@link flush}es, within
- * `timeoutMs` (default 10 s). Never closes your RudderStack client, and never throws; safe to call
- * more than once.
+ * For a process that is about to stop (a SIGTERM handler): stops queueing classifications and
+ * evaluations, ends every open interaction as `response_status: incomplete` with
+ * `end_reason: shutdown`, then {@link flush}es, within `timeoutMs` (default 10 s). Never closes
+ * your RudderStack client, and never throws; safe to call more than once.
  */
 export async function shutdown({ timeoutMs }: FlushOptions = {}): Promise<boolean> {
+  state.shuttingDown = true;
   for (const ref of [...state.openInteractions.values()]) {
     const interaction = ref.deref();
     if (interaction && !interaction.ended)

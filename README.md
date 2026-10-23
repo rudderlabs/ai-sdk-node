@@ -455,7 +455,7 @@ const done = await flush(); // false if it ran out of time (reported as flush_ti
 
 ## Production
 
-- **Shutdown.** `shutdown({ timeoutMs })` ends every open interaction as `response_status: incomplete` with `end_reason: shutdown`, then flushes. It never closes your RudderStack client. The SDK installs no signal handlers, so call it from yours: `process.once('SIGTERM', async () => { await shutdown(); process.exit(0); })`.
+- **Shutdown.** `shutdown({ timeoutMs })` stops queueing new classifications and evaluations, ends every open interaction as `response_status: incomplete` with `end_reason: shutdown`, then flushes. It never closes your RudderStack client. The SDK installs no signal handlers, so call it from yours: `process.once('SIGTERM', async () => { await shutdown(); process.exit(0); })`.
 - **Process exit.** With `flushOnExit` (on by default), a process whose event loop empties (`beforeExit`) with events sent since the last flush flushes for at most 2 s first. `configure({ flushOnExit: false })` turns it off.
 - **Serverless.** AWS Lambda: `await flush()` before returning. Vercel: `waitUntil(flush())`. Cloud Run and containers: `shutdown()` on SIGTERM.
 - **Client.** Use `@rudderstack/rudder-sdk-node` 3.0.16 or later. Older versions slow down bursts of events (the SDK warns once, as `client_outdated`). For bursty servers, set `flushAt` to 100–200 so each request carries more events.
