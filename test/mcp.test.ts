@@ -15,9 +15,11 @@ import {
   ListToolsRequestSchema,
   McpError,
 } from '@modelcontextprotocol/sdk/types.js';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { z } from 'zod';
-import { resetMcpMemory } from '../src/mcp/memory.ts';
+import { configure, type ErrorInfo } from '../src/index.ts';
+import { callState, memory, resetMcpMemory, serverMemory } from '../src/mcp/memory.ts';
+import { dropOlderThan } from '../src/mcp/util.ts';
 import {
   trackMcpEventSubscription,
   wrapMcpEventSender,
@@ -481,10 +483,12 @@ describe('wrapMcpServer: tool calls', () => {
     expect((called.argument_keys as string[])[0]).toBe('k'.repeat(64));
   });
 
-  it('forgets argument hashes past 1,000 per scope', async () => {
+  it('forgets argument hashes past limits.maxMapEntries per server', async () => {
     const { server } = workspaceServer();
     const analytics = wrap(server);
     const client = await connect(server);
+    configure({ limits: { maxMapEntries: 1000 } });
+    onTestFinished(() => configure({ limits: null }));
     const _meta = { 'com.rudderstack/interaction_id': 'int_hashes' };
     const list = (id: string) =>
       client.callTool({ name: 'list_destinations', arguments: { workspace_id: id }, _meta });
@@ -1290,5 +1294,141 @@ describe('MCP Events (experimental)', () => {
       eventName: 'e',
     });
     expect(analytics.events).toEqual([]);
+  });
+});
+
+describe('wrapMcpServer: limits (maxMapEntries)', () => {
+  afterEach(() => configure({ limits: null }));
+
+  /** A fresh setup with maxMapEntries 2, recording what onError gets. */
+  const capped = (): { reports: ErrorInfo[]; analytics: FakeAnalytics } => {
+    const reports: ErrorInfo[] = [];
+    const analytics = setup({
+      onError: (_e, info) => reports.push(info),
+      limits: { maxMapEntries: 2 },
+    });
+    return { reports, analytics };
+  };
+  const reached = (where: string) => ({ kind: 'limit_reached', where });
+
+  it('caps the servers it remembers', () => {
+    const { reports } = capped();
+    for (const name of ['a', 'b', 'c']) serverMemory(name);
+    expect(memory.servers.size).toBe(2);
+    expect(reports).toContainEqual(reached('mcp.servers'));
+  });
+
+  it('caps the resources and tool schemas learned per server', () => {
+    let { reports } = capped();
+    const mem = serverMemory('s');
+    for (const uri of ['r1', 'r2', 'r3']) mem.resources.set(uri, uri);
+    expect(mem.resources.size).toBe(2);
+    expect(reports).toContainEqual(reached('mcp.resources'));
+    ({ reports } = capped());
+    for (const tool of ['t1', 't2', 't3']) mem.toolSchemas.set(tool, {});
+    expect(mem.toolSchemas.size).toBe(2);
+    expect(reports).toContainEqual(reached('mcp.toolSchemas'));
+  });
+
+  it('keeps call state per server name, each map capped', () => {
+    let { reports } = capped();
+    expect(callState('a')).toBe(callState('a'));
+    expect(callState('a')).not.toBe(callState('b'));
+    const state = callState('a');
+    for (const key of ['1', '2', '3']) state.clientSeen.set(key, 0);
+    expect(state.clientSeen.size).toBe(2);
+    expect(reports).toContainEqual(reached('mcp.clientSeen'));
+    ({ reports } = capped());
+    for (const key of ['1', '2', '3']) state.scopes.set(key, { calls: 0, last: undefined });
+    expect(state.scopes.size).toBe(2);
+    expect(reports).toContainEqual(reached('mcp.scopes'));
+    ({ reports } = capped());
+    for (const key of ['1', '2', '3']) memory.inputRequired.set(key, {} as never);
+    expect(memory.inputRequired.size).toBe(2);
+    expect(reports).toContainEqual(reached('mcp.inputRequired'));
+  });
+
+  /** A server with one tool, connected and seen, so only the maps under test fill up. */
+  const oneTool = async (
+    handler: () => Promise<void> = async () => undefined,
+  ): Promise<{ reports: ErrorInfo[]; analytics: FakeAnalytics; client: Client }> => {
+    const reports: ErrorInfo[] = [];
+    const analytics = setup({ onError: (_e, info) => reports.push(info) });
+    const server = new McpServer({ name: 'one-tool', version: '1' });
+    server.registerTool('list_destinations', { inputSchema: {} }, async () => {
+      await handler();
+      return { content: [{ type: 'text', text: 'ok' }] };
+    });
+    wrapMcpServer(server);
+    const client = await connect(server);
+    await client.listTools();
+    // Capped only now: the client and server were remembered under the default limits.
+    configure({ limits: { maxMapEntries: 2 } });
+    return { reports, analytics, client };
+  };
+
+  it('caps the argument hashes of a server across its scopes', async () => {
+    const { reports, analytics, client } = await oneTool();
+    const _meta = { 'com.rudderstack/interaction_id': 'int_1' };
+    for (const workspace_id of ['w1', 'w2', 'w3', 'w1'])
+      await client.callTool({ name: 'list_destinations', arguments: { workspace_id }, _meta });
+    expect(callState('one-tool').argHashes.size).toBe(2);
+    expect(reports).toContainEqual(reached('mcp.argHashes'));
+    // w1 was the oldest hash, evicted by w3: its repeat counts as a first call.
+    expect(analytics.named('mcp_tool_called').map((e) => e.properties.retry_count)).toEqual([
+      0, 0, 0, 0,
+    ]);
+  });
+
+  it('caps requests awaiting their response on a connection', async () => {
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    const { reports, client } = await oneTool(() => gate);
+    const calls = [1, 2, 3].map(() =>
+      client.callTool({ name: 'list_destinations', arguments: {} }),
+    );
+    await vi.waitFor(() => expect(reports).toContainEqual(reached('mcp.incoming')));
+    release();
+    for (const result of await Promise.all(calls)) expect(result.isError).toBeFalsy();
+  });
+
+  it('caps subscription expiry timers, clearing the evicted ones', () => {
+    vi.useFakeTimers();
+    const reports: ErrorInfo[] = [];
+    const { server } = workspaceServer();
+    const analytics = setup({ onError: (_e, info) => reports.push(info) });
+    wrapMcpServer(server as any, { mcpEvents: true });
+    // The client is remembered under the default limits; only the timers are capped.
+    trackMcpEventSubscription(server, {
+      action: 'callback_failed',
+      subscriptionId: 's0',
+      eventName: 'e',
+    });
+    configure({ limits: { maxMapEntries: 2 } });
+    for (const id of ['s1', 's2', 's3'])
+      trackMcpEventSubscription(server, {
+        action: 'created',
+        subscriptionId: id,
+        eventName: 'e',
+        ttlMs: 1000,
+      });
+    expect(memory.expiries.size).toBe(2);
+    expect(reports).toContainEqual(reached('mcp.expiries'));
+    vi.advanceTimersByTime(1000);
+    const expired = analytics
+      .named('mcp_event_subscription_changed')
+      .filter((e) => e.properties.subscription_action === 'expired')
+      .map((e) => e.properties.subscription_id);
+    expect(expired).toEqual(['s2', 's3']);
+  });
+
+  it('drops pending entries older than a limit, oldest first', () => {
+    const map = new Map<string, { start: number }>([
+      ['old', { start: 0 }],
+      ['mid', { start: 50 }],
+      ['new', { start: 200 }],
+    ]);
+    dropOlderThan(map, 100, 200);
+    expect([...map.keys()]).toEqual(['new']);
   });
 });

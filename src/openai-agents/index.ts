@@ -30,6 +30,7 @@ import type {
   StreamRunOptions,
   TracingProcessor,
 } from '@openai/agents';
+import { BoundedMap, BoundedSet } from '../core/bounded.js';
 import { currentInteraction } from '../core/context.js';
 import { debugError, errorKind, safe, warnOnce } from '../core/debug.js';
 import {
@@ -357,8 +358,13 @@ interface SpanNode {
  * Registered process-wide by the run helpers; needs Agents SDK tracing enabled (the default).
  */
 export class RudderStackAgentsTraceProcessor implements TracingProcessor {
-  readonly #spans = new Map<string, SpanNode>();
-  readonly #traces = new Map<string, Set<string>>();
+  readonly #spans = new BoundedMap<string, SpanNode>('openai-agents.spans');
+  readonly #traces = new BoundedMap<string, Set<string>>('openai-agents.traces');
+
+  /** @internal Entries held, for tests. */
+  get sizes(): { spans: number; traces: number } {
+    return { spans: this.#spans.size, traces: this.#traces.size };
+  }
 
   onTraceStart(): Promise<void> {
     return Promise.resolve();
@@ -379,7 +385,8 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
         agentName: span.spanData.type === 'agent' ? span.spanData.name : undefined,
         interaction: interaction && runs.has(interaction) ? interaction : undefined,
       });
-      const ids = this.#traces.get(span.traceId) ?? new Set<string>();
+      const ids =
+        this.#traces.get(span.traceId) ?? new BoundedSet<string>('openai-agents.traceSpans');
       ids.add(span.spanId);
       this.#traces.set(span.traceId, ids);
     });
@@ -543,7 +550,7 @@ async function begin(
     runner,
     startingAgent: agent,
     currentAgent: agent,
-    toolStarts: new Map(),
+    toolStarts: new BoundedMap('openai-agents.toolStarts'),
   };
   runs.set(interaction, run);
   interaction.callStarted(INTEGRATION);

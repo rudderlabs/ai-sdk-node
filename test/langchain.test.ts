@@ -30,6 +30,7 @@ import { aiContext, aiInteraction, flush } from '../src/index.ts';
 import { wrapAnthropic } from '../src/anthropic/index.ts';
 import { markRecorded } from '../src/core/errors.ts';
 import { RudderStackCallbackHandler } from '../src/langchain/index.ts';
+import { configure, type ErrorInfo } from '../src/index.ts';
 import { captureWarnings, checkedClient, setup } from './helpers.ts';
 
 const PRICES = {
@@ -957,5 +958,20 @@ describe('RudderStackCallbackHandler', () => {
     });
     await flush();
     expect(analytics.names()).toEqual(['ai_user_prompt_created', 'ai_response_received']);
+  });
+});
+
+describe('limits: run map', () => {
+  it('holds at most maxMapEntries runs, reporting limit_reached', () => {
+    const calls: ErrorInfo[] = [];
+    setup({ onError: (_e, info) => calls.push(info), limits: { maxMapEntries: 2 } });
+    const handler = new RudderStackCallbackHandler();
+    try {
+      for (let i = 0; i < 3; i++) handler.handleChainStart({} as never, {}, `run-${String(i)}`);
+      expect(handler.runCount).toBe(2);
+      expect(calls).toEqual([{ kind: 'limit_reached', where: 'langchain.runs' }]);
+    } finally {
+      configure({ limits: null });
+    }
   });
 });

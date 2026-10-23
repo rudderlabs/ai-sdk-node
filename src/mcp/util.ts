@@ -218,16 +218,13 @@ export function closedList(values: readonly unknown[] | undefined): string[] {
   return out;
 }
 
-/** A `Map` that forgets its oldest entries past `max`. */
-export class BoundedMap<K, V> extends Map<K, V> {
-  constructor(private readonly max: number) {
-    super();
-  }
-
-  override set(key: K, value: V): this {
-    if (this.has(key)) this.delete(key);
-    super.set(key, value);
-    while (this.size > this.max) this.delete(this.keys().next().value as K);
-    return this;
+/**
+ * Drops entries that started before `now - ms`. Entries are added in time order, so it stops at
+ * the first one still fresh.
+ */
+export function dropOlderThan<K>(map: Map<K, { start: number }>, ms: number, now: number): void {
+  for (const [key, entry] of map) {
+    if (entry.start >= now - ms) return;
+    map.delete(key);
   }
 }

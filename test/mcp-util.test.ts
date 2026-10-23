@@ -1,6 +1,5 @@
 import { describe, expect, it } from 'vitest';
 import {
-  BoundedMap,
   argumentsHash,
   canonicalJson,
   cap,
@@ -151,11 +150,5 @@ describe('mcp util', () => {
     expect(closedList(undefined)).toEqual(['other']);
     expect(cap('😀😀😀', 2)).toBe('😀😀');
     expect(cap('abc', 5)).toBe('abc');
-  });
-
-  it('forgets the oldest entries past its size', () => {
-    const m = new BoundedMap<string, number>(2);
-    m.set('a', 1).set('b', 2).set('a', 3).set('c', 4);
-    expect([...m.keys()]).toEqual(['a', 'c']);
   });
 });

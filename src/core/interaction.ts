@@ -3,7 +3,7 @@ import { scheduleClassification } from './classify.js';
 import { ATTACHMENT_TYPES, PAUSE_REASONS, RESPONSE_STATUSES, SURFACES } from './constants.js';
 import { aiContext } from './context.js';
 import { resolveIdentity, withSessionId, type CookieInput, type RequestLike } from './cookies.js';
-import { debug, reportError, safe, warnOnce } from './debug.js';
+import { debug, reportError, RudderStackAiError, safe, warnOnce } from './debug.js';
 import { emit, fitToolEventProperties } from './emit.js';
 import {
   errorTypeForError,
@@ -189,7 +189,15 @@ export interface EndOptions {
   responseText?: string | undefined;
   /** Extra (custom) properties for `ai_response_received`. SDK-owned property names are ignored. */
   extraProperties?: Record<string, unknown> | undefined;
+  /**
+   * The SDK ended the interaction itself: sent as `end_reason`, with `response_status: incomplete`.
+   * @internal
+   */
+  endReason?: EndReason | undefined;
 }
+
+/** Why the SDK ended an interaction itself (`end_reason`). */
+export type EndReason = 'shutdown' | 'ttl_expired';
 
 /** One tool call the model made, for {@link Interaction.recordToolCall}. */
 export interface ToolCall {
@@ -294,6 +302,8 @@ interface RecordedCall {
   endedAt: number;
   /** Already matched by a report of the same call from the other source. */
   matched: boolean;
+  /** Folds calls past `maxCallsPerInteraction`; `costUsd` is then the priced sum. */
+  overflow?: { unpricedOk: boolean; ok: boolean; unpricedServerTools: boolean };
 }
 
 /** Response and request model names of one call: equal, or one extends the other (`gpt-4o-2024-08-06`). */
@@ -346,6 +356,7 @@ const RESERVED_PROPERTIES = new Set([
   'surface',
   'pause_reason',
   'client_disconnected',
+  'end_reason',
   'attachment_count',
   'attachment_types',
 ]);
@@ -406,6 +417,51 @@ const isSpanIntegration = (integration: Integration | undefined): boolean =>
 const forgotten = new FinalizationRegistry<string>((id) => {
   if (!state.openInteractions.get(id)?.deref()) state.openInteractions.delete(id);
 });
+
+let nextSweep = 0;
+/** At most one TTL sweep per this many ms (piggy-backed on starts and ends: no timer). */
+const SWEEP_EVERY_MS = 1000;
+
+/** Ends interactions open past `limits.interactionTtlMs`; forgets collected ones. */
+function sweepOpen(force = false): void {
+  const now = Date.now();
+  if (!force && now < nextSweep) return;
+  nextSweep = now + SWEEP_EVERY_MS;
+  const cutoff = now - state.config.limits.interactionTtlMs;
+  let expired = 0;
+  for (const [id, ref] of [...state.openInteractions]) {
+    const interaction = ref.deref();
+    if (!interaction || interaction.ended) state.openInteractions.delete(id);
+    else if (interaction.startedAt < cutoff) {
+      expired++;
+      interaction.end({ status: 'incomplete', endReason: 'ttl_expired' });
+    }
+  }
+  if (expired)
+    reportError(
+      'limit_reached',
+      'interactionTtlMs',
+      new RudderStackAiError(
+        `${String(expired)} interaction(s) stayed open past limits.interactionTtlMs; ended as incomplete`,
+      ),
+    );
+}
+
+/** Whether a new interaction may be tracked: fewer than `limits.maxOpenInteractions` are open. */
+function admit(): boolean {
+  sweepOpen();
+  const max = state.config.limits.maxOpenInteractions;
+  if (state.openInteractions.size >= max) sweepOpen(true);
+  if (state.openInteractions.size < max) return true;
+  reportError(
+    'limit_reached',
+    'maxOpenInteractions',
+    new RudderStackAiError(
+      `limits.maxOpenInteractions (${String(max)}) interactions are open; new ones run untracked until some end`,
+    ),
+  );
+  return false;
+}
 
 /** The open (not yet ended) interaction with this id, if any. */
 export function openInteraction(id: string): Interaction | undefined {
@@ -498,9 +554,19 @@ export class Interaction {
   #spanResponseText: string | undefined;
   #firstToken: number | undefined;
   readonly #calls: RecordedCall[] = [];
+  /** Calls past `maxCallsPerInteraction`, folded per breakdown group. */
+  readonly #overflow = new Map<string, RecordedCall>();
+  /** Every call recorded, stored or folded; the last one and the last successful one. */
+  #callCount = 0;
+  #last: RecordedCall | undefined;
+  #lastOk: { call: RecordedCall; seq: number } | undefined;
   readonly #seen = new Map<string, RecordedCall>();
   readonly #tools: RecordedTool[] = [];
+  /** Tool calls past `maxCallsPerInteraction`, folded per breakdown identity. */
+  readonly #toolOverflow = new Map<string, RecordedTool>();
   readonly #toolsById = new Map<string, RecordedTool>();
+  /** Refused at `maxOpenInteractions`: runs as a no-op. */
+  readonly #untracked: boolean;
   #outcome:
     | {
         status: ResponseStatus;
@@ -555,8 +621,25 @@ export class Interaction {
     this.#explicitAnalytics = o.explicitAnalytics;
     this.#adapterAnalytics = o.adapterAnalytics;
     this.#context = o.context;
+    this.#untracked = !(safe(admit, 'Interaction') ?? true);
+    if (this.#untracked) return;
     state.openInteractions.set(this.id, new WeakRef(this));
     forgotten.register(this, this.id);
+  }
+
+  /** @internal When it started (epoch ms). */
+  get startedAt(): number {
+    return this.#startedAt;
+  }
+
+  /** @internal Model calls stored with their details (at most `maxCallsPerInteraction`). */
+  get storedCalls(): number {
+    return this.#calls.length;
+  }
+
+  /** @internal Tool calls stored with their details (at most `maxCallsPerInteraction`). */
+  get storedTools(): number {
+    return this.#tools.length;
   }
 
   /**
@@ -599,6 +682,7 @@ export class Interaction {
   get keepsText(): boolean {
     return (
       !this.ended &&
+      !this.#untracked &&
       ((this.classify && state.config.classifier !== null) || state.config.evaluator !== null)
     );
   }
@@ -690,6 +774,7 @@ export class Interaction {
   }
 
   #recordCall(input: LlmCall): boolean {
+    if (this.#untracked) return false;
     if (this.ended) {
       debug('call reported after interaction ended', this.id);
       return false;
@@ -793,8 +878,13 @@ export class Interaction {
       mergeTwin(twin, recorded);
       return false;
     }
-    this.#calls.push(recorded);
-    if (responseKey) this.#seen.set(responseKey, recorded);
+    const seq = this.#callCount++;
+    this.#last = recorded;
+    if (!recorded.errorType) this.#lastOk = { call: recorded, seq };
+    const max = state.config.limits.maxCallsPerInteraction;
+    if (this.#calls.length < max) this.#calls.push(recorded);
+    else this.#fold(recorded, max);
+    if (responseKey && this.#seen.size < max) this.#seen.set(responseKey, recorded);
     if (state.config.emitLlmCalls)
       safe(() => {
         const props = this.#callEvent(recorded);
@@ -802,6 +892,33 @@ export class Interaction {
       });
     else this.#flush();
     return true;
+  }
+
+  /** A call past `maxCallsPerInteraction`: only its totals are kept, in its breakdown group. */
+  #fold(call: RecordedCall, max: number): void {
+    if (!this.#overflow.size && !this.#toolOverflow.size) this.#capReached(max);
+    const key = breakdownKey(call);
+    const folded = this.#overflow.get(key);
+    if (folded) foldCall(folded, call);
+    else {
+      const first: RecordedCall = { ...call, matched: true };
+      first.overflow = {
+        ok: !call.errorType,
+        unpricedOk: !call.errorType && call.costUsd === undefined,
+        unpricedServerTools: call.serverToolCallCount > 0 && call.serverToolCostUsd === undefined,
+      };
+      this.#overflow.set(key, first);
+    }
+  }
+
+  #capReached(max: number): void {
+    reportError(
+      'limit_reached',
+      'maxCallsPerInteraction',
+      new RudderStackAiError(
+        `an interaction recorded more than limits.maxCallsPerInteraction (${String(max)}) calls; only its totals grow`,
+      ),
+    );
   }
 
   /**
@@ -817,9 +934,11 @@ export class Interaction {
     n: number,
     toolCalls?: ReadonlyArray<string | null | undefined | ToolCall>,
   ): void {
+    if (this.#untracked) return;
     if (!toolCalls) {
       const calls = count(n);
-      if (calls) this.#tools.push(emptyTool(calls));
+      const tool = emptyTool(calls);
+      if (calls && !this.#addTool(tool)) this.#foldTool(tool);
       return;
     }
     for (const item of toolCalls) {
@@ -846,7 +965,15 @@ export class Interaction {
       if (call.span && tool) tool.spanMatched = true;
       if (!tool) {
         tool = emptyTool();
-        this.#tools.push(tool);
+        if (!this.#addTool(tool)) {
+          // Past the cap: its identity is counted, its outcome and event dropped (as Python and Go).
+          tool.name = normalized.name;
+          tool.mcpServer = normalized.mcpServer;
+          tool.parentTool = nonEmpty(call.parentTool);
+          tool.agentName = nonEmpty(call.agentName);
+          this.#foldTool(tool);
+          continue;
+        }
         if (id) this.#toolsById.set(id, tool);
       }
       if (id && !call.localId) tool.id ??= id;
@@ -859,6 +986,25 @@ export class Interaction {
       mergeToolResult(tool, call);
       this.#toolEvent(tool);
     }
+  }
+
+  /** Stores a new tool call; `false` past `maxCallsPerInteraction`, where it is folded instead. */
+  #addTool(tool: RecordedTool): boolean {
+    const max = state.config.limits.maxCallsPerInteraction;
+    if (this.#tools.length < max) {
+      this.#tools.push(tool);
+      return true;
+    }
+    if (!this.#overflow.size && !this.#toolOverflow.size) this.#capReached(max);
+    return false;
+  }
+
+  /** A tool call past the cap: counted in its `tool_breakdown` identity only. */
+  #foldTool(tool: RecordedTool): void {
+    const key = JSON.stringify(toolIdentity({ ...tool, name: tool.name ?? UNKNOWN_TOOL }));
+    const folded = this.#toolOverflow.get(key);
+    if (folded) folded.calls += tool.calls;
+    else this.#toolOverflow.set(key, { ...tool, fired: true, settled: true });
   }
 
   /**
@@ -888,7 +1034,7 @@ export class Interaction {
    * says what a `paused` run waits for.
    */
   hintOutcome(status: ResponseStatus, errorType?: string, pauseReason?: PauseReason): void {
-    this.#outcome = { status, errorType, pauseReason, calls: this.#calls.length };
+    this.#outcome = { status, errorType, pauseReason, calls: this.#callCount };
   }
 
   /** @internal The client went away (request closed, stream aborted) before the answer finished. */
@@ -923,7 +1069,7 @@ export class Interaction {
   /** @internal Overrides the primary model for the calls recorded so far. */
   primaryModel(model: string, provider?: string): void {
     // Applies to the calls recorded so far; a later successful call takes over again.
-    this.#primary = { model, provider, calls: this.#calls.length };
+    this.#primary = { model, provider, calls: this.#callCount };
   }
 
   /** Runs `fn` with this interaction active, so model calls inside report into it. */
@@ -1024,8 +1170,13 @@ export class Interaction {
     extraProperties,
     pauseReason,
     clientDisconnected,
+    endReason,
   }: EndOptions): Record<string, unknown> | undefined {
     if (this.ended) return undefined;
+    if (this.#untracked) {
+      this.ended = true;
+      return undefined;
+    }
     // Streams closed by the hooks below must not end the interaction a second time.
     this.#endAfterStreams = false;
     if (status !== undefined && !RESPONSE_STATUSES.has(status)) {
@@ -1057,7 +1208,13 @@ export class Interaction {
     const props = safe(
       () => ({
         ...extras,
-        ...this.#build(status, errorType, responseText ?? this.#spanResponseText, pauseReason),
+        ...this.#build(
+          status,
+          errorType,
+          responseText ?? this.#spanResponseText,
+          pauseReason,
+          endReason,
+        ),
       }),
       'end',
     );
@@ -1066,7 +1223,9 @@ export class Interaction {
       prompt: this.#prompt,
       answer: responseText ?? this.#answer,
       messages: this.#messages,
-      toolNames: this.#tools.flatMap((t) => (t.name ? [t.name] : [])),
+      toolNames: [...this.#tools, ...this.#toolOverflow.values()].flatMap((t) =>
+        t.name ? [t.name] : [],
+      ),
     };
     // Classified and scored after the answer is out, and only answers that succeeded.
     if (props?.response_status === 'success' && this.classify && state.config.classifier)
@@ -1101,6 +1260,7 @@ export class Interaction {
   // that call's integration tag and an adapter's client can still be picked up.
   // Its original time is kept in `timestamp`.
   #send(event: string, properties: () => Record<string, unknown>): void {
+    if (this.#untracked) return;
     this.#pending.push([event, properties, new Date()]);
     if (event !== 'ai_user_prompt_created') this.#settled = true;
     this.#flush();
@@ -1232,13 +1392,15 @@ export class Interaction {
     errorType: string | undefined,
     responseText: string | undefined,
     pauseReason: PauseReason | undefined,
+    endReason: EndReason | undefined,
   ) {
-    const calls = this.#calls;
-    const ok = calls.filter((c) => !c.errorType);
-    const last = calls.at(-1);
+    const calls = this.#allCalls();
+    const last = this.#last;
     // The last call decides: a failed final call fails the answer even after earlier
     // successes (the app caught the error), while a retry that succeeded is a success.
-    if (!status && this.#outcome && this.#outcome.calls === calls.length) {
+    // The SDK closing an open interaction (shutdown, TTL): the answer never finished.
+    if (endReason) status = 'incomplete';
+    if (!status && this.#outcome && this.#outcome.calls === this.#callCount) {
       status = this.#outcome.status;
       errorType ??= this.#outcome.errorType;
       pauseReason ??= this.#outcome.pauseReason;
@@ -1259,6 +1421,7 @@ export class Interaction {
 
     const p = this.#base();
     p.response_status = status;
+    if (endReason) p.end_reason = endReason;
     if (status === 'paused') {
       if (pauseReason !== undefined && !PAUSE_REASONS.has(pauseReason)) {
         warnOnce('invalid-pause-reason', `invalid pause reason ${shown(pauseReason)}`);
@@ -1268,13 +1431,12 @@ export class Interaction {
     }
     p.trigger = this.trigger;
     if (this.#clientDisconnected) p.client_disconnected = true;
-    const lastOk = ok.at(-1);
+    const lastOk = this.#lastOk?.call;
     // The last successful call; when none succeeded, the last attempted one.
     const named = lastOk ?? last;
+    // An explicit primary model holds until a later successful call.
     const override =
-      this.#primary && !ok.some((c) => calls.indexOf(c) >= (this.#primary?.calls ?? 0))
-        ? this.#primary
-        : undefined;
+      this.#primary && (this.#lastOk?.seq ?? -1) < this.#primary.calls ? this.#primary : undefined;
     const primary =
       override ?? (named ? { model: named.model, provider: named.provider } : undefined);
     if (primary?.model) p.primary_model = primary.model;
@@ -1286,9 +1448,10 @@ export class Interaction {
       k: 'callCount' | 'inputTokens' | 'outputTokens' | 'cachedInputTokens' | 'cacheWriteTokens',
     ) => calls.reduce((a, c) => a + c[k], 0);
     p.llm_call_count = sum('callCount');
-    p.tool_call_count = this.#tools.reduce((a, t) => a + t.calls, 0);
+    const tools = [...this.#tools, ...this.#toolOverflow.values()];
+    p.tool_call_count = tools.reduce((a, t) => a + t.calls, 0);
     // A cancelled turn with no recorded call has unknown usage: omit it rather than report a free turn.
-    if (status !== 'cancelled' || calls.length > 0) {
+    if (status !== 'cancelled' || this.#callCount > 0) {
       p.total_input_tokens = sum('inputTokens');
       p.total_output_tokens = sum('outputTokens');
       if (calls.some((c) => c.reasoningTokens !== undefined))
@@ -1304,7 +1467,7 @@ export class Interaction {
     if (this.outcome) p.outcome = this.outcome;
     const breakdown = this.#breakdown();
     if (breakdown.length) p.usage_breakdown = breakdown;
-    if (this.toolBreakdown && this.#tools.length) p.tool_breakdown = toolBreakdown(this.#tools);
+    if (this.toolBreakdown && tools.length) p.tool_breakdown = toolBreakdown(tools);
     const text =
       responseText !== undefined && this.captureContent ? redactText(responseText) : undefined;
     if (text !== undefined) p.response_text = text;
@@ -1312,19 +1475,18 @@ export class Interaction {
     return p;
   }
 
+  /** Stored calls, then the folded ones past the cap. */
+  #allCalls(): RecordedCall[] {
+    return this.#overflow.size ? [...this.#calls, ...this.#overflow.values()] : this.#calls;
+  }
+
   #breakdown(): Array<Record<string, unknown>> {
     const groups = new Map<
       string,
       { entry: Record<string, unknown> & UsageTotals; calls: RecordedCall[] }
     >();
-    for (const c of this.#calls) {
-      const key = JSON.stringify([
-        c.agentName ?? '',
-        c.provider ?? '',
-        c.model ?? '',
-        c.requestedModel ?? '',
-        c.serviceTier ?? '',
-      ]);
+    for (const c of this.#allCalls()) {
+      const key = breakdownKey(c);
       let g = groups.get(key);
       if (!g) {
         const entry: Record<string, unknown> & UsageTotals = {
@@ -1507,6 +1669,47 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
   kept.responseId ??= later.responseId;
   kept.finishReason ??= later.finishReason;
   kept.serviceTier ??= later.serviceTier;
+}
+
+/** A call's `usage_breakdown` group. */
+const breakdownKey = (c: RecordedCall): string =>
+  JSON.stringify([
+    c.agentName ?? '',
+    c.provider ?? '',
+    c.model ?? '',
+    c.requestedModel ?? '',
+    c.serviceTier ?? '',
+  ]);
+
+/** Adds `call` to a folded group: totals summed; cost and fee known only when every call's is. */
+function foldCall(into: RecordedCall, call: RecordedCall): void {
+  const o = into.overflow ?? { ok: false, unpricedOk: false, unpricedServerTools: false };
+  into.overflow = o;
+  if (!call.errorType) o.ok = true;
+  if (!call.errorType && call.costUsd === undefined) o.unpricedOk = true;
+  if (call.serverToolCallCount && call.serverToolCostUsd === undefined)
+    o.unpricedServerTools = true;
+  into.callCount += call.callCount;
+  into.errorCount += call.errorCount;
+  into.inputTokens += call.inputTokens;
+  into.outputTokens += call.outputTokens;
+  if (call.reasoningTokens !== undefined)
+    into.reasoningTokens = (into.reasoningTokens ?? 0) + call.reasoningTokens;
+  into.cachedInputTokens += call.cachedInputTokens;
+  into.cacheWriteTokens += call.cacheWriteTokens;
+  into.cacheWrite1hTokens += call.cacheWrite1hTokens;
+  into.serverToolCallCount += call.serverToolCallCount;
+  into.serverToolCostUsd = o.unpricedServerTools
+    ? undefined
+    : (into.serverToolCostUsd ?? 0) + (call.serverToolCostUsd ?? 0);
+  // Priced sum; unknown when a successful call was unpriced (as the totals rule says).
+  into.costUsd = o.unpricedOk
+    ? undefined
+    : into.costUsd === undefined && call.costUsd === undefined
+      ? undefined
+      : (into.costUsd ?? 0) + (call.costUsd ?? 0);
+  // Read as one call by the totals: successful when any was.
+  into.errorType = o.ok ? undefined : (into.errorType ?? call.errorType);
 }
 
 function emptyTool(calls = 1): RecordedTool {

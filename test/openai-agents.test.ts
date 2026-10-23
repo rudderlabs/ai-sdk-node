@@ -31,7 +31,9 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { z } from 'zod';
 import { aiInteraction, Interaction } from '../src/index.ts';
 import { INTERACTION_ID_META } from '../src/internal/mcp-meta.ts';
+import { configure, type ErrorInfo } from '../src/index.ts';
 import {
+  RudderStackAgentsTraceProcessor,
   rudderStackMcpToolMeta,
   trackedRun,
   trackedRunStreamed,
@@ -846,5 +848,24 @@ describe('containment: SDK failures never reach the caller', () => {
     await expect(
       trackedRun(runner(new ScriptedModel([modelError(err)])), agent, 'hello', {}, tracking),
     ).rejects.toBe(err);
+  });
+});
+
+describe('limits: trace processor maps', () => {
+  afterEach(() => configure({ limits: null }));
+
+  it('keeps at most maxMapEntries spans and traces, reporting limit_reached', async () => {
+    const calls: ErrorInfo[] = [];
+    setup({ onError: (_e, info) => calls.push(info), limits: { maxMapEntries: 2 } });
+    const processor = new RudderStackAgentsTraceProcessor();
+    for (let i = 0; i < 3; i++)
+      await processor.onSpanStart({
+        spanId: `s${String(i)}`,
+        traceId: `t${String(i)}`,
+        parentId: null,
+        spanData: { type: 'custom', name: 'x', data: {} },
+      } as never);
+    expect(processor.sizes).toEqual({ spans: 2, traces: 2 });
+    expect(calls).toEqual([{ kind: 'limit_reached', where: 'openai-agents.spans' }]);
   });
 });

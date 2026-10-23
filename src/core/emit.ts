@@ -1,6 +1,13 @@
 import { VERSION } from '../version.js';
 import { LIBRARY_NAME, SPEC_VERSION, SYSTEM_ANONYMOUS_ID } from './constants.js';
-import { debug, debugError, errorKind, warnOnce } from './debug.js';
+import {
+  debug,
+  debugError,
+  errorKind,
+  reportError,
+  RudderStackAiError,
+  warnOnce,
+} from './debug.js';
 import { state } from './state.js';
 import type { AnalyticsClient, Integration, MessageContext, TrackMessage } from './types.js';
 
@@ -154,6 +161,25 @@ export function rememberClient(analytics: AnalyticsClient | null | undefined): v
   if (!analytics || typeof analytics !== 'object') return;
   guardFlush(analytics);
   if (state.clientSeen.has(analytics)) return;
+  const max = state.config.limits.maxMapEntries;
+  if (state.clients.size >= max)
+    for (const ref of state.clients) if (!ref.deref()) state.clients.delete(ref);
+  if (state.clients.size >= max) {
+    // The oldest go; one is remembered again when the SDK next sends through it.
+    for (const ref of state.clients) {
+      if (state.clients.size < max) break;
+      state.clients.delete(ref);
+      const client = ref.deref();
+      if (client) state.clientSeen.delete(client);
+    }
+    reportError(
+      'limit_reached',
+      'clients',
+      new RudderStackAiError(
+        `more than limits.maxMapEntries (${String(max)}) RudderStack clients; flush() forgets the oldest`,
+      ),
+    );
+  }
   state.clientSeen.add(analytics);
   state.clients.add(new WeakRef(analytics));
 }

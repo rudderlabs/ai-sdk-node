@@ -4,7 +4,9 @@ import { registerPrices, type ModelPrice } from './pricing.js';
 import { evaluatorConfig, type EvaluateFn } from './score.js';
 import type { RedactFn } from './redact.js';
 import { toolRules, type EventRules } from './tool-rules.js';
-import { state } from './state.js';
+import { DEFAULT_LIMITS, state, type Limits } from './state.js';
+
+export { DEFAULT_LIMITS, type Limits };
 import type { AnalyticsClient } from './types.js';
 
 /** Options for {@link configure}. Every key is optional; only the keys you pass change. */
@@ -84,6 +86,28 @@ export interface ConfigureOptions {
    * `null` restores the warnings.
    */
   onError?: OnErrorFn | null;
+  /**
+   * Memory limits, merged into the current ones; `null` restores the defaults:
+   * `{ maxOpenInteractions: 10000, interactionTtlMs: 3600000, maxCallsPerInteraction: 1000,
+   * maxMapEntries: 10000 }`. Each must be a positive integer. Hitting one is reported as
+   * `limit_reached` (see `onError`).
+   */
+  limits?: Partial<Limits> | null;
+}
+
+/** `configure({ limits })` validated: the new limits, or a `TypeError`. */
+function limitsOf(value: Partial<Limits> | null | undefined): Limits {
+  if (value === null || value === undefined) return { ...DEFAULT_LIMITS };
+  if (typeof value !== 'object') throw new TypeError('limits must be an object');
+  const next: Limits = { ...state.config.limits };
+  for (const key of Object.keys(DEFAULT_LIMITS) as Array<keyof Limits>) {
+    const v = value[key];
+    if (v === undefined) continue;
+    if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 1)
+      throw new TypeError(`limits.${key} must be a positive integer`);
+    next[key] = v;
+  }
+  return next;
 }
 
 /**
@@ -101,6 +125,7 @@ export function configure(options: ConfigureOptions = {}): void {
   // Validated first, so an invalid option changes nothing.
   const rules = 'eventRules' in options ? toolRules(options.eventRules) : undefined;
   const evaluator = 'evaluator' in options ? evaluatorConfig(options.evaluator) : undefined;
+  const limits = 'limits' in options ? limitsOf(options.limits) : undefined;
   let azureDeploymentModels: Map<string, string> | undefined;
   if ('azureDeploymentModels' in options) {
     azureDeploymentModels = new Map();
@@ -146,6 +171,7 @@ export function configure(options: ConfigureOptions = {}): void {
     state.config.onError = options.onError ?? null;
     for (const kind of ERROR_KINDS) rearmError(kind);
   }
+  if (limits) state.config.limits = limits;
   if ('serverFeedback' in options) state.config.serverFeedback = options.serverFeedback ?? true;
   if ('prices' in options) registerPrices(options.prices);
   if (azureDeploymentModels) state.config.azureDeploymentModels = azureDeploymentModels;

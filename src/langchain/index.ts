@@ -6,6 +6,7 @@
 import { BaseCallbackHandler } from '@langchain/core/callbacks/base';
 import type { Serialized } from '@langchain/core/load/serializable';
 import type { LLMResult } from '@langchain/core/outputs';
+import { BoundedMap } from '../core/bounded.js';
 import { safe, warnOnce } from '../core/debug.js';
 import {
   errorTypeForError,
@@ -262,7 +263,12 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
   readonly #agentName: string | undefined;
   readonly #emitPrompt: boolean;
   readonly #trigger: Trigger;
-  readonly #runs = new Map<string, RunEntry>();
+  readonly #runs = new BoundedMap<string, RunEntry>('langchain.runs');
+
+  /** @internal Runs held, for tests. */
+  get runCount(): number {
+    return this.#runs.size;
+  }
   /** Recently finished run IDs: late descendants must not open empty root interactions. */
   readonly #closedRuns = new Set<string>();
   /** Interactions whose end hook is registered. */
