@@ -115,7 +115,7 @@ describe('wrapMcpServer: clients', () => {
   it('sends mcp_client_seen once per client at initialize (2025-06-18)', async () => {
     const { server } = workspaceServer();
     const analytics = wrap(server);
-    const first = await connect(server, { capabilities: { elicitation: {}, roots: {} } });
+    const first = await connect(server, { capabilities: { roots: {}, elicitation: {} } });
     expect(analytics.one('mcp_client_seen')).toMatchObject({
       anonymousId: 'ai_system',
       context: { wrapperLibrary: { integration: 'mcp' } },
@@ -282,7 +282,7 @@ describe('wrapMcpServer: tool calls', () => {
       tool_name: 'list_destinations',
       tool_status: 'success',
       is_error_result: false,
-      argument_keys: ['workspace_id', 'page_size'],
+      argument_keys: ['page_size', 'workspace_id'],
       progress_requested: false,
       result_content_types: ['text', 'structured'],
       result_paginated: true,
@@ -1080,6 +1080,24 @@ describe('MCP Events (experimental)', () => {
         .named('mcp_event_subscription_changed')
         .map((e) => e.properties.subscription_action),
     ).toEqual(['created', 'expired']);
+  });
+
+  it('sorts argument_keys by code point', () => {
+    const { server } = workspaceServer();
+    const analytics = wrap(server, { mcpEvents: true });
+    trackMcpEventSubscription(server, {
+      action: 'created',
+      subscriptionId: 's',
+      eventName: 'e',
+      arguments: { b: 1, '\u{1F600}': 1, a: 1, '\uFF5E': 1, B: 1 },
+    });
+    expect(props(analytics, 'mcp_event_subscription_changed').argument_keys).toEqual([
+      'B',
+      'a',
+      'b',
+      '\uFF5E',
+      '\u{1F600}',
+    ]);
   });
 
   it('caps labels like the other SDKs', () => {

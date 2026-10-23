@@ -42,6 +42,21 @@ export const opaque = (v: unknown, max = MAX_ID_LENGTH): string | undefined =>
 export const names = (keys: readonly string[]): string[] =>
   keys.slice(0, MAX_LIST_ITEMS).map((k) => cap(k, MAX_LABEL_LENGTH));
 
+/** Code point order, as Go's `sort.Strings` and Python's `sorted` give (JS `sort` uses UTF-16 units). */
+function byCodePoint(a: string, b: string): number {
+  for (let i = 0; i < a.length && i < b.length;) {
+    const x = a.codePointAt(i) ?? 0;
+    const y = b.codePointAt(i) ?? 0;
+    if (x !== y) return x - y;
+    i += x > 0xffff ? 2 : 1;
+  }
+  return a.length - b.length;
+}
+
+/** {@link names} sorted by code point first, so every SDK sends the same list whatever the client's order. */
+export const sortedNames = (keys: readonly string[]): string[] =>
+  names([...keys].sort(byCodePoint));
+
 /** The trace-id of a W3C `traceparent` (`00-<32 hex>-<16 hex>-<2 hex>`), never the all-zero one. */
 export function traceIdFromTraceparent(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
@@ -67,7 +82,7 @@ export const mintId = (): string => randomUUID();
 /** Capability names a client declared (`{ elicitation: {}, roots: {} }` → `['elicitation', 'roots']`). */
 export function capabilityNames(caps: unknown): string[] | undefined {
   if (!isObject(caps)) return undefined;
-  const declared = names(
+  const declared = sortedNames(
     Object.keys(caps).filter((k) => caps[k] !== undefined && caps[k] !== null),
   );
   return declared.length ? declared : undefined;

@@ -281,7 +281,7 @@ describe.each([LEGACY, MODERN] as const)('wrapMcpServer on SDK 2.x, in memory, %
       tool_name: 'list_destinations',
       tool_status: 'success',
       is_error_result: false,
-      argument_keys: ['workspace_id', 'page_size'],
+      argument_keys: ['page_size', 'workspace_id'],
       progress_requested: false,
       result_content_types: ['text', 'structured'],
       result_paginated: true,
