@@ -98,9 +98,16 @@ function diff(fb: Map<string, string>, fa: Map<string, string>): string[] {
   ];
 }
 
+/** OTLP attributes hold identities as key/value pairs (user.id) the name-based redaction misses. */
+function withoutOtlp(m: JsonObject): JsonObject {
+  const props = m.get('properties');
+  if (!isObject(props) || !props.has('otlp')) return m;
+  return new Map(m).set('properties', new Map([...props].filter(([k]) => k !== 'otlp')));
+}
+
 function group(messages: JsonObject[]): Map<string, JsonObject[]> {
   const out = new Map<string, JsonObject[]>();
-  for (const m of tracks(messages)) {
+  for (const m of tracks(messages).map(withoutOtlp)) {
     const k = rowKey(m);
     const row = out.get(k);
     if (row) row.push(m);

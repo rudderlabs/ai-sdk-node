@@ -179,6 +179,8 @@ export function check(
   /** A turn's feature, like its surface. */
   const features = new Map<string, Json>();
   const clientFeatures = new Map<string, Json>();
+  /** Distinct feature and surface values per interaction: every copy of a turn shares one segment. */
+  const scopes = new Map<string, { feature: Set<string>; surface: Set<string> }>();
   const runs: JsonObject[] = [];
   const toolCalls: JsonObject[] = [];
   const at = (c: Counter | undefined, name: string, side: Side) => c?.count(`${name} ${side}`) ?? 0;
@@ -404,6 +406,13 @@ export function check(
         if (!set) conversations.set(iid, (set = new Set()));
         set.add(conversation);
       }
+      let scope = scopes.get(iid);
+      if (!scope) scopes.set(iid, (scope = { feature: new Set(), surface: new Set() }));
+      for (const k of ['feature', 'surface'] as const) {
+        // every copy of a turn lands in the same dashboard segment
+        const value = props.get(k);
+        if (typeof value === 'string' && value) scope[k].add(value);
+      }
       if (isDeclared) declared.add(iid);
       const action = get(props, 'action_type');
       if (name === 'ai_user_action' && typeof action === 'string') {
@@ -468,10 +477,19 @@ export function check(
   const runIds = new Set(runs.map((r) => key(get(r, 'interaction_id'))));
   const gap = (line: string) => (opts.expectJoins ? problems : notes).push(line);
   for (const [iid, c] of byInteraction) {
+    // one browser copy per answer the browser rendered: a paused one and the resumed final one
+    const shown = Math.max(
+      1,
+      at(c, 'ai_response_received', 'server') + at(c, 'ai_response_received (paused)', 'server'),
+    );
     for (const side of ['server', 'client'] as const) {
       const answered = at(c, 'ai_response_received', side);
-      if (answered > 1) {
-        problems.push(`interaction ${iid}: ${answered} ${side} ai_response_received (expected 1)`);
+      const limit = side === 'server' ? 1 : shown;
+      if (answered > limit) {
+        problems.push(
+          `interaction ${iid}: ${answered} ${side} ai_response_received ` +
+            `(expected ${limit > 1 ? 'at most ' : ''}${limit})`,
+        );
       }
       const prompted = at(c, 'ai_user_prompt_created', side);
       if (prompted > 1) {
@@ -581,6 +599,12 @@ export function check(
         `interaction ${iid}: declared tool event ${list(sorted(others))} ` +
           'for an answer not in this capture',
       );
+    }
+    for (const k of ['feature', 'surface'] as const) {
+      const values = scopes.get(iid)?.[k];
+      if (values && values.size > 1) {
+        problems.push(`interaction ${iid}: several ${k} values ${list(sorted(values))}`);
+      }
     }
     const ids = conversations.get(iid);
     if (ids && ids.size > 1) {
