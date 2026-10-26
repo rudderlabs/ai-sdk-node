@@ -328,7 +328,10 @@
       "uuid": "11.1.1"
     },
     "@ai-sdk/provider-utils@3": {
-      "undici": "6.29.0"
+      "undici": "6.29.1"
+    },
+    "@vercel/cli-config": {
+      "zod": "4.6.7"
     }
   }
 }
