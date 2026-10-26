@@ -43,6 +43,14 @@ updates:
       - dependency-name: 'typescript'
         versions:
           - '>=7.0.0'
+      # Manual majors: an openai major moves the peer range, the instrumentation example needs
+      # openai 6, and anthropic-cloud needs the google-auth-library major vertex-sdk uses.
+      - dependency-name: 'openai'
+        update-types:
+          - 'version-update:semver-major'
+      - dependency-name: 'google-auth-library'
+        update-types:
+          - 'version-update:semver-major'
     groups:
       npm-security:
         applies-to: 'security-updates'
