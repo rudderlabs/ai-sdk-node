@@ -35,7 +35,9 @@ check flags (repeat the list flags once per value):
   --surface <value>             allowed surface values
   --user-id <id>                userId expected on user-triggered server prompts and answers, and on server
                                 feedback that carries one
-  --mcp-user-id <id>            userId every MCP event carries (the identified subject)
+  --mcp-user-id <id>            userId every MCP event carries: the authenticated subject
+  --mcp-anonymous               the MCP server runs without auth: MCP events carry no userId and
+                                anonymousId ai_system (not with --mcp-user-id)
   --expect-session              user-triggered server prompts and answers carry context.sessionId
   --expect-joins                the browser was driven with the server's IDs: every client/server gap fails
   --client-surface <surface>    a surface with a browser client: only its turns need client copies
@@ -61,6 +63,7 @@ const CHECK_FLAGS: Record<string, Kind> = {
   '--no-ai-events': 'flag',
   '--expect-session': 'flag',
   '--expect-joins': 'flag',
+  '--mcp-anonymous': 'flag',
   '--expect-legacy': 'list',
   '--absent': 'list',
   '--feature': 'list',
@@ -195,6 +198,7 @@ function options({ flags, values, lists }: Parsed): Options {
     surface: list('--surface'),
     userId: values.get('--user-id') ?? null,
     mcpUserId: values.get('--mcp-user-id') ?? null,
+    mcpAnonymous: flags.has('--mcp-anonymous'),
     expectSession: flags.has('--expect-session'),
     expectJoins: flags.has('--expect-joins'),
     clientSurface: list('--client-surface'),
@@ -222,10 +226,19 @@ export function run(argv: readonly string[], stdout: Output, stderr: Output): nu
       code = whatChanges(load(before), load(after), print);
     } else if (args[0] === 'check') {
       const parsed = parse(args.slice(1), CHECK_FLAGS, 1);
+      if (parsed.flags.has('--mcp-anonymous') && parsed.values.has('--mcp-user-id')) {
+        throw new UsageError('argument --mcp-anonymous: not allowed with argument --mcp-user-id');
+      }
       const events = load(parsed.positionals[0] ?? '');
-      const spec = loadSchema(parsed.values.get('--spec') ?? bundled(SPEC_FILE));
-      const client = loadSchema(parsed.values.get('--client-schema') ?? bundled(CLIENT_FILE));
-      code = check(events, new Schemas(spec, client), options(parsed), print);
+      const specPath = parsed.values.get('--spec') ?? bundled(SPEC_FILE);
+      const clientPath = parsed.values.get('--client-schema') ?? bundled(CLIENT_FILE);
+      const spec = loadSchema(specPath);
+      const client = loadSchema(clientPath);
+      const paths = new Map([
+        [spec.get('$id') as string, specPath],
+        [client.get('$id') as string, clientPath],
+      ]);
+      code = check(events, new Schemas(spec, client, paths), options(parsed), print);
     } else {
       throw new UsageError(args.length ? `unknown command ${args[0] ?? ''}` : 'no command');
     }

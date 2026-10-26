@@ -99,6 +99,7 @@ export interface Options {
   surface: string[];
   userId: string | null;
   mcpUserId: string | null;
+  mcpAnonymous: boolean;
   expectSession: boolean;
   expectJoins: boolean;
   clientSurface: string[];
@@ -238,16 +239,17 @@ export function check(
       }
       for (const e of schemas.errors(spec, definition, props))
         problems.push(`${where} (spec): ${e}`);
-      if (!isClient && w.get('specVersion') !== SPEC_VERSION) {
-        problems.push(
-          `${where}: context.wrapperLibrary.specVersion is ${repr(get(w, 'specVersion'))}`,
-        );
-      }
-      if (!isClient && !isSdkName(get(w, 'name'))) {
-        problems.push(
-          `${where}: context.wrapperLibrary.name is ${repr(get(w, 'name'))}, not one of ${list(SDK_NAMES)}`,
-        );
-      }
+    }
+    // wrapper metadata on every SDK event; tracing spans (ai_otel_span) carry no specVersion
+    if (!isClient && w.get('integration') !== 'tracing' && w.get('specVersion') !== SPEC_VERSION) {
+      problems.push(
+        `${where}: context.wrapperLibrary.specVersion is ${repr(get(w, 'specVersion'))}`,
+      );
+    }
+    if (!isClient && !isSdkName(get(w, 'name'))) {
+      problems.push(
+        `${where}: context.wrapperLibrary.name is ${repr(get(w, 'name'))}, not one of ${list(SDK_NAMES)}`,
+      );
     }
     // trackAction takes no feature, so server ai_user_action has none; MCP events have none either;
     // OPTIONAL_FEATURE events are checked only when they carry one
@@ -326,6 +328,13 @@ export function check(
         );
       } else if (opts.mcpUserId && user !== opts.mcpUserId) {
         problems.push(`${where}: userId ${repr(user)}, expected ${repr(opts.mcpUserId)}`);
+      }
+      if (opts.mcpAnonymous && truthy(user)) {
+        problems.push(
+          `${where}: userId ${repr(user)} on an unauthenticated MCP server (expected none)`,
+        );
+      } else if (opts.mcpAnonymous && anon !== 'ai_system') {
+        problems.push(`${where}: anonymousId ${repr(anon)}, expected 'ai_system'`);
       }
       const server = get(props, 'server_name');
       if (

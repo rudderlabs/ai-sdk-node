@@ -86,6 +86,38 @@ describe('command line', () => {
     }
   });
 
+  it.each([
+    ['--spec', '{}'],
+    ['--client-schema', '{"ai_user_action": {"$ref": "#/$defs/missing"}}'],
+  ])(
+    'exits 2 on an unresolvable %s override (Python: test_unresolvable_schema_override_exits_2)',
+    (flag, defs) => {
+      const dir = mkdtempSync(join(tmpdir(), 'rudderstack-ai-check-'));
+      try {
+        const schema = join(dir, 'schema.json');
+        writeFileSync(schema, `{"$id": "https://example.com/s", "$defs": ${defs}}`);
+        expect(cli('check', capture('pass'), flag, schema)).toEqual({
+          code: 2,
+          out: '',
+          err: `error: ${schema}: cannot read schema\n`,
+        });
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('refuses --mcp-anonymous with --mcp-user-id', () => {
+    for (const argv of [
+      ['--mcp-anonymous', '--mcp-user-id', 'u1'],
+      ['--mcp-user-id=', '--mcp-anonymous'],
+    ]) {
+      const { code, out, err } = cli('check', capture('mcp'), ...argv);
+      expect([code, out]).toEqual([2, '']);
+      expect(err).toContain('not allowed with argument --mcp-user-id');
+    }
+  });
+
   it('skips patternProperties keys in additionalProperties (Python: test_additional_properties_skip_pattern_properties)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'rudderstack-ai-check-'));
     try {

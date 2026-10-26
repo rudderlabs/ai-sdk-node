@@ -227,9 +227,14 @@ export class Schemas {
   readonly #documents = new Map<string, JsonObject>();
   readonly #patterns = new Map<string, RegExp>();
 
+  /**
+   * @param paths - The file each schema `$id` was read from: a missing definition or a dangling `$ref`
+   *   then reads as an unreadable schema file (exit 2) instead of a validator error.
+   */
   constructor(
     readonly spec: JsonObject,
     readonly client: JsonObject,
+    readonly paths: ReadonlyMap<string, string> = new Map(),
   ) {
     for (const document of [spec, client]) {
       const id = idOf(document);
@@ -247,18 +252,33 @@ export class Schemas {
   /** Sorted, distinct messages for `instance` against `schema`'s `$defs/<name>`. */
   errors(schema: JsonObject, name: string, instance: Json): string[] {
     const found = new Set<string>();
-    const target = obj(schema.get('$defs')).get(name);
-    if (typeof target !== 'boolean' && !isObject(target)) {
-      throw new SchemaError(`$defs/${name}: no such definition`);
+    try {
+      const target = obj(schema.get('$defs')).get(name);
+      if (typeof target !== 'boolean' && !isObject(target)) {
+        throw new SchemaError(`$defs/${name}: no such definition`);
+      }
+      const base = new URL(idOf(schema)).href;
+      this.#walk(instance, target, base, [], (m) => found.add(m));
+    } catch (err) {
+      // a missing $defs entry or a dangling $ref in an override
+      const path = this.paths.get(idOf(schema));
+      if (err instanceof SchemaError && path !== undefined) {
+        throw new CaptureError(`${path}: cannot read schema`);
+      }
+      throw err;
     }
-    const base = new URL(idOf(schema)).href;
-    this.#walk(instance, target, base, [], (m) => found.add(m));
     return sorted(found);
   }
 
   #resolve(ref: string, base: string): { schema: Schema; base: string } {
-    const url = new URL(ref, base);
-    const pointer = decodeURIComponent(url.hash.slice(1));
+    let url: URL;
+    let pointer: string;
+    try {
+      url = new URL(ref, base);
+      pointer = decodeURIComponent(url.hash.slice(1));
+    } catch {
+      throw new SchemaError(`$ref ${ref}: unresolvable`);
+    }
     url.hash = '';
     let node: Json | undefined = this.#documents.get(url.href);
     if (pointer && !pointer.startsWith('/'))
