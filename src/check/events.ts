@@ -12,7 +12,7 @@ import { repr, reprTuple, sorted } from './python.js';
 import type { Schemas } from './schema.js';
 
 /** context.wrapperLibrary.name: Node.js, Go, Python. */
-const SDK_NAMES = ['@rudderstack/ai', 'ai-sdk-go', 'rudderstack-ai'];
+export const SDK_NAMES = ['@rudderstack/ai', 'ai-sdk-go', 'rudderstack-ai'];
 const SPEC_EVENTS = new Set([
   'ai_user_prompt_created',
   'ai_response_received',
@@ -21,10 +21,14 @@ const SPEC_EVENTS = new Set([
   'ai_interaction_scored',
   'ai_llm_response_received',
 ]);
-const CLIENT_COPIES = new Set(['ai_user_prompt_created', 'ai_response_received', 'ai_user_action']);
+export const CLIENT_COPIES = new Set([
+  'ai_user_prompt_created',
+  'ai_response_received',
+  'ai_user_action',
+]);
 /** What an app-caught failure may report. */
 const FAILURE_STATUSES = ['cancelled', 'error', 'incomplete', 'timeout'];
-const CLIENT_ONLY = new Set([
+export const CLIENT_ONLY = new Set([
   'ai_assistant_opened',
   'ai_assistant_closed',
   'ai_conversation_started',
@@ -50,14 +54,8 @@ const REQUEST_CONTEXT_FIELDS = ['intent', 'user_sentiment', 'call_reason'];
 const KNOWN_EVENTS = new Set([...SPEC_EVENTS, ...MCP_EVENTS, ...CLIENT_ONLY, 'ai_otel_span']);
 /** The surface of a turn comes from these. */
 const TURN_EVENTS = new Set(['ai_user_prompt_created', 'ai_response_received']);
-const CONTENT = [
-  'prompt_text',
-  'response_text',
-  'intent_summary',
-  'explanation',
-  'call_reason',
-  'capability_detail',
-];
+// intent_summary is not here: the classifier's own intent_summary option sends it, whatever the capture switch
+const CONTENT = ['prompt_text', 'response_text', 'explanation', 'call_reason', 'capability_detail'];
 const RAW_MCP = [
   'arguments',
   'args',
@@ -100,6 +98,7 @@ export interface Options {
   feature: string[];
   surface: string[];
   userId: string | null;
+  mcpUserId: string | null;
   expectSession: boolean;
   expectJoins: boolean;
   clientSurface: string[];
@@ -166,6 +165,7 @@ export function check(
     return found;
   };
   const surfaces = new Map<string, Json>();
+  const clientSurfaces = new Map<string, Json>();
   const runs: JsonObject[] = [];
   const toolCalls: JsonObject[] = [];
   const at = (c: Counter | undefined, name: string, side: Side) => c?.count(`${name} ${side}`) ?? 0;
@@ -298,6 +298,16 @@ export function check(
         problems.push(`${where}: no context.sessionId (cookies not read?)`);
       }
     }
+    // feedback endpoints pass the real user or none (never a placeholder): only a present one is compared
+    if (
+      opts.userId &&
+      !isClient &&
+      name === 'ai_user_action' &&
+      truthy(user) &&
+      user !== opts.userId
+    ) {
+      problems.push(`${where}: userId ${repr(user)}, expected ${repr(opts.userId)}`);
+    }
     if (system && name === 'ai_response_received' && !isClient) {
       if (!truthy(get(props, 'task_name'))) {
         notes.push(
@@ -310,6 +320,13 @@ export function check(
       // declared tool events carry the properties their rule chose; only SDK-owned events are guarded
       const leaked = MCP_EVENTS.has(name) ? RAW_MCP.filter((k) => props.has(k)) : [];
       if (leaked.length) problems.push(`${where}: raw MCP payload keys ${list(sorted(leaked))}`);
+      if (opts.mcpUserId && !truthy(user)) {
+        problems.push(
+          `${where}: no userId, expected ${repr(opts.mcpUserId)} (identify not wired?)`,
+        );
+      } else if (opts.mcpUserId && user !== opts.mcpUserId) {
+        problems.push(`${where}: userId ${repr(user)}, expected ${repr(opts.mcpUserId)}`);
+      }
       const server = get(props, 'server_name');
       if (
         opts.mcpServer.length &&
@@ -371,6 +388,9 @@ export function check(
       if (!isClient && truthy(get(props, 'surface')) && TURN_EVENTS.has(name)) {
         surfaces.set(iid, get(props, 'surface'));
       }
+      if (isClient && truthy(get(props, 'surface')) && !clientSurfaces.has(iid)) {
+        clientSurfaces.set(iid, get(props, 'surface'));
+      }
       if (name === 'ai_response_received' && !isClient && (!paused || !answers.has(iid))) {
         answers.set(iid, props);
       }
@@ -381,13 +401,29 @@ export function check(
   const hasClientCopies = [...byInteraction.values()].some(
     (c) => at(c, 'ai_response_received', 'client') || at(c, 'ai_user_prompt_created', 'client'),
   );
-  // feedback types with a server endpoint: planned, or sent by the server here; others are browser-only
-  const serverActions = sorted(
-    new Set([
-      ...opts.feedbackEndpoint,
-      ...[...actions.values()].flatMap((sides) => [...sides.server.keys()]),
-    ]),
-  );
+  // feedback types with a server endpoint, per surface: planned ([surface:]action_type), or sent by the
+  // server on that surface's turns; others are browser-only
+  const turnSurface = (iid: string): string | null => {
+    const surface = or(surfaces.get(iid) ?? null, clientSurfaces.get(iid) ?? null);
+    return typeof surface === 'string' ? surface : null;
+  };
+  const endpoints = new Map<string | null, Set<string>>();
+  const endpointsOn = (surface: string | null): Set<string> => {
+    let found = endpoints.get(surface);
+    if (!found) endpoints.set(surface, (found = new Set()));
+    return found;
+  };
+  for (const planned of opts.feedbackEndpoint) {
+    const colon = planned.lastIndexOf(':');
+    endpointsOn(planned.slice(0, Math.max(colon, 0)) || null).add(planned.slice(colon + 1));
+  }
+  for (const [iid, sides] of actions) {
+    for (const action of sides.server.keys()) endpointsOn(turnSurface(iid)).add(action);
+  }
+  const serverActions = (iid: string): string[] => {
+    const turn = turnSurface(iid);
+    return sorted(new Set([...endpointsOn(null), ...(turn ? endpointsOn(turn) : [])]));
+  };
   const runIds = new Set(runs.map((r) => key(get(r, 'interaction_id'))));
   const gap = (line: string) => (opts.expectJoins ? problems : notes).push(line);
   for (const [iid, c] of byInteraction) {
@@ -444,7 +480,7 @@ export function check(
             '(request never reached the SDK, or a different ID)',
         );
       }
-      for (const action of serverActions) {
+      for (const action of serverActions(iid)) {
         const server = actionsOf(iid).server.count(action);
         const browser = actionsOf(iid).client.count(action);
         if (server && !browser && !opts.clientOptOut.includes('client_feedback')) {
@@ -452,11 +488,18 @@ export function check(
             `interaction ${iid}: server ai_user_action ${action} with no client copy ` +
               '(browser handler not wired?)',
           );
-        }
-        if (browser && !server && !opts.clientOptOut.includes('server_feedback')) {
+        } else if (browser && !server && !opts.clientOptOut.includes('server_feedback')) {
           gap(
             `interaction ${iid}: client ai_user_action ${action} with no server copy ` +
               '(endpoint not wired, or a different ID)',
+          );
+        } else if (
+          server !== browser &&
+          !opts.clientOptOut.some((o) => o === 'client_feedback' || o === 'server_feedback')
+        ) {
+          gap(
+            `interaction ${iid}: ${server} server and ${browser} client ai_user_action ${action} ` +
+              '(one copy per side per click: one lost or sent twice)',
           );
         }
       }
@@ -470,7 +513,7 @@ export function check(
     }
     if (
       opts.clientOptOut.includes('client_feedback') &&
-      serverActions.some((a) => actionsOf(iid).client.count(a))
+      serverActions(iid).some((a) => actionsOf(iid).client.count(a))
     ) {
       problems.push(`interaction ${iid}: client feedback copy sent, but the plan opts it out`);
     }

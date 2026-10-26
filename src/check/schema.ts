@@ -2,7 +2,8 @@
  * JSON Schema (draft 2020-12) validation with one message per failed keyword, worded the same in every
  * AI SDK's checker. It implements exactly the keywords the bundled schemas use and refuses any other at
  * load time, so a schema change cannot be skipped silently. Errors are those of Python jsonschema's
- * `iter_errors`: applicators (`allOf`, `$ref`, `properties`, `items`, `dependentSchemas`, `if`) report
+ * `iter_errors`: applicators (`allOf`, `$ref`, `properties`, `patternProperties`, `items`,
+ * `dependentSchemas`, `if`) report
  * their children; `anyOf`, `oneOf` and `not` are one error each. Messages never echo the captured value.
  */
 import { createRequire } from 'node:module';
@@ -27,7 +28,7 @@ const ANNOTATIONS = new Set([
 ]);
 const SINGLE = ['additionalProperties', 'items', 'not', 'if', 'then', 'else'];
 const LISTS = ['allOf', 'anyOf', 'oneOf'];
-const MAPS = ['properties', 'dependentSchemas', '$defs'];
+const MAPS = ['properties', 'patternProperties', 'dependentSchemas', '$defs'];
 const KEYWORDS = new Set([
   ...SINGLE,
   ...LISTS,
@@ -72,6 +73,12 @@ export function loadSchema(path: string): JsonObject {
     typeof schema.get('$id') !== 'string' ||
     !isObject(schema.get('$defs'))
   ) {
+    throw new CaptureError(`${path}: cannot read schema`);
+  }
+  try {
+    // an invalid schema (a bad pattern, say) fails here, not halfway through a capture
+    checkSchema(schema, `${idOf(schema)}#`, true, new Map());
+  } catch {
     throw new CaptureError(`${path}: cannot read schema`);
   }
   return schema;
@@ -134,6 +141,81 @@ function equal(a: Json, b: Json): boolean {
   return a == b;
 }
 
+const isInteger = (v: Json | undefined) =>
+  typeof v === 'bigint' || (typeof v === 'number' && Number.isInteger(v));
+const strings = (v: Json | undefined): v is string[] =>
+  Array.isArray(v) && v.every((t) => typeof t === 'string') && new Set(v).size === v.length;
+/** What the draft 2020-12 meta-schema requires of each keyword's value (annotations included). */
+const VALUE_CHECKS: Record<string, (v: Json | undefined) => boolean> = {
+  $schema: (v) => typeof v === 'string',
+  $id: (v) => typeof v === 'string',
+  $ref: (v) => typeof v === 'string',
+  title: (v) => typeof v === 'string',
+  description: (v) => typeof v === 'string',
+  $comment: (v) => typeof v === 'string',
+  deprecated: (v) => typeof v === 'boolean',
+  examples: (v) => Array.isArray(v),
+  enum: (v) => Array.isArray(v),
+  required: strings,
+  type: (v) =>
+    typeof v === 'string'
+      ? TYPES.has(v)
+      : strings(v) && v.length > 0 && v.every((t) => TYPES.has(t)),
+  minLength: (v) => isInteger(v) && Number(v) >= 0,
+  maxLength: (v) => isInteger(v) && Number(v) >= 0,
+  minimum: isNumber,
+  maximum: isNumber,
+  uniqueItems: (v) => typeof v === 'boolean',
+  pattern: (v) => typeof v === 'string',
+};
+
+/** Compiles a `pattern` (or `patternProperties` key) once; Python's `re.search` semantics. */
+function compile(pattern: string, at: string, patterns: Map<string, RegExp>): void {
+  if (patterns.has(pattern)) return;
+  try {
+    patterns.set(pattern, new RegExp(pattern, 'u'));
+  } catch {
+    throw new SchemaError(`${at}: invalid pattern`);
+  }
+}
+
+/**
+ * Refuses a schema that is not valid draft 2020-12 for the keywords this validator applies, or that uses
+ * any other keyword; compiles its patterns into `patterns`.
+ */
+function checkSchema(
+  schema: Json | undefined,
+  at: string,
+  root: boolean,
+  patterns: Map<string, RegExp>,
+): void {
+  if (typeof schema === 'boolean') return;
+  if (!isObject(schema)) throw new SchemaError(`${at}: not a schema`);
+  for (const [keyword, value] of schema) {
+    const here = `${at}/${keyword}`;
+    if (!KEYWORDS.has(keyword) && !ANNOTATIONS.has(keyword)) {
+      throw new SchemaError(`${here}: unsupported JSON Schema keyword '${keyword}'`);
+    }
+    if (keyword === '$id' && !root) throw new SchemaError(`${here}: nested $id is not supported`);
+    const valid = VALUE_CHECKS[keyword];
+    if (valid && !valid(value)) throw new SchemaError(`${here}: invalid value`);
+    if (SINGLE.includes(keyword)) checkSchema(value, here, false, patterns);
+    if (LISTS.includes(keyword)) {
+      if (!Array.isArray(value) || !value.length)
+        throw new SchemaError(`${here}: not a list of schemas`);
+      value.forEach((s, i) => checkSchema(s, `${here}/${i}`, false, patterns));
+    }
+    if (MAPS.includes(keyword)) {
+      if (!isObject(value)) throw new SchemaError(`${here}: not a map of schemas`);
+      for (const [k, s] of value) {
+        if (keyword === 'patternProperties') compile(k, here, patterns);
+        checkSchema(s, `${here}/${k}`, false, patterns);
+      }
+    }
+    if (keyword === 'pattern') compile(value as string, here, patterns);
+  }
+}
+
 function codePoints(s: string): number {
   let n = 0;
   for (const _ of s) n++;
@@ -157,7 +239,7 @@ export class Schemas {
       } catch {
         throw new SchemaError(`schema $id ${id} is not an absolute URI`);
       }
-      this.#check(document, `${id}#`, true);
+      checkSchema(document, `${id}#`, true, this.#patterns);
       this.#documents.set(uri, document);
     }
   }
@@ -172,41 +254,6 @@ export class Schemas {
     const base = new URL(idOf(schema)).href;
     this.#walk(instance, target, base, [], (m) => found.add(m));
     return sorted(found);
-  }
-
-  /** Refuses keywords, types and patterns this validator does not apply exactly. */
-  #check(schema: Json | undefined, at: string, root = false): void {
-    if (typeof schema === 'boolean') return;
-    if (!isObject(schema)) throw new SchemaError(`${at}: not a schema`);
-    for (const [keyword, value] of schema) {
-      const here = `${at}/${keyword}`;
-      if (!KEYWORDS.has(keyword) && !ANNOTATIONS.has(keyword)) {
-        throw new SchemaError(`${here}: unsupported JSON Schema keyword '${keyword}'`);
-      }
-      if (keyword === '$id' && !root) throw new SchemaError(`${here}: nested $id is not supported`);
-      if (SINGLE.includes(keyword)) this.#check(value, here);
-      if (LISTS.includes(keyword)) {
-        if (!Array.isArray(value)) throw new SchemaError(`${here}: not a list of schemas`);
-        value.forEach((s, i) => this.#check(s, `${here}/${i}`));
-      }
-      if (MAPS.includes(keyword)) {
-        if (!isObject(value)) throw new SchemaError(`${here}: not a map of schemas`);
-        for (const [k, s] of value) this.#check(s, `${here}/${k}`);
-      }
-      if (keyword === 'type') {
-        const types = Array.isArray(value) ? value : [value];
-        if (!types.every((t) => typeof t === 'string' && TYPES.has(t))) {
-          throw new SchemaError(`${here}: unknown type`);
-        }
-      }
-      if (keyword === '$ref' && typeof value !== 'string') {
-        throw new SchemaError(`${here}: not a string`);
-      }
-      if (keyword === 'pattern') {
-        if (typeof value !== 'string') throw new SchemaError(`${here}: not a string`);
-        this.#patterns.set(value, new RegExp(value, 'u'));
-      }
-    }
   }
 
   #resolve(ref: string, base: string): { schema: Schema; base: string } {
@@ -231,7 +278,7 @@ export class Schemas {
     return valid;
   }
 
-  /** `stepped`: `path` ends with the step into this schema (properties, items, additionalProperties). */
+  /** `stepped`: `path` ends with the step into this schema (properties, items, additionalProperties, patternProperties). */
   #walk(
     instance: Json,
     schema: Schema,
@@ -275,7 +322,10 @@ export class Schemas {
         case 'additionalProperties':
           if (isObject(instance)) {
             const allowed = obj(schema.get('properties'));
-            const extras = [...instance.keys()].filter((k) => !allowed.has(k));
+            const patterns = [...obj(schema.get('patternProperties')).keys()];
+            const extras = [...instance.keys()].filter(
+              (k) => !allowed.has(k) && !patterns.some((p) => this.#patterns.get(p)?.test(k)),
+            );
             if (isObject(value)) {
               for (const k of extras)
                 this.#walk(instance.get(k) ?? null, value, base, [...path, k], emit, true);
@@ -289,6 +339,17 @@ export class Schemas {
             for (const [k, sub] of value as JsonObject) {
               if (instance.has(k))
                 this.#walk(instance.get(k) ?? null, sub as Schema, base, [...path, k], emit, true);
+            }
+          }
+          break;
+        case 'patternProperties':
+          if (isObject(instance)) {
+            for (const [p, sub] of value as JsonObject) {
+              for (const [k, v] of instance) {
+                if (this.#patterns.get(p)?.test(k)) {
+                  this.#walk(v, sub as Schema, base, [...path, k], emit, true);
+                }
+              }
             }
           }
           break;

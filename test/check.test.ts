@@ -60,6 +60,67 @@ describe('shared migration-check fixture', () => {
 });
 
 describe('command line', () => {
+  it('exits 2 on an invalid schema override (Python: test_invalid_schema_override_exits_2)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rudderstack-ai-check-'));
+    try {
+      const empty = capture('empty');
+      for (const def of [
+        '{"pattern": "["}',
+        '{"patternProperties": {"(": {}}}',
+        '{"type": "strin"}',
+        '{"required": "a"}',
+        '{"minLength": -1}',
+        '{"anyOf": []}',
+        '{"uniqueItems": 1}',
+      ]) {
+        const bad = join(dir, 'bad.json');
+        writeFileSync(bad, `{"$id": "https://example.com/c", "$defs": {"ai_user_action": ${def}}}`);
+        expect(cli('check', empty, '--no-ai-events', '--client-schema', bad), def).toEqual({
+          code: 2,
+          out: '',
+          err: `error: ${bad}: cannot read schema\n`,
+        });
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('skips patternProperties keys in additionalProperties (Python: test_additional_properties_skip_pattern_properties)', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rudderstack-ai-check-'));
+    try {
+      const schema = join(dir, 'pattern.json');
+      writeFileSync(
+        schema,
+        JSON.stringify({
+          $id: 'https://example.com/p',
+          $defs: {
+            ai_user_action: {
+              properties: { source: {}, a: {} },
+              patternProperties: { '^x': { type: 'integer' } },
+              additionalProperties: false,
+            },
+          },
+        }),
+      );
+      const events = join(dir, 'c.jsonl');
+      writeFileSync(
+        events,
+        JSON.stringify({
+          event: 'ai_user_action',
+          properties: { source: 'client', xa: 's', yb: 1 },
+        }) + '\n',
+      );
+      const { out } = cli('check', events, '--client-schema', schema);
+      expect(out.split('\n').filter((line) => line.includes('(client schema)'))).toEqual([
+        'FAIL: #0 ai_user_action (client schema): properties.xa: not of type integer',
+        "FAIL: #0 ai_user_action (client schema): properties: unexpected 'yb'",
+      ]);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('prints the usage with the npx command names', () => {
     const { code, out } = cli('check', capture('pass'), '--feature', '-h');
     expect(code).toBe(0);
@@ -259,7 +320,7 @@ describe('schema validation', () => {
   const errors = (defs: string, value: string) =>
     new Schemas(doc(defs), client).errors(doc(defs), 'e', parseJson(value));
 
-  it.each(['format', 'minItems', 'patternProperties', 'unevaluatedProperties', 'exclusiveMinimum'])(
+  it.each(['format', 'minItems', 'propertyNames', 'unevaluatedProperties', 'exclusiveMinimum'])(
     'refuses a schema with an unsupported keyword: %s',
     (keyword) => {
       expect(

@@ -9,6 +9,7 @@
  * check the rest before sharing.
  */
 import { tracks } from './capture.js';
+import { CLIENT_COPIES, CLIENT_ONLY, SDK_NAMES } from './events.js';
 import { isObject, obj, type Json, type JsonObject } from './json.js';
 import { dumps, sorted, typeName } from './python.js';
 
@@ -26,15 +27,20 @@ const ID_KEY = /(^|_)id$|Id$|^on_behalf_of$|[eE]mail/;
 const PERSONAL = new Set(['traits']);
 // Spelled out rather than \s and \w, which differ between regex engines.
 const EMAIL = /[^ \t\n\r\f\v@"]+@[^ \t\n\r\f\v@"]+\.[A-Za-z0-9_]+/gu;
+// start_time, end_time (ai_otel_span) and OTLP's startTimeUnixNano vary on every run too
 const VARY =
-  /^(interaction_id|conversation_id|parent_interaction_id|trace_id|anonymousId|anonymous_id|sessionId)$|_ms$|[Ll]atency|[Dd]uration|At$|[Tt]imestamp/;
+  /^(interaction_id|conversation_id|parent_interaction_id|trace_id|anonymousId|anonymous_id|sessionId)$|_ms$|[Ll]atency|[Dd]uration|At$|[Tt]imestamp|(^|_)time$|Time(UnixNano)?$/;
 
-/** Browser copies are their own rows. */
+/** Browser AI copies are their own rows, and so is a legacy event that uses an AI name. */
 function rowKey(m: JsonObject): string {
-  return (
-    (m.get('event') as string) +
-    (obj(m.get('properties')).get('source') === 'client' ? ' (browser)' : '')
-  );
+  const name = m.get('event') as string;
+  const source = obj(m.get('properties')).get('source');
+  if (source === 'client' && (CLIENT_COPIES.has(name) || CLIENT_ONLY.has(name))) {
+    return `${name} (browser)`;
+  }
+  const sdk = obj(obj(m.get('context')).get('wrapperLibrary')).get('name');
+  const isSdk = typeof sdk === 'string' && SDK_NAMES.includes(sdk);
+  return name + (!isSdk && (name.startsWith('ai_') || name.startsWith('mcp_')) ? ' (legacy)' : '');
 }
 
 function redact(value: Json, key = ''): Json {
