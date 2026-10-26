@@ -3,8 +3,8 @@
  *
  * before: AI events switched off (the app as it was); after: AI events on. Prints the event table
  * (counts per capture) and, per changed event, a redacted before/after JSON pair with the differing
- * fields and values. Every occurrence is compared in capture order; the pair shown is the first that
- * differs. Fields that differ on every run (IDs, timestamps, durations) count by presence and type only,
+ * fields and values. Every occurrence is compared in capture order, an unmatched one with the other
+ * capture's first; the pair shown is the first that differs. Fields that differ on every run (IDs, timestamps, durations) count by presence and type only,
  * inside lists too. IDs, user and account IDs, on_behalf_of, emails, traits and timestamps are redacted;
  * check the rest before sharing.
  */
@@ -29,7 +29,7 @@ const PERSONAL = new Set(['traits']);
 const EMAIL = /[^ \t\n\r\f\v@"]+@[^ \t\n\r\f\v@"]+\.[A-Za-z0-9_]+/gu;
 // start_time, end_time (ai_otel_span) and OTLP's startTimeUnixNano vary on every run too
 const VARY =
-  /^(interaction_id|conversation_id|parent_interaction_id|trace_id|anonymousId|anonymous_id|sessionId)$|_ms$|[Ll]atency|[Dd]uration|At$|[Tt]imestamp|(^|_)time$|Time(UnixNano)?$/;
+  /^(interaction_id|conversation_id|parent_interaction_id|trace_id|anonymousId|anonymous_id|sessionId)$|_ms$|[Ll]atency|[Dd]uration|At$|_at$|[Tt]imestamp|(^|_)time$|Time(UnixNano)?$/;
 
 /** Own rows for browser AI copies, legacy events with AI names, and SDK events with customer names. */
 function rowKey(m: JsonObject): string {
@@ -128,10 +128,19 @@ export function whatChanges(
     else {
       // Compare every occurrence in capture order; a change in a later turn counts too.
       const lines: string[] = [];
-      const pairs = b.flatMap((mb, i): [JsonObject, JsonObject][] => {
-        const ma = a[i];
-        return ma ? [[mb, ma]] : [];
-      });
+      const [firstB, firstA] = [b[0], a[0]];
+      // unmatched occurrences (added or removed turns) are compared with the other side's first one
+      const pairs: [JsonObject, JsonObject][] =
+        firstB && firstA
+          ? [
+              ...b.flatMap((mb, i): [JsonObject, JsonObject][] => {
+                const ma = a[i];
+                return ma ? [[mb, ma]] : [];
+              }),
+              ...a.slice(b.length).map((ma): [JsonObject, JsonObject] => [firstB, ma]),
+              ...b.slice(a.length).map((mb): [JsonObject, JsonObject] => [mb, firstA]),
+            ]
+          : [];
       let shown = pairs[0];
       for (const pair of pairs) {
         const d = diff(fields(pair[0]), fields(pair[1]));

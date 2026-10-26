@@ -530,6 +530,21 @@ describe('Recorder', () => {
     ]);
   });
 
+  it('takes interface-typed messages and keeps the method as the type', () => {
+    const path = tmp();
+    interface IdentifyMessage {
+      userId: string;
+      traits?: { plan: string };
+    }
+    const message: IdentifyMessage = { userId: 'u', traits: { plan: 'pro' } };
+    const recorder = new Recorder(path);
+    recorder.identify(message);
+    recorder.track({ type: 'identify', event: 'e', userId: 'u' });
+    expect(readFileSync(path, 'utf8')).toBe(
+      '{"type":"identify","userId":"u","traits":{"plan":"pro"}}\n{"type":"track","event":"e","userId":"u"}\n',
+    );
+  });
+
   it('defaults to events.jsonl', () => {
     const cwd = process.cwd();
     process.chdir(dirname(tmp()));

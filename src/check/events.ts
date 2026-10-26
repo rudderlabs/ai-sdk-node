@@ -59,6 +59,8 @@ const ANSWER_BOUND = [
   'ai_interaction_classified',
   'ai_llm_response_received',
 ];
+/** Integrations of span events, which carry no specVersion. */
+const TRACING = ['tracing', 'tracing/vercel-ai-sdk'];
 /** The surface of a turn comes from these. */
 const TURN_EVENTS = new Set(['ai_user_prompt_created', 'ai_response_received']);
 // intent_summary is not here: the classifier's own intent_summary option sends it, whatever the capture switch
@@ -174,6 +176,9 @@ export function check(
   };
   const surfaces = new Map<string, Json>();
   const clientSurfaces = new Map<string, Json>();
+  /** A turn's feature, like its surface. */
+  const features = new Map<string, Json>();
+  const clientFeatures = new Map<string, Json>();
   const runs: JsonObject[] = [];
   const toolCalls: JsonObject[] = [];
   const at = (c: Counter | undefined, name: string, side: Side) => c?.count(`${name} ${side}`) ?? 0;
@@ -218,11 +223,15 @@ export function check(
     }
     names.add(name);
     const isMcp = MCP_EVENTS.has(name) || w.get('integration') === 'mcp';
-    // past the legacy branch, an event with a customer name was sent by an AI SDK: a declared tool event
-    const isDeclared = !isAiName(name);
+    const integration = w.get('integration');
+    const isTracing = typeof integration === 'string' && TRACING.includes(integration);
+    // a raw tracing span may carry a custom eventName; past the legacy branch, any other event with a
+    // customer name was sent by an AI SDK as a declared tool event
+    const isSpan = name === 'ai_otel_span' || (isTracing && !KNOWN_EVENTS.has(name));
+    const isDeclared = !isAiName(name) && !isSpan;
     if (!truthy(user) && !truthy(anon) && !isClient)
       problems.push(`${where}: no userId or anonymousId`);
-    if (!isDeclared && !isClient && !KNOWN_EVENTS.has(name)) {
+    if (!isDeclared && !isSpan && !isClient && !KNOWN_EVENTS.has(name)) {
       problems.push(`${where}: not an AI events spec name (misspelled?)`);
     }
     if (CLIENT_ONLY.has(name) && !isClient) {
@@ -248,7 +257,7 @@ export function check(
         problems.push(`${where} (spec): ${e}`);
     }
     // wrapper metadata on every SDK event; tracing spans (ai_otel_span) carry no specVersion
-    if (!isClient && w.get('integration') !== 'tracing' && w.get('specVersion') !== SPEC_VERSION) {
+    if (!isClient && !isTracing && w.get('specVersion') !== SPEC_VERSION) {
       problems.push(
         `${where}: context.wrapperLibrary.specVersion is ${repr(get(w, 'specVersion'))}`,
       );
@@ -260,7 +269,7 @@ export function check(
     }
     // trackAction takes no feature, so server ai_user_action has none; MCP events have none either;
     // OPTIONAL_FEATURE events are checked only when they carry one
-    const optionalFeature = OPTIONAL_FEATURE.has(name) && !props.has('feature');
+    const optionalFeature = (OPTIONAL_FEATURE.has(name) || isSpan) && !props.has('feature');
     const feature = get(props, 'feature');
     if (
       opts.feature.length &&
@@ -407,6 +416,12 @@ export function check(
       if (isClient && truthy(get(props, 'surface')) && !clientSurfaces.has(iid)) {
         clientSurfaces.set(iid, get(props, 'surface'));
       }
+      if (!isClient && truthy(get(props, 'feature')) && TURN_EVENTS.has(name)) {
+        features.set(iid, get(props, 'feature'));
+      }
+      if (isClient && truthy(get(props, 'feature')) && !clientFeatures.has(iid)) {
+        clientFeatures.set(iid, get(props, 'feature'));
+      }
       if (name === 'ai_response_received' && !isClient && (!paused || !answers.has(iid))) {
         answers.set(iid, props);
       }
@@ -417,28 +432,38 @@ export function check(
   const hasClientCopies = [...byInteraction.values()].some(
     (c) => at(c, 'ai_response_received', 'client') || at(c, 'ai_user_prompt_created', 'client'),
   );
-  // feedback types with a server endpoint, per surface: planned ([surface:]action_type), or sent by the
-  // server on that surface's turns; others are browser-only
-  const turnSurface = (iid: string): string | null => {
-    const surface = or(surfaces.get(iid) ?? null, clientSurfaces.get(iid) ?? null);
-    return typeof surface === 'string' ? surface : null;
-  };
-  const endpoints = new Map<string | null, Set<string>>();
-  const endpointsOn = (surface: string | null): Set<string> => {
-    let found = endpoints.get(surface);
-    if (!found) endpoints.set(surface, (found = new Set()));
-    return found;
-  };
-  for (const planned of opts.feedbackEndpoint) {
-    const colon = planned.lastIndexOf(':');
-    endpointsOn(planned.slice(0, Math.max(colon, 0)) || null).add(planned.slice(colon + 1));
+  // feedback types with a server endpoint, per (feature, surface): planned
+  // ([[feature:]surface:]action_type), or sent by the server on that feature's turns on that surface;
+  // others are browser-only
+  type Scope = [string | null, string | null];
+  const asString = (value: Json): string | null => (typeof value === 'string' ? value : null);
+  const turnScope = (iid: string): Scope => [
+    asString(or(features.get(iid) ?? null, clientFeatures.get(iid) ?? null)),
+    asString(or(surfaces.get(iid) ?? null, clientSurfaces.get(iid) ?? null)),
+  ];
+  const planned: [Scope, string][] = [];
+  for (const endpoint of opts.feedbackEndpoint) {
+    const parts = endpoint.split(':');
+    const action = parts.pop() ?? '';
+    // a part left out (or empty) matches every turn
+    const [feature, surface] = [null, null, ...parts]
+      .slice(-2)
+      .map((p) => (p === '' ? null : p)) as Scope;
+    planned.push([[feature, surface], action]);
   }
+  const inferred = new Map<string, Set<string>>(); // exact scope, unknown parts included
   for (const [iid, sides] of actions) {
-    for (const action of sides.server.keys()) endpointsOn(turnSurface(iid)).add(action);
+    const scope = JSON.stringify(turnScope(iid));
+    inferred.set(scope, new Set([...(inferred.get(scope) ?? []), ...sides.server.keys()]));
   }
   const serverActions = (iid: string): string[] => {
-    const turn = turnSurface(iid);
-    return sorted(new Set([...endpointsOn(null), ...(turn ? endpointsOn(turn) : [])]));
+    const [feature, surface] = turnScope(iid);
+    const matching = planned
+      .filter(([[f, s]]) => (f === null || f === feature) && (s === null || s === surface))
+      .map(([, action]) => action);
+    return sorted(
+      new Set([...(inferred.get(JSON.stringify([feature, surface])) ?? []), ...matching]),
+    );
   };
   const runIds = new Set(runs.map((r) => key(get(r, 'interaction_id'))));
   const gap = (line: string) => (opts.expectJoins ? problems : notes).push(line);
@@ -490,7 +515,8 @@ export function check(
             '(not shown, client left, or client event lost)',
         );
       }
-      if (clientAnswer && !serverAnswer) {
+      // the browser sends a success copy for an approval pause
+      if (clientAnswer && !(serverAnswer || at(c, 'ai_response_received (paused)', 'server'))) {
         gap(
           `interaction ${iid}: client answer with no server answer ` +
             '(request never reached the SDK, or a different ID)',

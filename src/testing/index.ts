@@ -19,15 +19,14 @@
  * @packageDocumentation
  */
 import { appendFileSync } from 'node:fs';
-import type { AnalyticsClient, TrackMessage } from '../core/types.js';
-
-/** A RudderStack call's message, as the app passes it (`userId`, `event`, `traits`, ...). */
-export type RecordedMessage = Record<string, unknown>;
+import type { AnalyticsClient } from '../core/types.js';
 
 /**
  * Stands in for a `@rudderstack/rudder-sdk-node` `Analytics` client: appends each call as one
- * `{"type": "<method>", ...message}` line (fields set to `null` or `undefined` left out), written as the call arrives (synchronously), so a crash or
- * `process.exit` still leaves a capture. Per-call callbacks run once the line is written.
+ * `{"type": "<method>", ...message}` line, written as the call arrives (synchronously), so a crash or
+ * `process.exit` still leaves a capture. Fields set to `null` or `undefined` are left out, and the
+ * method always names the `type`. Messages are any object (`{ userId, event, ... }`), interface types
+ * included. Per-call callbacks run once the line is written.
  */
 export class Recorder implements AnalyticsClient {
   /**
@@ -39,40 +38,42 @@ export class Recorder implements AnalyticsClient {
   }
 
   #record(type: string, message: object, callback?: () => void): this {
-    // only the fields that are set, as rudder-sdk-python records them
-    const fields = Object.entries(message).filter(([, v]) => v !== undefined && v !== null);
+    // only the fields that are set, as rudder-sdk-python records them; the method names the type
+    const fields = Object.entries(message).filter(
+      ([k, v]) => v !== undefined && v !== null && k !== 'type',
+    );
     appendFileSync(this.path, JSON.stringify({ type, ...Object.fromEntries(fields) }) + '\n');
     callback?.();
     return this;
   }
 
   /** Records a track call. */
-  track(message: TrackMessage | RecordedMessage, callback?: () => void): this {
+  track(message: object, callback?: () => void): this {
     return this.#record('track', message, callback);
   }
 
   /** Records an identify call. */
-  identify(message: RecordedMessage, callback?: () => void): this {
+  identify(message: object, callback?: () => void): this {
     return this.#record('identify', message, callback);
   }
 
   /** Records a page call. */
-  page(message: RecordedMessage, callback?: () => void): this {
+  page(message: object, callback?: () => void): this {
     return this.#record('page', message, callback);
   }
 
   /** Records a screen call. */
-  screen(message: RecordedMessage, callback?: () => void): this {
+  screen(message: object, callback?: () => void): this {
     return this.#record('screen', message, callback);
   }
 
   /** Records a group call. */
-  group(message: RecordedMessage, callback?: () => void): this {
+  group(message: object, callback?: () => void): this {
     return this.#record('group', message, callback);
   }
 
   /** Records an alias call. */
-  alias(message: RecordedMessage, callback?: () => void): this {
+  alias(message: object, callback?: () => void): this {
     return this.#record('alias', message, callback);
   }
 
