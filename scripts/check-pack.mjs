@@ -2,7 +2,8 @@
 // the spec schemas and the docs, and nothing else (no sources, tests or examples).
 // Then checks that only the tracing entries load OpenTelemetry: their built import graphs, and
 // the packed tarball installed without any optional peer; and that the cookie decoder loads only
-// when cookies are read. Run after `npm run build`.
+// when cookies are read, and that the `rudderstack-ai` bin checks a capture with its bundled schemas.
+// Run after `npm run build`.
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -24,6 +25,7 @@ const entries = [
   'claude-agent-sdk',
   'mcp',
   'middleware',
+  'testing',
 ];
 const required = [
   'package.json',
@@ -31,6 +33,8 @@ const required = [
   'LICENSE.md',
   'spec/ai-events-v0.3.schema.json',
   'spec/ai-otel-span-v0.1.schema.json',
+  'spec/ai-client-events-v0.2.schema.json',
+  'dist/cli.mjs',
   ...[...entries, ...tracingEntries].flatMap((e) => [
     `dist/${e}.mjs`,
     `dist/${e}.cjs`,
@@ -99,7 +103,7 @@ try {
   const smoke = `
     import { createRequire } from 'node:module';
     const require = createRequire(import.meta.url);
-    for (const entry of ['@rudderstack/ai', '@rudderstack/ai/openai', '@rudderstack/ai/anthropic', '@rudderstack/ai/vercel-ai-sdk', '@rudderstack/ai/mcp', '@rudderstack/ai/middleware']) {
+    for (const entry of ['@rudderstack/ai', '@rudderstack/ai/openai', '@rudderstack/ai/anthropic', '@rudderstack/ai/vercel-ai-sdk', '@rudderstack/ai/mcp', '@rudderstack/ai/middleware', '@rudderstack/ai/testing']) {
       await import(entry);
       require(entry);
     }
@@ -122,6 +126,16 @@ try {
     stdio: 'inherit',
   });
   console.log('entries without OpenTelemetry installed: OK; cookie decoder loaded only on use');
+
+  // 3. The installed bin finds its bundled schemas: a known-good capture passes.
+  const report = execFileSync(
+    join(dir, 'node_modules', '.bin', 'rudderstack-ai'),
+    ['check', resolve('spec/fixtures/migration-check/pass.jsonl')],
+    { cwd: dir, encoding: 'utf8' },
+  );
+  if (!report.endsWith('RESULT: PASS\n'))
+    throw new Error(`rudderstack-ai check failed:\n${report}`);
+  console.log('rudderstack-ai bin: OK');
 } finally {
   rmSync(dir, { recursive: true, force: true });
 }

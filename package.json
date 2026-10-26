@@ -163,7 +163,20 @@
         "default": "./dist/tracing-vercel-ai-sdk.cjs"
       }
     },
+    "./testing": {
+      "import": {
+        "types": "./dist/testing.d.mts",
+        "default": "./dist/testing.mjs"
+      },
+      "require": {
+        "types": "./dist/testing.d.cts",
+        "default": "./dist/testing.cjs"
+      }
+    },
     "./package.json": "./package.json"
+  },
+  "bin": {
+    "rudderstack-ai": "dist/cli.mjs"
   },
   "main": "./dist/index.cjs",
   "module": "./dist/index.mjs",
@@ -171,6 +184,7 @@
   "files": [
     "dist",
     "spec/ai-events-v0.3.schema.json",
+    "spec/ai-client-events-v0.2.schema.json",
     "spec/ai-otel-span-v0.1.schema.json"
   ],
   "workspaces": [

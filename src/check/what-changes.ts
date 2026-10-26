@@ -1,0 +1,144 @@
+/**
+ * The `what-changes` command: a redacted before/after diff of two captures of the same driven traffic.
+ *
+ * before: AI events switched off (the app as it was); after: AI events on. Prints the event table
+ * (counts per capture) and, per changed event, a redacted before/after JSON pair with the differing
+ * fields and values. Every occurrence is compared in capture order; the pair shown is the first that
+ * differs. Fields that differ on every run (IDs, timestamps, durations) count by presence and type only,
+ * inside lists too. IDs, user and account IDs, on_behalf_of, emails, traits and timestamps are redacted;
+ * check the rest before sharing.
+ */
+import { tracks } from './capture.js';
+import { isObject, obj, type Json, type JsonObject } from './json.js';
+import { dumps, sorted, typeName } from './python.js';
+
+/** Envelope only. */
+const DROP = new Set([
+  'messageId',
+  'timestamp',
+  'originalTimestamp',
+  'sentAt',
+  'receivedAt',
+  '_metadata',
+]);
+const ID_KEY = /(^|_)id$|Id$|^on_behalf_of$|[eE]mail/;
+/** identify() traits (email, name, ...) ride along in context. */
+const PERSONAL = new Set(['traits']);
+// Spelled out rather than \s and \w, which differ between regex engines.
+const EMAIL = /[^ \t\n\r\f\v@"]+@[^ \t\n\r\f\v@"]+\.[A-Za-z0-9_]+/gu;
+const VARY =
+  /^(interaction_id|conversation_id|parent_interaction_id|trace_id|anonymousId|anonymous_id|sessionId)$|_ms$|[Ll]atency|[Dd]uration|At$|[Tt]imestamp/;
+
+/** Browser copies are their own rows. */
+function rowKey(m: JsonObject): string {
+  return (
+    (m.get('event') as string) +
+    (obj(m.get('properties')).get('source') === 'client' ? ' (browser)' : '')
+  );
+}
+
+function redact(value: Json, key = ''): Json {
+  if (
+    PERSONAL.has(key) ||
+    (value !== null && !isObject(value) && !Array.isArray(value) && ID_KEY.test(key))
+  ) {
+    return `<${key}>`;
+  }
+  if (isObject(value)) return new Map([...value].map(([k, v]) => [k, redact(v, k)]));
+  if (Array.isArray(value)) return value.map((v) => redact(v, key));
+  if (typeof value === 'string') return value.replace(EMAIL, '<email>');
+  return value;
+}
+
+/** Envelope fields are per send; nested ones are payload and stay. */
+function shown(message: JsonObject): Json {
+  return redact(new Map([...message].filter(([k]) => !DROP.has(k))));
+}
+
+/** Comparable form: run-varying and redacted fields keep only their type, at any depth (lists included). */
+function norm(value: Json, key = ''): Json {
+  if (VARY.test(key) || ID_KEY.test(key) || PERSONAL.has(key)) return typeName(value);
+  if (isObject(value)) return new Map([...value].map(([k, v]) => [k, norm(v, k)]));
+  if (Array.isArray(value)) return value.map((v) => norm(v, key));
+  return redact(value, key);
+}
+
+function fields(
+  message: JsonObject,
+  prefix = '',
+  out = new Map<string, string>(),
+): Map<string, string> {
+  for (const [k, v] of message) {
+    // envelope only: a payload's own messageId or timestamp is compared by type
+    if (!prefix && DROP.has(k)) continue;
+    const path = `${prefix}${k}`;
+    if (isObject(v) && v.size && !PERSONAL.has(k)) fields(v, `${path}.`, out);
+    else out.set(path, dumps(norm(v, k)));
+  }
+  return out;
+}
+
+function diff(fb: Map<string, string>, fa: Map<string, string>): string[] {
+  const only = (a: Map<string, string>, b: Map<string, string>) =>
+    sorted([...a.keys()].filter((k) => !b.has(k)));
+  return [
+    ...only(fa, fb).map((k) => `+ ${k}`),
+    ...only(fb, fa).map((k) => `- ${k}`),
+    ...sorted([...fb.keys()].filter((k) => fa.has(k) && fb.get(k) !== fa.get(k))).map(
+      (k) => `~ ${k} (${fb.get(k) ?? ''} -> ${fa.get(k) ?? ''})`,
+    ),
+  ];
+}
+
+function group(messages: JsonObject[]): Map<string, JsonObject[]> {
+  const out = new Map<string, JsonObject[]>();
+  for (const m of tracks(messages)) {
+    const k = rowKey(m);
+    const row = out.get(k);
+    if (row) row.push(m);
+    else out.set(k, [m]);
+  }
+  return out;
+}
+
+/** Prints the event table and the changed events' redacted pairs; always returns 0. */
+export function whatChanges(
+  before: JsonObject[],
+  after: JsonObject[],
+  print: (line: string) => void,
+): number {
+  const byB = group(before);
+  const byA = group(after);
+  print('| Event | Status | Before | After |\n|---|---|---|---|');
+  const changed: [string, string[], JsonObject, JsonObject][] = [];
+  for (const name of sorted(new Set([...byB.keys(), ...byA.keys()]))) {
+    const b = byB.get(name) ?? [];
+    const a = byA.get(name) ?? [];
+    let status;
+    if (!b.length) status = 'new';
+    else if (!a.length) status = 'removed';
+    else {
+      // Compare every occurrence in capture order; a change in a later turn counts too.
+      const lines: string[] = [];
+      const pairs = b.flatMap((mb, i): [JsonObject, JsonObject][] => {
+        const ma = a[i];
+        return ma ? [[mb, ma]] : [];
+      });
+      let shown = pairs[0];
+      for (const pair of pairs) {
+        const d = diff(fields(pair[0]), fields(pair[1]));
+        if (d.length && !lines.length) shown = pair; // show the first pair that actually differs
+        lines.push(...d.filter((line) => !lines.includes(line)));
+      }
+      status = lines.length || b.length !== a.length ? 'changed' : 'unchanged';
+      if (status === 'changed' && shown) changed.push([name, lines, ...shown]);
+    }
+    print(`| \`${name}\` | ${status} | ${b.length} | ${a.length} |`);
+  }
+  for (const [name, lines, mb, ma] of changed) {
+    print(`\n#### \`${name}\`\n\nDiffering fields: ${lines.join(', ') || 'count only'}\n`);
+    print('Before:\n```json\n' + dumps(shown(mb), 2) + '\n```');
+    print('After:\n```json\n' + dumps(shown(ma), 2) + '\n```');
+  }
+  return 0;
+}

@@ -1,0 +1,530 @@
+/**
+ * The `check` command: validate a capture of AI events, legacy events and their joins.
+ *
+ * Server events without `context.wrapperLibrary` were not sent by an AI SDK: they count as legacy
+ * events. Every output line and exit code is shared with the Python and Go checkers through
+ * `spec/fixtures/migration-check-v0.1.json`.
+ */
+import { SPEC_VERSION } from '../core/constants.js';
+import { tracks } from './capture.js';
+import { obj, truthy, type Json, type JsonObject } from './json.js';
+import { repr, reprTuple, sorted } from './python.js';
+import type { Schemas } from './schema.js';
+
+/** context.wrapperLibrary.name: Node.js, Go, Python. */
+const SDK_NAMES = ['@rudderstack/ai', 'ai-sdk-go', 'rudderstack-ai'];
+const SPEC_EVENTS = new Set([
+  'ai_user_prompt_created',
+  'ai_response_received',
+  'ai_user_action',
+  'ai_interaction_classified',
+  'ai_interaction_scored',
+  'ai_llm_response_received',
+]);
+const CLIENT_COPIES = new Set(['ai_user_prompt_created', 'ai_response_received', 'ai_user_action']);
+/** What an app-caught failure may report. */
+const FAILURE_STATUSES = ['cancelled', 'error', 'incomplete', 'timeout'];
+const CLIENT_ONLY = new Set([
+  'ai_assistant_opened',
+  'ai_assistant_closed',
+  'ai_conversation_started',
+  'ai_conversation_switched',
+  'ai_conversation_renamed',
+  'ai_conversation_deleted',
+]);
+const MCP_EVENTS = new Set([
+  'mcp_client_seen',
+  'mcp_tool_called',
+  'mcp_elicitation_completed',
+  'mcp_capability_requested',
+  'mcp_resource_read',
+  'mcp_prompt_used',
+  'mcp_event_subscription_changed',
+  'mcp_event_delivered',
+]);
+/** A standalone score carries a feature only when given; ai_otel_span (tracing) carries none by default. */
+const OPTIONAL_FEATURE = new Set(['ai_interaction_scored', 'ai_otel_span']);
+/** What the SDK reads from request_context. */
+const REQUEST_CONTEXT_FIELDS = ['intent', 'user_sentiment', 'call_reason'];
+const CONTENT = [
+  'prompt_text',
+  'response_text',
+  'intent_summary',
+  'explanation',
+  'call_reason',
+  'capability_detail',
+];
+const RAW_MCP = [
+  'arguments',
+  'args',
+  'params',
+  'result',
+  'results',
+  'content',
+  'structuredContent',
+  'uri',
+  'request',
+];
+const RUN_FIELDS = [
+  'task_name',
+  'trigger_source',
+  'trigger_event_id',
+  'conversation_id',
+  'account_id',
+  'on_behalf_of',
+  'parent_interaction_id',
+  'llm_call_count',
+  'total_tokens',
+];
+const MCP_CALL_FIELDS = [
+  'server_name',
+  'client_name',
+  'protocol_version',
+  'tool_name',
+  'tool_status',
+  'error_type',
+  'intent',
+  'user_sentiment',
+];
+
+/** The `check` flags. */
+export interface Options {
+  captureContent: boolean;
+  expectLegacy: string[];
+  noAiEvents: boolean;
+  absent: string[];
+  feature: string[];
+  surface: string[];
+  userId: string | null;
+  expectSession: boolean;
+  expectJoins: boolean;
+  clientSurface: string[];
+  clientOptOut: string[];
+  failedInteraction: string[];
+  mcpServer: string[];
+  mcpIntent: string[];
+}
+
+type Side = 'server' | 'client';
+
+/** A `collections.Counter` keyed by strings, in insertion order. */
+class Counter extends Map<string, number> {
+  count(key: string): number {
+    return this.get(key) ?? 0;
+  }
+  add(key: string): void {
+    this.set(key, this.count(key) + 1);
+  }
+  /** Python's `repr(dict(counter))`. */
+  repr(): string {
+    return repr(new Map([...this].map(([k, v]) => [k, BigInt(v)])));
+  }
+}
+
+const get = (m: JsonObject, key: string): Json => m.get(key) ?? null;
+/** Python's `a or b`. */
+const or = (a: Json, b: Json): Json => (truthy(a) ? a : b);
+/** An interaction or conversation ID only when it is a non-empty string. */
+const key = (value: Json): string | null => (typeof value === 'string' && value ? value : null);
+const text = (value: Json): string => (typeof value === 'string' ? value : repr(value));
+const pick = (m: JsonObject, fields: string[]): JsonObject =>
+  new Map(fields.map((f) => [f, get(m, f)]));
+const list = (values: string[]): string => repr(values);
+const isSdkName = (value: Json) => typeof value === 'string' && SDK_NAMES.includes(value);
+const isAiName = (name: string) => name.startsWith('ai_') || name.startsWith('mcp_');
+
+/** Prints the report for `messages`; returns 1 when a check fails, else 0. */
+export function check(
+  messages: JsonObject[],
+  schemas: Schemas,
+  opts: Options,
+  print: (line: string) => void,
+): number {
+  const { spec, client } = schemas;
+  const clientDefs = obj(client.get('$defs'));
+  const problems: string[] = [];
+  const notes: string[] = [];
+  const events = tracks(messages);
+  const byInteraction = new Map<string, Counter>();
+  const conversations = new Map<string, Set<string>>();
+  const names = new Counter();
+  const legacy = new Counter();
+  const clientsSeen = new Counter();
+  const answers = new Map<string, JsonObject>();
+  const surfaces = new Map<string, Json>();
+  const runs: JsonObject[] = [];
+  const toolCalls: JsonObject[] = [];
+  const at = (c: Counter | undefined, name: string, side: Side) => c?.count(`${name} ${side}`) ?? 0;
+
+  // browser AI event names: only these count as AI traffic when they carry source: client
+  const clientNames = new Set([...clientDefs.keys()].filter((n) => n.startsWith('ai_')));
+  events.forEach((m, i) => {
+    const name = m.get('event') as string;
+    const props = obj(m.get('properties'));
+    const user = or(get(m, 'userId'), get(m, 'user_id'));
+    const anon = or(get(m, 'anonymousId'), get(m, 'anonymous_id'));
+    const context = obj(m.get('context'));
+    const w = obj(context.get('wrapperLibrary'));
+    // a legacy event may use source too
+    const isClient = props.get('source') === 'client' && clientNames.has(name);
+    const where = `#${i} ${name}`;
+    // Provenance: only the AI SDKs' wrapperLibrary marks an AI send; another adapter's tag is still
+    // legacy, unless the event uses an AI name (then it falls through and fails the SDK-name check).
+    const foreign =
+      w.size > 0 &&
+      !isSdkName(get(w, 'name')) &&
+      !(SPEC_EVENTS.has(name) || MCP_EVENTS.has(name) || CLIENT_ONLY.has(name));
+    if ((!w.size || foreign) && !isClient) {
+      // not sent through the AI SDK: legacy or other analytics
+      legacy.add(name);
+      if (CLIENT_ONLY.has(name) && !opts.expectLegacy.includes(name)) {
+        // browser-only: a missing source is the bug
+        problems.push(
+          `${where}: client-only event without source: client ` +
+            `(pass --expect-legacy ${name} if it is a legacy event)`,
+        );
+      } else if (
+        (SPEC_EVENTS.has(name) || MCP_EVENTS.has(name)) &&
+        !opts.expectLegacy.includes(name)
+      ) {
+        problems.push(
+          `${where}: no context.wrapperLibrary (not sent by the AI SDK; ` +
+            `pass --expect-legacy ${name} if it is a legacy event)`,
+        );
+      }
+      return;
+    }
+    names.add(name);
+    const isMcp = MCP_EVENTS.has(name) || w.get('integration') === 'mcp';
+    const isDeclared = !isAiName(name) && props.has('tool_status');
+    if (!(isAiName(name) || isDeclared)) return;
+    if (!truthy(user) && !truthy(anon) && !isClient)
+      problems.push(`${where}: no userId or anonymousId`);
+    if (CLIENT_ONLY.has(name) && !isClient) {
+      problems.push(`${where}: client-only event without source: client`);
+    }
+    if (isClient) {
+      if (clientDefs.has(name)) {
+        for (const e of schemas.errors(client, name, props)) {
+          problems.push(`${where} (client schema): ${e}`);
+        }
+      } else problems.push(`${where}: not a client event name`);
+    }
+    const definition = isDeclared
+      ? isMcp
+        ? 'mcp_declared_tool_event'
+        : 'declared_tool_event'
+      : name;
+    if (SPEC_EVENTS.has(name) || MCP_EVENTS.has(name) || isDeclared) {
+      // client copies: spec and client schema
+      if (isClient && !CLIENT_COPIES.has(name)) {
+        problems.push(`${where}: source: client on an event the browser never sends`);
+      }
+      for (const e of schemas.errors(spec, definition, props))
+        problems.push(`${where} (spec): ${e}`);
+      if (!isClient && w.get('specVersion') !== SPEC_VERSION) {
+        problems.push(
+          `${where}: context.wrapperLibrary.specVersion is ${repr(get(w, 'specVersion'))}`,
+        );
+      }
+      if (!isClient && !isSdkName(get(w, 'name'))) {
+        problems.push(
+          `${where}: context.wrapperLibrary.name is ${repr(get(w, 'name'))}, not one of ${list(SDK_NAMES)}`,
+        );
+      }
+    }
+    // trackAction takes no feature, so server ai_user_action has none; MCP events have none either;
+    // OPTIONAL_FEATURE events are checked only when they carry one
+    const optionalFeature = OPTIONAL_FEATURE.has(name) && !props.has('feature');
+    const feature = get(props, 'feature');
+    if (
+      opts.feature.length &&
+      !isMcp &&
+      !optionalFeature &&
+      (isClient || name !== 'ai_user_action') &&
+      !(typeof feature === 'string' && opts.feature.includes(feature))
+    ) {
+      problems.push(`${where}: feature ${repr(feature)} not in ${list(opts.feature)}`);
+    }
+    const system = props.get('trigger') === 'system';
+    const optionalSurface = name === 'ai_user_action' && !isClient && !props.has('surface'); // trackAction
+    const surface = get(props, 'surface');
+    if (
+      opts.surface.length &&
+      !system &&
+      !optionalSurface &&
+      (isClient || CLIENT_COPIES.has(name)) &&
+      !(typeof surface === 'string' && opts.surface.includes(surface))
+    ) {
+      problems.push(`${where}: surface ${repr(surface)} not in ${list(opts.surface)}`);
+    }
+    if (!opts.captureContent) {
+      const leaked = CONTENT.filter((k) => props.has(k));
+      if (obj(props.get('action_details')).has('feedback_text')) leaked.push('feedback_text');
+      if (leaked.length) {
+        problems.push(`${where}: content sent with capture off: ${list(sorted(leaked))}`);
+      }
+    }
+    if (system && truthy(user))
+      problems.push(`${where}: system-triggered event carries userId ${repr(user)}`);
+    if (
+      !system &&
+      !isClient &&
+      (name === 'ai_user_prompt_created' || name === 'ai_response_received')
+    ) {
+      if (opts.userId && !truthy(user)) {
+        // an anonymousId fallback hides broken user wiring
+        problems.push(`${where}: no userId, expected ${repr(opts.userId)}`);
+      } else if (opts.userId && user !== opts.userId) {
+        problems.push(`${where}: userId ${repr(user)}, expected ${repr(opts.userId)}`);
+      }
+      if (opts.expectSession && !truthy(get(context, 'sessionId'))) {
+        problems.push(`${where}: no context.sessionId (cookies not read?)`);
+      }
+    }
+    if (system && name === 'ai_response_received') {
+      if (!truthy(get(props, 'task_name'))) {
+        notes.push(
+          `${where}: system answer without task_name (a call outside any interaction or task?)`,
+        );
+      }
+      runs.push(props);
+    }
+    if (isMcp) {
+      const leaked = RAW_MCP.filter((k) => props.has(k));
+      if (leaked.length) problems.push(`${where}: raw MCP payload keys ${list(sorted(leaked))}`);
+      const server = get(props, 'server_name');
+      if (
+        opts.mcpServer.length &&
+        !(typeof server === 'string' && opts.mcpServer.includes(server))
+      ) {
+        problems.push(`${where}: server_name ${repr(server)} not in ${list(opts.mcpServer)}`);
+      }
+      const argumentKeys = props.get('argument_keys');
+      if (Array.isArray(argumentKeys) && argumentKeys.includes('request_context')) {
+        // A tool that declares its own request_context gets it untouched, and the SDK reads nothing from it.
+        if (REQUEST_CONTEXT_FIELDS.some((k) => props.has(k))) {
+          problems.push(`${where}: request_context reached the tool (argument_keys)`);
+        } else {
+          notes.push(
+            `${where}: request_context in argument_keys (fine if the tool declares its own)`,
+          );
+        }
+      }
+      const intent = get(props, 'intent');
+      if (
+        opts.mcpIntent.length &&
+        props.has('intent') &&
+        !(typeof intent === 'string' && [...opts.mcpIntent, 'other'].includes(intent))
+      ) {
+        problems.push(`${where}: intent ${repr(intent)} not in the server's list`);
+      }
+      if (name === 'mcp_client_seen') {
+        clientsSeen.add(
+          reprTuple([
+            get(props, 'server_name'),
+            get(props, 'client_name'),
+            get(props, 'oauth_client_id'),
+            user,
+          ]),
+        );
+      }
+      if (name === 'mcp_tool_called') toolCalls.push(props);
+      return; // MCP interaction_id joins the calling answer; it is not an answer of its own
+    }
+    const iid = key(get(props, 'interaction_id'));
+    if (iid) {
+      // a paused run resumes under the same interaction_id: count only final answers
+      const paused = name === 'ai_response_received' && props.get('response_status') === 'paused';
+      let counter = byInteraction.get(iid);
+      if (!counter) byInteraction.set(iid, (counter = new Counter()));
+      counter.add(`${name}${paused ? ' (paused)' : ''} ${isClient ? 'client' : 'server'}`);
+      const conversation = key(get(props, 'conversation_id'));
+      if (conversation) {
+        let set = conversations.get(iid);
+        if (!set) conversations.set(iid, (set = new Set()));
+        set.add(conversation);
+      }
+      if (!isClient && truthy(get(props, 'surface')) && CLIENT_COPIES.has(name)) {
+        surfaces.set(iid, get(props, 'surface'));
+      }
+      if (name === 'ai_response_received' && !isClient && (!paused || !answers.has(iid))) {
+        answers.set(iid, props);
+      }
+    }
+  });
+
+  // Server rows are the counted ones; client copies (source: client) sit alongside them, one per side.
+  const hasClientCopies = [...byInteraction.values()].some(
+    (c) => at(c, 'ai_response_received', 'client') || at(c, 'ai_user_prompt_created', 'client'),
+  );
+  const runIds = new Set(runs.map((r) => key(get(r, 'interaction_id'))));
+  const gap = (line: string) => (opts.expectJoins ? problems : notes).push(line);
+  for (const [iid, c] of byInteraction) {
+    for (const side of ['server', 'client'] as const) {
+      const answered = at(c, 'ai_response_received', side);
+      if (answered > 1) {
+        problems.push(`interaction ${iid}: ${answered} ${side} ai_response_received (expected 1)`);
+      }
+      const prompted = at(c, 'ai_user_prompt_created', side);
+      if (prompted > 1) {
+        problems.push(
+          `interaction ${iid}: ${prompted} ${side} ai_user_prompt_created (expected at most 1)`,
+        );
+      }
+    }
+    const serverPrompt = at(c, 'ai_user_prompt_created', 'server');
+    const clientPrompt = at(c, 'ai_user_prompt_created', 'client');
+    const serverAnswer = at(c, 'ai_response_received', 'server');
+    const clientAnswer = at(c, 'ai_response_received', 'client');
+    const pausedAnswers =
+      at(c, 'ai_response_received (paused)', 'server') +
+      at(c, 'ai_response_received (paused)', 'client');
+    if (serverPrompt && !(serverAnswer || at(c, 'ai_response_received (paused)', 'server'))) {
+      problems.push(`interaction ${iid}: server prompt without a server ai_response_received`);
+    }
+    const surface = surfaces.get(iid);
+    // exempt only a known server-only surface; an ID with no server event (stale browser ID) stays checked
+    const serverOnly =
+      opts.clientSurface.length > 0 &&
+      surfaces.has(iid) &&
+      !(typeof surface === 'string' && opts.clientSurface.includes(surface));
+    if ((hasClientCopies || opts.expectJoins) && !runIds.has(iid) && !serverOnly) {
+      if (clientPrompt && !serverPrompt) {
+        gap(
+          `interaction ${iid}: client prompt with no server prompt ` +
+            '(request never reached the SDK, or a different ID)',
+        );
+      }
+      if (serverPrompt && !clientPrompt && !opts.clientOptOut.includes('client_prompt')) {
+        gap(
+          `interaction ${iid}: server prompt with no client copy ` +
+            '(browser copy not sent, or a different ID)',
+        );
+      }
+      if (serverAnswer && !clientAnswer && !opts.clientOptOut.includes('client_response')) {
+        gap(
+          `interaction ${iid}: server answer with no client copy ` +
+            '(not shown, client left, or client event lost)',
+        );
+      }
+      if (clientAnswer && !serverAnswer) {
+        gap(
+          `interaction ${iid}: client answer with no server answer ` +
+            '(request never reached the SDK, or a different ID)',
+        );
+      }
+    }
+    // An opted-out copy was dropped from the plan, so sending it is a regression, not a gap.
+    if (opts.clientOptOut.includes('client_prompt') && clientPrompt) {
+      problems.push(`interaction ${iid}: client prompt copy sent, but the plan opts it out`);
+    }
+    if (opts.clientOptOut.includes('client_response') && clientAnswer) {
+      problems.push(`interaction ${iid}: client answer copy sent, but the plan opts it out`);
+    }
+    for (const event of ['ai_user_action', 'ai_interaction_scored']) {
+      if (
+        (at(c, event, 'server') || at(c, event, 'client')) &&
+        !(serverAnswer + clientAnswer + pausedAnswers)
+      ) {
+        gap(`interaction ${iid}: ${event} for an answer not in this capture`);
+      }
+    }
+    const ids = conversations.get(iid);
+    if (ids && ids.size > 1) {
+      problems.push(`interaction ${iid}: several conversation_id values ${list(sorted(ids))}`);
+    }
+  }
+
+  for (const iid of opts.failedInteraction) {
+    const answer = answers.get(iid);
+    const status = answer ? get(answer, 'response_status') : null;
+    if (!answer) {
+      problems.push(`failed interaction ${iid}: no server ai_response_received`);
+    } else if (!(typeof status === 'string' && FAILURE_STATUSES.includes(status))) {
+      problems.push(
+        `failed interaction ${iid}: response_status ${repr(status)}, ` +
+          `expected one of ${list(FAILURE_STATUSES)}`,
+      );
+    } else if (!truthy(get(answer, 'error_type'))) {
+      problems.push(
+        `failed interaction ${iid}: no error_type (end it with a status and error type)`,
+      );
+    }
+  }
+
+  for (const r of runs) {
+    const parent = get(r, 'parent_interaction_id');
+    const parentId = key(parent);
+    if (truthy(parent) && !(parentId !== null && byInteraction.has(parentId))) {
+      notes.push(
+        `task ${text(get(r, 'task_name'))}: parent_interaction_id ${text(parent)} not in this capture`,
+      );
+    }
+    print(`run: ${repr(pick(r, RUN_FIELDS))}`);
+  }
+
+  for (const [seen, count] of clientsSeen) {
+    if (count > 1) {
+      notes.push(
+        `mcp_client_seen ${seen}: ${count} times in one window (several processes, or a restart?)`,
+      );
+    }
+  }
+  for (const t of toolCalls) {
+    const iid = key(get(t, 'interaction_id'));
+    const joined = iid !== null && answers.has(iid); // the calling answer, not any event sharing the ID
+    print(`mcp call: ${repr(pick(t, MCP_CALL_FIELDS))} ${joined ? 'joined' : ''}`);
+  }
+  if (toolCalls.length) {
+    const named = toolCalls.filter((t) => truthy(get(t, 'client_name'))).length;
+    print(`mcp client_name: on ${named} of ${toolCalls.length} tool calls`);
+  }
+
+  for (const name of opts.expectLegacy) {
+    if (!legacy.count(name)) {
+      problems.push(`legacy event ${name} was not sent (it must keep sending during migration)`);
+    }
+  }
+  for (const name of opts.absent) {
+    // legacy provenance only: an AI event may share the legacy event's name
+    if (legacy.count(name)) {
+      problems.push(`legacy ${name} sent ${legacy.count(name)} times; its switch is off`);
+    }
+  }
+  // browser AI events carry no wrapperLibrary: trackAi must follow the switch too
+  const wrapper = (m: JsonObject) => obj(obj(m.get('context')).get('wrapperLibrary'));
+  const sdkEvents = events.filter((m) => isSdkName(get(wrapper(m), 'name'))).length;
+  const browserEvents = events.filter(
+    (m) =>
+      obj(m.get('properties')).get('source') === 'client' &&
+      clientNames.has(m.get('event') as string),
+  ).length;
+  if (opts.noAiEvents && sdkEvents) {
+    problems.push(`${sdkEvents} AI SDK events sent with the AI events switch off`);
+  }
+  if (opts.noAiEvents && browserEvents) {
+    problems.push(
+      `${browserEvents} browser AI events sent with the AI events switch off (trackAi not gated on it)`,
+    );
+  }
+  if (!opts.noAiEvents && !sdkEvents && !browserEvents) {
+    // a silent recorder must not pass
+    problems.push('no AI events captured (recorder not wired, or the AI events switch is off)');
+  }
+
+  const sdks = new Counter();
+  for (const m of events) {
+    if (obj(m.get('properties')).get('source') !== 'client' && wrapper(m).size) {
+      sdks.add(repr(get(wrapper(m), 'name')));
+    }
+  }
+  print(`events: ${names.repr()}`);
+  print(`legacy or other events (no wrapperLibrary): ${legacy.repr()}`);
+  print(`sdks: {${[...sdks].map(([k, v]) => `${k}: ${v}`).join(', ')}}`);
+  print(`interactions: ${byInteraction.size}`);
+  for (const n of notes) print(`note: ${n}`);
+  for (const p of problems) print(`FAIL: ${p}`);
+  print(`RESULT: ${problems.length ? 'FAIL' : 'PASS'}`);
+  return problems.length ? 1 : 0;
+}
