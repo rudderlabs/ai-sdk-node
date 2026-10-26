@@ -22,7 +22,7 @@ const DROP = new Set([
   'receivedAt',
   '_metadata',
 ]);
-const ID_KEY = /(^|_)id$|Id$|^on_behalf_of$|[eE]mail/;
+const ID_KEY = /(^|_)(id|ID)$|Id$|[a-z0-9]ID$|^on_behalf_of$|[eE]mail/;
 /** identify() traits (email, name, ...) ride along in context. */
 const PERSONAL = new Set(['traits']);
 // Spelled out rather than \s and \w, which differ between regex engines.

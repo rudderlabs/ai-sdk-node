@@ -474,6 +474,12 @@ export function check(
       new Set([...(inferred.get(JSON.stringify([feature, surface])) ?? []), ...matching]),
     );
   };
+  // --client-surface [feature:]surface: the turns that have a browser client (no feature: every feature)
+  const clientScopes = opts.clientSurface.map((value): [string | null, string] => {
+    const colon = value.lastIndexOf(':');
+    const feature = colon < 0 ? '' : value.slice(0, colon);
+    return [feature === '' ? null : feature, value.slice(colon + 1)];
+  });
   const runIds = new Set(runs.map((r) => key(get(r, 'interaction_id'))));
   const gap = (line: string) => (opts.expectJoins ? problems : notes).push(line);
   for (const [iid, c] of byInteraction) {
@@ -509,11 +515,12 @@ export function check(
       problems.push(`interaction ${iid}: server prompt without a server ai_response_received`);
     }
     const surface = surfaces.get(iid);
+    const feature = features.get(iid);
     // exempt only a known server-only surface; an ID with no server event (stale browser ID) stays checked
     const serverOnly =
       opts.clientSurface.length > 0 &&
       surfaces.has(iid) &&
-      !(typeof surface === 'string' && opts.clientSurface.includes(surface));
+      !clientScopes.some(([f, s]) => s === surface && (f === null || f === feature));
     if ((hasClientCopies || opts.expectJoins) && !runIds.has(iid) && !serverOnly) {
       if (clientPrompt && !serverPrompt) {
         gap(
