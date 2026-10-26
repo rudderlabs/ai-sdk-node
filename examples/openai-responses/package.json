@@ -13,7 +13,7 @@
   "dependencies": {
     "@rudderstack/ai": "file:../..",
     "@rudderstack/rudder-sdk-node": "3.0.16",
-    "openai": "7.32.0"
+    "openai": "7.34.0"
   },
   "devDependencies": {
     "@internal/testkit": "0.0.0"
