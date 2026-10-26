@@ -31,7 +31,7 @@ const EMAIL = /[^ \t\n\r\f\v@"]+@[^ \t\n\r\f\v@"]+\.[A-Za-z0-9_]+/gu;
 const VARY =
   /^(interaction_id|conversation_id|parent_interaction_id|trace_id|anonymousId|anonymous_id|sessionId)$|_ms$|[Ll]atency|[Dd]uration|At$|[Tt]imestamp|(^|_)time$|Time(UnixNano)?$/;
 
-/** Browser AI copies are their own rows, and so is a legacy event that uses an AI name. */
+/** Own rows for browser AI copies, legacy events with AI names, and SDK events with customer names. */
 function rowKey(m: JsonObject): string {
   const name = m.get('event') as string;
   const source = obj(m.get('properties')).get('source');
@@ -40,7 +40,9 @@ function rowKey(m: JsonObject): string {
   }
   const sdk = obj(obj(m.get('context')).get('wrapperLibrary')).get('name');
   const isSdk = typeof sdk === 'string' && SDK_NAMES.includes(sdk);
-  return name + (!isSdk && (name.startsWith('ai_') || name.startsWith('mcp_')) ? ' (legacy)' : '');
+  const reserved = name.startsWith('ai_') || name.startsWith('mcp_');
+  if (isSdk && !reserved) return `${name} (AI SDK)`; // a declared tool event may share a legacy event's name
+  return name + (!isSdk && reserved ? ' (legacy)' : '');
 }
 
 function redact(value: Json, key = ''): Json {

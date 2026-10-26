@@ -107,6 +107,50 @@ describe('command line', () => {
     },
   );
 
+  it.each(['http://json-schema.org/draft-07/schema#', 'foo'])(
+    'exits 2 on an override in another dialect: %s (Python: test_schema_override_in_another_dialect_exits_2)',
+    (dialect) => {
+      const dir = mkdtempSync(join(tmpdir(), 'rudderstack-ai-check-'));
+      try {
+        const schema = join(dir, 'schema.json');
+        writeFileSync(
+          schema,
+          JSON.stringify({ $schema: dialect, $id: 'https://example.com/s', $defs: {} }),
+        );
+        expect(cli('check', capture('empty'), '--no-ai-events', '--client-schema', schema)).toEqual(
+          {
+            code: 2,
+            out: '',
+            err: `error: ${schema}: cannot read schema\n`,
+          },
+        );
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('accepts an override declaring draft 2020-12 with or without #', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rudderstack-ai-check-'));
+    try {
+      for (const dialect of [
+        'https://json-schema.org/draft/2020-12/schema',
+        'https://json-schema.org/draft/2020-12/schema#',
+      ]) {
+        const schema = join(dir, 'schema.json');
+        writeFileSync(
+          schema,
+          JSON.stringify({ $schema: dialect, $id: 'https://example.com/s', $defs: {} }),
+        );
+        expect(
+          cli('check', capture('empty'), '--no-ai-events', '--client-schema', schema).code,
+        ).toBe(0);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('refuses --mcp-anonymous with --mcp-user-id', () => {
     for (const argv of [
       ['--mcp-anonymous', '--mcp-user-id', 'u1'],

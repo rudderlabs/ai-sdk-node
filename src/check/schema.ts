@@ -12,6 +12,8 @@ import { CaptureError, readText } from './capture.js';
 import { isObject, obj, parseJson, truthy, type Json, type JsonObject } from './json.js';
 import { repr, sorted } from './python.js';
 
+/** The only dialect the three SDKs' checkers implement. */
+const DIALECT = 'https://json-schema.org/draft/2020-12/schema';
 export const SPEC_FILE = 'ai-events-v0.3.schema.json';
 export const CLIENT_FILE = 'ai-client-events-v0.2.schema.json';
 
@@ -74,6 +76,10 @@ export function loadSchema(path: string): JsonObject {
     !isObject(schema.get('$defs'))
   ) {
     throw new CaptureError(`${path}: cannot read schema`);
+  }
+  const dialect = schema.get('$schema');
+  if (schema.has('$schema') && dialect !== DIALECT && dialect !== `${DIALECT}#`) {
+    throw new CaptureError(`${path}: cannot read schema`); // other drafts read differently
   }
   try {
     // an invalid schema (a bad pattern, say) fails here, not halfway through a capture

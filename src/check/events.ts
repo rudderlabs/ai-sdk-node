@@ -52,6 +52,13 @@ const OPTIONAL_FEATURE = new Set(['ai_interaction_scored', 'ai_otel_span']);
 const REQUEST_CONTEXT_FIELDS = ['intent', 'user_sentiment', 'call_reason'];
 /** ai_otel_span: @rudderstack/ai/tracing. */
 const KNOWN_EVENTS = new Set([...SPEC_EVENTS, ...MCP_EVENTS, ...CLIENT_ONLY, 'ai_otel_span']);
+/** Events bound to an answer: without one, the final answer was lost or sent under another ID. */
+const ANSWER_BOUND = [
+  'ai_user_action',
+  'ai_interaction_scored',
+  'ai_interaction_classified',
+  'ai_llm_response_received',
+];
 /** The surface of a turn comes from these. */
 const TURN_EVENTS = new Set(['ai_user_prompt_created', 'ai_response_received']);
 // intent_summary is not here: the classifier's own intent_summary option sends it, whatever the capture switch
@@ -531,7 +538,7 @@ export function check(
         `interaction ${iid}: server ai_user_action sent, but the plan opts it out (server_feedback)`,
       );
     }
-    for (const event of ['ai_user_action', 'ai_interaction_scored']) {
+    for (const event of ANSWER_BOUND) {
       if (
         (at(c, event, 'server') || at(c, event, 'client')) &&
         !(serverAnswer + clientAnswer + pausedAnswers)
