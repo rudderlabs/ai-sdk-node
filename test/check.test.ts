@@ -371,7 +371,7 @@ describe('Recorder', () => {
       recorder.track({ event: 'a', userId: 'u', properties: { n: 1 } }, () => done.push('track')),
     ).toBe(recorder);
     recorder
-      .identify({ userId: 'u', traits: { plan: 'pro' } })
+      .identify({ userId: 'u', anonymousId: null, context: undefined, traits: { plan: 'pro' } })
       .page({ anonymousId: 'x', name: 'Home' })
       .screen({ userId: 'u', name: 'Chat' })
       .group({ userId: 'u', groupId: 'g' })

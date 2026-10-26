@@ -37,7 +37,9 @@ check flags (repeat the list flags once per value):
   --expect-session              user-triggered server prompts and answers carry context.sessionId
   --expect-joins                the browser was driven with the server's IDs: every client/server gap fails
   --client-surface <surface>    a surface with a browser client: only its turns need client copies
-  --client-opt-out <copy>       client_prompt or client_response: a browser copy the plan opts out of
+  --client-opt-out <copy>       client_prompt, client_response, client_feedback or server_feedback:
+                                a copy the plan opts out of (fails if sent)
+  --feedback-endpoint <type>    action_type with a planned endpoint: its browser copy needs a server one
   --failed-interaction <id>     interaction the app failed and caught: its answer must report the failure
   --mcp-server <name>           allowed MCP server_name values
   --mcp-intent <intent>         allowed request_context intents (other is implied)
@@ -63,9 +65,10 @@ const CHECK_FLAGS: Record<string, Kind> = {
   '--mcp-intent': 'list',
   '--client-surface': 'list',
   '--client-opt-out': 'list',
+  '--feedback-endpoint': 'list',
 };
 const CHOICES: Record<string, string[]> = {
-  '--client-opt-out': ['client_prompt', 'client_response'],
+  '--client-opt-out': ['client_prompt', 'client_response', 'client_feedback', 'server_feedback'],
 };
 // argparse treats these as positionals, not unknown options (Python's \d is any Unicode digit).
 const NEGATIVE_NUMBER = /^-\p{Nd}+\n?$|^-\p{Nd}*\.\p{Nd}+\n?$/u;
@@ -190,6 +193,7 @@ function options({ flags, values, lists }: Parsed): Options {
     expectJoins: flags.has('--expect-joins'),
     clientSurface: list('--client-surface'),
     clientOptOut: list('--client-opt-out'),
+    feedbackEndpoint: list('--feedback-endpoint'),
     failedInteraction: list('--failed-interaction'),
     mcpServer: list('--mcp-server'),
     mcpIntent: list('--mcp-intent'),

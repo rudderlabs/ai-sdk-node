@@ -26,7 +26,7 @@ export type RecordedMessage = Record<string, unknown>;
 
 /**
  * Stands in for a `@rudderstack/rudder-sdk-node` `Analytics` client: appends each call as one
- * `{"type": "<method>", ...message}` line, written as the call arrives (synchronously), so a crash or
+ * `{"type": "<method>", ...message}` line (fields set to `null` or `undefined` left out), written as the call arrives (synchronously), so a crash or
  * `process.exit` still leaves a capture. Per-call callbacks run once the line is written.
  */
 export class Recorder implements AnalyticsClient {
@@ -39,7 +39,9 @@ export class Recorder implements AnalyticsClient {
   }
 
   #record(type: string, message: object, callback?: () => void): this {
-    appendFileSync(this.path, JSON.stringify({ type, ...message }) + '\n');
+    // only the fields that are set, as rudder-sdk-python records them
+    const fields = Object.entries(message).filter(([, v]) => v !== undefined && v !== null);
+    appendFileSync(this.path, JSON.stringify({ type, ...Object.fromEntries(fields) }) + '\n');
     callback?.();
     return this;
   }

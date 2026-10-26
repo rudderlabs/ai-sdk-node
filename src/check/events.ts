@@ -46,6 +46,10 @@ const MCP_EVENTS = new Set([
 const OPTIONAL_FEATURE = new Set(['ai_interaction_scored', 'ai_otel_span']);
 /** What the SDK reads from request_context. */
 const REQUEST_CONTEXT_FIELDS = ['intent', 'user_sentiment', 'call_reason'];
+/** ai_otel_span: @rudderstack/ai/tracing. */
+const KNOWN_EVENTS = new Set([...SPEC_EVENTS, ...MCP_EVENTS, ...CLIENT_ONLY, 'ai_otel_span']);
+/** The surface of a turn comes from these. */
+const TURN_EVENTS = new Set(['ai_user_prompt_created', 'ai_response_received']);
 const CONTENT = [
   'prompt_text',
   'response_text',
@@ -100,6 +104,7 @@ export interface Options {
   expectJoins: boolean;
   clientSurface: string[];
   clientOptOut: string[];
+  feedbackEndpoint: string[];
   failedInteraction: string[];
   mcpServer: string[];
   mcpIntent: string[];
@@ -151,6 +156,15 @@ export function check(
   const legacy = new Counter();
   const clientsSeen = new Counter();
   const answers = new Map<string, JsonObject>();
+  /** Non-MCP declared tool events per interaction. */
+  const declared = new Counter();
+  /** ai_user_action counts per interaction, side and action_type. */
+  const actions = new Map<string, Record<Side, Counter>>();
+  const actionsOf = (iid: string): Record<Side, Counter> => {
+    let found = actions.get(iid);
+    if (!found) actions.set(iid, (found = { server: new Counter(), client: new Counter() }));
+    return found;
+  };
   const surfaces = new Map<string, Json>();
   const runs: JsonObject[] = [];
   const toolCalls: JsonObject[] = [];
@@ -196,19 +210,21 @@ export function check(
     }
     names.add(name);
     const isMcp = MCP_EVENTS.has(name) || w.get('integration') === 'mcp';
-    const isDeclared = !isAiName(name) && props.has('tool_status');
-    if (!(isAiName(name) || isDeclared)) return;
+    // past the legacy branch, an event with a customer name was sent by an AI SDK: a declared tool event
+    const isDeclared = !isAiName(name);
     if (!truthy(user) && !truthy(anon) && !isClient)
       problems.push(`${where}: no userId or anonymousId`);
+    if (!isDeclared && !isClient && !KNOWN_EVENTS.has(name)) {
+      problems.push(`${where}: not an AI events spec name (misspelled?)`);
+    }
     if (CLIENT_ONLY.has(name) && !isClient) {
       problems.push(`${where}: client-only event without source: client`);
     }
     if (isClient) {
-      if (clientDefs.has(name)) {
-        for (const e of schemas.errors(client, name, props)) {
-          problems.push(`${where} (client schema): ${e}`);
-        }
-      } else problems.push(`${where}: not a client event name`);
+      // clientNames come from the client schema's $defs
+      for (const e of schemas.errors(client, name, props)) {
+        problems.push(`${where} (client schema): ${e}`);
+      }
     }
     const definition = isDeclared
       ? isMcp
@@ -217,7 +233,7 @@ export function check(
       : name;
     if (SPEC_EVENTS.has(name) || MCP_EVENTS.has(name) || isDeclared) {
       // client copies: spec and client schema
-      if (isClient && !CLIENT_COPIES.has(name)) {
+      if (props.get('source') === 'client' && !CLIENT_COPIES.has(name)) {
         problems.push(`${where}: source: client on an event the browser never sends`);
       }
       for (const e of schemas.errors(spec, definition, props))
@@ -282,7 +298,7 @@ export function check(
         problems.push(`${where}: no context.sessionId (cookies not read?)`);
       }
     }
-    if (system && name === 'ai_response_received') {
+    if (system && name === 'ai_response_received' && !isClient) {
       if (!truthy(get(props, 'task_name'))) {
         notes.push(
           `${where}: system answer without task_name (a call outside any interaction or task?)`,
@@ -291,7 +307,8 @@ export function check(
       runs.push(props);
     }
     if (isMcp) {
-      const leaked = RAW_MCP.filter((k) => props.has(k));
+      // declared tool events carry the properties their rule chose; only SDK-owned events are guarded
+      const leaked = MCP_EVENTS.has(name) ? RAW_MCP.filter((k) => props.has(k)) : [];
       if (leaked.length) problems.push(`${where}: raw MCP payload keys ${list(sorted(leaked))}`);
       const server = get(props, 'server_name');
       if (
@@ -345,7 +362,13 @@ export function check(
         if (!set) conversations.set(iid, (set = new Set()));
         set.add(conversation);
       }
-      if (!isClient && truthy(get(props, 'surface')) && CLIENT_COPIES.has(name)) {
+      if (isDeclared) declared.add(iid);
+      const action = get(props, 'action_type');
+      if (name === 'ai_user_action' && typeof action === 'string') {
+        actionsOf(iid)[isClient ? 'client' : 'server'].add(action);
+      }
+      // not later feedback
+      if (!isClient && truthy(get(props, 'surface')) && TURN_EVENTS.has(name)) {
         surfaces.set(iid, get(props, 'surface'));
       }
       if (name === 'ai_response_received' && !isClient && (!paused || !answers.has(iid))) {
@@ -357,6 +380,13 @@ export function check(
   // Server rows are the counted ones; client copies (source: client) sit alongside them, one per side.
   const hasClientCopies = [...byInteraction.values()].some(
     (c) => at(c, 'ai_response_received', 'client') || at(c, 'ai_user_prompt_created', 'client'),
+  );
+  // feedback types with a server endpoint: planned, or sent by the server here; others are browser-only
+  const serverActions = sorted(
+    new Set([
+      ...opts.feedbackEndpoint,
+      ...[...actions.values()].flatMap((sides) => [...sides.server.keys()]),
+    ]),
   );
   const runIds = new Set(runs.map((r) => key(get(r, 'interaction_id'))));
   const gap = (line: string) => (opts.expectJoins ? problems : notes).push(line);
@@ -414,6 +444,22 @@ export function check(
             '(request never reached the SDK, or a different ID)',
         );
       }
+      for (const action of serverActions) {
+        const server = actionsOf(iid).server.count(action);
+        const browser = actionsOf(iid).client.count(action);
+        if (server && !browser && !opts.clientOptOut.includes('client_feedback')) {
+          gap(
+            `interaction ${iid}: server ai_user_action ${action} with no client copy ` +
+              '(browser handler not wired?)',
+          );
+        }
+        if (browser && !server && !opts.clientOptOut.includes('server_feedback')) {
+          gap(
+            `interaction ${iid}: client ai_user_action ${action} with no server copy ` +
+              '(endpoint not wired, or a different ID)',
+          );
+        }
+      }
     }
     // An opted-out copy was dropped from the plan, so sending it is a regression, not a gap.
     if (opts.clientOptOut.includes('client_prompt') && clientPrompt) {
@@ -422,6 +468,17 @@ export function check(
     if (opts.clientOptOut.includes('client_response') && clientAnswer) {
       problems.push(`interaction ${iid}: client answer copy sent, but the plan opts it out`);
     }
+    if (
+      opts.clientOptOut.includes('client_feedback') &&
+      serverActions.some((a) => actionsOf(iid).client.count(a))
+    ) {
+      problems.push(`interaction ${iid}: client feedback copy sent, but the plan opts it out`);
+    }
+    if (opts.clientOptOut.includes('server_feedback') && actionsOf(iid).server.size) {
+      problems.push(
+        `interaction ${iid}: server ai_user_action sent, but the plan opts it out (server_feedback)`,
+      );
+    }
     for (const event of ['ai_user_action', 'ai_interaction_scored']) {
       if (
         (at(c, event, 'server') || at(c, event, 'client')) &&
@@ -429,6 +486,16 @@ export function check(
       ) {
         gap(`interaction ${iid}: ${event} for an answer not in this capture`);
       }
+    }
+    if (declared.count(iid) && !(serverAnswer + clientAnswer + pausedAnswers)) {
+      // names from the (name, side) keys, one per side, as Python's sorted() of the Counter keys
+      const others = [...c.keys()]
+        .map((k) => k.slice(0, k.lastIndexOf(' ')))
+        .filter((n) => !SPEC_EVENTS.has(n));
+      gap(
+        `interaction ${iid}: declared tool event ${list(sorted(others))} ` +
+          'for an answer not in this capture',
+      );
     }
     const ids = conversations.get(iid);
     if (ids && ids.size > 1) {

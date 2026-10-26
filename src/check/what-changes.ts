@@ -71,7 +71,7 @@ function fields(
   for (const [k, v] of message) {
     // envelope only: a payload's own messageId or timestamp is compared by type
     if (!prefix && DROP.has(k)) continue;
-    const path = `${prefix}${k}`;
+    const path = prefix + k.replaceAll('\\', '\\\\').replaceAll('.', '\\.'); // a literal dot is not nesting
     if (isObject(v) && v.size && !PERSONAL.has(k)) fields(v, `${path}.`, out);
     else out.set(path, dumps(norm(v, k)));
   }
