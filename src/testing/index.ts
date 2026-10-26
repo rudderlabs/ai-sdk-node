@@ -18,7 +18,7 @@
  *
  * @packageDocumentation
  */
-import { appendFileSync } from 'node:fs';
+import { appendFileSync, closeSync, fstatSync, openSync, readSync, writeSync } from 'node:fs';
 import type { AnalyticsClient } from '../core/types.js';
 
 /**
@@ -31,10 +31,20 @@ import type { AnalyticsClient } from '../core/types.js';
 export class Recorder implements AnalyticsClient {
   /**
    * @param path - File the calls are appended to; created here (so a run that sends nothing still
-   *   leaves a capture), never truncated.
+   *   leaves a capture), never truncated. An existing capture without a final line break gets one.
    */
   constructor(readonly path = 'events.jsonl') {
-    appendFileSync(path, '');
+    // a capture without a final line break gets one, so the next record starts its own line
+    const fd = openSync(path, 'a+');
+    try {
+      const { size } = fstatSync(fd);
+      const last = Buffer.alloc(1);
+      if (size && readSync(fd, last, 0, 1, size - 1) === 1 && !'\n\r'.includes(last.toString())) {
+        writeSync(fd, '\n');
+      }
+    } finally {
+      closeSync(fd);
+    }
   }
 
   #record(type: string, message: object, callback?: () => void): this {

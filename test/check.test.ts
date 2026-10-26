@@ -545,6 +545,25 @@ describe('Recorder', () => {
     );
   });
 
+  it.each(['', '{"event":"first"}', '{"event":"first"}\n', '{"event":"first"}\r'])(
+    'starts a new line after an existing capture: %j',
+    (existing) => {
+      const path = tmp();
+      writeFileSync(path, existing);
+      new Recorder(path).track({ event: 'second', userId: 'u1' });
+      const events = readFileSync(path, 'utf8')
+        .split(/\r\n|\r|\n/)
+        .filter(Boolean)
+        .map((line) => (JSON.parse(line) as { event: string }).event);
+      expect(events).toEqual(existing ? ['first', 'second'] : ['second']);
+      // a line break is added only when missing: never a blank line
+      const separator = existing && !/[\r\n]$/.test(existing) ? '\n' : '';
+      expect(readFileSync(path, 'utf8')).toBe(
+        `${existing}${separator}{"type":"track","event":"second","userId":"u1"}\n`,
+      );
+    },
+  );
+
   it('defaults to events.jsonl', () => {
     const cwd = process.cwd();
     process.chdir(dirname(tmp()));

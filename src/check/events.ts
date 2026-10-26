@@ -527,7 +527,11 @@ export function check(
             '(browser copy not sent, or a different ID)',
         );
       }
-      if (serverAnswer && !clientAnswer && !opts.clientOptOut.includes('client_response')) {
+      if (
+        (serverAnswer || at(c, 'ai_response_received (paused)', 'server')) &&
+        !clientAnswer &&
+        !opts.clientOptOut.includes('client_response')
+      ) {
         gap(
           `interaction ${iid}: server answer with no client copy ` +
             '(not shown, client left, or client event lost)',
