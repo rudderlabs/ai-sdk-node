@@ -20,47 +20,11 @@ updates:
         patterns:
           - '*'
 
-  # npm is split into one entry per ignore set, because `ignore` applies to a whole entry.
-  # Examples are listed explicitly (no `/examples/*` glob) so no directory is matched by
-  # two entries; add new examples here, or to their own entry if they need extra ignores.
   - package-ecosystem: 'npm'
     directories:
       - '/'
       - '/testkit'
-      - '/examples/anthropic'
-      - '/examples/anthropic-thinking-cache'
-      - '/examples/azure-openai'
-      - '/examples/background-agent'
-      - '/examples/bedrock-converse'
-      - '/examples/chat-app'
-      - '/examples/claude-agent-sdk'
-      - '/examples/claude-agent-sdk-subagents'
-      - '/examples/cookieless-bot'
-      - '/examples/cost-estimation'
-      - '/examples/deep-agents'
-      - '/examples/express-middleware'
-      - '/examples/google-genai'
-      - '/examples/lambda-handler'
-      - '/examples/langchain'
-      - '/examples/langgraph-checkpoint'
-      - '/examples/litellm-proxy'
-      - '/examples/manual-interaction'
-      - '/examples/mcp-server'
-      - '/examples/mcp-server-lowlevel'
-      - '/examples/mcp-server-v2'
-      - '/examples/openai'
-      - '/examples/openai-agents'
-      - '/examples/openai-agents-mcp'
-      - '/examples/openai-responses'
-      - '/examples/openrouter'
-      - '/examples/provider-retries'
-      - '/examples/record-call'
-      - '/examples/scores-evaluator'
-      - '/examples/streaming-failures'
-      - '/examples/tracing-express-chat'
-      - '/examples/tracing-nextjs'
-      - '/examples/tracing-vercel-ai-sdk'
-      - '/examples/vercel-ai-sdk'
+      - '/examples/*'
     schedule:
       interval: 'weekly'
     cooldown:
@@ -79,88 +43,14 @@ updates:
       - dependency-name: 'typescript'
         versions:
           - '>=7.0.0'
-    groups:
-      npm-security:
-        applies-to: 'security-updates'
-        patterns:
-          - '*'
-      npm-non-major:
-        applies-to: 'version-updates'
-        patterns:
-          - '*'
-        update-types:
-          - 'minor'
-          - 'patch'
-      npm-major:
-        applies-to: 'version-updates'
-        patterns:
-          - '*'
-        update-types:
-          - 'major'
-
-  - package-ecosystem: 'npm'
-    directory: '/examples/tracing-openai-instrumentation'
-    schedule:
-      interval: 'weekly'
-    cooldown:
-      default-days: 7
-    labels:
-      - 'dependencies'
-    open-pull-requests-limit: 4
-    versioning-strategy: 'increase-if-necessary'
-    commit-message:
-      prefix: 'chore'
-      include: 'scope'
-    ignore:
-      # typescript-eslint 8.71.1 does not support TypeScript 7 yet.
-      - dependency-name: 'typescript'
-        versions:
-          - '>=7.0.0'
-      # @opentelemetry/instrumentation-openai only patches openai >=4.19.0 <7.
+      # Manual majors: an openai major moves the peer range, the instrumentation example needs
+      # openai 6, and anthropic-cloud needs the google-auth-library major vertex-sdk uses.
       - dependency-name: 'openai'
-        versions:
-          - '>=7.0.0'
-    groups:
-      npm-security:
-        applies-to: 'security-updates'
-        patterns:
-          - '*'
-      npm-non-major:
-        applies-to: 'version-updates'
-        patterns:
-          - '*'
         update-types:
-          - 'minor'
-          - 'patch'
-      npm-major:
-        applies-to: 'version-updates'
-        patterns:
-          - '*'
-        update-types:
-          - 'major'
-
-  - package-ecosystem: 'npm'
-    directory: '/examples/anthropic-cloud'
-    schedule:
-      interval: 'weekly'
-    cooldown:
-      default-days: 7
-    labels:
-      - 'dependencies'
-    open-pull-requests-limit: 4
-    versioning-strategy: 'increase-if-necessary'
-    commit-message:
-      prefix: 'chore'
-      include: 'scope'
-    ignore:
-      # typescript-eslint 8.71.1 does not support TypeScript 7 yet.
-      - dependency-name: 'typescript'
-        versions:
-          - '>=7.0.0'
-      # @anthropic-ai/vertex-sdk depends on google-auth-library ^10.
+          - 'version-update:semver-major'
       - dependency-name: 'google-auth-library'
-        versions:
-          - '>=11.0.0'
+        update-types:
+          - 'version-update:semver-major'
     groups:
       npm-security:
         applies-to: 'security-updates'
