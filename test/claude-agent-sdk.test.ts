@@ -1444,6 +1444,43 @@ describe('a run that ends without a result', () => {
     });
   });
 
+  it.each([
+    ['an error result', 'error_during_execution'],
+    ['a successful result', 'success'],
+  ] as const)(
+    'ends an enclosing answer with output after %s and no new result as no_result',
+    async (_name, subtype) => {
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, async () => {
+        for await (const _ of trackMessages(
+          stream([
+            assistantMessage({ id: 'm0' }),
+            result({ subtype, is_error: subtype !== 'success' }),
+            assistantMessage({ id: 'm1', input: 10, output: 4 }),
+          ]),
+        ));
+      });
+      expect(analytics.response()).toMatchObject({
+        response_status: 'error',
+        error_type: 'no_result',
+      });
+    },
+  );
+
+  it('ends an owned turn with output after an error result and no new result as no_result', async () => {
+    const analytics = setup();
+    for await (const _ of trackMessages(
+      stream([
+        assistantMessage({ id: 'm0' }),
+        result({ subtype: 'error_during_execution', is_error: true }),
+        assistantMessage({ id: 'm1', input: 10, output: 4 }),
+      ]),
+      { userId: 'u' },
+    ));
+    const answers = analytics.named('ai_response_received').map((e) => e.properties);
+    expect(answers.at(-1)).toMatchObject({ response_status: 'error', error_type: 'no_result' });
+  });
+
   it('keeps the classifier for its own stream failure: a process error without a status is api_error', async () => {
     const analytics = setup();
     await expect(async () => {

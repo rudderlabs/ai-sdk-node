@@ -36,6 +36,8 @@ interface ErrorLike {
   body?: { error?: { code?: unknown } | null } | null;
   constructor?: { name?: unknown };
   $metadata?: { httpStatusCode?: unknown } | null;
+  /** An HTTP client's response (axios, got): its status. */
+  response?: { status?: unknown; statusCode?: unknown } | null;
 }
 
 // Provider error codes of quota and rate limits, for errors without an HTTP status (stream events).
@@ -131,7 +133,13 @@ const PROVIDER_ERRORS: ReadonlySet<string> = new Set([
 function providerSignal(err: unknown, depth: number): boolean {
   if (!err || typeof err !== 'object') return false;
   const e = err as ErrorLike;
-  const status = [e.status, e.statusCode, e.$metadata?.httpStatusCode];
+  const status = [
+    e.status,
+    e.statusCode,
+    e.$metadata?.httpStatusCode,
+    e.response?.status,
+    e.response?.statusCode,
+  ];
   if (status.some((s) => Number.isInteger(s))) return true;
   const codes = [e.error?.code, e.error?.error?.code, e.body?.error?.code];
   if (codes.some((c) => (typeof c === 'string' && c !== '') || Number.isInteger(c))) return true;

@@ -1591,6 +1591,12 @@ describe('the answer error_type of an exception that ends an interaction', () =>
         throw Object.assign(new Error('gateway'), { body: { error: { code: 'server_error' } } });
       }),
     ).toMatchObject({ error_type: 'api_error' });
+    for (const response of [{ status: 503 }, { statusCode: 502 }])
+      expect(
+        await ended(() => {
+          throw Object.assign(new Error('upstream'), { response });
+        }),
+      ).toMatchObject({ error_type: 'api_error' });
   });
 
   it("keeps a wrapped call's recorded error_type when its error propagates", async () => {

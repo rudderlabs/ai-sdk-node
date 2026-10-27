@@ -106,6 +106,8 @@ interface RunTracking {
   handedOff?: boolean;
   /** Usage a streamed model call reported so far (raw provider shape), until it finishes. */
   streamUsage?: Record<string, unknown> | undefined;
+  /** That call's response ID, which a wrapped client's record of it carries too. */
+  streamResponseId?: string | undefined;
   /** Set once the trace processor saw a top-level model call of this run start. */
   modelSpans?: boolean;
   /** The last top-level model call, when it failed: the run's error is that call's failure. */
@@ -315,7 +317,8 @@ function recordFailedCall(interaction: Interaction, run: RunTracking, error: unk
     model: configuredModel(run.currentAgent, run.runner),
     // usage the call reported before it failed, kept unpriced
     ...usageFields(run.failedCall?.usage ?? run.streamUsage),
-    responseId: run.failedCall?.responseId,
+    // the same response a wrapped client already recorded is dropped by its ID
+    responseId: run.failedCall?.responseId ?? run.streamResponseId,
     errorType,
     usageKnown: false,
     agentName: run.currentAgent.name,
@@ -326,7 +329,8 @@ function recordFailedCall(interaction: Interaction, run: RunTracking, error: unk
  * A non-streamed run that failed with an error carrying no RunState (a provider error): its
  * finished calls, from the run context's usage, when nothing else (the trace processor, a wrapped
  * client) recorded any call during the run. After a handoff the total spans agents and models
- * that cannot be told apart: it is left without model or agent, so unpriced.
+ * that cannot be told apart: it is left without model or agent, so unpriced. Several requests
+ * are left unpriced too.
  */
 function recordContextUsage(interaction: Interaction, run: RunTracking): void {
   const usage = object(run.context?.usage);
@@ -348,6 +352,9 @@ function recordContextUsage(interaction: Interaction, run: RunTracking): void {
     ...reasoning,
     cachedInputTokens: now.cachedInputTokens - start.cachedInputTokens,
     callCount: requests,
+    // Several requests summed are not one request's size: priced as one, they could cross a
+    // long-context threshold none of them did. Their tokens and count stay; the cost is unknown.
+    usageKnown: requests === 1,
     agentName: run.handedOff ? undefined : run.currentAgent.name,
   });
 }
@@ -710,12 +717,17 @@ function noteStreamUsage(run: RunTracking, event: unknown): void {
   if (text(outer?.type) !== 'raw_model_stream_event') return;
   const data = object(outer?.data);
   const type = text(data?.type);
-  if (type === 'response_started' || type === 'response_done') run.streamUsage = undefined;
+  if (type === 'response_started' || type === 'response_done') {
+    run.streamUsage = undefined;
+    run.streamResponseId = undefined;
+  }
   if (type !== 'model') return;
   const raw = object(data?.event);
-  // A Chat Completions chunk's usage, or a Responses event's response usage.
-  const usage = object(raw?.usage) ?? object(object(raw?.response)?.usage);
+  // A Chat Completions chunk's usage and ID, or a Responses event's response usage and ID.
+  const response = object(raw?.response);
+  const usage = object(raw?.usage) ?? object(response?.usage);
   if (usage) run.streamUsage = usage;
+  run.streamResponseId = text(response?.id) ?? text(raw?.id) ?? run.streamResponseId;
 }
 
 function streamEventHasOutput(event: unknown): boolean {

@@ -1263,6 +1263,8 @@ async function* track(
   }, 'claude-agent-sdk');
   let completed = false;
   let sawResult = false;
+  // Output after the enclosing interaction's last result: a turn that has not finished.
+  let turnOpen = false;
   // A turn that ends without a result keeps the calls its assistant messages showed.
   const unfinished = (): void => {
     // A completed result already cleared its turn's messages: what is left is this turn's.
@@ -1279,9 +1281,13 @@ async function* track(
         if (owned && !interaction && replying)
           interaction = start(undefined, prompt === undefined ? 'user' : 'system');
         if (!interaction) return;
-        if (replying) interaction.callStarted(INTEGRATION);
+        if (replying) {
+          interaction.callStarted(INTEGRATION);
+          turnOpen = true;
+        }
         if (recorder.observe(interaction, message)) {
           sawResult = true;
+          turnOpen = false;
           const result = message as SDKResultMessage;
           interaction.keepAnswer((result as { result?: unknown }).result);
           recorder.record(interaction, result);
@@ -1305,9 +1311,10 @@ async function* track(
       if (!wasRecorded(err)) markRecorded(err, errorType);
       unfinished();
       if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
-      else if (!sawResult) finish(outer, false, status, errorType);
+      else if (!sawResult || turnOpen) finish(outer, false, status, errorType);
     }, 'claude-agent-sdk');
     sawResult = true;
+    turnOpen = false;
     throw err;
   } finally {
     // Stopped early (cancelled), or the CLI exited without a result for a turn.
@@ -1316,7 +1323,7 @@ async function* track(
         completed && !aborted() ? ['error', 'no_result'] : ['cancelled', 'cancelled'];
       unfinished();
       if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
-      else if (!sawResult) finish(outer, false, status, errorType);
+      else if (!sawResult || turnOpen) finish(outer, false, status, errorType);
     }, 'claude-agent-sdk');
   }
 }
