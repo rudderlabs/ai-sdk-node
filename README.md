@@ -16,6 +16,8 @@ One answer is one `ai_response_received`, however many model calls it took, repo
 npm install --save-exact @rudderstack/ai @rudderstack/rudder-sdk-node
 ```
 
+`@rudderstack/rudder-sdk-node` must be 3.0.16 or later: it is an optional peer dependency with `>=3.0.16`, so npm stops with `ERESOLVE` when an older version is installed. Upgrade it in the same command.
+
 Then the framework you use (`openai`, `@openai/agents`, `@anthropic-ai/sdk`, `@google/genai`, `@aws-sdk/client-bedrock-runtime`, `ai`, `@langchain/core`, `@anthropic-ai/claude-agent-sdk`, `@modelcontextprotocol/sdk` 1.x or `@modelcontextprotocol/server` 2.x for MCP servers; `@opentelemetry/api`, `@opentelemetry/sdk-trace-base` and `@opentelemetry/sdk-trace-node`, plus `@ai-sdk/otel` for the Vercel AI SDK, for [tracing](docs/tracing.md)); all are optional peer dependencies. Node.js 24 or later; ESM and CommonJS builds with type declarations.
 
 ## Quick start
@@ -577,6 +579,14 @@ Set `RUDDERSTACK_AI_DEBUG` to any non-empty value (read on every log call) to lo
 | `@rudderstack/rudder-sdk-node`                                             | `>=3.0.16` (optional peer; any client with `track(message)` works) | 3.0.16                                     |
 
 The Python SDK, [`rudderstack-ai`](https://github.com/rudderlabs/ai-sdk-python), sends the same events: both run the shared fixtures in [`spec/fixtures/`](spec/fixtures).
+
+## Upgrading to 0.7.0
+
+No API was removed.
+
+- **RudderStack client**: install `@rudderstack/rudder-sdk-node` 3.0.16 or later before upgrading; npm reports `ERESOLVE` against an older one.
+- **`app_error`**: an answer that fails in your own code after a successful model call has `error_type: app_error`, not `api_error`. An error from a model call, or one that carries a provider signal (HTTP status, provider error code or provider error class), keeps its type. Update queries that count `api_error` as all failures.
+- **Usage on failed streams**: a streamed call that fails partway keeps the tokens it already reported and still counts in `llm_call_count` (unpriced). A Claude Agent SDK run that ends without a result counts the calls its assistant messages reported.
 
 ## Upgrading from 0.4.0 to 0.5.0
 
