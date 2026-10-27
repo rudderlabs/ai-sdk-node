@@ -22,6 +22,7 @@ import {
 import { captureWarnings, checkedClient, FakeAnalytics, setup } from './helpers.ts';
 import packageJson from '../package.json' with { type: 'json' };
 import { markRecorded, normalizeToolErrorType, wasRecorded } from '../src/core/errors.ts';
+import { state } from '../src/core/state.ts';
 
 const PRICES = {
   'gpt-4o-mini': { inputPerMtok: 0.15, outputPerMtok: 0.6, cachedInputPerMtok: 0.075 },
@@ -1856,6 +1857,8 @@ describe('production fixes: core', () => {
   });
 
   it('flushes every client it sent through and says whether classifications finished', async () => {
+    // flush() reaches every client the SDK has seen: forget earlier tests' failing ones.
+    state.clients.clear();
     const flushed: string[] = [];
     const client = (name: string) =>
       Object.assign(checkedClient(), {

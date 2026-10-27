@@ -1,6 +1,6 @@
 import { diag } from '@opentelemetry/api';
 import type { ReadableSpan, SpanExporter } from '@opentelemetry/sdk-trace-base';
-import { errorKind } from '../core/debug.js';
+import { errorKind, reportError } from '../core/debug.js';
 import { rememberClient } from '../core/emit.js';
 import { state } from '../core/state.js';
 import { flushClient } from '../core/task.js';
@@ -16,8 +16,10 @@ const SUCCESS = 0 as ExportResultCode;
 const FAILED = 1 as ExportResultCode;
 /* eslint-enable @typescript-eslint/no-unsafe-enum-assignment */
 
-const logFlushError = (error: unknown): void =>
-  diag.error(`[rudderstack-ai] RudderStack flush failed (${errorKind(error)})`);
+// The client's own flush() error, unchanged: the app's later flush() finds an empty queue.
+const reportFlushError = (error: unknown): void => {
+  reportError('flush_failed', 'tracing.flush', error);
+};
 
 /**
  * OpenTelemetry `SpanExporter` that sends each finished AI span to RudderStack as one
@@ -126,6 +128,6 @@ export class RudderStackSpanExporter implements SpanExporter {
 
   private flush(): Promise<void> {
     // Drains the queue, bounded: a hung data plane cannot hang forceFlush() or shutdown().
-    return flushClient(this.analytics, logFlushError).then(() => undefined);
+    return flushClient(this.analytics, reportFlushError).then(() => undefined);
   }
 }

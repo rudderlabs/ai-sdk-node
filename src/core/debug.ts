@@ -47,7 +47,9 @@ export function warnOnce(key: string, message: string, everyMs = Infinity): void
  * What failed, for `onError`: `internal` (an SDK bug or a value it could not handle),
  * `user_callback` (your redact, classifier, evaluator or event-rule function threw),
  * `limit_reached` (a memory cap refused or dropped data), `redaction_timeout`, `flush_timeout`
- * (a flush or shutdown gave up waiting) and `client_outdated` (the RudderStack client is too old).
+ * (a flush or shutdown gave up waiting), `flush_failed` (your RudderStack client's own flush()
+ * failed; the error passed is your client's, unchanged) and `client_outdated` (the RudderStack
+ * client is too old).
  */
 export type ErrorKind =
   | 'internal'
@@ -55,6 +57,7 @@ export type ErrorKind =
   | 'limit_reached'
   | 'redaction_timeout'
   | 'flush_timeout'
+  | 'flush_failed'
   | 'client_outdated';
 
 export const ERROR_KINDS: readonly ErrorKind[] = [
@@ -63,6 +66,7 @@ export const ERROR_KINDS: readonly ErrorKind[] = [
   'limit_reached',
   'redaction_timeout',
   'flush_timeout',
+  'flush_failed',
   'client_outdated',
 ];
 
