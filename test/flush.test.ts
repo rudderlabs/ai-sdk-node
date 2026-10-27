@@ -155,6 +155,25 @@ describe("the client's own flush errors", () => {
     });
   }
 
+  it('reports both flush_timeout and flush_failed when one client fails and another hangs', async () => {
+    for (const call of [flush, shutdown]) {
+      // fresh clients each time: a client already seen is not remembered again
+      const { error, clients } = failingClients();
+      const hung = Object.assign(checkedClient(), { flush: () => new Promise<void>(() => {}) });
+      state.clients.clear();
+      state.shuttingDown = false;
+      const { seen, onError } = received();
+      setup({ analytics: clients.rejects, onError });
+      rememberClient(hung);
+      await expect(call({ timeoutMs: 50 })).resolves.toBe(false);
+      expect(seen.map(([, info]) => info)).toEqual([
+        { kind: 'flush_timeout', where: 'flush' },
+        { kind: 'flush_failed', where: 'flush' },
+      ]);
+      expect(seen[1]![0]).toBe(error);
+    }
+  });
+
   it('aiTask passes the error on as flush_failed and still returns its result', async () => {
     const { error, clients } = failingClients();
     for (const client of Object.values(clients)) {

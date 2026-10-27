@@ -279,7 +279,8 @@ export async function flush({ timeoutMs }: FlushOptions = {}): Promise<boolean> 
           `flush did not finish within ${String(ms)} ms; events still queued are sent later`,
         ),
       );
-    return done && noFailure(failures, 'flush');
+    // a timeout never hides a client's own flush error: both are reported
+    return noFailure(failures, 'flush') && done;
   } catch (err) {
     reportError('internal', 'flush', err);
     return false;
