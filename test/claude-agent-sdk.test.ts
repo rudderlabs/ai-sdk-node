@@ -1367,21 +1367,41 @@ describe('a run that ends without a result', () => {
     assistantMessage({ id: 'm2', input: 7, output: 3, toolId: 't3' }),
   ];
 
-  it('keeps the usage of the assistant messages seen before the run failed', async () => {
+  it('counts the assistant messages seen before the run failed as successful, priced calls', async () => {
     const analytics = setup({ emitLlmCalls: true });
+    registerPriceForTest();
     const error = Object.assign(new Error('rate limited'), { status: 429 });
     await expect(async () => {
       for await (const _ of trackMessages(stream(items(), error), { userId: 'u' }));
     }).rejects.toBe(error);
-    expect(analytics.named('ai_llm_response_received').length).toBeGreaterThan(0);
-    for (const e of analytics.named('ai_llm_response_received'))
-      expect(e.properties.error_type).toBe('rate_limit');
-    expect(analytics.response()).toMatchObject({
+    const calls = analytics.named('ai_llm_response_received');
+    expect(calls.length).toBeGreaterThan(0);
+    for (const e of calls) expect(e.properties).not.toHaveProperty('error_type');
+    const p = analytics.response();
+    expect(p).toMatchObject({
       response_status: 'error',
       error_type: 'rate_limit',
       llm_call_count: 2,
       total_input_tokens: 17,
       total_output_tokens: 7,
+      usage_breakdown: [expect.objectContaining({ call_count: 2, error_count: 0 })],
+    });
+    expect(p.total_cost_usd).toBeCloseTo((17 * 3 + 7 * 15) / 1e6, 10);
+  });
+
+  it('keeps the classifier for its own stream failure: a process error without a status is api_error', async () => {
+    const analytics = setup();
+    await expect(async () => {
+      for await (const _ of trackMessages(
+        stream(items(), new Error('process exited with code 1')),
+        {
+          userId: 'u',
+        },
+      ));
+    }).rejects.toThrow('process exited');
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'api_error',
     });
   });
 
@@ -1398,7 +1418,9 @@ describe('a run that ends without a result', () => {
       llm_call_count: 2,
       total_input_tokens: 17,
       total_output_tokens: 7,
+      usage_breakdown: [expect.objectContaining({ error_count: 0 })],
     });
+    // The error escaped the app's own code: the enclosing interaction applies the app_error rule.
     expect(enclosed).toMatchObject({
       response_status: 'error',
       error_type: 'app_error',

@@ -20,7 +20,7 @@ import type {
 import { BoundedMap, BoundedSet } from '../core/bounded.js';
 import { currentContext, currentInteraction } from '../core/context.js';
 import { reportError, RudderStackAiError, safe } from '../core/debug.js';
-import { answerEnd, statusForErrorType } from '../core/errors.js';
+import { errorTypeForError, statusForError, statusForErrorType } from '../core/errors.js';
 import {
   nonEmpty,
   startInteraction,
@@ -732,10 +732,10 @@ export class ResultRecorder {
 
   /**
    * A run that ends without a result (it failed, was cancelled or the CLI exited): the calls of
-   * the assistant messages seen this turn, one per message ID with the usage it carried, failed
-   * with `errorType` and unpriced.
+   * the assistant messages seen this turn, one per message ID with the usage it carried. They
+   * finished, so they count as successful calls; only the answer carries the run's error.
    */
-  recordUnfinished(interaction: Interaction, errorType: string): void {
+  recordUnfinished(interaction: Interaction): void {
     for (const g of this.#messageGroups().groups.values())
       interaction.recordCall({
         integration: INTEGRATION,
@@ -747,8 +747,6 @@ export class ResultRecorder {
         cacheWriteTokens: g.cacheWrite,
         callCount: g.calls,
         agentName: g.agentName,
-        errorType,
-        usageKnown: false,
       });
     if (this.#mainModel) interaction.primaryModel(this.#mainModel, providerOf(undefined));
     this.#turnMessages.clear();
@@ -1246,9 +1244,9 @@ async function* track(
   let completed = false;
   let sawResult = false;
   // A turn that ends without a result keeps the calls its assistant messages showed.
-  const unfinished = (errorType: string): void => {
+  const unfinished = (): void => {
     const turn = owned ? turns[0] : sawResult ? undefined : outer;
-    if (turn) safe(() => recorder.recordUnfinished(turn, errorType), 'claude-agent-sdk');
+    if (turn) safe(() => recorder.recordUnfinished(turn), 'claude-agent-sdk');
   };
   try {
     for await (const message of messages) {
@@ -1278,10 +1276,11 @@ async function* track(
   } catch (err) {
     // The stream's error is rethrown as is, whatever recording it does.
     safe(() => {
-      const { status, errorType }: { status: ResponseStatus; errorType: string } = aborted()
-        ? { status: 'cancelled', errorType: 'cancelled' }
-        : answerEnd(err);
-      unfinished(errorType);
+      // The SDK's own stream failed (the CLI process, the API): the classifier, not the app_error rule.
+      const [status, errorType]: [ResponseStatus, string] = aborted()
+        ? ['cancelled', 'cancelled']
+        : [statusForError(err), errorTypeForError(err)];
+      unfinished();
       if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
       else if (!sawResult) finish(outer, false, status, errorType);
     }, 'claude-agent-sdk');
@@ -1292,7 +1291,7 @@ async function* track(
     safe(() => {
       const [status, errorType]: [ResponseStatus, string] =
         completed && !aborted() ? ['error', 'no_result'] : ['cancelled', 'cancelled'];
-      unfinished(errorType);
+      unfinished();
       if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
       else if (!sawResult) finish(outer, false, status, errorType);
     }, 'claude-agent-sdk');
