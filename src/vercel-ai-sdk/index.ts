@@ -11,6 +11,7 @@ import { safe } from '../core/debug.js';
 import {
   errorTypeForError,
   markRecorded,
+  noteCallErrorType,
   statusForErrorType,
   wasRecorded,
 } from '../core/errors.js';
@@ -339,6 +340,8 @@ export function rudderstackMiddleware(
     startedAt: number,
   ): void => {
     if (ephemeral) return recordError(interaction, ephemeral, model, err, startedAt);
+    // An answer this error ends before the attempt is recorded still takes the call's error_type.
+    if (!wasRecorded(err)) noteCallErrorType(err, errorTypeForError(err));
     let waiting = pending.get(interaction);
     if (!waiting) pending.set(interaction, (waiting = new Set<Attempt>()));
     const attempt: Attempt = {

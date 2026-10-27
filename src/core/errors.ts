@@ -7,7 +7,17 @@ import type { ResponseStatus } from './types.js';
  * skips it; an answer this error ends keeps that call's `error_type`.
  */
 export function markRecorded(err: unknown, errorType?: string): void {
-  if (err && typeof err === 'object') state.recordedErrors.set(err, errorType);
+  if (!err || typeof err !== 'object') return;
+  state.recordedErrors.add(err);
+  noteCallErrorType(err, errorType);
+}
+
+/**
+ * The `error_type` of the failed call `err` is, for an answer it ends, before the call itself is
+ * recorded (a failed attempt the Vercel AI SDK middleware holds until it knows it was not retried).
+ */
+export function noteCallErrorType(err: unknown, errorType: string | undefined): void {
+  if (err && typeof err === 'object' && errorType) state.recordedErrorTypes.set(err, errorType);
 }
 
 /** Whether another adapter already recorded this error as a failed call. */
@@ -139,7 +149,9 @@ function providerSignal(err: unknown, depth: number): boolean {
 /** The `error_type` of a recorded failed call anywhere in the error's `lastError` / `cause` chain. */
 function recordedType(err: unknown, depth: number): string | undefined {
   if (!err || typeof err !== 'object') return undefined;
-  if (state.recordedErrors.has(err)) return state.recordedErrors.get(err) ?? errorTypeForError(err);
+  const known = state.recordedErrorTypes.get(err);
+  if (known) return known;
+  if (state.recordedErrors.has(err)) return errorTypeForError(err);
   if (depth >= 5) return undefined;
   const e = err as ErrorLike;
   return (

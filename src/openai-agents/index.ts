@@ -97,10 +97,13 @@ interface RunTracking {
     requests: number;
     inputTokens: number;
     outputTokens: number;
+    reasoningTokens?: number;
     cachedInputTokens: number;
   };
-  /** Top-level calls the trace processor recorded. */
-  spanCalls?: number;
+  /** Calls the interaction held when the run began: any more were recorded by the run's own sources. */
+  callsAtStart: number;
+  /** Set when the run moved to another agent (a handoff). */
+  handedOff?: boolean;
   /** Usage a streamed model call reported so far (raw provider shape), until it finishes. */
   streamUsage?: Record<string, unknown> | undefined;
   /** Set once the trace processor saw a top-level model call of this run start. */
@@ -321,24 +324,31 @@ function recordFailedCall(interaction: Interaction, run: RunTracking, error: unk
 
 /**
  * A non-streamed run that failed with an error carrying no RunState (a provider error): its
- * finished calls, from the run context's usage, when the trace processor recorded none of them.
+ * finished calls, from the run context's usage, when nothing else (the trace processor, a wrapped
+ * client) recorded any call during the run. After a handoff the total spans agents and models
+ * that cannot be told apart: it is left without model or agent, so unpriced.
  */
 function recordContextUsage(interaction: Interaction, run: RunTracking): void {
   const usage = object(run.context?.usage);
   const start = run.contextStart;
-  if (!usage || !start || run.spanCalls) return;
+  if (!usage || !start || interaction.callCount > run.callsAtStart) return;
   const now = usageFields(usage);
   const requests = num(usage.requests) - start.requests;
   if (requests <= 0) return;
+  const reasoning =
+    now.reasoningTokens === undefined
+      ? {}
+      : { reasoningTokens: now.reasoningTokens - (start.reasoningTokens ?? 0) };
   interaction.recordCall({
     integration: INTEGRATION,
     provider: run.provider,
-    model: configuredModel(run.currentAgent, run.runner),
+    model: run.handedOff ? undefined : configuredModel(run.currentAgent, run.runner),
     inputTokens: now.inputTokens - start.inputTokens,
     outputTokens: now.outputTokens - start.outputTokens,
+    ...reasoning,
     cachedInputTokens: now.cachedInputTokens - start.cachedInputTokens,
     callCount: requests,
-    agentName: run.currentAgent.name,
+    agentName: run.handedOff ? undefined : run.currentAgent.name,
   });
 }
 
@@ -369,6 +379,7 @@ function listen(runner: Runner): void {
     safe(() => {
       const tracked = active();
       if (!tracked) return;
+      if (tracked.run.currentAgent !== agent) tracked.run.handedOff = true;
       tracked.run.currentAgent = agent as AnyAgent;
       if (tracked.run.context) return;
       // A resumed run's context already holds earlier runs' usage: only what this run adds counts.
@@ -544,10 +555,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       endedAt: span.endedAt ? Date.parse(span.endedAt) : undefined,
     });
     // The run's own tool calls as the model makes them (a nested run's tools are not tracked).
-    if (!nested && !failed) {
-      run.spanCalls = (run.spanCalls ?? 0) + 1;
-      recordRawToolCalls(interaction, raw, agentName);
-    }
+    if (!nested && !failed) recordRawToolCalls(interaction, raw, agentName);
   }
 }
 
@@ -651,6 +659,7 @@ async function begin(
     startingAgent: agent,
     currentAgent: agent,
     toolStarts: new BoundedMap('openai-agents.toolStarts'),
+    callsAtStart: interaction.callCount,
   };
   runs.set(interaction, run);
   interaction.callStarted(INTEGRATION);

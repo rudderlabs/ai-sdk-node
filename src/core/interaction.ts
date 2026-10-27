@@ -627,6 +627,11 @@ export class Interaction {
     return this.#startedAt;
   }
 
+  /** @internal Model calls recorded so far, folded ones included. */
+  get callCount(): number {
+    return this.#callCount;
+  }
+
   /** @internal Model calls stored with their details (at most `maxCallsPerInteraction`). */
   get storedCalls(): number {
     return this.#calls.length;

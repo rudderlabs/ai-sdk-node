@@ -1389,6 +1389,35 @@ describe('a run that ends without a result', () => {
     expect(p.total_cost_usd).toBeCloseTo((17 * 3 + 7 * 15) / 1e6, 10);
   });
 
+  it('prices each unfinished message as its own call, against its own input length', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    // Combined input (17) would cross the long-context threshold; each call (10, 7) does not.
+    registerPrice('claude-sonnet-4-5', {
+      inputPerMtok: 3,
+      outputPerMtok: 15,
+      provider: 'anthropic',
+      longContext: { inputPerMtok: 6, outputPerMtok: 22.5, thresholdTokens: 15 },
+    });
+    for await (const _ of trackMessages(stream(items()), { userId: 'u' }));
+    const calls = analytics.named('ai_llm_response_received').map((e) => e.properties);
+    expect(calls.map((c) => c.input_tokens)).toEqual([10, 7]);
+    expect(analytics.response().total_cost_usd).toBeCloseTo((17 * 3 + 7 * 15) / 1e6, 10);
+  });
+
+  it('keeps a later unfinished turn of an enclosing interaction after an earlier result', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const error = Object.assign(new Error('rate limited'), { status: 429 });
+    await aiInteraction({ userId: 'u' }, async () => {
+      for await (const _ of trackMessages(
+        stream([assistantMessage({ id: 'm0' }), result(), ...items()], error),
+      ));
+    }).catch(() => {});
+    const inputs = analytics
+      .named('ai_llm_response_received')
+      .map((e) => e.properties.input_tokens);
+    expect(inputs).toEqual(expect.arrayContaining([10, 7]));
+  });
+
   it('keeps the classifier for its own stream failure: a process error without a status is api_error', async () => {
     const analytics = setup();
     await expect(async () => {

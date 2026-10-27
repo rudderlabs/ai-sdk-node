@@ -1835,12 +1835,19 @@ describe('production fixes: core', () => {
       contextStore: (current as { contextStore: unknown }).contextStore,
       interactionStore: (current as { interactionStore: unknown }).interactionStore,
       prices: new Map(),
-      recordedErrors: new WeakMap(),
+      recordedErrors: new WeakSet(),
       openInteractions: new Map(),
     };
     try {
       vi.resetModules();
       const fresh = (await import('../src/core/state.ts')).state;
+      // The older copy's WeakSet stays shared; error types live beside it.
+      const errors = await import('../src/core/errors.ts');
+      const err = new Error('slow down');
+      errors.markRecorded(err, 'rate_limit');
+      expect(fresh.recordedErrors).toBeInstanceOf(WeakSet);
+      expect(errors.wasRecorded(err)).toBe(true);
+      expect(errors.answerErrorType(new Error('app', { cause: err }))).toBe('rate_limit');
       expect(fresh.untracked.getStore()).toBeUndefined();
       expect(fresh.config).toMatchObject({
         redact: true,

@@ -736,17 +736,17 @@ export class ResultRecorder {
    * finished, so they count as successful calls; only the answer carries the run's error.
    */
   recordUnfinished(interaction: Interaction): void {
-    for (const g of this.#messageGroups().groups.values())
+    // One call per message: each is priced against its own input (long-context thresholds).
+    for (const c of this.#turnMessages.values())
       interaction.recordCall({
         integration: INTEGRATION,
         provider: providerOf(undefined),
-        model: g.model,
-        inputTokens: g.input + g.cacheRead + g.cacheWrite,
-        outputTokens: g.output,
-        cachedInputTokens: g.cacheRead,
-        cacheWriteTokens: g.cacheWrite,
-        callCount: g.calls,
-        agentName: g.agentName,
+        model: c.model,
+        inputTokens: c.input + c.cacheRead + c.cacheWrite,
+        outputTokens: c.output,
+        cachedInputTokens: c.cacheRead,
+        cacheWriteTokens: c.cacheWrite,
+        agentName: c.agentName,
       });
     if (this.#mainModel) interaction.primaryModel(this.#mainModel, providerOf(undefined));
     this.#turnMessages.clear();
@@ -1245,7 +1245,8 @@ async function* track(
   let sawResult = false;
   // A turn that ends without a result keeps the calls its assistant messages showed.
   const unfinished = (): void => {
-    const turn = owned ? turns[0] : sawResult ? undefined : outer;
+    // A completed result already cleared its turn's messages: what is left is this turn's.
+    const turn = owned ? turns[0] : outer;
     if (turn) safe(() => recorder.recordUnfinished(turn), 'claude-agent-sdk');
   };
   try {

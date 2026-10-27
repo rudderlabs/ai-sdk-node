@@ -525,6 +525,189 @@ describe('OpenAI Agents SDK', () => {
     });
   });
 
+  it('does not record calls a wrapped client already reported again when a later call fails (tracing off)', async () => {
+    const analytics = setup();
+    llm.reset();
+    llm.script(
+      'openai.responses',
+      {
+        json: {
+          id: 'resp_w1',
+          object: 'response',
+          created_at: 1,
+          status: 'completed',
+          model: 'gpt-test',
+          output: [
+            {
+              type: 'function_call',
+              id: 'fc_w1',
+              call_id: 'call_w1',
+              name: 'lookup_order',
+              arguments: '{}',
+              status: 'completed',
+            },
+          ],
+          usage: { input_tokens: 30, output_tokens: 5, total_tokens: 35 },
+        },
+      },
+      { status: 500, json: { error: { message: 'boom' } } },
+    );
+    const client = wrapOpenAI(
+      new OpenAI({ apiKey: 'test', baseURL: llm.openaiBaseUrl, maxRetries: 0 }),
+    );
+    const lookup = tool({
+      name: 'lookup_order',
+      description: 'Look up an order',
+      parameters: { type: 'object', properties: {}, additionalProperties: false, required: [] },
+      execute: () => 'shipped',
+    });
+    const agent = new Agent({
+      name: 'support',
+      instructions: 'Help',
+      model: 'gpt-test',
+      tools: [lookup],
+    });
+    await expect(
+      trackedRun(
+        new Runner({
+          modelProvider: new OpenAIProvider({ openAIClient: client }),
+          tracingDisabled: true,
+        }),
+        agent,
+        'hello',
+        {},
+        tracking,
+      ),
+    ).rejects.toThrow();
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      llm_call_count: 2,
+      total_input_tokens: 30,
+    });
+  });
+
+  it('leaves calls before a handoff unattributed and unpriced when a later call fails (tracing off)', async () => {
+    const analytics = setup({
+      emitLlmCalls: true,
+      prices: { 'model-b': { inputPerMtok: 1, outputPerMtok: 1 } },
+    });
+    const specialist = new Agent({ name: 'specialist', instructions: 'Help', model: 'model-b' });
+    const triage = new Agent({
+      name: 'triage',
+      instructions: 'Route',
+      model: 'model-a',
+      handoffs: [specialist],
+    });
+    const error = Object.assign(new Error('rate limited'), { status: 429 });
+    const models: Record<string, Model> = {
+      'model-a': new ScriptedModel([
+        response('resp-h1', [functionCall('transfer_to_specialist', '{}', { callId: 'call-h1' })]),
+      ]),
+      'model-b': new ScriptedModel([modelError(error)]),
+    };
+    const provider: ModelProvider = { getModel: (name?: string) => models[name ?? '']! };
+    await expect(
+      trackedRun(
+        new Runner({ modelProvider: provider, tracingDisabled: true }),
+        triage,
+        'hello',
+        {},
+        tracking,
+      ),
+    ).rejects.toBe(error);
+    const [earlier] = analytics.named('ai_llm_response_received').map((e) => e.properties);
+    expect(earlier).toMatchObject({ input_tokens: 10, model: null });
+    expect(earlier).not.toHaveProperty('agent_name');
+    expect(earlier).not.toHaveProperty('cost_usd');
+    expect(analytics.response()).toMatchObject({ llm_call_count: 2, total_input_tokens: 10 });
+  });
+
+  it('keeps the reasoning tokens of calls before a failed one (tracing off)', async () => {
+    const analytics = setup();
+    const lookup = tool({
+      name: 'lookup_order',
+      description: 'Look up an order',
+      parameters: { type: 'object', properties: {}, additionalProperties: false, required: [] },
+      execute: () => 'shipped',
+    });
+    const agent = new Agent({ name: 'triage', instructions: 'Help', tools: [lookup] });
+    const error = Object.assign(new Error('rate limited'), { status: 429 });
+    const model = new ScriptedModel([
+      response(
+        'resp-r1',
+        [functionCall('lookup_order', '{}', { callId: 'call-r1' })],
+        new Usage({
+          requests: 1,
+          inputTokens: 10,
+          outputTokens: 4,
+          outputTokensDetails: [{ reasoning_tokens: 2 }],
+        }),
+      ),
+      modelError(error),
+    ]);
+    await expect(
+      trackedRun(new Runner({ model, tracingDisabled: true }), agent, 'hello', {}, tracking),
+    ).rejects.toBe(error);
+    expect(analytics.response()).toMatchObject({
+      total_input_tokens: 10,
+      total_reasoning_tokens: 2,
+    });
+  });
+
+  it("keeps a failed streamed response's usage when the caller only awaits completion", async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    llm.reset();
+    const body = (status: string, usage: unknown) => ({
+      id: 'resp_c1',
+      object: 'response',
+      created_at: 1,
+      status,
+      model: 'gpt-test',
+      output: [],
+      usage,
+      error: status === 'failed' ? { code: 'server_error', message: 'boom' } : null,
+    });
+    llm.script('openai.responses', {
+      sse: [
+        {
+          event: 'response.created',
+          data: {
+            type: 'response.created',
+            sequence_number: 0,
+            response: body('in_progress', null),
+          },
+        },
+        {
+          event: 'response.failed',
+          data: {
+            type: 'response.failed',
+            sequence_number: 1,
+            response: body('failed', { input_tokens: 40, output_tokens: 3, total_tokens: 43 }),
+          },
+        },
+      ],
+    });
+    const client = new OpenAI({ apiKey: 'test', baseURL: llm.openaiBaseUrl, maxRetries: 0 });
+    const agent = new Agent({ name: 'support', instructions: 'Help', model: 'gpt-test' });
+    const stream = await trackedRunStreamed(
+      new Runner({
+        modelProvider: new OpenAIProvider({ openAIClient: client }),
+        tracingDisabled: false,
+      }),
+      agent,
+      'hello',
+      {},
+      tracking,
+    );
+    await expect(stream.completed).rejects.toThrow();
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+      error_type: 'api_error',
+      input_tokens: 40,
+      output_tokens: 3,
+    });
+  });
+
   it('marks a function tool that threw as failed', async () => {
     const analytics = setup({ toolBreakdown: true });
     const failing = tool({
