@@ -24,6 +24,7 @@ import {
   functionCall,
   modelError,
   modelStream,
+  modelStreamResponder,
 } from '@openai/agents/testing';
 import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
 import OpenAI from 'openai';
@@ -572,6 +573,100 @@ describe('OpenAI Agents SDK', () => {
     await trackedRun(new Runner({ model, tracingDisabled: true }), agent, 'hello', {}, tracking);
 
     expect(analytics.response()).toMatchObject({ llm_call_count: 2, total_input_tokens: 20 });
+  });
+
+  it.each([
+    [false, false],
+    [true, false],
+    [false, true],
+    [true, true],
+  ])(
+    'keeps the calls before a model call that failed (streamed: %s, tracing disabled: %s)',
+    async (streamed, tracingDisabled) => {
+      const analytics = setup({ emitLlmCalls: true });
+      const lookup = tool({
+        name: 'lookup_order',
+        description: 'Look up an order',
+        parameters: { type: 'object', properties: {}, additionalProperties: false, required: [] },
+        execute: () => 'shipped',
+      });
+      const agent = new Agent({ name: 'triage', instructions: 'Help', tools: [lookup] });
+      const error = Object.assign(new Error('rate limited'), { status: 429 });
+      const model = new ScriptedModel([
+        response('resp-f1', [functionCall('lookup_order', '{}', { callId: 'call-f1' })]),
+        modelError(error),
+      ]);
+      const run = new Runner({ model, tracingDisabled });
+      if (streamed) {
+        const stream = await trackedRunStreamed(run, agent, 'hello', {}, tracking);
+        await expect(
+          (async () => {
+            for await (const _event of stream);
+            await stream.completed;
+          })(),
+        ).rejects.toBe(error);
+        await new Promise((resolve) => setImmediate(resolve));
+      } else {
+        await expect(trackedRun(run, agent, 'hello', {}, tracking)).rejects.toBe(error);
+      }
+      expect(
+        analytics.named('ai_llm_response_received').map((e) => e.properties.error_type),
+      ).toEqual([undefined, 'rate_limit']);
+      expect(analytics.response()).toMatchObject({
+        response_status: 'error',
+        error_type: 'rate_limit',
+        llm_call_count: 2,
+        total_input_tokens: 10,
+        total_output_tokens: 4,
+      });
+    },
+  );
+
+  it('keeps the usage a streamed model call reported before it failed', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const agent = new Agent({ name: 'triage', instructions: 'Help' });
+    const error = Object.assign(new Error('rate limited'), { status: 429 });
+    const model = new ScriptedModel([
+      modelStreamResponder(async function* () {
+        yield { type: 'response_started' };
+        yield { type: 'output_text_delta', delta: 'Hel' };
+        yield {
+          type: 'model',
+          event: {
+            id: 'chatcmpl-a',
+            object: 'chat.completion.chunk',
+            choices: [],
+            usage: {
+              prompt_tokens: 30,
+              completion_tokens: 6,
+              total_tokens: 36,
+              prompt_tokens_details: { cached_tokens: 4 },
+            },
+          },
+        };
+        throw error;
+      }),
+    ]);
+    const stream = await trackedRunStreamed(runner(model), agent, 'hello', {}, tracking);
+    await expect(
+      (async () => {
+        for await (const _event of stream);
+        await stream.completed;
+      })(),
+    ).rejects.toBe(error);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+      error_type: 'rate_limit',
+      input_tokens: 30,
+      output_tokens: 6,
+      cached_input_tokens: 4,
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      llm_call_count: 1,
+      total_input_tokens: 30,
+      total_output_tokens: 6,
+    });
   });
 
   it.each([false, true])(

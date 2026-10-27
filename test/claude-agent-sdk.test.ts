@@ -1354,6 +1354,60 @@ describe('containment', () => {
   });
 });
 
+describe('a run that ends without a result', () => {
+  const stream = async function* (items: SDKMessage[], fail?: unknown): AsyncGenerator<SDKMessage> {
+    for (const item of items) yield item;
+    // eslint-disable-next-line @typescript-eslint/only-throw-error -- the test's own error value
+    if (fail !== undefined) throw fail;
+  };
+  // m1 arrives as two messages (one per content block) repeating the same usage.
+  const items = () => [
+    assistantMessage({ id: 'm1', input: 10, output: 4, toolId: 't1' }),
+    assistantMessage({ id: 'm1', input: 10, output: 4, toolId: 't2' }),
+    assistantMessage({ id: 'm2', input: 7, output: 3, toolId: 't3' }),
+  ];
+
+  it('keeps the usage of the assistant messages seen before the run failed', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const error = Object.assign(new Error('rate limited'), { status: 429 });
+    await expect(async () => {
+      for await (const _ of trackMessages(stream(items(), error), { userId: 'u' }));
+    }).rejects.toBe(error);
+    expect(analytics.named('ai_llm_response_received').length).toBeGreaterThan(0);
+    for (const e of analytics.named('ai_llm_response_received'))
+      expect(e.properties.error_type).toBe('rate_limit');
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'rate_limit',
+      llm_call_count: 2,
+      total_input_tokens: 17,
+      total_output_tokens: 7,
+    });
+  });
+
+  it('keeps that usage when the stream ends without a result, and inside an enclosing interaction', async () => {
+    const analytics = setup();
+    for await (const _ of trackMessages(stream(items()), { userId: 'u' }));
+    await aiInteraction({ userId: 'u' }, async () => {
+      for await (const _ of trackMessages(stream(items(), new Error('boom'))));
+    }).catch(() => {});
+    const [ended, enclosed] = analytics.named('ai_response_received').map((e) => e.properties);
+    expect(ended).toMatchObject({
+      response_status: 'error',
+      error_type: 'no_result',
+      llm_call_count: 2,
+      total_input_tokens: 17,
+      total_output_tokens: 7,
+    });
+    expect(enclosed).toMatchObject({
+      response_status: 'error',
+      llm_call_count: 2,
+      total_input_tokens: 17,
+      total_output_tokens: 7,
+    });
+  });
+});
+
 describe('limits: per-stream maps', () => {
   afterEach(() => configure({ limits: null }));
 

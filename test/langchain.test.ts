@@ -641,6 +641,40 @@ describe('RudderStackCallbackHandler', () => {
     });
   });
 
+  it('keeps the usage a stream reported before it failed, on the call and the answer', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const handler = new RudderStackCallbackHandler();
+    const chunk = (input: number, output: number) => ({
+      chunk: {
+        message: {
+          usage_metadata: {
+            input_tokens: input,
+            output_tokens: output,
+            total_tokens: input + output,
+          },
+        },
+      },
+    });
+    await aiInteraction({ userId: 'u' }, async () => {
+      handler.handleChatModelStart({ lc: 1, type: 'not_implemented', id: [] }, [[]], 'run-f');
+      handler.handleLLMNewToken('', undefined, 'run-f', undefined, undefined, chunk(25, 0));
+      handler.handleLLMNewToken('', undefined, 'run-f', undefined, undefined, chunk(0, 12));
+      handler.handleLLMError(Object.assign(new Error('rate limited'), { status: 429 }), 'run-f');
+    });
+    expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+      error_type: 'rate_limit',
+      input_tokens: 25,
+      output_tokens: 12,
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'rate_limit',
+      llm_call_count: 1,
+      total_input_tokens: 25,
+      total_output_tokens: 12,
+    });
+  });
+
   it('counts Gemini thinking (total_tokens beyond input and output) as output, streamed or not', async () => {
     const analytics = setup();
     const handler = new RudderStackCallbackHandler();

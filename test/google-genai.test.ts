@@ -500,6 +500,93 @@ describe('wrapGoogleGenAI', () => {
     });
   });
 
+  it('keeps the usage a stream reported before it failed, on the call and the answer', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const chunk = reply(
+      [{ text: 'Sunny' }],
+      {
+        promptTokenCount: 12,
+        candidatesTokenCount: 4,
+        thoughtsTokenCount: 2,
+        cachedContentTokenCount: 6,
+      },
+      null,
+    );
+    // The SDK's own stream, failing the way it does on a mid-stream error.
+    const failing = {
+      models: {
+        generateContentStream: (_params: unknown) =>
+          Promise.resolve(
+            (async function* () {
+              yield chunk;
+              throw new ApiError({ message: 'quota', status: 429 });
+            })(),
+          ),
+      },
+    };
+    await aiInteraction({ userId: 'u' }, async () => {
+      const stream = await wrapGoogleGenAI(failing).models.generateContentStream({
+        model: MODEL,
+        contents: 'Hi',
+      });
+      await expect(async () => {
+        for await (const _ of stream);
+      }).rejects.toBeInstanceOf(ApiError);
+    });
+    expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+      error_type: 'rate_limit',
+      input_tokens: 12,
+      output_tokens: 6,
+      reasoning_tokens: 2,
+      cached_input_tokens: 6,
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'rate_limit',
+      llm_call_count: 1,
+      total_input_tokens: 12,
+      total_output_tokens: 6,
+    });
+  });
+
+  it('counts every request of an automatic function calling stream that fails, one failed', async () => {
+    const analytics = setup();
+    const first = reply([weather('c1')], { promptTokenCount: 10, candidatesTokenCount: 3 });
+    const second = reply(
+      [{ text: 'Sun' }],
+      { promptTokenCount: 20, candidatesTokenCount: 2 },
+      null,
+    );
+    const failing = {
+      models: {
+        generateContentStream: (_params: unknown) =>
+          Promise.resolve(
+            (async function* () {
+              yield first;
+              yield second;
+              throw new ApiError({ message: 'boom', status: 500 });
+            })(),
+          ),
+      },
+    };
+    await aiInteraction({ userId: 'u' }, async () => {
+      const stream = await wrapGoogleGenAI(failing).models.generateContentStream({
+        model: MODEL,
+        contents: 'Hi',
+      });
+      await expect(async () => {
+        for await (const _ of stream);
+      }).rejects.toBeInstanceOf(ApiError);
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      llm_call_count: 2,
+      total_input_tokens: 30,
+      total_output_tokens: 5,
+      usage_breakdown: [expect.objectContaining({ call_count: 2, error_count: 1 })],
+    });
+  });
+
   it('passes embedContent through untracked', async () => {
     const analytics = setup();
     await wrapGoogleGenAI(client())

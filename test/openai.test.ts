@@ -1337,6 +1337,105 @@ describe('setup', () => {
     expect(analytics.response().llm_call_count).toBe(1);
   });
 
+  it('keeps the usage a chat stream reported before it failed, on the call and the answer', async () => {
+    const analytics = setup({ prices: PRICES, emitLlmCalls: true });
+    const base = {
+      id: 'chatcmpl-u',
+      object: 'chat.completion.chunk',
+      created: 1,
+      model: 'gpt-4o-mini',
+    };
+    llm.script('openai.chat', {
+      sse: [
+        {
+          data: {
+            ...base,
+            choices: [{ index: 0, delta: { content: 'hi' }, finish_reason: 'stop' }],
+          },
+        },
+        {
+          data: {
+            ...base,
+            choices: [],
+            usage: {
+              prompt_tokens: 40,
+              completion_tokens: 9,
+              total_tokens: 49,
+              prompt_tokens_details: { cached_tokens: 8 },
+              completion_tokens_details: { reasoning_tokens: 3 },
+            },
+          },
+        },
+        {
+          data: {
+            error: { message: 'Rate limit', type: 'rate_limit_error', code: 'rate_limit_exceeded' },
+          },
+        },
+      ],
+    });
+    await aiInteraction({ userId: 'u' }, async () => {
+      await expect(async () => {
+        for await (const _ of await client().chat.completions.create({
+          model: 'gpt-4o-mini',
+          messages: ask('hi'),
+          stream: true,
+        }));
+      }).rejects.toThrow();
+    });
+    expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+      error_type: 'rate_limit',
+      input_tokens: 40,
+      output_tokens: 9,
+      reasoning_tokens: 3,
+      cached_input_tokens: 8,
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'rate_limit',
+      llm_call_count: 1,
+      total_input_tokens: 40,
+      total_output_tokens: 9,
+      total_cached_input_tokens: 8,
+    });
+  });
+
+  it('counts a Responses stream that fails before reporting usage, with no tokens', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    llm.script('openai.responses', {
+      sse: [
+        {
+          event: 'response.created',
+          data: {
+            type: 'response.created',
+            response: { id: 'resp_e', status: 'in_progress', model: 'gpt-4.1-mini' },
+          },
+        },
+        { event: 'error', data: { type: 'error', code: 'server_error', message: 'boom' } },
+      ],
+    });
+    await aiInteraction({ userId: 'u' }, async () => {
+      const stream = await client().responses.create({
+        model: 'gpt-4.1-mini',
+        input: 'hi',
+        stream: true,
+      });
+      await expect(async () => {
+        for await (const _ of stream);
+      }).rejects.toThrow();
+    });
+    expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+      error_type: 'api_error',
+      input_tokens: 0,
+      output_tokens: 0,
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'api_error',
+      llm_call_count: 1,
+      total_input_tokens: 0,
+    });
+  });
+
   it('tracks beta.responses.create', async () => {
     const analytics = setup();
     await aiInteraction({ userId: 'u' }, () =>

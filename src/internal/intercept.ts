@@ -570,6 +570,9 @@ export class BaseStreamObserver implements StreamObserver {
             errorType,
             integration: this.integration,
             startedAt: this.startedAt,
+            // Requests that finished earlier in the stream (Google automatic function calling) still count.
+            callCount: this.callCount,
+            errorCount: 1,
             inputTokens: this.inputTokens ?? 0,
             outputTokens: this.outputTokens ?? 0,
             reasoningTokens: this.reasoningTokens,

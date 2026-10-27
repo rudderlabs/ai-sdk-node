@@ -581,8 +581,8 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
           integration: INTEGRATION,
           provider: entry.provider,
           model: entry.model,
-          // A cancelled run keeps the usage streamed so far (unpriced); a failed one has none.
-          ...(errorType === 'cancelled' ? streamed : undefined),
+          // The usage streamed before the run failed or was cancelled is kept, unpriced.
+          ...streamed,
           agentName: entry.agentName,
           errorType,
           startedAt: entry.startedAt,

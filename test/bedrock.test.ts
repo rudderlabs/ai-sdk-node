@@ -475,6 +475,31 @@ describe('wrapBedrock: ConverseStream', () => {
     });
   });
 
+  it('keeps the usage reported before a stream fails, on the call and the answer', async () => {
+    const analytics = setup({ prices: PRICES, emitLlmCalls: true });
+    const error = new ThrottlingException({ message: 'slow', $metadata: { httpStatusCode: 429 } });
+    await aiInteraction({ userId: 'u' }, async () => {
+      await drain(await streamed(wrapBedrock(new FakeBedrock(streamOf(toolStream, error))))).catch(
+        () => {},
+      );
+    });
+    const call = analytics.one('ai_llm_response_received').properties;
+    expect(call).toMatchObject({
+      error_type: 'rate_limit',
+      input_tokens: 45,
+      output_tokens: 8,
+      cached_input_tokens: 10,
+      cache_write_tokens: 5,
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'rate_limit',
+      llm_call_count: 1,
+      total_input_tokens: 45,
+      total_output_tokens: 8,
+    });
+  });
+
   it('does not end an explicit interaction on a stream error: a retry joins the same answer', async () => {
     const analytics = setup({ emitLlmCalls: true });
     const error = new ThrottlingException({ message: 'slow', $metadata: {} });

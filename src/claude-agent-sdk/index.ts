@@ -730,7 +730,32 @@ export class ResultRecorder {
     if (this.#mainModel) interaction.primaryModel(this.#mainModel, providerOf(undefined));
   }
 
-  #messageGroups(result: SDKResultMessage): {
+  /**
+   * A run that ends without a result (it failed, was cancelled or the CLI exited): the calls of
+   * the assistant messages seen this turn, one per message ID with the usage it carried, failed
+   * with `errorType` and unpriced.
+   */
+  recordUnfinished(interaction: Interaction, errorType: string): void {
+    for (const g of this.#messageGroups().groups.values())
+      interaction.recordCall({
+        integration: INTEGRATION,
+        provider: providerOf(undefined),
+        model: g.model,
+        inputTokens: g.input + g.cacheRead + g.cacheWrite,
+        outputTokens: g.output,
+        cachedInputTokens: g.cacheRead,
+        cacheWriteTokens: g.cacheWrite,
+        callCount: g.calls,
+        agentName: g.agentName,
+        errorType,
+        usageKnown: false,
+      });
+    if (this.#mainModel) interaction.primaryModel(this.#mainModel, providerOf(undefined));
+    this.#turnMessages.clear();
+    this.#callsByModel.clear();
+  }
+
+  #messageGroups(result?: SDKResultMessage): {
     groups: Map<string, ObservedGroup>;
     byModel: Map<string, ObservedGroup[]>;
     main: ObservedGroup | undefined;
@@ -753,7 +778,7 @@ export class ResultRecorder {
       g.calls += 1;
       groups.set(key, g);
     }
-    const u = (result.usage ?? {}) as unknown as Record<string, unknown>;
+    const u = (result?.usage ?? {}) as unknown as Record<string, unknown>;
     const main = [...groups.values()].find((g) => g.main && g.model === this.#mainModel);
     if (main && Object.keys(u).length) {
       // result.usage covers every main-loop call of the turn with final output counts
@@ -1220,6 +1245,11 @@ async function* track(
   }, 'claude-agent-sdk');
   let completed = false;
   let sawResult = false;
+  // A turn that ends without a result keeps the calls its assistant messages showed.
+  const unfinished = (errorType: string): void => {
+    const turn = owned ? turns[0] : sawResult ? undefined : outer;
+    if (turn) safe(() => recorder.recordUnfinished(turn, errorType), 'claude-agent-sdk');
+  };
   try {
     for await (const message of messages) {
       safe(() => {
@@ -1251,6 +1281,7 @@ async function* track(
       const [status, errorType]: [ResponseStatus, string] = aborted()
         ? ['cancelled', 'cancelled']
         : [statusForError(err), errorTypeForError(err)];
+      unfinished(errorType);
       if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
       else if (!sawResult) finish(outer, false, status, errorType);
     }, 'claude-agent-sdk');
@@ -1261,6 +1292,7 @@ async function* track(
     safe(() => {
       const [status, errorType]: [ResponseStatus, string] =
         completed && !aborted() ? ['error', 'no_result'] : ['cancelled', 'cancelled'];
+      unfinished(errorType);
       if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
       else if (!sawResult) finish(outer, false, status, errorType);
     }, 'claude-agent-sdk');
