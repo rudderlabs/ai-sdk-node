@@ -22,6 +22,7 @@ import {
   PromptWatch,
   ResultRecorder,
   recordClaudeResult,
+  sessionCache,
   trackedQuery,
   trackMessages,
   usageSnapshot,
@@ -1351,6 +1352,267 @@ describe('containment', () => {
       }));
     };
     await expect(read()).rejects.toBe(hostile);
+  });
+});
+
+describe('a run that ends without a result', () => {
+  const stream = async function* (items: SDKMessage[], fail?: unknown): AsyncGenerator<SDKMessage> {
+    for (const item of items) yield item;
+    // eslint-disable-next-line @typescript-eslint/only-throw-error -- the test's own error value
+    if (fail !== undefined) throw fail;
+  };
+  // m1 arrives as two messages (one per content block) repeating the same usage.
+  const items = () => [
+    assistantMessage({ id: 'm1', input: 10, output: 4, toolId: 't1' }),
+    assistantMessage({ id: 'm1', input: 10, output: 4, toolId: 't2' }),
+    assistantMessage({ id: 'm2', input: 7, output: 3, toolId: 't3' }),
+  ];
+
+  it('counts the assistant messages seen before the run failed as successful, priced calls', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    registerPriceForTest();
+    const error = Object.assign(new Error('rate limited'), { status: 429 });
+    await expect(async () => {
+      for await (const _ of trackMessages(stream(items(), error), { userId: 'u' }));
+    }).rejects.toBe(error);
+    const calls = analytics.named('ai_llm_response_received');
+    expect(calls.length).toBeGreaterThan(0);
+    for (const e of calls) expect(e.properties).not.toHaveProperty('error_type');
+    const p = analytics.response();
+    expect(p).toMatchObject({
+      response_status: 'error',
+      error_type: 'rate_limit',
+      llm_call_count: 2,
+      total_input_tokens: 17,
+      total_output_tokens: 7,
+      usage_breakdown: [expect.objectContaining({ call_count: 2, error_count: 0 })],
+    });
+    expect(p.total_cost_usd).toBeCloseTo((17 * 3 + 7 * 15) / 1e6, 10);
+  });
+
+  it('prices each unfinished message as its own call, against its own input length', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    // Combined input (17) would cross the long-context threshold; each call (10, 7) does not.
+    registerPrice('claude-sonnet-4-5', {
+      inputPerMtok: 3,
+      outputPerMtok: 15,
+      provider: 'anthropic',
+      longContext: { inputPerMtok: 6, outputPerMtok: 22.5, thresholdTokens: 15 },
+    });
+    for await (const _ of trackMessages(stream(items()), { userId: 'u' }));
+    const calls = analytics.named('ai_llm_response_received').map((e) => e.properties);
+    expect(calls.map((c) => c.input_tokens)).toEqual([10, 7]);
+    expect(analytics.response().total_cost_usd).toBeCloseTo((17 * 3 + 7 * 15) / 1e6, 10);
+  });
+
+  it('keeps a later unfinished turn of an enclosing interaction after an earlier result', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const error = Object.assign(new Error('rate limited'), { status: 429 });
+    await aiInteraction({ userId: 'u' }, async () => {
+      for await (const _ of trackMessages(
+        stream([assistantMessage({ id: 'm0' }), result(), ...items()], error),
+      ));
+    }).catch(() => {});
+    const inputs = analytics
+      .named('ai_llm_response_received')
+      .map((e) => e.properties.input_tokens);
+    expect(inputs).toEqual(expect.arrayContaining([10, 7]));
+  });
+
+  it('records an unfinished message that reported no usage as usage unknown, unpriced', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    registerPriceForTest();
+    const bare = assistantMessage({ id: 'm9' }) as { message: { usage?: unknown } };
+    delete bare.message.usage;
+    for await (const _ of trackMessages(stream([bare as unknown as SDKMessage]), { userId: 'u' }));
+    const call = analytics.one('ai_llm_response_received').properties;
+    expect(call).toMatchObject({ input_tokens: 0, output_tokens: 0 });
+    expect(call).not.toHaveProperty('cost_usd');
+    expect(analytics.response()).toMatchObject({ llm_call_count: 1 });
+    expect(analytics.response()).not.toHaveProperty('total_cost_usd');
+  });
+
+  it("keeps its own stream failure's error_type in an enclosing interaction", async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, async () => {
+      for await (const _ of trackMessages(
+        stream(items(), new Error('process exited with code 1')),
+      ));
+    }).catch(() => {});
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'api_error',
+    });
+  });
+
+  it.each([
+    ['an error result', 'error_during_execution'],
+    ['a successful result', 'success'],
+  ] as const)(
+    'ends an enclosing answer with output after %s and no new result as no_result',
+    async (_name, subtype) => {
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, async () => {
+        for await (const _ of trackMessages(
+          stream([
+            assistantMessage({ id: 'm0' }),
+            result({ subtype, is_error: subtype !== 'success' }),
+            assistantMessage({ id: 'm1', input: 10, output: 4 }),
+          ]),
+        ));
+      });
+      expect(analytics.response()).toMatchObject({
+        response_status: 'error',
+        error_type: 'no_result',
+      });
+    },
+  );
+
+  it('ends an owned turn with output after an error result and no new result as no_result', async () => {
+    const analytics = setup();
+    for await (const _ of trackMessages(
+      stream([
+        assistantMessage({ id: 'm0' }),
+        result({ subtype: 'error_during_execution', is_error: true }),
+        assistantMessage({ id: 'm1', input: 10, output: 4 }),
+      ]),
+      { userId: 'u' },
+    ));
+    const answers = analytics.named('ai_response_received').map((e) => e.properties);
+    expect(answers.at(-1)).toMatchObject({ response_status: 'error', error_type: 'no_result' });
+  });
+
+  it('does not count an unfinished turn again in the next result of its session', async () => {
+    const analytics = setup();
+    const session = randomUUID();
+    const sonnet = (input: number, output: number, cost: number) => ({
+      'claude-sonnet-4-5': {
+        inputTokens: input,
+        outputTokens: output,
+        cacheReadInputTokens: 0,
+        cacheCreationInputTokens: 0,
+        costUSD: cost,
+        webSearchRequests: 0,
+        contextWindow: 200000,
+        maxOutputTokens: 32000,
+      },
+    });
+    const turnResult = (input: number, output: number, cumulative: [number, number, number]) =>
+      result({
+        session_id: session,
+        num_turns: 1,
+        total_cost_usd: cumulative[2],
+        usage: {
+          input_tokens: input,
+          output_tokens: output,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 0,
+        },
+        modelUsage: sonnet(...cumulative),
+      } as unknown as Partial<SDKResultMessage>);
+    // Turn A completes, turn B fails without a result, turn C resumes the session.
+    await expect(async () => {
+      for await (const _ of trackMessages(
+        stream(
+          [
+            assistantMessage({ id: 'mA', input: 100, output: 10, sessionId: session }),
+            turnResult(100, 10, [100, 10, 0.01]),
+            assistantMessage({ id: 'mB', input: 50, output: 5, sessionId: session }),
+          ],
+          Object.assign(new Error('overloaded'), { status: 529 }),
+        ),
+        { userId: 'u', conversationId: 'c' },
+      ));
+    }).rejects.toThrow('overloaded');
+    for await (const _ of trackMessages(
+      stream([
+        assistantMessage({ id: 'mC', input: 30, output: 3, sessionId: session }),
+        turnResult(30, 3, [180, 18, 0.025]),
+      ]),
+      { userId: 'u', conversationId: 'c', resumed: true },
+    ));
+    const answers = analytics.named('ai_response_received').map((e) => e.properties);
+    expect(answers.map((a) => [a.total_input_tokens, a.total_output_tokens])).toEqual([
+      [100, 10],
+      [50, 5],
+      [30, 3],
+    ]);
+  });
+
+  it('bounds the session caches when completed sessions keep ending unfinished', async () => {
+    setup();
+    const limit = sessionCache.limit;
+    sessionCache.limit = 3;
+    const ids = Array.from({ length: 6 }, () => randomUUID());
+    try {
+      for (const [i, session] of ids.entries()) {
+        await expect(async () => {
+          for await (const _ of trackMessages(
+            stream(
+              [
+                assistantMessage({ id: `a${String(i)}`, sessionId: session }),
+                result({ session_id: session }),
+                assistantMessage({ id: `b${String(i)}`, sessionId: session }),
+              ],
+              new Error('process exited'),
+            ),
+            { userId: 'u', conversationId: `c${String(i)}` },
+          ));
+        }).rejects.toThrow('process exited');
+      }
+      expect(sessionCache.sizes()).toEqual({ sessions: 0, conversations: 3 });
+      expect(ids.map((id) => sessionCache.conversation(id))).toEqual([
+        undefined,
+        undefined,
+        undefined,
+        'c3',
+        'c4',
+        'c5',
+      ]);
+    } finally {
+      sessionCache.limit = limit;
+    }
+  });
+
+  it('keeps the classifier for its own stream failure: a process error without a status is api_error', async () => {
+    const analytics = setup();
+    await expect(async () => {
+      for await (const _ of trackMessages(
+        stream(items(), new Error('process exited with code 1')),
+        {
+          userId: 'u',
+        },
+      ));
+    }).rejects.toThrow('process exited');
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'api_error',
+    });
+  });
+
+  it('keeps that usage when the stream ends without a result, and inside an enclosing interaction', async () => {
+    const analytics = setup();
+    for await (const _ of trackMessages(stream(items()), { userId: 'u' }));
+    await aiInteraction({ userId: 'u' }, async () => {
+      for await (const _ of trackMessages(stream(items(), new Error('boom'))));
+    }).catch(() => {});
+    const [ended, enclosed] = analytics.named('ai_response_received').map((e) => e.properties);
+    expect(ended).toMatchObject({
+      response_status: 'error',
+      error_type: 'no_result',
+      llm_call_count: 2,
+      total_input_tokens: 17,
+      total_output_tokens: 7,
+      usage_breakdown: [expect.objectContaining({ error_count: 0 })],
+    });
+    // The integration's own stream failed: the enclosing interaction keeps its error_type.
+    expect(enclosed).toMatchObject({
+      response_status: 'error',
+      error_type: 'api_error',
+      llm_call_count: 2,
+      total_input_tokens: 17,
+      total_output_tokens: 7,
+    });
   });
 });
 

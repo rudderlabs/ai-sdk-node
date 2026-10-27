@@ -34,7 +34,9 @@ import { BoundedMap, BoundedSet } from '../core/bounded.js';
 import { currentInteraction } from '../core/context.js';
 import { debugError, errorKind, safe, warnOnce } from '../core/debug.js';
 import {
+  answerEnd,
   errorTypeForError,
+  markRecorded,
   statusForError,
   statusForErrorType,
   wasRecorded,
@@ -89,6 +91,28 @@ interface RunTracking {
   toolStarts: Map<string, number>;
   /** Set when a top-level response was cut off at the output-token limit. */
   truncated?: boolean;
+  /** The run's context (its `usage` adds up finished model calls), and that usage when the run began. */
+  context?: { usage?: unknown };
+  contextStart?: {
+    requests: number;
+    inputTokens: number;
+    outputTokens: number;
+    reasoningTokens?: number;
+    cachedInputTokens: number;
+  };
+  /** Calls the interaction held when the run began: any more were recorded by the run's own sources. */
+  callsAtStart: number;
+  /** Set when the run moved to another agent (a handoff). */
+  handedOff?: boolean;
+  /** Usage a streamed model call reported so far (raw provider shape), until it finishes. */
+  streamUsage?: Record<string, unknown> | undefined;
+  /** That call's response ID, which a wrapped client's record of it carries too. */
+  streamResponseId?: string | undefined;
+  /** Set once the trace processor saw a top-level model call of this run start. */
+  modelSpans?: boolean;
+  /** The last top-level model call, when it failed: the run's error is that call's failure. */
+  failedCall?:
+    { usage: Record<string, unknown> | undefined; responseId: string | undefined } | undefined;
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Agent's callback types are invariant.
@@ -246,8 +270,13 @@ function recordResponses(
  * The model responses and items a failed run produced before it raised. `@openai/agents` exposes
  * them only on the error's RunState's private fields, so a shape change skips them quietly.
  */
-function partialState(error: unknown): { items: unknown[]; responses: unknown[] } {
+function partialState(
+  error: unknown,
+  fallback?: () => { items: readonly unknown[]; responses: readonly unknown[] },
+): { items: readonly unknown[]; responses: readonly unknown[] } {
   const state = error instanceof AgentsError ? object(error.state) : undefined;
+  // An error without a RunState (a provider error): the streamed result still holds the run's state.
+  if (!state && fallback) return fallback();
   return {
     items: Array.isArray(state?._generatedItems) ? state._generatedItems : [],
     responses: Array.isArray(state?._modelResponses) ? state._modelResponses : [],
@@ -257,23 +286,76 @@ function partialState(error: unknown): { items: unknown[]; responses: unknown[] 
 function outcome(error: unknown): { status: ResponseStatus; errorType: string } {
   if (GUARDRAIL_ERRORS.some((type) => error instanceof type))
     return { status: 'error', errorType: 'guardrail_trip' };
-  return { status: statusForError(error), errorType: errorTypeForError(error) };
+  return answerEnd(error);
 }
 
 /**
- * Records a failed top-level model call for a provider or transport error (anything the Agents SDK
- * did not raise itself), unless a wrapped OpenAI client already recorded that error.
+ * Whether the run raised while a model call was in flight: the trace processor saw its last
+ * top-level model call fail. Without model spans (tracing disabled, a custom model), an error the
+ * Agents SDK did not raise itself, a model timeout, or a response that failed after it started.
+ */
+function inFlight(run: RunTracking, error: unknown): boolean {
+  if (run.modelSpans) return run.failedCall !== undefined;
+  return (
+    !(error instanceof AgentsError) ||
+    error instanceof ModelTimeoutError ||
+    object(error)?.responseStarted === true
+  );
+}
+
+/**
+ * Records the model call a run failed in flight, unless a wrapped OpenAI client already recorded
+ * that error, and marks the error so the answer keeps the call's error_type.
  */
 function recordFailedCall(interaction: Interaction, run: RunTracking, error: unknown): void {
-  if ((error instanceof AgentsError && !(error instanceof ModelTimeoutError)) || wasRecorded(error))
-    return;
+  if (wasRecorded(error) || !inFlight(run, error)) return;
+  const errorType = errorTypeForError(error);
+  markRecorded(error, errorType);
   interaction.recordCall({
     integration: INTEGRATION,
     provider: run.provider,
     model: configuredModel(run.currentAgent, run.runner),
-    errorType: errorTypeForError(error),
+    // usage the call reported before it failed, kept unpriced
+    ...usageFields(run.failedCall?.usage ?? run.streamUsage),
+    // the same response a wrapped client already recorded is dropped by its ID
+    responseId: run.failedCall?.responseId ?? run.streamResponseId,
+    errorType,
     usageKnown: false,
     agentName: run.currentAgent.name,
+  });
+}
+
+/**
+ * A non-streamed run that failed with an error carrying no RunState (a provider error): its
+ * finished calls, from the run context's usage, when nothing else (the trace processor, a wrapped
+ * client) recorded any call during the run. After a handoff the total spans agents and models
+ * that cannot be told apart: it is left without model or agent, so unpriced. Several requests
+ * are left unpriced too.
+ */
+function recordContextUsage(interaction: Interaction, run: RunTracking): void {
+  const usage = object(run.context?.usage);
+  const start = run.contextStart;
+  if (!usage || !start || interaction.callCount > run.callsAtStart) return;
+  const now = usageFields(usage);
+  const requests = num(usage.requests) - start.requests;
+  if (requests <= 0) return;
+  const reasoning =
+    now.reasoningTokens === undefined
+      ? {}
+      : { reasoningTokens: now.reasoningTokens - (start.reasoningTokens ?? 0) };
+  interaction.recordCall({
+    integration: INTEGRATION,
+    provider: run.provider,
+    model: run.handedOff ? undefined : configuredModel(run.currentAgent, run.runner),
+    inputTokens: now.inputTokens - start.inputTokens,
+    outputTokens: now.outputTokens - start.outputTokens,
+    ...reasoning,
+    cachedInputTokens: now.cachedInputTokens - start.cachedInputTokens,
+    callCount: requests,
+    // Several requests summed are not one request's size: priced as one, they could cross a
+    // long-context threshold none of them did. Their tokens and count stay; the cost is unknown.
+    usageKnown: requests === 1,
+    agentName: run.handedOff ? undefined : run.currentAgent.name,
   });
 }
 
@@ -300,10 +382,17 @@ function listen(runner: Runner): void {
     const run = interaction ? runs.get(interaction) : undefined;
     return interaction && run && !interaction.ended ? { interaction, run } : undefined;
   };
-  runner.on('agent_start', (_context, agent) =>
+  runner.on('agent_start', (context, agent) =>
     safe(() => {
       const tracked = active();
-      if (tracked) tracked.run.currentAgent = agent as AnyAgent;
+      if (!tracked) return;
+      if (tracked.run.currentAgent !== agent) tracked.run.handedOff = true;
+      tracked.run.currentAgent = agent as AnyAgent;
+      if (tracked.run.context) return;
+      // A resumed run's context already holds earlier runs' usage: only what this run adds counts.
+      tracked.run.context = context as { usage?: unknown };
+      const usage = object(context.usage);
+      tracked.run.contextStart = { requests: num(usage?.requests), ...usageFields(usage) };
     }, WHERE),
   );
   runner.on('agent_tool_start', (_context, agent, _tool, details) =>
@@ -385,6 +474,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
         agentName: span.spanData.type === 'agent' ? span.spanData.name : undefined,
         interaction: interaction && runs.has(interaction) ? interaction : undefined,
       });
+      this.#modelCallStarted(span);
       const ids =
         this.#traces.get(span.traceId) ?? new BoundedSet<string>('openai-agents.traceSpans');
       ids.add(span.spanId);
@@ -403,6 +493,24 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
   }
   forceFlush(): Promise<void> {
     return Promise.resolve();
+  }
+
+  /** A function span among the ancestors: a nested run's call (an agent used as a tool). */
+  #nested(parentId: string | null): boolean {
+    for (let id = parentId; id; id = this.#spans.get(id)?.parentId ?? null)
+      if (this.#spans.get(id)?.type === 'function') return true;
+    return false;
+  }
+
+  /** A top-level model call starts: the run's earlier failed call, if any, was not its last. */
+  #modelCallStarted(span: Span<SpanData>): void {
+    const type = span.spanData.type;
+    const interaction = this.#spans.get(span.spanId)?.interaction;
+    const run = interaction ? runs.get(interaction) : undefined;
+    if ((type !== 'generation' && type !== 'response') || !run || this.#nested(span.parentId))
+      return;
+    run.modelSpans = true;
+    run.failedCall = undefined;
   }
 
   #record(span: Span<SpanData>): void {
@@ -424,10 +532,17 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     // The Agents SDK raises on a response cut off at the token limit: still a billed call.
     const truncated = Boolean(span.error) && raw !== undefined && finishReason(raw) === 'length';
     const failed = Boolean(span.error) && !truncated;
-    if (failed && !nested) return;
     if (truncated && !nested) run.truncated = true;
     const usage =
       object(raw?.usage) ?? (data.type === 'generation' ? object(data.usage) : undefined);
+    if (failed && !nested) {
+      // Recorded with the run's error, which this failure raises.
+      run.failedCall = {
+        usage,
+        responseId: data.type === 'response' ? (data.response_id ?? text(raw?.id)) : text(raw?.id),
+      };
+      return;
+    }
     if (!failed && !usage) return;
     const spanModel = data.type === 'generation' ? text(data.model) : text(raw?.model);
     interaction.recordCall({
@@ -551,6 +666,7 @@ async function begin(
     startingAgent: agent,
     currentAgent: agent,
     toolStarts: new BoundedMap('openai-agents.toolStarts'),
+    callsAtStart: interaction.callCount,
   };
   runs.set(interaction, run);
   interaction.callStarted(INTEGRATION);
@@ -579,9 +695,11 @@ function finishError(
   owned: boolean,
   run: RunTracking,
   error: unknown,
+  streamed?: () => { items: readonly unknown[]; responses: readonly unknown[] },
 ): void {
-  const { items, responses } = partialState(error);
+  const { items, responses } = partialState(error, streamed);
   recordResponses(interaction, run, responses, items);
+  if (!streamed && !(error instanceof AgentsError)) recordContextUsage(interaction, run);
   recordFailedCall(interaction, run, error);
   runs.delete(interaction);
   // A run that raised because its last response hit the token limit is incomplete, not an error.
@@ -591,6 +709,25 @@ function finishError(
       : outcome(error);
   interaction.hintOutcome(status, errorType);
   if (owned) interaction.end({ status, errorType });
+}
+
+/** Keeps the usage the current streamed model call reported, until that call finishes. */
+function noteStreamUsage(run: RunTracking, event: unknown): void {
+  const outer = object(event);
+  if (text(outer?.type) !== 'raw_model_stream_event') return;
+  const data = object(outer?.data);
+  const type = text(data?.type);
+  if (type === 'response_started' || type === 'response_done') {
+    run.streamUsage = undefined;
+    run.streamResponseId = undefined;
+  }
+  if (type !== 'model') return;
+  const raw = object(data?.event);
+  // A Chat Completions chunk's usage and ID, or a Responses event's response usage and ID.
+  const response = object(raw?.response);
+  const usage = object(raw?.usage) ?? object(response?.usage);
+  if (usage) run.streamUsage = usage;
+  run.streamResponseId = text(response?.id) ?? text(raw?.id) ?? run.streamResponseId;
 }
 
 function streamEventHasOutput(event: unknown): boolean {
@@ -757,7 +894,10 @@ function observeStreamedRun<TAgent extends AnyAgent, TContext>(
       finalized = true;
       try {
         if (error !== undefined && status !== 'cancelled') {
-          finishError(interaction, owned, run, error);
+          finishError(interaction, owned, run, error, () => ({
+            responses: result.rawResponses,
+            items: result.newItems,
+          }));
           return;
         }
         recordResponses(interaction, run, result.rawResponses, result.newItems);
@@ -779,6 +919,7 @@ function observeStreamedRun<TAgent extends AnyAgent, TContext>(
     result,
     (event) => {
       if (streamEventHasOutput(event)) interaction.firstTokenAt();
+      noteStreamUsage(run, event);
     },
     finalize,
   );

@@ -11,6 +11,7 @@ import { safe } from '../core/debug.js';
 import {
   errorTypeForError,
   markRecorded,
+  noteCallErrorType,
   statusForErrorType,
   wasRecorded,
 } from '../core/errors.js';
@@ -339,6 +340,8 @@ export function rudderstackMiddleware(
     startedAt: number,
   ): void => {
     if (ephemeral) return recordError(interaction, ephemeral, model, err, startedAt);
+    // An answer this error ends before the attempt is recorded still takes the call's error_type.
+    if (!wasRecorded(err)) noteCallErrorType(err, errorTypeForError(err));
     let waiting = pending.get(interaction);
     if (!waiting) pending.set(interaction, (waiting = new Set<Attempt>()));
     const attempt: Attempt = {
@@ -358,26 +361,39 @@ export function rudderstackMiddleware(
     model: ModelInfo,
     err: unknown,
     startedAt: number,
-    tools?: { toolCalls: ToolCall[]; toolResults: ToolResultPart[] },
+    seen?: {
+      toolCalls: ToolCall[];
+      toolResults: ToolResultPart[];
+      usage?: unknown;
+      providerMetadata?: unknown;
+      responseId?: string;
+      modelId?: string;
+    },
   ): void => {
     safe(() => {
       const errorType = errorTypeForError(err);
       // skipped when a provider wrapper underneath already recorded this failed call
       if (!wasRecorded(err)) {
-        markRecorded(err);
+        markRecorded(err, errorType);
+        const requested = typeof model.modelId === 'string' ? model.modelId : undefined;
         interaction.recordCall({
           integration: INTEGRATION,
           provider: providerOf(model),
-          model: typeof model.modelId === 'string' ? model.modelId : undefined,
+          model: seen?.modelId ?? requested,
+          requestedModel: requested,
+          // usage the stream reported before it failed, kept unpriced
+          ...(usageOf(seen?.usage, seen?.providerMetadata) ?? {}),
+          usageKnown: false,
+          responseId: seen?.responseId,
           agentName,
           errorType,
           startedAt,
         });
       }
       // tools the model already invoked still count
-      if (tools?.toolCalls.length) {
-        interaction.recordToolCall(tools.toolCalls.length, tools.toolCalls);
-        for (const part of tools.toolResults) recordResponseToolResult(interaction, part);
+      if (seen?.toolCalls.length) {
+        interaction.recordToolCall(seen.toolCalls.length, seen.toolCalls);
+        for (const part of seen.toolResults) recordResponseToolResult(interaction, part);
       }
       if (ephemeral) interaction.end({ status: statusForErrorType(errorType), errorType });
     });
@@ -476,6 +492,13 @@ export function rudderstackMiddleware(
           text: '',
         };
         let done = false;
+        // Set when the provider's stream itself fails: the pipe then cancels the transformer too.
+        let failure: { err: unknown } | undefined;
+        const fail = (err: unknown): void => {
+          if (done) return;
+          done = true;
+          recordError(interaction, ephemeral, model, err, startedAt, seen);
+        };
         const finish = (cancelled: boolean): void => {
           if (done) return;
           done = true;
@@ -522,10 +545,7 @@ export function rudderstackMiddleware(
                   seen.finishReason = part.finishReason;
                   break;
                 case 'error':
-                  if (!done) {
-                    done = true;
-                    recordError(interaction, ephemeral, model, part.error, startedAt, seen);
-                  }
+                  fail(part.error);
                   break;
                 default:
               }
@@ -536,12 +556,29 @@ export function rudderstackMiddleware(
             finish(false);
           },
           cancel() {
-            finish(true);
+            if (failure) fail(failure.err);
+            else finish(true);
           },
         };
+        const reader = result.stream.getReader();
+        const source = new ReadableStream<StreamPart>({
+          async pull(controller) {
+            let next: ReadableStreamReadResult<StreamPart>;
+            try {
+              next = await reader.read();
+            } catch (err) {
+              failure = { err };
+              controller.error(err);
+              return;
+            }
+            if (next.done) controller.close();
+            else controller.enqueue(next.value);
+          },
+          cancel: (reason) => reader.cancel(reason),
+        });
         return {
           ...result,
-          stream: result.stream.pipeThrough(new TransformStream(transformer)),
+          stream: source.pipeThrough(new TransformStream(transformer)),
         };
       }
     },

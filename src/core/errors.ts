@@ -2,11 +2,22 @@ import { state } from './state.js';
 import type { ResponseStatus } from './types.js';
 
 /**
- * Marks an error as recorded. When a provider wrapper and a framework callback both see
- * the same failed call, the first records it and the second skips it.
+ * Marks an error as recorded, with the `error_type` of its failed call. When a provider wrapper
+ * and a framework callback both see the same failed call, the first records it and the second
+ * skips it; an answer this error ends keeps that call's `error_type`.
  */
-export function markRecorded(err: unknown): void {
-  if (err && typeof err === 'object') state.recordedErrors.add(err);
+export function markRecorded(err: unknown, errorType?: string): void {
+  if (!err || typeof err !== 'object') return;
+  state.recordedErrors.add(err);
+  noteCallErrorType(err, errorType);
+}
+
+/**
+ * The `error_type` of the failed call `err` is, for an answer it ends, before the call itself is
+ * recorded (a failed attempt the Vercel AI SDK middleware holds until it knows it was not retried).
+ */
+export function noteCallErrorType(err: unknown, errorType: string | undefined): void {
+  if (err && typeof err === 'object' && errorType) state.recordedErrorTypes.set(err, errorType);
 }
 
 /** Whether another adapter already recorded this error as a failed call. */
@@ -25,6 +36,8 @@ interface ErrorLike {
   body?: { error?: { code?: unknown } | null } | null;
   constructor?: { name?: unknown };
   $metadata?: { httpStatusCode?: unknown } | null;
+  /** An HTTP client's response (axios, got): its status. */
+  response?: { status?: unknown; statusCode?: unknown } | null;
 }
 
 // Provider error codes of quota and rate limits, for errors without an HTTP status (stream events).
@@ -104,6 +117,89 @@ function errorType(err: unknown, depth: number): string {
   if (depth < 5 && e.lastError && e.lastError !== err) return errorType(e.lastError, depth + 1);
   if (depth < 5 && e.cause && e.cause !== err) return errorType(e.cause, depth + 1);
   return 'api_error';
+}
+
+// Provider SDK error base classes (by class or error name): openai and @anthropic-ai/sdk
+// APIError, @google/genai ApiError, the AWS SDK's ServiceException, the AI SDK's APICallError.
+const PROVIDER_ERRORS: ReadonlySet<string> = new Set([
+  'APIError',
+  'ApiError',
+  'ServiceException',
+  'APICallError',
+  'AI_APICallError',
+]);
+
+// Members of an error group visited per level: enough for parallel steps, bounded for huge groups.
+const MAX_GROUP_MEMBERS = 20;
+
+/**
+ * The errors behind `err`, other than itself: a retry wrapper's `lastError`, its `cause`, an
+ * `AggregateError`'s members, and a `SuppressedError`'s `error` and `suppressed`.
+ */
+function linked(err: object): unknown[] {
+  const e = err as ErrorLike & { errors?: unknown; error?: unknown; suppressed?: unknown };
+  const out: unknown[] = [e.lastError, e.cause];
+  if (err instanceof AggregateError && Array.isArray(e.errors))
+    out.push(...(e.errors as unknown[]).slice(0, MAX_GROUP_MEMBERS));
+  if (typeof SuppressedError === 'function' && err instanceof SuppressedError)
+    out.push(e.error, e.suppressed);
+  return out.filter((next) => next && next !== err);
+}
+
+/** A provider signal: an integer HTTP status, a provider error code, or a provider SDK error class. */
+function providerSignal(err: unknown, depth: number): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as ErrorLike;
+  const status = [
+    e.status,
+    e.statusCode,
+    e.$metadata?.httpStatusCode,
+    e.response?.status,
+    e.response?.statusCode,
+  ];
+  if (status.some((s) => Number.isInteger(s))) return true;
+  const codes = [e.error?.code, e.error?.error?.code, e.body?.error?.code];
+  if (codes.some((c) => (typeof c === 'string' && c !== '') || Number.isInteger(c))) return true;
+  if (typeof e.name === 'string' && PROVIDER_ERRORS.has(e.name)) return true;
+  for (let p: unknown = Object.getPrototypeOf(err), i = 0; p && i < 10; i++) {
+    const name = (p as { constructor?: { name?: unknown } }).constructor?.name;
+    if (typeof name === 'string' && PROVIDER_ERRORS.has(name)) return true;
+    p = Object.getPrototypeOf(p);
+  }
+  if (depth >= 5) return false;
+  return linked(err).some((next) => providerSignal(next, depth + 1));
+}
+
+/** The `error_type` of a recorded failed call anywhere in the error's `lastError` / `cause` chain. */
+function recordedType(err: unknown, depth: number): string | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  const known = state.recordedErrorTypes.get(err);
+  if (known) return known;
+  if (state.recordedErrors.has(err)) return errorTypeForError(err);
+  if (depth >= 5) return undefined;
+  for (const next of linked(err)) {
+    const type = recordedType(next, depth + 1);
+    if (type) return type;
+  }
+  return undefined;
+}
+
+/**
+ * The answer's `error_type` for an exception that ended it: the failed call's own `error_type`
+ * when a wrapper recorded this error or one in its chain, else {@link errorTypeForError}, except that an `api_error`
+ * with no provider signal anywhere in its chain is `app_error` (the app's own code failed).
+ */
+export function answerErrorType(err: unknown): string {
+  const recorded = recordedType(err, 0);
+  if (recorded) return recorded;
+  const type = errorTypeForError(err);
+  return type === 'api_error' && !providerSignal(err, 0) ? 'app_error' : type;
+}
+
+/** How an exception that ended an answer ends it: status and {@link answerErrorType}. */
+export function answerEnd(err: unknown): { status: ResponseStatus; errorType: string } {
+  const errorType = answerErrorType(err);
+  return { status: statusForErrorType(errorType), errorType };
 }
 
 /** The `response_status` an error ends an answer with. */

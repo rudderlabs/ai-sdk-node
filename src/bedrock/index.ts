@@ -214,7 +214,7 @@ export function wrapBedrock<T extends Sender>(
             errorType,
             startedAt,
           });
-          markRecorded(error);
+          markRecorded(error, errorType);
           if (ephemeral) interaction.end({ status: statusForErrorType(errorType), errorType });
         }, 'bedrock');
       throw error;

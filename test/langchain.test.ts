@@ -336,6 +336,31 @@ describe('RudderStackCallbackHandler', () => {
     });
   });
 
+  it('reports a chain that fails in app code as app_error; its tool failure keeps api_error', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const handler = new RudderStackCallbackHandler();
+    const chain = RunnableLambda.from(async () => {
+      throw new Error('bad state');
+    });
+    await expect(chain.invoke('x', { callbacks: [handler] })).rejects.toThrow('bad state');
+    const failing = tool(
+      () => {
+        throw new Error('backend down');
+      },
+      { name: 'lookup', schema: z.object({}) },
+    );
+    await expect(failing.invoke({}, { callbacks: [handler] })).rejects.toThrow('backend down');
+    const [chainAnswer, toolAnswer] = analytics
+      .named('ai_response_received')
+      .map((e) => e.properties);
+    expect(chainAnswer).toMatchObject({ response_status: 'error', error_type: 'app_error' });
+    expect(toolAnswer).toMatchObject({
+      response_status: 'error',
+      error_type: 'app_error',
+      tool_breakdown: [expect.objectContaining({ error_types: { api_error: 1 } })],
+    });
+  });
+
   it('opens a user-triggered interaction from run metadata outside aiInteraction', async () => {
     const analytics = setup();
     const handler = new RudderStackCallbackHandler();
@@ -636,6 +661,40 @@ describe('RudderStackCallbackHandler', () => {
     });
     expect(analytics.response()).toMatchObject({
       response_status: 'cancelled',
+      total_input_tokens: 25,
+      total_output_tokens: 12,
+    });
+  });
+
+  it('keeps the usage a stream reported before it failed, on the call and the answer', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const handler = new RudderStackCallbackHandler();
+    const chunk = (input: number, output: number) => ({
+      chunk: {
+        message: {
+          usage_metadata: {
+            input_tokens: input,
+            output_tokens: output,
+            total_tokens: input + output,
+          },
+        },
+      },
+    });
+    await aiInteraction({ userId: 'u' }, async () => {
+      handler.handleChatModelStart({ lc: 1, type: 'not_implemented', id: [] }, [[]], 'run-f');
+      handler.handleLLMNewToken('', undefined, 'run-f', undefined, undefined, chunk(25, 0));
+      handler.handleLLMNewToken('', undefined, 'run-f', undefined, undefined, chunk(0, 12));
+      handler.handleLLMError(Object.assign(new Error('rate limited'), { status: 429 }), 'run-f');
+    });
+    expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+      error_type: 'rate_limit',
+      input_tokens: 25,
+      output_tokens: 12,
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'rate_limit',
+      llm_call_count: 1,
       total_input_tokens: 25,
       total_output_tokens: 12,
     });

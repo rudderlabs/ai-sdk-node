@@ -2,6 +2,7 @@ import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
 import OpenAI from 'openai';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { aiInteraction, errorTypeForError, startInteraction } from '../src/index.ts';
+import { markRecorded } from '../src/core/errors.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
 import { checkedClient, setup } from './helpers.ts';
 
@@ -1337,6 +1338,109 @@ describe('setup', () => {
     expect(analytics.response().llm_call_count).toBe(1);
   });
 
+  it('keeps the usage a chat stream reported before it failed, on the call and the answer', async () => {
+    const analytics = setup({ prices: PRICES, emitLlmCalls: true });
+    const base = {
+      id: 'chatcmpl-u',
+      object: 'chat.completion.chunk',
+      created: 1,
+      model: 'gpt-4o-mini',
+    };
+    llm.script('openai.chat', {
+      sse: [
+        {
+          data: {
+            ...base,
+            choices: [{ index: 0, delta: { content: 'hi' }, finish_reason: 'stop' }],
+          },
+        },
+        {
+          data: {
+            ...base,
+            choices: [],
+            usage: {
+              prompt_tokens: 40,
+              completion_tokens: 9,
+              total_tokens: 49,
+              prompt_tokens_details: { cached_tokens: 8 },
+              completion_tokens_details: { reasoning_tokens: 3 },
+            },
+          },
+        },
+        {
+          data: {
+            error: { message: 'Rate limit', type: 'rate_limit_error', code: 'rate_limit_exceeded' },
+          },
+        },
+      ],
+    });
+    await aiInteraction({ userId: 'u' }, async () => {
+      await expect(async () => {
+        for await (const _ of await client().chat.completions.create({
+          model: 'gpt-4o-mini',
+          messages: ask('hi'),
+          stream: true,
+        }));
+      }).rejects.toThrow();
+    });
+    expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+      error_type: 'rate_limit',
+      input_tokens: 40,
+      output_tokens: 9,
+      reasoning_tokens: 3,
+      cached_input_tokens: 8,
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'rate_limit',
+      llm_call_count: 1,
+      total_input_tokens: 40,
+      total_output_tokens: 9,
+      total_cached_input_tokens: 8,
+    });
+  });
+
+  it('counts a Responses stream that fails before reporting usage, with no tokens', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    llm.script('openai.responses', {
+      sse: [
+        {
+          event: 'response.created',
+          data: {
+            type: 'response.created',
+            response: { id: 'resp_e', status: 'in_progress', model: 'gpt-4.1-mini' },
+          },
+        },
+        { event: 'error', data: { type: 'error', code: 'server_error', message: 'boom' } },
+      ],
+    });
+    await aiInteraction({ userId: 'u' }, async () => {
+      const stream = await client().responses.create({
+        model: 'gpt-4.1-mini',
+        input: 'hi',
+        stream: true,
+      });
+      // Newer openai versions throw on the error event; 7.0.0 yields it and the stream ends without a
+      // terminal event. Either way the call is a failed one.
+      try {
+        for await (const _ of stream);
+      } catch {
+        // the app handles it
+      }
+    });
+    expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+      error_type: 'api_error',
+      input_tokens: 0,
+      output_tokens: 0,
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'api_error',
+      llm_call_count: 1,
+      total_input_tokens: 0,
+    });
+  });
+
   it('tracks beta.responses.create', async () => {
     const analytics = setup();
     await aiInteraction({ userId: 'u' }, () =>
@@ -1426,6 +1530,141 @@ describe('setup', () => {
       const n = Number(a.userId!.slice(1));
       expect(a.properties).toMatchObject({ conversation_id: `c${n}`, llm_call_count: n });
     }
+  });
+});
+
+describe('the answer error_type of an exception that ends an interaction', () => {
+  const ended = async (fail: () => unknown) => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, async () => {
+      await client().chat.completions.create({ model: 'gpt-4o-mini', messages: ask('hi') });
+      await fail();
+    }).catch(() => {});
+    return analytics.response();
+  };
+
+  it('reports an error from app code after a successful call as app_error', async () => {
+    expect(
+      await ended(() => {
+        throw new Error('context review failed');
+      }),
+    ).toMatchObject({ response_status: 'error', error_type: 'app_error', llm_call_count: 1 });
+    expect(
+      await ended(() => {
+        throw new TypeError('x is undefined', { cause: new Error('deeper') });
+      }),
+    ).toMatchObject({ error_type: 'app_error' });
+  });
+
+  it('keeps timeout and cancelled', async () => {
+    const timeout = Object.assign(new Error('took too long'), { name: 'TimeoutError' });
+    expect(
+      await ended(() => {
+        throw timeout;
+      }),
+    ).toMatchObject({ response_status: 'timeout', error_type: 'timeout' });
+    expect(
+      await ended(() => {
+        throw new DOMException('aborted', 'AbortError');
+      }),
+    ).toMatchObject({ response_status: 'cancelled', error_type: 'cancelled' });
+  });
+
+  it('keeps api_error for an unwrapped provider error or one in the cause chain', async () => {
+    const provider = OpenAI.APIError.generate(500, { message: 'boom' }, 'boom', new Headers());
+    expect(
+      await ended(() => {
+        throw provider;
+      }),
+    ).toMatchObject({ error_type: 'api_error' });
+    // a provider error class without a status, and a status on a wrapped cause
+    expect(
+      await ended(() => {
+        throw new OpenAI.APIError(undefined, undefined, 'stream broke', undefined);
+      }),
+    ).toMatchObject({ error_type: 'api_error' });
+    expect(
+      await ended(() => {
+        throw new Error('wrapped', {
+          cause: Object.assign(new Error('upstream'), { status: 502 }),
+        });
+      }),
+    ).toMatchObject({ error_type: 'api_error' });
+    expect(
+      await ended(() => {
+        throw Object.assign(new Error('gateway'), { body: { error: { code: 'server_error' } } });
+      }),
+    ).toMatchObject({ error_type: 'api_error' });
+    for (const response of [{ status: 503 }, { statusCode: 502 }])
+      expect(
+        await ended(() => {
+          throw Object.assign(new Error('upstream'), { response });
+        }),
+      ).toMatchObject({ error_type: 'api_error' });
+  });
+
+  it("keeps a wrapped call's recorded error_type when its error propagates", async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, () =>
+      client().chat.completions.create({ model: 'gpt-rate-limit', messages: ask('hi') }),
+    ).catch(() => {});
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'rate_limit',
+      llm_call_count: 1,
+    });
+  });
+
+  it('walks the cause chain for a recorded call error', async () => {
+    const recorded = new Error('call failed');
+    markRecorded(recorded, 'api_error');
+    expect(
+      await ended(() => {
+        throw new Error('context review failed', { cause: recorded });
+      }),
+    ).toMatchObject({ error_type: 'api_error' });
+    const timedOut = new Error('call timed out');
+    markRecorded(timedOut, 'timeout');
+    expect(
+      await ended(() => {
+        throw new Error('retry gave up', { cause: new Error('wrapper', { cause: timedOut }) });
+      }),
+    ).toMatchObject({ error_type: 'timeout' });
+  });
+
+  it('walks AggregateError and SuppressedError members for a recorded call or a provider signal', async () => {
+    const recorded = new Error('call failed');
+    markRecorded(recorded, 'rate_limit');
+    expect(
+      await ended(() => {
+        throw new AggregateError([new Error('other branch'), recorded], 'parallel steps failed');
+      }),
+    ).toMatchObject({ error_type: 'rate_limit' });
+    expect(
+      await ended(() => {
+        throw new AggregateError(
+          [Object.assign(new Error('upstream'), { status: 502 })],
+          'all failed',
+        );
+      }),
+    ).toMatchObject({ error_type: 'api_error' });
+    expect(
+      await ended(() => {
+        throw new SuppressedError(new Error('dispose failed'), recorded, 'cleanup');
+      }),
+    ).toMatchObject({ error_type: 'rate_limit' });
+    expect(
+      await ended(() => {
+        throw new AggregateError([new Error('a'), new Error('b')], 'app steps failed');
+      }),
+    ).toMatchObject({ error_type: 'app_error' });
+  });
+
+  it('uses an explicit error_type as given', async () => {
+    const analytics = setup();
+    const interaction = startInteraction({ userId: 'u' });
+    interaction.end({ status: 'error', errorType: 'my_failure' });
+    expect(analytics.response()).toMatchObject({ error_type: 'my_failure' });
   });
 });
 

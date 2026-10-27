@@ -224,6 +224,20 @@ function applyPartialArg(args: Record<string, unknown>, partial: PartialArg): vo
 }
 
 /**
+ * Whether `err` came from a request, not from the SDK's own work between requests (a tool): the
+ * SDK's ApiError, an HTTP status, or a failed fetch.
+ */
+function fromRequest(err: unknown): boolean {
+  if (!err || typeof err !== 'object') return false;
+  const e = err as { name?: unknown; message?: unknown; status?: unknown };
+  if (Number.isInteger(e.status)) return true;
+  if (e instanceof TypeError && e.message === 'fetch failed') return true;
+  for (let p: unknown = err; p; p = Object.getPrototypeOf(p))
+    if ((p as { constructor?: { name?: unknown } }).constructor?.name === 'ApiError') return true;
+  return false;
+}
+
+/**
  * Gemini stream usage is a running total for the request: the last value wins, never a sum.
  * Automatic function calling streams several requests in a row; a chunk with content after one
  * that carried a finish reason starts the next request, whose usage is added to the earlier ones.
@@ -295,6 +309,9 @@ class GoogleStreamObserver extends BaseStreamObserver {
       this.callCount += unseen;
       this.usageComplete = false;
     }
+    // Automatic function calling's next request is the one that failed (a tool's error is not).
+    if (end === 'error' && this.#requestFinished && this.#requestCalledTool && fromRequest(err))
+      this.callCount += 1;
     super.finish(end, err);
   }
 
@@ -379,7 +396,7 @@ export function wrapGoogleGenAI<T extends object>(
             errorType,
             startedAt,
           });
-          markRecorded(error);
+          markRecorded(error, errorType);
           if (ephemeral) interaction.end({ status: statusForErrorType(errorType), errorType });
         }, 'google-genai');
         throw error;

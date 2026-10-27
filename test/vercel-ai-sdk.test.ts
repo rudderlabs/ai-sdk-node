@@ -412,6 +412,60 @@ describe('with mock language models', () => {
     });
   });
 
+  it("gives the answer the failed call's error_type when doGenerate throws inside aiInteraction", async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const mock = new MockLanguageModelV4({
+      doGenerate: async () => {
+        throw new Error('provider went away');
+      },
+    });
+    await aiInteraction({ userId: 'u' }, () =>
+      generateText({ model: tracked(mock), prompt: 'x', maxRetries: 0 }),
+    ).catch(() => {});
+    expect(analytics.one('ai_llm_response_received').properties.error_type).toBe('api_error');
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'api_error',
+    });
+  });
+
+  it('records a provider stream that throws mid-answer as the failed call, not a cancelled one', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const error = new APICallError({
+      message: 'slow down',
+      url: 'x',
+      requestBodyValues: {},
+      statusCode: 429,
+    });
+    const mock = new MockLanguageModelV4({
+      doStream: async () => ({
+        stream: new ReadableStream({
+          start(controller) {
+            controller.enqueue({ type: 'stream-start', warnings: [] });
+            controller.enqueue({ type: 'text-start', id: 't' });
+            controller.enqueue({ type: 'text-delta', id: 't', delta: 'Hel' });
+            controller.error(error);
+          },
+        }),
+      }),
+    });
+    const result = streamText({
+      model: tracked(mock),
+      prompt: 'x',
+      maxRetries: 0,
+      onError: () => {},
+    });
+    await result.consumeStream();
+    expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+      error_type: 'rate_limit',
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'rate_limit',
+      llm_call_count: 1,
+    });
+  });
+
   it('counts execution-denied tool results as denied failures', async () => {
     const analytics = setup({ toolBreakdown: true });
     const mock = new MockLanguageModelV4({

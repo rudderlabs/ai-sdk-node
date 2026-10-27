@@ -5,12 +5,7 @@ import { aiContext } from './context.js';
 import { resolveIdentity, withSessionId, type CookieInput, type RequestLike } from './cookies.js';
 import { debug, reportError, RudderStackAiError, safe, warnOnce } from './debug.js';
 import { emit, fitToolEventProperties } from './emit.js';
-import {
-  errorTypeForError,
-  normalizeToolErrorType,
-  statusForError,
-  statusForErrorType,
-} from './errors.js';
+import { answerEnd, normalizeToolErrorType, statusForErrorType } from './errors.js';
 import { priceCall, round8 } from './pricing.js';
 import { normalizeServiceTier, routedModel, routedProvider } from './provider-normalization.js';
 import { redactText } from './redact.js';
@@ -630,6 +625,11 @@ export class Interaction {
   /** @internal When it started (epoch ms). */
   get startedAt(): number {
     return this.#startedAt;
+  }
+
+  /** @internal Model calls recorded so far, folded ones included. */
+  get callCount(): number {
+    return this.#callCount;
   }
 
   /** @internal Model calls stored with their details (at most `maxCallsPerInteraction`). */
@@ -1569,10 +1569,7 @@ export class Interaction {
         completed = true;
       } catch (err) {
         // The source's error is rethrown as is, whatever ending the interaction does.
-        safe(
-          () => self.end({ status: statusForError(err), errorType: errorTypeForError(err) }),
-          'bind',
-        );
+        safe(() => self.end(answerEnd(err)), 'bind');
         throw err;
       } finally {
         if (completed) safe(() => self.end(), 'bind');
@@ -1598,10 +1595,7 @@ export class Interaction {
         try {
           result = await state.interactionStore.run(this, () => reader.read());
         } catch (err) {
-          safe(
-            () => this.end({ status: statusForError(err), errorType: errorTypeForError(err) }),
-            'bind',
-          );
+          safe(() => this.end(answerEnd(err)), 'bind');
           controller.error(err);
           return;
         }
@@ -1928,10 +1922,7 @@ export async function aiInteraction<T>(
         result = await interaction.run(() => fn(interaction));
       } catch (err) {
         // The caller's error is rethrown as is, whatever ending the interaction does.
-        safe(
-          () => interaction.end({ status: statusForError(err), errorType: errorTypeForError(err) }),
-          'aiInteraction',
-        );
+        safe(() => interaction.end(answerEnd(err)), 'aiInteraction');
         throw err;
       }
       return (

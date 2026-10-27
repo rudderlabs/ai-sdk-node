@@ -570,6 +570,67 @@ describe('parity rules', () => {
     expect(response).not.toHaveProperty('total_cost_usd');
   });
 
+  it('keeps message_start and message_delta usage when the stream then fails', async () => {
+    const analytics = setup({ prices: { 'claude-haiku-4-5': SONNET }, emitLlmCalls: true });
+    llm.script('anthropic.messages', {
+      sse: [
+        {
+          event: 'message_start',
+          data: {
+            type: 'message_start',
+            message: {
+              ...message,
+              content: [],
+              stop_reason: null,
+              usage: {
+                input_tokens: 20,
+                output_tokens: 1,
+                cache_read_input_tokens: 5,
+                cache_creation_input_tokens: 3,
+              },
+            },
+          },
+        },
+        {
+          event: 'message_delta',
+          data: {
+            type: 'message_delta',
+            delta: { stop_reason: null, stop_sequence: null },
+            usage: { output_tokens: 12 },
+          },
+        },
+        {
+          event: 'error',
+          data: { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded' } },
+        },
+      ],
+    });
+    await aiInteraction({ userId: 'u' }, async () => {
+      const stream = await client().messages.create({
+        model: 'claude-haiku-4-5',
+        max_tokens: 10,
+        messages: ask('hi'),
+        stream: true,
+      });
+      await expect(async () => {
+        for await (const _ of stream);
+      }).rejects.toThrow();
+    });
+    expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+      error_type: 'api_error',
+      input_tokens: 28,
+      output_tokens: 12,
+      cached_input_tokens: 5,
+      cache_write_tokens: 3,
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      llm_call_count: 1,
+      total_input_tokens: 28,
+      total_output_tokens: 12,
+    });
+  });
+
   it('counts a messages.stream() the app breaks out of as a cancelled call', async () => {
     const analytics = setup();
     await aiInteraction({ userId: 'u' }, async () => {

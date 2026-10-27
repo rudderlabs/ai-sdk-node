@@ -20,7 +20,13 @@ import type {
 import { BoundedMap, BoundedSet } from '../core/bounded.js';
 import { currentContext, currentInteraction } from '../core/context.js';
 import { reportError, RudderStackAiError, safe } from '../core/debug.js';
-import { errorTypeForError, statusForError, statusForErrorType } from '../core/errors.js';
+import {
+  errorTypeForError,
+  markRecorded,
+  statusForError,
+  statusForErrorType,
+  wasRecorded,
+} from '../core/errors.js';
 import {
   nonEmpty,
   startInteraction,
@@ -199,8 +205,16 @@ function statusOf(result: SDKResultMessage): {
 // session's next result (resumed, continued or a later turn) counts its own turn only.
 const MAX_SESSIONS = 1000;
 const sessions = new Map<string, ClaudeUsageBaseline>();
-// The conversation each session's turns were reported under, so resuming it keeps that conversation.
+// The conversation each session's turns were reported under, so resuming it keeps that conversation
+// (least recently used first).
 const conversations = new Map<string, string>();
+
+/** @internal The session caches, for tests: their limit, sizes and a session's conversation. */
+export const sessionCache = {
+  limit: MAX_SESSIONS,
+  sizes: () => ({ sessions: sessions.size, conversations: conversations.size }),
+  conversation: (sessionId: string) => conversations.get(sessionId),
+};
 
 function remember(result: SDKResultMessage, conversationId: string): void {
   const id = result.session_id;
@@ -209,11 +223,13 @@ function remember(result: SDKResultMessage, conversationId: string): void {
   sessions.set(id, usageSnapshot(result));
   conversations.delete(id);
   conversations.set(id, conversationId);
-  while (sessions.size > MAX_SESSIONS) {
-    const oldest = sessions.keys().next().value;
+  // Every remembered session has a conversation, so bounding them (oldest first) bounds both:
+  // a session whose baseline was dropped still holds its conversation.
+  while (conversations.size > sessionCache.limit) {
+    const oldest = conversations.keys().next().value;
     if (oldest === undefined) break;
-    sessions.delete(oldest);
     conversations.delete(oldest);
+    sessions.delete(oldest);
   }
 }
 
@@ -243,6 +259,8 @@ export class ResultRecorder {
   #toolNamesById = new BoundedMap<string, string>('claude-agent-sdk.toolNamesById');
   #taskAgents = new BoundedMap<string, string>('claude-agent-sdk.taskAgents');
   #mainModel: string | undefined;
+  /** The session the observed messages belong to. */
+  #sessionId: string | undefined;
   /** Exact model IDs seen in assistant messages (the API's dated IDs). */
   #apiModels = new BoundedSet<string>('claude-agent-sdk.apiModels');
   /** Resumed without a baseline: the next result's cumulative figures include restored turns. */
@@ -334,9 +352,12 @@ export class ResultRecorder {
 
   /** Observes a streamed message; returns true for a result message. */
   observe(interaction: Interaction, message: SDKMessage): boolean {
+    if (typeof message.session_id === 'string' && message.session_id)
+      this.#sessionId = message.session_id;
     if (message.type === 'assistant') {
       const m = message.message;
       const u = (m.usage ?? {}) as unknown as Record<string, unknown>;
+      const hasUsage = typeof m.usage === 'object' && m.usage !== null;
       const parentId = message.parent_tool_use_id ?? undefined;
       // The launching call's subagent_type (as the Python SDK sees it), else the message's own.
       const agentName = parentId
@@ -355,11 +376,20 @@ export class ResultRecorder {
           output: num(u.output_tokens),
           cacheRead: num(u.cache_read_input_tokens),
           cacheWrite: num(u.cache_creation_input_tokens),
+          usageKnown: hasUsage,
         });
       } else if (m.id) {
         // streamed messages carry the message_start usage: keep the highest output count seen
         const seen = this.#turnMessages.get(m.id);
         if (seen && num(u.output_tokens) > seen.output) seen.output = num(u.output_tokens);
+        if (seen && hasUsage && seen.usageKnown === false) {
+          Object.assign(seen, {
+            input: num(u.input_tokens),
+            cacheRead: num(u.cache_read_input_tokens),
+            cacheWrite: num(u.cache_creation_input_tokens),
+            usageKnown: true,
+          });
+        }
       }
       if (message.parent_tool_use_id) {
         this.#subagentsResolved.add(message.parent_tool_use_id);
@@ -730,7 +760,38 @@ export class ResultRecorder {
     if (this.#mainModel) interaction.primaryModel(this.#mainModel, providerOf(undefined));
   }
 
-  #messageGroups(result: SDKResultMessage): {
+  /**
+   * A run that ends without a result (it failed, was cancelled or the CLI exited): the calls of
+   * the assistant messages seen this turn, one per message ID with the usage it carried. They
+   * finished, so they count as successful calls; only the answer carries the run's error.
+   */
+  recordUnfinished(interaction: Interaction): void {
+    if (this.#turnMessages.size) {
+      // The session's next result is cumulative and includes these calls: subtracting the last
+      // result's snapshot would count them again, so that result is read from its own messages.
+      this.#unknownBaseline = true;
+      if (this.#sessionId) sessions.delete(this.#sessionId);
+    }
+    // One call per message: each is priced against its own input (long-context thresholds).
+    for (const c of this.#turnMessages.values())
+      interaction.recordCall({
+        integration: INTEGRATION,
+        provider: providerOf(undefined),
+        model: c.model,
+        inputTokens: c.input + c.cacheRead + c.cacheWrite,
+        outputTokens: c.output,
+        cachedInputTokens: c.cacheRead,
+        cacheWriteTokens: c.cacheWrite,
+        agentName: c.agentName,
+        // a message without usage: tokens unknown, so the call stays unpriced
+        usageKnown: c.usageKnown !== false,
+      });
+    if (this.#mainModel) interaction.primaryModel(this.#mainModel, providerOf(undefined));
+    this.#turnMessages.clear();
+    this.#callsByModel.clear();
+  }
+
+  #messageGroups(result?: SDKResultMessage): {
     groups: Map<string, ObservedGroup>;
     byModel: Map<string, ObservedGroup[]>;
     main: ObservedGroup | undefined;
@@ -753,7 +814,7 @@ export class ResultRecorder {
       g.calls += 1;
       groups.set(key, g);
     }
-    const u = (result.usage ?? {}) as unknown as Record<string, unknown>;
+    const u = (result?.usage ?? {}) as unknown as Record<string, unknown>;
     const main = [...groups.values()].find((g) => g.main && g.model === this.#mainModel);
     if (main && Object.keys(u).length) {
       // result.usage covers every main-loop call of the turn with final output counts
@@ -782,6 +843,8 @@ interface ObservedCall {
   output: number;
   cacheRead: number;
   cacheWrite: number;
+  /** `false` when the message reported no usage. */
+  usageKnown?: boolean;
 }
 
 interface ObservedGroup extends ObservedCall {
@@ -1220,6 +1283,14 @@ async function* track(
   }, 'claude-agent-sdk');
   let completed = false;
   let sawResult = false;
+  // Output after the enclosing interaction's last result: a turn that has not finished.
+  let turnOpen = false;
+  // A turn that ends without a result keeps the calls its assistant messages showed.
+  const unfinished = (): void => {
+    // A completed result already cleared its turn's messages: what is left is this turn's.
+    const turn = owned ? turns[0] : outer;
+    if (turn) safe(() => recorder.recordUnfinished(turn), 'claude-agent-sdk');
+  };
   try {
     for await (const message of messages) {
       safe(() => {
@@ -1230,9 +1301,13 @@ async function* track(
         if (owned && !interaction && replying)
           interaction = start(undefined, prompt === undefined ? 'user' : 'system');
         if (!interaction) return;
-        if (replying) interaction.callStarted(INTEGRATION);
+        if (replying) {
+          interaction.callStarted(INTEGRATION);
+          turnOpen = true;
+        }
         if (recorder.observe(interaction, message)) {
           sawResult = true;
+          turnOpen = false;
           const result = message as SDKResultMessage;
           interaction.keepAnswer((result as { result?: unknown }).result);
           recorder.record(interaction, result);
@@ -1248,21 +1323,27 @@ async function* track(
   } catch (err) {
     // The stream's error is rethrown as is, whatever recording it does.
     safe(() => {
+      // The SDK's own stream failed (the CLI process, the API): the classifier, not the app_error rule.
       const [status, errorType]: [ResponseStatus, string] = aborted()
         ? ['cancelled', 'cancelled']
         : [statusForError(err), errorTypeForError(err)];
+      // The integration's own failure: an enclosing interaction keeps this error_type.
+      if (!wasRecorded(err)) markRecorded(err, errorType);
+      unfinished();
       if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
-      else if (!sawResult) finish(outer, false, status, errorType);
+      else if (!sawResult || turnOpen) finish(outer, false, status, errorType);
     }, 'claude-agent-sdk');
     sawResult = true;
+    turnOpen = false;
     throw err;
   } finally {
     // Stopped early (cancelled), or the CLI exited without a result for a turn.
     safe(() => {
       const [status, errorType]: [ResponseStatus, string] =
         completed && !aborted() ? ['error', 'no_result'] : ['cancelled', 'cancelled'];
+      unfinished();
       if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
-      else if (!sawResult) finish(outer, false, status, errorType);
+      else if (!sawResult || turnOpen) finish(outer, false, status, errorType);
     }, 'claude-agent-sdk');
   }
 }

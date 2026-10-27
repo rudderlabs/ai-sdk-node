@@ -89,6 +89,8 @@ interface State {
   prices: Map<string, Price>;
   /** Errors already recorded as a failed call, so a second observer of the same call skips them. */
   recordedErrors: WeakSet<object>;
+  /** The error_type of the failed call each error is (a separate map: older copies share the set). */
+  recordedErrorTypes: WeakMap<object, string>;
   /** Interactions not yet ended, by id, so finished spans can report into them. */
   openInteractions: Map<string, WeakRef<Interaction>>;
   /** Set while the SDK makes its own model calls (the classifier): nothing inside is tracked. */
@@ -155,6 +157,7 @@ const fresh = (): State => ({
   interactionStore: new AsyncLocalStorage<Interaction>(),
   prices: new Map<string, Price>(),
   recordedErrors: new WeakSet<object>(),
+  recordedErrorTypes: new WeakMap<object, string>(),
   openInteractions: new Map<string, WeakRef<Interaction>>(),
   untracked: new AsyncLocalStorage<boolean>(),
   clients: new Set<WeakRef<object>>(),
