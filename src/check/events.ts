@@ -231,8 +231,8 @@ export function check(
     // customer name was sent by an AI SDK as a declared tool event
     const isSpan = name === 'ai_otel_span' || (isTracing && !KNOWN_EVENTS.has(name));
     const isDeclared = !isAiName(name) && !isSpan;
-    if (!truthy(user) && !truthy(anon) && !isClient)
-      problems.push(`${where}: no userId or anonymousId`);
+    // the browser SDK sends anonymousId on every event
+    if (!truthy(user) && !truthy(anon)) problems.push(`${where}: no userId or anonymousId`);
     if (!isDeclared && !isSpan && !isClient && !KNOWN_EVENTS.has(name)) {
       problems.push(`${where}: not an AI events spec name (misspelled?)`);
     }
