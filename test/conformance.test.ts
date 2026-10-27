@@ -271,8 +271,10 @@ async function openaiAgentsRun(step: Json): Promise<void> {
         name,
         description: 'Conformance fixture tool',
         parameters: z.object({}),
+        // raise_: the error leaves the run instead of going back to the model.
+        ...(name.startsWith('raise_') ? { errorFunction: null } : {}),
         execute: () => {
-          if (name.startsWith('fail_')) throw new Error('tool failed');
+          if (name.startsWith('fail_') || name.startsWith('raise_')) throw new Error('tool failed');
           return JSON.stringify({ tool: name, ok: true });
         },
       }),

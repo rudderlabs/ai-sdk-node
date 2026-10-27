@@ -103,6 +103,11 @@ interface RunTracking {
   spanCalls?: number;
   /** Usage a streamed model call reported so far (raw provider shape), until it finishes. */
   streamUsage?: Record<string, unknown> | undefined;
+  /** Set once the trace processor saw a top-level model call of this run start. */
+  modelSpans?: boolean;
+  /** The last top-level model call, when it failed: the run's error is that call's failure. */
+  failedCall?:
+    { usage: Record<string, unknown> | undefined; responseId: string | undefined } | undefined;
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Agent's callback types are invariant.
@@ -280,20 +285,34 @@ function outcome(error: unknown): { status: ResponseStatus; errorType: string } 
 }
 
 /**
- * Records a failed top-level model call for a provider or transport error (anything the Agents SDK
- * did not raise itself), unless a wrapped OpenAI client already recorded that error.
+ * Whether the run raised while a model call was in flight: the trace processor saw its last
+ * top-level model call fail. Without model spans (tracing disabled, a custom model), an error the
+ * Agents SDK did not raise itself, a model timeout, or a response that failed after it started.
+ */
+function inFlight(run: RunTracking, error: unknown): boolean {
+  if (run.modelSpans) return run.failedCall !== undefined;
+  return (
+    !(error instanceof AgentsError) ||
+    error instanceof ModelTimeoutError ||
+    object(error)?.responseStarted === true
+  );
+}
+
+/**
+ * Records the model call a run failed in flight, unless a wrapped OpenAI client already recorded
+ * that error, and marks the error so the answer keeps the call's error_type.
  */
 function recordFailedCall(interaction: Interaction, run: RunTracking, error: unknown): void {
-  if ((error instanceof AgentsError && !(error instanceof ModelTimeoutError)) || wasRecorded(error))
-    return;
+  if (wasRecorded(error) || !inFlight(run, error)) return;
   const errorType = errorTypeForError(error);
   markRecorded(error, errorType);
   interaction.recordCall({
     integration: INTEGRATION,
     provider: run.provider,
     model: configuredModel(run.currentAgent, run.runner),
-    // usage a streamed call reported before it failed, kept unpriced
-    ...usageFields(run.streamUsage),
+    // usage the call reported before it failed, kept unpriced
+    ...usageFields(run.failedCall?.usage ?? run.streamUsage),
+    responseId: run.failedCall?.responseId,
     errorType,
     usageKnown: false,
     agentName: run.currentAgent.name,
@@ -437,6 +456,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
         agentName: span.spanData.type === 'agent' ? span.spanData.name : undefined,
         interaction: interaction && runs.has(interaction) ? interaction : undefined,
       });
+      this.#modelCallStarted(span);
       const ids =
         this.#traces.get(span.traceId) ?? new BoundedSet<string>('openai-agents.traceSpans');
       ids.add(span.spanId);
@@ -455,6 +475,24 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
   }
   forceFlush(): Promise<void> {
     return Promise.resolve();
+  }
+
+  /** A function span among the ancestors: a nested run's call (an agent used as a tool). */
+  #nested(parentId: string | null): boolean {
+    for (let id = parentId; id; id = this.#spans.get(id)?.parentId ?? null)
+      if (this.#spans.get(id)?.type === 'function') return true;
+    return false;
+  }
+
+  /** A top-level model call starts: the run's earlier failed call, if any, was not its last. */
+  #modelCallStarted(span: Span<SpanData>): void {
+    const type = span.spanData.type;
+    const interaction = this.#spans.get(span.spanId)?.interaction;
+    const run = interaction ? runs.get(interaction) : undefined;
+    if ((type !== 'generation' && type !== 'response') || !run || this.#nested(span.parentId))
+      return;
+    run.modelSpans = true;
+    run.failedCall = undefined;
   }
 
   #record(span: Span<SpanData>): void {
@@ -476,10 +514,17 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     // The Agents SDK raises on a response cut off at the token limit: still a billed call.
     const truncated = Boolean(span.error) && raw !== undefined && finishReason(raw) === 'length';
     const failed = Boolean(span.error) && !truncated;
-    if (failed && !nested) return;
     if (truncated && !nested) run.truncated = true;
     const usage =
       object(raw?.usage) ?? (data.type === 'generation' ? object(data.usage) : undefined);
+    if (failed && !nested) {
+      // Recorded with the run's error, which this failure raises.
+      run.failedCall = {
+        usage,
+        responseId: data.type === 'response' ? (data.response_id ?? text(raw?.id)) : text(raw?.id),
+      };
+      return;
+    }
     if (!failed && !usage) return;
     const spanModel = data.type === 'generation' ? text(data.model) : text(raw?.model);
     interaction.recordCall({

@@ -2,6 +2,7 @@ import {
   Agent,
   InputGuardrailTripwireTriggered,
   MaxTurnsExceededError,
+  ModelBehaviorError,
   OpenAIProvider,
   RunContext,
   Runner,
@@ -618,6 +619,66 @@ describe('OpenAI Agents SDK', () => {
         llm_call_count: 2,
         total_input_tokens: 10,
         total_output_tokens: 4,
+      });
+    },
+  );
+
+  it('reports a model call that failed in flight as the call failure: a failed response stays api_error', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const agent = new Agent({ name: 'triage', instructions: 'Help' });
+    // As the OpenAI Responses model raises for a failed or incomplete terminal response.
+    const failed = new ModelBehaviorError(
+      'ended with unsuccessful terminal state "response.failed"',
+    );
+    Object.defineProperty(failed, 'responseStarted', { value: true });
+    await expect(
+      trackedRun(runner(new ScriptedModel([modelError(failed)])), agent, 'hello', {}, tracking),
+    ).rejects.toBe(failed);
+    expect(analytics.one('ai_llm_response_received').properties.error_type).toBe('api_error');
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'api_error',
+      llm_call_count: 1,
+    });
+  });
+
+  it.each([false, true])(
+    'reports an error raised with no model call in flight as app_error (streamed: %s)',
+    async (streamed) => {
+      const analytics = setup({ emitLlmCalls: true });
+      const lookup = tool({
+        name: 'lookup_order',
+        description: 'Look up an order',
+        parameters: { type: 'object', properties: {}, additionalProperties: false, required: [] },
+        errorFunction: null,
+        execute: () => {
+          throw new Error('backend down');
+        },
+      });
+      const agent = new Agent({ name: 'triage', instructions: 'Help', tools: [lookup] });
+      const model = new ScriptedModel([
+        response('resp-t1', [functionCall('lookup_order', '{}', { callId: 'call-t1' })]),
+      ]);
+      if (streamed) {
+        const stream = await trackedRunStreamed(runner(model), agent, 'hello', {}, tracking);
+        await expect(
+          (async () => {
+            for await (const _event of stream);
+            await stream.completed;
+          })(),
+        ).rejects.toThrow();
+        await new Promise((resolve) => setImmediate(resolve));
+      } else {
+        await expect(trackedRun(runner(model), agent, 'hello', {}, tracking)).rejects.toThrow();
+      }
+      expect(
+        analytics.named('ai_llm_response_received').map((e) => e.properties.error_type),
+      ).toEqual([undefined]);
+      expect(analytics.response()).toMatchObject({
+        response_status: 'error',
+        error_type: 'app_error',
+        llm_call_count: 1,
+        total_input_tokens: 10,
       });
     },
   );
