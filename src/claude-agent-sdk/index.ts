@@ -249,6 +249,8 @@ export class ResultRecorder {
   #toolNamesById = new BoundedMap<string, string>('claude-agent-sdk.toolNamesById');
   #taskAgents = new BoundedMap<string, string>('claude-agent-sdk.taskAgents');
   #mainModel: string | undefined;
+  /** The session the observed messages belong to. */
+  #sessionId: string | undefined;
   /** Exact model IDs seen in assistant messages (the API's dated IDs). */
   #apiModels = new BoundedSet<string>('claude-agent-sdk.apiModels');
   /** Resumed without a baseline: the next result's cumulative figures include restored turns. */
@@ -340,6 +342,8 @@ export class ResultRecorder {
 
   /** Observes a streamed message; returns true for a result message. */
   observe(interaction: Interaction, message: SDKMessage): boolean {
+    if (typeof message.session_id === 'string' && message.session_id)
+      this.#sessionId = message.session_id;
     if (message.type === 'assistant') {
       const m = message.message;
       const u = (m.usage ?? {}) as unknown as Record<string, unknown>;
@@ -752,6 +756,12 @@ export class ResultRecorder {
    * finished, so they count as successful calls; only the answer carries the run's error.
    */
   recordUnfinished(interaction: Interaction): void {
+    if (this.#turnMessages.size) {
+      // The session's next result is cumulative and includes these calls: subtracting the last
+      // result's snapshot would count them again, so that result is read from its own messages.
+      this.#unknownBaseline = true;
+      if (this.#sessionId) sessions.delete(this.#sessionId);
+    }
     // One call per message: each is priced against its own input (long-context thresholds).
     for (const c of this.#turnMessages.values())
       interaction.recordCall({

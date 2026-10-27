@@ -1481,6 +1481,63 @@ describe('a run that ends without a result', () => {
     expect(answers.at(-1)).toMatchObject({ response_status: 'error', error_type: 'no_result' });
   });
 
+  it('does not count an unfinished turn again in the next result of its session', async () => {
+    const analytics = setup();
+    const session = randomUUID();
+    const sonnet = (input: number, output: number, cost: number) => ({
+      'claude-sonnet-4-5': {
+        inputTokens: input,
+        outputTokens: output,
+        cacheReadInputTokens: 0,
+        cacheCreationInputTokens: 0,
+        costUSD: cost,
+        webSearchRequests: 0,
+        contextWindow: 200000,
+        maxOutputTokens: 32000,
+      },
+    });
+    const turnResult = (input: number, output: number, cumulative: [number, number, number]) =>
+      result({
+        session_id: session,
+        num_turns: 1,
+        total_cost_usd: cumulative[2],
+        usage: {
+          input_tokens: input,
+          output_tokens: output,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 0,
+        },
+        modelUsage: sonnet(...cumulative),
+      } as unknown as Partial<SDKResultMessage>);
+    // Turn A completes, turn B fails without a result, turn C resumes the session.
+    await expect(async () => {
+      for await (const _ of trackMessages(
+        stream(
+          [
+            assistantMessage({ id: 'mA', input: 100, output: 10, sessionId: session }),
+            turnResult(100, 10, [100, 10, 0.01]),
+            assistantMessage({ id: 'mB', input: 50, output: 5, sessionId: session }),
+          ],
+          Object.assign(new Error('overloaded'), { status: 529 }),
+        ),
+        { userId: 'u', conversationId: 'c' },
+      ));
+    }).rejects.toThrow('overloaded');
+    for await (const _ of trackMessages(
+      stream([
+        assistantMessage({ id: 'mC', input: 30, output: 3, sessionId: session }),
+        turnResult(30, 3, [180, 18, 0.025]),
+      ]),
+      { userId: 'u', conversationId: 'c', resumed: true },
+    ));
+    const answers = analytics.named('ai_response_received').map((e) => e.properties);
+    expect(answers.map((a) => [a.total_input_tokens, a.total_output_tokens])).toEqual([
+      [100, 10],
+      [50, 5],
+      [30, 3],
+    ]);
+  });
+
   it('keeps the classifier for its own stream failure: a process error without a status is api_error', async () => {
     const analytics = setup();
     await expect(async () => {
