@@ -3,8 +3,9 @@
  *
  * before: AI events switched off (the app as it was); after: AI events on. Prints the event table
  * (counts per capture) and, per changed event, a redacted before/after JSON pair with the differing
- * fields and values. Every occurrence is compared in capture order, an unmatched one with the other
- * capture's first; the pair shown is the first that differs. Fields that differ on every run (IDs, timestamps, durations) count by presence and type only,
+ * fields and values. Equal occurrences pair first, whatever their order; the rest pair in capture
+ * order, an unmatched one with the other capture's first; the pair shown is the first that differs.
+ * Fields that differ on every run (IDs, timestamps, durations) count by presence and type only,
  * inside lists too. IDs, user and account IDs, on_behalf_of, emails, traits and timestamps are redacted;
  * check the rest before sharing.
  */
@@ -45,11 +46,12 @@ function rowKey(m: JsonObject): string {
   return name + (!isSdk && reserved ? ' (legacy)' : '');
 }
 
+/** VARY's timestamp part: masked in the printed examples, as IDs are. */
+const TIME_KEY = /At$|_at$|[Tt]imestamp|(^|_)time$|Time(UnixNano)?$/;
+
 function redact(value: Json, key = ''): Json {
-  if (
-    PERSONAL.has(key) ||
-    (value !== null && !isObject(value) && !Array.isArray(value) && ID_KEY.test(key))
-  ) {
+  const scalar = value !== null && !isObject(value) && !Array.isArray(value);
+  if (PERSONAL.has(key) || (scalar && (ID_KEY.test(key) || TIME_KEY.test(key)))) {
     return `<${key}>`;
   }
   if (isObject(value)) return new Map([...value].map(([k, v]) => [k, redact(v, k)]));
@@ -84,6 +86,11 @@ function fields(
     else out.set(path, dumps(norm(v, k)));
   }
   return out;
+}
+
+/** Python's `dict ==` of two field maps: same keys, equal values, any order. */
+function sameFields(x: Map<string, string>, y: Map<string, string>): boolean {
+  return x.size === y.size && [...x].every(([k, v]) => y.get(k) === v);
 }
 
 function diff(fb: Map<string, string>, fa: Map<string, string>): string[] {
@@ -136,26 +143,35 @@ export function whatChanges(
       // Compare every occurrence in capture order; a change in a later turn counts too.
       const lines: string[] = [];
       const [firstB, firstA] = [b[0], a[0]];
-      // unmatched occurrences (added or removed turns) are compared with the other side's first one
+      // equal occurrences pair first, whatever their order (concurrent jobs finish in any order);
+      // the rest pair in capture order, and unmatched ones with the other side's first occurrence
+      const restB = [...b];
+      const restA: JsonObject[] = [];
+      for (const m of a) {
+        const twin = restB.findIndex((o) => sameFields(fields(o), fields(m)));
+        if (twin < 0) restA.push(m);
+        else restB.splice(twin, 1);
+      }
       const pairs: [JsonObject, JsonObject][] =
         firstB && firstA
           ? [
-              ...b.flatMap((mb, i): [JsonObject, JsonObject][] => {
-                const ma = a[i];
+              ...restB.flatMap((mb, i): [JsonObject, JsonObject][] => {
+                const ma = restA[i];
                 return ma ? [[mb, ma]] : [];
               }),
-              ...a.slice(b.length).map((ma): [JsonObject, JsonObject] => [firstB, ma]),
-              ...b.slice(a.length).map((mb): [JsonObject, JsonObject] => [mb, firstA]),
+              ...restA.slice(restB.length).map((ma): [JsonObject, JsonObject] => [firstB, ma]),
+              ...restB.slice(restA.length).map((mb): [JsonObject, JsonObject] => [mb, firstA]),
             ]
           : [];
-      let shown = pairs[0];
+      let example: [JsonObject, JsonObject] | undefined =
+        firstB && firstA ? [firstB, firstA] : undefined;
       for (const pair of pairs) {
         const d = diff(fields(pair[0]), fields(pair[1]));
-        if (d.length && !lines.length) shown = pair; // show the first pair that actually differs
+        if (d.length && !lines.length) example = pair; // show the first pair that actually differs
         lines.push(...d.filter((line) => !lines.includes(line)));
       }
       status = lines.length || b.length !== a.length ? 'changed' : 'unchanged';
-      if (status === 'changed' && shown) changed.push([name, lines, ...shown]);
+      if (status === 'changed' && example) changed.push([name, lines, ...example]);
     }
     print(`| \`${name}\` | ${status} | ${b.length} | ${a.length} |`);
   }
