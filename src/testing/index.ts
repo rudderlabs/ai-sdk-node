@@ -25,8 +25,10 @@ import type { AnalyticsClient } from '../core/types.js';
  * Stands in for a `@rudderstack/rudder-sdk-node` `Analytics` client: appends each call as one
  * `{"type": "<method>", ...message}` line, written as the call arrives (synchronously), so a crash or
  * `process.exit` still leaves a capture. Fields set to `null` or `undefined` are left out, and the
- * method always names the `type`. Messages are any object (`{ userId, event, ... }`), interface types
- * included. Per-call callbacks run once the line is written.
+ * method always names the `type`. A set `userId` or `anonymousId` that is not a string is turned
+ * into one with `JSON.stringify`, as rudder-sdk-node does before sending. Messages are any object
+ * (`{ userId, event, ... }`), interface types included. Per-call callbacks run once the line is
+ * written.
  */
 export class Recorder implements AnalyticsClient {
   /**
@@ -49,9 +51,14 @@ export class Recorder implements AnalyticsClient {
 
   #record(type: string, message: object, callback?: () => void): this {
     // only the fields that are set, as rudder-sdk-python records them; the method names the type
-    const fields = Object.entries(message).filter(
-      ([k, v]) => v !== undefined && v !== null && k !== 'type',
-    );
+    const fields = Object.entries(message)
+      .filter(([k, v]) => v !== undefined && v !== null && k !== 'type')
+      .map(([k, v]): [string, unknown] =>
+        // rudder-sdk-node coerces a set, non-string userId or anonymousId with JSON.stringify
+        (k === 'userId' || k === 'anonymousId') && v && typeof v !== 'string'
+          ? [k, JSON.stringify(v)]
+          : [k, v],
+      );
     appendFileSync(this.path, JSON.stringify({ type, ...Object.fromEntries(fields) }) + '\n');
     callback?.();
     return this;

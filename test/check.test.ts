@@ -564,6 +564,31 @@ describe('Recorder', () => {
     },
   );
 
+  it('turns a set, non-string userId or anonymousId into a string, as rudder-sdk-node does', () => {
+    const path = tmp();
+    const recorder = new Recorder(path);
+    recorder.track({ event: 'a', userId: 42, anonymousId: { id: 1 } });
+    recorder.track({ event: 'b', userId: 0, anonymousId: 'x' });
+    expect(readFileSync(path, 'utf8')).toBe(
+      '{"type":"track","event":"a","userId":"42","anonymousId":"{\\"id\\":1}"}\n' +
+        '{"type":"track","event":"b","userId":0,"anonymousId":"x"}\n',
+    );
+    // a numeric userId recorded through the recorder passes `check --user-id 42`
+    const sdk = { wrapperLibrary: { name: '@rudderstack/ai', specVersion: '0.3.0' } };
+    const ids = { interaction_id: 'i1', conversation_id: 'c1' };
+    const capture = tmp();
+    new Recorder(capture)
+      .track({ event: 'ai_user_prompt_created', userId: 42, properties: ids, context: sdk })
+      .track({
+        event: 'ai_response_received',
+        userId: 42,
+        properties: { ...ids, response_status: 'success' },
+        context: sdk,
+      });
+    const { code, out } = cli('check', capture, '--user-id', '42');
+    expect([code, out.endsWith('RESULT: PASS\n')], out).toEqual([0, true]);
+  });
+
   it('defaults to events.jsonl', () => {
     const cwd = process.cwd();
     process.chdir(dirname(tmp()));
