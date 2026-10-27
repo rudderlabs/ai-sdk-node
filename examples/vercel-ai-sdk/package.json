@@ -11,11 +11,11 @@
     "node": ">=24"
   },
   "dependencies": {
-    "@ai-sdk/anthropic": "4.0.81",
-    "@ai-sdk/openai": "4.0.95",
+    "@ai-sdk/anthropic": "4.0.82",
+    "@ai-sdk/openai": "4.0.96",
     "@rudderstack/ai": "file:../..",
     "@rudderstack/rudder-sdk-node": "3.0.16",
-    "ai": "7.0.142",
+    "ai": "7.0.143",
     "zod": "4.6.7"
   },
   "devDependencies": {

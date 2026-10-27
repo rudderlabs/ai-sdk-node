@@ -11,8 +11,8 @@
     "node": ">=24"
   },
   "dependencies": {
-    "@ai-sdk/anthropic": "4.0.81",
-    "@ai-sdk/otel": "1.0.142",
+    "@ai-sdk/anthropic": "4.0.82",
+    "@ai-sdk/otel": "1.0.143",
     "@anthropic-ai/sdk": "0.135.0",
     "@hono/node-server": "2.1.5",
     "@opentelemetry/api": "1.9.1",
@@ -20,7 +20,7 @@
     "@opentelemetry/sdk-trace-node": "2.12.0",
     "@rudderstack/ai": "file:../..",
     "@rudderstack/rudder-sdk-node": "3.0.16",
-    "ai": "7.0.142",
+    "ai": "7.0.143",
     "hono": "4.13.13",
     "zod": "4.6.7"
   },
