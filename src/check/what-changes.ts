@@ -66,12 +66,13 @@ function shown(message: JsonObject): Json {
 }
 
 /** Comparable form: run-varying and redacted fields keep only their type, at any depth (lists included). */
-function norm(value: Json, key = ''): Json {
+function norm(value: Json, key = '', field = true): Json {
   if (VARY.test(key) || ID_KEY.test(key) || PERSONAL.has(key)) return typeName(value);
   if (isObject(value)) return new Map([...value].map(([k, v]) => [k, norm(v, k)]));
   if (Array.isArray(value)) {
-    const items = value.map((v) => norm(v, key));
-    if (key !== 'argument_keys') return items;
+    const items = value.map((v) => norm(v, key, false));
+    // Only the argument_keys field's own list: lists nested in it keep their order.
+    if (key !== 'argument_keys' || !field) return items;
     // argument_keys is unordered (known limit argument_keys_unordered): compare it as a set
     return items
       .map((item) => [dumps(item), item] as const)
