@@ -9,9 +9,9 @@ import type { LLMResult } from '@langchain/core/outputs';
 import { BoundedMap } from '../core/bounded.js';
 import { safe, warnOnce } from '../core/debug.js';
 import {
+  answerEnd,
   errorTypeForError,
   markRecorded,
-  statusForError,
   statusForErrorType,
   wasRecorded,
 } from '../core/errors.js';
@@ -461,7 +461,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
         this.#finish(runId, { status: 'paused', pauseReason: 'human_input' });
         return;
       }
-      this.#finish(runId, { status: statusForError(err), errorType: errorTypeForError(err) });
+      this.#finish(runId, answerEnd(err));
     });
   }
 
@@ -576,7 +576,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       // can rethrow it wrapped (ContextOverflowError keeps it as `cause`).
       const sources = [err, (err as { cause?: unknown }).cause, (err as { error?: unknown }).error];
       if (!sources.some((e) => wasRecorded(e))) {
-        markRecorded(err);
+        markRecorded(err, errorType);
         entry.interaction.recordCall({
           integration: INTEGRATION,
           provider: entry.provider,
@@ -610,9 +610,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
   }
 
   override handleRetrieverError(err: Error, runId: string): void {
-    safe(() =>
-      this.#finish(runId, { status: statusForError(err), errorType: errorTypeForError(err) }),
-    );
+    safe(() => this.#finish(runId, answerEnd(err)));
   }
 
   override handleToolStart(
@@ -677,9 +675,8 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
 
   override handleToolError(err: Error, runId: string): void {
     safe(() => {
-      const errorType = errorTypeForError(err);
-      this.#toolResult(runId, true, undefined, errorType);
-      this.#finish(runId, { status: statusForError(err), errorType });
+      this.#toolResult(runId, true, undefined, errorTypeForError(err));
+      this.#finish(runId, answerEnd(err));
     });
   }
 }

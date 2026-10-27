@@ -371,7 +371,7 @@ export function rudderstackMiddleware(
       const errorType = errorTypeForError(err);
       // skipped when a provider wrapper underneath already recorded this failed call
       if (!wasRecorded(err)) {
-        markRecorded(err);
+        markRecorded(err, errorType);
         const requested = typeof model.modelId === 'string' ? model.modelId : undefined;
         interaction.recordCall({
           integration: INTEGRATION,

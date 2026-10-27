@@ -324,7 +324,7 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
           failed = true;
           const errorType = errorTypeForError(err);
           interaction.recordCall({ provider, model, errorType, integration, startedAt });
-          markRecorded(err);
+          markRecorded(err, errorType);
           if (ephemeral)
             interaction.end({
               status: statusForErrorType(errorType),
@@ -581,7 +581,7 @@ export class BaseStreamObserver implements StreamObserver {
             cacheWrite1hTokens: this.cacheWrite1hTokens,
             usageKnown: false,
           });
-          markRecorded(err);
+          markRecorded(err, errorType);
         }
         // tools the model already invoked still count
         this.#recordTools();

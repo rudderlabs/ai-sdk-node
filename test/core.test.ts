@@ -1835,7 +1835,7 @@ describe('production fixes: core', () => {
       contextStore: (current as { contextStore: unknown }).contextStore,
       interactionStore: (current as { interactionStore: unknown }).interactionStore,
       prices: new Map(),
-      recordedErrors: new WeakSet(),
+      recordedErrors: new WeakMap(),
       openInteractions: new Map(),
     };
     try {

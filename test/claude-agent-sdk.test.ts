@@ -1401,6 +1401,7 @@ describe('a run that ends without a result', () => {
     });
     expect(enclosed).toMatchObject({
       response_status: 'error',
+      error_type: 'app_error',
       llm_call_count: 2,
       total_input_tokens: 17,
       total_output_tokens: 7,

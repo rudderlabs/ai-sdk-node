@@ -20,7 +20,7 @@ import type {
 import { BoundedMap, BoundedSet } from '../core/bounded.js';
 import { currentContext, currentInteraction } from '../core/context.js';
 import { reportError, RudderStackAiError, safe } from '../core/debug.js';
-import { errorTypeForError, statusForError, statusForErrorType } from '../core/errors.js';
+import { answerEnd, statusForErrorType } from '../core/errors.js';
 import {
   nonEmpty,
   startInteraction,
@@ -1278,9 +1278,9 @@ async function* track(
   } catch (err) {
     // The stream's error is rethrown as is, whatever recording it does.
     safe(() => {
-      const [status, errorType]: [ResponseStatus, string] = aborted()
-        ? ['cancelled', 'cancelled']
-        : [statusForError(err), errorTypeForError(err)];
+      const { status, errorType }: { status: ResponseStatus; errorType: string } = aborted()
+        ? { status: 'cancelled', errorType: 'cancelled' }
+        : answerEnd(err);
       unfinished(errorType);
       if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
       else if (!sawResult) finish(outer, false, status, errorType);

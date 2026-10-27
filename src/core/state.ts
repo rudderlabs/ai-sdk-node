@@ -88,7 +88,7 @@ interface State {
   interactionStore: AsyncLocalStorage<Interaction>;
   prices: Map<string, Price>;
   /** Errors already recorded as a failed call, so a second observer of the same call skips them. */
-  recordedErrors: WeakSet<object>;
+  recordedErrors: WeakMap<object, string | undefined>;
   /** Interactions not yet ended, by id, so finished spans can report into them. */
   openInteractions: Map<string, WeakRef<Interaction>>;
   /** Set while the SDK makes its own model calls (the classifier): nothing inside is tracked. */
@@ -154,7 +154,7 @@ const fresh = (): State => ({
   contextStore: new AsyncLocalStorage<AiContextValues>(),
   interactionStore: new AsyncLocalStorage<Interaction>(),
   prices: new Map<string, Price>(),
-  recordedErrors: new WeakSet<object>(),
+  recordedErrors: new WeakMap<object, string | undefined>(),
   openInteractions: new Map<string, WeakRef<Interaction>>(),
   untracked: new AsyncLocalStorage<boolean>(),
   clients: new Set<WeakRef<object>>(),

@@ -1528,6 +1528,90 @@ describe('setup', () => {
   });
 });
 
+describe('the answer error_type of an exception that ends an interaction', () => {
+  const ended = async (fail: () => unknown) => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, async () => {
+      await client().chat.completions.create({ model: 'gpt-4o-mini', messages: ask('hi') });
+      await fail();
+    }).catch(() => {});
+    return analytics.response();
+  };
+
+  it('reports an error from app code after a successful call as app_error', async () => {
+    expect(
+      await ended(() => {
+        throw new Error('context review failed');
+      }),
+    ).toMatchObject({ response_status: 'error', error_type: 'app_error', llm_call_count: 1 });
+    expect(
+      await ended(() => {
+        throw new TypeError('x is undefined', { cause: new Error('deeper') });
+      }),
+    ).toMatchObject({ error_type: 'app_error' });
+  });
+
+  it('keeps timeout and cancelled', async () => {
+    const timeout = Object.assign(new Error('took too long'), { name: 'TimeoutError' });
+    expect(
+      await ended(() => {
+        throw timeout;
+      }),
+    ).toMatchObject({ response_status: 'timeout', error_type: 'timeout' });
+    expect(
+      await ended(() => {
+        throw new DOMException('aborted', 'AbortError');
+      }),
+    ).toMatchObject({ response_status: 'cancelled', error_type: 'cancelled' });
+  });
+
+  it('keeps api_error for an unwrapped provider error or one in the cause chain', async () => {
+    const provider = OpenAI.APIError.generate(500, { message: 'boom' }, 'boom', new Headers());
+    expect(
+      await ended(() => {
+        throw provider;
+      }),
+    ).toMatchObject({ error_type: 'api_error' });
+    // a provider error class without a status, and a status on a wrapped cause
+    expect(
+      await ended(() => {
+        throw new OpenAI.APIError(undefined, undefined, 'stream broke', undefined);
+      }),
+    ).toMatchObject({ error_type: 'api_error' });
+    expect(
+      await ended(() => {
+        throw new Error('wrapped', {
+          cause: Object.assign(new Error('upstream'), { status: 502 }),
+        });
+      }),
+    ).toMatchObject({ error_type: 'api_error' });
+    expect(
+      await ended(() => {
+        throw Object.assign(new Error('gateway'), { body: { error: { code: 'server_error' } } });
+      }),
+    ).toMatchObject({ error_type: 'api_error' });
+  });
+
+  it("keeps a wrapped call's recorded error_type when its error propagates", async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, () =>
+      client().chat.completions.create({ model: 'gpt-rate-limit', messages: ask('hi') }),
+    ).catch(() => {});
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'rate_limit',
+      llm_call_count: 1,
+    });
+  });
+
+  it('uses an explicit error_type as given', async () => {
+    const analytics = setup();
+    const interaction = startInteraction({ userId: 'u' });
+    interaction.end({ status: 'error', errorType: 'my_failure' });
+    expect(analytics.response()).toMatchObject({ error_type: 'my_failure' });
+  });
+});
+
 describe('errorTypeForError', () => {
   it('maps quota codes without a status, and follows a wrapper error to its cause', () => {
     expect(errorTypeForError({ code: 'insufficient_quota' })).toBe('rate_limit');

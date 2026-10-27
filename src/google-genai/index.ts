@@ -379,7 +379,7 @@ export function wrapGoogleGenAI<T extends object>(
             errorType,
             startedAt,
           });
-          markRecorded(error);
+          markRecorded(error, errorType);
           if (ephemeral) interaction.end({ status: statusForErrorType(errorType), errorType });
         }, 'google-genai');
         throw error;

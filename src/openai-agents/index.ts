@@ -34,7 +34,9 @@ import { BoundedMap, BoundedSet } from '../core/bounded.js';
 import { currentInteraction } from '../core/context.js';
 import { debugError, errorKind, safe, warnOnce } from '../core/debug.js';
 import {
+  answerEnd,
   errorTypeForError,
+  markRecorded,
   statusForError,
   statusForErrorType,
   wasRecorded,
@@ -274,7 +276,7 @@ function partialState(
 function outcome(error: unknown): { status: ResponseStatus; errorType: string } {
   if (GUARDRAIL_ERRORS.some((type) => error instanceof type))
     return { status: 'error', errorType: 'guardrail_trip' };
-  return { status: statusForError(error), errorType: errorTypeForError(error) };
+  return answerEnd(error);
 }
 
 /**
@@ -284,13 +286,15 @@ function outcome(error: unknown): { status: ResponseStatus; errorType: string } 
 function recordFailedCall(interaction: Interaction, run: RunTracking, error: unknown): void {
   if ((error instanceof AgentsError && !(error instanceof ModelTimeoutError)) || wasRecorded(error))
     return;
+  const errorType = errorTypeForError(error);
+  markRecorded(error, errorType);
   interaction.recordCall({
     integration: INTEGRATION,
     provider: run.provider,
     model: configuredModel(run.currentAgent, run.runner),
     // usage a streamed call reported before it failed, kept unpriced
     ...usageFields(run.streamUsage),
-    errorType: errorTypeForError(error),
+    errorType,
     usageKnown: false,
     agentName: run.currentAgent.name,
   });

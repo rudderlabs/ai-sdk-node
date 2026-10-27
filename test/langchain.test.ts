@@ -336,6 +336,31 @@ describe('RudderStackCallbackHandler', () => {
     });
   });
 
+  it('reports a chain that fails in app code as app_error; its tool failure keeps api_error', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const handler = new RudderStackCallbackHandler();
+    const chain = RunnableLambda.from(async () => {
+      throw new Error('bad state');
+    });
+    await expect(chain.invoke('x', { callbacks: [handler] })).rejects.toThrow('bad state');
+    const failing = tool(
+      () => {
+        throw new Error('backend down');
+      },
+      { name: 'lookup', schema: z.object({}) },
+    );
+    await expect(failing.invoke({}, { callbacks: [handler] })).rejects.toThrow('backend down');
+    const [chainAnswer, toolAnswer] = analytics
+      .named('ai_response_received')
+      .map((e) => e.properties);
+    expect(chainAnswer).toMatchObject({ response_status: 'error', error_type: 'app_error' });
+    expect(toolAnswer).toMatchObject({
+      response_status: 'error',
+      error_type: 'app_error',
+      tool_breakdown: [expect.objectContaining({ error_types: { api_error: 1 } })],
+    });
+  });
+
   it('opens a user-triggered interaction from run metadata outside aiInteraction', async () => {
     const analytics = setup();
     const handler = new RudderStackCallbackHandler();
