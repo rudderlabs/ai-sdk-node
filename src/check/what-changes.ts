@@ -12,7 +12,7 @@
 import { tracks } from './capture.js';
 import { CLIENT_COPIES, CLIENT_ONLY, SDK_NAMES } from './events.js';
 import { isObject, obj, type Json, type JsonObject } from './json.js';
-import { dumps, sorted, typeName } from './python.js';
+import { byCodePoint, dumps, sorted, typeName } from './python.js';
 
 /** Envelope only. */
 const DROP = new Set([
@@ -69,7 +69,15 @@ function shown(message: JsonObject): Json {
 function norm(value: Json, key = ''): Json {
   if (VARY.test(key) || ID_KEY.test(key) || PERSONAL.has(key)) return typeName(value);
   if (isObject(value)) return new Map([...value].map(([k, v]) => [k, norm(v, k)]));
-  if (Array.isArray(value)) return value.map((v) => norm(v, key));
+  if (Array.isArray(value)) {
+    const items = value.map((v) => norm(v, key));
+    if (key !== 'argument_keys') return items;
+    // argument_keys is unordered (known limit argument_keys_unordered): compare it as a set
+    return items
+      .map((item) => [dumps(item), item] as const)
+      .sort(([a], [b]) => byCodePoint(a, b))
+      .map(([, item]) => item);
+  }
   return redact(value, key);
 }
 
