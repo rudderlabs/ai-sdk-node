@@ -587,6 +587,43 @@ describe('wrapGoogleGenAI', () => {
     });
   });
 
+  it.each([
+    ['a request error', () => new ApiError({ message: 'boom', status: 500 }), 2],
+    ['a network error', () => new TypeError('fetch failed'), 2],
+    ['a tool error', () => new Error('tool failed'), 1],
+  ] as const)(
+    'counts the failed follow-up request of automatic function calling only for %s',
+    async (_name, error, calls) => {
+      const analytics = setup();
+      const first = reply([weather('c1')], { promptTokenCount: 10, candidatesTokenCount: 3 });
+      const failing = {
+        models: {
+          generateContentStream: (_params: unknown) =>
+            Promise.resolve(
+              (async function* () {
+                yield first;
+                throw error();
+              })(),
+            ),
+        },
+      };
+      await aiInteraction({ userId: 'u' }, async () => {
+        const stream = await wrapGoogleGenAI(failing).models.generateContentStream({
+          model: MODEL,
+          contents: 'Hi',
+        });
+        await expect(async () => {
+          for await (const _ of stream);
+        }).rejects.toThrow();
+      });
+      expect(analytics.response()).toMatchObject({
+        response_status: 'error',
+        llm_call_count: calls,
+        usage_breakdown: [expect.objectContaining({ call_count: calls, error_count: 1 })],
+      });
+    },
+  );
+
   it('passes embedContent through untracked', async () => {
     const analytics = setup();
     await wrapGoogleGenAI(client())

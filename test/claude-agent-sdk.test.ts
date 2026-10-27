@@ -1418,6 +1418,32 @@ describe('a run that ends without a result', () => {
     expect(inputs).toEqual(expect.arrayContaining([10, 7]));
   });
 
+  it('records an unfinished message that reported no usage as usage unknown, unpriced', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    registerPriceForTest();
+    const bare = assistantMessage({ id: 'm9' }) as { message: { usage?: unknown } };
+    delete bare.message.usage;
+    for await (const _ of trackMessages(stream([bare as unknown as SDKMessage]), { userId: 'u' }));
+    const call = analytics.one('ai_llm_response_received').properties;
+    expect(call).toMatchObject({ input_tokens: 0, output_tokens: 0 });
+    expect(call).not.toHaveProperty('cost_usd');
+    expect(analytics.response()).toMatchObject({ llm_call_count: 1 });
+    expect(analytics.response()).not.toHaveProperty('total_cost_usd');
+  });
+
+  it("keeps its own stream failure's error_type in an enclosing interaction", async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, async () => {
+      for await (const _ of trackMessages(
+        stream(items(), new Error('process exited with code 1')),
+      ));
+    }).catch(() => {});
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'api_error',
+    });
+  });
+
   it('keeps the classifier for its own stream failure: a process error without a status is api_error', async () => {
     const analytics = setup();
     await expect(async () => {
@@ -1449,10 +1475,10 @@ describe('a run that ends without a result', () => {
       total_output_tokens: 7,
       usage_breakdown: [expect.objectContaining({ error_count: 0 })],
     });
-    // The error escaped the app's own code: the enclosing interaction applies the app_error rule.
+    // The integration's own stream failed: the enclosing interaction keeps its error_type.
     expect(enclosed).toMatchObject({
       response_status: 'error',
-      error_type: 'app_error',
+      error_type: 'api_error',
       llm_call_count: 2,
       total_input_tokens: 17,
       total_output_tokens: 7,

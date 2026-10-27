@@ -20,7 +20,13 @@ import type {
 import { BoundedMap, BoundedSet } from '../core/bounded.js';
 import { currentContext, currentInteraction } from '../core/context.js';
 import { reportError, RudderStackAiError, safe } from '../core/debug.js';
-import { errorTypeForError, statusForError, statusForErrorType } from '../core/errors.js';
+import {
+  errorTypeForError,
+  markRecorded,
+  statusForError,
+  statusForErrorType,
+  wasRecorded,
+} from '../core/errors.js';
 import {
   nonEmpty,
   startInteraction,
@@ -337,6 +343,7 @@ export class ResultRecorder {
     if (message.type === 'assistant') {
       const m = message.message;
       const u = (m.usage ?? {}) as unknown as Record<string, unknown>;
+      const hasUsage = typeof m.usage === 'object' && m.usage !== null;
       const parentId = message.parent_tool_use_id ?? undefined;
       // The launching call's subagent_type (as the Python SDK sees it), else the message's own.
       const agentName = parentId
@@ -355,11 +362,20 @@ export class ResultRecorder {
           output: num(u.output_tokens),
           cacheRead: num(u.cache_read_input_tokens),
           cacheWrite: num(u.cache_creation_input_tokens),
+          usageKnown: hasUsage,
         });
       } else if (m.id) {
         // streamed messages carry the message_start usage: keep the highest output count seen
         const seen = this.#turnMessages.get(m.id);
         if (seen && num(u.output_tokens) > seen.output) seen.output = num(u.output_tokens);
+        if (seen && hasUsage && seen.usageKnown === false) {
+          Object.assign(seen, {
+            input: num(u.input_tokens),
+            cacheRead: num(u.cache_read_input_tokens),
+            cacheWrite: num(u.cache_creation_input_tokens),
+            usageKnown: true,
+          });
+        }
       }
       if (message.parent_tool_use_id) {
         this.#subagentsResolved.add(message.parent_tool_use_id);
@@ -747,6 +763,8 @@ export class ResultRecorder {
         cachedInputTokens: c.cacheRead,
         cacheWriteTokens: c.cacheWrite,
         agentName: c.agentName,
+        // a message without usage: tokens unknown, so the call stays unpriced
+        usageKnown: c.usageKnown !== false,
       });
     if (this.#mainModel) interaction.primaryModel(this.#mainModel, providerOf(undefined));
     this.#turnMessages.clear();
@@ -805,6 +823,8 @@ interface ObservedCall {
   output: number;
   cacheRead: number;
   cacheWrite: number;
+  /** `false` when the message reported no usage. */
+  usageKnown?: boolean;
 }
 
 interface ObservedGroup extends ObservedCall {
@@ -1281,6 +1301,8 @@ async function* track(
       const [status, errorType]: [ResponseStatus, string] = aborted()
         ? ['cancelled', 'cancelled']
         : [statusForError(err), errorTypeForError(err)];
+      // The integration's own failure: an enclosing interaction keeps this error_type.
+      if (!wasRecorded(err)) markRecorded(err, errorType);
       unfinished();
       if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
       else if (!sawResult) finish(outer, false, status, errorType);
