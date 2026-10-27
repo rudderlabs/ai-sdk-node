@@ -98,12 +98,12 @@ export async function aiTask<T>(
         TASK_FLUSH_TIMEOUT_MS,
       );
       const until = deadline(ms);
+      const failures = new Failures('aiTask');
       try {
         // An opted-in classification goes out with the flush.
         await Promise.race([task?.classification(), until.wait]);
-        const failures: unknown[] = [];
         // Resolved at the end, so a client an adapter supplied during the task is flushed too.
-        if (!(await drainClient(task?.analytics, until, collect(failures))))
+        if (!(await drainClient(task?.analytics, until, failures.add)))
           reportError(
             'flush_timeout',
             'aiTask',
@@ -111,11 +111,12 @@ export async function aiTask<T>(
               `aiTask's flush did not finish within ${String(ms)} ms; not waiting`,
             ),
           );
-        noFailure(failures, 'aiTask');
+        noFailure(failures.close(), 'aiTask');
       } catch (err) {
         // Never replaces the task's result or error.
         reportError('internal', 'aiTask', err);
       } finally {
+        failures.close();
         until.clear();
       }
     }
@@ -127,11 +128,28 @@ export type FlushErrorLogger = (error: unknown) => void;
 const logFlushError: FlushErrorLogger = (error) =>
   debugError('analytics flush failed (ignored)', error);
 
-/** A {@link FlushErrorLogger} that keeps each client flush error in `failures`. */
-const collect =
-  (failures: unknown[]): FlushErrorLogger =>
-  (error) =>
-    failures.push(error);
+/**
+ * Errors from clients' flush() while the caller waits. One that arrives after the caller stopped
+ * waiting (a flush that outlived the deadline) is reported as `flush_failed` right away, so it still
+ * reaches `onError`. Each error is reported once.
+ */
+class Failures {
+  readonly #items: unknown[] = [];
+  #closed = false;
+
+  constructor(readonly where: string) {}
+
+  readonly add: FlushErrorLogger = (error) => {
+    if (this.#closed) reportError('flush_failed', this.where, error);
+    else this.#items.push(error);
+  };
+
+  /** Stops collecting; the errors collected so far. */
+  close(): unknown[] {
+    this.#closed = true;
+    return this.#items.splice(0);
+  }
+}
 
 /**
  * Hands the first error a client's flush() failed with to `onError` as `flush_failed`, unchanged;
@@ -256,6 +274,7 @@ export interface FlushOptions {
 export async function flush({ timeoutMs }: FlushOptions = {}): Promise<boolean> {
   const ms = validTimeout(timeoutMs, CLIENT_FLUSH_TIMEOUT_MS);
   const until = deadline(ms);
+  const failures = new Failures('flush');
   try {
     state.unflushed = false;
     const finished = await Promise.race([pendingClassifications(ms), until.wait]);
@@ -266,9 +285,8 @@ export async function flush({ timeoutMs }: FlushOptions = {}): Promise<boolean> 
       if (client) clients.push(client);
       else state.clients.delete(ref);
     }
-    const failures: unknown[] = [];
     const flushed = await Promise.all(
-      clients.map((c) => drainClient(c as Interaction['analytics'], until, collect(failures))),
+      clients.map((c) => drainClient(c as Interaction['analytics'], until, failures.add)),
     );
     const done = finished && flushed.every(Boolean);
     if (!done)
@@ -280,11 +298,12 @@ export async function flush({ timeoutMs }: FlushOptions = {}): Promise<boolean> 
         ),
       );
     // a timeout never hides a client's own flush error: both are reported
-    return noFailure(failures, 'flush') && done;
+    return noFailure(failures.close(), 'flush') && done;
   } catch (err) {
     reportError('internal', 'flush', err);
     return false;
   } finally {
+    failures.close();
     until.clear();
   }
 }

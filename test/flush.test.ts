@@ -6,6 +6,7 @@ import {
   aiTask,
   configure,
   flush,
+  RudderStackAiError,
   shutdown,
   startInteraction,
   type ErrorInfo,
@@ -172,6 +173,38 @@ describe("the client's own flush errors", () => {
       ]);
       expect(seen[1]![0]).toBe(error);
     }
+  });
+
+  it('passes on an error that arrives after the deadline, once', async () => {
+    const error = new Error('late');
+    const late = () =>
+      Object.assign(checkedClient(), {
+        flush: () => new Promise<void>((_resolve, reject) => setTimeout(() => reject(error), 100)),
+      });
+    const { seen, onError } = received();
+    state.clients.clear();
+    setup({ analytics: late(), onError });
+    await expect(flush({ timeoutMs: 20 })).resolves.toBe(false);
+    expect(seen.map(([, info]) => info)).toEqual([{ kind: 'flush_timeout', where: 'flush' }]);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(seen).toEqual([
+      [expect.any(RudderStackAiError), { kind: 'flush_timeout', where: 'flush' }],
+      [error, { kind: 'flush_failed', where: 'flush' }],
+    ]);
+    expect(seen[1]![0]).toBe(error);
+
+    const task = received();
+    setup({ global: false, onError: task.onError });
+    await expect(
+      aiTask('t', { analytics: late(), flush: { timeoutMs: 20 } }, () => 'ok'),
+    ).resolves.toBe('ok');
+    expect(task.seen.map(([, info]) => info)).toEqual([{ kind: 'flush_timeout', where: 'aiTask' }]);
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(task.seen.map(([, info]) => info)).toEqual([
+      { kind: 'flush_timeout', where: 'aiTask' },
+      { kind: 'flush_failed', where: 'aiTask' },
+    ]);
+    expect(task.seen[1]![0]).toBe(error);
   });
 
   it('aiTask passes the error on as flush_failed and still returns its result', async () => {
