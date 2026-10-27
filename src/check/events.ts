@@ -695,6 +695,10 @@ export function check(
       `${browserEvents} browser AI events sent with the AI events switch off (trackAi not gated on it)`,
     );
   }
+  if (opts.expectJoins && !opts.noAiEvents && !answers.size) {
+    // browser events alone hide the server side
+    problems.push('no server ai_response_received captured (--expect-joins needs the server side)');
+  }
   if (!opts.noAiEvents && !sdkEvents && !browserEvents) {
     // a silent recorder must not pass
     problems.push('no AI events captured (recorder not wired, or the AI events switch is off)');
