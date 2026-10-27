@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.7.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.6.0...v0.7.0) (2026-10-27)
+
+
+### Features
+
+* add the migration check command and a recording client ([#60](https://github.com/rudderlabs/ai-sdk-node/issues/60)) ([5e5c969](https://github.com/rudderlabs/ai-sdk-node/commit/5e5c96925f9cc3abdd0a9c932a7405c4b5fb664d))
+
+
+### Bug Fixes
+
+* argument_keys set diff, usage on stream errors, app_error ([#62](https://github.com/rudderlabs/ai-sdk-node/issues/62)) ([6758604](https://github.com/rudderlabs/ai-sdk-node/commit/6758604e11ca65ead3e4157a92b8c8f91dafa9c7))
+* pass the RudderStack client's flush errors to onError ([#61](https://github.com/rudderlabs/ai-sdk-node/issues/61)) ([7098299](https://github.com/rudderlabs/ai-sdk-node/commit/7098299110943be7f80fc2f1fc5b332f19954d66))
+
+
+### Miscellaneous
+
+* **deps:** bump next to 16.4.2 and ip-address to 10.7.4 ([#52](https://github.com/rudderlabs/ai-sdk-node/issues/52)) ([fb5cde9](https://github.com/rudderlabs/ai-sdk-node/commit/fb5cde9baa1ff5db15551c953851dcea99bbb4d6))
+* **deps:** bump openai to 7.34.0 and patch audit advisories ([#56](https://github.com/rudderlabs/ai-sdk-node/issues/56)) ([e143c63](https://github.com/rudderlabs/ai-sdk-node/commit/e143c63ae091701c0395e3588ae78cacf94e7ea4))
+* **deps:** bump step-security/harden-runner from 2.22.1 to 2.22.2 in the github-actions-version group ([#58](https://github.com/rudderlabs/ai-sdk-node/issues/58)) ([59cc8b3](https://github.com/rudderlabs/ai-sdk-node/commit/59cc8b3e484603a4a301bf80bbc04abf08305e8a))
+* **deps:** bump the npm-non-major group across 2 directories with 11 updates ([#59](https://github.com/rudderlabs/ai-sdk-node/issues/59)) ([51cfd2d](https://github.com/rudderlabs/ai-sdk-node/commit/51cfd2d852b158ae5d6e55608f25c87a72388fda))
+* **deps:** bump the npm-non-major group across 6 directories with 25 updates ([#54](https://github.com/rudderlabs/ai-sdk-node/issues/54)) ([56d0c40](https://github.com/rudderlabs/ai-sdk-node/commit/56d0c402ed4a276d7ce00cbc7ca8a28ac21f337f))
+* **deps:** patch dev audit alerts and hold example-breaking majors ([#57](https://github.com/rudderlabs/ai-sdk-node/issues/57)) ([1dfcaa7](https://github.com/rudderlabs/ai-sdk-node/commit/1dfcaa7b7ca167318d5e6155a5959e04a178d049))
+
 ## [0.6.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.5.0...v0.6.0) (2026-10-23)
 
 
