@@ -129,6 +129,23 @@ const PROVIDER_ERRORS: ReadonlySet<string> = new Set([
   'AI_APICallError',
 ]);
 
+// Members of an error group visited per level: enough for parallel steps, bounded for huge groups.
+const MAX_GROUP_MEMBERS = 20;
+
+/**
+ * The errors behind `err`, other than itself: a retry wrapper's `lastError`, its `cause`, an
+ * `AggregateError`'s members, and a `SuppressedError`'s `error` and `suppressed`.
+ */
+function linked(err: object): unknown[] {
+  const e = err as ErrorLike & { errors?: unknown; error?: unknown; suppressed?: unknown };
+  const out: unknown[] = [e.lastError, e.cause];
+  if (err instanceof AggregateError && Array.isArray(e.errors))
+    out.push(...(e.errors as unknown[]).slice(0, MAX_GROUP_MEMBERS));
+  if (typeof SuppressedError === 'function' && err instanceof SuppressedError)
+    out.push(e.error, e.suppressed);
+  return out.filter((next) => next && next !== err);
+}
+
 /** A provider signal: an integer HTTP status, a provider error code, or a provider SDK error class. */
 function providerSignal(err: unknown, depth: number): boolean {
   if (!err || typeof err !== 'object') return false;
@@ -150,8 +167,7 @@ function providerSignal(err: unknown, depth: number): boolean {
     p = Object.getPrototypeOf(p);
   }
   if (depth >= 5) return false;
-  if (e.lastError && e.lastError !== err && providerSignal(e.lastError, depth + 1)) return true;
-  return Boolean(e.cause && e.cause !== err && providerSignal(e.cause, depth + 1));
+  return linked(err).some((next) => providerSignal(next, depth + 1));
 }
 
 /** The `error_type` of a recorded failed call anywhere in the error's `lastError` / `cause` chain. */
@@ -161,11 +177,11 @@ function recordedType(err: unknown, depth: number): string | undefined {
   if (known) return known;
   if (state.recordedErrors.has(err)) return errorTypeForError(err);
   if (depth >= 5) return undefined;
-  const e = err as ErrorLike;
-  return (
-    (e.lastError !== err ? recordedType(e.lastError, depth + 1) : undefined) ??
-    (e.cause !== err ? recordedType(e.cause, depth + 1) : undefined)
-  );
+  for (const next of linked(err)) {
+    const type = recordedType(next, depth + 1);
+    if (type) return type;
+  }
+  return undefined;
 }
 
 /**

@@ -1632,6 +1632,34 @@ describe('the answer error_type of an exception that ends an interaction', () =>
     ).toMatchObject({ error_type: 'timeout' });
   });
 
+  it('walks AggregateError and SuppressedError members for a recorded call or a provider signal', async () => {
+    const recorded = new Error('call failed');
+    markRecorded(recorded, 'rate_limit');
+    expect(
+      await ended(() => {
+        throw new AggregateError([new Error('other branch'), recorded], 'parallel steps failed');
+      }),
+    ).toMatchObject({ error_type: 'rate_limit' });
+    expect(
+      await ended(() => {
+        throw new AggregateError(
+          [Object.assign(new Error('upstream'), { status: 502 })],
+          'all failed',
+        );
+      }),
+    ).toMatchObject({ error_type: 'api_error' });
+    expect(
+      await ended(() => {
+        throw new SuppressedError(new Error('dispose failed'), recorded, 'cleanup');
+      }),
+    ).toMatchObject({ error_type: 'rate_limit' });
+    expect(
+      await ended(() => {
+        throw new AggregateError([new Error('a'), new Error('b')], 'app steps failed');
+      }),
+    ).toMatchObject({ error_type: 'app_error' });
+  });
+
   it('uses an explicit error_type as given', async () => {
     const analytics = setup();
     const interaction = startInteraction({ userId: 'u' });
