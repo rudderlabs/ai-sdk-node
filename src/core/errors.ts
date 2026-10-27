@@ -136,13 +136,25 @@ function providerSignal(err: unknown, depth: number): boolean {
   return Boolean(e.cause && e.cause !== err && providerSignal(e.cause, depth + 1));
 }
 
+/** The `error_type` of a recorded failed call anywhere in the error's `lastError` / `cause` chain. */
+function recordedType(err: unknown, depth: number): string | undefined {
+  if (!err || typeof err !== 'object') return undefined;
+  if (state.recordedErrors.has(err)) return state.recordedErrors.get(err) ?? errorTypeForError(err);
+  if (depth >= 5) return undefined;
+  const e = err as ErrorLike;
+  return (
+    (e.lastError !== err ? recordedType(e.lastError, depth + 1) : undefined) ??
+    (e.cause !== err ? recordedType(e.cause, depth + 1) : undefined)
+  );
+}
+
 /**
  * The answer's `error_type` for an exception that ended it: the failed call's own `error_type`
- * when a wrapper recorded this error, else {@link errorTypeForError}, except that an `api_error`
+ * when a wrapper recorded this error or one in its chain, else {@link errorTypeForError}, except that an `api_error`
  * with no provider signal anywhere in its chain is `app_error` (the app's own code failed).
  */
 export function answerErrorType(err: unknown): string {
-  const recorded = err && typeof err === 'object' ? state.recordedErrors.get(err) : undefined;
+  const recorded = recordedType(err, 0);
   if (recorded) return recorded;
   const type = errorTypeForError(err);
   return type === 'api_error' && !providerSignal(err, 0) ? 'app_error' : type;

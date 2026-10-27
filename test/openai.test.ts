@@ -2,6 +2,7 @@ import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
 import OpenAI from 'openai';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { aiInteraction, errorTypeForError, startInteraction } from '../src/index.ts';
+import { markRecorded } from '../src/core/errors.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
 import { checkedClient, setup } from './helpers.ts';
 
@@ -1602,6 +1603,23 @@ describe('the answer error_type of an exception that ends an interaction', () =>
       error_type: 'rate_limit',
       llm_call_count: 1,
     });
+  });
+
+  it('walks the cause chain for a recorded call error', async () => {
+    const recorded = new Error('call failed');
+    markRecorded(recorded, 'api_error');
+    expect(
+      await ended(() => {
+        throw new Error('context review failed', { cause: recorded });
+      }),
+    ).toMatchObject({ error_type: 'api_error' });
+    const timedOut = new Error('call timed out');
+    markRecorded(timedOut, 'timeout');
+    expect(
+      await ended(() => {
+        throw new Error('retry gave up', { cause: new Error('wrapper', { cause: timedOut }) });
+      }),
+    ).toMatchObject({ error_type: 'timeout' });
   });
 
   it('uses an explicit error_type as given', async () => {
