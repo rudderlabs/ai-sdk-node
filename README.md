@@ -448,10 +448,10 @@ configure({
 The RudderStack client batches in the background. Before a script, queue worker or serverless handler exits:
 
 ```ts
-const done = await flush(); // false if it ran out of time (reported as flush_timeout)
+const done = await flush(); // false if it ran out of time (flush_timeout) or your client's flush failed (flush_failed)
 ```
 
-`flush()` waits for pending classifications and evaluations, then sends everything queued in every RudderStack client the SDK has used (`configure()`'s and those given to interactions, contexts, wrappers, handlers and tracing) until their queues are empty, all within one `flush({ timeoutMs })` (default 10 s). A data plane that never answers cannot hang the handler. It never throws. A top-level `aiTask` flushes for you, waiting at most 2 s (`aiTask(name, { flush: { timeoutMs } }, fn)` changes it, `flush: false` skips it).
+`flush()` waits for pending classifications and evaluations, then sends everything queued in every RudderStack client the SDK has used (`configure()`'s and those given to interactions, contexts, wrappers, handlers and tracing) until their queues are empty, all within one `flush({ timeoutMs })` (default 10 s). A data plane that never answers cannot hang the handler. It never throws. Because it drains your client's queue, your own `client.flush()` afterwards has nothing left to fail on: when your client's flush fails, `flush()` (and `shutdown()`, `aiTask`, tracing `forceFlush()`) resolves `false` and passes your client's error, unchanged, to `onError` as `flush_failed`, so handle flush errors there ([Errors](docs/configuration.md#errors)). A top-level `aiTask` flushes for you, waiting at most 2 s (`aiTask(name, { flush: { timeoutMs } }, fn)` changes it, `flush: false` skips it).
 
 ## Production
 

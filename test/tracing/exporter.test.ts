@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
+import { configure, type ErrorInfo } from '../../src/index.ts';
 import { RudderStackSpanExporter } from '../../src/tracing/exporter.ts';
+import { captureWarnings } from '../helpers.ts';
 import { createCapture, fixtureToSpan, setupTracing, type FixtureSpan } from './helpers.ts';
 
 const span = (attributes: NonNullable<FixtureSpan['attributes']>, name = 'op') =>
@@ -158,39 +160,46 @@ describe('RudderStackSpanExporter', () => {
     expect(capture.messages).toHaveLength(0);
   });
 
-  it('settles flush when the client calls back with an error, throws, or only resolves', async () => {
-    const diag = await import('@opentelemetry/api');
-    const diagnostic = vi.spyOn(diag.diag, 'error').mockImplementation(() => undefined);
+  it('settles flush and passes a failing client flush error on as flush_failed', async () => {
     const secret = 'WRITE_KEY_SENTINEL';
-    const errorClient = {
-      track: vi.fn(),
-      flush: (cb?: (e?: unknown) => void) => cb?.(new Error(`Basic ${secret}`)),
-    };
-    await expect(
-      new RudderStackSpanExporter({ analytics: errorClient }).forceFlush(),
-    ).resolves.toBeUndefined();
-    const throwing = {
-      track: vi.fn(),
-      flush: () => {
-        throw new Error('y');
+    const error = new Error(`Basic ${secret}`);
+    const failing = [
+      { track: vi.fn(), flush: (cb?: (e?: unknown) => void) => cb?.(error) },
+      {
+        track: vi.fn(),
+        flush: () => {
+          throw error;
+        },
       },
-    };
-    await expect(
-      new RudderStackSpanExporter({ analytics: throwing }).forceFlush(),
-    ).resolves.toBeUndefined();
-    const promiseOnly = { track: vi.fn(), flush: () => Promise.resolve() };
-    await expect(
-      new RudderStackSpanExporter({ analytics: promiseOnly }).forceFlush(),
-    ).resolves.toBeUndefined();
-    const synchronous = { track: vi.fn(), flush: () => undefined };
-    await expect(
-      new RudderStackSpanExporter({ analytics: synchronous }).forceFlush(),
-    ).resolves.toBeUndefined();
-    const output = diagnostic.mock.calls.flat().map(String).join(' ');
-    expect(output).toContain('RudderStack flush failed (Error)');
-    expect(output).not.toContain(secret);
-    expect(output).not.toContain('Basic');
-    diagnostic.mockRestore();
+      { track: vi.fn(), flush: (_cb?: (e?: unknown) => void) => Promise.reject(error) },
+    ];
+    for (const analytics of failing) {
+      const seen: [unknown, ErrorInfo][] = [];
+      configure({ onError: (e, info) => seen.push([e, info]) });
+      await expect(
+        new RudderStackSpanExporter({ analytics }).forceFlush(),
+      ).resolves.toBeUndefined();
+      expect(seen).toEqual([[error, { kind: 'flush_failed', where: 'tracing.flush' }]]);
+      expect(seen[0]![0]).toBe(error);
+    }
+    configure({ onError: null });
+    const warnings = await captureWarnings(() =>
+      new RudderStackSpanExporter({ analytics: failing[0]! }).forceFlush(),
+    );
+    expect(warnings.join(' ')).toContain('tracing.flush failed (Error) [flush_failed]');
+    expect(warnings.join(' ')).not.toContain(secret);
+    const fine = [
+      { track: vi.fn(), flush: () => Promise.resolve() },
+      { track: vi.fn(), flush: () => undefined },
+    ];
+    const seen: unknown[] = [];
+    configure({ onError: (e) => seen.push(e) });
+    for (const analytics of fine)
+      await expect(
+        new RudderStackSpanExporter({ analytics }).forceFlush(),
+      ).resolves.toBeUndefined();
+    expect(seen).toEqual([]);
+    configure({ onError: null });
   });
 
   it('works inside a real tracer provider', () => {

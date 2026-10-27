@@ -13,7 +13,7 @@ import {
 import { rememberClient } from '../src/core/emit.ts';
 import { onBeforeExit } from '../src/core/exit.ts';
 import { state } from '../src/core/state.ts';
-import { checkedClient, setup } from './helpers.ts';
+import { captureWarnings, checkedClient, setup } from './helpers.ts';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -115,6 +115,75 @@ describe('shutdown()', () => {
     setup({ analytics: client });
     await shutdown();
     expect(client.close).not.toHaveBeenCalled();
+  });
+});
+
+/** Clients whose own flush() fails, the three ways a RudderStack client can report it. */
+function failingClients() {
+  const error = new Error('data plane rejected the batch with Basic SECRET_WRITE_KEY');
+  const rejects = Object.assign(checkedClient(), { flush: () => Promise.reject(error) });
+  const callsBack = Object.assign(checkedClient(), {
+    flush: (cb?: (e?: unknown) => void) => cb?.(error),
+  });
+  // A callback-style client that only fails through the promise it returns.
+  const promiseOnly = Object.assign(checkedClient(), {
+    flush: (_cb?: (e?: unknown) => void) => Promise.reject(error),
+  });
+  return { error, clients: { rejects, callsBack, promiseOnly } };
+}
+
+describe("the client's own flush errors", () => {
+  const received = () => {
+    const seen: [unknown, ErrorInfo][] = [];
+    return { seen, onError: (e: unknown, info: ErrorInfo) => seen.push([e, info]) };
+  };
+
+  for (const call of ['flush', 'shutdown'] as const) {
+    it(`${call}() passes the error, unchanged, to onError as flush_failed and resolves false`, async () => {
+      const { error, clients } = failingClients();
+      for (const client of Object.values(clients)) {
+        state.clients.clear();
+        state.shuttingDown = false;
+        const { seen, onError } = received();
+        setup({ analytics: client, onError });
+        await expect((call === 'flush' ? flush : shutdown)({ timeoutMs: 1000 })).resolves.toBe(
+          false,
+        );
+        expect(seen).toEqual([[error, { kind: 'flush_failed', where: 'flush' }]]);
+        expect(seen[0]![0]).toBe(error);
+      }
+    });
+  }
+
+  it('aiTask passes the error on as flush_failed and still returns its result', async () => {
+    const { error, clients } = failingClients();
+    for (const client of Object.values(clients)) {
+      const { seen, onError } = received();
+      setup({ global: false, onError });
+      await expect(aiTask('t', { analytics: client }, () => 'ok')).resolves.toBe('ok');
+      expect(seen).toEqual([[error, { kind: 'flush_failed', where: 'aiTask' }]]);
+      expect(seen[0]![0]).toBe(error);
+    }
+  });
+
+  it('warns once without onError, naming the error type, never its message', async () => {
+    const { clients } = failingClients();
+    setup({ analytics: clients.rejects, onError: null });
+    let result: boolean | undefined;
+    const warnings = await captureWarnings(async () => {
+      result = await flush({ timeoutMs: 1000 });
+    });
+    expect(result).toBe(false);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain('flush failed (Error) [flush_failed]');
+    expect(warnings[0]).not.toContain('SECRET_WRITE_KEY');
+  });
+
+  it('a flush that succeeds reports nothing and resolves true', async () => {
+    const { seen, onError } = received();
+    setup({ analytics: oldClient(1).client, onError });
+    await expect(flush()).resolves.toBe(true);
+    expect(seen).toEqual([]);
   });
 });
 
