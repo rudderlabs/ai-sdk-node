@@ -22,6 +22,7 @@ import {
   PromptWatch,
   ResultRecorder,
   recordClaudeResult,
+  sessionCache,
   trackedQuery,
   trackMessages,
   usageSnapshot,
@@ -1536,6 +1537,41 @@ describe('a run that ends without a result', () => {
       [50, 5],
       [30, 3],
     ]);
+  });
+
+  it('bounds the session caches when completed sessions keep ending unfinished', async () => {
+    setup();
+    const limit = sessionCache.limit;
+    sessionCache.limit = 3;
+    const ids = Array.from({ length: 6 }, () => randomUUID());
+    try {
+      for (const [i, session] of ids.entries()) {
+        await expect(async () => {
+          for await (const _ of trackMessages(
+            stream(
+              [
+                assistantMessage({ id: `a${String(i)}`, sessionId: session }),
+                result({ session_id: session }),
+                assistantMessage({ id: `b${String(i)}`, sessionId: session }),
+              ],
+              new Error('process exited'),
+            ),
+            { userId: 'u', conversationId: `c${String(i)}` },
+          ));
+        }).rejects.toThrow('process exited');
+      }
+      expect(sessionCache.sizes()).toEqual({ sessions: 0, conversations: 3 });
+      expect(ids.map((id) => sessionCache.conversation(id))).toEqual([
+        undefined,
+        undefined,
+        undefined,
+        'c3',
+        'c4',
+        'c5',
+      ]);
+    } finally {
+      sessionCache.limit = limit;
+    }
   });
 
   it('keeps the classifier for its own stream failure: a process error without a status is api_error', async () => {

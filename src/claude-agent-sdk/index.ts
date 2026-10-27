@@ -205,8 +205,16 @@ function statusOf(result: SDKResultMessage): {
 // session's next result (resumed, continued or a later turn) counts its own turn only.
 const MAX_SESSIONS = 1000;
 const sessions = new Map<string, ClaudeUsageBaseline>();
-// The conversation each session's turns were reported under, so resuming it keeps that conversation.
+// The conversation each session's turns were reported under, so resuming it keeps that conversation
+// (least recently used first).
 const conversations = new Map<string, string>();
+
+/** @internal The session caches, for tests: their limit, sizes and a session's conversation. */
+export const sessionCache = {
+  limit: MAX_SESSIONS,
+  sizes: () => ({ sessions: sessions.size, conversations: conversations.size }),
+  conversation: (sessionId: string) => conversations.get(sessionId),
+};
 
 function remember(result: SDKResultMessage, conversationId: string): void {
   const id = result.session_id;
@@ -215,11 +223,13 @@ function remember(result: SDKResultMessage, conversationId: string): void {
   sessions.set(id, usageSnapshot(result));
   conversations.delete(id);
   conversations.set(id, conversationId);
-  while (sessions.size > MAX_SESSIONS) {
-    const oldest = sessions.keys().next().value;
+  // Every remembered session has a conversation, so bounding them (oldest first) bounds both:
+  // a session whose baseline was dropped still holds its conversation.
+  while (conversations.size > sessionCache.limit) {
+    const oldest = conversations.keys().next().value;
     if (oldest === undefined) break;
-    sessions.delete(oldest);
     conversations.delete(oldest);
+    sessions.delete(oldest);
   }
 }
 
