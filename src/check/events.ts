@@ -157,6 +157,14 @@ export function check(
   const { spec, client } = schemas;
   const clientDefs = obj(client.get('$defs'));
   const problems: string[] = [];
+  /** --mcp-intent [server:]intent: server (null: every one) -> intents. */
+  const mcpIntents = new Map<string | null, Set<string>>();
+  for (const entry of opts.mcpIntent) {
+    const colon = entry.lastIndexOf(':');
+    const serverName = colon < 0 ? '' : entry.slice(0, colon);
+    const key = serverName === '' ? null : serverName;
+    mcpIntents.set(key, (mcpIntents.get(key) ?? new Set()).add(entry.slice(colon + 1)));
+  }
   const notes: string[] = [];
   const events = tracks(messages);
   const byInteraction = new Map<string, Counter>();
@@ -373,12 +381,17 @@ export function check(
         }
       }
       const intent = get(props, 'intent');
+      const allowed = new Set([
+        ...(mcpIntents.get(null) ?? []),
+        ...(typeof server === 'string' ? (mcpIntents.get(server) ?? []) : []),
+        'other',
+      ]);
       if (
         opts.mcpIntent.length &&
         props.has('intent') &&
-        !(typeof intent === 'string' && [...opts.mcpIntent, 'other'].includes(intent))
+        !(typeof intent === 'string' && allowed.has(intent))
       ) {
-        problems.push(`${where}: intent ${repr(intent)} not in the server's list`);
+        problems.push(`${where}: intent ${repr(intent)} not in ${repr(server)}'s list`);
       }
       if (name === 'mcp_client_seen') {
         clientsSeen.add(
