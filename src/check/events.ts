@@ -205,12 +205,11 @@ export function check(
     // a legacy event may use source too
     const isClient = props.get('source') === 'client' && clientNames.has(name);
     const where = `#${i} ${name}`;
-    // Provenance: only the AI SDKs' wrapperLibrary marks an AI send; another adapter's tag is still
-    // legacy, unless the event uses an AI name (then it falls through and fails the SDK-name check).
+    // Provenance: only an AI SDK's wrapperLibrary marks an AI send; another adapter's tag is legacy,
+    // unless the event uses an AI name not listed in --expect-legacy (then it fails the SDK-name check).
+    const aiName = SPEC_EVENTS.has(name) || MCP_EVENTS.has(name) || CLIENT_ONLY.has(name);
     const foreign =
-      w.size > 0 &&
-      !isSdkName(get(w, 'name')) &&
-      !(SPEC_EVENTS.has(name) || MCP_EVENTS.has(name) || CLIENT_ONLY.has(name));
+      w.size > 0 && !isSdkName(get(w, 'name')) && (!aiName || opts.expectLegacy.includes(name));
     if ((!w.size || foreign) && !isClient) {
       // not sent through the AI SDK: legacy or other analytics
       legacy.add(name);
