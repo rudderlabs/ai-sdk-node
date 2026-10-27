@@ -506,6 +506,40 @@ Per-interaction overrides, client precedence, cost rules, warehouse column types
 
 To send each AI span from your OpenTelemetry instrumentation to RudderStack as well, or to build product events from spans instead of wrapping clients, see [docs/tracing.md](docs/tracing.md). The span events join `ai_response_received` on `interaction_id`; `trace_id` is set from the spans only when you register the processor with `linkTraceId: true` ([the join](docs/tracing.md#the-join)).
 
+## Checking a migration
+
+When you move an app's own AI events to this SDK, record what the app sends and check it. In the harness or test that drives the app, make the recorder the app's own RudderStack client, wherever the app builds it and before `configure()` runs, so legacy calls are recorded too:
+
+```ts
+import { configure } from '@rudderstack/ai';
+import { Recorder } from '@rudderstack/ai/testing';
+
+// instead of new Analytics(writeKey, options): every track, identify, page, screen, group and alias
+// call is appended to the file as one JSON line
+const analytics = new Recorder('events.jsonl');
+configure({ analytics });
+```
+
+Then drive the app and check the capture, or compare a capture with the AI events switched off (`before.jsonl`) with one switched on, for the PR description:
+
+```sh
+npx @rudderstack/ai check events.jsonl --expect-legacy chatTurnCompleted --feature support_bot --expect-joins
+npx @rudderstack/ai what-changes before.jsonl after.jsonl
+```
+
+`check` validates every AI event against the spec schema this package emits and the browser-event schema, and checks legacy events, client and server copies of each turn, identity, content capture and MCP events. Useful flags (`--help` lists them all; repeat list flags once per value):
+
+| Flag                                                                                                                                  | Checks                                                                                                                                     |
+| ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `--expect-legacy <event>` / `--absent <event>`                                                                                        | A legacy event is still sent / is no longer sent (its switch is off)                                                                       |
+| `--no-ai-events`                                                                                                                      | Captured with the AI events switch off: no AI event may appear                                                                             |
+| `--feature <value>`, `--surface <value>`, `--user-id <id>`, `--mcp-user-id <id>` or `--mcp-anonymous`                                 | Allowed `feature` and `surface` values, the `userId` on the user's turns and server feedback, the identity on every MCP event              |
+| `--expect-joins`, `--client-surface <[feature:]surface>`, `--client-opt-out <copy>`, `--feedback-endpoint <[[feature:]surface:]type>` | Every browser copy joins its server event, feedback per action type and count (only for those surfaces; opted-out copies must not be sent) |
+| `--failed-interaction <id>`                                                                                                           | A turn the app failed and caught reports the failure                                                                                       |
+| `--capture-content`                                                                                                                   | The plan captures prompt and response text (else any text sent fails)                                                                      |
+
+Exit code 0: pass, 1: a check failed, 2: bad usage or an unreadable file. `what-changes` prints an event table and a redacted before/after pair per changed event (IDs, emails and traits redacted; review the rest before sharing). Both commands work on any capture, with or without an agent skill; the Python (`python -m rudderstack.ai.check`) and Go (`aicheck`) SDKs ship the same command, which prints the same lines.
+
 ## Troubleshooting
 
 | Symptom                                    | Cause and fix                                                                                                                                                                                |

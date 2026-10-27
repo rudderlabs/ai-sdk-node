@@ -17,7 +17,9 @@ src/core/           accumulator (Interaction), context, pricing, trackAction, ev
 src/internal/       client proxy and stream wrapper shared by the provider wrappers
 src/<integration>/  one entry point per integration (openai, openai-agents, anthropic, bedrock, google-genai, vercel-ai-sdk, langchain, claude-agent-sdk, mcp, middleware)
 src/tracing/        OpenTelemetry span exporter (@rudderstack/ai/tracing); vercel-ai-sdk/ is the /tracing/vercel-ai-sdk preset
-spec/               AI events spec v0.3 and ai_otel_span v0.1 JSON Schemas, RudderStack tracking-plan catalog (rudderstack-catalog/); shared with the other SDKs, not formatted
+src/testing/        recording client (@rudderstack/ai/testing) for the migration check
+src/check/, cli.ts  migration check, the rudderstack-ai bin (npx @rudderstack/ai check); no package entry imports it
+spec/               AI events spec v0.3, browser AI events v0.2 and ai_otel_span v0.1 JSON Schemas, RudderStack tracking-plan catalog (rudderstack-catalog/); shared with the other SDKs, not formatted
 spec/fixtures/      cross-SDK fixtures (FIXTURE-FORMAT.md, CASSETTE-FORMAT.md) and provider cassettes (cassettes/)
 testkit/            mock LLM server, mock RudderStack data plane, recording proxy and cassette checks, spec and OTLP validators, OTel Collector and LiteLLM configs (private workspace package)
 test/               unit and conformance tests; test/tracing/ for the tracing entries
@@ -60,8 +62,9 @@ This repository owns `spec/`. The Python and Go SDKs copy the files they use byt
 | `providers-v0.1.json`              | `test/providers.test.ts`                          | Edit by hand                                                                                              |
 | `redaction-v0.1.json`              | `test/redact.test.ts`                             | Edit by hand                                                                                              |
 | `cassette-conformance-v0.1.json`   | `test/cassette-conformance.test.ts`               | Edit by hand                                                                                              |
+| `migration-check-v0.1.json`        | `test/check.test.ts`                              | Regenerate with the Python checker (`rudderlabs/ai-sdk-python`), then copy it and `migration-check/` here |
 
-Formats and the rules every driver checks: `FIXTURE-FORMAT.md` (conformance scenarios, cookies) and `CASSETTE-FORMAT.md` (cassettes, recording, scrubbing). Review every regenerated diff before committing it.
+Formats and the rules every driver checks: `FIXTURE-FORMAT.md` (conformance scenarios, cookies), `CASSETTE-FORMAT.md` (cassettes, recording, scrubbing) and `MIGRATION-CHECK-FORMAT.md` (the migration check's captures and output rules). Review every regenerated diff before committing it.
 
 ### Example tiers
 
