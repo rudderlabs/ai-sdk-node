@@ -1695,16 +1695,12 @@ export class Interaction {
     for (const fn of this.#beforeEnd.splice(0)) safe(fn, 'end');
     // Calls whose outcome never arrived are sent now, as unknown.
     for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'end');
-    const derived = this.#build(
-      status,
-      errorType,
-      responseText ?? this.#spanResponseText,
-      pauseReason,
-      endReason,
-      false,
-    );
-    if (derived.response_status === 'paused') {
-      this.#pause({ reason: derived.pause_reason as PauseReason, responseText, extraProperties });
+    const hint = this.#outcome?.calls === this.#callCount ? this.#outcome : undefined;
+    if (
+      !endReason &&
+      (status === 'paused' || (status === undefined && hint?.status === 'paused'))
+    ) {
+      this.#pause({ reason: pauseReason ?? hint?.pauseReason, responseText, extraProperties });
       return this.#pausedResponse;
     }
     // Ended while paused: the wait counts as paused time and the final segment starts now.

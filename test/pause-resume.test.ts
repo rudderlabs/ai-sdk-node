@@ -247,3 +247,17 @@ it('rejects snapshots without pause timestamps and counters', async () => {
   first.end();
   resumed!.end();
 });
+
+it('masks a paused response exactly once', () => {
+  const seen: string[] = [];
+  setup({
+    captureContent: true,
+    redact: (text) => {
+      seen.push(text);
+      return text;
+    },
+  });
+  const interaction = startInteraction({ userId: 'u', emitPrompt: false });
+  interaction.end({ status: 'paused', responseText: 'Approve refund?' });
+  expect(seen).toEqual(['Approve refund?']);
+});
