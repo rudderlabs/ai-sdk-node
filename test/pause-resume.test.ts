@@ -691,3 +691,32 @@ it.each(['call', 'tool'])('publishes the capped %s before onError can pause', (k
   i.end();
   expect(last(analytics)[kind === 'call' ? 'llm_call_count' : 'tool_call_count']).toBe(0);
 });
+
+it('keeps pause in progress through synchronous delivery callbacks', () => {
+  const analytics = setup();
+  const i = startInteraction({ userId: 'u', emitPrompt: false });
+  i.recordCall(call);
+  const nested: Array<PausedInteraction | undefined> = [];
+  const track = analytics.track.bind(analytics);
+  analytics.track = (message) => {
+    track(message);
+    if (
+      message.event === 'ai_response_received' &&
+      message.properties?.response_status === 'paused'
+    ) {
+      nested.push(i.pause());
+      i.end();
+      expect(i.recordCall({ ...call, responseId: 'delivery' })).toBe(true);
+      nested.push(i.pause());
+    }
+  };
+  const snapshot = i.pause();
+  expect(nested).toEqual([undefined, undefined]);
+  expect(snapshot?.pending_calls).toHaveLength(1);
+  expect(i.pause()).toEqual(snapshot);
+  i.resume();
+  i.end();
+  expect(analytics.named('ai_response_received').map((e) => e.properties.llm_call_count)).toEqual([
+    1, 1,
+  ]);
+});

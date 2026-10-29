@@ -1647,7 +1647,7 @@ export class Interaction {
    * sends `ai_response_received` with `response_status: paused` and this segment's totals, then
    * starts the next segment's totals from zero, so summing the segments counts each call once.
    * Returns the snapshot to {@link Interaction.resume | resume} from, or to pass as the `resume`
-   * option in another process; `undefined` once ended or on recursive calls during finalization.
+   * option in another process; `undefined` once ended or while a pause is in progress, including delivery.
    * A paused run is never ended by the TTL or
    * `shutdown()`, and `aiInteraction` / `aiTask` leave it paused when their body returns. Pausing
    * again before a resume sends nothing. Never throws.
