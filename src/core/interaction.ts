@@ -1512,8 +1512,10 @@ export class Interaction {
       const p: Record<string, unknown> = Object.fromEntries(
         Object.entries(custom).filter(([key]) => !TOOL_EVENT_RESERVED.has(key)),
       );
-      const customKeys = Object.keys(p);
-      Object.assign(p, this.#base());
+      const base = this.#base();
+      // SDK overrides are no longer custom properties and must survive size trimming.
+      const customKeys = Object.keys(p).filter((key) => !Object.hasOwn(base, key));
+      Object.assign(p, base);
       p.trigger = this.trigger;
       if (tool.agentName) p.agent_name = tool.agentName;
       p.tool_name = tool.name;
