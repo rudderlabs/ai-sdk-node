@@ -876,6 +876,7 @@ export class Interaction {
   /** End when the last open tracked stream finishes (the handler returned a stream). */
   #endAfterStreams = false;
   #beforeEnd: Array<() => void> = [];
+  #pendingCap: number | undefined;
   // Classifier input, kept in memory only while a classifier is configured; never sent.
   #prompt: string | undefined;
   #answer: string | undefined;
@@ -1123,7 +1124,9 @@ export class Interaction {
    */
   recordCall(call: LlmCall): boolean {
     try {
-      return this.#recordCall(call);
+      const recorded = this.#recordCall(call);
+      this.#reportCap();
+      return recorded;
     } catch (err) {
       reportError('internal', 'recordCall', err);
       return false;
@@ -1394,6 +1397,14 @@ export class Interaction {
   }
 
   #capReached(max: number): void {
+    this.#pendingCap = max;
+  }
+
+  // Publish usage before onError can pause or end this interaction.
+  #reportCap(): void {
+    const max = this.#pendingCap;
+    this.#pendingCap = undefined;
+    if (max === undefined) return;
     reportError(
       'limit_reached',
       'maxCallsPerInteraction',
@@ -1410,6 +1421,7 @@ export class Interaction {
    */
   recordToolCall(n = 1, toolCalls?: ReadonlyArray<string | null | undefined | ToolCall>): void {
     safe(() => this.#recordToolCall(n, toolCalls), 'recordToolCall');
+    this.#reportCap();
   }
 
   #recordToolCall(

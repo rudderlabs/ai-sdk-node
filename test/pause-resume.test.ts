@@ -6,6 +6,7 @@ import {
   aiInteraction,
   aiTask,
   shutdown,
+  flush,
   startInteraction,
   type PausedInteraction,
 } from '../src/index.ts';
@@ -549,4 +550,144 @@ it('applies client disconnection to a paused end', () => {
   const i = startInteraction({ userId: 'u' });
   i.end({ status: 'paused', clientDisconnected: true });
   expect(last(analytics).client_disconnected).toBe(true);
+});
+
+// Every synchronous hook runs in the pause flight; accepted usage belongs to one segment.
+it.each([
+  'onError-call',
+  'onError-tool',
+  'redactor',
+  'finalizer',
+  'when',
+  'properties',
+  'delivery',
+])('allows all lifecycle operations from %s', (source) => {
+  let entered = false;
+  const results: unknown[] = [];
+  const reenter = () => {
+    if (entered) return;
+    entered = true;
+    results.push(i.pause(), i.end(), i.recordCall({ ...call, responseId: 'callback' }));
+  };
+  const analytics = setup({
+    emitLlmCalls: true,
+    captureContent: true,
+    toolBreakdown: true,
+    limits: { maxCallsPerInteraction: 1 },
+    onError: () => {
+      if (source.startsWith('onError')) reenter();
+    },
+    redact: (text) => {
+      if (source === 'redactor') reenter();
+      return text;
+    },
+    eventRules: {
+      tools: {
+        lookup: {
+          event: 'lookup_done',
+          when: () => {
+            if (source === 'when') reenter();
+            return true;
+          },
+          properties: () => {
+            if (source === 'properties') reenter();
+            return {};
+          },
+        },
+      },
+    },
+  });
+  const i = startInteraction({ userId: 'u', emitPrompt: false });
+  i.recordCall({ ...call, responseId: 'initial' });
+  i.recordToolCall(1, [{ id: 'tool', name: 'lookup' }]);
+  i.beforeEnd(() => {
+    if (source === 'finalizer') reenter();
+    if (source === 'onError-call') i.recordCall({ ...call, responseId: 'overflow' });
+    if (source === 'onError-tool') i.recordToolCall(1, [{ id: 'overflow', name: 'other' }]);
+  });
+  const track = analytics.track.bind(analytics);
+  analytics.track = (message) => {
+    track(message);
+    if (source === 'delivery' && message.event === 'ai_response_received') reenter();
+  };
+  const snapshot = i.pause({ responseText: 'approval' });
+  expect(entered).toBe(true);
+  expect(results).toEqual([undefined, undefined, true]);
+  expect(snapshot).toBeDefined();
+  i.resume();
+  i.end();
+  const segments = analytics.named('ai_response_received').map((e) => e.properties);
+  expect(segments).toHaveLength(2);
+  const calls = source === 'onError-call' ? 3 : 2;
+  expect(segments.reduce((n, p) => n + Number(p.llm_call_count), 0)).toBe(calls);
+  expect(segments.reduce((n, p) => n + Number(p.total_tokens), 0)).toBe(calls * 12);
+  expect(analytics.named('ai_llm_response_received')).toHaveLength(calls);
+  expect(analytics.named('lookup_done')).toHaveLength(1);
+});
+
+it.each(['classifier', 'evaluator'])(
+  'allows lifecycle reentry from the background %s',
+  async (source) => {
+    let called = 0;
+    const results: unknown[] = [];
+    const reenter = () => {
+      called++;
+      results.push(i.pause(), i.end(), i.recordCall(call));
+    };
+    const analytics = setup({
+      classifier:
+        source === 'classifier'
+          ? {
+              classify: () => {
+                reenter();
+                return { intent: 'other', outcome: 'resolved' };
+              },
+            }
+          : null,
+      evaluator:
+        source === 'evaluator'
+          ? () => {
+              reenter();
+              return { evaluationName: 'quality', evaluator: 'code', scoreValue: 1 };
+            }
+          : null,
+    });
+    const i = startInteraction({ userId: 'u', emitPrompt: false });
+    i.recordCall(call);
+    i.end({ responseText: 'done' });
+    await flush();
+    expect(called).toBe(1);
+    expect(results).toEqual([undefined, undefined, false]);
+    expect(analytics.named('ai_response_received')).toHaveLength(1);
+    expect(last(analytics).total_tokens).toBe(12);
+    expect(
+      analytics.named(
+        source === 'classifier' ? 'ai_interaction_classified' : 'ai_interaction_scored',
+      ),
+    ).toHaveLength(1);
+  },
+);
+
+it.each(['call', 'tool'])('publishes the capped %s before onError can pause', (kind) => {
+  let snapshot: PausedInteraction | undefined;
+  const analytics = setup({
+    limits: { maxCallsPerInteraction: 1 },
+    toolBreakdown: true,
+    onError: () => {
+      snapshot = i.pause();
+    },
+  });
+  const i = startInteraction({ userId: 'u', emitPrompt: false });
+  if (kind === 'call') {
+    i.recordCall(call);
+    i.recordCall(call);
+  } else {
+    i.recordToolCall(1, [{ id: 'a', name: 'a' }]);
+    i.recordToolCall(1, [{ id: 'b', name: 'b' }]);
+  }
+  expect(snapshot).toBeDefined();
+  expect(last(analytics)[kind === 'call' ? 'llm_call_count' : 'tool_call_count']).toBe(2);
+  i.resume();
+  i.end();
+  expect(last(analytics)[kind === 'call' ? 'llm_call_count' : 'tool_call_count']).toBe(0);
 });
