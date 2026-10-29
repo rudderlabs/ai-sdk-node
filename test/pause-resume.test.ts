@@ -851,6 +851,31 @@ it.each(['classifier', 'evaluator'])(
   },
 );
 
+it('classifies a resumed segment alike in process and after JSON restoration', async () => {
+  const counts = [false, true].map(() => 0);
+  for (const restore of [false, true]) {
+    const analytics = setup({
+      captureContent: true,
+      classifier: {
+        classify: () => {
+          counts[Number(restore)]!++;
+          return { intent: 'other', outcome: 'resolved' };
+        },
+      },
+    });
+    let i = startInteraction({ userId: 'u', emitPrompt: false, promptText: 'hello' });
+    i.recordCall(call);
+    const snapshot = i.pause({ responseText: 'approval?' });
+    if (restore)
+      i = startInteraction({ resume: JSON.parse(JSON.stringify(snapshot)) as PausedInteraction });
+    i.resume();
+    i.end();
+    await flush();
+    expect(analytics.named('ai_response_received')).toHaveLength(2);
+  }
+  expect(counts[1]).toBe(counts[0]);
+});
+
 it.each(['call', 'tool'])('publishes the capped %s before onError can pause', (kind) => {
   let snapshot: PausedInteraction | undefined;
   const analytics = setup({
@@ -972,7 +997,8 @@ it.each(roundTrips)(
         i = startInteraction({ resume: JSON.parse(JSON.stringify(snapshot)) as PausedInteraction });
       i.resume();
       i.primaryModel('override', 'chosen');
-      expect(i.recordCall({ ...call, responseId: 'first' })).toBe(false);
+      // at the limit, current-segment IDs displace completed-segment history
+      if (cap > 1) expect(i.recordCall({ ...call, responseId: 'first' })).toBe(false);
       if (suffix !== 'none')
         i.recordCall({
           ...call,
@@ -1159,6 +1185,63 @@ describe('review regressions', () => {
       expect(a.named('ai_user_action')).toHaveLength(1);
     },
   );
+  it.each(['iterable', 'readable'] as const)(
+    'runs a returned %s stream in the restored scope',
+    async (kind) => {
+      const a = setup({ serverFeedback: true });
+      const i = startInteraction({ userId: 'saved', conversationId: 'saved-c' });
+      const snapshot = JSON.parse(JSON.stringify(i.pause()));
+      const act = () => trackAction({ interactionId: i.id, actionType: 'accepted' });
+      const stream = await aiContext({ userId: 'worker' }, () =>
+        aiInteraction({ resume: snapshot }, () =>
+          kind === 'iterable'
+            ? (async function* () {
+                act();
+                yield 'x';
+              })()
+            : new ReadableStream<string>({
+                pull(c) {
+                  act();
+                  c.enqueue('x');
+                  c.close();
+                },
+              }),
+        ),
+      );
+      // consumed outside the restored scope
+      await aiContext({ userId: 'consumer' }, async () => {
+        for await (const _ of stream as AsyncIterable<string>);
+      });
+      const [event] = a.named('ai_user_action');
+      expect(event?.userId).toBe('saved');
+      expect(event?.properties.conversation_id).toBe('saved-c');
+    },
+  );
+  it('ignores the resuming request cookies, session included', async () => {
+    const a = setup();
+    const cookies = JSON.parse(
+      readFileSync(new URL('../spec/fixtures/cookies-v3.json', import.meta.url), 'utf8'),
+    ).values.find((v: { name: string }) => v.name === 'session_auto').raw as string;
+    const i = startInteraction({ userId: 'saved', conversationId: 'c' });
+    const snapshot = JSON.parse(JSON.stringify(i.pause()));
+    await aiInteraction(
+      { resume: snapshot, cookies: `rl_session=${cookies}`, identityFromCookies: true },
+      () => undefined,
+    );
+    const sent = a.named('ai_response_received').at(-1)!;
+    expect(sent.userId).toBe('saved');
+    expect(sent.context).not.toHaveProperty('sessionId');
+  });
+  it('remembers current response IDs when retained keys fill the limit', () => {
+    const a = setup({ limits: { maxCallsPerInteraction: 1 } });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall({ ...call, responseId: 'A' });
+    i.pause();
+    i.recordCall({ ...call, responseId: 'B' });
+    i.recordCall({ ...call, responseId: 'B' });
+    i.end();
+    expect(last(a)).toMatchObject({ llm_call_count: 1 });
+  });
   it('restores primary and outcome selections made during pause delivery', () => {
     const a = setup();
     const track = a.track.bind(a);
@@ -1194,4 +1277,22 @@ describe('review regressions', () => {
     for (const field of ['sample_rate', 'agent_version', 'variant'])
       expect(task).toContain("'#property:" + field + "'");
   });
+});
+
+it('finalizes a resumed segment after a bound stream completed while paused', async () => {
+  const analytics = setup();
+  await aiInteraction({ userId: 'u' }, async (i) => {
+    const bound = i.bind(
+      (async function* () {
+        i.pause();
+        yield 'approval';
+      })(),
+    );
+    for await (const _ of bound);
+    i.resume();
+    i.recordCall(call);
+    return 'done';
+  });
+  const sent = analytics.named('ai_response_received').map((e) => e.properties.response_status);
+  expect(sent).toEqual(['paused', 'success']);
 });

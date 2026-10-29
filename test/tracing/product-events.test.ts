@@ -560,3 +560,27 @@ it.each(['chat', 'execute_tool'])(
     await provider.shutdown();
   },
 );
+
+it('records a chat span that ends after pause() into the resumed run', async () => {
+  const a = setup();
+  const provider = new BasicTracerProvider({
+    spanProcessors: [createSpanProcessor({ processor: 'simple', productEvents: true })],
+  });
+  await aiInteraction({ userId: 'u' }, (i) => {
+    const span = provider.getTracer('review').startSpan('chat', {
+      attributes: {
+        'gen_ai.operation.name': 'chat',
+        'gen_ai.provider.name': 'openai',
+        'gen_ai.response.model': 'gpt-mock',
+        'gen_ai.usage.input_tokens': 1,
+        'gen_ai.usage.output_tokens': 1,
+      },
+    });
+    i.pause();
+    span.end();
+  });
+  const responses = a.named('ai_response_received').map((e) => e.properties);
+  expect(responses).toHaveLength(2);
+  expect(responses.at(-1)).toMatchObject({ llm_call_count: 1 });
+  await provider.shutdown();
+});

@@ -861,3 +861,44 @@ it('joins paused-only client copies and honors response opt-out', () => {
     'client answer copy sent',
   );
 });
+
+it('counts paused client copies toward the duplicate answer check', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ai-pause-dup-')),
+    path = join(dir, 'events.jsonl');
+  const events: object[] = [];
+  configure({
+    analytics: {
+      track: (m) => {
+        events.push(m);
+      },
+    },
+    flushOnExit: false,
+  });
+  const i = startInteraction({ userId: 'u', conversationId: 'c' });
+  i.pause();
+  const copy = (e: object) => {
+    const m = e as { event: string };
+    return {
+      type: 'track',
+      userId: 'u',
+      event: m.event,
+      properties: {
+        source: 'client',
+        conversation_id: 'c',
+        interaction_id: i.id,
+        ...(m.event === 'ai_response_received' ? { response_status: 'paused' } : {}),
+      },
+    };
+  };
+  const copies = events.map(copy);
+  const pausedCopy = copies.find((c) => c.event === 'ai_response_received')!;
+  writeFileSync(
+    path,
+    [...events.map((e) => ({ type: 'track', ...e })), ...copies, pausedCopy]
+      .map((e) => JSON.stringify(e))
+      .join('\n'),
+  );
+  const result = cli('check', path, '--expect-joins');
+  expect(result.code).not.toBe(0);
+  expect(result.out).toContain('client ai_response_received');
+});

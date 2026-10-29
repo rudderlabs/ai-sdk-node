@@ -543,7 +543,10 @@ export function check(
       at(c, 'ai_response_received', 'server') + at(c, 'ai_response_received (paused)', 'server'),
     );
     for (const side of ['server', 'client'] as const) {
-      const answered = at(c, 'ai_response_received', side);
+      // browser copies of paused answers count too: each answer has at most one
+      const answered =
+        at(c, 'ai_response_received', side) +
+        (side === 'client' ? at(c, 'ai_response_received (paused)', 'client') : 0);
       const limit = side === 'server' ? 1 : shown;
       if (answered > limit) {
         problems.push(

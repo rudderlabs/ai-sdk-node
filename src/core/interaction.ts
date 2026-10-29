@@ -311,6 +311,8 @@ function resumeOptions(resume: unknown): InteractionOptions | undefined {
     interactionId: text(r.interaction_id),
     conversationId: text(r.conversation_id),
     trigger: r.trigger === 'system' ? 'system' : 'user',
+    // The resuming request's cookies belong to someone else: identity and session are the snapshot's.
+    identityFromCookies: false,
     userId: text(r.user_id),
     anonymousId: text(r.anonymous_id),
     feature: text(r.feature),
@@ -714,10 +716,15 @@ const count = (v: unknown): number =>
 const isSpanIntegration = (integration: Integration | undefined): boolean =>
   integration?.startsWith('tracing') ?? false;
 
+// Paused runs, by id: outside the open registry (no TTL or shutdown ending), but a span that
+// finishes while paused still reports into its run.
+const pausedInteractions = new Map<string, WeakRef<Interaction>>();
+
 // An interaction dropped without end() (a stream never read, startInteraction without end) leaves
 // no entry behind once it is collected.
 const forgotten = new FinalizationRegistry<string>((id) => {
   if (!state.openInteractions.get(id)?.deref()) state.openInteractions.delete(id);
+  if (!pausedInteractions.get(id)?.deref()) pausedInteractions.delete(id);
 });
 
 let nextSweep = 0;
@@ -765,9 +772,10 @@ function admit(): boolean {
   return false;
 }
 
-/** The open (not yet ended) interaction with this id, if any. */
+/** The open or paused (not yet ended) interaction with this id, if any. */
 export function openInteraction(id: string): Interaction | undefined {
-  const interaction = state.openInteractions.get(id)?.deref();
+  const interaction =
+    state.openInteractions.get(id)?.deref() ?? pausedInteractions.get(id)?.deref();
   return interaction && !interaction.ended ? interaction : undefined;
 }
 
@@ -896,6 +904,8 @@ export class Interaction {
   #pending: Pending[] = [];
   #settled = false;
   #bound = false;
+  /** Bound streams still being read; one that finished while paused no longer holds the run open. */
+  #bindings = 0;
   /** Tracked provider streams opened in this interaction and not finished yet. */
   #openStreams = 0;
   /** End when the last open tracked stream finishes (the handler returned a stream). */
@@ -1027,7 +1037,7 @@ export class Interaction {
    * @deprecated Internal, removed in 1.0.
    */
   get bound(): boolean {
-    return this.#bound;
+    return this.#bound || this.#bindings > 0;
   }
 
   /**
@@ -1315,6 +1325,8 @@ export class Interaction {
       }
     }
     if (this.ended) return false;
+    // A retained key (restored from a snapshot) has no record to merge into.
+    if (responseKey && this.#seen.has(responseKey) && !this.#seen.get(responseKey)) return false;
     this.resume();
     const timed =
       typeof call.startedAt === 'number' &&
@@ -1363,7 +1375,6 @@ export class Interaction {
     };
     if (responseKey) {
       const earlier = this.#seen.get(responseKey);
-      if (this.#seen.has(responseKey) && !earlier) return false;
       if (earlier) {
         if (earlier.fromSpan !== fromSpan && !earlier.matched) mergeTwin(earlier, recorded);
         else {
@@ -1396,7 +1407,15 @@ export class Interaction {
     const max = state.config.limits.maxCallsPerInteraction;
     if (this.#calls.length < max) this.#calls.push(recorded);
     else this.#fold(recorded, max);
-    if (responseKey && this.#seen.size < max) this.#seen.set(responseKey, recorded);
+    if (responseKey) {
+      // Keys kept from completed segments yield to the current segment's, oldest first.
+      if (this.#seen.size >= max)
+        for (const [key, kept] of this.#seen) {
+          if (kept === undefined) this.#seen.delete(key);
+          if (this.#seen.size < max) break;
+        }
+      if (this.#seen.size < max) this.#seen.set(responseKey, recorded);
+    }
     if (state.config.emitLlmCalls)
       safe(() => {
         const props = this.#callEvent(recorded);
@@ -1636,7 +1655,7 @@ export class Interaction {
 
   /** @internal Whether the interaction stays open until a bound stream finishes. */
   get isBound(): boolean {
-    return this.#bound;
+    return this.#bound || this.#bindings > 0;
   }
 
   /** @internal A tracked provider stream opened; call the returned function when it finishes. */
@@ -1647,7 +1666,14 @@ export class Interaction {
       if (done) return;
       done = true;
       this.#openStreams--;
-      if (this.#endAfterStreams && this.#openStreams === 0 && !this.paused) this.end();
+      if (this.#endAfterStreams && this.#openStreams === 0) {
+        if (!this.paused) this.end();
+        else {
+          // A pause kept the run open: a resumed segment finalizes normally.
+          this.#endAfterStreams = false;
+          this.#bound = false;
+        }
+      }
     };
   }
 
@@ -1672,7 +1698,6 @@ export class Interaction {
   bind<T>(source: ReadableStream<T>): ReadableStream<T>;
   bind<T>(source: AsyncIterable<T>): AsyncGenerator<T, void, undefined>;
   bind<T>(source: Response | ReadableStream<T> | AsyncIterable<T>): unknown {
-    this.#bound = true;
     if (source instanceof Response) {
       if (!source.body) {
         if (!this.paused) safe(() => this.end(), 'bind');
@@ -1684,8 +1709,15 @@ export class Interaction {
         headers: source.headers,
       });
     }
-    if (source instanceof ReadableStream) return this.#bindReadable(source);
-    return this.#bindIterable(source);
+    this.#bindings++;
+    let retired = false;
+    const retire = () => {
+      if (retired) return;
+      retired = true;
+      this.#bindings--;
+    };
+    if (source instanceof ReadableStream) return this.#bindReadable(source, retire);
+    return this.#bindIterable(source, retire);
   }
 
   /**
@@ -1716,6 +1748,7 @@ export class Interaction {
     this.#endAfterStreams = false;
     if (state.openInteractions.get(this.id)?.deref() === this)
       state.openInteractions.delete(this.id);
+    pausedInteractions.set(this.id, new WeakRef(this));
     try {
       if (!this.#clientDisconnected && this.#disconnected && safe(this.#disconnected) === true)
         this.#clientDisconnected = true;
@@ -1758,6 +1791,8 @@ export class Interaction {
       this.#toolsById.clear();
       this.#clientDisconnected = false;
       this.#firstToken = this.#spanResponseText = undefined;
+      // Snapshots carry no content, so a resumed segment classifies from its own text only.
+      this.#prompt = this.#answer = this.#messages = undefined;
       // Delivery can reenter and record usage. The closed segment is already detached.
       if (props) this.#send('ai_response_received', () => props);
       if (state.openInteractions.get(this.id)?.deref() === this)
@@ -1777,6 +1812,7 @@ export class Interaction {
     this.#pausedMs += Math.max(0, Date.now() - this.#pausedAt);
     this.#pausedAt = undefined;
     this.#restart();
+    if (pausedInteractions.get(this.id)?.deref() === this) pausedInteractions.delete(this.id);
     state.openInteractions.set(this.id, new WeakRef(this));
   }
 
@@ -1929,6 +1965,7 @@ export class Interaction {
     this.ended = true;
     if (state.openInteractions.get(this.id)?.deref() === this)
       state.openInteractions.delete(this.id);
+    if (pausedInteractions.get(this.id)?.deref() === this) pausedInteractions.delete(this.id);
   }
 
   #end({
@@ -2384,7 +2421,10 @@ export class Interaction {
     });
   }
 
-  #bindIterable<T>(iterable: AsyncIterable<T>): AsyncGenerator<T, void, undefined> {
+  #bindIterable<T>(
+    iterable: AsyncIterable<T>,
+    retire: () => void,
+  ): AsyncGenerator<T, void, undefined> {
     // eslint-disable-next-line @typescript-eslint/no-this-alias -- generators cannot be arrow functions
     const self = this;
     return (async function* bound() {
@@ -2392,18 +2432,19 @@ export class Interaction {
       let completed = false;
       try {
         while (true) {
-          const next: IteratorResult<T> = await state.interactionStore.run(self, () =>
-            iterator.next(),
-          );
+          // The run's scope too: a restored run's generator acts as the run, not the consumer.
+          const next: IteratorResult<T> = await self.run(() => iterator.next());
           if (next.done) break;
           yield next.value;
         }
         completed = true;
       } catch (err) {
+        retire();
         // The source's error is rethrown as is, whatever ending the interaction does.
         safe(() => self.end(answerEnd(err)), 'bind');
         throw err;
       } finally {
+        retire();
         if (completed) {
           if (!self.paused) safe(() => self.end(), 'bind');
         } else {
@@ -2420,24 +2461,27 @@ export class Interaction {
     })();
   }
 
-  #bindReadable<T>(stream: ReadableStream<T>): ReadableStream<T> {
+  #bindReadable<T>(stream: ReadableStream<T>, retire: () => void): ReadableStream<T> {
     const reader = stream.getReader();
     return new ReadableStream<T>({
       pull: async (controller) => {
         let result: ReadableStreamReadResult<T>;
         try {
-          result = await state.interactionStore.run(this, () => reader.read());
+          result = await this.run(() => reader.read());
         } catch (err) {
+          retire();
           safe(() => this.end(answerEnd(err)), 'bind');
           controller.error(err);
           return;
         }
         if (result.done) {
+          retire();
           if (!this.paused) safe(() => this.end(), 'bind');
           controller.close();
         } else controller.enqueue(result.value);
       },
       cancel: async (reason) => {
+        retire();
         this.clientDisconnected();
         safe(() => this.end({ status: 'cancelled' }), 'bind');
         await reader.cancel(reason);
