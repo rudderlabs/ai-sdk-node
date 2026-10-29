@@ -68,6 +68,7 @@ interface State {
     analytics: AnalyticsClient | null;
     captureContent: boolean;
     emitLlmCalls: boolean;
+    emitTaskStarted: boolean;
     toolBreakdown: boolean;
     identityFromCookies: boolean;
     /** `true`: built-in masking; a function: built-ins then the hook; `false`: off. */
@@ -150,6 +151,7 @@ const fresh = (): State => ({
     analytics: null,
     captureContent: false,
     emitLlmCalls: false,
+    emitTaskStarted: false,
     toolBreakdown: false,
     identityFromCookies: true,
     redact: true,

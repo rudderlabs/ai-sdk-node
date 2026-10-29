@@ -105,6 +105,12 @@ export interface InteractionOptions {
   /** Overrides the global `identityFromCookies` setting for this interaction. */
   identityFromCookies?: boolean | undefined;
   /**
+   * Continue a paused run from the snapshot {@link Interaction.pause} returned, in this or another
+   * process: its IDs, identity and background fields win over the options here, no prompt event or
+   * `ai_task_started` is sent, and its pause count and paused time carry on to the final answer.
+   */
+  resume?: PausedInteraction | undefined;
+  /**
    * Client an adapter was set up with; used only when nothing more specific is set.
    * @internal
    */
@@ -223,6 +229,87 @@ export interface EndOptions {
 
 /** Why the SDK ended an interaction itself (`end_reason`). */
 export type EndReason = 'shutdown' | 'ttl_expired';
+
+/** Options for {@link Interaction.pause}. */
+export interface PauseOptions {
+  /** What the run waits for (`pause_reason`). Defaults to `other`. */
+  reason?: PauseReason | undefined;
+  /** What the run said before it paused, such as the question. Sent as `response_text` only with content capture on. */
+  responseText?: string | undefined;
+  /** Extra (custom) properties for this `ai_response_received`. SDK-owned property names are ignored. */
+  extraProperties?: Record<string, unknown> | undefined;
+}
+
+/**
+ * A paused run, as JSON: store it with the run's own state and pass it as the `resume` option to
+ * continue the same interaction later, in any process. Keys match the event properties.
+ */
+export interface PausedInteraction {
+  interaction_id: string;
+  conversation_id: string;
+  trigger: Trigger;
+  /** Pauses so far, this one included. */
+  pause_count: number;
+  /** Time spent paused before this pause (ms). */
+  total_paused_ms: number;
+  /** When this pause started (epoch ms). */
+  paused_at: number;
+  user_id?: string;
+  anonymous_id?: string;
+  feature?: string;
+  surface?: Surface;
+  account_id?: string;
+  on_behalf_of?: string;
+  trigger_source?: string;
+  task_name?: string;
+  trigger_event_id?: string;
+  parent_interaction_id?: string;
+  intent?: string;
+  trace_id?: string;
+}
+
+/** The snapshot's fields as interaction options; `undefined` (with a warning) when it is not one. */
+function resumeOptions(resume: unknown): InteractionOptions | undefined {
+  if (resume === undefined || resume === null) return undefined;
+  const r = resume as Partial<Record<keyof PausedInteraction, unknown>>;
+  const integer = (v: unknown, min: number) =>
+    typeof v === 'number' && Number.isSafeInteger(v) && v >= min;
+  if (
+    typeof resume !== 'object' ||
+    !nonEmpty(r.interaction_id) ||
+    !nonEmpty(r.conversation_id) ||
+    (r.trigger !== 'user' && r.trigger !== 'system') ||
+    !integer(r.pause_count, 1) ||
+    !integer(r.total_paused_ms, 0) ||
+    !integer(r.paused_at, 0)
+  ) {
+    warnOnce(
+      'invalid-resume',
+      'resume: not a paused interaction snapshot; starting a new interaction',
+    );
+    return undefined;
+  }
+  const text = (v: unknown) => (typeof v === 'string' ? v : undefined);
+  return {
+    interactionId: text(r.interaction_id),
+    conversationId: text(r.conversation_id),
+    trigger: r.trigger === 'system' ? 'system' : 'user',
+    userId: text(r.user_id),
+    anonymousId: text(r.anonymous_id),
+    feature: text(r.feature),
+    surface: text(r.surface) as Surface | undefined,
+    accountId: text(r.account_id),
+    onBehalfOf: text(r.on_behalf_of),
+    triggerSource: text(r.trigger_source),
+    taskName: text(r.task_name),
+    triggerEventId: text(r.trigger_event_id),
+    parentInteractionId: text(r.parent_interaction_id),
+    intent: text(r.intent),
+    traceId: text(r.trace_id),
+  };
+}
+
+const ms = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
 
 /** One tool call the model made, for {@link Interaction.recordToolCall}. */
 export interface ToolCall {
@@ -442,6 +529,8 @@ const RESERVED_PROPERTIES = new Set([
   'pause_reason',
   'client_disconnected',
   'end_reason',
+  'pause_count',
+  'total_paused_ms',
   'attachment_count',
   'attachment_types',
 ]);
@@ -455,6 +544,22 @@ const TOOL_EVENT_RESERVED = new Set([
   'tool_status',
   'tool_duration_ms',
 ]);
+
+/**
+ * Extra properties without SDK-owned names, so they cannot override computed fields or bypass the
+ * content-capture and cost rules. Unreadable extras are dropped.
+ */
+function customProperties(extra: Record<string, unknown> | undefined): Record<string, unknown> {
+  return (
+    safe(
+      () =>
+        Object.fromEntries(
+          Object.entries(extra ?? {}).filter(([key]) => !RESERVED_PROPERTIES.has(key)),
+        ),
+      'end',
+    ) ?? {}
+  );
+}
 
 /** A non-empty string, or `undefined`: the spec sends these only when set, never null. */
 export const nonEmpty = (v: unknown): string | undefined =>
@@ -616,7 +721,7 @@ function resolveOptions(options: InteractionOptions) {
 /**
  * One user prompt and the one answer it gets, however many model calls, tools or
  * agents that takes. Adapters report each call into the active interaction; it emits
- * `ai_user_prompt_created` and exactly one `ai_response_received`.
+ * `ai_user_prompt_created`, a response for each pause, and a final `ai_response_received`.
  *
  * Most code uses {@link aiInteraction} instead of creating one directly.
  */
@@ -649,15 +754,16 @@ export class Interaction {
   traceId: string | undefined;
   /** Adapter that recorded the first call; tags every event of the interaction. */
   integration: Integration | undefined;
-  /** Whether `ai_response_received` has been emitted. */
+  /** Whether the final `ai_response_received` has been emitted. */
   ended = false;
 
   readonly #explicitAnalytics: AnalyticsClient | undefined;
   #adapterAnalytics: AnalyticsClient | undefined;
   readonly #context: MessageContext | undefined;
-  readonly #started: number;
+  // Start of the current segment: the run, or its latest resume.
+  #started: number;
   // Wall clock of #started, to place span times (epoch based) on the same timeline.
-  readonly #startedAt: number;
+  #startedAt: number;
   #spanResponseText: string | undefined;
   #firstToken: number | undefined;
   readonly #calls: RecordedCall[] = [];
@@ -701,13 +807,37 @@ export class Interaction {
   #answer: string | undefined;
   #messages: unknown;
   #classified: Promise<void> | undefined;
+  /** When the current pause started (epoch ms); `undefined` while running. */
+  #pausedAt: number | undefined;
+  #pausedResponse: Record<string, unknown> | undefined;
+  #pauseCount = 0;
+  #pausedMs = 0;
+  /** Continued from a `resume` snapshot. */
+  readonly #resumed: boolean;
 
   constructor(options: InteractionOptions = {}) {
+    const r = options?.resume;
+    const resume = safe(() => resumeOptions(r), 'Interaction');
+    this.#resumed = resume !== undefined;
+    if (resume && r) {
+      this.#pauseCount = Math.round(ms(r.pause_count));
+      this.#pausedMs = ms(r.total_paused_ms) + Math.max(0, Date.now() - ms(r.paused_at));
+      options = { ...options, ...resume };
+    }
     // Options the SDK cannot read (a throwing getter, a context that is not an object) are dropped
     // whole rather than thrown at the caller: the interaction is still tracked.
     const o = safe(() => resolveOptions(options ?? {}), 'Interaction') ?? resolveOptions({});
     this.#startedAt = o.startedAt;
     this.#started = performance.now() - (Date.now() - this.#startedAt);
+    // Snapshot identity and scope are authoritative even when an optional field is absent.
+    if (resume) {
+      o.userId = resume.userId;
+      o.anonymousId = resume.anonymousId;
+      o.feature = resume.feature;
+      o.surface = surfaceOf(resume.surface);
+      o.accountId = resume.accountId;
+      o.onBehalfOf = resume.onBehalfOf;
+    }
     this.userId = o.userId;
     this.anonymousId = o.anonymousId;
     this.conversationId = o.conversationId;
@@ -738,9 +868,19 @@ export class Interaction {
     forgotten.register(this, this.id);
   }
 
-  /** @internal When it started (epoch ms). */
+  /** @internal When it started (epoch ms): the run, or its latest resume. */
   get startedAt(): number {
     return this.#startedAt;
+  }
+
+  /** Whether the run is paused ({@link Interaction.pause}) and not resumed or ended yet. */
+  get paused(): boolean {
+    return this.#pausedAt !== undefined;
+  }
+
+  /** @internal Whether it continues a run from a `resume` snapshot. */
+  get resumed(): boolean {
+    return this.#resumed;
   }
 
   /** @internal Model calls recorded so far, folded ones included. */
@@ -830,6 +970,7 @@ export class Interaction {
    */
   callStarted(integration: Integration | undefined): void {
     if (this.ended) return;
+    this.resume();
     this.integration ??= integration;
     this.#settled = true;
     this.#flush();
@@ -912,6 +1053,7 @@ export class Interaction {
       debug('call reported after interaction ended', this.id);
       return false;
     }
+    this.resume();
     this.#settled = true;
     // A model or provider that is not a string is dropped, not thrown on; the call still counts.
     const text = (v: unknown): string | null | undefined =>
@@ -1191,6 +1333,7 @@ export class Interaction {
     toolCalls?: ReadonlyArray<string | null | undefined | ToolCall>,
   ): void {
     if (this.#untracked) return;
+    this.resume();
     if (!toolCalls) {
       const calls = count(n);
       const tool = emptyTool(calls);
@@ -1403,7 +1546,107 @@ export class Interaction {
     return this.#bindIterable(source);
   }
 
-  /** Emits `ai_response_received` once and returns its properties. Later calls are no-ops. Never throws. */
+  /**
+   * Pauses the run while it waits for something outside it (an approval, a person's answer):
+   * sends `ai_response_received` with `response_status: paused` and this segment's totals, then
+   * starts the next segment's totals from zero, so summing the segments counts each call once.
+   * Returns the snapshot to {@link Interaction.resume | resume} from, or to pass as the `resume`
+   * option in another process; `undefined` once ended. A paused run is never ended by the TTL or
+   * `shutdown()`, and `aiInteraction` / `aiTask` leave it paused when their body returns. Pausing
+   * again before a resume sends nothing. Never throws.
+   */
+  pause(options: PauseOptions = {}): PausedInteraction | undefined {
+    try {
+      return this.#pause(options ?? {});
+    } catch (err) {
+      reportError('internal', 'pause', err);
+      return undefined;
+    }
+  }
+
+  #pause({ reason, responseText, extraProperties }: PauseOptions): PausedInteraction | undefined {
+    if (this.ended || this.#untracked) return undefined;
+    if (this.#pausedAt !== undefined) return this.#snapshot();
+    // Calls whose outcome never arrived are sent now, as unknown: the next segment starts empty.
+    for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'pause');
+    const props = safe(
+      () => ({
+        ...customProperties(extraProperties),
+        ...this.#build('paused', undefined, responseText, reason, undefined, undefined, false),
+      }),
+      'pause',
+    );
+    this.#pausedResponse = props;
+    if (props) this.#send('ai_response_received', () => props);
+    this.#pausedAt = Date.now();
+    this.#pauseCount++;
+    this.#calls.length = 0;
+    this.#overflow.clear();
+    this.#callCount = 0;
+    this.#last = this.#lastOk = this.#outcome = this.#primary = undefined;
+    this.#seen.clear();
+    this.#tools.length = 0;
+    this.#toolOverflow.clear();
+    this.#toolsById.clear();
+    this.#clientDisconnected = false;
+    this.#firstToken = this.#spanResponseText = undefined;
+    if (state.openInteractions.get(this.id)?.deref() === this)
+      state.openInteractions.delete(this.id);
+    return this.#snapshot();
+  }
+
+  /**
+   * Resumes a paused run in this process: the next segment starts now. A model or tool call
+   * recorded while paused resumes it too. No-op unless paused.
+   */
+  resume(): void {
+    if (this.#pausedAt === undefined || this.ended) return;
+    this.#pausedMs += Math.max(0, Date.now() - this.#pausedAt);
+    this.#pausedAt = undefined;
+    this.#restart();
+    state.openInteractions.set(this.id, new WeakRef(this));
+  }
+
+  /** The next segment's clocks start now. */
+  #restart(): void {
+    this.#startedAt = Date.now();
+    this.#started = performance.now();
+  }
+
+  #snapshot(): PausedInteraction {
+    const s: PausedInteraction = {
+      interaction_id: this.id,
+      conversation_id: this.conversationId,
+      trigger: this.trigger,
+      pause_count: this.#pauseCount,
+      total_paused_ms: Math.round(this.#pausedMs),
+      paused_at: this.#pausedAt ?? Date.now(),
+    };
+    const optional: Array<[keyof PausedInteraction, string | undefined]> = [
+      ['user_id', this.userId],
+      ['anonymous_id', this.anonymousId],
+      ['feature', this.feature],
+      ['surface', this.surface],
+      ['account_id', this.accountId],
+      ['on_behalf_of', this.onBehalfOf],
+      ['trigger_source', this.triggerSource],
+      ['task_name', this.taskName],
+      ['trigger_event_id', this.triggerEventId],
+      ['parent_interaction_id', this.parentInteractionId],
+      ['intent', this.intent],
+      ['trace_id', this.traceId],
+    ];
+    for (const [key, value] of optional) if (value) Object.assign(s, { [key]: value });
+    return s;
+  }
+
+  /** @internal Sends `ai_task_started` when it is switched on and the run did not resume. */
+  taskStarted(): void {
+    if (!state.config.emitTaskStarted || this.#resumed || this.ended) return;
+    this.#send('ai_task_started', () => this.#base());
+  }
+
+  /** Emits the segment response and returns its properties. A paused end can resume; a final end is idempotent. Never throws. */
   end(options: EndOptions = {}): Record<string, unknown> | undefined {
     try {
       return this.#end(options ?? {});
@@ -1452,18 +1695,27 @@ export class Interaction {
     for (const fn of this.#beforeEnd.splice(0)) safe(fn, 'end');
     // Calls whose outcome never arrived are sent now, as unknown.
     for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'end');
+    const derived = this.#build(
+      status,
+      errorType,
+      responseText ?? this.#spanResponseText,
+      pauseReason,
+      endReason,
+      false,
+    );
+    if (derived.response_status === 'paused') {
+      this.#pause({ reason: derived.pause_reason as PauseReason, responseText, extraProperties });
+      return this.#pausedResponse;
+    }
+    // Ended while paused: the wait counts as paused time and the final segment starts now.
+    if (this.#pausedAt !== undefined) {
+      this.#pausedMs += Math.max(0, Date.now() - this.#pausedAt);
+      this.#pausedAt = undefined;
+      this.#restart();
+    }
     this.#close();
     this.#settled = true;
-    // SDK-owned names are dropped from extra properties, so they cannot override computed
-    // fields or bypass the content-capture and cost rules. Unreadable extras are dropped.
-    const extras =
-      safe(
-        () =>
-          Object.fromEntries(
-            Object.entries(extraProperties ?? {}).filter(([key]) => !RESERVED_PROPERTIES.has(key)),
-          ),
-        'end',
-      ) ?? {};
+    const extras = customProperties(extraProperties);
     const built = safe(
       () =>
         this.#build(
@@ -1473,6 +1725,7 @@ export class Interaction {
           pauseReason,
           endReason,
           blockReason,
+          true,
         ),
       'end',
     );
@@ -1678,6 +1931,7 @@ export class Interaction {
     pauseReason: PauseReason | undefined,
     endReason: EndReason | undefined,
     blockReason: BlockReason | undefined,
+    final: boolean,
   ) {
     const calls = this.#allCalls();
     const last = this.#last;
@@ -1768,6 +2022,10 @@ export class Interaction {
       responseText !== undefined && this.captureContent ? redactText(responseText) : undefined;
     if (text !== undefined) p.response_text = text;
     if (this.traceId) p.trace_id = this.traceId;
+    if (final && this.#pauseCount > 0) {
+      p.pause_count = this.#pauseCount;
+      p.total_paused_ms = Math.round(this.#pausedMs);
+    }
     return p;
   }
 
@@ -2198,7 +2456,7 @@ export function startInteraction(options: StartInteractionOptions = {}): Interac
   } = options;
   const interaction = new Interaction(rest);
   interaction.keepPrompt(promptText);
-  if (emitPrompt && interaction.trigger === 'user')
+  if (emitPrompt && interaction.trigger === 'user' && !interaction.resumed)
     interaction.emitPrompt({ inputMethod, promptText, attachmentCount, attachmentTypes });
   return interaction;
 }
@@ -2272,7 +2530,8 @@ export async function aiInteraction<T>(
               tracked = interaction.bind(result as Response) as Awaited<T>;
             else if (isStreamLike(result)) interaction.endAfterStreams();
           }
-          if (!interaction.isBound) interaction.end();
+          // A paused run stays open for its resume.
+          if (!interaction.isBound && !interaction.paused) interaction.end();
           return { tracked };
         }, 'aiInteraction') ?? { tracked: result }
       ).tracked;

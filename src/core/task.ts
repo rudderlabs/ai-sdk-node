@@ -86,6 +86,7 @@ export async function aiTask<T>(
         },
         (interaction) => {
           task = interaction;
+          interaction.taskStarted();
           return fn(interaction);
         },
       ),

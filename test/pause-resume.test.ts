@@ -1,0 +1,249 @@
+// Runs that pause more than once (pause / resume, in process and from a snapshot) and ai_task_started.
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  aiContext,
+  aiInteraction,
+  aiTask,
+  shutdown,
+  startInteraction,
+  type PausedInteraction,
+} from '../src/index.ts';
+import { state } from '../src/core/state.ts';
+import { captureWarnings, setup } from './helpers.ts';
+
+const call = { provider: 'openai', model: 'gpt-4o-mini', inputTokens: 10, outputTokens: 2 };
+const last = (analytics: ReturnType<typeof setup>) =>
+  analytics.named('ai_response_received').at(-1)!.properties;
+
+afterEach(() => {
+  vi.useRealTimers();
+});
+
+describe('pause', () => {
+  it('returns a JSON snapshot of the paused run', () => {
+    setup();
+    const interaction = startInteraction({
+      userId: 'u',
+      conversationId: 'c',
+      feature: 'f',
+      accountId: 'acme',
+      intent: 'refund',
+      traceId: 't',
+    });
+    interaction.recordCall(call);
+    const paused = interaction.pause({ reason: 'approval' });
+    expect(paused).toEqual({
+      interaction_id: interaction.id,
+      conversation_id: 'c',
+      user_id: 'u',
+      feature: 'f',
+      trigger: 'user',
+      account_id: 'acme',
+      intent: 'refund',
+      trace_id: 't',
+      pause_count: 1,
+      total_paused_ms: 0,
+      paused_at: expect.any(Number),
+    });
+    expect(JSON.parse(JSON.stringify(paused))).toEqual(paused);
+    expect(interaction.paused).toBe(true);
+    expect(interaction.ended).toBe(false);
+    interaction.end();
+  });
+
+  it('sends the response text and extra properties on the paused event', () => {
+    const analytics = setup({ captureContent: true });
+    const interaction = startInteraction({ userId: 'u' });
+    interaction.pause({
+      reason: 'human_input',
+      responseText: 'Which account?',
+      extraProperties: { step: 'ask', response_status: 'success' },
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'paused',
+      pause_reason: 'human_input',
+      response_text: 'Which account?',
+      step: 'ask',
+    });
+    interaction.end();
+  });
+
+  it('takes the interaction off the open list, so the TTL and shutdown leave it paused', async () => {
+    vi.useFakeTimers();
+    const analytics = setup({ limits: { interactionTtlMs: 1000 } });
+    const interaction = startInteraction({ userId: 'u' });
+    interaction.pause();
+    expect(state.openInteractions.has(interaction.id)).toBe(false);
+    vi.advanceTimersByTime(1001);
+    startInteraction({ userId: 'u' }).end();
+    await shutdown();
+    expect(interaction.ended).toBe(false);
+    expect(
+      analytics.named('ai_response_received').map((e) => e.properties.response_status),
+    ).toEqual(['paused', 'success']);
+    interaction.resume();
+    expect(state.openInteractions.has(interaction.id)).toBe(true);
+    interaction.end();
+  });
+
+  it('leaves the run paused when the aiInteraction or aiTask body returns', async () => {
+    const analytics = setup();
+    const a = await aiInteraction({ userId: 'u' }, (i) => {
+      i.pause();
+      return i;
+    });
+    const t = await aiTask('job', {}, (i) => {
+      i.pause();
+      return i;
+    });
+    expect([a.ended, t.ended]).toEqual([false, false]);
+    expect(analytics.named('ai_response_received')).toHaveLength(2);
+  });
+
+  it('ends a paused run when its body throws', async () => {
+    const analytics = setup();
+    await expect(
+      aiInteraction({ userId: 'u' }, (i) => {
+        i.pause();
+        throw new Error('boom');
+      }),
+    ).rejects.toThrow('boom');
+    expect(last(analytics)).toMatchObject({
+      response_status: 'error',
+      error_type: 'app_error',
+      pause_count: 1,
+    });
+  });
+
+  it('counts paused time between segments, not in latency', () => {
+    vi.useFakeTimers();
+    const analytics = setup();
+    const interaction = startInteraction({ userId: 'u' });
+    interaction.pause();
+    vi.advanceTimersByTime(5000);
+    interaction.resume();
+    interaction.recordCall(call);
+    interaction.end();
+    const final = last(analytics);
+    expect(final.total_paused_ms).toBeGreaterThanOrEqual(5000);
+    expect(final.latency_ms).toBeLessThan(5000);
+  });
+});
+
+describe('resume from a snapshot', () => {
+  it('continues the same interaction with the snapshot identity and counters', () => {
+    vi.useFakeTimers();
+    const analytics = setup();
+    const first = startInteraction({ userId: 'u', conversationId: 'c', taskName: 'loop' });
+    first.recordCall(call);
+    const paused = JSON.parse(JSON.stringify(first.pause())) as PausedInteraction;
+    vi.advanceTimersByTime(3000);
+    const resumed = startInteraction({ resume: paused, userId: 'other', promptText: 'ignored' });
+    expect(resumed.id).toBe(first.id);
+    resumed.recordCall(call);
+    resumed.end();
+    expect(analytics.named('ai_user_prompt_created')).toHaveLength(1);
+    const final = last(analytics);
+    expect(analytics.named('ai_response_received').at(-1)?.userId).toBe('u');
+    expect(final).toMatchObject({
+      interaction_id: first.id,
+      conversation_id: 'c',
+      task_name: 'loop',
+      pause_count: 1,
+      llm_call_count: 1,
+    });
+    expect(final.total_paused_ms).toBeGreaterThanOrEqual(3000);
+  });
+
+  it('starts a fresh interaction, with a warning, from an unusable snapshot', async () => {
+    setup();
+    let interaction: ReturnType<typeof startInteraction> | undefined;
+    const warnings = await captureWarnings(() => {
+      interaction = startInteraction({
+        userId: 'u',
+        resume: { pause_count: 1 } as unknown as PausedInteraction,
+      });
+    });
+    expect(interaction!.id).toMatch(/^[0-9a-f-]{36}$/);
+    expect(warnings.join('\n')).toContain('resume');
+    interaction!.end();
+  });
+});
+
+describe('ai_task_started', () => {
+  it('is off by default', async () => {
+    const analytics = setup();
+    await aiTask('job', {}, () => undefined);
+    expect(analytics.named('ai_task_started')).toHaveLength(0);
+  });
+
+  it('is sent when a task starts, before its answer', async () => {
+    const analytics = setup({ emitTaskStarted: true });
+    await aiTask('job', { triggerSource: 'schedule', accountId: 'acme' }, () => {
+      expect(analytics.named('ai_task_started')).toHaveLength(1);
+    });
+    expect(analytics.one('ai_task_started').properties).toEqual({
+      conversation_id: expect.any(String),
+      interaction_id: expect.any(String),
+      account_id: 'acme',
+      trigger_source: 'schedule',
+      task_name: 'job',
+    });
+  });
+});
+
+it('end with paused status remains resumable and counts each segment once', () => {
+  const analytics = setup();
+  const i = startInteraction({ userId: 'u' });
+  for (let n = 0; n < 2; n++) {
+    i.recordCall({ ...call, costUsd: 0.01 });
+    expect(i.end({ status: 'paused', pauseReason: 'approval' })).toMatchObject({
+      response_status: 'paused',
+    });
+    expect(i.paused).toBe(true);
+    expect(i.ended).toBe(false);
+    i.resume();
+  }
+  i.recordCall({ ...call, costUsd: 0.01 });
+  i.end();
+  const segments = analytics.named('ai_response_received').map((e) => e.properties);
+  expect(segments.map((p) => p.response_status)).toEqual(['paused', 'paused', 'success']);
+  expect(segments.map((p) => p.llm_call_count)).toEqual([1, 1, 1]);
+  expect(segments.map((p) => p.total_cost_usd)).toEqual([0.01, 0.01, 0.01]);
+  expect(segments.map((p) => p.interaction_id)).toEqual([i.id, i.id, i.id]);
+  expect(segments[2]).toMatchObject({ pause_count: 2, total_paused_ms: expect.any(Number) });
+});
+
+it('a resume never inherits a different actor or account from context', () => {
+  const analytics = setup();
+  const first = startInteraction({ anonymousId: 'visitor' });
+  const snapshot = first.pause()!;
+  aiContext({ userId: 'other', accountId: 'other-account', feature: 'other-feature' }, () => {
+    const resumed = startInteraction({ resume: snapshot });
+    resumed.end();
+  });
+  const final = analytics.named('ai_response_received').at(-1)!;
+  expect(final.userId).toBeUndefined();
+  expect(final.anonymousId).toBe('visitor');
+  expect(final.properties).not.toHaveProperty('account_id');
+  expect(final.properties).not.toHaveProperty('feature');
+});
+
+it('rejects snapshots without pause timestamps and counters', async () => {
+  setup();
+  const first = startInteraction({ userId: 'u' });
+  let resumed: ReturnType<typeof startInteraction> | undefined;
+  const warnings = await captureWarnings(() => {
+    resumed = startInteraction({
+      userId: 'u',
+      resume: {
+        interaction_id: first.id,
+        conversation_id: first.conversationId,
+      } as PausedInteraction,
+    });
+  });
+  expect(resumed!.id).not.toBe(first.id);
+  expect(warnings.every((w) => w.includes('resume'))).toBe(true);
+  first.end();
+  resumed!.end();
+});

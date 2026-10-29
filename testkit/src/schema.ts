@@ -31,6 +31,7 @@ export const EVENT_NAMES = [
   'ai_user_prompt_created',
   'ai_response_received',
   'ai_llm_response_received',
+  'ai_task_started',
   'ai_user_action',
   'ai_interaction_classified',
   'ai_interaction_scored',
