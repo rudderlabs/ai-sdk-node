@@ -138,7 +138,7 @@ function recordFunctionResponses(interaction: Interaction, parts: Part[]): void 
     const error = response.error != null;
     interaction.recordToolResult(fr.id, {
       error,
-      result: error ? response.error : (response.output ?? response),
+      result: error ? response.error : 'output' in response ? response.output : response,
     });
   }
 }

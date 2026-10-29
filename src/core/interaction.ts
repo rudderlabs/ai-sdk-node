@@ -393,6 +393,7 @@ const sameModel = (a: string | null | undefined, b: string | null | undefined): 
   return x.startsWith(y) || y.startsWith(x);
 };
 
+// New optional server fields are merged over app extras only when the SDK sets them.
 // Properties are built when the event is sent, so a held prompt event reflects state
 // (such as the intent) set before the first model call.
 const RESERVED_PROPERTIES = new Set([
@@ -438,12 +439,6 @@ const RESERVED_PROPERTIES = new Set([
   'end_reason',
   'attachment_count',
   'attachment_types',
-  'block_reason',
-  'confidence',
-  'total_credits',
-  'compaction_count',
-  'agent_version',
-  'variant',
 ]);
 
 // Customer properties on a declared tool event never override these either.
@@ -1016,7 +1011,13 @@ export class Interaction {
       }
     }
     if (this.ended) return false;
-    if (responseKey && this.#seen.has(responseKey)) return false;
+    if (responseKey) {
+      const earlier = this.#seen.get(responseKey);
+      if (earlier) {
+        if (call.agentName && !earlier.agentName) earlier.agentName = call.agentName;
+        return false;
+      }
+    }
     const timed = typeof call.startedAt === 'number';
     const firstTokenAt = call.firstTokenAt ?? ambientDetails?.firstTokenAt;
     const recorded: RecordedCall = {
@@ -1258,7 +1259,9 @@ export class Interaction {
 
   /** Runs `fn` with this interaction active, so model calls inside report into it. */
   run<T>(fn: () => T): T {
-    return state.interactionStore.run(this, fn);
+    return aiContext({ agentVersion: this.agentVersion, variant: this.variant }, () =>
+      state.interactionStore.run(this, fn),
+    );
   }
 
   /**
@@ -2143,6 +2146,8 @@ export async function aiInteraction<T>(
     request,
     cookies,
     identityFromCookies,
+    agentVersion,
+    variant,
   } = options ?? {};
   return aiContext(
     {
@@ -2158,6 +2163,8 @@ export async function aiInteraction<T>(
       request,
       cookies,
       identityFromCookies,
+      agentVersion,
+      variant,
     },
     async () => {
       const interaction = startInteraction(options);

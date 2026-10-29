@@ -110,6 +110,7 @@ interface Scenario {
   steps: Json[];
   expected: Json[];
   exact_numbers?: boolean;
+  exact_call_timing?: boolean;
 }
 
 /** A declared tool rule in fixture form: functions named by behaviour. */
@@ -809,7 +810,7 @@ async function runStep(step: Json, state: RunState): Promise<void> {
 // ------------------------------------------------------------ normalisation and comparison
 
 /** Applies the fixture's normalisation rules to one emitted track message. */
-function normalise(events: Json[]): Json[] {
+function normalise(events: Json[], exactCallTiming = false): Json[] {
   const ids = new Map<string, string>();
   const counters = { int: 0, conv: 0 };
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -837,6 +838,12 @@ function normalise(events: Json[]): Json[] {
       'tool_duration_ms',
       'classifier_duration_ms',
     ]) {
+      if (
+        exactCallTiming &&
+        e.event === 'ai_llm_response_received' &&
+        (k === 'latency_ms' || k === 'time_to_first_token_ms')
+      )
+        continue;
       if (k in props) props[k] = measured(props[k]);
     }
     if (Array.isArray(props.tool_breakdown)) {
@@ -909,7 +916,7 @@ describe('cross-SDK conformance fixture', () => {
     } finally {
       warn.mockRestore();
     }
-    const actual = normalise(analytics.events as unknown as Json[]);
+    const actual = normalise(analytics.events as unknown as Json[], scenario.exact_call_timing);
     if (UPDATE) scenario.expected = actual;
     if (UPDATE_ONLY.has(scenario.name)) {
       updated.set(scenario.name, actual);

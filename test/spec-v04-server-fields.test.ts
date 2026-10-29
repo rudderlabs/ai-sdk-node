@@ -1,5 +1,6 @@
 // Spec v0.4 server fields: blocked answers, confidence, credits, per-call detail, versions,
 // MCP client tool calls and compaction.
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import {
   aiContext,
@@ -377,58 +378,49 @@ describe('compaction', () => {
   });
 });
 
-describe('review regressions', () => {
-  it.each([false, true])(
-    'uses credits of authoritative twin usage (adapter first: %s)',
-    async (adapterFirst) => {
-      const analytics = setup({ credits: (c) => c.inputTokens });
-      await aiInteraction({ userId: 'u' }, (i) => {
-        const now = Date.now();
-        const span = {
-          provider: 'openai',
-          model: 'm',
-          inputTokens: 1,
-          integration: 'tracing' as const,
-          startedAt: now,
-          endedAt: now,
-        };
-        const adapter = { ...span, integration: 'openai' as const, inputTokens: 10 };
-        i.recordCall(adapterFirst ? adapter : span);
-        i.recordCall(adapterFirst ? span : adapter);
-      });
-      expect(analytics.response()).toMatchObject({
-        llm_call_count: 1,
-        total_input_tokens: 10,
-        total_credits: 10,
-        usage_breakdown: [expect.objectContaining({ input_tokens: 10, credits: 10 })],
-      });
-    },
-  );
-
-  it('clears stale twin credits when authoritative usage is uncredited', async () => {
-    const analytics = setup({ credits: (c) => (c.inputTokens === 1 ? 1 : undefined) });
-    await aiInteraction({ userId: 'u' }, (i) => {
-      const now = Date.now();
+const twinCredits = JSON.parse(
+  readFileSync(new URL('../spec/fixtures/twin-credits-v0.1.json', import.meta.url), 'utf8'),
+) as {
+  cases: Array<{
+    name: string;
+    reports: Array<{
+      from_span: boolean;
+      input_tokens: number;
+      usage_known?: boolean;
+      credits?: number;
+    }>;
+    hook: Record<string, number>;
+    input_tokens: number;
+    credits?: number;
+  }>;
+};
+it.each(twinCredits.cases)('merges shared twin credits: $name', async (fixture) => {
+  const analytics = setup({ credits: (call) => fixture.hook[String(call.inputTokens)] });
+  await aiInteraction({ userId: 'u' }, (i) => {
+    const now = Date.now();
+    for (const report of fixture.reports)
       i.recordCall({
         provider: 'openai',
         model: 'm',
-        inputTokens: 1,
-        integration: 'tracing',
         startedAt: now,
         endedAt: now,
+        integration: report.from_span ? 'tracing' : 'openai',
+        inputTokens: report.input_tokens,
+        usageKnown: report.usage_known,
+        credits: report.credits,
       });
-      i.recordCall({
-        provider: 'openai',
-        model: 'm',
-        inputTokens: 10,
-        integration: 'openai',
-        startedAt: now,
-        endedAt: now,
-      });
-    });
-    expect(analytics.response()).not.toHaveProperty('total_credits');
-    expect((analytics.response().usage_breakdown as object[])[0]).not.toHaveProperty('credits');
   });
+  const response = analytics.response();
+  expect(response.llm_call_count).toBe(1);
+  expect(response.total_input_tokens).toBe(fixture.input_tokens);
+  const group = (response.usage_breakdown as Array<Record<string, unknown>>)[0]!;
+  if (fixture.credits === undefined) {
+    expect(response).not.toHaveProperty('total_credits');
+    expect(group).not.toHaveProperty('credits');
+  } else {
+    expect(response.total_credits).toBe(fixture.credits);
+    expect(group.credits).toBe(fixture.credits);
+  }
 });
 
 it('drops an in-flight call when its credit hook ends the interaction', async () => {
@@ -445,4 +437,38 @@ it('drops an in-flight call when its credit hook ends the interaction', async ()
     expect(i.callCount).toBe(0);
   });
   expect(analytics.response().llm_call_count).toBe(0);
+});
+
+const contextErrors = JSON.parse(
+  readFileSync(new URL('../spec/fixtures/context-errors-v0.1.json', import.meta.url), 'utf8'),
+) as {
+  cases: Array<{ name: string; status: number; code?: string; message: string; expected: string }>;
+};
+it.each(contextErrors.cases)('classifies shared context signal: $name', (fixture) => {
+  const error = Object.assign(new Error(fixture.message), {
+    status: fixture.status,
+    code: fixture.code,
+  });
+  expect(errorTypeForError(error)).toBe(fixture.expected);
+});
+
+it('deduplicates a response recorded reentrantly by the credit hook and keeps its agent', async () => {
+  let active: Parameters<Parameters<typeof aiInteraction>[1]>[0] | undefined;
+  const analytics = setup({
+    credits: () => {
+      active!.recordCall({ provider: 'openai', model: 'm', responseId: 'same', credits: 0 });
+      return 2;
+    },
+  });
+  await aiInteraction({ userId: 'u' }, (i) => {
+    active = i;
+    expect(
+      i.recordCall({ provider: 'openai', model: 'm', responseId: 'same', agentName: 'planner' }),
+    ).toBe(false);
+  });
+  expect(analytics.response()).toMatchObject({
+    llm_call_count: 1,
+    total_credits: 0,
+    usage_breakdown: [expect.objectContaining({ agent_name: 'planner' })],
+  });
 });

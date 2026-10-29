@@ -46,12 +46,17 @@ const RATE_LIMIT_CODES = new Set(['insufficient_quota', 'rate_limit_exceeded']);
 
 // A rejected request that did not fit the context window: the OpenAI code, else the providers' own
 // messages (Anthropic, Bedrock, Gemini, OpenAI-compatible servers).
-const CONTEXT_LIMIT_CODE = 'context_length_exceeded';
+const CONTEXT_LIMIT_CODES = new Set([
+  'context_length_exceeded',
+  'context_window_exceeded',
+  'prompt_too_long',
+]);
 const CONTEXT_LIMIT_MESSAGES = [
   'prompt is too long',
   'input is too long',
   'exceeds the maximum number of tokens',
   'maximum context length',
+  'context window',
 ];
 
 export const TOOL_ERROR_TYPES: ReadonlySet<string> = new Set([
@@ -117,7 +122,7 @@ function errorType(err: unknown, depth: number): string {
   ) {
     const message = typeof e.message === 'string' ? e.message.toLowerCase() : '';
     if (
-      codes.includes(CONTEXT_LIMIT_CODE) ||
+      codes.some((code) => typeof code === 'string' && CONTEXT_LIMIT_CODES.has(code)) ||
       CONTEXT_LIMIT_MESSAGES.some((m) => message.includes(m))
     )
       return 'context_limit';
