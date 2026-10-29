@@ -300,8 +300,10 @@ export function rudderstackMiddleware(
       approval?: boolean;
       cancelled: boolean;
       startedAt: number;
+      firstTokenAt?: number | undefined;
     },
   ): void => {
+    const endedAt = Date.now();
     const u = usageOf(r.usage, r.providerMetadata);
     const gateway = gatewayOf(r.providerMetadata);
     const requested = typeof model.modelId === 'string' ? model.modelId : undefined;
@@ -320,6 +322,8 @@ export function rudderstackMiddleware(
       errorType: r.cancelled ? 'cancelled' : undefined,
       usageKnown: u !== undefined && !r.cancelled,
       startedAt: r.startedAt,
+      endedAt,
+      firstTokenAt: r.firstTokenAt,
       outputText: r.text === '' ? undefined : r.text,
     });
     if (recorded && r.toolCalls.length) {
@@ -339,7 +343,9 @@ export function rudderstackMiddleware(
     err: unknown,
     startedAt: number,
   ): void => {
-    if (ephemeral) return recordError(interaction, ephemeral, model, err, startedAt);
+    const endedAt = Date.now();
+    if (ephemeral)
+      return recordError(interaction, ephemeral, model, err, startedAt, undefined, endedAt);
     // An answer this error ends before the attempt is recorded still takes the call's error_type.
     if (!wasRecorded(err)) noteCallErrorType(err, errorTypeForError(err));
     let waiting = pending.get(interaction);
@@ -348,7 +354,8 @@ export function rudderstackMiddleware(
       prompt,
       model,
       record: () => {
-        if (waiting.delete(attempt)) recordError(interaction, ephemeral, model, err, startedAt);
+        if (waiting.delete(attempt))
+          recordError(interaction, ephemeral, model, err, startedAt, undefined, endedAt);
       },
     };
     waiting.add(attempt);
@@ -368,7 +375,9 @@ export function rudderstackMiddleware(
       providerMetadata?: unknown;
       responseId?: string;
       modelId?: string;
+      firstTokenAt?: number;
     },
+    endedAt = Date.now(),
   ): void => {
     safe(() => {
       const errorType = errorTypeForError(err);
@@ -388,6 +397,8 @@ export function rudderstackMiddleware(
           agentName,
           errorType,
           startedAt,
+          endedAt,
+          firstTokenAt: seen?.firstTokenAt,
         });
       }
       // tools the model already invoked still count
@@ -486,6 +497,7 @@ export function rudderstackMiddleware(
           toolResults: ToolResultPart[];
           text: string;
           approval?: boolean;
+          firstTokenAt?: number;
         } = {
           toolCalls: [],
           toolResults: [],
@@ -523,12 +535,12 @@ export function rudderstackMiddleware(
                   if (part.modelId) seen.modelId = part.modelId;
                   break;
                 case 'text-delta':
-                  interaction.firstTokenAt();
+                  interaction.firstTokenAt((seen.firstTokenAt ??= Date.now()));
                   if (interaction.keepsText) seen.text += part.delta;
                   break;
                 case 'reasoning-delta':
                 case 'tool-input-start':
-                  interaction.firstTokenAt();
+                  interaction.firstTokenAt((seen.firstTokenAt ??= Date.now()));
                   break;
                 case 'tool-call':
                   seen.toolCalls.push(toolCallOf(part, agentName));

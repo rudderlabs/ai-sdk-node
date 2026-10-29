@@ -885,3 +885,99 @@ describe('containment: SDK failures never reach the caller', () => {
     expect(out).toBe(streamed);
   });
 });
+
+describe('per-call stream timing regressions', () => {
+  afterEach(() => vi.restoreAllMocks());
+  it.each(['text-delta', 'reasoning-delta', 'tool-input-start'] as const)(
+    'records TTFT for %s on each call',
+    async (type) => {
+      const analytics = setup({ emitLlmCalls: true });
+      let now = Date.now();
+      vi.spyOn(Date, 'now').mockImplementation(() => now);
+      const middleware = rudderstackMiddleware();
+      type Args = Parameters<NonNullable<typeof middleware.wrapStream>>[0];
+      await aiInteraction({ userId: 'u' }, async () => {
+        for (const offset of [10, 30]) {
+          const start = now;
+          const makeStream = () =>
+            new ReadableStream({
+              start(controller) {
+                now = start + offset;
+                controller.enqueue({ type, id: 't', delta: 'x' });
+                controller.enqueue({ type: 'finish', finishReason: stop, usage: usage(1, 1) });
+                controller.close();
+              },
+            });
+          const result = await middleware.wrapStream!({
+            model: { provider: 'openai', modelId: 'm' },
+            params: { prompt: [] },
+            doStream: async () => ({ stream: makeStream() }),
+          } as unknown as Args);
+          for await (const _ of result.stream as unknown as AsyncIterable<unknown>);
+          now += 100;
+        }
+      });
+      expect(
+        analytics.named('ai_llm_response_received').map((e) => e.properties.time_to_first_token_ms),
+      ).toEqual([10, 30]);
+    },
+  );
+
+  it('ends deferred failed-call latency when the provider rejects', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const middleware = rudderstackMiddleware();
+    type Args = Parameters<NonNullable<typeof middleware.wrapGenerate>>[0];
+    await aiInteraction({ userId: 'u' }, async () => {
+      try {
+        await middleware.wrapGenerate!({
+          model: { provider: 'openai', modelId: 'm' },
+          params: { prompt: [] },
+          doGenerate: async () => {
+            now += 10;
+            throw new Error('provider failed');
+          },
+        } as unknown as Args);
+      } catch {
+        /* the app handles the provider error */
+      }
+      now += 100;
+    });
+    expect(analytics.one('ai_llm_response_received').properties.latency_ms).toBe(10);
+  });
+});
+
+it.each(['error', 'cancelled', 'empty'] as const)(
+  'keeps per-call TTFT for %s streams only after output',
+  async (outcome) => {
+    const analytics = setup({ emitLlmCalls: true });
+    const middleware = rudderstackMiddleware();
+    type Args = Parameters<NonNullable<typeof middleware.wrapStream>>[0];
+    await aiInteraction({ userId: 'u' }, async () => {
+      const stream = new ReadableStream({
+        start(c) {
+          if (outcome !== 'empty') c.enqueue({ type: 'text-delta', id: 't', delta: 'x' });
+          if (outcome === 'error')
+            c.enqueue({ type: 'error', error: new Error('provider failed') });
+          if (outcome !== 'cancelled') c.close();
+        },
+      });
+      const result = await middleware.wrapStream!({
+        model: { provider: 'openai', modelId: 'm' },
+        params: { prompt: [] },
+        doStream: async () => ({ stream }),
+      } as unknown as Args);
+      const reader = result.stream.getReader();
+      if (outcome === 'cancelled') {
+        await reader.read();
+        await reader.cancel();
+      } else {
+        while (!(await reader.read()).done);
+      }
+    });
+    const props = analytics.one('ai_llm_response_received').properties;
+    if (outcome === 'empty') expect(props).not.toHaveProperty('time_to_first_token_ms');
+    else expect(props.time_to_first_token_ms).toBeGreaterThanOrEqual(0);
+  },
+);
