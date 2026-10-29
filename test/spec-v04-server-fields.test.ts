@@ -578,3 +578,75 @@ describe('review regressions', () => {
     expect(overflow.response()).not.toHaveProperty('total_credits');
   });
 });
+
+describe('second review regressions', () => {
+  it.each([
+    [NaN, 100],
+    [Infinity, 100],
+    [-Infinity, 100],
+    [0, NaN],
+    [0, Infinity],
+    [0, -Infinity],
+    [-1e308, 1e308],
+  ])('omits non-finite call timing (%s, %s)', async (startedAt, endedAt) => {
+    const analytics = setup({ emitLlmCalls: true });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ ...call, startedAt, endedAt, firstTokenAt: 0 });
+    });
+    const detail = analytics.one('ai_llm_response_received').properties;
+    expect(detail).not.toHaveProperty('latency_ms');
+    expect(detail).not.toHaveProperty('time_to_first_token_ms');
+  });
+
+  it('merges a wrapper into a span with the same response ID', async () => {
+    const analytics = setup({
+      emitLlmCalls: true,
+      credits: (c) => (c.callPurpose === 'planning' ? 7 : undefined),
+    });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      expect(i.recordCall({ ...call, integration: 'tracing', responseId: 'shared' })).toBe(true);
+      expect(
+        i.recordCall({
+          ...call,
+          integration: 'openai',
+          responseId: 'shared',
+          callPurpose: 'planning',
+          byok: true,
+        }),
+      ).toBe(false);
+      expect(
+        i.recordCall({
+          ...call,
+          integration: 'openai',
+          responseId: 'shared',
+          callPurpose: 'planning',
+        }),
+      ).toBe(false);
+    });
+    expect(analytics.named('ai_llm_response_received')).toHaveLength(1);
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 1,
+      total_credits: 7,
+      usage_breakdown: [expect.objectContaining({ call_purpose: 'planning', credits: 7 })],
+    });
+  });
+
+  it('retains metadata from an outer report of a nested wrapper', async () => {
+    const analytics = setup({ credits: (c) => (c.callPurpose === 'answer' ? 3 : undefined) });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ ...call, integration: 'openai', responseId: 'nested' });
+      i.recordCall({
+        ...call,
+        integration: 'openai',
+        responseId: 'nested',
+        callPurpose: 'answer',
+        byok: true,
+      });
+    });
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 1,
+      total_credits: 3,
+      usage_breakdown: [expect.objectContaining({ call_purpose: 'answer', credits: 3 })],
+    });
+  });
+});

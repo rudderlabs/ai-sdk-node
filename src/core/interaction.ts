@@ -930,9 +930,16 @@ export class Interaction {
       const key = JSON.stringify([call.provider ?? '', call.responseId]);
       const earlier = this.#seen.get(key);
       if (earlier) {
-        // A framework seeing a call its provider wrapper already reported adds its agent name.
+        // Repeated reports need no hook call, unless they can enrich the retained report.
         if (call.agentName && !earlier.agentName) earlier.agentName = call.agentName;
-        return false;
+        const details = ambientDetails;
+        const enriches =
+          ((nonEmpty(call.callPurpose) ?? nonEmpty(details?.callPurpose)) !== undefined &&
+            earlier.callPurpose === undefined) ||
+          ((call.fallbackUsed ?? details?.fallbackUsed) !== undefined &&
+            earlier.fallbackUsed === undefined) ||
+          ((call.byok ?? details?.byok) !== undefined && earlier.byok === undefined);
+        if (!(earlier.fromSpan !== fromSpan && !earlier.matched) && !enriches) return false;
       }
       responseKey = key;
     }
@@ -1011,14 +1018,10 @@ export class Interaction {
       }
     }
     if (this.ended) return false;
-    if (responseKey) {
-      const earlier = this.#seen.get(responseKey);
-      if (earlier) {
-        if (call.agentName && !earlier.agentName) earlier.agentName = call.agentName;
-        return false;
-      }
-    }
-    const timed = typeof call.startedAt === 'number';
+    const timed =
+      typeof call.startedAt === 'number' &&
+      Number.isFinite(call.startedAt) &&
+      Number.isFinite(endedAt - startedAt);
     const firstTokenAt = call.firstTokenAt ?? ambientDetails?.firstTokenAt;
     const recorded: RecordedCall = {
       provider: call.provider,
@@ -1045,6 +1048,7 @@ export class Interaction {
       timeToFirstTokenMs:
         timed &&
         typeof firstTokenAt === 'number' &&
+        Number.isFinite(firstTokenAt) &&
         firstTokenAt >= startedAt &&
         firstTokenAt <= endedAt
           ? Math.round(firstTokenAt - startedAt)
@@ -1058,6 +1062,20 @@ export class Interaction {
       endedAt,
       matched: false,
     };
+    if (responseKey) {
+      const earlier = this.#seen.get(responseKey);
+      if (earlier) {
+        if (earlier.fromSpan !== fromSpan && !earlier.matched) mergeTwin(earlier, recorded);
+        else {
+          earlier.agentName ??= recorded.agentName;
+          earlier.callPurpose ??= recorded.callPurpose;
+          earlier.fallbackUsed ??= recorded.fallbackUsed;
+          earlier.byok ??= recorded.byok;
+          earlier.credits ??= recorded.credits;
+        }
+        return false;
+      }
+    }
     // The credit hook may have recorded (or matched) a twin, so select it after re-entry.
     const twin = this.#twin(call, fromSpan, startedAt, endedAt);
     if (twin) {
