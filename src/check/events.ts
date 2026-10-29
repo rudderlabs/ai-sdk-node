@@ -211,10 +211,16 @@ export function check(
     const anon = or(get(m, 'anonymousId'), get(m, 'anonymous_id'));
     const context = obj(m.get('context'));
     const w = obj(context.get('wrapperLibrary'));
-    // Legacy events can carry tool fields too; --expect-legacy disambiguates customer names.
+    // AI join IDs identify client tools even when their customer name is also legacy.
+    const joinedClientTool =
+      !isAiName(name) &&
+      props.has('conversation_id') &&
+      props.has('interaction_id') &&
+      props.has('tool_name');
     const isClient =
       props.get('source') === 'client' &&
       (clientNames.has(name) ||
+        joinedClientTool ||
         (!isAiName(name) &&
           !w.size &&
           !opts.expectLegacy.includes(name) &&
@@ -247,12 +253,12 @@ export function check(
       return;
     }
     names.add(name);
-    const isMcp = MCP_EVENTS.has(name) || w.get('integration') === 'mcp';
+    const isMcp = MCP_EVENTS.has(name) || (!isClient && w.get('integration') === 'mcp');
     const integration = w.get('integration');
     const isTracing = typeof integration === 'string' && TRACING.includes(integration);
     // a raw tracing span may carry a custom eventName; past the legacy branch, any other event with a
     // customer name was sent by an AI SDK as a declared tool event
-    const isSpan = name === 'ai_otel_span' || (isTracing && !KNOWN_EVENTS.has(name));
+    const isSpan = name === 'ai_otel_span' || (!isClient && isTracing && !KNOWN_EVENTS.has(name));
     const isDeclared = !isAiName(name) && !isSpan;
     // the browser SDK sends anonymousId on every event
     if (!truthy(user) && !truthy(anon)) problems.push(`${where}: no userId or anonymousId`);
