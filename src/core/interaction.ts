@@ -270,6 +270,8 @@ export interface PausedInteraction {
   trigger_event_id?: string;
   parent_interaction_id?: string;
   intent?: string;
+  outcome?: string;
+  integration?: Integration;
   trace_id?: string;
 }
 
@@ -534,6 +536,11 @@ const PENDING_CALL_FIELDS: PendingFields = [
   ['service_tier', 'serviceTier', 's'],
   ['server_tool_call_count', 'serverToolCallCount', 'i'],
   ['server_tool_cost_usd', 'serverToolCostUsd', 'pf'],
+  ['usage_known', 'usageKnown', 'pb'],
+  ['from_span', 'fromSpan', 'pb'],
+  ['matched', 'matched', 'pb'],
+  ['started_at', 'startedAt', 'pi'],
+  ['ended_at', 'endedAt', 'pi'],
 ];
 
 const PENDING_TOOL_FIELDS: PendingFields = [
@@ -959,7 +966,7 @@ export class Interaction {
 
   /** Whether the run is paused ({@link Interaction.pause}) and not resumed or ended yet. */
   get paused(): boolean {
-    return this.#pausedAt !== undefined;
+    return this.#pausing || this.#pausedAt !== undefined;
   }
 
   /** @internal Whether it continues a run from a `resume` snapshot. */
@@ -1666,7 +1673,6 @@ export class Interaction {
     if (this.ended || this.#untracked || this.#pausing) return undefined;
     if (this.#pausedAt !== undefined) return this.#snapshot();
     this.#pausing = true;
-    this.#pausedAt = Date.now();
     this.#pauseCount++;
     this.#endAfterStreams = false;
     if (state.openInteractions.get(this.id)?.deref() === this)
@@ -1680,10 +1686,16 @@ export class Interaction {
       const props = safe(
         () => ({
           ...customProperties(extraProperties),
-          ...this.#build('paused', undefined, responseText, reason, undefined, false),
+          ...this.#build('paused', undefined, responseText, reason, undefined, false, () => {
+            // Redactors can add tools. Their events and any reentrant writes belong
+            // to this segment, so flush them before capturing its totals.
+            for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'pause');
+          }),
         }),
         'pause',
       );
+      // Finalization belongs to segment latency, not to the wait before resume.
+      this.#pausedAt = Date.now();
       this.#pausedResponse = props;
       this.#calls.length = 0;
       this.#overflow.clear();
@@ -1725,15 +1737,19 @@ export class Interaction {
   }
 
   #restorePending(snapshot: PausedInteraction): void {
+    if (typeof snapshot.outcome === 'string') this.outcome = snapshot.outcome;
+    if (typeof snapshot.integration === 'string') this.integration = snapshot.integration;
     for (const p of Array.isArray(snapshot.pending_calls) ? snapshot.pending_calls : []) {
       if (!p || typeof p !== 'object') continue;
+      const restored = restorePending(p, PENDING_CALL_FIELDS);
       const c = {
-        ...restorePending(p, PENDING_CALL_FIELDS),
-        usageKnown: true,
-        fromSpan: false,
-        matched: true,
-        startedAt: Date.now(),
-        endedAt: Date.now(),
+        ...restored,
+        // Older snapshots lack matching state: keep their conservative no-match behavior.
+        usageKnown: restored.usageKnown ?? true,
+        fromSpan: restored.fromSpan ?? false,
+        matched: restored.matched ?? true,
+        startedAt: restored.startedAt ?? Date.now(),
+        endedAt: restored.endedAt ?? Date.now(),
       } as unknown as RecordedCall;
       if (p.unpriced === true) {
         c.costUsd = undefined;
@@ -1808,6 +1824,8 @@ export class Interaction {
       ['trigger_event_id', this.triggerEventId],
       ['parent_interaction_id', this.parentInteractionId],
       ['intent', this.intent],
+      ['outcome', this.outcome],
+      ['integration', this.integration],
       ['trace_id', this.traceId],
     ];
     for (const [key, value] of optional) if (value) Object.assign(s, { [key]: value });
@@ -2111,10 +2129,12 @@ export class Interaction {
     endReason: EndReason | undefined,
     blockReason: BlockReason | undefined,
     final: boolean,
+    beforeCapture?: () => void,
   ) {
     // Redaction may record buffered usage; capture the segment only after it returns.
     const text =
       responseText !== undefined && this.captureContent ? redactText(responseText) : undefined;
+    beforeCapture?.();
     const calls = this.#allCalls();
     const last = this.#last;
     // The last call decides: a failed final call fails the answer even after earlier

@@ -195,6 +195,187 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it.each(['openai', 'tracing'] as const)(
+  'deduplicates pending adapter/span twins after JSON restoration (first=%s)',
+  (first) => {
+    const run = (restore: boolean) => {
+      const analytics = setup();
+      let i = startInteraction({ userId: 'u', emitPrompt: false });
+      const pending = {
+        ...call,
+        inputTokens: 5,
+        startedAt: 100,
+        endedAt: 200,
+        integration: first,
+      };
+      const track = analytics.track.bind(analytics);
+      analytics.track = (message) => {
+        track(message);
+        if (message.properties?.response_status === 'paused') i.recordCall(pending);
+      };
+      const snapshot = i.pause();
+      if (restore)
+        i = startInteraction({ resume: JSON.parse(JSON.stringify(snapshot)) as PausedInteraction });
+      i.resume();
+      const accepted = i.recordCall({
+        ...pending,
+        integration: first === 'openai' ? 'tracing' : 'openai',
+      });
+      // Once matched, a third report is a new call; a nonoverlapping window is too.
+      const third = i.recordCall(pending);
+      const separate = i.recordCall({ ...pending, startedAt: 300, endedAt: 400 });
+      i.end();
+      return {
+        accepted,
+        third,
+        separate,
+        calls: last(analytics).llm_call_count,
+        tokens: last(analytics).total_tokens,
+      };
+    };
+    const expected = run(false);
+    expect(expected).toEqual({
+      accepted: false,
+      third: true,
+      separate: true,
+      calls: 3,
+      tokens: 21,
+    });
+    expect(run(true)).toEqual(expected);
+  },
+);
+
+it.each([false, true])(
+  'restores pending span matching and partial usage (matched=%s)',
+  (matched) => {
+    const run = (restore: boolean) => {
+      const analytics = setup();
+      let i = startInteraction({ userId: 'u', emitPrompt: false });
+      const pending = { ...call, startedAt: 100, endedAt: 200, inputTokens: 5 };
+      const track = analytics.track.bind(analytics);
+      analytics.track = (message) => {
+        track(message);
+        if (message.properties?.response_status !== 'paused') return;
+        i.recordCall({
+          ...pending,
+          inputTokens: 0,
+          outputTokens: 0,
+          integration: 'openai',
+          usageKnown: false,
+        });
+        if (matched) i.recordCall({ ...pending, integration: 'tracing' });
+      };
+      const snapshot = i.pause();
+      if (restore)
+        i = startInteraction({ resume: JSON.parse(JSON.stringify(snapshot)) as PausedInteraction });
+      i.resume();
+      const accepted = i.recordCall({ ...pending, integration: 'tracing' });
+      i.end();
+      return {
+        accepted,
+        calls: last(analytics).llm_call_count,
+        tokens: last(analytics).total_tokens,
+        cost: last(analytics).total_cost_usd,
+      };
+    };
+    const expected = run(false);
+    expect(expected).toMatchObject({
+      accepted: matched,
+      calls: matched ? 2 : 1,
+      tokens: matched ? 14 : 7,
+    });
+    expect(run(true)).toEqual(expected);
+  },
+);
+
+it('emits declared events for tools added by a pause redactor before clearing them', () => {
+  const analytics = setup({
+    captureContent: true,
+    toolBreakdown: true,
+    redact: (text) => {
+      i.recordToolCall(1, [{ name: 'lookup', id: 'redactor-tool' }]);
+      return text;
+    },
+    eventRules: {
+      tools: {
+        lookup: {
+          event: 'lookup_done',
+          properties: () => {
+            i.recordCall(call);
+            return {};
+          },
+        },
+      },
+    },
+  });
+  const i = startInteraction({ userId: 'u', emitPrompt: false });
+  i.pause({ responseText: 'approval' });
+  expect(analytics.names()).toEqual(['lookup_done', 'ai_response_received']);
+  expect(analytics.one('lookup_done').properties).toMatchObject({
+    tool_call_id: 'redactor-tool',
+    tool_status: 'unknown',
+  });
+  expect(last(analytics).tool_call_count).toBe(1);
+  expect(last(analytics).total_tokens).toBe(12);
+  i.resume();
+  i.end();
+  expect(last(analytics).tool_call_count).toBe(0);
+  expect(analytics.named('lookup_done')).toHaveLength(1);
+});
+
+it('preserves outcome and integration in JSON snapshots across empty segments', () => {
+  const analytics = setup();
+  const i = startInteraction({ userId: 'u', emitPrompt: false });
+  i.setOutcome('escalated');
+  i.recordCall({ ...call, integration: 'openai' });
+  const snapshot = JSON.parse(JSON.stringify(i.pause())) as PausedInteraction;
+  const restored = startInteraction({ resume: snapshot });
+  const second = JSON.parse(JSON.stringify(restored.pause())) as PausedInteraction;
+  startInteraction({ resume: second }).end();
+  expect(analytics.named('ai_response_received').map((e) => e.properties.outcome)).toEqual([
+    'escalated',
+    'escalated',
+    'escalated',
+  ]);
+  expect(analytics.integrations()).toEqual(['openai', 'openai', 'openai']);
+});
+
+it.each(['finalizer', 'redactor'])('starts paused time after the %s completes', (source) => {
+  vi.useFakeTimers();
+  const analytics = setup({
+    captureContent: true,
+    redact: (text) => {
+      if (source === 'redactor') vi.advanceTimersByTime(1000);
+      return text;
+    },
+  });
+  const i = startInteraction({ userId: 'u', emitPrompt: false });
+  if (source === 'finalizer') i.beforeEnd(() => vi.advanceTimersByTime(1000));
+  const snapshot = i.pause({ responseText: 'approval' });
+  expect(snapshot?.paused_at).toBe(Date.now());
+  expect(last(analytics).latency_ms).toBe(1000);
+  vi.advanceTimersByTime(250);
+  i.resume();
+  i.end();
+  expect(last(analytics).total_paused_ms).toBe(250);
+  expect(last(analytics).latency_ms).toBe(0);
+});
+
+it('remains resumable when a finalizer first supplies a paused outcome', () => {
+  const analytics = setup();
+  const i = startInteraction({ userId: 'u', emitPrompt: false });
+  i.beforeEnd(() => i.hintOutcome('paused', undefined, 'approval'));
+  i.end();
+  expect(i.paused && !i.ended).toBe(true);
+  i.resume();
+  expect(i.recordCall(call)).toBe(true);
+  i.end();
+  expect(analytics.named('ai_response_received').map((e) => e.properties.response_status)).toEqual([
+    'paused',
+    'success',
+  ]);
+});
+
 describe('pause', () => {
   it('returns a JSON snapshot of the paused run', () => {
     setup();
