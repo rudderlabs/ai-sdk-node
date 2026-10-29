@@ -689,7 +689,10 @@ describe('review regressions', () => {
     expect(result.out).toContain('tool_name');
   });
   it('keeps legacy and joined browser tool migration rows separate', () => {
-    const legacy = { event: 'run_query', properties: { rows: 1 } };
+    const legacy = {
+      event: 'run_query',
+      properties: { source: 'client', tool_name: 'run_query', rows: 1 },
+    };
     const before = captureEvents([legacy]);
     const after = captureEvents([
       legacy,

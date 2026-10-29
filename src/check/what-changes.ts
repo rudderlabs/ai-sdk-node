@@ -35,7 +35,7 @@ const VARY =
 /** Own rows for browser AI copies, legacy events with AI names, and SDK events with customer names. */
 function rowKey(m: JsonObject): string {
   const name = m.get('event') as string;
-  if (isClientEvent(m)) {
+  if (isClientEvent(m, [name])) {
     return `${name} (browser)`;
   }
   const sdk = obj(obj(m.get('context')).get('wrapperLibrary')).get('name');
