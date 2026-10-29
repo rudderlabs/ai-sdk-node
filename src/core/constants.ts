@@ -19,13 +19,16 @@ export const LIBRARY_NAME = '@rudderstack/ai';
 export const ACTION_TYPES: ReadonlySet<ActionType> = new Set([
   'feedback_given',
   'feedback_retracted',
+  'feedback_dismissed',
   'copied_response',
   'shared',
+  'exported',
   'reported',
   'regenerated',
   'accepted',
   'rejected',
   'edited',
+  'reverted',
   'clicked_through',
 ]);
 

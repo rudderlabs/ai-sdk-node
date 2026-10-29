@@ -470,6 +470,9 @@ describe('schema validation', () => {
     expect(loadSchema(bundled(SPEC_FILE)).get('$id')).toBe(
       'https://rudderstack.com/schemas/ai-events/0.3.0',
     );
+    expect(loadSchema(bundled(CLIENT_FILE)).get('$id')).toBe(
+      'https://rudderstack.com/schemas/ai-client-events/0.2.0',
+    );
   });
 });
 

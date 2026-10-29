@@ -9,7 +9,7 @@ Every event the SDK sends, with sample payloads. The JSON Schema is [`spec/ai-ev
 - [Declared tool events](#declared-tool-events): names you choose, opt-in.
 - [MCP server events](#mcp-server-events) (`mcp_*`): `wrapMcpServer` from `@rudderstack/ai/mcp`.
 
-All `ai_*` and chat declared tool events carry `conversation_id`, `interaction_id` and, when set, `feature`, `surface`, `account_id`, `on_behalf_of`, `trigger_source`, `trigger_event_id`, `task_name` and `parent_interaction_id` (`ai_user_action`: `account_id`, `on_behalf_of` and `surface`; see [Background agents](../README.md#background-agents)); the spec version travels in `context.wrapperLibrary.specVersion` (see below). Generated `interaction_id` values, and `conversation_id` values minted when you pass none, are UUID v4; IDs you pass are sent unchanged. See the [schema](../spec/ai-events-v0.3.schema.json) for every field.
+All `ai_*` and chat declared tool events carry `conversation_id`, `interaction_id` and, when set, `feature`, `surface`, `account_id`, `on_behalf_of`, `trigger_source`, `trigger_event_id`, `task_name` and `parent_interaction_id` (`ai_user_action`: `account_id`, `on_behalf_of` and `surface`; see [Background agents](../README.md#background-agents)); the spec version travels in `context.wrapperLibrary.specVersion` (see below). Generated `interaction_id` values are UUID v4; IDs you pass are sent unchanged. With `oneShot: true` and no explicit or context `conversationId`, an interaction uses its `interaction_id` as `conversation_id`. The default still mints a separate conversation ID. See the [schema](../spec/ai-events-v0.3.schema.json) for every field.
 
 Every event's `properties` stay within 30,000 serialized bytes, since RudderStack rejects an event over 32 KiB. An event over that budget loses its captured text first (`response_text`, `prompt_text`, `action_details.feedback_text`), then `tool_breakdown` and `usage_breakdown` entries from the end, so its metrics still arrive. A [declared tool event](#declared-tool-events) over it (on chat integrations or an MCP server) is sent without its `properties()` output. The budget covers the `mcp_*` events too.
 
@@ -360,7 +360,7 @@ What the user did with the answer (`trackAction`).
 }
 ```
 
-`action_type` is `feedback_given`, `feedback_retracted`, `copied_response`, `shared`, `reported`, `regenerated`, `accepted`, `rejected` or `edited` (the user kept an AI suggestion or artifact unchanged, discarded it, or kept it after changing it), or `clicked_through` with `action_details.card_kind` and `target_type` (never a URL). `feedback_retracted` clears the feedback: the latest `feedback_given` or `feedback_retracted` per `interaction_id` is the final state. A non-standard `action_type` is sent with a warning.
+`action_type` is `feedback_given`, `feedback_retracted`, `feedback_dismissed`, `copied_response`, `shared`, `exported`, `reported`, `regenerated`, `accepted`, `rejected` or `edited` (the user kept an AI suggestion or artifact unchanged, discarded it, or kept it after changing it), or `clicked_through` with `action_details.card_kind` and `target_type` (never a URL). `feedback_retracted` clears the feedback: the latest `feedback_given` or `feedback_retracted` per `interaction_id` is the final state. A non-standard `action_type` is sent with a warning.
 
 - `trackAction` needs `interactionId` and a `conversationId` (its own or the enclosing `aiContext`'s); without them the event is dropped with a warning. It never throws.
 - `action_details.feedback_type`, `feedback_text`, `card_kind` and `target_type` must be strings; a wrong-typed one is dropped with a warning. `feedback_text` is sent only with content capture on, [masked](../README.md#privacy).
@@ -396,3 +396,5 @@ Every event carries `context.wrapperLibrary` next to the `context.library` set b
 ```
 
 `integration` is the integration that recorded the interaction's first model call (`openai`, `openai-agents`, `anthropic`, `bedrock`, `google-genai`, `vercel-ai-sdk`, `langchain`, `claude-agent-sdk`, or `tracing` / `tracing/vercel-ai-sdk` for [calls from spans](tracing.md#product-events-from-spans)), `mcp` for events from an MCP server wrapped with `wrapMcpServer`, or `manual` for `trackAction`, `trackScore` and interactions without calls. If your own context (`aiContext({ context })`, `aiInteraction({ context })`, `trackAction({ context })`) already has a `wrapperLibrary`, it is nested inside ours as `wrapperLibrary.wrapperLibrary`. Because the prompt event carries the integration too, it is sent when the first model call is recorded (or when the interaction ends), with its original `timestamp`.
+
+Client events for web and mobile SDKs, including additions since v0.4: [client-events.md](client-events.md).

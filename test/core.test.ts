@@ -1357,6 +1357,18 @@ describe('trackAction', () => {
     expect(analytics.events).toHaveLength(1);
   });
 
+  it.each(['feedback_dismissed', 'exported', 'reverted'] as const)(
+    'accepts v0.4 action %s without warnings',
+    async (actionType) => {
+      const analytics = setup();
+      const warnings = await captureWarnings(() =>
+        trackAction({ userId: 'u', conversationId: 'c', interactionId: 'i', actionType }),
+      );
+      expect(warnings).toEqual([]);
+      expect(analytics.one('ai_user_action').properties.action_type).toBe(actionType);
+    },
+  );
+
   it('sends a feedback retraction as a standard action, without a warning', async () => {
     const analytics = setup();
     const warnings = await captureWarnings(() =>

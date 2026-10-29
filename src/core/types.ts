@@ -81,13 +81,16 @@ export type Trigger = 'user' | 'system';
 export type ActionType =
   | 'feedback_given'
   | 'feedback_retracted'
+  | 'feedback_dismissed'
   | 'copied_response'
   | 'shared'
+  | 'exported'
   | 'reported'
   | 'regenerated'
   | 'accepted'
   | 'rejected'
   | 'edited'
+  | 'reverted'
   | 'clicked_through';
 
 /** Extra message context merged into every event, such as `{ app: { build: '7' } }`. */

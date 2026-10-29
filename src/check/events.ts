@@ -35,7 +35,15 @@ export const CLIENT_ONLY = new Set([
   'ai_conversation_switched',
   'ai_conversation_renamed',
   'ai_conversation_deleted',
+  'ai_conversation_pinned',
+  'ai_conversation_shared',
+  'ai_agent_selected',
+  'ai_suggestion_shown',
+  'ai_feedback_requested',
+  'ai_limit_reached',
 ]);
+/** Feedback about a whole conversation or feature: its interaction_id is minted for it, no answer has it. */
+const SCOPED_FEEDBACK = ['conversation', 'feature'];
 const MCP_EVENTS = new Set([
   'mcp_client_seen',
   'mcp_tool_called',
@@ -202,8 +210,11 @@ export function check(
     const anon = or(get(m, 'anonymousId'), get(m, 'anonymous_id'));
     const context = obj(m.get('context'));
     const w = obj(context.get('wrapperLibrary'));
-    // a legacy event may use source too
-    const isClient = props.get('source') === 'client' && clientNames.has(name);
+    // a legacy event may use source too; a client app's declared tool event carries tool_name or tool_status
+    const isClient =
+      props.get('source') === 'client' &&
+      (clientNames.has(name) ||
+        (!isAiName(name) && !w.size && (props.has('tool_name') || props.has('tool_status'))));
     const where = `#${i} ${name}`;
     // Provenance: only an AI SDK's wrapperLibrary marks an AI send; another adapter's tag is legacy,
     // unless the event uses an AI name not listed in --expect-legacy (then it fails the SDK-name check).
@@ -248,7 +259,8 @@ export function check(
     }
     if (isClient) {
       // clientNames come from the client schema's $defs
-      for (const e of schemas.errors(client, name, props)) {
+      const clientDefinition = isAiName(name) ? name : 'declared_tool_event';
+      for (const e of schemas.errors(client, clientDefinition, props)) {
         problems.push(`${where} (client schema): ${e}`);
       }
     }
@@ -259,7 +271,7 @@ export function check(
       : name;
     if (SPEC_EVENTS.has(name) || MCP_EVENTS.has(name) || isDeclared) {
       // client copies: spec and client schema
-      if (props.get('source') === 'client' && !CLIENT_COPIES.has(name)) {
+      if (props.get('source') === 'client' && !CLIENT_COPIES.has(name) && !isClient) {
         problems.push(`${where}: source: client on an event the browser never sends`);
       }
       for (const e of schemas.errors(spec, definition, props))
@@ -409,9 +421,15 @@ export function check(
     if (iid) {
       // a paused run resumes under the same interaction_id: count only final answers
       const paused = name === 'ai_response_received' && props.get('response_status') === 'paused';
+      const feedbackScope = obj(props.get('action_details')).get('feedback_scope');
+      const scoped =
+        name === 'ai_user_action' &&
+        typeof feedbackScope === 'string' &&
+        SCOPED_FEEDBACK.includes(feedbackScope);
       let counter = byInteraction.get(iid);
       if (!counter) byInteraction.set(iid, (counter = new Counter()));
-      counter.add(`${name}${paused ? ' (paused)' : ''} ${isClient ? 'client' : 'server'}`);
+      const label = paused ? ' (paused)' : scoped ? ' (scoped)' : '';
+      counter.add(`${name}${label} ${isClient ? 'client' : 'server'}`);
       const conversation = key(get(props, 'conversation_id'));
       if (conversation) {
         let set = conversations.get(iid);
@@ -617,7 +635,7 @@ export function check(
       // names from the (name, side) keys, one per side, as Python's sorted() of the Counter keys
       const others = [...c.keys()]
         .map((k) => k.slice(0, k.lastIndexOf(' ')))
-        .filter((n) => !SPEC_EVENTS.has(n));
+        .filter((n) => !isAiName(n));
       gap(
         `interaction ${iid}: declared tool event ${list(sorted(others))} ` +
           'for an answer not in this capture',
