@@ -661,3 +661,91 @@ it('documents every standard user action', () => {
   for (const action of schema.$defs.ai_user_action.properties.action_type.enum as string[])
     expect(docs).toContain('`' + action + '`');
 });
+
+describe('review regressions', () => {
+  function captureEvents(events: object[]): string {
+    const dir = mkdtempSync(join(tmpdir(), 'ai-review-'));
+    const path = join(dir, 'events.jsonl');
+    writeFileSync(
+      path,
+      events.map((event) => JSON.stringify({ type: 'track', userId: 'u1', ...event })).join('\n'),
+    );
+    return path;
+  }
+  it('validates joined client tools missing a name even when expected legacy', () => {
+    const path = captureEvents([
+      {
+        event: 'run_query',
+        properties: {
+          source: 'client',
+          conversation_id: 'c1',
+          interaction_id: 'i1',
+          tool_status: 'success',
+        },
+      },
+    ]);
+    const result = cli('check', path, '--expect-legacy', 'run_query', '--no-ai-events');
+    expect(result.code).toBe(1);
+    expect(result.out).toContain('tool_name');
+  });
+  it('keeps legacy and joined browser tool migration rows separate', () => {
+    const legacy = { event: 'run_query', properties: { rows: 1 } };
+    const before = captureEvents([legacy]);
+    const after = captureEvents([
+      legacy,
+      {
+        event: 'run_query',
+        properties: {
+          source: 'client',
+          conversation_id: 'c1',
+          interaction_id: 'i1',
+          tool_name: 'query',
+          tool_status: 'success',
+        },
+      },
+    ]);
+    const result = cli('what-changes', before, after);
+    expect(result.out).toContain('| `run_query` | unchanged | 1 | 1 |');
+    expect(result.out).toContain('| `run_query (browser)` | new | 0 | 1 |');
+  });
+  it('requires answers for non-feedback actions carrying feedback scope', () => {
+    const path = captureEvents([
+      {
+        event: 'ai_user_action',
+        properties: {
+          source: 'client',
+          conversation_id: 'c1',
+          interaction_id: 'i1',
+          action_type: 'accepted',
+          action_details: { feedback_scope: 'feature' },
+        },
+      },
+    ]);
+    expect(cli('check', path, '--expect-joins').out).toContain(
+      'ai_user_action for an answer not in this capture',
+    );
+  });
+  it('allows an app-defined system feedback request trigger for signed-in users', () => {
+    const path = captureEvents([
+      {
+        event: 'ai_feedback_requested',
+        properties: {
+          source: 'client',
+          conversation_id: 'c1',
+          interaction_id: 'i1',
+          trigger: 'system',
+        },
+      },
+    ]);
+    expect(cli('check', path).out).not.toContain('system-triggered event carries userId');
+  });
+  it('uses the catalog destination length key', () => {
+    const catalog = readFileSync(new URL('spec/rudderstack-catalog/properties.yaml', ROOT), 'utf8');
+    expect(
+      catalog.slice(
+        catalog.indexOf('    - id: destination'),
+        catalog.indexOf('    - id: card_kind'),
+      ),
+    ).toContain('max_length: 64');
+  });
+});

@@ -155,6 +155,25 @@ const list = (values: string[]): string => repr(values);
 const isSdkName = (value: Json) => typeof value === 'string' && SDK_NAMES.includes(value);
 const isAiName = (name: string) => name.startsWith('ai_') || name.startsWith('mcp_');
 
+/** Browser provenance also separates customer-named tool events from legacy traffic. */
+export function isClientEvent(
+  m: JsonObject,
+  expectLegacy: string[] = [],
+  clientNames = new Set([...CLIENT_COPIES, ...CLIENT_ONLY]),
+): boolean {
+  const name = m.get('event') as string;
+  const props = obj(m.get('properties'));
+  const wrapper = obj(obj(m.get('context')).get('wrapperLibrary'));
+  const tool = !isAiName(name) && (props.has('tool_name') || props.has('tool_status'));
+  return (
+    props.get('source') === 'client' &&
+    (clientNames.has(name) ||
+      (tool &&
+        ((props.has('conversation_id') && props.has('interaction_id')) ||
+          (!wrapper.size && !expectLegacy.includes(name)))))
+  );
+}
+
 /** Prints the report for `messages`; returns 1 when a check fails, else 0. */
 export function check(
   messages: JsonObject[],
@@ -211,20 +230,7 @@ export function check(
     const anon = or(get(m, 'anonymousId'), get(m, 'anonymous_id'));
     const context = obj(m.get('context'));
     const w = obj(context.get('wrapperLibrary'));
-    // AI join IDs identify client tools even when their customer name is also legacy.
-    const joinedClientTool =
-      !isAiName(name) &&
-      props.has('conversation_id') &&
-      props.has('interaction_id') &&
-      props.has('tool_name');
-    const isClient =
-      props.get('source') === 'client' &&
-      (clientNames.has(name) ||
-        joinedClientTool ||
-        (!isAiName(name) &&
-          !w.size &&
-          !opts.expectLegacy.includes(name) &&
-          (props.has('tool_name') || props.has('tool_status'))));
+    const isClient = isClientEvent(m, opts.expectLegacy, clientNames);
     if (isClient) browserEvents++;
     const where = `#${i} ${name}`;
     // Provenance: only an AI SDK's wrapperLibrary marks an AI send; another adapter's tag is legacy,
@@ -312,7 +318,7 @@ export function check(
     ) {
       problems.push(`${where}: feature ${repr(feature)} not in ${list(opts.feature)}`);
     }
-    const system = props.get('trigger') === 'system';
+    const system = name !== 'ai_feedback_requested' && props.get('trigger') === 'system';
     const optionalSurface = name === 'ai_user_action' && !isClient && !props.has('surface'); // trackAction
     const surface = get(props, 'surface');
     if (
@@ -435,6 +441,9 @@ export function check(
       const feedbackScope = obj(props.get('action_details')).get('feedback_scope');
       const scoped =
         name === 'ai_user_action' &&
+        ['feedback_given', 'feedback_retracted', 'feedback_dismissed'].includes(
+          text(get(props, 'action_type')),
+        ) &&
         typeof feedbackScope === 'string' &&
         SCOPED_FEEDBACK.includes(feedbackScope);
       let counter = byInteraction.get(iid);
