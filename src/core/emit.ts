@@ -9,6 +9,7 @@ import {
   warnOnce,
 } from './debug.js';
 import { armExitFlush } from './exit.js';
+import { sample } from './sample.js';
 import { state } from './state.js';
 import type { AnalyticsClient, Integration, MessageContext, TrackMessage } from './types.js';
 
@@ -205,7 +206,7 @@ export function rememberClient(analytics: AnalyticsClient | null | undefined): v
   state.clients.add(new WeakRef(analytics));
 }
 
-/** Sends one track call. Never throws. */
+/** Sends one track call, unless `sampleRates` samples it out. Never throws. */
 export function emit(
   analytics: AnalyticsClient | null | undefined,
   event: string,
@@ -223,9 +224,11 @@ export function emit(
     return;
   }
   rememberClient(analytics);
+  const sampled = sample(event, properties);
+  if (!sampled) return;
   const message: TrackMessage = {
     event,
-    properties: fitProperties(event, properties),
+    properties: fitProperties(event, sampled),
     context: messageContext(context, integration),
   };
   message.timestamp = timestamp ?? new Date();

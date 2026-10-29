@@ -14,6 +14,7 @@ configure({
   azureDeploymentModels: { 'support-prod': 'gpt-4o' }, // Azure OpenAI deployment -> base model, for pricing
   serverFeedback: true, // false: trackAction sends nothing (the browser sends its own ai_user_action)
   onError: (error, { kind, where }) => logger.warn({ kind, where }, 'rudderstack-ai'), // default: one console warning per kind
+  sampleRates: { ai_llm_response_received: 0.1, mcp_tool_called: 0.05 }, // keep 10% and 5% of interactions' events
 });
 ```
 
@@ -35,6 +36,7 @@ configure({
 | `onError`               | none                  | `(error, { kind, where }) => void`: told about every failure the SDK contained (see [Errors](#errors)). Called at most once per kind per minute; a hook that throws is ignored. A non-function throws a `TypeError`; `null` restores the default warnings.                                                                                                                                                        |
 | `limits`                | see [Limits](#limits) | Memory limits, merged into the current ones; `null` restores the defaults. Each must be a positive integer, else a `TypeError`.                                                                                                                                                                                                                                                                                   |
 | `flushOnExit`           | `true`                | When the event loop empties (`beforeExit`) and events were sent since the last flush, flush for at most 2 s first. No signal handlers: call `shutdown()` from your own SIGTERM handler.                                                                                                                                                                                                                           |
+| `sampleRates`           | none                  | Share of each event to send, by event name, from 0 to 1 (see [Sampling](#sampling)). Replaces the previous rates; `null` clears them. A rate outside 0 to 1, or an empty event name, throws a `TypeError` and changes nothing.                                                                                                                                                                                    |
 
 `configure` changes only the keys you pass. Invalid `eventRules`, `evaluator`, `azureDeploymentModels` or `redact` throw before anything changes. Settings live on `globalThis`, so the ESM and CommonJS builds loaded in one process share them.
 
@@ -43,6 +45,21 @@ configure({
 **Serverless and scripts:** call `await flush()` from `@rudderstack/ai` before the process or handler exits. It waits for pending classifications and evaluations, then sends everything queued in every RudderStack client the SDK has used (the configured one and those given to interactions, contexts, integrations and tracing) until their queues are empty, calling the client's `flush()` again while events remain (older clients send one batch per call). All of it shares one deadline, `flush({ timeoutMs })`, default 10 seconds. It resolves to `false` when time ran out (reported as `flush_timeout`; the client keeps sending in the background), and never throws. Because it drains your client's queue, your own `client.flush()` afterwards has nothing left to fail on: when your client's flush fails, the SDK passes your client's error, unchanged, to `onError` as `flush_failed` (from `flush()`, `shutdown()`, `aiTask` and tracing `forceFlush()`, including an error that arrives after the deadline), so handle flush errors there. `flush()` and `shutdown()` then resolve `false`; `aiTask` keeps its own result and `forceFlush()` resolves `undefined`. `shutdown({ timeoutMs })` first ends every open interaction as `incomplete` with `end_reason: shutdown`; it never closes your client. A top-level `aiTask` flushes for you, waiting at most 2 seconds for its classification and flush together (`flush: { timeoutMs }` changes it; running out is reported as `flush_timeout`); a task that chains to the interaction it runs in (a sub-agent) does not, so it never waits on the network before returning (pass `flush: true` to change that).
 
 **No client:** events with no RudderStack client anywhere are dropped, with one warning per process; so is a failing client's first `track()` error. Both warnings come back after `configure({ analytics })`.
+
+## Sampling
+
+`sampleRates` cuts the volume of high-frequency events, such as `ai_llm_response_received` and `mcp_tool_called`, at the source:
+
+```ts
+configure({ sampleRates: { ai_llm_response_received: 0.1, mcp_tool_called: 0.05 } });
+```
+
+- **What is kept.** An event with a rate below 1 is sent for that share of interactions. The draw is a hash of `interaction_id` (the same in the Node.js, Python and Go SDKs), so every sampled event of one interaction is kept or dropped together, and an interaction kept at a lower rate is also kept at every higher one. An event without an `interaction_id` (`mcp_client_seen`) is drawn at random.
+- **The stamp.** A kept event carries `sample_rate` (`0.1`); weight each row by `1 / sample_rate` to estimate totals. Events without a rate below 1 carry none.
+- **The default.** Events you do not list are all sent. Leave `ai_response_received` out: cost totals, answer counts and the client/server gap need every answer, and its `llm_call_count`, `tool_call_count` and token totals still count the calls whose own events were sampled out. You can list it; then every metric built on it is an estimate.
+- **Scope.** It applies to the events the SDK sends through `track` (product, declared tool and MCP events). `ai_otel_span` events from [tracing](tracing.md) follow your OpenTelemetry sampler and the exporter's `filter`.
+
+Sampling runs before the event reaches your RudderStack client, so it works with any client version. A `beforeEnqueue` hook on the client (where your RudderStack SDK version has one) still sees every event the SDK sends, `sample_rate` included, and stays the place for app-wide drop and edit rules. A hook that drops some of the sampled events itself makes `sample_rate` overstate what arrived: sample in `sampleRates`, not in the hook.
 
 ## Limits
 

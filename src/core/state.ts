@@ -90,6 +90,8 @@ interface State {
     limits: Limits;
     /** Flush (2 s at most) on `beforeExit` when events were sent since the last flush. */
     flushOnExit: boolean;
+    /** Share of each event to keep, by event name; events without a rate are all sent. */
+    sampleRates: Map<string, number>;
   };
   contextStore: AsyncLocalStorage<AiContextValues>;
   interactionStore: AsyncLocalStorage<Interaction>;
@@ -160,6 +162,7 @@ const fresh = (): State => ({
     onError: null,
     limits: { ...DEFAULT_LIMITS },
     flushOnExit: true,
+    sampleRates: new Map(),
   },
   contextStore: new AsyncLocalStorage<AiContextValues>(),
   interactionStore: new AsyncLocalStorage<Interaction>(),

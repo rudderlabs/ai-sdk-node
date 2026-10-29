@@ -502,6 +502,7 @@ Sample payloads, every property, error types and `context.wrapperLibrary`: [docs
 | `onError`               | none     | `(error, { kind, where }) => void` for failures the SDK contained; default: one `console.warn` per kind, never the error message                                             |
 | `limits`                | see docs | Memory limits: `maxOpenInteractions` (10000), `interactionTtlMs` (1 h), `maxCallsPerInteraction` (1000), `maxMapEntries` (10000); see [Limits](docs/configuration.md#limits) |
 | `flushOnExit`           | `true`   | Flush for at most 2 s on `beforeExit` when events were sent since the last flush                                                                                             |
+| `sampleRates`           | none     | `{ event_name: rate }`: send that share of each event, keyed on `interaction_id`; kept events carry `sample_rate` ([Sampling](docs/configuration.md#sampling))               |
 
 Per-interaction overrides, client precedence, cost rules, warehouse column types and the API reference: [docs/configuration.md](docs/configuration.md).
 
