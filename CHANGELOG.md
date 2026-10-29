@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- SDK-5992: add per-event sampling with `sampleRates`, including `ai_limit_reached`, and stamp kept events with `sample_rate`.
+
 - SDK-5989: add `oneShot: true` on interactions and tasks, using the interaction ID as conversation ID when no thread exists. Existing chat defaults retain a separate generated ID.
 - SDK-5989: extend the shared client schemas, documentation and checker fixtures for web/mobile prompts, actionable suggestions, scoped feedback, exports, conversation/agent controls, limits and declared client tool events. Schema filenames and spec version remain unchanged.
 

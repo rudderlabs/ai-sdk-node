@@ -1,6 +1,8 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { aiInteraction, configure } from '../src/index.ts';
+import { aiInteraction, configure, trackLimitReached } from '../src/index.ts';
+import { bundled, CLIENT_FILE, loadSchema, Schemas, SPEC_FILE } from '../src/check/schema.ts';
+import { parseJson } from '../src/check/json.ts';
 import { emit } from '../src/core/emit.ts';
 import { sampleBucket } from '../src/core/sample.ts';
 import { setup } from './helpers.ts';
@@ -37,6 +39,35 @@ describe('sampling (shared fixture)', () => {
 });
 
 describe('sampleRates', () => {
+  it('samples limit events by interaction and validates the sampling stamp', () => {
+    const analytics = setup({ sampleRates: { ai_limit_reached: 0.1 } });
+    for (const interactionId of ['interaction-ü-✓', 'i1']) {
+      trackLimitReached({ userId: 'u', limitType: 'credits', interactionId });
+    }
+    const properties = analytics.one('ai_limit_reached').properties;
+    expect(properties).toMatchObject({ interaction_id: 'interaction-ü-✓', sample_rate: 0.1 });
+    const server = loadSchema(bundled(SPEC_FILE));
+    const schemas = new Schemas(server, loadSchema(bundled(CLIENT_FILE)));
+    const errors = (sampleRate: number | string) =>
+      schemas.errors(
+        server,
+        'ai_limit_reached',
+        parseJson(JSON.stringify({ ...properties, sample_rate: sampleRate })),
+      );
+    expect(errors(0.1)).toEqual([]);
+    for (const sampleRate of [-0.1, 1.1, '0.1']) expect(errors(sampleRate)).not.toEqual([]);
+  });
+
+  it('samples account-wide limit events at random', () => {
+    const analytics = setup({ sampleRates: { ai_limit_reached: 0.5 } });
+    vi.spyOn(Math, 'random').mockReturnValueOnce(0.4).mockReturnValueOnce(0.6);
+    for (let n = 0; n < 2; n++) trackLimitReached({ userId: 'u', limitType: 'credits' });
+    expect(analytics.one('ai_limit_reached').properties).toEqual({
+      limit_type: 'credits',
+      sample_rate: 0.5,
+    });
+  });
+
   it('stamps sample_rate on kept events', async () => {
     // Bucket 0.0175: kept at 0.1.
     const analytics = setup({ emitLlmCalls: true, sampleRates: { ai_llm_response_received: 0.1 } });
