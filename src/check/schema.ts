@@ -43,6 +43,7 @@ const KEYWORDS = new Set([
   'minLength',
   'maxLength',
   'minimum',
+  'exclusiveMinimum',
   'maximum',
   'pattern',
   'uniqueItems',
@@ -170,6 +171,7 @@ const VALUE_CHECKS: Record<string, (v: Json | undefined) => boolean> = {
   minLength: (v) => isInteger(v) && Number(v) >= 0,
   maxLength: (v) => isInteger(v) && Number(v) >= 0,
   minimum: isNumber,
+  exclusiveMinimum: isNumber,
   maximum: isNumber,
   uniqueItems: (v) => typeof v === 'boolean',
   pattern: (v) => typeof v === 'string',
@@ -428,6 +430,10 @@ export class Schemas {
           break;
         case 'minimum':
           if (isNumber(instance) && instance < (value as number)) fail(`less than ${repr(value)}`);
+          break;
+        case 'exclusiveMinimum':
+          if (isNumber(instance) && instance <= (value as number))
+            fail(`less than or equal to ${repr(value)}`);
           break;
         case 'maximum':
           if (isNumber(instance) && instance > (value as number))

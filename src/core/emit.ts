@@ -9,7 +9,7 @@ import {
   warnOnce,
 } from './debug.js';
 import { armExitFlush } from './exit.js';
-import { sample } from './sample.js';
+import { sample, samplingProperties } from './sample.js';
 import { state } from './state.js';
 import type { AnalyticsClient, Integration, MessageContext, TrackMessage } from './types.js';
 
@@ -103,9 +103,10 @@ export function fitToolEventProperties(
   properties: Record<string, unknown>,
   custom: Iterable<string>,
 ): Record<string, unknown> {
+  properties = samplingProperties(event, properties);
   if (propertiesBytes(properties) <= MAX_PROPERTIES_BYTES) return properties;
   const p = { ...properties };
-  for (const key of custom) Reflect.deleteProperty(p, key);
+  for (const key of custom) if (key !== 'sample_rate') Reflect.deleteProperty(p, key);
   warnOnce(
     'tool-event-too-large',
     `${event} was over ${MAX_PROPERTIES_BYTES} bytes; sent without its properties() output`,

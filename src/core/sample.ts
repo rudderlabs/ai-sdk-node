@@ -34,6 +34,7 @@ export function sample(
   event: string,
   properties: Record<string, unknown>,
 ): Record<string, unknown> | undefined {
+  properties = samplingProperties(event, properties);
   const rate = state.config.sampleRates.get(event);
   if (rate === undefined || rate >= 1) return properties;
   const id = properties.interaction_id;
@@ -43,4 +44,16 @@ export function sample(
     return undefined;
   }
   return { ...properties, sample_rate: rate };
+}
+
+/** SDK-owned sampling metadata, included before declared-tool size fitting. */
+export function samplingProperties(
+  event: string,
+  properties: Record<string, unknown>,
+): Record<string, unknown> {
+  const p = { ...properties };
+  delete p.sample_rate;
+  const rate = state.config.sampleRates.get(event);
+  if (rate !== undefined && rate > 0 && rate < 1) p.sample_rate = rate;
+  return p;
 }

@@ -3,8 +3,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { aiInteraction, configure, trackLimitReached } from '../src/index.ts';
 import { bundled, CLIENT_FILE, loadSchema, Schemas, SPEC_FILE } from '../src/check/schema.ts';
 import { parseJson } from '../src/check/json.ts';
-import { emit } from '../src/core/emit.ts';
-import { sampleBucket } from '../src/core/sample.ts';
+import { emit, fitToolEventProperties, MAX_PROPERTIES_BYTES } from '../src/core/emit.ts';
+import { sample, sampleBucket } from '../src/core/sample.ts';
 import { setup } from './helpers.ts';
 
 const fixture = JSON.parse(
@@ -55,7 +55,7 @@ describe('sampleRates', () => {
         parseJson(JSON.stringify({ ...properties, sample_rate: sampleRate })),
       );
     expect(errors(0.1)).toEqual([]);
-    for (const sampleRate of [-0.1, 1.1, '0.1']) expect(errors(sampleRate)).not.toEqual([]);
+    for (const sampleRate of [0, -0.1, 1.1, '0.1']) expect(errors(sampleRate)).not.toEqual([]);
   });
 
   it('samples account-wide limit events at random', () => {
@@ -186,5 +186,23 @@ describe('sampleRates', () => {
     }).toThrow(TypeError);
     await answer('i1');
     expect(analytics.named('ai_llm_response_received')).toHaveLength(0);
+  });
+});
+
+describe('review regressions', () => {
+  it.each([undefined, 1])('drops app stamps at rate %s without mutating input', (rate) => {
+    setup({ sampleRates: rate === undefined ? {} : { Tool: rate } });
+    const p = { interaction_id: 'i1', sample_rate: 0.1 };
+    expect(sample('Tool', p)).not.toHaveProperty('sample_rate');
+    expect(p.sample_rate).toBe(0.1);
+  });
+  it('fits the SDK stamp before dropping oversized custom tool output', () => {
+    setup({ sampleRates: { Tool: 0.5 } });
+    const p = { interaction_id: 'i1', padding: '' };
+    p.padding = 'x'.repeat(MAX_PROPERTIES_BYTES - Buffer.byteLength(JSON.stringify(p)));
+    const fitted = fitToolEventProperties('Tool', p, ['padding', 'sample_rate']);
+    expect(fitted).toMatchObject({ sample_rate: 0.5 });
+    expect(fitted).not.toHaveProperty('padding');
+    expect(Buffer.byteLength(JSON.stringify(fitted))).toBeLessThanOrEqual(MAX_PROPERTIES_BYTES);
   });
 });

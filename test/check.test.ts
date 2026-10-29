@@ -448,7 +448,7 @@ describe('schema validation', () => {
   const errors = (defs: string, value: string) =>
     new Schemas(doc(defs), client).errors(doc(defs), 'e', parseJson(value));
 
-  it.each(['format', 'minItems', 'propertyNames', 'unevaluatedProperties', 'exclusiveMinimum'])(
+  it.each(['format', 'minItems', 'propertyNames', 'unevaluatedProperties'])(
     'refuses a schema with an unsupported keyword: %s',
     (keyword) => {
       expect(
