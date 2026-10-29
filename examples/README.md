@@ -74,7 +74,7 @@ npm start
 
 **mock** examples get scripted replies from the mock server. **cassette** examples have it replay recorded provider traffic, and their test derives the expected event values (tokens, models, status, tools) from that recording ([`spec/fixtures/CASSETTE-FORMAT.md`](../spec/fixtures/CASSETTE-FORMAT.md)): `spec/fixtures/cassettes/examples/node-<example>.json`, and for `openai-agents`, `google-genai` and `bedrock-converse` the shared `spec/fixtures/cassettes/openai-agents-triage-*.json`, `google-genai.json` and `bedrock-converse.json`. A cassette with `synthetic: true` is written from the provider's documented examples until a live run records it. `bedrock-converse` runs the real `BedrockRuntimeClient` with dummy credentials, so CI needs no AWS account.
 
-Each test checks the received events against `spec/ai-events-v0.3.schema.json`, and span events (`ai_otel_span`) against `spec/ai-otel-span-v0.1.schema.json` plus a strict OTLP/JSON check. The MCP examples are checked field by field (`test/expected.ts`).
+Each test checks the received events against `spec/ai-events-v0.4.schema.json`, and span events (`ai_otel_span`) against `spec/ai-otel-span-v0.1.schema.json` plus a strict OTLP/JSON check. The MCP examples are checked field by field (`test/expected.ts`).
 
 To run one example's test, pass its directory (the trailing slash keeps `examples/openai/` from also matching `openai-agents`):
 

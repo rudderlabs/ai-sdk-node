@@ -193,7 +193,7 @@ Tracks `models.generateContent`, `models.generateContentStream` and the `sendMes
 - Automatic function calling (a `CallableTool` in `config.tools`) makes one request per round. Each counts in `llm_call_count` and its function calls in `tool_call_count`. Without streaming, Google returns only the last request's usage, so the call is reported with that usage and left unpriced; a stream reports every request's usage.
 - A function response tells its outcome by Google's convention: an `error` key is a failed tool call. The Gemini API sends no function call `id`, so a response can only be tied to its call (for `tool_breakdown` errors) when the model sent one.
 - Errors map by HTTP status: 429 `RESOURCE_EXHAUSTED` is `rate_limit`, 400 `INVALID_ARGUMENT` is `invalid_request`, 401 and 403 `PERMISSION_DENIED` are `auth_error`.
-- `embedContent` and every other method pass through untracked: AI events v0.3 has no embedding event.
+- `embedContent` and every other method pass through untracked: AI events v0.4 has no embedding event.
 
 ## Vercel AI SDK
 

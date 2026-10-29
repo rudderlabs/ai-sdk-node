@@ -1,7 +1,7 @@
 /**
  * Google Gen AI client wrapper: `@rudderstack/ai/google-genai`.
  *
- * Token normalisation (spec v0.3), from `GenerateContentResponseUsageMetadata`:
+ * Token normalisation (spec v0.4), from `GenerateContentResponseUsageMetadata`:
  * `totalTokenCount = promptTokenCount + toolUsePromptTokenCount + candidatesTokenCount +
  * thoughtsTokenCount`, and `promptTokenCount` already includes `cachedContentTokenCount`. Input is
  * prompt + tool-use prompt, output is candidates + thoughts, and thoughts are also reported as

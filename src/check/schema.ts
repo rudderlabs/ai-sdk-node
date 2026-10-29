@@ -14,7 +14,7 @@ import { repr, sorted } from './python.js';
 
 /** The only dialect the three SDKs' checkers implement. */
 const DIALECT = 'https://json-schema.org/draft/2020-12/schema';
-export const SPEC_FILE = 'ai-events-v0.3.schema.json';
+export const SPEC_FILE = 'ai-events-v0.4.schema.json';
 export const CLIENT_FILE = 'ai-client-events-v0.2.schema.json';
 
 const ANNOTATIONS = new Set([

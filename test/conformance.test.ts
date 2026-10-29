@@ -1,4 +1,4 @@
-// Node.js driver for the shared cross-SDK conformance fixture (spec/fixtures/conformance-v0.3.json).
+// Node.js driver for the shared cross-SDK conformance fixture (spec/fixtures/conformance-v0.4.json).
 // The Python SDK runs the same scenarios with its own driver; see spec/fixtures/FIXTURE-FORMAT.md.
 // UPDATE_CONFORMANCE=1 rewrites the expected events from this SDK's output, for review;
 // UPDATE_CONFORMANCE=<name>,<name> rewrites only those scenarios.
@@ -182,7 +182,7 @@ function credits(spec: Scenario['config']['credits']): CreditsFn | null {
   return (call) => (call.model ? spec.by_model[call.model] : undefined);
 }
 
-const FIXTURE_URL = new URL('../spec/fixtures/conformance-v0.3.json', import.meta.url);
+const FIXTURE_URL = new URL('../spec/fixtures/conformance-v0.4.json', import.meta.url);
 const fixture = JSON.parse(readFileSync(FIXTURE_URL, 'utf8')) as { scenarios: Scenario[] };
 const UPDATE_ENV = process.env.UPDATE_CONFORMANCE;
 const UPDATE = UPDATE_ENV === '1';

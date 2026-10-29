@@ -1,6 +1,6 @@
 # @rudderstack/ai
 
-Standard AI product events for Node.js backends. Each answer your AI feature gives becomes a small set of RudderStack track events (prompt, answer with totals, feedback), sent through the RudderStack Node.js client you already use and following the [AI events spec v0.3](spec/ai-events-v0.3.schema.json).
+Standard AI product events for Node.js backends. Each answer your AI feature gives becomes a small set of RudderStack track events (prompt, answer with totals, feedback), sent through the RudderStack Node.js client you already use and following the [AI events spec v0.4](spec/ai-events-v0.4.schema.json).
 
 ## How it fits
 
@@ -479,9 +479,9 @@ const done = await flush(); // false if it ran out of time (flush_timeout) or yo
 | Your declared tool events   | One per call of a tool listed in `eventRules`                                                 |
 | `mcp_*` events              | From a server wrapped with `wrapMcpServer` ([MCP servers](#mcp-servers))                      |
 
-Every event carries `interaction_id` and, when set, `conversation_id`, `feature` and `surface` (where the user met the AI: `web`, `slack`, `api`...; set it on `aiContext` or the interaction), plus `context.wrapperLibrary` with the integration and `specVersion` `0.3.0`. `response_status` is `success`, `error`, `timeout`, `cancelled`, `paused` (with `pause_reason`), `blocked` (the app declined to answer, with `block_reason`: `interaction.end({ status: 'blocked', blockReason: 'guardrail' })`) or `incomplete` (stopped at a cap: `error_type` `max_turns`, `max_budget_usd` or `length`); a last answer cut off at the output-token limit is `incomplete`, a filtered one (`content_filter`) `error`. `trace_id` is sent only when you pass one (`traceId`, `setTraceId()`) or link spans with `linkTraceId: true`. An event's properties are kept within 30,000 bytes (RudderStack rejects events over 32 KiB): an oversized event drops captured text first, then `tool_breakdown` and `usage_breakdown` entries from the end; a declared tool event drops its `properties()` output.
+Every event carries `interaction_id` and, when set, `conversation_id`, `feature` and `surface` (where the user met the AI: `web`, `slack`, `api`...; set it on `aiContext` or the interaction), plus `context.wrapperLibrary` with the integration and `specVersion` `0.4.0`. `response_status` is `success`, `error`, `timeout`, `cancelled`, `paused` (with `pause_reason`), `blocked` (the app declined to answer, with `block_reason`: `interaction.end({ status: 'blocked', blockReason: 'guardrail' })`) or `incomplete` (stopped at a cap: `error_type` `max_turns`, `max_budget_usd` or `length`); a last answer cut off at the output-token limit is `incomplete`, a filtered one (`content_filter`) `error`. `trace_id` is sent only when you pass one (`traceId`, `setTraceId()`) or link spans with `linkTraceId: true`. An event's properties are kept within 30,000 bytes (RudderStack rejects events over 32 KiB): an oversized event drops captured text first, then `tool_breakdown` and `usage_breakdown` entries from the end; a declared tool event drops its `properties()` output.
 
-Sample payloads, every property, error types and `context.wrapperLibrary`: [docs/events.md](docs/events.md). Schema: [`spec/ai-events-v0.3.schema.json`](spec/ai-events-v0.3.schema.json); tracking plan: [`spec/rudderstack-catalog/`](spec/rudderstack-catalog).
+Sample payloads, every property, error types and `context.wrapperLibrary`: [docs/events.md](docs/events.md). Schema: [`spec/ai-events-v0.4.schema.json`](spec/ai-events-v0.4.schema.json); tracking plan: [`spec/rudderstack-catalog/`](spec/rudderstack-catalog).
 
 ## Configuration
 
@@ -584,15 +584,14 @@ Set `RUDDERSTACK_AI_DEBUG` to any non-empty value (read on every log call) to lo
 
 The Python SDK, [`rudderstack-ai`](https://github.com/rudderlabs/ai-sdk-python), sends the same events: both run the shared fixtures in [`spec/fixtures/`](spec/fixtures).
 
-## Upgrading to AI events spec v0.3
+## Upgrading to AI events spec v0.4
 
-No API was removed. Events carry `specVersion` `0.3.0`.
+Events carry `specVersion` `0.4.0`. The server schema and conformance fixture are now `ai-events-v0.4.schema.json` and `conformance-v0.4.json`. The client schema remains `ai-client-events-v0.2.schema.json`, following the v0.3 release precedent. The migration checker accepts both 0.3.0 and 0.4.0 captures.
 
-- **`context_limit`**: a provider error for a request over the model's context window is `error_type: context_limit`, not `invalid_request`.
-- **Per-call timing**: `ai_llm_response_received` adds `latency_ms`, and `time_to_first_token_ms` for streamed calls, when the integration saw the call start.
-- **Declared tool events** add `mcp_server` and `result_size_bytes`; a call that failed with error type `denied` is `tool_status: denied`, not `error`.
-- **Classifier outcomes**: the default list adds `unsupported` (`resolved`, `partial`, `unresolved`, `escalated`, `unsupported`, `unclear`).
-- **`usage_breakdown`** has one entry per `call_purpose` too, when you set one.
+- **One-shot and client events (SDK-5989)**: opt into `oneShot` for interactions without a thread. Client events cover prompts, suggestions, feedback, exports, conversation and agent controls, limits and declared tools on web and mobile.
+- **Server fields (SDK-5990)**: blocked answers, denied tools, confidence, credits, per-call timing and purpose, fallback and BYOK flags, agent versions, variants, MCP result sizes, compaction and `context_limit` errors.
+- **Sampling (SDK-5992)**: `sampleRates` controls each event; kept events carry `sample_rate`. Events of one interaction share a stable draw. Answers are unsampled by default.
+- **Pause/resume (SDK-5991)**: paused and final answer segments share an interaction ID, including after JSON restore. Final answers carry pause counts and total paused time. Optional `ai_task_started` fires once per new background run.
 
 ## Upgrading to 0.7.0
 
@@ -604,7 +603,7 @@ No API was removed.
 
 ## Upgrading from 0.4.0 to 0.5.0
 
-No API was removed. Events follow spec v0.3 (`context.wrapperLibrary.specVersion` `0.3.0`): the schema file is now [`spec/ai-events-v0.3.schema.json`](spec/ai-events-v0.3.schema.json) (was `spec/ai-events-v0.2.schema.json`), and the shared fixtures `spec/fixtures/conformance-v0.3.json`. New fields are optional (`surface`, `attachment_count`, `attachment_types`, `pause_reason`, `service_tier`, `server_tool_call_count`, `server_tool_cost_usd`, `cache_write_1h_tokens`, `client_disconnected`, `trigger_event_id`), and so are the new events (`ai_interaction_scored`, the `mcp_*` events). What changes in your data:
+No API was removed. Events follow spec v0.3 (`context.wrapperLibrary.specVersion` `0.3.0`): that release used `ai-events-v0.3.schema.json` (previously `ai-events-v0.2.schema.json`) and `conformance-v0.3.json`; the current [schema](spec/ai-events-v0.4.schema.json) and [conformance fixture](spec/fixtures/conformance-v0.4.json) are v0.4. New fields are optional (`surface`, `attachment_count`, `attachment_types`, `pause_reason`, `service_tier`, `server_tool_call_count`, `server_tool_cost_usd`, `cache_write_1h_tokens`, `client_disconnected`, `trigger_event_id`), and so are the new events (`ai_interaction_scored`, the `mcp_*` events). What changes in your data:
 
 - **`incomplete` status**: an answer whose last call was cut off at the output-token limit (`finish_reason` `length`, or Anthropic's and the Claude Agent SDK's `max_tokens`) is `response_status: incomplete` with `error_type: length`; a filtered one (`content_filter`, also the Vercel AI SDK's `content-filter`) is `error`. Both keep their cost. A run stopped at its turn or budget cap (Claude Agent SDK `max_turns`, `max_budget_usd`; OpenAI Agents SDK `MaxTurnsExceededError`, now `max_turns`) is `incomplete`, no longer `error`.
 - **OpenAI Agents SDK token limit**: a run cut off at the output-token limit (Responses `incomplete` with `max_output_tokens`, Chat Completions `finish_reason: length`) is `incomplete` with `error_type: length`, and the call keeps its usage; before, a Chat Completions run reported `success` and a Responses run an `api_error` without the call.
@@ -637,7 +636,7 @@ No API was removed. Behaviour changes:
 - Claude Agent SDK call counts come from streamed assistant messages; a resumed run without `usageBaseline` can undercount subagent output tokens.
 - Google Gen AI automatic function calling without streaming reports only the last request's usage, so the call is unpriced.
 - MCP: only servers are tracked (not MCP clients; an agent's MCP calls are reported by its own integration), on `@modelcontextprotocol/sdk` 1.x and `@modelcontextprotocol/server` 2.x (2026-07-28 on 2.x only); `serveStdio` passes no auth info, so `identify` receives `undefined`; windows and counters are in memory per server name, per process ([details](docs/mcp.md#limits)).
-- Not supported: Mastra; embeddings (`embedContent` and other non-chat methods pass through untracked; spec v0.3 has no embedding event); Bedrock commands other than Converse and callback-style `send()`; legacy v1.1 (`RudderEncrypt:`) cookies; outbound `_meta` for hosted MCP tools (OpenAI `hostedMcpTool`, the Anthropic MCP connector), whose calls the provider makes.
+- Not supported: Mastra; embeddings (`embedContent` and other non-chat methods pass through untracked; spec v0.4 has no embedding event); Bedrock commands other than Converse and callback-style `send()`; legacy v1.1 (`RudderEncrypt:`) cookies; outbound `_meta` for hosted MCP tools (OpenAI `hostedMcpTool`, the Anthropic MCP connector), whose calls the provider makes.
 - Node.js only: the Vercel AI SDK integration (and with it the Vercel AI Gateway and the `@rudderstack/ai/tracing/vercel-ai-sdk` span processor), `withAiContext` for Fetch-style handlers. Python only: the LiteLLM SDK integration (Node.js covers LiteLLM through its proxy), `aflush()`, `propagate()` (Node.js carries context through `AsyncLocalStorage`), the Django and Flask middleware, MCP servers on the `mcp` package.
 
 ## Contributing

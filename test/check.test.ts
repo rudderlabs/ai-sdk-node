@@ -60,6 +60,13 @@ describe('shared migration-check fixture', () => {
 });
 
 describe('command line', () => {
+  it.each(['0_3_0', '0_4_0'])('accepts specVersion %s captures', (version) => {
+    const result = cli('check', capture(`spec_version_${version}`));
+    expect(result.code, result.out).toBe(0);
+    expect(result.out).not.toContain('context.wrapperLibrary.specVersion is');
+    expect(result.out).toContain('RESULT: PASS');
+  });
+
   it('exits 2 on an invalid schema override (Python: test_invalid_schema_override_exits_2)', () => {
     const dir = mkdtempSync(join(tmpdir(), 'rudderstack-ai-check-'));
     try {
@@ -520,7 +527,7 @@ describe('schema validation', () => {
 
   it('reads the bundled schemas', () => {
     expect(loadSchema(bundled(SPEC_FILE)).get('$id')).toBe(
-      'https://rudderstack.com/schemas/ai-events/0.3.0',
+      'https://rudderstack.com/schemas/ai-events/0.4.0',
     );
     expect(loadSchema(bundled(CLIENT_FILE)).get('$id')).toBe(
       'https://rudderstack.com/schemas/ai-client-events/0.2.0',
@@ -629,7 +636,7 @@ describe('Recorder', () => {
         '{"type":"track","event":"b","userId":0,"anonymousId":"x"}\n',
     );
     // a numeric userId recorded through the recorder passes `check --user-id 42`
-    const sdk = { wrapperLibrary: { name: '@rudderstack/ai', specVersion: '0.3.0' } };
+    const sdk = { wrapperLibrary: { name: '@rudderstack/ai', specVersion: '0.4.0' } };
     const ids = { interaction_id: 'i1', conversation_id: 'c1' };
     const capture = tmp();
     new Recorder(capture)
@@ -708,7 +715,7 @@ describe('Recorder', () => {
 });
 
 it('documents every standard user action', () => {
-  const schema = JSON.parse(readFileSync(new URL('spec/ai-events-v0.3.schema.json', ROOT), 'utf8'));
+  const schema = JSON.parse(readFileSync(new URL('spec/ai-events-v0.4.schema.json', ROOT), 'utf8'));
   const docs = readFileSync(new URL('docs/events.md', ROOT), 'utf8');
   for (const action of schema.$defs.ai_user_action.properties.action_type.enum as string[])
     expect(docs).toContain('`' + action + '`');

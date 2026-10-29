@@ -2,10 +2,11 @@
 
 ## Unreleased
 
-- SDK-5992: add per-event sampling with `sampleRates`, including `ai_limit_reached`, and stamp kept events with `sample_rate`.
-
-- SDK-5989: add `oneShot: true` on interactions and tasks, using the interaction ID as conversation ID when no thread exists. Existing chat defaults retain a separate generated ID.
-- SDK-5989: extend the shared client schemas, documentation and checker fixtures for web/mobile prompts, actionable suggestions, scoped feedback, exports, conversation/agent controls, limits and declared client tool events. Schema filenames and spec version remain unchanged.
+- Release AI events spec v0.4.0 with the v0.4 server schema and conformance fixture; the migration checker accepts 0.3.0 and 0.4.0 captures. The client schema remains v0.2.
+- SDK-5989: explicit one-shot interactions and web/mobile client events for prompts, suggestions, feedback, exports, conversation/agent controls, limits and declared tools.
+- SDK-5990: server fields for blocked answers, denied tools, confidence, credits, per-call timing and purpose, versions, MCP results, compaction and context-limit errors.
+- SDK-5992: per-event sampling with stable interaction draws and `sample_rate` on kept events; answers remain unsampled by default.
+- SDK-5991: repeated pause/resume segments, JSON snapshot restoration and optional `ai_task_started` for new background runs.
 
 ## [0.7.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.6.0...v0.7.0) (2026-10-27)
 

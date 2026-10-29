@@ -1,4 +1,4 @@
-// Spec v0.3 core behaviour: statuses, pause reasons, surface, attachments, cost detail, scores.
+// Spec v0.4 core behaviour: statuses, pause reasons, surface, attachments, cost detail, scores.
 import { EventEmitter } from 'node:events';
 import { describe, expect, it } from 'vitest';
 import {
@@ -23,12 +23,12 @@ import { fitProperties, MAX_PROPERTIES_BYTES } from '../src/core/emit.ts';
 import { captureWarnings, setup } from './helpers.ts';
 
 describe('spec version', () => {
-  it('sends specVersion 0.3.0', async () => {
+  it('sends specVersion 0.4.0', async () => {
     const analytics = setup();
     await aiInteraction({ userId: 'u' }, () => undefined);
-    expect(SPEC_VERSION).toBe('0.3.0');
+    expect(SPEC_VERSION).toBe('0.4.0');
     expect(analytics.one('ai_response_received').context.wrapperLibrary).toMatchObject({
-      specVersion: '0.3.0',
+      specVersion: '0.4.0',
     });
   });
 });

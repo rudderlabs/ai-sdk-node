@@ -10,7 +10,7 @@ import type {
 } from './types.js';
 
 /** Version of the AI events spec the events follow, sent as `context.wrapperLibrary.specVersion`. */
-export const SPEC_VERSION = '0.3.0';
+export const SPEC_VERSION = '0.4.0';
 
 /** `anonymousId` used for system-triggered events that have no user identity. */
 export const SYSTEM_ANONYMOUS_ID = 'ai_system';
