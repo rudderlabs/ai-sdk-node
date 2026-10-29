@@ -10,11 +10,84 @@ import {
   type PausedInteraction,
 } from '../src/index.ts';
 import { state } from '../src/core/state.ts';
+import { RudderStackCallbackHandler } from '../src/langchain/index.ts';
 import { captureWarnings, setup } from './helpers.ts';
 
 const call = { provider: 'openai', model: 'gpt-4o-mini', inputTokens: 10, outputTokens: 2 };
 const last = (analytics: ReturnType<typeof setup>) =>
   analytics.named('ai_response_received').at(-1)!.properties;
+
+it('marks a hinted pause before adapter finalization and end reentry', () => {
+  const analytics = setup();
+  const i = startInteraction({ userId: 'u' });
+  i.hintOutcome('paused', undefined, 'approval');
+  i.beforeEnd(() => {
+    i.recordCall(call);
+    i.end({ status: 'error' });
+  });
+  i.end();
+  expect(i.paused && !i.ended).toBe(true);
+  expect(analytics.named('ai_response_received')).toHaveLength(1);
+  expect(last(analytics)).toMatchObject({
+    response_status: 'paused',
+    pause_reason: 'approval',
+    llm_call_count: 1,
+  });
+});
+
+it('re-arms one LangChain handler across buffered pause segments', () => {
+  const analytics = setup();
+  const handler = new RudderStackCallbackHandler();
+  const i = startInteraction({ userId: 'u' });
+  for (const runId of ['first', 'second']) {
+    i.run(() => {
+      handler.handleChatModelStart({ lc: 1, type: 'not_implemented', id: [] }, [[]], runId);
+      handler.handleLLMNewToken('', undefined, runId, undefined, undefined, {
+        chunk: {
+          message: { usage_metadata: { input_tokens: 10, output_tokens: 2, total_tokens: 12 } },
+        },
+      });
+    });
+    i.pause();
+    i.resume();
+  }
+  i.end();
+  const segments = analytics.named('ai_response_received').map((e) => e.properties);
+  expect(segments.map((p) => p.llm_call_count)).toEqual([1, 1, 0]);
+  expect(segments.map((p) => p.total_tokens)).toEqual([12, 12, 0]);
+});
+
+it('does not hand off an unfinished snapshot during synchronous hook reentry', () => {
+  setup();
+  const i = startInteraction({ userId: 'u' });
+  let nested: PausedInteraction | undefined;
+  i.beforeEnd(() => {
+    nested = i.pause();
+    i.recordCall({ ...call, responseId: 'buffered' });
+  });
+  const snapshot = i.pause();
+  expect(nested).toBeUndefined();
+  expect(snapshot?.seen_response_ids).toEqual([['openai', 'buffered']]);
+  expect(i.pause()).toEqual(snapshot);
+});
+
+it('orders lone surrogates as UTF-16 code units through JSON restoration', () => {
+  setup();
+  const i = startInteraction({ userId: 'u' });
+  for (const responseId of ['\ue000', '\u{10000}', '\ud800', 'a', '\udfff'])
+    i.recordCall({ ...call, responseId });
+  const snapshot = JSON.parse(JSON.stringify(i.pause())) as PausedInteraction;
+  expect(snapshot.seen_response_ids?.map((pair) => pair[1])).toEqual([
+    'a',
+    '\ud800',
+    '\u{10000}',
+    '\udfff',
+    '\ue000',
+  ]);
+  expect(startInteraction({ resume: snapshot }).pause()?.seen_response_ids).toEqual(
+    snapshot.seen_response_ids,
+  );
+});
 
 it('persists provider/response ID pairs in shared snapshot order', () => {
   setup();

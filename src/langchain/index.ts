@@ -354,6 +354,8 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     if (this.#hooked.has(interaction)) return;
     this.#hooked.add(interaction);
     interaction.beforeEnd(() => {
+      // Pause consumes this hook too; a later run must register it again.
+      this.#hooked.delete(interaction);
       for (const [runId, entry] of this.#runs) {
         if (entry.interaction !== interaction) continue;
         this.#runs.delete(runId);

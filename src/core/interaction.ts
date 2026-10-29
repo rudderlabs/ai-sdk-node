@@ -1562,7 +1562,8 @@ export class Interaction {
    * sends `ai_response_received` with `response_status: paused` and this segment's totals, then
    * starts the next segment's totals from zero, so summing the segments counts each call once.
    * Returns the snapshot to {@link Interaction.resume | resume} from, or to pass as the `resume`
-   * option in another process; `undefined` once ended. A paused run is never ended by the TTL or
+   * option in another process; `undefined` once ended or on recursive calls during finalization.
+   * A paused run is never ended by the TTL or
    * `shutdown()`, and `aiInteraction` / `aiTask` leave it paused when their body returns. Pausing
    * again before a resume sends nothing. Never throws.
    */
@@ -1576,7 +1577,8 @@ export class Interaction {
   }
 
   #pause({ reason, responseText, extraProperties }: PauseOptions): PausedInteraction | undefined {
-    if (this.ended || this.#untracked) return undefined;
+    // A synchronous callback cannot wait for its own pause to finish.
+    if (this.ended || this.#untracked || this.#pausing) return undefined;
     if (this.#pausedAt !== undefined) return this.#snapshot();
     this.#pausing = true;
     this.#pausedAt = Date.now();
@@ -1585,6 +1587,8 @@ export class Interaction {
     if (state.openInteractions.get(this.id)?.deref() === this)
       state.openInteractions.delete(this.id);
     try {
+      if (!this.#clientDisconnected && this.#disconnected && safe(this.#disconnected) === true)
+        this.#clientDisconnected = true;
       for (const fn of this.#beforeEnd.splice(0)) safe(fn, 'pause');
       // Calls whose outcome never arrived are sent now, as unknown: the next segment starts empty.
       for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'pause');
@@ -1718,12 +1722,16 @@ export class Interaction {
       status = undefined;
     }
     if (clientDisconnected === true) this.#clientDisconnected = true;
-    if (!this.#clientDisconnected && this.#disconnected && safe(this.#disconnected) === true)
-      this.#clientDisconnected = true;
-    if (status === 'paused' && !endReason) {
-      this.#pause({ reason: pauseReason, responseText, extraProperties });
+    const pauseHint = this.#outcome?.calls === this.#callCount ? this.#outcome : undefined;
+    if (
+      !endReason &&
+      (status === 'paused' || (status === undefined && pauseHint?.status === 'paused'))
+    ) {
+      this.#pause({ reason: pauseReason ?? pauseHint?.pauseReason, responseText, extraProperties });
       return this.#pausedResponse;
     }
+    if (!this.#clientDisconnected && this.#disconnected && safe(this.#disconnected) === true)
+      this.#clientDisconnected = true;
     for (const fn of this.#beforeEnd.splice(0)) safe(fn, 'end');
     if (this.ended || (endReason && this.paused)) return undefined;
     // Calls whose outcome never arrived are sent now, as unknown.
