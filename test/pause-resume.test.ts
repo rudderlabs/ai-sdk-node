@@ -261,3 +261,117 @@ it('masks a paused response exactly once', () => {
   interaction.end({ status: 'paused', responseText: 'Approve refund?' });
   expect(seen).toEqual(['Approve refund?']);
 });
+
+it.each([false, true])('deduplicates across pauses (JSON restore: %s)', (restore) => {
+  const analytics = setup();
+  let i = startInteraction({ userId: 'u' });
+  const reported = { ...call, responseId: 'same', costUsd: 0.01 };
+  i.recordCall(reported);
+  for (let n = 0; n < 2; n++) {
+    const snapshot = JSON.parse(JSON.stringify(i.pause())) as PausedInteraction;
+    if (restore) i = startInteraction({ resume: snapshot });
+    else i.resume();
+    expect(i.recordCall(reported)).toBe(false);
+  }
+  i.recordCall({ ...reported, responseId: 'fresh' });
+  i.end();
+  const segments = analytics.named('ai_response_received').map((e) => e.properties);
+  expect(segments.map((p) => p.llm_call_count)).toEqual([1, 0, 1]);
+  expect(segments.map((p) => p.total_tokens)).toEqual([12, 0, 12]);
+  expect(segments.map((p) => p.total_cost_usd)).toEqual([0.01, undefined, 0.01]);
+});
+
+it.each([false, true])(
+  'flushes adapter finalization before a pause snapshot (via end: %s)',
+  (viaEnd) => {
+    const analytics = setup();
+    const i = startInteraction({ userId: 'u' });
+    const done = i.streamOpened();
+    i.endAfterStreams();
+    const finalize = vi.fn(() => {
+      i.recordCall(call);
+      done();
+      i.end({ status: 'error' });
+    });
+    i.beforeEnd(finalize);
+    if (viaEnd) i.end({ status: 'paused' });
+    const snapshot = JSON.parse(JSON.stringify(i.pause())) as PausedInteraction;
+    expect(finalize).toHaveBeenCalledTimes(1);
+    expect(last(analytics).llm_call_count).toBe(1);
+    expect(i.paused && !i.ended).toBe(true);
+    const resumed = startInteraction({ resume: snapshot });
+    resumed.end();
+    expect(last(analytics).llm_call_count).toBe(0);
+  },
+);
+
+it.each(['iterable', 'readable', 'response'] as const)(
+  'keeps a paused %s stream resumable on completion',
+  async (kind) => {
+    const analytics = setup();
+    const i = startInteraction({ userId: 'u' });
+    if (kind === 'iterable') {
+      const bound = i.bind(
+        (async function* () {
+          i.pause();
+          yield 'approval';
+        })(),
+      );
+      for await (const _ of bound);
+    } else {
+      const stream = new ReadableStream<string>({
+        start(c) {
+          i.pause();
+          c.enqueue('approval');
+          c.close();
+        },
+      });
+      if (kind === 'readable') {
+        for await (const _ of i.bind(stream));
+      } else {
+        i.bind(new Response(null));
+      }
+    }
+    expect(i.paused && !i.ended).toBe(true);
+    expect(analytics.named('ai_response_received')).toHaveLength(1);
+    i.resume();
+    i.end();
+  },
+);
+
+it('marks pause before redactor reentry and ignores a nested end', () => {
+  let observed = false;
+  const analytics = setup({
+    captureContent: true,
+    redact: (text) => {
+      observed = i.paused;
+      i.end({ status: 'error' });
+      i.pause();
+      return text;
+    },
+  });
+  const i = startInteraction({ userId: 'u', emitPrompt: false });
+  i.recordCall(call);
+  i.pause({ responseText: 'approval' });
+  expect(observed).toBe(true);
+  expect(i.paused && !i.ended).toBe(true);
+  expect(analytics.named('ai_response_received')).toHaveLength(1);
+  expect(last(analytics)).toMatchObject({ response_status: 'paused', llm_call_count: 1 });
+});
+
+it.each(['ttl_expired', 'shutdown'] as const)('rechecks pause after %s selection', (endReason) => {
+  const analytics = setup();
+  const i = startInteraction({ userId: 'u' });
+  const selected = [...state.openInteractions.values()].map((ref) => ref.deref()!);
+  i.pause();
+  for (const interaction of selected) interaction.end({ status: 'incomplete', endReason });
+  expect(i.paused && !i.ended).toBe(true);
+  expect(analytics.named('ai_response_received')).toHaveLength(1);
+});
+
+it('applies client disconnection to a paused end', () => {
+  const analytics = setup();
+  const i = startInteraction({ userId: 'u' });
+  i.end({ status: 'paused', clientDisconnected: true });
+  expect(last(analytics).client_disconnected).toBe(true);
+});

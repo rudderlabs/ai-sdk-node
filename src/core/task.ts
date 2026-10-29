@@ -319,7 +319,7 @@ export async function shutdown({ timeoutMs }: FlushOptions = {}): Promise<boolea
   state.shuttingDown = true;
   for (const ref of [...state.openInteractions.values()]) {
     const interaction = ref.deref();
-    if (interaction && !interaction.ended)
+    if (interaction && !interaction.ended && !interaction.paused)
       safe(() => interaction.end({ status: 'incomplete', endReason: 'shutdown' }), 'shutdown');
   }
   return flush({ timeoutMs });

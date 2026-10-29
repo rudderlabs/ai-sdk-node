@@ -599,6 +599,12 @@ async function runStep(step: Json, state: RunState): Promise<void> {
       state.current!.recordCall(call);
       return;
     }
+    case 'buffer_call': {
+      const { op: _op, ...fields } = step;
+      const interaction = state.current!;
+      interaction.beforeEnd(() => interaction.recordCall(camelKeys(fields)));
+      return;
+    }
     case 'record_tool_call': {
       const calls = (step.calls as Json[] | undefined)?.map(camelKeys);
       state.current!.recordToolCall(typeof step.count === 'number' ? step.count : 1, calls);

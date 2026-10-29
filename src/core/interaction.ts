@@ -254,6 +254,8 @@ export interface PausedInteraction {
   total_paused_ms: number;
   /** When this pause started (epoch ms). */
   paused_at: number;
+  /** Provider/response ID pairs already counted, retained across segments. Since v0.4. */
+  seen_response_ids?: Array<[string, string]>;
   user_id?: string;
   anonymous_id?: string;
   feature?: string;
@@ -635,7 +637,7 @@ function sweepOpen(force = false): void {
   for (const [id, ref] of [...state.openInteractions]) {
     const interaction = ref.deref();
     if (!interaction || interaction.ended) state.openInteractions.delete(id);
-    else if (interaction.startedAt < cutoff) {
+    else if (!interaction.paused && interaction.startedAt < cutoff) {
       expired++;
       interaction.end({ status: 'incomplete', endReason: 'ttl_expired' });
     }
@@ -773,7 +775,7 @@ export class Interaction {
   #callCount = 0;
   #last: RecordedCall | undefined;
   #lastOk: { call: RecordedCall; seq: number } | undefined;
-  readonly #seen = new Map<string, RecordedCall>();
+  readonly #seen = new Map<string, RecordedCall | undefined>();
   readonly #tools: RecordedTool[] = [];
   /** Tool calls past `maxCallsPerInteraction`, folded per breakdown identity. */
   readonly #toolOverflow = new Map<string, RecordedTool>();
@@ -809,6 +811,7 @@ export class Interaction {
   #classified: Promise<void> | undefined;
   /** When the current pause started (epoch ms); `undefined` while running. */
   #pausedAt: number | undefined;
+  #pausing = false;
   #pausedResponse: Record<string, unknown> | undefined;
   #pauseCount = 0;
   #pausedMs = 0;
@@ -822,6 +825,13 @@ export class Interaction {
     if (resume && r) {
       this.#pauseCount = Math.round(ms(r.pause_count));
       this.#pausedMs = ms(r.total_paused_ms) + Math.max(0, Date.now() - ms(r.paused_at));
+      if (Array.isArray(r.seen_response_ids)) {
+        for (const pair of r.seen_response_ids) {
+          if (this.#seen.size >= state.config.limits.maxCallsPerInteraction) break;
+          if (Array.isArray(pair) && pair.length === 2 && pair.every((v) => typeof v === 'string'))
+            this.#seen.set(JSON.stringify(pair), undefined);
+        }
+      }
       options = { ...options, ...resume };
     }
     // Options the SDK cannot read (a throwing getter, a context that is not an object) are dropped
@@ -1077,8 +1087,9 @@ export class Interaction {
       // Response IDs are unique per provider only.
       const key = JSON.stringify([call.provider ?? '', call.responseId]);
       const earlier = this.#seen.get(key);
-      if (earlier) {
+      if (this.#seen.has(key)) {
         // Repeated reports need no hook call, unless they can enrich the retained report.
+        if (!earlier) return false;
         const details = ambientDetails;
         const enriches =
           (call.agentName !== undefined && earlier.agentName === undefined) ||
@@ -1505,7 +1516,7 @@ export class Interaction {
       if (done) return;
       done = true;
       this.#openStreams--;
-      if (this.#endAfterStreams && this.#openStreams === 0) this.end();
+      if (this.#endAfterStreams && this.#openStreams === 0 && !this.paused) this.end();
     };
   }
 
@@ -1533,7 +1544,7 @@ export class Interaction {
     this.#bound = true;
     if (source instanceof Response) {
       if (!source.body) {
-        safe(() => this.end(), 'bind');
+        if (!this.paused) safe(() => this.end(), 'bind');
         return source;
       }
       return new Response(this.bind(source.body), {
@@ -1567,32 +1578,42 @@ export class Interaction {
   #pause({ reason, responseText, extraProperties }: PauseOptions): PausedInteraction | undefined {
     if (this.ended || this.#untracked) return undefined;
     if (this.#pausedAt !== undefined) return this.#snapshot();
-    // Calls whose outcome never arrived are sent now, as unknown: the next segment starts empty.
-    for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'pause');
-    const props = safe(
-      () => ({
-        ...customProperties(extraProperties),
-        ...this.#build('paused', undefined, responseText, reason, undefined, undefined, false),
-      }),
-      'pause',
-    );
-    this.#pausedResponse = props;
-    if (props) this.#send('ai_response_received', () => props);
+    this.#pausing = true;
     this.#pausedAt = Date.now();
     this.#pauseCount++;
-    this.#calls.length = 0;
-    this.#overflow.clear();
-    this.#callCount = 0;
-    this.#last = this.#lastOk = this.#outcome = this.#primary = undefined;
-    this.#seen.clear();
-    this.#tools.length = 0;
-    this.#toolOverflow.clear();
-    this.#toolsById.clear();
-    this.#clientDisconnected = false;
-    this.#firstToken = this.#spanResponseText = undefined;
+    this.#endAfterStreams = false;
     if (state.openInteractions.get(this.id)?.deref() === this)
       state.openInteractions.delete(this.id);
-    return this.#snapshot();
+    try {
+      for (const fn of this.#beforeEnd.splice(0)) safe(fn, 'pause');
+      // Calls whose outcome never arrived are sent now, as unknown: the next segment starts empty.
+      for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'pause');
+      const props = safe(
+        () => ({
+          ...customProperties(extraProperties),
+          ...this.#build('paused', undefined, responseText, reason, undefined, false),
+        }),
+        'pause',
+      );
+      this.#pausedResponse = props;
+      if (props) this.#send('ai_response_received', () => props);
+      this.#calls.length = 0;
+      this.#overflow.clear();
+      this.#callCount = 0;
+      this.#last = this.#lastOk = this.#outcome = this.#primary = undefined;
+      // Forget call detail while retaining the bounded response-ID history.
+      for (const key of this.#seen.keys()) this.#seen.set(key, undefined);
+      this.#tools.length = 0;
+      this.#toolOverflow.clear();
+      this.#toolsById.clear();
+      this.#clientDisconnected = false;
+      this.#firstToken = this.#spanResponseText = undefined;
+      if (state.openInteractions.get(this.id)?.deref() === this)
+        state.openInteractions.delete(this.id);
+      return this.#snapshot();
+    } finally {
+      this.#pausing = false;
+    }
   }
 
   /**
@@ -1600,7 +1621,7 @@ export class Interaction {
    * recorded while paused resumes it too. No-op unless paused.
    */
   resume(): void {
-    if (this.#pausedAt === undefined || this.ended) return;
+    if (this.#pausedAt === undefined || this.ended || this.#pausing) return;
     this.#pausedMs += Math.max(0, Date.now() - this.#pausedAt);
     this.#pausedAt = undefined;
     this.#restart();
@@ -1622,6 +1643,10 @@ export class Interaction {
       total_paused_ms: Math.round(this.#pausedMs),
       paused_at: this.#pausedAt ?? Date.now(),
     };
+    if (this.#seen.size)
+      s.seen_response_ids = [...this.#seen.keys()].map(
+        (key) => JSON.parse(key) as [string, string],
+      );
     const optional: Array<[keyof PausedInteraction, string | undefined]> = [
       ['user_id', this.userId],
       ['anonymous_id', this.anonymousId],
@@ -1674,7 +1699,7 @@ export class Interaction {
     clientDisconnected,
     endReason,
   }: EndOptions): Record<string, unknown> | undefined {
-    if (this.ended) return undefined;
+    if (this.ended || this.#pausing || (endReason && this.paused)) return undefined;
     if (this.#untracked) {
       this.ended = true;
       return undefined;
@@ -1692,7 +1717,12 @@ export class Interaction {
     if (clientDisconnected === true) this.#clientDisconnected = true;
     if (!this.#clientDisconnected && this.#disconnected && safe(this.#disconnected) === true)
       this.#clientDisconnected = true;
+    if (status === 'paused' && !endReason) {
+      this.#pause({ reason: pauseReason, responseText, extraProperties });
+      return this.#pausedResponse;
+    }
     for (const fn of this.#beforeEnd.splice(0)) safe(fn, 'end');
+    if (this.ended || (endReason && this.paused)) return undefined;
     // Calls whose outcome never arrived are sent now, as unknown.
     for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'end');
     const hint = this.#outcome?.calls === this.#callCount ? this.#outcome : undefined;
@@ -2125,8 +2155,9 @@ export class Interaction {
         safe(() => self.end(answerEnd(err)), 'bind');
         throw err;
       } finally {
-        if (completed) safe(() => self.end(), 'bind');
-        else {
+        if (completed) {
+          if (!self.paused) safe(() => self.end(), 'bind');
+        } else {
           // The consumer stopped reading early: the client went away.
           self.clientDisconnected();
           safe(() => self.end({ status: 'cancelled' }), 'bind');
@@ -2153,7 +2184,7 @@ export class Interaction {
           return;
         }
         if (result.done) {
-          safe(() => this.end(), 'bind');
+          if (!this.paused) safe(() => this.end(), 'bind');
           controller.close();
         } else controller.enqueue(result.value);
       },
