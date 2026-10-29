@@ -654,3 +654,10 @@ describe('Recorder', () => {
     expect(code).toBe(0);
   });
 });
+
+it('documents every standard user action', () => {
+  const schema = JSON.parse(readFileSync(new URL('spec/ai-events-v0.3.schema.json', ROOT), 'utf8'));
+  const docs = readFileSync(new URL('docs/events.md', ROOT), 'utf8');
+  for (const action of schema.$defs.ai_user_action.properties.action_type.enum as string[])
+    expect(docs).toContain('`' + action + '`');
+});

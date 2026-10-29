@@ -201,8 +201,9 @@ export function check(
   const toolCalls: JsonObject[] = [];
   const at = (c: Counter | undefined, name: string, side: Side) => c?.count(`${name} ${side}`) ?? 0;
 
-  // browser AI event names: only these count as AI traffic when they carry source: client
+  // Client schema names and declared tools count as browser AI traffic.
   const clientNames = new Set([...clientDefs.keys()].filter((n) => n.startsWith('ai_')));
+  let browserEvents = 0;
   events.forEach((m, i) => {
     const name = m.get('event') as string;
     const props = obj(m.get('properties'));
@@ -210,11 +211,15 @@ export function check(
     const anon = or(get(m, 'anonymousId'), get(m, 'anonymous_id'));
     const context = obj(m.get('context'));
     const w = obj(context.get('wrapperLibrary'));
-    // a legacy event may use source too; a client app's declared tool event carries tool_name or tool_status
+    // Legacy events can carry tool fields too; --expect-legacy disambiguates customer names.
     const isClient =
       props.get('source') === 'client' &&
       (clientNames.has(name) ||
-        (!isAiName(name) && !w.size && (props.has('tool_name') || props.has('tool_status'))));
+        (!isAiName(name) &&
+          !w.size &&
+          !opts.expectLegacy.includes(name) &&
+          (props.has('tool_name') || props.has('tool_status'))));
+    if (isClient) browserEvents++;
     const where = `#${i} ${name}`;
     // Provenance: only an AI SDK's wrapperLibrary marks an AI send; another adapter's tag is legacy,
     // unless the event uses an AI name not listed in --expect-legacy (then it fails the SDK-name check).
@@ -712,11 +717,6 @@ export function check(
   // browser AI events carry no wrapperLibrary: trackAi must follow the switch too
   const wrapper = (m: JsonObject) => obj(obj(m.get('context')).get('wrapperLibrary'));
   const sdkEvents = events.filter((m) => isSdkName(get(wrapper(m), 'name'))).length;
-  const browserEvents = events.filter(
-    (m) =>
-      obj(m.get('properties')).get('source') === 'client' &&
-      clientNames.has(m.get('event') as string),
-  ).length;
   if (opts.noAiEvents && sdkEvents) {
     problems.push(`${sdkEvents} AI SDK events sent with the AI events switch off`);
   }
