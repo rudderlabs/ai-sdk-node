@@ -748,6 +748,17 @@ describe('identity and context', () => {
     );
   });
 
+  it('uses the interaction_id as conversation_id with oneShot', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u', oneShot: true }, () => {});
+    await aiInteraction({ userId: 'u', interactionId: 'turn_1', oneShot: true }, () => {});
+    await aiTask('digest', { oneShot: true }, () => {});
+    const [minted, own, task] = analytics.named('ai_response_received');
+    expect(minted?.properties.conversation_id).toBe(minted?.properties.interaction_id);
+    expect(own?.properties.conversation_id).toBe('turn_1');
+    expect(task?.properties.conversation_id).toBe(task?.properties.interaction_id);
+  });
+
   it('never invents an anonymousId when a userId is set', async () => {
     const analytics = setup();
     await aiInteraction({ userId: 'user_1' }, () => {});

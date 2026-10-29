@@ -781,6 +781,8 @@ function normalise(events: Json[]): Json[] {
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
   const symbol = (value: unknown, kind: 'int' | 'conv') => {
     if (typeof value !== 'string' || !UUID.test(value)) return value;
+    // a one-shot interaction's conversation_id is its interaction_id
+    if (kind === 'conv' && ids.has(`int:${value}`)) return ids.get(`int:${value}`);
     const key = `${kind}:${value}`;
     if (!ids.has(key)) ids.set(key, `$${kind}${String(++counters[kind])}`);
     return ids.get(key);
