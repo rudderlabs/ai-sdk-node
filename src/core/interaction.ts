@@ -938,7 +938,6 @@ export class Interaction {
       }
       responseKey = key;
     }
-    const twin = this.#twin(call, fromSpan, startedAt, endedAt);
     const inputTokens = count(call.inputTokens);
     const outputTokens = count(call.outputTokens);
     // Unknown stays absent; a reported 0 is kept. Never more than output, which already holds it.
@@ -1058,6 +1057,8 @@ export class Interaction {
       endedAt,
       matched: false,
     };
+    // The credit hook may have recorded (or matched) a twin, so select it after re-entry.
+    const twin = this.#twin(call, fromSpan, startedAt, endedAt);
     if (twin) {
       mergeTwin(twin, recorded);
       return false;

@@ -472,3 +472,54 @@ it('deduplicates a response recorded reentrantly by the credit hook and keeps it
     usage_breakdown: [expect.objectContaining({ agent_name: 'planner' })],
   });
 });
+
+it.each(['openai', 'tracing'] as const)(
+  'deduplicates a twin recorded reentrantly by the credit hook: outer %s',
+  async (integration) => {
+    let active: Parameters<Parameters<typeof aiInteraction>[1]>[0] | undefined;
+    let hookCalls = 0;
+    const startedAt = Date.now();
+    const analytics = setup({
+      emitLlmCalls: true,
+      credits: (call) => {
+        hookCalls++;
+        const inner = integration === 'openai' ? 'tracing' : 'openai';
+        const inputTokens = inner === 'openai' ? 10 : 1;
+        expect(
+          active!.recordCall({
+            provider: 'openai',
+            model: 'm',
+            integration: inner,
+            startedAt,
+            endedAt: startedAt,
+            inputTokens,
+            credits: inputTokens / 5,
+          }),
+        ).toBe(true);
+        return call.inputTokens / 5;
+      },
+    });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      active = i;
+      expect(
+        i.recordCall({
+          provider: 'openai',
+          model: 'm',
+          integration,
+          startedAt,
+          endedAt: startedAt,
+          inputTokens: integration === 'openai' ? 10 : 1,
+        }),
+      ).toBe(false);
+    });
+    expect(hookCalls).toBe(1);
+    expect(analytics.named('ai_llm_response_received')).toHaveLength(1);
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 1,
+      total_input_tokens: 10,
+      total_tokens: 10,
+      total_credits: 2,
+      usage_breakdown: [expect.objectContaining({ call_count: 1, input_tokens: 10, credits: 2 })],
+    });
+  },
+);
