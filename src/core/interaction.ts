@@ -1745,7 +1745,8 @@ export class Interaction {
         this.#callCount += c.callCount;
       }
       if (p.last === true) this.#last = c;
-      if (p.last_ok === true) this.#lastOk = { call: c, seq: this.#callCount };
+      // A restored successful call precedes any override applied after restoration.
+      if (p.last_ok === true) this.#lastOk = { call: c, seq: this.#callCount - 1 };
       if (c.responseId && this.#seen.has(JSON.stringify([c.provider ?? '', c.responseId])))
         this.#seen.set(JSON.stringify([c.provider ?? '', c.responseId]), c);
     }

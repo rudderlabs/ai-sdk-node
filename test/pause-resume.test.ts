@@ -720,3 +720,110 @@ it('keeps pause in progress through synchronous delivery callbacks', () => {
     1, 1,
   ]);
 });
+
+const roundTrips = [1, 1000].flatMap((cap) =>
+  [1, 3].flatMap((aggregate) =>
+    [false, true].flatMap((failed) =>
+      ['none', 'failure', 'success'].map((suffix) => ({ cap, aggregate, failed, suffix })),
+    ),
+  ),
+);
+it.each(roundTrips)(
+  'preserves mixed emitted events across JSON restoration ($cap/$aggregate/$failed/$suffix)',
+  ({ cap, aggregate, failed, suffix }) => {
+    const run = (restore: boolean) => {
+      const analytics = setup({
+        emitLlmCalls: true,
+        toolBreakdown: true,
+        limits: { maxCallsPerInteraction: cap },
+      });
+      let i = startInteraction({
+        userId: 'u',
+        interactionId: 'round-trip',
+        conversationId: 'conversation',
+        emitPrompt: false,
+      });
+      i.recordCall({ ...call, responseId: 'first', costUsd: 0.01 });
+      i.primaryModel('initial-choice', 'chosen');
+      i.recordToolCall(1, [{ id: 'first-tool', name: 'first-tool' }]);
+      const track = analytics.track.bind(analytics);
+      let pauses = 0;
+      analytics.track = (message) => {
+        track(message);
+        if (
+          message.event !== 'ai_response_received' ||
+          message.properties?.response_status !== 'paused'
+        )
+          return;
+        pauses++;
+        if (pauses !== 1) return;
+        i.recordCall({
+          ...call,
+          model: 'actual',
+          responseId: 'pending-a',
+          callCount: aggregate,
+          costUsd: 0.02,
+        });
+        i.recordCall({
+          ...call,
+          model: 'actual',
+          responseId: 'pending-b',
+          callCount: aggregate,
+          costUsd: 0.03,
+        });
+        if (failed)
+          i.recordCall({
+            ...call,
+            model: 'failed',
+            responseId: 'pending-fail',
+            errorType: 'api_error',
+            costUsd: 0.04,
+          });
+        i.recordToolCall(1, [
+          { id: 'pending-a', name: 'tool-a' },
+          { id: 'pending-b', name: 'tool-b' },
+        ]);
+      };
+      const snapshot = i.pause({ reason: 'approval' });
+      if (restore)
+        i = startInteraction({ resume: JSON.parse(JSON.stringify(snapshot)) as PausedInteraction });
+      i.resume();
+      i.primaryModel('override', 'chosen');
+      expect(i.recordCall({ ...call, responseId: 'first' })).toBe(false);
+      if (suffix !== 'none')
+        i.recordCall({
+          ...call,
+          model: 'later',
+          responseId: 'suffix',
+          ...(suffix === 'failure' ? { errorType: 'api_error' } : {}),
+          costUsd: 0.05,
+        });
+      const second = i.pause({ reason: 'human_input' });
+      if (restore)
+        i = startInteraction({ resume: JSON.parse(JSON.stringify(second)) as PausedInteraction });
+      i.resume();
+      i.recordCall({ ...call, model: 'final', responseId: 'final', costUsd: 0.06 });
+      i.recordToolCall(1, [{ id: 'final-tool', name: 'final-tool' }]);
+      i.end();
+      return analytics.events.map((e) => ({
+        event: e.event,
+        properties: Object.fromEntries(
+          Object.entries(e.properties).filter(
+            ([key]) => !['latency_ms', 'total_paused_ms'].includes(key),
+          ),
+        ),
+      }));
+    };
+    const expected = run(false);
+    const restored = run(true);
+    expect(restored).toEqual(expected);
+    const responses = restored.filter((e) => e.event === 'ai_response_received');
+    expect(responses).toHaveLength(3);
+    expect(responses[1]?.properties.primary_model).toBe(
+      suffix === 'success' ? 'later' : 'override',
+    );
+    expect(responses[1]?.properties.primary_provider).toBe(
+      suffix === 'success' ? 'openai' : 'chosen',
+    );
+  },
+);
