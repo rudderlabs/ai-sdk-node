@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ClassifierConfig } from './classify.js';
+import type { CreditsFn } from './pricing.js';
 import type { EvaluateFn } from './score.js';
 import type { CookieInput, RequestLike } from './cookies.js';
 import type { OnErrorFn } from './debug.js';
@@ -20,6 +21,10 @@ export interface AiContextValues {
   onBehalfOf?: string | undefined;
   /** Where the user met the AI (`surface`): `web`, `mobile`, `slack`, `api`… */
   surface?: Surface | undefined;
+  /** Version of the agent or AI feature that answers (`agent_version`), as you name it. */
+  agentVersion?: string | undefined;
+  /** Experiment arm or rollout variant (`variant`), for example `control`. */
+  variant?: string | undefined;
   analytics?: AnalyticsClient | undefined;
   context?: MessageContext | undefined;
   /**
@@ -77,6 +82,8 @@ interface State {
     serverFeedback: boolean;
     /** Scores ended interactions; `null` when off. */
     evaluator: EvaluateFn | null;
+    /** Prices calls in the app's own credits; `null` when off. */
+    credits: CreditsFn | null;
     /** Told about contained failures; `null`: one console warning per kind. */
     onError: OnErrorFn | null;
     /** Memory limits. */
@@ -149,6 +156,7 @@ const fresh = (): State => ({
     azureDeploymentModels: new Map(),
     serverFeedback: true,
     evaluator: null,
+    credits: null,
     onError: null,
     limits: { ...DEFAULT_LIMITS },
     flushOnExit: true,

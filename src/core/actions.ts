@@ -3,7 +3,7 @@ import { resolveIdentity, withSessionId } from './cookies.js';
 import { safe, warn } from './debug.js';
 import { emit } from './emit.js';
 import { debug } from './debug.js';
-import { nonEmpty, surfaceOf } from './interaction.js';
+import { nonEmpty, surfaceOf, versions } from './interaction.js';
 import { redactText } from './redact.js';
 import { state } from './state.js';
 import type { ActionType, AnalyticsClient, MessageContext, Surface } from './types.js';
@@ -32,6 +32,10 @@ export interface TrackActionOptions {
   onBehalfOf?: string | undefined;
   /** Where the user met the AI (`surface`). Falls back to the enclosing `aiContext`. */
   surface?: Surface | undefined;
+  /** Version of the agent or AI feature (`agent_version`). Falls back to the enclosing `aiContext`. */
+  agentVersion?: string | undefined;
+  /** Experiment arm or rollout variant (`variant`). Falls back to the enclosing `aiContext`. */
+  variant?: string | undefined;
   /** RudderStack client for this event. Falls back to the context, then the global client. */
   analytics?: AnalyticsClient | undefined;
   /** Extra message context for this event. */
@@ -78,6 +82,7 @@ export function trackAction(options: TrackActionOptions): void {
     if (onBehalfOf) p.on_behalf_of = onBehalfOf;
     const surface = surfaceOf(options.surface) ?? surfaceOf(ctx.surface);
     if (surface) p.surface = surface;
+    Object.assign(p, versions(options, ctx));
     if (actionDetails) {
       const details = { ...actionDetails };
       // feedback_text is content: sent only when capture is on (the interaction's setting wins).
@@ -116,6 +121,79 @@ export function trackAction(options: TrackActionOptions): void {
       p,
       {
         context: withSessionId(options.context ?? ctx.context, identity.sessionId),
+        integration: 'manual',
+      },
+    );
+  });
+}
+
+/** Options for {@link trackLimitReached}. */
+export interface TrackLimitReachedOptions {
+  /** Which limit was hit, as you name it (`limit_type`): `credits`, `messages`, `tokens`… Required. */
+  limitType: string;
+  /** The AI feature the limit applies to (`feature`). Falls back to the enclosing `aiContext`. */
+  feature?: string | undefined;
+  /** The interaction the limit stopped, if any (`interaction_id`). */
+  interactionId?: string | undefined;
+  /** Its conversation (`conversation_id`). Falls back to the enclosing `aiContext`. */
+  conversationId?: string | undefined;
+  userId?: string | undefined;
+  anonymousId?: string | undefined;
+  /** Customer, workspace or tenant (`account_id`). Falls back to the enclosing `aiContext`. */
+  accountId?: string | undefined;
+  /** The human the work was for (`on_behalf_of`). Falls back to the enclosing `aiContext`. */
+  onBehalfOf?: string | undefined;
+  /** Where the user met the AI (`surface`). Falls back to the enclosing `aiContext`. */
+  surface?: Surface | undefined;
+  /** Version of the agent or AI feature (`agent_version`). Falls back to the enclosing `aiContext`. */
+  agentVersion?: string | undefined;
+  /** Experiment arm or rollout variant (`variant`). Falls back to the enclosing `aiContext`. */
+  variant?: string | undefined;
+  /** RudderStack client for this event. Falls back to the context, then the global client. */
+  analytics?: AnalyticsClient | undefined;
+  /** Extra message context for this event. */
+  context?: MessageContext | undefined;
+}
+
+/**
+ * Emits `ai_limit_reached` when a user or account hits a usage limit of your AI feature (credits,
+ * messages, a rate limit you enforce). Never throws: without `limitType` the event is dropped with a
+ * warning. Provider rate limits are not this event: they are `error_type: rate_limit` on the answer.
+ *
+ * @example
+ * ```ts
+ * trackLimitReached({ userId, accountId, limitType: 'credits', feature: 'support_bot' });
+ * ```
+ */
+export function trackLimitReached(options: TrackLimitReachedOptions): void {
+  safe(() => {
+    const o = options ?? ({} as TrackLimitReachedOptions);
+    const limitType = nonEmpty(o.limitType);
+    if (!limitType) {
+      warn('ai_limit_reached dropped: limitType is required');
+      return;
+    }
+    const ctx = state.contextStore.getStore() ?? {};
+    const p: Record<string, unknown> = { limit_type: limitType };
+    const fields: Array<[string, string | undefined]> = [
+      ['interaction_id', nonEmpty(o.interactionId)],
+      ['conversation_id', nonEmpty(o.conversationId) ?? nonEmpty(ctx.conversationId)],
+      ['feature', nonEmpty(o.feature) ?? nonEmpty(ctx.feature)],
+      ['surface', surfaceOf(o.surface) ?? surfaceOf(ctx.surface)],
+      ['account_id', nonEmpty(o.accountId) ?? nonEmpty(ctx.accountId)],
+      ['on_behalf_of', nonEmpty(o.onBehalfOf) ?? nonEmpty(ctx.onBehalfOf)],
+    ];
+    for (const [key, value] of fields) if (value) p[key] = value;
+    Object.assign(p, versions(o, ctx));
+    const identity = resolveIdentity({ userId: o.userId, anonymousId: o.anonymousId }, ctx);
+    emit(
+      o.analytics ?? ctx.analytics ?? state.config.analytics,
+      'ai_limit_reached',
+      identity.userId,
+      identity.anonymousId,
+      p,
+      {
+        context: withSessionId(o.context ?? ctx.context, identity.sessionId),
         integration: 'manual',
       },
     );

@@ -198,6 +198,8 @@ export function recordSpan(
     usageKnown: call.inputTokens !== undefined || call.outputTokens !== undefined,
     startedAt,
     endedAt: epochMs(span.endTime),
+    firstTokenAt:
+      call.timeToFirstTokenMs === undefined ? undefined : startedAt + call.timeToFirstTokenMs,
     outputText: call.outputText,
   });
   if (call.timeToFirstTokenMs !== undefined)

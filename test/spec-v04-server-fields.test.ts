@@ -1,0 +1,378 @@
+// Spec v0.4 server fields: blocked answers, confidence, credits, per-call detail, versions,
+// MCP client tool calls and compaction.
+import { describe, expect, it } from 'vitest';
+import {
+  aiContext,
+  aiInteraction,
+  aiTask,
+  errorTypeForError,
+  registerPrice,
+  statusForError,
+  trackAction,
+  trackLimitReached,
+  trackScore,
+  type Confidence,
+} from '../src/index.ts';
+import { DEFAULT_OUTCOMES } from '../src/core/classify.ts';
+import { captureWarnings, setup } from './helpers.ts';
+
+const call = {
+  provider: 'openai',
+  model: 'gpt-4o-mini',
+  inputTokens: 1_000_000,
+  outputTokens: 1_000_000,
+};
+
+describe('blocked answers', () => {
+  it('sends response_status blocked with block_reason', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.end({ status: 'blocked', blockReason: 'guardrail' });
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'blocked',
+      block_reason: 'guardrail',
+    });
+    expect(analytics.response()).not.toHaveProperty('error_type');
+  });
+
+  it('defaults block_reason to other, and an invalid one becomes other with a warning', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.end({ status: 'blocked' });
+    });
+    const warnings = await captureWarnings(() =>
+      aiInteraction({ userId: 'u' }, (i) => {
+        i.end({ status: 'blocked', blockReason: 'lunch' as never });
+      }),
+    );
+    expect(analytics.named('ai_response_received').map((e) => e.properties.block_reason)).toEqual([
+      'other',
+      'other',
+    ]);
+    expect(warnings.join('\n')).toContain('invalid block reason');
+  });
+
+  it('drops block_reason without status blocked', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.end({ blockReason: 'policy' });
+    });
+    expect(analytics.response().response_status).toBe('success');
+    expect(analytics.response()).not.toHaveProperty('block_reason');
+  });
+
+  it('lists unsupported in the default outcomes', () => {
+    expect(DEFAULT_OUTCOMES).toEqual([
+      'resolved',
+      'partial',
+      'unresolved',
+      'escalated',
+      'unsupported',
+      'unclear',
+    ]);
+  });
+});
+
+describe('confidence', () => {
+  it('sends the app-set confidence', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.setConfidence('high');
+    });
+    expect(analytics.response().confidence).toBe('high');
+  });
+
+  it('drops an invalid confidence with a warning', async () => {
+    const analytics = setup();
+    const warnings = await captureWarnings(() =>
+      aiInteraction({ userId: 'u' }, (i) => {
+        i.setConfidence('sure' as Confidence);
+      }),
+    );
+    expect(analytics.response()).not.toHaveProperty('confidence');
+    expect(warnings.join('\n')).toContain('invalid confidence');
+  });
+});
+
+describe('credits', () => {
+  it('prices calls with the credits hook, next to USD', async () => {
+    const seen: unknown[] = [];
+    const analytics = setup({
+      emitLlmCalls: true,
+      credits: (c) => {
+        seen.push(c);
+        return c.costUsd === undefined ? undefined : c.costUsd * 100;
+      },
+    });
+    registerPrice('gpt-4o-mini', { inputPerMtok: 1, outputPerMtok: 2 });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ ...call, callPurpose: 'planning' });
+    });
+    expect(seen).toEqual([
+      expect.objectContaining({
+        provider: 'openai',
+        model: 'gpt-4o-mini',
+        inputTokens: 1_000_000,
+        outputTokens: 1_000_000,
+        costUsd: 3,
+        callPurpose: 'planning',
+      }),
+    ]);
+    expect(analytics.one('ai_llm_response_received').properties.credits).toBe(300);
+    expect(analytics.response()).toMatchObject({ total_cost_usd: 3, total_credits: 300 });
+    expect((analytics.response().usage_breakdown as unknown[])[0]).toMatchObject({
+      cost_usd: 3,
+      credits: 300,
+    });
+  });
+
+  it('uses credits set on the call over the hook', async () => {
+    const analytics = setup({ credits: () => 1 });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ ...call, credits: 7 });
+      i.recordCall({ ...call });
+    });
+    expect(analytics.response().total_credits).toBe(8);
+  });
+
+  it('omits total_credits when a successful call has none', async () => {
+    const analytics = setup({ credits: (c) => (c.model === 'a' ? 2 : undefined) });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ ...call, model: 'a' });
+      i.recordCall({ ...call, model: 'b' });
+    });
+    expect(analytics.response()).not.toHaveProperty('total_credits');
+    const breakdown = analytics.response().usage_breakdown as Array<Record<string, unknown>>;
+    expect(breakdown.map((e) => e.credits)).toEqual([2, undefined]);
+  });
+
+  it('never asks the hook for failed or cancelled calls', async () => {
+    const analytics = setup({ credits: () => 5 });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ ...call });
+      i.recordCall({ ...call, errorType: 'rate_limit' });
+      i.recordCall({ ...call, errorType: 'cancelled', credits: 9 });
+    });
+    expect(analytics.response().total_credits).toBe(5);
+  });
+
+  it('reports a throwing or invalid hook and sends no credits', async () => {
+    const errors: string[] = [];
+    const analytics = setup({
+      credits: (c) => {
+        if (c.model === 'boom') throw new Error('hook failed');
+        return -1;
+      },
+      onError: (_err, info) => errors.push(info.kind),
+    });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ ...call, model: 'boom' });
+      i.recordCall({ ...call });
+    });
+    expect(analytics.response()).not.toHaveProperty('total_credits');
+    expect(errors).toContain('user_callback');
+  });
+});
+
+describe('ai_limit_reached', () => {
+  it('is sent by the app with limit_type and the context scope', () => {
+    const analytics = setup();
+    aiContext({ userId: 'u', accountId: 'acme', agentVersion: 'v7' }, () => {
+      trackLimitReached({ limitType: 'credits', feature: 'support_bot' });
+    });
+    const event = analytics.one('ai_limit_reached');
+    expect(event.userId).toBe('u');
+    expect(event.properties).toEqual({
+      limit_type: 'credits',
+      feature: 'support_bot',
+      account_id: 'acme',
+      agent_version: 'v7',
+    });
+    expect(event.context.wrapperLibrary).toMatchObject({ integration: 'manual' });
+  });
+
+  it('carries the interaction it stopped', () => {
+    const analytics = setup();
+    trackLimitReached({
+      limitType: 'messages',
+      userId: 'u',
+      interactionId: 'i1',
+      conversationId: 'c1',
+      surface: 'web',
+      variant: 'b',
+    });
+    expect(analytics.one('ai_limit_reached').properties).toEqual({
+      limit_type: 'messages',
+      interaction_id: 'i1',
+      conversation_id: 'c1',
+      surface: 'web',
+      variant: 'b',
+    });
+  });
+
+  it('is dropped with a warning without limit_type', async () => {
+    const analytics = setup();
+    const warnings = await captureWarnings(() => {
+      trackLimitReached({ limitType: '', userId: 'u' });
+      trackLimitReached({} as never);
+    });
+    expect(analytics.named('ai_limit_reached')).toHaveLength(0);
+    expect(warnings.join('\n')).toContain('ai_limit_reached dropped');
+  });
+});
+
+describe('per-call detail', () => {
+  it('sends latency, time to first token and the app-set call fields', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const now = Date.now();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({
+        ...call,
+        startedAt: now - 500,
+        firstTokenAt: now - 400,
+        endedAt: now,
+        callPurpose: 'summarize',
+        fallbackUsed: true,
+        byok: false,
+      });
+      i.recordCall({ ...call });
+    });
+    const [first, second] = analytics.named('ai_llm_response_received').map((e) => e.properties);
+    expect(first).toMatchObject({
+      latency_ms: 500,
+      time_to_first_token_ms: 100,
+      call_purpose: 'summarize',
+      fallback_used: true,
+      byok: false,
+    });
+    // No start time: no latency.
+    expect(second).not.toHaveProperty('latency_ms');
+    expect(second).not.toHaveProperty('call_purpose');
+  });
+
+  it('groups usage_breakdown by call_purpose', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ ...call, callPurpose: 'planning' });
+      i.recordCall({ ...call, callPurpose: 'planning' });
+      i.recordCall({ ...call });
+    });
+    const breakdown = analytics.response().usage_breakdown as Array<Record<string, unknown>>;
+    expect(breakdown.map((e) => [e.call_purpose, e.call_count])).toEqual([
+      ['planning', 2],
+      [undefined, 1],
+    ]);
+  });
+});
+
+describe('agent_version and variant', () => {
+  it('scope every event of an interaction, from options or aiContext', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    await aiContext({ variant: 'treatment' }, () =>
+      aiInteraction({ userId: 'u', agentVersion: '2026-10-29' }, (i) => {
+        i.recordCall(call);
+      }),
+    );
+    for (const e of analytics.events)
+      expect(e.properties).toMatchObject({ agent_version: '2026-10-29', variant: 'treatment' });
+    expect(analytics.events).toHaveLength(3);
+  });
+
+  it('scope tasks, actions and scores', async () => {
+    const analytics = setup();
+    await aiTask('triage', { agentVersion: 'v1', variant: 'a' }, () => undefined);
+    trackAction({
+      actionType: 'copied_response',
+      interactionId: 'i',
+      conversationId: 'c',
+      userId: 'u',
+      agentVersion: 'v1',
+      variant: 'a',
+    });
+    trackScore({
+      interactionId: 'i',
+      conversationId: 'c',
+      userId: 'u',
+      evaluationName: 'groundedness',
+      scoreValue: 1,
+      evaluator: 'human',
+      agentVersion: 'v1',
+      variant: 'a',
+    });
+    for (const e of analytics.events)
+      expect(e.properties).toMatchObject({ agent_version: 'v1', variant: 'a' });
+    expect(analytics.events).toHaveLength(3);
+  });
+});
+
+describe('declared tool events from MCP client calls', () => {
+  it('send mcp_server, result_size_bytes and tool_status denied', async () => {
+    const analytics = setup({ eventRules: { tools: { lookup: 'Lookup Done', wipe: 'Wipe' } } });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordToolCall(2, [
+        { id: 't1', name: 'lookup', mcpServer: 'crm', error: false, result: { rows: ['é'] } },
+        { id: 't2', name: 'wipe', error: true, errorType: 'denied' },
+      ]);
+    });
+    expect(analytics.one('Lookup Done').properties).toMatchObject({
+      tool_name: 'lookup',
+      mcp_server: 'crm',
+      tool_status: 'success',
+      // {"rows":["é"]}: é is two bytes in UTF-8.
+      result_size_bytes: 15,
+    });
+    const wipe = analytics.one('Wipe').properties;
+    expect(wipe.tool_status).toBe('denied');
+    expect(wipe).not.toHaveProperty('result_size_bytes');
+    expect(wipe).not.toHaveProperty('mcp_server');
+  });
+
+  it('measure a string result as its own UTF-8 bytes', async () => {
+    const analytics = setup({ eventRules: { tools: { search: 'Searched' } } });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordToolCall(1, [{ id: 't1', name: 'search', result: 'héllo' }]);
+    });
+    expect(analytics.one('Searched').properties.result_size_bytes).toBe(6);
+  });
+});
+
+describe('compaction', () => {
+  it('counts recorded compactions on the answer', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCompaction();
+      i.recordCompaction(2);
+    });
+    expect(analytics.response().compaction_count).toBe(3);
+    await aiInteraction({ userId: 'u' }, () => undefined);
+    expect(analytics.named('ai_response_received')[1]!.properties).not.toHaveProperty(
+      'compaction_count',
+    );
+  });
+
+  it('maps context window errors to context_limit', () => {
+    const openai = Object.assign(new Error('too long'), {
+      status: 400,
+      code: 'context_length_exceeded',
+    });
+    const anthropic = Object.assign(new Error('400 prompt is too long: 210000 tokens > 200000'), {
+      status: 400,
+    });
+    const bedrock = Object.assign(new Error('Input is too long for requested model.'), {
+      name: 'ValidationException',
+      $metadata: { httpStatusCode: 400 },
+    });
+    const google = Object.assign(
+      new Error('The input token count (1200000) exceeds the maximum number of tokens allowed'),
+      { status: 400 },
+    );
+    for (const err of [openai, anthropic, bedrock, google]) {
+      expect(errorTypeForError(err)).toBe('context_limit');
+      expect(statusForError(err)).toBe('error');
+    }
+    expect(errorTypeForError(Object.assign(new Error('bad'), { status: 400 }))).toBe(
+      'invalid_request',
+    );
+  });
+});

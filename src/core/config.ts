@@ -1,6 +1,6 @@
 import { classifierConfig, type ClassifierOptions } from './classify.js';
 import { ERROR_KINDS, rearmError, rearmWarning, type OnErrorFn } from './debug.js';
-import { registerPrices, type ModelPrice } from './pricing.js';
+import { registerPrices, type CreditsFn, type ModelPrice } from './pricing.js';
 import { evaluatorConfig, type EvaluateFn } from './score.js';
 import type { RedactFn } from './redact.js';
 import { toolRules, type EventRules } from './tool-rules.js';
@@ -23,6 +23,14 @@ export interface ConfigureOptions {
    * {@link clearPrices} first to start from an empty table.
    */
   prices?: Record<string, ModelPrice>;
+  /**
+   * Prices each successful model call in your own credits: `(call) => credits`, given the call's
+   * provider, model, tokens, USD cost and app-set fields. Return a number >= 0, or `undefined` when
+   * the call has no credit price. Sent as `credits` per call and `usage_breakdown` entry and as
+   * `total_credits` (only when every successful call has credits). Credits set on `recordCall` win.
+   * `null` turns it off.
+   */
+  credits?: CreditsFn | null;
   /**
    * Azure OpenAI deployment name to base model (`{ 'support-prod': 'gpt-4o' }`), used only to price
    * calls with provider `azure.ai.openai`; events keep the deployment name. Nothing is inferred.
@@ -155,6 +163,12 @@ export function configure(options: ConfigureOptions = {}): void {
     typeof options.onError !== 'function'
   )
     throw new TypeError('onError must be a function');
+  if (
+    options.credits !== undefined &&
+    options.credits !== null &&
+    typeof options.credits !== 'function'
+  )
+    throw new TypeError('credits must be a function');
   if ('analytics' in options) {
     state.config.analytics = options.analytics ?? null;
     rearmWarning('no-client');
@@ -181,6 +195,7 @@ export function configure(options: ConfigureOptions = {}): void {
   if ('flushOnExit' in options) state.config.flushOnExit = options.flushOnExit ?? true;
   if ('serverFeedback' in options) state.config.serverFeedback = options.serverFeedback ?? true;
   if ('prices' in options) registerPrices(options.prices);
+  if ('credits' in options) state.config.credits = options.credits ?? null;
   if (azureDeploymentModels) state.config.azureDeploymentModels = azureDeploymentModels;
 }
 

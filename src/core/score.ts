@@ -3,7 +3,7 @@ import type { TurnMessage, TurnSnapshot } from './classify.js';
 import { resolveIdentity, withSessionId } from './cookies.js';
 import { reportError, safe, warn } from './debug.js';
 import { emit } from './emit.js';
-import { nonEmpty, surfaceOf } from './interaction.js';
+import { nonEmpty, surfaceOf, versions } from './interaction.js';
 import { redactText } from './redact.js';
 import { state } from './state.js';
 import type { AnalyticsClient, MessageContext, Surface, Trigger } from './types.js';
@@ -165,6 +165,10 @@ export interface TrackScoreOptions extends Score {
   accountId?: string | undefined;
   /** The human who owns the work scored (`on_behalf_of`). Falls back to the enclosing `aiContext`. */
   onBehalfOf?: string | undefined;
+  /** Version of the agent or AI feature (`agent_version`). Falls back to the enclosing `aiContext`. */
+  agentVersion?: string | undefined;
+  /** Experiment arm or rollout variant (`variant`). Falls back to the enclosing `aiContext`. */
+  variant?: string | undefined;
   /** RudderStack client for this event. Falls back to the context, then the global client. */
   analytics?: AnalyticsClient | undefined;
   /** Extra message context for this event. */
@@ -212,6 +216,7 @@ export function trackScore(options: TrackScoreOptions): void {
     const onBehalfOf = nonEmpty(o.onBehalfOf) ?? nonEmpty(ctx.onBehalfOf);
     if (accountId) p.account_id = accountId;
     if (onBehalfOf) p.on_behalf_of = onBehalfOf;
+    Object.assign(p, versions(o, ctx));
     if (o.trigger === 'user' || o.trigger === 'system') p.trigger = o.trigger;
     Object.assign(p, score);
     const identity = resolveIdentity({ userId: o.userId, anonymousId: o.anonymousId }, ctx);

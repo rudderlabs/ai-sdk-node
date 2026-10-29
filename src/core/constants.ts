@@ -1,6 +1,8 @@
 import type {
   ActionType,
   AttachmentType,
+  BlockReason,
+  Confidence,
   PauseReason,
   ResponseStatus,
   ServiceTier,
@@ -39,6 +41,7 @@ export const RESPONSE_STATUSES: ReadonlySet<ResponseStatus> = new Set([
   'cancelled',
   'paused',
   'incomplete',
+  'blocked',
 ]);
 
 export const PAUSE_REASONS: ReadonlySet<PauseReason> = new Set([
@@ -48,6 +51,16 @@ export const PAUSE_REASONS: ReadonlySet<PauseReason> = new Set([
   'auth_required',
   'other',
 ]);
+
+export const BLOCK_REASONS: ReadonlySet<BlockReason> = new Set([
+  'guardrail',
+  'policy',
+  'unsupported',
+  'skipped',
+  'other',
+]);
+
+export const CONFIDENCES: ReadonlySet<Confidence> = new Set(['low', 'medium', 'high']);
 
 export const SURFACES: ReadonlySet<Surface> = new Set([
   'web',

@@ -20,6 +20,7 @@ const SPEC_EVENTS = new Set([
   'ai_interaction_classified',
   'ai_interaction_scored',
   'ai_llm_response_received',
+  'ai_limit_reached',
 ]);
 export const CLIENT_COPIES = new Set([
   'ai_user_prompt_created',
@@ -54,8 +55,11 @@ const MCP_EVENTS = new Set([
   'mcp_event_subscription_changed',
   'mcp_event_delivered',
 ]);
-/** A standalone score carries a feature only when given; ai_otel_span (tracing) carries none by default. */
-const OPTIONAL_FEATURE = new Set(['ai_interaction_scored', 'ai_otel_span']);
+/**
+ * A standalone score carries a feature only when given, as does an account-wide ai_limit_reached;
+ * ai_otel_span (tracing) carries none by default.
+ */
+const OPTIONAL_FEATURE = new Set(['ai_interaction_scored', 'ai_limit_reached', 'ai_otel_span']);
 /** What the SDK reads from request_context. */
 const REQUEST_CONTEXT_FIELDS = ['intent', 'user_sentiment', 'call_reason'];
 /** ai_otel_span: @rudderstack/ai/tracing. */

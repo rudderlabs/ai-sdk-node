@@ -8,7 +8,7 @@
  *
  * @packageDocumentation
  */
-import type { Interaction } from '../core/interaction.js';
+import { callOptions, type CallOptions, type Interaction } from '../core/interaction.js';
 import { toolResultValue } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
 import {
@@ -19,7 +19,7 @@ import {
 } from '../internal/intercept.js';
 
 /** Options for {@link wrapAnthropic}. */
-export interface WrapAnthropicOptions {
+export interface WrapAnthropicOptions extends CallOptions {
   /** RudderStack client for calls made through this wrapper when no interaction or context names one. */
   analytics?: AnalyticsClient | undefined;
   /** Provider label sent as `provider`. Defaults to `anthropic`; use `aws.bedrock` or `gcp.vertex_ai` for those clients. */
@@ -152,7 +152,7 @@ class MessagesObserver extends BaseStreamObserver {
         }
         break;
       case 'content_block_delta':
-        this.interaction.firstTokenAt();
+        this.noteFirstToken();
         if (event.delta?.type === 'input_json_delta')
           this.noteToolArgs(String(event.index), event.delta.partial_json);
         if (event.delta?.type === 'text_delta') this.noteText(event.delta.text);
@@ -237,11 +237,16 @@ function recordToolResults(interaction: Interaction, params: Record<string, unkn
   }
 }
 
-function messagesInterceptor(provider: string, analytics: AnalyticsClient | undefined) {
+function messagesInterceptor(
+  provider: string,
+  analytics: AnalyticsClient | undefined,
+  details: CallOptions,
+) {
   return buildInterceptor({
     provider,
     integration: INTEGRATION,
     analytics,
+    details,
     onRequest: recordToolResults,
     onResponse: (interaction, message, requestedModel, startedAt) =>
       recordMessage(provider, interaction, message as Message, requestedModel, startedAt),
@@ -273,7 +278,7 @@ export function wrapAnthropic<T extends object>(
   options: WrapAnthropicOptions = {},
 ): Wrapped<T> {
   const provider = options.provider ?? 'anthropic';
-  const interceptor = messagesInterceptor(provider, options.analytics);
+  const interceptor = messagesInterceptor(provider, options.analytics, callOptions(options));
   return wrapClient(
     client,
     {

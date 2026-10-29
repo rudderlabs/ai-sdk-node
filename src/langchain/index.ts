@@ -226,8 +226,9 @@ interface RunEntry {
   agentName?: string | undefined;
   provider?: string | undefined;
   model?: string | undefined;
-  /** When the model call started (epoch ms). */
+  /** When the model call started, and its first streamed output arrived (epoch ms). */
   startedAt?: number | undefined;
+  firstTokenAt?: number | undefined;
   /** A tool run: the key its call is recorded under, and when it started (`performance.now()`). */
   tool?: { key: string; started: number; name?: string | undefined } | undefined;
   /** The nearest enclosing tool run's name (a Deep Agents `task` running a subagent). */
@@ -374,6 +375,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       errorType: 'cancelled',
       usageKnown: false,
       startedAt: entry.startedAt,
+      firstTokenAt: entry.firstTokenAt,
     });
   }
 
@@ -516,8 +518,10 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       }
       // An empty role-only chunk is not a token; a tool-call chunk is.
       const toolChunks = message?.tool_call_chunks;
-      if (token || (Array.isArray(toolChunks) && toolChunks.length > 0))
+      if (token || (Array.isArray(toolChunks) && toolChunks.length > 0)) {
+        entry.firstTokenAt ??= Date.now();
         entry.interaction.firstTokenAt();
+      }
     });
   }
 
@@ -557,6 +561,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
         ),
         usageKnown: u.known,
         startedAt: entry.startedAt,
+        firstTokenAt: entry.firstTokenAt,
       });
       this.#finish(runId);
     });
@@ -586,6 +591,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
           agentName: entry.agentName,
           errorType,
           startedAt: entry.startedAt,
+          firstTokenAt: entry.firstTokenAt,
         });
       }
       this.#finish(runId, { status: statusForErrorType(errorType), errorType });

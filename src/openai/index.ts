@@ -4,7 +4,7 @@
  * @packageDocumentation
  */
 import { errorTypeForError, statusForErrorType } from '../core/errors.js';
-import { nonEmpty, type Interaction } from '../core/interaction.js';
+import { callOptions, nonEmpty, type CallOptions, type Interaction } from '../core/interaction.js';
 import { reportedCost } from '../core/pricing.js';
 import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
@@ -17,7 +17,7 @@ import {
 } from '../internal/intercept.js';
 
 /** Options for {@link wrapOpenAI}. */
-export interface WrapOpenAIOptions {
+export interface WrapOpenAIOptions extends CallOptions {
   /** RudderStack client for calls made through this wrapper when no interaction or context names one. */
   analytics?: AnalyticsClient | undefined;
   /**
@@ -197,6 +197,7 @@ function chatInterceptor(
   analytics: AnalyticsClient | undefined,
   streamUsage: boolean | undefined,
   usage: { rejected: boolean },
+  details: CallOptions,
 ) {
   class ChatObserver extends BaseStreamObserver {
     readonly #injected: boolean;
@@ -230,7 +231,7 @@ function chatInterceptor(
       const choices = chunk.choices ?? [];
       for (const choice of choices) {
         if (choice.delta?.content || choice.delta?.refusal || choice.delta?.tool_calls?.length) {
-          this.interaction.firstTokenAt();
+          this.noteFirstToken();
         }
         if ((choice.index ?? 0) === 0) this.noteText(choice.delta?.content);
         // Tool indices are per choice: key by choice and tool index so n > 1 is not undercounted.
@@ -252,6 +253,7 @@ function chatInterceptor(
     provider,
     integration: INTEGRATION,
     analytics,
+    details,
     onRequest: recordChatToolResults,
     onResponse(interaction, raw, requestedModel, startedAt, options, httpResponse) {
       const gateway = gatewayHeaders(httpResponse);
@@ -399,7 +401,11 @@ function recordResponse(
   return true;
 }
 
-function responsesInterceptor(provider: string, analytics: AnalyticsClient | undefined) {
+function responsesInterceptor(
+  provider: string,
+  analytics: AnalyticsClient | undefined,
+  details: CallOptions,
+) {
   class ResponsesObserver extends BaseStreamObserver {
     #final: ResponsesResponse | undefined;
     gateway: GatewayHeaders = {};
@@ -413,7 +419,7 @@ function responsesInterceptor(provider: string, analytics: AnalyticsClient | und
         item?: ResponsesItem;
         delta?: unknown;
       };
-      if (event.type?.endsWith('.delta')) this.interaction.firstTokenAt();
+      if (event.type?.endsWith('.delta')) this.noteFirstToken();
       if (event.type === 'response.output_text.delta') this.noteText(event.delta);
       // tool items count as they arrive, so a stream that fails later still reports them
       if (event.item && isToolCall(event.item.type)) {
@@ -465,6 +471,7 @@ function responsesInterceptor(provider: string, analytics: AnalyticsClient | und
     provider,
     integration: INTEGRATION,
     analytics,
+    details,
     onRequest: recordResponsesToolResults,
     // A non-streamed background response is only queued: its outcome comes from polling, which is
     // not tracked, so the call passes through rather than leave an answer that never ends.
@@ -526,7 +533,8 @@ function wrap<T extends object>(
   rejected: Map<string, { rejected: boolean }>,
 ): Wrapped<T> {
   const provider = options.provider ?? 'openai';
-  const responses = responsesInterceptor(provider, options.analytics);
+  const details = callOptions(options);
+  const responses = responsesInterceptor(provider, options.analytics, details);
   const host = String((client as { baseURL?: unknown }).baseURL);
   const usage = rejected.get(host) ?? { rejected: false };
   rejected.set(host, usage);
@@ -538,6 +546,7 @@ function wrap<T extends object>(
         options.analytics,
         options.streamUsage,
         usage,
+        details,
       ),
       'responses.create': responses,
       'beta.responses.create': responses,

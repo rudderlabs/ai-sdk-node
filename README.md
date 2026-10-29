@@ -472,11 +472,12 @@ const done = await flush(); // false if it ran out of time (flush_timeout) or yo
 | `ai_user_action`            | `trackAction`: feedback, copy, share, report, regenerate, accept, reject, edit, click-through |
 | `ai_interaction_classified` | After a classified answer, with `intent` and `outcome`                                        |
 | `ai_interaction_scored`     | One per score: from your `evaluator`, or `trackScore`                                         |
+| `ai_limit_reached`          | `trackLimitReached`: a user or account hit a usage limit of your AI feature                   |
 | `ai_llm_response_received`  | One per model call, only with `emitLlmCalls: true` (do not sum it with the totals)            |
 | Your declared tool events   | One per call of a tool listed in `eventRules`                                                 |
 | `mcp_*` events              | From a server wrapped with `wrapMcpServer` ([MCP servers](#mcp-servers))                      |
 
-Every event carries `interaction_id` and, when set, `conversation_id`, `feature` and `surface` (where the user met the AI: `web`, `slack`, `api`...; set it on `aiContext` or the interaction), plus `context.wrapperLibrary` with the integration and `specVersion` `0.3.0`. `response_status` is `success`, `error`, `timeout`, `cancelled`, `paused` (with `pause_reason`) or `incomplete` (stopped at a cap: `error_type` `max_turns`, `max_budget_usd` or `length`); a last answer cut off at the output-token limit is `incomplete`, a filtered one (`content_filter`) `error`. `trace_id` is sent only when you pass one (`traceId`, `setTraceId()`) or link spans with `linkTraceId: true`. An event's properties are kept within 30,000 bytes (RudderStack rejects events over 32 KiB): an oversized event drops captured text first, then `tool_breakdown` and `usage_breakdown` entries from the end; a declared tool event drops its `properties()` output.
+Every event carries `interaction_id` and, when set, `conversation_id`, `feature` and `surface` (where the user met the AI: `web`, `slack`, `api`...; set it on `aiContext` or the interaction), plus `context.wrapperLibrary` with the integration and `specVersion` `0.3.0`. `response_status` is `success`, `error`, `timeout`, `cancelled`, `paused` (with `pause_reason`), `blocked` (the app declined to answer, with `block_reason`: `interaction.end({ status: 'blocked', blockReason: 'guardrail' })`) or `incomplete` (stopped at a cap: `error_type` `max_turns`, `max_budget_usd` or `length`); a last answer cut off at the output-token limit is `incomplete`, a filtered one (`content_filter`) `error`. `trace_id` is sent only when you pass one (`traceId`, `setTraceId()`) or link spans with `linkTraceId: true`. An event's properties are kept within 30,000 bytes (RudderStack rejects events over 32 KiB): an oversized event drops captured text first, then `tool_breakdown` and `usage_breakdown` entries from the end; a declared tool event drops its `properties()` output.
 
 Sample payloads, every property, error types and `context.wrapperLibrary`: [docs/events.md](docs/events.md). Schema: [`spec/ai-events-v0.3.schema.json`](spec/ai-events-v0.3.schema.json); tracking plan: [`spec/rudderstack-catalog/`](spec/rudderstack-catalog).
 
@@ -579,6 +580,16 @@ Set `RUDDERSTACK_AI_DEBUG` to any non-empty value (read on every log call) to lo
 | `@rudderstack/rudder-sdk-node`                                             | `>=3.0.16` (optional peer; any client with `track(message)` works) | 3.0.16                                     |
 
 The Python SDK, [`rudderstack-ai`](https://github.com/rudderlabs/ai-sdk-python), sends the same events: both run the shared fixtures in [`spec/fixtures/`](spec/fixtures).
+
+## Upgrading to AI events spec v0.3
+
+No API was removed. Events carry `specVersion` `0.3.0`.
+
+- **`context_limit`**: a provider error for a request over the model's context window is `error_type: context_limit`, not `invalid_request`.
+- **Per-call timing**: `ai_llm_response_received` adds `latency_ms`, and `time_to_first_token_ms` for streamed calls, when the integration saw the call start.
+- **Declared tool events** add `mcp_server` and `result_size_bytes`; a call that failed with error type `denied` is `tool_status: denied`, not `error`.
+- **Classifier outcomes**: the default list adds `unsupported` (`resolved`, `partial`, `unresolved`, `escalated`, `unsupported`, `unclear`).
+- **`usage_breakdown`** has one entry per `call_purpose` too, when you set one.
 
 ## Upgrading to 0.7.0
 

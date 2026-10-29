@@ -1,19 +1,28 @@
 import { randomUUID } from 'node:crypto';
 import { scheduleClassification } from './classify.js';
-import { ATTACHMENT_TYPES, PAUSE_REASONS, RESPONSE_STATUSES, SURFACES } from './constants.js';
+import {
+  ATTACHMENT_TYPES,
+  BLOCK_REASONS,
+  CONFIDENCES,
+  PAUSE_REASONS,
+  RESPONSE_STATUSES,
+  SURFACES,
+} from './constants.js';
 import { aiContext } from './context.js';
 import { resolveIdentity, withSessionId, type CookieInput, type RequestLike } from './cookies.js';
 import { debug, reportError, RudderStackAiError, safe, warnOnce } from './debug.js';
 import { emit, fitToolEventProperties } from './emit.js';
 import { answerEnd, normalizeToolErrorType, statusForErrorType } from './errors.js';
-import { priceCall, round8 } from './pricing.js';
+import { creditsOf, priceCall, round8 } from './pricing.js';
 import { normalizeServiceTier, routedModel, routedProvider } from './provider-normalization.js';
 import { redactText } from './redact.js';
 import { scheduleEvaluation } from './score.js';
-import { state } from './state.js';
+import { state, type AiContextValues } from './state.js';
 import type {
   AnalyticsClient,
   AttachmentType,
+  BlockReason,
+  Confidence,
   Integration,
   MessageContext,
   PauseReason,
@@ -66,6 +75,13 @@ export interface InteractionOptions {
   triggerEventId?: string | undefined;
   /** The interaction that started this one (`parent_interaction_id`): agent hand-offs, sub-tasks. */
   parentInteractionId?: string | undefined;
+  /**
+   * Version of the agent or AI feature that answers (`agent_version`): a prompt, config or code
+   * release, as you name it. Falls back to the enclosing `aiContext`.
+   */
+  agentVersion?: string | undefined;
+  /** Experiment arm or rollout variant (`variant`), for example `control`. Falls back to the enclosing `aiContext`. */
+  variant?: string | undefined;
   /** RudderStack client for this interaction. Wins over context, adapter and global clients. */
   analytics?: AnalyticsClient | undefined;
   /** Overrides the global `captureContent` setting for this interaction. */
@@ -158,6 +174,14 @@ export interface LlmCall {
   errorType?: string | undefined;
   /** `false` when tokens are unknown or partial, so the call stays unpriced. Defaults to `true`. */
   usageKnown?: boolean | undefined;
+  /** The call's cost in your own credits. Wins over the `credits` hook of `configure()`. */
+  credits?: number | undefined;
+  /** What the call was for (`call_purpose`), for example `planning` or `summarize`; `usage_breakdown` groups by it. */
+  callPurpose?: string | undefined;
+  /** The call went to a fallback model or provider (`fallback_used`). */
+  fallbackUsed?: boolean | undefined;
+  /** The call ran on your end customer's own provider key (`byok`). */
+  byok?: boolean | undefined;
   /** Adapter reporting the call. The first one tags every event of the interaction. */
   integration?: Integration | undefined;
   /**
@@ -166,6 +190,8 @@ export interface LlmCall {
    */
   startedAt?: number | undefined;
   endedAt?: number | undefined;
+  /** When the first streamed output arrived (epoch ms), for the call's `time_to_first_token_ms`. */
+  firstTokenAt?: number | undefined;
   /**
    * The call's answer text: given to a configured classifier; from a span, the last successful
    * one is the answer's `response_text` when `end()` gets none.
@@ -180,6 +206,8 @@ export interface EndOptions {
   errorType?: string | undefined;
   /** With `status: 'paused'`: what the run waits for. Defaults to `other`. */
   pauseReason?: PauseReason | undefined;
+  /** With `status: 'blocked'`: why the app declined to answer. Defaults to `other`. */
+  blockReason?: BlockReason | undefined;
   /** The client went away (request closed, stream aborted) before the answer finished. */
   clientDisconnected?: boolean | undefined;
   /** The answer text. Sent as `response_text` only when content capture is on. */
@@ -258,8 +286,50 @@ interface RecordedTool {
   spanMatched?: boolean;
 }
 
-const TOOL_STATUS = (error: boolean | undefined) =>
-  error === undefined ? 'unknown' : error ? 'error' : 'success';
+const TOOL_STATUS = (tool: RecordedTool) =>
+  tool.error === undefined
+    ? 'unknown'
+    : !tool.error
+      ? 'success'
+      : tool.errorType === 'denied'
+        ? 'denied'
+        : 'error';
+
+/** UTF-8 size of a tool result: a string as is, anything else as compact JSON. */
+const resultSize = (result: unknown): number | undefined => {
+  const text = typeof result === 'string' ? result : JSON.stringify(result);
+  return text === undefined ? undefined : Buffer.byteLength(text, 'utf8');
+};
+
+/**
+ * App-set fields for every call through a provider wrapper (`wrapOpenAI(client, { callPurpose })`).
+ * Values set on `recordCall` win.
+ */
+export type CallOptions = Pick<LlmCall, 'callPurpose' | 'fallbackUsed' | 'byok'>;
+
+/** @internal The call fields of a wrapper's options. */
+export const callOptions = (options: CallOptions): CallOptions => ({
+  callPurpose: options.callPurpose,
+  fallbackUsed: options.fallbackUsed,
+  byok: options.byok,
+});
+
+/** Call fields an integration knows when it records the call (see {@link withCallDetails}). */
+export type CallDetails = CallOptions & Pick<LlmCall, 'firstTokenAt'>;
+
+let ambientDetails: CallDetails | undefined;
+
+/** @internal Runs `fn` (synchronous) with `details` as defaults for the calls it records. */
+export function withCallDetails<T>(details: CallDetails | undefined, fn: () => T): T {
+  if (!details) return fn();
+  const outer = ambientDetails;
+  ambientDetails = details;
+  try {
+    return fn();
+  } finally {
+    ambientDetails = outer;
+  }
+}
 
 /** Name of tool calls recorded without one, so `tool_breakdown` still sums to `tool_call_count`. */
 const UNKNOWN_TOOL = 'unknown';
@@ -289,6 +359,13 @@ interface RecordedCall {
   /** Fees of the server-tool calls, when priced; included in `costUsd`. */
   serverToolCostUsd: number | undefined;
   costUsd: number | undefined;
+  credits: number | undefined;
+  callPurpose: string | undefined;
+  fallbackUsed: boolean | undefined;
+  byok: boolean | undefined;
+  /** Measured duration and time to first token, when the integration saw the call start. */
+  latencyMs: number | undefined;
+  timeToFirstTokenMs: number | undefined;
   finishReason: string | undefined;
   errorType: string | undefined;
   responseId: string | undefined;
@@ -299,8 +376,13 @@ interface RecordedCall {
   endedAt: number;
   /** Already matched by a report of the same call from the other source. */
   matched: boolean;
-  /** Folds calls past `maxCallsPerInteraction`; `costUsd` is then the priced sum. */
-  overflow?: { unpricedOk: boolean; ok: boolean; unpricedServerTools: boolean };
+  /** Folds calls past `maxCallsPerInteraction`; `costUsd` and `credits` are then the priced sums. */
+  overflow?: {
+    unpricedOk: boolean;
+    ok: boolean;
+    unpricedServerTools: boolean;
+    uncreditedOk: boolean;
+  };
 }
 
 /** Response and request model names of one call: equal, or one extends the other (`gpt-4o-2024-08-06`). */
@@ -356,6 +438,12 @@ const RESERVED_PROPERTIES = new Set([
   'end_reason',
   'attachment_count',
   'attachment_types',
+  'block_reason',
+  'confidence',
+  'total_credits',
+  'compaction_count',
+  'agent_version',
+  'variant',
 ]);
 
 // Customer properties on a declared tool event never override these either.
@@ -366,6 +454,8 @@ const TOOL_EVENT_RESERVED = new Set([
   'tool_call_id',
   'tool_status',
   'tool_duration_ms',
+  'mcp_server',
+  'result_size_bytes',
 ]);
 
 /** A non-empty string, or `undefined`: the spec sends these only when set, never null. */
@@ -387,6 +477,19 @@ export function surfaceOf(v: unknown): Surface | undefined {
   if (SURFACES.has(v as Surface)) return v as Surface;
   warnOnce('invalid-surface', `invalid surface ${shown(v)}; not sent`);
   return undefined;
+}
+
+/** `agent_version` and `variant` from the options, else the enclosing `aiContext`. */
+export function versions(
+  options: { agentVersion?: string | undefined; variant?: string | undefined },
+  ctx: AiContextValues,
+): Record<string, string> {
+  const p: Record<string, string> = {};
+  const agentVersion = nonEmpty(options.agentVersion) ?? nonEmpty(ctx.agentVersion);
+  const variant = nonEmpty(options.variant) ?? nonEmpty(ctx.variant);
+  if (agentVersion) p.agent_version = agentVersion;
+  if (variant) p.variant = variant;
+  return p;
 }
 
 /** `attachment_types` as sent: known kinds, anything else as `file`, each kind once. */
@@ -497,6 +600,8 @@ function resolveOptions(options: InteractionOptions) {
     triggerEventId: nonEmpty(options.triggerEventId),
     disconnected: ctx.disconnected,
     parentInteractionId: nonEmpty(options.parentInteractionId),
+    agentVersion: nonEmpty(options.agentVersion) ?? nonEmpty(ctx.agentVersion),
+    variant: nonEmpty(options.variant) ?? nonEmpty(ctx.variant),
     captureContent: options.captureContent ?? state.config.captureContent,
     toolBreakdown: options.toolBreakdown ?? state.config.toolBreakdown,
     // No person typed a prompt in a system run.
@@ -532,6 +637,8 @@ export class Interaction {
   readonly taskName: string | undefined;
   readonly triggerEventId: string | undefined;
   readonly parentInteractionId: string | undefined;
+  readonly agentVersion: string | undefined;
+  readonly variant: string | undefined;
   readonly captureContent: boolean;
   /** Whether `ai_response_received` carries `tool_breakdown`. */
   readonly toolBreakdown: boolean;
@@ -539,6 +646,8 @@ export class Interaction {
   readonly classify: boolean;
   intent: string | undefined;
   outcome: string | undefined;
+  /** App-set `confidence`. */
+  confidence: Confidence | undefined;
   traceId: string | undefined;
   /** Adapter that recorded the first call; tags every event of the interaction. */
   integration: Integration | undefined;
@@ -577,6 +686,8 @@ export class Interaction {
     | undefined;
   /** The client went away before the end (a bound stream was cancelled). */
   #clientDisconnected = false;
+  /** Context compactions the app recorded. */
+  #compactions = 0;
   readonly #disconnected: (() => boolean) | undefined;
   #primary: { model: string; provider?: string | undefined; calls: number } | undefined;
   #pending: Pending[] = [];
@@ -615,6 +726,8 @@ export class Interaction {
     this.triggerEventId = o.triggerEventId;
     this.#disconnected = o.disconnected;
     this.parentInteractionId = o.parentInteractionId;
+    this.agentVersion = o.agentVersion;
+    this.variant = o.variant;
     this.captureContent = o.captureContent;
     this.toolBreakdown = o.toolBreakdown;
     this.classify = o.classify;
@@ -732,6 +845,23 @@ export class Interaction {
   /** Sets the outcome (for example `resolved`, `escalated`) before the interaction ends. */
   setOutcome(outcome: string | undefined): void {
     this.outcome = outcome;
+  }
+
+  /**
+   * Sets how confident the agent was in its answer (`confidence`): `low`, `medium` or `high`.
+   * Another value is not sent.
+   */
+  setConfidence(confidence: Confidence | undefined): void {
+    if (confidence !== undefined && !CONFIDENCES.has(confidence)) {
+      warnOnce('invalid-confidence', `invalid confidence ${shown(confidence)}; not sent`);
+      return;
+    }
+    this.confidence = confidence;
+  }
+
+  /** Counts context compactions (the agent summarised or truncated its context), sent as `compaction_count`. */
+  recordCompaction(n = 1): void {
+    if (!this.ended) this.#compactions += count(n);
   }
 
   /** Links the interaction to a trace in Langfuse, LangSmith or OpenTelemetry. */
@@ -853,6 +983,40 @@ export class Interaction {
       serverToolCostUsd = priced?.serverToolCostUsd;
     }
     const callCount = Math.max(count(call.callCount), 1);
+    const callPurpose = nonEmpty(call.callPurpose) ?? nonEmpty(ambientDetails?.callPurpose);
+    const flag = (v: unknown, fallback: unknown) =>
+      typeof v === 'boolean' ? v : typeof fallback === 'boolean' ? fallback : undefined;
+    const fallbackUsed = flag(call.fallbackUsed, ambientDetails?.fallbackUsed);
+    const byok = flag(call.byok, ambientDetails?.byok);
+    // Credits follow the cost rules: never for a cancelled call, the hook only for a successful one.
+    let credits = call.errorType === 'cancelled' ? undefined : creditsOf(call.credits);
+    const creditsFn = state.config.credits;
+    if (credits === undefined && creditsFn && !call.errorType && call.usageKnown !== false) {
+      try {
+        credits = creditsOf(
+          creditsFn({
+            provider: call.provider,
+            model: call.model,
+            inputTokens,
+            outputTokens,
+            reasoningTokens,
+            cachedInputTokens,
+            cacheWriteTokens,
+            serviceTier,
+            costUsd,
+            callCount,
+            agentName: call.agentName,
+            callPurpose,
+            fallbackUsed,
+            byok,
+          }),
+        );
+      } catch (err) {
+        reportError('user_callback', 'credits', err);
+      }
+    }
+    const timed = typeof call.startedAt === 'number';
+    const firstTokenAt = call.firstTokenAt ?? ambientDetails?.firstTokenAt;
     const recorded: RecordedCall = {
       provider: call.provider,
       model: call.model,
@@ -870,6 +1034,18 @@ export class Interaction {
       serverToolCallCount,
       serverToolCostUsd,
       costUsd,
+      credits,
+      callPurpose,
+      fallbackUsed,
+      byok,
+      latencyMs: timed ? Math.round(endedAt - startedAt) : undefined,
+      timeToFirstTokenMs:
+        timed &&
+        typeof firstTokenAt === 'number' &&
+        firstTokenAt >= startedAt &&
+        firstTokenAt <= endedAt
+          ? Math.round(firstTokenAt - startedAt)
+          : undefined,
       finishReason: call.finishReason,
       errorType: call.errorType,
       responseId: call.responseId,
@@ -911,6 +1087,7 @@ export class Interaction {
         ok: !call.errorType,
         unpricedOk: !call.errorType && call.costUsd === undefined,
         unpricedServerTools: call.serverToolCallCount > 0 && call.serverToolCostUsd === undefined,
+        uncreditedOk: !call.errorType && call.credits === undefined,
       };
       this.#overflow.set(key, first);
     }
@@ -1174,6 +1351,7 @@ export class Interaction {
     responseText,
     extraProperties,
     pauseReason,
+    blockReason,
     clientDisconnected,
     endReason,
   }: EndOptions): Record<string, unknown> | undefined {
@@ -1219,6 +1397,7 @@ export class Interaction {
           responseText ?? this.#spanResponseText,
           pauseReason,
           endReason,
+          blockReason,
         ),
       }),
       'end',
@@ -1298,6 +1477,8 @@ export class Interaction {
     if (this.taskName) p.task_name = this.taskName;
     if (this.triggerEventId) p.trigger_event_id = this.triggerEventId;
     if (this.parentInteractionId) p.parent_interaction_id = this.parentInteractionId;
+    if (this.agentVersion) p.agent_version = this.agentVersion;
+    if (this.variant) p.variant = this.variant;
     return p;
   }
 
@@ -1332,10 +1513,15 @@ export class Interaction {
       if (tool.agentName) p.agent_name = tool.agentName;
       p.tool_name = tool.name;
       if (tool.id) p.tool_call_id = tool.id;
-      p.tool_status = TOOL_STATUS(tool.error);
+      p.tool_status = TOOL_STATUS(tool);
       // An unknown outcome never reports a 0 duration.
       if (tool.durationMs !== undefined && !(tool.error === undefined && tool.durationMs === 0))
         p.tool_duration_ms = Math.round(tool.durationMs);
+      if (tool.mcpServer) p.mcp_server = tool.mcpServer;
+      if (tool.result !== undefined) {
+        const size = safe(() => resultSize(tool.result), 'toolEvent');
+        if (size !== undefined) p.result_size_bytes = size;
+      }
       this.#send(rule.event, () => fitToolEventProperties(rule.event, p, customKeys));
     });
   }
@@ -1386,6 +1572,12 @@ export class Interaction {
     if (c.serverToolCallCount) p.server_tool_call_count = c.serverToolCallCount;
     if (c.serverToolCostUsd !== undefined) p.server_tool_cost_usd = c.serverToolCostUsd;
     if (c.costUsd !== undefined) p.cost_usd = c.costUsd;
+    if (c.credits !== undefined) p.credits = c.credits;
+    if (c.latencyMs !== undefined) p.latency_ms = c.latencyMs;
+    if (c.timeToFirstTokenMs !== undefined) p.time_to_first_token_ms = c.timeToFirstTokenMs;
+    if (c.callPurpose) p.call_purpose = c.callPurpose;
+    if (c.fallbackUsed !== undefined) p.fallback_used = c.fallbackUsed;
+    if (c.byok !== undefined) p.byok = c.byok;
     if (c.responseId) p.response_id = c.responseId;
     if (c.finishReason) p.finish_reason = String(c.finishReason);
     if (c.errorType) p.error_type = c.errorType;
@@ -1398,6 +1590,7 @@ export class Interaction {
     responseText: string | undefined,
     pauseReason: PauseReason | undefined,
     endReason: EndReason | undefined,
+    blockReason: BlockReason | undefined,
   ) {
     const calls = this.#allCalls();
     const last = this.#last;
@@ -1434,6 +1627,13 @@ export class Interaction {
       }
       p.pause_reason = pauseReason ?? 'other';
     }
+    if (status === 'blocked') {
+      if (blockReason !== undefined && !BLOCK_REASONS.has(blockReason)) {
+        warnOnce('invalid-block-reason', `invalid block reason ${shown(blockReason)}`);
+        blockReason = undefined;
+      }
+      p.block_reason = blockReason ?? 'other';
+    }
     p.trigger = this.trigger;
     if (this.#clientDisconnected) p.client_disconnected = true;
     const lastOk = this.#lastOk?.call;
@@ -1466,10 +1666,14 @@ export class Interaction {
       p.total_cache_write_tokens = sum('cacheWriteTokens');
     }
     if (pricedTotal(calls) !== undefined) p.total_cost_usd = pricedTotal(calls);
+    const credits = creditedTotal(calls);
+    if (credits !== undefined) p.total_credits = credits;
+    if (this.#compactions) p.compaction_count = this.#compactions;
     if (lastOk?.finishReason) p.finish_reason = String(lastOk.finishReason);
-    if (status !== 'success' && errorType) p.error_type = errorType;
+    if (status !== 'success' && status !== 'blocked' && errorType) p.error_type = errorType;
     if (this.intent) p.intent = this.intent;
     if (this.outcome) p.outcome = this.outcome;
+    if (this.confidence) p.confidence = this.confidence;
     const breakdown = this.#breakdown();
     if (breakdown.length) p.usage_breakdown = breakdown;
     if (this.toolBreakdown && tools.length) p.tool_breakdown = toolBreakdown(tools);
@@ -1496,6 +1700,7 @@ export class Interaction {
       if (!g) {
         const entry: Record<string, unknown> & UsageTotals = {
           ...(c.agentName ? { agent_name: c.agentName } : {}),
+          ...(c.callPurpose ? { call_purpose: c.callPurpose } : {}),
           provider: c.provider ?? null,
           model: c.model ?? null,
           ...(c.requestedModel ? { requested_model: c.requestedModel } : {}),
@@ -1553,6 +1758,8 @@ export class Interaction {
       }
       out.error_count = error_count;
       if (cost !== undefined) out.cost_usd = cost;
+      const credits = creditedTotal(calls);
+      if (credits !== undefined) out.credits = credits;
       return out;
     });
   }
@@ -1630,6 +1837,14 @@ function pricedTotal(calls: readonly RecordedCall[]): number | undefined {
   return round8(priced.reduce((a, c) => a + (c.costUsd ?? 0), 0));
 }
 
+/** Sum of the calls' credits, under the same rule as {@link pricedTotal}. */
+function creditedTotal(calls: readonly RecordedCall[]): number | undefined {
+  const credited = calls.filter((c) => c.credits !== undefined);
+  if (!credited.length || calls.some((c) => !c.errorType && c.credits === undefined))
+    return undefined;
+  return round8(credited.reduce((a, c) => a + (c.credits ?? 0), 0));
+}
+
 /**
  * Folds a second report of one call into the first: the adapter's numbers win when it knew the
  * usage, and fields the kept report lacks are filled in.
@@ -1668,12 +1883,19 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
   kept.responseId ??= later.responseId;
   kept.finishReason ??= later.finishReason;
   kept.serviceTier ??= later.serviceTier;
+  if (kept.credits === undefined && !kept.errorType) kept.credits = later.credits;
+  kept.callPurpose ??= later.callPurpose;
+  kept.fallbackUsed ??= later.fallbackUsed;
+  kept.byok ??= later.byok;
+  kept.latencyMs ??= later.latencyMs;
+  kept.timeToFirstTokenMs ??= later.timeToFirstTokenMs;
 }
 
 /** A call's `usage_breakdown` group. */
 const breakdownKey = (c: RecordedCall): string =>
   JSON.stringify([
     c.agentName ?? '',
+    c.callPurpose ?? '',
     c.provider ?? '',
     c.model ?? '',
     c.requestedModel ?? '',
@@ -1682,10 +1904,16 @@ const breakdownKey = (c: RecordedCall): string =>
 
 /** Adds `call` to a folded group: totals summed; cost and fee known only when every call's is. */
 function foldCall(into: RecordedCall, call: RecordedCall): void {
-  const o = into.overflow ?? { ok: false, unpricedOk: false, unpricedServerTools: false };
+  const o = into.overflow ?? {
+    ok: false,
+    unpricedOk: false,
+    unpricedServerTools: false,
+    uncreditedOk: false,
+  };
   into.overflow = o;
   if (!call.errorType) o.ok = true;
   if (!call.errorType && call.costUsd === undefined) o.unpricedOk = true;
+  if (!call.errorType && call.credits === undefined) o.uncreditedOk = true;
   if (call.serverToolCallCount && call.serverToolCostUsd === undefined)
     o.unpricedServerTools = true;
   into.callCount += call.callCount;
@@ -1707,6 +1935,11 @@ function foldCall(into: RecordedCall, call: RecordedCall): void {
     : into.costUsd === undefined && call.costUsd === undefined
       ? undefined
       : (into.costUsd ?? 0) + (call.costUsd ?? 0);
+  into.credits = o.uncreditedOk
+    ? undefined
+    : into.credits === undefined && call.credits === undefined
+      ? undefined
+      : (into.credits ?? 0) + (call.credits ?? 0);
   // Read as one call by the totals: successful when any was.
   into.errorType = o.ok ? undefined : (into.errorType ?? call.errorType);
 }

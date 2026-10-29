@@ -84,6 +84,7 @@ export function setup({
     eventRules: null,
     classifier: null,
     evaluator: null,
+    credits: null,
     serverFeedback: true,
     azureDeploymentModels: {},
     onError: null,

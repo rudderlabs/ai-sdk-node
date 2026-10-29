@@ -7,7 +7,12 @@
  *
  * @packageDocumentation
  */
-export { trackAction, type TrackActionOptions } from './core/actions.js';
+export {
+  trackAction,
+  trackLimitReached,
+  type TrackActionOptions,
+  type TrackLimitReachedOptions,
+} from './core/actions.js';
 export {
   configure,
   // eslint-disable-next-line @typescript-eslint/no-deprecated -- 0.2.0 export, removed in 1.0
@@ -35,6 +40,7 @@ export {
   aiInteraction,
   resolveInteractionForCall,
   startInteraction,
+  type CallOptions,
   type EndOptions,
   type InteractionOptions,
   type LlmCall,
@@ -60,6 +66,8 @@ export {
   registerPrice,
   registerPrices,
   type CostOptions,
+  type CreditCall,
+  type CreditsFn,
   type ModelPrice,
   type TokenPrice,
 } from './core/pricing.js';
@@ -75,6 +83,8 @@ export type {
   ActionType,
   AnalyticsClient,
   AttachmentType,
+  BlockReason,
+  Confidence,
   Integration,
   MessageContext,
   PauseReason,

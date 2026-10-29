@@ -8,7 +8,12 @@ import {
   statusForErrorType,
   wasRecorded,
 } from '../core/errors.js';
-import { interactionForCall, type Interaction } from '../core/interaction.js';
+import {
+  interactionForCall,
+  withCallDetails,
+  type CallDetails,
+  type Interaction,
+} from '../core/interaction.js';
 import { state } from '../core/state.js';
 import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, Integration } from '../core/types.js';
@@ -119,7 +124,11 @@ export function wrapStream<S extends object>(
   const finish = (end: StreamEnd, err?: unknown): void => {
     if (finished) return;
     finished = true;
-    safe(() => observer.finish(end, err), 'stream');
+    const details =
+      observer instanceof BaseStreamObserver
+        ? { ...observer.details, firstTokenAt: observer.firstTokenAt }
+        : undefined;
+    safe(() => withCallDetails(details, () => observer.finish(end, err)), 'stream');
     safe(closed, 'stream');
   };
   // An answer that ends while this stream is still open (never read, or read later) counts
@@ -191,6 +200,8 @@ export interface InterceptorSpec {
   provider: string;
   integration: Integration;
   analytics: AnalyticsClient | undefined;
+  /** App-set call fields from the wrapper's options. */
+  details?: CallDetails | undefined;
   /** Sees the request, before it is sent (e.g. tool results of earlier calls). */
   onRequest?: (interaction: Interaction, params: Record<string, unknown>) => void;
   /** A request passed through untracked (e.g. a background response that is only queued). */
@@ -265,7 +276,7 @@ function refusal(err: unknown, names: readonly string[]): 'named' | 'unclear' | 
  * rethrown unchanged.
  */
 export function buildInterceptor(spec: InterceptorSpec): Interceptor {
-  const { provider, integration, analytics } = spec;
+  const { provider, integration, analytics, details } = spec;
   return (original) =>
     function intercepted(...args: unknown[]): unknown {
       let params = args[0] as Record<string, unknown> | undefined;
@@ -323,7 +334,9 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
           if (!interaction || failed || wasRecorded(err)) return;
           failed = true;
           const errorType = errorTypeForError(err);
-          interaction.recordCall({ provider, model, errorType, integration, startedAt });
+          withCallDetails(details, () =>
+            interaction.recordCall({ provider, model, errorType, integration, startedAt }),
+          );
           markRecorded(err, errorType);
           if (ephemeral)
             interaction.end({
@@ -340,7 +353,10 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
             () => spec.makeObserver(tracked, ephemeral, model, streamState, httpResponse),
             'intercept',
           );
-          if (observer instanceof BaseStreamObserver) observer.startedAt = startedAt;
+          if (observer instanceof BaseStreamObserver) {
+            observer.startedAt = startedAt;
+            observer.details = details;
+          }
           if (observer) {
             const wrapped = safe(
               () => wrapStream(result, observer, tracked, closeStream),
@@ -353,13 +369,8 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         }
         closeStream?.();
         safe(() => {
-          const recorded = spec.onResponse(
-            tracked,
-            result,
-            model,
-            startedAt,
-            args[1],
-            httpResponse,
+          const recorded = withCallDetails(details, () =>
+            spec.onResponse(tracked, result, model, startedAt, args[1], httpResponse),
           );
           if (ephemeral && recorded !== false) tracked.end();
         }, 'intercept');
@@ -490,6 +501,10 @@ export class BaseStreamObserver implements StreamObserver {
   incomplete = false;
   /** When the call started (epoch ms). */
   startedAt: number | undefined;
+  /** When the first streamed output arrived (epoch ms). */
+  firstTokenAt: number | undefined;
+  /** App-set call fields from the wrapper's options. */
+  details: CallDetails | undefined;
   /** Answer text streamed so far, kept only for the classifier. */
   text = '';
   /** Gateway/provider-reported cost, when exposed in the stream. */
@@ -510,6 +525,12 @@ export class BaseStreamObserver implements StreamObserver {
 
   onChunk(_chunk: unknown): boolean | void {
     return true;
+  }
+
+  /** Marks the first streamed output, for the call's and the answer's time to first token. */
+  noteFirstToken(): void {
+    this.firstTokenAt ??= Date.now();
+    this.interaction.firstTokenAt();
   }
 
   /** Records a tool call; a later sighting with the provider ID or name fills it in. */
