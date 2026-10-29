@@ -2,7 +2,7 @@ name: Check PR Title
 
 on:
   pull_request:
-    branches: ['main', 'develop']
+    branches: ['main']
     types: ['opened', 'reopened', 'edited', 'synchronize']
 
 concurrency:
