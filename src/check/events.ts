@@ -41,7 +41,6 @@ export const CLIENT_ONLY = new Set([
   'ai_agent_selected',
   'ai_suggestion_shown',
   'ai_feedback_requested',
-  'ai_limit_reached',
 ]);
 /** Feedback about a whole conversation or feature: its interaction_id is minted for it, no answer has it. */
 const SCOPED_FEEDBACK = ['conversation', 'feature'];
