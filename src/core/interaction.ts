@@ -1644,9 +1644,12 @@ export class Interaction {
       paused_at: this.#pausedAt ?? Date.now(),
     };
     if (this.#seen.size)
-      s.seen_response_ids = [...this.#seen.keys()].map(
-        (key) => JSON.parse(key) as [string, string],
-      );
+      s.seen_response_ids = [...this.#seen.keys()]
+        .map((key) => JSON.parse(key) as [string, string])
+        .sort((a, b) => {
+          if (a[0] !== b[0]) return a[0] < b[0] ? -1 : 1;
+          return a[1] === b[1] ? 0 : a[1] < b[1] ? -1 : 1;
+        });
     const optional: Array<[keyof PausedInteraction, string | undefined]> = [
       ['user_id', this.userId],
       ['anonymous_id', this.anonymousId],

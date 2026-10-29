@@ -197,3 +197,5 @@ The `v04_review_*` scenarios cover custom server fields, nested version scopes, 
 `context-errors-v0.1.json` fixes provider messages, codes and HTTP precedence across all three SDKs. `twin-credits-v0.1.json` fixes credits after wrapper/span merging in both report orders, including unknown usage and zero or unavailable credits. Node and Python run those twin cases; Go tracing has no product-event twin merging path.
 
 - `buffer_call` (Since v0.4): takes the same fields as `record_call`, but registers adapter finalization to report the call at the next pause or end. Used to check JSON snapshot handoff of buffered usage.
+
+- Pause review operations (Since v0.4): `buffer_call.reenter_end` makes its adapter finalizer reenter `end(error)`; `bind_paused` consumes a bound stream that pauses and yields an approval (Node.js/Python only); `pause_on_shutdown_selection` arranges a pause after shutdown selection but before finalization, exercising the stale selection guard.

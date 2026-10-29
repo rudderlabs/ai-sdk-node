@@ -2,6 +2,8 @@ import { fileURLToPath } from 'node:url';
 import {
   assertEventsConform,
   mockEnv,
+  readCassette,
+  replayCassette,
   runExample,
   startMockDataPlane,
   startMockLlmServer,
@@ -12,6 +14,7 @@ import packageJson from '../../../package.json' with { type: 'json' };
 it('resumes the same task after two approvals, with totals per segment', async () => {
   const [llm, dataPlane] = await Promise.all([startMockLlmServer(), startMockDataPlane()]);
   try {
+    replayCassette(llm, readCassette('examples/approval-loop.json'));
     const cwd = fileURLToPath(new URL('..', import.meta.url));
     const run = runExample('src/index.ts', { cwd, env: mockEnv(llm, dataPlane) });
     expect(await run.exited, run.output()).toBe(0);

@@ -1,5 +1,6 @@
 // Runs that pause more than once (pause / resume, in process and from a snapshot) and ai_task_started.
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
 import {
   aiContext,
   aiInteraction,
@@ -14,6 +15,20 @@ import { captureWarnings, setup } from './helpers.ts';
 const call = { provider: 'openai', model: 'gpt-4o-mini', inputTokens: 10, outputTokens: 2 };
 const last = (analytics: ReturnType<typeof setup>) =>
   analytics.named('ai_response_received').at(-1)!.properties;
+
+it('persists provider/response ID pairs in shared snapshot order', () => {
+  setup();
+  const fixture = JSON.parse(
+    readFileSync(new URL('../spec/fixtures/pause-snapshot-v0.1.json', import.meta.url), 'utf8'),
+  ) as { calls: Array<[string, string]>; seen_response_ids: Array<[string, string]> };
+  const i = startInteraction({ userId: 'u' });
+  for (const [provider, responseId] of fixture.calls)
+    i.recordCall({ ...call, provider, responseId });
+  const snapshot = JSON.parse(JSON.stringify(i.pause())) as PausedInteraction;
+  expect(snapshot.seen_response_ids).toEqual(fixture.seen_response_ids);
+  const resumed = startInteraction({ resume: snapshot });
+  expect(resumed.pause()?.seen_response_ids).toEqual(fixture.seen_response_ids);
+});
 
 afterEach(() => {
   vi.useRealTimers();

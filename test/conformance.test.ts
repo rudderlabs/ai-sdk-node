@@ -600,9 +600,27 @@ async function runStep(step: Json, state: RunState): Promise<void> {
       return;
     }
     case 'buffer_call': {
-      const { op: _op, ...fields } = step;
+      const { op: _op, reenter_end: reenter, ...fields } = step;
       const interaction = state.current!;
-      interaction.beforeEnd(() => interaction.recordCall(camelKeys(fields)));
+      interaction.beforeEnd(() => {
+        interaction.recordCall(camelKeys(fields));
+        if (reenter) interaction.end({ status: 'error' });
+      });
+      return;
+    }
+    case 'bind_paused': {
+      const interaction = state.current!;
+      for await (const _ of interaction.bind(
+        (async function* () {
+          interaction.pause();
+          yield 'approval';
+        })(),
+      ));
+      return;
+    }
+    case 'pause_on_shutdown_selection': {
+      const interaction = state.current!;
+      interaction.beforeEnd(() => interaction.pause());
       return;
     }
     case 'record_tool_call': {
