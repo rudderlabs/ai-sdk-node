@@ -8,6 +8,7 @@ configure({
   prices: { 'gpt-4.1-mini': { inputPerMtok: 0.4, outputPerMtok: 1.6, cachedInputPerMtok: 0.1 } },
   captureContent: false, // true: send prompt_text, response_text and feedback_text
   emitLlmCalls: false, // true: also send one ai_llm_response_received per model call
+  emitTaskStarted: false, // true: also send ai_task_started when an aiTask run starts
   toolBreakdown: false, // true: add tool_breakdown (calls, failures, duration per tool) to the answer
   identityFromCookies: true, // false: ignore the browser SDK's cookies
   redact: true, // mask emails, phones, cards, IPs and keys in captured text; a function adds your own; false: off
@@ -26,6 +27,7 @@ configure({
 | `credits`               | none                  | Prices each successful call in your own credits (see [Credits](#credits)).                                                                                                                                                                                                                                                                                                                                        |
 | `captureContent`        | `false`               | Send prompt, answer and feedback text. Per interaction: `aiInteraction({ captureContent })`.                                                                                                                                                                                                                                                                                                                      |
 | `emitLlmCalls`          | `false`               | Also emit `ai_llm_response_received` for every model call.                                                                                                                                                                                                                                                                                                                                                        |
+| `emitTaskStarted`       | `false`               | Also emit [`ai_task_started`](events.md#ai_task_started) when an `aiTask` run starts (not when it resumes).                                                                                                                                                                                                                                                                                                       |
 | `toolBreakdown`         | `false`               | Add [`tool_breakdown`](events.md#tool-breakdown) to `ai_response_received`. Per interaction: `aiInteraction({ toolBreakdown })`, `aiTask`.                                                                                                                                                                                                                                                                        |
 | `identityFromCookies`   | `true`                | Read `anonymousId`, `context.sessionId` and a fallback `userId` from the RudderStack JavaScript SDK cookies of a `request` or `cookies` input. Per interaction: `aiInteraction({ identityFromCookies })`.                                                                                                                                                                                                         |
 | `redact`                | `true`                | [Masking](../README.md#privacy) of captured text: built-in patterns, plus your `(text) => string` hook when you pass one. `false` turns it off. Anything else throws a `TypeError`.                                                                                                                                                                                                                               |
@@ -131,6 +133,8 @@ Warnings (a dropped event, an invalid option, a flush timeout) go to `console.wa
 | `attachmentTypes`     | none                               | `attachment_types`: `image`, `audio`, `video`, `pdf`, else `file`.                                                                 |
 | `emitPrompt`          | `true` for `user`                  | Send `ai_user_prompt_created`.                                                                                                     |
 
+`resume` (a `PausedInteraction` snapshot from `interaction.pause()`) continues that paused run instead of starting one: see [Pauses and resumes](#pauses-and-resumes).
+
 `interaction.end()` (manual control) takes `status`, `errorType`, `pauseReason` (with `status: 'paused'`, default `other`), `blockReason` (with `status: 'blocked'`: `guardrail`, `policy`, `unsupported`, `skipped` or `other`, the default), `clientDisconnected`, `responseText` (sent as `response_text` only with content capture on) and `extraProperties` (custom properties for `ai_response_received`; SDK-owned names are ignored).
 
 **`aiContext(values, fn)`** runs `fn` with request-wide defaults: `userId`, `anonymousId`, `conversationId`, `feature`, `accountId`, `onBehalfOf`, `surface`, `agentVersion`, `variant`, `analytics`, `context`, `request` and `cookies` (only the RudderStack cookies are kept). Nested contexts inherit what they do not set; `undefined`, `null` and `''` inherit too. `currentContext()` returns the active values, `currentInteraction()` the active interaction.
@@ -141,6 +145,28 @@ Warnings (a dropped event, an invalid option, a flush timeout) go to `console.wa
 - `flush`: flush the RudderStack client when the task ends (after its classification). Default `true`, except for a task that chains to the interaction it runs in.
 
 The task never inherits `userId`, `anonymousId`, `conversationId` or cookies from an enclosing context: put the person the work is for in `onBehalfOf`. Errors from `fn` fail the answer and are rethrown unchanged.
+
+## Pauses and resumes
+
+A run that waits for something outside it (an approval, a person's answer) pauses: `interaction.pause()` sends `ai_response_received` with `response_status: paused`, `pause_reason` and that segment's totals, and the next segment's totals start from zero. The run's final `ai_response_received` adds `pause_count` and `total_paused_ms`. Every event keeps the same `interaction_id`.
+
+```ts
+await aiTask(
+  'refund-approval',
+  { triggerSource: 'queue', resume: await db.loadRun(job.id) },
+  async (task) => {
+    await anthropic.messages.create(params);
+    if (needsApproval) await db.saveRun(job.id, task.pause({ reason: 'approval' })); // JSON
+  },
+);
+```
+
+- `end({ status: 'paused', pauseReason: 'approval' })` also pauses and returns the emitted properties. Final ends are idempotent.
+- In process, `interaction.resume()` continues the run; a model or tool call recorded while paused resumes it too.
+- Across processes (a worker restart, a wait of days), store the `PausedInteraction` that `pause()` returns (plain JSON, keys as the event properties) with your own run state, and pass it as the `resume` option of `aiTask`, `aiInteraction` or `startInteraction`. Its IDs, identity, background fields, intent and trace ID win over the other options; no prompt event or `ai_task_started` is sent; the time until the resume counts as paused, by the wall clock. Nothing else is kept: calls before the pause are already sent.
+- `aiInteraction` and `aiTask` leave a paused run paused when `fn` returns (a thrown error still ends it). A paused run is not open: `limits.interactionTtlMs` and `shutdown()` never end it, and an abandoned one ends with its last `paused` event.
+- `pause({ reason, responseText, extraProperties })`: `reason` defaults to `other`; `responseText` is sent as `response_text` only with content capture on. Pausing again before a resume sends nothing and returns the same snapshot; after the end it returns `undefined`. `interaction.paused` says whether it is paused.
+- `end()` while paused ends the run: the wait counts as paused time, and the final segment has no calls.
 
 ## Cost
 
@@ -196,7 +222,7 @@ Public names per entry point. Names marked deprecated in the type declarations a
 
 | Entry point                             | Exports                                                                                                                                                                                                                                                                                                                                                                                                |
 | --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `@rudderstack/ai`                       | `configure`, `aiInteraction`, `startInteraction`, `Interaction`, `aiContext`, `currentContext`, `currentInteraction`, `aiTask`, `flush`, `shutdown`, `RudderStackAiError`, `trackAction`, `trackScore`, `trackLimitReached`, `registerPrice`, `registerPrices`, `clearPrices`, `estimateCost`, `errorTypeForError`, `statusForError`, `LIBRARY_NAME`, `SPEC_VERSION`, `SYSTEM_ANONYMOUS_ID`, `VERSION` |
+| `@rudderstack/ai`                       | `configure`, `aiInteraction`, `startInteraction`, `Interaction`, `PausedInteraction`, `PauseOptions`, `aiContext`, `currentContext`, `currentInteraction`, `aiTask`, `flush`, `shutdown`, `RudderStackAiError`, `trackAction`, `trackScore`, `trackLimitReached`, `registerPrice`, `registerPrices`, `clearPrices`, `estimateCost`, `errorTypeForError`, `statusForError`, `LIBRARY_NAME`, `SPEC_VERSION`, `SYSTEM_ANONYMOUS_ID`, `VERSION` |
 | `@rudderstack/ai/openai`                | `wrapOpenAI`                                                                                                                                                                                                                                                                                                                                                                                           |
 | `@rudderstack/ai/anthropic`             | `wrapAnthropic`                                                                                                                                                                                                                                                                                                                                                                                        |
 | `@rudderstack/ai/bedrock`               | `wrapBedrock`                                                                                                                                                                                                                                                                                                                                                                                          |

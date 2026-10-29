@@ -6,6 +6,7 @@ Every event the SDK sends, with sample payloads. The JSON Schema is [`spec/ai-ev
 - [`ai_user_action`](#ai_user_action): `trackAction`.
 - [`ai_limit_reached`](#ai_limit_reached): `trackLimitReached`.
 - [`ai_llm_response_received`](#ai_llm_response_received): one per model call, opt-in.
+- [`ai_task_started`](#ai_task_started): one per `aiTask` run when it starts, opt-in.
 - [`ai_interaction_classified`](#ai_interaction_classified) and [`ai_interaction_scored`](#ai_interaction_scored): opt-in.
 - [Declared tool events](#declared-tool-events): names you choose, opt-in.
 - [MCP server events](#mcp-server-events) (`mcp_*`): `wrapMcpServer` from `@rudderstack/ai/mcp`.
@@ -101,7 +102,7 @@ One per answer, with totals across every call.
 
 `reasoning_tokens` (on call events and `usage_breakdown` entries) and `total_reasoning_tokens` are the reasoning or thinking tokens the provider reported: OpenAI `reasoning_tokens` (Chat Completions and Responses, and OpenAI-compatible gateways that send it), Gemini `thoughtsTokenCount`, Anthropic `output_tokens_details.thinking_tokens` (extended thinking), Claude Agent SDK `modelUsage.thinkingTokens`, and the Vercel AI SDK's and LangChain's reasoning counts. They are part of the output tokens, so totals and cost already include them. A reported `0` is sent; a provider that reports no separate count (Anthropic without `thinking_tokens`, Bedrock, a Claude Agent SDK CLI that does not record it) has no field: the SDK never estimates one. `total_reasoning_tokens` sums the calls that reported one.
 
-`total_cache_write_tokens` is the sum of `cache_write_tokens` in `usage_breakdown`; each usage entry also has `error_count` (failed calls, retries included), and optional per-call events carry `cache_write_tokens`. `response_status` is `success`, `error`, `timeout`, `cancelled`, `paused` or `incomplete`. `paused`: the run stopped to wait for something outside it, and `pause_reason` says what: `approval` (OpenAI Agents SDK interruptions, a Vercel AI SDK tool-approval request), `human_input` (LangGraph `interrupt()`), `deferred_tool` (a Claude Agent SDK deferred tool), `auth_required` or `other` (the default); the resumed run reports the same `interaction_id` without a new prompt event. `incomplete`: the run stopped at a cap, named by `error_type`: `max_turns` (Claude Agent SDK, OpenAI Agents SDK), `max_budget_usd` (Claude Agent SDK) or `length` (the last answer was cut off at the output-token limit: Chat Completions `finish_reason: length`, Responses `incomplete_details.reason: max_output_tokens`, including when `chat.completions.parse()` throws on it, Anthropic and Claude Agent SDK `stop_reason: max_tokens`, Bedrock Converse `stopReason: max_tokens`, Gemini `MAX_TOKENS`). A last answer the provider filtered (`finish_reason: content_filter`) is an `error` with `error_type` `content_filter`. On failure `error_type` is otherwise one of `rate_limit`, `timeout`, `cancelled`, `auth_error`, `invalid_request`, `connection_error`, `api_error` (the provider or its API failed), `app_error` (the turn failed in the app's own code, with no model call failing: an error the SDK cannot tie to a provider), `guardrail_trip` (OpenAI Agents SDK) or the Claude Agent SDK's `during_execution`, `max_structured_output_retries` and `no_result` (the CLI exited without a result). `client_disconnected: true` is added when the SDK saw the client go away before the answer finished: a bound stream cancelled or abandoned early (`interaction.bind()`, a returned streaming `Response`), a request closed under `aiContextMiddleware()` / `withAiContext()`, or `end({ clientDisconnected: true })`. It is absent otherwise. `end_reason` is set only when the SDK ended an interaction itself, always with `response_status: incomplete`: `ttl_expired` when it stayed open longer than `limits.interactionTtlMs` (default one hour), `shutdown` when `shutdown()` found it still open. Calls recorded before keep their usage. An error from a retry or framework wrapper (the AI SDK's `RetryError`, an error with a `cause`) maps to the error behind it. Every HTTP 429 is `rate_limit`, including OpenAI `insufficient_quota` (exhausted credits), also when a stream reports it as an error event with that code. HTTP 408 and 504 are `timeout`. `tool_call_count` counts every tool the model invoked, including provider-hosted ones (Anthropic `server_tool_use` and `mcp_tool_use`, OpenAI Responses `web_search_call`, `file_search_call`, `code_interpreter_call`, `mcp_call` and other `*_call` items).
+`total_cache_write_tokens` is the sum of `cache_write_tokens` in `usage_breakdown`; each usage entry also has `error_count` (failed calls, retries included), and optional per-call events carry `cache_write_tokens`. `response_status` is `success`, `error`, `timeout`, `cancelled`, `paused` or `incomplete`. `paused`: the run stopped to wait for something outside it, and `pause_reason` says what: `approval` (OpenAI Agents SDK interruptions, a Vercel AI SDK tool-approval request), `human_input` (LangGraph `interrupt()`), `deferred_tool` (a Claude Agent SDK deferred tool), `auth_required` or `other` (the default); the resumed run reports the same `interaction_id` without a new prompt event, and a run can pause more than once ([Pauses](#pauses)). `incomplete`: the run stopped at a cap, named by `error_type`: `max_turns` (Claude Agent SDK, OpenAI Agents SDK), `max_budget_usd` (Claude Agent SDK) or `length` (the last answer was cut off at the output-token limit: Chat Completions `finish_reason: length`, Responses `incomplete_details.reason: max_output_tokens`, including when `chat.completions.parse()` throws on it, Anthropic and Claude Agent SDK `stop_reason: max_tokens`, Bedrock Converse `stopReason: max_tokens`, Gemini `MAX_TOKENS`). A last answer the provider filtered (`finish_reason: content_filter`) is an `error` with `error_type` `content_filter`. On failure `error_type` is otherwise one of `rate_limit`, `timeout`, `cancelled`, `auth_error`, `invalid_request`, `connection_error`, `api_error` (the provider or its API failed), `app_error` (the turn failed in the app's own code, with no model call failing: an error the SDK cannot tie to a provider), `guardrail_trip` (OpenAI Agents SDK) or the Claude Agent SDK's `during_execution`, `max_structured_output_retries` and `no_result` (the CLI exited without a result). `client_disconnected: true` is added when the SDK saw the client go away before the answer finished: a bound stream cancelled or abandoned early (`interaction.bind()`, a returned streaming `Response`), a request closed under `aiContextMiddleware()` / `withAiContext()`, or `end({ clientDisconnected: true })`. It is absent otherwise. `end_reason` is set only when the SDK ended an interaction itself, always with `response_status: incomplete`: `ttl_expired` when it stayed open longer than `limits.interactionTtlMs` (default one hour), `shutdown` when `shutdown()` found it still open. Calls recorded before keep their usage. An error from a retry or framework wrapper (the AI SDK's `RetryError`, an error with a `cause`) maps to the error behind it. Every HTTP 429 is `rate_limit`, including OpenAI `insufficient_quota` (exhausted credits), also when a stream reports it as an error event with that code. HTTP 408 and 504 are `timeout`. `tool_call_count` counts every tool the model invoked, including provider-hosted ones (Anthropic `server_tool_use` and `mcp_tool_use`, OpenAI Responses `web_search_call`, `file_search_call`, `code_interpreter_call`, `mcp_call` and other `*_call` items).
 
 `blocked` is an answer the app declined on purpose, with `block_reason`: `guardrail` (a safety or moderation check), `policy` (a business rule: plan, permission, region), `unsupported` (outside what the AI does), `skipped` (the app chose not to answer, e.g. a duplicate prompt) or `other` (the default). Send it with `interaction.end({ status: 'blocked', blockReason })`; it is not a failure, so it has no `error_type`. A request over the model's context window is an `error` with `error_type` `context_limit` (OpenAI `context_length_exceeded`, Anthropic `prompt is too long`, Bedrock `Input is too long`, Gemini `exceeds the maximum number of tokens`, an OpenAI-compatible server's `maximum context length`). Set by the app: `outcome` (`interaction.setOutcome()`: `resolved`, `partial`, `unresolved`, `escalated`, `unsupported` or `unclear`; a hand-off to a person is `escalated` plus the hand-off tool's [declared tool event](#declared-tool-events)), `confidence` (`interaction.setConfidence()`: `low`, `medium` or `high`; another value is dropped with a warning) and `compaction_count` (`interaction.recordCompaction(n = 1)`, each time the agent compacted its context; absent when it never did). `total_credits` is the answer in your own credits, from the [credits hook](configuration.md#credits), sent only when every successful call has credits.
 
@@ -123,6 +124,16 @@ A background task's `ai_response_received` (from `aiTask`) adds:
 ```
 
 `trigger_source` is free text; documented values are `schedule`, `webhook`, `slack`, `queue`, `agent`, `api`, `user` and `mcp_event` (an MCP Events update started the run; pass its `event_id` as `triggerEventId`, sent as `trigger_event_id`). These names are owned by the SDK: extra properties with them are ignored.
+
+## Pauses
+
+A run can pause more than once. Each `interaction.pause()` sends one `ai_response_received` with `response_status: paused`, its `pause_reason`, and the totals, `usage_breakdown` and `tool_breakdown` of the calls since the start or the last resume, so summing every `ai_response_received` of an interaction counts each call once. The run then resumes (in process, or from its stored snapshot in another one) under the same `interaction_id`, without a new prompt event, and ends with one answer of another status that adds:
+
+```json
+{ "response_status": "success", "pause_count": 2, "total_paused_ms": 86400412 }
+```
+
+`total_paused_ms` is the time between each pause and its resume. `latency_ms`, `time_to_first_token_ms` and the totals of every event cover only its own segment. A run that pauses and never resumes has no final answer: its last event is `paused`. Configuration: [Pauses and resumes](configuration.md#pauses-and-resumes).
 
 ## Cost detail
 
@@ -387,6 +398,26 @@ Sent by your code with `trackLimitReached` when a user or account hits a usage l
 ```
 
 `limit_type` is required (without it the event is dropped with a warning). `interaction_id` and `conversation_id` are sent when you pass the interaction the limit stopped; `feature`, `surface`, `account_id`, `on_behalf_of`, `agent_version`, `variant` and identity come from the options or the enclosing `aiContext`.
+
+## ai_task_started
+
+Off by default (`configure({ emitTaskStarted: true })`). One per `aiTask` run, sent when it starts, before its model calls; never when a paused run resumes. A started run without an `ai_response_received` is still in flight or was abandoned.
+
+```json
+{
+  "event": "ai_task_started",
+  "anonymousId": "ai_system",
+  "properties": {
+    "conversation_id": "alert-triage:job_812",
+    "interaction_id": "3b9e5d0a-7c2f-4e18-9a6b-2c4d6e8f0a1b",
+    "task_name": "alert-triage",
+    "trigger_source": "schedule",
+    "account_id": "workspace_acme"
+  }
+}
+```
+
+It carries the task's IDs and background fields (`parent_interaction_id` when chained) and no `trigger`. Its `context.wrapperLibrary.integration` is `manual`: no model call has run yet.
 
 ## ai_llm_response_received
 

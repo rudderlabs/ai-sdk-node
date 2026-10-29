@@ -1,0 +1,21 @@
+{
+  "name": "@examples/approval-loop",
+  "version": "0.0.0",
+  "private": true,
+  "description": "A refund task that pauses twice for approval and resumes from JSON snapshots",
+  "type": "module",
+  "scripts": {
+    "start": "node --env-file-if-exists=.env src/index.ts"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "dependencies": {
+    "@anthropic-ai/sdk": "0.135.0",
+    "@rudderstack/ai": "file:../..",
+    "@rudderstack/rudder-sdk-node": "3.0.16"
+  },
+  "devDependencies": {
+    "@internal/testkit": "0.0.0"
+  }
+}
