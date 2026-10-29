@@ -3,6 +3,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
 import {
   aiContext,
+  trackAction,
+  trackLimitReached,
   aiInteraction,
   aiTask,
   shutdown,
@@ -1048,4 +1050,148 @@ it('preserves stacked server fields through pending usage JSON restore', () => {
       time_to_first_token_ms: 10,
     }),
   ]);
+});
+
+describe('review regressions', () => {
+  it('resumes accepted usage after a credits callback pauses', async () => {
+    let active: ReturnType<typeof startInteraction>;
+    const a = setup({
+      credits: () => {
+        active.pause();
+        return 1;
+      },
+    });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      active = i;
+      i.recordCall(call);
+    });
+    expect(a.named('ai_response_received')).toHaveLength(2);
+    expect(last(a)).toMatchObject({ llm_call_count: 1, total_credits: 1 });
+  });
+  it('deduplicates a call recorded and paused by its credits callback', async () => {
+    let active: ReturnType<typeof startInteraction>;
+    const a = setup({
+      credits: () => {
+        active.recordCall({ ...call, responseId: 'same', credits: 0 });
+        active.pause();
+        return 1;
+      },
+    });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      active = i;
+      expect(i.recordCall({ ...call, responseId: 'same' })).toBe(false);
+    });
+    expect(a.named('ai_response_received')).toHaveLength(1);
+    expect(last(a).llm_call_count).toBe(1);
+  });
+  it('keeps a duplicate report from resuming a paused run', () => {
+    const a = setup();
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall({ ...call, responseId: 'same' });
+    i.pause();
+    expect(i.recordCall({ ...call, responseId: 'same' })).toBe(false);
+    expect(i.paused).toBe(true);
+    expect(a.named('ai_response_received')).toHaveLength(1);
+  });
+  it('emits compactions once per segment', () => {
+    const a = setup();
+    const i = startInteraction({ userId: 'u' });
+    i.recordCompaction(2);
+    i.pause();
+    i.resume();
+    i.recordCompaction();
+    i.end();
+    expect(a.named('ai_response_received').map((e) => e.properties.compaction_count)).toEqual([
+      2, 1,
+    ]);
+  });
+  it('captures tracing output on paused end', () => {
+    const a = setup({ captureContent: true });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall({
+      ...call,
+      integration: 'tracing',
+      outputText: 'approval text',
+    });
+    i.end({ status: 'paused' });
+    expect(last(a).response_text).toBe('approval text');
+  });
+  it('restores confidence from JSON', () => {
+    const a = setup();
+    const i = startInteraction({ userId: 'u' });
+    i.setConfidence('high');
+    const snapshot = JSON.parse(JSON.stringify(i.pause()));
+    startInteraction({ resume: snapshot }).end();
+    expect(last(a).confidence).toBe('high');
+  });
+  it.each(['user', 'system'] as const)(
+    'uses restored %s identity and scope in callbacks',
+    async (trigger) => {
+      const a = setup({ serverFeedback: true });
+      const i = startInteraction({
+        userId: 'saved',
+        conversationId: 'saved-c',
+        feature: 'saved-f',
+        trigger,
+      });
+      const snapshot = JSON.parse(JSON.stringify(i.pause()));
+      await aiContext(
+        {
+          userId: 'worker',
+          conversationId: 'worker-c',
+          feature: 'worker-f',
+          agentVersion: 'worker-v',
+          variant: 'worker-a',
+          cookies: 'rl_user_id=worker',
+        },
+        () =>
+          aiInteraction({ resume: snapshot }, (resumed) => {
+            trackAction({ interactionId: resumed.id, actionType: 'accepted' });
+            trackLimitReached({ interactionId: resumed.id, limitType: 'credits' });
+          }),
+      );
+      for (const event of [...a.named('ai_user_action'), ...a.named('ai_limit_reached')]) {
+        expect(event.userId).toBe('saved');
+        expect(event.properties.conversation_id).toBe('saved-c');
+        expect(event.properties).not.toHaveProperty('agent_version');
+        expect(event.properties).not.toHaveProperty('variant');
+      }
+      expect(a.named('ai_user_action')).toHaveLength(1);
+    },
+  );
+  it('restores primary and outcome selections made during pause delivery', () => {
+    const a = setup();
+    const track = a.track.bind(a);
+    const i = startInteraction({ userId: 'u' });
+    a.track = (message) => {
+      track(message);
+      if (
+        message.event === 'ai_response_received' &&
+        message.properties?.response_status === 'paused'
+      ) {
+        i.recordCall(call);
+        i.primaryModel('override', 'openai');
+        i.hintOutcome('incomplete', 'length');
+      }
+    };
+    const snapshot = JSON.parse(JSON.stringify(i.pause()));
+    startInteraction({ resume: snapshot }).end();
+    expect(last(a)).toMatchObject({
+      primary_model: 'override',
+      response_status: 'incomplete',
+      error_type: 'length',
+    });
+  });
+  it('declares optional task-start sampling and version fields in the catalog', () => {
+    const catalog = readFileSync(
+      new URL('../spec/rudderstack-catalog/tracking-plan.yaml', import.meta.url),
+      'utf8',
+    );
+    const task = catalog.slice(
+      catalog.indexOf('      id: ai_task_started_rule'),
+      catalog.indexOf('      id: ai_llm_response_received_rule'),
+    );
+    for (const field of ['sample_rate', 'agent_version', 'variant'])
+      expect(task).toContain("'#property:" + field + "'");
+  });
 });

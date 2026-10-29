@@ -562,6 +562,7 @@ export function check(
     const clientPrompt = at(c, 'ai_user_prompt_created', 'client');
     const serverAnswer = at(c, 'ai_response_received', 'server');
     const clientAnswer = at(c, 'ai_response_received', 'client');
+    const clientResponses = clientAnswer + at(c, 'ai_response_received (paused)', 'client');
     const pausedAnswers =
       at(c, 'ai_response_received (paused)', 'server') +
       at(c, 'ai_response_received (paused)', 'client');
@@ -590,7 +591,7 @@ export function check(
       }
       if (
         (serverAnswer || at(c, 'ai_response_received (paused)', 'server')) &&
-        !clientAnswer &&
+        !clientResponses &&
         !opts.clientOptOut.includes('client_response')
       ) {
         gap(
@@ -599,7 +600,7 @@ export function check(
         );
       }
       // the browser sends a success copy for an approval pause
-      if (clientAnswer && !(serverAnswer || at(c, 'ai_response_received (paused)', 'server'))) {
+      if (clientResponses && !(serverAnswer || at(c, 'ai_response_received (paused)', 'server'))) {
         gap(
           `interaction ${iid}: client answer with no server answer ` +
             '(request never reached the SDK, or a different ID)',
@@ -633,7 +634,7 @@ export function check(
     if (opts.clientOptOut.includes('client_prompt') && clientPrompt) {
       problems.push(`interaction ${iid}: client prompt copy sent, but the plan opts it out`);
     }
-    if (opts.clientOptOut.includes('client_response') && clientAnswer) {
+    if (opts.clientOptOut.includes('client_response') && clientResponses) {
       problems.push(`interaction ${iid}: client answer copy sent, but the plan opts it out`);
     }
     if (

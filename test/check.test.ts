@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { aiInteraction, configure, flush, trackAction } from '../src/index.ts';
+import { aiInteraction, startInteraction, configure, flush, trackAction } from '../src/index.ts';
 import { run, USAGE } from '../src/check/index.ts';
 import { parseJson, type Json } from '../src/check/json.ts';
 import { byCodePoint, dumps, repr, reprTuple } from '../src/check/python.ts';
@@ -820,4 +820,44 @@ it('keeps client limit traffic in a browser migration row', () => {
     }),
   );
   expect(cli('what-changes', before, after).out).toContain('ai_limit_reached (browser)');
+});
+
+it('joins paused-only client copies and honors response opt-out', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ai-pause-review-')),
+    path = join(dir, 'events.jsonl');
+  const events: object[] = [];
+  configure({
+    analytics: {
+      track: (m) => {
+        events.push(m);
+      },
+    },
+    flushOnExit: false,
+  });
+  const i = startInteraction({ userId: 'u', conversationId: 'c' });
+  i.pause();
+  const copies = events.map((e) => {
+    const m = e as { event: string; properties: Record<string, unknown> };
+    return {
+      type: 'track',
+      userId: 'u',
+      event: m.event,
+      properties: {
+        source: 'client',
+        conversation_id: 'c',
+        interaction_id: i.id,
+        ...(m.event === 'ai_response_received' ? { response_status: 'paused' } : {}),
+      },
+    };
+  });
+  writeFileSync(
+    path,
+    [...events.map((e) => ({ type: 'track', ...e })), ...copies]
+      .map((e) => JSON.stringify(e))
+      .join('\n'),
+  );
+  expect(cli('check', path, '--expect-joins').code).toBe(0);
+  expect(cli('check', path, '--client-opt-out', 'client_response').out).toContain(
+    'client answer copy sent',
+  );
 });

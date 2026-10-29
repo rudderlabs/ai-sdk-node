@@ -531,3 +531,32 @@ describe('span error type', () => {
     expect(spanErrorType(span)).toBe(expected);
   });
 });
+
+it.each(['chat', 'execute_tool'])(
+  'resumes a paused interaction at tracing %s start',
+  async (operation) => {
+    const a = setup({ toolBreakdown: true });
+    const provider = new BasicTracerProvider({
+      spanProcessors: [createSpanProcessor({ processor: 'simple', productEvents: true })],
+    });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.pause();
+      const span = provider.getTracer('review').startSpan('review', {
+        attributes: {
+          'gen_ai.operation.name': operation,
+          'gen_ai.provider.name': 'openai',
+          'gen_ai.response.model': 'gpt-mock',
+          'gen_ai.usage.input_tokens': 1,
+          'gen_ai.usage.output_tokens': 1,
+          'gen_ai.tool.name': 'lookup',
+        },
+      });
+      expect(i.paused).toBe(false);
+      span.end();
+    });
+    expect(a.named('ai_response_received')).toHaveLength(2);
+    const response = a.named('ai_response_received').at(-1)!.properties;
+    expect(response[operation === 'chat' ? 'llm_call_count' : 'tool_call_count']).toBe(1);
+    await provider.shutdown();
+  },
+);

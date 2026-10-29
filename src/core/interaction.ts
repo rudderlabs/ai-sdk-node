@@ -271,6 +271,14 @@ export interface PausedInteraction {
   parent_interaction_id?: string;
   intent?: string;
   outcome?: string;
+  confidence?: Confidence;
+  primary?: { model: string; provider?: string | undefined; calls: number };
+  outcome_hint?: {
+    status: ResponseStatus;
+    errorType?: string | undefined;
+    pauseReason?: PauseReason | undefined;
+    calls: number;
+  };
   integration?: Integration;
   trace_id?: string;
   agent_version?: string;
@@ -1158,7 +1166,6 @@ export class Interaction {
       debug('call reported after interaction ended', this.id);
       return false;
     }
-    this.resume();
     this.#settled = true;
     // A model or provider that is not a string is dropped, not thrown on; the call still counts.
     const text = (v: unknown): string | null | undefined =>
@@ -1308,6 +1315,7 @@ export class Interaction {
       }
     }
     if (this.ended) return false;
+    this.resume();
     const timed =
       typeof call.startedAt === 'number' &&
       Number.isFinite(call.startedAt) &&
@@ -1355,6 +1363,7 @@ export class Interaction {
     };
     if (responseKey) {
       const earlier = this.#seen.get(responseKey);
+      if (this.#seen.has(responseKey) && !earlier) return false;
       if (earlier) {
         if (earlier.fromSpan !== fromSpan && !earlier.matched) mergeTwin(earlier, recorded);
         else {
@@ -1588,6 +1597,24 @@ export class Interaction {
 
   /** Runs `fn` with this interaction active, so model calls inside report into it. */
   run<T>(fn: () => T): T {
+    if (this.#resumed) {
+      const context = {
+        ...state.contextStore.getStore(),
+        userId: this.userId,
+        anonymousId: this.anonymousId,
+        conversationId: this.conversationId,
+        feature: this.feature,
+        surface: this.surface,
+        accountId: this.accountId,
+        onBehalfOf: this.onBehalfOf,
+        agentVersion: this.agentVersion,
+        variant: this.variant,
+        cookies: undefined,
+        request: undefined,
+        identityFromCookies: false,
+      };
+      return state.contextStore.run(context, () => state.interactionStore.run(this, fn));
+    }
     return aiContext({ agentVersion: this.agentVersion, variant: this.variant }, () =>
       state.interactionStore.run(this, fn),
     );
@@ -1695,6 +1722,7 @@ export class Interaction {
       for (const fn of this.#beforeEnd.splice(0)) safe(fn, 'pause');
       // Calls whose outcome never arrived are sent now, as unknown: the next segment starts empty.
       for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'pause');
+      responseText ??= this.#spanResponseText;
       const props = safe(
         () => ({
           ...customProperties(extraProperties),
@@ -1721,6 +1749,7 @@ export class Interaction {
       this.#calls.length = 0;
       this.#overflow.clear();
       this.#callCount = 0;
+      this.#compactions = 0;
       this.#last = this.#lastOk = this.#outcome = this.#primary = undefined;
       // Forget call detail while retaining the bounded response-ID history.
       for (const key of this.#seen.keys()) this.#seen.set(key, undefined);
@@ -1759,6 +1788,26 @@ export class Interaction {
 
   #restorePending(snapshot: PausedInteraction): void {
     if (typeof snapshot.outcome === 'string') this.outcome = snapshot.outcome;
+    if (snapshot.confidence !== undefined && CONFIDENCES.has(snapshot.confidence))
+      this.confidence = snapshot.confidence;
+    if (
+      snapshot.primary &&
+      typeof snapshot.primary.model === 'string' &&
+      Number.isSafeInteger(snapshot.primary.calls) &&
+      snapshot.primary.calls >= 0
+    )
+      this.#primary = { ...snapshot.primary };
+    if (
+      snapshot.outcome_hint &&
+      RESPONSE_STATUSES.has(snapshot.outcome_hint.status) &&
+      Number.isSafeInteger(snapshot.outcome_hint.calls) &&
+      snapshot.outcome_hint.calls >= 0
+    )
+      this.#outcome = {
+        ...snapshot.outcome_hint,
+        errorType: snapshot.outcome_hint.errorType,
+        pauseReason: snapshot.outcome_hint.pauseReason,
+      };
     if (typeof snapshot.integration === 'string') this.integration = snapshot.integration;
     for (const p of Array.isArray(snapshot.pending_calls) ? snapshot.pending_calls : []) {
       if (!p || typeof p !== 'object') continue;
@@ -1811,6 +1860,8 @@ export class Interaction {
           if (a[0] !== b[0]) return a[0] < b[0] ? -1 : 1;
           return a[1] === b[1] ? 0 : a[1] < b[1] ? -1 : 1;
         });
+    if (this.#primary) s.primary = { ...this.#primary };
+    if (this.#outcome) s.outcome_hint = { ...this.#outcome };
     const calls = this.#allCalls();
     const pending: Array<Record<string, unknown>> = calls.map((c) => ({
       ...pendingRecord(c, PENDING_CALL_FIELDS),
@@ -1846,6 +1897,7 @@ export class Interaction {
       ['parent_interaction_id', this.parentInteractionId],
       ['intent', this.intent],
       ['outcome', this.outcome],
+      ['confidence', this.confidence],
       ['integration', this.integration],
       ['trace_id', this.traceId],
       ['agent_version', this.agentVersion],
