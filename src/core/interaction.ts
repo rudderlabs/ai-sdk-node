@@ -256,6 +256,9 @@ export interface PausedInteraction {
   paused_at: number;
   /** Provider/response ID pairs already counted, retained across segments. Since v0.4. */
   seen_response_ids?: Array<[string, string]>;
+  /** Usage accepted after the paused segment closed, carried into the next segment. Since v0.4. */
+  pending_calls?: Array<Record<string, unknown>>;
+  pending_tools?: Array<Record<string, unknown>>;
   user_id?: string;
   anonymous_id?: string;
   feature?: string;
@@ -478,6 +481,75 @@ interface RecordedCall {
     uncreditedOk: boolean;
   };
 }
+
+type PendingFields = ReadonlyArray<readonly [string, string, string]>;
+
+function pendingRecord(value: object, fields: PendingFields): Record<string, unknown> {
+  const record = value as Record<string, unknown>;
+  return Object.fromEntries(
+    fields.flatMap(([key, field, kind]) => {
+      const v = kind === 'b' ? record[field] === true : record[field];
+      return v === undefined || v === null || v === '' ? [] : [[key, v]];
+    }),
+  );
+}
+
+function restorePending(
+  value: Record<string, unknown>,
+  fields: PendingFields,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    fields.map(([key, field, kind]) => {
+      const v = value[key];
+      const valid =
+        kind === 's'
+          ? typeof v === 'string'
+          : kind.endsWith('b')
+            ? typeof v === 'boolean'
+            : typeof v === 'number' && Number.isFinite(v) && v >= 0;
+      const fallback =
+        kind === 'i' ? (key === 'call_count' ? 1 : 0) : kind === 'b' ? false : undefined;
+      return [field, valid ? v : fallback];
+    }),
+  );
+}
+
+const PENDING_CALL_FIELDS: PendingFields = [
+  ['provider', 'provider', 's'],
+  ['model', 'model', 's'],
+  ['requested_model', 'requestedModel', 's'],
+  ['agent_name', 'agentName', 's'],
+  ['call_count', 'callCount', 'i'],
+  ['error_count', 'errorCount', 'i'],
+  ['input_tokens', 'inputTokens', 'i'],
+  ['output_tokens', 'outputTokens', 'i'],
+  ['reasoning_tokens', 'reasoningTokens', 'pi'],
+  ['cached_input_tokens', 'cachedInputTokens', 'i'],
+  ['cache_write_tokens', 'cacheWriteTokens', 'i'],
+  ['cache_write_1h_tokens', 'cacheWrite1hTokens', 'i'],
+  ['cost_usd', 'costUsd', 'pf'],
+  ['finish_reason', 'finishReason', 's'],
+  ['error_type', 'errorType', 's'],
+  ['response_id', 'responseId', 's'],
+  ['service_tier', 'serviceTier', 's'],
+  ['server_tool_call_count', 'serverToolCallCount', 'i'],
+  ['server_tool_cost_usd', 'serverToolCostUsd', 'pf'],
+];
+
+const PENDING_TOOL_FIELDS: PendingFields = [
+  ['tool_name', 'name', 's'],
+  ['raw_name', 'rawName', 's'],
+  ['tool_call_id', 'id', 's'],
+  ['agent_name', 'agentName', 's'],
+  ['mcp_server', 'mcpServer', 's'],
+  ['parent_tool', 'parentTool', 's'],
+  ['call_count', 'calls', 'i'],
+  ['error', 'error', 'pb'],
+  ['error_type', 'errorType', 's'],
+  ['duration_ms', 'durationMs', 'pf'],
+  ['settled', 'settled', 'b'],
+  ['fired', 'fired', 'b'],
+];
 
 /** Response and request model names of one call: equal, or one extends the other (`gpt-4o-2024-08-06`). */
 const sameModel = (a: string | null | undefined, b: string | null | undefined): boolean => {
@@ -876,6 +948,7 @@ export class Interaction {
     if (this.#untracked) return;
     state.openInteractions.set(this.id, new WeakRef(this));
     forgotten.register(this, this.id);
+    if (resume && r) this.#restorePending(r);
   }
 
   /** @internal When it started (epoch ms): the run, or its latest resume. */
@@ -1600,7 +1673,6 @@ export class Interaction {
         'pause',
       );
       this.#pausedResponse = props;
-      if (props) this.#send('ai_response_received', () => props);
       this.#calls.length = 0;
       this.#overflow.clear();
       this.#callCount = 0;
@@ -1612,6 +1684,8 @@ export class Interaction {
       this.#toolsById.clear();
       this.#clientDisconnected = false;
       this.#firstToken = this.#spanResponseText = undefined;
+      // Delivery can reenter and record usage. The closed segment is already detached.
+      if (props) this.#send('ai_response_received', () => props);
       if (state.openInteractions.get(this.id)?.deref() === this)
         state.openInteractions.delete(this.id);
       return this.#snapshot();
@@ -1638,6 +1712,39 @@ export class Interaction {
     this.#started = performance.now();
   }
 
+  #restorePending(snapshot: PausedInteraction): void {
+    for (const p of Array.isArray(snapshot.pending_calls) ? snapshot.pending_calls : []) {
+      if (!p || typeof p !== 'object') continue;
+      const c = {
+        ...restorePending(p, PENDING_CALL_FIELDS),
+        usageKnown: true,
+        fromSpan: false,
+        matched: true,
+        startedAt: Date.now(),
+        endedAt: Date.now(),
+      } as unknown as RecordedCall;
+      if (p.unpriced === true) {
+        c.costUsd = undefined;
+        c.errorType = undefined;
+      }
+      if (p.fees_unknown === true) c.serverToolCostUsd = undefined;
+      if (p.history_only !== true) {
+        this.#calls.push(c);
+        this.#callCount += c.callCount;
+      }
+      if (p.last === true) this.#last = c;
+      if (p.last_ok === true) this.#lastOk = { call: c, seq: this.#callCount };
+      if (c.responseId && this.#seen.has(JSON.stringify([c.provider ?? '', c.responseId])))
+        this.#seen.set(JSON.stringify([c.provider ?? '', c.responseId]), c);
+    }
+    for (const p of Array.isArray(snapshot.pending_tools) ? snapshot.pending_tools : []) {
+      if (!p || typeof p !== 'object') continue;
+      const t = restorePending(p, PENDING_TOOL_FIELDS) as unknown as RecordedTool;
+      this.#tools.push(t);
+      if (t.id) this.#toolsById.set(t.id, t);
+    }
+  }
+
   #snapshot(): PausedInteraction {
     const s: PausedInteraction = {
       interaction_id: this.id,
@@ -1654,6 +1761,28 @@ export class Interaction {
           if (a[0] !== b[0]) return a[0] < b[0] ? -1 : 1;
           return a[1] === b[1] ? 0 : a[1] < b[1] ? -1 : 1;
         });
+    const calls = this.#allCalls();
+    const pending: Array<Record<string, unknown>> = calls.map((c) => ({
+      ...pendingRecord(c, PENDING_CALL_FIELDS),
+      ...(c.overflow?.unpricedOk ? { unpriced: true } : {}),
+      ...(c.overflow?.unpricedServerTools ? { fees_unknown: true } : {}),
+      ...(c === this.#last ? { last: true } : {}),
+      ...(c === this.#lastOk?.call ? { last_ok: true } : {}),
+    }));
+    for (const [c, role] of [
+      [this.#last, 'last'],
+      [this.#lastOk?.call, 'last_ok'],
+    ] as const) {
+      if (c && !calls.includes(c))
+        pending.push({
+          ...pendingRecord(c, PENDING_CALL_FIELDS),
+          history_only: true,
+          [role]: true,
+        });
+    }
+    if (pending.length) s.pending_calls = pending;
+    const tools = [...this.#tools, ...this.#toolOverflow.values()];
+    if (tools.length) s.pending_tools = tools.map((t) => pendingRecord(t, PENDING_TOOL_FIELDS));
     const optional: Array<[keyof PausedInteraction, string | undefined]> = [
       ['user_id', this.userId],
       ['anonymous_id', this.anonymousId],
@@ -1970,6 +2099,9 @@ export class Interaction {
     blockReason: BlockReason | undefined,
     final: boolean,
   ) {
+    // Redaction may record buffered usage; capture the segment only after it returns.
+    const text =
+      responseText !== undefined && this.captureContent ? redactText(responseText) : undefined;
     const calls = this.#allCalls();
     const last = this.#last;
     // The last call decides: a failed final call fails the answer even after earlier
@@ -2055,8 +2187,6 @@ export class Interaction {
     const breakdown = this.#breakdown();
     if (breakdown.length) p.usage_breakdown = breakdown;
     if (this.toolBreakdown && tools.length) p.tool_breakdown = toolBreakdown(tools);
-    const text =
-      responseText !== undefined && this.captureContent ? redactText(responseText) : undefined;
     if (text !== undefined) p.response_text = text;
     if (this.traceId) p.trace_id = this.traceId;
     if (final && this.#pauseCount > 0) {

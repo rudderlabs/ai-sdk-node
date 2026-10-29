@@ -17,6 +17,93 @@ const call = { provider: 'openai', model: 'gpt-4o-mini', inputTokens: 10, output
 const last = (analytics: ReturnType<typeof setup>) =>
   analytics.named('ai_response_received').at(-1)!.properties;
 
+it.each([false, true])('restores the shared pending usage snapshot (unpriced=%s)', (unpriced) => {
+  const analytics = setup({ emitLlmCalls: true, toolBreakdown: true });
+  const fixture = JSON.parse(
+    readFileSync(
+      new URL('../spec/fixtures/pause-pending-usage-v0.1.json', import.meta.url),
+      'utf8',
+    ),
+  ) as {
+    snapshot: PausedInteraction;
+    expected: Record<string, unknown>;
+  };
+  if (unpriced) {
+    fixture.snapshot.pending_calls![0]!.unpriced = true;
+    delete fixture.expected.total_cost_usd;
+  }
+  const i = startInteraction({ resume: fixture.snapshot });
+  expect(analytics.events).toHaveLength(0);
+  expect(i.recordCall({ ...call, responseId: 'late' })).toBe(false);
+  i.end();
+  expect(last(analytics)).toMatchObject(fixture.expected);
+  if (unpriced) expect(last(analytics).total_cost_usd).toBeUndefined();
+  expect(analytics.named('ai_llm_response_received')).toHaveLength(0);
+});
+
+it.each(['finalizer', 'redactor'])('returns immediately on %s pause reentry', (source) => {
+  const nested: Array<PausedInteraction | undefined> = [];
+  const reenter = () => {
+    nested.push(i.pause());
+    i.recordCall({ ...call, responseId: 'buffered' });
+  };
+  const analytics = setup({
+    captureContent: true,
+    redact: (text) => {
+      if (source === 'redactor') reenter();
+      return text;
+    },
+  });
+  const i = startInteraction({ userId: 'u', emitPrompt: false });
+  if (source === 'finalizer') i.beforeEnd(reenter);
+  const snapshot = i.pause({ responseText: 'approval' });
+  expect(nested).toEqual([undefined]);
+  expect(snapshot?.seen_response_ids).toEqual([['openai', 'buffered']]);
+  expect(last(analytics).llm_call_count).toBe(1);
+});
+
+it.each([false, true])(
+  'carries writes during pause delivery into the next segment (restore=%s)',
+  (restore) => {
+    const analytics = setup();
+    let i = startInteraction({ userId: 'u' });
+    i.recordCall({ ...call, responseId: 'first' });
+    const track = analytics.track.bind(analytics);
+    let delivered = false;
+    analytics.track = (message) => {
+      track(message);
+      if (
+        message.event === 'ai_response_received' &&
+        message.properties?.response_status === 'paused'
+      ) {
+        delivered = true;
+        expect(i.recordCall({ ...call, inputTokens: 5, responseId: 'late', costUsd: 0.01 })).toBe(
+          true,
+        );
+        i.recordToolCall(1, [{ name: 'late-tool', id: 'late-tool' }]);
+      }
+    };
+    const snapshot = i.pause();
+    expect(delivered).toBe(true);
+    expect(snapshot?.seen_response_ids).toEqual([
+      ['openai', 'first'],
+      ['openai', 'late'],
+    ]);
+    expect(i.pause()).toEqual(snapshot);
+    if (restore)
+      i = startInteraction({ resume: JSON.parse(JSON.stringify(snapshot)) as PausedInteraction });
+    i.resume();
+    expect(state.openInteractions.get(i.id)?.deref()).toBe(i);
+    expect(i.recordCall({ ...call, responseId: 'late' })).toBe(false);
+    i.end();
+    const segments = analytics.named('ai_response_received').map((e) => e.properties);
+    expect(segments.map((p) => p.llm_call_count)).toEqual([1, 1]);
+    expect(segments.map((p) => p.total_tokens)).toEqual([12, 7]);
+    expect(segments.map((p) => p.tool_call_count)).toEqual([0, 1]);
+    expect(segments[1]?.total_cost_usd).toBe(0.01);
+  },
+);
+
 it('marks a hinted pause before adapter finalization and end reentry', () => {
   const analytics = setup();
   const i = startInteraction({ userId: 'u' });
