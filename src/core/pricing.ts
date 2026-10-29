@@ -57,7 +57,8 @@ export interface CostOptions {
   serverToolCalls?: Record<string, number> | undefined;
 }
 
-const round8 = (n: number): number => Math.round(n * 1e8) / 1e8;
+const round8 = (n: number): number =>
+  Math.abs(n) > Number.MAX_VALUE / 1e8 ? n : Math.round(n * 1e8) / 1e8;
 
 /**
  * Adds or replaces the price for a model. No prices ship with this package: list

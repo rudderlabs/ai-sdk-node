@@ -449,8 +449,6 @@ const TOOL_EVENT_RESERVED = new Set([
   'tool_call_id',
   'tool_status',
   'tool_duration_ms',
-  'mcp_server',
-  'result_size_bytes',
 ]);
 
 /** A non-empty string, or `undefined`: the spec sends these only when set, never null. */
@@ -987,24 +985,27 @@ export class Interaction {
     const creditsFn = state.config.credits;
     if (credits === undefined && creditsFn && !call.errorType && call.usageKnown !== false) {
       try {
-        credits = creditsOf(
-          creditsFn({
-            provider: call.provider,
-            model: call.model,
-            inputTokens,
-            outputTokens,
-            reasoningTokens,
-            cachedInputTokens,
-            cacheWriteTokens,
-            serviceTier,
-            costUsd,
-            callCount,
-            agentName: call.agentName,
-            callPurpose,
-            fallbackUsed,
-            byok,
-          }),
-        );
+        const raw = creditsFn({
+          provider: call.provider,
+          model: call.model,
+          inputTokens,
+          outputTokens,
+          reasoningTokens,
+          cachedInputTokens,
+          cacheWriteTokens,
+          serviceTier,
+          costUsd,
+          callCount,
+          agentName: call.agentName,
+          callPurpose,
+          fallbackUsed,
+          byok,
+        });
+        if (raw != null && creditsOf(raw) === undefined)
+          throw new TypeError(
+            'credits must return a finite non-negative number, null or undefined',
+          );
+        credits = creditsOf(raw);
       } catch (err) {
         reportError('user_callback', 'credits', err);
       }
@@ -1515,7 +1516,7 @@ export class Interaction {
       );
       const base = this.#base();
       // SDK overrides are no longer custom properties and must survive size trimming.
-      const customKeys = Object.keys(p).filter((key) => !Object.hasOwn(base, key));
+      let customKeys = Object.keys(p).filter((key) => !Object.hasOwn(base, key));
       Object.assign(p, base);
       p.trigger = this.trigger;
       if (tool.agentName) p.agent_name = tool.agentName;
@@ -1525,10 +1526,16 @@ export class Interaction {
       // An unknown outcome never reports a 0 duration.
       if (tool.durationMs !== undefined && !(tool.error === undefined && tool.durationMs === 0))
         p.tool_duration_ms = Math.round(tool.durationMs);
-      if (tool.mcpServer) p.mcp_server = tool.mcpServer;
+      if (tool.mcpServer) {
+        p.mcp_server = tool.mcpServer;
+        customKeys = customKeys.filter((key) => key !== 'mcp_server');
+      }
       if (tool.result !== undefined) {
         const size = safe(() => resultSize(tool.result), 'toolEvent');
-        if (size !== undefined) p.result_size_bytes = size;
+        if (size !== undefined) {
+          p.result_size_bytes = size;
+          customKeys = customKeys.filter((key) => key !== 'result_size_bytes');
+        }
       }
       this.#send(rule.event, () => fitToolEventProperties(rule.event, p, customKeys));
     });
@@ -1850,7 +1857,8 @@ function creditedTotal(calls: readonly RecordedCall[]): number | undefined {
   const credited = calls.filter((c) => c.credits !== undefined);
   if (!credited.length || calls.some((c) => !c.errorType && c.credits === undefined))
     return undefined;
-  return round8(credited.reduce((a, c) => a + (c.credits ?? 0), 0));
+  const total = credited.reduce((a, c) => a + (c.credits ?? 0), 0);
+  return Number.isFinite(total) ? round8(total) : undefined;
 }
 
 /**

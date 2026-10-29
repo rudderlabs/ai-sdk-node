@@ -523,3 +523,58 @@ it.each(['openai', 'tracing'] as const)(
     });
   },
 );
+
+describe('review regressions', () => {
+  it('classifies statusless context codes and preserves HTTP precedence', () => {
+    expect(errorTypeForError({ code: 'context_window_exceeded' })).toBe('context_limit');
+    expect(errorTypeForError({ code: 'context_window_exceeded', status: 500 })).toBe('api_error');
+    expect(errorTypeForError({ code: 'context_window_exceeded', status: 401 })).toBe('auth_error');
+  });
+  it.each([-1, NaN, Infinity])('reports invalid credits %s', async (value) => {
+    const errors: unknown[] = [];
+    const analytics = setup({
+      credits: () => value,
+      onError: (e) => {
+        errors.push(e);
+      },
+    });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall(call);
+    });
+    expect(errors).toHaveLength(1);
+    expect(analytics.response()).not.toHaveProperty('total_credits');
+  });
+  it('retains rule fields unless observed tool metadata overrides them', async () => {
+    const analytics = setup({
+      eventRules: {
+        tools: {
+          lookup: {
+            event: 'Lookup',
+            properties: () => ({ mcp_server: 'custom', result_size_bytes: 99 }),
+          },
+        },
+      },
+    });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordToolCall(1, [{ name: 'lookup', error: false }]);
+      i.recordToolCall(1, [{ name: 'lookup', error: false, mcpServer: 'sdk', result: null }]);
+    });
+    expect(analytics.named('Lookup').map((e) => e.properties)).toMatchObject([
+      { mcp_server: 'custom', result_size_bytes: 99 },
+      { mcp_server: 'sdk', result_size_bytes: 4 },
+    ]);
+  });
+  it('keeps finite huge credits and omits overflowing totals', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ ...call, credits: 1e308 });
+    });
+    expect(analytics.response().total_credits).toBe(1e308);
+    const overflow = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ ...call, credits: 1e308 });
+      i.recordCall({ ...call, credits: 1e308 });
+    });
+    expect(overflow.response()).not.toHaveProperty('total_credits');
+  });
+});

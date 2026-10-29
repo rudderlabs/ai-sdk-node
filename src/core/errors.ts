@@ -128,6 +128,11 @@ function errorType(err: unknown, depth: number): string {
       return 'context_limit';
     return 'invalid_request';
   }
+  if (
+    status == null &&
+    codes.some((code) => typeof code === 'string' && CONTEXT_LIMIT_CODES.has(code))
+  )
+    return 'context_limit';
   if (name.includes('connection')) return 'connection_error';
   // The OpenAI Agents SDK stops a run at its turn limit.
   if (name.includes('maxturnsexceeded')) return 'max_turns';

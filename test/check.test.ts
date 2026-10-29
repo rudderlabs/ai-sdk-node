@@ -804,3 +804,20 @@ describe('review regressions', () => {
     ).toContain('max_length: 64');
   });
 });
+
+it('keeps client limit traffic in a browser migration row', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'ai-limit-review-'));
+  const before = join(dir, 'before.jsonl'),
+    after = join(dir, 'after.jsonl');
+  writeFileSync(before, '');
+  writeFileSync(
+    after,
+    JSON.stringify({
+      type: 'track',
+      userId: 'u',
+      event: 'ai_limit_reached',
+      properties: { source: 'client', limit_type: 'credits' },
+    }),
+  );
+  expect(cli('what-changes', before, after).out).toContain('ai_limit_reached (browser)');
+});
