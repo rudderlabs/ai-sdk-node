@@ -273,6 +273,8 @@ export interface PausedInteraction {
   outcome?: string;
   integration?: Integration;
   trace_id?: string;
+  agent_version?: string;
+  variant?: string;
 }
 
 /** The snapshot's fields as interaction options; `undefined` (with a warning) when it is not one. */
@@ -313,6 +315,8 @@ function resumeOptions(resume: unknown): InteractionOptions | undefined {
     parentInteractionId: text(r.parent_interaction_id),
     intent: text(r.intent),
     traceId: text(r.trace_id),
+    agentVersion: text(r.agent_version),
+    variant: text(r.variant),
   };
 }
 
@@ -530,6 +534,12 @@ const PENDING_CALL_FIELDS: PendingFields = [
   ['cache_write_tokens', 'cacheWriteTokens', 'i'],
   ['cache_write_1h_tokens', 'cacheWrite1hTokens', 'i'],
   ['cost_usd', 'costUsd', 'pf'],
+  ['credits', 'credits', 'pf'],
+  ['call_purpose', 'callPurpose', 's'],
+  ['fallback_used', 'fallbackUsed', 'pb'],
+  ['byok', 'byok', 'pb'],
+  ['latency_ms', 'latencyMs', 'pf'],
+  ['time_to_first_token_ms', 'timeToFirstTokenMs', 'pf'],
   ['finish_reason', 'finishReason', 's'],
   ['error_type', 'errorType', 's'],
   ['response_id', 'responseId', 's'],
@@ -927,6 +937,8 @@ export class Interaction {
       o.surface = surfaceOf(resume.surface);
       o.accountId = resume.accountId;
       o.onBehalfOf = resume.onBehalfOf;
+      o.agentVersion = resume.agentVersion;
+      o.variant = resume.variant;
     }
     this.userId = o.userId;
     this.anonymousId = o.anonymousId;
@@ -1686,11 +1698,20 @@ export class Interaction {
       const props = safe(
         () => ({
           ...customProperties(extraProperties),
-          ...this.#build('paused', undefined, responseText, reason, undefined, false, () => {
-            // Redactors can add tools. Their events and any reentrant writes belong
-            // to this segment, so flush them before capturing its totals.
-            for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'pause');
-          }),
+          ...this.#build(
+            'paused',
+            undefined,
+            responseText,
+            reason,
+            undefined,
+            undefined,
+            false,
+            () => {
+              // Redactors can add tools. Their events and any reentrant writes belong
+              // to this segment, so flush them before capturing its totals.
+              for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'pause');
+            },
+          ),
         }),
         'pause',
       );
@@ -1827,6 +1848,8 @@ export class Interaction {
       ['outcome', this.outcome],
       ['integration', this.integration],
       ['trace_id', this.traceId],
+      ['agent_version', this.agentVersion],
+      ['variant', this.variant],
     ];
     for (const [key, value] of optional) if (value) Object.assign(s, { [key]: value });
     return s;

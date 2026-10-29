@@ -1008,3 +1008,44 @@ it.each(roundTrips)(
     );
   },
 );
+
+it('preserves stacked server fields through pending usage JSON restore', () => {
+  const analytics = setup({ emitLlmCalls: true });
+  const original = startInteraction({ userId: 'u', agentVersion: 'v2', variant: 'treatment' });
+  const track = analytics.track.bind(analytics);
+  analytics.track = (message) => {
+    track(message);
+    if (message.properties?.response_status !== 'paused') return;
+    original.recordCall({
+      ...call,
+      credits: 0,
+      callPurpose: 'planning',
+      fallbackUsed: true,
+      byok: false,
+      startedAt: 100,
+      endedAt: 125,
+      firstTokenAt: 110,
+    });
+  };
+  const snapshot = JSON.parse(JSON.stringify(original.pause())) as PausedInteraction;
+  const restored = aiContext({ agentVersion: 'v3', variant: 'control' }, () =>
+    startInteraction({ resume: snapshot }),
+  );
+  restored.end();
+  expect(last(analytics)).toMatchObject({
+    agent_version: 'v2',
+    variant: 'treatment',
+    total_credits: 0,
+    usage_breakdown: [expect.objectContaining({ credits: 0, call_purpose: 'planning' })],
+  });
+  expect(snapshot.pending_calls).toEqual([
+    expect.objectContaining({
+      credits: 0,
+      call_purpose: 'planning',
+      fallback_used: true,
+      byok: false,
+      latency_ms: 25,
+      time_to_first_token_ms: 10,
+    }),
+  ]);
+});
