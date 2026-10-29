@@ -376,3 +376,73 @@ describe('compaction', () => {
     );
   });
 });
+
+describe('review regressions', () => {
+  it.each([false, true])(
+    'uses credits of authoritative twin usage (adapter first: %s)',
+    async (adapterFirst) => {
+      const analytics = setup({ credits: (c) => c.inputTokens });
+      await aiInteraction({ userId: 'u' }, (i) => {
+        const now = Date.now();
+        const span = {
+          provider: 'openai',
+          model: 'm',
+          inputTokens: 1,
+          integration: 'tracing' as const,
+          startedAt: now,
+          endedAt: now,
+        };
+        const adapter = { ...span, integration: 'openai' as const, inputTokens: 10 };
+        i.recordCall(adapterFirst ? adapter : span);
+        i.recordCall(adapterFirst ? span : adapter);
+      });
+      expect(analytics.response()).toMatchObject({
+        llm_call_count: 1,
+        total_input_tokens: 10,
+        total_credits: 10,
+        usage_breakdown: [expect.objectContaining({ input_tokens: 10, credits: 10 })],
+      });
+    },
+  );
+
+  it('clears stale twin credits when authoritative usage is uncredited', async () => {
+    const analytics = setup({ credits: (c) => (c.inputTokens === 1 ? 1 : undefined) });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      const now = Date.now();
+      i.recordCall({
+        provider: 'openai',
+        model: 'm',
+        inputTokens: 1,
+        integration: 'tracing',
+        startedAt: now,
+        endedAt: now,
+      });
+      i.recordCall({
+        provider: 'openai',
+        model: 'm',
+        inputTokens: 10,
+        integration: 'openai',
+        startedAt: now,
+        endedAt: now,
+      });
+    });
+    expect(analytics.response()).not.toHaveProperty('total_credits');
+    expect((analytics.response().usage_breakdown as object[])[0]).not.toHaveProperty('credits');
+  });
+});
+
+it('drops an in-flight call when its credit hook ends the interaction', async () => {
+  const analytics = setup({
+    credits: () => {
+      active!.end();
+      return 2;
+    },
+  });
+  let active: Parameters<Parameters<typeof aiInteraction>[1]>[0] | undefined;
+  await aiInteraction({ userId: 'u' }, (i) => {
+    active = i;
+    expect(i.recordCall({ provider: 'openai', model: 'm' })).toBe(false);
+    expect(i.callCount).toBe(0);
+  });
+  expect(analytics.response().llm_call_count).toBe(0);
+});

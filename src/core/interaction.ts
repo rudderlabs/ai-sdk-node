@@ -1015,6 +1015,8 @@ export class Interaction {
         reportError('user_callback', 'credits', err);
       }
     }
+    if (this.ended) return false;
+    if (responseKey && this.#seen.has(responseKey)) return false;
     const timed = typeof call.startedAt === 'number';
     const firstTokenAt = call.firstTokenAt ?? ambientDetails?.firstTokenAt;
     const recorded: RecordedCall = {
@@ -1862,6 +1864,7 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.serverToolCallCount = later.serverToolCallCount;
     kept.serverToolCostUsd = later.serverToolCostUsd;
     kept.costUsd = later.costUsd ?? kept.costUsd;
+    kept.credits = later.credits;
     kept.usageKnown = true;
   } else if (!kept.usageKnown && later.usageKnown) {
     kept.inputTokens = later.inputTokens;
@@ -1873,6 +1876,7 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.serverToolCallCount = later.serverToolCallCount;
     kept.serverToolCostUsd = later.serverToolCostUsd;
     kept.costUsd = later.costUsd;
+    kept.credits = later.credits;
     kept.usageKnown = true;
   }
   if (kept.costUsd === undefined && !kept.errorType) kept.costUsd = later.costUsd;
@@ -1883,7 +1887,9 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
   kept.responseId ??= later.responseId;
   kept.finishReason ??= later.finishReason;
   kept.serviceTier ??= later.serviceTier;
-  if (kept.credits === undefined && !kept.errorType) kept.credits = later.credits;
+  // A span cannot supply credits computed from usage the adapter replaced.
+  if (kept.credits === undefined && !kept.errorType && !kept.usageKnown)
+    kept.credits = later.credits;
   kept.callPurpose ??= later.callPurpose;
   kept.fallbackUsed ??= later.fallbackUsed;
   kept.byok ??= later.byok;
