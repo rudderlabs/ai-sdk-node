@@ -12,6 +12,7 @@ import {
   startInteraction,
   type PausedInteraction,
 } from '../src/index.ts';
+import { openInteraction } from '../src/core/interaction.ts';
 import { state } from '../src/core/state.ts';
 import { RudderStackCallbackHandler } from '../src/langchain/index.ts';
 import { captureWarnings, setup } from './helpers.ts';
@@ -21,7 +22,19 @@ const last = (analytics: ReturnType<typeof setup>) =>
   analytics.named('ai_response_received').at(-1)!.properties;
 
 it.each([false, true])('restores the shared pending usage snapshot (unpriced=%s)', (unpriced) => {
-  const analytics = setup({ emitLlmCalls: true, toolBreakdown: true });
+  const rule = vi.fn(() => {
+    throw new Error('portable outcome must bypass rules');
+  });
+  const analytics = setup({
+    emitLlmCalls: true,
+    toolBreakdown: true,
+    eventRules: {
+      tools: {
+        'late-tool': { event: 'Late', when: rule, properties: rule },
+        'overflow-tool': 'Overflow',
+      },
+    },
+  });
   const fixture = JSON.parse(
     readFileSync(
       new URL('../spec/fixtures/pause-pending-usage-v0.1.json', import.meta.url),
@@ -40,6 +53,12 @@ it.each([false, true])('restores the shared pending usage snapshot (unpriced=%s)
   expect(i.recordCall({ ...call, responseId: 'late' })).toBe(false);
   i.end();
   expect(last(analytics)).toMatchObject(fixture.expected);
+  expect(analytics.one('Late').properties).toMatchObject({
+    result_kind: 'list',
+    result_size_bytes: 42,
+  });
+  expect(analytics.named('Overflow')).toHaveLength(0);
+  expect(rule).not.toHaveBeenCalled();
   if (unpriced) expect(last(analytics).total_cost_usd).toBeUndefined();
   expect(analytics.named('ai_llm_response_received')).toHaveLength(0);
 });
@@ -403,6 +422,9 @@ describe('pause', () => {
       pause_count: 1,
       total_paused_ms: 0,
       paused_at: expect.any(Number),
+      report_count: 0,
+      successful_call_sequence: 0,
+      pending_compactions: 0,
     });
     expect(JSON.parse(JSON.stringify(paused))).toEqual(paused);
     expect(interaction.paused).toBe(true);
@@ -429,7 +451,7 @@ describe('pause', () => {
 
   it('takes the interaction off the open list, so the TTL and shutdown leave it paused', async () => {
     vi.useFakeTimers();
-    const analytics = setup({ limits: { interactionTtlMs: 1000 } });
+    const analytics = setup({ limits: { interactionTtlMs: 1000, maxOpenInteractions: 1000 } });
     const interaction = startInteraction({ userId: 'u' });
     interaction.pause();
     expect(state.openInteractions.has(interaction.id)).toBe(false);
@@ -1295,4 +1317,291 @@ it('finalizes a resumed segment after a bound stream completed while paused', as
   });
   const sent = analytics.named('ai_response_received').map((e) => e.properties.response_status);
   expect(sent).toEqual(['paused', 'success']);
+});
+
+const portable = (snapshot: PausedInteraction | undefined) =>
+  JSON.parse(JSON.stringify(snapshot)) as PausedInteraction;
+
+it.each([false, true])(
+  'keeps report ordering separate from aggregate totals (folded=%s)',
+  (folded) => {
+    const run = (json: boolean) => {
+      const a = setup({ limits: { maxCallsPerInteraction: folded ? 1 : 100 } });
+      let i = startInteraction({ userId: 'u', emitPrompt: false });
+      const track = a.track.bind(a);
+      a.track = (message) => {
+        track(message);
+        if (message.properties?.response_status !== 'paused') return;
+        if (folded) i.recordCall({ ...call, errorType: 'api_error' });
+        i.recordCall({ ...call, callCount: 3 });
+        i.primaryModel('override', 'openai');
+        i.hintOutcome('incomplete', 'length');
+      };
+      const snapshot = i.pause();
+      if (json) i = startInteraction({ resume: portable(snapshot) });
+      i.resume();
+      i.end();
+      return last(a);
+    };
+    const expected = run(false);
+    expect(expected).toMatchObject({
+      primary_model: 'override',
+      response_status: 'incomplete',
+      llm_call_count: folded ? 4 : 3,
+    });
+    expect(run(true)).toMatchObject({
+      primary_model: expected.primary_model,
+      response_status: expected.response_status,
+      llm_call_count: expected.llm_call_count,
+      total_tokens: expected.total_tokens,
+    });
+  },
+);
+
+it.each([false, true])('carries compactions recorded during pause delivery (JSON=%s)', (json) => {
+  const a = setup();
+  let i = startInteraction({ userId: 'u' });
+  const track = a.track.bind(a);
+  a.track = (message) => {
+    track(message);
+    if (message.properties?.response_status === 'paused') i.recordCompaction();
+  };
+  const snapshot = i.pause();
+  if (json) i = startInteraction({ resume: portable(snapshot) });
+  i.resume();
+  i.end();
+  expect(last(a).compaction_count).toBe(1);
+});
+
+it.each([false, true])('keeps overflow tools out of declared events (JSON=%s)', (json) => {
+  const a = setup({
+    limits: { maxCallsPerInteraction: 1 },
+    eventRules: { tools: { first: 'First', second: 'Second' } },
+  });
+  let i = startInteraction({ userId: 'u' });
+  const track = a.track.bind(a);
+  a.track = (message) => {
+    track(message);
+    if (message.properties?.response_status === 'paused')
+      i.recordToolCall(2, [
+        { id: 'first', name: 'first' },
+        { id: 'second', name: 'second' },
+      ]);
+  };
+  const snapshot = i.pause();
+  if (json) i = startInteraction({ resume: portable(snapshot) });
+  i.resume();
+  i.end();
+  expect(last(a).tool_call_count).toBe(2);
+  expect(a.named('First')).toHaveLength(1);
+  expect(a.named('Second')).toHaveLength(0);
+});
+
+it.each([false, true])(
+  'freezes tool rule outcomes at pause without retaining raw values (suppressed=%s)',
+  (suppressed) => {
+    for (const json of [false, true]) {
+      const when = vi.fn(() => !suppressed);
+      const properties = vi.fn((_args: unknown, result: unknown) => ({ kind: typeof result }));
+      const a = setup({ eventRules: { tools: { lookup: { event: 'Lookup', when, properties } } } });
+      let i = startInteraction({ userId: 'u' });
+      const track = a.track.bind(a);
+      a.track = (message) => {
+        track(message);
+        if (message.properties?.response_status === 'paused') {
+          i.recordToolCall(1, [
+            {
+              id: 'tool',
+              name: 'lookup',
+              args: { secret: 'raw-secret' },
+              result: 'raw-result',
+              error: false,
+            },
+          ]);
+        }
+      };
+      const snapshot = i.pause();
+      expect(a.named('Lookup')).toHaveLength(0);
+      expect(when).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(snapshot)).not.toContain('raw-secret');
+      expect(JSON.stringify(snapshot)).not.toContain('raw-result');
+      expect(snapshot?.pending_tools?.[0]?.rule_outcome).toMatchObject({
+        suppressed,
+        properties: suppressed ? {} : { kind: 'string' },
+      });
+      when.mockImplementation(() => {
+        throw new Error('must not rerun');
+      });
+      properties.mockImplementation(() => {
+        throw new Error('must not rerun');
+      });
+      if (json) i = startInteraction({ resume: portable(snapshot) });
+      i.resume();
+      i.end();
+      expect(when).toHaveBeenCalledTimes(1);
+      expect(a.named('Lookup')).toHaveLength(suppressed ? 0 : 1);
+      if (!suppressed)
+        expect(a.one('Lookup').properties).toMatchObject({ kind: 'string', result_size_bytes: 10 });
+    }
+  },
+);
+
+it('forgets the original paused object after in-process snapshot restoration', () => {
+  setup();
+  const original = startInteraction({ userId: 'u' });
+  const restored = startInteraction({ resume: portable(original.pause()) });
+  restored.end();
+  expect(openInteraction(original.id)).toBeUndefined();
+});
+
+it('uses the same response-ID eviction order in both resume paths', () => {
+  const run = (json: boolean) => {
+    setup({ limits: { maxCallsPerInteraction: 2 } });
+    let i = startInteraction({ userId: 'u' });
+    i.recordCall({ ...call, responseId: 'z' });
+    i.recordCall({ ...call, responseId: 'a' });
+    const snapshot = i.pause();
+    if (json) i = startInteraction({ resume: portable(snapshot) });
+    i.resume();
+    i.recordCall({ ...call, responseId: 'b' });
+    const accepted = i.recordCall({ ...call, responseId: 'z' });
+    i.end();
+    return accepted;
+  };
+  expect(run(true)).toBe(run(false));
+});
+
+it('ignores first-token hooks and output during paused delivery', () => {
+  const a = setup({ captureContent: true });
+  const i = startInteraction({ userId: 'u' });
+  const track = a.track.bind(a);
+  a.track = (message) => {
+    track(message);
+    if (message.properties?.response_status === 'paused') {
+      i.firstTokenAt();
+      i.recordCall({ ...call, integration: 'tracing', outputText: 'delivery-text' });
+      i.firstTokenAt();
+    }
+  };
+  i.pause();
+  i.resume();
+  i.end();
+  expect(last(a)).not.toHaveProperty('time_to_first_token_ms');
+  expect(last(a)).not.toHaveProperty('response_text');
+});
+
+it('does not resume a paused run for an empty tool-call report', () => {
+  setup();
+  const i = startInteraction({ userId: 'u' });
+  i.pause();
+  i.recordToolCall(0, []);
+  expect(i.paused).toBe(true);
+  i.end();
+});
+
+it('preserves call output when a credits hook pauses and resumes the call', () => {
+  const a = setup({
+    captureContent: true,
+    credits: () => {
+      i.pause();
+      return 1;
+    },
+  });
+  const i = startInteraction({ userId: 'u' });
+  i.recordCall({ ...call, integration: 'tracing', outputText: 'answer' });
+  i.end();
+  expect(last(a).response_text).toBe('answer');
+});
+
+it.each([
+  { report_count: -1 },
+  { report_count: 1.5 },
+  { successful_call_sequence: '1' },
+  { pending_compactions: true },
+  { pending_compactions: -1 },
+  { pending_tools: [{ overflow: 'true' }] },
+  { pending_tools: [{ rule_outcome: { suppressed: 0, properties: {} } }] },
+  { pending_tools: [{ rule_outcome: { suppressed: false, properties: [] } }] },
+  {
+    pending_tools: [{ rule_outcome: { suppressed: false, properties: {}, result_size_bytes: -1 } }],
+  },
+])('rejects malformed new snapshot fields: %j', (extra) => {
+  setup();
+  const i = startInteraction({ userId: 'u' });
+  const snapshot = portable(i.pause());
+  const restored = startInteraction({
+    resume: { ...snapshot, ...extra } as unknown as PausedInteraction,
+  });
+  expect(restored.id).not.toBe(i.id);
+  restored.end();
+});
+
+it('admits snapshot restoration with one permitted open interaction', () => {
+  const a = setup({ limits: { maxOpenInteractions: 1 } });
+  const original = startInteraction({ userId: 'u' });
+  const restored = startInteraction({ resume: portable(original.pause()) });
+  restored.recordCall(call);
+  restored.end();
+  expect(last(a).llm_call_count).toBe(1);
+});
+
+it('rechecks TTL eligibility when an earlier expiry hook resumes another run', () => {
+  const now = Date.now();
+  setup({ limits: { interactionTtlMs: 1000, maxOpenInteractions: 1000 } });
+  const first = startInteraction({ userId: 'u' });
+  const second = startInteraction({ userId: 'u' });
+  first.beforeEnd(() => {
+    second.pause();
+    second.resume();
+  });
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(now + 5000);
+  const third = startInteraction({ userId: 'u' });
+  expect(first.ended).toBe(true);
+  expect(second.ended).toBe(false);
+  second.end();
+  third.end();
+});
+
+it('accepts older pending snapshots without the new counters or rule fields', () => {
+  const fixture = JSON.parse(
+    readFileSync(
+      new URL('../spec/fixtures/pause-pending-usage-v0.1.json', import.meta.url),
+      'utf8',
+    ),
+  ) as { snapshot: PausedInteraction };
+  const snapshot = fixture.snapshot;
+  delete snapshot.report_count;
+  delete snapshot.successful_call_sequence;
+  delete snapshot.pending_compactions;
+  snapshot.pending_tools = [snapshot.pending_tools![0]!];
+  delete snapshot.pending_tools[0]!.rule_outcome;
+  const a = setup({ eventRules: { tools: { 'late-tool': 'Late' } } });
+  startInteraction({ resume: snapshot }).end();
+  expect(last(a)).toMatchObject({
+    llm_call_count: 3,
+    tool_call_count: 2,
+    primary_model: 'm',
+    response_status: 'success',
+  });
+  expect(last(a)).not.toHaveProperty('compaction_count');
+  expect(a.named('Late')).toHaveLength(1);
+});
+
+it.each([
+  { pending_calls: [{ call_count: -1 }] },
+  { pending_calls: [{ call_count: 1.5 }] },
+  { pending_tools: [{ call_count: '2' }] },
+  {
+    pending_tools: [
+      { rule_outcome: { suppressed: false, properties: {}, result_size_bytes: 1.5 } },
+    ],
+  },
+])('rejects malformed portable pending values: %j', (extra) => {
+  setup();
+  const i = startInteraction({ userId: 'u' });
+  const snapshot = portable(i.pause());
+  const restored = startInteraction({ resume: { ...snapshot, ...extra } });
+  expect(restored.id).not.toBe(i.id);
+  restored.end();
 });

@@ -259,6 +259,10 @@ export interface PausedInteraction {
   /** Usage accepted after the paused segment closed, carried into the next segment. Since v0.4. */
   pending_calls?: Array<Record<string, unknown>>;
   pending_tools?: Array<Record<string, unknown>>;
+  /** Report ordering and post-capture compactions, independent of usage totals. */
+  report_count?: number;
+  successful_call_sequence?: number;
+  pending_compactions?: number;
   user_id?: string;
   anonymous_id?: string;
   feature?: string;
@@ -298,7 +302,18 @@ function resumeOptions(resume: unknown): InteractionOptions | undefined {
     (r.trigger !== 'user' && r.trigger !== 'system') ||
     !integer(r.pause_count, 1) ||
     !integer(r.total_paused_ms, 0) ||
-    !integer(r.paused_at, 0)
+    !integer(r.paused_at, 0) ||
+    ['report_count', 'successful_call_sequence', 'pending_compactions'].some(
+      (key) => key in r && !integer(r[key as keyof PausedInteraction], 0),
+    ) ||
+    !validPending(r.pending_calls, PENDING_CALL_FIELDS, [
+      'last',
+      'last_ok',
+      'history_only',
+      'unpriced',
+      'fees_unknown',
+    ]) ||
+    !validPending(r.pending_tools, PENDING_TOOL_FIELDS, ['overflow'])
   ) {
     warnOnce(
       'invalid-resume',
@@ -369,7 +384,14 @@ export interface ToolCall {
 /** The outcome of a tool call, for {@link Interaction.recordToolResult}. */
 export type ToolResult = Pick<ToolCall, 'error' | 'errorType' | 'durationMs' | 'result'>;
 
+interface RuleOutcome {
+  suppressed: boolean;
+  properties: Record<string, unknown>;
+  result_size_bytes?: number | undefined;
+}
+
 interface RecordedTool {
+  ruleOutcome?: RuleOutcome;
   /** Original name, retained for declared tool event rule lookup. */
   rawName: string | undefined;
   /** Normalized tool-only name for MCP tools. */
@@ -528,6 +550,50 @@ function restorePending(
       return [field, valid ? v : fallback];
     }),
   );
+}
+
+/** Rejects malformed portable fields through the normal unusable-snapshot path. */
+function validPending(value: unknown, fields: PendingFields, flags: string[]): boolean {
+  if (value === undefined) return true;
+  if (!Array.isArray(value)) return false;
+  return value.every((record) => {
+    if (!record || typeof record !== 'object' || Array.isArray(record)) return false;
+    const p = record as Record<string, unknown>;
+    for (const [key, , kind] of fields) {
+      if (!(key in p)) continue;
+      const v = p[key];
+      if (
+        kind === 's'
+          ? typeof v !== 'string'
+          : kind.endsWith('b')
+            ? typeof v !== 'boolean'
+            : typeof v !== 'number' ||
+              !Number.isFinite(v) ||
+              v < 0 ||
+              (kind.endsWith('i') && !Number.isSafeInteger(v))
+      )
+        return false;
+    }
+    if (flags.some((key) => key in p && typeof p[key] !== 'boolean')) return false;
+    if ('rule_outcome' in p) {
+      const outcome = p.rule_outcome as RuleOutcome;
+      if (
+        !outcome ||
+        typeof outcome !== 'object' ||
+        Array.isArray(outcome) ||
+        typeof outcome.suppressed !== 'boolean' ||
+        !outcome.properties ||
+        typeof outcome.properties !== 'object' ||
+        Array.isArray(outcome.properties) ||
+        ('result_size_bytes' in outcome &&
+          (typeof outcome.result_size_bytes !== 'number' ||
+            !Number.isSafeInteger(outcome.result_size_bytes) ||
+            outcome.result_size_bytes < 0))
+      )
+        return false;
+    }
+    return true;
+  });
 }
 
 const PENDING_CALL_FIELDS: PendingFields = [
@@ -984,6 +1050,7 @@ export class Interaction {
     this.#context = o.context;
     this.#untracked = !(safe(admit, 'Interaction') ?? true);
     if (this.#untracked) return;
+    if (resume) pausedInteractions.delete(this.id);
     state.openInteractions.set(this.id, new WeakRef(this));
     forgotten.register(this, this.id);
     if (resume && r) this.#restorePending(r);
@@ -1060,6 +1127,7 @@ export class Interaction {
     return (
       !this.ended &&
       !this.#untracked &&
+      this.#pausedAt === undefined &&
       ((this.classify && state.config.classifier !== null) || state.config.evaluator !== null)
     );
   }
@@ -1188,9 +1256,6 @@ export class Interaction {
     };
     this.integration ??= call.integration;
     const fromSpan = isSpanIntegration(call.integration);
-    if (fromSpan && this.captureContent && !call.errorType)
-      this.#spanResponseText = call.outputText;
-    if (!call.errorType) this.keepAnswer(call.outputText);
     const endedAt = call.endedAt ?? Date.now();
     const startedAt = Math.min(call.startedAt ?? endedAt, endedAt);
     let responseKey: string | undefined;
@@ -1328,6 +1393,10 @@ export class Interaction {
     // A retained key (restored from a snapshot) has no record to merge into.
     if (responseKey && this.#seen.has(responseKey) && !this.#seen.get(responseKey)) return false;
     this.resume();
+    if (this.#pausedAt === undefined && !call.errorType) {
+      if (fromSpan && this.captureContent) this.#spanResponseText = call.outputText;
+      this.keepAnswer(call.outputText);
+    }
     const timed =
       typeof call.startedAt === 'number' &&
       Number.isFinite(call.startedAt) &&
@@ -1475,7 +1544,7 @@ export class Interaction {
     n: number,
     toolCalls?: ReadonlyArray<string | null | undefined | ToolCall>,
   ): void {
-    if (this.#untracked) return;
+    if (this.#untracked || (toolCalls ? toolCalls.length === 0 : count(n) === 0)) return;
     this.resume();
     if (!toolCalls) {
       const calls = count(n);
@@ -1595,6 +1664,7 @@ export class Interaction {
 
   /** @internal Marks the first streamed token (epoch ms, default now); the earliest mark wins. */
   firstTokenAt(at?: number): void {
+    if (this.ended || this.#pausedAt !== undefined) return;
     const mark = at === undefined ? performance.now() : this.#started + (at - this.#startedAt);
     if (mark < this.#started) return;
     if (this.#firstToken === undefined || mark < this.#firstToken) this.#firstToken = mark;
@@ -1756,9 +1826,10 @@ export class Interaction {
       // Calls whose outcome never arrived are sent now, as unknown: the next segment starts empty.
       for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'pause');
       responseText ??= this.#spanResponseText;
+      const extras = customProperties(extraProperties);
       const props = safe(
         () => ({
-          ...customProperties(extraProperties),
+          ...extras,
           ...this.#build(
             'paused',
             undefined,
@@ -1794,9 +1865,12 @@ export class Interaction {
       // Snapshots carry no content, so a resumed segment classifies from its own text only.
       this.#prompt = this.#answer = this.#messages = undefined;
       // Delivery can reenter and record usage. The closed segment is already detached.
-      if (props) this.#send('ai_response_received', () => props);
+      if (props)
+        this.#send('ai_response_received', () => fitResponseProperties(props, Object.keys(extras)));
       if (state.openInteractions.get(this.id)?.deref() === this)
         state.openInteractions.delete(this.id);
+      this.#freezeToolRules();
+      this.#orderSeen();
       return this.#snapshot();
     } finally {
       this.#pausing = false;
@@ -1872,12 +1946,30 @@ export class Interaction {
       if (c.responseId && this.#seen.has(JSON.stringify([c.provider ?? '', c.responseId])))
         this.#seen.set(JSON.stringify([c.provider ?? '', c.responseId]), c);
     }
+    if (snapshot.report_count !== undefined) this.#callCount = snapshot.report_count;
+    if (this.#lastOk && snapshot.successful_call_sequence !== undefined)
+      this.#lastOk.seq = snapshot.successful_call_sequence - 1;
+    this.#compactions = snapshot.pending_compactions ?? 0;
     for (const p of Array.isArray(snapshot.pending_tools) ? snapshot.pending_tools : []) {
       if (!p || typeof p !== 'object') continue;
       const t = restorePending(p, PENDING_TOOL_FIELDS) as unknown as RecordedTool;
-      this.#tools.push(t);
-      if (t.id) this.#toolsById.set(t.id, t);
+      if (p.rule_outcome !== undefined) t.ruleOutcome = p.rule_outcome as RuleOutcome;
+      if (p.overflow === true) this.#foldTool(t);
+      else this.#tools.push(t);
+      if (t.id && p.overflow !== true) this.#toolsById.set(t.id, t);
     }
+  }
+
+  /** Canonical snapshot order also determines in-process history eviction. */
+  #orderSeen(): void {
+    const entries = [...this.#seen].sort(([a], [b]) => {
+      const x = JSON.parse(a) as [string, string];
+      const y = JSON.parse(b) as [string, string];
+      if (x[0] !== y[0]) return x[0] < y[0] ? -1 : 1;
+      return x[1] === y[1] ? 0 : x[1] < y[1] ? -1 : 1;
+    });
+    this.#seen.clear();
+    for (const [key, value] of entries) this.#seen.set(key, value);
   }
 
   #snapshot(): PausedInteraction {
@@ -1888,6 +1980,9 @@ export class Interaction {
       pause_count: this.#pauseCount,
       total_paused_ms: Math.round(this.#pausedMs),
       paused_at: this.#pausedAt ?? Date.now(),
+      report_count: this.#callCount,
+      successful_call_sequence: this.#lastOk ? this.#lastOk.seq + 1 : 0,
+      pending_compactions: this.#compactions,
     };
     if (this.#seen.size)
       s.seen_response_ids = [...this.#seen.keys()]
@@ -1919,7 +2014,12 @@ export class Interaction {
     }
     if (pending.length) s.pending_calls = pending;
     const tools = [...this.#tools, ...this.#toolOverflow.values()];
-    if (tools.length) s.pending_tools = tools.map((t) => pendingRecord(t, PENDING_TOOL_FIELDS));
+    if (tools.length)
+      s.pending_tools = tools.map((t) => ({
+        ...pendingRecord(t, PENDING_TOOL_FIELDS),
+        ...(this.#tools.includes(t) ? {} : { overflow: true }),
+        ...(t.ruleOutcome ? { rule_outcome: t.ruleOutcome } : {}),
+      }));
     const optional: Array<[keyof PausedInteraction, string | undefined]> = [
       ['user_id', this.userId],
       ['anonymous_id', this.anonymousId],
@@ -2123,28 +2223,62 @@ export class Interaction {
     return p;
   }
 
+  /** Freezes deferred rules while raw values are still available, after pause delivery. */
+  #freezeToolRules(): void {
+    for (const tool of this.#tools) {
+      if (tool.fired || tool.ruleOutcome || !tool.name) continue;
+      const rule = state.config.toolRules.get(tool.rawName ?? tool.name);
+      if (!rule || (!rule.when && !rule.properties)) continue;
+      tool.ruleOutcome = this.#toolRuleOutcome(tool);
+      tool.args = tool.result = undefined;
+    }
+  }
+
+  #toolRuleOutcome(tool: RecordedTool): RuleOutcome {
+    const rule = state.config.toolRules.get(tool.rawName ?? tool.name ?? '');
+    const outcome: RuleOutcome = { suppressed: false, properties: {} };
+    try {
+      if (rule?.when && !rule.when(tool.args, tool.result)) {
+        outcome.suppressed = true;
+        return outcome;
+      }
+    } catch (err) {
+      reportError('user_callback', 'eventRules.when', err);
+      outcome.suppressed = true;
+      return outcome;
+    }
+    if (rule?.properties) {
+      try {
+        const extra = rule.properties(tool.args, tool.result);
+        if (extra && typeof extra === 'object' && !Array.isArray(extra))
+          outcome.properties = Object.fromEntries(
+            Object.entries(extra).filter(([key]) => !TOOL_EVENT_RESERVED.has(key)),
+          );
+      } catch (err) {
+        reportError('user_callback', 'eventRules.properties', err);
+      }
+    }
+    outcome.result_size_bytes = safe(() => resultSize(tool.result), 'toolEvent');
+    return outcome;
+  }
+
   /** Sends the declared tool event of a settled call (any call when `final`), once. */
   #toolEvent(tool: RecordedTool, final = false): void {
-    if (this.ended || tool.fired || !tool.name || (!tool.settled && !final)) return;
+    if (
+      this.ended ||
+      this.#pausedAt !== undefined ||
+      tool.fired ||
+      !tool.name ||
+      (!tool.settled && !final)
+    )
+      return;
     const rule = state.config.toolRules.get(tool.rawName ?? tool.name);
     if (!rule) return;
     tool.fired = true;
     safe(() => {
-      let custom: Record<string, unknown> = {};
-      try {
-        if (rule.when && !rule.when(tool.args, tool.result)) return;
-      } catch (err) {
-        reportError('user_callback', 'eventRules.when', err);
-        return;
-      }
-      if (rule.properties) {
-        try {
-          const extra = rule.properties(tool.args, tool.result);
-          if (extra && typeof extra === 'object' && !Array.isArray(extra)) custom = extra;
-        } catch (err) {
-          reportError('user_callback', 'eventRules.properties', err);
-        }
-      }
+      const outcome = tool.ruleOutcome ?? this.#toolRuleOutcome(tool);
+      if (outcome.suppressed) return;
+      const custom = outcome.properties;
       const p: Record<string, unknown> = Object.fromEntries(
         Object.entries(custom).filter(([key]) => !TOOL_EVENT_RESERVED.has(key)),
       );
@@ -2164,12 +2298,9 @@ export class Interaction {
         p.mcp_server = tool.mcpServer;
         customKeys = customKeys.filter((key) => key !== 'mcp_server');
       }
-      if (tool.result !== undefined) {
-        const size = safe(() => resultSize(tool.result), 'toolEvent');
-        if (size !== undefined) {
-          p.result_size_bytes = size;
-          customKeys = customKeys.filter((key) => key !== 'result_size_bytes');
-        }
+      if (outcome.result_size_bytes !== undefined) {
+        p.result_size_bytes = outcome.result_size_bytes;
+        customKeys = customKeys.filter((key) => key !== 'result_size_bytes');
       }
       this.#send(rule.event, () => fitToolEventProperties(rule.event, p, customKeys));
     });
