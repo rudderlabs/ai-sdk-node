@@ -1874,7 +1874,7 @@ it('applies outer nested-wrapper metadata before emitting the per-call event', a
   });
 });
 
-it('classifies an HTTP 500 gateway body carrying an upstream context rejection', async () => {
+it('keeps an HTTP 500 gateway body carrying a context rejection as api_error', async () => {
   const analytics = setup();
   llm.script('openai.chat', {
     status: 500,
@@ -1887,7 +1887,7 @@ it('classifies an HTTP 500 gateway body carrying an upstream context rejection',
       client().chat.completions.create({ model: 'gpt-4o-mini', messages: ask('hi') }),
     ),
   ).rejects.toThrow();
-  expect(analytics.response().error_type).toBe('context_limit');
+  expect(analytics.response().error_type).toBe('api_error');
 });
 
 it('keeps outer nested-wrapper metadata on a stream resent without stream_options', async () => {

@@ -33,12 +33,8 @@ interface ErrorLike {
   lastError?: unknown;
   cause?: unknown;
   code?: unknown;
-  error?: {
-    code?: unknown;
-    message?: unknown;
-    error?: { code?: unknown; message?: unknown };
-  } | null;
-  body?: string | { error?: { code?: unknown; message?: unknown } | null } | null;
+  error?: { code?: unknown; error?: { code?: unknown } } | null;
+  body?: { error?: { code?: unknown } | null } | null;
   constructor?: { name?: unknown };
   $metadata?: { httpStatusCode?: unknown } | null;
   /** An HTTP client's response (axios, got): its status. */
@@ -98,12 +94,7 @@ function errorType(err: unknown, depth: number): string {
     `${typeof e.name === 'string' ? e.name : ''} ${typeof e.constructor?.name === 'string' ? e.constructor.name : ''}`.toLowerCase();
   const status =
     typeof e.status === 'number' ? e.status : (e.statusCode ?? e.$metadata?.httpStatusCode);
-  const codes = [
-    e.code,
-    e.error?.code,
-    e.error?.error?.code,
-    typeof e.body === 'object' ? e.body?.error?.code : undefined,
-  ];
+  const codes = [e.code, e.error?.code, e.error?.error?.code, e.body?.error?.code];
   if (
     status === 429 ||
     name.includes('ratelimit') ||
@@ -122,21 +113,6 @@ function errorType(err: unknown, depth: number): string {
   ) {
     return 'auth_error';
   }
-  // Some gateways wrap an upstream context rejection in a generic HTTP 500 body.
-  const bodyMessages = [
-    typeof e.body === 'string' ? e.body : e.body?.error?.message,
-    e.error?.message,
-    e.error?.error?.message,
-  ];
-  if (
-    status === 500 &&
-    bodyMessages.some(
-      (message) =>
-        typeof message === 'string' &&
-        CONTEXT_LIMIT_MESSAGES.some((m) => message.toLowerCase().includes(m)),
-    )
-  )
-    return 'context_limit';
   if (
     status === 400 ||
     status === 422 ||
@@ -210,11 +186,7 @@ function providerSignal(err: unknown, depth: number): boolean {
     e.response?.statusCode,
   ];
   if (status.some((s) => Number.isInteger(s))) return true;
-  const codes = [
-    e.error?.code,
-    e.error?.error?.code,
-    typeof e.body === 'object' ? e.body?.error?.code : undefined,
-  ];
+  const codes = [e.error?.code, e.error?.error?.code, e.body?.error?.code];
   if (codes.some((c) => (typeof c === 'string' && c !== '') || Number.isInteger(c))) return true;
   if (typeof e.name === 'string' && PROVIDER_ERRORS.has(e.name)) return true;
   for (let p: unknown = Object.getPrototypeOf(err), i = 0; p && i < 10; i++) {

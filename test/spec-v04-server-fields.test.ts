@@ -660,10 +660,10 @@ it('drops stale credits when duplicate enrichment reprices the retained report',
   expect(analytics.response()).not.toHaveProperty('total_credits');
 });
 
-it('classifies a wrapped context limit inside an HTTP 500 body', () => {
+it('keeps a context limit wrapped in an HTTP 500 body as api_error', () => {
   expect(
     errorTypeForError({ status: 500, body: { error: { message: 'prompt is too long' } } }),
-  ).toBe('context_limit');
+  ).toBe('api_error');
 });
 
 describe('same-response enrichment', () => {
