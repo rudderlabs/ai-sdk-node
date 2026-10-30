@@ -1686,7 +1686,8 @@ export class Interaction {
 
   /** Runs `fn` with this interaction active, so model calls inside report into it. */
   run<T>(fn: () => T): T {
-    if (this.#resumed) {
+    // A continuation, restored or in process, acts as the run's own saved identity and scope.
+    if (this.#resumed || this.#pauseCount > 0) {
       const context = {
         ...state.contextStore.getStore(),
         userId: this.userId,
@@ -2103,8 +2104,12 @@ export class Interaction {
     }
     if (!this.#clientDisconnected && this.#disconnected && safe(this.#disconnected) === true)
       this.#clientDisconnected = true;
+    const pausedBefore = this.#pausedAt !== undefined;
     for (const fn of this.#beforeEnd.splice(0)) safe(fn, 'end');
     if (this.ended || (endReason && this.paused)) return undefined;
+    // A pause the finalizer requested stands unless the caller named a final status.
+    if (!pausedBefore && !endReason && status === undefined && this.#pausedAt !== undefined)
+      return this.#pausedResponse;
     const hint = this.#outcome?.calls === this.#callCount ? this.#outcome : undefined;
     if (
       !endReason &&

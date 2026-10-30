@@ -145,6 +145,30 @@ it('marks a hinted pause before adapter finalization and end reentry', () => {
   });
 });
 
+it('keeps a pause requested by a finalizer when end() has no explicit status', () => {
+  const analytics = setup();
+  const i = startInteraction({ userId: 'u' });
+  i.recordCall(call);
+  i.beforeEnd(() => i.pause({ reason: 'approval' }));
+  i.end();
+  expect(i.paused && !i.ended).toBe(true);
+  expect(analytics.named('ai_response_received').map((e) => e.properties.response_status)).toEqual([
+    'paused',
+  ]);
+  i.resume();
+  i.end();
+  expect(last(analytics)).toMatchObject({ response_status: 'success', pause_count: 1 });
+});
+
+it('lets an explicit error status end a run its finalizer paused', () => {
+  const analytics = setup();
+  const i = startInteraction({ userId: 'u' });
+  i.beforeEnd(() => i.pause());
+  i.end({ status: 'error' });
+  expect(i.ended).toBe(true);
+  expect(last(analytics)).toMatchObject({ response_status: 'error' });
+});
+
 it('re-arms one LangChain handler across buffered pause segments', () => {
   const analytics = setup();
   const handler = new RudderStackCallbackHandler();
@@ -1208,6 +1232,19 @@ describe('review regressions', () => {
       expect(a.named('ai_user_action')).toHaveLength(1);
     },
   );
+  it('keeps the saved scope for an in-process continuation run under another request', async () => {
+    const a = setup({ serverFeedback: true });
+    const i = startInteraction({ userId: 'saved', conversationId: 'saved-c' });
+    i.pause();
+    i.resume();
+    await aiContext({ userId: 'worker', conversationId: 'worker-c' }, async () => {
+      i.run(() => trackAction({ interactionId: i.id, actionType: 'accepted' }));
+    });
+    i.end();
+    const [event] = a.named('ai_user_action');
+    expect(event?.userId).toBe('saved');
+    expect(event?.properties.conversation_id).toBe('saved-c');
+  });
   it.each(['iterable', 'readable'] as const)(
     'runs a returned %s stream in the restored scope',
     async (kind) => {
