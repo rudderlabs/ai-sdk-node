@@ -820,17 +820,30 @@ function sweepOpen(force = false): void {
     );
 }
 
-/** Whether a new interaction may be tracked: fewer than `limits.maxOpenInteractions` are open. */
-function admit(): boolean {
+/** Open plus paused runs: a paused run holds its slot until it ends. */
+function countedRuns(): number {
+  for (const [id, ref] of [...state.pausedInteractions]) {
+    const interaction = ref.deref();
+    if (!interaction || interaction.ended) state.pausedInteractions.delete(id);
+  }
+  return state.openInteractions.size + state.pausedInteractions.size;
+}
+
+/**
+ * Whether a new interaction may be tracked: fewer than `limits.maxOpenInteractions` are open or
+ * paused. A snapshot restore of a run already counted in this process always passes.
+ */
+function admit(resumeId?: string): boolean {
   sweepOpen();
+  if (resumeId !== undefined && openInteraction(resumeId)) return true;
   const max = state.config.limits.maxOpenInteractions;
-  if (state.openInteractions.size >= max) sweepOpen(true);
-  if (state.openInteractions.size < max) return true;
+  if (countedRuns() >= max) sweepOpen(true);
+  if (countedRuns() < max) return true;
   reportError(
     'limit_reached',
     'maxOpenInteractions',
     new RudderStackAiError(
-      `limits.maxOpenInteractions (${String(max)}) interactions are open; new ones run untracked until some end`,
+      `limits.maxOpenInteractions (${String(max)}) interactions are open or paused; new ones run untracked until some end`,
     ),
   );
   return false;
@@ -1046,7 +1059,7 @@ export class Interaction {
     this.#explicitAnalytics = o.explicitAnalytics;
     this.#adapterAnalytics = o.adapterAnalytics;
     this.#context = o.context;
-    this.#untracked = !(safe(admit, 'Interaction') ?? true);
+    this.#untracked = !(safe(() => admit(resume ? this.id : undefined), 'Interaction') ?? true);
     if (this.#untracked) return;
     if (resume) state.pausedInteractions.delete(this.id);
     state.openInteractions.set(this.id, new WeakRef(this));

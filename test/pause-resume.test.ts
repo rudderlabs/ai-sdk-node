@@ -1672,6 +1672,49 @@ it('admits snapshot restoration with one permitted open interaction', () => {
   expect(last(a).llm_call_count).toBe(1);
 });
 
+describe('paused runs hold their max-open slot', () => {
+  it('rejects a new run while one is paused, and admits it once the paused run ends', () => {
+    setup({ limits: { maxOpenInteractions: 1 } });
+    const a = startInteraction({ userId: 'u' });
+    a.pause();
+    const b = startInteraction({ userId: 'u' });
+    expect(b.recordCall(call)).toBe(false);
+    a.resume();
+    a.end();
+    const c = startInteraction({ userId: 'u' });
+    expect(c.recordCall(call)).toBe(true);
+    c.end();
+  });
+
+  it('resumes a counted run in process at the limit', () => {
+    const an = setup({ limits: { maxOpenInteractions: 1 } });
+    const a = startInteraction({ userId: 'u' });
+    a.pause();
+    startInteraction({ userId: 'u' });
+    a.resume();
+    expect(a.recordCall(call)).toBe(true);
+    a.end();
+    expect(last(an).llm_call_count).toBe(1);
+  });
+
+  it('restores a counted snapshot at the limit, but admits an uncounted one normally', () => {
+    const an = setup({ limits: { maxOpenInteractions: 1 } });
+    const a = startInteraction({ userId: 'u' });
+    const snapshot = portable(a.pause());
+    startInteraction({ userId: 'u' });
+    const restored = startInteraction({ resume: snapshot });
+    expect(restored.recordCall(call)).toBe(true);
+    restored.end();
+    expect(last(an).llm_call_count).toBe(1);
+    // Another worker's snapshot (id not counted here) goes through normal admission.
+    const other = startInteraction({ userId: 'u' });
+    const foreign = { ...snapshot, interaction_id: 'foreign-run' };
+    const refused = startInteraction({ resume: foreign });
+    expect(refused.recordCall(call)).toBe(false);
+    other.end();
+  });
+});
+
 it('rechecks TTL eligibility when an earlier expiry hook resumes another run', () => {
   const now = Date.now();
   setup({ limits: { interactionTtlMs: 1000, maxOpenInteractions: 1000 } });
