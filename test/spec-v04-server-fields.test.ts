@@ -650,3 +650,18 @@ describe('second review regressions', () => {
     });
   });
 });
+
+it('drops stale credits when duplicate enrichment reprices the retained report', async () => {
+  const analytics = setup({ credits: (c) => (c.callPurpose ? undefined : 7) });
+  await aiInteraction({ userId: 'u' }, (i) => {
+    i.recordCall({ ...call, responseId: 'same' });
+    i.recordCall({ ...call, responseId: 'same', callPurpose: 'answer' });
+  });
+  expect(analytics.response()).not.toHaveProperty('total_credits');
+});
+
+it('classifies a wrapped context limit inside an HTTP 500 body', () => {
+  expect(
+    errorTypeForError({ status: 500, body: { error: { message: 'prompt is too long' } } }),
+  ).toBe('context_limit');
+});

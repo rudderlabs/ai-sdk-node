@@ -319,6 +319,9 @@ export type CallDetails = CallOptions & Pick<LlmCall, 'firstTokenAt'>;
 
 let ambientDetails: CallDetails | undefined;
 
+/** @internal Captures metadata from an enclosing provider wrapper. */
+export const currentCallDetails = (): CallDetails | undefined => ambientDetails;
+
 /** @internal Runs `fn` (synchronous) with `details` as defaults for the calls it records. */
 export function withCallDetails<T>(details: CallDetails | undefined, fn: () => T): T {
   if (!details) return fn();
@@ -1067,11 +1070,15 @@ export class Interaction {
       if (earlier) {
         if (earlier.fromSpan !== fromSpan && !earlier.matched) mergeTwin(earlier, recorded);
         else {
+          const repriced =
+            (earlier.callPurpose === undefined && recorded.callPurpose !== undefined) ||
+            (earlier.byok === undefined && recorded.byok !== undefined) ||
+            (earlier.fallbackUsed === undefined && recorded.fallbackUsed !== undefined);
           earlier.agentName ??= recorded.agentName;
           earlier.callPurpose ??= recorded.callPurpose;
           earlier.fallbackUsed ??= recorded.fallbackUsed;
           earlier.byok ??= recorded.byok;
-          earlier.credits ??= recorded.credits;
+          earlier.credits = repriced ? recorded.credits : (earlier.credits ?? recorded.credits);
         }
         return false;
       }

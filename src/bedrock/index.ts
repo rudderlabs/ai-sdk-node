@@ -9,6 +9,7 @@ import {
 } from '../core/errors.js';
 import {
   callOptions,
+  currentCallDetails,
   interactionForCall,
   withCallDetails,
   type CallOptions,
@@ -183,6 +184,13 @@ export function wrapBedrock<T extends Sender>(
   const send = client.send.bind(client);
   const details = callOptions(options);
   const trackedSend = (command: unknown, ...args: unknown[]): unknown => {
+    const inherited = currentCallDetails();
+    const scopedDetails = {
+      ...details,
+      ...Object.fromEntries(
+        Object.entries(inherited ?? {}).filter(([, value]) => value !== undefined),
+      ),
+    };
     const streaming = command instanceof ConverseStreamCommand;
     if (
       (!streaming && !(command instanceof ConverseCommand)) ||
@@ -214,7 +222,7 @@ export function wrapBedrock<T extends Sender>(
       if (!wasRecorded(error))
         safe(() => {
           const errorType = errorTypeForError(error);
-          withCallDetails(details, () =>
+          withCallDetails(scopedDetails, () =>
             interaction.recordCall({
               provider: PROVIDER,
               integration: INTEGRATION,
@@ -245,7 +253,7 @@ export function wrapBedrock<T extends Sender>(
           model,
         );
         observer.startedAt = startedAt;
-        observer.details = details;
+        observer.details = scopedDetails;
         observer.responseId = output.$metadata?.requestId;
         const wrapped = wrapStream(stream, observer, interaction, close);
         output.stream = wrapped;
@@ -255,14 +263,14 @@ export function wrapBedrock<T extends Sender>(
       safe(() => close?.(), 'bedrock');
       if (streaming && safe(() => output.stream, 'bedrock')) return result;
       safe(() => {
-        withCallDetails(details, () => recordResponse(interaction, output, model, startedAt));
+        withCallDetails(scopedDetails, () => recordResponse(interaction, output, model, startedAt));
         if (ephemeral) interaction.end();
       }, 'bedrock');
       return result;
     };
     let pending: unknown;
     try {
-      pending = send(command, ...args);
+      pending = withCallDetails(scopedDetails, () => send(command, ...args));
     } catch (error) {
       return fail(error);
     }

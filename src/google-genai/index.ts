@@ -18,6 +18,7 @@ import {
 } from '../core/errors.js';
 import {
   callOptions,
+  currentCallDetails,
   interactionForCall,
   withCallDetails,
   type CallOptions,
@@ -373,6 +374,13 @@ export function wrapGoogleGenAI<T extends object>(
   const tracked =
     (original: Method, owner: object, stream: boolean, chatModel?: string): Method =>
     (...args: unknown[]) => {
+      const inherited = currentCallDetails();
+      const scopedDetails = {
+        ...details,
+        ...Object.fromEntries(
+          Object.entries(inherited ?? {}).filter(([, value]) => value !== undefined),
+        ),
+      };
       if (state.untracked.getStore()) return original.apply(owner, args);
       const startedAt = Date.now();
       // Anything the SDK cannot do here sends the call untracked.
@@ -396,7 +404,7 @@ export function wrapGoogleGenAI<T extends object>(
         safe(() => {
           if (wasRecorded(error)) return;
           const errorType = errorTypeForError(error);
-          withCallDetails(details, () =>
+          withCallDetails(scopedDetails, () =>
             interaction.recordCall({
               integration: INTEGRATION,
               provider,
@@ -412,7 +420,7 @@ export function wrapGoogleGenAI<T extends object>(
       };
       let pending: unknown;
       try {
-        pending = original.apply(owner, args);
+        pending = withCallDetails(scopedDetails, () => original.apply(owner, args));
       } catch (error) {
         return fail(error);
       }
@@ -430,13 +438,13 @@ export function wrapGoogleGenAI<T extends object>(
                 model,
               );
               observer.startedAt = startedAt;
-              observer.details = details;
+              observer.details = scopedDetails;
               return wrapStream(result, observer, interaction);
             }, 'google-genai') ?? result
           );
         }
         safe(() => {
-          withCallDetails(details, () =>
+          withCallDetails(scopedDetails, () =>
             recordResponse(provider, interaction, result as GenResponse, model, startedAt),
           );
           if (ephemeral) interaction.end();

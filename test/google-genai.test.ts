@@ -641,3 +641,15 @@ describe('wrapGoogleGenAI', () => {
     expect(wrapGoogleGenAI(original).unwrapped).toBe(original);
   });
 });
+
+it('applies nested Google wrapper metadata before per-call delivery', async () => {
+  const analytics = setup({ emitLlmCalls: true });
+  const wrapped = wrapGoogleGenAI(wrapGoogleGenAI(client()), { callPurpose: 'answer', byok: true });
+  await aiInteraction({ userId: 'u' }, () =>
+    wrapped.models.generateContent({ model: MODEL, contents: 'hello' }),
+  );
+  expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+    call_purpose: 'answer',
+    byok: true,
+  });
+});

@@ -9,6 +9,7 @@ import {
   wasRecorded,
 } from '../core/errors.js';
 import {
+  currentCallDetails,
   interactionForCall,
   withCallDetails,
   type CallDetails,
@@ -279,6 +280,13 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
   const { provider, integration, analytics, details } = spec;
   return (original) =>
     function intercepted(...args: unknown[]): unknown {
+      const inherited = currentCallDetails();
+      const scopedDetails = {
+        ...details,
+        ...Object.fromEntries(
+          Object.entries(inherited ?? {}).filter(([, value]) => value !== undefined),
+        ),
+      };
       let params = args[0] as Record<string, unknown> | undefined;
       let isStream = false;
       let streamState: unknown;
@@ -334,7 +342,7 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
           if (!interaction || failed || wasRecorded(err)) return;
           failed = true;
           const errorType = errorTypeForError(err);
-          withCallDetails(details, () =>
+          withCallDetails(scopedDetails, () =>
             interaction.recordCall({ provider, model, errorType, integration, startedAt }),
           );
           markRecorded(err, errorType);
@@ -355,7 +363,7 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
           );
           if (observer instanceof BaseStreamObserver) {
             observer.startedAt = startedAt;
-            observer.details = details;
+            observer.details = scopedDetails;
           }
           if (observer) {
             const wrapped = safe(
@@ -369,7 +377,7 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         }
         closeStream?.();
         safe(() => {
-          const recorded = withCallDetails(details, () =>
+          const recorded = withCallDetails(scopedDetails, () =>
             spec.onResponse(tracked, result, model, startedAt, args[1], httpResponse),
           );
           if (ephemeral && recorded !== false) tracked.end();
@@ -379,7 +387,7 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
 
       let pending: unknown;
       try {
-        pending = original(params, ...args.slice(1));
+        pending = withCallDetails(scopedDetails, () => original(params, ...args.slice(1)));
       } catch (err) {
         onError(err);
         throw err;
