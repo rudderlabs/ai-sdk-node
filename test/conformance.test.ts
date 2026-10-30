@@ -91,6 +91,7 @@ interface Scenario {
   config: {
     capture_content?: boolean;
     emit_llm_calls?: boolean;
+    emit_task_started?: boolean;
     tool_breakdown?: boolean;
     identity_from_cookies?: boolean;
     redact?: boolean;
@@ -256,6 +257,15 @@ class FixtureBedrock {
 interface RunState {
   current?: Interaction | undefined;
   last?: Interaction | undefined;
+  /** Pause snapshots by `save_as` name, kept as JSON as a store would. */
+  saved?: Map<string, string>;
+}
+
+/** Interaction or task options, with `resume` naming a saved pause snapshot. */
+function runOptions(options: Json, state: RunState): Json {
+  const out = camelKeys(options);
+  if (typeof out.resume === 'string') out.resume = JSON.parse(state.saved!.get(out.resume)!);
+  return out;
 }
 
 /** Runs a step the scenario expects to fail; a step that succeeds fails the scenario. */
@@ -485,7 +495,7 @@ async function runStep(step: Json, state: RunState): Promise<void> {
       return;
     case 'interaction': {
       const run = () =>
-        aiInteraction(camelKeys(step.options as Json), async (interaction) => {
+        aiInteraction(runOptions(step.options as Json, state), async (interaction) => {
           const outer = state.current;
           state.current = interaction;
           state.last = interaction;
@@ -502,16 +512,20 @@ async function runStep(step: Json, state: RunState): Promise<void> {
     }
     case 'task': {
       const run = () =>
-        aiTask(step.task_name as string, camelKeys(step.options as Json), async (interaction) => {
-          const outer = state.current;
-          state.current = interaction;
-          state.last = interaction;
-          try {
-            await runSteps(step.steps as Json[], state);
-          } finally {
-            state.current = outer;
-          }
-        });
+        aiTask(
+          step.task_name as string,
+          runOptions(step.options as Json, state),
+          async (interaction) => {
+            const outer = state.current;
+            state.current = interaction;
+            state.last = interaction;
+            try {
+              await runSteps(step.steps as Json[], state);
+            } finally {
+              state.current = outer;
+            }
+          },
+        );
       if (step.expect_error) await swallow(run);
       else await run();
       await flush();
@@ -558,6 +572,19 @@ async function runStep(step: Json, state: RunState): Promise<void> {
     case 'shutdown':
       await shutdown();
       return;
+    case 'pause': {
+      const paused = state.current!.pause({
+        reason: step.reason as never,
+        responseText: step.response_text as string,
+        extraProperties: step.extra_properties as Json,
+      });
+      if (typeof step.save_as === 'string')
+        (state.saved ??= new Map()).set(step.save_as, JSON.stringify(paused));
+      return;
+    }
+    case 'resume':
+      state.current!.resume();
+      return;
     case 'record_call': {
       const { op: _op, timing, ...fields } = step;
       const call = camelKeys(fields);
@@ -570,6 +597,30 @@ async function runStep(step: Json, state: RunState): Promise<void> {
           call.firstTokenAt = (call.startedAt as number) + first_token_ms;
       }
       state.current!.recordCall(call);
+      return;
+    }
+    case 'buffer_call': {
+      const { op: _op, reenter_end: reenter, ...fields } = step;
+      const interaction = state.current!;
+      interaction.beforeEnd(() => {
+        interaction.recordCall(camelKeys(fields));
+        if (reenter) interaction.end({ status: 'error' });
+      });
+      return;
+    }
+    case 'bind_paused': {
+      const interaction = state.current!;
+      for await (const _ of interaction.bind(
+        (async function* () {
+          interaction.pause();
+          yield 'approval';
+        })(),
+      ));
+      return;
+    }
+    case 'pause_on_shutdown_selection': {
+      const interaction = state.current!;
+      interaction.beforeEnd(() => interaction.pause());
       return;
     }
     case 'record_tool_call': {
@@ -837,6 +888,7 @@ function normalise(events: Json[], exactCallTiming = false): Json[] {
       'time_to_first_token_ms',
       'tool_duration_ms',
       'classifier_duration_ms',
+      'total_paused_ms',
     ]) {
       if (
         exactCallTiming &&
@@ -895,6 +947,7 @@ describe('cross-SDK conformance fixture', () => {
     const analytics = setup({
       captureContent: scenario.config.capture_content ?? false,
       emitLlmCalls: scenario.config.emit_llm_calls ?? false,
+      emitTaskStarted: scenario.config.emit_task_started ?? false,
       toolBreakdown: scenario.config.tool_breakdown ?? false,
       identityFromCookies: scenario.config.identity_from_cookies ?? true,
       redact: scenario.config.redact ?? true,

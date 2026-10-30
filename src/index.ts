@@ -44,6 +44,8 @@ export {
   type EndOptions,
   type InteractionOptions,
   type LlmCall,
+  type PausedInteraction,
+  type PauseOptions,
   type StartInteractionOptions,
   type ToolCall,
   type ToolResult,

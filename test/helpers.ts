@@ -74,10 +74,12 @@ export function setup({
   const analytics = new FakeAnalytics();
   clearPrices();
   state.shuttingDown = false;
+  state.pausedInteractions.clear();
   configure({
     analytics: global ? analytics : null,
     captureContent: false,
     emitLlmCalls: false,
+    emitTaskStarted: false,
     toolBreakdown: false,
     identityFromCookies: true,
     redact: true,

@@ -322,6 +322,8 @@ await aiContext({ accountId: job.workspaceId, onBehalfOf: job.createdBy }, () =>
 - **Chaining**: inside another interaction or task, `parent_interaction_id`, `conversation_id` and `trigger_source: agent` default from it. Pass `parentInteractionId` to link a run started elsewhere, or `null` for none.
 - **Flush**: a top-level task flushes every client when it ends, so a cron script or Lambda can exit; a chained sub-agent does not (`flush: true` / `false` overrides).
 - No prompt event, and no classification unless you pass `classify: true`.
+- **Waiting for an approval or a person**: `task.pause({ reason: 'approval' })` sends a `paused` answer for the work so far and returns a JSON snapshot; pass it as `resume` to the `aiTask` that continues, in any process. The final answer carries `pause_count` and `total_paused_ms` ([Pauses and resumes](docs/configuration.md#pauses-and-resumes), [example](examples/approval-loop)).
+- `configure({ emitTaskStarted: true })` also sends `ai_task_started` when a run starts, so runs in flight or abandoned show up.
 
 ## MCP servers
 

@@ -18,7 +18,7 @@ import { ANONYMOUS_ID_ATTRIBUTE, INTERACTION_ID_ATTRIBUTE } from './constants.js
 import { RudderStackSpanExporter } from './exporter.js';
 import { isAiSpan } from './filter.js';
 import { OTEL_PRESET } from './mapper.js';
-import { recordSpan } from './product-events.js';
+import { recordSpan, spanRole } from './product-events.js';
 import type { IntegrationPreset, RudderStackTracingOptions } from './types.js';
 
 /** Options for {@link createSpanProcessor}. */
@@ -170,7 +170,15 @@ class RudderStackSpanProcessor implements SpanProcessor {
       this.#untracked.add(span);
       return;
     }
-    safe(() => this.#tag(span, parentContext));
+    safe(() => {
+      if (
+        this.analytics !== false &&
+        (this.preset.isAiSpan ?? isAiSpan)(span) &&
+        spanRole(span, this.preset)
+      )
+        currentInteraction()?.resume();
+      this.#tag(span, parentContext);
+    });
     this.inner.onStart(span, parentContext);
   }
 

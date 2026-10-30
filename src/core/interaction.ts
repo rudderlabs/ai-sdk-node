@@ -105,6 +105,12 @@ export interface InteractionOptions {
   /** Overrides the global `identityFromCookies` setting for this interaction. */
   identityFromCookies?: boolean | undefined;
   /**
+   * Continue a paused run from the snapshot {@link Interaction.pause} returned, in this or another
+   * process: its IDs, identity and background fields win over the options here, no prompt event or
+   * `ai_task_started` is sent, and its pause count and paused time carry on to the final answer.
+   */
+  resume?: PausedInteraction | undefined;
+  /**
    * Client an adapter was set up with; used only when nothing more specific is set.
    * @internal
    */
@@ -224,6 +230,123 @@ export interface EndOptions {
 /** Why the SDK ended an interaction itself (`end_reason`). */
 export type EndReason = 'shutdown' | 'ttl_expired';
 
+/** Options for {@link Interaction.pause}. */
+export interface PauseOptions {
+  /** What the run waits for (`pause_reason`). Defaults to `other`. */
+  reason?: PauseReason | undefined;
+  /** What the run said before it paused, such as the question. Sent as `response_text` only with content capture on. */
+  responseText?: string | undefined;
+  /** Extra (custom) properties for this `ai_response_received`. SDK-owned property names are ignored. */
+  extraProperties?: Record<string, unknown> | undefined;
+}
+
+/**
+ * A paused run, as JSON: store it with the run's own state and pass it as the `resume` option to
+ * continue the same interaction later, in any process. Keys match the event properties.
+ */
+export interface PausedInteraction {
+  interaction_id: string;
+  conversation_id: string;
+  trigger: Trigger;
+  /** Pauses so far, this one included. */
+  pause_count: number;
+  /** Time spent paused before this pause (ms). */
+  total_paused_ms: number;
+  /** When this pause started (epoch ms). */
+  paused_at: number;
+  /** Provider/response ID pairs already counted, retained across segments. Since v0.4. */
+  seen_response_ids?: Array<[string, string]>;
+  /** Usage accepted after the paused segment closed, carried into the next segment. Since v0.4. */
+  pending_calls?: Array<Record<string, unknown>>;
+  pending_tools?: Array<Record<string, unknown>>;
+  /** Report ordering and post-capture compactions, independent of usage totals. */
+  report_count?: number;
+  successful_call_sequence?: number;
+  pending_compactions?: number;
+  user_id?: string;
+  anonymous_id?: string;
+  feature?: string;
+  surface?: Surface;
+  account_id?: string;
+  on_behalf_of?: string;
+  trigger_source?: string;
+  task_name?: string;
+  trigger_event_id?: string;
+  parent_interaction_id?: string;
+  intent?: string;
+  outcome?: string;
+  confidence?: Confidence;
+  primary?: { model: string; provider?: string | undefined; calls: number };
+  outcome_hint?: {
+    status: ResponseStatus;
+    errorType?: string | undefined;
+    pauseReason?: PauseReason | undefined;
+    calls: number;
+  };
+  integration?: Integration;
+  trace_id?: string;
+  agent_version?: string;
+  variant?: string;
+}
+
+/** The snapshot's fields as interaction options; `undefined` (with a warning) when it is not one. */
+function resumeOptions(resume: unknown): InteractionOptions | undefined {
+  if (resume === undefined || resume === null) return undefined;
+  const r = resume as Partial<Record<keyof PausedInteraction, unknown>>;
+  const integer = (v: unknown, min: number) =>
+    typeof v === 'number' && Number.isSafeInteger(v) && v >= min;
+  if (
+    typeof resume !== 'object' ||
+    !nonEmpty(r.interaction_id) ||
+    !nonEmpty(r.conversation_id) ||
+    (r.trigger !== 'user' && r.trigger !== 'system') ||
+    !integer(r.pause_count, 1) ||
+    !integer(r.total_paused_ms, 0) ||
+    !integer(r.paused_at, 0) ||
+    ['report_count', 'successful_call_sequence', 'pending_compactions'].some(
+      (key) => key in r && !integer(r[key as keyof PausedInteraction], 0),
+    ) ||
+    !validPending(r.pending_calls, PENDING_CALL_FIELDS, [
+      'last',
+      'last_ok',
+      'history_only',
+      'unpriced',
+      'fees_unknown',
+    ]) ||
+    !validPending(r.pending_tools, PENDING_TOOL_FIELDS, ['overflow'])
+  ) {
+    warnOnce(
+      'invalid-resume',
+      'resume: not a paused interaction snapshot; starting a new interaction',
+    );
+    return undefined;
+  }
+  const text = (v: unknown) => (typeof v === 'string' ? v : undefined);
+  return {
+    interactionId: text(r.interaction_id),
+    conversationId: text(r.conversation_id),
+    trigger: r.trigger === 'system' ? 'system' : 'user',
+    // The resuming request's cookies belong to someone else: identity and session are the snapshot's.
+    identityFromCookies: false,
+    userId: text(r.user_id),
+    anonymousId: text(r.anonymous_id),
+    feature: text(r.feature),
+    surface: text(r.surface) as Surface | undefined,
+    accountId: text(r.account_id),
+    onBehalfOf: text(r.on_behalf_of),
+    triggerSource: text(r.trigger_source),
+    taskName: text(r.task_name),
+    triggerEventId: text(r.trigger_event_id),
+    parentInteractionId: text(r.parent_interaction_id),
+    intent: text(r.intent),
+    traceId: text(r.trace_id),
+    agentVersion: text(r.agent_version),
+    variant: text(r.variant),
+  };
+}
+
+const ms = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+
 /** One tool call the model made, for {@link Interaction.recordToolCall}. */
 export interface ToolCall {
   /** Provider tool-call ID: a call already recorded under it is merged, not counted again. */
@@ -261,7 +384,14 @@ export interface ToolCall {
 /** The outcome of a tool call, for {@link Interaction.recordToolResult}. */
 export type ToolResult = Pick<ToolCall, 'error' | 'errorType' | 'durationMs' | 'result'>;
 
+interface RuleOutcome {
+  suppressed: boolean;
+  properties: Record<string, unknown>;
+  result_size_bytes?: number | undefined;
+}
+
 interface RecordedTool {
+  ruleOutcome?: RuleOutcome;
   /** Original name, retained for declared tool event rule lookup. */
   rawName: string | undefined;
   /** Normalized tool-only name for MCP tools. */
@@ -390,6 +520,130 @@ interface RecordedCall {
   };
 }
 
+type PendingFields = ReadonlyArray<readonly [string, string, string]>;
+
+function pendingRecord(value: object, fields: PendingFields): Record<string, unknown> {
+  const record = value as Record<string, unknown>;
+  return Object.fromEntries(
+    fields.flatMap(([key, field, kind]) => {
+      const v = kind === 'b' ? record[field] === true : record[field];
+      return v === undefined || v === null || v === '' ? [] : [[key, v]];
+    }),
+  );
+}
+
+function restorePending(
+  value: Record<string, unknown>,
+  fields: PendingFields,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    fields.map(([key, field, kind]) => {
+      const v = value[key];
+      const valid =
+        kind === 's'
+          ? typeof v === 'string'
+          : kind.endsWith('b')
+            ? typeof v === 'boolean'
+            : typeof v === 'number' && Number.isFinite(v) && v >= 0;
+      const fallback =
+        kind === 'i' ? (key === 'call_count' ? 1 : 0) : kind === 'b' ? false : undefined;
+      return [field, valid ? v : fallback];
+    }),
+  );
+}
+
+/** Rejects malformed portable fields through the normal unusable-snapshot path. */
+function validPending(value: unknown, fields: PendingFields, flags: string[]): boolean {
+  if (value === undefined) return true;
+  if (!Array.isArray(value)) return false;
+  return value.every((record) => {
+    if (!record || typeof record !== 'object' || Array.isArray(record)) return false;
+    const p = record as Record<string, unknown>;
+    for (const [key, , kind] of fields) {
+      if (!(key in p)) continue;
+      const v = p[key];
+      if (
+        kind === 's'
+          ? typeof v !== 'string'
+          : kind.endsWith('b')
+            ? typeof v !== 'boolean'
+            : typeof v !== 'number' ||
+              !Number.isFinite(v) ||
+              v < 0 ||
+              (kind.endsWith('i') && !Number.isSafeInteger(v))
+      )
+        return false;
+    }
+    if (flags.some((key) => key in p && typeof p[key] !== 'boolean')) return false;
+    if ('rule_outcome' in p) {
+      const outcome = p.rule_outcome as RuleOutcome;
+      if (
+        !outcome ||
+        typeof outcome !== 'object' ||
+        Array.isArray(outcome) ||
+        typeof outcome.suppressed !== 'boolean' ||
+        !outcome.properties ||
+        typeof outcome.properties !== 'object' ||
+        Array.isArray(outcome.properties) ||
+        ('result_size_bytes' in outcome &&
+          (typeof outcome.result_size_bytes !== 'number' ||
+            !Number.isSafeInteger(outcome.result_size_bytes) ||
+            outcome.result_size_bytes < 0))
+      )
+        return false;
+    }
+    return true;
+  });
+}
+
+const PENDING_CALL_FIELDS: PendingFields = [
+  ['provider', 'provider', 's'],
+  ['model', 'model', 's'],
+  ['requested_model', 'requestedModel', 's'],
+  ['agent_name', 'agentName', 's'],
+  ['call_count', 'callCount', 'i'],
+  ['error_count', 'errorCount', 'i'],
+  ['input_tokens', 'inputTokens', 'i'],
+  ['output_tokens', 'outputTokens', 'i'],
+  ['reasoning_tokens', 'reasoningTokens', 'pi'],
+  ['cached_input_tokens', 'cachedInputTokens', 'i'],
+  ['cache_write_tokens', 'cacheWriteTokens', 'i'],
+  ['cache_write_1h_tokens', 'cacheWrite1hTokens', 'i'],
+  ['cost_usd', 'costUsd', 'pf'],
+  ['credits', 'credits', 'pf'],
+  ['call_purpose', 'callPurpose', 's'],
+  ['fallback_used', 'fallbackUsed', 'pb'],
+  ['byok', 'byok', 'pb'],
+  ['latency_ms', 'latencyMs', 'pf'],
+  ['time_to_first_token_ms', 'timeToFirstTokenMs', 'pf'],
+  ['finish_reason', 'finishReason', 's'],
+  ['error_type', 'errorType', 's'],
+  ['response_id', 'responseId', 's'],
+  ['service_tier', 'serviceTier', 's'],
+  ['server_tool_call_count', 'serverToolCallCount', 'i'],
+  ['server_tool_cost_usd', 'serverToolCostUsd', 'pf'],
+  ['usage_known', 'usageKnown', 'pb'],
+  ['from_span', 'fromSpan', 'pb'],
+  ['matched', 'matched', 'pb'],
+  ['started_at', 'startedAt', 'pf'],
+  ['ended_at', 'endedAt', 'pf'],
+];
+
+const PENDING_TOOL_FIELDS: PendingFields = [
+  ['tool_name', 'name', 's'],
+  ['raw_name', 'rawName', 's'],
+  ['tool_call_id', 'id', 's'],
+  ['agent_name', 'agentName', 's'],
+  ['mcp_server', 'mcpServer', 's'],
+  ['parent_tool', 'parentTool', 's'],
+  ['call_count', 'calls', 'i'],
+  ['error', 'error', 'pb'],
+  ['error_type', 'errorType', 's'],
+  ['duration_ms', 'durationMs', 'pf'],
+  ['settled', 'settled', 'b'],
+  ['fired', 'fired', 'b'],
+];
+
 /** Response and request model names of one call: equal, or one extends the other (`gpt-4o-2024-08-06`). */
 const sameModel = (a: string | null | undefined, b: string | null | undefined): boolean => {
   if (!a || !b) return true;
@@ -442,6 +696,8 @@ const RESERVED_PROPERTIES = new Set([
   'pause_reason',
   'client_disconnected',
   'end_reason',
+  'pause_count',
+  'total_paused_ms',
   'attachment_count',
   'attachment_types',
 ]);
@@ -455,6 +711,22 @@ const TOOL_EVENT_RESERVED = new Set([
   'tool_status',
   'tool_duration_ms',
 ]);
+
+/**
+ * Extra properties without SDK-owned names, so they cannot override computed fields or bypass the
+ * content-capture and cost rules. Unreadable extras are dropped.
+ */
+function customProperties(extra: Record<string, unknown> | undefined): Record<string, unknown> {
+  return (
+    safe(
+      () =>
+        Object.fromEntries(
+          Object.entries(extra ?? {}).filter(([key]) => !RESERVED_PROPERTIES.has(key)),
+        ),
+      'end',
+    ) ?? {}
+  );
+}
 
 /** A non-empty string, or `undefined`: the spec sends these only when set, never null. */
 export const nonEmpty = (v: unknown): string | undefined =>
@@ -510,10 +782,13 @@ const count = (v: unknown): number =>
 const isSpanIntegration = (integration: Integration | undefined): boolean =>
   integration?.startsWith('tracing') ?? false;
 
+// Paused runs (state.pausedInteractions), by id: outside the open registry (no TTL or shutdown
+// ending), but a span that finishes while paused still reports into its run, in either module format.
 // An interaction dropped without end() (a stream never read, startInteraction without end) leaves
 // no entry behind once it is collected.
 const forgotten = new FinalizationRegistry<string>((id) => {
   if (!state.openInteractions.get(id)?.deref()) state.openInteractions.delete(id);
+  if (!state.pausedInteractions.get(id)?.deref()) state.pausedInteractions.delete(id);
 });
 
 let nextSweep = 0;
@@ -530,7 +805,7 @@ function sweepOpen(force = false): void {
   for (const [id, ref] of [...state.openInteractions]) {
     const interaction = ref.deref();
     if (!interaction || interaction.ended) state.openInteractions.delete(id);
-    else if (interaction.startedAt < cutoff) {
+    else if (!interaction.paused && interaction.startedAt < cutoff) {
       expired++;
       interaction.end({ status: 'incomplete', endReason: 'ttl_expired' });
     }
@@ -545,25 +820,39 @@ function sweepOpen(force = false): void {
     );
 }
 
-/** Whether a new interaction may be tracked: fewer than `limits.maxOpenInteractions` are open. */
-function admit(): boolean {
+/** Open plus paused runs: a paused run holds its slot until it ends. */
+function countedRuns(): number {
+  for (const [id, ref] of [...state.pausedInteractions]) {
+    const interaction = ref.deref();
+    if (!interaction || interaction.ended) state.pausedInteractions.delete(id);
+  }
+  return state.openInteractions.size + state.pausedInteractions.size;
+}
+
+/**
+ * Whether a new interaction may be tracked: fewer than `limits.maxOpenInteractions` are open or
+ * paused. A snapshot restore of a run already counted in this process always passes.
+ */
+function admit(resumeId?: string): boolean {
   sweepOpen();
+  if (resumeId !== undefined && openInteraction(resumeId)) return true;
   const max = state.config.limits.maxOpenInteractions;
-  if (state.openInteractions.size >= max) sweepOpen(true);
-  if (state.openInteractions.size < max) return true;
+  if (countedRuns() >= max) sweepOpen(true);
+  if (countedRuns() < max) return true;
   reportError(
     'limit_reached',
     'maxOpenInteractions',
     new RudderStackAiError(
-      `limits.maxOpenInteractions (${String(max)}) interactions are open; new ones run untracked until some end`,
+      `limits.maxOpenInteractions (${String(max)}) interactions are open or paused; new ones run untracked until some end`,
     ),
   );
   return false;
 }
 
-/** The open (not yet ended) interaction with this id, if any. */
+/** The open or paused (not yet ended) interaction with this id, if any. */
 export function openInteraction(id: string): Interaction | undefined {
-  const interaction = state.openInteractions.get(id)?.deref();
+  const interaction =
+    state.openInteractions.get(id)?.deref() ?? state.pausedInteractions.get(id)?.deref();
   return interaction && !interaction.ended ? interaction : undefined;
 }
 
@@ -616,7 +905,7 @@ function resolveOptions(options: InteractionOptions) {
 /**
  * One user prompt and the one answer it gets, however many model calls, tools or
  * agents that takes. Adapters report each call into the active interaction; it emits
- * `ai_user_prompt_created` and exactly one `ai_response_received`.
+ * `ai_user_prompt_created`, a response for each pause, and a final `ai_response_received`.
  *
  * Most code uses {@link aiInteraction} instead of creating one directly.
  */
@@ -649,15 +938,16 @@ export class Interaction {
   traceId: string | undefined;
   /** Adapter that recorded the first call; tags every event of the interaction. */
   integration: Integration | undefined;
-  /** Whether `ai_response_received` has been emitted. */
+  /** Whether the final `ai_response_received` has been emitted. */
   ended = false;
 
   readonly #explicitAnalytics: AnalyticsClient | undefined;
   #adapterAnalytics: AnalyticsClient | undefined;
   readonly #context: MessageContext | undefined;
-  readonly #started: number;
+  // Start of the current segment: the run, or its latest resume.
+  #started: number;
   // Wall clock of #started, to place span times (epoch based) on the same timeline.
-  readonly #startedAt: number;
+  #startedAt: number;
   #spanResponseText: string | undefined;
   #firstToken: number | undefined;
   readonly #calls: RecordedCall[] = [];
@@ -667,7 +957,7 @@ export class Interaction {
   #callCount = 0;
   #last: RecordedCall | undefined;
   #lastOk: { call: RecordedCall; seq: number } | undefined;
-  readonly #seen = new Map<string, RecordedCall>();
+  readonly #seen = new Map<string, RecordedCall | undefined>();
   readonly #tools: RecordedTool[] = [];
   /** Tool calls past `maxCallsPerInteraction`, folded per breakdown identity. */
   readonly #toolOverflow = new Map<string, RecordedTool>();
@@ -691,23 +981,60 @@ export class Interaction {
   #pending: Pending[] = [];
   #settled = false;
   #bound = false;
+  /** Bound streams still being read; one that finished while paused no longer holds the run open. */
+  #bindings = 0;
   /** Tracked provider streams opened in this interaction and not finished yet. */
   #openStreams = 0;
   /** End when the last open tracked stream finishes (the handler returned a stream). */
   #endAfterStreams = false;
   #beforeEnd: Array<() => void> = [];
+  #pendingCap: number | undefined;
   // Classifier input, kept in memory only while a classifier is configured; never sent.
   #prompt: string | undefined;
   #answer: string | undefined;
   #messages: unknown;
   #classified: Promise<void> | undefined;
+  /** When the current pause started (epoch ms); `undefined` while running. */
+  #pausedAt: number | undefined;
+  #pausing = false;
+  #pausedResponse: Record<string, unknown> | undefined;
+  #pauseCount = 0;
+  #pausedMs = 0;
+  /** Continued from a `resume` snapshot. */
+  readonly #resumed: boolean;
 
   constructor(options: InteractionOptions = {}) {
+    const r = options?.resume;
+    const resume = safe(() => resumeOptions(r), 'Interaction');
+    this.#resumed = resume !== undefined;
+    if (resume && r) {
+      this.#pauseCount = Math.round(ms(r.pause_count));
+      this.#pausedMs = ms(r.total_paused_ms) + Math.max(0, Date.now() - ms(r.paused_at));
+      if (Array.isArray(r.seen_response_ids)) {
+        for (const pair of r.seen_response_ids) {
+          if (this.#seen.size >= state.config.limits.maxCallsPerInteraction) break;
+          if (Array.isArray(pair) && pair.length === 2 && pair.every((v) => typeof v === 'string'))
+            this.#seen.set(JSON.stringify(pair), undefined);
+        }
+      }
+      options = { ...options, ...resume };
+    }
     // Options the SDK cannot read (a throwing getter, a context that is not an object) are dropped
     // whole rather than thrown at the caller: the interaction is still tracked.
     const o = safe(() => resolveOptions(options ?? {}), 'Interaction') ?? resolveOptions({});
     this.#startedAt = o.startedAt;
     this.#started = performance.now() - (Date.now() - this.#startedAt);
+    // Snapshot identity and scope are authoritative even when an optional field is absent.
+    if (resume) {
+      o.userId = resume.userId;
+      o.anonymousId = resume.anonymousId;
+      o.feature = resume.feature;
+      o.surface = surfaceOf(resume.surface);
+      o.accountId = resume.accountId;
+      o.onBehalfOf = resume.onBehalfOf;
+      o.agentVersion = resume.agentVersion;
+      o.variant = resume.variant;
+    }
     this.userId = o.userId;
     this.anonymousId = o.anonymousId;
     this.conversationId = o.conversationId;
@@ -732,15 +1059,27 @@ export class Interaction {
     this.#explicitAnalytics = o.explicitAnalytics;
     this.#adapterAnalytics = o.adapterAnalytics;
     this.#context = o.context;
-    this.#untracked = !(safe(admit, 'Interaction') ?? true);
+    this.#untracked = !(safe(() => admit(resume ? this.id : undefined), 'Interaction') ?? true);
     if (this.#untracked) return;
+    if (resume) state.pausedInteractions.delete(this.id);
     state.openInteractions.set(this.id, new WeakRef(this));
     forgotten.register(this, this.id);
+    if (resume && r) this.#restorePending(r);
   }
 
-  /** @internal When it started (epoch ms). */
+  /** @internal When it started (epoch ms): the run, or its latest resume. */
   get startedAt(): number {
     return this.#startedAt;
+  }
+
+  /** Whether the run is paused ({@link Interaction.pause}) and not resumed or ended yet. */
+  get paused(): boolean {
+    return this.#pausing || this.#pausedAt !== undefined;
+  }
+
+  /** @internal Whether it continues a run from a `resume` snapshot. */
+  get resumed(): boolean {
+    return this.#resumed;
   }
 
   /** @internal Model calls recorded so far, folded ones included. */
@@ -776,7 +1115,7 @@ export class Interaction {
    * @deprecated Internal, removed in 1.0.
    */
   get bound(): boolean {
-    return this.#bound;
+    return this.#bound || this.#bindings > 0;
   }
 
   /**
@@ -799,6 +1138,7 @@ export class Interaction {
     return (
       !this.ended &&
       !this.#untracked &&
+      this.#pausedAt === undefined &&
       ((this.classify && state.config.classifier !== null) || state.config.evaluator !== null)
     );
   }
@@ -830,6 +1170,7 @@ export class Interaction {
    */
   callStarted(integration: Integration | undefined): void {
     if (this.ended) return;
+    this.resume();
     this.integration ??= integration;
     this.#settled = true;
     this.#flush();
@@ -899,7 +1240,9 @@ export class Interaction {
    */
   recordCall(call: LlmCall): boolean {
     try {
-      return this.#recordCall(call);
+      const recorded = this.#recordCall(call);
+      this.#reportCap();
+      return recorded;
     } catch (err) {
       reportError('internal', 'recordCall', err);
       return false;
@@ -924,9 +1267,6 @@ export class Interaction {
     };
     this.integration ??= call.integration;
     const fromSpan = isSpanIntegration(call.integration);
-    if (fromSpan && this.captureContent && !call.errorType)
-      this.#spanResponseText = call.outputText;
-    if (!call.errorType) this.keepAnswer(call.outputText);
     const endedAt = call.endedAt ?? Date.now();
     const startedAt = Math.min(call.startedAt ?? endedAt, endedAt);
     let responseKey: string | undefined;
@@ -935,8 +1275,9 @@ export class Interaction {
       // Response IDs are unique per provider only.
       const key = JSON.stringify([call.provider ?? '', call.responseId]);
       const earlier = this.#seen.get(key);
-      if (earlier) {
+      if (this.#seen.has(key)) {
         // Repeated reports need no hook call, unless they can enrich the retained report.
+        if (!earlier) return false;
         const details = ambientDetails;
         const enriches =
           (call.agentName !== undefined && earlier.agentName === undefined) ||
@@ -1060,6 +1401,13 @@ export class Interaction {
       }
     }
     if (this.ended) return false;
+    // A retained key (restored from a snapshot) has no record to merge into.
+    if (responseKey && this.#seen.has(responseKey) && !this.#seen.get(responseKey)) return false;
+    this.resume();
+    if (this.#pausedAt === undefined && !call.errorType) {
+      if (fromSpan && this.captureContent) this.#spanResponseText = call.outputText;
+      this.keepAnswer(call.outputText);
+    }
     const timed =
       typeof call.startedAt === 'number' &&
       Number.isFinite(call.startedAt) &&
@@ -1139,7 +1487,15 @@ export class Interaction {
     const max = state.config.limits.maxCallsPerInteraction;
     if (this.#calls.length < max) this.#calls.push(recorded);
     else this.#fold(recorded, max);
-    if (responseKey && this.#seen.size < max) this.#seen.set(responseKey, recorded);
+    if (responseKey) {
+      // Keys kept from completed segments yield to the current segment's, oldest first.
+      if (this.#seen.size >= max)
+        for (const [key, kept] of this.#seen) {
+          if (kept === undefined) this.#seen.delete(key);
+          if (this.#seen.size < max) break;
+        }
+      if (this.#seen.size < max) this.#seen.set(responseKey, recorded);
+    }
     if (state.config.emitLlmCalls)
       safe(() => {
         const props = this.#callEvent(recorded);
@@ -1168,6 +1524,14 @@ export class Interaction {
   }
 
   #capReached(max: number): void {
+    this.#pendingCap = max;
+  }
+
+  // Publish usage before onError can pause or end this interaction.
+  #reportCap(): void {
+    const max = this.#pendingCap;
+    this.#pendingCap = undefined;
+    if (max === undefined) return;
     reportError(
       'limit_reached',
       'maxCallsPerInteraction',
@@ -1184,20 +1548,24 @@ export class Interaction {
    */
   recordToolCall(n = 1, toolCalls?: ReadonlyArray<string | null | undefined | ToolCall>): void {
     safe(() => this.#recordToolCall(n, toolCalls), 'recordToolCall');
+    this.#reportCap();
   }
 
   #recordToolCall(
     n: number,
     toolCalls?: ReadonlyArray<string | null | undefined | ToolCall>,
   ): void {
-    if (this.#untracked) return;
+    if (this.#untracked || (toolCalls ? toolCalls.length === 0 : count(n) === 0)) return;
     if (!toolCalls) {
+      this.resume();
       const calls = count(n);
       const tool = emptyTool(calls);
       if (calls && !this.#addTool(tool)) this.#foldTool(tool);
       return;
     }
     for (const item of toolCalls) {
+      // An earlier item's callback may have paused the run.
+      this.resume();
       const call: ToolCall = item !== null && typeof item === 'object' ? item : { id: item };
       const id = nonEmpty(call.id);
       const rawName = nonEmpty(call.name);
@@ -1309,6 +1677,7 @@ export class Interaction {
 
   /** @internal Marks the first streamed token (epoch ms, default now); the earliest mark wins. */
   firstTokenAt(at?: number): void {
+    if (this.ended || this.#pausedAt !== undefined) return;
     const mark = at === undefined ? performance.now() : this.#started + (at - this.#startedAt);
     if (mark < this.#started) return;
     if (this.#firstToken === undefined || mark < this.#firstToken) this.#firstToken = mark;
@@ -1328,8 +1697,30 @@ export class Interaction {
     this.#primary = { model, provider, calls: this.#callCount };
   }
 
+  /** A continuation, restored or in process, acts as the run's own saved identity and scope. */
+  #savedScope(): ReturnType<typeof state.contextStore.getStore> | undefined {
+    if (!this.#resumed && this.#pauseCount === 0) return undefined;
+    return {
+      ...state.contextStore.getStore(),
+      userId: this.userId,
+      anonymousId: this.anonymousId,
+      conversationId: this.conversationId,
+      feature: this.feature,
+      surface: this.surface,
+      accountId: this.accountId,
+      onBehalfOf: this.onBehalfOf,
+      agentVersion: this.agentVersion,
+      variant: this.variant,
+      cookies: undefined,
+      request: undefined,
+      identityFromCookies: false,
+    };
+  }
+
   /** Runs `fn` with this interaction active, so model calls inside report into it. */
   run<T>(fn: () => T): T {
+    const scope = this.#savedScope();
+    if (scope) return state.contextStore.run(scope, () => state.interactionStore.run(this, fn));
     return aiContext({ agentVersion: this.agentVersion, variant: this.variant }, () =>
       state.interactionStore.run(this, fn),
     );
@@ -1351,7 +1742,7 @@ export class Interaction {
 
   /** @internal Whether the interaction stays open until a bound stream finishes. */
   get isBound(): boolean {
-    return this.#bound;
+    return this.#bound || this.#bindings > 0;
   }
 
   /** @internal A tracked provider stream opened; call the returned function when it finishes. */
@@ -1362,7 +1753,14 @@ export class Interaction {
       if (done) return;
       done = true;
       this.#openStreams--;
-      if (this.#endAfterStreams && this.#openStreams === 0) this.end();
+      if (this.#endAfterStreams && this.#openStreams === 0) {
+        if (!this.paused) this.end();
+        else {
+          // A pause kept the run open: a resumed segment finalizes normally.
+          this.#endAfterStreams = false;
+          this.#bound = false;
+        }
+      }
     };
   }
 
@@ -1387,10 +1785,9 @@ export class Interaction {
   bind<T>(source: ReadableStream<T>): ReadableStream<T>;
   bind<T>(source: AsyncIterable<T>): AsyncGenerator<T, void, undefined>;
   bind<T>(source: Response | ReadableStream<T> | AsyncIterable<T>): unknown {
-    this.#bound = true;
     if (source instanceof Response) {
       if (!source.body) {
-        safe(() => this.end(), 'bind');
+        if (!this.paused) safe(() => this.end(), 'bind');
         return source;
       }
       return new Response(this.bind(source.body), {
@@ -1399,14 +1796,286 @@ export class Interaction {
         headers: source.headers,
       });
     }
-    if (source instanceof ReadableStream) return this.#bindReadable(source);
-    return this.#bindIterable(source);
+    this.#bindings++;
+    let retired = false;
+    const retire = () => {
+      if (retired) return;
+      retired = true;
+      this.#bindings--;
+    };
+    if (source instanceof ReadableStream) return this.#bindReadable(source, retire);
+    return this.#bindIterable(source, retire);
   }
 
-  /** Emits `ai_response_received` once and returns its properties. Later calls are no-ops. Never throws. */
+  /**
+   * Pauses the run while it waits for something outside it (an approval, a person's answer):
+   * sends `ai_response_received` with `response_status: paused` and this segment's totals, then
+   * starts the next segment's totals from zero, so summing the segments counts each call once.
+   * Returns the snapshot to {@link Interaction.resume | resume} from, or to pass as the `resume`
+   * option in another process; `undefined` once ended or while a pause is in progress, including delivery.
+   * A paused run is never ended by the TTL or
+   * `shutdown()`, and `aiInteraction` / `aiTask` leave it paused when their body returns. Pausing
+   * again before a resume sends nothing. Never throws.
+   */
+  pause(options: PauseOptions = {}): PausedInteraction | undefined {
+    try {
+      const scope = this.#savedScope();
+      return scope
+        ? state.contextStore.run(scope, () => this.#pause(options ?? {}))
+        : this.#pause(options ?? {});
+    } catch (err) {
+      reportError('internal', 'pause', err);
+      return undefined;
+    }
+  }
+
+  #pause({ reason, responseText, extraProperties }: PauseOptions): PausedInteraction | undefined {
+    // A synchronous callback cannot wait for its own pause to finish.
+    if (this.ended || this.#untracked || this.#pausing) return undefined;
+    if (this.#pausedAt !== undefined) return this.#snapshot();
+    this.#pausing = true;
+    this.#pauseCount++;
+    this.#endAfterStreams = false;
+    if (state.openInteractions.get(this.id)?.deref() === this)
+      state.openInteractions.delete(this.id);
+    state.pausedInteractions.set(this.id, new WeakRef(this));
+    try {
+      if (!this.#clientDisconnected && this.#disconnected && safe(this.#disconnected) === true)
+        this.#clientDisconnected = true;
+      for (const fn of this.#beforeEnd.splice(0)) safe(fn, 'pause');
+      // Calls whose outcome never arrived are sent now, as unknown: the next segment starts empty.
+      for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'pause');
+      responseText ??= this.#spanResponseText;
+      const extras = customProperties(extraProperties);
+      const built = safe(
+        () =>
+          this.#build(
+            'paused',
+            undefined,
+            responseText,
+            reason,
+            undefined,
+            undefined,
+            false,
+            () => {
+              // Redactors can add tools. Their events and any reentrant writes belong
+              // to this segment, so flush them before capturing its totals.
+              for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'pause');
+            },
+          ),
+        'pause',
+      );
+      const props = built && { ...extras, ...built };
+      const droppable = built ? Object.keys(extras).filter((key) => !(key in built)) : [];
+      // Finalization belongs to segment latency, not to the wait before resume.
+      this.#pausedAt = Date.now();
+      this.#pausedResponse = props;
+      this.#calls.length = 0;
+      this.#overflow.clear();
+      this.#callCount = 0;
+      this.#compactions = 0;
+      this.#last = this.#lastOk = this.#outcome = this.#primary = undefined;
+      // Forget call detail while retaining the bounded response-ID history.
+      for (const key of this.#seen.keys()) this.#seen.set(key, undefined);
+      this.#tools.length = 0;
+      this.#toolOverflow.clear();
+      this.#toolsById.clear();
+      this.#clientDisconnected = false;
+      this.#firstToken = this.#spanResponseText = undefined;
+      // Snapshots carry no content, so a resumed segment classifies from its own text only.
+      this.#prompt = this.#answer = this.#messages = undefined;
+      // Delivery can reenter and record usage. The closed segment is already detached.
+      if (props) this.#send('ai_response_received', () => fitResponseProperties(props, droppable));
+      if (state.openInteractions.get(this.id)?.deref() === this)
+        state.openInteractions.delete(this.id);
+      this.#freezeToolRules();
+      this.#orderSeen();
+      return this.#snapshot();
+    } finally {
+      this.#pausing = false;
+    }
+  }
+
+  /**
+   * Resumes a paused run in this process: the next segment starts now. A model or tool call
+   * recorded while paused resumes it too. No-op unless paused.
+   */
+  resume(): void {
+    if (this.#pausedAt === undefined || this.ended || this.#pausing) return;
+    this.#pausedMs += Math.max(0, Date.now() - this.#pausedAt);
+    this.#pausedAt = undefined;
+    this.#restart();
+    if (state.pausedInteractions.get(this.id)?.deref() === this)
+      state.pausedInteractions.delete(this.id);
+    state.openInteractions.set(this.id, new WeakRef(this));
+  }
+
+  /** The next segment's clocks start now. */
+  #restart(): void {
+    this.#startedAt = Date.now();
+    this.#started = performance.now();
+  }
+
+  #restorePending(snapshot: PausedInteraction): void {
+    if (typeof snapshot.outcome === 'string') this.outcome = snapshot.outcome;
+    if (snapshot.confidence !== undefined && CONFIDENCES.has(snapshot.confidence))
+      this.confidence = snapshot.confidence;
+    if (
+      snapshot.primary &&
+      typeof snapshot.primary.model === 'string' &&
+      Number.isSafeInteger(snapshot.primary.calls) &&
+      snapshot.primary.calls >= 0
+    )
+      this.#primary = { ...snapshot.primary };
+    if (
+      snapshot.outcome_hint &&
+      RESPONSE_STATUSES.has(snapshot.outcome_hint.status) &&
+      Number.isSafeInteger(snapshot.outcome_hint.calls) &&
+      snapshot.outcome_hint.calls >= 0
+    )
+      this.#outcome = {
+        ...snapshot.outcome_hint,
+        errorType: snapshot.outcome_hint.errorType,
+        pauseReason: snapshot.outcome_hint.pauseReason,
+      };
+    if (typeof snapshot.integration === 'string') this.integration = snapshot.integration;
+    for (const p of Array.isArray(snapshot.pending_calls) ? snapshot.pending_calls : []) {
+      if (!p || typeof p !== 'object') continue;
+      const restored = restorePending(p, PENDING_CALL_FIELDS);
+      const c = {
+        ...restored,
+        // Older snapshots lack matching state: keep their conservative no-match behavior.
+        usageKnown: restored.usageKnown ?? true,
+        fromSpan: restored.fromSpan ?? false,
+        matched: restored.matched ?? true,
+        startedAt: restored.startedAt ?? Date.now(),
+        endedAt: restored.endedAt ?? Date.now(),
+      } as unknown as RecordedCall;
+      if (p.unpriced === true) {
+        c.costUsd = undefined;
+        c.errorType = undefined;
+      }
+      if (p.fees_unknown === true) c.serverToolCostUsd = undefined;
+      if (p.history_only !== true) {
+        this.#calls.push(c);
+        this.#callCount += c.callCount;
+      }
+      if (p.last === true) this.#last = c;
+      // A restored successful call precedes any override applied after restoration.
+      if (p.last_ok === true) this.#lastOk = { call: c, seq: this.#callCount - 1 };
+      if (c.responseId && this.#seen.has(JSON.stringify([c.provider ?? '', c.responseId])))
+        this.#seen.set(JSON.stringify([c.provider ?? '', c.responseId]), c);
+    }
+    if (snapshot.report_count !== undefined) this.#callCount = snapshot.report_count;
+    if (this.#lastOk && snapshot.successful_call_sequence !== undefined)
+      this.#lastOk.seq = snapshot.successful_call_sequence - 1;
+    this.#compactions = snapshot.pending_compactions ?? 0;
+    for (const p of Array.isArray(snapshot.pending_tools) ? snapshot.pending_tools : []) {
+      if (!p || typeof p !== 'object') continue;
+      const t = restorePending(p, PENDING_TOOL_FIELDS) as unknown as RecordedTool;
+      if (p.rule_outcome !== undefined) t.ruleOutcome = p.rule_outcome as RuleOutcome;
+      if (p.overflow === true) this.#foldTool(t);
+      else this.#tools.push(t);
+      if (t.id && p.overflow !== true) this.#toolsById.set(t.id, t);
+    }
+  }
+
+  /** Canonical snapshot order also determines in-process history eviction. */
+  #orderSeen(): void {
+    const entries = [...this.#seen].sort(([a], [b]) => {
+      const x = JSON.parse(a) as [string, string];
+      const y = JSON.parse(b) as [string, string];
+      if (x[0] !== y[0]) return x[0] < y[0] ? -1 : 1;
+      return x[1] === y[1] ? 0 : x[1] < y[1] ? -1 : 1;
+    });
+    this.#seen.clear();
+    for (const [key, value] of entries) this.#seen.set(key, value);
+  }
+
+  #snapshot(): PausedInteraction {
+    const s: PausedInteraction = {
+      interaction_id: this.id,
+      conversation_id: this.conversationId,
+      trigger: this.trigger,
+      pause_count: this.#pauseCount,
+      total_paused_ms: Math.round(this.#pausedMs),
+      paused_at: this.#pausedAt ?? Date.now(),
+      report_count: this.#callCount,
+      successful_call_sequence: this.#lastOk ? this.#lastOk.seq + 1 : 0,
+      pending_compactions: this.#compactions,
+    };
+    if (this.#seen.size)
+      s.seen_response_ids = [...this.#seen.keys()]
+        .map((key) => JSON.parse(key) as [string, string])
+        .sort((a, b) => {
+          if (a[0] !== b[0]) return a[0] < b[0] ? -1 : 1;
+          return a[1] === b[1] ? 0 : a[1] < b[1] ? -1 : 1;
+        });
+    if (this.#primary) s.primary = { ...this.#primary };
+    if (this.#outcome) s.outcome_hint = { ...this.#outcome };
+    const calls = this.#allCalls();
+    const pending: Array<Record<string, unknown>> = calls.map((c) => ({
+      ...pendingRecord(c, PENDING_CALL_FIELDS),
+      ...(c.overflow?.unpricedOk ? { unpriced: true } : {}),
+      ...(c.overflow?.unpricedServerTools ? { fees_unknown: true } : {}),
+      ...(c === this.#last ? { last: true } : {}),
+      ...(c === this.#lastOk?.call ? { last_ok: true } : {}),
+    }));
+    // A history-only call that is both the last and the last successful one is written once.
+    const lastOk = this.#lastOk?.call;
+    for (const c of new Set([this.#last, lastOk])) {
+      if (c && !calls.includes(c))
+        pending.push({
+          ...pendingRecord(c, PENDING_CALL_FIELDS),
+          history_only: true,
+          ...(c === this.#last ? { last: true } : {}),
+          ...(c === lastOk ? { last_ok: true } : {}),
+        });
+    }
+    if (pending.length) s.pending_calls = pending;
+    const tools = [...this.#tools, ...this.#toolOverflow.values()];
+    if (tools.length)
+      s.pending_tools = tools.map((t) => ({
+        ...pendingRecord(t, PENDING_TOOL_FIELDS),
+        ...(this.#tools.includes(t) ? {} : { overflow: true }),
+        ...(t.ruleOutcome ? { rule_outcome: t.ruleOutcome } : {}),
+      }));
+    const optional: Array<[keyof PausedInteraction, string | undefined]> = [
+      ['user_id', this.userId],
+      ['anonymous_id', this.anonymousId],
+      ['feature', this.feature],
+      ['surface', this.surface],
+      ['account_id', this.accountId],
+      ['on_behalf_of', this.onBehalfOf],
+      ['trigger_source', this.triggerSource],
+      ['task_name', this.taskName],
+      ['trigger_event_id', this.triggerEventId],
+      ['parent_interaction_id', this.parentInteractionId],
+      ['intent', this.intent],
+      ['outcome', this.outcome],
+      ['confidence', this.confidence],
+      ['integration', this.integration],
+      ['trace_id', this.traceId],
+      ['agent_version', this.agentVersion],
+      ['variant', this.variant],
+    ];
+    for (const [key, value] of optional) if (value) Object.assign(s, { [key]: value });
+    return s;
+  }
+
+  /** @internal Sends `ai_task_started` when it is switched on and the run did not resume. */
+  taskStarted(): void {
+    if (!state.config.emitTaskStarted || this.#resumed || this.ended) return;
+    this.#send('ai_task_started', () => this.#base());
+  }
+
+  /** Emits the segment response and returns its properties. A paused end can resume; a final end is idempotent. Never throws. */
   end(options: EndOptions = {}): Record<string, unknown> | undefined {
     try {
-      return this.#end(options ?? {});
+      const scope = this.#savedScope();
+      return scope
+        ? state.contextStore.run(scope, () => this.#end(options ?? {}))
+        : this.#end(options ?? {});
     } catch (err) {
       reportError('internal', 'end', err);
       this.#close();
@@ -1419,6 +2088,8 @@ export class Interaction {
     this.ended = true;
     if (state.openInteractions.get(this.id)?.deref() === this)
       state.openInteractions.delete(this.id);
+    if (state.pausedInteractions.get(this.id)?.deref() === this)
+      state.pausedInteractions.delete(this.id);
   }
 
   #end({
@@ -1431,7 +2102,7 @@ export class Interaction {
     clientDisconnected,
     endReason,
   }: EndOptions): Record<string, unknown> | undefined {
-    if (this.ended) return undefined;
+    if (this.ended || this.#pausing || (endReason && this.paused)) return undefined;
     if (this.#untracked) {
       this.ended = true;
       return undefined;
@@ -1447,23 +2118,46 @@ export class Interaction {
       status = undefined;
     }
     if (clientDisconnected === true) this.#clientDisconnected = true;
+    const pauseHint = this.#outcome?.calls === this.#callCount ? this.#outcome : undefined;
+    if (
+      !endReason &&
+      (status === 'paused' || (status === undefined && pauseHint?.status === 'paused'))
+    ) {
+      this.#pause({ reason: pauseReason ?? pauseHint?.pauseReason, responseText, extraProperties });
+      return this.#pausedResponse;
+    }
     if (!this.#clientDisconnected && this.#disconnected && safe(this.#disconnected) === true)
       this.#clientDisconnected = true;
+    const pausedBefore = this.#pausedAt !== undefined;
     for (const fn of this.#beforeEnd.splice(0)) safe(fn, 'end');
+    if (this.ended || (endReason && this.paused)) return undefined;
+    // A pause the finalizer requested stands unless the caller named a final status.
+    if (!pausedBefore && !endReason && status === undefined && this.#pausedAt !== undefined)
+      return this.#pausedResponse;
+    const hint = this.#outcome?.calls === this.#callCount ? this.#outcome : undefined;
+    if (
+      !endReason &&
+      (status === 'paused' || (status === undefined && hint?.status === 'paused'))
+    ) {
+      this.#pause({ reason: pauseReason ?? hint?.pauseReason, responseText, extraProperties });
+      return this.#pausedResponse;
+    }
+    // Ended while paused: the wait counts as paused time and the final segment starts now,
+    // before the tool events below, which are held back while paused.
+    if (this.#pausedAt !== undefined) {
+      this.#pausedMs += Math.max(0, Date.now() - this.#pausedAt);
+      this.#pausedAt = undefined;
+      this.#restart();
+    }
     // Calls whose outcome never arrived are sent now, as unknown.
     for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'end');
+    if (this.ended) return undefined;
+    // A pause a tool-event callback requested stands unless the caller named a final status.
+    if (!endReason && status === undefined && this.#pausedAt !== undefined)
+      return this.#pausedResponse;
     this.#close();
     this.#settled = true;
-    // SDK-owned names are dropped from extra properties, so they cannot override computed
-    // fields or bypass the content-capture and cost rules. Unreadable extras are dropped.
-    const extras =
-      safe(
-        () =>
-          Object.fromEntries(
-            Object.entries(extraProperties ?? {}).filter(([key]) => !RESERVED_PROPERTIES.has(key)),
-          ),
-        'end',
-      ) ?? {};
+    const extras = customProperties(extraProperties);
     const built = safe(
       () =>
         this.#build(
@@ -1473,6 +2167,7 @@ export class Interaction {
           pauseReason,
           endReason,
           blockReason,
+          true,
         ),
       'end',
     );
@@ -1561,28 +2256,63 @@ export class Interaction {
     return p;
   }
 
+  /** Freezes deferred rules while raw values are still available, after pause delivery. */
+  #freezeToolRules(): void {
+    for (const tool of this.#tools) {
+      if (tool.fired || tool.ruleOutcome || !tool.name) continue;
+      const rule = state.config.toolRules.get(tool.rawName ?? tool.name);
+      if (!rule) continue;
+      tool.ruleOutcome = this.#toolRuleOutcome(tool);
+      tool.args = tool.result = undefined;
+    }
+  }
+
+  #toolRuleOutcome(tool: RecordedTool): RuleOutcome {
+    const rule = state.config.toolRules.get(tool.rawName ?? tool.name ?? '');
+    const outcome: RuleOutcome = { suppressed: false, properties: {} };
+    try {
+      if (rule?.when && !rule.when(tool.args, tool.result)) {
+        outcome.suppressed = true;
+        return outcome;
+      }
+    } catch (err) {
+      reportError('user_callback', 'eventRules.when', err);
+      outcome.suppressed = true;
+      return outcome;
+    }
+    if (rule?.properties) {
+      try {
+        const extra = rule.properties(tool.args, tool.result);
+        if (extra && typeof extra === 'object' && !Array.isArray(extra))
+          outcome.properties = Object.fromEntries(
+            Object.entries(extra).filter(([key]) => !TOOL_EVENT_RESERVED.has(key)),
+          );
+      } catch (err) {
+        reportError('user_callback', 'eventRules.properties', err);
+      }
+    }
+    const size = safe(() => resultSize(tool.result), 'toolEvent');
+    if (size !== undefined) outcome.result_size_bytes = size;
+    return outcome;
+  }
+
   /** Sends the declared tool event of a settled call (any call when `final`), once. */
   #toolEvent(tool: RecordedTool, final = false): void {
-    if (this.ended || tool.fired || !tool.name || (!tool.settled && !final)) return;
+    if (
+      this.ended ||
+      this.#pausedAt !== undefined ||
+      tool.fired ||
+      !tool.name ||
+      (!tool.settled && !final)
+    )
+      return;
     const rule = state.config.toolRules.get(tool.rawName ?? tool.name);
     if (!rule) return;
     tool.fired = true;
     safe(() => {
-      let custom: Record<string, unknown> = {};
-      try {
-        if (rule.when && !rule.when(tool.args, tool.result)) return;
-      } catch (err) {
-        reportError('user_callback', 'eventRules.when', err);
-        return;
-      }
-      if (rule.properties) {
-        try {
-          const extra = rule.properties(tool.args, tool.result);
-          if (extra && typeof extra === 'object' && !Array.isArray(extra)) custom = extra;
-        } catch (err) {
-          reportError('user_callback', 'eventRules.properties', err);
-        }
-      }
+      const outcome = tool.ruleOutcome ?? this.#toolRuleOutcome(tool);
+      if (outcome.suppressed) return;
+      const custom = outcome.properties;
       const p: Record<string, unknown> = Object.fromEntries(
         Object.entries(custom).filter(([key]) => !TOOL_EVENT_RESERVED.has(key)),
       );
@@ -1602,12 +2332,11 @@ export class Interaction {
         p.mcp_server = tool.mcpServer;
         customKeys = customKeys.filter((key) => key !== 'mcp_server');
       }
-      if (tool.result !== undefined) {
-        const size = safe(() => resultSize(tool.result), 'toolEvent');
-        if (size !== undefined) {
-          p.result_size_bytes = size;
-          customKeys = customKeys.filter((key) => key !== 'result_size_bytes');
-        }
+      // A frozen outcome without a size predates the result: measure it now, rules untouched.
+      const size = outcome.result_size_bytes ?? safe(() => resultSize(tool.result), 'toolEvent');
+      if (size !== undefined) {
+        p.result_size_bytes = size;
+        customKeys = customKeys.filter((key) => key !== 'result_size_bytes');
       }
       this.#send(rule.event, () => fitToolEventProperties(rule.event, p, customKeys));
     });
@@ -1678,7 +2407,13 @@ export class Interaction {
     pauseReason: PauseReason | undefined,
     endReason: EndReason | undefined,
     blockReason: BlockReason | undefined,
+    final: boolean,
+    beforeCapture?: () => void,
   ) {
+    // Redaction may record buffered usage; capture the segment only after it returns.
+    const text =
+      responseText !== undefined && this.captureContent ? redactText(responseText) : undefined;
+    beforeCapture?.();
     const calls = this.#allCalls();
     const last = this.#last;
     // The last call decides: a failed final call fails the answer even after earlier
@@ -1764,10 +2499,12 @@ export class Interaction {
     const breakdown = this.#breakdown();
     if (breakdown.length) p.usage_breakdown = breakdown;
     if (this.toolBreakdown && tools.length) p.tool_breakdown = toolBreakdown(tools);
-    const text =
-      responseText !== undefined && this.captureContent ? redactText(responseText) : undefined;
     if (text !== undefined) p.response_text = text;
     if (this.traceId) p.trace_id = this.traceId;
+    if (final && this.#pauseCount > 0) {
+      p.pause_count = this.#pauseCount;
+      p.total_paused_ms = Math.round(this.#pausedMs);
+    }
     return p;
   }
 
@@ -1851,7 +2588,10 @@ export class Interaction {
     });
   }
 
-  #bindIterable<T>(iterable: AsyncIterable<T>): AsyncGenerator<T, void, undefined> {
+  #bindIterable<T>(
+    iterable: AsyncIterable<T>,
+    retire: () => void,
+  ): AsyncGenerator<T, void, undefined> {
     // eslint-disable-next-line @typescript-eslint/no-this-alias -- generators cannot be arrow functions
     const self = this;
     return (async function* bound() {
@@ -1859,20 +2599,22 @@ export class Interaction {
       let completed = false;
       try {
         while (true) {
-          const next: IteratorResult<T> = await state.interactionStore.run(self, () =>
-            iterator.next(),
-          );
+          // The run's scope too: a restored run's generator acts as the run, not the consumer.
+          const next: IteratorResult<T> = await self.run(() => iterator.next());
           if (next.done) break;
           yield next.value;
         }
         completed = true;
       } catch (err) {
+        retire();
         // The source's error is rethrown as is, whatever ending the interaction does.
         safe(() => self.end(answerEnd(err)), 'bind');
         throw err;
       } finally {
-        if (completed) safe(() => self.end(), 'bind');
-        else {
+        retire();
+        if (completed) {
+          if (!self.paused) safe(() => self.end(), 'bind');
+        } else {
           // The consumer stopped reading early: the client went away.
           self.clientDisconnected();
           safe(() => self.end({ status: 'cancelled' }), 'bind');
@@ -1886,24 +2628,27 @@ export class Interaction {
     })();
   }
 
-  #bindReadable<T>(stream: ReadableStream<T>): ReadableStream<T> {
+  #bindReadable<T>(stream: ReadableStream<T>, retire: () => void): ReadableStream<T> {
     const reader = stream.getReader();
     return new ReadableStream<T>({
       pull: async (controller) => {
         let result: ReadableStreamReadResult<T>;
         try {
-          result = await state.interactionStore.run(this, () => reader.read());
+          result = await this.run(() => reader.read());
         } catch (err) {
+          retire();
           safe(() => this.end(answerEnd(err)), 'bind');
           controller.error(err);
           return;
         }
         if (result.done) {
-          safe(() => this.end(), 'bind');
+          retire();
+          if (!this.paused) safe(() => this.end(), 'bind');
           controller.close();
         } else controller.enqueue(result.value);
       },
       cancel: async (reason) => {
+        retire();
         this.clientDisconnected();
         safe(() => this.end({ status: 'cancelled' }), 'bind');
         await reader.cancel(reason);
@@ -2198,7 +2943,7 @@ export function startInteraction(options: StartInteractionOptions = {}): Interac
   } = options;
   const interaction = new Interaction(rest);
   interaction.keepPrompt(promptText);
-  if (emitPrompt && interaction.trigger === 'user')
+  if (emitPrompt && interaction.trigger === 'user' && !interaction.resumed)
     interaction.emitPrompt({ inputMethod, promptText, attachmentCount, attachmentTypes });
   return interaction;
 }
@@ -2272,7 +3017,8 @@ export async function aiInteraction<T>(
               tracked = interaction.bind(result as Response) as Awaited<T>;
             else if (isStreamLike(result)) interaction.endAfterStreams();
           }
-          if (!interaction.isBound) interaction.end();
+          // A paused run stays open for its resume.
+          if (!interaction.isBound && !interaction.paused) interaction.end();
           return { tracked };
         }, 'aiInteraction') ?? { tracked: result }
       ).tracked;

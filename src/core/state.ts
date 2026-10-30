@@ -68,6 +68,7 @@ interface State {
     analytics: AnalyticsClient | null;
     captureContent: boolean;
     emitLlmCalls: boolean;
+    emitTaskStarted: boolean;
     toolBreakdown: boolean;
     identityFromCookies: boolean;
     /** `true`: built-in masking; a function: built-ins then the hook; `false`: off. */
@@ -102,6 +103,8 @@ interface State {
   recordedErrorTypes: WeakMap<object, string>;
   /** Interactions not yet ended, by id, so finished spans can report into them. */
   openInteractions: Map<string, WeakRef<Interaction>>;
+  /** Paused interactions, by id, shared by the ESM and CommonJS copies so spans resolve them. */
+  pausedInteractions: Map<string, WeakRef<Interaction>>;
   /** Set while the SDK makes its own model calls (the classifier): nothing inside is tracked. */
   untracked: AsyncLocalStorage<boolean>;
   /** Every RudderStack client the SDK sent through or was given, for `flush()`. */
@@ -150,6 +153,7 @@ const fresh = (): State => ({
     analytics: null,
     captureContent: false,
     emitLlmCalls: false,
+    emitTaskStarted: false,
     toolBreakdown: false,
     identityFromCookies: true,
     redact: true,
@@ -170,6 +174,7 @@ const fresh = (): State => ({
   recordedErrors: new WeakSet<object>(),
   recordedErrorTypes: new WeakMap<object, string>(),
   openInteractions: new Map<string, WeakRef<Interaction>>(),
+  pausedInteractions: new Map<string, WeakRef<Interaction>>(),
   untracked: new AsyncLocalStorage<boolean>(),
   clients: new Set<WeakRef<object>>(),
   clientSeen: new WeakSet<object>(),

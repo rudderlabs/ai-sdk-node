@@ -42,6 +42,8 @@ export interface ConfigureOptions {
   captureContent?: boolean;
   /** Also emit one `ai_llm_response_received` per model call. Off by default. */
   emitLlmCalls?: boolean;
+  /** Also emit `ai_task_started` when an `aiTask` run starts (not when it resumes). Off by default. */
+  emitTaskStarted?: boolean;
   /**
    * Add `tool_breakdown` (calls, failures and durations per agent, MCP server, tool and parent
    * tool) to `ai_response_received`.
@@ -186,6 +188,7 @@ export function configure(options: ConfigureOptions = {}): void {
   }
   if ('captureContent' in options) state.config.captureContent = Boolean(options.captureContent);
   if ('emitLlmCalls' in options) state.config.emitLlmCalls = Boolean(options.emitLlmCalls);
+  if ('emitTaskStarted' in options) state.config.emitTaskStarted = Boolean(options.emitTaskStarted);
   if ('toolBreakdown' in options) state.config.toolBreakdown = Boolean(options.toolBreakdown);
   if ('identityFromCookies' in options)
     state.config.identityFromCookies = Boolean(options.identityFromCookies);

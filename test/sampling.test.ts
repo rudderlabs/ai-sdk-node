@@ -1,6 +1,12 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { aiInteraction, configure, trackLimitReached } from '../src/index.ts';
+import {
+  aiInteraction,
+  configure,
+  startInteraction,
+  trackLimitReached,
+  type PausedInteraction,
+} from '../src/index.ts';
 import { bundled, CLIENT_FILE, loadSchema, Schemas, SPEC_FILE } from '../src/check/schema.ts';
 import { parseJson } from '../src/check/json.ts';
 import { emit, fitToolEventProperties, MAX_PROPERTIES_BYTES } from '../src/core/emit.ts';
@@ -39,6 +45,49 @@ describe('sampling (shared fixture)', () => {
 });
 
 describe('sampleRates', () => {
+  it.each([
+    ['3f2c9a4e-8b1d-4c6f-9e2a-7d5b1c0e4a93', 0.5, true],
+    ['11111111-1111-4111-8111-111111111111', 0.5, false],
+    ['11111111-1111-4111-8111-111111111111', undefined, true],
+  ] as const)(
+    'keeps the sampling decision across pauses, resumes and JSON restore (%s, %s)',
+    (interactionId, rate, keep) => {
+      const analytics = setup({
+        emitLlmCalls: true,
+        sampleRates: {
+          ai_llm_response_received: 0,
+          ...(rate === undefined ? {} : { ai_response_received: rate }),
+        },
+      });
+      const original = startInteraction({ userId: 'u', interactionId });
+      original.recordCall(call);
+      original.pause({ reason: 'approval' });
+      original.resume();
+      original.recordCall(call);
+      const snapshot = JSON.parse(
+        JSON.stringify(original.pause({ reason: 'human_input' })),
+      ) as PausedInteraction;
+      const restored = startInteraction({ resume: snapshot });
+      restored.recordCall(call);
+      restored.end();
+      const segments = analytics.named('ai_response_received');
+      expect(segments).toHaveLength(keep ? 3 : 0);
+      expect(analytics.named('ai_llm_response_received')).toHaveLength(0);
+      if (keep) {
+        expect(segments.map((event) => event.properties.response_status)).toEqual([
+          'paused',
+          'paused',
+          'success',
+        ]);
+        for (const event of segments) {
+          expect(event.properties.interaction_id).toBe(interactionId);
+          if (rate === undefined) expect(event.properties).not.toHaveProperty('sample_rate');
+          else expect(event.properties.sample_rate).toBe(rate);
+        }
+      }
+    },
+  );
+
   it('samples limit events by interaction and validates the sampling stamp', () => {
     const analytics = setup({ sampleRates: { ai_limit_reached: 0.1 } });
     for (const interactionId of ['interaction-ü-✓', 'i1']) {
