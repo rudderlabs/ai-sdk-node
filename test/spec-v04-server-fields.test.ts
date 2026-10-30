@@ -743,6 +743,23 @@ describe('same-response twins and enrichment', () => {
     },
   );
 
+  it.each([
+    ['1-token span, wrapper 10 tokens', { inputTokens: 1 }, { inputTokens: 10 }, 10],
+    ['unknown-usage span', { usageKnown: false }, { inputTokens: 10 }, 10],
+    ['explicit-credit span', { inputTokens: 1, credits: 99 }, { inputTokens: 10 }, 10],
+  ])(
+    'prices a span-first twin from the wrapper that replaces it (%s)',
+    async (_n, span, wrapper, credits) => {
+      const analytics = setup({ credits: (c) => c.inputTokens });
+      await aiInteraction({ userId: 'u' }, (i) => {
+        const base = { provider: 'openai', model: 'm', responseId: 'r' };
+        i.recordCall({ ...base, integration: 'tracing', ...span });
+        i.recordCall({ ...base, integration: 'openai', ...wrapper });
+      });
+      expect(analytics.response()).toMatchObject({ llm_call_count: 1, total_credits: credits });
+    },
+  );
+
   it.each(['span first', 'wrapper first'])(
     'lets the wrapper own the usage of a response-ID twin (%s)',
     async (order) => {

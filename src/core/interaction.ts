@@ -1006,7 +1006,15 @@ export class Interaction {
     const creditsExplicit = credits !== undefined;
     const creditsFn = state.config.credits;
     // A repeat enriching a retained report is priced from the retained usage, cost and status.
-    const basis = retained ?? {
+    // A wrapper (or known usage over unknown) replacing a span twin is priced from itself.
+    const replacesTwin =
+      retained !== undefined &&
+      retained.fromSpan !== fromSpan &&
+      !retained.matched &&
+      call.usageKnown !== false &&
+      !call.errorType &&
+      (!fromSpan || !retained.usageKnown);
+    const basis = (replacesTwin ? undefined : retained) ?? {
       inputTokens,
       outputTokens,
       reasoningTokens,
@@ -1020,7 +1028,7 @@ export class Interaction {
     };
     if (
       credits === undefined &&
-      !retained?.creditsExplicit &&
+      (replacesTwin || !retained?.creditsExplicit) &&
       creditsFn &&
       !basis.errorType &&
       basis.usageKnown
