@@ -1005,25 +1005,38 @@ export class Interaction {
     let credits = call.errorType === 'cancelled' ? undefined : creditsOf(call.credits);
     const creditsExplicit = credits !== undefined;
     const creditsFn = state.config.credits;
+    // A repeat enriching a retained report is priced from the retained usage, cost and status.
+    const basis = retained ?? {
+      inputTokens,
+      outputTokens,
+      reasoningTokens,
+      cachedInputTokens,
+      cacheWriteTokens,
+      serviceTier,
+      costUsd,
+      callCount,
+      errorType: call.errorType,
+      usageKnown: call.usageKnown !== false,
+    };
     if (
       credits === undefined &&
       !retained?.creditsExplicit &&
       creditsFn &&
-      !call.errorType &&
-      call.usageKnown !== false
+      !basis.errorType &&
+      basis.usageKnown
     ) {
       try {
         const raw = creditsFn({
           provider: call.provider,
           model: call.model,
-          inputTokens,
-          outputTokens,
-          reasoningTokens,
-          cachedInputTokens,
-          cacheWriteTokens,
-          serviceTier,
-          costUsd,
-          callCount,
+          inputTokens: basis.inputTokens,
+          outputTokens: basis.outputTokens,
+          reasoningTokens: basis.reasoningTokens,
+          cachedInputTokens: basis.cachedInputTokens,
+          cacheWriteTokens: basis.cacheWriteTokens,
+          serviceTier: basis.serviceTier,
+          costUsd: basis.costUsd,
+          callCount: basis.callCount,
           agentName,
           callPurpose,
           fallbackUsed,
@@ -1927,6 +1940,7 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.serverToolCostUsd = later.serverToolCostUsd;
     kept.costUsd = later.costUsd ?? kept.costUsd;
     kept.credits = later.credits;
+    kept.creditsExplicit = later.creditsExplicit;
     kept.usageKnown = true;
   } else if (!kept.usageKnown && later.usageKnown) {
     kept.inputTokens = later.inputTokens;
@@ -1939,6 +1953,7 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.serverToolCostUsd = later.serverToolCostUsd;
     kept.costUsd = later.costUsd;
     kept.credits = later.credits;
+    kept.creditsExplicit = later.creditsExplicit;
     kept.usageKnown = true;
   }
   if (kept.costUsd === undefined && !kept.errorType) kept.costUsd = later.costUsd;
@@ -1950,8 +1965,10 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
   kept.finishReason ??= later.finishReason;
   kept.serviceTier ??= later.serviceTier;
   // A span cannot supply credits computed from usage the adapter replaced.
-  if (kept.credits === undefined && !kept.errorType && !kept.usageKnown)
+  if (kept.credits === undefined && !kept.errorType && !kept.usageKnown) {
     kept.credits = later.credits;
+    kept.creditsExplicit = later.creditsExplicit;
+  }
   kept.callPurpose ??= later.callPurpose;
   kept.fallbackUsed ??= later.fallbackUsed;
   kept.byok ??= later.byok;

@@ -701,3 +701,65 @@ describe('same-response enrichment', () => {
     },
   );
 });
+
+describe('same-response twins and enrichment', () => {
+  it('keeps the retained usage when pricing a metadata-only repeat', async () => {
+    const analytics = setup({ credits: (c) => c.inputTokens });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ provider: 'openai', model: 'm', responseId: 'r', inputTokens: 100 });
+      i.recordCall({ provider: 'openai', model: 'm', responseId: 'r', agentName: 'planner' });
+    });
+    expect(analytics.response()).toMatchObject({ llm_call_count: 1, total_credits: 100 });
+  });
+
+  it('keeps the credits when a repeat enriching the call reports unknown usage', async () => {
+    const analytics = setup({ credits: (c) => c.inputTokens });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ provider: 'openai', model: 'm', responseId: 'r', inputTokens: 100 });
+      i.recordCall({
+        provider: 'openai',
+        model: 'm',
+        responseId: 'r',
+        agentName: 'planner',
+        usageKnown: false,
+      });
+    });
+    expect(analytics.response()).toMatchObject({ total_credits: 100 });
+  });
+
+  it.each([true, false])(
+    'keeps explicit credits adopted from a wrapper through a later enrichment (span first: %s)',
+    async (spanFirst) => {
+      const analytics = setup({ credits: (c) => c.inputTokens });
+      await aiInteraction({ userId: 'u' }, (i) => {
+        const base = { provider: 'openai', model: 'm', responseId: 'r', inputTokens: 10 };
+        const span = { ...base, integration: 'tracing' as const };
+        const wrapper = { ...base, integration: 'openai' as const, credits: 7 };
+        i.recordCall(spanFirst ? span : wrapper);
+        i.recordCall(spanFirst ? wrapper : span);
+        i.recordCall({ ...base, agentName: 'planner' });
+      });
+      expect(analytics.response()).toMatchObject({ llm_call_count: 1, total_credits: 7 });
+    },
+  );
+
+  it.each(['span first', 'wrapper first'])(
+    'lets the wrapper own the usage of a response-ID twin (%s)',
+    async (order) => {
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, (i) => {
+        const base = { provider: 'openai', model: 'm', responseId: 'r' };
+        const span = { ...base, integration: 'tracing' as const, inputTokens: 62 };
+        const wrapper = { ...base, integration: 'openai' as const, inputTokens: 61 };
+        if (order === 'span first') {
+          i.recordCall(span);
+          i.recordCall(wrapper);
+        } else {
+          i.recordCall(wrapper);
+          i.recordCall(span);
+        }
+      });
+      expect(analytics.response()).toMatchObject({ llm_call_count: 1, total_input_tokens: 61 });
+    },
+  );
+});
