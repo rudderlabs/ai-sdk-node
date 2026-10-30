@@ -197,6 +197,58 @@ describe('command line', () => {
     }
   });
 
+  it('classifies an override-only AI event as client traffic', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'rudderstack-ai-check-'));
+    try {
+      const schema = join(dir, 'client.json');
+      writeFileSync(
+        schema,
+        JSON.stringify({
+          $id: 'https://example.com/client',
+          $defs: { ai_custom_client: { required: ['custom'] } },
+        }),
+      );
+      const events = join(dir, 'events.jsonl');
+      writeFileSync(
+        events,
+        JSON.stringify({
+          event: 'ai_custom_client',
+          anonymousId: 'a',
+          properties: { source: 'client' },
+        }),
+      );
+      const result = cli('check', events, '--client-schema', schema, '--no-ai-events');
+      expect(result.code).toBe(1);
+      expect(result.out).toContain("(client schema): properties: missing required 'custom'");
+      expect(result.out).toContain('legacy or other events (no wrapperLibrary): {}');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    ['ai_conversation_pinned', 'title'],
+    ['ai_conversation_pinned', 'name'],
+    ['ai_conversation_shared', 'share_link'],
+    ['ai_conversation_shared', 'title'],
+    ['ai_conversation_shared', 'name'],
+  ])('rejects prohibited %s %s in the handwritten checker', (event, field) => {
+    const schemas = new Schemas(loadSchema(bundled(SPEC_FILE)), loadSchema(bundled(CLIENT_FILE)));
+    expect(
+      schemas.errors(
+        schemas.client,
+        event,
+        parseJson(
+          JSON.stringify({
+            source: 'client',
+            conversation_id: 'c',
+            [field]: 'private',
+          }),
+        ),
+      ),
+    ).toContain('properties: matches a schema it must not');
+  });
+
   it('prints the usage with the npx command names', () => {
     const { code, out } = cli('check', capture('pass'), '--feature', '-h');
     expect(code).toBe(0);
