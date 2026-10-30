@@ -14,6 +14,7 @@ import {
 } from '../src/index.ts';
 import { openInteraction } from '../src/core/interaction.ts';
 import { state } from '../src/core/state.ts';
+import { MAX_PROPERTIES_BYTES } from '../src/core/emit.ts';
 import { RudderStackCallbackHandler } from '../src/langchain/index.ts';
 import { captureWarnings, setup } from './helpers.ts';
 
@@ -1604,4 +1605,63 @@ it.each([
   const restored = startInteraction({ resume: { ...snapshot, ...extra } });
   expect(restored.id).not.toBe(i.id);
   restored.end();
+});
+
+describe('review round 4', () => {
+  const deliverDuring = (analytics: ReturnType<typeof setup>, write: () => void) => {
+    const track = analytics.track.bind(analytics);
+    analytics.track = (message) => {
+      track(message);
+      if (message.properties?.response_status === 'paused') write();
+    };
+  };
+
+  it('restores pending calls with fractional epoch-ms timestamps', () => {
+    const analytics = setup();
+    let i = startInteraction({ userId: 'u', emitPrompt: false });
+    deliverDuring(analytics, () => {
+      i.recordCall({ ...call, startedAt: 1_700_000_000_000.25, endedAt: 1_700_000_000_100.5 });
+    });
+    const snapshot = JSON.parse(JSON.stringify(i.pause())) as PausedInteraction;
+    const id = i.id;
+    i = startInteraction({ resume: snapshot });
+    expect(i.id).toBe(id);
+    i.end();
+    expect(last(analytics).llm_call_count).toBe(1);
+  });
+
+  it.each([false, true])(
+    'ends while paused with a declared event for a tool recorded in delivery (restore=%s)',
+    (restore) => {
+      const analytics = setup({ toolBreakdown: true, eventRules: { tools: { lookup: 'Lookup' } } });
+      let i = startInteraction({ userId: 'u', emitPrompt: false });
+      deliverDuring(analytics, () => {
+        i.recordToolCall(1, [{ name: 'lookup', id: 't1', result: { a: 1 } }]);
+      });
+      const snapshot = JSON.parse(JSON.stringify(i.pause())) as PausedInteraction;
+      if (restore) i = startInteraction({ resume: snapshot });
+      i.end();
+      expect(analytics.named('Lookup')).toHaveLength(1);
+    },
+  );
+
+  it('keeps result_size_bytes of a plain-rule tool after JSON restoration', () => {
+    const analytics = setup({ toolBreakdown: true, eventRules: { tools: { lookup: 'Lookup' } } });
+    let i = startInteraction({ userId: 'u', emitPrompt: false });
+    deliverDuring(analytics, () => {
+      i.recordToolCall(1, [{ name: 'lookup', id: 't1', result: { a: 1 } }]);
+    });
+    const snapshot = JSON.parse(JSON.stringify(i.pause())) as PausedInteraction;
+    i = startInteraction({ resume: snapshot });
+    i.end();
+    expect(analytics.one('Lookup').properties.result_size_bytes).toBeGreaterThan(0);
+  });
+
+  it('keeps SDK-built fields when oversized pause extras are dropped', () => {
+    const analytics = setup();
+    const i = startInteraction({ userId: 'u', emitPrompt: false, variant: 'control' });
+    i.pause({ extraProperties: { variant: 'app', padding: 'x'.repeat(MAX_PROPERTIES_BYTES) } });
+    expect(last(analytics)).toMatchObject({ variant: 'control' });
+    expect(last(analytics)).not.toHaveProperty('padding');
+  });
 });

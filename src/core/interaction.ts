@@ -625,8 +625,8 @@ const PENDING_CALL_FIELDS: PendingFields = [
   ['usage_known', 'usageKnown', 'pb'],
   ['from_span', 'fromSpan', 'pb'],
   ['matched', 'matched', 'pb'],
-  ['started_at', 'startedAt', 'pi'],
-  ['ended_at', 'endedAt', 'pi'],
+  ['started_at', 'startedAt', 'pf'],
+  ['ended_at', 'endedAt', 'pf'],
 ];
 
 const PENDING_TOOL_FIELDS: PendingFields = [
@@ -1827,10 +1827,9 @@ export class Interaction {
       for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'pause');
       responseText ??= this.#spanResponseText;
       const extras = customProperties(extraProperties);
-      const props = safe(
-        () => ({
-          ...extras,
-          ...this.#build(
+      const built = safe(
+        () =>
+          this.#build(
             'paused',
             undefined,
             responseText,
@@ -1844,9 +1843,10 @@ export class Interaction {
               for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'pause');
             },
           ),
-        }),
         'pause',
       );
+      const props = built && { ...extras, ...built };
+      const droppable = built ? Object.keys(extras).filter((key) => !(key in built)) : [];
       // Finalization belongs to segment latency, not to the wait before resume.
       this.#pausedAt = Date.now();
       this.#pausedResponse = props;
@@ -1865,8 +1865,7 @@ export class Interaction {
       // Snapshots carry no content, so a resumed segment classifies from its own text only.
       this.#prompt = this.#answer = this.#messages = undefined;
       // Delivery can reenter and record usage. The closed segment is already detached.
-      if (props)
-        this.#send('ai_response_received', () => fitResponseProperties(props, Object.keys(extras)));
+      if (props) this.#send('ai_response_received', () => fitResponseProperties(props, droppable));
       if (state.openInteractions.get(this.id)?.deref() === this)
         state.openInteractions.delete(this.id);
       this.#freezeToolRules();
@@ -2106,8 +2105,6 @@ export class Interaction {
       this.#clientDisconnected = true;
     for (const fn of this.#beforeEnd.splice(0)) safe(fn, 'end');
     if (this.ended || (endReason && this.paused)) return undefined;
-    // Calls whose outcome never arrived are sent now, as unknown.
-    for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'end');
     const hint = this.#outcome?.calls === this.#callCount ? this.#outcome : undefined;
     if (
       !endReason &&
@@ -2116,12 +2113,15 @@ export class Interaction {
       this.#pause({ reason: pauseReason ?? hint?.pauseReason, responseText, extraProperties });
       return this.#pausedResponse;
     }
-    // Ended while paused: the wait counts as paused time and the final segment starts now.
+    // Ended while paused: the wait counts as paused time and the final segment starts now,
+    // before the tool events below, which are held back while paused.
     if (this.#pausedAt !== undefined) {
       this.#pausedMs += Math.max(0, Date.now() - this.#pausedAt);
       this.#pausedAt = undefined;
       this.#restart();
     }
+    // Calls whose outcome never arrived are sent now, as unknown.
+    for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'end');
     this.#close();
     this.#settled = true;
     const extras = customProperties(extraProperties);
@@ -2228,7 +2228,7 @@ export class Interaction {
     for (const tool of this.#tools) {
       if (tool.fired || tool.ruleOutcome || !tool.name) continue;
       const rule = state.config.toolRules.get(tool.rawName ?? tool.name);
-      if (!rule || (!rule.when && !rule.properties)) continue;
+      if (!rule) continue;
       tool.ruleOutcome = this.#toolRuleOutcome(tool);
       tool.args = tool.result = undefined;
     }
