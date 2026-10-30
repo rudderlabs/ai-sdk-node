@@ -9,6 +9,7 @@ import {
   warnOnce,
 } from './debug.js';
 import { armExitFlush } from './exit.js';
+import { sample, samplingProperties } from './sample.js';
 import { state } from './state.js';
 import type { AnalyticsClient, Integration, MessageContext, TrackMessage } from './types.js';
 
@@ -92,6 +93,19 @@ export function fitProperties(
   return trimmed();
 }
 
+/** Fits response extras with the SDK sampling stamp included in the byte budget. */
+export function fitResponseProperties(
+  properties: Record<string, unknown>,
+  custom: Iterable<string>,
+): Record<string, unknown> {
+  const sampled = samplingProperties('ai_response_received', properties);
+  const fitted = fitProperties('ai_response_received', sampled);
+  if (propertiesBytes(fitted) <= MAX_PROPERTIES_BYTES) return fitted;
+  const p = { ...fitted };
+  for (const key of custom) if (key !== 'sample_rate') Reflect.deleteProperty(p, key);
+  return p;
+}
+
 /**
  * A declared tool event's `properties` within {@link MAX_PROPERTIES_BYTES}: when over, the rule's
  * `properties()` output (`custom` keys) is dropped and the SDK-owned fields are kept, as when
@@ -102,9 +116,10 @@ export function fitToolEventProperties(
   properties: Record<string, unknown>,
   custom: Iterable<string>,
 ): Record<string, unknown> {
+  properties = samplingProperties(event, properties);
   if (propertiesBytes(properties) <= MAX_PROPERTIES_BYTES) return properties;
   const p = { ...properties };
-  for (const key of custom) Reflect.deleteProperty(p, key);
+  for (const key of custom) if (key !== 'sample_rate') Reflect.deleteProperty(p, key);
   warnOnce(
     'tool-event-too-large',
     `${event} was over ${MAX_PROPERTIES_BYTES} bytes; sent without its properties() output`,
@@ -205,7 +220,7 @@ export function rememberClient(analytics: AnalyticsClient | null | undefined): v
   state.clients.add(new WeakRef(analytics));
 }
 
-/** Sends one track call. Never throws. */
+/** Sends one track call, unless `sampleRates` samples it out. Never throws. */
 export function emit(
   analytics: AnalyticsClient | null | undefined,
   event: string,
@@ -223,9 +238,11 @@ export function emit(
     return;
   }
   rememberClient(analytics);
+  const sampled = sample(event, properties);
+  if (!sampled) return;
   const message: TrackMessage = {
     event,
-    properties: fitProperties(event, properties),
+    properties: fitProperties(event, sampled),
     context: messageContext(context, integration),
   };
   message.timestamp = timestamp ?? new Date();

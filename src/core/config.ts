@@ -1,6 +1,7 @@
 import { classifierConfig, type ClassifierOptions } from './classify.js';
 import { ERROR_KINDS, rearmError, rearmWarning, type OnErrorFn } from './debug.js';
 import { registerPrices, type CreditsFn, type ModelPrice } from './pricing.js';
+import { sampleRatesOf } from './sample.js';
 import { evaluatorConfig, type EvaluateFn } from './score.js';
 import type { RedactFn } from './redact.js';
 import { toolRules, type EventRules } from './tool-rules.js';
@@ -107,6 +108,14 @@ export interface ConfigureOptions {
    * call `shutdown()` from your own SIGTERM handler.
    */
   flushOnExit?: boolean;
+  /**
+   * Share of each event to send, by event name, from 0 to 1: `{ ai_llm_response_received: 0.1,
+   * mcp_tool_called: 0.05 }`. The draw is keyed on `interaction_id`, so the sampled events of one
+   * interaction are kept or dropped together (at random for events without one); kept events carry
+   * `sample_rate`. Events not listed are all sent: leave `ai_response_received` out, as cost totals
+   * need every answer. Replaces the previous rates; `null` clears them.
+   */
+  sampleRates?: Record<string, number> | null;
 }
 
 /** `configure({ limits })` validated: the new limits, or a `TypeError`. */
@@ -140,6 +149,7 @@ export function configure(options: ConfigureOptions = {}): void {
   const rules = 'eventRules' in options ? toolRules(options.eventRules) : undefined;
   const evaluator = 'evaluator' in options ? evaluatorConfig(options.evaluator) : undefined;
   const limits = 'limits' in options ? limitsOf(options.limits) : undefined;
+  const sampleRates = 'sampleRates' in options ? sampleRatesOf(options.sampleRates) : undefined;
   let azureDeploymentModels: Map<string, string> | undefined;
   if ('azureDeploymentModels' in options) {
     azureDeploymentModels = new Map();
@@ -197,6 +207,7 @@ export function configure(options: ConfigureOptions = {}): void {
   if ('prices' in options) registerPrices(options.prices);
   if ('credits' in options) state.config.credits = options.credits ?? null;
   if (azureDeploymentModels) state.config.azureDeploymentModels = azureDeploymentModels;
+  if (sampleRates) state.config.sampleRates = sampleRates;
 }
 
 /**

@@ -61,6 +61,7 @@ This repository owns `spec/`. The Python and Go SDKs copy the files they use byt
 | `cookies-v3.json`                  | `test/cookies.test.ts`                            | `node scripts/generate-cookies-fixture.mjs`                                                               |
 | `providers-v0.1.json`              | `test/providers.test.ts`                          | Edit by hand                                                                                              |
 | `redaction-v0.1.json`              | `test/redact.test.ts`                             | Edit by hand                                                                                              |
+| `sampling-v0.1.json`               | `test/sampling.test.ts`                           | Edit by hand                                                                                              |
 | `cassette-conformance-v0.1.json`   | `test/cassette-conformance.test.ts`               | Edit by hand                                                                                              |
 | `migration-check-v0.1.json`        | `test/check.test.ts`                              | Regenerate with the Python checker (`rudderlabs/ai-sdk-python`), then copy it and `migration-check/` here |
 

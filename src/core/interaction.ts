@@ -11,7 +11,7 @@ import {
 import { aiContext } from './context.js';
 import { resolveIdentity, withSessionId, type CookieInput, type RequestLike } from './cookies.js';
 import { debug, reportError, RudderStackAiError, safe, warnOnce } from './debug.js';
-import { emit, fitToolEventProperties } from './emit.js';
+import { emit, fitResponseProperties, fitToolEventProperties } from './emit.js';
 import { answerEnd, normalizeToolErrorType, statusForErrorType } from './errors.js';
 import { creditsOf, priceCall, round8 } from './pricing.js';
 import { normalizeServiceTier, routedModel, routedProvider } from './provider-normalization.js';
@@ -1464,10 +1464,9 @@ export class Interaction {
           ),
         'end',
       ) ?? {};
-    const props = safe(
-      () => ({
-        ...extras,
-        ...this.#build(
+    const built = safe(
+      () =>
+        this.#build(
           status,
           errorType,
           responseText ?? this.#spanResponseText,
@@ -1475,10 +1474,14 @@ export class Interaction {
           endReason,
           blockReason,
         ),
-      }),
       'end',
     );
-    if (props) this.#send('ai_response_received', () => props);
+    const props = built && { ...extras, ...built };
+    if (built && props) {
+      // Extras the SDK overwrote are SDK values now; only the rest may be dropped to fit.
+      const droppable = Object.keys(extras).filter((key) => !Object.hasOwn(built, key));
+      this.#send('ai_response_received', () => fitResponseProperties(props, droppable));
+    }
     const snapshot = {
       prompt: this.#prompt,
       answer: responseText ?? this.#answer,
