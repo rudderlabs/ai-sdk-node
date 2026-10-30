@@ -227,3 +227,28 @@ it('fits response extras including the sampling stamp at the byte boundary', asy
   expect(p.sample_rate).toBe(0.1);
   expect(Buffer.byteLength(JSON.stringify(p))).toBeLessThanOrEqual(MAX_PROPERTIES_BYTES);
 });
+
+it('keeps SDK-built optional fields when oversized extras are dropped', async () => {
+  const analytics = setup();
+  await aiInteraction(
+    {
+      userId: 'u',
+      interactionId: 'i1',
+      conversationId: 'c',
+      variant: 'control',
+      agentVersion: 'v2',
+    },
+    (i) => {
+      i.end({
+        extraProperties: {
+          variant: 'app',
+          agent_version: 'app',
+          padding: 'x'.repeat(MAX_PROPERTIES_BYTES),
+        },
+      });
+    },
+  );
+  const p = analytics.response();
+  expect(p).toMatchObject({ variant: 'control', agent_version: 'v2' });
+  expect(p).not.toHaveProperty('padding');
+});

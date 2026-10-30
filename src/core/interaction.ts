@@ -1464,10 +1464,9 @@ export class Interaction {
           ),
         'end',
       ) ?? {};
-    const props = safe(
-      () => ({
-        ...extras,
-        ...this.#build(
+    const built = safe(
+      () =>
+        this.#build(
           status,
           errorType,
           responseText ?? this.#spanResponseText,
@@ -1475,11 +1474,14 @@ export class Interaction {
           endReason,
           blockReason,
         ),
-      }),
       'end',
     );
-    if (props)
-      this.#send('ai_response_received', () => fitResponseProperties(props, Object.keys(extras)));
+    const props = built && { ...extras, ...built };
+    if (built && props) {
+      // Extras the SDK overwrote are SDK values now; only the rest may be dropped to fit.
+      const droppable = Object.keys(extras).filter((key) => !(key in built));
+      this.#send('ai_response_received', () => fitResponseProperties(props, droppable));
+    }
     const snapshot = {
       prompt: this.#prompt,
       answer: responseText ?? this.#answer,
