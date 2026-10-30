@@ -395,7 +395,7 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
       if (fallback && isApiPromise(pending))
         return withFallback(pending, fallback, onSuccess, onError, (retry) => {
           streamState = retry.state;
-          return original(retry.params, ...args.slice(1));
+          return withCallDetails(scopedDetails, () => original(retry.params, ...args.slice(1)));
         });
       if (isApiPromise(pending)) {
         // HTTP failures surface on responsePromise; the caller still gets the original rejection.

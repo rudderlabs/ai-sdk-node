@@ -1889,3 +1889,29 @@ it('classifies an HTTP 500 gateway body carrying an upstream context rejection',
   ).rejects.toThrow();
   expect(analytics.response().error_type).toBe('context_limit');
 });
+
+it('keeps outer nested-wrapper metadata on a stream resent without stream_options', async () => {
+  const analytics = setup({
+    emitLlmCalls: true,
+    credits: (c) => (c.callPurpose === 'answer' ? 3 : undefined),
+  });
+  const wrapped = wrapOpenAI(wrapOpenAI(raw()), { callPurpose: 'answer', byok: true });
+  llm.reset();
+  llm.script('openai.chat', {
+    status: 400,
+    json: { error: { message: 'Unrecognized request argument supplied: stream_options' } },
+  });
+  await aiInteraction({ userId: 'u' }, async () => {
+    const stream = await wrapped.chat.completions.create({
+      model: 'gpt-4o-mini',
+      messages: ask('hello'),
+      stream: true,
+    });
+    for await (const _ of stream);
+  });
+  expect(analytics.named('ai_llm_response_received').at(-1)!.properties).toMatchObject({
+    call_purpose: 'answer',
+    byok: true,
+    credits: 3,
+  });
+});

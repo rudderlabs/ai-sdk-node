@@ -363,6 +363,8 @@ interface RecordedCall {
   serverToolCostUsd: number | undefined;
   costUsd: number | undefined;
   credits: number | undefined;
+  /** `credits` came from the report itself, not the hook: enrichment never replaces it. */
+  creditsExplicit?: boolean | undefined;
   callPurpose: string | undefined;
   fallbackUsed: boolean | undefined;
   byok: boolean | undefined;
@@ -928,21 +930,26 @@ export class Interaction {
     const endedAt = call.endedAt ?? Date.now();
     const startedAt = Math.min(call.startedAt ?? endedAt, endedAt);
     let responseKey: string | undefined;
+    let retained: RecordedCall | undefined;
     if (call.responseId) {
       // Response IDs are unique per provider only.
       const key = JSON.stringify([call.provider ?? '', call.responseId]);
       const earlier = this.#seen.get(key);
       if (earlier) {
         // Repeated reports need no hook call, unless they can enrich the retained report.
-        if (call.agentName && !earlier.agentName) earlier.agentName = call.agentName;
         const details = ambientDetails;
         const enriches =
+          (call.agentName !== undefined && earlier.agentName === undefined) ||
           ((nonEmpty(call.callPurpose) ?? nonEmpty(details?.callPurpose)) !== undefined &&
             earlier.callPurpose === undefined) ||
           ((call.fallbackUsed ?? details?.fallbackUsed) !== undefined &&
             earlier.fallbackUsed === undefined) ||
           ((call.byok ?? details?.byok) !== undefined && earlier.byok === undefined);
-        if (!(earlier.fromSpan !== fromSpan && !earlier.matched) && !enriches) return false;
+        if (!(earlier.fromSpan !== fromSpan && !earlier.matched) && !enriches) {
+          if (call.agentName && !earlier.agentName) earlier.agentName = call.agentName;
+          return false;
+        }
+        retained = earlier;
       }
       responseKey = key;
     }
@@ -985,15 +992,26 @@ export class Interaction {
       serverToolCostUsd = priced?.serverToolCostUsd;
     }
     const callCount = Math.max(count(call.callCount), 1);
-    const callPurpose = nonEmpty(call.callPurpose) ?? nonEmpty(ambientDetails?.callPurpose);
+    // A repeat that enriches a retained report is priced from the merged report.
+    const callPurpose =
+      retained?.callPurpose ?? nonEmpty(call.callPurpose) ?? nonEmpty(ambientDetails?.callPurpose);
     const flag = (v: unknown, fallback: unknown) =>
       typeof v === 'boolean' ? v : typeof fallback === 'boolean' ? fallback : undefined;
-    const fallbackUsed = flag(call.fallbackUsed, ambientDetails?.fallbackUsed);
-    const byok = flag(call.byok, ambientDetails?.byok);
+    const fallbackUsed =
+      retained?.fallbackUsed ?? flag(call.fallbackUsed, ambientDetails?.fallbackUsed);
+    const byok = retained?.byok ?? flag(call.byok, ambientDetails?.byok);
+    const agentName = retained?.agentName ?? call.agentName;
     // Credits follow the cost rules: never for a cancelled call, the hook only for a successful one.
     let credits = call.errorType === 'cancelled' ? undefined : creditsOf(call.credits);
+    const creditsExplicit = credits !== undefined;
     const creditsFn = state.config.credits;
-    if (credits === undefined && creditsFn && !call.errorType && call.usageKnown !== false) {
+    if (
+      credits === undefined &&
+      !retained?.creditsExplicit &&
+      creditsFn &&
+      !call.errorType &&
+      call.usageKnown !== false
+    ) {
       try {
         const raw = creditsFn({
           provider: call.provider,
@@ -1006,7 +1024,7 @@ export class Interaction {
           serviceTier,
           costUsd,
           callCount,
-          agentName: call.agentName,
+          agentName,
           callPurpose,
           fallbackUsed,
           byok,
@@ -1044,6 +1062,7 @@ export class Interaction {
       serverToolCostUsd,
       costUsd,
       credits,
+      creditsExplicit,
       callPurpose,
       fallbackUsed,
       byok,
@@ -1071,6 +1090,7 @@ export class Interaction {
         if (earlier.fromSpan !== fromSpan && !earlier.matched) mergeTwin(earlier, recorded);
         else {
           const repriced =
+            (earlier.agentName === undefined && recorded.agentName !== undefined) ||
             (earlier.callPurpose === undefined && recorded.callPurpose !== undefined) ||
             (earlier.byok === undefined && recorded.byok !== undefined) ||
             (earlier.fallbackUsed === undefined && recorded.fallbackUsed !== undefined);
@@ -1078,7 +1098,10 @@ export class Interaction {
           earlier.callPurpose ??= recorded.callPurpose;
           earlier.fallbackUsed ??= recorded.fallbackUsed;
           earlier.byok ??= recorded.byok;
-          earlier.credits = repriced ? recorded.credits : (earlier.credits ?? recorded.credits);
+          if (!earlier.creditsExplicit) {
+            earlier.credits = repriced ? recorded.credits : (earlier.credits ?? recorded.credits);
+            earlier.creditsExplicit = recorded.creditsExplicit;
+          }
         }
         return false;
       }

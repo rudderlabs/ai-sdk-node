@@ -665,3 +665,39 @@ it('classifies a wrapped context limit inside an HTTP 500 body', () => {
     errorTypeForError({ status: 500, body: { error: { message: 'prompt is too long' } } }),
   ).toBe('context_limit');
 });
+
+describe('same-response enrichment', () => {
+  const same = { ...call, inputTokens: 10, outputTokens: 10, responseId: 'r1' };
+
+  it('reprices when a duplicate supplies the agent name', async () => {
+    const analytics = setup({ credits: (c) => (c.agentName === 'planner' ? 4 : undefined) });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall(same);
+      i.recordCall({ ...same, agentName: 'planner' });
+    });
+    expect(analytics.response()).toMatchObject({ llm_call_count: 1, total_credits: 4 });
+  });
+
+  it('prices from the merged metadata of the retained report', async () => {
+    const analytics = setup({
+      credits: (c) => (c.callPurpose === 'answer' ? (c.byok ? 0 : 7) : undefined),
+    });
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ ...same, callPurpose: 'answer' });
+      i.recordCall({ ...same, byok: true });
+    });
+    expect(analytics.response()).toMatchObject({ llm_call_count: 1, total_credits: 0 });
+  });
+
+  it.each([undefined, 1])(
+    'keeps explicit credits when metadata enriches (hook %s)',
+    async (hook) => {
+      const analytics = setup(hook === undefined ? {} : { credits: () => 1 });
+      await aiInteraction({ userId: 'u' }, (i) => {
+        i.recordCall({ ...same, credits: 7 });
+        i.recordCall({ ...same, callPurpose: 'answer' });
+      });
+      expect(analytics.response()).toMatchObject({ llm_call_count: 1, total_credits: 7 });
+    },
+  );
+});
