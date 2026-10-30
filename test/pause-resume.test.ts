@@ -1783,6 +1783,63 @@ describe('review round 4', () => {
     expect(analytics.one('Lookup').properties.result_size_bytes).toBeGreaterThan(0);
   });
 
+  it('restores a direct snapshot of a tool recorded without a result in delivery', () => {
+    const analytics = setup({ toolBreakdown: true, eventRules: { tools: { lookup: 'Lookup' } } });
+    const original = startInteraction({ userId: 'u', emitPrompt: false });
+    deliverDuring(analytics, () => {
+      original.recordToolCall(1, [{ name: 'lookup', id: 't1' }]);
+    });
+    const snapshot = original.pause();
+    expect(snapshot?.pending_tools?.[0]?.rule_outcome).not.toHaveProperty('result_size_bytes');
+    const i = startInteraction({ resume: snapshot });
+    expect(i.id).toBe(original.id);
+  });
+
+  it.each([false, true])(
+    'measures a result recorded after resume for a frozen outcome (JSON=%s)',
+    (json) => {
+      const analytics = setup({ toolBreakdown: true, eventRules: { tools: { lookup: 'Lookup' } } });
+      let i = startInteraction({ userId: 'u', emitPrompt: false });
+      deliverDuring(analytics, () => {
+        i.recordToolCall(1, [{ name: 'lookup', id: 't1' }]);
+      });
+      const snapshot = i.pause();
+      if (json) i = startInteraction({ resume: portable(snapshot) });
+      i.resume();
+      i.recordToolResult('t1', { result: 'abcd', error: false });
+      expect(analytics.one('Lookup').properties.result_size_bytes).toBe(4);
+    },
+  );
+
+  it('resumes before each tool of a batch when an earlier tool event pauses the run', () => {
+    const analytics = setup({
+      eventRules: { tools: { first: 'First', second: 'Second' } },
+    });
+    const i = startInteraction({ userId: 'u', emitPrompt: false });
+    const track = analytics.track.bind(analytics);
+    analytics.track = (message) => {
+      track(message);
+      if (message.event === 'First') i.pause();
+    };
+    i.recordToolCall(2, [
+      { id: 'a', name: 'first', error: false },
+      { id: 'b', name: 'second', error: false },
+    ]);
+    expect(analytics.named('Second')).toHaveLength(1);
+    i.end();
+    expect(last(analytics).tool_call_count).toBe(1);
+  });
+
+  it('shares paused runs across module copies through the SDK state', () => {
+    setup();
+    const i = startInteraction({ userId: 'u' });
+    i.pause();
+    expect(state.pausedInteractions.get(i.id)?.deref()).toBe(i);
+    i.resume();
+    expect(state.pausedInteractions.has(i.id)).toBe(false);
+    i.end();
+  });
+
   it('keeps SDK-built fields when oversized pause extras are dropped', () => {
     const analytics = setup();
     const i = startInteraction({ userId: 'u', emitPrompt: false, variant: 'control' });

@@ -782,15 +782,13 @@ const count = (v: unknown): number =>
 const isSpanIntegration = (integration: Integration | undefined): boolean =>
   integration?.startsWith('tracing') ?? false;
 
-// Paused runs, by id: outside the open registry (no TTL or shutdown ending), but a span that
-// finishes while paused still reports into its run.
-const pausedInteractions = new Map<string, WeakRef<Interaction>>();
-
+// Paused runs (state.pausedInteractions), by id: outside the open registry (no TTL or shutdown
+// ending), but a span that finishes while paused still reports into its run, in either module format.
 // An interaction dropped without end() (a stream never read, startInteraction without end) leaves
 // no entry behind once it is collected.
 const forgotten = new FinalizationRegistry<string>((id) => {
   if (!state.openInteractions.get(id)?.deref()) state.openInteractions.delete(id);
-  if (!pausedInteractions.get(id)?.deref()) pausedInteractions.delete(id);
+  if (!state.pausedInteractions.get(id)?.deref()) state.pausedInteractions.delete(id);
 });
 
 let nextSweep = 0;
@@ -841,7 +839,7 @@ function admit(): boolean {
 /** The open or paused (not yet ended) interaction with this id, if any. */
 export function openInteraction(id: string): Interaction | undefined {
   const interaction =
-    state.openInteractions.get(id)?.deref() ?? pausedInteractions.get(id)?.deref();
+    state.openInteractions.get(id)?.deref() ?? state.pausedInteractions.get(id)?.deref();
   return interaction && !interaction.ended ? interaction : undefined;
 }
 
@@ -1050,7 +1048,7 @@ export class Interaction {
     this.#context = o.context;
     this.#untracked = !(safe(admit, 'Interaction') ?? true);
     if (this.#untracked) return;
-    if (resume) pausedInteractions.delete(this.id);
+    if (resume) state.pausedInteractions.delete(this.id);
     state.openInteractions.set(this.id, new WeakRef(this));
     forgotten.register(this, this.id);
     if (resume && r) this.#restorePending(r);
@@ -1545,14 +1543,16 @@ export class Interaction {
     toolCalls?: ReadonlyArray<string | null | undefined | ToolCall>,
   ): void {
     if (this.#untracked || (toolCalls ? toolCalls.length === 0 : count(n) === 0)) return;
-    this.resume();
     if (!toolCalls) {
+      this.resume();
       const calls = count(n);
       const tool = emptyTool(calls);
       if (calls && !this.#addTool(tool)) this.#foldTool(tool);
       return;
     }
     for (const item of toolCalls) {
+      // An earlier item's callback may have paused the run.
+      this.resume();
       const call: ToolCall = item !== null && typeof item === 'object' ? item : { id: item };
       const id = nonEmpty(call.id);
       const rawName = nonEmpty(call.name);
@@ -1825,7 +1825,7 @@ export class Interaction {
     this.#endAfterStreams = false;
     if (state.openInteractions.get(this.id)?.deref() === this)
       state.openInteractions.delete(this.id);
-    pausedInteractions.set(this.id, new WeakRef(this));
+    state.pausedInteractions.set(this.id, new WeakRef(this));
     try {
       if (!this.#clientDisconnected && this.#disconnected && safe(this.#disconnected) === true)
         this.#clientDisconnected = true;
@@ -1892,7 +1892,8 @@ export class Interaction {
     this.#pausedMs += Math.max(0, Date.now() - this.#pausedAt);
     this.#pausedAt = undefined;
     this.#restart();
-    if (pausedInteractions.get(this.id)?.deref() === this) pausedInteractions.delete(this.id);
+    if (state.pausedInteractions.get(this.id)?.deref() === this)
+      state.pausedInteractions.delete(this.id);
     state.openInteractions.set(this.id, new WeakRef(this));
   }
 
@@ -2074,7 +2075,8 @@ export class Interaction {
     this.ended = true;
     if (state.openInteractions.get(this.id)?.deref() === this)
       state.openInteractions.delete(this.id);
-    if (pausedInteractions.get(this.id)?.deref() === this) pausedInteractions.delete(this.id);
+    if (state.pausedInteractions.get(this.id)?.deref() === this)
+      state.pausedInteractions.delete(this.id);
   }
 
   #end({
@@ -2276,7 +2278,8 @@ export class Interaction {
         reportError('user_callback', 'eventRules.properties', err);
       }
     }
-    outcome.result_size_bytes = safe(() => resultSize(tool.result), 'toolEvent');
+    const size = safe(() => resultSize(tool.result), 'toolEvent');
+    if (size !== undefined) outcome.result_size_bytes = size;
     return outcome;
   }
 
@@ -2316,8 +2319,10 @@ export class Interaction {
         p.mcp_server = tool.mcpServer;
         customKeys = customKeys.filter((key) => key !== 'mcp_server');
       }
-      if (outcome.result_size_bytes !== undefined) {
-        p.result_size_bytes = outcome.result_size_bytes;
+      // A frozen outcome without a size predates the result: measure it now, rules untouched.
+      const size = outcome.result_size_bytes ?? safe(() => resultSize(tool.result), 'toolEvent');
+      if (size !== undefined) {
+        p.result_size_bytes = size;
         customKeys = customKeys.filter((key) => key !== 'result_size_bytes');
       }
       this.#send(rule.event, () => fitToolEventProperties(rule.event, p, customKeys));
