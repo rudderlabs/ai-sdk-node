@@ -11,8 +11,8 @@
     "node": ">=24"
   },
   "dependencies": {
-    "@openai/agents": "0.20.0",
-    "@opentelemetry/api": "1.9.1",
+    "@openai/agents": "0.21.0",
+    "@opentelemetry/api": "1.10.0",
     "@opentelemetry/sdk-trace-node": "2.12.0",
     "@rudderstack/ai": "file:../..",
     "@rudderstack/rudder-sdk-node": "3.0.16"
