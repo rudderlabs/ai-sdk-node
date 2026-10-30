@@ -93,6 +93,19 @@ export function fitProperties(
   return trimmed();
 }
 
+/** Fits response extras with the SDK sampling stamp included in the byte budget. */
+export function fitResponseProperties(
+  properties: Record<string, unknown>,
+  custom: Iterable<string>,
+): Record<string, unknown> {
+  const sampled = samplingProperties('ai_response_received', properties);
+  const fitted = fitProperties('ai_response_received', sampled);
+  if (propertiesBytes(fitted) <= MAX_PROPERTIES_BYTES) return fitted;
+  const p = { ...fitted };
+  for (const key of custom) if (key !== 'sample_rate') Reflect.deleteProperty(p, key);
+  return p;
+}
+
 /**
  * A declared tool event's `properties` within {@link MAX_PROPERTIES_BYTES}: when over, the rule's
  * `properties()` output (`custom` keys) is dropped and the SDK-owned fields are kept, as when

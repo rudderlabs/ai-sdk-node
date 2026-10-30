@@ -206,3 +206,24 @@ describe('review regressions', () => {
     expect(Buffer.byteLength(JSON.stringify(fitted))).toBeLessThanOrEqual(MAX_PROPERTIES_BYTES);
   });
 });
+
+it('fits response extras including the sampling stamp at the byte boundary', async () => {
+  const plain = setup();
+  await aiInteraction(
+    { userId: 'u', interactionId: 'interaction-ü-✓', conversationId: 'c' },
+    (i) => {
+      i.end({ extraProperties: { padding: '' } });
+    },
+  );
+  const paddingBytes = MAX_PROPERTIES_BYTES - Buffer.byteLength(JSON.stringify(plain.response()));
+  const analytics = setup({ sampleRates: { ai_response_received: 0.1 } });
+  await aiInteraction(
+    { userId: 'u', interactionId: 'interaction-ü-✓', conversationId: 'c' },
+    (i) => {
+      i.end({ extraProperties: { padding: 'x'.repeat(paddingBytes) } });
+    },
+  );
+  const p = analytics.response();
+  expect(p.sample_rate).toBe(0.1);
+  expect(Buffer.byteLength(JSON.stringify(p))).toBeLessThanOrEqual(MAX_PROPERTIES_BYTES);
+});

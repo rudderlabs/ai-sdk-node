@@ -11,7 +11,7 @@ import {
 import { aiContext } from './context.js';
 import { resolveIdentity, withSessionId, type CookieInput, type RequestLike } from './cookies.js';
 import { debug, reportError, RudderStackAiError, safe, warnOnce } from './debug.js';
-import { emit, fitToolEventProperties } from './emit.js';
+import { emit, fitResponseProperties, fitToolEventProperties } from './emit.js';
 import { answerEnd, normalizeToolErrorType, statusForErrorType } from './errors.js';
 import { creditsOf, priceCall, round8 } from './pricing.js';
 import { normalizeServiceTier, routedModel, routedProvider } from './provider-normalization.js';
@@ -1478,7 +1478,8 @@ export class Interaction {
       }),
       'end',
     );
-    if (props) this.#send('ai_response_received', () => props);
+    if (props)
+      this.#send('ai_response_received', () => fitResponseProperties(props, Object.keys(extras)));
     const snapshot = {
       prompt: this.#prompt,
       answer: responseText ?? this.#answer,
