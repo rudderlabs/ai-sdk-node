@@ -1806,7 +1806,10 @@ export class Interaction {
    */
   pause(options: PauseOptions = {}): PausedInteraction | undefined {
     try {
-      return this.#pause(options ?? {});
+      const scope = this.#savedScope();
+      return scope
+        ? state.contextStore.run(scope, () => this.#pause(options ?? {}))
+        : this.#pause(options ?? {});
     } catch (err) {
       reportError('internal', 'pause', err);
       return undefined;
@@ -2133,6 +2136,10 @@ export class Interaction {
     }
     // Calls whose outcome never arrived are sent now, as unknown.
     for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'end');
+    if (this.ended) return undefined;
+    // A pause a tool-event callback requested stands unless the caller named a final status.
+    if (!endReason && status === undefined && this.#pausedAt !== undefined)
+      return this.#pausedResponse;
     this.#close();
     this.#settled = true;
     const extras = customProperties(extraProperties);

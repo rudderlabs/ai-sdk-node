@@ -160,6 +160,40 @@ it('keeps a pause requested by a finalizer when end() has no explicit status', (
   expect(last(analytics)).toMatchObject({ response_status: 'success', pause_count: 1 });
 });
 
+it.each(['when', 'properties'] as const)(
+  'keeps a pause requested by a declared-tool %s callback when end() has no explicit status',
+  (hook) => {
+    const analytics = setup({
+      eventRules: {
+        tools: {
+          lookup: {
+            event: 'lookup_done',
+            when: () => {
+              if (hook === 'when') i.pause({ reason: 'approval' });
+              return true;
+            },
+            properties: () => {
+              if (hook === 'properties') i.pause({ reason: 'approval' });
+              return {};
+            },
+          },
+        },
+      },
+    });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall(call);
+    i.recordToolCall(1, [{ id: 'tool', name: 'lookup' }]);
+    i.end();
+    expect(i.paused && !i.ended).toBe(true);
+    expect(
+      analytics.named('ai_response_received').map((e) => e.properties.response_status),
+    ).toEqual(['paused']);
+    i.resume();
+    i.end();
+    expect(last(analytics)).toMatchObject({ response_status: 'success', pause_count: 1 });
+  },
+);
+
 it('lets an explicit error status end a run its finalizer paused', () => {
   const analytics = setup();
   const i = startInteraction({ userId: 'u' });
@@ -1283,6 +1317,18 @@ describe('review regressions', () => {
     resumed.beforeEnd(() => trackAction({ interactionId: resumed.id, actionType: 'accepted' }));
     await aiContext({ userId: 'worker', conversationId: 'worker-c' }, async () => {
       resumed.end();
+    });
+    const [event] = a.named('ai_user_action');
+    expect(event?.userId).toBe('saved');
+    expect(event?.properties.conversation_id).toBe('saved-c');
+  });
+  it('pauses a continuation in its saved scope when pause() is called under another request', async () => {
+    const a = setup({ serverFeedback: true });
+    const saved = startInteraction({ userId: 'saved', conversationId: 'saved-c' });
+    const resumed = startInteraction({ resume: JSON.parse(JSON.stringify(saved.pause())) });
+    resumed.beforeEnd(() => trackAction({ interactionId: resumed.id, actionType: 'accepted' }));
+    await aiContext({ userId: 'worker', conversationId: 'worker-c' }, async () => {
+      resumed.pause();
     });
     const [event] = a.named('ai_user_action');
     expect(event?.userId).toBe('saved');
