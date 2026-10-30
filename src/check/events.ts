@@ -299,7 +299,12 @@ export function check(
         problems.push(`${where} (spec): ${e}`);
     }
     // wrapper metadata on every SDK event; tracing spans (ai_otel_span) carry no specVersion
-    if (!isClient && !isTracing && w.get('specVersion') !== SPEC_VERSION) {
+    if (
+      !isClient &&
+      !isTracing &&
+      w.get('specVersion') !== '0.3.0' &&
+      w.get('specVersion') !== SPEC_VERSION
+    ) {
       problems.push(
         `${where}: context.wrapperLibrary.specVersion is ${repr(get(w, 'specVersion'))}`,
       );

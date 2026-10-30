@@ -1,5 +1,5 @@
 /**
- * `@rudderstack/ai`: automatic RudderStack AI events (spec v0.3).
+ * `@rudderstack/ai`: automatic RudderStack AI events (spec v0.4).
  *
  * Integrations live in sub-paths: `@rudderstack/ai/openai`, `/anthropic`, `/bedrock`,
  * `/google-genai`, `/openai-agents`, `/vercel-ai-sdk`, `/langchain`, `/claude-agent-sdk` and

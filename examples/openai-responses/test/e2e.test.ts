@@ -42,7 +42,7 @@ it('matches the node-openai-responses cassette: tools, chaining, reasoning token
     'ai_user_prompt_created',
     'ai_response_received',
   ]);
-  // The follow-up is cut off at max_output_tokens: incomplete under spec v0.3.
+  // The follow-up is cut off at max_output_tokens: incomplete under spec v0.4.
   assertCassetteRuns([events], cassette, 'openai', [{}, { status: 'incomplete' }]);
   expect(llm.pending()).toBe(0);
 

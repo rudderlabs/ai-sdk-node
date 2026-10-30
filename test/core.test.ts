@@ -122,7 +122,7 @@ describe('interaction totals', () => {
     expect(breakdown.map((e) => e.call_count)).toEqual([2, 1]);
     expect(breakdown.map((e) => e.total_tokens)).toEqual([2110, 4010]);
     expect(p).not.toHaveProperty('spec_version');
-    expect(prompt.context.wrapperLibrary).toMatchObject({ specVersion: '0.3.0' });
+    expect(prompt.context.wrapperLibrary).toMatchObject({ specVersion: '0.4.0' });
     const sum = breakdown.reduce((a, e) => a + (e.cost_usd ?? 0), 0);
     expect(Math.round(sum * 1e8) / 1e8).toBe(p.total_cost_usd);
     expect(breakdown[1]!.cost_usd).toBeCloseTo((380 * 3 + 3200 * 0.3 + 430 * 15) / 1e6, 10);
@@ -1643,7 +1643,7 @@ describe('wrapperLibrary', () => {
     expect(analytics.events[0]!.context.wrapperLibrary).toEqual({
       name: '@rudderstack/ai',
       version: VERSION,
-      specVersion: '0.3.0',
+      specVersion: '0.4.0',
       integration: 'manual',
     });
   });
@@ -1691,7 +1691,7 @@ describe('wrapperLibrary', () => {
     expect(prompt!.context.wrapperLibrary).toEqual({
       name: '@rudderstack/ai',
       version: VERSION,
-      specVersion: '0.3.0',
+      specVersion: '0.4.0',
       integration: 'manual',
       wrapperLibrary: outer,
     });

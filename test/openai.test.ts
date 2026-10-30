@@ -1685,7 +1685,7 @@ describe('errorTypeForError', () => {
   });
 });
 
-describe('spec v0.3 call fields and outcomes', () => {
+describe('spec v0.4 call fields and outcomes', () => {
   const chatJson = (id: string, choice: Record<string, unknown>, extra: object = {}) => ({
     json: {
       id,

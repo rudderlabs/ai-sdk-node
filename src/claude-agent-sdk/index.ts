@@ -656,7 +656,7 @@ export class ResultRecorder {
         integration: INTEGRATION,
         provider: providerOf(d.provider),
         model,
-        // SDK inputTokens excludes cache reads and writes: normalise to spec v0.3
+        // SDK inputTokens excludes cache reads and writes: normalise to spec v0.4
         inputTokens: d.input + d.cacheRead + d.cacheWrite,
         outputTokens: d.output,
         ...(d.thinking === undefined ? {} : { reasoningTokens: Math.min(d.thinking, d.output) }),

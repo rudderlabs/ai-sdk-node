@@ -31,7 +31,7 @@ describe('spec: end_reason', () => {
       wrapperLibrary: {
         name: '@rudderstack/ai',
         version: VERSION,
-        specVersion: '0.3.0',
+        specVersion: '0.4.0',
         integration: 'manual',
       },
     },

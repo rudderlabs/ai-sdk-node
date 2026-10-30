@@ -31,7 +31,7 @@ const required = [
   'package.json',
   'README.md',
   'LICENSE.md',
-  'spec/ai-events-v0.3.schema.json',
+  'spec/ai-events-v0.4.schema.json',
   'spec/ai-otel-span-v0.1.schema.json',
   'spec/ai-client-events-v0.2.schema.json',
   'dist/cli.mjs',
