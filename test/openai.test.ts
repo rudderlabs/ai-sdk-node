@@ -1852,3 +1852,40 @@ describe('spec v0.3 call fields and outcomes', () => {
     ]);
   });
 });
+
+it('applies outer nested-wrapper metadata before emitting the per-call event', async () => {
+  const analytics = setup({
+    emitLlmCalls: true,
+    credits: (c) => (c.callPurpose === 'answer' ? 3 : undefined),
+  });
+  const wrapped = wrapOpenAI(wrapOpenAI(raw()), {
+    callPurpose: 'answer',
+    byok: true,
+    fallbackUsed: true,
+  });
+  await aiInteraction({ userId: 'u' }, () =>
+    wrapped.chat.completions.create({ model: 'gpt-4o-mini', messages: ask('hi') }),
+  );
+  expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+    call_purpose: 'answer',
+    byok: true,
+    fallback_used: true,
+    credits: 3,
+  });
+});
+
+it('classifies an HTTP 500 gateway body carrying an upstream context rejection', async () => {
+  const analytics = setup();
+  llm.script('openai.chat', {
+    status: 500,
+    json: {
+      error: { message: 'upstream rejected request: prompt is too long', type: 'server_error' },
+    },
+  });
+  await expect(
+    aiInteraction({ userId: 'u' }, () =>
+      client().chat.completions.create({ model: 'gpt-4o-mini', messages: ask('hi') }),
+    ),
+  ).rejects.toThrow();
+  expect(analytics.response().error_type).toBe('context_limit');
+});
