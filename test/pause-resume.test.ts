@@ -947,6 +947,36 @@ it.each(['call', 'tool'])('publishes the capped %s before onError can pause', (k
   expect(last(analytics)[kind === 'call' ? 'llm_call_count' : 'tool_call_count']).toBe(0);
 });
 
+it('serializes a folded call that is both last and last successful once', () => {
+  const analytics = setup({ limits: { maxCallsPerInteraction: 1 } });
+  const track = analytics.track.bind(analytics);
+  const i = startInteraction({ userId: 'u', emitPrompt: false });
+  // Calls reported while the pause is delivered stay pending in the snapshot.
+  analytics.track = (message) => {
+    track(message);
+    if (
+      message.event === 'ai_response_received' &&
+      message.properties?.response_status === 'paused'
+    ) {
+      i.recordCall({ ...call, integration: 'openai', responseId: 'first' });
+      i.recordCall({ ...call, integration: 'openai', responseId: 'folded' });
+    }
+  };
+  const snapshot = portable(i.pause());
+  expect(snapshot.pending_calls?.filter((p) => p.history_only)).toEqual([
+    expect.objectContaining({ response_id: 'folded', last: true, last_ok: true }),
+  ]);
+  const resumed = startInteraction({ resume: snapshot });
+  resumed.recordCall({
+    ...call,
+    integration: 'tracing',
+    responseId: 'folded',
+    finishReason: 'length',
+  });
+  resumed.end();
+  expect(last(analytics)).toMatchObject({ response_status: 'incomplete', error_type: 'length' });
+});
+
 it('keeps pause in progress through synchronous delivery callbacks', () => {
   const analytics = setup();
   const i = startInteraction({ userId: 'u', emitPrompt: false });
@@ -1241,6 +1271,19 @@ describe('review regressions', () => {
       i.run(() => trackAction({ interactionId: i.id, actionType: 'accepted' }));
     });
     i.end();
+    const [event] = a.named('ai_user_action');
+    expect(event?.userId).toBe('saved');
+    expect(event?.properties.conversation_id).toBe('saved-c');
+  });
+  it('finalizes a continuation in its saved scope when end() is called under another request', async () => {
+    const a = setup({ serverFeedback: true });
+    const saved = startInteraction({ userId: 'saved', conversationId: 'saved-c' });
+    const snapshot = JSON.parse(JSON.stringify(saved.pause()));
+    const resumed = startInteraction({ resume: snapshot });
+    resumed.beforeEnd(() => trackAction({ interactionId: resumed.id, actionType: 'accepted' }));
+    await aiContext({ userId: 'worker', conversationId: 'worker-c' }, async () => {
+      resumed.end();
+    });
     const [event] = a.named('ai_user_action');
     expect(event?.userId).toBe('saved');
     expect(event?.properties.conversation_id).toBe('saved-c');

@@ -1684,27 +1684,30 @@ export class Interaction {
     this.#primary = { model, provider, calls: this.#callCount };
   }
 
+  /** A continuation, restored or in process, acts as the run's own saved identity and scope. */
+  #savedScope(): ReturnType<typeof state.contextStore.getStore> | undefined {
+    if (!this.#resumed && this.#pauseCount === 0) return undefined;
+    return {
+      ...state.contextStore.getStore(),
+      userId: this.userId,
+      anonymousId: this.anonymousId,
+      conversationId: this.conversationId,
+      feature: this.feature,
+      surface: this.surface,
+      accountId: this.accountId,
+      onBehalfOf: this.onBehalfOf,
+      agentVersion: this.agentVersion,
+      variant: this.variant,
+      cookies: undefined,
+      request: undefined,
+      identityFromCookies: false,
+    };
+  }
+
   /** Runs `fn` with this interaction active, so model calls inside report into it. */
   run<T>(fn: () => T): T {
-    // A continuation, restored or in process, acts as the run's own saved identity and scope.
-    if (this.#resumed || this.#pauseCount > 0) {
-      const context = {
-        ...state.contextStore.getStore(),
-        userId: this.userId,
-        anonymousId: this.anonymousId,
-        conversationId: this.conversationId,
-        feature: this.feature,
-        surface: this.surface,
-        accountId: this.accountId,
-        onBehalfOf: this.onBehalfOf,
-        agentVersion: this.agentVersion,
-        variant: this.variant,
-        cookies: undefined,
-        request: undefined,
-        identityFromCookies: false,
-      };
-      return state.contextStore.run(context, () => state.interactionStore.run(this, fn));
-    }
+    const scope = this.#savedScope();
+    if (scope) return state.contextStore.run(scope, () => state.interactionStore.run(this, fn));
     return aiContext({ agentVersion: this.agentVersion, variant: this.variant }, () =>
       state.interactionStore.run(this, fn),
     );
@@ -2001,15 +2004,15 @@ export class Interaction {
       ...(c === this.#last ? { last: true } : {}),
       ...(c === this.#lastOk?.call ? { last_ok: true } : {}),
     }));
-    for (const [c, role] of [
-      [this.#last, 'last'],
-      [this.#lastOk?.call, 'last_ok'],
-    ] as const) {
+    // A history-only call that is both the last and the last successful one is written once.
+    const lastOk = this.#lastOk?.call;
+    for (const c of new Set([this.#last, lastOk])) {
       if (c && !calls.includes(c))
         pending.push({
           ...pendingRecord(c, PENDING_CALL_FIELDS),
           history_only: true,
-          [role]: true,
+          ...(c === this.#last ? { last: true } : {}),
+          ...(c === lastOk ? { last_ok: true } : {}),
         });
     }
     if (pending.length) s.pending_calls = pending;
@@ -2052,7 +2055,10 @@ export class Interaction {
   /** Emits the segment response and returns its properties. A paused end can resume; a final end is idempotent. Never throws. */
   end(options: EndOptions = {}): Record<string, unknown> | undefined {
     try {
-      return this.#end(options ?? {});
+      const scope = this.#savedScope();
+      return scope
+        ? state.contextStore.run(scope, () => this.#end(options ?? {}))
+        : this.#end(options ?? {});
     } catch (err) {
       reportError('internal', 'end', err);
       this.#close();
