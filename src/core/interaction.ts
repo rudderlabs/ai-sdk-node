@@ -1479,7 +1479,7 @@ export class Interaction {
     const props = built && { ...extras, ...built };
     if (built && props) {
       // Extras the SDK overwrote are SDK values now; only the rest may be dropped to fit.
-      const droppable = Object.keys(extras).filter((key) => !(key in built));
+      const droppable = Object.keys(extras).filter((key) => !Object.hasOwn(built, key));
       this.#send('ai_response_received', () => fitResponseProperties(props, droppable));
     }
     const snapshot = {

@@ -252,3 +252,12 @@ it('keeps SDK-built optional fields when oversized extras are dropped', async ()
   expect(p).toMatchObject({ variant: 'control', agent_version: 'v2' });
   expect(p).not.toHaveProperty('padding');
 });
+
+it('drops an oversized extra named like an Object.prototype member', async () => {
+  const analytics = setup();
+  await aiInteraction({ userId: 'u' }, (i) => {
+    i.end({ extraProperties: { constructor: 'x'.repeat(MAX_PROPERTIES_BYTES) } });
+  });
+  const p = analytics.response();
+  expect(Buffer.byteLength(JSON.stringify(p))).toBeLessThanOrEqual(MAX_PROPERTIES_BYTES);
+});
