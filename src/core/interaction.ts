@@ -31,6 +31,8 @@ export interface InteractionOptions {
   anonymousId?: string | undefined;
   /** Conversation (thread, chat) ID. Minted when missing, because every event requires one. */
   conversationId?: string | undefined;
+  /** Since v0.4. With no explicit or context conversation ID, use interactionId as conversationId. Default: false. */
+  oneShot?: boolean | undefined;
   /** Use your own interaction ID instead of a generated UUID. */
   interactionId?: string | undefined;
   /** The AI feature, for example `support_bot`. */
@@ -472,14 +474,17 @@ function resolveOptions(options: InteractionOptions) {
   const identity = resolveIdentity(options, ctx);
   const trigger: Trigger = options.trigger ?? 'user';
   const context = options.context ?? ctx.context;
+  const id = nonEmpty(options.interactionId) ?? randomUUID();
   return {
     startedAt: Math.min(startedAt, now),
     userId: identity.userId,
     anonymousId: identity.anonymousId,
     // Empty IDs would fail the spec (minLength 1): treat them as absent.
     conversationId:
-      nonEmpty(options.conversationId) ?? nonEmpty(ctx.conversationId) ?? randomUUID(),
-    id: nonEmpty(options.interactionId) ?? randomUUID(),
+      nonEmpty(options.conversationId) ??
+      nonEmpty(ctx.conversationId) ??
+      (options.oneShot ? id : randomUUID()),
+    id,
     feature: nonEmpty(options.feature) ?? nonEmpty(ctx.feature),
     surface: surfaceOf(options.surface) ?? surfaceOf(ctx.surface),
     intent: options.intent,

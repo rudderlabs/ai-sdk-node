@@ -35,7 +35,15 @@ export const CLIENT_ONLY = new Set([
   'ai_conversation_switched',
   'ai_conversation_renamed',
   'ai_conversation_deleted',
+  'ai_conversation_pinned',
+  'ai_conversation_shared',
+  'ai_agent_selected',
+  'ai_suggestion_shown',
+  'ai_feedback_requested',
+  'ai_limit_reached',
 ]);
+/** Feedback about a whole conversation or feature: its interaction_id is minted for it, no answer has it. */
+const SCOPED_FEEDBACK = ['conversation', 'feature'];
 const MCP_EVENTS = new Set([
   'mcp_client_seen',
   'mcp_tool_called',
@@ -147,6 +155,25 @@ const list = (values: string[]): string => repr(values);
 const isSdkName = (value: Json) => typeof value === 'string' && SDK_NAMES.includes(value);
 const isAiName = (name: string) => name.startsWith('ai_') || name.startsWith('mcp_');
 
+/** Browser provenance also separates customer-named tool events from legacy traffic. */
+export function isClientEvent(
+  m: JsonObject,
+  expectLegacy: string[] = [],
+  clientNames = new Set([...CLIENT_COPIES, ...CLIENT_ONLY]),
+): boolean {
+  const name = m.get('event') as string;
+  const props = obj(m.get('properties'));
+  const wrapper = obj(obj(m.get('context')).get('wrapperLibrary'));
+  const tool = !isAiName(name) && (props.has('tool_name') || props.has('tool_status'));
+  return (
+    props.get('source') === 'client' &&
+    (clientNames.has(name) ||
+      (tool &&
+        ((props.has('conversation_id') && props.has('interaction_id')) ||
+          (!wrapper.size && !expectLegacy.includes(name)))))
+  );
+}
+
 /** Prints the report for `messages`; returns 1 when a check fails, else 0. */
 export function check(
   messages: JsonObject[],
@@ -193,8 +220,9 @@ export function check(
   const toolCalls: JsonObject[] = [];
   const at = (c: Counter | undefined, name: string, side: Side) => c?.count(`${name} ${side}`) ?? 0;
 
-  // browser AI event names: only these count as AI traffic when they carry source: client
+  // Client schema names and declared tools count as browser AI traffic.
   const clientNames = new Set([...clientDefs.keys()].filter((n) => n.startsWith('ai_')));
+  let browserEvents = 0;
   events.forEach((m, i) => {
     const name = m.get('event') as string;
     const props = obj(m.get('properties'));
@@ -202,8 +230,8 @@ export function check(
     const anon = or(get(m, 'anonymousId'), get(m, 'anonymous_id'));
     const context = obj(m.get('context'));
     const w = obj(context.get('wrapperLibrary'));
-    // a legacy event may use source too
-    const isClient = props.get('source') === 'client' && clientNames.has(name);
+    const isClient = isClientEvent(m, opts.expectLegacy, clientNames);
+    if (isClient) browserEvents++;
     const where = `#${i} ${name}`;
     // Provenance: only an AI SDK's wrapperLibrary marks an AI send; another adapter's tag is legacy,
     // unless the event uses an AI name not listed in --expect-legacy (then it fails the SDK-name check).
@@ -231,12 +259,12 @@ export function check(
       return;
     }
     names.add(name);
-    const isMcp = MCP_EVENTS.has(name) || w.get('integration') === 'mcp';
+    const isMcp = MCP_EVENTS.has(name) || (!isClient && w.get('integration') === 'mcp');
     const integration = w.get('integration');
     const isTracing = typeof integration === 'string' && TRACING.includes(integration);
     // a raw tracing span may carry a custom eventName; past the legacy branch, any other event with a
     // customer name was sent by an AI SDK as a declared tool event
-    const isSpan = name === 'ai_otel_span' || (isTracing && !KNOWN_EVENTS.has(name));
+    const isSpan = name === 'ai_otel_span' || (!isClient && isTracing && !KNOWN_EVENTS.has(name));
     const isDeclared = !isAiName(name) && !isSpan;
     // the browser SDK sends anonymousId on every event
     if (!truthy(user) && !truthy(anon)) problems.push(`${where}: no userId or anonymousId`);
@@ -248,7 +276,8 @@ export function check(
     }
     if (isClient) {
       // clientNames come from the client schema's $defs
-      for (const e of schemas.errors(client, name, props)) {
+      const clientDefinition = isAiName(name) ? name : 'declared_tool_event';
+      for (const e of schemas.errors(client, clientDefinition, props)) {
         problems.push(`${where} (client schema): ${e}`);
       }
     }
@@ -259,7 +288,7 @@ export function check(
       : name;
     if (SPEC_EVENTS.has(name) || MCP_EVENTS.has(name) || isDeclared) {
       // client copies: spec and client schema
-      if (props.get('source') === 'client' && !CLIENT_COPIES.has(name)) {
+      if (props.get('source') === 'client' && !CLIENT_COPIES.has(name) && !isClient) {
         problems.push(`${where}: source: client on an event the browser never sends`);
       }
       for (const e of schemas.errors(spec, definition, props))
@@ -289,7 +318,7 @@ export function check(
     ) {
       problems.push(`${where}: feature ${repr(feature)} not in ${list(opts.feature)}`);
     }
-    const system = props.get('trigger') === 'system';
+    const system = name !== 'ai_feedback_requested' && props.get('trigger') === 'system';
     const optionalSurface = name === 'ai_user_action' && !isClient && !props.has('surface'); // trackAction
     const surface = get(props, 'surface');
     if (
@@ -409,9 +438,18 @@ export function check(
     if (iid) {
       // a paused run resumes under the same interaction_id: count only final answers
       const paused = name === 'ai_response_received' && props.get('response_status') === 'paused';
+      const feedbackScope = obj(props.get('action_details')).get('feedback_scope');
+      const scoped =
+        name === 'ai_user_action' &&
+        ['feedback_given', 'feedback_retracted', 'feedback_dismissed'].includes(
+          text(get(props, 'action_type')),
+        ) &&
+        typeof feedbackScope === 'string' &&
+        SCOPED_FEEDBACK.includes(feedbackScope);
       let counter = byInteraction.get(iid);
       if (!counter) byInteraction.set(iid, (counter = new Counter()));
-      counter.add(`${name}${paused ? ' (paused)' : ''} ${isClient ? 'client' : 'server'}`);
+      const label = paused ? ' (paused)' : scoped ? ' (scoped)' : '';
+      counter.add(`${name}${label} ${isClient ? 'client' : 'server'}`);
       const conversation = key(get(props, 'conversation_id'));
       if (conversation) {
         let set = conversations.get(iid);
@@ -617,7 +655,7 @@ export function check(
       // names from the (name, side) keys, one per side, as Python's sorted() of the Counter keys
       const others = [...c.keys()]
         .map((k) => k.slice(0, k.lastIndexOf(' ')))
-        .filter((n) => !SPEC_EVENTS.has(n));
+        .filter((n) => !isAiName(n));
       gap(
         `interaction ${iid}: declared tool event ${list(sorted(others))} ` +
           'for an answer not in this capture',
@@ -694,11 +732,6 @@ export function check(
   // browser AI events carry no wrapperLibrary: trackAi must follow the switch too
   const wrapper = (m: JsonObject) => obj(obj(m.get('context')).get('wrapperLibrary'));
   const sdkEvents = events.filter((m) => isSdkName(get(wrapper(m), 'name'))).length;
-  const browserEvents = events.filter(
-    (m) =>
-      obj(m.get('properties')).get('source') === 'client' &&
-      clientNames.has(m.get('event') as string),
-  ).length;
   if (opts.noAiEvents && sdkEvents) {
     problems.push(`${sdkEvents} AI SDK events sent with the AI events switch off`);
   }

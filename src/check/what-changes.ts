@@ -10,7 +10,7 @@
  * check the rest before sharing.
  */
 import { tracks } from './capture.js';
-import { CLIENT_COPIES, CLIENT_ONLY, SDK_NAMES } from './events.js';
+import { isClientEvent, SDK_NAMES } from './events.js';
 import { isObject, obj, type Json, type JsonObject } from './json.js';
 import { byCodePoint, dumps, sorted, typeName } from './python.js';
 
@@ -35,8 +35,7 @@ const VARY =
 /** Own rows for browser AI copies, legacy events with AI names, and SDK events with customer names. */
 function rowKey(m: JsonObject): string {
   const name = m.get('event') as string;
-  const source = obj(m.get('properties')).get('source');
-  if (source === 'client' && (CLIENT_COPIES.has(name) || CLIENT_ONLY.has(name))) {
+  if (isClientEvent(m, [name])) {
     return `${name} (browser)`;
   }
   const sdk = obj(obj(m.get('context')).get('wrapperLibrary')).get('name');

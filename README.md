@@ -76,7 +76,7 @@ This sends `ai_user_prompt_created`, `ai_response_received` (models, tokens, lat
 
 Rules that apply to all of them, because breaking them produces wrong numbers:
 
-- **One `aiInteraction` per user turn**, not per conversation or per process. Pass your chat or thread ID as `conversationId` so turns group into a conversation.
+- **One `aiInteraction` per user turn**, not per conversation or per process. Pass your chat or thread ID as `conversationId` so turns group into a conversation. A one-shot feature with no thread (a Generate button, a suggested fix) sets `oneShot: true`: without an explicit or context conversation ID, `conversation_id` is the interaction's ID. The default still mints a separate conversation ID.
 - **Resending the history each turn is fine** (`useChat`, a LangGraph checkpointer, your own message array): each turn reports only the calls it made, and the resent messages count as that call's input tokens, as the provider bills them.
 - **Streaming**: return the stream (or a streaming `Response`) from the `aiInteraction` callback, or pass it through `interaction.bind(stream)`. The interaction then ends when the stream does. A call that runs after its interaction ended is reported as a separate answer, with a warning.
 - **One integration per call path**: a call reported twice with the same provider response ID counts once, but do not stack a LangChain handler on a wrapped client on purpose.
@@ -360,7 +360,7 @@ Options, every event and both protocol revisions: [docs/mcp.md](docs/mcp.md). Ru
 
 ### Feedback
 
-`trackAction({ userId, interactionId, conversationId, actionType, actionDetails })` sends `ai_user_action` ([quick start](#quick-start)). `actionType` is one of `feedback_given`, `feedback_retracted`, `copied_response`, `shared`, `reported`, `regenerated`, `accepted`, `rejected`, `edited` (the user kept, discarded or changed an AI suggestion or artifact) and `clicked_through` (with `card_kind` and `target_type` in `actionDetails`). Send `feedback_retracted` with the same `feedback_type` when a user takes feedback back: the latest event per `interaction_id` is the final state. `interactionId` and `conversationId` are required (else the event is dropped with a warning); `action_details.feedback_text` is content, sent only with content capture on. When the browser sends its own copy of these events (`source: "client"`), `configure({ serverFeedback: false })` turns the server copy off; see [browser client events](docs/client-events.md).
+`trackAction({ userId, interactionId, conversationId, actionType, actionDetails })` sends `ai_user_action` ([quick start](#quick-start)). `actionType` is one of `feedback_given`, `feedback_retracted`, `feedback_dismissed`, `copied_response`, `shared`, `exported`, `reported`, `regenerated`, `accepted`, `rejected`, `edited` (the user kept, discarded or changed an AI suggestion or artifact) and `clicked_through` (with `card_kind` and `target_type` in `actionDetails`). Send `feedback_retracted` with the same `feedback_type` when a user takes feedback back: the latest event per `interaction_id` is the final state. `interactionId` and `conversationId` are required (else the event is dropped with a warning); for a one-shot interaction, pass its ID as both. `action_details.feedback_text` is content, sent only with content capture on. When the client app (web or mobile) sends its own copy of these events (`source: "client"`), `configure({ serverFeedback: false })` turns the server copy off; see [client events](docs/client-events.md).
 
 ### Scores
 
@@ -497,7 +497,7 @@ Sample payloads, every property, error types and `context.wrapperLibrary`: [docs
 | `eventRules`            | none     | `{ tools: { name: rule } }`: declared tool events; replaces earlier rules; `null` clears them                                                                                |
 | `classifier`            | none     | Intent classification: `{ client, model, intents, outcomes, intentSummary, timeoutMs }` or `{ classify, ... }`; `null`: off                                                  |
 | `evaluator`             | none     | Your scoring function, run after each successful answer; `null`: off                                                                                                         |
-| `serverFeedback`        | `true`   | `false`: `trackAction` sends nothing (the browser sends `ai_user_action`)                                                                                                    |
+| `serverFeedback`        | `true`   | `false`: `trackAction` sends nothing (the client app sends `ai_user_action`)                                                                                                 |
 | `onError`               | none     | `(error, { kind, where }) => void` for failures the SDK contained; default: one `console.warn` per kind, never the error message                                             |
 | `limits`                | see docs | Memory limits: `maxOpenInteractions` (10000), `interactionTtlMs` (1 h), `maxCallsPerInteraction` (1000), `maxMapEntries` (10000); see [Limits](docs/configuration.md#limits) |
 | `flushOnExit`           | `true`   | Flush for at most 2 s on `beforeExit` when events were sent since the last flush                                                                                             |
@@ -529,7 +529,7 @@ npx @rudderstack/ai check events.jsonl --expect-legacy chatTurnCompleted --featu
 npx @rudderstack/ai what-changes before.jsonl after.jsonl
 ```
 
-`check` validates every AI event against the spec schema this package emits and the browser-event schema, and checks legacy events, client and server copies of each turn, identity, content capture and MCP events. Useful flags (`--help` lists them all; repeat list flags once per value):
+`check` validates every AI event against the spec schema this package emits and the client-event schema, and checks legacy events, client and server copies of each turn, identity, content capture and MCP events. Useful flags (`--help` lists them all; repeat list flags once per value):
 
 | Flag                                                                                                                                  | Checks                                                                                                                                     |
 | ------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
