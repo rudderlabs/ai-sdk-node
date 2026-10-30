@@ -1309,3 +1309,28 @@ describe('limits: trace processor maps', () => {
     expect(calls).toEqual([{ kind: 'limit_reached', where: 'openai-agents.spans' }]);
   });
 });
+
+it('keeps observed timing for an unwrapped Agents provider failure', async () => {
+  const analytics = setup({ emitLlmCalls: true });
+  llm.reset();
+  llm.script('openai.responses', { status: 500, json: { error: { message: 'boom' } } });
+  const provider = new OpenAIProvider({
+    openAIClient: new OpenAI({ apiKey: 'test', baseURL: llm.openaiBaseUrl, maxRetries: 0 }),
+  });
+  try {
+    await expect(
+      trackedRun(
+        new Runner({ modelProvider: provider, tracingDisabled: false }),
+        new Agent({ name: 'support', model: 'gpt-test' }),
+        'hello',
+        {},
+        tracking,
+      ),
+    ).rejects.toThrow();
+    expect(analytics.one('ai_llm_response_received').properties.latency_ms).toEqual(
+      expect.any(Number),
+    );
+  } finally {
+    await provider.close();
+  }
+});

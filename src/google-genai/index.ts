@@ -16,7 +16,14 @@ import {
   statusForErrorType,
   wasRecorded,
 } from '../core/errors.js';
-import { interactionForCall, type Interaction } from '../core/interaction.js';
+import {
+  callOptions,
+  currentCallDetails,
+  interactionForCall,
+  withCallDetails,
+  type CallOptions,
+  type Interaction,
+} from '../core/interaction.js';
 import { geminiFinishReason } from '../core/provider-normalization.js';
 import { state } from '../core/state.js';
 import type { AnalyticsClient } from '../core/types.js';
@@ -28,7 +35,7 @@ import {
 } from '../internal/intercept.js';
 
 /** Options for {@link wrapGoogleGenAI}. */
-export interface WrapGoogleGenAIOptions {
+export interface WrapGoogleGenAIOptions extends CallOptions {
   /** RudderStack client for calls made through this wrapper when no interaction or context names one. */
   analytics?: AnalyticsClient | undefined;
   /** Provider label sent as `provider`. Defaults to `gcp.gemini`, or `gcp.vertex_ai` for a Vertex AI client. */
@@ -132,7 +139,7 @@ function recordFunctionResponses(interaction: Interaction, parts: Part[]): void 
     const error = response.error != null;
     interaction.recordToolResult(fr.id, {
       error,
-      result: error ? response.error : (response.output ?? response),
+      result: error ? response.error : 'output' in response ? response.output : response,
     });
   }
 }
@@ -269,7 +276,7 @@ class GoogleStreamObserver extends BaseStreamObserver {
     const parts = responseParts(chunk);
     for (const part of parts) {
       if ((typeof part.text === 'string' && part.text !== '') || part.functionCall)
-        this.interaction.firstTokenAt();
+        this.noteFirstToken();
       if (!part.thought) this.noteText(part.text);
       if (part.functionCall) this.#noteCall(part.functionCall);
       else if (part.executableCode)
@@ -362,10 +369,18 @@ export function wrapGoogleGenAI<T extends object>(
   const provider =
     options.provider ??
     ((client as { vertexai?: unknown }).vertexai === true ? 'gcp.vertex_ai' : 'gcp.gemini');
+  const details = callOptions(options);
 
   const tracked =
     (original: Method, owner: object, stream: boolean, chatModel?: string): Method =>
     (...args: unknown[]) => {
+      const inherited = currentCallDetails();
+      const scopedDetails = {
+        ...details,
+        ...Object.fromEntries(
+          Object.entries(inherited ?? {}).filter(([, value]) => value !== undefined),
+        ),
+      };
       if (state.untracked.getStore()) return original.apply(owner, args);
       const startedAt = Date.now();
       // Anything the SDK cannot do here sends the call untracked.
@@ -389,13 +404,15 @@ export function wrapGoogleGenAI<T extends object>(
         safe(() => {
           if (wasRecorded(error)) return;
           const errorType = errorTypeForError(error);
-          interaction.recordCall({
-            integration: INTEGRATION,
-            provider,
-            model,
-            errorType,
-            startedAt,
-          });
+          withCallDetails(scopedDetails, () =>
+            interaction.recordCall({
+              integration: INTEGRATION,
+              provider,
+              model,
+              errorType,
+              startedAt,
+            }),
+          );
           markRecorded(error, errorType);
           if (ephemeral) interaction.end({ status: statusForErrorType(errorType), errorType });
         }, 'google-genai');
@@ -403,7 +420,7 @@ export function wrapGoogleGenAI<T extends object>(
       };
       let pending: unknown;
       try {
-        pending = original.apply(owner, args);
+        pending = withCallDetails(scopedDetails, () => original.apply(owner, args));
       } catch (error) {
         return fail(error);
       }
@@ -421,12 +438,15 @@ export function wrapGoogleGenAI<T extends object>(
                 model,
               );
               observer.startedAt = startedAt;
+              observer.details = scopedDetails;
               return wrapStream(result, observer, interaction);
             }, 'google-genai') ?? result
           );
         }
         safe(() => {
-          recordResponse(provider, interaction, result as GenResponse, model, startedAt);
+          withCallDetails(scopedDetails, () =>
+            recordResponse(provider, interaction, result as GenResponse, model, startedAt),
+          );
           if (ephemeral) interaction.end();
         }, 'google-genai');
         return result;

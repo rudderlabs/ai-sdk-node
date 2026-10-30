@@ -15,6 +15,7 @@ export const DEFAULT_OUTCOMES = [
   'partial',
   'unresolved',
   'escalated',
+  'unsupported',
   'unclear',
 ] as const;
 const DEFAULT_TIMEOUT_MS = 5000;

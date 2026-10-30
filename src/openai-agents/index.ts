@@ -112,7 +112,13 @@ interface RunTracking {
   modelSpans?: boolean;
   /** The last top-level model call, when it failed: the run's error is that call's failure. */
   failedCall?:
-    { usage: Record<string, unknown> | undefined; responseId: string | undefined } | undefined;
+    | {
+        usage: Record<string, unknown> | undefined;
+        responseId: string | undefined;
+        startedAt: number | undefined;
+        endedAt: number | undefined;
+      }
+    | undefined;
 }
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Agent's callback types are invariant.
@@ -319,6 +325,8 @@ function recordFailedCall(interaction: Interaction, run: RunTracking, error: unk
     ...usageFields(run.failedCall?.usage ?? run.streamUsage),
     // the same response a wrapped client already recorded is dropped by its ID
     responseId: run.failedCall?.responseId ?? run.streamResponseId,
+    startedAt: run.failedCall?.startedAt,
+    endedAt: run.failedCall?.endedAt,
     errorType,
     usageKnown: false,
     agentName: run.currentAgent.name,
@@ -540,6 +548,8 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       run.failedCall = {
         usage,
         responseId: data.type === 'response' ? (data.response_id ?? text(raw?.id)) : text(raw?.id),
+        startedAt: span.startedAt ? Date.parse(span.startedAt) : undefined,
+        endedAt: span.endedAt ? Date.parse(span.endedAt) : undefined,
       };
       return;
     }

@@ -47,13 +47,20 @@ export type Integration =
 /**
  * Final status of an answer, sent as `response_status`. `paused`: the run waits for something
  * outside it (see {@link PauseReason}). `incomplete`: it stopped at a cap (max turns, max output
- * tokens, a budget); `error_type` names the cap.
+ * tokens, a budget); `error_type` names the cap. `blocked`: the app declined to answer on purpose
+ * (see {@link BlockReason}).
  */
 export type ResponseStatus =
-  'success' | 'error' | 'timeout' | 'cancelled' | 'paused' | 'incomplete';
+  'success' | 'error' | 'timeout' | 'cancelled' | 'paused' | 'incomplete' | 'blocked';
 
 /** What a `paused` run waits for, sent as `pause_reason`. */
 export type PauseReason = 'approval' | 'human_input' | 'deferred_tool' | 'auth_required' | 'other';
+
+/** Why a `blocked` answer was declined, sent as `block_reason`. */
+export type BlockReason = 'guardrail' | 'policy' | 'unsupported' | 'skipped' | 'other';
+
+/** How confident the agent was in its answer, sent as `confidence`. Set by the app. */
+export type Confidence = 'low' | 'medium' | 'high';
 
 /** Where the user met the AI, sent as `surface`. Set by the app: the SDK cannot tell. */
 export type Surface =

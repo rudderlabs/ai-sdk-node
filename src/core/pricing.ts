@@ -57,7 +57,8 @@ export interface CostOptions {
   serverToolCalls?: Record<string, number> | undefined;
 }
 
-const round8 = (n: number): number => Math.round(n * 1e8) / 1e8;
+const round8 = (n: number): number =>
+  Math.abs(n) > Number.MAX_VALUE / 1e8 ? n : Math.round(n * 1e8) / 1e8;
 
 /**
  * Adds or replaces the price for a model. No prices ship with this package: list
@@ -297,5 +298,34 @@ export function priceCall(
     serverToolCostUsd,
   };
 }
+
+/** A successful model call, as the `credits` hook of `configure()` sees it. */
+export interface CreditCall {
+  provider: string | null | undefined;
+  model: string | null | undefined;
+  /** Input tokens, including cached and cache-write tokens. */
+  inputTokens: number;
+  outputTokens: number;
+  reasoningTokens: number | undefined;
+  cachedInputTokens: number;
+  cacheWriteTokens: number;
+  /** Normalised service tier. */
+  serviceTier: string | undefined;
+  /** The call's USD cost, when known. */
+  costUsd: number | undefined;
+  /** Calls this record stands for. */
+  callCount: number;
+  agentName: string | undefined;
+  callPurpose: string | undefined;
+  fallbackUsed: boolean | undefined;
+  byok: boolean | undefined;
+}
+
+/** Prices one successful call in the app's own credits; `undefined` when it has no credit price. */
+export type CreditsFn = (call: CreditCall) => number | null | undefined;
+
+/** A credit amount as sent: a finite number >= 0, else `undefined`. */
+export const creditsOf = (value: unknown): number | undefined =>
+  typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
 
 export { round8 };

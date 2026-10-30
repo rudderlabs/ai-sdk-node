@@ -7,14 +7,21 @@ import {
   statusForErrorType,
   wasRecorded,
 } from '../core/errors.js';
-import { interactionForCall, type Interaction } from '../core/interaction.js';
+import {
+  callOptions,
+  currentCallDetails,
+  interactionForCall,
+  withCallDetails,
+  type CallOptions,
+  type Interaction,
+} from '../core/interaction.js';
 import { state } from '../core/state.js';
 import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
 import { BaseStreamObserver, wrapStream, type Wrapped } from '../internal/intercept.js';
 
 /** Options for {@link wrapBedrock}. */
-export interface WrapBedrockOptions {
+export interface WrapBedrockOptions extends CallOptions {
   /** RudderStack client for calls through this wrapper when no interaction or context names one. */
   analytics?: AnalyticsClient | undefined;
 }
@@ -150,7 +157,7 @@ class ConverseStreamObserver extends BaseStreamObserver {
     if (tool) this.noteTool(String(start.contentBlockIndex), tool.toolUseId, tool.name);
     const block = event.contentBlockDelta;
     if (block) {
-      this.interaction.firstTokenAt();
+      this.noteFirstToken();
       this.noteText(block.delta?.text);
       this.noteToolArgs(String(block.contentBlockIndex), block.delta?.toolUse?.input);
     }
@@ -175,7 +182,15 @@ export function wrapBedrock<T extends Sender>(
   options: WrapBedrockOptions = {},
 ): Wrapped<T> {
   const send = client.send.bind(client);
+  const details = callOptions(options);
   const trackedSend = (command: unknown, ...args: unknown[]): unknown => {
+    const inherited = currentCallDetails();
+    const scopedDetails = {
+      ...details,
+      ...Object.fromEntries(
+        Object.entries(inherited ?? {}).filter(([, value]) => value !== undefined),
+      ),
+    };
     const streaming = command instanceof ConverseStreamCommand;
     if (
       (!streaming && !(command instanceof ConverseCommand)) ||
@@ -207,13 +222,15 @@ export function wrapBedrock<T extends Sender>(
       if (!wasRecorded(error))
         safe(() => {
           const errorType = errorTypeForError(error);
-          interaction.recordCall({
-            provider: PROVIDER,
-            integration: INTEGRATION,
-            model,
-            errorType,
-            startedAt,
-          });
+          withCallDetails(scopedDetails, () =>
+            interaction.recordCall({
+              provider: PROVIDER,
+              integration: INTEGRATION,
+              model,
+              errorType,
+              startedAt,
+            }),
+          );
           markRecorded(error, errorType);
           if (ephemeral) interaction.end({ status: statusForErrorType(errorType), errorType });
         }, 'bedrock');
@@ -236,6 +253,7 @@ export function wrapBedrock<T extends Sender>(
           model,
         );
         observer.startedAt = startedAt;
+        observer.details = scopedDetails;
         observer.responseId = output.$metadata?.requestId;
         const wrapped = wrapStream(stream, observer, interaction, close);
         output.stream = wrapped;
@@ -245,14 +263,14 @@ export function wrapBedrock<T extends Sender>(
       safe(() => close?.(), 'bedrock');
       if (streaming && safe(() => output.stream, 'bedrock')) return result;
       safe(() => {
-        recordResponse(interaction, output, model, startedAt);
+        withCallDetails(scopedDetails, () => recordResponse(interaction, output, model, startedAt));
         if (ephemeral) interaction.end();
       }, 'bedrock');
       return result;
     };
     let pending: unknown;
     try {
-      pending = send(command, ...args);
+      pending = withCallDetails(scopedDetails, () => send(command, ...args));
     } catch (error) {
       return fail(error);
     }

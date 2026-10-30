@@ -572,3 +572,21 @@ describe('wrapBedrock: ConverseStream', () => {
     });
   });
 });
+
+it('applies nested Bedrock wrapper metadata before per-call delivery', async () => {
+  const analytics = setup({ emitLlmCalls: true });
+  const wrapped = wrapBedrock(
+    wrapBedrock(new FakeBedrock({ ...answer('end_turn'), $metadata: { requestId: 'nested' } })),
+    {
+      callPurpose: 'answer',
+      byok: true,
+    },
+  );
+  await aiInteraction({ userId: 'u' }, () =>
+    wrapped.send(new ConverseCommand({ modelId, messages })),
+  );
+  expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+    call_purpose: 'answer',
+    byok: true,
+  });
+});

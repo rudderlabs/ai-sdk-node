@@ -27,6 +27,7 @@ export function wasRecorded(err: unknown): boolean {
 
 interface ErrorLike {
   name?: unknown;
+  message?: unknown;
   status?: unknown;
   statusCode?: unknown;
   lastError?: unknown;
@@ -42,6 +43,21 @@ interface ErrorLike {
 
 // Provider error codes of quota and rate limits, for errors without an HTTP status (stream events).
 const RATE_LIMIT_CODES = new Set(['insufficient_quota', 'rate_limit_exceeded']);
+
+// A rejected request that did not fit the context window: the OpenAI code, else the providers' own
+// messages (Anthropic, Bedrock, Gemini, OpenAI-compatible servers).
+const CONTEXT_LIMIT_CODES = new Set([
+  'context_length_exceeded',
+  'context_window_exceeded',
+  'prompt_too_long',
+]);
+const CONTEXT_LIMIT_MESSAGES = [
+  'prompt is too long',
+  'input is too long',
+  'exceeds the maximum number of tokens',
+  'maximum context length',
+  'context window',
+];
 
 export const TOOL_ERROR_TYPES: ReadonlySet<string> = new Set([
   'rate_limit',
@@ -65,7 +81,8 @@ export function normalizeToolErrorType(value: unknown): string {
  * quota or credit exhaustion errors, and so is an error carrying the code `insufficient_quota` or
  * `rate_limit_exceeded` without a status (a streamed error event); HTTP 408 and 504 are `timeout`.
  * AWS SDK errors: status from `$metadata.httpStatusCode`; `*Throttling*` is `rate_limit`, `AccessDenied*`
- * `auth_error`, `ValidationException` `invalid_request`.
+ * `auth_error`, `ValidationException` `invalid_request`. A rejected request that did not fit the
+ * model's context window is `context_limit`.
  */
 export function errorTypeForError(err: unknown): string {
   return errorType(err, 0);
@@ -103,8 +120,19 @@ function errorType(err: unknown, depth: number): string {
     name.includes('unprocessable') ||
     name.includes('validationexception')
   ) {
+    const message = typeof e.message === 'string' ? e.message.toLowerCase() : '';
+    if (
+      codes.some((code) => typeof code === 'string' && CONTEXT_LIMIT_CODES.has(code)) ||
+      CONTEXT_LIMIT_MESSAGES.some((m) => message.includes(m))
+    )
+      return 'context_limit';
     return 'invalid_request';
   }
+  if (
+    status == null &&
+    codes.some((code) => typeof code === 'string' && CONTEXT_LIMIT_CODES.has(code))
+  )
+    return 'context_limit';
   if (name.includes('connection')) return 'connection_error';
   // The OpenAI Agents SDK stops a run at its turn limit.
   if (name.includes('maxturnsexceeded')) return 'max_turns';

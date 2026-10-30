@@ -47,8 +47,10 @@ import {
   shutdown,
   registerPrice,
   trackAction,
+  trackLimitReached,
   trackScore,
   type ActionType,
+  type CreditsFn,
   type EvaluateFn,
   type Score,
   type ClassifierOptions,
@@ -102,11 +104,13 @@ interface Scenario {
     };
     server_feedback?: boolean;
     evaluator?: { scores: Json[] } | 'throw';
+    credits?: { by_model: Record<string, number> } | 'throw';
   };
   replies: Partial<Record<ScriptRoute, ScriptedReply[]>>;
   steps: Json[];
   expected: Json[];
   exact_numbers?: boolean;
+  exact_call_timing?: boolean;
 }
 
 /** A declared tool rule in fixture form: functions named by behaviour. */
@@ -168,6 +172,13 @@ function evaluator(spec: Scenario['config']['evaluator']): EvaluateFn | null {
   if (!spec) return null;
   if (spec === 'throw') return boom;
   return () => spec.scores.map((score) => camelKeys(score) as unknown as Score);
+}
+
+/** The fixture's credits hook: a fixed amount per model, or one that throws. */
+function credits(spec: Scenario['config']['credits']): CreditsFn | null {
+  if (!spec) return null;
+  if (spec === 'throw') return boom;
+  return (call) => (call.model ? spec.by_model[call.model] : undefined);
 }
 
 const FIXTURE_URL = new URL('../spec/fixtures/conformance-v0.3.json', import.meta.url);
@@ -348,13 +359,15 @@ async function call(step: Json, run: RunState): Promise<void> {
       if (firstOnly) break;
     }
   };
+  const callOptions = camelKeys(step.call_options as Json | undefined);
+  const provider = typeof step.provider === 'string' ? step.provider : undefined;
   let openai = wrapOpenAI(
     new OpenAI({ apiKey: 'sk-test', baseURL: llm.openaiBaseUrl, maxRetries: 0 }),
-    { provider: typeof step.provider === 'string' ? step.provider : undefined },
+    { ...callOptions, provider },
   );
   let anthropic = wrapAnthropic(
     new Anthropic({ apiKey: 'sk-ant-test', baseURL: llm.anthropicBaseUrl, maxRetries: 0 }),
-    { provider: typeof step.provider === 'string' ? step.provider : undefined },
+    { ...callOptions, provider },
   );
   // Vertex AI express mode (API key, no project) needs no Google Cloud credentials.
   const google = wrapGoogleGenAI(
@@ -363,6 +376,7 @@ async function call(step: Json, run: RunState): Promise<void> {
       apiKey: 'sk-google-test',
       httpOptions: { baseUrl: llm.googleBaseUrl },
     }),
+    callOptions,
   );
   // A library wrapping a client the app already wrapped.
   if (step.wrap_twice) {
@@ -400,11 +414,13 @@ async function call(step: Json, run: RunState): Promise<void> {
       await drain(await google.models.generateContentStream(params as never));
       return;
     case 'bedrock.converse': {
-      await wrapBedrock(new FixtureBedrock(step)).send(new ConverseCommand(params as never));
+      await wrapBedrock(new FixtureBedrock(step), callOptions).send(
+        new ConverseCommand(params as never),
+      );
       return;
     }
     case 'bedrock.converse_stream': {
-      const result = await wrapBedrock(new FixtureBedrock(step)).send(
+      const result = await wrapBedrock(new FixtureBedrock(step), callOptions).send(
         new ConverseStreamCommand(params as never),
       );
       await drain((result as { stream: AsyncIterable<unknown> }).stream);
@@ -522,6 +538,12 @@ async function runStep(step: Json, state: RunState): Promise<void> {
     case 'set_outcome':
       state.current!.setOutcome(step.value as string);
       return;
+    case 'set_confidence':
+      state.current!.setConfidence(step.value as never);
+      return;
+    case 'record_compaction':
+      state.current!.recordCompaction(typeof step.count === 'number' ? step.count : undefined);
+      return;
     case 'end':
       state.current!.end({
         responseText: step.response_text as string,
@@ -529,6 +551,7 @@ async function runStep(step: Json, state: RunState): Promise<void> {
         status: step.status as never,
         errorType: step.error_type as string,
         pauseReason: step.pause_reason as never,
+        blockReason: step.block_reason as never,
         clientDisconnected: step.client_disconnected as boolean,
       });
       return;
@@ -536,8 +559,17 @@ async function runStep(step: Json, state: RunState): Promise<void> {
       await shutdown();
       return;
     case 'record_call': {
-      const { op: _op, ...fields } = step;
-      state.current!.recordCall(camelKeys(fields));
+      const { op: _op, timing, ...fields } = step;
+      const call = camelKeys(fields);
+      if (timing) {
+        // A call the integration timed: it ended now, after duration_ms.
+        const { duration_ms, first_token_ms } = timing as Json;
+        call.endedAt = Date.now();
+        call.startedAt = (call.endedAt as number) - (duration_ms as number);
+        if (typeof first_token_ms === 'number')
+          call.firstTokenAt = (call.startedAt as number) + first_token_ms;
+      }
+      state.current!.recordCall(call);
       return;
     }
     case 'record_tool_call': {
@@ -565,6 +597,9 @@ async function runStep(step: Json, state: RunState): Promise<void> {
       trackScore(options as never);
       return;
     }
+    case 'track_limit_reached':
+      trackLimitReached(camelKeys(step.options as Json) as never);
+      return;
     case 'register_price': {
       const { model, ...price } = step as Json & { model: string };
       delete price.op;
@@ -775,7 +810,7 @@ async function runStep(step: Json, state: RunState): Promise<void> {
 // ------------------------------------------------------------ normalisation and comparison
 
 /** Applies the fixture's normalisation rules to one emitted track message. */
-function normalise(events: Json[]): Json[] {
+function normalise(events: Json[], exactCallTiming = false): Json[] {
   const ids = new Map<string, string>();
   const counters = { int: 0, conv: 0 };
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -803,6 +838,12 @@ function normalise(events: Json[]): Json[] {
       'tool_duration_ms',
       'classifier_duration_ms',
     ]) {
+      if (
+        exactCallTiming &&
+        e.event === 'ai_llm_response_received' &&
+        (k === 'latency_ms' || k === 'time_to_first_token_ms')
+      )
+        continue;
       if (k in props) props[k] = measured(props[k]);
     }
     if (Array.isArray(props.tool_breakdown)) {
@@ -860,6 +901,7 @@ describe('cross-SDK conformance fixture', () => {
       eventRules: eventRules(scenario.config.event_rules),
       classifier: classifier(scenario.config.classifier),
       evaluator: evaluator(scenario.config.evaluator),
+      credits: credits(scenario.config.credits),
       serverFeedback: scenario.config.server_feedback ?? true,
       ...(scenario.config.azure_deployment_models
         ? { azureDeploymentModels: scenario.config.azure_deployment_models }
@@ -874,7 +916,7 @@ describe('cross-SDK conformance fixture', () => {
     } finally {
       warn.mockRestore();
     }
-    const actual = normalise(analytics.events as unknown as Json[]);
+    const actual = normalise(analytics.events as unknown as Json[], scenario.exact_call_timing);
     if (UPDATE) scenario.expected = actual;
     if (UPDATE_ONLY.has(scenario.name)) {
       updated.set(scenario.name, actual);

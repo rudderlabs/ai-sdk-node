@@ -17,6 +17,83 @@ const rules = {
 };
 
 describe('declared tool events', () => {
+  it.each([
+    { sdkVersions: true, padding: 0 },
+    { sdkVersions: true, padding: 40_000 },
+    { sdkVersions: false, padding: 0 },
+    { sdkVersions: false, padding: 40_000 },
+  ])(
+    'preserves SDK fields when trimming custom properties: %j',
+    async ({ sdkVersions, padding }) => {
+      const expected = {
+        conversation_id: 'c1',
+        interaction_id: 'i1',
+        feature: 'support',
+        surface: 'web',
+        account_id: 'acme',
+        on_behalf_of: 'owner',
+        trigger_source: 'api',
+        task_name: 'lookup',
+        trigger_event_id: 'e1',
+        parent_interaction_id: 'parent',
+        trigger: 'user',
+        agent_name: 'planner',
+        tool_name: 'search',
+        tool_call_id: 't1',
+        tool_status: 'success',
+        tool_duration_ms: 12,
+        mcp_server: 'crm',
+        result_size_bytes: 6,
+      };
+      const analytics = setup({
+        eventRules: {
+          tools: {
+            search: {
+              event: 'searched',
+              properties: () => ({
+                ...Object.fromEntries(Object.keys(expected).map((key) => [key, 'custom'])),
+                agent_version: 'custom-version',
+                variant: 'custom-variant',
+                padding: 'x'.repeat(padding),
+              }),
+            },
+          },
+        },
+      });
+      await aiInteraction(
+        {
+          userId: 'u1',
+          conversationId: 'c1',
+          interactionId: 'i1',
+          feature: 'support',
+          surface: 'web',
+          accountId: 'acme',
+          onBehalfOf: 'owner',
+          triggerSource: 'api',
+          taskName: 'lookup',
+          triggerEventId: 'e1',
+          parentInteractionId: 'parent',
+          ...(sdkVersions ? { agentVersion: 'v1', variant: 'treatment' } : {}),
+        },
+        (i) => {
+          i.recordToolCall(1, [
+            { id: 't1', name: 'search', agentName: 'planner', mcpServer: 'crm' },
+          ]);
+          i.recordToolResult('t1', { error: false, durationMs: 12, result: 'héllo' });
+        },
+      );
+      expect(analytics.one('searched').properties).toEqual({
+        ...expected,
+        ...(sdkVersions
+          ? { agent_version: 'v1', variant: 'treatment' }
+          : padding === 0
+            ? { agent_version: 'custom-version', variant: 'custom-variant' }
+            : {}),
+        ...(padding === 0 ? { padding: '' } : {}),
+      });
+    },
+  );
+
   it('fires once per call when its outcome is known, with SDK-owned properties', async () => {
     const analytics = setup({ eventRules: rules });
     await aiInteraction(
