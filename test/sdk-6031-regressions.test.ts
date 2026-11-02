@@ -70,6 +70,54 @@ describe('SDK-6031 Claude usage', () => {
     expect(analytics.response().llm_call_count).toBe(2);
   });
 
+  it.each([
+    { name: 'model switching', duplicate: false, subagent: false },
+    { name: 'deduplicated message IDs', duplicate: true, subagent: false },
+    { name: 'subagent exclusion', duplicate: false, subagent: true },
+  ])(
+    'counts main-loop calls across models without model usage: $name',
+    async ({ duplicate, subagent }) => {
+      const analytics = setup();
+      const items = turn();
+      const first = items[0] as Extract<SDKMessage, { type: 'assistant' }>;
+      const second = {
+        ...first,
+        uuid: randomUUID(),
+        message: { ...first.message, id: 'opus-reply', model: 'claude-opus-4-1' },
+      };
+      const result = items[1] as SDKResultMessage;
+      result.modelUsage = {};
+      result.num_turns = 2;
+      items.splice(1, 0, second);
+      if (duplicate) items.splice(2, 0, structuredClone(second));
+      if (subagent)
+        items.splice(
+          2,
+          0,
+          ...['subagent-first', 'subagent-reply'].map((id) => ({
+            ...second,
+            uuid: randomUUID(),
+            parent_tool_use_id: 'subagent-task',
+            message: { ...second.message, id },
+          })),
+        );
+      await consume(trackMessages(stream(items), { userId: 'u' }));
+      expect(analytics.response().llm_call_count).toBe(2);
+    },
+  );
+
+  it.each([0, 1, 4])(
+    'keeps the no-group fallback without model usage (num_turns: %s)',
+    async (numTurns) => {
+      const analytics = setup();
+      const result = turn()[1] as SDKResultMessage;
+      result.modelUsage = {};
+      result.num_turns = numTurns;
+      await consume(trackMessages(stream([result]), { userId: 'u' }));
+      expect(analytics.response().llm_call_count).toBe(Math.max(numTurns, 1));
+    },
+  );
+
   it('keeps the observed provider when a resumed result uses a provider-neutral model ID', async () => {
     const analytics = setup();
     const items = turn();

@@ -699,6 +699,8 @@ export class ResultRecorder {
         : previous === FRESH
           ? round8(total)
           : round8(Math.max(total - previous, 0));
+    const { groups } = this.#messageGroups();
+    const mainCalls = [...groups.values()].reduce((sum, g) => sum + (g.main ? g.calls : 0), 0);
     interaction.recordCall({
       integration: INTEGRATION,
       provider: providerOf(undefined, this.#mainModel),
@@ -708,9 +710,7 @@ export class ResultRecorder {
       cachedInputTokens: read,
       cacheWriteTokens: write,
       costUsd: cost,
-      callCount: this.#mainModel
-        ? (this.#callsByModel.get(this.#mainModel) ?? Math.max(num(result.num_turns), 1))
-        : Math.max(num(result.num_turns), 1),
+      callCount: mainCalls || Math.max(num(result.num_turns), 1),
       finishReason: result.stop_reason ?? undefined,
       usageKnown: known,
       ...mainLoopExtras(result),
