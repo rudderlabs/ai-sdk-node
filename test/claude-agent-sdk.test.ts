@@ -90,13 +90,100 @@ describe('trackedQuery', () => {
     let final: SDKResultMessage | undefined;
     for await (const message of trackedQuery(
       { prompt: 'Hello', options: options() },
-      { requireInteraction: true, onUsageSnapshot: snapshot },
+      { requireInteraction: true, agentName: 'ignored', onUsageSnapshot: snapshot },
     )) {
       if (message.type === 'result') final = message;
     }
     expect(analytics.names()).toEqual([]);
     expect(final).toBeDefined();
     expect(snapshot).toHaveBeenCalledExactlyOnceWith(usageSnapshot(final!));
+  });
+
+  describe.each(['trackMessages', 'trackedQuery'] as const)('%s agentName', (entryPoint) => {
+    async function* stream(items: SDKMessage[]) {
+      yield* items;
+    }
+    const threeRuns = async (named: boolean) => {
+      const analytics = setup();
+      const expected: Array<Record<string, unknown>> = [];
+      await aiInteraction({ userId: 'u', promptText: 'Handle this request' }, async () => {
+        for (const [i, agentName] of ['router', 'main', 'summarizer'].entries()) {
+          const input = (i + 1) * 10;
+          const output = (i + 1) * 5;
+          const cost = (i + 1) * 0.01;
+          const final = result({
+            num_turns: 1,
+            total_cost_usd: cost,
+            modelUsage: {
+              'claude-sonnet-4-5': {
+                ...result().modelUsage['claude-opus-4-1']!,
+                inputTokens: input,
+                outputTokens: output,
+                cacheReadInputTokens: 0,
+                cacheCreationInputTokens: 0,
+                costUSD: cost,
+              },
+            },
+          });
+          const tracking = named ? { agentName } : {};
+          const messages =
+            entryPoint === 'trackedQuery'
+              ? trackedQuery({ prompt: 'Hello', options: options() }, tracking)
+              : trackMessages(
+                  stream([
+                    assistantMessage({ id: agentName, input, output, sessionId: final.session_id }),
+                    final,
+                  ]),
+                  tracking,
+                );
+          let received: SDKResultMessage | undefined;
+          for await (const message of messages) {
+            if (message.type === 'result') received = message;
+          }
+          expect(received).toBeDefined();
+          const usage = received!.modelUsage['claude-sonnet-4-5']!;
+          expected.push({
+            ...(named ? { agent_name: agentName } : {}),
+            provider: 'anthropic',
+            model: 'claude-sonnet-4-5',
+            call_count: entryPoint === 'trackedQuery' ? received!.num_turns : 1,
+            input_tokens:
+              usage.inputTokens + usage.cacheReadInputTokens + usage.cacheCreationInputTokens,
+            output_tokens: usage.outputTokens,
+            cost_usd: usage.costUSD,
+          });
+        }
+      });
+      return { analytics, expected };
+    };
+
+    it('splits three named runs in one interaction by agent_name with tokens and cost', async () => {
+      const { analytics, expected } = await threeRuns(true);
+      const rows = analytics.response().usage_breakdown as Array<Record<string, unknown>>;
+      expect(rows).toHaveLength(3);
+      for (const row of expected) {
+        const actual = rows.find((r) => r.agent_name === row.agent_name);
+        expect(actual).toMatchObject({ ...row, cost_usd: expect.any(Number) });
+        expect(actual!.cost_usd).toBeCloseTo(row.cost_usd as number, 8);
+      }
+      expect(analytics.response().total_cost_usd).toBeCloseTo(
+        expected.reduce((sum, row) => sum + (row.cost_usd as number), 0),
+        8,
+      );
+    });
+
+    it('merges three runs in one interaction into one unnamed group when agentName is omitted', async () => {
+      const { analytics, expected } = await threeRuns(false);
+      const rows = analytics.response().usage_breakdown as Array<Record<string, unknown>>;
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).not.toHaveProperty('agent_name');
+      for (const key of ['call_count', 'input_tokens', 'output_tokens', 'cost_usd']) {
+        expect(rows[0]![key]).toBeCloseTo(
+          expected.reduce((sum, row) => sum + (row[key] as number), 0),
+          8,
+        );
+      }
+    });
   });
 
   it('delivers null once when trackedQuery is stopped early', async () => {
@@ -605,6 +692,72 @@ describe('trackedQuery', () => {
     expect(breakdown.map((e) => e.cost_usd)).toEqual([0.000081, 0.000039]);
   });
 
+  it('keeps Claude subagent names ahead of the run agentName', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const sessionId = randomUUID();
+    async function* messages() {
+      yield assistantMessage({
+        id: 'main',
+        input: 3,
+        output: 2,
+        toolId: 'task_1',
+        toolName: 'Agent',
+        toolInput: { subagent_type: 'researcher', prompt: 'look it up' },
+        sessionId,
+      });
+      yield assistantMessage({
+        id: 'sub',
+        agentName: 'message_fallback',
+        input: 7,
+        output: 4,
+        parentToolUseId: 'task_1',
+        sessionId,
+      });
+      yield result({
+        session_id: sessionId,
+        usage: {
+          ...result().usage,
+          input_tokens: 3,
+          output_tokens: 2,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 0,
+        },
+        modelUsage: {
+          'claude-sonnet-4-5': {
+            ...result().modelUsage['claude-opus-4-1']!,
+            inputTokens: 10,
+            outputTokens: 6,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            costUSD: 0.00012,
+          },
+        },
+      });
+    }
+    for await (const _ of trackMessages(messages(), { userId: 'u', agentName: 'main' }));
+    const breakdown = analytics.response().usage_breakdown as Array<Record<string, unknown>>;
+    expect(breakdown).toEqual([
+      expect.objectContaining({
+        agent_name: 'researcher',
+        call_count: 1,
+        input_tokens: 7,
+        output_tokens: 4,
+      }),
+      expect.objectContaining({
+        agent_name: 'main',
+        call_count: 1,
+        input_tokens: 3,
+        output_tokens: 2,
+      }),
+    ]);
+    expect(analytics.response().tool_breakdown).toEqual([
+      { agent_name: 'main', tool_name: 'Agent', call_count: 1 },
+      { agent_name: 'researcher', tool_name: 'tool', parent_tool: 'Agent', call_count: 1 },
+    ]);
+    // the model's cost, split by Claude price ratios (7 + 4*5 : 3 + 2*5, i.e. 27 : 13), adds up to the SDK's
+    expect(breakdown.map((e) => e.cost_usd)).toEqual([0.000081, 0.000039]);
+  });
+
   it('falls back to the message subagent_type when the launching call was not seen', async () => {
     const analytics = setup({ toolBreakdown: true });
     async function* messages() {
@@ -617,7 +770,7 @@ describe('trackedQuery', () => {
       });
       yield result();
     }
-    for await (const _ of trackMessages(messages(), { userId: 'u' }));
+    for await (const _ of trackMessages(messages(), { userId: 'u', agentName: 'main' }));
     const [tool] = analytics.response().tool_breakdown as Array<Record<string, unknown>>;
     expect(tool).toEqual(
       expect.objectContaining({ agent_name: 'researcher', tool_name: 'search' }),
@@ -944,7 +1097,59 @@ const result = (overrides: Partial<SDKResultMessage> = {}): SDKResultMessage =>
     ...overrides,
   }) as SDKResultMessage;
 
+describe('trackMessages agentName fallbacks', () => {
+  it.each(['result only', 'main-loop usage only', 'resumed', 'unfinished'] as const)(
+    'names every recorded call when the stream is %s',
+    async (mode) => {
+      const analytics = setup({ emitLlmCalls: true });
+      registerPriceForTest();
+      const final = result(mode === 'main-loop usage only' ? { modelUsage: {} } : {});
+      async function* messages() {
+        if (mode === 'resumed' || mode === 'unfinished') {
+          yield assistantMessage({ id: 'main', sessionId: final.session_id });
+        }
+        if (mode !== 'unfinished') yield final;
+      }
+      for await (const _ of trackMessages(messages(), {
+        userId: 'u',
+        agentName: 'router',
+        resumed: mode === 'resumed',
+      }));
+      const rows = analytics.response().usage_breakdown as Array<Record<string, unknown>>;
+      expect(rows.length).toBeGreaterThan(0);
+      expect(rows.every((row) => row.agent_name === 'router')).toBe(true);
+      const calls = analytics.named('ai_llm_response_received');
+      expect(calls.length).toBeGreaterThan(0);
+      expect(calls.every((event) => event.properties.agent_name === 'router')).toBe(true);
+    },
+  );
+
+  it('ignores agentName without an interaction when requireInteraction is true', async () => {
+    const analytics = setup({ emitLlmCalls: true, toolBreakdown: true });
+    const items = [assistantMessage({ id: 'main' }), result()];
+    async function* messages() {
+      yield* items;
+    }
+    const seen: SDKMessage[] = [];
+    for await (const item of trackMessages(messages(), {
+      requireInteraction: true,
+      agentName: 'ignored',
+    }))
+      seen.push(item);
+    expect(seen).toEqual(items);
+    expect(analytics.names()).toEqual([]);
+  });
+});
+
 describe('recordClaudeResult', () => {
+  it('names every model in a standalone result with agentName', () => {
+    const analytics = setup();
+    recordClaudeResult(result(), { userId: 'u', agentName: 'main' });
+    const rows = analytics.response().usage_breakdown as Array<Record<string, unknown>>;
+    expect(rows).toHaveLength(2);
+    expect(rows.every((row) => row.agent_name === 'main')).toBe(true);
+  });
+
   it('maps a result standalone: normalised tokens, SDK cost, top-cost primary model', () => {
     const analytics = setup();
     const props = recordClaudeResult(result(), { userId: 'u' });

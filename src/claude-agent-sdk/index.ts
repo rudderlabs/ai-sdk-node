@@ -60,6 +60,8 @@ export interface ClaudeTrackingOptions extends Omit<
   analytics?: AnalyticsClient | undefined;
   /** Report into this interaction instead of the active one. */
   interaction?: Interaction | undefined;
+  /** Default agent name for this run's calls and tools. Claude subagent names take precedence. */
+  agentName?: string | undefined;
   /**
    * The previous turn's {@link usageSnapshot} when this run continues a session from another
    * process (`options.resume` / `continue`): the SDK restores the session's usage and cost from
@@ -286,6 +288,7 @@ export class ResultRecorder {
   #baselinePending = false;
   /** A result mapped without its message stream cannot identify CLI-only usage rows. */
   readonly #standalone: boolean;
+  readonly #agentName: string | undefined;
   /** This turn's subagent tool calls, those whose model is known, and the models they ran on. */
   #subagentLaunches = new BoundedSet<string>('claude-agent-sdk.subagentLaunches');
   #subagentsResolved = new BoundedSet<string>('claude-agent-sdk.subagentsResolved');
@@ -314,8 +317,15 @@ export class ResultRecorder {
       baseline,
       resumed = false,
       remembered = true,
-    }: { baseline?: ClaudeUsageBaseline | undefined; resumed?: boolean; remembered?: boolean } = {},
+      agentName,
+    }: {
+      baseline?: ClaudeUsageBaseline | undefined;
+      resumed?: boolean;
+      remembered?: boolean;
+      agentName?: string | undefined;
+    } = {},
   ) {
+    this.#agentName = nonEmpty(agentName);
     this.#standalone = callsByModel !== undefined;
     for (const [model, n] of Object.entries(callsByModel ?? {})) this.#callsByModel.set(model, n);
     if (baseline) this.#load(baseline);
@@ -371,9 +381,10 @@ export class ResultRecorder {
       const hasUsage = typeof m.usage === 'object' && m.usage !== null;
       const parentId = message.parent_tool_use_id ?? undefined;
       // The launching call's subagent_type (as the Python SDK sees it), else the message's own.
-      const agentName = parentId
-        ? (this.#taskAgents.get(parentId) ?? nonEmpty(message.subagent_type))
-        : undefined;
+      const agentName =
+        (parentId
+          ? (this.#taskAgents.get(parentId) ?? nonEmpty(message.subagent_type))
+          : undefined) ?? this.#agentName;
       const parentTool = parentId ? this.#toolNamesById.get(parentId) : undefined;
       // one API response can arrive as several assistant messages
       if (m.id && !this.#seenMessages.has(m.id)) {
@@ -491,7 +502,7 @@ export class ResultRecorder {
     const call: ObservedCall = {
       model: this.#apiModelFor(resolvedModel),
       main: false,
-      agentName: this.#taskAgents.get(toolUseId) ?? nonEmpty(d.agentType),
+      agentName: this.#taskAgents.get(toolUseId) ?? nonEmpty(d.agentType) ?? this.#agentName,
       input: num(u.input_tokens),
       output: num(u.output_tokens),
       cacheRead: num(u.cache_read_input_tokens),
@@ -672,6 +683,7 @@ export class ResultRecorder {
         // SDK-reported cost wins over registered prices; none reported leaves it to them
         costUsd: d.cost === undefined ? undefined : round8(d.cost),
         callCount: this.#callsByModel.get(model) ?? 1,
+        agentName: this.#agentName,
         finishReason: alias === primaryAlias ? (result.stop_reason ?? undefined) : undefined,
         ...(alias === primaryAlias ? mainLoopExtras(result) : {}),
       });
@@ -711,6 +723,7 @@ export class ResultRecorder {
       cacheWriteTokens: write,
       costUsd: cost,
       callCount: mainCalls || Math.max(num(result.num_turns), 1),
+      agentName: this.#agentName,
       finishReason: result.stop_reason ?? undefined,
       usageKnown: known,
       ...mainLoopExtras(result),
@@ -1066,6 +1079,7 @@ export function recordClaudeResult(
       callsByModel,
       usageBaseline,
       resumed,
+      agentName,
       ...interactionOptions
     } = options;
     let interaction = given ?? currentInteraction();
@@ -1083,10 +1097,11 @@ export function recordClaudeResult(
     interaction.integration ??= INTEGRATION;
     const top = topModel(result);
     const counts = callsByModel ?? (top ? { [top]: Math.max(num(result.num_turns), 1) } : {});
-    new ResultRecorder(counts, { baseline: usageBaseline, resumed: resumed === true }).record(
-      interaction,
-      result,
-    );
+    new ResultRecorder(counts, {
+      baseline: usageBaseline,
+      resumed: resumed === true,
+      agentName,
+    }).record(interaction, result);
     if (end) return endWithResult(interaction, result);
     noteFailure(interaction, result);
     return undefined;
@@ -1261,6 +1276,7 @@ async function* track(
     usageBaseline,
     onUsageSnapshot,
     requireInteraction = false,
+    agentName,
     ...interactionOptions
   } = tracking;
   const outer = given ?? currentInteraction();
@@ -1277,6 +1293,7 @@ async function* track(
     baseline: usageBaseline,
     resumed,
     remembered,
+    agentName,
   });
   const options = { ...interactionOptions, classify: interactionOptions.classify ?? false };
   // Turns started and not yet answered, oldest first.

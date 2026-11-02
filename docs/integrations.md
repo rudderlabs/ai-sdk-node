@@ -296,7 +296,9 @@ for await (const message of trackedQuery(
 
 `trackedQuery` is a drop-in for `query()` and keeps its control methods (`interrupt()`, `setPermissionMode()`, ...). Cost, tokens and models come from the SDK's result messages, including the SDK's own cost. Peer: `@anthropic-ai/claude-agent-sdk` `>=0.3.142 <0.4.0`.
 
-The second argument takes every `startInteraction` option (`userId`, `conversationId`, `feature`, `classify`, ...) plus `analytics` (client when no interaction or context names one), `interaction` (report into this one instead of the active one), `usageBaseline` (below), `onUsageSnapshot` and `requireInteraction` (default `false`).
+The second argument takes every `startInteraction` option (`userId`, `conversationId`, `feature`, `classify`, ...) plus `analytics` (client when no interaction or context names one), `interaction` (report into this one instead of the active one), `usageBaseline` (below), `onUsageSnapshot`, `agentName` and `requireInteraction` (default `false`).
+
+Pass `agentName` to `trackedQuery` or `trackMessages` to label a run, for example `trackMessages(query(params), { agentName: 'router' })`. Runs named `router`, `main` and `summarizer` inside one interaction produce separate `usage_breakdown` entries with `agent_name`, tokens and cost. Claude subagent names take precedence; calls and tools without a derived subagent name use the run's name. Omitting the option preserves unnamed main-loop groups. An untracked stream with `requireInteraction: true` ignores it.
 
 **Without an outer interaction each run opens its own interaction, one per turn.** `requireInteraction: true` requires a current or explicitly supplied interaction; otherwise it warns once and passes the stream through untracked. End your interaction only after consuming the tracked stream fully, or pass an explicit status (`interaction.end({ status: 'success' })`); ending early without a status records an empty `cancelled` answer.
 
