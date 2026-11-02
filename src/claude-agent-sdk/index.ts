@@ -267,7 +267,6 @@ export class ResultRecorder {
   #unknownBaseline: boolean;
   /** Look up the session's last result in this process on the first result. */
   #remembered: boolean;
-  #resumed: boolean;
   /** This turn's assistant messages by ID: their usage, for resumed runs without a baseline. */
   #turnMessages = new BoundedMap<string, ObservedCall>('claude-agent-sdk.turnMessages');
   /** A baseline not yet checked against a result. */
@@ -307,7 +306,6 @@ export class ResultRecorder {
     this.#standalone = callsByModel !== undefined;
     for (const [model, n] of Object.entries(callsByModel ?? {})) this.#callsByModel.set(model, n);
     if (baseline) this.#load(baseline);
-    this.#resumed = resumed;
     this.#unknownBaseline = resumed && !baseline;
     this.#remembered = remembered && !baseline;
   }
@@ -508,12 +506,13 @@ export class ResultRecorder {
       if (previous) {
         this.#load(previous);
         this.#unknownBaseline = false;
-      } else if (!this.#resumed && this.#looksCumulative(result)) this.#unknownBaseline = true;
+      }
     }
     if (zeroed(result)) {
       // An interrupted or empty turn: no call whatever was streamed; the model that answered stays primary.
       this.#unknownBaseline = false;
-      if (this.#mainModel) interaction.primaryModel(this.#mainModel, providerOf(undefined));
+      if (this.#mainModel)
+        interaction.primaryModel(this.#mainModel, providerOf(undefined, this.#mainModel));
     } else if (this.#unknownBaseline) {
       this.#unknownBaseline = false;
       this.#recordFromMessages(interaction, result);
@@ -531,26 +530,6 @@ export class ResultRecorder {
     this.#lastSubagentMessage.clear();
     this.#mainModel = undefined;
     remember(result, interaction.conversationId);
-  }
-
-  /**
-   * The main model's row holds more input than this turn's main loop (`result.usage`) and its
-   * subagents on the same model sent: the result carries restored turns (an unknown session).
-   */
-  #looksCumulative(result: SDKResultMessage): boolean {
-    const u = (result.usage ?? {}) as unknown as Record<string, unknown>;
-    if (!Object.keys(u).length || !this.#turnMessages.size || !this.#mainModel) return false;
-    const row = Object.entries(result.modelUsage ?? {}).find(
-      ([a]) => this.#apiModelFor(a) === this.#mainModel,
-    )?.[1];
-    if (!row) return false;
-    let others = 0;
-    for (const c of this.#turnMessages.values())
-      if (c.model === this.#mainModel && !c.main) others += c.input + c.cacheRead + c.cacheWrite;
-    const t = totalsOf(row);
-    const sent =
-      num(u.input_tokens) + num(u.cache_read_input_tokens) + num(u.cache_creation_input_tokens);
-    return t.input + t.cacheRead + t.cacheWrite > sent + others;
   }
 
   #recordDifferences(interaction: Interaction, result: SDKResultMessage): void {
@@ -634,7 +613,7 @@ export class ResultRecorder {
           if (costUsd !== undefined) allocated = round8(allocated + costUsd);
           interaction.recordCall({
             integration: INTEGRATION,
-            provider: providerOf(d.provider),
+            provider: providerOf(d.provider, model),
             model,
             inputTokens: g.input + g.cacheRead + g.cacheWrite,
             outputTokens: g.output,
@@ -654,7 +633,7 @@ export class ResultRecorder {
 
       interaction.recordCall({
         integration: INTEGRATION,
-        provider: providerOf(d.provider),
+        provider: providerOf(d.provider, model),
         model,
         // SDK inputTokens excludes cache reads and writes: normalise to spec v0.4
         inputTokens: d.input + d.cacheRead + d.cacheWrite,
@@ -671,7 +650,7 @@ export class ResultRecorder {
     }
     if (models.length === 0) this.#recordMainLoop(interaction, result);
     const primary = this.#mainModel ?? (top ? this.#apiModelFor(top) : undefined);
-    if (primary) interaction.primaryModel(primary, providerOf(providers.get(primary)));
+    if (primary) interaction.primaryModel(primary, providerOf(providers.get(primary), primary));
   }
 
   /** No per-model data (older or crashed runs): the main-loop usage, unless the result is zeroed. */
@@ -694,14 +673,16 @@ export class ResultRecorder {
           : round8(Math.max(total - previous, 0));
     interaction.recordCall({
       integration: INTEGRATION,
-      provider: 'anthropic',
+      provider: providerOf(undefined, this.#mainModel),
       model: this.#mainModel,
       inputTokens: input + read + write,
       outputTokens: output,
       cachedInputTokens: read,
       cacheWriteTokens: write,
       costUsd: cost,
-      callCount: Math.max(num(result.num_turns), 1),
+      callCount: this.#mainModel
+        ? (this.#callsByModel.get(this.#mainModel) ?? Math.max(num(result.num_turns), 1))
+        : Math.max(num(result.num_turns), 1),
       finishReason: result.stop_reason ?? undefined,
       usageKnown: known,
       ...mainLoopExtras(result),
@@ -739,6 +720,7 @@ export class ResultRecorder {
       providerOf(
         Object.entries(result.modelUsage ?? {}).find(([a]) => this.#apiModelFor(a) === model)?.[1]
           ?.provider,
+        model,
       );
     const { groups, main } = this.#messageGroups(result);
     // The main model's call is recorded last and carries the result's stop reason.
@@ -757,7 +739,7 @@ export class ResultRecorder {
         ...(g === main ? mainLoopExtras(result) : {}),
       });
     }
-    if (this.#mainModel) interaction.primaryModel(this.#mainModel, providerOf(undefined));
+    if (this.#mainModel) interaction.primaryModel(this.#mainModel, providerFor(this.#mainModel));
   }
 
   /**
@@ -776,7 +758,7 @@ export class ResultRecorder {
     for (const c of this.#turnMessages.values())
       interaction.recordCall({
         integration: INTEGRATION,
-        provider: providerOf(undefined),
+        provider: providerOf(undefined, c.model),
         model: c.model,
         inputTokens: c.input + c.cacheRead + c.cacheWrite,
         outputTokens: c.output,
@@ -786,7 +768,8 @@ export class ResultRecorder {
         // a message without usage: tokens unknown, so the call stays unpriced
         usageKnown: c.usageKnown !== false,
       });
-    if (this.#mainModel) interaction.primaryModel(this.#mainModel, providerOf(undefined));
+    if (this.#mainModel)
+      interaction.primaryModel(this.#mainModel, providerOf(undefined, this.#mainModel));
     this.#turnMessages.clear();
     this.#callsByModel.clear();
   }
@@ -979,7 +962,11 @@ function mainLoopExtras(
 }
 
 // ModelUsage.provider -> OpenTelemetry gen_ai.provider.name
-const providerOf = (p: string | undefined): string => normalizeProvider(p) ?? 'anthropic';
+const providerOf = (p: string | undefined, model?: string): string => {
+  if (model && /^(?:[a-z0-9-]+\.)*anthropic\./i.test(model)) return 'aws.bedrock';
+  if (model?.includes('@')) return 'gcp.vertex_ai';
+  return normalizeProvider(p) ?? 'anthropic';
+};
 
 function topModel(result: SDKResultMessage): string | undefined {
   let best: [string, number] | undefined;
@@ -1285,6 +1272,13 @@ async function* track(
   let sawResult = false;
   // Output after the enclosing interaction's last result: a turn that has not finished.
   let turnOpen = false;
+  let streamOpen = true;
+  if (!owned)
+    safe(() => {
+      outer.beforeEnd(() => {
+        if (streamOpen && (!sawResult || turnOpen)) outer.hintOutcome('cancelled', 'cancelled');
+      });
+    }, 'claude-agent-sdk');
   // A turn that ends without a result keeps the calls its assistant messages showed.
   const unfinished = (): void => {
     // A completed result already cleared its turn's messages: what is left is this turn's.
@@ -1337,6 +1331,7 @@ async function* track(
     turnOpen = false;
     throw err;
   } finally {
+    streamOpen = false;
     // Stopped early (cancelled), or the CLI exited without a result for a turn.
     safe(() => {
       const [status, errorType]: [ResponseStatus, string] =

@@ -1,0 +1,102 @@
+import { randomUUID } from 'node:crypto';
+import type { SDKMessage, SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
+import { describe, expect, it } from 'vitest';
+import { startInteraction } from '../src/index.ts';
+import { trackMessages } from '../src/claude-agent-sdk/index.ts';
+import titleFixture from '../spec/fixtures/claude-title-call-v0.1.json' with { type: 'json' };
+import { setup } from './helpers.ts';
+
+function turn(): SDKMessage[] {
+  const session_id = randomUUID();
+  return structuredClone(titleFixture.messages).map((m) => ({ ...m, session_id })) as SDKMessage[];
+}
+
+async function* stream(items: SDKMessage[], error?: Error): AsyncGenerator<SDKMessage> {
+  yield* items;
+  if (error) throw error;
+}
+
+async function consume(messages: AsyncIterable<SDKMessage>): Promise<SDKMessage[]> {
+  const seen = [];
+  for await (const message of messages) seen.push(message);
+  return seen;
+}
+
+describe('SDK-6031 Claude usage', () => {
+  it('keeps the first turn SDK cost when the main model includes a title call', async () => {
+    const analytics = setup();
+    const items = turn();
+    expect(await consume(trackMessages(stream(items), { userId: 'u' }))).toEqual(items);
+    expect(analytics.response()).toMatchObject({ total_cost_usd: 0.0048, llm_call_count: 1 });
+  });
+
+  it.each([true, false])(
+    'counts an empty final assistant with usage (result: %s)',
+    async (hasResult) => {
+      const analytics = setup();
+      const items = turn();
+      const first = items[0] as Extract<SDKMessage, { type: 'assistant' }>;
+      items.splice(1, 0, {
+        ...first,
+        message: { ...first.message, id: 'empty-final', content: [] },
+      });
+      if (!hasResult) items.pop();
+      await consume(trackMessages(stream(items), { userId: 'u' }));
+      expect(analytics.response().llm_call_count).toBe(2);
+    },
+  );
+
+  it('counts an empty final assistant when only aggregate result usage is available', async () => {
+    const analytics = setup();
+    const items = turn();
+    const first = items[0] as Extract<SDKMessage, { type: 'assistant' }>;
+    items.splice(1, 0, { ...first, message: { ...first.message, id: 'empty-final', content: [] } });
+    (items[2] as SDKResultMessage).modelUsage = {};
+    await consume(trackMessages(stream(items), { userId: 'u' }));
+    expect(analytics.response().llm_call_count).toBe(2);
+  });
+
+  it('keeps the observed provider when a resumed result uses a provider-neutral model ID', async () => {
+    const analytics = setup();
+    const items = turn();
+    const result = items[1] as SDKResultMessage;
+    result.modelUsage['claude-sonnet-4-5']!.provider = 'bedrock';
+    await consume(trackMessages(stream(items), { userId: 'u', resumed: true }));
+    expect(analytics.response().primary_provider).toBe('aws.bedrock');
+  });
+
+  it.each([
+    ['us.anthropic.claude-sonnet-4-5-20250929-v1:0', 'aws.bedrock'],
+    ['eu.anthropic.claude-sonnet-4-5-20250929-v1:0', 'aws.bedrock'],
+    ['claude-sonnet-4-5@20250929', 'gcp.vertex_ai'],
+  ])('derives the result provider from %s', async (model, provider) => {
+    const analytics = setup({ emitLlmCalls: true });
+    const items = turn();
+    const assistant = items[0] as Extract<SDKMessage, { type: 'assistant' }>;
+    assistant.message.model = model;
+    const result = items[1] as SDKResultMessage;
+    result.modelUsage = {};
+    await consume(trackMessages(stream(items), { userId: 'u' }));
+    expect(analytics.response()).toMatchObject({
+      primary_provider: provider,
+      total_cost_usd: 0.0048,
+    });
+    expect(analytics.one('ai_llm_response_received').properties.provider).toBe(provider);
+  });
+
+  it.each([undefined, 'success'] as const)(
+    'documents early end with explicit status %s',
+    async (status) => {
+      const analytics = setup();
+      const interaction = startInteraction({ userId: 'u' });
+      const tracked = trackMessages(stream(turn()), { interaction });
+      await tracked.next(); // tracking has started, but the result has not arrived
+      interaction.end(status ? { status } : {});
+      await consume(tracked);
+      expect(analytics.response()).toMatchObject({
+        response_status: status ?? 'cancelled',
+        llm_call_count: 0,
+      });
+    },
+  );
+});
