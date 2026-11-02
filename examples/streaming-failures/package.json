@@ -11,7 +11,7 @@
     "node": ">=24"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "0.135.0",
+    "@anthropic-ai/sdk": "1.2.0",
     "@rudderstack/ai": "file:../..",
     "@rudderstack/rudder-sdk-node": "3.0.16"
   },

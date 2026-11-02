@@ -38,8 +38,15 @@ updates:
     commit-message:
       prefix: 'chore'
       include: 'scope'
-    # typescript-eslint 8.71.1 does not support TypeScript 7 yet.
     ignore:
+      # Tracing SDK and @vercel/otel peers are not yet on OTel 3 / api 1.10.
+      - dependency-name: '@opentelemetry/*'
+        update-types:
+          - 'version-update:semver-major'
+      - dependency-name: '@opentelemetry/api'
+        versions:
+          - '>=1.10.0 <2.0.0'
+      # typescript-eslint 8.71.1 does not support TypeScript 7 yet.
       - dependency-name: 'typescript'
         versions:
           - '>=7.0.0'

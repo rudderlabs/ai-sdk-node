@@ -11,7 +11,7 @@
     "node": ">=24"
   },
   "dependencies": {
-    "@openai/agents": "0.20.0",
+    "@openai/agents": "0.21.0",
     "@rudderstack/ai": "file:../..",
     "@rudderstack/rudder-sdk-node": "3.0.16",
     "zod": "4.6.7"
