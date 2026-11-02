@@ -20,6 +20,7 @@ import { aiContext, aiInteraction, flush, Interaction, registerPrice } from '../
 import { configure, startInteraction, type ErrorInfo } from '../src/index.ts';
 import {
   PromptWatch,
+  type ClaudeUsageBaseline,
   ResultRecorder,
   recordClaudeResult,
   sessionCache,
@@ -1336,6 +1337,191 @@ const toolResults = (
 
 const byKey = (rows: unknown, key: string): Record<string, Record<string, unknown>> =>
   Object.fromEntries((rows as Array<Record<string, unknown>>).map((r) => [String(r[key]), r]));
+
+describe('usage snapshot callbacks', () => {
+  const stream = async function* (items: SDKMessage[], fail?: Error): AsyncGenerator<SDKMessage> {
+    yield* items;
+    if (fail) throw fail;
+  };
+
+  it('closes without waiting for a deferred async snapshot callback', async () => {
+    const analytics = setup();
+    const deferred = Promise.withResolvers<void>();
+    let callbackDone = false;
+    const callback = vi.fn(async () => {
+      await deferred.promise;
+      callbackDone = true;
+    });
+    const final = result();
+    const items = [assistantMessage({ id: 'm1' }), final];
+    const seen: SDKMessage[] = [];
+    let closed = false;
+    const close = (async () => {
+      for await (const m of trackMessages(stream(items), {
+        userId: 'u',
+        onUsageSnapshot: callback,
+      }))
+        seen.push(m);
+      closed = true;
+    })();
+    try {
+      await vi.waitFor(() => expect(closed).toBe(true));
+      expect(callbackDone).toBe(false);
+      expect(callback).toHaveBeenCalledExactlyOnceWith(usageSnapshot(final));
+      expect(seen).toEqual(items);
+      expect(analytics.response().response_status).toBe('success');
+    } finally {
+      deferred.resolve();
+      await close;
+    }
+    await vi.waitFor(() => expect(callbackDone).toBe(true));
+  });
+
+  it.each([false, true])(
+    'contains async snapshot rejection and preserves messages and stream error (failed=%s)',
+    async (failed) => {
+      const onError = vi.fn();
+      const analytics = setup({ onError });
+      const deferred = Promise.withResolvers<void>();
+      const callbackError = new Error('snapshot persistence failed');
+      const streamError = new Error('original stream error');
+      const final = result();
+      const items = [assistantMessage({ id: 'm1' }), final];
+      const seen: SDKMessage[] = [];
+      const callback = vi.fn(async () => {
+        await deferred.promise;
+      });
+      const close = (async () => {
+        for await (const m of trackMessages(stream(items, failed ? streamError : undefined), {
+          userId: 'u',
+          onUsageSnapshot: callback,
+        }))
+          seen.push(m);
+      })();
+      try {
+        if (failed) await expect(close).rejects.toBe(streamError);
+        else await close;
+        expect(seen).toEqual(items);
+        expect(callback).toHaveBeenCalledExactlyOnceWith(failed ? null : usageSnapshot(final));
+        expect(analytics.response().response_status).toBe('success');
+        expect(onError).not.toHaveBeenCalled();
+      } finally {
+        deferred.reject(callbackError);
+      }
+      await vi.waitFor(() =>
+        expect(onError).toHaveBeenCalledExactlyOnceWith(callbackError, {
+          kind: 'user_callback',
+          where: 'claude-agent-sdk.onUsageSnapshot',
+        }),
+      );
+    },
+  );
+
+  it('contains synchronous snapshot callback throws', async () => {
+    const onError = vi.fn();
+    setup({ onError });
+    const error = new Error('sync callback failed');
+    const final = result();
+    const seen: SDKMessage[] = [];
+    for await (const m of trackMessages(stream([final]), {
+      userId: 'u',
+      onUsageSnapshot: () => {
+        throw error;
+      },
+    }))
+      seen.push(m);
+    expect(seen).toEqual([final]);
+    expect(onError).toHaveBeenCalledExactlyOnceWith(error, {
+      kind: 'user_callback',
+      where: 'claude-agent-sdk.onUsageSnapshot',
+    });
+  });
+
+  const empty = () =>
+    result({
+      modelUsage: {},
+      total_cost_usd: 0,
+      usage: {
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 0,
+      } as SDKResultMessage['usage'],
+    });
+
+  it.each([
+    ['zeroed', () => empty(), false],
+    [
+      'cancelled and zeroed',
+      () => result({ ...empty(), terminal_reason: 'aborted_streaming' }),
+      false,
+    ],
+    ['cancelled with usage', () => result({ terminal_reason: 'aborted_streaming' }), false],
+    ['normal', () => result(), true],
+  ] as const)('delivers the %s result snapshot once', async (_name, makeResult, fresh) => {
+    setup();
+    const callback = vi.fn();
+    const final = makeResult();
+    // A previous fresh result must be replaced, including when tracking is disabled.
+    const items = [result(), final];
+    const seen: SDKMessage[] = [];
+    for await (const m of trackMessages(stream(items), {
+      requireInteraction: true,
+      onUsageSnapshot: callback,
+    }))
+      seen.push(m);
+    expect(seen).toEqual(items);
+    expect(callback).toHaveBeenCalledExactlyOnceWith(fresh ? usageSnapshot(final) : null);
+  });
+
+  it.each(['zeroed', 'cancelled'] as const)(
+    'a fresh resumed recorder counts only current-turn usage after a %s result',
+    async (kind) => {
+      const analytics = setup();
+      let baseline: ClaudeUsageBaseline | null = usageSnapshot(result());
+      const previous =
+        kind === 'zeroed' ? empty() : result({ terminal_reason: 'aborted_streaming' });
+      for await (const _ of trackMessages(stream([previous]), {
+        userId: 'u',
+        onUsageSnapshot: (snapshot) => {
+          baseline = snapshot;
+        },
+      }));
+      expect(baseline).toBeNull();
+      // A new recorder represents a process restart; the session cache must not hide the bug.
+      const recorder = new ResultRecorder(undefined, {
+        resumed: true,
+        remembered: false,
+        baseline: baseline ?? undefined,
+      });
+      const interaction = startInteraction({ userId: 'u' });
+      const final = result({
+        num_turns: 1,
+        total_cost_usd: 0.01,
+        usage: { input_tokens: 10, output_tokens: 4 } as SDKResultMessage['usage'],
+        modelUsage: {
+          'claude-sonnet-4-5': {
+            inputTokens: 110,
+            outputTokens: 44,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            costUSD: 0.01,
+            webSearchRequests: 0,
+            contextWindow: 200000,
+            maxOutputTokens: 32000,
+          },
+        },
+      });
+      recorder.observe(interaction, assistantMessage({ id: 'current', input: 10, output: 4 }));
+      recorder.observe(interaction, final);
+      recorder.record(interaction, final);
+      interaction.end();
+      const current = analytics.named('ai_response_received').at(-1)!.properties;
+      expect(current).toMatchObject({ total_input_tokens: 10, total_output_tokens: 4 });
+      expect(current).not.toHaveProperty('total_cost_usd');
+    },
+  );
+});
 
 describe('containment', () => {
   const stream = async function* (items: SDKMessage[], fail?: unknown): AsyncGenerator<SDKMessage> {

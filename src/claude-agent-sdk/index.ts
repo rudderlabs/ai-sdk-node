@@ -69,10 +69,11 @@ export interface ClaudeTrackingOptions extends Omit<
   usageBaseline?: ClaudeUsageBaseline | undefined;
   /**
    * Called once at stream close, after unfinished-turn cleanup: save the latest fresh result's
-   * snapshot, or delete your persisted baseline on null (no result, a failed run, or an unfinished later turn).
-   * Callback failures go to `onError` and never interrupt the stream.
+   * snapshot, or delete your persisted baseline on null (no result, a zeroed or cancelled result,
+   * a failed run, or an unfinished later turn). Async callbacks run without delaying stream close.
+   * Callback failures go to `onError` as `user_callback` and never interrupt the stream.
    */
-  onUsageSnapshot?: ((snapshot: ClaudeUsageBaseline | null) => void) | undefined;
+  onUsageSnapshot?: ((snapshot: ClaudeUsageBaseline | null) => unknown) | undefined;
   /**
    * Require an active or explicitly supplied interaction. Default false: without an outer
    * interaction each run opens its own interactions, one per turn. When true, a run without
@@ -1334,7 +1335,11 @@ async function* track(
   try {
     for await (const message of messages) {
       safe(() => {
-        if (message.type === 'result') snapshot = usageSnapshot(message);
+        if (message.type === 'result')
+          snapshot =
+            zeroed(message) || statusOf(message).status === 'cancelled'
+              ? null
+              : usageSnapshot(message);
         else if (
           message.type === 'assistant' ||
           message.type === 'stream_event' ||
@@ -1402,7 +1407,9 @@ async function* track(
     }, 'claude-agent-sdk');
     if (onUsageSnapshot) {
       try {
-        onUsageSnapshot(freshSnapshot);
+        void Promise.resolve(onUsageSnapshot(freshSnapshot)).catch((err: unknown) =>
+          reportError('user_callback', 'claude-agent-sdk.onUsageSnapshot', err),
+        );
       } catch (err) {
         reportError('user_callback', 'claude-agent-sdk.onUsageSnapshot', err);
       }

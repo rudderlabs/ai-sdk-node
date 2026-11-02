@@ -323,7 +323,7 @@ for await (const message of trackedQuery(
 }
 ```
 
-`onUsageSnapshot` is called exactly once at stream close, after unfinished-turn cleanup, with the latest fresh result (the same value `usageSnapshot(result)` returns), or `null` if the run throws, stops or ends without a fresh result, including an unfinished later turn. Save on a value and delete on `null`. It also runs for an untracked stream with `requireInteraction`. A throwing callback is reported through `onError` as `user_callback`, without breaking the stream. `usageSnapshot(result)` still works independently.
+`onUsageSnapshot` is called exactly once at stream close, after unfinished-turn cleanup, with the latest fresh result (the same value `usageSnapshot(result)` returns), or `null` if the run throws, stops or ends without a fresh result, including a zeroed or cancelled result (even with non-zero usage) or an unfinished later turn. Save on a value and delete on `null`. It also runs for an untracked stream with `requireInteraction`. Async callbacks are accepted and run without delaying stream close. Callback failures are reported through `onError` as `user_callback`, without breaking the stream. `usageSnapshot(result)` still works independently.
 
 For an unknown session without a baseline or resume flag, historical usage is detected when the main model's excess input plus cache tokens, after subtracting all same-model calls this turn, exceeds the first main call's input plus cache tokens: prior history carries another prompt/context, while a small title call fits this allowance ([shared threshold and cases](../spec/fixtures/claude-restored-usage-v0.1.json)).
 
