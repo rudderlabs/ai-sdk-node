@@ -1344,6 +1344,59 @@ describe('usage snapshot callbacks', () => {
     if (fail) throw fail;
   };
 
+  it.each(['outer first', 'stream first'] as const)(
+    'cancels a new user turn after a result with a null snapshot (%s)',
+    async (closeOrder) => {
+      const analytics = setup();
+      const callback = vi.fn();
+      const interaction = startInteraction({ userId: 'u' });
+      const user: SDKUserMessage = {
+        type: 'user',
+        message: { role: 'user', content: 'Next question' },
+        parent_tool_use_id: null,
+        uuid: randomUUID(),
+        session_id: SESSION,
+      };
+      const tracked = trackMessages(stream([result(), user]), {
+        interaction,
+        onUsageSnapshot: callback,
+      });
+      await tracked.next();
+      const callStarted = vi.spyOn(interaction, 'callStarted');
+      await expect(tracked.next()).resolves.toMatchObject({ value: user, done: false });
+      expect(callStarted).not.toHaveBeenCalled();
+      callStarted.mockRestore();
+      if (closeOrder === 'outer first') interaction.end();
+      await tracked.return();
+      if (closeOrder === 'stream first') interaction.end();
+      expect(analytics.response()).toMatchObject({
+        response_status: 'cancelled',
+        error_type: 'cancelled',
+      });
+      expect(callback).toHaveBeenCalledExactlyOnceWith(null);
+    },
+  );
+
+  it.each(['outer first', 'stream first'] as const)(
+    'keeps a completed turn successful with a fresh snapshot (%s)',
+    async (closeOrder) => {
+      const analytics = setup();
+      const callback = vi.fn();
+      const interaction = startInteraction({ userId: 'u' });
+      const final = result();
+      const tracked = trackMessages(stream([final]), {
+        interaction,
+        onUsageSnapshot: callback,
+      });
+      await tracked.next();
+      if (closeOrder === 'outer first') interaction.end();
+      await tracked.return();
+      if (closeOrder === 'stream first') interaction.end();
+      expect(analytics.response().response_status).toBe('success');
+      expect(callback).toHaveBeenCalledExactlyOnceWith(usageSnapshot(final));
+    },
+  );
+
   it.each(
     [false, true].flatMap((requireInteraction) =>
       ['result', 'missing', 'later output'].flatMap((freshness) =>

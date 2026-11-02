@@ -1357,10 +1357,8 @@ async function* track(
         if (owned && !interaction && replying)
           interaction = start(undefined, prompt === undefined ? 'user' : 'system');
         if (!interaction) return;
-        if (replying) {
-          interaction.callStarted(INTEGRATION);
-          turnOpen = true;
-        }
+        if (replying) interaction.callStarted(INTEGRATION);
+        if (replying || message.type === 'user') turnOpen = true;
         if (recorder.observe(interaction, message)) {
           sawResult = true;
           turnOpen = false;
