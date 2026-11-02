@@ -1344,6 +1344,66 @@ describe('usage snapshot callbacks', () => {
     if (fail) throw fail;
   };
 
+  it.each(
+    [false, true].flatMap((requireInteraction) =>
+      ['result', 'missing', 'later output'].flatMap((freshness) =>
+        ['break', 'return', 'iterate'].map((ending) => ({ requireInteraction, freshness, ending })),
+      ),
+    ),
+  )(
+    'preserves only a fresh snapshot on consumer close failure ($freshness, $ending, requireInteraction=$requireInteraction)',
+    async ({ requireInteraction, freshness, ending }) => {
+      setup();
+      const callback = vi.fn();
+      const failure = new Error('source close failed');
+      const final = result();
+      const reply = assistantMessage({ id: 'later' });
+      const items =
+        freshness === 'result' ? [final] : freshness === 'missing' ? [reply] : [final, reply];
+      const close = vi.fn(() => {
+        throw failure;
+      });
+      const source = async function* () {
+        try {
+          yield* items;
+        } finally {
+          close();
+        }
+      };
+      const seen: SDKMessage[] = [];
+      const consume = async () => {
+        for await (const item of trackMessages(source(), {
+          userId: 'u',
+          requireInteraction,
+          onUsageSnapshot: callback,
+        })) {
+          seen.push(item);
+          if (seen.length === items.length) {
+            if (ending === 'break') break;
+            if (ending === 'return') return;
+          }
+        }
+      };
+      await expect(consume()).rejects.toBe(failure);
+      expect(seen).toEqual(items);
+      expect(close).toHaveBeenCalledOnce();
+      expect(callback).toHaveBeenCalledExactlyOnceWith(
+        freshness === 'result' && ending !== 'iterate' ? usageSnapshot(final) : null,
+      );
+    },
+  );
+
+  it('clears a fresh snapshot when the consumer throws into the tracker', async () => {
+    setup();
+    const callback = vi.fn();
+    const failure = new Error('consumer failed');
+    const final = result();
+    const tracked = trackMessages(stream([final]), { userId: 'u', onUsageSnapshot: callback });
+    await expect(tracked.next()).resolves.toMatchObject({ value: final, done: false });
+    await expect(tracked.throw(failure)).rejects.toBe(failure);
+    expect(callback).toHaveBeenCalledExactlyOnceWith(null);
+  });
+
   it('closes without waiting for a deferred async snapshot callback', async () => {
     const analytics = setup();
     const deferred = Promise.withResolvers<void>();

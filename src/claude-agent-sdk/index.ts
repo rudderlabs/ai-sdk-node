@@ -1316,6 +1316,7 @@ async function* track(
     }
   }, 'claude-agent-sdk');
   let completed = false;
+  let suspendedAtYield = false;
   let sawResult = false;
   // Output after the enclosing interaction's last result: a turn that has not finished.
   let turnOpen = false;
@@ -1372,11 +1373,20 @@ async function* track(
           } else noteFailure(interaction, result);
         }
       }, 'claude-agent-sdk');
-      yield message;
+      suspendedAtYield = true;
+      try {
+        yield message;
+      } catch (err) {
+        suspendedAtYield = false;
+        throw err;
+      }
+      suspendedAtYield = false;
     }
     completed = true;
   } catch (err) {
-    failed = true;
+    // A consumer return closes the source while the tracker is still suspended at yield.
+    // Only iteration errors (including an injected throw) invalidate a fresh result.
+    failed = !suspendedAtYield;
     // The stream's error is rethrown as is, whatever recording it does.
     safe(() => {
       if (untracked) return;
