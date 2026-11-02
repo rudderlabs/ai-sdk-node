@@ -25,18 +25,20 @@ export default defineConfig([
     sourcemap: true,
     clean: true,
     // Provider SDKs, the MCP SDK and OpenTelemetry are optional peers: never bundle them.
-    external: [
-      /^openai/,
-      /^@openai\/agents/,
-      /^@anthropic-ai\//,
-      /^@aws-sdk\//,
-      /^@google\/genai/,
-      /^ai$/,
-      /^@ai-sdk\//,
-      /^@langchain\//,
-      /^@opentelemetry\//,
-      /^@modelcontextprotocol\//,
-    ],
+    deps: {
+      neverBundle: [
+        /^openai/,
+        /^@openai\/agents/,
+        /^@anthropic-ai\//,
+        /^@aws-sdk\//,
+        /^@google\/genai/,
+        /^ai$/,
+        /^@ai-sdk\//,
+        /^@langchain\//,
+        /^@opentelemetry\//,
+        /^@modelcontextprotocol\//,
+      ],
+    },
   },
   // The `rudderstack-ai` bin (npx @rudderstack/ai check): its own ESM bundle, imported by no entry.
   {

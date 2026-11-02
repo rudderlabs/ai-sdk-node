@@ -52,7 +52,7 @@ app.post('/chat', (req, res) => {
   const userId = req.header('x-user-id') ?? 'anonymous';
   const result = streamText({
     model,
-    system: 'You are a support assistant for an online store. Keep answers short.',
+    instructions: 'You are a support assistant for an online store. Keep answers short.',
     prompt: message,
     tools,
     stopWhen: stepCountIs(3),

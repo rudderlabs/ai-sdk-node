@@ -44,7 +44,7 @@ export async function POST(req: Request): Promise<Response> {
     () =>
       generateText({
         model,
-        system: 'You are a support assistant for an online store. Keep answers short.',
+        instructions: 'You are a support assistant for an online store. Keep answers short.',
         prompt: message,
         tools,
         stopWhen: stepCountIs(3),

@@ -78,7 +78,7 @@ try {
     async (interaction) => {
       const result = await generateText({
         model,
-        system: 'You are a support assistant. Use lookup_order for order questions.',
+        instructions: 'You are a support assistant. Use lookup_order for order questions.',
         prompt: question,
         tools: { lookup_order: lookupOrder },
         stopWhen: stepCountIs(3),

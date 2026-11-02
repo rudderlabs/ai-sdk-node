@@ -144,7 +144,7 @@ app.post('/api/chat', async (c) => {
     (interaction) => {
       const result = streamText({
         model,
-        system:
+        instructions:
           'You are a concise support assistant for an online shop. Use lookup_order for order questions.',
         messages,
         tools: { lookup_order: lookupOrder },
