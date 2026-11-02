@@ -296,22 +296,34 @@ for await (const message of trackedQuery(
 
 `trackedQuery` is a drop-in for `query()` and keeps its control methods (`interrupt()`, `setPermissionMode()`, ...). Cost, tokens and models come from the SDK's result messages, including the SDK's own cost. Peer: `@anthropic-ai/claude-agent-sdk` `>=0.3.142 <0.4.0`.
 
-The second argument takes every `startInteraction` option (`userId`, `conversationId`, `feature`, `classify`, ...) plus `analytics` (client when no interaction or context names one), `interaction` (report into this one instead of the active one) and `usageBaseline` (below).
+The second argument takes every `startInteraction` option (`userId`, `conversationId`, `feature`, `classify`, ...) plus `analytics` (client when no interaction or context names one), `interaction` (report into this one instead of the active one), `usageBaseline` (below), `onUsageSnapshot` and `requireInteraction` (default `false`).
+
+**Without an outer interaction each run opens its own interaction, one per turn.** `requireInteraction: true` requires a current or explicitly supplied interaction; otherwise it warns once and passes the stream through untracked. End your interaction only after consuming the tracked stream fully, or pass an explicit status (`interaction.end({ status: 'success' })`); ending early without a status records an empty `cancelled` answer.
 
 - **Inside `aiInteraction`** (or with `interaction`) it reports into that interaction. **Outside one** it owns one interaction per turn (per `result` message), all in one conversation: `conversationId`, else the `aiContext` conversation, else the conversation a resumed session already used in this process, else the resumed session ID, else one minted for the first turn. These turns are not classified unless you pass `classify: true`.
 - **Streaming input** (an async iterable `prompt`): each user message starts its own answer; a turn no user message started (a background task's notification) has `trigger: system` and no prompt event.
 - **One `query()` per turn with `resume` or `continue`**: the SDK restores the session's cumulative usage and cost from its transcript, so the first result also counts earlier turns. A session already seen in this process is handled for you. Across processes, store `usageSnapshot(result)` with the session ID and pass it as `usageBaseline`:
 
 ```ts
-import { trackedQuery, usageSnapshot } from '@rudderstack/ai/claude-agent-sdk';
+import { trackedQuery } from '@rudderstack/ai/claude-agent-sdk';
 
 for await (const message of trackedQuery(
   { prompt, options: { resume: sessionId } },
-  { userId, conversationId: sessionId, usageBaseline: saved.baseline },
+  {
+    userId,
+    conversationId: sessionId,
+    usageBaseline: saved.baseline,
+    onUsageSnapshot(snapshot) {
+      if (snapshot === null) delete saved.baseline;
+      else saved.baseline = snapshot; // persist with the session ID
+    },
+  },
 )) {
-  if (message.type === 'result') saved.baseline = usageSnapshot(message);
+  // consume the stream fully
 }
 ```
+
+`onUsageSnapshot` is called exactly once as the run closes, with the latest fresh result (the same value `usageSnapshot(result)` returns), or `null` if the run throws, stops or ends without a fresh result, including an unfinished later turn. Save on a value and delete on `null`. It also runs for an untracked stream with `requireInteraction`. A throwing callback is reported through `onError` as `user_callback`, without breaking the stream. `usageSnapshot(result)` still works independently.
 
 Without a baseline the turn reports the main loop's tokens from the result's per-turn usage and subagents' from their messages, priced with your registered prices, and no SDK cost; models that appear only in the SDK's totals (its internal calls) are left out. A subagent's calls and tools are attributed to the `subagent_type` of the `Task` / `Agent` call that launched it (else the message's own `subagent_type`), and its tools carry that call's name as `parent_tool`. Each model's tokens and cost add up to `modelUsage`; how they are split between agents: [multi-agent](../README.md#multi-agent).
 

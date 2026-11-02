@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { dropContentProperty } from './content.js';
 import { scheduleClassification } from './classify.js';
 import {
   ATTACHMENT_TYPES,
@@ -716,12 +717,17 @@ const TOOL_EVENT_RESERVED = new Set([
  * Extra properties without SDK-owned names, so they cannot override computed fields or bypass the
  * content-capture and cost rules. Unreadable extras are dropped.
  */
-function customProperties(extra: Record<string, unknown> | undefined): Record<string, unknown> {
+function customProperties(
+  extra: Record<string, unknown> | undefined,
+  capture: boolean,
+): Record<string, unknown> {
   return (
     safe(
       () =>
         Object.fromEntries(
-          Object.entries(extra ?? {}).filter(([key]) => !RESERVED_PROPERTIES.has(key)),
+          Object.entries(extra ?? {}).filter(
+            ([key]) => !dropContentProperty(key, capture) && !RESERVED_PROPERTIES.has(key),
+          ),
         ),
       'end',
     ) ?? {}
@@ -1846,7 +1852,7 @@ export class Interaction {
       // Calls whose outcome never arrived are sent now, as unknown: the next segment starts empty.
       for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'pause');
       responseText ??= this.#spanResponseText;
-      const extras = customProperties(extraProperties);
+      const extras = customProperties(extraProperties, this.captureContent);
       const built = safe(
         () =>
           this.#build(
@@ -2157,7 +2163,7 @@ export class Interaction {
       return this.#pausedResponse;
     this.#close();
     this.#settled = true;
-    const extras = customProperties(extraProperties);
+    const extras = customProperties(extraProperties, this.captureContent);
     const built = safe(
       () =>
         this.#build(
@@ -2285,7 +2291,10 @@ export class Interaction {
         const extra = rule.properties(tool.args, tool.result);
         if (extra && typeof extra === 'object' && !Array.isArray(extra))
           outcome.properties = Object.fromEntries(
-            Object.entries(extra).filter(([key]) => !TOOL_EVENT_RESERVED.has(key)),
+            Object.entries(extra).filter(
+              ([key]) =>
+                !dropContentProperty(key, this.captureContent) && !TOOL_EVENT_RESERVED.has(key),
+            ),
           );
       } catch (err) {
         reportError('user_callback', 'eventRules.properties', err);
@@ -2314,7 +2323,10 @@ export class Interaction {
       if (outcome.suppressed) return;
       const custom = outcome.properties;
       const p: Record<string, unknown> = Object.fromEntries(
-        Object.entries(custom).filter(([key]) => !TOOL_EVENT_RESERVED.has(key)),
+        Object.entries(custom).filter(
+          ([key]) =>
+            !dropContentProperty(key, this.captureContent) && !TOOL_EVENT_RESERVED.has(key),
+        ),
       );
       const base = this.#base();
       // SDK overrides are no longer custom properties and must survive size trimming.

@@ -1,6 +1,19 @@
 import { state } from './state.js';
 import type { ResponseStatus } from './types.js';
 
+/** A spec `error_type`, including provider and framework run-limit types. */
+export type ErrorType = string;
+
+/**
+ * Classifies an error exactly as an interaction ended by that error would record it.
+ * Preserves a recorded provider error in its cause chain; ordinary application errors
+ * are `app_error`. Also returns `rate_limit`, `timeout`, `api_error`, `context_limit`,
+ * `cancelled`, `auth_error`, `invalid_request`, `connection_error` and run-limit types.
+ */
+export function classifyError(error: unknown): ErrorType {
+  return answerErrorType(error);
+}
+
 /**
  * Marks an error as recorded, with the `error_type` of its failed call. When a provider wrapper
  * and a framework callback both see the same failed call, the first records it and the second

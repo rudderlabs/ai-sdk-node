@@ -69,6 +69,46 @@ const options = (extra: Partial<Options> = {}): Options => ({
 });
 
 describe('trackedQuery', () => {
+  it('delivers a usage snapshot once through trackedQuery', async () => {
+    setup();
+    const snapshot = vi.fn();
+    let final: SDKResultMessage | undefined;
+    for await (const message of trackedQuery(
+      { prompt: 'Hello', options: options() },
+      { userId: 'u', onUsageSnapshot: snapshot },
+    )) {
+      if (message.type === 'result') final = message;
+    }
+    expect(final).toBeDefined();
+    expect(snapshot).toHaveBeenCalledExactlyOnceWith(usageSnapshot(final!));
+  });
+
+  it('passes trackedQuery through untracked when requireInteraction has no outer interaction', async () => {
+    const analytics = setup();
+    const snapshot = vi.fn();
+    let final: SDKResultMessage | undefined;
+    for await (const message of trackedQuery(
+      { prompt: 'Hello', options: options() },
+      { requireInteraction: true, onUsageSnapshot: snapshot },
+    )) {
+      if (message.type === 'result') final = message;
+    }
+    expect(analytics.names()).toEqual([]);
+    expect(final).toBeDefined();
+    expect(snapshot).toHaveBeenCalledExactlyOnceWith(usageSnapshot(final!));
+  });
+
+  it('delivers null once when trackedQuery is stopped early', async () => {
+    setup();
+    const snapshot = vi.fn();
+    for await (const _ of trackedQuery(
+      { prompt: 'Hello', options: options() },
+      { userId: 'u', onUsageSnapshot: snapshot },
+    ))
+      break;
+    expect(snapshot).toHaveBeenCalledExactlyOnceWith(null);
+  });
+
   it('maps the SDK result to one response event with SDK-reported cost', async () => {
     const analytics = setup({ toolBreakdown: true });
     const types: string[] = [];

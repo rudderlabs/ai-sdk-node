@@ -19,7 +19,7 @@ import type {
 } from '@anthropic-ai/claude-agent-sdk';
 import { BoundedMap, BoundedSet } from '../core/bounded.js';
 import { currentContext, currentInteraction } from '../core/context.js';
-import { reportError, RudderStackAiError, safe } from '../core/debug.js';
+import { reportError, RudderStackAiError, safe, warnOnce } from '../core/debug.js';
 import {
   errorTypeForError,
   markRecorded,
@@ -67,6 +67,18 @@ export interface ClaudeTrackingOptions extends Omit<
    * session seen earlier in this process needs none.
    */
   usageBaseline?: ClaudeUsageBaseline | undefined;
+  /**
+   * Called once when the stream closes: save the latest fresh result's snapshot, or delete
+   * your persisted baseline on null (no result, a failed run, or an unfinished later turn).
+   * Callback failures go to `onError` and never interrupt the stream.
+   */
+  onUsageSnapshot?: ((snapshot: ClaudeUsageBaseline | null) => void) | undefined;
+  /**
+   * Require an active or explicitly supplied interaction. Default false: without an outer
+   * interaction each run opens its own interactions, one per turn. When true, a run without
+   * an interaction warns once and passes through untracked.
+   */
+  requireInteraction?: boolean | undefined;
 }
 
 const INTEGRATION = 'claude-agent-sdk' as const;
@@ -996,7 +1008,10 @@ function endWithResult(
 }
 
 /** Options for {@link recordClaudeResult}. */
-export interface RecordClaudeResultOptions extends ClaudeTrackingOptions {
+export interface RecordClaudeResultOptions extends Omit<
+  ClaudeTrackingOptions,
+  'onUsageSnapshot' | 'requireInteraction'
+> {
   /** End the interaction with this result (emits `ai_response_received`). Defaults to `true`. */
   end?: boolean | undefined;
   /**
@@ -1224,9 +1239,24 @@ async function* track(
     aborted?: () => boolean;
   },
 ): AsyncGenerator<SDKMessage, void, undefined> {
-  const { interaction: given, analytics, usageBaseline, ...interactionOptions } = tracking;
+  const {
+    interaction: given,
+    analytics,
+    usageBaseline,
+    onUsageSnapshot,
+    requireInteraction = false,
+    ...interactionOptions
+  } = tracking;
   const outer = given ?? currentInteraction();
   const owned = !outer || outer.ended;
+  const untracked = requireInteraction && owned;
+  if (untracked)
+    warnOnce(
+      'claude-agent-sdk.requireInteraction',
+      'Claude Agent SDK: requireInteraction is true but no interaction is current; stream is untracked',
+    );
+  let snapshot: ClaudeUsageBaseline | null = null;
+  let failed = false;
   const recorder = new ResultRecorder(undefined, {
     baseline: usageBaseline,
     resumed,
@@ -1256,6 +1286,7 @@ async function* track(
     return interaction;
   };
   safe(() => {
+    if (untracked) return;
     if (owned) {
       if (prompt instanceof PromptWatch) {
         // Turns start as the app's prompt stream sends each user message, in this context.
@@ -1288,6 +1319,16 @@ async function* track(
   try {
     for await (const message of messages) {
       safe(() => {
+        if (message.type === 'result') snapshot = usageSnapshot(message);
+        else if (
+          message.type === 'assistant' ||
+          message.type === 'stream_event' ||
+          message.type === 'user'
+        )
+          snapshot = null;
+      }, 'claude-agent-sdk.usageSnapshot');
+      safe(() => {
+        if (untracked) return;
         const replying = message.type === 'assistant' || message.type === 'stream_event';
         let interaction = owned ? turns[0] : outer;
         // A turn no user message started (a background task's notification) starts with its
@@ -1315,8 +1356,10 @@ async function* track(
     }
     completed = true;
   } catch (err) {
+    failed = true;
     // The stream's error is rethrown as is, whatever recording it does.
     safe(() => {
+      if (untracked) return;
       // The SDK's own stream failed (the CLI process, the API): the classifier, not the app_error rule.
       const [status, errorType]: [ResponseStatus, string] = aborted()
         ? ['cancelled', 'cancelled']
@@ -1332,8 +1375,16 @@ async function* track(
     throw err;
   } finally {
     streamOpen = false;
+    if (onUsageSnapshot) {
+      try {
+        onUsageSnapshot(failed || turns.length > 0 ? null : snapshot);
+      } catch (err) {
+        reportError('user_callback', 'claude-agent-sdk.onUsageSnapshot', err);
+      }
+    }
     // Stopped early (cancelled), or the CLI exited without a result for a turn.
     safe(() => {
+      if (untracked) return;
       const [status, errorType]: [ResponseStatus, string] =
         completed && !aborted() ? ['error', 'no_result'] : ['cancelled', 'cancelled'];
       unfinished();

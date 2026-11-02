@@ -229,11 +229,23 @@ Pass the handler in the `invoke` / `stream` config, not the model constructor (i
 ```ts
 for await (const message of trackedQuery(
   { prompt, options: { resume: sessionId } },
-  { userId, conversationId: sessionId, usageBaseline: saved.baseline },
+  {
+    userId,
+    conversationId: sessionId,
+    usageBaseline: saved.baseline,
+    onUsageSnapshot(snapshot) {
+      if (snapshot === null) delete saved.baseline;
+      else saved.baseline = snapshot; // persist with the session ID
+    },
+  },
 )) {
-  if (message.type === 'result') saved.baseline = usageSnapshot(message); // store with the session
+  // consume every message before ending an outer interaction
 }
 ```
+
+**Without an outer interaction, each run opens its own interaction (one per turn).** Set `requireInteraction: true` on `trackedQuery` or `trackMessages` to warn once and pass the stream through untracked when no interaction is current or explicitly supplied. Default: `false`. End an outer interaction only after the tracked stream is fully consumed, or pass an explicit status to `interaction.end({ status })`; ending early without a status records an empty `cancelled` answer.
+
+`onUsageSnapshot` runs exactly once when the stream closes, with the latest fresh result snapshot or `null` when no fresh result is available (failure, cancellation, or an unfinished later turn). Save on a value and delete the persisted baseline on `null`. Callback failures go to `configure({ onError })` as `user_callback` and leave the stream intact. `usageSnapshot(result)` remains available for manual snapshot extraction.
 
 `trackedQuery` is a drop-in for `query()`. A session resumed or continued (`resume`, `continue`) in another process restores its cumulative usage, so store `usageSnapshot(result)` with the session ID and pass it as `usageBaseline` next turn; without it the turn reports its own tokens, priced with your registered prices, and no SDK cost. Turns it opens are not classified unless you pass `classify: true` or wrap the turn in `aiInteraction`. A turn stopped at `maxTurns` or `maxBudgetUsd`, or cut off at `max_tokens`, is `response_status: incomplete`; a tool deferred by a `PreToolUse` hook ends it `paused` (`pause_reason: deferred_tool`).
 
@@ -368,6 +380,8 @@ Options, every event and both protocol revisions: [docs/mcp.md](docs/mcp.md). Ru
 
 `trackScore({ interactionId, conversationId, evaluationName, scoreValue, scoreLabel, evaluator })` sends `ai_interaction_scored` for a score from elsewhere (a human review, an offline judge); `evaluator` is `model`, `code` or `human`. To score every successful answer as it happens, pass your own function: `configure({ evaluator: async (turn) => ({ evaluationName: 'groundedness', scoreValue, evaluator: 'model' }) })`. It runs after the answer is out and never blocks it. Details: [docs/events.md](docs/events.md#ai_interaction_scored).
 
+`classifyError(error)` from `@rudderstack/ai` returns the same `ErrorType` an interaction ended by that error records: `rate_limit`, `timeout`, `api_error`, `context_limit`, `cancelled`, `auth_error`, `invalid_request`, `connection_error`, run-limit types, or `app_error` for ordinary application failures. Provider errors in retry/cause chains keep their type. The shared case table is [classify-errors-v0.1.json](spec/fixtures/classify-errors-v0.1.json).
+
 ### Intent classification
 
 Opt-in. After each successful answer of an interaction you opened (`aiInteraction`, `startInteraction`, a task with `classify: true`), your own model client labels it with one of your intents and an outcome, sent as `ai_interaction_classified`. Nothing waits for it.
@@ -422,6 +436,8 @@ Every `usage_breakdown` entry has `cache_write_tokens` (summed in `total_cache_w
 ## Privacy
 
 Sent by default: IDs, models, token counts, latency, cost, status, tool names. Never sent by default: prompt, answer and feedback text, tool arguments and results, traits.
+
+Custom properties named `prompt_text`, `response_text`, `feedback_text`, `intent_summary`, `explanation`, `call_reason` or `capability_detail` are dropped while content capture is off, with one warning per name. Use another name for non-content metadata.
 
 `configure({ captureContent: true })` (or per interaction) adds `prompt_text` (from `promptText`), `response_text` and `action_details.feedback_text`. Captured text, and the classifier's `intent_summary` are masked before they leave the process:
 
