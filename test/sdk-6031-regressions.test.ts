@@ -1,9 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import type { SDKMessage, SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
 import { describe, expect, it } from 'vitest';
-import { startInteraction } from '../src/index.ts';
+import { registerPrice, startInteraction } from '../src/index.ts';
 import { trackMessages } from '../src/claude-agent-sdk/index.ts';
 import titleFixture from '../spec/fixtures/claude-title-call-v0.1.json' with { type: 'json' };
+import restoredFixture from '../spec/fixtures/claude-restored-usage-v0.1.json' with { type: 'json' };
 import { setup } from './helpers.ts';
 
 function turn(): SDKMessage[] {
@@ -23,6 +24,19 @@ async function consume(messages: AsyncIterable<SDKMessage>): Promise<SDKMessage[
 }
 
 describe('SDK-6031 Claude usage', () => {
+  it.each(restoredFixture.cases)(
+    'detects restored usage: $name',
+    async ({ messages, expected }) => {
+      const analytics = setup();
+      for (const [model, price] of Object.entries(restoredFixture.prices))
+        registerPrice(model, price);
+      const session_id = randomUUID();
+      const items = structuredClone(messages).map((m) => ({ ...m, session_id })) as SDKMessage[];
+      await consume(trackMessages(stream(items), { userId: 'u' }));
+      expect(analytics.response().total_cost_usd).toBeCloseTo(expected.total_cost_usd, 10);
+      expect(analytics.response().llm_call_count).toBe(expected.llm_call_count);
+    },
+  );
   it('keeps the first turn SDK cost when the main model includes a title call', async () => {
     const analytics = setup();
     const items = turn();

@@ -47,7 +47,7 @@ interface ErrorLike {
   cause?: unknown;
   code?: unknown;
   error?: { code?: unknown; error?: { code?: unknown } } | null;
-  body?: { error?: { code?: unknown } | null } | null;
+  body?: { message?: unknown; error?: { code?: unknown; message?: unknown } | null } | null;
   constructor?: { name?: unknown };
   $metadata?: { httpStatusCode?: unknown } | null;
   /** An HTTP client's response (axios, got): its status. */
@@ -70,6 +70,7 @@ const CONTEXT_LIMIT_MESSAGES = [
   'exceeds the maximum number of tokens',
   'maximum context length',
   'context window',
+  'context limit',
 ];
 
 export const TOOL_ERROR_TYPES: ReadonlySet<string> = new Set([
@@ -133,7 +134,10 @@ function errorType(err: unknown, depth: number): string {
     name.includes('unprocessable') ||
     name.includes('validationexception')
   ) {
-    const message = typeof e.message === 'string' ? e.message.toLowerCase() : '';
+    const message = [e.message, e.body?.message, e.body?.error?.message]
+      .filter((m): m is string => typeof m === 'string')
+      .join(' ')
+      .toLowerCase();
     if (
       codes.some((code) => typeof code === 'string' && CONTEXT_LIMIT_CODES.has(code)) ||
       CONTEXT_LIMIT_MESSAGES.some((m) => message.includes(m))
@@ -155,8 +159,9 @@ function errorType(err: unknown, depth: number): string {
   // Retry wrappers (the Vercel AI SDK's RetryError) carry the provider error that ended them, and
   // framework errors (LangChain's ContextOverflowError) the provider error that caused them.
   // Bounded: a cycle of causes must not recurse forever.
-  if (depth < 5 && e.lastError && e.lastError !== err) return errorType(e.lastError, depth + 1);
-  if (depth < 5 && e.cause && e.cause !== err) return errorType(e.cause, depth + 1);
+  if (depth < MAX_ERROR_DEPTH && e.lastError && e.lastError !== err)
+    return errorType(e.lastError, depth + 1);
+  if (depth < MAX_ERROR_DEPTH && e.cause && e.cause !== err) return errorType(e.cause, depth + 1);
   return 'api_error';
 }
 
@@ -172,6 +177,8 @@ const PROVIDER_ERRORS: ReadonlySet<string> = new Set([
 
 // Members of an error group visited per level: enough for parallel steps, bounded for huge groups.
 const MAX_GROUP_MEMBERS = 20;
+// Inspect up to 100 errors along a cause/retry chain, matching Python's error-tree budget.
+const MAX_ERROR_DEPTH = 99;
 
 /**
  * The errors behind `err`, other than itself: a retry wrapper's `lastError`, its `cause`, an
@@ -188,8 +195,9 @@ function linked(err: object): unknown[] {
 }
 
 /** A provider signal: an integer HTTP status, a provider error code, or a provider SDK error class. */
-function providerSignal(err: unknown, depth: number): boolean {
-  if (!err || typeof err !== 'object') return false;
+function providerSignal(err: unknown, depth: number, seen = new Set<object>()): boolean {
+  if (!err || typeof err !== 'object' || seen.has(err)) return false;
+  seen.add(err);
   const e = err as ErrorLike;
   const status = [
     e.status,
@@ -199,7 +207,7 @@ function providerSignal(err: unknown, depth: number): boolean {
     e.response?.statusCode,
   ];
   if (status.some((s) => Number.isInteger(s))) return true;
-  const codes = [e.error?.code, e.error?.error?.code, e.body?.error?.code];
+  const codes = [e.code, e.error?.code, e.error?.error?.code, e.body?.error?.code];
   if (codes.some((c) => (typeof c === 'string' && c !== '') || Number.isInteger(c))) return true;
   if (typeof e.name === 'string' && PROVIDER_ERRORS.has(e.name)) return true;
   for (let p: unknown = Object.getPrototypeOf(err), i = 0; p && i < 10; i++) {
@@ -207,19 +215,20 @@ function providerSignal(err: unknown, depth: number): boolean {
     if (typeof name === 'string' && PROVIDER_ERRORS.has(name)) return true;
     p = Object.getPrototypeOf(p);
   }
-  if (depth >= 5) return false;
-  return linked(err).some((next) => providerSignal(next, depth + 1));
+  if (depth >= MAX_ERROR_DEPTH) return false;
+  return linked(err).some((next) => providerSignal(next, depth + 1, seen));
 }
 
 /** The `error_type` of a recorded failed call anywhere in the error's `lastError` / `cause` chain. */
-function recordedType(err: unknown, depth: number): string | undefined {
-  if (!err || typeof err !== 'object') return undefined;
+function recordedType(err: unknown, depth: number, seen = new Set<object>()): string | undefined {
+  if (!err || typeof err !== 'object' || seen.has(err)) return undefined;
+  seen.add(err);
   const known = state.recordedErrorTypes.get(err);
   if (known) return known;
   if (state.recordedErrors.has(err)) return errorTypeForError(err);
-  if (depth >= 5) return undefined;
+  if (depth >= MAX_ERROR_DEPTH) return undefined;
   for (const next of linked(err)) {
-    const type = recordedType(next, depth + 1);
+    const type = recordedType(next, depth + 1, seen);
     if (type) return type;
   }
   return undefined;

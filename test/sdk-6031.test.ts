@@ -1,7 +1,13 @@
 import { randomUUID } from 'node:crypto';
 import type { SDKMessage, SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
 import { describe, expect, it, vi } from 'vitest';
-import { aiInteraction, classifyError, startInteraction, trackAction } from '../src/index.ts';
+import {
+  aiInteraction,
+  classifyError,
+  configure,
+  startInteraction,
+  trackAction,
+} from '../src/index.ts';
 import { trackMessages, usageSnapshot } from '../src/claude-agent-sdk/index.ts';
 import titleFixture from '../spec/fixtures/claude-title-call-v0.1.json' with { type: 'json' };
 import errors from '../spec/fixtures/classify-errors-v0.1.json' with { type: 'json' };
@@ -24,6 +30,20 @@ async function consume(messages: AsyncIterable<SDKMessage>): Promise<SDKMessage[
 }
 
 describe('SDK-6031 Claude usage lifecycle', () => {
+  it('calls the snapshot callback at stream close after unfinished-turn cleanup', async () => {
+    const analytics = setup();
+    const snapshot = vi.fn((_value: unknown) =>
+      analytics.named('ai_response_received').map((event) => event.properties),
+    );
+    const tracked = trackMessages(stream([turn()[0]!]), { userId: 'u', onUsageSnapshot: snapshot });
+    await tracked.next();
+    expect(snapshot).not.toHaveBeenCalled();
+    await tracked.next();
+    expect(snapshot).toHaveBeenCalledExactlyOnceWith(null);
+    expect(snapshot.mock.results[0]!.value).toMatchObject([
+      { response_status: 'error', llm_call_count: 1 },
+    ]);
+  });
   it('delivers the latest snapshot once and supports saving it as the next baseline', async () => {
     const analytics = setup();
     const items = turn();
@@ -127,6 +147,7 @@ describe('SDK-6031 Claude usage lifecycle', () => {
     const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       for (let i = 0; i < 2; i++) {
+        configure({ classifier: null }); // Node keeps these warn-once keys armed across configure.
         const items = turn();
         const snapshot = vi.fn();
         expect(
@@ -178,6 +199,7 @@ describe('SDK-6031 custom content properties', () => {
     try {
       for (let i = 0; i < 2; i++)
         await aiInteraction({ userId: 'u' }, (interaction) => {
+          configure({ classifier: null });
           interaction.end({
             status: 'success',
             extraProperties: { [key]: 'private', label: 'kept' },
@@ -237,17 +259,28 @@ interface ErrorFixture {
   message?: string;
   status?: number;
   code?: string;
+  error?: { code?: string };
+  body?: { message?: string; error?: { code?: string; message?: string } };
   cause?: ErrorFixture;
+  lastError?: ErrorFixture;
 }
 function exception(value: ErrorFixture): Error {
-  const { cause, ...attributes } = value;
+  const { cause, lastError, ...attributes } = value;
   return Object.assign(
     new Error(value.message ?? 'failure', cause ? { cause: exception(cause) } : undefined),
     attributes,
+    lastError ? { lastError: exception(lastError) } : {},
   );
 }
 
 describe('public classifyError parity', () => {
+  it('bounds cyclic cause and retry chains', () => {
+    const a = new Error('a');
+    const b = new Error('b', { cause: a });
+    Object.assign(a, { cause: b, lastError: b });
+    Object.assign(b, { lastError: a });
+    expect(classifyError(a)).toBe('app_error');
+  });
   it('preserves the type an adapter recorded for the original error and its cause', async () => {
     const analytics = setup();
     const error = new Error('CLI failed');

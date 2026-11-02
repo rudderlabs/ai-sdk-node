@@ -323,7 +323,9 @@ for await (const message of trackedQuery(
 }
 ```
 
-`onUsageSnapshot` is called exactly once as the run closes, with the latest fresh result (the same value `usageSnapshot(result)` returns), or `null` if the run throws, stops or ends without a fresh result, including an unfinished later turn. Save on a value and delete on `null`. It also runs for an untracked stream with `requireInteraction`. A throwing callback is reported through `onError` as `user_callback`, without breaking the stream. `usageSnapshot(result)` still works independently.
+`onUsageSnapshot` is called exactly once at stream close, after unfinished-turn cleanup, with the latest fresh result (the same value `usageSnapshot(result)` returns), or `null` if the run throws, stops or ends without a fresh result, including an unfinished later turn. Save on a value and delete on `null`. It also runs for an untracked stream with `requireInteraction`. A throwing callback is reported through `onError` as `user_callback`, without breaking the stream. `usageSnapshot(result)` still works independently.
+
+For an unknown session without a baseline or resume flag, historical usage is detected when the main model's excess input plus cache tokens, after subtracting all same-model calls this turn, exceeds the first main call's input plus cache tokens: prior history carries another prompt/context, while a small title call fits this allowance ([shared threshold and cases](../spec/fixtures/claude-restored-usage-v0.1.json)).
 
 Without a baseline the turn reports the main loop's tokens from the result's per-turn usage and subagents' from their messages, priced with your registered prices, and no SDK cost; models that appear only in the SDK's totals (its internal calls) are left out. A subagent's calls and tools are attributed to the `subagent_type` of the `Task` / `Agent` call that launched it (else the message's own `subagent_type`), and its tools carry that call's name as `parent_tool`. Each model's tokens and cost add up to `modelUsage`; how they are split between agents: [multi-agent](../README.md#multi-agent).
 

@@ -68,8 +68,8 @@ export interface ClaudeTrackingOptions extends Omit<
    */
   usageBaseline?: ClaudeUsageBaseline | undefined;
   /**
-   * Called once when the stream closes: save the latest fresh result's snapshot, or delete
-   * your persisted baseline on null (no result, a failed run, or an unfinished later turn).
+   * Called once at stream close, after unfinished-turn cleanup: save the latest fresh result's
+   * snapshot, or delete your persisted baseline on null (no result, a failed run, or an unfinished later turn).
    * Callback failures go to `onError` and never interrupt the stream.
    */
   onUsageSnapshot?: ((snapshot: ClaudeUsageBaseline | null) => void) | undefined;
@@ -518,7 +518,7 @@ export class ResultRecorder {
       if (previous) {
         this.#load(previous);
         this.#unknownBaseline = false;
-      }
+      } else if (!this.#standalone && this.#looksRestored(result)) this.#unknownBaseline = true;
     }
     if (zeroed(result)) {
       // An interrupted or empty turn: no call whatever was streamed; the model that answered stays primary.
@@ -542,6 +542,21 @@ export class ResultRecorder {
     this.#lastSubagentMessage.clear();
     this.#mainModel = undefined;
     remember(result, interaction.conversationId);
+  }
+
+  #looksRestored(result: SDKResultMessage): boolean {
+    if (!this.#mainModel) return false;
+    const calls = [...this.#turnMessages.values()].filter((c) => c.model === this.#mainModel);
+    const first = calls.find((c) => c.main);
+    if (!first || calls.some((c) => c.usageKnown === false)) return false;
+    const row = Object.entries(result.modelUsage ?? {}).find(
+      ([alias]) => this.#apiModelFor(alias) === this.#mainModel,
+    )?.[1];
+    if (!row) return false;
+    const input = (c: Pick<UsageTotals, 'input' | 'cacheRead' | 'cacheWrite'>): number =>
+      c.input + c.cacheRead + c.cacheWrite;
+    // Prior history carries another prompt/context; allow one small title call up to first-call input.
+    return input(totalsOf(row)) - calls.reduce((sum, c) => sum + input(c), 0) > input(first);
   }
 
   #recordDifferences(interaction: Interaction, result: SDKResultMessage): void {
@@ -1375,13 +1390,7 @@ async function* track(
     throw err;
   } finally {
     streamOpen = false;
-    if (onUsageSnapshot) {
-      try {
-        onUsageSnapshot(failed || turns.length > 0 ? null : snapshot);
-      } catch (err) {
-        reportError('user_callback', 'claude-agent-sdk.onUsageSnapshot', err);
-      }
-    }
+    const freshSnapshot = failed || turns.length > 0 ? null : snapshot;
     // Stopped early (cancelled), or the CLI exited without a result for a turn.
     safe(() => {
       if (untracked) return;
@@ -1391,5 +1400,12 @@ async function* track(
       if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
       else if (!sawResult || turnOpen) finish(outer, false, status, errorType);
     }, 'claude-agent-sdk');
+    if (onUsageSnapshot) {
+      try {
+        onUsageSnapshot(freshSnapshot);
+      } catch (err) {
+        reportError('user_callback', 'claude-agent-sdk.onUsageSnapshot', err);
+      }
+    }
   }
 }
