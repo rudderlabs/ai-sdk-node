@@ -2267,6 +2267,37 @@ describe('usage snapshot callbacks', () => {
     },
   );
 
+  it.each(
+    [false, true].flatMap((owned) => ['throw', 'return'].map((ending) => ({ owned, ending }))),
+  )(
+    'classifies consumer termination after an assistant message ($ending, owned=$owned)',
+    async ({ owned, ending }) => {
+      const analytics = setup();
+      const callback = vi.fn();
+      const failure = new Error('consumer failed');
+      const consume = async (interaction?: Interaction) => {
+        const reply = assistantMessage({ id: 'first' });
+        const tracked = trackMessages(stream([reply, result()]), {
+          userId: 'u',
+          interaction,
+          onUsageSnapshot: callback,
+        });
+        await expect(tracked.next()).resolves.toMatchObject({ value: reply, done: false });
+        expect(callback).not.toHaveBeenCalled();
+        if (ending === 'throw') await expect(tracked.throw(failure)).rejects.toBe(failure);
+        else await tracked.return();
+        await tracked.return();
+      };
+      if (owned) await consume();
+      else await aiInteraction({ userId: 'u' }, consume);
+      expect(analytics.response()).toMatchObject({
+        response_status: ending === 'throw' ? 'error' : 'cancelled',
+        error_type: ending === 'throw' ? 'api_error' : 'cancelled',
+      });
+      expect(callback).toHaveBeenCalledExactlyOnceWith(null);
+    },
+  );
+
   it('clears a fresh snapshot when the consumer throws into the tracker', async () => {
     setup();
     const callback = vi.fn();
