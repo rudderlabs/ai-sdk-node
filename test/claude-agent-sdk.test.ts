@@ -2273,11 +2273,19 @@ describe('usage snapshot callbacks', () => {
     'classifies consumer termination after an assistant message ($ending, owned=$owned)',
     async ({ owned, ending }) => {
       const analytics = setup();
-      const callback = vi.fn();
+      const close = vi.fn();
+      const callback = vi.fn(() => close.mock.calls.length);
       const failure = new Error('consumer failed');
       const consume = async (interaction?: Interaction) => {
         const reply = assistantMessage({ id: 'first' });
-        const tracked = trackMessages(stream([reply, result()]), {
+        const source = (async function* () {
+          try {
+            yield* stream([reply, result()]);
+          } finally {
+            close();
+          }
+        })();
+        const tracked = trackMessages(source, {
           userId: 'u',
           interaction,
           onUsageSnapshot: callback,
@@ -2294,20 +2302,46 @@ describe('usage snapshot callbacks', () => {
         response_status: ending === 'throw' ? 'error' : 'cancelled',
         error_type: ending === 'throw' ? 'api_error' : 'cancelled',
       });
+      expect(close).toHaveBeenCalledOnce();
       expect(callback).toHaveBeenCalledExactlyOnceWith(null);
+      expect(callback).toHaveReturnedWith(1);
     },
   );
 
-  it('clears a fresh snapshot when the consumer throws into the tracker', async () => {
-    setup();
-    const callback = vi.fn();
-    const failure = new Error('consumer failed');
-    const final = result();
-    const tracked = trackMessages(stream([final]), { userId: 'u', onUsageSnapshot: callback });
-    await expect(tracked.next()).resolves.toMatchObject({ value: final, done: false });
-    await expect(tracked.throw(failure)).rejects.toBe(failure);
-    expect(callback).toHaveBeenCalledExactlyOnceWith(null);
-  });
+  it.each(['messages', 'query'] as const)(
+    'closes the source before clearing a fresh snapshot on consumer throw (%s)',
+    async (entryPoint) => {
+      setup();
+      const close = vi.fn();
+      const callback = vi.fn(() => close.mock.calls.length);
+      const failure = new Error('consumer failed');
+      const final = result();
+      const source = (async function* () {
+        try {
+          yield final;
+        } finally {
+          close();
+        }
+      })();
+      // Query exposes a separate iterator whose finally closes the SDK run.
+      const sdkQuery = { [Symbol.asyncIterator]: () => source };
+      if (entryPoint === 'query')
+        vi.mocked(query).mockImplementationOnce(
+          () => sdkQuery as unknown as ReturnType<typeof query>,
+        );
+      const tracking = { userId: 'u', onUsageSnapshot: callback };
+      const tracked =
+        entryPoint === 'query'
+          ? trackedQuery({ prompt: 'Hello' }, tracking)
+          : trackMessages(source, tracking);
+      await expect(tracked.next()).resolves.toMatchObject({ value: final, done: false });
+      await expect(tracked.throw(failure)).rejects.toBe(failure);
+      await tracked.return();
+      expect(close).toHaveBeenCalledOnce();
+      expect(callback).toHaveBeenCalledExactlyOnceWith(null);
+      expect(callback).toHaveReturnedWith(1);
+    },
+  );
 
   it('closes without waiting for a deferred async snapshot callback', async () => {
     const analytics = setup();
