@@ -253,6 +253,9 @@ function remember(result: SDKResultMessage, conversationId: string): void {
 /** No previous cost known to subtract: the result's total is this run's. */
 const FRESH = 'fresh';
 
+const subagentName = (value: unknown): string | undefined =>
+  typeof value === 'string' ? nonEmpty(value.trim()) : undefined;
+
 /**
  * Turns SDK results into calls. `modelUsage` and `total_cost_usd` are cumulative over
  * a session, so each result is recorded as the difference from the previous one (the
@@ -260,9 +263,6 @@ const FRESH = 'fresh';
  * of the same stream).
  */
 /** @internal Exported for tests. */
-const subagentName = (value: unknown): string | undefined =>
-  typeof value === 'string' ? nonEmpty(value.trim()) : undefined;
-
 export class ResultRecorder {
   #previous = new BoundedMap<string, UsageTotals>('claude-agent-sdk.previous');
   /** Total cost before this result; `undefined` when unknown (the SDK reported none). */
@@ -1344,26 +1344,34 @@ async function* track(
     turns.push(interaction);
     return interaction;
   };
+  let completed = false;
+  let suspendedAtYield = false;
+  let sawResult = false;
+  // Input or output after the last result: a turn that has not finished.
+  let turnOpen = false;
+  let streamOpen = true;
   safe(() => {
+    if (prompt instanceof PromptWatch) {
+      // Input can arrive before any reply, including in outer and untracked streams.
+      const context = AsyncLocalStorage.snapshot();
+      prompt.listen((sent) =>
+        safe(() => {
+          if (!streamOpen) return;
+          snapshot = null;
+          turnOpen = true;
+          if (owned && !untracked) context(() => start(sent));
+        }, 'claude-agent-sdk'),
+      );
+    }
     if (untracked) return;
     if (owned) {
-      if (prompt instanceof PromptWatch) {
-        // Turns start as the app's prompt stream sends each user message, in this context.
-        const snapshot = AsyncLocalStorage.snapshot();
-        prompt.listen((sent) => safe(() => snapshot(() => start(sent)), 'claude-agent-sdk'));
-      } else start(undefined);
+      if (!(prompt instanceof PromptWatch)) start(undefined);
     } else {
       outer.adoptAnalytics(analytics);
       outer.integration ??= INTEGRATION;
       outer.keepPrompt(interactionOptions.promptText);
     }
   }, 'claude-agent-sdk');
-  let completed = false;
-  let suspendedAtYield = false;
-  let sawResult = false;
-  // Output after the enclosing interaction's last result: a turn that has not finished.
-  let turnOpen = false;
-  let streamOpen = true;
   if (!owned)
     safe(() => {
       outer.beforeEnd(() => {

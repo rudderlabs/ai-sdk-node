@@ -429,6 +429,74 @@ describe('trackedQuery', () => {
     expect(Number(responses[1]!.latency_ms)).toBeGreaterThan(0);
   });
 
+  it.each(['outer first', 'stream first', 'untracked', 'new result'] as const)(
+    'invalidates a snapshot when the second streaming prompt is accepted before output (%s)',
+    async (mode) => {
+      const analytics = setup();
+      const callback = vi.fn();
+      const interaction = mode === 'untracked' ? undefined : startInteraction({ userId: 'u' });
+      let release!: () => void;
+      const accepted = Promise.withResolvers<void>();
+      async function* prompts(): AsyncGenerator<SDKUserMessage> {
+        yield {
+          type: 'user',
+          message: { role: 'user', content: 'first' },
+          parent_tool_use_id: null,
+        };
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        yield {
+          type: 'user',
+          message: { role: 'user', content: 'second' },
+          parent_tool_use_id: null,
+        };
+        accepted.resolve();
+      }
+      const q = trackedQuery(
+        { prompt: prompts(), options: options() },
+        {
+          interaction,
+          requireInteraction: true,
+          onUsageSnapshot: callback,
+        },
+      );
+      let final: SDKResultMessage | undefined;
+      for (;;) {
+        const next = await q.next();
+        if (next.value?.type === 'result') {
+          final = next.value;
+          break;
+        }
+        expect(next.done).toBe(false);
+      }
+      release();
+      // The SDK has consumed the second input; the tracker has received no second-turn output.
+      await accepted.promise;
+      if (mode === 'new result') {
+        for (;;) {
+          const next = await q.next();
+          if (next.value?.type === 'result') {
+            final = next.value;
+            break;
+          }
+          expect(next.done).toBe(false);
+        }
+      }
+      if (mode === 'outer first') interaction!.end();
+      await q.return();
+      if (mode !== 'outer first') interaction?.end();
+      expect(callback).toHaveBeenCalledExactlyOnceWith(
+        mode === 'new result' ? usageSnapshot(final) : null,
+      );
+      if (mode === 'untracked') expect(analytics.names()).toEqual([]);
+      else
+        expect(analytics.response().response_status).toBe(
+          mode === 'new result' ? 'success' : 'cancelled',
+        );
+    },
+  );
+
   it('reports the dated API model ID, with per-model call counts, when the CLI keys usage by alias', async () => {
     const analytics = setup();
     const DATED = 'claude-haiku-4-5-20251001';
