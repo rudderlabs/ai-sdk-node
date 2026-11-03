@@ -5,7 +5,6 @@ import {
   getDefaultEnvironment,
 } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
-import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import {
   assertEventsConform,
   runExample,
@@ -137,7 +136,7 @@ it('tracks an OAuth-identified agent over Streamable HTTP', async () => {
   await client.connect(
     new StreamableHTTPClientTransport(new URL(url!), {
       requestInit: { headers: { Authorization: 'Bearer demo-token' } },
-    }) as Transport,
+    }),
   );
   await agentSession(client);
   await client.close();

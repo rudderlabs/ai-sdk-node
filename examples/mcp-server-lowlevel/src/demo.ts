@@ -56,7 +56,7 @@ const url = await new Promise<URL>((resolve, reject) => {
   });
   http.on('exit', (code) => reject(new Error(`server exited ${code}`)));
 });
-await session(new StreamableHTTPClientTransport(url) as Transport);
+await session(new StreamableHTTPClientTransport(url));
 http.kill('SIGTERM');
 await new Promise((resolve) => http.on('exit', resolve));
 console.log('demo: done (stdio and Streamable HTTP)');
