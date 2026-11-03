@@ -74,7 +74,7 @@ await agentSession(
   await connect(
     new StreamableHTTPClientTransport(new URL(url), {
       requestInit: { headers: { Authorization: `Bearer ${token}` } },
-    }) as Transport,
+    }),
   ),
 );
 http.kill('SIGTERM');

@@ -964,13 +964,13 @@ describe('wrapMcpServer: HTTP transports', () => {
     const transport = new StreamableHTTPServerTransport({
       sessionIdGenerator: () => 'session-abc',
     });
-    await server.connect(transport as any);
+    await server.connect(transport);
     const url = await listen((req, res) => {
       req.auth = { token: 't', clientId: 'mcpc_http', scopes: ['a'], extra: { sub: 'oauth|1' } };
       void transport.handleRequest(req, res);
     });
     const client = new Client(CLIENT_INFO);
-    await client.connect(new StreamableHTTPClientTransport(new URL(`${url}/mcp`)) as any);
+    await client.connect(new StreamableHTTPClientTransport(new URL(`${url}/mcp`)));
     closers.push(() => client.close());
     for (let i = 0; i < 2; i++)
       await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' } });

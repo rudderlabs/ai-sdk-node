@@ -13,7 +13,12 @@ export default defineConfig(
   {
     languageOptions: {
       globals: globals.node,
-      parserOptions: { projectService: true, tsconfigRootDir: import.meta.dirname },
+      parserOptions: {
+        projectService: true,
+        tsconfigRootDir: import.meta.dirname,
+        // typescript-eslint 8.72.1 single-run inference raises lint from ~2.3 to ~3.4 GiB and OOMs CI.
+        disallowAutomaticSingleRunInference: true,
+      },
     },
     rules: {
       '@typescript-eslint/consistent-type-imports': ['error', { fixStyle: 'inline-type-imports' }],

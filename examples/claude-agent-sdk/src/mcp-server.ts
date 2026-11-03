@@ -1,5 +1,4 @@
 import { createServer } from 'node:http';
-import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
@@ -38,8 +37,7 @@ async function serveHttp(): Promise<void> {
       const transport = new StreamableHTTPServerTransport();
       response.on('close', () => void server.close());
       try {
-        // MCP SDK 1.32.1's Transport declarations conflict under exactOptionalPropertyTypes.
-        await server.connect(transport as Transport);
+        await server.connect(transport);
         await transport.handleRequest(request, response);
       } catch (error) {
         console.error(error);

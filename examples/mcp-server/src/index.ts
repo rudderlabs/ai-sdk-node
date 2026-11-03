@@ -4,7 +4,6 @@ import { createServer } from 'node:http';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import type { Transport } from '@modelcontextprotocol/sdk/shared/transport.js';
 import Analytics from '@rudderstack/rudder-sdk-node';
 import { wrapMcpServer, type McpAuthInfo } from '@rudderstack/ai/mcp';
 import { z } from 'zod';
@@ -110,8 +109,7 @@ if (process.argv[2] === 'http') {
           sessionIdGenerator: () => crypto.randomUUID(),
           onsessioninitialized: (sessionId) => void sessions.set(sessionId, transport!),
         });
-        // The SDK's transport types predate exactOptionalPropertyTypes.
-        await buildServer().connect(transport as Transport);
+        await buildServer().connect(transport);
       }
       await transport.handleRequest(req, res);
     })();
