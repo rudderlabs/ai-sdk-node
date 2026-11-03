@@ -266,7 +266,7 @@ describe('with mock language models', () => {
       streamText({
         model: tracked(mock, { agentName: 'chat' }),
         prompt: 'hi',
-        onFinish: () => {
+        onEnd: () => {
           interaction.end();
           finished();
         },

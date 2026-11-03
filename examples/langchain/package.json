@@ -12,9 +12,9 @@
   },
   "dependencies": {
     "@langchain/anthropic": "1.5.12",
-    "@langchain/core": "1.2.18",
+    "@langchain/core": "1.3.0",
     "@langchain/langgraph": "1.5.1",
-    "@langchain/openai": "1.6.2",
+    "@langchain/openai": "1.7.0",
     "@rudderstack/ai": "file:../..",
     "@rudderstack/rudder-sdk-node": "3.0.16",
     "zod": "4.6.7"
