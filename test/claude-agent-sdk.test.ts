@@ -499,6 +499,66 @@ describe('trackedQuery', () => {
     },
   );
 
+  it.each(['owned', 'outer first', 'stream first', 'untracked'] as const)(
+    'counts streaming prompts accepted before the first read (%s)',
+    async (mode) => {
+      const analytics = setup({ limits: { maxMapEntries: 1 }, captureContent: true });
+      const callback = vi.fn();
+      const interaction = mode.includes('first') ? startInteraction({ userId: 'u' }) : undefined;
+      const final = result();
+      const accepted = Promise.withResolvers<void>();
+      async function* prompts(): AsyncGenerator<SDKUserMessage> {
+        for (const text of ['first', 'second'])
+          yield {
+            type: 'user',
+            message: { role: 'user', content: text },
+            parent_tool_use_id: null,
+          };
+      }
+      const querySpy = vi.mocked(query).mockImplementationOnce(({ prompt }) => {
+        // The SDK consumes input independently of the caller reading its output.
+        void (async () => {
+          for await (const _ of prompt as AsyncIterable<SDKUserMessage>);
+          accepted.resolve();
+        })().catch(accepted.reject);
+        return (async function* () {
+          yield final;
+        })() as ReturnType<typeof query>;
+      });
+      try {
+        const q = trackedQuery(
+          { prompt: prompts() },
+          {
+            userId: 'u',
+            interaction,
+            requireInteraction: mode === 'untracked',
+            onUsageSnapshot: callback,
+          },
+        );
+        await accepted.promise;
+        await expect(q.next()).resolves.toMatchObject({ value: final, done: false });
+        if (mode === 'outer first') interaction!.end();
+        await q.return();
+        if (mode === 'stream first') interaction!.end();
+        expect(callback).toHaveBeenCalledExactlyOnceWith(null);
+        if (mode === 'untracked') expect(analytics.names()).toEqual([]);
+        else {
+          const responses = analytics.named('ai_response_received').map((e) => e.properties);
+          expect(responses.map((r) => r.response_status)).toEqual(
+            mode === 'owned' ? ['success', 'cancelled'] : ['cancelled'],
+          );
+          if (mode === 'owned')
+            expect(
+              analytics.named('ai_user_prompt_created').map((e) => e.properties.prompt_text),
+            ).toEqual(['first', 'second']);
+        }
+      } finally {
+        querySpy.mockRestore();
+        configure({ limits: null });
+      }
+    },
+  );
+
   it.each(
     ['owned', 'outer first', 'stream first', 'untracked'].flatMap((mode) =>
       [1, 2].map((resultCount) => ({ mode, resultCount })),

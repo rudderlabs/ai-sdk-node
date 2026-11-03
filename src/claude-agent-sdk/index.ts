@@ -1280,7 +1280,7 @@ function finish(
   });
 }
 
-async function* track(
+function track(
   messages: AsyncIterable<SDKMessage>,
   tracking: ClaudeTrackingOptions,
   {
@@ -1389,100 +1389,104 @@ async function* track(
     const turn = owned ? turns[0] : outer;
     if (turn) safe(() => recorder.recordUnfinished(turn), 'claude-agent-sdk');
   };
-  try {
-    for await (const message of messages) {
-      safe(() => {
-        if (message.type === 'result') {
-          pendingPrompts = Math.max(0, pendingPrompts - 1);
-          turnOpen = pendingPrompts > 0;
-          snapshot =
-            pendingPrompts > 0 || zeroed(message) || statusOf(message).status === 'cancelled'
-              ? null
-              : usageSnapshot(message);
-        } else if (
-          message.type === 'assistant' ||
-          message.type === 'stream_event' ||
-          message.type === 'user'
-        )
-          snapshot = null;
-      }, 'claude-agent-sdk.usageSnapshot');
+  // Register the prompt listener before the SDK can consume streaming input, even
+  // when the caller has not started reading this generator's output yet.
+  return (async function* () {
+    try {
+      for await (const message of messages) {
+        safe(() => {
+          if (message.type === 'result') {
+            pendingPrompts = Math.max(0, pendingPrompts - 1);
+            turnOpen = pendingPrompts > 0;
+            snapshot =
+              pendingPrompts > 0 || zeroed(message) || statusOf(message).status === 'cancelled'
+                ? null
+                : usageSnapshot(message);
+          } else if (
+            message.type === 'assistant' ||
+            message.type === 'stream_event' ||
+            message.type === 'user'
+          )
+            snapshot = null;
+        }, 'claude-agent-sdk.usageSnapshot');
+        safe(() => {
+          if (untracked) return;
+          const replying = message.type === 'assistant' || message.type === 'stream_event';
+          let interaction = owned ? turns[0] : outer;
+          // A turn no user message started (a background task's notification) starts with its
+          // first reply; with a known prompt it is the system's, not the person's.
+          if (owned && !interaction && replying)
+            interaction = start(undefined, prompt === undefined ? 'user' : 'system');
+          if (!interaction) return;
+          if (replying) interaction.callStarted(INTEGRATION);
+          if (replying || message.type === 'user') turnOpen = true;
+          if (recorder.observe(interaction, message)) {
+            sawResult = true;
+            const result = message as SDKResultMessage;
+            runFailed ||= statusOf(result).status !== 'success';
+            interaction.keepAnswer((result as { result?: unknown }).result);
+            recorder.record(interaction, result);
+            // A successful marked result stays primary even if the stream later fails.
+            if (primary && !runFailed) recorder.markPrimary(interaction);
+            if (owned) {
+              endWithResult(interaction, result);
+              turns.shift();
+            } else noteFailure(interaction, result);
+          }
+        }, 'claude-agent-sdk');
+        suspendedAtYield = true;
+        try {
+          yield message;
+        } catch (err) {
+          suspendedAtYield = false;
+          throw err;
+        }
+        suspendedAtYield = false;
+      }
+      completed = true;
+    } catch (err) {
+      runFailed = true;
+      // A consumer return closes the source while the tracker is still suspended at yield.
+      // Only iteration errors (including an injected throw) invalidate a fresh result.
+      failed = !suspendedAtYield;
+      // The stream's error is rethrown as is, whatever recording it does.
       safe(() => {
         if (untracked) return;
-        const replying = message.type === 'assistant' || message.type === 'stream_event';
-        let interaction = owned ? turns[0] : outer;
-        // A turn no user message started (a background task's notification) starts with its
-        // first reply; with a known prompt it is the system's, not the person's.
-        if (owned && !interaction && replying)
-          interaction = start(undefined, prompt === undefined ? 'user' : 'system');
-        if (!interaction) return;
-        if (replying) interaction.callStarted(INTEGRATION);
-        if (replying || message.type === 'user') turnOpen = true;
-        if (recorder.observe(interaction, message)) {
-          sawResult = true;
-          const result = message as SDKResultMessage;
-          runFailed ||= statusOf(result).status !== 'success';
-          interaction.keepAnswer((result as { result?: unknown }).result);
-          recorder.record(interaction, result);
-          // A successful marked result stays primary even if the stream later fails.
-          if (primary && !runFailed) recorder.markPrimary(interaction);
-          if (owned) {
-            endWithResult(interaction, result);
-            turns.shift();
-          } else noteFailure(interaction, result);
-        }
+        // The SDK's own stream failed (the CLI process, the API): the classifier, not the app_error rule.
+        const [status, errorType]: [ResponseStatus, string] = aborted()
+          ? ['cancelled', 'cancelled']
+          : [statusForError(err), errorTypeForError(err)];
+        // The integration's own failure: an enclosing interaction keeps this error_type.
+        if (!wasRecorded(err)) markRecorded(err, errorType);
+        unfinished();
+        if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
+        else if (!sawResult || turnOpen) finish(outer, false, status, errorType);
       }, 'claude-agent-sdk');
-      suspendedAtYield = true;
-      try {
-        yield message;
-      } catch (err) {
-        suspendedAtYield = false;
-        throw err;
-      }
-      suspendedAtYield = false;
-    }
-    completed = true;
-  } catch (err) {
-    runFailed = true;
-    // A consumer return closes the source while the tracker is still suspended at yield.
-    // Only iteration errors (including an injected throw) invalidate a fresh result.
-    failed = !suspendedAtYield;
-    // The stream's error is rethrown as is, whatever recording it does.
-    safe(() => {
-      if (untracked) return;
-      // The SDK's own stream failed (the CLI process, the API): the classifier, not the app_error rule.
-      const [status, errorType]: [ResponseStatus, string] = aborted()
-        ? ['cancelled', 'cancelled']
-        : [statusForError(err), errorTypeForError(err)];
-      // The integration's own failure: an enclosing interaction keeps this error_type.
-      if (!wasRecorded(err)) markRecorded(err, errorType);
-      unfinished();
-      if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
-      else if (!sawResult || turnOpen) finish(outer, false, status, errorType);
-    }, 'claude-agent-sdk');
-    sawResult = true;
-    turnOpen = false;
-    throw err;
-  } finally {
-    streamOpen = false;
-    const freshSnapshot = failed || turns.length > 0 ? null : snapshot;
-    // Stopped early (cancelled), or the CLI exited without a result for a turn.
-    safe(() => {
-      if (untracked) return;
-      const [status, errorType]: [ResponseStatus, string] =
-        completed && !aborted() ? ['error', 'no_result'] : ['cancelled', 'cancelled'];
-      unfinished();
-      if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
-      else if (!sawResult || turnOpen) finish(outer, false, status, errorType);
-      else if (primary && !failed && !runFailed && !aborted()) recorder.markPrimary(outer);
-    }, 'claude-agent-sdk');
-    if (onUsageSnapshot) {
-      try {
-        void Promise.resolve(onUsageSnapshot(freshSnapshot)).catch((err: unknown) =>
-          reportError('user_callback', 'claude-agent-sdk.onUsageSnapshot', err),
-        );
-      } catch (err) {
-        reportError('user_callback', 'claude-agent-sdk.onUsageSnapshot', err);
+      sawResult = true;
+      turnOpen = false;
+      throw err;
+    } finally {
+      streamOpen = false;
+      const freshSnapshot = failed || turns.length > 0 ? null : snapshot;
+      // Stopped early (cancelled), or the CLI exited without a result for a turn.
+      safe(() => {
+        if (untracked) return;
+        const [status, errorType]: [ResponseStatus, string] =
+          completed && !aborted() ? ['error', 'no_result'] : ['cancelled', 'cancelled'];
+        unfinished();
+        if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
+        else if (!sawResult || turnOpen) finish(outer, false, status, errorType);
+        else if (primary && !failed && !runFailed && !aborted()) recorder.markPrimary(outer);
+      }, 'claude-agent-sdk');
+      if (onUsageSnapshot) {
+        try {
+          void Promise.resolve(onUsageSnapshot(freshSnapshot)).catch((err: unknown) =>
+            reportError('user_callback', 'claude-agent-sdk.onUsageSnapshot', err),
+          );
+        } catch (err) {
+          reportError('user_callback', 'claude-agent-sdk.onUsageSnapshot', err);
+        }
       }
     }
-  }
+  })();
 }
