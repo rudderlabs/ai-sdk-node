@@ -90,7 +90,7 @@ describe('trackedQuery', () => {
     let final: SDKResultMessage | undefined;
     for await (const message of trackedQuery(
       { prompt: 'Hello', options: options() },
-      { requireInteraction: true, agentName: 'ignored', onUsageSnapshot: snapshot },
+      { requireInteraction: true, agentName: 'ignored', primary: true, onUsageSnapshot: snapshot },
     )) {
       if (message.type === 'result') final = message;
     }
@@ -184,6 +184,66 @@ describe('trackedQuery', () => {
         );
       }
     });
+  });
+
+  describe.each(['trackMessages', 'trackedQuery'] as const)('%s primary', (entryPoint) => {
+    it.each([
+      { primary: false, named: false, markRouter: false, expected: 'claude-haiku-4-5' },
+      { primary: true, named: false, markRouter: false, expected: 'claude-sonnet-4-5' },
+      { primary: true, named: true, markRouter: false, expected: 'claude-sonnet-4-5' },
+      { primary: true, named: true, markRouter: true, expected: 'claude-sonnet-4-5' },
+    ])(
+      'selects $expected for router → main → summarizer (primary=$primary, agentName=$named, two marked=$markRouter)',
+      async ({ primary, named, markRouter, expected }) => {
+        const analytics = setup();
+        await aiInteraction({ userId: 'u' }, async () => {
+          for (const agentName of ['router', 'main', 'summarizer']) {
+            const model = agentName === 'main' ? 'claude-sonnet-4-5' : 'claude-haiku-4-5';
+            const tracking = {
+              ...(primary
+                ? { primary: agentName === 'main' || (agentName === 'router' && markRouter) }
+                : {}),
+              ...(named ? { agentName } : {}),
+            };
+            const final = result({
+              num_turns: 1,
+              total_cost_usd: 0.01,
+              modelUsage: {
+                [model]: {
+                  ...result().modelUsage['claude-opus-4-1']!,
+                  inputTokens: 3,
+                  outputTokens: 2,
+                  cacheReadInputTokens: 0,
+                  cacheCreationInputTokens: 0,
+                  costUSD: 0.01,
+                },
+              },
+            });
+            async function* stream() {
+              yield assistantMessage({ id: agentName, model, sessionId: final.session_id });
+              yield final;
+            }
+            const messages =
+              entryPoint === 'trackedQuery'
+                ? trackedQuery({ prompt: 'Hello', options: options({ model }) }, tracking)
+                : trackMessages(stream(), tracking);
+            for await (const _ of messages);
+          }
+        });
+        expect(analytics.response()).toMatchObject({
+          primary_model: expected,
+          primary_provider: 'anthropic',
+        });
+        if (named)
+          expect(analytics.response().usage_breakdown).toEqual(
+            expect.arrayContaining(
+              ['router', 'main', 'summarizer'].map((agent_name) =>
+                expect.objectContaining({ agent_name }),
+              ),
+            ),
+          );
+      },
+    );
   });
 
   it('delivers null once when trackedQuery is stopped early', async () => {
@@ -999,6 +1059,7 @@ describe('trackedQuery', () => {
 
 const assistantMessage = ({
   id,
+  model = 'claude-sonnet-4-5',
   agentName,
   input = 3,
   output = 2,
@@ -1010,6 +1071,7 @@ const assistantMessage = ({
   sessionId = randomUUID(),
 }: {
   id: string;
+  model?: string;
   agentName?: string;
   input?: number;
   output?: number;
@@ -1023,7 +1085,7 @@ const assistantMessage = ({
   type: 'assistant' as const,
   message: {
     id,
-    model: 'claude-sonnet-4-5',
+    model,
     role: 'assistant' as const,
     content: [
       {
@@ -1097,6 +1159,86 @@ const result = (overrides: Partial<SDKResultMessage> = {}): SDKResultMessage =>
     ...overrides,
   }) as SDKResultMessage;
 
+describe('trackMessages primary fallbacks', () => {
+  it('keeps a successful marked result primary when the consumer closes at that result', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, async (interaction) => {
+      async function* main() {
+        yield assistantMessage({ id: 'main' });
+        yield result();
+      }
+      for await (const message of trackMessages(main(), { primary: true }))
+        if (message.type === 'result') break;
+      interaction.recordCall({ model: 'summarizer', provider: 'openai' });
+    });
+    expect(analytics.response().primary_model).toBe('claude-sonnet-4-5');
+  });
+
+  it.each(['failed result', 'stream error', 'error after result', 'empty', 'zeroed', 'unfinished'])(
+    'keeps the default rule for a marked run with %s',
+    async (mode) => {
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, async (interaction) => {
+        interaction.recordCall({ model: 'router', provider: 'openai' });
+        const final = result({
+          ...(mode === 'failed result' ? { is_error: true } : {}),
+          ...(mode === 'zeroed' ? { modelUsage: {}, usage: {} as never, total_cost_usd: 0 } : {}),
+        });
+        async function* main() {
+          if (mode === 'empty') return;
+          yield assistantMessage({ id: 'main', sessionId: final.session_id });
+          if (mode === 'stream error') throw new Error('run failed');
+          if (mode === 'unfinished') return;
+          yield final;
+          if (mode === 'error after result') throw new Error('run failed');
+        }
+        const consume = async () => {
+          for await (const _ of trackMessages(main(), { primary: true, agentName: 'main' }));
+        };
+        if (mode.includes('error')) await expect(consume()).rejects.toThrow('run failed');
+        else await consume();
+        interaction.recordCall({ model: 'summarizer', provider: 'openai' });
+      });
+      expect(analytics.response()).toMatchObject({
+        primary_model: 'summarizer',
+        primary_provider: 'openai',
+      });
+    },
+  );
+
+  it('selects the served main-loop model ahead of a more expensive subagent', async () => {
+    const analytics = setup();
+    const model = 'claude-sonnet-4-5-20250929';
+    const final = result({
+      modelUsage: {
+        ...result().modelUsage,
+        'claude-sonnet-4-5': {
+          ...result().modelUsage['claude-haiku-4-5']!,
+          provider: 'bedrock',
+        },
+      },
+    });
+    async function* main() {
+      yield assistantMessage({ id: 'main', model, sessionId: final.session_id });
+      yield assistantMessage({
+        id: 'subagent',
+        model: 'claude-opus-4-1',
+        parentToolUseId: 'task_1',
+        sessionId: final.session_id,
+      });
+      yield final;
+    }
+    await aiInteraction({ userId: 'u' }, async (interaction) => {
+      for await (const _ of trackMessages(main(), { primary: true, agentName: 'main' }));
+      interaction.recordCall({ model: 'summarizer', provider: 'openai' });
+    });
+    expect(analytics.response()).toMatchObject({
+      primary_model: model,
+      primary_provider: 'aws.bedrock',
+    });
+  });
+});
+
 describe('trackMessages agentName fallbacks', () => {
   it.each(['result only', 'main-loop usage only', 'resumed', 'unfinished'] as const)(
     'names every recorded call when the stream is %s',
@@ -1134,6 +1276,7 @@ describe('trackMessages agentName fallbacks', () => {
     for await (const item of trackMessages(messages(), {
       requireInteraction: true,
       agentName: 'ignored',
+      primary: true,
     }))
       seen.push(item);
     expect(seen).toEqual(items);

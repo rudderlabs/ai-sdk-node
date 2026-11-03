@@ -277,7 +277,7 @@ export interface PausedInteraction {
   intent?: string;
   outcome?: string;
   confidence?: Confidence;
-  primary?: { model: string; provider?: string | undefined; calls: number };
+  primary?: { model: string; provider?: string | undefined; calls: number; persistent?: boolean };
   outcome_hint?: {
     status: ResponseStatus;
     errorType?: string | undefined;
@@ -983,7 +983,9 @@ export class Interaction {
   /** Context compactions the app recorded. */
   #compactions = 0;
   readonly #disconnected: (() => boolean) | undefined;
-  #primary: { model: string; provider?: string | undefined; calls: number } | undefined;
+  #primary:
+    | { model: string; provider?: string | undefined; calls: number; persistent?: boolean }
+    | undefined;
   #pending: Pending[] = [];
   #settled = false;
   #bound = false;
@@ -1697,10 +1699,15 @@ export class Interaction {
     this.primaryModel(model, provider);
   }
 
-  /** @internal Overrides the primary model for the calls recorded so far. */
-  primaryModel(model: string, provider?: string): void {
-    // Applies to the calls recorded so far; a later successful call takes over again.
-    this.#primary = { model, provider, calls: this.#callCount };
+  /** @internal Overrides the primary model; persistent selections survive later calls. */
+  primaryModel(model: string, provider?: string, persistent = false): void {
+    if (this.#primary?.persistent && !persistent) return;
+    this.#primary = {
+      model,
+      provider,
+      calls: this.#callCount,
+      ...(persistent ? { persistent: true } : {}),
+    };
   }
 
   /** A continuation, restored or in process, acts as the run's own saved identity and scope. */
@@ -2473,9 +2480,11 @@ export class Interaction {
     const lastOk = this.#lastOk?.call;
     // The last successful call; when none succeeded, the last attempted one.
     const named = lastOk ?? last;
-    // An explicit primary model holds until a later successful call.
+    // A marked run's selection survives later calls and ordinary adapter overrides.
     const override =
-      this.#primary && (this.#lastOk?.seq ?? -1) < this.#primary.calls ? this.#primary : undefined;
+      this.#primary && (this.#primary.persistent || (this.#lastOk?.seq ?? -1) < this.#primary.calls)
+        ? this.#primary
+        : undefined;
     const primary =
       override ?? (named ? { model: named.model, provider: named.provider } : undefined);
     if (primary?.model) p.primary_model = primary.model;

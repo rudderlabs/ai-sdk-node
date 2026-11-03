@@ -62,6 +62,8 @@ export interface ClaudeTrackingOptions extends Omit<
   interaction?: Interaction | undefined;
   /** Default agent name for this run's calls and tools. Claude subagent names take precedence. */
   agentName?: string | undefined;
+  /** Use this successful run's main model as the interaction's primary model. Default false. */
+  primary?: boolean | undefined;
   /**
    * The previous turn's {@link usageSnapshot} when this run continues a session from another
    * process (`options.resume` / `continue`): the SDK restores the session's usage and cost from
@@ -289,6 +291,19 @@ export class ResultRecorder {
   /** A result mapped without its message stream cannot identify CLI-only usage rows. */
   readonly #standalone: boolean;
   readonly #agentName: string | undefined;
+  #selection: { model: string; provider: string } | undefined;
+  #primarySelection: { model: string; provider: string } | undefined;
+
+  /** @internal Applies this run's last successful main-model selection persistently. */
+  markPrimary(interaction: Interaction): void {
+    if (this.#primarySelection)
+      interaction.primaryModel(this.#primarySelection.model, this.#primarySelection.provider, true);
+  }
+
+  #selectPrimary(interaction: Interaction, model: string, provider: string): void {
+    this.#selection = { model, provider };
+    interaction.primaryModel(model, provider);
+  }
   /** This turn's subagent tool calls, those whose model is known, and the models they ran on. */
   #subagentLaunches = new BoundedSet<string>('claude-agent-sdk.subagentLaunches');
   #subagentsResolved = new BoundedSet<string>('claude-agent-sdk.subagentsResolved');
@@ -524,6 +539,8 @@ export class ResultRecorder {
 
   /** Records a result into `interaction`. */
   record(interaction: Interaction, result: SDKResultMessage): void {
+    const callsBefore = interaction.callCount;
+    this.#selection = undefined;
     if (this.#remembered) {
       this.#remembered = false;
       const previous = sessions.get(result.session_id);
@@ -536,11 +553,13 @@ export class ResultRecorder {
       // An interrupted or empty turn: no call whatever was streamed; the model that answered stays primary.
       this.#unknownBaseline = false;
       if (this.#mainModel)
-        interaction.primaryModel(this.#mainModel, providerOf(undefined, this.#mainModel));
+        this.#selectPrimary(interaction, this.#mainModel, providerOf(undefined, this.#mainModel));
     } else if (this.#unknownBaseline) {
       this.#unknownBaseline = false;
       this.#recordFromMessages(interaction, result);
     } else this.#recordDifferences(interaction, result);
+    if (statusOf(result).status === 'success' && interaction.callCount > callsBefore)
+      this.#primarySelection = this.#selection;
     this.#previous.clear();
     for (const [alias, mu] of Object.entries(result.modelUsage ?? {})) {
       this.#previous.set(alias, totalsOf(mu));
@@ -690,7 +709,8 @@ export class ResultRecorder {
     }
     if (models.length === 0) this.#recordMainLoop(interaction, result);
     const primary = this.#mainModel ?? (top ? this.#apiModelFor(top) : undefined);
-    if (primary) interaction.primaryModel(primary, providerOf(providers.get(primary), primary));
+    if (primary)
+      this.#selectPrimary(interaction, primary, providerOf(providers.get(primary), primary));
   }
 
   /** No per-model data (older or crashed runs): the main-loop usage, unless the result is zeroed. */
@@ -780,7 +800,8 @@ export class ResultRecorder {
         ...(g === main ? mainLoopExtras(result) : {}),
       });
     }
-    if (this.#mainModel) interaction.primaryModel(this.#mainModel, providerFor(this.#mainModel));
+    if (this.#mainModel)
+      this.#selectPrimary(interaction, this.#mainModel, providerFor(this.#mainModel));
   }
 
   /**
@@ -1039,7 +1060,7 @@ function endWithResult(
 /** Options for {@link recordClaudeResult}. */
 export interface RecordClaudeResultOptions extends Omit<
   ClaudeTrackingOptions,
-  'onUsageSnapshot' | 'requireInteraction'
+  'onUsageSnapshot' | 'requireInteraction' | 'primary'
 > {
   /** End the interaction with this result (emits `ai_response_received`). Defaults to `true`. */
   end?: boolean | undefined;
@@ -1277,6 +1298,7 @@ async function* track(
     onUsageSnapshot,
     requireInteraction = false,
     agentName,
+    primary = false,
     ...interactionOptions
   } = tracking;
   const outer = given ?? currentInteraction();
@@ -1289,6 +1311,7 @@ async function* track(
     );
   let snapshot: ClaudeUsageBaseline | null = null;
   let failed = false;
+  let runFailed = false;
   const recorder = new ResultRecorder(undefined, {
     baseline: usageBaseline,
     resumed,
@@ -1380,9 +1403,11 @@ async function* track(
           sawResult = true;
           turnOpen = false;
           const result = message as SDKResultMessage;
+          runFailed ||= statusOf(result).status !== 'success';
           interaction.keepAnswer((result as { result?: unknown }).result);
           recorder.record(interaction, result);
           if (owned) {
+            if (primary && !runFailed) recorder.markPrimary(interaction);
             endWithResult(interaction, result);
             turns.shift();
           } else noteFailure(interaction, result);
@@ -1399,6 +1424,7 @@ async function* track(
     }
     completed = true;
   } catch (err) {
+    runFailed = true;
     // A consumer return closes the source while the tracker is still suspended at yield.
     // Only iteration errors (including an injected throw) invalidate a fresh result.
     failed = !suspendedAtYield;
@@ -1429,6 +1455,7 @@ async function* track(
       unfinished();
       if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
       else if (!sawResult || turnOpen) finish(outer, false, status, errorType);
+      else if (primary && !failed && !runFailed && !aborted()) recorder.markPrimary(outer);
     }, 'claude-agent-sdk');
     if (onUsageSnapshot) {
       try {
