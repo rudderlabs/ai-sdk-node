@@ -1361,6 +1361,43 @@ const result = (overrides: Partial<SDKResultMessage> = {}): SDKResultMessage =>
 
 describe('pre-start close', () => {
   it.each(['return', 'throw'] as const)(
+    'preserves the caller outcome when pre-start source cleanup rejects (%s)',
+    async (method) => {
+      const onError = vi.fn();
+      const analytics = setup({ onError });
+      const callback = vi.fn();
+      const cleanupError = new Error('source cleanup failed');
+      const failure = new Error('closed before reading');
+      const source = (async function* () {
+        yield result();
+      })();
+      const close = vi.spyOn(source, 'return').mockRejectedValue(cleanupError);
+      const read = vi.spyOn(source, 'next');
+      const tracked = trackMessages(source, { userId: 'u', onUsageSnapshot: callback });
+
+      if (method === 'throw') {
+        await expect(tracked.throw(failure)).rejects.toBe(failure);
+        expect(onError).toHaveBeenCalledExactlyOnceWith(cleanupError, {
+          kind: 'internal',
+          where: 'claude-agent-sdk',
+        });
+      } else {
+        await expect(tracked.return()).rejects.toBe(cleanupError);
+        expect(onError).not.toHaveBeenCalled();
+      }
+      await expect(tracked.return()).resolves.toEqual({ value: undefined, done: true });
+      await expect(tracked.next()).resolves.toEqual({ value: undefined, done: true });
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(read).not.toHaveBeenCalled();
+      expect(callback).toHaveBeenCalledExactlyOnceWith(null);
+      expect(analytics.response()).toMatchObject({
+        response_status: 'cancelled',
+        error_type: 'cancelled',
+      });
+    },
+  );
+
+  it.each(['return', 'throw'] as const)(
     'closes the underlying SDK query once before its first next (%s)',
     async (method) => {
       setup();

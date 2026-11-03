@@ -1545,7 +1545,10 @@ function track(
         };
       if (prop === 'throw')
         return (...args: Parameters<typeof generator.throw>) => {
-          if (!started) return closeBeforeStart().then(() => target.throw(...args));
+          if (!started)
+            return closeBeforeStart()
+              .catch((err: unknown) => reportError('internal', 'claude-agent-sdk', err))
+              .finally(() => target.throw(...args));
           return target.throw(...args);
         };
       // Async iteration must use the wrapper's methods too.
