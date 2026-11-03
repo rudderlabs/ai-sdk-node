@@ -1,3 +1,4 @@
+import { dropContentProperty } from './content.js';
 import { ACTION_TYPES } from './constants.js';
 import { resolveIdentity, withSessionId } from './cookies.js';
 import { safe, warn } from './debug.js';
@@ -84,11 +85,12 @@ export function trackAction(options: TrackActionOptions): void {
     if (surface) p.surface = surface;
     Object.assign(p, versions(options, ctx));
     if (actionDetails) {
-      const details = { ...actionDetails };
       // feedback_text is content: sent only when capture is on (the interaction's setting wins).
       const capture =
         state.interactionStore.getStore()?.captureContent ?? state.config.captureContent;
-      if (!capture) delete details.feedback_text;
+      const details = Object.fromEntries(
+        Object.entries(actionDetails).filter(([key]) => !dropContentProperty(key, capture)),
+      );
       // The spec types these fields as strings: drop a wrong-typed value rather than send an invalid event.
       const invalid = new Set(
         ['feedback_type', 'feedback_text', 'card_kind', 'target_type'].filter(

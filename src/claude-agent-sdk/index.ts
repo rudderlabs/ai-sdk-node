@@ -19,7 +19,7 @@ import type {
 } from '@anthropic-ai/claude-agent-sdk';
 import { BoundedMap, BoundedSet } from '../core/bounded.js';
 import { currentContext, currentInteraction } from '../core/context.js';
-import { reportError, RudderStackAiError, safe } from '../core/debug.js';
+import { reportError, RudderStackAiError, safe, warnOnce } from '../core/debug.js';
 import {
   errorTypeForError,
   markRecorded,
@@ -60,6 +60,10 @@ export interface ClaudeTrackingOptions extends Omit<
   analytics?: AnalyticsClient | undefined;
   /** Report into this interaction instead of the active one. */
   interaction?: Interaction | undefined;
+  /** Default agent name for this run's calls and tools. Claude subagent names take precedence. */
+  agentName?: string | undefined;
+  /** Use this successful run's main model as the interaction's primary model. Default false. */
+  primary?: boolean | undefined;
   /**
    * The previous turn's {@link usageSnapshot} when this run continues a session from another
    * process (`options.resume` / `continue`): the SDK restores the session's usage and cost from
@@ -67,9 +71,27 @@ export interface ClaudeTrackingOptions extends Omit<
    * session seen earlier in this process needs none.
    */
   usageBaseline?: ClaudeUsageBaseline | undefined;
+  /**
+   * Called once at stream close, after unfinished-turn cleanup: save the latest fresh result's
+   * snapshot, or delete your persisted baseline on null when the run ends without a result,
+   * or its last result is cancelled or empty; an error result that reports usage is still a valid
+   * baseline. Accepted prompts without results keep the snapshot stale, as does a run that throws.
+   * Async callbacks run without delaying stream close.
+   * Callback failures go to `onError` as `user_callback` and never interrupt the stream.
+   */
+  onUsageSnapshot?: ((snapshot: ClaudeUsageBaseline | null) => unknown) | undefined;
+  /**
+   * Require an active or explicitly supplied interaction. Default false: without an outer
+   * interaction each run opens its own interactions, one per turn. When true, a run without
+   * an interaction warns once and passes through untracked.
+   */
+  requireInteraction?: boolean | undefined;
 }
 
 const INTEGRATION = 'claude-agent-sdk' as const;
+// Marked runs are ordered at creation, independently of result/cleanup ordering.
+let primaryRunOrder = 0;
+const primarySelections = new WeakMap<Interaction, number>();
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 /** A cost the SDK reported, or `undefined` when it reported none (never a placeholder 0). */
 const costOf = (v: unknown): number | undefined =>
@@ -236,6 +258,9 @@ function remember(result: SDKResultMessage, conversationId: string): void {
 /** No previous cost known to subtract: the result's total is this run's. */
 const FRESH = 'fresh';
 
+const subagentName = (value: unknown): string | undefined =>
+  typeof value === 'string' ? nonEmpty(value.trim()) : undefined;
+
 /**
  * Turns SDK results into calls. `modelUsage` and `total_cost_usd` are cumulative over
  * a session, so each result is recorded as the difference from the previous one (the
@@ -267,13 +292,27 @@ export class ResultRecorder {
   #unknownBaseline: boolean;
   /** Look up the session's last result in this process on the first result. */
   #remembered: boolean;
-  #resumed: boolean;
   /** This turn's assistant messages by ID: their usage, for resumed runs without a baseline. */
   #turnMessages = new BoundedMap<string, ObservedCall>('claude-agent-sdk.turnMessages');
   /** A baseline not yet checked against a result. */
   #baselinePending = false;
   /** A result mapped without its message stream cannot identify CLI-only usage rows. */
   readonly #standalone: boolean;
+  readonly #agentName: string | undefined;
+  #selection: { model: string; provider: string } | undefined;
+  #primarySelection: { model: string; provider: string } | undefined;
+
+  /** @internal Applies this run's last successful main-model selection persistently. */
+  markPrimary(interaction: Interaction): boolean {
+    if (!this.#primarySelection) return false;
+    interaction.primaryModel(this.#primarySelection.model, this.#primarySelection.provider, true);
+    return true;
+  }
+
+  #selectPrimary(interaction: Interaction, model: string, provider: string): void {
+    this.#selection = { model, provider };
+    interaction.primaryModel(model, provider);
+  }
   /** This turn's subagent tool calls, those whose model is known, and the models they ran on. */
   #subagentLaunches = new BoundedSet<string>('claude-agent-sdk.subagentLaunches');
   #subagentsResolved = new BoundedSet<string>('claude-agent-sdk.subagentsResolved');
@@ -302,12 +341,18 @@ export class ResultRecorder {
       baseline,
       resumed = false,
       remembered = true,
-    }: { baseline?: ClaudeUsageBaseline | undefined; resumed?: boolean; remembered?: boolean } = {},
+      agentName,
+    }: {
+      baseline?: ClaudeUsageBaseline | undefined;
+      resumed?: boolean;
+      remembered?: boolean;
+      agentName?: string | undefined;
+    } = {},
   ) {
+    this.#agentName = nonEmpty(agentName);
     this.#standalone = callsByModel !== undefined;
     for (const [model, n] of Object.entries(callsByModel ?? {})) this.#callsByModel.set(model, n);
     if (baseline) this.#load(baseline);
-    this.#resumed = resumed;
     this.#unknownBaseline = resumed && !baseline;
     this.#remembered = remembered && !baseline;
   }
@@ -360,9 +405,10 @@ export class ResultRecorder {
       const hasUsage = typeof m.usage === 'object' && m.usage !== null;
       const parentId = message.parent_tool_use_id ?? undefined;
       // The launching call's subagent_type (as the Python SDK sees it), else the message's own.
-      const agentName = parentId
-        ? (this.#taskAgents.get(parentId) ?? nonEmpty(message.subagent_type))
-        : undefined;
+      const agentName =
+        (parentId
+          ? (this.#taskAgents.get(parentId) ?? subagentName(message.subagent_type))
+          : undefined) ?? this.#agentName;
       const parentTool = parentId ? this.#toolNamesById.get(parentId) : undefined;
       // one API response can arrive as several assistant messages
       if (m.id && !this.#seenMessages.has(m.id)) {
@@ -426,7 +472,7 @@ export class ResultRecorder {
             if (toolName) this.#toolNamesById.set(block.id, toolName);
             const subagent =
               block.type === 'tool_use' && SUBAGENT_TOOLS.has(block.name)
-                ? nonEmpty((block.input as { subagent_type?: unknown } | null)?.subagent_type)
+                ? subagentName((block.input as { subagent_type?: unknown } | null)?.subagent_type)
                 : undefined;
             if (subagent) this.#taskAgents.set(block.id, subagent);
           }
@@ -480,7 +526,7 @@ export class ResultRecorder {
     const call: ObservedCall = {
       model: this.#apiModelFor(resolvedModel),
       main: false,
-      agentName: this.#taskAgents.get(toolUseId) ?? nonEmpty(d.agentType),
+      agentName: this.#taskAgents.get(toolUseId) ?? subagentName(d.agentType) ?? this.#agentName,
       input: num(u.input_tokens),
       output: num(u.output_tokens),
       cacheRead: num(u.cache_read_input_tokens),
@@ -502,22 +548,27 @@ export class ResultRecorder {
 
   /** Records a result into `interaction`. */
   record(interaction: Interaction, result: SDKResultMessage): void {
+    const callsBefore = interaction.callCount;
+    this.#selection = undefined;
     if (this.#remembered) {
       this.#remembered = false;
       const previous = sessions.get(result.session_id);
       if (previous) {
         this.#load(previous);
         this.#unknownBaseline = false;
-      } else if (!this.#resumed && this.#looksCumulative(result)) this.#unknownBaseline = true;
+      } else if (!this.#standalone && this.#looksRestored(result)) this.#unknownBaseline = true;
     }
     if (zeroed(result)) {
       // An interrupted or empty turn: no call whatever was streamed; the model that answered stays primary.
       this.#unknownBaseline = false;
-      if (this.#mainModel) interaction.primaryModel(this.#mainModel, providerOf(undefined));
+      if (this.#mainModel)
+        this.#selectPrimary(interaction, this.#mainModel, providerOf(undefined, this.#mainModel));
     } else if (this.#unknownBaseline) {
       this.#unknownBaseline = false;
       this.#recordFromMessages(interaction, result);
     } else this.#recordDifferences(interaction, result);
+    if (statusOf(result).status === 'success' && interaction.callCount > callsBefore)
+      this.#primarySelection = this.#selection;
     this.#previous.clear();
     for (const [alias, mu] of Object.entries(result.modelUsage ?? {})) {
       this.#previous.set(alias, totalsOf(mu));
@@ -533,24 +584,19 @@ export class ResultRecorder {
     remember(result, interaction.conversationId);
   }
 
-  /**
-   * The main model's row holds more input than this turn's main loop (`result.usage`) and its
-   * subagents on the same model sent: the result carries restored turns (an unknown session).
-   */
-  #looksCumulative(result: SDKResultMessage): boolean {
-    const u = (result.usage ?? {}) as unknown as Record<string, unknown>;
-    if (!Object.keys(u).length || !this.#turnMessages.size || !this.#mainModel) return false;
+  #looksRestored(result: SDKResultMessage): boolean {
+    if (!this.#mainModel) return false;
+    const calls = [...this.#turnMessages.values()].filter((c) => c.model === this.#mainModel);
+    const first = calls.find((c) => c.main);
+    if (!first || calls.some((c) => c.usageKnown === false)) return false;
     const row = Object.entries(result.modelUsage ?? {}).find(
-      ([a]) => this.#apiModelFor(a) === this.#mainModel,
+      ([alias]) => this.#apiModelFor(alias) === this.#mainModel,
     )?.[1];
     if (!row) return false;
-    let others = 0;
-    for (const c of this.#turnMessages.values())
-      if (c.model === this.#mainModel && !c.main) others += c.input + c.cacheRead + c.cacheWrite;
-    const t = totalsOf(row);
-    const sent =
-      num(u.input_tokens) + num(u.cache_read_input_tokens) + num(u.cache_creation_input_tokens);
-    return t.input + t.cacheRead + t.cacheWrite > sent + others;
+    const input = (c: Pick<UsageTotals, 'input' | 'cacheRead' | 'cacheWrite'>): number =>
+      c.input + c.cacheRead + c.cacheWrite;
+    // Prior history carries another prompt/context; allow one small title call up to first-call input.
+    return input(totalsOf(row)) - calls.reduce((sum, c) => sum + input(c), 0) > input(first);
   }
 
   #recordDifferences(interaction: Interaction, result: SDKResultMessage): void {
@@ -634,7 +680,7 @@ export class ResultRecorder {
           if (costUsd !== undefined) allocated = round8(allocated + costUsd);
           interaction.recordCall({
             integration: INTEGRATION,
-            provider: providerOf(d.provider),
+            provider: providerOf(d.provider, model),
             model,
             inputTokens: g.input + g.cacheRead + g.cacheWrite,
             outputTokens: g.output,
@@ -654,7 +700,7 @@ export class ResultRecorder {
 
       interaction.recordCall({
         integration: INTEGRATION,
-        provider: providerOf(d.provider),
+        provider: providerOf(d.provider, model),
         model,
         // SDK inputTokens excludes cache reads and writes: normalise to spec v0.4
         inputTokens: d.input + d.cacheRead + d.cacheWrite,
@@ -665,13 +711,15 @@ export class ResultRecorder {
         // SDK-reported cost wins over registered prices; none reported leaves it to them
         costUsd: d.cost === undefined ? undefined : round8(d.cost),
         callCount: this.#callsByModel.get(model) ?? 1,
+        agentName: this.#agentName,
         finishReason: alias === primaryAlias ? (result.stop_reason ?? undefined) : undefined,
         ...(alias === primaryAlias ? mainLoopExtras(result) : {}),
       });
     }
     if (models.length === 0) this.#recordMainLoop(interaction, result);
     const primary = this.#mainModel ?? (top ? this.#apiModelFor(top) : undefined);
-    if (primary) interaction.primaryModel(primary, providerOf(providers.get(primary)));
+    if (primary)
+      this.#selectPrimary(interaction, primary, providerOf(providers.get(primary), primary));
   }
 
   /** No per-model data (older or crashed runs): the main-loop usage, unless the result is zeroed. */
@@ -692,16 +740,19 @@ export class ResultRecorder {
         : previous === FRESH
           ? round8(total)
           : round8(Math.max(total - previous, 0));
+    const { groups } = this.#messageGroups();
+    const mainCalls = [...groups.values()].reduce((sum, g) => sum + (g.main ? g.calls : 0), 0);
     interaction.recordCall({
       integration: INTEGRATION,
-      provider: 'anthropic',
+      provider: providerOf(undefined, this.#mainModel),
       model: this.#mainModel,
       inputTokens: input + read + write,
       outputTokens: output,
       cachedInputTokens: read,
       cacheWriteTokens: write,
       costUsd: cost,
-      callCount: Math.max(num(result.num_turns), 1),
+      callCount: mainCalls || Math.max(num(result.num_turns), 1),
+      agentName: this.#agentName,
       finishReason: result.stop_reason ?? undefined,
       usageKnown: known,
       ...mainLoopExtras(result),
@@ -739,6 +790,7 @@ export class ResultRecorder {
       providerOf(
         Object.entries(result.modelUsage ?? {}).find(([a]) => this.#apiModelFor(a) === model)?.[1]
           ?.provider,
+        model,
       );
     const { groups, main } = this.#messageGroups(result);
     // The main model's call is recorded last and carries the result's stop reason.
@@ -757,7 +809,8 @@ export class ResultRecorder {
         ...(g === main ? mainLoopExtras(result) : {}),
       });
     }
-    if (this.#mainModel) interaction.primaryModel(this.#mainModel, providerOf(undefined));
+    if (this.#mainModel)
+      this.#selectPrimary(interaction, this.#mainModel, providerFor(this.#mainModel));
   }
 
   /**
@@ -776,7 +829,7 @@ export class ResultRecorder {
     for (const c of this.#turnMessages.values())
       interaction.recordCall({
         integration: INTEGRATION,
-        provider: providerOf(undefined),
+        provider: providerOf(undefined, c.model),
         model: c.model,
         inputTokens: c.input + c.cacheRead + c.cacheWrite,
         outputTokens: c.output,
@@ -786,7 +839,8 @@ export class ResultRecorder {
         // a message without usage: tokens unknown, so the call stays unpriced
         usageKnown: c.usageKnown !== false,
       });
-    if (this.#mainModel) interaction.primaryModel(this.#mainModel, providerOf(undefined));
+    if (this.#mainModel)
+      interaction.primaryModel(this.#mainModel, providerOf(undefined, this.#mainModel));
     this.#turnMessages.clear();
     this.#callsByModel.clear();
   }
@@ -979,7 +1033,11 @@ function mainLoopExtras(
 }
 
 // ModelUsage.provider -> OpenTelemetry gen_ai.provider.name
-const providerOf = (p: string | undefined): string => normalizeProvider(p) ?? 'anthropic';
+const providerOf = (p: string | undefined, model?: string): string => {
+  if (model && /^(?:[a-z0-9-]+\.)*anthropic\./i.test(model)) return 'aws.bedrock';
+  if (model?.includes('@')) return 'gcp.vertex_ai';
+  return normalizeProvider(p) ?? 'anthropic';
+};
 
 function topModel(result: SDKResultMessage): string | undefined {
   let best: [string, number] | undefined;
@@ -1009,7 +1067,10 @@ function endWithResult(
 }
 
 /** Options for {@link recordClaudeResult}. */
-export interface RecordClaudeResultOptions extends ClaudeTrackingOptions {
+export interface RecordClaudeResultOptions extends Omit<
+  ClaudeTrackingOptions,
+  'onUsageSnapshot' | 'requireInteraction' | 'primary'
+> {
   /** End the interaction with this result (emits `ai_response_received`). Defaults to `true`. */
   end?: boolean | undefined;
   /**
@@ -1048,6 +1109,7 @@ export function recordClaudeResult(
       callsByModel,
       usageBaseline,
       resumed,
+      agentName,
       ...interactionOptions
     } = options;
     let interaction = given ?? currentInteraction();
@@ -1065,10 +1127,11 @@ export function recordClaudeResult(
     interaction.integration ??= INTEGRATION;
     const top = topModel(result);
     const counts = callsByModel ?? (top ? { [top]: Math.max(num(result.num_turns), 1) } : {});
-    new ResultRecorder(counts, { baseline: usageBaseline, resumed: resumed === true }).record(
-      interaction,
-      result,
-    );
+    new ResultRecorder(counts, {
+      baseline: usageBaseline,
+      resumed: resumed === true,
+      agentName,
+    }).record(interaction, result);
     if (end) return endWithResult(interaction, result);
     noteFailure(interaction, result);
     return undefined;
@@ -1086,6 +1149,7 @@ interface SentPrompt {
 export class PromptWatch {
   readonly #pending: SentPrompt[] = [];
   #listener: ((prompt: SentPrompt) => void) | undefined;
+  #closed = false;
 
   /** The app's prompt stream, unchanged, reporting each message as the SDK reads it. */
   wrap(prompt: AsyncIterable<SDKUserMessage>): AsyncIterable<SDKUserMessage> {
@@ -1103,6 +1167,7 @@ export class PromptWatch {
   }
 
   #sent(prompt: SentPrompt): void {
+    if (this.#closed) return;
     if (this.#listener) {
       this.#listener(prompt);
       return;
@@ -1124,6 +1189,13 @@ export class PromptWatch {
   listen(listener: (prompt: SentPrompt) => void): void {
     this.#listener = listener;
     for (const prompt of this.#pending.splice(0)) listener(prompt);
+  }
+
+  /** Detaches tracking when output closes, even if the SDK keeps reading input. */
+  close(): void {
+    this.#closed = true;
+    this.#listener = undefined;
+    this.#pending.length = 0;
   }
 }
 
@@ -1221,7 +1293,7 @@ function finish(
   });
 }
 
-async function* track(
+function track(
   messages: AsyncIterable<SDKMessage>,
   tracking: ClaudeTrackingOptions,
   {
@@ -1237,14 +1309,39 @@ async function* track(
     aborted?: () => boolean;
   },
 ): AsyncGenerator<SDKMessage, void, undefined> {
-  const { interaction: given, analytics, usageBaseline, ...interactionOptions } = tracking;
+  const {
+    interaction: given,
+    analytics,
+    usageBaseline,
+    onUsageSnapshot,
+    requireInteraction = false,
+    agentName,
+    primary = false,
+    ...interactionOptions
+  } = tracking;
   const outer = given ?? currentInteraction();
   const owned = !outer || outer.ended;
+  const untracked = requireInteraction && owned;
+  if (untracked)
+    warnOnce(
+      'claude-agent-sdk.requireInteraction',
+      'Claude Agent SDK: requireInteraction is true but no interaction is current; stream is untracked',
+    );
+  let snapshot: ClaudeUsageBaseline | null = null;
+  let failed = false;
+  let runFailed = false;
   const recorder = new ResultRecorder(undefined, {
     baseline: usageBaseline,
     resumed,
     remembered,
+    agentName,
   });
+  const primaryOrder = primary && !untracked ? ++primaryRunOrder : 0;
+  const markPrimary = (interaction: Interaction): void => {
+    if (primaryOrder < (primarySelections.get(interaction) ?? 0)) return;
+    // An empty or failed run must not displace a successful marked selection.
+    if (recorder.markPrimary(interaction)) primarySelections.set(interaction, primaryOrder);
+  };
   const options = { ...interactionOptions, classify: interactionOptions.classify ?? false };
   // Turns started and not yet answered, oldest first.
   const turns: Interaction[] = [];
@@ -1268,82 +1365,196 @@ async function* track(
     turns.push(interaction);
     return interaction;
   };
+  let completed = false;
+  let suspendedAtYield = false;
+  let sawResult = false;
+  // Input or output after the last result: a turn that has not finished.
+  let turnOpen = false;
+  // Accepted streaming inputs need one result each, in every tracking mode.
+  let pendingPrompts = 0;
+  let streamOpen = true;
   safe(() => {
+    if (prompt instanceof PromptWatch) {
+      // Input can arrive before any reply, including in outer and untracked streams.
+      const context = AsyncLocalStorage.snapshot();
+      prompt.listen((sent) =>
+        safe(() => {
+          if (!streamOpen) return;
+          pendingPrompts++;
+          snapshot = null;
+          turnOpen = true;
+          if (owned && !untracked) context(() => start(sent));
+        }, 'claude-agent-sdk'),
+      );
+    }
+    if (untracked) return;
     if (owned) {
-      if (prompt instanceof PromptWatch) {
-        // Turns start as the app's prompt stream sends each user message, in this context.
-        const snapshot = AsyncLocalStorage.snapshot();
-        prompt.listen((sent) => safe(() => snapshot(() => start(sent)), 'claude-agent-sdk'));
-      } else start(undefined);
+      if (!(prompt instanceof PromptWatch)) start(undefined);
     } else {
       outer.adoptAnalytics(analytics);
       outer.integration ??= INTEGRATION;
       outer.keepPrompt(interactionOptions.promptText);
     }
   }, 'claude-agent-sdk');
-  let completed = false;
-  let sawResult = false;
-  // Output after the enclosing interaction's last result: a turn that has not finished.
-  let turnOpen = false;
+  let detachBeforeEnd: (() => void) | undefined;
+  if (!owned)
+    safe(() => {
+      detachBeforeEnd = outer.beforeEnd(() => {
+        if (streamOpen && (!sawResult || turnOpen)) outer.hintOutcome('cancelled', 'cancelled');
+      });
+    }, 'claude-agent-sdk');
   // A turn that ends without a result keeps the calls its assistant messages showed.
   const unfinished = (): void => {
     // A completed result already cleared its turn's messages: what is left is this turn's.
     const turn = owned ? turns[0] : outer;
     if (turn) safe(() => recorder.recordUnfinished(turn), 'claude-agent-sdk');
   };
-  try {
-    for await (const message of messages) {
-      safe(() => {
-        const replying = message.type === 'assistant' || message.type === 'stream_event';
-        let interaction = owned ? turns[0] : outer;
-        // A turn no user message started (a background task's notification) starts with its
-        // first reply; with a known prompt it is the system's, not the person's.
-        if (owned && !interaction && replying)
-          interaction = start(undefined, prompt === undefined ? 'user' : 'system');
-        if (!interaction) return;
-        if (replying) {
-          interaction.callStarted(INTEGRATION);
-          turnOpen = true;
-        }
-        if (recorder.observe(interaction, message)) {
-          sawResult = true;
-          turnOpen = false;
-          const result = message as SDKResultMessage;
-          interaction.keepAnswer((result as { result?: unknown }).result);
-          recorder.record(interaction, result);
-          if (owned) {
-            endWithResult(interaction, result);
-            turns.shift();
-          } else noteFailure(interaction, result);
-        }
-      }, 'claude-agent-sdk');
-      yield message;
-    }
-    completed = true;
-  } catch (err) {
-    // The stream's error is rethrown as is, whatever recording it does.
+  // Both normal cleanup and closure before the generator starts use this finalizer.
+  const finalize = (): void => {
+    if (!streamOpen) return;
+    streamOpen = false;
+    if (prompt instanceof PromptWatch) prompt.close();
+    detachBeforeEnd?.();
+    const freshSnapshot = failed || turns.length > 0 ? null : snapshot;
     safe(() => {
-      // The SDK's own stream failed (the CLI process, the API): the classifier, not the app_error rule.
-      const [status, errorType]: [ResponseStatus, string] = aborted()
-        ? ['cancelled', 'cancelled']
-        : [statusForError(err), errorTypeForError(err)];
-      // The integration's own failure: an enclosing interaction keeps this error_type.
-      if (!wasRecorded(err)) markRecorded(err, errorType);
-      unfinished();
-      if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
-      else if (!sawResult || turnOpen) finish(outer, false, status, errorType);
-    }, 'claude-agent-sdk');
-    sawResult = true;
-    turnOpen = false;
-    throw err;
-  } finally {
-    // Stopped early (cancelled), or the CLI exited without a result for a turn.
-    safe(() => {
+      if (untracked) return;
       const [status, errorType]: [ResponseStatus, string] =
         completed && !aborted() ? ['error', 'no_result'] : ['cancelled', 'cancelled'];
       unfinished();
       if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
       else if (!sawResult || turnOpen) finish(outer, false, status, errorType);
+      else if (primary && !failed && !runFailed && !aborted()) markPrimary(outer);
     }, 'claude-agent-sdk');
-  }
+    if (onUsageSnapshot) {
+      try {
+        void Promise.resolve(onUsageSnapshot(freshSnapshot)).catch((err: unknown) =>
+          reportError('user_callback', 'claude-agent-sdk.onUsageSnapshot', err),
+        );
+      } catch (err) {
+        reportError('user_callback', 'claude-agent-sdk.onUsageSnapshot', err);
+      }
+    }
+  };
+  // Register the prompt listener before the SDK can consume streaming input, even
+  // when the caller has not started reading this generator's output yet.
+  const generator = (async function* () {
+    try {
+      for await (const message of messages) {
+        safe(() => {
+          if (message.type === 'result') {
+            pendingPrompts = Math.max(0, pendingPrompts - 1);
+            turnOpen = pendingPrompts > 0;
+            snapshot =
+              pendingPrompts > 0 || zeroed(message) || statusOf(message).status === 'cancelled'
+                ? null
+                : usageSnapshot(message);
+          } else if (
+            message.type === 'assistant' ||
+            message.type === 'stream_event' ||
+            message.type === 'user'
+          )
+            snapshot = null;
+        }, 'claude-agent-sdk.usageSnapshot');
+        safe(() => {
+          if (untracked) return;
+          const replying = message.type === 'assistant' || message.type === 'stream_event';
+          let interaction = owned ? turns[0] : outer;
+          // A turn no user message started (a background task's notification) starts with its
+          // first reply; with a known prompt it is the system's, not the person's.
+          if (owned && !interaction && replying)
+            interaction = start(undefined, prompt === undefined ? 'user' : 'system');
+          if (!interaction) return;
+          if (replying) interaction.callStarted(INTEGRATION);
+          if (replying || message.type === 'user') turnOpen = true;
+          if (recorder.observe(interaction, message)) {
+            sawResult = true;
+            const result = message as SDKResultMessage;
+            runFailed = statusOf(result).status !== 'success';
+            interaction.keepAnswer((result as { result?: unknown }).result);
+            recorder.record(interaction, result);
+            // A successful marked result stays primary even if the stream later fails.
+            if (primary && !runFailed) markPrimary(interaction);
+            if (owned) {
+              endWithResult(interaction, result);
+              turns.shift();
+            } else noteFailure(interaction, result);
+          }
+        }, 'claude-agent-sdk');
+        suspendedAtYield = true;
+        try {
+          yield message;
+        } catch (err) {
+          suspendedAtYield = false;
+          throw err;
+        }
+        suspendedAtYield = false;
+      }
+      completed = true;
+    } catch (err) {
+      runFailed = true;
+      // A consumer return closes the source while the tracker is still suspended at yield.
+      // Only iteration errors (including an injected throw) invalidate a fresh result.
+      failed = !suspendedAtYield;
+      // The stream's error is rethrown as is, whatever recording it does.
+      safe(() => {
+        if (untracked) return;
+        // The SDK's own stream failed (the CLI process, the API): the classifier, not the app_error rule.
+        const [status, errorType]: [ResponseStatus, string] = aborted()
+          ? ['cancelled', 'cancelled']
+          : [statusForError(err), errorTypeForError(err)];
+        // The integration's own failure: an enclosing interaction keeps this error_type.
+        if (!wasRecorded(err)) markRecorded(err, errorType);
+        unfinished();
+        if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
+        else if (!sawResult || turnOpen) finish(outer, false, status, errorType);
+      }, 'claude-agent-sdk');
+      sawResult = true;
+      turnOpen = false;
+      throw err;
+    } finally {
+      finalize();
+    }
+  })();
+  let started = false;
+  const closeBeforeStart = async (): Promise<void> => {
+    if (started) return;
+    started = true;
+    const closed = generator.return();
+    try {
+      // query() starts eagerly: close the source as for normal early termination.
+      // Query's iterator is a separate generator whose pre-read return skips cleanup.
+      const source = messages as AsyncIterable<SDKMessage> & Partial<AsyncIterator<SDKMessage>>;
+      if (source.return) await source.return();
+      else await messages[Symbol.asyncIterator]().return?.();
+    } finally {
+      finalize();
+      await closed;
+    }
+  };
+  const tracked = new Proxy(generator, {
+    get(target, prop) {
+      if (prop === 'next')
+        return (...args: Parameters<typeof generator.next>) => {
+          started = true;
+          return target.next(...args);
+        };
+      if (prop === 'return')
+        return (...args: Parameters<typeof generator.return>) => {
+          if (!started) return closeBeforeStart().then(() => target.return(...args));
+          return target.return(...args);
+        };
+      if (prop === 'throw')
+        return (...args: Parameters<typeof generator.throw>) => {
+          if (!started)
+            return closeBeforeStart()
+              .catch((err: unknown) => reportError('internal', 'claude-agent-sdk', err))
+              .finally(() => target.throw(...args));
+          return target.throw(...args);
+        };
+      // Async iteration must use the wrapper's methods too.
+      if (prop === Symbol.asyncIterator) return () => tracked;
+      return Reflect.get(target, prop, target) as unknown;
+    },
+  });
+  return tracked;
 }

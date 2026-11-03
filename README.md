@@ -229,11 +229,27 @@ Pass the handler in the `invoke` / `stream` config, not the model constructor (i
 ```ts
 for await (const message of trackedQuery(
   { prompt, options: { resume: sessionId } },
-  { userId, conversationId: sessionId, usageBaseline: saved.baseline },
+  {
+    userId,
+    conversationId: sessionId,
+    usageBaseline: saved.baseline,
+    onUsageSnapshot(snapshot) {
+      if (snapshot === null) delete saved.baseline;
+      else saved.baseline = snapshot; // persist with the session ID
+    },
+  },
 )) {
-  if (message.type === 'result') saved.baseline = usageSnapshot(message); // store with the session
+  // consume every message before ending an outer interaction
 }
 ```
+
+**Without an outer interaction, each run opens its own interaction (one per turn).** Set `requireInteraction: true` on `trackedQuery` or `trackMessages` to warn once and pass the stream through untracked when no interaction is current or explicitly supplied. Default: `false`. End an outer interaction only after the tracked stream is fully consumed, or pass an explicit status to `interaction.end({ status })`; ending early without a status records an empty `cancelled` answer.
+
+Pass `agentName` to `trackedQuery` or `trackMessages` to label a run, for example `trackMessages(query(params), { agentName: 'router' })`. Runs named `router`, `main` and `summarizer` inside one interaction produce separate `usage_breakdown` entries with `agent_name`, tokens and cost. Claude subagent names take precedence; calls and tools without a derived subagent name use the run's name. Omitting the option preserves unnamed main-loop groups. An untracked stream with `requireInteraction: true` ignores it.
+
+Pass `primary: true` to `trackedQuery` or `trackMessages` to use that run's main model (the served model of its main-loop calls) for `primary_model` and `primary_provider`. For router (haiku) → main (sonnet, primary) → summarizer (haiku), the primary model stays sonnet. The option works with `agentName`; if several runs are marked, the last started marked run that records a successful call wins, regardless of result or cleanup order. It defaults to `false`, preserving the last-successful-call rule. A marked run that records no successful call leaves that rule in place; a successful result stays primary even if a later consumer or stream error occurs. An untracked stream ignores it.
+
+`onUsageSnapshot` is called exactly once at stream close, after unfinished-turn cleanup, with the latest fresh result snapshot (the same value `usageSnapshot(result)` returns), or `null` when the run ends without a result, or its last result is cancelled or empty; an error result that reports usage is still a valid baseline. A run that throws or has an unfinished later turn also delivers `null`. Each accepted streaming-input prompt needs a result: the snapshot stays stale until no accepted prompts remain unanswered, even before any user message or assistant output. Save on a value and delete your persisted baseline on `null`. It also runs for an untracked stream with `requireInteraction`. Async callbacks are accepted and run without delaying stream close. Callback failures are reported through `onError` as `user_callback`, without breaking the stream. `usageSnapshot(result)` still works independently.
 
 `trackedQuery` is a drop-in for `query()`. A session resumed or continued (`resume`, `continue`) in another process restores its cumulative usage, so store `usageSnapshot(result)` with the session ID and pass it as `usageBaseline` next turn; without it the turn reports its own tokens, priced with your registered prices, and no SDK cost. Turns it opens are not classified unless you pass `classify: true` or wrap the turn in `aiInteraction`. A turn stopped at `maxTurns` or `maxBudgetUsd`, or cut off at `max_tokens`, is `response_status: incomplete`; a tool deferred by a `PreToolUse` hook ends it `paused` (`pause_reason: deferred_tool`).
 
@@ -368,6 +384,8 @@ Options, every event and both protocol revisions: [docs/mcp.md](docs/mcp.md). Ru
 
 `trackScore({ interactionId, conversationId, evaluationName, scoreValue, scoreLabel, evaluator })` sends `ai_interaction_scored` for a score from elsewhere (a human review, an offline judge); `evaluator` is `model`, `code` or `human`. To score every successful answer as it happens, pass your own function: `configure({ evaluator: async (turn) => ({ evaluationName: 'groundedness', scoreValue, evaluator: 'model' }) })`. It runs after the answer is out and never blocks it. Details: [docs/events.md](docs/events.md#ai_interaction_scored).
 
+`classifyError(error)` from `@rudderstack/ai` returns the same `ErrorType` an interaction ended by that error records: `rate_limit`, `timeout`, `api_error`, `context_limit`, `cancelled`, `auth_error`, `invalid_request`, `connection_error`, run-limit types, or `app_error` for ordinary application failures. Provider errors in retry/cause chains keep their type. The shared case table is [classify-errors-v0.1.json](spec/fixtures/classify-errors-v0.1.json).
+
 ### Intent classification
 
 Opt-in. After each successful answer of an interaction you opened (`aiInteraction`, `startInteraction`, a task with `classify: true`), your own model client labels it with one of your intents and an outcome, sent as `ai_interaction_classified`. Nothing waits for it.
@@ -414,7 +432,7 @@ Each call sends one track event with `tool_name`, `tool_call_id`, `tool_status`,
 `usage_breakdown` has one entry per agent, provider and model, and `tool_breakdown` one per agent, MCP server, tool and parent tool, so the same model or tool used by several agents stays apart. Agents are named by:
 
 - LangChain.js / LangGraph.js: `agent_name` / `lc_agent_name` run metadata (Deep Agents subagents set it), an `agent:<name>` tag, the parent run's agent, the handler's `agentName`, else the root run's name (a LangGraph graph or Deep Agents agent). A tool run inside another tool run (a Deep Agents subagent inside `task`) has that tool as `parent_tool` in `tool_breakdown`.
-- Claude Agent SDK: a subagent's calls and tools take the `subagent_type` of the `Task` / `Agent` call that launched it, and its tools carry that call's name as `parent_tool`; main-loop calls have no `agent_name`. Each model's tokens and cost still add up to the SDK's `modelUsage`: a subagent's answer, which is not streamed, counts from its tool result's usage; when the streamed messages still fall short, the main loop keeps the result's own usage and the subagents share the rest, and a model's cost is split between its agents by Claude's price ratios.
+- Claude Agent SDK: a subagent's calls and tools take the `subagent_type` of the `Task` / `Agent` call that launched it, and its tools carry that call's name as `parent_tool`; calls and tools without a derived subagent name use the run's `agentName`, when supplied. Each model's tokens and cost still add up to the SDK's `modelUsage`: a subagent's answer, which is not streamed, counts from its tool result's usage; when the streamed messages still fall short, the main loop keeps the result's own usage and the subagents share the rest, and a model's cost is split between its agents by Claude's price ratios.
 - Vercel AI SDK middleware, `recordCall` and `recordToolCall`: the `agentName` you pass.
 
 Every `usage_breakdown` entry has `cache_write_tokens` (summed in `total_cache_write_tokens`) and `error_count` (failed calls, retries included). Nested `aiTask`s report separately; roll a run tree up by `parent_interaction_id` ([query](docs/events.md#nested-task-rollups)).
@@ -422,6 +440,8 @@ Every `usage_breakdown` entry has `cache_write_tokens` (summed in `total_cache_w
 ## Privacy
 
 Sent by default: IDs, models, token counts, latency, cost, status, tool names. Never sent by default: prompt, answer and feedback text, tool arguments and results, traits.
+
+Custom properties named `prompt_text`, `response_text`, `feedback_text`, `intent_summary`, `explanation`, `call_reason` or `capability_detail` are dropped while content capture is off, with one warning per name. Use another name for non-content metadata.
 
 `configure({ captureContent: true })` (or per interaction) adds `prompt_text` (from `promptText`), `response_text` and `action_details.feedback_text`. Captured text, and the classifier's `intent_summary` are masked before they leave the process:
 

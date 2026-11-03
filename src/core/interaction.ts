@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { dropContentProperty } from './content.js';
 import { scheduleClassification } from './classify.js';
 import {
   ATTACHMENT_TYPES,
@@ -276,7 +277,7 @@ export interface PausedInteraction {
   intent?: string;
   outcome?: string;
   confidence?: Confidence;
-  primary?: { model: string; provider?: string | undefined; calls: number };
+  primary?: { model: string; provider?: string | undefined; calls: number; persistent?: boolean };
   outcome_hint?: {
     status: ResponseStatus;
     errorType?: string | undefined;
@@ -716,12 +717,17 @@ const TOOL_EVENT_RESERVED = new Set([
  * Extra properties without SDK-owned names, so they cannot override computed fields or bypass the
  * content-capture and cost rules. Unreadable extras are dropped.
  */
-function customProperties(extra: Record<string, unknown> | undefined): Record<string, unknown> {
+function customProperties(
+  extra: Record<string, unknown> | undefined,
+  capture: boolean,
+): Record<string, unknown> {
   return (
     safe(
       () =>
         Object.fromEntries(
-          Object.entries(extra ?? {}).filter(([key]) => !RESERVED_PROPERTIES.has(key)),
+          Object.entries(extra ?? {}).filter(
+            ([key]) => !dropContentProperty(key, capture) && !RESERVED_PROPERTIES.has(key),
+          ),
         ),
       'end',
     ) ?? {}
@@ -977,7 +983,9 @@ export class Interaction {
   /** Context compactions the app recorded. */
   #compactions = 0;
   readonly #disconnected: (() => boolean) | undefined;
-  #primary: { model: string; provider?: string | undefined; calls: number } | undefined;
+  #primary:
+    | { model: string; provider?: string | undefined; calls: number; persistent?: boolean }
+    | undefined;
   #pending: Pending[] = [];
   #settled = false;
   #bound = false;
@@ -1691,10 +1699,15 @@ export class Interaction {
     this.primaryModel(model, provider);
   }
 
-  /** @internal Overrides the primary model for the calls recorded so far. */
-  primaryModel(model: string, provider?: string): void {
-    // Applies to the calls recorded so far; a later successful call takes over again.
-    this.#primary = { model, provider, calls: this.#callCount };
+  /** @internal Overrides the primary model; persistent selections survive later calls. */
+  primaryModel(model: string, provider?: string, persistent = false): void {
+    if (this.#primary?.persistent && !persistent) return;
+    this.#primary = {
+      model,
+      provider,
+      calls: this.#callCount,
+      ...(persistent ? { persistent: true } : {}),
+    };
   }
 
   /** A continuation, restored or in process, acts as the run's own saved identity and scope. */
@@ -1734,10 +1747,14 @@ export class Interaction {
     this.beforeEnd(fn);
   }
 
-  /** @internal `fn` runs just before `ai_response_received` is built. */
-  beforeEnd(fn: () => void): void {
-    if (this.ended) return;
+  /** @internal `fn` runs before `ai_response_received` is built; returns a remover. */
+  beforeEnd(fn: () => void): () => void {
+    if (this.ended) return () => undefined;
     this.#beforeEnd.push(fn);
+    return () => {
+      const index = this.#beforeEnd.indexOf(fn);
+      if (index !== -1) this.#beforeEnd.splice(index, 1);
+    };
   }
 
   /** @internal Whether the interaction stays open until a bound stream finishes. */
@@ -1846,7 +1863,7 @@ export class Interaction {
       // Calls whose outcome never arrived are sent now, as unknown: the next segment starts empty.
       for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'pause');
       responseText ??= this.#spanResponseText;
-      const extras = customProperties(extraProperties);
+      const extras = customProperties(extraProperties, this.captureContent);
       const built = safe(
         () =>
           this.#build(
@@ -2157,7 +2174,7 @@ export class Interaction {
       return this.#pausedResponse;
     this.#close();
     this.#settled = true;
-    const extras = customProperties(extraProperties);
+    const extras = customProperties(extraProperties, this.captureContent);
     const built = safe(
       () =>
         this.#build(
@@ -2285,7 +2302,10 @@ export class Interaction {
         const extra = rule.properties(tool.args, tool.result);
         if (extra && typeof extra === 'object' && !Array.isArray(extra))
           outcome.properties = Object.fromEntries(
-            Object.entries(extra).filter(([key]) => !TOOL_EVENT_RESERVED.has(key)),
+            Object.entries(extra).filter(
+              ([key]) =>
+                !dropContentProperty(key, this.captureContent) && !TOOL_EVENT_RESERVED.has(key),
+            ),
           );
       } catch (err) {
         reportError('user_callback', 'eventRules.properties', err);
@@ -2314,7 +2334,10 @@ export class Interaction {
       if (outcome.suppressed) return;
       const custom = outcome.properties;
       const p: Record<string, unknown> = Object.fromEntries(
-        Object.entries(custom).filter(([key]) => !TOOL_EVENT_RESERVED.has(key)),
+        Object.entries(custom).filter(
+          ([key]) =>
+            !dropContentProperty(key, this.captureContent) && !TOOL_EVENT_RESERVED.has(key),
+        ),
       );
       const base = this.#base();
       // SDK overrides are no longer custom properties and must survive size trimming.
@@ -2461,9 +2484,11 @@ export class Interaction {
     const lastOk = this.#lastOk?.call;
     // The last successful call; when none succeeded, the last attempted one.
     const named = lastOk ?? last;
-    // An explicit primary model holds until a later successful call.
+    // A marked run's selection survives later calls and ordinary adapter overrides.
     const override =
-      this.#primary && (this.#lastOk?.seq ?? -1) < this.#primary.calls ? this.#primary : undefined;
+      this.#primary && (this.#primary.persistent || (this.#lastOk?.seq ?? -1) < this.#primary.calls)
+        ? this.#primary
+        : undefined;
     const primary =
       override ?? (named ? { model: named.model, provider: named.provider } : undefined);
     if (primary?.model) p.primary_model = primary.model;

@@ -296,22 +296,42 @@ for await (const message of trackedQuery(
 
 `trackedQuery` is a drop-in for `query()` and keeps its control methods (`interrupt()`, `setPermissionMode()`, ...). Cost, tokens and models come from the SDK's result messages, including the SDK's own cost. Peer: `@anthropic-ai/claude-agent-sdk` `>=0.3.142 <0.4.0`.
 
-The second argument takes every `startInteraction` option (`userId`, `conversationId`, `feature`, `classify`, ...) plus `analytics` (client when no interaction or context names one), `interaction` (report into this one instead of the active one) and `usageBaseline` (below).
+The second argument takes every `startInteraction` option (`userId`, `conversationId`, `feature`, `classify`, ...) plus `analytics` (client when no interaction or context names one), `interaction` (report into this one instead of the active one), `usageBaseline` (below), `onUsageSnapshot`, `agentName`, `primary` and `requireInteraction` (default `false`).
+
+Pass `agentName` to `trackedQuery` or `trackMessages` to label a run, for example `trackMessages(query(params), { agentName: 'router' })`. Runs named `router`, `main` and `summarizer` inside one interaction produce separate `usage_breakdown` entries with `agent_name`, tokens and cost. Claude subagent names take precedence; calls and tools without a derived subagent name use the run's name. Omitting the option preserves unnamed main-loop groups. An untracked stream with `requireInteraction: true` ignores it.
+
+Pass `primary: true` to `trackedQuery` or `trackMessages` to use that run's main model (the served model of its main-loop calls) for `primary_model` and `primary_provider`. For router (haiku) → main (sonnet, primary) → summarizer (haiku), the primary model stays sonnet. The option works with `agentName`; if several runs are marked, the last started marked run that records a successful call wins, regardless of result or cleanup order. It defaults to `false`, preserving the last-successful-call rule. A marked run that records no successful call leaves that rule in place; a successful result stays primary even if a later consumer or stream error occurs. An untracked stream ignores it.
+
+**Without an outer interaction each run opens its own interaction, one per turn.** `requireInteraction: true` requires a current or explicitly supplied interaction; otherwise it warns once and passes the stream through untracked. End your interaction only after consuming the tracked stream fully, or pass an explicit status (`interaction.end({ status: 'success' })`); ending early without a status records an empty `cancelled` answer.
 
 - **Inside `aiInteraction`** (or with `interaction`) it reports into that interaction. **Outside one** it owns one interaction per turn (per `result` message), all in one conversation: `conversationId`, else the `aiContext` conversation, else the conversation a resumed session already used in this process, else the resumed session ID, else one minted for the first turn. These turns are not classified unless you pass `classify: true`.
 - **Streaming input** (an async iterable `prompt`): each user message starts its own answer; a turn no user message started (a background task's notification) has `trigger: system` and no prompt event.
 - **One `query()` per turn with `resume` or `continue`**: the SDK restores the session's cumulative usage and cost from its transcript, so the first result also counts earlier turns. A session already seen in this process is handled for you. Across processes, store `usageSnapshot(result)` with the session ID and pass it as `usageBaseline`:
 
 ```ts
-import { trackedQuery, usageSnapshot } from '@rudderstack/ai/claude-agent-sdk';
+import { trackedQuery } from '@rudderstack/ai/claude-agent-sdk';
 
 for await (const message of trackedQuery(
   { prompt, options: { resume: sessionId } },
-  { userId, conversationId: sessionId, usageBaseline: saved.baseline },
+  {
+    userId,
+    conversationId: sessionId,
+    usageBaseline: saved.baseline,
+    onUsageSnapshot(snapshot) {
+      if (snapshot === null) delete saved.baseline;
+      else saved.baseline = snapshot; // persist with the session ID
+    },
+  },
 )) {
-  if (message.type === 'result') saved.baseline = usageSnapshot(message);
+  // consume the stream fully
 }
 ```
+
+`onUsageSnapshot` is called exactly once at stream close, after unfinished-turn cleanup, with the latest fresh result snapshot (the same value `usageSnapshot(result)` returns), or `null` when the run ends without a result, or its last result is cancelled or empty; an error result that reports usage is still a valid baseline. A run that throws or has an unfinished later turn also delivers `null`. Each accepted streaming-input prompt needs a result: the snapshot stays stale until no accepted prompts remain unanswered, even before any user message or assistant output. Save on a value and delete your persisted baseline on `null`. It also runs for an untracked stream with `requireInteraction`. Async callbacks are accepted and run without delaying stream close. Callback failures are reported through `onError` as `user_callback`, without breaking the stream. `usageSnapshot(result)` still works independently.
+
+Stream lifetime differs between SDKs: Node’s `query()` starts the SDK run and consumes streaming prompts when created, so closing a tracked stream before its first read closes the SDK run, cancels owned interactions (or hints cancellation to the outer interaction), and calls `onUsageSnapshot(null)` once. Python starts the run only on the first read, so a stream closed before its first read or never iterated records nothing and calls no `on_usage_snapshot` callback. A Node stream that is never read or closed retains tracking resources and calls no callback; always consume or close it.
+
+For an unknown session without a baseline or resume flag, historical usage is detected when the main model's excess input plus cache tokens, after subtracting all same-model calls this turn, exceeds the first main call's input plus cache tokens: prior history carries another prompt/context, while a small title call fits this allowance ([shared threshold and cases](../spec/fixtures/claude-restored-usage-v0.1.json)).
 
 Without a baseline the turn reports the main loop's tokens from the result's per-turn usage and subagents' from their messages, priced with your registered prices, and no SDK cost; models that appear only in the SDK's totals (its internal calls) are left out. A subagent's calls and tools are attributed to the `subagent_type` of the `Task` / `Agent` call that launched it (else the message's own `subagent_type`), and its tools carry that call's name as `parent_tool`. Each model's tokens and cost add up to `modelUsage`; how they are split between agents: [multi-agent](../README.md#multi-agent).
 

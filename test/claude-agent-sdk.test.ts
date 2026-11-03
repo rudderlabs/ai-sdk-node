@@ -1,5 +1,5 @@
 // Runs the real Claude Agent SDK, which runs the real Claude Code binary, against the
-// local mock Anthropic API. Nothing in the SDK is stubbed.
+// local mock Anthropic API. Queued-prompt regressions control query input/output ordering.
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -20,6 +20,7 @@ import { aiContext, aiInteraction, flush, Interaction, registerPrice } from '../
 import { configure, startInteraction, type ErrorInfo } from '../src/index.ts';
 import {
   PromptWatch,
+  type ClaudeUsageBaseline,
   ResultRecorder,
   recordClaudeResult,
   sessionCache,
@@ -28,6 +29,8 @@ import {
   usageSnapshot,
 } from '../src/claude-agent-sdk/index.ts';
 import { checkedClient, setup } from './helpers.ts';
+
+vi.mock('@anthropic-ai/claude-agent-sdk', { spy: true });
 
 let llm: MockLlmServer;
 let configDir: string;
@@ -69,6 +72,193 @@ const options = (extra: Partial<Options> = {}): Options => ({
 });
 
 describe('trackedQuery', () => {
+  it('delivers a usage snapshot once through trackedQuery', async () => {
+    setup();
+    const snapshot = vi.fn();
+    let final: SDKResultMessage | undefined;
+    for await (const message of trackedQuery(
+      { prompt: 'Hello', options: options() },
+      { userId: 'u', onUsageSnapshot: snapshot },
+    )) {
+      if (message.type === 'result') final = message;
+    }
+    expect(final).toBeDefined();
+    expect(snapshot).toHaveBeenCalledExactlyOnceWith(usageSnapshot(final!));
+  });
+
+  it('passes trackedQuery through untracked when requireInteraction has no outer interaction', async () => {
+    const analytics = setup();
+    const snapshot = vi.fn();
+    let final: SDKResultMessage | undefined;
+    for await (const message of trackedQuery(
+      { prompt: 'Hello', options: options() },
+      { requireInteraction: true, agentName: 'ignored', primary: true, onUsageSnapshot: snapshot },
+    )) {
+      if (message.type === 'result') final = message;
+    }
+    expect(analytics.names()).toEqual([]);
+    expect(final).toBeDefined();
+    expect(snapshot).toHaveBeenCalledExactlyOnceWith(usageSnapshot(final!));
+  });
+
+  describe.each(['trackMessages', 'trackedQuery'] as const)('%s agentName', (entryPoint) => {
+    async function* stream(items: SDKMessage[]) {
+      yield* items;
+    }
+    const threeRuns = async (named: boolean) => {
+      const analytics = setup();
+      const expected: Array<Record<string, unknown>> = [];
+      await aiInteraction({ userId: 'u', promptText: 'Handle this request' }, async () => {
+        for (const [i, agentName] of ['router', 'main', 'summarizer'].entries()) {
+          const input = (i + 1) * 10;
+          const output = (i + 1) * 5;
+          const cost = (i + 1) * 0.01;
+          const final = result({
+            num_turns: 1,
+            total_cost_usd: cost,
+            modelUsage: {
+              'claude-sonnet-4-5': {
+                ...result().modelUsage['claude-opus-4-1']!,
+                inputTokens: input,
+                outputTokens: output,
+                cacheReadInputTokens: 0,
+                cacheCreationInputTokens: 0,
+                costUSD: cost,
+              },
+            },
+          });
+          const tracking = named ? { agentName } : {};
+          const messages =
+            entryPoint === 'trackedQuery'
+              ? trackedQuery({ prompt: 'Hello', options: options() }, tracking)
+              : trackMessages(
+                  stream([
+                    assistantMessage({ id: agentName, input, output, sessionId: final.session_id }),
+                    final,
+                  ]),
+                  tracking,
+                );
+          let received: SDKResultMessage | undefined;
+          for await (const message of messages) {
+            if (message.type === 'result') received = message;
+          }
+          expect(received).toBeDefined();
+          const usage = received!.modelUsage['claude-sonnet-4-5']!;
+          expected.push({
+            ...(named ? { agent_name: agentName } : {}),
+            provider: 'anthropic',
+            model: 'claude-sonnet-4-5',
+            call_count: entryPoint === 'trackedQuery' ? received!.num_turns : 1,
+            input_tokens:
+              usage.inputTokens + usage.cacheReadInputTokens + usage.cacheCreationInputTokens,
+            output_tokens: usage.outputTokens,
+            cost_usd: usage.costUSD,
+          });
+        }
+      });
+      return { analytics, expected };
+    };
+
+    it('splits three named runs in one interaction by agent_name with tokens and cost', async () => {
+      const { analytics, expected } = await threeRuns(true);
+      const rows = analytics.response().usage_breakdown as Array<Record<string, unknown>>;
+      expect(rows).toHaveLength(3);
+      for (const row of expected) {
+        const actual = rows.find((r) => r.agent_name === row.agent_name);
+        expect(actual).toMatchObject({ ...row, cost_usd: expect.any(Number) });
+        expect(actual!.cost_usd).toBeCloseTo(row.cost_usd as number, 8);
+      }
+      expect(analytics.response().total_cost_usd).toBeCloseTo(
+        expected.reduce((sum, row) => sum + (row.cost_usd as number), 0),
+        8,
+      );
+    });
+
+    it('merges three runs in one interaction into one unnamed group when agentName is omitted', async () => {
+      const { analytics, expected } = await threeRuns(false);
+      const rows = analytics.response().usage_breakdown as Array<Record<string, unknown>>;
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).not.toHaveProperty('agent_name');
+      for (const key of ['call_count', 'input_tokens', 'output_tokens', 'cost_usd']) {
+        expect(rows[0]![key]).toBeCloseTo(
+          expected.reduce((sum, row) => sum + (row[key] as number), 0),
+          8,
+        );
+      }
+    });
+  });
+
+  describe.each(['trackMessages', 'trackedQuery'] as const)('%s primary', (entryPoint) => {
+    it.each([
+      { primary: false, named: false, markRouter: false, expected: 'claude-haiku-4-5' },
+      { primary: true, named: false, markRouter: false, expected: 'claude-sonnet-4-5' },
+      { primary: true, named: true, markRouter: false, expected: 'claude-sonnet-4-5' },
+      { primary: true, named: true, markRouter: true, expected: 'claude-sonnet-4-5' },
+    ])(
+      'selects $expected for router → main → summarizer (primary=$primary, agentName=$named, two marked=$markRouter)',
+      async ({ primary, named, markRouter, expected }) => {
+        const analytics = setup();
+        await aiInteraction({ userId: 'u' }, async () => {
+          for (const agentName of ['router', 'main', 'summarizer']) {
+            const model = agentName === 'main' ? 'claude-sonnet-4-5' : 'claude-haiku-4-5';
+            const tracking = {
+              ...(primary
+                ? { primary: agentName === 'main' || (agentName === 'router' && markRouter) }
+                : {}),
+              ...(named ? { agentName } : {}),
+            };
+            const final = result({
+              num_turns: 1,
+              total_cost_usd: 0.01,
+              modelUsage: {
+                [model]: {
+                  ...result().modelUsage['claude-opus-4-1']!,
+                  inputTokens: 3,
+                  outputTokens: 2,
+                  cacheReadInputTokens: 0,
+                  cacheCreationInputTokens: 0,
+                  costUSD: 0.01,
+                },
+              },
+            });
+            async function* stream() {
+              yield assistantMessage({ id: agentName, model, sessionId: final.session_id });
+              yield final;
+            }
+            const messages =
+              entryPoint === 'trackedQuery'
+                ? trackedQuery({ prompt: 'Hello', options: options({ model }) }, tracking)
+                : trackMessages(stream(), tracking);
+            for await (const _ of messages);
+          }
+        });
+        expect(analytics.response()).toMatchObject({
+          primary_model: expected,
+          primary_provider: 'anthropic',
+        });
+        if (named)
+          expect(analytics.response().usage_breakdown).toEqual(
+            expect.arrayContaining(
+              ['router', 'main', 'summarizer'].map((agent_name) =>
+                expect.objectContaining({ agent_name }),
+              ),
+            ),
+          );
+      },
+    );
+  });
+
+  it('delivers null once when trackedQuery is stopped early', async () => {
+    setup();
+    const snapshot = vi.fn();
+    for await (const _ of trackedQuery(
+      { prompt: 'Hello', options: options() },
+      { userId: 'u', onUsageSnapshot: snapshot },
+    ))
+      break;
+    expect(snapshot).toHaveBeenCalledExactlyOnceWith(null);
+  });
+
   it('maps the SDK result to one response event with SDK-reported cost', async () => {
     const analytics = setup({ toolBreakdown: true });
     const types: string[] = [];
@@ -240,6 +430,198 @@ describe('trackedQuery', () => {
     // measured from the second message being sent (300 ms after the first answer), not from its reply
     expect(Number(responses[1]!.latency_ms)).toBeGreaterThan(0);
   });
+
+  it.each(['outer first', 'stream first', 'untracked', 'new result'] as const)(
+    'invalidates a snapshot when the second streaming prompt is accepted before output (%s)',
+    async (mode) => {
+      const analytics = setup();
+      const callback = vi.fn();
+      const interaction = mode === 'untracked' ? undefined : startInteraction({ userId: 'u' });
+      let release!: () => void;
+      const accepted = Promise.withResolvers<void>();
+      async function* prompts(): AsyncGenerator<SDKUserMessage> {
+        yield {
+          type: 'user',
+          message: { role: 'user', content: 'first' },
+          parent_tool_use_id: null,
+        };
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        yield {
+          type: 'user',
+          message: { role: 'user', content: 'second' },
+          parent_tool_use_id: null,
+        };
+        accepted.resolve();
+      }
+      const q = trackedQuery(
+        { prompt: prompts(), options: options() },
+        {
+          interaction,
+          requireInteraction: true,
+          onUsageSnapshot: callback,
+        },
+      );
+      let final: SDKResultMessage | undefined;
+      for (;;) {
+        const next = await q.next();
+        if (next.value?.type === 'result') {
+          final = next.value;
+          break;
+        }
+        expect(next.done).toBe(false);
+      }
+      release();
+      // The SDK has consumed the second input; the tracker has received no second-turn output.
+      await accepted.promise;
+      if (mode === 'new result') {
+        for (;;) {
+          const next = await q.next();
+          if (next.value?.type === 'result') {
+            final = next.value;
+            break;
+          }
+          expect(next.done).toBe(false);
+        }
+      }
+      if (mode === 'outer first') interaction!.end();
+      await q.return();
+      if (mode !== 'outer first') interaction?.end();
+      expect(callback).toHaveBeenCalledExactlyOnceWith(
+        mode === 'new result' ? usageSnapshot(final) : null,
+      );
+      if (mode === 'untracked') expect(analytics.names()).toEqual([]);
+      else
+        expect(analytics.response().response_status).toBe(
+          mode === 'new result' ? 'success' : 'cancelled',
+        );
+    },
+  );
+
+  it.each(['owned', 'outer first', 'stream first', 'untracked'] as const)(
+    'counts streaming prompts accepted before the first read (%s)',
+    async (mode) => {
+      const analytics = setup({ limits: { maxMapEntries: 1 }, captureContent: true });
+      const callback = vi.fn();
+      const interaction = mode.includes('first') ? startInteraction({ userId: 'u' }) : undefined;
+      const final = result();
+      const accepted = Promise.withResolvers<void>();
+      async function* prompts(): AsyncGenerator<SDKUserMessage> {
+        for (const text of ['first', 'second'])
+          yield {
+            type: 'user',
+            message: { role: 'user', content: text },
+            parent_tool_use_id: null,
+          };
+      }
+      const querySpy = vi.mocked(query).mockImplementationOnce(({ prompt }) => {
+        // The SDK consumes input independently of the caller reading its output.
+        void (async () => {
+          for await (const _ of prompt as AsyncIterable<SDKUserMessage>);
+          accepted.resolve();
+        })().catch(accepted.reject);
+        return (async function* () {
+          yield final;
+        })() as ReturnType<typeof query>;
+      });
+      try {
+        const q = trackedQuery(
+          { prompt: prompts() },
+          {
+            userId: 'u',
+            interaction,
+            requireInteraction: mode === 'untracked',
+            onUsageSnapshot: callback,
+          },
+        );
+        await accepted.promise;
+        await expect(q.next()).resolves.toMatchObject({ value: final, done: false });
+        if (mode === 'outer first') interaction!.end();
+        await q.return();
+        if (mode === 'stream first') interaction!.end();
+        expect(callback).toHaveBeenCalledExactlyOnceWith(null);
+        if (mode === 'untracked') expect(analytics.names()).toEqual([]);
+        else {
+          const responses = analytics.named('ai_response_received').map((e) => e.properties);
+          expect(responses.map((r) => r.response_status)).toEqual(
+            mode === 'owned' ? ['success', 'cancelled'] : ['cancelled'],
+          );
+          if (mode === 'owned')
+            expect(
+              analytics.named('ai_user_prompt_created').map((e) => e.properties.prompt_text),
+            ).toEqual(['first', 'second']);
+        }
+      } finally {
+        querySpy.mockRestore();
+        configure({ limits: null });
+      }
+    },
+  );
+
+  it.each(
+    ['owned', 'outer first', 'stream first', 'untracked'].flatMap((mode) =>
+      [1, 2].map((resultCount) => ({ mode, resultCount })),
+    ),
+  )(
+    'keeps queued prompts pending until each has a result ($mode, $resultCount results)',
+    async ({ mode, resultCount }) => {
+      const analytics = setup();
+      const callback = vi.fn();
+      const interaction = mode.includes('first') ? startInteraction({ userId: 'u' }) : undefined;
+      const finals = [result(), result()];
+      finals[1]!.session_id = finals[0]!.session_id;
+      const accepted: SDKUserMessage[] = [];
+      async function* prompts(): AsyncGenerator<SDKUserMessage> {
+        for (const text of ['first', 'second'])
+          yield {
+            type: 'user',
+            message: { role: 'user', content: text },
+            parent_tool_use_id: null,
+          };
+      }
+      // Control the SDK's input/output ordering: accept both prompts before any result.
+      const querySpy = vi.mocked(query).mockImplementationOnce(({ prompt }) => {
+        const source = async function* () {
+          for await (const message of prompt as AsyncIterable<SDKUserMessage>)
+            accepted.push(message);
+          yield* finals.slice(0, resultCount);
+        };
+        return source() as ReturnType<typeof query>;
+      });
+      try {
+        const q = trackedQuery(
+          { prompt: prompts() },
+          {
+            userId: 'u',
+            interaction,
+            requireInteraction: mode === 'untracked',
+            onUsageSnapshot: callback,
+          },
+        );
+        for (const final of finals.slice(0, resultCount))
+          await expect(q.next()).resolves.toMatchObject({ value: final, done: false });
+        expect(accepted).toHaveLength(2);
+        if (mode === 'outer first') interaction!.end();
+        await q.return();
+        if (mode === 'stream first') interaction!.end();
+        expect(callback).toHaveBeenCalledExactlyOnceWith(
+          resultCount === 2 ? usageSnapshot(finals[1]!) : null,
+        );
+        if (mode === 'untracked') expect(analytics.names()).toEqual([]);
+        else {
+          const responses = analytics.named('ai_response_received').map((e) => e.properties);
+          expect(responses.map((r) => r.response_status)).toEqual(
+            mode === 'owned'
+              ? ['success', resultCount === 2 ? 'success' : 'cancelled']
+              : [resultCount === 2 ? 'success' : 'cancelled'],
+          );
+        }
+      } finally {
+        querySpy.mockRestore();
+      }
+    },
+  );
 
   it('reports the dated API model ID, with per-model call counts, when the CLI keys usage by alias', async () => {
     const analytics = setup();
@@ -507,8 +889,68 @@ describe('trackedQuery', () => {
     });
   });
 
-  it('attributes subagent model usage to the subagent_type of its launching call', async () => {
-    const analytics = setup();
+  it.each(['researcher', ' researcher '])(
+    'attributes subagent model usage to the trimmed launching subagent_type (%s)',
+    async (subagentType) => {
+      const analytics = setup();
+      const sessionId = randomUUID();
+      async function* messages() {
+        yield assistantMessage({
+          id: 'main',
+          input: 3,
+          output: 2,
+          toolId: 'task_1',
+          toolName: 'Agent',
+          toolInput: { subagent_type: subagentType, prompt: 'look it up' },
+          sessionId,
+        });
+        yield assistantMessage({
+          id: 'sub',
+          input: 7,
+          output: 4,
+          parentToolUseId: 'task_1',
+          sessionId,
+        });
+        yield result({
+          session_id: sessionId,
+          usage: {
+            ...result().usage,
+            input_tokens: 3,
+            output_tokens: 2,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+          },
+          modelUsage: {
+            'claude-sonnet-4-5': {
+              ...result().modelUsage['claude-opus-4-1']!,
+              inputTokens: 10,
+              outputTokens: 6,
+              cacheReadInputTokens: 0,
+              cacheCreationInputTokens: 0,
+              costUSD: 0.00012,
+            },
+          },
+        });
+      }
+      for await (const _ of trackMessages(messages(), { userId: 'u' }));
+      const breakdown = analytics.response().usage_breakdown as Array<Record<string, unknown>>;
+      expect(breakdown).toEqual([
+        expect.objectContaining({
+          agent_name: 'researcher',
+          call_count: 1,
+          input_tokens: 7,
+          output_tokens: 4,
+        }),
+        expect.objectContaining({ call_count: 1, input_tokens: 3, output_tokens: 2 }),
+      ]);
+      expect(breakdown[1]).not.toHaveProperty('agent_name');
+      // the model's cost, split by Claude price ratios (7 + 4*5 : 3 + 2*5, i.e. 27 : 13), adds up to the SDK's
+      expect(breakdown.map((e) => e.cost_usd)).toEqual([0.000081, 0.000039]);
+    },
+  );
+
+  it('keeps Claude subagent names ahead of the run agentName', async () => {
+    const analytics = setup({ toolBreakdown: true });
     const sessionId = randomUUID();
     async function* messages() {
       yield assistantMessage({
@@ -522,6 +964,7 @@ describe('trackedQuery', () => {
       });
       yield assistantMessage({
         id: 'sub',
+        agentName: 'message_fallback',
         input: 7,
         output: 4,
         parentToolUseId: 'task_1',
@@ -548,7 +991,7 @@ describe('trackedQuery', () => {
         },
       });
     }
-    for await (const _ of trackMessages(messages(), { userId: 'u' }));
+    for await (const _ of trackMessages(messages(), { userId: 'u', agentName: 'main' }));
     const breakdown = analytics.response().usage_breakdown as Array<Record<string, unknown>>;
     expect(breakdown).toEqual([
       expect.objectContaining({
@@ -557,33 +1000,44 @@ describe('trackedQuery', () => {
         input_tokens: 7,
         output_tokens: 4,
       }),
-      expect.objectContaining({ call_count: 1, input_tokens: 3, output_tokens: 2 }),
+      expect.objectContaining({
+        agent_name: 'main',
+        call_count: 1,
+        input_tokens: 3,
+        output_tokens: 2,
+      }),
     ]);
-    expect(breakdown[1]).not.toHaveProperty('agent_name');
+    expect(analytics.response().tool_breakdown).toEqual([
+      { agent_name: 'main', tool_name: 'Agent', call_count: 1 },
+      { agent_name: 'researcher', tool_name: 'tool', parent_tool: 'Agent', call_count: 1 },
+    ]);
     // the model's cost, split by Claude price ratios (7 + 4*5 : 3 + 2*5, i.e. 27 : 13), adds up to the SDK's
     expect(breakdown.map((e) => e.cost_usd)).toEqual([0.000081, 0.000039]);
   });
 
-  it('falls back to the message subagent_type when the launching call was not seen', async () => {
-    const analytics = setup({ toolBreakdown: true });
-    async function* messages() {
-      yield assistantMessage({
-        id: 'sub',
-        agentName: 'researcher',
-        toolId: 'search_1',
-        toolName: 'search',
-        parentToolUseId: 'task_unseen',
-      });
-      yield result();
-    }
-    for await (const _ of trackMessages(messages(), { userId: 'u' }));
-    const [tool] = analytics.response().tool_breakdown as Array<Record<string, unknown>>;
-    expect(tool).toEqual(
-      expect.objectContaining({ agent_name: 'researcher', tool_name: 'search' }),
-    );
-    // the parent call's name is unknown: no parent_tool is guessed
-    expect(tool).not.toHaveProperty('parent_tool');
-  });
+  it.each(['researcher', ' researcher '])(
+    'falls back to the trimmed message subagent_type when the launching call was not seen (%s)',
+    async (subagentType) => {
+      const analytics = setup({ toolBreakdown: true });
+      async function* messages() {
+        yield assistantMessage({
+          id: 'sub',
+          agentName: subagentType,
+          toolId: 'search_1',
+          toolName: 'search',
+          parentToolUseId: 'task_unseen',
+        });
+        yield result();
+      }
+      for await (const _ of trackMessages(messages(), { userId: 'u', agentName: 'main' }));
+      const [tool] = analytics.response().tool_breakdown as Array<Record<string, unknown>>;
+      expect(tool).toEqual(
+        expect.objectContaining({ agent_name: 'researcher', tool_name: 'search' }),
+      );
+      // the parent call's name is unknown: no parent_tool is guessed
+      expect(tool).not.toHaveProperty('parent_tool');
+    },
+  );
 
   it('attributes subagent tools and nests them under the launching tool when resumed', async () => {
     const analytics = setup({ toolBreakdown: true });
@@ -805,6 +1259,7 @@ describe('trackedQuery', () => {
 
 const assistantMessage = ({
   id,
+  model = 'claude-sonnet-4-5',
   agentName,
   input = 3,
   output = 2,
@@ -816,6 +1271,7 @@ const assistantMessage = ({
   sessionId = randomUUID(),
 }: {
   id: string;
+  model?: string;
   agentName?: string;
   input?: number;
   output?: number;
@@ -829,7 +1285,7 @@ const assistantMessage = ({
   type: 'assistant' as const,
   message: {
     id,
-    model: 'claude-sonnet-4-5',
+    model,
     role: 'assistant' as const,
     content: [
       {
@@ -903,7 +1359,393 @@ const result = (overrides: Partial<SDKResultMessage> = {}): SDKResultMessage =>
     ...overrides,
   }) as SDKResultMessage;
 
+describe('pre-start close', () => {
+  it.each(['return', 'throw'] as const)(
+    'preserves the caller outcome when pre-start source cleanup rejects (%s)',
+    async (method) => {
+      const onError = vi.fn();
+      const analytics = setup({ onError });
+      const callback = vi.fn();
+      const cleanupError = new Error('source cleanup failed');
+      const failure = new Error('closed before reading');
+      const source = (async function* () {
+        yield result();
+      })();
+      const close = vi.spyOn(source, 'return').mockRejectedValue(cleanupError);
+      const read = vi.spyOn(source, 'next');
+      const tracked = trackMessages(source, { userId: 'u', onUsageSnapshot: callback });
+
+      if (method === 'throw') {
+        await expect(tracked.throw(failure)).rejects.toBe(failure);
+        expect(onError).toHaveBeenCalledExactlyOnceWith(cleanupError, {
+          kind: 'internal',
+          where: 'claude-agent-sdk',
+        });
+      } else {
+        await expect(tracked.return()).rejects.toBe(cleanupError);
+        expect(onError).not.toHaveBeenCalled();
+      }
+      await expect(tracked.return()).resolves.toEqual({ value: undefined, done: true });
+      await expect(tracked.next()).resolves.toEqual({ value: undefined, done: true });
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(read).not.toHaveBeenCalled();
+      expect(callback).toHaveBeenCalledExactlyOnceWith(null);
+      expect(analytics.response()).toMatchObject({
+        response_status: 'cancelled',
+        error_type: 'cancelled',
+      });
+    },
+  );
+
+  it.each(['return', 'throw'] as const)(
+    'closes the underlying SDK query once before its first next (%s)',
+    async (method) => {
+      setup();
+      const callback = vi.fn();
+      const source = (async function* () {
+        yield result();
+      })();
+      const close = vi.fn(() => source.return());
+      const read = vi.spyOn(source, 'next');
+      // The SDK Query's return performs cleanup; its iterator is a separate generator.
+      const sdkQuery = {
+        next: source.next.bind(source),
+        return: close,
+        [Symbol.asyncIterator]: () => source,
+      };
+      vi.mocked(query).mockImplementationOnce(
+        () => sdkQuery as unknown as ReturnType<typeof query>,
+      );
+      const tracked = trackedQuery({ prompt: 'Hello' }, { userId: 'u', onUsageSnapshot: callback });
+      const failure = new Error('closed before reading');
+      if (method === 'throw') await expect(tracked.throw(failure)).rejects.toBe(failure);
+      else await tracked.return();
+      await tracked.return();
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(read).not.toHaveBeenCalled();
+      expect(callback).toHaveBeenCalledExactlyOnceWith(null);
+      await expect(tracked.next()).resolves.toEqual({ value: undefined, done: true });
+    },
+  );
+
+  it.each(['return', 'throw'] as const)(
+    'finalizes trackMessages before its first next (%s)',
+    async (method) => {
+      const analytics = setup();
+      const callback = vi.fn();
+      const read = vi.fn();
+      const failure = new Error('closed before reading');
+      const tracked = trackMessages(
+        (async function* () {
+          read();
+          yield result();
+        })(),
+        { userId: 'u', onUsageSnapshot: callback },
+      );
+      if (method === 'throw') await expect(tracked.throw(failure)).rejects.toBe(failure);
+      else await expect(tracked.return()).resolves.toEqual({ value: undefined, done: true });
+      await tracked.return();
+      await expect(tracked.next()).resolves.toEqual({ value: undefined, done: true });
+      expect(read).not.toHaveBeenCalled();
+      expect(callback).toHaveBeenCalledExactlyOnceWith(null);
+      expect(analytics.response()).toMatchObject({
+        response_status: 'cancelled',
+        error_type: 'cancelled',
+      });
+    },
+  );
+
+  it.each(['return', 'throw'] as const)(
+    'finalizes accepted streaming prompts before its first next (%s)',
+    async (method) => {
+      const analytics = setup({ captureContent: true });
+      const callback = vi.fn();
+      const watchRead = Promise.withResolvers<void>();
+      const acceptLater = Promise.withResolvers<void>();
+      const finishedInput = Promise.withResolvers<void>();
+      const failure = new Error('closed before reading');
+      async function* prompts(): AsyncGenerator<SDKUserMessage> {
+        for (const text of ['first', 'second', 'after close']) {
+          if (text === 'after close') {
+            watchRead.resolve();
+            await acceptLater.promise;
+          }
+          yield {
+            type: 'user',
+            message: { role: 'user', content: text },
+            parent_tool_use_id: null,
+          };
+        }
+      }
+      const querySpy = vi.mocked(query).mockImplementationOnce(({ prompt }) => {
+        void (async () => {
+          for await (const _ of prompt as AsyncIterable<SDKUserMessage>);
+          finishedInput.resolve();
+        })().catch(finishedInput.reject);
+        return (async function* () {
+          yield result();
+        })() as ReturnType<typeof query>;
+      });
+      try {
+        const tracked = trackedQuery(
+          { prompt: prompts() },
+          { userId: 'u', onUsageSnapshot: callback },
+        );
+        await watchRead.promise;
+        if (method === 'throw') await expect(tracked.throw(failure)).rejects.toBe(failure);
+        else await tracked.return();
+        await tracked.return();
+        acceptLater.resolve();
+        await finishedInput.promise;
+        expect(callback).toHaveBeenCalledExactlyOnceWith(null);
+        expect(
+          analytics.named('ai_response_received').map((e) => e.properties.response_status),
+        ).toEqual(['cancelled', 'cancelled']);
+        expect(analytics.named('ai_user_prompt_created')).toHaveLength(2);
+      } finally {
+        acceptLater.resolve();
+        querySpy.mockRestore();
+      }
+    },
+  );
+});
+
+describe('trackMessages primary fallbacks', () => {
+  it.each(['trackMessages', 'trackedQuery'] as const)(
+    'requalifies a newer marked %s run after a failed result then success',
+    async (entryPoint) => {
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, async (interaction) => {
+        const run = (model: string, failsFirst = false) => {
+          const messages = (async function* () {
+            const usage = result().modelUsage['claude-haiku-4-5']!;
+            const final = result({ modelUsage: { [model]: usage } });
+            if (failsFirst) {
+              const failed = { ...final, is_error: true };
+              yield assistantMessage({
+                id: `${model}-failed`,
+                model,
+                sessionId: failed.session_id,
+              });
+              yield failed;
+              final.modelUsage[model] = {
+                ...usage,
+                inputTokens: usage.inputTokens * 2,
+                outputTokens: usage.outputTokens * 2,
+                costUSD: usage.costUSD * 2,
+              };
+            }
+            yield assistantMessage({ id: model, model, sessionId: final.session_id });
+            yield final;
+          })();
+          if (entryPoint === 'trackMessages') return trackMessages(messages, { primary: true });
+          vi.mocked(query).mockImplementationOnce(() => messages as ReturnType<typeof query>);
+          return trackedQuery({ prompt: model }, { primary: true });
+        };
+        for await (const _ of run('claude-sonnet-4-5'));
+        for await (const _ of run('claude-haiku-4-5', true));
+        interaction.recordCall({ model: 'summarizer', provider: 'openai' });
+      });
+      expect(analytics.response()).toMatchObject({
+        primary_model: 'claude-haiku-4-5',
+        primary_provider: 'aws.bedrock',
+      });
+    },
+  );
+
+  it.each(
+    ['trackMessages', 'trackedQuery'].flatMap((entryPoint) =>
+      ['cleanup', 'result'].map((last) => ({ entryPoint, last })),
+    ),
+  )(
+    'keeps the later started marked run primary when the older $entryPoint finishes $last last',
+    async ({ entryPoint, last }) => {
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, async (interaction) => {
+        const run = (model: string) => {
+          const final = result();
+          const messages = (async function* () {
+            yield assistantMessage({ id: model, model, sessionId: final.session_id });
+            yield final;
+          })();
+          if (entryPoint === 'trackMessages') return trackMessages(messages, { primary: true });
+          vi.mocked(query).mockImplementationOnce(() => messages as ReturnType<typeof query>);
+          return trackedQuery({ prompt: model }, { primary: true });
+        };
+        const older = run('claude-sonnet-4-5');
+        await older.next();
+        if (last === 'cleanup') await older.next();
+        const newer = run('claude-haiku-4-5');
+        for await (const _ of newer);
+        for await (const _ of older);
+        interaction.recordCall({ model: 'summarizer', provider: 'openai' });
+      });
+      expect(analytics.response()).toMatchObject({
+        primary_model: 'claude-haiku-4-5',
+        primary_provider: 'aws.bedrock',
+      });
+    },
+  );
+
+  it('keeps a successful marked result primary when the consumer closes at that result', async () => {
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, async (interaction) => {
+      async function* main() {
+        yield assistantMessage({ id: 'main' });
+        yield result();
+      }
+      for await (const message of trackMessages(main(), { primary: true }))
+        if (message.type === 'result') break;
+      interaction.recordCall({ model: 'summarizer', provider: 'openai' });
+    });
+    expect(analytics.response().primary_model).toBe('claude-sonnet-4-5');
+  });
+
+  it.each(['stream error', 'injected consumer error'])(
+    'keeps a successful marked result primary after a later %s',
+    async (mode) => {
+      const analytics = setup();
+      const failure = new Error('consumer failed');
+      const final = result();
+      await aiInteraction({ userId: 'u' }, async (interaction) => {
+        async function* main() {
+          yield assistantMessage({ id: 'main', sessionId: final.session_id });
+          yield final;
+          throw failure;
+        }
+        const tracked = trackMessages(main(), { primary: true, agentName: 'main' });
+        await tracked.next();
+        await expect(tracked.next()).resolves.toMatchObject({ value: final, done: false });
+        await expect(
+          mode === 'injected consumer error' ? tracked.throw(failure) : tracked.next(),
+        ).rejects.toBe(failure);
+        interaction.recordCall({ model: 'summarizer', provider: 'openai' });
+      });
+      expect(analytics.response()).toMatchObject({
+        primary_model: 'claude-sonnet-4-5',
+        primary_provider: 'anthropic',
+      });
+    },
+  );
+
+  it.each(['failed result', 'stream error', 'empty', 'zeroed', 'unfinished'])(
+    'keeps the default rule for a marked run with %s',
+    async (mode) => {
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, async (interaction) => {
+        interaction.recordCall({ model: 'router', provider: 'openai' });
+        const final = result({
+          ...(mode === 'failed result' ? { is_error: true } : {}),
+          ...(mode === 'zeroed' ? { modelUsage: {}, usage: {} as never, total_cost_usd: 0 } : {}),
+        });
+        async function* main() {
+          if (mode === 'empty') return;
+          yield assistantMessage({ id: 'main', sessionId: final.session_id });
+          if (mode === 'stream error') throw new Error('run failed');
+          if (mode === 'unfinished') return;
+          yield final;
+        }
+        const consume = async () => {
+          for await (const _ of trackMessages(main(), { primary: true, agentName: 'main' }));
+        };
+        if (mode.includes('error')) await expect(consume()).rejects.toThrow('run failed');
+        else await consume();
+        interaction.recordCall({ model: 'summarizer', provider: 'openai' });
+      });
+      expect(analytics.response()).toMatchObject({
+        primary_model: 'summarizer',
+        primary_provider: 'openai',
+      });
+    },
+  );
+
+  it('selects the served main-loop model ahead of a more expensive subagent', async () => {
+    const analytics = setup();
+    const model = 'claude-sonnet-4-5-20250929';
+    const final = result({
+      modelUsage: {
+        ...result().modelUsage,
+        'claude-sonnet-4-5': {
+          ...result().modelUsage['claude-haiku-4-5']!,
+          provider: 'bedrock',
+        },
+      },
+    });
+    async function* main() {
+      yield assistantMessage({ id: 'main', model, sessionId: final.session_id });
+      yield assistantMessage({
+        id: 'subagent',
+        model: 'claude-opus-4-1',
+        parentToolUseId: 'task_1',
+        sessionId: final.session_id,
+      });
+      yield final;
+    }
+    await aiInteraction({ userId: 'u' }, async (interaction) => {
+      for await (const _ of trackMessages(main(), { primary: true, agentName: 'main' }));
+      interaction.recordCall({ model: 'summarizer', provider: 'openai' });
+    });
+    expect(analytics.response()).toMatchObject({
+      primary_model: model,
+      primary_provider: 'aws.bedrock',
+    });
+  });
+});
+
+describe('trackMessages agentName fallbacks', () => {
+  it.each(['result only', 'main-loop usage only', 'resumed', 'unfinished'] as const)(
+    'names every recorded call when the stream is %s',
+    async (mode) => {
+      const analytics = setup({ emitLlmCalls: true });
+      registerPriceForTest();
+      const final = result(mode === 'main-loop usage only' ? { modelUsage: {} } : {});
+      async function* messages() {
+        if (mode === 'resumed' || mode === 'unfinished') {
+          yield assistantMessage({ id: 'main', sessionId: final.session_id });
+        }
+        if (mode !== 'unfinished') yield final;
+      }
+      for await (const _ of trackMessages(messages(), {
+        userId: 'u',
+        agentName: 'router',
+        resumed: mode === 'resumed',
+      }));
+      const rows = analytics.response().usage_breakdown as Array<Record<string, unknown>>;
+      expect(rows.length).toBeGreaterThan(0);
+      expect(rows.every((row) => row.agent_name === 'router')).toBe(true);
+      const calls = analytics.named('ai_llm_response_received');
+      expect(calls.length).toBeGreaterThan(0);
+      expect(calls.every((event) => event.properties.agent_name === 'router')).toBe(true);
+    },
+  );
+
+  it('ignores agentName without an interaction when requireInteraction is true', async () => {
+    const analytics = setup({ emitLlmCalls: true, toolBreakdown: true });
+    const items = [assistantMessage({ id: 'main' }), result()];
+    async function* messages() {
+      yield* items;
+    }
+    const seen: SDKMessage[] = [];
+    for await (const item of trackMessages(messages(), {
+      requireInteraction: true,
+      agentName: 'ignored',
+      primary: true,
+    }))
+      seen.push(item);
+    expect(seen).toEqual(items);
+    expect(analytics.names()).toEqual([]);
+  });
+});
+
 describe('recordClaudeResult', () => {
+  it('names every model in a standalone result with agentName', () => {
+    const analytics = setup();
+    recordClaudeResult(result(), { userId: 'u', agentName: 'main' });
+    const rows = analytics.response().usage_breakdown as Array<Record<string, unknown>>;
+    expect(rows).toHaveLength(2);
+    expect(rows.every((row) => row.agent_name === 'main')).toBe(true);
+  });
+
   it('maps a result standalone: normalised tokens, SDK cost, top-cost primary model', () => {
     const analytics = setup();
     const props = recordClaudeResult(result(), { userId: 'u' });
@@ -937,6 +1779,26 @@ describe('recordClaudeResult', () => {
       callsByModel: { 'claude-opus-4-1': 3, 'claude-haiku-4-5': 2 },
     });
     expect(props!.llm_call_count).toBe(5);
+  });
+
+  it('keeps other model usage and cost when only the main model has an explicit call count', () => {
+    setup();
+    const props = recordClaudeResult(result(), {
+      userId: 'u',
+      callsByModel: { 'claude-opus-4-1': 3 },
+    });
+    expect(props!.usage_breakdown).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ model: 'claude-opus-4-1', call_count: 3, cost_usd: 0.2385 }),
+        expect.objectContaining({
+          model: 'claude-haiku-4-5',
+          input_tokens: 1500,
+          output_tokens: 100,
+          cost_usd: 0.003,
+        }),
+      ]),
+    );
+    expect(props!.total_cost_usd).toBeCloseTo(0.2415);
   });
 
   it('maps error subtypes and API errors', () => {
@@ -1296,6 +2158,371 @@ const toolResults = (
 
 const byKey = (rows: unknown, key: string): Record<string, Record<string, unknown>> =>
   Object.fromEntries((rows as Array<Record<string, unknown>>).map((r) => [String(r[key]), r]));
+
+describe('usage snapshot callbacks', () => {
+  const stream = async function* (items: SDKMessage[], fail?: Error): AsyncGenerator<SDKMessage> {
+    yield* items;
+    if (fail) throw fail;
+  };
+
+  it.each(['outer first', 'stream first'] as const)(
+    'cancels a new user turn after a result with a null snapshot (%s)',
+    async (closeOrder) => {
+      const analytics = setup();
+      const callback = vi.fn();
+      const interaction = startInteraction({ userId: 'u' });
+      const user: SDKUserMessage = {
+        type: 'user',
+        message: { role: 'user', content: 'Next question' },
+        parent_tool_use_id: null,
+        uuid: randomUUID(),
+        session_id: SESSION,
+      };
+      const tracked = trackMessages(stream([result(), user]), {
+        interaction,
+        onUsageSnapshot: callback,
+      });
+      await tracked.next();
+      const callStarted = vi.spyOn(interaction, 'callStarted');
+      await expect(tracked.next()).resolves.toMatchObject({ value: user, done: false });
+      expect(callStarted).not.toHaveBeenCalled();
+      callStarted.mockRestore();
+      if (closeOrder === 'outer first') interaction.end();
+      await tracked.return();
+      if (closeOrder === 'stream first') interaction.end();
+      expect(analytics.response()).toMatchObject({
+        response_status: 'cancelled',
+        error_type: 'cancelled',
+      });
+      expect(callback).toHaveBeenCalledExactlyOnceWith(null);
+    },
+  );
+
+  it.each(['outer first', 'stream first'] as const)(
+    'keeps a completed turn successful with a fresh snapshot (%s)',
+    async (closeOrder) => {
+      const analytics = setup();
+      const callback = vi.fn();
+      const interaction = startInteraction({ userId: 'u' });
+      const final = result();
+      const tracked = trackMessages(stream([final]), {
+        interaction,
+        onUsageSnapshot: callback,
+      });
+      await tracked.next();
+      if (closeOrder === 'outer first') interaction.end();
+      await tracked.return();
+      if (closeOrder === 'stream first') interaction.end();
+      expect(analytics.response().response_status).toBe('success');
+      expect(callback).toHaveBeenCalledExactlyOnceWith(usageSnapshot(final));
+    },
+  );
+
+  it.each(
+    [false, true].flatMap((requireInteraction) =>
+      ['result', 'missing', 'later output'].flatMap((freshness) =>
+        ['break', 'return', 'iterate'].map((ending) => ({ requireInteraction, freshness, ending })),
+      ),
+    ),
+  )(
+    'preserves only a fresh snapshot on consumer close failure ($freshness, $ending, requireInteraction=$requireInteraction)',
+    async ({ requireInteraction, freshness, ending }) => {
+      setup();
+      const callback = vi.fn();
+      const failure = new Error('source close failed');
+      const final = result();
+      const reply = assistantMessage({ id: 'later' });
+      const items =
+        freshness === 'result' ? [final] : freshness === 'missing' ? [reply] : [final, reply];
+      const close = vi.fn(() => {
+        throw failure;
+      });
+      const source = async function* () {
+        try {
+          yield* items;
+        } finally {
+          close();
+        }
+      };
+      const seen: SDKMessage[] = [];
+      const consume = async () => {
+        for await (const item of trackMessages(source(), {
+          userId: 'u',
+          requireInteraction,
+          onUsageSnapshot: callback,
+        })) {
+          seen.push(item);
+          if (seen.length === items.length) {
+            if (ending === 'break') break;
+            if (ending === 'return') return;
+          }
+        }
+      };
+      await expect(consume()).rejects.toBe(failure);
+      expect(seen).toEqual(items);
+      expect(close).toHaveBeenCalledOnce();
+      expect(callback).toHaveBeenCalledExactlyOnceWith(
+        freshness === 'result' && ending !== 'iterate' ? usageSnapshot(final) : null,
+      );
+    },
+  );
+
+  it.each(
+    [false, true].flatMap((owned) => ['throw', 'return'].map((ending) => ({ owned, ending }))),
+  )(
+    'classifies consumer termination after an assistant message ($ending, owned=$owned)',
+    async ({ owned, ending }) => {
+      const analytics = setup();
+      const close = vi.fn();
+      const callback = vi.fn(() => close.mock.calls.length);
+      const failure = new Error('consumer failed');
+      const consume = async (interaction?: Interaction) => {
+        const reply = assistantMessage({ id: 'first' });
+        const source = (async function* () {
+          try {
+            yield* stream([reply, result()]);
+          } finally {
+            close();
+          }
+        })();
+        const tracked = trackMessages(source, {
+          userId: 'u',
+          interaction,
+          onUsageSnapshot: callback,
+        });
+        await expect(tracked.next()).resolves.toMatchObject({ value: reply, done: false });
+        expect(callback).not.toHaveBeenCalled();
+        if (ending === 'throw') await expect(tracked.throw(failure)).rejects.toBe(failure);
+        else await tracked.return();
+        await tracked.return();
+      };
+      if (owned) await consume();
+      else await aiInteraction({ userId: 'u' }, consume);
+      expect(analytics.response()).toMatchObject({
+        response_status: ending === 'throw' ? 'error' : 'cancelled',
+        error_type: ending === 'throw' ? 'api_error' : 'cancelled',
+      });
+      expect(close).toHaveBeenCalledOnce();
+      expect(callback).toHaveBeenCalledExactlyOnceWith(null);
+      expect(callback).toHaveReturnedWith(1);
+    },
+  );
+
+  it.each(['messages', 'query'] as const)(
+    'closes the source before clearing a fresh snapshot on consumer throw (%s)',
+    async (entryPoint) => {
+      setup();
+      const close = vi.fn();
+      const callback = vi.fn(() => close.mock.calls.length);
+      const failure = new Error('consumer failed');
+      const final = result();
+      const source = (async function* () {
+        try {
+          yield final;
+        } finally {
+          close();
+        }
+      })();
+      // Query exposes a separate iterator whose finally closes the SDK run.
+      const sdkQuery = { [Symbol.asyncIterator]: () => source };
+      if (entryPoint === 'query')
+        vi.mocked(query).mockImplementationOnce(
+          () => sdkQuery as unknown as ReturnType<typeof query>,
+        );
+      const tracking = { userId: 'u', onUsageSnapshot: callback };
+      const tracked =
+        entryPoint === 'query'
+          ? trackedQuery({ prompt: 'Hello' }, tracking)
+          : trackMessages(source, tracking);
+      await expect(tracked.next()).resolves.toMatchObject({ value: final, done: false });
+      await expect(tracked.throw(failure)).rejects.toBe(failure);
+      await tracked.return();
+      expect(close).toHaveBeenCalledOnce();
+      expect(callback).toHaveBeenCalledExactlyOnceWith(null);
+      expect(callback).toHaveReturnedWith(1);
+    },
+  );
+
+  it('closes without waiting for a deferred async snapshot callback', async () => {
+    const analytics = setup();
+    const deferred = Promise.withResolvers<void>();
+    let callbackDone = false;
+    const callback = vi.fn(async () => {
+      await deferred.promise;
+      callbackDone = true;
+    });
+    const final = result();
+    const items = [assistantMessage({ id: 'm1' }), final];
+    const seen: SDKMessage[] = [];
+    let closed = false;
+    const close = (async () => {
+      for await (const m of trackMessages(stream(items), {
+        userId: 'u',
+        onUsageSnapshot: callback,
+      }))
+        seen.push(m);
+      closed = true;
+    })();
+    try {
+      await vi.waitFor(() => expect(closed).toBe(true));
+      expect(callbackDone).toBe(false);
+      expect(callback).toHaveBeenCalledExactlyOnceWith(usageSnapshot(final));
+      expect(seen).toEqual(items);
+      expect(analytics.response().response_status).toBe('success');
+    } finally {
+      deferred.resolve();
+      await close;
+    }
+    await vi.waitFor(() => expect(callbackDone).toBe(true));
+  });
+
+  it.each([false, true])(
+    'contains async snapshot rejection and preserves messages and stream error (failed=%s)',
+    async (failed) => {
+      const onError = vi.fn();
+      const analytics = setup({ onError });
+      const deferred = Promise.withResolvers<void>();
+      const callbackError = new Error('snapshot persistence failed');
+      const streamError = new Error('original stream error');
+      const final = result();
+      const items = [assistantMessage({ id: 'm1' }), final];
+      const seen: SDKMessage[] = [];
+      const callback = vi.fn(async () => {
+        await deferred.promise;
+      });
+      const close = (async () => {
+        for await (const m of trackMessages(stream(items, failed ? streamError : undefined), {
+          userId: 'u',
+          onUsageSnapshot: callback,
+        }))
+          seen.push(m);
+      })();
+      try {
+        if (failed) await expect(close).rejects.toBe(streamError);
+        else await close;
+        expect(seen).toEqual(items);
+        expect(callback).toHaveBeenCalledExactlyOnceWith(failed ? null : usageSnapshot(final));
+        expect(analytics.response().response_status).toBe('success');
+        expect(onError).not.toHaveBeenCalled();
+      } finally {
+        deferred.reject(callbackError);
+      }
+      await vi.waitFor(() =>
+        expect(onError).toHaveBeenCalledExactlyOnceWith(callbackError, {
+          kind: 'user_callback',
+          where: 'claude-agent-sdk.onUsageSnapshot',
+        }),
+      );
+    },
+  );
+
+  it('contains synchronous snapshot callback throws', async () => {
+    const onError = vi.fn();
+    setup({ onError });
+    const error = new Error('sync callback failed');
+    const final = result();
+    const seen: SDKMessage[] = [];
+    for await (const m of trackMessages(stream([final]), {
+      userId: 'u',
+      onUsageSnapshot: () => {
+        throw error;
+      },
+    }))
+      seen.push(m);
+    expect(seen).toEqual([final]);
+    expect(onError).toHaveBeenCalledExactlyOnceWith(error, {
+      kind: 'user_callback',
+      where: 'claude-agent-sdk.onUsageSnapshot',
+    });
+  });
+
+  const empty = () =>
+    result({
+      modelUsage: {},
+      total_cost_usd: 0,
+      usage: {
+        input_tokens: 0,
+        output_tokens: 0,
+        cache_read_input_tokens: 0,
+        cache_creation_input_tokens: 0,
+      } as SDKResultMessage['usage'],
+    });
+
+  it.each([
+    ['zeroed', () => empty(), false],
+    [
+      'cancelled and zeroed',
+      () => result({ ...empty(), terminal_reason: 'aborted_streaming' }),
+      false,
+    ],
+    ['cancelled with usage', () => result({ terminal_reason: 'aborted_streaming' }), false],
+    ['error with usage', () => result({ is_error: true, api_error_status: 401 }), true],
+    ['timeout with usage', () => result({ is_error: true, api_error_status: 504 }), true],
+    ['normal', () => result(), true],
+  ] as const)('delivers the %s result snapshot once', async (_name, makeResult, fresh) => {
+    setup();
+    const callback = vi.fn();
+    const final = makeResult();
+    // A previous fresh result must be replaced, including when tracking is disabled.
+    const items = [result(), final];
+    const seen: SDKMessage[] = [];
+    for await (const m of trackMessages(stream(items), {
+      requireInteraction: true,
+      onUsageSnapshot: callback,
+    }))
+      seen.push(m);
+    expect(seen).toEqual(items);
+    expect(callback).toHaveBeenCalledExactlyOnceWith(fresh ? usageSnapshot(final) : null);
+  });
+
+  it.each(['zeroed', 'cancelled'] as const)(
+    'a fresh resumed recorder counts only current-turn usage after a %s result',
+    async (kind) => {
+      const analytics = setup();
+      let baseline: ClaudeUsageBaseline | null = usageSnapshot(result());
+      const previous =
+        kind === 'zeroed' ? empty() : result({ terminal_reason: 'aborted_streaming' });
+      for await (const _ of trackMessages(stream([previous]), {
+        userId: 'u',
+        onUsageSnapshot: (snapshot) => {
+          baseline = snapshot;
+        },
+      }));
+      expect(baseline).toBeNull();
+      // A new recorder represents a process restart; the session cache must not hide the bug.
+      const recorder = new ResultRecorder(undefined, {
+        resumed: true,
+        remembered: false,
+        baseline: baseline ?? undefined,
+      });
+      const interaction = startInteraction({ userId: 'u' });
+      const final = result({
+        num_turns: 1,
+        total_cost_usd: 0.01,
+        usage: { input_tokens: 10, output_tokens: 4 } as SDKResultMessage['usage'],
+        modelUsage: {
+          'claude-sonnet-4-5': {
+            inputTokens: 110,
+            outputTokens: 44,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            costUSD: 0.01,
+            webSearchRequests: 0,
+            contextWindow: 200000,
+            maxOutputTokens: 32000,
+          },
+        },
+      });
+      recorder.observe(interaction, assistantMessage({ id: 'current', input: 10, output: 4 }));
+      recorder.observe(interaction, final);
+      recorder.record(interaction, final);
+      interaction.end();
+      const current = analytics.named('ai_response_received').at(-1)!.properties;
+      expect(current).toMatchObject({ total_input_tokens: 10, total_output_tokens: 4 });
+      expect(current).not.toHaveProperty('total_cost_usd');
+    },
+  );
+});
 
 describe('containment', () => {
   const stream = async function* (items: SDKMessage[], fail?: unknown): AsyncGenerator<SDKMessage> {
