@@ -1443,6 +1443,40 @@ describe('pre-start close', () => {
 });
 
 describe('trackMessages primary fallbacks', () => {
+  it.each(
+    ['trackMessages', 'trackedQuery'].flatMap((entryPoint) =>
+      ['cleanup', 'result'].map((last) => ({ entryPoint, last })),
+    ),
+  )(
+    'keeps the later started marked run primary when the older $entryPoint finishes $last last',
+    async ({ entryPoint, last }) => {
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, async (interaction) => {
+        const run = (model: string) => {
+          const final = result();
+          const messages = (async function* () {
+            yield assistantMessage({ id: model, model, sessionId: final.session_id });
+            yield final;
+          })();
+          if (entryPoint === 'trackMessages') return trackMessages(messages, { primary: true });
+          vi.mocked(query).mockImplementationOnce(() => messages as ReturnType<typeof query>);
+          return trackedQuery({ prompt: model }, { primary: true });
+        };
+        const older = run('claude-sonnet-4-5');
+        await older.next();
+        if (last === 'cleanup') await older.next();
+        const newer = run('claude-haiku-4-5');
+        for await (const _ of newer);
+        for await (const _ of older);
+        interaction.recordCall({ model: 'summarizer', provider: 'openai' });
+      });
+      expect(analytics.response()).toMatchObject({
+        primary_model: 'claude-haiku-4-5',
+        primary_provider: 'aws.bedrock',
+      });
+    },
+  );
+
   it('keeps a successful marked result primary when the consumer closes at that result', async () => {
     const analytics = setup();
     await aiInteraction({ userId: 'u' }, async (interaction) => {

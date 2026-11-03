@@ -89,6 +89,9 @@ export interface ClaudeTrackingOptions extends Omit<
 }
 
 const INTEGRATION = 'claude-agent-sdk' as const;
+// Marked runs are ordered at creation, independently of result/cleanup ordering.
+let primaryRunOrder = 0;
+const primarySelections = new WeakMap<Interaction, number>();
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 /** A cost the SDK reported, or `undefined` when it reported none (never a placeholder 0). */
 const costOf = (v: unknown): number | undefined =>
@@ -300,9 +303,10 @@ export class ResultRecorder {
   #primarySelection: { model: string; provider: string } | undefined;
 
   /** @internal Applies this run's last successful main-model selection persistently. */
-  markPrimary(interaction: Interaction): void {
-    if (this.#primarySelection)
-      interaction.primaryModel(this.#primarySelection.model, this.#primarySelection.provider, true);
+  markPrimary(interaction: Interaction): boolean {
+    if (!this.#primarySelection) return false;
+    interaction.primaryModel(this.#primarySelection.model, this.#primarySelection.provider, true);
+    return true;
   }
 
   #selectPrimary(interaction: Interaction, model: string, provider: string): void {
@@ -1332,6 +1336,12 @@ function track(
     remembered,
     agentName,
   });
+  const primaryOrder = primary && !untracked ? ++primaryRunOrder : 0;
+  const markPrimary = (interaction: Interaction): void => {
+    if (primaryOrder < (primarySelections.get(interaction) ?? 0)) return;
+    // An empty or failed run must not displace a successful marked selection.
+    if (recorder.markPrimary(interaction)) primarySelections.set(interaction, primaryOrder);
+  };
   const options = { ...interactionOptions, classify: interactionOptions.classify ?? false };
   // Turns started and not yet answered, oldest first.
   const turns: Interaction[] = [];
@@ -1413,7 +1423,7 @@ function track(
       unfinished();
       if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
       else if (!sawResult || turnOpen) finish(outer, false, status, errorType);
-      else if (primary && !failed && !runFailed && !aborted()) recorder.markPrimary(outer);
+      else if (primary && !failed && !runFailed && !aborted()) markPrimary(outer);
     }, 'claude-agent-sdk');
     if (onUsageSnapshot) {
       try {
@@ -1463,7 +1473,7 @@ function track(
             interaction.keepAnswer((result as { result?: unknown }).result);
             recorder.record(interaction, result);
             // A successful marked result stays primary even if the stream later fails.
-            if (primary && !runFailed) recorder.markPrimary(interaction);
+            if (primary && !runFailed) markPrimary(interaction);
             if (owned) {
               endWithResult(interaction, result);
               turns.shift();
