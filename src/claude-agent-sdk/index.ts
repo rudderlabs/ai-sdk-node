@@ -73,8 +73,10 @@ export interface ClaudeTrackingOptions extends Omit<
   usageBaseline?: ClaudeUsageBaseline | undefined;
   /**
    * Called once at stream close, after unfinished-turn cleanup: save the latest fresh result's
-   * snapshot, or delete your persisted baseline on null (no result, a zeroed or cancelled result,
-   * a failed run, or an unfinished later turn). Async callbacks run without delaying stream close.
+   * snapshot, or delete your persisted baseline on null when the run ends without a result,
+   * or its last result is cancelled or empty; an error result that reports usage is still a valid
+   * baseline. Accepted prompts without results keep the snapshot stale, as does a run that throws.
+   * Async callbacks run without delaying stream close.
    * Callback failures go to `onError` as `user_callback` and never interrupt the stream.
    */
   onUsageSnapshot?: ((snapshot: ClaudeUsageBaseline | null) => unknown) | undefined;
@@ -1349,6 +1351,8 @@ async function* track(
   let sawResult = false;
   // Input or output after the last result: a turn that has not finished.
   let turnOpen = false;
+  // Accepted streaming inputs need one result each, in every tracking mode.
+  let pendingPrompts = 0;
   let streamOpen = true;
   safe(() => {
     if (prompt instanceof PromptWatch) {
@@ -1357,6 +1361,7 @@ async function* track(
       prompt.listen((sent) =>
         safe(() => {
           if (!streamOpen) return;
+          pendingPrompts++;
           snapshot = null;
           turnOpen = true;
           if (owned && !untracked) context(() => start(sent));
@@ -1387,12 +1392,14 @@ async function* track(
   try {
     for await (const message of messages) {
       safe(() => {
-        if (message.type === 'result')
+        if (message.type === 'result') {
+          pendingPrompts = Math.max(0, pendingPrompts - 1);
+          turnOpen = pendingPrompts > 0;
           snapshot =
-            zeroed(message) || statusOf(message).status === 'cancelled'
+            pendingPrompts > 0 || zeroed(message) || statusOf(message).status === 'cancelled'
               ? null
               : usageSnapshot(message);
-        else if (
+        } else if (
           message.type === 'assistant' ||
           message.type === 'stream_event' ||
           message.type === 'user'
@@ -1412,7 +1419,6 @@ async function* track(
         if (replying || message.type === 'user') turnOpen = true;
         if (recorder.observe(interaction, message)) {
           sawResult = true;
-          turnOpen = false;
           const result = message as SDKResultMessage;
           runFailed ||= statusOf(result).status !== 'success';
           interaction.keepAnswer((result as { result?: unknown }).result);

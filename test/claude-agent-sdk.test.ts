@@ -1,5 +1,5 @@
 // Runs the real Claude Agent SDK, which runs the real Claude Code binary, against the
-// local mock Anthropic API. Nothing in the SDK is stubbed.
+// local mock Anthropic API. Queued-prompt regressions control query input/output ordering.
 import { randomUUID } from 'node:crypto';
 import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -29,6 +29,8 @@ import {
   usageSnapshot,
 } from '../src/claude-agent-sdk/index.ts';
 import { checkedClient, setup } from './helpers.ts';
+
+vi.mock('@anthropic-ai/claude-agent-sdk', { spy: true });
 
 let llm: MockLlmServer;
 let configDir: string;
@@ -494,6 +496,70 @@ describe('trackedQuery', () => {
         expect(analytics.response().response_status).toBe(
           mode === 'new result' ? 'success' : 'cancelled',
         );
+    },
+  );
+
+  it.each(
+    ['owned', 'outer first', 'stream first', 'untracked'].flatMap((mode) =>
+      [1, 2].map((resultCount) => ({ mode, resultCount })),
+    ),
+  )(
+    'keeps queued prompts pending until each has a result ($mode, $resultCount results)',
+    async ({ mode, resultCount }) => {
+      const analytics = setup();
+      const callback = vi.fn();
+      const interaction = mode.includes('first') ? startInteraction({ userId: 'u' }) : undefined;
+      const finals = [result(), result()];
+      finals[1]!.session_id = finals[0]!.session_id;
+      const accepted: SDKUserMessage[] = [];
+      async function* prompts(): AsyncGenerator<SDKUserMessage> {
+        for (const text of ['first', 'second'])
+          yield {
+            type: 'user',
+            message: { role: 'user', content: text },
+            parent_tool_use_id: null,
+          };
+      }
+      // Control the SDK's input/output ordering: accept both prompts before any result.
+      const querySpy = vi.mocked(query).mockImplementationOnce(({ prompt }) => {
+        const source = async function* () {
+          for await (const message of prompt as AsyncIterable<SDKUserMessage>)
+            accepted.push(message);
+          yield* finals.slice(0, resultCount);
+        };
+        return source() as ReturnType<typeof query>;
+      });
+      try {
+        const q = trackedQuery(
+          { prompt: prompts() },
+          {
+            userId: 'u',
+            interaction,
+            requireInteraction: mode === 'untracked',
+            onUsageSnapshot: callback,
+          },
+        );
+        for (const final of finals.slice(0, resultCount))
+          await expect(q.next()).resolves.toMatchObject({ value: final, done: false });
+        expect(accepted).toHaveLength(2);
+        if (mode === 'outer first') interaction!.end();
+        await q.return();
+        if (mode === 'stream first') interaction!.end();
+        expect(callback).toHaveBeenCalledExactlyOnceWith(
+          resultCount === 2 ? usageSnapshot(finals[1]!) : null,
+        );
+        if (mode === 'untracked') expect(analytics.names()).toEqual([]);
+        else {
+          const responses = analytics.named('ai_response_received').map((e) => e.properties);
+          expect(responses.map((r) => r.response_status)).toEqual(
+            mode === 'owned'
+              ? ['success', resultCount === 2 ? 'success' : 'cancelled']
+              : [resultCount === 2 ? 'success' : 'cancelled'],
+          );
+        }
+      } finally {
+        querySpy.mockRestore();
+      }
     },
   );
 
@@ -2038,6 +2104,8 @@ describe('usage snapshot callbacks', () => {
       false,
     ],
     ['cancelled with usage', () => result({ terminal_reason: 'aborted_streaming' }), false],
+    ['error with usage', () => result({ is_error: true, api_error_status: 401 }), true],
+    ['timeout with usage', () => result({ is_error: true, api_error_status: 504 }), true],
     ['normal', () => result(), true],
   ] as const)('delivers the %s result snapshot once', async (_name, makeResult, fresh) => {
     setup();
