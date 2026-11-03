@@ -695,62 +695,65 @@ describe('trackedQuery', () => {
     });
   });
 
-  it('attributes subagent model usage to the subagent_type of its launching call', async () => {
-    const analytics = setup();
-    const sessionId = randomUUID();
-    async function* messages() {
-      yield assistantMessage({
-        id: 'main',
-        input: 3,
-        output: 2,
-        toolId: 'task_1',
-        toolName: 'Agent',
-        toolInput: { subagent_type: 'researcher', prompt: 'look it up' },
-        sessionId,
-      });
-      yield assistantMessage({
-        id: 'sub',
-        input: 7,
-        output: 4,
-        parentToolUseId: 'task_1',
-        sessionId,
-      });
-      yield result({
-        session_id: sessionId,
-        usage: {
-          ...result().usage,
-          input_tokens: 3,
-          output_tokens: 2,
-          cache_read_input_tokens: 0,
-          cache_creation_input_tokens: 0,
-        },
-        modelUsage: {
-          'claude-sonnet-4-5': {
-            ...result().modelUsage['claude-opus-4-1']!,
-            inputTokens: 10,
-            outputTokens: 6,
-            cacheReadInputTokens: 0,
-            cacheCreationInputTokens: 0,
-            costUSD: 0.00012,
+  it.each(['researcher', ' researcher '])(
+    'attributes subagent model usage to the trimmed launching subagent_type (%s)',
+    async (subagentType) => {
+      const analytics = setup();
+      const sessionId = randomUUID();
+      async function* messages() {
+        yield assistantMessage({
+          id: 'main',
+          input: 3,
+          output: 2,
+          toolId: 'task_1',
+          toolName: 'Agent',
+          toolInput: { subagent_type: subagentType, prompt: 'look it up' },
+          sessionId,
+        });
+        yield assistantMessage({
+          id: 'sub',
+          input: 7,
+          output: 4,
+          parentToolUseId: 'task_1',
+          sessionId,
+        });
+        yield result({
+          session_id: sessionId,
+          usage: {
+            ...result().usage,
+            input_tokens: 3,
+            output_tokens: 2,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
           },
-        },
-      });
-    }
-    for await (const _ of trackMessages(messages(), { userId: 'u' }));
-    const breakdown = analytics.response().usage_breakdown as Array<Record<string, unknown>>;
-    expect(breakdown).toEqual([
-      expect.objectContaining({
-        agent_name: 'researcher',
-        call_count: 1,
-        input_tokens: 7,
-        output_tokens: 4,
-      }),
-      expect.objectContaining({ call_count: 1, input_tokens: 3, output_tokens: 2 }),
-    ]);
-    expect(breakdown[1]).not.toHaveProperty('agent_name');
-    // the model's cost, split by Claude price ratios (7 + 4*5 : 3 + 2*5, i.e. 27 : 13), adds up to the SDK's
-    expect(breakdown.map((e) => e.cost_usd)).toEqual([0.000081, 0.000039]);
-  });
+          modelUsage: {
+            'claude-sonnet-4-5': {
+              ...result().modelUsage['claude-opus-4-1']!,
+              inputTokens: 10,
+              outputTokens: 6,
+              cacheReadInputTokens: 0,
+              cacheCreationInputTokens: 0,
+              costUSD: 0.00012,
+            },
+          },
+        });
+      }
+      for await (const _ of trackMessages(messages(), { userId: 'u' }));
+      const breakdown = analytics.response().usage_breakdown as Array<Record<string, unknown>>;
+      expect(breakdown).toEqual([
+        expect.objectContaining({
+          agent_name: 'researcher',
+          call_count: 1,
+          input_tokens: 7,
+          output_tokens: 4,
+        }),
+        expect.objectContaining({ call_count: 1, input_tokens: 3, output_tokens: 2 }),
+      ]);
+      expect(breakdown[1]).not.toHaveProperty('agent_name');
+      // the model's cost, split by Claude price ratios (7 + 4*5 : 3 + 2*5, i.e. 27 : 13), adds up to the SDK's
+      expect(breakdown.map((e) => e.cost_usd)).toEqual([0.000081, 0.000039]);
+    },
+  );
 
   it('keeps Claude subagent names ahead of the run agentName', async () => {
     const analytics = setup({ toolBreakdown: true });
@@ -818,26 +821,29 @@ describe('trackedQuery', () => {
     expect(breakdown.map((e) => e.cost_usd)).toEqual([0.000081, 0.000039]);
   });
 
-  it('falls back to the message subagent_type when the launching call was not seen', async () => {
-    const analytics = setup({ toolBreakdown: true });
-    async function* messages() {
-      yield assistantMessage({
-        id: 'sub',
-        agentName: 'researcher',
-        toolId: 'search_1',
-        toolName: 'search',
-        parentToolUseId: 'task_unseen',
-      });
-      yield result();
-    }
-    for await (const _ of trackMessages(messages(), { userId: 'u', agentName: 'main' }));
-    const [tool] = analytics.response().tool_breakdown as Array<Record<string, unknown>>;
-    expect(tool).toEqual(
-      expect.objectContaining({ agent_name: 'researcher', tool_name: 'search' }),
-    );
-    // the parent call's name is unknown: no parent_tool is guessed
-    expect(tool).not.toHaveProperty('parent_tool');
-  });
+  it.each(['researcher', ' researcher '])(
+    'falls back to the trimmed message subagent_type when the launching call was not seen (%s)',
+    async (subagentType) => {
+      const analytics = setup({ toolBreakdown: true });
+      async function* messages() {
+        yield assistantMessage({
+          id: 'sub',
+          agentName: subagentType,
+          toolId: 'search_1',
+          toolName: 'search',
+          parentToolUseId: 'task_unseen',
+        });
+        yield result();
+      }
+      for await (const _ of trackMessages(messages(), { userId: 'u', agentName: 'main' }));
+      const [tool] = analytics.response().tool_breakdown as Array<Record<string, unknown>>;
+      expect(tool).toEqual(
+        expect.objectContaining({ agent_name: 'researcher', tool_name: 'search' }),
+      );
+      // the parent call's name is unknown: no parent_tool is guessed
+      expect(tool).not.toHaveProperty('parent_tool');
+    },
+  );
 
   it('attributes subagent tools and nests them under the launching tool when resumed', async () => {
     const analytics = setup({ toolBreakdown: true });
@@ -1326,6 +1332,26 @@ describe('recordClaudeResult', () => {
       callsByModel: { 'claude-opus-4-1': 3, 'claude-haiku-4-5': 2 },
     });
     expect(props!.llm_call_count).toBe(5);
+  });
+
+  it('keeps other model usage and cost when only the main model has an explicit call count', () => {
+    setup();
+    const props = recordClaudeResult(result(), {
+      userId: 'u',
+      callsByModel: { 'claude-opus-4-1': 3 },
+    });
+    expect(props!.usage_breakdown).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ model: 'claude-opus-4-1', call_count: 3, cost_usd: 0.2385 }),
+        expect.objectContaining({
+          model: 'claude-haiku-4-5',
+          input_tokens: 1500,
+          output_tokens: 100,
+          cost_usd: 0.003,
+        }),
+      ]),
+    );
+    expect(props!.total_cost_usd).toBeCloseTo(0.2415);
   });
 
   it('maps error subtypes and API errors', () => {

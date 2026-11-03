@@ -260,6 +260,9 @@ const FRESH = 'fresh';
  * of the same stream).
  */
 /** @internal Exported for tests. */
+const subagentName = (value: unknown): string | undefined =>
+  typeof value === 'string' ? nonEmpty(value.trim()) : undefined;
+
 export class ResultRecorder {
   #previous = new BoundedMap<string, UsageTotals>('claude-agent-sdk.previous');
   /** Total cost before this result; `undefined` when unknown (the SDK reported none). */
@@ -398,7 +401,7 @@ export class ResultRecorder {
       // The launching call's subagent_type (as the Python SDK sees it), else the message's own.
       const agentName =
         (parentId
-          ? (this.#taskAgents.get(parentId) ?? nonEmpty(message.subagent_type))
+          ? (this.#taskAgents.get(parentId) ?? subagentName(message.subagent_type))
           : undefined) ?? this.#agentName;
       const parentTool = parentId ? this.#toolNamesById.get(parentId) : undefined;
       // one API response can arrive as several assistant messages
@@ -463,7 +466,7 @@ export class ResultRecorder {
             if (toolName) this.#toolNamesById.set(block.id, toolName);
             const subagent =
               block.type === 'tool_use' && SUBAGENT_TOOLS.has(block.name)
-                ? nonEmpty((block.input as { subagent_type?: unknown } | null)?.subagent_type)
+                ? subagentName((block.input as { subagent_type?: unknown } | null)?.subagent_type)
                 : undefined;
             if (subagent) this.#taskAgents.set(block.id, subagent);
           }
@@ -517,7 +520,7 @@ export class ResultRecorder {
     const call: ObservedCall = {
       model: this.#apiModelFor(resolvedModel),
       main: false,
-      agentName: this.#taskAgents.get(toolUseId) ?? nonEmpty(d.agentType) ?? this.#agentName,
+      agentName: this.#taskAgents.get(toolUseId) ?? subagentName(d.agentType) ?? this.#agentName,
       input: num(u.input_tokens),
       output: num(u.output_tokens),
       cacheRead: num(u.cache_read_input_tokens),
