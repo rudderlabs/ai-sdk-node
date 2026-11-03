@@ -194,7 +194,7 @@ function linked(err: object): unknown[] {
   return out.filter((next) => next && next !== err);
 }
 
-/** A provider signal: an integer HTTP status, a provider error code, or a provider SDK error class. */
+/** A provider signal: HTTP status, response shape, known provider code, or SDK error class. */
 function providerSignal(err: unknown, depth: number, seen = new Set<object>()): boolean {
   if (!err || typeof err !== 'object' || seen.has(err)) return false;
   seen.add(err);
@@ -207,8 +207,15 @@ function providerSignal(err: unknown, depth: number, seen = new Set<object>()): 
     e.response?.statusCode,
   ];
   if (status.some((s) => Number.isInteger(s))) return true;
-  const codes = [e.code, e.error?.code, e.error?.error?.code, e.body?.error?.code];
+  // Unknown top-level codes also belong to native runtime/system errors (ENOENT, etc.).
+  // Only nested provider response codes or recognized provider codes identify an API error.
+  const codes = [e.error?.code, e.error?.error?.code, e.body?.error?.code];
   if (codes.some((c) => (typeof c === 'string' && c !== '') || Number.isInteger(c))) return true;
+  if (
+    typeof e.code === 'string' &&
+    (RATE_LIMIT_CODES.has(e.code) || CONTEXT_LIMIT_CODES.has(e.code))
+  )
+    return true;
   if (typeof e.name === 'string' && PROVIDER_ERRORS.has(e.name)) return true;
   for (let p: unknown = Object.getPrototypeOf(err), i = 0; p && i < 10; i++) {
     const name = (p as { constructor?: { name?: unknown } }).constructor?.name;

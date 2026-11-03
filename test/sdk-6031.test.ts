@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import type { SDKMessage, SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
 import { describe, expect, it, vi } from 'vitest';
 import {
@@ -259,6 +260,7 @@ interface ErrorFixture {
   message?: string;
   status?: number;
   code?: string;
+  errno?: number;
   error?: { code?: string };
   body?: { message?: string; error?: { code?: string; message?: string } };
   cause?: ErrorFixture;
@@ -274,6 +276,27 @@ function exception(value: ErrorFixture): Error {
 }
 
 describe('public classifyError parity', () => {
+  it.each(['ENOENT', 'ERR_INVALID_ARG_TYPE'])(
+    'keeps a native Node %s error as app_error without a provider call',
+    async (code) => {
+      const analytics = setup();
+      let error: unknown;
+      try {
+        readFileSync(code === 'ENOENT' ? `/nonexistent-${randomUUID()}` : (null as never));
+      } catch (caught) {
+        error = caught;
+      }
+      expect(error).toMatchObject({ code });
+      expect(classifyError(error)).toBe('app_error');
+      await expect(
+        aiInteraction({ userId: 'u' }, () => {
+          throw error;
+        }),
+      ).rejects.toBe(error);
+      expect(analytics.response()).toMatchObject({ error_type: 'app_error', llm_call_count: 0 });
+    },
+  );
+
   it('bounds cyclic cause and retry chains', () => {
     const a = new Error('a');
     const b = new Error('b', { cause: a });
