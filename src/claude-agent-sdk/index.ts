@@ -1417,8 +1417,9 @@ async function* track(
           runFailed ||= statusOf(result).status !== 'success';
           interaction.keepAnswer((result as { result?: unknown }).result);
           recorder.record(interaction, result);
+          // A successful marked result stays primary even if the stream later fails.
+          if (primary && !runFailed) recorder.markPrimary(interaction);
           if (owned) {
-            if (primary && !runFailed) recorder.markPrimary(interaction);
             endWithResult(interaction, result);
             turns.shift();
           } else noteFailure(interaction, result);

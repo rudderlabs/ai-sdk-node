@@ -1248,7 +1248,34 @@ describe('trackMessages primary fallbacks', () => {
     expect(analytics.response().primary_model).toBe('claude-sonnet-4-5');
   });
 
-  it.each(['failed result', 'stream error', 'error after result', 'empty', 'zeroed', 'unfinished'])(
+  it.each(['stream error', 'injected consumer error'])(
+    'keeps a successful marked result primary after a later %s',
+    async (mode) => {
+      const analytics = setup();
+      const failure = new Error('consumer failed');
+      const final = result();
+      await aiInteraction({ userId: 'u' }, async (interaction) => {
+        async function* main() {
+          yield assistantMessage({ id: 'main', sessionId: final.session_id });
+          yield final;
+          throw failure;
+        }
+        const tracked = trackMessages(main(), { primary: true, agentName: 'main' });
+        await tracked.next();
+        await expect(tracked.next()).resolves.toMatchObject({ value: final, done: false });
+        await expect(
+          mode === 'injected consumer error' ? tracked.throw(failure) : tracked.next(),
+        ).rejects.toBe(failure);
+        interaction.recordCall({ model: 'summarizer', provider: 'openai' });
+      });
+      expect(analytics.response()).toMatchObject({
+        primary_model: 'claude-sonnet-4-5',
+        primary_provider: 'anthropic',
+      });
+    },
+  );
+
+  it.each(['failed result', 'stream error', 'empty', 'zeroed', 'unfinished'])(
     'keeps the default rule for a marked run with %s',
     async (mode) => {
       const analytics = setup();
@@ -1264,7 +1291,6 @@ describe('trackMessages primary fallbacks', () => {
           if (mode === 'stream error') throw new Error('run failed');
           if (mode === 'unfinished') return;
           yield final;
-          if (mode === 'error after result') throw new Error('run failed');
         }
         const consume = async () => {
           for await (const _ of trackMessages(main(), { primary: true, agentName: 'main' }));
