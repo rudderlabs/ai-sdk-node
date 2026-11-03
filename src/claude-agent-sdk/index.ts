@@ -1145,6 +1145,7 @@ interface SentPrompt {
 export class PromptWatch {
   readonly #pending: SentPrompt[] = [];
   #listener: ((prompt: SentPrompt) => void) | undefined;
+  #closed = false;
 
   /** The app's prompt stream, unchanged, reporting each message as the SDK reads it. */
   wrap(prompt: AsyncIterable<SDKUserMessage>): AsyncIterable<SDKUserMessage> {
@@ -1162,6 +1163,7 @@ export class PromptWatch {
   }
 
   #sent(prompt: SentPrompt): void {
+    if (this.#closed) return;
     if (this.#listener) {
       this.#listener(prompt);
       return;
@@ -1183,6 +1185,13 @@ export class PromptWatch {
   listen(listener: (prompt: SentPrompt) => void): void {
     this.#listener = listener;
     for (const prompt of this.#pending.splice(0)) listener(prompt);
+  }
+
+  /** Detaches tracking when output closes, even if the SDK keeps reading input. */
+  close(): void {
+    this.#closed = true;
+    this.#listener = undefined;
+    this.#pending.length = 0;
   }
 }
 
@@ -1377,9 +1386,10 @@ function track(
       outer.keepPrompt(interactionOptions.promptText);
     }
   }, 'claude-agent-sdk');
+  let detachBeforeEnd: (() => void) | undefined;
   if (!owned)
     safe(() => {
-      outer.beforeEnd(() => {
+      detachBeforeEnd = outer.beforeEnd(() => {
         if (streamOpen && (!sawResult || turnOpen)) outer.hintOutcome('cancelled', 'cancelled');
       });
     }, 'claude-agent-sdk');
@@ -1389,9 +1399,35 @@ function track(
     const turn = owned ? turns[0] : outer;
     if (turn) safe(() => recorder.recordUnfinished(turn), 'claude-agent-sdk');
   };
+  // Both normal cleanup and closure before the generator starts use this finalizer.
+  const finalize = (): void => {
+    if (!streamOpen) return;
+    streamOpen = false;
+    if (prompt instanceof PromptWatch) prompt.close();
+    detachBeforeEnd?.();
+    const freshSnapshot = failed || turns.length > 0 ? null : snapshot;
+    safe(() => {
+      if (untracked) return;
+      const [status, errorType]: [ResponseStatus, string] =
+        completed && !aborted() ? ['error', 'no_result'] : ['cancelled', 'cancelled'];
+      unfinished();
+      if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
+      else if (!sawResult || turnOpen) finish(outer, false, status, errorType);
+      else if (primary && !failed && !runFailed && !aborted()) recorder.markPrimary(outer);
+    }, 'claude-agent-sdk');
+    if (onUsageSnapshot) {
+      try {
+        void Promise.resolve(onUsageSnapshot(freshSnapshot)).catch((err: unknown) =>
+          reportError('user_callback', 'claude-agent-sdk.onUsageSnapshot', err),
+        );
+      } catch (err) {
+        reportError('user_callback', 'claude-agent-sdk.onUsageSnapshot', err);
+      }
+    }
+  };
   // Register the prompt listener before the SDK can consume streaming input, even
   // when the caller has not started reading this generator's output yet.
-  return (async function* () {
+  const generator = (async function* () {
     try {
       for await (const message of messages) {
         safe(() => {
@@ -1466,27 +1502,31 @@ function track(
       turnOpen = false;
       throw err;
     } finally {
-      streamOpen = false;
-      const freshSnapshot = failed || turns.length > 0 ? null : snapshot;
-      // Stopped early (cancelled), or the CLI exited without a result for a turn.
-      safe(() => {
-        if (untracked) return;
-        const [status, errorType]: [ResponseStatus, string] =
-          completed && !aborted() ? ['error', 'no_result'] : ['cancelled', 'cancelled'];
-        unfinished();
-        if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
-        else if (!sawResult || turnOpen) finish(outer, false, status, errorType);
-        else if (primary && !failed && !runFailed && !aborted()) recorder.markPrimary(outer);
-      }, 'claude-agent-sdk');
-      if (onUsageSnapshot) {
-        try {
-          void Promise.resolve(onUsageSnapshot(freshSnapshot)).catch((err: unknown) =>
-            reportError('user_callback', 'claude-agent-sdk.onUsageSnapshot', err),
-          );
-        } catch (err) {
-          reportError('user_callback', 'claude-agent-sdk.onUsageSnapshot', err);
-        }
-      }
+      finalize();
     }
   })();
+  let started = false;
+  const tracked = new Proxy(generator, {
+    get(target, prop) {
+      if (prop === 'next')
+        return (...args: Parameters<typeof generator.next>) => {
+          started = true;
+          return target.next(...args);
+        };
+      if (prop === 'return')
+        return (...args: Parameters<typeof generator.return>) => {
+          if (!started) finalize();
+          return target.return(...args);
+        };
+      if (prop === 'throw')
+        return (...args: Parameters<typeof generator.throw>) => {
+          if (!started) finalize();
+          return target.throw(...args);
+        };
+      // Async iteration must use the wrapper's methods too.
+      if (prop === Symbol.asyncIterator) return () => tracked;
+      return Reflect.get(target, prop, target) as unknown;
+    },
+  });
+  return tracked;
 }

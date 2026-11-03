@@ -1747,10 +1747,14 @@ export class Interaction {
     this.beforeEnd(fn);
   }
 
-  /** @internal `fn` runs just before `ai_response_received` is built. */
-  beforeEnd(fn: () => void): void {
-    if (this.ended) return;
+  /** @internal `fn` runs before `ai_response_received` is built; returns a remover. */
+  beforeEnd(fn: () => void): () => void {
+    if (this.ended) return () => undefined;
     this.#beforeEnd.push(fn);
+    return () => {
+      const index = this.#beforeEnd.indexOf(fn);
+      if (index !== -1) this.#beforeEnd.splice(index, 1);
+    };
   }
 
   /** @internal Whether the interaction stays open until a bound stream finishes. */

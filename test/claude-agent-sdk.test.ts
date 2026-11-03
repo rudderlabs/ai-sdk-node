@@ -1359,6 +1359,89 @@ const result = (overrides: Partial<SDKResultMessage> = {}): SDKResultMessage =>
     ...overrides,
   }) as SDKResultMessage;
 
+describe('pre-start close', () => {
+  it.each(['return', 'throw'] as const)(
+    'finalizes trackMessages before its first next (%s)',
+    async (method) => {
+      const analytics = setup();
+      const callback = vi.fn();
+      const read = vi.fn();
+      const failure = new Error('closed before reading');
+      const tracked = trackMessages(
+        (async function* () {
+          read();
+          yield result();
+        })(),
+        { userId: 'u', onUsageSnapshot: callback },
+      );
+      if (method === 'throw') await expect(tracked.throw(failure)).rejects.toBe(failure);
+      else await expect(tracked.return()).resolves.toEqual({ value: undefined, done: true });
+      await tracked.return();
+      await expect(tracked.next()).resolves.toEqual({ value: undefined, done: true });
+      expect(read).not.toHaveBeenCalled();
+      expect(callback).toHaveBeenCalledExactlyOnceWith(null);
+      expect(analytics.response()).toMatchObject({
+        response_status: 'cancelled',
+        error_type: 'cancelled',
+      });
+    },
+  );
+
+  it.each(['return', 'throw'] as const)(
+    'finalizes accepted streaming prompts before its first next (%s)',
+    async (method) => {
+      const analytics = setup({ captureContent: true });
+      const callback = vi.fn();
+      const watchRead = Promise.withResolvers<void>();
+      const acceptLater = Promise.withResolvers<void>();
+      const finishedInput = Promise.withResolvers<void>();
+      const failure = new Error('closed before reading');
+      async function* prompts(): AsyncGenerator<SDKUserMessage> {
+        for (const text of ['first', 'second', 'after close']) {
+          if (text === 'after close') {
+            watchRead.resolve();
+            await acceptLater.promise;
+          }
+          yield {
+            type: 'user',
+            message: { role: 'user', content: text },
+            parent_tool_use_id: null,
+          };
+        }
+      }
+      const querySpy = vi.mocked(query).mockImplementationOnce(({ prompt }) => {
+        void (async () => {
+          for await (const _ of prompt as AsyncIterable<SDKUserMessage>);
+          finishedInput.resolve();
+        })().catch(finishedInput.reject);
+        return (async function* () {
+          yield result();
+        })() as ReturnType<typeof query>;
+      });
+      try {
+        const tracked = trackedQuery(
+          { prompt: prompts() },
+          { userId: 'u', onUsageSnapshot: callback },
+        );
+        await watchRead.promise;
+        if (method === 'throw') await expect(tracked.throw(failure)).rejects.toBe(failure);
+        else await tracked.return();
+        await tracked.return();
+        acceptLater.resolve();
+        await finishedInput.promise;
+        expect(callback).toHaveBeenCalledExactlyOnceWith(null);
+        expect(
+          analytics.named('ai_response_received').map((e) => e.properties.response_status),
+        ).toEqual(['cancelled', 'cancelled']);
+        expect(analytics.named('ai_user_prompt_created')).toHaveLength(2);
+      } finally {
+        acceptLater.resolve();
+        querySpy.mockRestore();
+      }
+    },
+  );
+});
+
 describe('trackMessages primary fallbacks', () => {
   it('keeps a successful marked result primary when the consumer closes at that result', async () => {
     const analytics = setup();
