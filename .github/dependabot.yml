@@ -46,6 +46,13 @@ updates:
       - dependency-name: '@opentelemetry/api'
         versions:
           - '>=1.10.0 <2.0.0'
+      # Instrumentation 0.300+ exceeds @vercel/otel's peer; OpenAI 0.22+ needs api 1.10.
+      - dependency-name: '@opentelemetry/instrumentation'
+        versions:
+          - '>=0.300.0'
+      - dependency-name: '@opentelemetry/instrumentation-openai'
+        versions:
+          - '>=0.22.0'
       # typescript-eslint 8.71.1 does not support TypeScript 7 yet.
       - dependency-name: 'typescript'
         versions:
