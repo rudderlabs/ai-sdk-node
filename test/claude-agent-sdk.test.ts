@@ -1361,6 +1361,37 @@ const result = (overrides: Partial<SDKResultMessage> = {}): SDKResultMessage =>
 
 describe('pre-start close', () => {
   it.each(['return', 'throw'] as const)(
+    'closes the underlying SDK query once before its first next (%s)',
+    async (method) => {
+      setup();
+      const callback = vi.fn();
+      const source = (async function* () {
+        yield result();
+      })();
+      const close = vi.fn(() => source.return());
+      const read = vi.spyOn(source, 'next');
+      // The SDK Query's return performs cleanup; its iterator is a separate generator.
+      const sdkQuery = {
+        next: source.next.bind(source),
+        return: close,
+        [Symbol.asyncIterator]: () => source,
+      };
+      vi.mocked(query).mockImplementationOnce(
+        () => sdkQuery as unknown as ReturnType<typeof query>,
+      );
+      const tracked = trackedQuery({ prompt: 'Hello' }, { userId: 'u', onUsageSnapshot: callback });
+      const failure = new Error('closed before reading');
+      if (method === 'throw') await expect(tracked.throw(failure)).rejects.toBe(failure);
+      else await tracked.return();
+      await tracked.return();
+      expect(close).toHaveBeenCalledTimes(1);
+      expect(read).not.toHaveBeenCalled();
+      expect(callback).toHaveBeenCalledExactlyOnceWith(null);
+      await expect(tracked.next()).resolves.toEqual({ value: undefined, done: true });
+    },
+  );
+
+  it.each(['return', 'throw'] as const)(
     'finalizes trackMessages before its first next (%s)',
     async (method) => {
       const analytics = setup();
@@ -1443,6 +1474,48 @@ describe('pre-start close', () => {
 });
 
 describe('trackMessages primary fallbacks', () => {
+  it.each(['trackMessages', 'trackedQuery'] as const)(
+    'requalifies a newer marked %s run after a failed result then success',
+    async (entryPoint) => {
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, async (interaction) => {
+        const run = (model: string, failsFirst = false) => {
+          const messages = (async function* () {
+            const usage = result().modelUsage['claude-haiku-4-5']!;
+            const final = result({ modelUsage: { [model]: usage } });
+            if (failsFirst) {
+              const failed = { ...final, is_error: true };
+              yield assistantMessage({
+                id: `${model}-failed`,
+                model,
+                sessionId: failed.session_id,
+              });
+              yield failed;
+              final.modelUsage[model] = {
+                ...usage,
+                inputTokens: usage.inputTokens * 2,
+                outputTokens: usage.outputTokens * 2,
+                costUSD: usage.costUSD * 2,
+              };
+            }
+            yield assistantMessage({ id: model, model, sessionId: final.session_id });
+            yield final;
+          })();
+          if (entryPoint === 'trackMessages') return trackMessages(messages, { primary: true });
+          vi.mocked(query).mockImplementationOnce(() => messages as ReturnType<typeof query>);
+          return trackedQuery({ prompt: model }, { primary: true });
+        };
+        for await (const _ of run('claude-sonnet-4-5'));
+        for await (const _ of run('claude-haiku-4-5', true));
+        interaction.recordCall({ model: 'summarizer', provider: 'openai' });
+      });
+      expect(analytics.response()).toMatchObject({
+        primary_model: 'claude-haiku-4-5',
+        primary_provider: 'aws.bedrock',
+      });
+    },
+  );
+
   it.each(
     ['trackMessages', 'trackedQuery'].flatMap((entryPoint) =>
       ['cleanup', 'result'].map((last) => ({ entryPoint, last })),

@@ -1469,7 +1469,7 @@ function track(
           if (recorder.observe(interaction, message)) {
             sawResult = true;
             const result = message as SDKResultMessage;
-            runFailed ||= statusOf(result).status !== 'success';
+            runFailed = statusOf(result).status !== 'success';
             interaction.keepAnswer((result as { result?: unknown }).result);
             recorder.record(interaction, result);
             // A successful marked result stays primary even if the stream later fails.
@@ -1516,6 +1516,21 @@ function track(
     }
   })();
   let started = false;
+  const closeBeforeStart = async (): Promise<void> => {
+    if (started) return;
+    started = true;
+    const closed = generator.return();
+    try {
+      // query() starts eagerly: close the source as for normal early termination.
+      // Query's iterator is a separate generator whose pre-read return skips cleanup.
+      const source = messages as AsyncIterable<SDKMessage> & Partial<AsyncIterator<SDKMessage>>;
+      if (source.return) await source.return();
+      else await messages[Symbol.asyncIterator]().return?.();
+    } finally {
+      finalize();
+      await closed;
+    }
+  };
   const tracked = new Proxy(generator, {
     get(target, prop) {
       if (prop === 'next')
@@ -1525,12 +1540,12 @@ function track(
         };
       if (prop === 'return')
         return (...args: Parameters<typeof generator.return>) => {
-          if (!started) finalize();
+          if (!started) return closeBeforeStart().then(() => target.return(...args));
           return target.return(...args);
         };
       if (prop === 'throw')
         return (...args: Parameters<typeof generator.throw>) => {
-          if (!started) finalize();
+          if (!started) return closeBeforeStart().then(() => target.throw(...args));
           return target.throw(...args);
         };
       // Async iteration must use the wrapper's methods too.
