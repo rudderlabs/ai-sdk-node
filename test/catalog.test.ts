@@ -5,6 +5,7 @@ import { parse } from 'yaml';
 
 interface CatalogRef {
   property: string;
+  required?: boolean;
   properties?: CatalogRef[];
 }
 
@@ -32,6 +33,7 @@ interface Schema {
   $ref?: string;
   $defs?: Record<string, Schema>;
   allOf?: Schema[];
+  required?: string[];
   properties?: Record<string, Schema>;
   items?: Schema;
   type?: string | string[];
@@ -76,7 +78,7 @@ function addShape(previous: Shape | undefined, schema: Schema): Shape {
   };
 }
 
-it('matches every SDK schema property, nested attachment, type and enum to the catalog', () => {
+it('matches every SDK schema property, nested attachment, required flag, type and enum to the catalog', () => {
   const specDir = join(import.meta.dirname, '..', 'spec');
   const catalogDir = join(specDir, 'rudderstack-catalog');
   const files = readdirSync(catalogDir).filter((name) => name.endsWith('.yaml'));
@@ -137,6 +139,8 @@ it('matches every SDK schema property, nested attachment, type and enum to the c
 
   const want = new Map<string, Shape>();
   const wantItems = new Map<string, Shape>();
+  const wantRequired = new Map<string, boolean>();
+  const actualRequired = new Map<string, boolean>();
   for (const file of ['ai-events-v0.4.schema.json', 'ai-client-events-v0.2.schema.json']) {
     const doc = JSON.parse(readFileSync(join(specDir, file), 'utf8')) as Schema;
     function resolve(schema: Schema): Schema {
@@ -145,6 +149,8 @@ it('matches every SDK schema property, nested attachment, type and enum to the c
         for (const [key, value] of Object.entries(part)) {
           if (key === 'properties') {
             out.properties = { ...out.properties, ...(value as Record<string, Schema>) };
+          } else if (key === 'required') {
+            out.required = sortedUnique([...(out.required ?? []), ...(value as string[])]);
           } else {
             out[key] = value;
           }
@@ -167,6 +173,12 @@ it('matches every SDK schema property, nested attachment, type and enum to the c
     function walk(schema: Schema, refs: CatalogRef[], location: string): void {
       schema = resolve(schema);
       const attached = new Map(refs.map((ref) => [property(ref).name, ref]));
+      for (const [name, ref] of attached) {
+        const key = `${location}.${name}`;
+        const isRequired = (schema.required ?? []).includes(name);
+        wantRequired.set(key, (wantRequired.get(key) ?? true) && isRequired);
+        actualRequired.set(key, ref.required ?? false);
+      }
       for (const [name, raw] of Object.entries(schema.properties ?? {})) {
         const ref = attached.get(name);
         expect.soft(ref, `${location}.${name} missing catalog attachment`).toBeDefined();
@@ -199,6 +211,11 @@ it('matches every SDK schema property, nested attachment, type and enum to the c
       expect.soft(refs, `${file}: missing event rule ${name}`).toBeDefined();
       if (refs !== undefined) walk(raw, refs, name);
     }
+  }
+
+  // One catalog attachment serves both schemas, so require only their intersection.
+  for (const [location, expected] of wantRequired) {
+    expect.soft(actualRequired.get(location), `${location} required mismatch`).toBe(expected);
   }
 
   function compare(location: string, expected: Shape, p: Property): void {
