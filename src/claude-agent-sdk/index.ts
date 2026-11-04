@@ -1319,14 +1319,10 @@ function track(
     primary = false,
     ...interactionOptions
   } = tracking;
-  const outer = given ?? currentInteraction();
-  const owned = !outer || outer.ended;
-  const untracked = requireInteraction && owned;
-  if (untracked)
-    warnOnce(
-      'claude-agent-sdk.requireInteraction',
-      'Claude Agent SDK: requireInteraction is true but no interaction is current; stream is untracked',
-    );
+  let outer: Interaction | undefined;
+  let owned = true;
+  let untracked = false;
+  let bound = false;
   let snapshot: ClaudeUsageBaseline | null = null;
   let failed = false;
   let runFailed = false;
@@ -1336,7 +1332,7 @@ function track(
     remembered,
     agentName,
   });
-  const primaryOrder = primary && !untracked ? ++primaryRunOrder : 0;
+  let primaryOrder = 0;
   const markPrimary = (interaction: Interaction): void => {
     if (primaryOrder < (primarySelections.get(interaction) ?? 0)) return;
     // An empty or failed run must not displace a successful marked selection.
@@ -1373,36 +1369,57 @@ function track(
   // Accepted streaming inputs need one result each, in every tracking mode.
   let pendingPrompts = 0;
   let streamOpen = true;
+  const acceptedPrompts: SentPrompt[] = [];
+  let startInContext: ((sent: SentPrompt) => void) | undefined;
+  // query() consumes input eagerly. Count every accepted prompt now, but choose
+  // its interaction only when output is first read (or closed before reading).
   safe(() => {
     if (prompt instanceof PromptWatch) {
-      // Input can arrive before any reply, including in outer and untracked streams.
-      const context = AsyncLocalStorage.snapshot();
       prompt.listen((sent) =>
         safe(() => {
           if (!streamOpen) return;
           pendingPrompts++;
           snapshot = null;
           turnOpen = true;
-          if (owned && !untracked) context(() => start(sent));
+          if (!bound) acceptedPrompts.push(sent);
+          else if (owned && !untracked) startInContext?.(sent);
         }, 'claude-agent-sdk'),
       );
     }
-    if (untracked) return;
-    if (owned) {
-      if (!(prompt instanceof PromptWatch)) start(undefined);
-    } else {
-      outer.adoptAnalytics(analytics);
-      outer.integration ??= INTEGRATION;
-      outer.keepPrompt(interactionOptions.promptText);
-    }
   }, 'claude-agent-sdk');
   let detachBeforeEnd: (() => void) | undefined;
-  if (!owned)
+  const bind = (): void => {
+    if (bound) return;
+    bound = true;
+    outer = given ?? currentInteraction();
+    owned = !outer || outer.ended;
+    untracked = requireInteraction && owned;
+    if (untracked)
+      warnOnce(
+        'claude-agent-sdk.requireInteraction',
+        'Claude Agent SDK: requireInteraction is true but no interaction is current; stream is untracked',
+      );
+    primaryOrder = primary && !untracked ? ++primaryRunOrder : 0;
+    const context = AsyncLocalStorage.snapshot();
+    startInContext = (sent) => context(() => start(sent));
     safe(() => {
-      detachBeforeEnd = outer.beforeEnd(() => {
-        if (streamOpen && (!sawResult || turnOpen)) outer.hintOutcome('cancelled', 'cancelled');
-      });
+      if (untracked) return;
+      if (owned) {
+        if (prompt instanceof PromptWatch) for (const sent of acceptedPrompts) start(sent);
+        else start(undefined);
+      } else if (outer) {
+        outer.adoptAnalytics(analytics);
+        outer.integration ??= INTEGRATION;
+        outer.keepPrompt(interactionOptions.promptText);
+        const interaction = outer;
+        detachBeforeEnd = interaction.beforeEnd(() => {
+          if (streamOpen && (!sawResult || turnOpen))
+            interaction.hintOutcome('cancelled', 'cancelled');
+        });
+      }
     }, 'claude-agent-sdk');
+    acceptedPrompts.length = 0;
+  };
   // A turn that ends without a result keeps the calls its assistant messages showed.
   const unfinished = (): void => {
     // A completed result already cleared its turn's messages: what is left is this turn's.
@@ -1423,7 +1440,7 @@ function track(
       unfinished();
       if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
       else if (!sawResult || turnOpen) finish(outer, false, status, errorType);
-      else if (primary && !failed && !runFailed && !aborted()) markPrimary(outer);
+      else if (outer && primary && !failed && !runFailed && !aborted()) markPrimary(outer);
     }, 'claude-agent-sdk');
     if (onUsageSnapshot) {
       try {
@@ -1519,6 +1536,7 @@ function track(
   const closeBeforeStart = async (): Promise<void> => {
     if (started) return;
     started = true;
+    bind();
     const closed = generator.return();
     try {
       // query() starts eagerly: close the source as for normal early termination.
@@ -1536,6 +1554,7 @@ function track(
       if (prop === 'next')
         return (...args: Parameters<typeof generator.next>) => {
           started = true;
+          if (streamOpen) bind();
           return target.next(...args);
         };
       if (prop === 'return')

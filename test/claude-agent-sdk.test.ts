@@ -1359,6 +1359,180 @@ const result = (overrides: Partial<SDKResultMessage> = {}): SDKResultMessage =>
     ...overrides,
   }) as SDKResultMessage;
 
+describe('first-read interaction binding', () => {
+  it('binds already accepted streaming prompts to the consuming interaction', async () => {
+    const analytics = setup({ limits: { maxMapEntries: 1 } });
+    const callback = vi.fn();
+    const accepted = Promise.withResolvers<void>();
+    const final = result();
+    vi.mocked(query).mockImplementationOnce(({ prompt }) => {
+      void (async () => {
+        for await (const _ of prompt as AsyncIterable<SDKUserMessage>);
+        accepted.resolve();
+      })().catch(accepted.reject);
+      return (async function* () {
+        yield final;
+      })() as ReturnType<typeof query>;
+    });
+    const tracked = trackedQuery(
+      {
+        prompt: (async function* () {
+          for (const text of ['first', 'second'])
+            yield {
+              type: 'user',
+              message: { role: 'user', content: text },
+              parent_tool_use_id: null,
+            };
+        })(),
+      },
+      { userId: 'u', requireInteraction: true, onUsageSnapshot: callback },
+    );
+    try {
+      await accepted.promise;
+      await aiInteraction({ userId: 'u' }, async () => {
+        for await (const _ of tracked);
+      });
+      expect(analytics.response()).toMatchObject({
+        response_status: 'error',
+        error_type: 'no_result',
+        total_input_tokens: 14500,
+        total_output_tokens: 900,
+      });
+      expect(callback).toHaveBeenCalledExactlyOnceWith(null);
+    } finally {
+      configure({ limits: null });
+    }
+  });
+
+  it.each(['trackMessages', 'trackedQuery'] as const)(
+    'orders marked %s runs by first read when construction order is reversed',
+    async (entryPoint) => {
+      const analytics = setup();
+      const run = (model: string) => {
+        const final = result({ modelUsage: { [model]: result().modelUsage['claude-opus-4-1']! } });
+        const source = (async function* () {
+          yield assistantMessage({ id: model, model, sessionId: final.session_id });
+          yield final;
+        })();
+        if (entryPoint === 'trackMessages') return trackMessages(source, { primary: true });
+        vi.mocked(query).mockImplementationOnce(() => source as ReturnType<typeof query>);
+        return trackedQuery({ prompt: model }, { primary: true });
+      };
+      const lastRead = run('claude-sonnet-4-5');
+      const firstRead = run('claude-haiku-4-5');
+      await aiInteraction({ userId: 'u' }, async () => {
+        await firstRead.next();
+        for await (const _ of lastRead);
+        for await (const _ of firstRead);
+      });
+      expect(analytics.response().primary_model).toBe('claude-sonnet-4-5');
+    },
+  );
+
+  it.each(
+    ['trackMessages', 'trackedQuery'].flatMap((entryPoint) =>
+      [false, true].flatMap((requireInteraction) =>
+        [
+          'success',
+          'error_max_turns',
+          'resume',
+          'continue',
+          'resume baseline',
+          'continue baseline',
+        ].map((mode) => ({ entryPoint, requireInteraction, mode })),
+      ),
+    ),
+  )(
+    'records a preconstructed $entryPoint into the consuming interaction ($mode, requireInteraction=$requireInteraction)',
+    async ({ entryPoint, requireInteraction, mode }) => {
+      const analytics = setup();
+      registerPriceForTest();
+      registerPrice('summarizer', { inputPerMtok: 1, outputPerMtok: 1, provider: 'openai' });
+      const callback = vi.fn();
+      const resumed = mode.startsWith('resume') || mode.startsWith('continue');
+      const baseline = result({
+        modelUsage: {
+          'claude-sonnet-4-5': {
+            ...result().modelUsage['claude-opus-4-1']!,
+            inputTokens: 400,
+            outputTokens: 80,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            costUSD: 0.004,
+          },
+        },
+        total_cost_usd: 0.004,
+      });
+      const final = result({
+        session_id: baseline.session_id,
+        usage: { ...result().usage, input_tokens: 1000, output_tokens: 200 },
+        subtype: mode === 'error_max_turns' ? 'error_max_turns' : 'success',
+        is_error: mode === 'error_max_turns',
+        modelUsage: {
+          'claude-sonnet-4-5': {
+            ...baseline.modelUsage['claude-sonnet-4-5']!,
+            inputTokens: resumed ? 1400 : 1000,
+            outputTokens: resumed ? 280 : 200,
+            costUSD: resumed ? 0.014 : 0.01,
+          },
+        },
+        total_cost_usd: resumed ? 0.014 : 0.01,
+      });
+      const source = (async function* () {
+        yield assistantMessage({
+          id: 'main',
+          input: 1000,
+          output: 200,
+          sessionId: final.session_id,
+        });
+        yield final;
+      })();
+      const tracking = {
+        userId: 'u',
+        requireInteraction,
+        agentName: 'main',
+        primary: true,
+        onUsageSnapshot: callback,
+        usageBaseline: mode.endsWith('baseline') ? usageSnapshot(baseline) : undefined,
+      };
+      let tracked: AsyncIterable<SDKMessage>;
+      if (entryPoint === 'trackedQuery') {
+        vi.mocked(query).mockImplementationOnce(() => source as ReturnType<typeof query>);
+        tracked = trackedQuery(
+          {
+            prompt: 'Hello',
+            options: mode.startsWith('resume')
+              ? { resume: final.session_id }
+              : mode.startsWith('continue')
+                ? { continue: true }
+                : {},
+          },
+          tracking,
+        );
+      } else tracked = trackMessages(source, { ...tracking, resumed });
+      let interactionId: string | undefined;
+      await aiInteraction({ userId: 'u', promptText: 'Hello' }, async (interaction) => {
+        interactionId = interaction.id;
+        for await (const _ of tracked);
+        if (mode !== 'error_max_turns')
+          interaction.recordCall({ model: 'summarizer', provider: 'openai' });
+      });
+      expect(analytics.response()).toMatchObject({
+        interaction_id: interactionId,
+        total_input_tokens: 1000,
+        total_output_tokens: 200,
+        total_cost_usd: resumed && !mode.endsWith('baseline') ? 0.006 : 0.01,
+        primary_model: 'claude-sonnet-4-5',
+        response_status: mode === 'error_max_turns' ? 'incomplete' : 'success',
+        ...(mode === 'error_max_turns' ? { error_type: 'max_turns' } : {}),
+        usage_breakdown: expect.arrayContaining([expect.objectContaining({ agent_name: 'main' })]),
+      });
+      if (mode !== 'error_max_turns') expect(analytics.response().error_type).toBeUndefined();
+      expect(callback).toHaveBeenCalledExactlyOnceWith(usageSnapshot(final));
+    },
+  );
+});
+
 describe('pre-start close', () => {
   it.each(['return', 'throw'] as const)(
     'preserves the caller outcome when pre-start source cleanup rejects (%s)',
