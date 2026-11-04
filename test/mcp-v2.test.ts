@@ -717,6 +717,8 @@ describe('wrapMcpServer on SDK 2.x: Streamable HTTP', () => {
     expect(props(analytics, 'mcp_client_seen')).toMatchObject({
       transport: 'streamable_http',
       protocol_version: LEGACY,
+      client_name: CLIENT_INFO.name,
+      client_version: CLIENT_INFO.version,
       oauth_client_id: 'mcpc_7Hq2Lx9P',
     });
     // No session and no initialize on this request's server: only what the request says.
@@ -726,6 +728,39 @@ describe('wrapMcpServer on SDK 2.x: Streamable HTTP', () => {
       tool_status: 'success',
     });
     expect(props(analytics, 'mcp_tool_called')).not.toHaveProperty('client_name');
+  });
+
+  it('resolves clients and picks workspace identity per stateless HTTP call', async () => {
+    const analytics = setup();
+    const identify = vi.fn((ctx) => ({
+      accountId: ctx?.arguments?.workspace_id as string,
+      userId: ctx?.arguments?.workspace_id as string,
+    }));
+    const resolveClient = vi.fn(() => ({ name: 'resolved-client', version: '3.0.0' }));
+    const url = await statelessHttp({ identify, resolveClient });
+    const client = await httpClient(url, { revision: LEGACY });
+    for (const workspace of ['workspace-a', 'workspace-b'])
+      await client.callTool({ name: 'list_destinations', arguments: { workspace_id: workspace } });
+    const calls = analytics.named('mcp_tool_called');
+    expect(calls.map((e) => [e.userId, e.properties.account_id])).toEqual([
+      ['workspace-a', 'workspace-a'],
+      ['workspace-b', 'workspace-b'],
+    ]);
+    for (const event of calls) {
+      expect(event.properties).toMatchObject({
+        server_version: '2.4.0',
+        client_name: 'resolved-client',
+        client_version: '3.0.0',
+      });
+      expect(event.properties).not.toHaveProperty('mcp_session_id');
+    }
+    expect(resolveClient).toHaveBeenCalledTimes(2);
+    expect(resolveClient).toHaveBeenCalledWith(
+      expect.objectContaining({
+        toolName: 'list_destinations',
+        arguments: { workspace_id: 'workspace-a' },
+      }),
+    );
   });
 
   it('tracks stateless 2026-07-28 requests: client details on each request, one server per request', async () => {

@@ -79,6 +79,20 @@ export interface McpAuthInfo {
   [key: string]: unknown;
 }
 
+/** Auth info plus the current tool call, as passed to `identify` and `resolveClient`. */
+export interface McpIdentifyContext extends McpAuthInfo {
+  /** The current tool's name; absent for other requests. */
+  toolName?: string | undefined;
+  /** The current tool's arguments. These values are never copied into MCP events. */
+  arguments?: Record<string, unknown> | undefined;
+}
+
+/** Client details returned by `resolveClient`. */
+export interface McpClientInfo {
+  name?: string | undefined;
+  version?: string | undefined;
+}
+
 /** Who a request is for, as returned by {@link WrapMcpServerOptions.identify}. */
 export interface McpIdentity {
   /** The OAuth subject. */
@@ -121,13 +135,19 @@ export interface WrapMcpServerOptions {
    * Maps a request's auth info (from the transport's auth middleware; `undefined` without one)
    * to the user and workspace. Called once per request; may be async (the request's events wait
    * for it). If it throws or rejects, the request is anonymous. The MCP Events helpers use only a
-   * synchronous result.
+   * synchronous result. Tool calls add `toolName` and `arguments` to the auth info; returned
+   * user and account IDs apply only to this request.
    */
   identify?:
     | ((
-        authInfo: McpAuthInfo | undefined,
+        ctx: McpIdentifyContext | undefined,
       ) => McpIdentity | null | undefined | PromiseLike<McpIdentity | null | undefined>)
     | undefined;
+  /** Fallback client details when initialize, per-call metadata and connection state give none. Throws are swallowed. */
+  resolveClient?: ((ctx: McpIdentifyContext | undefined) => McpClientInfo | undefined) | undefined;
+  /** Classifies an `isError: true` tool result. Only spec MCP error categories are accepted. */
+  classifyToolError?:
+    ((toolName: string, result: Record<string, unknown>) => string | undefined) | undefined;
   /**
    * Declared tool events: `{ tools: { create_audience: 'audience_created' } }`. Rules see the
    * tool's arguments (without `request_context`) and its result (`structuredContent`, else the
@@ -192,6 +212,7 @@ const SENTIMENTS = ['negative', 'neutral', 'positive'];
 const OWNED = new Set([
   'mcp_session_id',
   'server_name',
+  'server_version',
   'account_id',
   'client_name',
   'client_version',
@@ -205,6 +226,8 @@ const OWNED = new Set([
 interface Options {
   analytics: AnalyticsClient | null | undefined;
   identify: WrapMcpServerOptions['identify'];
+  resolveClient: WrapMcpServerOptions['resolveClient'];
+  classifyToolError: WrapMcpServerOptions['classifyToolError'];
   rules: Map<string, ToolEventRule>;
   intents: string[] | undefined;
   userSentiment: boolean;
@@ -298,11 +321,12 @@ function identity(
   options: Options,
   authInfo: McpAuthInfo | undefined,
   syncOnly = false,
+  ctx: McpIdentifyContext | undefined = authInfo,
 ): McpIdentity | Promise<McpIdentity> {
   if (!options.identify) return withDefaults(undefined, authInfo);
   let found: unknown;
   try {
-    found = options.identify(authInfo);
+    found = options.identify(ctx);
   } catch (err) {
     reportError('user_callback', 'mcp.identify', err);
     return anonymous(authInfo);
@@ -410,18 +434,37 @@ class Connection {
     return { message };
   }
 
-  private context(message: Json, extra: unknown, id: McpIdentity): RequestCtx {
+  private context(
+    message: Json,
+    extra: unknown,
+    id: McpIdentity,
+    identifyCtx: McpIdentifyContext | undefined,
+  ): RequestCtx {
     const params: Json = isObject(message.params) ? message.params : {};
     const meta: Json = isObject(params._meta) ? params._meta : {};
     const metaClient: Json | undefined = isObject(meta[META_CLIENT_INFO])
       ? meta[META_CLIENT_INFO]
       : undefined;
-    const client = metaClient ?? this.client;
+    const initClient: Json | undefined =
+      message.method === 'initialize' && isObject(params.clientInfo)
+        ? params.clientInfo
+        : undefined;
+    let client = [initClient, metaClient, this.client].find(
+      (info) => opaque(info?.name) ?? opaque(info?.version),
+    );
+    if (!opaque(client?.name) && !opaque(client?.version) && this.options.resolveClient) {
+      try {
+        client = this.options.resolveClient(identifyCtx);
+      } catch (err) {
+        reportError('user_callback', 'mcp.resolveClient', err);
+      }
+    }
     const sessionId = this.sessionId(extra);
     const join = joinIds(meta);
     const base: Json = {};
     put(base, 'mcp_session_id', sessionId);
     put(base, 'server_name', this.server.name);
+    put(base, 'server_version', this.server.version);
     put(base, 'account_id', opaque(id.accountId));
     put(base, 'client_name', opaque(client?.name));
     put(base, 'client_version', opaque(client?.version));
@@ -447,13 +490,20 @@ class Connection {
   }
 
   private request(message: Json, extra: unknown): { message: Json; ctx?: RequestCtx } | null {
-    const found = identity(
-      this.options,
-      (extra as { authInfo?: McpAuthInfo } | undefined)?.authInfo,
-    );
+    const params: Json = isObject(message.params) ? message.params : {};
+    const authInfo = (extra as { authInfo?: McpAuthInfo } | undefined)?.authInfo;
+    const identifyCtx: McpIdentifyContext | undefined =
+      message.method === 'tools/call'
+        ? {
+            ...authInfo,
+            toolName: opaque(params.name) ?? 'unknown',
+            arguments: isObject(params.arguments) ? params.arguments : undefined,
+          }
+        : authInfo;
+    const found = identity(this.options, authInfo, false, identifyCtx);
     // Filled in place once an async identify resolves.
     const id: McpIdentity = found instanceof Promise ? {} : found;
-    const ctx = this.context(message, extra, id);
+    const ctx = this.context(message, extra, id, identifyCtx);
     if (found instanceof Promise)
       // Never rejects: the request's events go out (anonymously) whatever the identity was.
       ctx.ready = found
@@ -469,7 +519,6 @@ class Connection {
         .finally(() => {
           ctx.ready = undefined;
         });
-    const params: Json = isObject(message.params) ? message.params : {};
     const method = message.method as string;
     const meta: Json = isObject(params._meta) ? params._meta : {};
     if (method === 'initialize') {
@@ -481,7 +530,11 @@ class Connection {
     }
     if (META_PROTOCOL_VERSION in meta || META_CLIENT_INFO in meta) {
       // 2026-07-28: no initialize; every request names its client.
-      const client: Json = isObject(meta[META_CLIENT_INFO]) ? meta[META_CLIENT_INFO] : {};
+      const client: Json = {
+        ...(isObject(meta[META_CLIENT_INFO]) ? meta[META_CLIENT_INFO] : {}),
+        name: opaque(ctx.base.client_name),
+        version: opaque(ctx.base.client_version),
+      };
       const capabilities = capabilityNames(meta[META_CLIENT_CAPABILITIES]);
       this.seenPending.set(ctx.requestId, {
         ctx,
@@ -789,7 +842,17 @@ class Connection {
       this.protocolVersion = opaque(result.protocolVersion) ?? this.protocolVersion;
       if (this.protocolVersion) init.ctx.base.protocol_version = this.protocolVersion;
       if (isObject(message.result))
-        this.clientSeen(init.ctx, init.identity, init.extra, this.client ?? {}, this.capabilities);
+        this.clientSeen(
+          init.ctx,
+          init.identity,
+          init.extra,
+          {
+            ...this.client,
+            name: opaque(init.ctx.base.client_name),
+            version: opaque(init.ctx.base.client_version),
+          },
+          this.capabilities,
+        );
       return undefined;
     }
     if (this.listing.delete(id) && isObject(message.result) && Array.isArray(message.result.tools))
@@ -825,7 +888,9 @@ class Connection {
         pending.args,
       );
       if (invalid.length) props.invalid_arguments = names(invalid);
-      props.error_type = invalid.length ? 'invalid_request' : 'api_error';
+      props.error_type =
+        classifyToolError(this.options, pending.name, result) ??
+        (invalid.length ? 'invalid_request' : 'api_error');
     }
     this.finish(pending, props, result, failed ? 'error' : 'success');
     return undefined;
@@ -973,6 +1038,42 @@ class Connection {
   }
 }
 
+const MCP_ERROR_TYPES = new Set([
+  'rate_limit',
+  'timeout',
+  'cancelled',
+  'denied',
+  'auth_error',
+  'invalid_request',
+  'connection_error',
+  'api_error',
+]);
+
+function classifyToolError(options: Options, toolName: string, result: Json): string | undefined {
+  if (options.classifyToolError) {
+    try {
+      const classified = options.classifyToolError(toolName, result);
+      if (typeof classified === 'string' && MCP_ERROR_TYPES.has(classified)) return classified;
+    } catch (err) {
+      reportError('user_callback', 'mcp.classifyToolError', err);
+    }
+  }
+  const meta: Json = isObject(result._meta) ? result._meta : {};
+  const structured: Json = isObject(result.structuredContent) ? result.structuredContent : {};
+  const status = [
+    meta['com.rudderstack/http_status'],
+    structured.status,
+    structured.statusCode,
+  ].find((value) => typeof value === 'number');
+  if (status === 401) return 'auth_error';
+  if (status === 403) return 'denied';
+  if (status === 408 || status === 504) return 'timeout';
+  if (status === 429) return 'rate_limit';
+  if (typeof status === 'number' && status >= 400 && status < 500) return 'invalid_request';
+  if (typeof status === 'number' && status >= 500 && status < 600) return 'api_error';
+  return undefined;
+}
+
 function requestContextSchema(options: Options, capture: boolean): Json | undefined {
   const properties: Json = {};
   if (options.intents)
@@ -1042,6 +1143,7 @@ function elicitationCompleted(
   },
 ): void {
   const p: Json = { ...(ctx?.base ?? { server_name: serverInfo(wrapped.low).name }) };
+  put(p, 'server_version', serverInfo(wrapped.low).version);
   p.elicitation_action = e.action;
   put(p, 'tool_name', e.toolName);
   put(p, 'request_id', e.requestId);
@@ -1129,6 +1231,8 @@ function normalizeOptions(options: WrapMcpServerOptions): Options {
   return {
     analytics: options.analytics,
     identify: options.identify,
+    resolveClient: options.resolveClient,
+    classifyToolError: options.classifyToolError,
     rules,
     intents: rcOptions.intents?.length ? closedList(rcOptions.intents) : undefined,
     userSentiment: rcOptions.userSentiment ?? true,
