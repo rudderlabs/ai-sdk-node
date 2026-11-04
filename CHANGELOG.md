@@ -8,6 +8,23 @@
 - SDK-5992: per-event sampling with stable interaction draws and `sample_rate` on kept events; answers remain unsampled by default.
 - SDK-5991: repeated pause/resume segments, JSON snapshot restoration and optional `ai_task_started` for new background runs.
 
+## [0.9.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.8.0...v0.9.0) (2026-11-04)
+
+
+### Features
+
+* add usage lifecycle options and fix Claude adapter usage gaps ([#73](https://github.com/rudderlabs/ai-sdk-node/issues/73)) ([93da8f0](https://github.com/rudderlabs/ai-sdk-node/commit/93da8f0df047eda03222bf9cc448206736406740))
+* **catalog:** cover every SDK property and reuse shared properties ([#75](https://github.com/rudderlabs/ai-sdk-node/issues/75)) ([077c2a6](https://github.com/rudderlabs/ai-sdk-node/commit/077c2a60d5808b16c75387cf45638eca479b508f))
+* **mcp:** fill event gaps on stateless servers ([#80](https://github.com/rudderlabs/ai-sdk-node/issues/80)) ([54d7248](https://github.com/rudderlabs/ai-sdk-node/commit/54d7248bc149ff6424e691989344a287ecc51f80))
+
+
+### Miscellaneous
+
+* **deps:** bump step-security/harden-runner from 2.22.2 to 2.22.3 in the github-actions-version group ([#77](https://github.com/rudderlabs/ai-sdk-node/issues/77)) ([c51277b](https://github.com/rudderlabs/ai-sdk-node/commit/c51277bc8e6d481a8a9c66dec8b94288576d9379))
+* **deps:** bump the npm groups from Dependabot [#71](https://github.com/rudderlabs/ai-sdk-node/issues/71) and [#72](https://github.com/rudderlabs/ai-sdk-node/issues/72) ([#74](https://github.com/rudderlabs/ai-sdk-node/issues/74)) ([9bf4dc1](https://github.com/rudderlabs/ai-sdk-node/commit/9bf4dc1058708beff8b71bd40618f915d9f9938f))
+* **deps:** bump the npm-non-major group across 4 directories with 20 updates ([#78](https://github.com/rudderlabs/ai-sdk-node/issues/78)) ([7f64df1](https://github.com/rudderlabs/ai-sdk-node/commit/7f64df1398c2e56f20f5a04572fd0d32408ada80))
+* **deps:** test against @rudderstack/rudder-sdk-node 3.1.0 ([#81](https://github.com/rudderlabs/ai-sdk-node/issues/81)) ([d39ebf3](https://github.com/rudderlabs/ai-sdk-node/commit/d39ebf37cf5fc322433648c43513db664be6a2df))
+
 ## [0.8.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.7.0...v0.8.0) (2026-10-30)
 
 
