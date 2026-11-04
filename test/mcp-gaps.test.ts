@@ -3,6 +3,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import {
   CallToolRequestSchema,
   GetPromptRequestSchema,
+  InitializeRequestSchema,
   ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -54,7 +55,7 @@ async function rawServer(
     await client.send({ jsonrpc: '2.0', id, method, params } as any);
     return reply;
   }
-  return { analytics, rpc, client, transport };
+  return { analytics, rpc, client, transport, server };
 }
 
 describe('MCP events contract', () => {
@@ -95,6 +96,52 @@ describe('MCP events contract', () => {
     }
   });
 
+  it.each([undefined, 'configured-version'])(
+    'learns initialize response version without overriding known version: %s',
+    async (knownVersion) => {
+      const { analytics, rpc, client, transport, server } = await rawServer(
+        {
+          capabilityRequests: { capabilities: ['export'] },
+          eventRules: { tools: { lookup: 'workspace_looked_up' } },
+        },
+        { content: [] },
+        knownVersion,
+      );
+      server.setRequestHandler(InitializeRequestSchema, () => ({
+        protocolVersion: '2025-06-18',
+        capabilities: {},
+        serverInfo: { name: 'gaps-mcp', version: 'response-version' },
+      }));
+      await rpc('initialize', {
+        protocolVersion: '2025-06-18',
+        clientInfo: CLIENT,
+        capabilities: {},
+      });
+      await rpc('tools/call', { name: 'lookup', arguments: {} });
+      await rpc('resources/read', { uri: 'config://workspace' });
+      await rpc('prompts/get', { name: 'audit' });
+      await rpc('tools/call', { name: 'request_capability', arguments: { capability: 'export' } });
+      await transport.send({
+        jsonrpc: '2.0',
+        id: 'elicit',
+        method: 'elicitation/create',
+        params: {},
+      } as any);
+      await client.send({ jsonrpc: '2.0', id: 'elicit', result: { action: 'decline' } });
+      expect(analytics.names()).toEqual([
+        'mcp_client_seen',
+        'mcp_tool_called',
+        'workspace_looked_up',
+        'mcp_resource_read',
+        'mcp_prompt_used',
+        'mcp_capability_requested',
+        'mcp_elicitation_completed',
+      ]);
+      for (const event of analytics.events)
+        expect(event.properties.server_version).toBe(knownVersion ?? 'response-version');
+    },
+  );
+
   it('uses initialize client info without a session, ahead of metadata and the resolver', async () => {
     const resolveClient = vi.fn(() => ({ name: 'resolved' }));
     const { analytics, rpc } = await rawServer({ resolveClient });
@@ -134,13 +181,68 @@ describe('MCP events contract', () => {
     expect(resolveClient).not.toHaveBeenCalled();
   });
 
+  it('preserves undefined auth for legacy identify hooks on unauthenticated tool calls', async () => {
+    const identify = vi.fn<NonNullable<WrapMcpServerOptions['identify']>>((auth) => ({
+      userId: auth ? 'authenticated-user' : 'anonymous-user',
+    }));
+    const { analytics, rpc } = await rawServer({ identify });
+    await rpc('tools/call', { name: 'lookup', arguments: { workspace_id: 'workspace-a' } });
+    expect(identify).toHaveBeenCalledWith(undefined, {
+      toolName: 'lookup',
+      arguments: { workspace_id: 'workspace-a' },
+    });
+    expect(analytics.one('mcp_tool_called').userId).toBe('anonymous-user');
+  });
+
+  it('preserves authenticated identify input without adding call details to it', async () => {
+    const auth = { token: 'token', scopes: [], clientId: 'oauth-client', extra: { sub: 'user-a' } };
+    const identify = vi.fn<NonNullable<WrapMcpServerOptions['identify']>>((info) => ({
+      userId: info?.extra?.sub as string,
+    }));
+    const { analytics, rpc, transport } = await rawServer({ identify });
+    const onmessage = transport.onmessage!;
+    transport.onmessage = (message, extra) => onmessage(message, { ...extra, authInfo: auth });
+    await rpc('tools/call', { name: 'lookup', arguments: {} });
+    expect(identify.mock.calls[0]?.[0]).toBe(auth);
+    expect(auth).not.toHaveProperty('toolName');
+    expect(identify.mock.calls[0]?.[1]).toMatchObject({ toolName: 'lookup', arguments: {} });
+    expect(analytics.one('mcp_tool_called').userId).toBe('user-a');
+  });
+
+  it('gives async identify the original nested arguments when the handler mutates them', async () => {
+    let handlerDone!: () => void;
+    const done = new Promise<void>((resolve) => {
+      handlerDone = resolve;
+    });
+    const { analytics, rpc, server } = await rawServer({
+      identify: async (_auth, ctx) => {
+        await done;
+        return { accountId: (ctx?.arguments?.workspace as { id: string }).id };
+      },
+      eventRules: { tools: { lookup: 'workspace_looked_up' } },
+    });
+    server.setRequestHandler(CallToolRequestSchema, (request) => {
+      (request.params.arguments?.workspace as { id: string }).id = 'mutated-workspace';
+      handlerDone();
+      return { content: [] };
+    });
+    await rpc('tools/call', {
+      name: 'lookup',
+      arguments: { workspace: { id: 'original-workspace' } },
+    });
+    await vi.waitFor(() => expect(analytics.named('mcp_tool_called')).toHaveLength(1));
+    for (const name of ['mcp_tool_called', 'workspace_looked_up'])
+      expect(analytics.one(name).properties.account_id).toBe('original-workspace');
+    expect(JSON.stringify(analytics.events)).not.toContain('mutated-workspace');
+  });
+
   it('resolves a stateless client with the same tool context identify receives', async () => {
-    const identify = vi.fn(() => ({}));
+    const identify = vi.fn<NonNullable<WrapMcpServerOptions['identify']>>(() => ({}));
     const resolveClient = vi.fn(() => CLIENT);
     const { analytics, rpc } = await rawServer({ identify, resolveClient });
     await rpc('tools/call', { name: 'lookup', arguments: { workspace_id: 'workspace-a' } });
-    expect(resolveClient.mock.calls).toEqual(identify.mock.calls);
-    expect(identify).toHaveBeenCalledWith({
+    expect(resolveClient.mock.calls[0]).toEqual([identify.mock.calls[0]?.[1]]);
+    expect(identify).toHaveBeenCalledWith(undefined, {
       toolName: 'lookup',
       arguments: { workspace_id: 'workspace-a' },
     });
@@ -168,7 +270,7 @@ describe('MCP events contract', () => {
 
   it('scopes workspace and user identity to each stateless tool call', async () => {
     const { analytics, rpc } = await rawServer({
-      identify: (ctx) => ({
+      identify: (_auth, ctx) => ({
         accountId: ctx?.arguments?.workspace_id as string,
         userId: ctx?.arguments?.user_id as string,
       }),

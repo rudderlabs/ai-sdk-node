@@ -79,11 +79,11 @@ export interface McpAuthInfo {
   [key: string]: unknown;
 }
 
-/** Auth info plus the current tool call, as passed to `identify` and `resolveClient`. */
+/** Auth info plus the current tool call, passed as identify's second argument and to resolveClient. */
 export interface McpIdentifyContext extends McpAuthInfo {
   /** The current tool's name; absent for other requests. */
   toolName?: string | undefined;
-  /** The current tool's arguments. These values are never copied into MCP events. */
+  /** A deep copy of the original tool arguments. These values are never copied into MCP events. */
   arguments?: Record<string, unknown> | undefined;
 }
 
@@ -135,11 +135,12 @@ export interface WrapMcpServerOptions {
    * Maps a request's auth info (from the transport's auth middleware; `undefined` without one)
    * to the user and workspace. Called once per request; may be async (the request's events wait
    * for it). If it throws or rejects, the request is anonymous. The MCP Events helpers use only a
-   * synchronous result. Tool calls add `toolName` and `arguments` to the auth info; returned
-   * user and account IDs apply only to this request.
+   * synchronous result. The second argument adds `toolName` and a deep copy of `arguments`
+   * on tool calls; returned user and account IDs apply only to this request.
    */
   identify?:
     | ((
+        authInfo: McpAuthInfo | undefined,
         ctx: McpIdentifyContext | undefined,
       ) => McpIdentity | null | undefined | PromiseLike<McpIdentity | null | undefined>)
     | undefined;
@@ -247,6 +248,8 @@ interface Wrapped {
   low: McpLowLevelServerLike & Json;
   adapter: SdkAdapter;
   state: CallState;
+  /** Fallback learned from a successful initialize response. */
+  serverVersion?: string | undefined;
 }
 
 /** Everything known about one request, for the events it causes. */
@@ -286,9 +289,12 @@ function lowLevel(server: McpServerLike): McpLowLevelServerLike & Json {
   throw new TypeError('wrapMcpServer: expected an McpServer or a low-level MCP Server');
 }
 
-function serverInfo(low: Json): { name: string; version: string | undefined } {
+function serverInfo(
+  low: Json,
+  learnedVersion?: string,
+): { name: string; version: string | undefined } {
   const info = isObject(low._serverInfo) ? low._serverInfo : {};
-  return { name: opaque(info.name) ?? 'unknown', version: opaque(info.version) };
+  return { name: opaque(info.name) ?? 'unknown', version: opaque(info.version) ?? learnedVersion };
 }
 
 const ID_FIELDS = ['userId', 'anonymousId', 'accountId', 'oauthClientId', 'authMethod', 'country'];
@@ -326,7 +332,7 @@ function identity(
   if (!options.identify) return withDefaults(undefined, authInfo);
   let found: unknown;
   try {
-    found = options.identify(ctx);
+    found = options.identify(authInfo, ctx);
   } catch (err) {
     reportError('user_callback', 'mcp.identify', err);
     return anonymous(authInfo);
@@ -413,7 +419,7 @@ class Connection {
   }
 
   get server(): { name: string; version: string | undefined } {
-    return serverInfo(this.wrapped.low);
+    return serverInfo(this.wrapped.low, this.wrapped.serverVersion);
   }
 
   get options(): Options {
@@ -497,7 +503,7 @@ class Connection {
         ? {
             ...authInfo,
             toolName: opaque(params.name) ?? 'unknown',
-            arguments: isObject(params.arguments) ? params.arguments : undefined,
+            arguments: isObject(params.arguments) ? structuredClone(params.arguments) : undefined,
           }
         : authInfo;
     const found = identity(this.options, authInfo, false, identifyCtx);
@@ -839,6 +845,9 @@ class Connection {
     if (init) {
       this.initializing.delete(id);
       const result: Json = isObject(message.result) ? message.result : {};
+      if (!this.server.version && isObject(result.serverInfo))
+        this.wrapped.serverVersion = opaque(result.serverInfo.version);
+      put(init.ctx.base, 'server_version', this.server.version);
       this.protocolVersion = opaque(result.protocolVersion) ?? this.protocolVersion;
       if (this.protocolVersion) init.ctx.base.protocol_version = this.protocolVersion;
       if (isObject(message.result))
@@ -1143,7 +1152,7 @@ function elicitationCompleted(
   },
 ): void {
   const p: Json = { ...(ctx?.base ?? { server_name: serverInfo(wrapped.low).name }) };
-  put(p, 'server_version', serverInfo(wrapped.low).version);
+  put(p, 'server_version', serverInfo(wrapped.low, wrapped.serverVersion).version);
   p.elicitation_action = e.action;
   put(p, 'tool_name', e.toolName);
   put(p, 'request_id', e.requestId);

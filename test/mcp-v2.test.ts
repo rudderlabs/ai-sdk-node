@@ -732,7 +732,7 @@ describe('wrapMcpServer on SDK 2.x: Streamable HTTP', () => {
 
   it('resolves clients and picks workspace identity per stateless HTTP call', async () => {
     const analytics = setup();
-    const identify = vi.fn((ctx) => ({
+    const identify = vi.fn<NonNullable<WrapMcpServerOptions['identify']>>((_auth, ctx) => ({
       accountId: ctx?.arguments?.workspace_id as string,
       userId: ctx?.arguments?.workspace_id as string,
     }));
