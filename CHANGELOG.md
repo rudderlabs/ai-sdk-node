@@ -8,6 +8,18 @@
 - SDK-5992: per-event sampling with stable interaction draws and `sample_rate` on kept events; answers remain unsampled by default.
 - SDK-5991: repeated pause/resume segments, JSON snapshot restoration and optional `ai_task_started` for new background runs.
 
+## [0.9.1](https://github.com/rudderlabs/ai-sdk-node/compare/v0.9.0...v0.9.1) (2026-11-04)
+
+
+### Bug Fixes
+
+* **claude-agent-sdk:** bind the interaction when the stream is first read ([#84](https://github.com/rudderlabs/ai-sdk-node/issues/84)) ([25caad2](https://github.com/rudderlabs/ai-sdk-node/commit/25caad2c6e2d852a7979c9ed54e45d7ed5d5249b))
+
+
+### Miscellaneous
+
+* **deps:** override minimatch to 11.0.4 (GHSA-g3hv-75wg-m249) ([#82](https://github.com/rudderlabs/ai-sdk-node/issues/82)) ([cfd75c4](https://github.com/rudderlabs/ai-sdk-node/commit/cfd75c466968a8214a5942bc3c792161750cb9d0))
+
 ## [0.9.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.8.0...v0.9.0) (2026-11-04)
 
 
