@@ -243,7 +243,7 @@ for await (const message of trackedQuery(
 }
 ```
 
-**Without an outer interaction, each run opens its own interaction (one per turn).** Set `requireInteraction: true` on `trackedQuery` or `trackMessages` to warn once and pass the stream through untracked when no interaction is current or explicitly supplied. Default: `false`. End an outer interaction only after the tracked stream is fully consumed, or pass an explicit status to `interaction.end({ status })`; ending early without a status records an empty `cancelled` answer.
+**Without an outer interaction, each run opens its own interaction (one per turn).** The interaction is taken when the stream is first read. Set `requireInteraction: true` on `trackedQuery` or `trackMessages` to warn once and pass the stream through untracked when no interaction is current or explicitly supplied. Default: `false`. End an outer interaction only after the tracked stream is fully consumed, or pass an explicit status to `interaction.end({ status })`; ending early without a status records an empty `cancelled` answer.
 
 Pass `agentName` to `trackedQuery` or `trackMessages` to label a run, for example `trackMessages(query(params), { agentName: 'router' })`. Runs named `router`, `main` and `summarizer` inside one interaction produce separate `usage_breakdown` entries with `agent_name`, tokens and cost. Claude subagent names take precedence; calls and tools without a derived subagent name use the run's name. Omitting the option preserves unnamed main-loop groups. An untracked stream with `requireInteraction: true` ignores it.
 
