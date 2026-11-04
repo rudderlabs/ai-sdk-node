@@ -27,7 +27,7 @@ import {
   wrapMcpServer,
   type WrapMcpServerOptions,
 } from '../src/mcp/index.ts';
-import { resetMcpMemory } from '../src/mcp/memory.ts';
+import { resetMcpMemory, serverMemory } from '../src/mcp/memory.ts';
 import { setup, type FakeAnalytics } from './helpers.ts';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -382,6 +382,28 @@ describe.each([LEGACY, MODERN] as const)('wrapMcpServer on SDK 2.x, in memory, %
     expect(sent).not.toContain('many-secret');
   });
 
+  it.each([false, true])(
+    'learns schemas without tools/list, registered after wrapping: %s',
+    async (late) => {
+      const server = new McpServer({ name: 'schema-mcp', version: '2.4.0' });
+      const register = () =>
+        server.registerTool('lookup', { inputSchema: z.object({ id: z.string() }) }, async () => ({
+          content: [],
+        }));
+      if (!late) register();
+      const analytics = wrap(server);
+      expect(serverMemory('schema-mcp').toolSchemas.has('lookup')).toBe(!late);
+      if (late) register();
+      const client = await inMemory(revision === MODERN ? () => server : server, { revision });
+      await client.callTool({ name: 'lookup', arguments: { id: 42 } });
+      expect(analytics.one('mcp_tool_called').properties).toMatchObject({
+        tool_status: 'error',
+        error_type: 'invalid_request',
+        invalid_arguments: ['id'],
+      });
+    },
+  );
+
   it('adds request_context, strips it before the tool runs, and sends declared tool events', async () => {
     const seen: unknown[] = [];
     const { client, analytics } = await connect(
@@ -717,6 +739,8 @@ describe('wrapMcpServer on SDK 2.x: Streamable HTTP', () => {
     expect(props(analytics, 'mcp_client_seen')).toMatchObject({
       transport: 'streamable_http',
       protocol_version: LEGACY,
+      client_name: CLIENT_INFO.name,
+      client_version: CLIENT_INFO.version,
       oauth_client_id: 'mcpc_7Hq2Lx9P',
     });
     // No session and no initialize on this request's server: only what the request says.
@@ -726,6 +750,39 @@ describe('wrapMcpServer on SDK 2.x: Streamable HTTP', () => {
       tool_status: 'success',
     });
     expect(props(analytics, 'mcp_tool_called')).not.toHaveProperty('client_name');
+  });
+
+  it('resolves clients and picks workspace identity per stateless HTTP call', async () => {
+    const analytics = setup();
+    const identify = vi.fn<NonNullable<WrapMcpServerOptions['identify']>>((_auth, ctx) => ({
+      accountId: ctx?.arguments?.workspace_id as string,
+      userId: ctx?.arguments?.workspace_id as string,
+    }));
+    const resolveClient = vi.fn(() => ({ name: 'resolved-client', version: '3.0.0' }));
+    const url = await statelessHttp({ identify, resolveClient });
+    const client = await httpClient(url, { revision: LEGACY });
+    for (const workspace of ['workspace-a', 'workspace-b'])
+      await client.callTool({ name: 'list_destinations', arguments: { workspace_id: workspace } });
+    const calls = analytics.named('mcp_tool_called');
+    expect(calls.map((e) => [e.userId, e.properties.account_id])).toEqual([
+      ['workspace-a', 'workspace-a'],
+      ['workspace-b', 'workspace-b'],
+    ]);
+    for (const event of calls) {
+      expect(event.properties).toMatchObject({
+        server_version: '2.4.0',
+        client_name: 'resolved-client',
+        client_version: '3.0.0',
+      });
+      expect(event.properties).not.toHaveProperty('mcp_session_id');
+    }
+    expect(resolveClient).toHaveBeenCalledTimes(2);
+    expect(resolveClient).toHaveBeenCalledWith(
+      expect.objectContaining({
+        toolName: 'list_destinations',
+        arguments: { workspace_id: 'workspace-a' },
+      }),
+    );
   });
 
   it('tracks stateless 2026-07-28 requests: client details on each request, one server per request', async () => {

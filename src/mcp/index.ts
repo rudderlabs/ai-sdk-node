@@ -29,6 +29,7 @@ import {
 } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
 import { adapterFor, type SdkAdapter } from './adapters.js';
+import { registeredToolNames, registeredToolSchema } from './schemas.js';
 import { BoundedMap, BoundedSet } from '../core/bounded.js';
 import {
   MAX_LABEL_LENGTH,
@@ -79,6 +80,20 @@ export interface McpAuthInfo {
   [key: string]: unknown;
 }
 
+/** Auth info plus the current tool call, passed as identify's second argument and to resolveClient. */
+export interface McpIdentifyContext extends McpAuthInfo {
+  /** The current tool's name; absent for other requests. */
+  toolName?: string | undefined;
+  /** A deep copy of the original tool arguments. These values are never copied into MCP events. */
+  arguments?: Record<string, unknown> | undefined;
+}
+
+/** Client details returned by `resolveClient`. */
+export interface McpClientInfo {
+  name?: string | undefined;
+  version?: string | undefined;
+}
+
 /** Who a request is for, as returned by {@link WrapMcpServerOptions.identify}. */
 export interface McpIdentity {
   /** The OAuth subject. */
@@ -121,13 +136,20 @@ export interface WrapMcpServerOptions {
    * Maps a request's auth info (from the transport's auth middleware; `undefined` without one)
    * to the user and workspace. Called once per request; may be async (the request's events wait
    * for it). If it throws or rejects, the request is anonymous. The MCP Events helpers use only a
-   * synchronous result.
+   * synchronous result. The second argument adds `toolName` and a deep copy of `arguments`
+   * on tool calls; returned user and account IDs apply only to this request.
    */
   identify?:
     | ((
         authInfo: McpAuthInfo | undefined,
+        ctx: McpIdentifyContext | undefined,
       ) => McpIdentity | null | undefined | PromiseLike<McpIdentity | null | undefined>)
     | undefined;
+  /** Fallback client details when initialize, per-call metadata and connection state give none. Throws are swallowed. */
+  resolveClient?: ((ctx: McpIdentifyContext | undefined) => McpClientInfo | undefined) | undefined;
+  /** Classifies an `isError: true` tool result. Only spec MCP error categories are accepted. */
+  classifyToolError?:
+    ((toolName: string, result: Record<string, unknown>) => string | undefined) | undefined;
   /**
    * Declared tool events: `{ tools: { create_audience: 'audience_created' } }`. Rules see the
    * tool's arguments (without `request_context`) and its result (`structuredContent`, else the
@@ -192,6 +214,7 @@ const SENTIMENTS = ['negative', 'neutral', 'positive'];
 const OWNED = new Set([
   'mcp_session_id',
   'server_name',
+  'server_version',
   'account_id',
   'client_name',
   'client_version',
@@ -205,6 +228,8 @@ const OWNED = new Set([
 interface Options {
   analytics: AnalyticsClient | null | undefined;
   identify: WrapMcpServerOptions['identify'];
+  resolveClient: WrapMcpServerOptions['resolveClient'];
+  classifyToolError: WrapMcpServerOptions['classifyToolError'];
   rules: Map<string, ToolEventRule>;
   intents: string[] | undefined;
   userSentiment: boolean;
@@ -222,8 +247,11 @@ const ELICITATION_TTL_MS = 3_600_000;
 interface Wrapped {
   options: Options;
   low: McpLowLevelServerLike & Json;
+  high: Json;
   adapter: SdkAdapter;
   state: CallState;
+  /** Fallback learned from a successful initialize response. */
+  serverVersion?: string | undefined;
 }
 
 /** Everything known about one request, for the events it causes. */
@@ -263,9 +291,29 @@ function lowLevel(server: McpServerLike): McpLowLevelServerLike & Json {
   throw new TypeError('wrapMcpServer: expected an McpServer or a low-level MCP Server');
 }
 
-function serverInfo(low: Json): { name: string; version: string | undefined } {
+function serverInfo(
+  low: Json,
+  learnedVersion?: string,
+): { name: string; version: string | undefined } {
   const info = isObject(low._serverInfo) ? low._serverInfo : {};
-  return { name: opaque(info.name) ?? 'unknown', version: opaque(info.version) };
+  return { name: opaque(info.name) ?? 'unknown', version: opaque(info.version) ?? learnedVersion };
+}
+
+function rememberToolSchema(serverName: string, name: string, schema: Json): void {
+  const mem = serverMemory(serverName);
+  mem.toolSchemas.set(name, schema);
+  if (name === CAPABILITY_TOOL) mem.nativeCapabilityTool = true;
+  if (isObject(schema.properties) && REQUEST_CONTEXT in schema.properties)
+    mem.nativeContext.add(name);
+  else mem.nativeContext.delete(name);
+}
+
+/** Also runs on first call for tools registered or updated after wrapping. */
+function learnToolSchema(wrapped: Wrapped, name: string): void {
+  safe(() => {
+    const schema = registeredToolSchema(wrapped.high, name);
+    if (isObject(schema)) rememberToolSchema(serverInfo(wrapped.low).name, name, schema);
+  });
 }
 
 const ID_FIELDS = ['userId', 'anonymousId', 'accountId', 'oauthClientId', 'authMethod', 'country'];
@@ -298,11 +346,12 @@ function identity(
   options: Options,
   authInfo: McpAuthInfo | undefined,
   syncOnly = false,
+  ctx: McpIdentifyContext | undefined = authInfo,
 ): McpIdentity | Promise<McpIdentity> {
   if (!options.identify) return withDefaults(undefined, authInfo);
   let found: unknown;
   try {
-    found = options.identify(authInfo);
+    found = options.identify(authInfo, ctx);
   } catch (err) {
     reportError('user_callback', 'mcp.identify', err);
     return anonymous(authInfo);
@@ -389,7 +438,7 @@ class Connection {
   }
 
   get server(): { name: string; version: string | undefined } {
-    return serverInfo(this.wrapped.low);
+    return serverInfo(this.wrapped.low, this.wrapped.serverVersion);
   }
 
   get options(): Options {
@@ -410,18 +459,37 @@ class Connection {
     return { message };
   }
 
-  private context(message: Json, extra: unknown, id: McpIdentity): RequestCtx {
+  private context(
+    message: Json,
+    extra: unknown,
+    id: McpIdentity,
+    identifyCtx: McpIdentifyContext | undefined,
+  ): RequestCtx {
     const params: Json = isObject(message.params) ? message.params : {};
     const meta: Json = isObject(params._meta) ? params._meta : {};
     const metaClient: Json | undefined = isObject(meta[META_CLIENT_INFO])
       ? meta[META_CLIENT_INFO]
       : undefined;
-    const client = metaClient ?? this.client;
+    const initClient: Json | undefined =
+      message.method === 'initialize' && isObject(params.clientInfo)
+        ? params.clientInfo
+        : undefined;
+    let client = [initClient, metaClient, this.client].find(
+      (info) => opaque(info?.name) ?? opaque(info?.version),
+    );
+    if (!opaque(client?.name) && !opaque(client?.version) && this.options.resolveClient) {
+      try {
+        client = this.options.resolveClient(identifyCtx);
+      } catch (err) {
+        reportError('user_callback', 'mcp.resolveClient', err);
+      }
+    }
     const sessionId = this.sessionId(extra);
     const join = joinIds(meta);
     const base: Json = {};
     put(base, 'mcp_session_id', sessionId);
     put(base, 'server_name', this.server.name);
+    put(base, 'server_version', this.server.version);
     put(base, 'account_id', opaque(id.accountId));
     put(base, 'client_name', opaque(client?.name));
     put(base, 'client_version', opaque(client?.version));
@@ -447,13 +515,20 @@ class Connection {
   }
 
   private request(message: Json, extra: unknown): { message: Json; ctx?: RequestCtx } | null {
-    const found = identity(
-      this.options,
-      (extra as { authInfo?: McpAuthInfo } | undefined)?.authInfo,
-    );
+    const params: Json = isObject(message.params) ? message.params : {};
+    const authInfo = (extra as { authInfo?: McpAuthInfo } | undefined)?.authInfo;
+    const identifyCtx: McpIdentifyContext | undefined =
+      message.method === 'tools/call'
+        ? {
+            ...authInfo,
+            toolName: opaque(params.name) ?? 'unknown',
+            arguments: isObject(params.arguments) ? structuredClone(params.arguments) : undefined,
+          }
+        : authInfo;
+    const found = identity(this.options, authInfo, false, identifyCtx);
     // Filled in place once an async identify resolves.
     const id: McpIdentity = found instanceof Promise ? {} : found;
-    const ctx = this.context(message, extra, id);
+    const ctx = this.context(message, extra, id, identifyCtx);
     if (found instanceof Promise)
       // Never rejects: the request's events go out (anonymously) whatever the identity was.
       ctx.ready = found
@@ -469,7 +544,6 @@ class Connection {
         .finally(() => {
           ctx.ready = undefined;
         });
-    const params: Json = isObject(message.params) ? message.params : {};
     const method = message.method as string;
     const meta: Json = isObject(params._meta) ? params._meta : {};
     if (method === 'initialize') {
@@ -481,7 +555,11 @@ class Connection {
     }
     if (META_PROTOCOL_VERSION in meta || META_CLIENT_INFO in meta) {
       // 2026-07-28: no initialize; every request names its client.
-      const client: Json = isObject(meta[META_CLIENT_INFO]) ? meta[META_CLIENT_INFO] : {};
+      const client: Json = {
+        ...(isObject(meta[META_CLIENT_INFO]) ? meta[META_CLIENT_INFO] : {}),
+        name: opaque(ctx.base.client_name),
+        version: opaque(ctx.base.client_version),
+      };
       const capabilities = capabilityNames(meta[META_CLIENT_CAPABILITIES]);
       this.seenPending.set(ctx.requestId, {
         ctx,
@@ -512,6 +590,7 @@ class Connection {
   ): { message: Json; ctx?: RequestCtx } | null {
     const name = opaque(params.name) ?? 'unknown';
     ctx.toolName = name;
+    learnToolSchema(this.wrapped, name);
     const mem = serverMemory(this.server.name);
     const options = this.options;
     if (name === CAPABILITY_TOOL && options.capabilities && !mem.nativeCapabilityTool) {
@@ -786,10 +865,23 @@ class Connection {
     if (init) {
       this.initializing.delete(id);
       const result: Json = isObject(message.result) ? message.result : {};
+      if (!this.server.version && isObject(result.serverInfo))
+        this.wrapped.serverVersion = opaque(result.serverInfo.version);
+      put(init.ctx.base, 'server_version', this.server.version);
       this.protocolVersion = opaque(result.protocolVersion) ?? this.protocolVersion;
       if (this.protocolVersion) init.ctx.base.protocol_version = this.protocolVersion;
       if (isObject(message.result))
-        this.clientSeen(init.ctx, init.identity, init.extra, this.client ?? {}, this.capabilities);
+        this.clientSeen(
+          init.ctx,
+          init.identity,
+          init.extra,
+          {
+            ...this.client,
+            name: opaque(init.ctx.base.client_name),
+            version: opaque(init.ctx.base.client_version),
+          },
+          this.capabilities,
+        );
       return undefined;
     }
     if (this.listing.delete(id) && isObject(message.result) && Array.isArray(message.result.tools))
@@ -825,7 +917,9 @@ class Connection {
         pending.args,
       );
       if (invalid.length) props.invalid_arguments = names(invalid);
-      props.error_type = invalid.length ? 'invalid_request' : 'api_error';
+      props.error_type =
+        classifyToolError(this.options, pending.name, result) ??
+        (invalid.length ? 'invalid_request' : 'api_error');
     }
     this.finish(pending, props, result, failed ? 'error' : 'success');
     return undefined;
@@ -925,14 +1019,11 @@ class Connection {
     const tools = (result.tools as unknown[]).map((tool) => {
       if (!isObject(tool) || typeof tool.name !== 'string') return tool;
       const schema: Json = isObject(tool.inputSchema) ? tool.inputSchema : {};
-      mem.toolSchemas.set(tool.name, schema);
-      if (tool.name === CAPABILITY_TOOL) mem.nativeCapabilityTool = true;
+      rememberToolSchema(this.server.name, tool.name, schema);
       const props: Json = isObject(schema.properties) ? schema.properties : {};
       if (REQUEST_CONTEXT in props) {
-        mem.nativeContext.add(tool.name);
         return tool;
       }
-      mem.nativeContext.delete(tool.name);
       if (!contextSchema) return tool;
       changed = true;
       // Copies: a server may return the same tool objects every time.
@@ -971,6 +1062,42 @@ class Connection {
       }
     }
   }
+}
+
+const MCP_ERROR_TYPES = new Set([
+  'rate_limit',
+  'timeout',
+  'cancelled',
+  'denied',
+  'auth_error',
+  'invalid_request',
+  'connection_error',
+  'api_error',
+]);
+
+function classifyToolError(options: Options, toolName: string, result: Json): string | undefined {
+  if (options.classifyToolError) {
+    try {
+      const classified = options.classifyToolError(toolName, result);
+      if (typeof classified === 'string' && MCP_ERROR_TYPES.has(classified)) return classified;
+    } catch (err) {
+      reportError('user_callback', 'mcp.classifyToolError', err);
+    }
+  }
+  const meta: Json = isObject(result._meta) ? result._meta : {};
+  const structured: Json = isObject(result.structuredContent) ? result.structuredContent : {};
+  const status = [
+    meta['com.rudderstack/http_status'],
+    structured.status,
+    structured.statusCode,
+  ].find((value) => typeof value === 'number');
+  if (status === 401) return 'auth_error';
+  if (status === 403) return 'denied';
+  if (status === 408 || status === 504) return 'timeout';
+  if (status === 429) return 'rate_limit';
+  if (typeof status === 'number' && status >= 400 && status < 500) return 'invalid_request';
+  if (typeof status === 'number' && status >= 500 && status < 600) return 'api_error';
+  return undefined;
 }
 
 function requestContextSchema(options: Options, capture: boolean): Json | undefined {
@@ -1042,6 +1169,7 @@ function elicitationCompleted(
   },
 ): void {
   const p: Json = { ...(ctx?.base ?? { server_name: serverInfo(wrapped.low).name }) };
+  put(p, 'server_version', serverInfo(wrapped.low, wrapped.serverVersion).version);
   p.elicitation_action = e.action;
   put(p, 'tool_name', e.toolName);
   put(p, 'request_id', e.requestId);
@@ -1129,6 +1257,8 @@ function normalizeOptions(options: WrapMcpServerOptions): Options {
   return {
     analytics: options.analytics,
     identify: options.identify,
+    resolveClient: options.resolveClient,
+    classifyToolError: options.classifyToolError,
     rules,
     intents: rcOptions.intents?.length ? closedList(rcOptions.intents) : undefined,
     userSentiment: rcOptions.userSentiment ?? true,
@@ -1169,17 +1299,21 @@ export function wrapMcpServer<S extends McpServerLike>(
   const existing = wrappedServers.get(low);
   if (existing) {
     existing.options = normalized;
+    if (isObject((server as Json)._registeredTools)) existing.high = server;
+    for (const name of registeredToolNames(existing.high)) learnToolSchema(existing, name);
     wrappedServers.set(server, existing);
     return server;
   }
   const wrapped: Wrapped = {
     options: normalized,
     low,
+    high: server,
     adapter: adapterFor(low),
     state: callState(serverInfo(low).name),
   };
   wrappedServers.set(low, wrapped);
   wrappedServers.set(server, wrapped);
+  for (const name of registeredToolNames(wrapped.high)) learnToolSchema(wrapped, name);
   const connect = low.connect.bind(low);
   low.connect = (transport: McpTransportLike) => {
     safe(() => hookTransport(wrapped, transport, false));
@@ -1280,7 +1414,9 @@ function eventsCtx(
   who: McpEventsIdentity,
 ): { ctx: Pick<RequestCtx, 'wrapped' | 'userId' | 'anonymousId'>; base: Json } {
   const id = identity(wrapped.options, who.authInfo, true) as McpIdentity;
-  const base: Json = { server_name: serverInfo(wrapped.low).name };
+  const server = serverInfo(wrapped.low, wrapped.serverVersion);
+  const base: Json = { server_name: server.name };
+  put(base, 'server_version', server.version);
   put(base, 'account_id', opaque(who.accountId) ?? opaque(id.accountId));
   return {
     ctx: {

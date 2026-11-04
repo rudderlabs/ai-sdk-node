@@ -17,6 +17,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { z } from 'zod';
+import { z as z3 } from 'zod/v3';
 import { configure, type ErrorInfo } from '../src/index.ts';
 import { callState, memory, resetMcpMemory, serverMemory } from '../src/mcp/memory.ts';
 import { dropOlderThan } from '../src/mcp/util.ts';
@@ -367,11 +368,14 @@ describe('wrapMcpServer: tool calls', () => {
     expect(JSON.stringify(analytics.events)).not.toContain('downstream exploded');
   });
 
-  it('names the arguments that failed schema validation, never their values', async () => {
+  it.each([false, true])('names invalid arguments with prior tools/list: %s', async (listFirst) => {
     const { server } = workspaceServer();
     const analytics = wrap(server);
+    expect(serverMemory('workspace-mcp').toolSchemas.get('list_destinations')).toMatchObject({
+      required: ['workspace_id'],
+    });
     const client = await connect(server);
-    await client.listTools();
+    if (listFirst) await client.listTools();
     await client.callTool({
       name: 'list_destinations',
       arguments: { page_size: 'many-secret' },
@@ -385,6 +389,28 @@ describe('wrapMcpServer: tool calls', () => {
     });
     expect(JSON.stringify(analytics.events)).not.toContain('many-secret');
   });
+
+  it.each([
+    ['4', z],
+    ['3', z3],
+  ] as const)(
+    'learns Zod %s tools registered after wrapping on first call',
+    async (_version, schema) => {
+      const server = new McpServer({ name: 'late-mcp', version: '1.0.0' });
+      const analytics = wrap(server);
+      server.registerTool('lookup', { inputSchema: { id: schema.string() } }, async () => ({
+        content: [],
+      }));
+      expect(serverMemory('late-mcp').toolSchemas.has('lookup')).toBe(false);
+      const client = await connect(server);
+      await client.callTool({ name: 'lookup', arguments: { id: 42 } });
+      expect(props(analytics, 'mcp_tool_called')).toMatchObject({
+        tool_status: 'error',
+        error_type: 'invalid_request',
+        invalid_arguments: ['id'],
+      });
+    },
+  );
 
   it('reports a cancelled call with time_to_cancel_ms', async () => {
     const server = new McpServer({ name: 'slow-mcp', version: '1.0.0' });
