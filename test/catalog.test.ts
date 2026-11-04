@@ -13,6 +13,7 @@ interface Property {
   id?: string;
   name?: string;
   type?: string;
+  description?: string;
   types?: string[];
   item_type?: string;
   item_types?: string[];
@@ -237,4 +238,30 @@ it('matches every SDK schema property, nested attachment, required flag, type an
       compare(`${p.name}[]`, itemShape, item);
     }
   }
+});
+
+it('uses the MCP contract wording in the catalog and schema', () => {
+  const specDir = join(import.meta.dirname, '..', 'spec');
+  const catalog = parse(
+    readFileSync(join(specDir, 'rudderstack-catalog/properties.yaml'), 'utf8'),
+  ) as CatalogDocument;
+  const schema = JSON.parse(
+    readFileSync(join(specDir, 'ai-events-v0.4.schema.json'), 'utf8'),
+  ) as Schema;
+  const descriptions = {
+    account_id:
+      'Customer, workspace or tenant the work is for. MCP servers set it per call when the tool picks the workspace.',
+    retry_count:
+      'Earlier calls with the same tool and arguments in the same session or interaction. Counts repeats, not failures; absent when the call has neither.',
+  };
+  for (const [name, description] of Object.entries(descriptions)) {
+    expect(catalog.spec.properties?.find((property) => property.name === name)?.description).toBe(
+      description,
+    );
+    const fields = schema.$defs?.[name === 'account_id' ? 'mcp_fields' : 'mcp_tool_called'];
+    expect(fields?.properties?.[name]?.description).toBe(description);
+  }
+  expect(schema.$defs?.id_fields?.properties?.account_id?.description).toBe(
+    descriptions.account_id,
+  );
 });
