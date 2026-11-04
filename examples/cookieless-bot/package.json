@@ -13,7 +13,7 @@
   "dependencies": {
     "@anthropic-ai/sdk": "1.3.0",
     "@rudderstack/ai": "file:../..",
-    "@rudderstack/rudder-sdk-node": "3.0.16"
+    "@rudderstack/rudder-sdk-node": "3.1.0"
   },
   "devDependencies": {
     "@internal/testkit": "0.0.0"
