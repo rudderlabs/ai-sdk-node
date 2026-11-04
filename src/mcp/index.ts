@@ -1414,7 +1414,9 @@ function eventsCtx(
   who: McpEventsIdentity,
 ): { ctx: Pick<RequestCtx, 'wrapped' | 'userId' | 'anonymousId'>; base: Json } {
   const id = identity(wrapped.options, who.authInfo, true) as McpIdentity;
-  const base: Json = { server_name: serverInfo(wrapped.low).name };
+  const server = serverInfo(wrapped.low, wrapped.serverVersion);
+  const base: Json = { server_name: server.name };
+  put(base, 'server_version', server.version);
   put(base, 'account_id', opaque(who.accountId) ?? opaque(id.accountId));
   return {
     ctx: {

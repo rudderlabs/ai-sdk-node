@@ -7,7 +7,12 @@ import {
   ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { wrapMcpServer, type WrapMcpServerOptions } from '../src/mcp/index.ts';
+import {
+  trackMcpEventSubscription,
+  wrapMcpEventSender,
+  wrapMcpServer,
+  type WrapMcpServerOptions,
+} from '../src/mcp/index.ts';
 import { resetMcpMemory, serverMemory } from '../src/mcp/memory.ts';
 import { setup } from './helpers.ts';
 
@@ -60,8 +65,8 @@ async function rawServer(
 
 describe('MCP events contract', () => {
   it.each(['1.4.0', undefined])('includes server version only when known: %s', async (version) => {
-    const { analytics, rpc, client, transport } = await rawServer(
-      { capabilityRequests: { capabilities: ['export'] } },
+    const { analytics, rpc, client, transport, server } = await rawServer(
+      { capabilityRequests: { capabilities: ['export'] }, mcpEvents: true },
       { content: [] },
       version,
     );
@@ -82,6 +87,16 @@ describe('MCP events contract', () => {
       params: {},
     } as any);
     await client.send({ jsonrpc: '2.0', id: 'elicit', result: { action: 'decline' } });
+    trackMcpEventSubscription(server, {
+      action: 'created',
+      subscriptionId: 'sub-1',
+      eventName: 'comment.created',
+    });
+    await wrapMcpEventSender(server, async () => ({ httpStatus: 200 }))({
+      subscriptionId: 'sub-1',
+      eventName: 'comment.created',
+      eventId: 'event-1',
+    });
     expect(analytics.names()).toEqual([
       'mcp_client_seen',
       'mcp_tool_called',
@@ -89,6 +104,8 @@ describe('MCP events contract', () => {
       'mcp_prompt_used',
       'mcp_capability_requested',
       'mcp_elicitation_completed',
+      'mcp_event_subscription_changed',
+      'mcp_event_delivered',
     ]);
     for (const event of analytics.events) {
       if (version) expect(event.properties.server_version).toBe(version);
@@ -103,6 +120,7 @@ describe('MCP events contract', () => {
         {
           capabilityRequests: { capabilities: ['export'] },
           eventRules: { tools: { lookup: 'workspace_looked_up' } },
+          mcpEvents: true,
         },
         { content: [] },
         knownVersion,
@@ -128,6 +146,16 @@ describe('MCP events contract', () => {
         params: {},
       } as any);
       await client.send({ jsonrpc: '2.0', id: 'elicit', result: { action: 'decline' } });
+      trackMcpEventSubscription(server, {
+        action: 'created',
+        subscriptionId: 'sub-1',
+        eventName: 'comment.created',
+      });
+      await wrapMcpEventSender(server, async () => ({ httpStatus: 200 }))({
+        subscriptionId: 'sub-1',
+        eventName: 'comment.created',
+        eventId: 'event-1',
+      });
       expect(analytics.names()).toEqual([
         'mcp_client_seen',
         'mcp_tool_called',
@@ -136,6 +164,8 @@ describe('MCP events contract', () => {
         'mcp_prompt_used',
         'mcp_capability_requested',
         'mcp_elicitation_completed',
+        'mcp_event_subscription_changed',
+        'mcp_event_delivered',
       ]);
       for (const event of analytics.events)
         expect(event.properties.server_version).toBe(knownVersion ?? 'response-version');
