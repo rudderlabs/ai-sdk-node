@@ -27,7 +27,7 @@ import {
   wrapMcpServer,
   type WrapMcpServerOptions,
 } from '../src/mcp/index.ts';
-import { resetMcpMemory } from '../src/mcp/memory.ts';
+import { resetMcpMemory, serverMemory } from '../src/mcp/memory.ts';
 import { setup, type FakeAnalytics } from './helpers.ts';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
@@ -381,6 +381,28 @@ describe.each([LEGACY, MODERN] as const)('wrapMcpServer on SDK 2.x, in memory, %
     expect(sent).not.toContain('downstream exploded');
     expect(sent).not.toContain('many-secret');
   });
+
+  it.each([false, true])(
+    'learns schemas without tools/list, registered after wrapping: %s',
+    async (late) => {
+      const server = new McpServer({ name: 'schema-mcp', version: '2.4.0' });
+      const register = () =>
+        server.registerTool('lookup', { inputSchema: z.object({ id: z.string() }) }, async () => ({
+          content: [],
+        }));
+      if (!late) register();
+      const analytics = wrap(server);
+      expect(serverMemory('schema-mcp').toolSchemas.has('lookup')).toBe(!late);
+      if (late) register();
+      const client = await inMemory(revision === MODERN ? () => server : server, { revision });
+      await client.callTool({ name: 'lookup', arguments: { id: 42 } });
+      expect(analytics.one('mcp_tool_called').properties).toMatchObject({
+        tool_status: 'error',
+        error_type: 'invalid_request',
+        invalid_arguments: ['id'],
+      });
+    },
+  );
 
   it('adds request_context, strips it before the tool runs, and sends declared tool events', async () => {
     const seen: unknown[] = [];

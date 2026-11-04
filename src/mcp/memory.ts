@@ -24,9 +24,9 @@ export interface Position {
   msSincePreviousCall: number | undefined;
 }
 
-/** Learned from list responses, per server name. */
+/** Learned from registered tools and list responses, per server name. */
 export interface ServerMemory {
-  /** Original input schemas from `tools/list`, by tool name. */
+  /** Original JSON input schemas, by tool name; `tools/list` refreshes them. */
   toolSchemas: BoundedMap<string, unknown>;
   /** Tools that define `request_context` themselves: never stripped. */
   nativeContext: BoundedSet<string>;

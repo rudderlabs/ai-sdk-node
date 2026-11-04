@@ -29,6 +29,7 @@ import {
 } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
 import { adapterFor, type SdkAdapter } from './adapters.js';
+import { registeredToolNames, registeredToolSchema } from './schemas.js';
 import { BoundedMap, BoundedSet } from '../core/bounded.js';
 import {
   MAX_LABEL_LENGTH,
@@ -246,6 +247,7 @@ const ELICITATION_TTL_MS = 3_600_000;
 interface Wrapped {
   options: Options;
   low: McpLowLevelServerLike & Json;
+  high: Json;
   adapter: SdkAdapter;
   state: CallState;
   /** Fallback learned from a successful initialize response. */
@@ -295,6 +297,23 @@ function serverInfo(
 ): { name: string; version: string | undefined } {
   const info = isObject(low._serverInfo) ? low._serverInfo : {};
   return { name: opaque(info.name) ?? 'unknown', version: opaque(info.version) ?? learnedVersion };
+}
+
+function rememberToolSchema(serverName: string, name: string, schema: Json): void {
+  const mem = serverMemory(serverName);
+  mem.toolSchemas.set(name, schema);
+  if (name === CAPABILITY_TOOL) mem.nativeCapabilityTool = true;
+  if (isObject(schema.properties) && REQUEST_CONTEXT in schema.properties)
+    mem.nativeContext.add(name);
+  else mem.nativeContext.delete(name);
+}
+
+/** Also runs on first call for tools registered or updated after wrapping. */
+function learnToolSchema(wrapped: Wrapped, name: string): void {
+  safe(() => {
+    const schema = registeredToolSchema(wrapped.high, name);
+    if (isObject(schema)) rememberToolSchema(serverInfo(wrapped.low).name, name, schema);
+  });
 }
 
 const ID_FIELDS = ['userId', 'anonymousId', 'accountId', 'oauthClientId', 'authMethod', 'country'];
@@ -571,6 +590,7 @@ class Connection {
   ): { message: Json; ctx?: RequestCtx } | null {
     const name = opaque(params.name) ?? 'unknown';
     ctx.toolName = name;
+    learnToolSchema(this.wrapped, name);
     const mem = serverMemory(this.server.name);
     const options = this.options;
     if (name === CAPABILITY_TOOL && options.capabilities && !mem.nativeCapabilityTool) {
@@ -999,14 +1019,11 @@ class Connection {
     const tools = (result.tools as unknown[]).map((tool) => {
       if (!isObject(tool) || typeof tool.name !== 'string') return tool;
       const schema: Json = isObject(tool.inputSchema) ? tool.inputSchema : {};
-      mem.toolSchemas.set(tool.name, schema);
-      if (tool.name === CAPABILITY_TOOL) mem.nativeCapabilityTool = true;
+      rememberToolSchema(this.server.name, tool.name, schema);
       const props: Json = isObject(schema.properties) ? schema.properties : {};
       if (REQUEST_CONTEXT in props) {
-        mem.nativeContext.add(tool.name);
         return tool;
       }
-      mem.nativeContext.delete(tool.name);
       if (!contextSchema) return tool;
       changed = true;
       // Copies: a server may return the same tool objects every time.
@@ -1282,17 +1299,21 @@ export function wrapMcpServer<S extends McpServerLike>(
   const existing = wrappedServers.get(low);
   if (existing) {
     existing.options = normalized;
+    if (isObject((server as Json)._registeredTools)) existing.high = server;
+    for (const name of registeredToolNames(existing.high)) learnToolSchema(existing, name);
     wrappedServers.set(server, existing);
     return server;
   }
   const wrapped: Wrapped = {
     options: normalized,
     low,
+    high: server,
     adapter: adapterFor(low),
     state: callState(serverInfo(low).name),
   };
   wrappedServers.set(low, wrapped);
   wrappedServers.set(server, wrapped);
+  for (const name of registeredToolNames(wrapped.high)) learnToolSchema(wrapped, name);
   const connect = low.connect.bind(low);
   low.connect = (transport: McpTransportLike) => {
     safe(() => hookTransport(wrapped, transport, false));
