@@ -29,6 +29,7 @@ import {
   usageSnapshot,
 } from '../src/claude-agent-sdk/index.ts';
 import { checkedClient, setup } from './helpers.ts';
+import { BoundedMap } from '../src/core/bounded.ts';
 
 vi.mock('@anthropic-ai/claude-agent-sdk', { spy: true });
 
@@ -550,7 +551,7 @@ describe('trackedQuery', () => {
           if (mode === 'owned')
             expect(
               analytics.named('ai_user_prompt_created').map((e) => e.properties.prompt_text),
-            ).toEqual(['first', 'second']);
+            ).toEqual([undefined, 'second']);
         }
       } finally {
         querySpy.mockRestore();
@@ -3020,9 +3021,122 @@ describe('a run that ends without a result', () => {
 describe('limits: per-stream maps', () => {
   afterEach(() => configure({ limits: null }));
 
+  it.each(
+    ['owned', 'outer', 'untracked'].flatMap((mode) =>
+      [false, true].flatMap((captureContent) =>
+        [99, 100].map((resultCount) => ({ mode, captureContent, resultCount })),
+      ),
+    ),
+  )(
+    'bounds 100 pre-read prompts and preserves counts ($mode, captureContent=$captureContent, $resultCount results)',
+    async ({ mode, captureContent, resultCount }) => {
+      const calls: ErrorInfo[] = [];
+      const analytics = setup({
+        captureContent,
+        limits: { maxMapEntries: 1 },
+        onError: (_e, info) => calls.push(info),
+      });
+      const callback = vi.fn();
+      const interaction = mode === 'outer' ? startInteraction({ userId: 'u' }) : undefined;
+      const accepted = Promise.withResolvers<void>();
+      let acceptedCount = 0;
+      const sizes: number[] = [];
+      const originalSet = BoundedMap.prototype.set;
+      const mapSpy = vi.spyOn(BoundedMap.prototype, 'set').mockImplementation(function (
+        this: BoundedMap<unknown, unknown>,
+        key,
+        value,
+      ) {
+        const map = originalSet.call(this, key, value);
+        if (value && typeof value === 'object' && 'at' in value && 'text' in value) {
+          sizes.push(map.size);
+          expect(value.text).toBe(captureContent ? `prompt ${String(key)}` : undefined);
+        }
+        return map;
+      });
+      async function* prompts(): AsyncGenerator<SDKUserMessage> {
+        for (let i = 1; i <= 100; i++)
+          yield {
+            type: 'user',
+            message: { role: 'user', content: `prompt ${String(i)}` },
+            parent_tool_use_id: null,
+          };
+      }
+      const finals = Array.from({ length: resultCount }, (_, i) =>
+        result({ result: `answer ${String(i + 1)}` }),
+      );
+      const querySpy = vi.mocked(query).mockImplementationOnce(({ prompt }) => {
+        void (async () => {
+          for await (const _ of prompt as AsyncIterable<SDKUserMessage>) acceptedCount++;
+          accepted.resolve();
+        })().catch(accepted.reject);
+        return (async function* () {
+          yield* finals;
+        })() as ReturnType<typeof query>;
+      });
+      try {
+        const q = trackedQuery(
+          { prompt: prompts() },
+          {
+            userId: 'u',
+            interaction,
+            requireInteraction: mode === 'untracked',
+            onUsageSnapshot: callback,
+          },
+        );
+        await accepted.promise;
+        expect(acceptedCount).toBe(100);
+        expect(sizes).toEqual(Array<number>(100).fill(1));
+        expect(calls).toEqual([
+          { kind: 'limit_reached', where: 'claude-agent-sdk.pendingPrompts' },
+        ]);
+        for (const final of finals)
+          await expect(q.next()).resolves.toMatchObject({ value: final, done: false });
+        await q.return();
+        interaction?.end();
+        expect(callback).toHaveBeenCalledExactlyOnceWith(
+          resultCount === 100 ? usageSnapshot(finals.at(-1)!) : null,
+        );
+        if (mode === 'untracked') expect(analytics.names()).toEqual([]);
+        else if (mode === 'outer')
+          expect(analytics.response().response_status).toBe(
+            resultCount === 100 ? 'success' : 'cancelled',
+          );
+        else {
+          const responses = analytics.named('ai_response_received');
+          const prompts = analytics.named('ai_user_prompt_created');
+          expect(responses).toHaveLength(100);
+          expect(prompts).toHaveLength(100);
+          expect(responses.map((e) => e.properties.response_status)).toEqual([
+            ...Array<string>(resultCount).fill('success'),
+            ...Array<string>(100 - resultCount).fill('cancelled'),
+          ]);
+          expect(responses.map((e) => e.properties.interaction_id)).toEqual(
+            prompts.map((e) => e.properties.interaction_id),
+          );
+          expect(prompts.map((e) => e.properties.prompt_text)).toEqual([
+            ...Array<undefined>(99).fill(undefined),
+            captureContent ? 'prompt 100' : undefined,
+          ]);
+          if (captureContent)
+            expect(responses.slice(0, resultCount).map((e) => e.properties.response_text)).toEqual(
+              finals.map((final) => (final as { result: string }).result),
+            );
+        }
+      } finally {
+        mapSpy.mockRestore();
+        querySpy.mockRestore();
+      }
+    },
+  );
+
   it('holds at most maxMapEntries prompts sent before a turn listens', async () => {
     const calls: ErrorInfo[] = [];
-    setup({ onError: (_e, info) => calls.push(info), limits: { maxMapEntries: 2 } });
+    setup({
+      captureContent: true,
+      onError: (_e, info) => calls.push(info),
+      limits: { maxMapEntries: 2 },
+    });
     const watch = new PromptWatch();
     const sent = (async function* () {
       for (const text of ['a', 'b', 'c'])

@@ -1151,6 +1151,8 @@ export class PromptWatch {
   #listener: ((prompt: SentPrompt) => void) | undefined;
   #closed = false;
 
+  constructor(private readonly keepText: () => boolean = () => state.config.captureContent) {}
+
   /** The app's prompt stream, unchanged, reporting each message as the SDK reads it. */
   wrap(prompt: AsyncIterable<SDKUserMessage>): AsyncIterable<SDKUserMessage> {
     // eslint-disable-next-line @typescript-eslint/no-this-alias -- generators cannot be arrow functions
@@ -1159,7 +1161,10 @@ export class PromptWatch {
       for await (const message of prompt) {
         safe(() => {
           const content = message.message?.content;
-          self.#sent({ text: typeof content === 'string' ? content : undefined, at: Date.now() });
+          self.#sent({
+            text: self.keepText() && typeof content === 'string' ? content : undefined,
+            at: Date.now(),
+          });
         });
         yield message;
       }
@@ -1226,7 +1231,15 @@ export function trackedQuery(
   tracking: ClaudeTrackingOptions = {},
 ): Query {
   const { prompt, options } = params;
-  const watch = typeof prompt === 'string' ? undefined : new PromptWatch();
+  const watch =
+    typeof prompt === 'string'
+      ? undefined
+      : new PromptWatch(
+          () =>
+            (tracking.captureContent ?? state.config.captureContent) ||
+            (tracking.classify === true && state.config.classifier !== null) ||
+            state.config.evaluator !== null,
+        );
   const messages = sdkQuery(
     watch && typeof prompt !== 'string' ? { ...params, prompt: watch.wrap(prompt) } : params,
   );
@@ -1369,7 +1382,7 @@ function track(
   // Accepted streaming inputs need one result each, in every tracking mode.
   let pendingPrompts = 0;
   let streamOpen = true;
-  const acceptedPrompts: SentPrompt[] = [];
+  const acceptedPrompts = new BoundedMap<number, SentPrompt>('claude-agent-sdk.pendingPrompts');
   let startInContext: ((sent: SentPrompt) => void) | undefined;
   // query() consumes input eagerly. Count every accepted prompt now, but choose
   // its interaction only when output is first read (or closed before reading).
@@ -1381,7 +1394,7 @@ function track(
           pendingPrompts++;
           snapshot = null;
           turnOpen = true;
-          if (!bound) acceptedPrompts.push(sent);
+          if (!bound) acceptedPrompts.set(pendingPrompts, sent);
           else if (owned && !untracked) startInContext?.(sent);
         }, 'claude-agent-sdk'),
       );
@@ -1405,8 +1418,12 @@ function track(
     safe(() => {
       if (untracked) return;
       if (owned) {
-        if (prompt instanceof PromptWatch) for (const sent of acceptedPrompts) start(sent);
-        else start(undefined);
+        if (prompt instanceof PromptWatch) {
+          // Evicted metadata still represents accepted turns. Put them before the
+          // retained prompts so each result answers its original input in order.
+          for (let i = acceptedPrompts.size; i < pendingPrompts; i++) start(undefined);
+          for (const sent of acceptedPrompts.values()) start(sent);
+        } else start(undefined);
       } else if (outer) {
         outer.adoptAnalytics(analytics);
         outer.integration ??= INTEGRATION;
@@ -1418,7 +1435,7 @@ function track(
         });
       }
     }, 'claude-agent-sdk');
-    acceptedPrompts.length = 0;
+    acceptedPrompts.clear();
   };
   // A turn that ends without a result keeps the calls its assistant messages showed.
   const unfinished = (): void => {
