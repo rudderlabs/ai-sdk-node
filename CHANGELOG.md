@@ -8,6 +8,22 @@
 - SDK-5992: per-event sampling with stable interaction draws and `sample_rate` on kept events; answers remain unsampled by default.
 - SDK-5991: repeated pause/resume segments, JSON snapshot restoration and optional `ai_task_started` for new background runs.
 
+## [0.10.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.9.1...v0.10.0) (2026-11-05)
+
+
+### ⚠ BREAKING CHANGES
+
+* **mcp:** turn request_context off by default ([#85](https://github.com/rudderlabs/ai-sdk-node/issues/85))
+
+### Features
+
+* **mcp:** turn request_context off by default ([#85](https://github.com/rudderlabs/ai-sdk-node/issues/85)) ([aac1a24](https://github.com/rudderlabs/ai-sdk-node/commit/aac1a249a64d070624fb7840e694ae697b54628d))
+
+
+### Miscellaneous
+
+* **deps:** test against @rudderstack/rudder-sdk-node 3.1.1 ([#87](https://github.com/rudderlabs/ai-sdk-node/issues/87)) ([a504539](https://github.com/rudderlabs/ai-sdk-node/commit/a5045395769efbf48d64be14f59db520d934db54))
+
 ## [0.9.1](https://github.com/rudderlabs/ai-sdk-node/compare/v0.9.0...v0.9.1) (2026-11-04)
 
 
