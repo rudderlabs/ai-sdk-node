@@ -60,7 +60,7 @@ it('does not set a product-span first-token marker after pause cleared it', asyn
   await provider.shutdown();
 });
 
-it('ignores a span first-token mark after its per-call delivery callback pauses the run', async () => {
+it('clears a span first-token mark when its delayed per-call event is delivered at pause', async () => {
   const a = setup({ emitLlmCalls: true });
   const provider = new BasicTracerProvider({
     spanProcessors: [createSpanProcessor({ processor: 'simple', productEvents: true })],
@@ -83,6 +83,9 @@ it('ignores a span first-token mark after its per-call delivery callback pauses 
     });
     span.end(startedAt + 10);
   });
+  expect(a.named('ai_llm_response_received')).toHaveLength(0);
+  i.pause();
+  expect(a.named('ai_llm_response_received')).toHaveLength(1);
   expect(i.paused).toBe(true);
   i.resume();
   i.end();

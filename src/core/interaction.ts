@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { dropContentProperty } from './content.js';
+import { guardEventProperties, normalizePropertyKey } from './content.js';
 import { scheduleClassification } from './classify.js';
 import {
   ATTACHMENT_TYPES,
@@ -15,7 +15,12 @@ import { debug, reportError, RudderStackAiError, safe, warnOnce } from './debug.
 import { emit, fitResponseProperties, fitToolEventProperties } from './emit.js';
 import { answerEnd, normalizeToolErrorType, statusForErrorType } from './errors.js';
 import { creditsOf, priceCall, round8 } from './pricing.js';
-import { normalizeServiceTier, routedModel, routedProvider } from './provider-normalization.js';
+import {
+  canonicalModel,
+  normalizeServiceTier,
+  routedModel,
+  routedProvider,
+} from './provider-normalization.js';
 import { redactText } from './redact.js';
 import { scheduleEvaluation } from './score.js';
 import { state, type AiContextValues } from './state.js';
@@ -478,6 +483,8 @@ const FINISH_ERRORS: ReadonlyMap<string, string> = new Map([
 interface RecordedCall {
   provider: string | null | undefined;
   model: string | null | undefined;
+  /** Deployed ID of the authoritative usage report, before event canonicalization. */
+  rawModel?: string | null | undefined;
   requestedModel: string | undefined;
   agentName: string | undefined;
   callCount: number;
@@ -512,6 +519,8 @@ interface RecordedCall {
   endedAt: number;
   /** Already matched by a report of the same call from the other source. */
   matched: boolean;
+  /** Waiting for authoritative twin data or segment finalization. */
+  callEventPending?: boolean;
   /** Folds calls past `maxCallsPerInteraction`; `costUsd` and `credits` are then the priced sums. */
   overflow?: {
     unpricedOk: boolean;
@@ -598,6 +607,7 @@ function validPending(value: unknown, fields: PendingFields, flags: string[]): b
 }
 
 const PENDING_CALL_FIELDS: PendingFields = [
+  ['call_event_pending', 'callEventPending', 'b'],
   ['provider', 'provider', 's'],
   ['model', 'model', 's'],
   ['requested_model', 'requestedModel', 's'],
@@ -648,8 +658,9 @@ const PENDING_TOOL_FIELDS: PendingFields = [
 /** Response and request model names of one call: equal, or one extends the other (`gpt-4o-2024-08-06`). */
 const sameModel = (a: string | null | undefined, b: string | null | undefined): boolean => {
   if (!a || !b) return true;
-  const x = a.toLowerCase();
-  const y = b.toLowerCase();
+  const x = canonicalModel(a).toLowerCase();
+  const y = canonicalModel(b).toLowerCase();
+  if (x.includes('claude') || y.includes('claude')) return x === y;
   return x.startsWith(y) || y.startsWith(x);
 };
 
@@ -721,17 +732,14 @@ function customProperties(
   extra: Record<string, unknown> | undefined,
   capture: boolean,
 ): Record<string, unknown> {
-  return (
-    safe(
-      () =>
-        Object.fromEntries(
-          Object.entries(extra ?? {}).filter(
-            ([key]) => !dropContentProperty(key, capture) && !RESERVED_PROPERTIES.has(key),
-          ),
-        ),
-      'end',
-    ) ?? {}
-  );
+  return safe(() => guardEventProperties(extra, capture, RESERVED_PROPERTIES), 'end') ?? {};
+}
+
+/** Optional SDK fields reserve their normalized name whenever the SDK emits them. */
+function dropSdkAliases(custom: Record<string, unknown>, sdk: Record<string, unknown>): void {
+  for (const key of Object.keys(custom)) {
+    if (Object.hasOwn(sdk, normalizePropertyKey(key))) Reflect.deleteProperty(custom, key);
+  }
 }
 
 /** A non-empty string, or `undefined`: the spec sends these only when set, never null. */
@@ -959,6 +967,7 @@ export class Interaction {
   readonly #calls: RecordedCall[] = [];
   /** Calls past `maxCallsPerInteraction`, folded per breakdown group. */
   readonly #overflow = new Map<string, RecordedCall>();
+  readonly #pendingOverflowCalls = new Map<string, RecordedCall>();
   /** Every call recorded, stored or folded; the last one and the last successful one. */
   #callCount = 0;
   #last: RecordedCall | undefined;
@@ -1245,6 +1254,7 @@ export class Interaction {
   /**
    * Reports one model call (or `callCount` aggregated calls). Returns `false` when the
    * call was ignored: a repeated provider response ID, or the interaction already ended.
+   * A wrapper merged into a span is accepted so its tool calls can still be recorded.
    */
   recordCall(call: LlmCall): boolean {
     try {
@@ -1302,6 +1312,7 @@ export class Interaction {
       }
       responseKey = key;
     }
+    retained ??= this.#twin(call, fromSpan, startedAt, endedAt);
     const inputTokens = count(call.inputTokens);
     const outputTokens = count(call.outputTokens);
     // Unknown stays absent; a reported 0 is kept. Never more than output, which already holds it.
@@ -1364,6 +1375,9 @@ export class Interaction {
       !call.errorType &&
       (!fromSpan || !retained.usageKnown);
     const basis = (replacesTwin ? undefined : retained) ?? {
+      provider: call.provider,
+      model: call.model,
+      rawModel: call.model,
       inputTokens,
       outputTokens,
       reasoningTokens,
@@ -1384,8 +1398,8 @@ export class Interaction {
     ) {
       try {
         const raw = creditsFn({
-          provider: call.provider,
-          model: call.model,
+          provider: basis.provider,
+          model: basis.rawModel ?? basis.model,
           inputTokens: basis.inputTokens,
           outputTokens: basis.outputTokens,
           reasoningTokens: basis.reasoningTokens,
@@ -1393,7 +1407,7 @@ export class Interaction {
           cacheWriteTokens: basis.cacheWriteTokens,
           serviceTier: basis.serviceTier,
           costUsd: basis.costUsd,
-          callCount: basis.callCount,
+          callCount: Math.max(basis.callCount, callCount, retained?.callCount ?? 1),
           agentName,
           callPurpose,
           fallbackUsed,
@@ -1423,7 +1437,8 @@ export class Interaction {
     const firstTokenAt = call.firstTokenAt ?? ambientDetails?.firstTokenAt;
     const recorded: RecordedCall = {
       provider: call.provider,
-      model: call.model,
+      model: call.model ? canonicalModel(call.model) : call.model,
+      rawModel: call.model,
       requestedModel: call.requestedModel ?? undefined,
       agentName: call.agentName,
       callCount,
@@ -1464,8 +1479,10 @@ export class Interaction {
     if (responseKey) {
       const earlier = this.#seen.get(responseKey);
       if (earlier) {
-        if (earlier.fromSpan !== fromSpan && !earlier.matched) mergeTwin(earlier, recorded);
-        else {
+        if (earlier.fromSpan !== fromSpan && !earlier.matched) {
+          this.#mergeTwin(earlier, recorded);
+          return !fromSpan;
+        } else {
           const repriced =
             (earlier.agentName === undefined && recorded.agentName !== undefined) ||
             (earlier.callPurpose === undefined && recorded.callPurpose !== undefined) ||
@@ -1486,31 +1503,111 @@ export class Interaction {
     // The credit hook may have recorded (or matched) a twin, so select it after re-entry.
     const twin = this.#twin(call, fromSpan, startedAt, endedAt);
     if (twin) {
-      mergeTwin(twin, recorded);
-      return false;
+      this.#mergeTwin(twin, recorded);
+      return !fromSpan;
     }
-    const seq = this.#callCount++;
-    this.#last = recorded;
-    if (!recorded.errorType) this.#lastOk = { call: recorded, seq };
+    this.#callCount++;
+    this.#noteCallOutcome(recorded);
     const max = state.config.limits.maxCallsPerInteraction;
     if (this.#calls.length < max) this.#calls.push(recorded);
     else this.#fold(recorded, max);
-    if (responseKey) {
-      // Keys kept from completed segments yield to the current segment's, oldest first.
-      if (this.#seen.size >= max)
-        for (const [key, kept] of this.#seen) {
-          if (kept === undefined) this.#seen.delete(key);
-          if (this.#seen.size < max) break;
-        }
-      if (this.#seen.size < max) this.#seen.set(responseKey, recorded);
-    }
-    if (state.config.emitLlmCalls)
-      safe(() => {
-        const props = this.#callEvent(recorded);
-        this.#send('ai_llm_response_received', () => props);
-      });
-    else this.#flush();
+    if (responseKey) this.#admitSeen(responseKey, recorded);
+    if (state.config.emitLlmCalls) {
+      recorded.callEventPending = true;
+      // Folded reports wait behind the same barrier, with bounded grouped event totals.
+      if (this.#calls.at(-1) !== recorded) {
+        const key = breakdownKey(recorded);
+        const pending = this.#pendingOverflowCalls.get(key);
+        if (pending) foldCall(pending, recorded);
+        else this.#pendingOverflowCalls.set(key, { ...recorded });
+      }
+      this.#emitReadyCalls();
+      this.#flush();
+    } else this.#flush();
     return true;
+  }
+
+  #mergeTwin(kept: RecordedCall, later: RecordedCall): void {
+    mergeTwin(kept, later);
+    // A merge does not advance the call count. Drop a generic app hint when
+    // the latest report supplies a specific provider or finish-reason hint.
+    if (
+      kept === this.#last &&
+      this.#outcome?.errorType === 'app_error' &&
+      (kept.errorType || FINISH_ERRORS.get(String(kept.finishReason)))
+    )
+      this.#outcome = undefined;
+    this.#noteCallOutcome(kept, this.#calls.indexOf(kept));
+    if (kept.responseId)
+      this.#admitSeen(JSON.stringify([kept.provider ?? '', kept.responseId]), kept);
+    this.#emitReadyCalls();
+  }
+
+  /** Reconcile outcomes at the call's first report position, including older merged twins. */
+  #noteCallOutcome(call: RecordedCall, seq = this.#callCount - 1): void {
+    const latest = seq === this.#callCount - 1;
+    if (latest) this.#last = call;
+    if (!call.errorType) {
+      if (!this.#lastOk || seq >= this.#lastOk.seq) this.#lastOk = { call, seq };
+      return;
+    }
+    if (this.#lastOk?.call === call) {
+      this.#lastOk = undefined;
+      for (let n = this.#calls.length - 1; n >= 0; n--) {
+        const prior = this.#calls[n];
+        if (prior && prior !== call && !prior.errorType) {
+          this.#lastOk = { call: prior, seq: n };
+          break;
+        }
+      }
+    }
+    // A failure learned after a success must remain unresolved for tasks.
+    if (latest && this.#lastOk) this.#lastOk.seq = Math.min(this.#lastOk.seq, this.#callCount - 2);
+  }
+
+  #admitSeen(key: string, call: RecordedCall): void {
+    const max = state.config.limits.maxCallsPerInteraction;
+    // Keys from completed segments yield to the current segment's, oldest first.
+    if (this.#seen.size >= max)
+      for (const [oldKey, kept] of this.#seen) {
+        if (kept === undefined) this.#seen.delete(oldKey);
+        if (this.#seen.size < max) break;
+      }
+    if (this.#seen.size < max || this.#seen.has(key)) this.#seen.set(key, call);
+  }
+
+  #emitPendingCall(call: RecordedCall): void {
+    if (!call.callEventPending) return;
+    call.callEventPending = false;
+    safe(() => {
+      const props = this.#callEvent(call);
+      this.#send('ai_llm_response_received', () => props);
+    });
+  }
+
+  #emitPendingCalls(): void {
+    for (const call of this.#calls) this.#emitPendingCall(call);
+    this.#emitOverflowCalls();
+  }
+
+  #emitOverflowCalls(): void {
+    const pending = [...this.#pendingOverflowCalls.values()];
+    this.#pendingOverflowCalls.clear();
+    for (const call of pending) this.#emitPendingCall(call);
+  }
+
+  #emitReadyCalls(): void {
+    for (const call of this.#calls) {
+      if (
+        call.callEventPending &&
+        !call.matched &&
+        (call.fromSpan || !call.usageKnown) &&
+        call.latencyMs !== undefined
+      )
+        return;
+      this.#emitPendingCall(call);
+    }
+    this.#emitOverflowCalls();
   }
 
   /** A call past `maxCallsPerInteraction`: only its totals are kept, in its breakdown group. */
@@ -1655,17 +1752,35 @@ export class Interaction {
   /**
    * For adapters running inside a caller's interaction (e.g. a failed Claude Agent SDK run):
    * sets the status `end()` reports unless a call is recorded afterwards, so the last step decides.
+   * A generic `error` / `app_error` marker preserves the current provider failure's status and
+   * error type. Specific error types and non-error statuses still override it.
    * @deprecated Internal, removed in 1.0.
    */
   noteOutcome(status: ResponseStatus, errorType?: string): void {
     this.hintOutcome(status, errorType);
   }
 
+  /** The current failed provider step, unless a later call or explicit outcome replaced it. */
+  #providerFailure(): { status: ResponseStatus; errorType: string } | undefined {
+    const hint = this.#outcome?.calls === this.#callCount ? this.#outcome : undefined;
+    if (hint) {
+      if (hint.errorType && hint.errorType !== 'app_error' && hint.status !== 'success')
+        return { status: hint.status, errorType: hint.errorType };
+    } else {
+      const last = this.#last;
+      const errorType = last?.errorType ?? FINISH_ERRORS.get(String(last?.finishReason));
+      if (errorType && errorType !== 'app_error')
+        return { status: statusForErrorType(errorType), errorType };
+    }
+    return undefined;
+  }
+
   /**
    * @internal The status `end()` reports unless a call is recorded afterwards; `pauseReason`
-   * says what a `paused` run waits for.
+   * says what a `paused` run waits for. Generic app errors preserve a current provider failure.
    */
   hintOutcome(status: ResponseStatus, errorType?: string, pauseReason?: PauseReason): void {
+    if (status === 'error' && errorType === 'app_error' && this.#providerFailure()) return;
     this.#outcome = { status, errorType, pauseReason, calls: this.#callCount };
   }
 
@@ -1703,7 +1818,7 @@ export class Interaction {
   primaryModel(model: string, provider?: string, persistent = false): void {
     if (this.#primary?.persistent && !persistent) return;
     this.#primary = {
-      model,
+      model: canonicalModel(model),
       provider,
       calls: this.#callCount,
       ...(persistent ? { persistent: true } : {}),
@@ -1882,10 +1997,12 @@ export class Interaction {
           ),
         'pause',
       );
+      if (built) dropSdkAliases(extras, built);
       const props = built && { ...extras, ...built };
       const droppable = built ? Object.keys(extras).filter((key) => !(key in built)) : [];
       // Finalization belongs to segment latency, not to the wait before resume.
       this.#pausedAt = Date.now();
+      this.#emitPendingCalls();
       this.#pausedResponse = props;
       this.#calls.length = 0;
       this.#overflow.clear();
@@ -2086,7 +2203,11 @@ export class Interaction {
     this.#send('ai_task_started', () => this.#base());
   }
 
-  /** Emits the segment response and returns its properties. A paused end can resume; a final end is idempotent. Never throws. */
+  /**
+   * Emits the segment response and returns its properties. A paused end can resume; a final end
+   * is idempotent. A generic `error` / `app_error` preserves the current provider failure;
+   * specific error types and non-error statuses override it. Never throws.
+   */
   end(options: EndOptions = {}): Record<string, unknown> | undefined {
     try {
       const scope = this.#savedScope();
@@ -2174,6 +2295,7 @@ export class Interaction {
       return this.#pausedResponse;
     this.#close();
     this.#settled = true;
+    this.#emitPendingCalls();
     const extras = customProperties(extraProperties, this.captureContent);
     const built = safe(
       () =>
@@ -2188,6 +2310,7 @@ export class Interaction {
         ),
       'end',
     );
+    if (built) dropSdkAliases(extras, built);
     const props = built && { ...extras, ...built };
     if (built && props) {
       // Extras the SDK overwrote are SDK values now; only the rest may be dropped to fit.
@@ -2301,11 +2424,10 @@ export class Interaction {
       try {
         const extra = rule.properties(tool.args, tool.result);
         if (extra && typeof extra === 'object' && !Array.isArray(extra))
-          outcome.properties = Object.fromEntries(
-            Object.entries(extra).filter(
-              ([key]) =>
-                !dropContentProperty(key, this.captureContent) && !TOOL_EVENT_RESERVED.has(key),
-            ),
+          outcome.properties = guardEventProperties(
+            extra,
+            this.captureContent,
+            TOOL_EVENT_RESERVED,
           );
       } catch (err) {
         reportError('user_callback', 'eventRules.properties', err);
@@ -2333,12 +2455,7 @@ export class Interaction {
       const outcome = tool.ruleOutcome ?? this.#toolRuleOutcome(tool);
       if (outcome.suppressed) return;
       const custom = outcome.properties;
-      const p: Record<string, unknown> = Object.fromEntries(
-        Object.entries(custom).filter(
-          ([key]) =>
-            !dropContentProperty(key, this.captureContent) && !TOOL_EVENT_RESERVED.has(key),
-        ),
-      );
+      const p = guardEventProperties(custom, this.captureContent, TOOL_EVENT_RESERVED);
       const base = this.#base();
       // SDK overrides are no longer custom properties and must survive size trimming.
       let customKeys = Object.keys(p).filter((key) => !Object.hasOwn(base, key));
@@ -2361,6 +2478,16 @@ export class Interaction {
         p.result_size_bytes = size;
         customKeys = customKeys.filter((key) => key !== 'result_size_bytes');
       }
+      for (const key of customKeys) {
+        const normalized = normalizePropertyKey(key);
+        if (
+          key !== normalized &&
+          (Object.hasOwn(base, normalized) ||
+            (normalized === 'mcp_server' && tool.mcpServer !== undefined) ||
+            (normalized === 'result_size_bytes' && size !== undefined))
+        )
+          Reflect.deleteProperty(p, key);
+      }
       this.#send(rule.event, () => fitToolEventProperties(rule.event, p, customKeys));
     });
   }
@@ -2382,6 +2509,7 @@ export class Interaction {
         c.fromSpan === fromSpan ||
         c.matched ||
         (c.provider ?? '') !== (call.provider ?? '') ||
+        (c.agentName && call.agentName && c.agentName !== call.agentName) ||
         (c.responseId && call.responseId) ||
         !sameModel(c.model, call.model) ||
         c.startedAt > endedAt + 1 ||
@@ -2439,6 +2567,10 @@ export class Interaction {
     beforeCapture?.();
     const calls = this.#allCalls();
     const last = this.#last;
+    if (status === 'error' && errorType === 'app_error') {
+      const failure = this.#providerFailure();
+      if (failure) ({ status, errorType } = failure);
+    }
     // The last call decides: a failed final call fails the answer even after earlier
     // successes (the app caught the error), while a retry that succeeded is a success.
     // The SDK closing an open interaction (shutdown, TTL): the answer never finished.
@@ -2709,8 +2841,11 @@ function creditedTotal(calls: readonly RecordedCall[]): number | undefined {
  */
 function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
   kept.matched = true;
+  if (later.callCount > kept.callCount && !kept.creditsExplicit) kept.credits = later.credits;
+  kept.callCount = Math.max(kept.callCount, later.callCount);
   const adapter = later.fromSpan ? kept : later;
   if (adapter === later && later.usageKnown && !later.errorType) {
+    kept.rawModel = later.rawModel ?? later.model;
     kept.inputTokens = later.inputTokens;
     kept.outputTokens = later.outputTokens;
     kept.reasoningTokens = later.reasoningTokens;
@@ -2724,6 +2859,7 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.creditsExplicit = later.creditsExplicit;
     kept.usageKnown = true;
   } else if (!kept.usageKnown && later.usageKnown) {
+    kept.rawModel = later.rawModel ?? later.model;
     kept.inputTokens = later.inputTokens;
     kept.outputTokens = later.outputTokens;
     kept.reasoningTokens = later.reasoningTokens;
@@ -2738,12 +2874,18 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.usageKnown = true;
   }
   if (kept.costUsd === undefined && !kept.errorType) kept.costUsd = later.costUsd;
-  kept.errorCount = Math.max(kept.errorCount, later.errorCount);
+  // The latest provider classification wins; a known finish failure stays more specific.
+  kept.errorType = later.errorType;
+  kept.errorCount = later.errorCount;
+  if (!FINISH_ERRORS.has(String(kept.finishReason)))
+    kept.finishReason = nonEmpty(later.finishReason) ?? kept.finishReason;
+  else if (FINISH_ERRORS.get(String(later.finishReason)) === 'length')
+    kept.finishReason = later.finishReason;
+  if (kept.errorType === 'cancelled') kept.costUsd = kept.credits = undefined;
   kept.model ??= later.model;
   kept.requestedModel ??= later.requestedModel;
   kept.agentName ??= later.agentName;
   kept.responseId ??= later.responseId;
-  kept.finishReason ??= later.finishReason;
   kept.serviceTier ??= later.serviceTier;
   // A span cannot supply credits computed from usage the adapter replaced.
   if (kept.credits === undefined && !kept.errorType && !kept.usageKnown) {

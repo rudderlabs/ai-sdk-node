@@ -510,7 +510,7 @@ it.each(['openai', 'tracing'] as const)(
           endedAt: startedAt,
           inputTokens: integration === 'openai' ? 10 : 1,
         }),
-      ).toBe(false);
+      ).toBe(integration === 'openai');
     });
     expect(hookCalls).toBe(1);
     expect(analytics.named('ai_llm_response_received')).toHaveLength(1);
@@ -613,7 +613,7 @@ describe('second review regressions', () => {
           callPurpose: 'planning',
           byok: true,
         }),
-      ).toBe(false);
+      ).toBe(true);
       expect(
         i.recordCall({
           ...call,

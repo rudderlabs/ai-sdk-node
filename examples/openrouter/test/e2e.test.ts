@@ -76,7 +76,7 @@ it('reports OpenRouter usage.cost, the served vendor and the requested router mo
   expect(response).toMatchObject({
     llm_call_count: 1,
     primary_provider: 'anthropic',
-    primary_model: 'anthropic/claude-sonnet-4-5',
+    primary_model: 'claude-sonnet-4-5',
     total_cost_usd: 0.00042,
   });
   expect((response.usage_breakdown as Array<Record<string, unknown>>)[0]!.requested_model).toBe(

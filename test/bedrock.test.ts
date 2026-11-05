@@ -172,7 +172,7 @@ describe('wrapBedrock: Converse', () => {
     const cost = 0.00023175;
     expect(analytics.response()).toMatchObject({
       primary_provider: 'aws.bedrock',
-      primary_model: modelId,
+      primary_model: 'claude-sonnet-4-5',
       total_input_tokens: 45,
       total_cached_input_tokens: 10,
       total_output_tokens: 8,
@@ -183,7 +183,7 @@ describe('wrapBedrock: Converse', () => {
     });
     expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
       response_id: 'request-1',
-      model: modelId,
+      model: 'claude-sonnet-4-5',
       input_tokens: 45,
       cached_input_tokens: 10,
       cost_usd: cost,
@@ -316,7 +316,7 @@ describe('wrapBedrock: Converse', () => {
     ).rejects.toBe(error);
     expect(analytics.response()).toMatchObject({ response_status: 'error', error_type: errorType });
     expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
-      model: modelId,
+      model: 'claude-sonnet-4-5',
       error_type: errorType,
     });
   });

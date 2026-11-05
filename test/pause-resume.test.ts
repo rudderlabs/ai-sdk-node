@@ -275,6 +275,41 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
+it.each(['tracing', 'unknown-usage'] as const)(
+  'emits a pending %s call exactly once after JSON restoration',
+  (source) => {
+    const analytics = setup({ emitLlmCalls: true });
+    const i = startInteraction({ userId: 'u', emitPrompt: false });
+    const track = analytics.track.bind(analytics);
+    analytics.track = (message) => {
+      track(message);
+      if (message.properties?.response_status === 'paused')
+        i.recordCall({
+          ...call,
+          integration: source === 'tracing' ? 'tracing' : 'openai',
+          usageKnown: source !== 'unknown-usage',
+          startedAt: 100,
+          endedAt: 200,
+        });
+    };
+    const snapshot = JSON.parse(JSON.stringify(i.pause())) as PausedInteraction;
+    expect(snapshot.pending_calls).toHaveLength(1);
+    expect(analytics.named('ai_llm_response_received')).toHaveLength(0);
+    const resumed = startInteraction({ resume: snapshot });
+    resumed.resume();
+    resumed.end();
+    resumed.end();
+    expect(analytics.named('ai_response_received').map((e) => e.properties.llm_call_count)).toEqual(
+      [0, 1],
+    );
+    expect(last(analytics)).toMatchObject({ total_input_tokens: 10, total_output_tokens: 2 });
+    expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+      input_tokens: 10,
+      output_tokens: 2,
+    });
+  },
+);
+
 it.each(['openai', 'tracing'] as const)(
   'deduplicates pending adapter/span twins after JSON restoration (first=%s)',
   (first) => {
@@ -315,7 +350,7 @@ it.each(['openai', 'tracing'] as const)(
     };
     const expected = run(false);
     expect(expected).toEqual({
-      accepted: false,
+      accepted: first === 'tracing',
       third: true,
       separate: true,
       calls: 3,

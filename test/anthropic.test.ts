@@ -37,6 +37,81 @@ const raw = () => new Anthropic({ apiKey: 'test', baseURL: llm.anthropicBaseUrl,
 const client = (options?: Parameters<typeof wrapAnthropic>[1]) => wrapAnthropic(raw(), options);
 
 describe('messages.create', () => {
+  it.each([false, true])('merged_wrapper_records_tools (stream: %s)', async (stream) => {
+    const analytics = setup({
+      toolBreakdown: true,
+      eventRules: { tools: { lookup_order: 'order_looked_up' } },
+    });
+    const message = {
+      id: 'msg_merge_tools',
+      type: 'message',
+      role: 'assistant',
+      model: 'claude-haiku-4-5',
+      content: [{ type: 'tool_use', id: 'tool_merge', name: 'lookup_order', input: {} }],
+      stop_reason: 'tool_use',
+      stop_sequence: null,
+      usage: { input_tokens: 20, output_tokens: 12 },
+    };
+    const reply = stream
+      ? {
+          sse: [
+            {
+              event: 'message_start',
+              data: { type: 'message_start', message: { ...message, content: [] } },
+            },
+            {
+              event: 'content_block_start',
+              data: { type: 'content_block_start', index: 0, content_block: message.content[0] },
+            },
+            {
+              event: 'content_block_stop',
+              data: { type: 'content_block_stop', index: 0 },
+            },
+            {
+              event: 'message_delta',
+              data: {
+                type: 'message_delta',
+                delta: { stop_reason: 'tool_use' },
+                usage: message.usage,
+              },
+            },
+            { event: 'message_stop', data: { type: 'message_stop' } },
+          ],
+        }
+      : { json: message };
+    llm.script('anthropic.messages', reply, reply);
+    await aiInteraction({ userId: 'u' }, async (i) => {
+      i.recordCall({
+        integration: 'tracing',
+        provider: 'anthropic',
+        model: message.model,
+        responseId: message.id,
+        inputTokens: 20,
+        outputTokens: 12,
+      });
+      const anthropic = client();
+      for (let n = 0; n < 2; n++) {
+        const result = await anthropic.messages.create({
+          model: message.model,
+          max_tokens: 20,
+          messages: ask('hi'),
+          stream,
+        });
+        if (stream) {
+          for await (const _ of result as AsyncIterable<unknown>) {
+            // Consume the stream through its terminal event.
+          }
+        }
+      }
+    });
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 1,
+      tool_call_count: 1,
+      tool_breakdown: [{ tool_name: 'lookup_order', call_count: 1 }],
+    });
+    expect(analytics.named('order_looked_up')).toHaveLength(1);
+  });
+
   it('normalises cache tokens into input tokens and prices cache reads and writes', async () => {
     const analytics = setup({ prices: PRICES });
     const anthropic = client();
@@ -665,7 +740,7 @@ describe('setup', () => {
     await client({ provider }).messages.create({ model, max_tokens: 10, messages: ask('hi') });
     expect(analytics.response()).toMatchObject({
       primary_provider: provider,
-      primary_model: model,
+      primary_model: 'claude-sonnet-4-5',
     });
     expect(analytics.response().total_cost_usd).toBeGreaterThan(0);
   });
@@ -902,4 +977,76 @@ describe('a stream the handler returns', () => {
     expect(events).toBeGreaterThan(2);
     expect(analytics.response()).toMatchObject({ response_status: 'success', llm_call_count: 1 });
   });
+});
+
+describe('audit Anthropic provider failures', () => {
+  it.each([
+    [504, 'timeout', 'timeout'],
+    [429, 'error', 'rate_limit'],
+    [500, 'error', 'api_error'],
+  ] as const)(
+    'keeps provider classification for %s after app_error',
+    async (code, status, errorType) => {
+      const analytics = setup();
+      llm.script('anthropic.messages', {
+        status: code,
+        json: {
+          type: 'error',
+          error: {
+            type: code === 429 ? 'rate_limit_error' : 'api_error',
+            message: 'provider failed',
+          },
+        },
+      });
+      await aiInteraction({ userId: 'u' }, async (interaction) => {
+        await expect(
+          client().messages.create({ model: 'claude-opus-5', max_tokens: 2, messages: ask('hi') }),
+        ).rejects.toThrow();
+        // eslint-disable-next-line @typescript-eslint/no-deprecated -- supported legacy app marker
+        interaction.noteOutcome('error', 'app_error');
+      });
+      expect(analytics.response()).toMatchObject({
+        response_status: status,
+        error_type: errorType,
+      });
+    },
+  );
+
+  it.each([
+    ['anthropic.claude-haiku-4-5-20251001-v1:0', 'aws.bedrock'],
+    ['us.anthropic.claude-opus-5', 'aws.bedrock'],
+    ['claude-haiku-4-5@20251001', 'gcp.vertex_ai'],
+  ])(
+    'canonicalizes deployed model %s without changing returned messages',
+    async (model, provider) => {
+      const canonical = model.includes('opus') ? 'claude-opus-5' : 'claude-haiku-4-5';
+      const analytics = setup({
+        emitLlmCalls: true,
+        prices: { [canonical]: { ...SONNET, provider } },
+      });
+      llm.script('anthropic.messages', {
+        json: {
+          id: 'msg_cloud',
+          type: 'message',
+          role: 'assistant',
+          model,
+          content: [{ type: 'text', text: 'Hi' }],
+          stop_reason: 'end_turn',
+          stop_sequence: null,
+          usage: { input_tokens: 5, output_tokens: 1 },
+        },
+      });
+      const response = await aiInteraction({ userId: 'u' }, () =>
+        client({ provider }).messages.create({ model: model, max_tokens: 2, messages: ask('hi') }),
+      );
+      expect(response.model).toBe(model);
+      expect(analytics.response()).toMatchObject({
+        primary_model: canonical,
+        primary_provider: provider,
+        usage_breakdown: [expect.objectContaining({ model: canonical })],
+      });
+      expect(analytics.response().total_cost_usd).toBeCloseTo(0.00003, 8);
+      expect(analytics.one('ai_llm_response_received').properties.model).toBe(canonical);
+    },
+  );
 });

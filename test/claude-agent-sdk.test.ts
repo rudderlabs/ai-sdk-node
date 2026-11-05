@@ -17,7 +17,7 @@ import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { aiContext, aiInteraction, flush, Interaction, registerPrice } from '../src/index.ts';
-import { configure, startInteraction, type ErrorInfo } from '../src/index.ts';
+import { configure, startInteraction, type CreditCall, type ErrorInfo } from '../src/index.ts';
 import {
   PromptWatch,
   type ClaudeUsageBaseline,
@@ -624,7 +624,7 @@ describe('trackedQuery', () => {
     },
   );
 
-  it('reports the dated API model ID, with per-model call counts, when the CLI keys usage by alias', async () => {
+  it('reports the canonical model with per-model call counts when the CLI keys usage by alias', async () => {
     const analytics = setup();
     const DATED = 'claude-haiku-4-5-20251001';
     const usage = {
@@ -693,12 +693,263 @@ describe('trackedQuery', () => {
     llm.reset();
     const p = analytics.response();
     const breakdown = p.usage_breakdown as Array<Record<string, unknown>>;
-    expect(p.primary_model).toBe(DATED);
+    expect(p.primary_model).toBe('claude-haiku-4-5');
     expect(p.primary_provider).toBe('anthropic');
-    const main = breakdown.find((e) => e.model === DATED);
+    const main = breakdown.find((e) => e.model === 'claude-haiku-4-5');
     expect(main, JSON.stringify(breakdown)).toMatchObject({ call_count: 2, provider: 'anthropic' });
-    expect(breakdown.some((e) => e.model === 'claude-haiku-4-5')).toBe(false);
+    expect(breakdown.some((e) => e.model === DATED)).toBe(false);
   });
+
+  it.each([undefined, 0.004])(
+    'prices and credits each deployed ID once under one usage alias (SDK cost: %s)',
+    async (sdkCost) => {
+      const older = 'claude-sonnet-4-5-20250929';
+      const newer = 'claude-sonnet-4-5-20251001';
+      const credits = vi.fn(({ model }: CreditCall) => (model === older ? 1 : 3));
+      const analytics = setup({ credits, emitLlmCalls: true });
+      registerPrice(older, { provider: 'anthropic', inputPerMtok: 3, outputPerMtok: 15 });
+      registerPrice(newer, { provider: 'anthropic', inputPerMtok: 15, outputPerMtok: 75 });
+      const final = result({
+        num_turns: 2,
+        total_cost_usd: sdkCost ?? 0,
+        usage: {
+          input_tokens: 60,
+          output_tokens: 20,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 0,
+        } as SDKResultMessage['usage'],
+        modelUsage: {
+          'claude-sonnet-4-5': {
+            ...result().modelUsage['claude-opus-4-1']!,
+            inputTokens: 60,
+            outputTokens: 20,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            costUSD: sdkCost ?? 0,
+          },
+        },
+      });
+      if (sdkCost === undefined) {
+        Reflect.deleteProperty(final, 'total_cost_usd');
+        Reflect.deleteProperty(final.modelUsage['claude-sonnet-4-5']!, 'costUSD');
+      }
+      const first = assistantMessage({
+        id: 'older',
+        model: older,
+        input: 40,
+        output: 8,
+        sessionId: final.session_id,
+      });
+      async function* source() {
+        yield first;
+        yield first; // Repeated assistant messages must not duplicate usage or credits.
+        yield assistantMessage({
+          id: 'newer',
+          model: newer,
+          input: 20,
+          output: 12,
+          sessionId: final.session_id,
+        });
+        yield final;
+      }
+      vi.mocked(query).mockImplementationOnce(() => source() as ReturnType<typeof query>);
+      for await (const _ of trackedQuery({ prompt: 'hi', options: { env: {} } }, { userId: 'u' }));
+
+      expect(credits).toHaveBeenCalledTimes(2);
+      for (const [model, inputTokens, outputTokens, costUsd] of [
+        [older, 40, 8, sdkCost === undefined ? 0.00024 : 0.002],
+        [newer, 20, 12, sdkCost === undefined ? 0.0012 : 0.002],
+      ]) {
+        expect(credits).toHaveBeenCalledWith(
+          expect.objectContaining({
+            provider: 'anthropic',
+            model,
+            inputTokens,
+            outputTokens,
+            costUsd,
+            callCount: 1,
+          }),
+        );
+      }
+      expect(analytics.response()).toMatchObject({
+        primary_model: 'claude-sonnet-4-5',
+        llm_call_count: 2,
+        total_input_tokens: 60,
+        total_output_tokens: 20,
+        total_cost_usd: sdkCost ?? 0.00144,
+        total_credits: 4,
+        usage_breakdown: [
+          expect.objectContaining({
+            model: 'claude-sonnet-4-5',
+            call_count: 2,
+            cost_usd: sdkCost ?? 0.00144,
+            credits: 4,
+          }),
+        ],
+      });
+      expect(analytics.named('ai_llm_response_received')).toHaveLength(2);
+      expect(analytics.named('ai_llm_response_received').map((e) => e.properties.model)).toEqual([
+        'claude-sonnet-4-5',
+        'claude-sonnet-4-5',
+      ]);
+    },
+  );
+
+  it.each([
+    ['claude-sonnet-4-5-latest', 'claude-sonnet-4-5-20250929', 'claude-sonnet-4-5'],
+    ['claude-3-5-sonnet', 'claude-3-5-sonnet-v2@20241022', 'claude-3-5-sonnet-v2'],
+  ])(
+    'matches usage alias %s before canonicalising emitted values',
+    async (alias, deployed, emitted) => {
+      const credits = vi.fn(() => 2);
+      const analytics = setup({ credits, emitLlmCalls: true });
+      registerPrice(deployed, { inputPerMtok: 3, outputPerMtok: 15 });
+      const final = result({
+        usage: { input_tokens: 60, output_tokens: 20 } as SDKResultMessage['usage'],
+        modelUsage: {
+          [alias]: {
+            ...result().modelUsage['claude-opus-4-1']!,
+            inputTokens: 60,
+            outputTokens: 20,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+          },
+        },
+      });
+      Reflect.deleteProperty(final.modelUsage[alias]!, 'costUSD');
+      Reflect.deleteProperty(final, 'total_cost_usd');
+      async function* source() {
+        for (const id of ['first', 'second']) {
+          yield assistantMessage({
+            id,
+            model: deployed,
+            input: 30,
+            output: 10,
+            sessionId: final.session_id,
+          });
+        }
+        yield final;
+      }
+      await aiInteraction({ userId: 'u' }, async () => {
+        for await (const _ of trackMessages(source()));
+      });
+      expect(credits).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          model: deployed,
+          callCount: 2,
+          inputTokens: 60,
+          outputTokens: 20,
+          costUsd: 0.00048,
+        }),
+      );
+      expect(analytics.response()).toMatchObject({
+        primary_model: emitted,
+        llm_call_count: 2,
+        total_input_tokens: 60,
+        total_output_tokens: 20,
+        total_cost_usd: 0.00048,
+        total_credits: 2,
+        usage_breakdown: [expect.objectContaining({ model: emitted, call_count: 2 })],
+      });
+      expect(analytics.one('ai_llm_response_received').properties.model).toBe(emitted);
+    },
+  );
+
+  it.each([false, true])(
+    'conserves turn extras across deployed IDs (resumed: %s)',
+    async (resumed) => {
+      const older = 'claude-sonnet-4-5-20250929';
+      const newer = 'claude-sonnet-4-5-20251001';
+      // Reverse observation order too: server-tool ownership must not depend on it.
+      for (const reverse of [false, true]) {
+        const credits = vi.fn(() => 1);
+        const analytics = setup({ credits, emitLlmCalls: true });
+        for (const model of [older, newer])
+          registerPrice(model, {
+            inputPerMtok: 1,
+            outputPerMtok: 2,
+            cacheWritePerMtok: 5,
+            cacheWrite1hPerMtok: 10,
+            serverToolPerCall: { web_search: 0.01, web_fetch: 0.02 },
+          });
+        const final = result({
+          usage: {
+            input_tokens: 30,
+            output_tokens: 6,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 10,
+            cache_creation: { ephemeral_1h_input_tokens: 8 },
+            server_tool_use: { web_search_requests: 2, web_fetch_requests: 1 },
+            service_tier: 'standard',
+          } as SDKResultMessage['usage'],
+          modelUsage: {
+            'claude-sonnet-4-5-latest': {
+              ...result().modelUsage['claude-opus-4-1']!,
+              inputTokens: 30,
+              outputTokens: 6,
+              cacheReadInputTokens: 0,
+              cacheCreationInputTokens: 10,
+            },
+          },
+        });
+        Reflect.deleteProperty(final.modelUsage['claude-sonnet-4-5-latest']!, 'costUSD');
+        Reflect.deleteProperty(final, 'total_cost_usd');
+        const messages = [
+          [older, 10, 2, 3],
+          [newer, 20, 4, 7],
+        ] as const;
+        await aiInteraction({ userId: 'u' }, (interaction) => {
+          const recorder = new ResultRecorder(undefined, { resumed, remembered: false, env: {} });
+          for (const [model, input, output, write] of reverse
+            ? [...messages].reverse()
+            : messages) {
+            const message = assistantMessage({
+              id: model,
+              model,
+              input,
+              output,
+              sessionId: final.session_id,
+            });
+            if (message.type === 'assistant')
+              message.message.usage.cache_creation_input_tokens = write;
+            recorder.observe(interaction, message);
+          }
+          recorder.record(interaction, final);
+        });
+        expect(credits).toHaveBeenCalledTimes(2);
+        expect(credits).toHaveBeenCalledWith(
+          expect.objectContaining({ model: older, costUsd: 0.000039 }),
+        );
+        expect(credits).toHaveBeenCalledWith(
+          expect.objectContaining({ model: newer, costUsd: 0.040093 }),
+        );
+        expect(analytics.response()).toMatchObject({
+          llm_call_count: 2,
+          total_input_tokens: 40,
+          total_output_tokens: 6,
+          total_cost_usd: 0.040132,
+          usage_breakdown: [
+            expect.objectContaining({
+              model: 'claude-sonnet-4-5',
+              cache_write_tokens: 10,
+              cache_write_1h_tokens: 8,
+              server_tool_call_count: 3,
+              server_tool_cost_usd: 0.04,
+            }),
+          ],
+        });
+        const events = analytics.named('ai_llm_response_received').map((e) => e.properties);
+        expect(events.filter((e) => e.server_tool_call_count)).toHaveLength(1);
+        expect(events.map((e) => e.cache_write_1h_tokens).sort()).toEqual([2, 6]);
+        for (const event of events) {
+          expect(event.cache_write_1h_tokens as number).toBeLessThanOrEqual(
+            event.cache_write_tokens as number,
+          );
+          expect(event.service_tier).toBe('standard');
+        }
+      }
+    },
+  );
 
   it('records a cancelled call on the enclosing interaction when the caller stops early', async () => {
     const analytics = setup();
@@ -1226,7 +1477,7 @@ describe('trackedQuery', () => {
       output_tokens: 9, // the highest count seen for the message
       provider: 'aws.bedrock', // from the session's usage row
     });
-    expect(rows[haiku]).toMatchObject({ input_tokens: 10 + 18664 + 668 });
+    expect(rows['claude-haiku-4-5']).toMatchObject({ input_tokens: 10 + 18664 + 668 });
   });
 
   it('keeps native Claude Agent SDK MCP server names separate from tool names', async () => {
@@ -1861,7 +2112,7 @@ describe('trackMessages primary fallbacks', () => {
       interaction.recordCall({ model: 'summarizer', provider: 'openai' });
     });
     expect(analytics.response()).toMatchObject({
-      primary_model: model,
+      primary_model: 'claude-sonnet-4-5',
       primary_provider: 'aws.bedrock',
     });
   });
@@ -3171,4 +3422,154 @@ describe('limits: per-stream maps', () => {
     expect(calls).toEqual([{ kind: 'limit_reached', where: 'claude-agent-sdk.seenMessages' }]);
     interaction.end();
   });
+});
+
+describe('audit Agent provider and outcome regressions', () => {
+  const interrupted = () =>
+    result({
+      subtype: 'error_during_execution',
+      is_error: true,
+      terminal_reason: 'aborted_streaming',
+      modelUsage: {},
+      usage: {} as never,
+      total_cost_usd: 0,
+    } as never);
+  async function* messages(final = interrupted()) {
+    yield assistantMessage({ id: 'main', model: 'claude-opus-5', sessionId: final.session_id });
+    yield final;
+  }
+
+  it.each([
+    ['CLAUDE_CODE_USE_BEDROCK', 'aws.bedrock'],
+    ['CLAUDE_CODE_USE_VERTEX', 'gcp.vertex_ai'],
+  ])('uses query options.env for interrupted aliases: %s', async (flag, provider) => {
+    const analytics = setup();
+    vi.stubEnv('CLAUDE_CODE_USE_BEDROCK', '0');
+    vi.stubEnv('CLAUDE_CODE_USE_VERTEX', '0');
+    vi.mocked(query).mockImplementationOnce(() => messages() as ReturnType<typeof query>);
+    try {
+      for await (const _ of trackedQuery(
+        { prompt: 'hi', options: { env: { [flag]: '1' } } },
+        { userId: 'u' },
+      )) {
+        /* consume */
+      }
+      expect(analytics.response()).toMatchObject({
+        primary_provider: provider,
+        primary_model: 'claude-opus-5',
+        response_status: 'cancelled',
+        llm_call_count: 0,
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
+    ['CLAUDE_CODE_USE_BEDROCK', 'aws.bedrock'],
+    ['CLAUDE_CODE_USE_VERTEX', 'gcp.vertex_ai'],
+  ])('uses process.env when query has no env: %s', async (flag, provider) => {
+    const analytics = setup();
+    vi.stubEnv('CLAUDE_CODE_USE_BEDROCK', '0');
+    vi.stubEnv('CLAUDE_CODE_USE_VERTEX', '0');
+    vi.stubEnv(flag, '1');
+    vi.mocked(query).mockImplementationOnce(() => messages() as ReturnType<typeof query>);
+    try {
+      for await (const _ of trackedQuery({ prompt: 'hi' }, { userId: 'u' })) {
+        /* consume */
+      }
+      expect(analytics.response().primary_provider).toBe(provider);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
+    ['CLAUDE_CODE_USE_BEDROCK', 'aws.bedrock'],
+    ['CLAUDE_CODE_USE_VERTEX', 'gcp.vertex_ai'],
+  ])('uses query env for a run ending without a result: %s', async (flag, provider) => {
+    const analytics = setup();
+    async function* source() {
+      yield assistantMessage({ id: 'main', model: 'claude-opus-5' });
+    }
+    vi.mocked(query).mockImplementationOnce(() => source() as ReturnType<typeof query>);
+    for await (const _ of trackedQuery(
+      { prompt: 'hi', options: { env: { [flag]: '1' } } },
+      { userId: 'u' },
+    )) {
+      /* consume */
+    }
+    expect(analytics.response()).toMatchObject({
+      primary_provider: provider,
+      primary_model: 'claude-opus-5',
+      llm_call_count: 1,
+    });
+    expect(analytics.response().usage_breakdown).toEqual([
+      expect.objectContaining({ provider, model: 'claude-opus-5' }),
+    ]);
+  });
+
+  it('an explicit empty query env overrides process flags', async () => {
+    const analytics = setup();
+    vi.stubEnv('CLAUDE_CODE_USE_BEDROCK', '1');
+    vi.mocked(query).mockImplementationOnce(() => messages() as ReturnType<typeof query>);
+    try {
+      for await (const _ of trackedQuery({ prompt: 'hi', options: { env: {} } }, { userId: 'u' })) {
+        /* consume */
+      }
+      expect(analytics.response().primary_provider).toBe('anthropic');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each(['bedrock', 'vertex'])(
+    'remembers usage provider over the environment: %s',
+    async (provider) => {
+      const analytics = setup();
+      const first = result({
+        modelUsage: {
+          'claude-opus-5': {
+            ...result().modelUsage['claude-opus-4-1']!,
+            provider,
+          },
+        },
+      });
+      async function* source() {
+        yield* messages(first);
+        yield* messages(interrupted());
+      }
+      for await (const _ of trackMessages(source(), { userId: 'u' })) {
+        /* consume */
+      }
+      expect(analytics.named('ai_response_received').at(-1)!.properties.primary_provider).toBe(
+        provider === 'bedrock' ? 'aws.bedrock' : 'gcp.vertex_ai',
+      );
+    },
+  );
+
+  it.each([
+    [504, 'timeout', 'timeout'],
+    [429, 'error', 'rate_limit'],
+    [500, 'error', 'api_error'],
+  ] as const)(
+    'keeps provider classification for %s after app_error',
+    async (code, status, errorType) => {
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, async (interaction) => {
+        for await (const _ of trackMessages(
+          messages(result({ is_error: true, api_error_status: code })),
+          { interaction },
+        )) {
+          /* consume */
+        }
+        // eslint-disable-next-line @typescript-eslint/no-deprecated -- supported legacy app marker
+        interaction.noteOutcome('error', 'app_error');
+      });
+      expect(analytics.response()).toMatchObject({
+        response_status: status,
+        error_type: errorType,
+      });
+    },
+  );
 });

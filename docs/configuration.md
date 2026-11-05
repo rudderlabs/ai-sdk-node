@@ -137,7 +137,11 @@ Warnings (a dropped event, an invalid option, a flush timeout) go to `console.wa
 
 `resume` (a `PausedInteraction` snapshot from `interaction.pause()`) continues that paused run instead of starting one: see [Pauses and resumes](#pauses-and-resumes).
 
-`interaction.end()` (manual control) takes `status`, `errorType`, `pauseReason` (with `status: 'paused'`, default `other`), `blockReason` (with `status: 'blocked'`: `guardrail`, `policy`, `unsupported`, `skipped` or `other`, the default), `clientDisconnected`, `responseText` (sent as `response_text` only with content capture on) and `extraProperties` (custom properties for `ai_response_received`; SDK-owned names are ignored).
+`interaction.end()` (manual control) takes `status`, `errorType`, `pauseReason` (with `status: 'paused'`, default `other`), `blockReason` (with `status: 'blocked'`: `guardrail`, `policy`, `unsupported`, `skipped` or `other`, the default), `clientDisconnected`, `responseText` (sent as `response_text` only with content capture on) and `extraProperties` (custom properties for `ai_response_received`; SDK-owned names are ignored, including camelCase, PascalCase, hyphenated and space-separated variants).
+
+`noteOutcome('error', 'app_error')` and `end({ status: 'error', errorType: 'app_error' })` preserve the current provider failure's status and error type (for example `timeout` or `rate_limit`). A later successful call clears that classification. Specific app error types and non-error statuses still override it.
+
+Custom content names such as `promptText`, `PromptText` and `prompt-text` follow the same capture rule as `prompt_text`; warnings name the original key once. Unrelated metadata such as `promptLength` and `cardKinds` is kept.
 
 **`aiContext(values, fn)`** runs `fn` with request-wide defaults: `userId`, `anonymousId`, `conversationId`, `feature`, `accountId`, `onBehalfOf`, `surface`, `agentVersion`, `variant`, `analytics`, `context`, `request` and `cookies` (only the RudderStack cookies are kept). Nested contexts inherit what they do not set; `undefined`, `null` and `''` inherit too. `currentContext()` returns the active values, `currentInteraction()` the active interaction.
 

@@ -40,7 +40,12 @@ export interface ConfigureOptions {
   azureDeploymentModels?: Record<string, string> | undefined;
   /** Send `prompt_text`, `response_text` and `feedback_text`. Off by default: treat these as personal data. */
   captureContent?: boolean;
-  /** Also emit one `ai_llm_response_received` per model call. Off by default. */
+  /**
+   * Also emit one `ai_llm_response_received` per model call. Off by default.
+   * Retained, timed tracing or unknown-usage reports wait for a twin or End/Pause,
+   * so the event includes merged usage and cost. Later call events wait behind
+   * them to keep call order; otherwise known wrapper reports emit immediately.
+   */
   emitLlmCalls?: boolean;
   /** Also emit `ai_task_started` when an `aiTask` run starts (not when it resumes). Off by default. */
   emitTaskStarted?: boolean;

@@ -110,7 +110,7 @@ describe('interaction totals', () => {
       trigger: 'user',
       llm_call_count: 3,
       tool_call_count: 2,
-      primary_model: 'claude-sonnet-4-5-20250929',
+      primary_model: 'claude-sonnet-4-5',
       primary_provider: 'anthropic',
       total_input_tokens: 5480,
       total_output_tokens: 640,

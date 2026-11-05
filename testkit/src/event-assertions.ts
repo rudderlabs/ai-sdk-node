@@ -1,5 +1,6 @@
 // assertAiEvents: field-by-field checks of one interaction's events (spec/fixtures/CASSETTE-FORMAT.md).
 
+import { canonicalModel } from '../../src/core/provider-normalization.ts';
 import { AssertionError } from 'node:assert';
 import { readFileSync } from 'node:fs';
 import { expectedInteractions, providerFacts, type Cassette, type Usage } from './cassettes.ts';
@@ -11,6 +12,7 @@ export interface ExpectedAiEvents {
   conversation_id?: string;
   status?: string;
   provider?: string;
+  /** A deployed or canonical model ID; Claude IDs are compared in canonical form. */
   model?: string | null;
   finish_reason?: string | null;
   llm_call_count?: number;
@@ -80,7 +82,12 @@ export function assertAiEvents(
   if (expected.status !== undefined) equal('response_status', p.response_status, expected.status);
   if (expected.provider !== undefined)
     equal('primary_provider', p.primary_provider, expected.provider);
-  if (expected.model !== undefined) equal('primary_model', p.primary_model, expected.model);
+  if (expected.model !== undefined)
+    equal(
+      'primary_model',
+      p.primary_model,
+      expected.model ? canonicalModel(expected.model) : expected.model,
+    );
   if (expected.finish_reason !== undefined)
     equal('finish_reason', normalise(p.finish_reason), normalise(expected.finish_reason));
   if (expected.llm_call_count !== undefined)

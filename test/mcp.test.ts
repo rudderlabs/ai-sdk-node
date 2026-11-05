@@ -19,6 +19,7 @@ import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { z } from 'zod';
 import { z as z3 } from 'zod/v3';
 import { configure, type ErrorInfo } from '../src/index.ts';
+import { rearmWarning } from '../src/core/debug.ts';
 import { callState, memory, resetMcpMemory, serverMemory } from '../src/mcp/memory.ts';
 import { dropOlderThan } from '../src/mcp/util.ts';
 import {
@@ -749,6 +750,106 @@ describe('wrapMcpServer: declared tool events and capability requests', () => {
       audience_id: 'aud_1',
     });
   });
+
+  it.each([
+    [false, undefined],
+    [true, undefined],
+    [true, false],
+    [false, true],
+  ] as const)(
+    'guards declared properties with global capture=%s and MCP capture=%s',
+    async (globalCapture, mcpCapture) => {
+      const variants = (name: string): string[] => {
+        const camel = name.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
+        return [
+          name,
+          camel,
+          camel[0]!.toUpperCase() + camel.slice(1),
+          name.toUpperCase(),
+          name.replaceAll('_', '--'),
+          name.replaceAll('_', '  '),
+          name.replaceAll('_', '.'),
+          `__${name}__`,
+        ];
+      };
+      const contentKeys = [
+        ...new Set(
+          [
+            'prompt_text',
+            'response_text',
+            'feedback_text',
+            'intent_summary',
+            'explanation',
+            'call_reason',
+            'capability_detail',
+          ].flatMap(variants),
+        ),
+      ];
+      const reservedKeys = [
+        ...new Set(
+          [
+            'mcp_session_id',
+            'server_name',
+            'server_version',
+            'account_id',
+            'client_name',
+            'client_version',
+            'protocol_version',
+            'interaction_id',
+            'trace_id',
+            'tool_name',
+            'tool_status',
+          ].flatMap(variants),
+        ),
+      ];
+      for (const key of contentKeys) rearmWarning(`content-property:${key}`);
+      const custom: Record<string, unknown> = {
+        ...Object.fromEntries(contentKeys.map((key) => [key, 'private'])),
+        ...Object.fromEntries(reservedKeys.map((key) => [key, 'spoof'])),
+        promptLength: 3,
+        promptSource: 'chat',
+        responseTimeMs: 10,
+        cardKinds: ['text'],
+      };
+      const warnings = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      onTestFinished(() => warnings.mockRestore());
+      const { server } = workspaceServer();
+      const analytics = wrap(server, {
+        captureContent: mcpCapture,
+        eventRules: {
+          tools: { create_audience: { event: 'audience_created', properties: () => custom } },
+        },
+      });
+      configure({ captureContent: globalCapture });
+      const client = await connect(server);
+      for (let call = 0; call < 2; call++)
+        await client.callTool({ name: 'create_audience', arguments: { type: 'computed' } });
+      const capture = mcpCapture ?? globalCapture;
+      expect(analytics.named('audience_created')).toHaveLength(2);
+      for (const { properties } of analytics.named('audience_created')) {
+        expect(properties).toMatchObject({
+          server_name: 'workspace-mcp',
+          tool_name: 'create_audience',
+          tool_status: 'success',
+          promptLength: 3,
+          promptSource: 'chat',
+          responseTimeMs: 10,
+          cardKinds: ['text'],
+        });
+        for (const key of contentKeys) {
+          expect(Object.hasOwn(properties, key), key).toBe(capture);
+          if (capture) expect(properties[key], key).toBe('private');
+        }
+        for (const key of reservedKeys) expect(properties[key], key).not.toBe('spoof');
+      }
+      for (const key of contentKeys)
+        expect(
+          warnings.mock.calls.filter(([m]) => String(m).includes(`custom property ${key} `)),
+        ).toHaveLength(capture ? 0 : 1);
+      expect(custom.promptText).toBe('private');
+      expect(custom.toolStatus).toBe('spoof');
+    },
+  );
 
   it('drops properties() output that takes a declared event over the 30,000-byte budget', async () => {
     const { server } = workspaceServer();

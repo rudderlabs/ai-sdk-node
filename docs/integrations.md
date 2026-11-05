@@ -283,6 +283,8 @@ A graph that stops at `interrupt()` ends its answer with `response_status: pause
 
 ## Claude Agent SDK
 
+Provider hints from model IDs and usage take precedence. When a short model alias has no hint, including an interrupted or zeroed result, `trackedQuery` reads `CLAUDE_CODE_USE_BEDROCK=1` or `CLAUDE_CODE_USE_VERTEX=1` from the query's `options.env`, falling back to `process.env` only when that option is absent. `trackMessages` and `recordClaudeResult` use `process.env`.
+
 ```ts
 import { trackedQuery } from '@rudderstack/ai/claude-agent-sdk';
 

@@ -239,7 +239,7 @@ describe('with mock language models', () => {
     });
     expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
       provider: 'aws.bedrock',
-      model: 'anthropic/claude-sonnet-4-5',
+      model: 'claude-sonnet-4-5',
       cost_usd: 0.000105,
     });
     expect(analytics.one('ai_llm_response_received').properties.requested_model).toBeUndefined();

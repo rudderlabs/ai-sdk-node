@@ -64,7 +64,7 @@ it('replays tool use then a streamed answer and emits the cassette numbers', asy
     tool_call_count: 1,
     tool_breakdown: [{ tool_name: 'get_weather', call_count: 1, error_count: 0 }],
     primary_provider: 'aws.bedrock',
-    primary_model: MODEL,
+    primary_model: 'claude-sonnet-4-5',
     finish_reason: 'stop',
     total_input_tokens: 2556,
     total_output_tokens: 72,

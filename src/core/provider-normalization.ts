@@ -127,3 +127,19 @@ export function normalizeServiceTier(
       return 'other';
   }
 }
+
+/** Claude family name shared by direct, Bedrock, Vertex and Agent SDK calls. Other IDs stay intact. */
+export function canonicalModel(model: string): string {
+  let value = model.slice(model.lastIndexOf('/') + 1);
+  for (;;) {
+    const stripped = value
+      .replace(/^(?:us|us-gov|eu|apac|jp|au|in|global)\./i, '')
+      .replace(/^anthropic\./i, '')
+      .replace(/(?:-v[0-9]+:[0-9]+|:[0-9]+)$/i, '')
+      .replace(/@[0-9a-z._-]+$/i, '')
+      .replace(/-[0-9]{8}$/, '');
+    if (stripped === value) break;
+    value = stripped;
+  }
+  return /claude/i.test(value) ? value.toLowerCase() : model;
+}
