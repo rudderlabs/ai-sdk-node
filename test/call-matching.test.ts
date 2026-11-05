@@ -112,6 +112,93 @@ describe('call matching', () => {
     }
   });
 
+  it.each([false, true])(
+    'prices merged usage with the deployed wrapper model (span first: %s)',
+    async (spanFirst) => {
+      const model = 'us.anthropic.claude-opus-5-20261101-v1:0';
+      for (const responseId of [undefined, 'deployed-aggregate']) {
+        const analytics = setup({
+          emitLlmCalls: true,
+          prices: {
+            [model]: { inputPerMtok: 2, outputPerMtok: 4 },
+            'claude-opus-5': { inputPerMtok: 20, outputPerMtok: 40 },
+          },
+          credits: (call) => (call.model === model ? 7 * call.callCount : 0),
+        });
+        await aiInteraction({ userId: 'u' }, (i) => {
+          const tracing: LlmCall = {
+            ...span,
+            provider: 'aws.bedrock',
+            model: 'claude-opus-5',
+            responseId,
+            callCount: 3,
+            inputTokens: 10,
+          };
+          const wrapper: LlmCall = {
+            ...tracing,
+            integration: 'bedrock',
+            model,
+            callCount: 1,
+            inputTokens: 300,
+            outputTokens: 30,
+          };
+          i.recordCall(spanFirst ? tracing : wrapper);
+          i.recordCall(spanFirst ? wrapper : tracing);
+        });
+        expect(analytics.response()).toMatchObject({
+          primary_model: 'claude-opus-5',
+          llm_call_count: 3,
+          total_input_tokens: 300,
+          total_output_tokens: 30,
+          total_cost_usd: 0.00072,
+          total_credits: 21,
+          usage_breakdown: [
+            expect.objectContaining({
+              model: 'claude-opus-5',
+              call_count: 3,
+              cost_usd: 0.00072,
+              credits: 21,
+            }),
+          ],
+        });
+        expect(analytics.one('ai_llm_response_received').properties).toMatchObject({
+          model: 'claude-opus-5',
+          cost_usd: 0.00072,
+        });
+      }
+
+      // A later metadata enrichment must still use the merged wrapper's deployed ID.
+      const analytics = setup({
+        credits: (call) => (call.model === model ? 7 * call.callCount : 0),
+      });
+      await aiInteraction({ userId: 'u' }, (i) => {
+        const tracing: LlmCall = {
+          ...span,
+          provider: 'aws.bedrock',
+          model: 'claude-opus-5',
+          responseId: 'enriched-aggregate',
+          callCount: 3,
+          inputTokens: 10,
+        };
+        const wrapper: LlmCall = {
+          ...tracing,
+          integration: 'bedrock',
+          model,
+          callCount: 1,
+          inputTokens: 300,
+        };
+        i.recordCall(spanFirst ? tracing : wrapper);
+        i.recordCall(spanFirst ? wrapper : tracing);
+        i.recordCall({ ...tracing, callPurpose: 'answer' });
+      });
+      expect(analytics.response()).toMatchObject({
+        primary_model: 'claude-opus-5',
+        llm_call_count: 3,
+        total_credits: 21,
+      });
+    },
+  );
+
   it('merge_keeps_known_finish_reason', async () => {
     for (const spanFirst of [false, true]) {
       for (const known of ['max_tokens', 'length', 'content_filter', 'stop']) {

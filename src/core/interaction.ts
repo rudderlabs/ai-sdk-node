@@ -483,6 +483,8 @@ const FINISH_ERRORS: ReadonlyMap<string, string> = new Map([
 interface RecordedCall {
   provider: string | null | undefined;
   model: string | null | undefined;
+  /** Deployed ID of the authoritative usage report, before event canonicalization. */
+  rawModel?: string | null | undefined;
   requestedModel: string | undefined;
   agentName: string | undefined;
   callCount: number;
@@ -1373,6 +1375,9 @@ export class Interaction {
       !call.errorType &&
       (!fromSpan || !retained.usageKnown);
     const basis = (replacesTwin ? undefined : retained) ?? {
+      provider: call.provider,
+      model: call.model,
+      rawModel: call.model,
       inputTokens,
       outputTokens,
       reasoningTokens,
@@ -1393,8 +1398,8 @@ export class Interaction {
     ) {
       try {
         const raw = creditsFn({
-          provider: call.provider,
-          model: call.model,
+          provider: basis.provider,
+          model: basis.rawModel ?? basis.model,
           inputTokens: basis.inputTokens,
           outputTokens: basis.outputTokens,
           reasoningTokens: basis.reasoningTokens,
@@ -1433,6 +1438,7 @@ export class Interaction {
     const recorded: RecordedCall = {
       provider: call.provider,
       model: call.model ? canonicalModel(call.model) : call.model,
+      rawModel: call.model,
       requestedModel: call.requestedModel ?? undefined,
       agentName: call.agentName,
       callCount,
@@ -2839,6 +2845,7 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
   kept.callCount = Math.max(kept.callCount, later.callCount);
   const adapter = later.fromSpan ? kept : later;
   if (adapter === later && later.usageKnown && !later.errorType) {
+    kept.rawModel = later.rawModel ?? later.model;
     kept.inputTokens = later.inputTokens;
     kept.outputTokens = later.outputTokens;
     kept.reasoningTokens = later.reasoningTokens;
@@ -2852,6 +2859,7 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.creditsExplicit = later.creditsExplicit;
     kept.usageKnown = true;
   } else if (!kept.usageKnown && later.usageKnown) {
+    kept.rawModel = later.rawModel ?? later.model;
     kept.inputTokens = later.inputTokens;
     kept.outputTokens = later.outputTokens;
     kept.reasoningTokens = later.reasoningTokens;
