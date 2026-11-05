@@ -17,7 +17,7 @@ import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { aiContext, aiInteraction, flush, Interaction, registerPrice } from '../src/index.ts';
-import { configure, startInteraction, type ErrorInfo } from '../src/index.ts';
+import { configure, startInteraction, type CreditCall, type ErrorInfo } from '../src/index.ts';
 import {
   PromptWatch,
   type ClaudeUsageBaseline,
@@ -699,6 +699,101 @@ describe('trackedQuery', () => {
     expect(main, JSON.stringify(breakdown)).toMatchObject({ call_count: 2, provider: 'anthropic' });
     expect(breakdown.some((e) => e.model === DATED)).toBe(false);
   });
+
+  it.each([undefined, 0.004])(
+    'prices and credits each deployed ID once under one usage alias (SDK cost: %s)',
+    async (sdkCost) => {
+      const older = 'claude-sonnet-4-5-20250929';
+      const newer = 'claude-sonnet-4-5-20251001';
+      const credits = vi.fn(({ model }: CreditCall) => (model === older ? 1 : 3));
+      const analytics = setup({ credits, emitLlmCalls: true });
+      registerPrice(older, { provider: 'anthropic', inputPerMtok: 3, outputPerMtok: 15 });
+      registerPrice(newer, { provider: 'anthropic', inputPerMtok: 15, outputPerMtok: 75 });
+      const final = result({
+        num_turns: 2,
+        total_cost_usd: sdkCost ?? 0,
+        usage: {
+          input_tokens: 60,
+          output_tokens: 20,
+          cache_read_input_tokens: 0,
+          cache_creation_input_tokens: 0,
+        } as SDKResultMessage['usage'],
+        modelUsage: {
+          'claude-sonnet-4-5': {
+            ...result().modelUsage['claude-opus-4-1']!,
+            inputTokens: 60,
+            outputTokens: 20,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+            costUSD: sdkCost ?? 0,
+          },
+        },
+      });
+      if (sdkCost === undefined) {
+        Reflect.deleteProperty(final, 'total_cost_usd');
+        Reflect.deleteProperty(final.modelUsage['claude-sonnet-4-5']!, 'costUSD');
+      }
+      const first = assistantMessage({
+        id: 'older',
+        model: older,
+        input: 40,
+        output: 8,
+        sessionId: final.session_id,
+      });
+      async function* source() {
+        yield first;
+        yield first; // Repeated assistant messages must not duplicate usage or credits.
+        yield assistantMessage({
+          id: 'newer',
+          model: newer,
+          input: 20,
+          output: 12,
+          sessionId: final.session_id,
+        });
+        yield final;
+      }
+      vi.mocked(query).mockImplementationOnce(() => source() as ReturnType<typeof query>);
+      for await (const _ of trackedQuery({ prompt: 'hi', options: { env: {} } }, { userId: 'u' }));
+
+      expect(credits).toHaveBeenCalledTimes(2);
+      for (const [model, inputTokens, outputTokens, costUsd] of [
+        [older, 40, 8, sdkCost === undefined ? 0.00024 : 0.002],
+        [newer, 20, 12, sdkCost === undefined ? 0.0012 : 0.002],
+      ]) {
+        expect(credits).toHaveBeenCalledWith(
+          expect.objectContaining({
+            provider: 'anthropic',
+            model,
+            inputTokens,
+            outputTokens,
+            costUsd,
+            callCount: 1,
+          }),
+        );
+      }
+      expect(analytics.response()).toMatchObject({
+        primary_model: 'claude-sonnet-4-5',
+        llm_call_count: 2,
+        total_input_tokens: 60,
+        total_output_tokens: 20,
+        total_cost_usd: sdkCost ?? 0.00144,
+        total_credits: 4,
+        usage_breakdown: [
+          expect.objectContaining({
+            model: 'claude-sonnet-4-5',
+            call_count: 2,
+            cost_usd: sdkCost ?? 0.00144,
+            credits: 4,
+          }),
+        ],
+      });
+      expect(analytics.named('ai_llm_response_received')).toHaveLength(2);
+      expect(analytics.named('ai_llm_response_received').map((e) => e.properties.model)).toEqual([
+        'claude-sonnet-4-5',
+        'claude-sonnet-4-5',
+      ]);
+    },
+  );
 
   it('records a cancelled call on the enclosing interaction when the caller stops early', async () => {
     const analytics = setup();

@@ -699,8 +699,8 @@ export class ResultRecorder {
           if (costUsd !== undefined) allocated = round8(allocated + costUsd);
           interaction.recordCall({
             integration: INTEGRATION,
-            provider: this.#providerOf(d.provider, model),
-            model,
+            provider: this.#providerOf(d.provider, g.model),
+            model: g.model,
             inputTokens: g.input + g.cacheRead + g.cacheWrite,
             outputTokens: g.output,
             ...(thinking ? { reasoningTokens: Math.min(thinking[i] ?? 0, g.output) } : {}),
