@@ -10,6 +10,8 @@ The options default to false: existing chat callers that omit a conversation ID 
 
 ## Fields and events
 
+A client response may use `response_status: "incomplete"` when the partial answer it rendered ended before completion. Preserve the server status on the client copy.
+
 Every addition below is since v0.4. Names and kinds are app-defined categories, excluding names of user content or URLs.
 
 | Event | Additions |

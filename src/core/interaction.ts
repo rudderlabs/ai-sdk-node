@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { dropContentProperty } from './content.js';
+import { dropContentProperty, normalizePropertyKey } from './content.js';
 import { scheduleClassification } from './classify.js';
 import {
   ATTACHMENT_TYPES,
@@ -15,7 +15,12 @@ import { debug, reportError, RudderStackAiError, safe, warnOnce } from './debug.
 import { emit, fitResponseProperties, fitToolEventProperties } from './emit.js';
 import { answerEnd, normalizeToolErrorType, statusForErrorType } from './errors.js';
 import { creditsOf, priceCall, round8 } from './pricing.js';
-import { normalizeServiceTier, routedModel, routedProvider } from './provider-normalization.js';
+import {
+  canonicalModel,
+  normalizeServiceTier,
+  routedModel,
+  routedProvider,
+} from './provider-normalization.js';
 import { redactText } from './redact.js';
 import { scheduleEvaluation } from './score.js';
 import { state, type AiContextValues } from './state.js';
@@ -726,7 +731,9 @@ function customProperties(
       () =>
         Object.fromEntries(
           Object.entries(extra ?? {}).filter(
-            ([key]) => !dropContentProperty(key, capture) && !RESERVED_PROPERTIES.has(key),
+            ([key]) =>
+              !dropContentProperty(key, capture) &&
+              !RESERVED_PROPERTIES.has(normalizePropertyKey(key)),
           ),
         ),
       'end',
@@ -1423,7 +1430,7 @@ export class Interaction {
     const firstTokenAt = call.firstTokenAt ?? ambientDetails?.firstTokenAt;
     const recorded: RecordedCall = {
       provider: call.provider,
-      model: call.model,
+      model: call.model ? canonicalModel(call.model) : call.model,
       requestedModel: call.requestedModel ?? undefined,
       agentName: call.agentName,
       callCount,
@@ -1655,17 +1662,32 @@ export class Interaction {
   /**
    * For adapters running inside a caller's interaction (e.g. a failed Claude Agent SDK run):
    * sets the status `end()` reports unless a call is recorded afterwards, so the last step decides.
+   * A generic `error` / `app_error` marker preserves the current provider failure's status and
+   * error type. Specific error types and non-error statuses still override it.
    * @deprecated Internal, removed in 1.0.
    */
   noteOutcome(status: ResponseStatus, errorType?: string): void {
     this.hintOutcome(status, errorType);
   }
 
+  /** The current failed provider step, unless a later call or explicit outcome replaced it. */
+  #providerFailure(): { status: ResponseStatus; errorType: string } | undefined {
+    const hint = this.#outcome?.calls === this.#callCount ? this.#outcome : undefined;
+    if (hint) {
+      if (hint.errorType && hint.errorType !== 'app_error' && hint.status !== 'success')
+        return { status: hint.status, errorType: hint.errorType };
+    } else if (this.#last?.errorType && this.#last.errorType !== 'app_error') {
+      return { status: statusForErrorType(this.#last.errorType), errorType: this.#last.errorType };
+    }
+    return undefined;
+  }
+
   /**
    * @internal The status `end()` reports unless a call is recorded afterwards; `pauseReason`
-   * says what a `paused` run waits for.
+   * says what a `paused` run waits for. Generic app errors preserve a current provider failure.
    */
   hintOutcome(status: ResponseStatus, errorType?: string, pauseReason?: PauseReason): void {
+    if (status === 'error' && errorType === 'app_error' && this.#providerFailure()) return;
     this.#outcome = { status, errorType, pauseReason, calls: this.#callCount };
   }
 
@@ -1703,7 +1725,7 @@ export class Interaction {
   primaryModel(model: string, provider?: string, persistent = false): void {
     if (this.#primary?.persistent && !persistent) return;
     this.#primary = {
-      model,
+      model: canonicalModel(model),
       provider,
       calls: this.#callCount,
       ...(persistent ? { persistent: true } : {}),
@@ -2086,7 +2108,11 @@ export class Interaction {
     this.#send('ai_task_started', () => this.#base());
   }
 
-  /** Emits the segment response and returns its properties. A paused end can resume; a final end is idempotent. Never throws. */
+  /**
+   * Emits the segment response and returns its properties. A paused end can resume; a final end
+   * is idempotent. A generic `error` / `app_error` preserves the current provider failure;
+   * specific error types and non-error statuses override it. Never throws.
+   */
   end(options: EndOptions = {}): Record<string, unknown> | undefined {
     try {
       const scope = this.#savedScope();
@@ -2304,7 +2330,8 @@ export class Interaction {
           outcome.properties = Object.fromEntries(
             Object.entries(extra).filter(
               ([key]) =>
-                !dropContentProperty(key, this.captureContent) && !TOOL_EVENT_RESERVED.has(key),
+                !dropContentProperty(key, this.captureContent) &&
+                !TOOL_EVENT_RESERVED.has(normalizePropertyKey(key)),
             ),
           );
       } catch (err) {
@@ -2336,7 +2363,8 @@ export class Interaction {
       const p: Record<string, unknown> = Object.fromEntries(
         Object.entries(custom).filter(
           ([key]) =>
-            !dropContentProperty(key, this.captureContent) && !TOOL_EVENT_RESERVED.has(key),
+            !dropContentProperty(key, this.captureContent) &&
+            !TOOL_EVENT_RESERVED.has(normalizePropertyKey(key)),
         ),
       );
       const base = this.#base();
@@ -2439,6 +2467,10 @@ export class Interaction {
     beforeCapture?.();
     const calls = this.#allCalls();
     const last = this.#last;
+    if (status === 'error' && errorType === 'app_error') {
+      const failure = this.#providerFailure();
+      if (failure) ({ status, errorType } = failure);
+    }
     // The last call decides: a failed final call fails the answer even after earlier
     // successes (the app caught the error), while a retry that succeeded is a success.
     // The SDK closing an open interaction (shutdown, TTL): the answer never finished.

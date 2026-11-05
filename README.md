@@ -257,6 +257,8 @@ Internal Claude CLI bookkeeping calls that appear only in `ResultMessage.modelUs
 
 ### Cloud model IDs and pricing
 
+Claude models use the same family name in `primary_model`, `usage_breakdown.model` and per-call events across adapters: `global.anthropic.claude-haiku-4-5-20251001-v1:0` and `claude-haiku-4-5@20251001` become `claude-haiku-4-5`. Pricing still uses the deployed ID; returned provider messages keep it. OpenAI and Gemini names keep their existing forms.
+
 No prices ship with the package. A registered name prices that exact model or the model plus a version suffix (`-2024-08-06`, `-20251001`, `-0613`, `-v2`, `:0`, `@20241022`, `-latest`), never another model of the family (`gpt-4o` does not price `gpt-4o-mini`); a router's vendor-prefixed name (`openai/gpt-4o`) matches the bare name on any provider. Register the base model once; cloud model IDs find it:
 
 - Amazon Bedrock (provider `aws.bedrock`, from `wrapBedrock` or `wrapAnthropic(client, { provider: 'aws.bedrock' })`): `anthropic.claude-sonnet-4-5-20250929-v1:0`, inference profiles `us.`, `us-gov.`, `eu.`, `apac.`, `jp.`, `au.`, `in.` and `global.` in front of it, and other vendors (`amazon.nova-pro-v1:0` → `nova-pro`). The profile, then the vendor prefix, is dropped; a price registered for the full ID still wins.

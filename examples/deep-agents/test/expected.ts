@@ -1,6 +1,7 @@
 // Expected events of one deep-agents run, derived from the cassette: which agent made each call,
 // its provider, model, tokens and tools. Used by the e2e test (replayed cassette) and by
 // scripts/run-tier.mjs (live recording).
+import { canonicalModel } from '../../../src/core/provider-normalization.ts';
 import {
   assertAiEvents,
   EXAMPLE_IDENTITY,
@@ -127,10 +128,11 @@ export function checkEvents(events: TrackedEvent[], cassette: Cassette): void {
     const sum = (k: 'input' | 'output' | 'cached' | 'reasoning') =>
       own.reduce((a, c) => a + c.fact.usage[k], 0);
     const row = rows.find((r) => r.agent_name === agent)!;
+    const model = own.at(-1)!.fact.model;
     same(`usage_breakdown ${agent}`, row, {
       ...row,
       provider: own[0]!.provider,
-      model: own.at(-1)!.fact.model,
+      model: model ? canonicalModel(model) : model,
       call_count: own.length,
       input_tokens: sum('input'),
       output_tokens: sum('output'),

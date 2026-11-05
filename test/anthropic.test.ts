@@ -665,7 +665,7 @@ describe('setup', () => {
     await client({ provider }).messages.create({ model, max_tokens: 10, messages: ask('hi') });
     expect(analytics.response()).toMatchObject({
       primary_provider: provider,
-      primary_model: model,
+      primary_model: 'claude-sonnet-4-5',
     });
     expect(analytics.response().total_cost_usd).toBeGreaterThan(0);
   });
@@ -902,4 +902,76 @@ describe('a stream the handler returns', () => {
     expect(events).toBeGreaterThan(2);
     expect(analytics.response()).toMatchObject({ response_status: 'success', llm_call_count: 1 });
   });
+});
+
+describe('audit Anthropic provider failures', () => {
+  it.each([
+    [504, 'timeout', 'timeout'],
+    [429, 'error', 'rate_limit'],
+    [500, 'error', 'api_error'],
+  ] as const)(
+    'keeps provider classification for %s after app_error',
+    async (code, status, errorType) => {
+      const analytics = setup();
+      llm.script('anthropic.messages', {
+        status: code,
+        json: {
+          type: 'error',
+          error: {
+            type: code === 429 ? 'rate_limit_error' : 'api_error',
+            message: 'provider failed',
+          },
+        },
+      });
+      await aiInteraction({ userId: 'u' }, async (interaction) => {
+        await expect(
+          client().messages.create({ model: 'claude-opus-5', max_tokens: 2, messages: ask('hi') }),
+        ).rejects.toThrow();
+        // eslint-disable-next-line @typescript-eslint/no-deprecated -- supported legacy app marker
+        interaction.noteOutcome('error', 'app_error');
+      });
+      expect(analytics.response()).toMatchObject({
+        response_status: status,
+        error_type: errorType,
+      });
+    },
+  );
+
+  it.each([
+    ['anthropic.claude-haiku-4-5-20251001-v1:0', 'aws.bedrock'],
+    ['us.anthropic.claude-opus-5', 'aws.bedrock'],
+    ['claude-haiku-4-5@20251001', 'gcp.vertex_ai'],
+  ])(
+    'canonicalizes deployed model %s without changing returned messages',
+    async (model, provider) => {
+      const canonical = model.includes('opus') ? 'claude-opus-5' : 'claude-haiku-4-5';
+      const analytics = setup({
+        emitLlmCalls: true,
+        prices: { [canonical]: { ...SONNET, provider } },
+      });
+      llm.script('anthropic.messages', {
+        json: {
+          id: 'msg_cloud',
+          type: 'message',
+          role: 'assistant',
+          model,
+          content: [{ type: 'text', text: 'Hi' }],
+          stop_reason: 'end_turn',
+          stop_sequence: null,
+          usage: { input_tokens: 5, output_tokens: 1 },
+        },
+      });
+      const response = await aiInteraction({ userId: 'u' }, () =>
+        client({ provider }).messages.create({ model: model, max_tokens: 2, messages: ask('hi') }),
+      );
+      expect(response.model).toBe(model);
+      expect(analytics.response()).toMatchObject({
+        primary_model: canonical,
+        primary_provider: provider,
+        usage_breakdown: [expect.objectContaining({ model: canonical })],
+      });
+      expect(analytics.response().total_cost_usd).toBeCloseTo(0.00003, 8);
+      expect(analytics.one('ai_llm_response_received').properties.model).toBe(canonical);
+    },
+  );
 });

@@ -299,6 +299,28 @@ export class ResultRecorder {
   /** A result mapped without its message stream cannot identify CLI-only usage rows. */
   readonly #standalone: boolean;
   readonly #agentName: string | undefined;
+  readonly #env: NodeJS.ProcessEnv;
+  #seenProvider: string | undefined;
+
+  /** Explicit model/usage hints win; short aliases fall back to this run's query environment. */
+  #providerOf(provider: string | undefined, model?: string): string {
+    const inferred =
+      model && /^(?:[a-z0-9-]+\.)*anthropic\./i.test(model)
+        ? 'aws.bedrock'
+        : model?.includes('@')
+          ? 'gcp.vertex_ai'
+          : normalizeProvider(provider);
+    if (inferred) this.#seenProvider = inferred;
+    return (
+      inferred ??
+      this.#seenProvider ??
+      (this.#env.CLAUDE_CODE_USE_BEDROCK === '1'
+        ? 'aws.bedrock'
+        : this.#env.CLAUDE_CODE_USE_VERTEX === '1'
+          ? 'gcp.vertex_ai'
+          : 'anthropic')
+    );
+  }
   #selection: { model: string; provider: string } | undefined;
   #primarySelection: { model: string; provider: string } | undefined;
 
@@ -342,14 +364,17 @@ export class ResultRecorder {
       resumed = false,
       remembered = true,
       agentName,
+      env = process.env,
     }: {
       baseline?: ClaudeUsageBaseline | undefined;
       resumed?: boolean;
       remembered?: boolean;
       agentName?: string | undefined;
+      env?: NodeJS.ProcessEnv | undefined;
     } = {},
   ) {
     this.#agentName = nonEmpty(agentName);
+    this.#env = env;
     this.#standalone = callsByModel !== undefined;
     for (const [model, n] of Object.entries(callsByModel ?? {})) this.#callsByModel.set(model, n);
     if (baseline) this.#load(baseline);
@@ -548,6 +573,9 @@ export class ResultRecorder {
 
   /** Records a result into `interaction`. */
   record(interaction: Interaction, result: SDKResultMessage): void {
+    for (const [model, usage] of Object.entries(result.modelUsage ?? {})) {
+      if (usage.provider) this.#providerOf(usage.provider, model);
+    }
     const callsBefore = interaction.callCount;
     this.#selection = undefined;
     if (this.#remembered) {
@@ -562,7 +590,11 @@ export class ResultRecorder {
       // An interrupted or empty turn: no call whatever was streamed; the model that answered stays primary.
       this.#unknownBaseline = false;
       if (this.#mainModel)
-        this.#selectPrimary(interaction, this.#mainModel, providerOf(undefined, this.#mainModel));
+        this.#selectPrimary(
+          interaction,
+          this.#mainModel,
+          this.#providerOf(undefined, this.#mainModel),
+        );
     } else if (this.#unknownBaseline) {
       this.#unknownBaseline = false;
       this.#recordFromMessages(interaction, result);
@@ -680,7 +712,7 @@ export class ResultRecorder {
           if (costUsd !== undefined) allocated = round8(allocated + costUsd);
           interaction.recordCall({
             integration: INTEGRATION,
-            provider: providerOf(d.provider, model),
+            provider: this.#providerOf(d.provider, model),
             model,
             inputTokens: g.input + g.cacheRead + g.cacheWrite,
             outputTokens: g.output,
@@ -700,7 +732,7 @@ export class ResultRecorder {
 
       interaction.recordCall({
         integration: INTEGRATION,
-        provider: providerOf(d.provider, model),
+        provider: this.#providerOf(d.provider, model),
         model,
         // SDK inputTokens excludes cache reads and writes: normalise to spec v0.4
         inputTokens: d.input + d.cacheRead + d.cacheWrite,
@@ -719,7 +751,7 @@ export class ResultRecorder {
     if (models.length === 0) this.#recordMainLoop(interaction, result);
     const primary = this.#mainModel ?? (top ? this.#apiModelFor(top) : undefined);
     if (primary)
-      this.#selectPrimary(interaction, primary, providerOf(providers.get(primary), primary));
+      this.#selectPrimary(interaction, primary, this.#providerOf(providers.get(primary), primary));
   }
 
   /** No per-model data (older or crashed runs): the main-loop usage, unless the result is zeroed. */
@@ -744,7 +776,7 @@ export class ResultRecorder {
     const mainCalls = [...groups.values()].reduce((sum, g) => sum + (g.main ? g.calls : 0), 0);
     interaction.recordCall({
       integration: INTEGRATION,
-      provider: providerOf(undefined, this.#mainModel),
+      provider: this.#providerOf(undefined, this.#mainModel),
       model: this.#mainModel,
       inputTokens: input + read + write,
       outputTokens: output,
@@ -787,7 +819,7 @@ export class ResultRecorder {
    */
   #recordFromMessages(interaction: Interaction, result: SDKResultMessage): void {
     const providerFor = (model: string) =>
-      providerOf(
+      this.#providerOf(
         Object.entries(result.modelUsage ?? {}).find(([a]) => this.#apiModelFor(a) === model)?.[1]
           ?.provider,
         model,
@@ -829,7 +861,7 @@ export class ResultRecorder {
     for (const c of this.#turnMessages.values())
       interaction.recordCall({
         integration: INTEGRATION,
-        provider: providerOf(undefined, c.model),
+        provider: this.#providerOf(undefined, c.model),
         model: c.model,
         inputTokens: c.input + c.cacheRead + c.cacheWrite,
         outputTokens: c.output,
@@ -840,7 +872,7 @@ export class ResultRecorder {
         usageKnown: c.usageKnown !== false,
       });
     if (this.#mainModel)
-      interaction.primaryModel(this.#mainModel, providerOf(undefined, this.#mainModel));
+      interaction.primaryModel(this.#mainModel, this.#providerOf(undefined, this.#mainModel));
     this.#turnMessages.clear();
     this.#callsByModel.clear();
   }
@@ -1031,13 +1063,6 @@ function mainLoopExtras(
     cacheWrite1hTokens: num(u.cache_creation?.ephemeral_1h_input_tokens),
   };
 }
-
-// ModelUsage.provider -> OpenTelemetry gen_ai.provider.name
-const providerOf = (p: string | undefined, model?: string): string => {
-  if (model && /^(?:[a-z0-9-]+\.)*anthropic\./i.test(model)) return 'aws.bedrock';
-  if (model?.includes('@')) return 'gcp.vertex_ai';
-  return normalizeProvider(p) ?? 'anthropic';
-};
 
 function topModel(result: SDKResultMessage): string | undefined {
   let best: [string, number] | undefined;
@@ -1262,6 +1287,7 @@ export function trackedQuery(
       // A new session has no earlier turns: never read its first result as cumulative.
       remembered: resumed,
       prompt: watch ?? 'string',
+      env: options?.env ?? process.env,
       aborted: () => options?.abortController?.signal.aborted === true,
     },
   );
@@ -1314,12 +1340,14 @@ function track(
     remembered = true,
     prompt,
     aborted = () => false,
+    env,
   }: {
     resumed: boolean;
     remembered?: boolean;
     /** How turns start: `string` (one prompt), a watched prompt stream, or unknown. */
     prompt: 'string' | PromptWatch | undefined;
     aborted?: () => boolean;
+    env?: NodeJS.ProcessEnv | undefined;
   },
 ): AsyncGenerator<SDKMessage, void, undefined> {
   const {
@@ -1344,6 +1372,7 @@ function track(
     resumed,
     remembered,
     agentName,
+    env,
   });
   let primaryOrder = 0;
   const markPrimary = (interaction: Interaction): void => {

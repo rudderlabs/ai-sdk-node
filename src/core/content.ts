@@ -11,9 +11,17 @@ const CONTENT_FIELDS = new Set([
   'capability_detail',
 ]);
 
+/** Warehouse-style snake_case used for content and SDK-owned property guards. */
+export const normalizePropertyKey = (key: string): string =>
+  key
+    .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+    .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+    .replace(/[- ]+/g, '_')
+    .toLowerCase();
+
 /** Drops a custom content property when capture is off, warning once per name. */
 export function dropContentProperty(key: string, capture: boolean): boolean {
-  if (capture || !CONTENT_FIELDS.has(key)) return false;
+  if (capture || !CONTENT_FIELDS.has(normalizePropertyKey(key))) return false;
   warnOnce(
     `content-property:${key}`,
     `custom property ${key} was dropped because content capture is off; use a non-content property name`,

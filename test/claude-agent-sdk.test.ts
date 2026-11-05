@@ -624,7 +624,7 @@ describe('trackedQuery', () => {
     },
   );
 
-  it('reports the dated API model ID, with per-model call counts, when the CLI keys usage by alias', async () => {
+  it('reports the canonical model with per-model call counts when the CLI keys usage by alias', async () => {
     const analytics = setup();
     const DATED = 'claude-haiku-4-5-20251001';
     const usage = {
@@ -693,11 +693,11 @@ describe('trackedQuery', () => {
     llm.reset();
     const p = analytics.response();
     const breakdown = p.usage_breakdown as Array<Record<string, unknown>>;
-    expect(p.primary_model).toBe(DATED);
+    expect(p.primary_model).toBe('claude-haiku-4-5');
     expect(p.primary_provider).toBe('anthropic');
-    const main = breakdown.find((e) => e.model === DATED);
+    const main = breakdown.find((e) => e.model === 'claude-haiku-4-5');
     expect(main, JSON.stringify(breakdown)).toMatchObject({ call_count: 2, provider: 'anthropic' });
-    expect(breakdown.some((e) => e.model === 'claude-haiku-4-5')).toBe(false);
+    expect(breakdown.some((e) => e.model === DATED)).toBe(false);
   });
 
   it('records a cancelled call on the enclosing interaction when the caller stops early', async () => {
@@ -1226,7 +1226,7 @@ describe('trackedQuery', () => {
       output_tokens: 9, // the highest count seen for the message
       provider: 'aws.bedrock', // from the session's usage row
     });
-    expect(rows[haiku]).toMatchObject({ input_tokens: 10 + 18664 + 668 });
+    expect(rows['claude-haiku-4-5']).toMatchObject({ input_tokens: 10 + 18664 + 668 });
   });
 
   it('keeps native Claude Agent SDK MCP server names separate from tool names', async () => {
@@ -1861,7 +1861,7 @@ describe('trackMessages primary fallbacks', () => {
       interaction.recordCall({ model: 'summarizer', provider: 'openai' });
     });
     expect(analytics.response()).toMatchObject({
-      primary_model: model,
+      primary_model: 'claude-sonnet-4-5',
       primary_provider: 'aws.bedrock',
     });
   });
@@ -3171,4 +3171,154 @@ describe('limits: per-stream maps', () => {
     expect(calls).toEqual([{ kind: 'limit_reached', where: 'claude-agent-sdk.seenMessages' }]);
     interaction.end();
   });
+});
+
+describe('audit Agent provider and outcome regressions', () => {
+  const interrupted = () =>
+    result({
+      subtype: 'error_during_execution',
+      is_error: true,
+      terminal_reason: 'aborted_streaming',
+      modelUsage: {},
+      usage: {} as never,
+      total_cost_usd: 0,
+    } as never);
+  async function* messages(final = interrupted()) {
+    yield assistantMessage({ id: 'main', model: 'claude-opus-5', sessionId: final.session_id });
+    yield final;
+  }
+
+  it.each([
+    ['CLAUDE_CODE_USE_BEDROCK', 'aws.bedrock'],
+    ['CLAUDE_CODE_USE_VERTEX', 'gcp.vertex_ai'],
+  ])('uses query options.env for interrupted aliases: %s', async (flag, provider) => {
+    const analytics = setup();
+    vi.stubEnv('CLAUDE_CODE_USE_BEDROCK', '0');
+    vi.stubEnv('CLAUDE_CODE_USE_VERTEX', '0');
+    vi.mocked(query).mockImplementationOnce(() => messages() as ReturnType<typeof query>);
+    try {
+      for await (const _ of trackedQuery(
+        { prompt: 'hi', options: { env: { [flag]: '1' } } },
+        { userId: 'u' },
+      )) {
+        /* consume */
+      }
+      expect(analytics.response()).toMatchObject({
+        primary_provider: provider,
+        primary_model: 'claude-opus-5',
+        response_status: 'cancelled',
+        llm_call_count: 0,
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
+    ['CLAUDE_CODE_USE_BEDROCK', 'aws.bedrock'],
+    ['CLAUDE_CODE_USE_VERTEX', 'gcp.vertex_ai'],
+  ])('uses process.env when query has no env: %s', async (flag, provider) => {
+    const analytics = setup();
+    vi.stubEnv('CLAUDE_CODE_USE_BEDROCK', '0');
+    vi.stubEnv('CLAUDE_CODE_USE_VERTEX', '0');
+    vi.stubEnv(flag, '1');
+    vi.mocked(query).mockImplementationOnce(() => messages() as ReturnType<typeof query>);
+    try {
+      for await (const _ of trackedQuery({ prompt: 'hi' }, { userId: 'u' })) {
+        /* consume */
+      }
+      expect(analytics.response().primary_provider).toBe(provider);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([
+    ['CLAUDE_CODE_USE_BEDROCK', 'aws.bedrock'],
+    ['CLAUDE_CODE_USE_VERTEX', 'gcp.vertex_ai'],
+  ])('uses query env for a run ending without a result: %s', async (flag, provider) => {
+    const analytics = setup();
+    async function* source() {
+      yield assistantMessage({ id: 'main', model: 'claude-opus-5' });
+    }
+    vi.mocked(query).mockImplementationOnce(() => source() as ReturnType<typeof query>);
+    for await (const _ of trackedQuery(
+      { prompt: 'hi', options: { env: { [flag]: '1' } } },
+      { userId: 'u' },
+    )) {
+      /* consume */
+    }
+    expect(analytics.response()).toMatchObject({
+      primary_provider: provider,
+      primary_model: 'claude-opus-5',
+      llm_call_count: 1,
+    });
+    expect(analytics.response().usage_breakdown).toEqual([
+      expect.objectContaining({ provider, model: 'claude-opus-5' }),
+    ]);
+  });
+
+  it('an explicit empty query env overrides process flags', async () => {
+    const analytics = setup();
+    vi.stubEnv('CLAUDE_CODE_USE_BEDROCK', '1');
+    vi.mocked(query).mockImplementationOnce(() => messages() as ReturnType<typeof query>);
+    try {
+      for await (const _ of trackedQuery({ prompt: 'hi', options: { env: {} } }, { userId: 'u' })) {
+        /* consume */
+      }
+      expect(analytics.response().primary_provider).toBe('anthropic');
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each(['bedrock', 'vertex'])(
+    'remembers usage provider over the environment: %s',
+    async (provider) => {
+      const analytics = setup();
+      const first = result({
+        modelUsage: {
+          'claude-opus-5': {
+            ...result().modelUsage['claude-opus-4-1']!,
+            provider,
+          },
+        },
+      });
+      async function* source() {
+        yield* messages(first);
+        yield* messages(interrupted());
+      }
+      for await (const _ of trackMessages(source(), { userId: 'u' })) {
+        /* consume */
+      }
+      expect(analytics.named('ai_response_received').at(-1)!.properties.primary_provider).toBe(
+        provider === 'bedrock' ? 'aws.bedrock' : 'gcp.vertex_ai',
+      );
+    },
+  );
+
+  it.each([
+    [504, 'timeout', 'timeout'],
+    [429, 'error', 'rate_limit'],
+    [500, 'error', 'api_error'],
+  ] as const)(
+    'keeps provider classification for %s after app_error',
+    async (code, status, errorType) => {
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, async (interaction) => {
+        for await (const _ of trackMessages(
+          messages(result({ is_error: true, api_error_status: code })),
+          { interaction },
+        )) {
+          /* consume */
+        }
+        // eslint-disable-next-line @typescript-eslint/no-deprecated -- supported legacy app marker
+        interaction.noteOutcome('error', 'app_error');
+      });
+      expect(analytics.response()).toMatchObject({
+        response_status: status,
+        error_type: errorType,
+      });
+    },
+  );
 });
