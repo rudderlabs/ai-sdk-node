@@ -1,9 +1,11 @@
 /* eslint-disable @typescript-eslint/no-deprecated -- fixtures exercise supported legacy markers */
 import { readFileSync } from 'node:fs';
+import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { describe, expect, it, vi } from 'vitest';
 import { aiInteraction, trackAction, type ResponseStatus } from '../src/index.ts';
 import { normalizePropertyKey } from '../src/core/content.ts';
 import { canonicalModel } from '../src/core/provider-normalization.ts';
+import { trackMessages } from '../src/claude-agent-sdk/index.ts';
 import { setup } from './helpers.ts';
 
 interface PropertyCase {
@@ -13,6 +15,7 @@ interface PropertyCase {
 }
 interface CallCase {
   name: string;
+  adapter?: undefined;
   input: {
     provider: string;
     prices?: Record<string, { input_per_mtok: number; output_per_mtok: number }>;
@@ -39,6 +42,12 @@ interface CallCase {
     groups: Array<{ model: string | null; call_count: number }>;
   };
 }
+interface ClaudeCallCase {
+  name: string;
+  adapter: 'claude-agent-sdk';
+  input: Omit<CallCase['input'], 'reports'> & { messages: SDKMessage[]; resumed: boolean };
+  expected: CallCase['expected'];
+}
 interface StatusCase {
   name: string;
   input: Array<{
@@ -54,7 +63,7 @@ const fixture = JSON.parse(
 ) as {
   property_names: PropertyCase[];
   canonical_models: Array<{ input: string; expected: string }>;
-  calls: CallCase[];
+  calls: Array<CallCase | ClaudeCallCase>;
   statuses: StatusCase[];
 };
 
@@ -125,41 +134,84 @@ describe('shared audit canonical models', () => {
     expect(analytics.one('ai_llm_response_received').properties.model).toBe(expected);
   });
 
-  it.each(fixture.calls)('$name', async ({ input, expected }) => {
+  it.each(fixture.calls.filter((test): test is CallCase => !test.adapter))(
+    '$name',
+    async ({ input, expected }) => {
+      const analytics = setup({
+        emitLlmCalls: true,
+        prices: Object.fromEntries(
+          Object.entries(input.prices ?? {}).map(([model, price]) => [
+            model,
+            {
+              inputPerMtok: price.input_per_mtok,
+              outputPerMtok: price.output_per_mtok,
+            },
+          ]),
+        ),
+        credits: (call) => input.credits?.[call.model ?? ''],
+      });
+      await aiInteraction({ userId: 'u' }, (interaction) => {
+        for (const report of input.reports)
+          interaction.recordCall({
+            provider: report.provider ?? input.provider,
+            model: report.model,
+            responseId: report.response_id,
+            inputTokens: report.input_tokens,
+            outputTokens: report.output_tokens,
+            startedAt: report.started_at,
+            endedAt: report.ended_at,
+            integration: report.source === 'span' ? 'tracing' : 'anthropic',
+          });
+      });
+      const { call_events, groups, ...response } = expected;
+      expect(analytics.response()).toMatchObject(response);
+      expect(analytics.named('ai_llm_response_received')).toHaveLength(call_events);
+      const breakdown = analytics.response().usage_breakdown as Array<{
+        model: string;
+        call_count: number;
+      }>;
+      expect(breakdown.map(({ model, call_count }) => ({ model, call_count }))).toEqual(groups);
+    },
+  );
+});
+
+describe('shared audit Claude Agent SDK accounting', () => {
+  it.each(
+    fixture.calls.filter((test): test is ClaudeCallCase => test.adapter === 'claude-agent-sdk'),
+  )('$name', async ({ input, expected }) => {
+    const creditedModels: string[] = [];
     const analytics = setup({
       emitLlmCalls: true,
       prices: Object.fromEntries(
         Object.entries(input.prices ?? {}).map(([model, price]) => [
           model,
-          {
-            inputPerMtok: price.input_per_mtok,
-            outputPerMtok: price.output_per_mtok,
-          },
+          { inputPerMtok: price.input_per_mtok, outputPerMtok: price.output_per_mtok },
         ]),
       ),
-      credits: (call) => input.credits?.[call.model ?? ''],
+      credits: (call) => {
+        creditedModels.push(call.model!);
+        const perCall = input.credits?.[call.model ?? ''];
+        return perCall === undefined ? undefined : perCall * call.callCount;
+      },
     });
-    await aiInteraction({ userId: 'u' }, (interaction) => {
-      for (const report of input.reports)
-        interaction.recordCall({
-          provider: report.provider ?? input.provider,
-          model: report.model,
-          responseId: report.response_id,
-          inputTokens: report.input_tokens,
-          outputTokens: report.output_tokens,
-          startedAt: report.started_at,
-          endedAt: report.ended_at,
-          integration: report.source === 'span' ? 'tracing' : 'anthropic',
-        });
+    await aiInteraction({ userId: 'u' }, async () => {
+      async function* messages() {
+        yield* input.messages;
+      }
+      for await (const _ of trackMessages(messages(), { resumed: input.resumed }));
     });
     const { call_events, groups, ...response } = expected;
     expect(analytics.response()).toMatchObject(response);
     expect(analytics.named('ai_llm_response_received')).toHaveLength(call_events);
+    expect(creditedModels.sort()).toEqual(Object.keys(input.credits!).sort());
     const breakdown = analytics.response().usage_breakdown as Array<{
       model: string;
       call_count: number;
     }>;
     expect(breakdown.map(({ model, call_count }) => ({ model, call_count }))).toEqual(groups);
+    for (const event of analytics.named('ai_llm_response_received')) {
+      expect(event.properties.model).toBe(expected.primary_model);
+    }
   });
 });
 

@@ -628,6 +628,15 @@ export class ResultRecorder {
     const models = Object.entries(result.modelUsage ?? {}).sort(
       ([a], [b]) => Number(a === primaryAlias) - Number(b === primaryAlias),
     );
+    const observedByAlias = new Map<string, ObservedGroup[]>();
+    for (const [rawModel, groups] of observedByModel) {
+      // An alias row can cover several deployed IDs, but each observed call belongs to one row.
+      const alias =
+        models.find(([a]) => a === rawModel)?.[0] ??
+        models.find(([a]) => this.#apiModelFor(a) === rawModel)?.[0] ??
+        models.find(([a]) => modelIdsMatch(a, rawModel))?.[0];
+      if (alias) observedByAlias.set(alias, [...(observedByAlias.get(alias) ?? []), ...groups]);
+    }
     const providers = new Map<string, string | undefined>();
     for (const [alias, u] of models) {
       // The primary row is never dropped, whatever its alias looks like.
@@ -662,7 +671,7 @@ export class ResultRecorder {
       // Restored from the transcript (or zeroed): no call this turn.
       if (!d.input && !d.output && !d.cacheRead && !d.cacheWrite && !d.cost) continue;
 
-      const observed = observedByModel.get(canonicalModel(model));
+      const observed = observedByAlias.get(alias);
       if (observed) {
         const sorted = splitModelTotals(observed, d).sort(
           (a, b) => Number(a.main) - Number(b.main),
@@ -862,7 +871,8 @@ export class ResultRecorder {
   } {
     const groups = new Map<string, ObservedGroup>();
     for (const c of this.#turnMessages.values()) {
-      const key = JSON.stringify([c.agentName ?? '', c.main, canonicalModel(c.model)]);
+      // Account and price each deployed ID before Interaction groups emitted canonical names.
+      const key = JSON.stringify([c.agentName ?? '', c.main, c.model]);
       const g = groups.get(key) ?? {
         ...c,
         input: 0,
@@ -879,22 +889,27 @@ export class ResultRecorder {
       groups.set(key, g);
     }
     const u = (result?.usage ?? {}) as unknown as Record<string, unknown>;
-    const main = [...groups.values()].find(
+    const mainGroups = [...groups.values()].filter(
       (g) => g.main && canonicalModel(g.model) === canonicalModel(this.#mainModel ?? ''),
     );
+    const main = mainGroups.find((g) => g.model === this.#mainModel);
     if (main && Object.keys(u).length) {
       // result.usage covers every main-loop call of the turn with final output counts
-      main.input = num(u.input_tokens);
-      main.output = num(u.output_tokens);
-      main.cacheRead = num(u.cache_read_input_tokens);
-      main.cacheWrite = num(u.cache_creation_input_tokens);
-      main.exact = true;
+      const allocated = splitModelTotals(mainGroups, {
+        input: num(u.input_tokens),
+        output: num(u.output_tokens),
+        cacheRead: num(u.cache_read_input_tokens),
+        cacheWrite: num(u.cache_creation_input_tokens),
+        cost: undefined,
+        provider: undefined,
+      });
+      mainGroups.forEach((group, i) => Object.assign(group, allocated[i], { exact: true }));
     }
     const byModel = new Map<string, ObservedGroup[]>();
     for (const group of groups.values()) {
-      const sameModel = byModel.get(canonicalModel(group.model)) ?? [];
+      const sameModel = byModel.get(group.model) ?? [];
       sameModel.push(group);
-      byModel.set(canonicalModel(group.model), sameModel);
+      byModel.set(group.model, sameModel);
     }
     return { groups, byModel, main };
   }
