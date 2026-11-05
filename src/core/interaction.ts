@@ -655,6 +655,7 @@ const sameModel = (a: string | null | undefined, b: string | null | undefined): 
   if (!a || !b) return true;
   const x = canonicalModel(a).toLowerCase();
   const y = canonicalModel(b).toLowerCase();
+  if (x.includes('claude') || y.includes('claude')) return x === y;
   return x.startsWith(y) || y.startsWith(x);
 };
 
@@ -739,6 +740,13 @@ function customProperties(
       'end',
     ) ?? {}
   );
+}
+
+/** Optional SDK fields reserve their normalized name whenever the SDK emits them. */
+function dropSdkAliases(custom: Record<string, unknown>, sdk: Record<string, unknown>): void {
+  for (const key of Object.keys(custom)) {
+    if (Object.hasOwn(sdk, normalizePropertyKey(key))) Reflect.deleteProperty(custom, key);
+  }
 }
 
 /** A non-empty string, or `undefined`: the spec sends these only when set, never null. */
@@ -1907,6 +1915,7 @@ export class Interaction {
           ),
         'pause',
       );
+      if (built) dropSdkAliases(extras, built);
       const props = built && { ...extras, ...built };
       const droppable = built ? Object.keys(extras).filter((key) => !(key in built)) : [];
       // Finalization belongs to segment latency, not to the wait before resume.
@@ -2217,6 +2226,7 @@ export class Interaction {
         ),
       'end',
     );
+    if (built) dropSdkAliases(extras, built);
     const props = built && { ...extras, ...built };
     if (built && props) {
       // Extras the SDK overwrote are SDK values now; only the rest may be dropped to fit.
@@ -2391,6 +2401,16 @@ export class Interaction {
       if (size !== undefined) {
         p.result_size_bytes = size;
         customKeys = customKeys.filter((key) => key !== 'result_size_bytes');
+      }
+      for (const key of customKeys) {
+        const normalized = normalizePropertyKey(key);
+        if (
+          key !== normalized &&
+          (Object.hasOwn(base, normalized) ||
+            (normalized === 'mcp_server' && tool.mcpServer !== undefined) ||
+            (normalized === 'result_size_bytes' && size !== undefined))
+        )
+          Reflect.deleteProperty(p, key);
       }
       this.#send(rule.event, () => fitToolEventProperties(rule.event, p, customKeys));
     });

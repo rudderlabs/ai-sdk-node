@@ -211,7 +211,7 @@ const modelCases = [
     'claude-opus-5',
   ]),
   ['claude-haiku-4-5@20251001', 'claude-haiku-4-5'],
-  ['claude-3-5-sonnet-v2@20241022', 'claude-3-5-sonnet'],
+  ['claude-3-5-sonnet-v2@20241022', 'claude-3-5-sonnet-v2'],
   ['anthropic.claude-3-5-sonnet-20241022-v2:0', 'claude-3-5-sonnet'],
   ['claude-sonnet-5', 'claude-sonnet-5'],
   ['claude-sonnet-5-5', 'claude-sonnet-5-5'],

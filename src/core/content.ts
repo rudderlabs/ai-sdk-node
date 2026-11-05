@@ -16,8 +16,9 @@ export const normalizePropertyKey = (key: string): string =>
   key
     .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
     .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
-    .replace(/[- ]+/g, '_')
-    .toLowerCase();
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
 
 /** Drops a custom content property when capture is off, warning once per name. */
 export function dropContentProperty(key: string, capture: boolean): boolean {

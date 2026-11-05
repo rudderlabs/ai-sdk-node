@@ -5,6 +5,8 @@ v0.2 schemas, including MCP events, lifecycle reasons and client engagement.
 Import all four YAML files together. Node.js, Python and Go SDK repositories
 ship identical copies of every file in this directory; copy changes verbatim.
 
+SDK guards compare warehouse snake_case names after lowercasing, collapsing non-alphanumeric separator runs and trimming underscores; original custom names and warning keys remain unchanged. Model fields use lowercase canonical Claude identities for emission, grouping and deduplication; repeatedly remove cloud profiles, `anthropic.`, Bedrock versions, Vertex revisions and eight-digit dates, retaining `-latest` and other aliases. Non-Claude IDs remain byte-unchanged; pricing uses raw IDs. See [the spec changelog](../CHANGELOG.md) and [shared audit fixtures](../fixtures/audit-normalisation-v0.1.json) for exact rules and examples.
+
 ## Using with an existing catalog
 
 Reuse an existing property by reference when its name matches a schema wire key.

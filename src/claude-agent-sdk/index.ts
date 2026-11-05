@@ -36,7 +36,7 @@ import {
 } from '../core/interaction.js';
 import { round8 } from '../core/pricing.js';
 import { state } from '../core/state.js';
-import { normalizeProvider } from '../core/provider-normalization.js';
+import { canonicalModel, normalizeProvider } from '../core/provider-normalization.js';
 import { toolResultValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, PauseReason, ResponseStatus } from '../core/types.js';
 
@@ -97,15 +97,6 @@ const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v)
 const costOf = (v: unknown): number | undefined =>
   typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 
-const MODEL_SUFFIX_PARTS = [
-  /[:@][0-9a-z._-]+$/,
-  /-[0-9]{4}-[0-9]{2}-[0-9]{2}$/,
-  /-[0-9]{8}$/,
-  /-[0-9]{3,4}$/,
-  /-v[0-9]+(?:\.[0-9]+)*$/,
-  /-latest$/,
-];
-
 /** Provider-neutral model ID used only to match SDK usage aliases to observed calls. */
 function canonicalModelId(model: string): string {
   let value = model.toLowerCase();
@@ -142,24 +133,11 @@ function zeroed(result: SDKResultMessage): boolean {
   );
 }
 
-/** A Claude family name with provider prefixes and deploy/version suffixes removed. */
-function canonicalModelBase(model: string): string {
-  let value = canonicalModelId(model);
-  for (;;) {
-    const stripped = MODEL_SUFFIX_PARTS.reduce(
-      (current, pattern) => (pattern.test(current) ? current.replace(pattern, '') : current),
-      value,
-    );
-    if (stripped === value) return value;
-    value = stripped;
-  }
-}
-
 /** Tools that run a subagent (`Agent` is the newer name of `Task`). */
 const SUBAGENT_TOOLS = new Set(['Task', 'Agent']);
 
 function modelIdsMatch(a: string, b: string): boolean {
-  return canonicalModelBase(a) === canonicalModelBase(b);
+  return canonicalModel(a) === canonicalModel(b);
 }
 
 /**
@@ -684,7 +662,7 @@ export class ResultRecorder {
       // Restored from the transcript (or zeroed): no call this turn.
       if (!d.input && !d.output && !d.cacheRead && !d.cacheWrite && !d.cost) continue;
 
-      const observed = observedByModel.get(model);
+      const observed = observedByModel.get(canonicalModel(model));
       if (observed) {
         const sorted = splitModelTotals(observed, d).sort(
           (a, b) => Number(a.main) - Number(b.main),
@@ -884,7 +862,7 @@ export class ResultRecorder {
   } {
     const groups = new Map<string, ObservedGroup>();
     for (const c of this.#turnMessages.values()) {
-      const key = JSON.stringify([c.agentName ?? '', c.main, c.model]);
+      const key = JSON.stringify([c.agentName ?? '', c.main, canonicalModel(c.model)]);
       const g = groups.get(key) ?? {
         ...c,
         input: 0,
@@ -901,7 +879,9 @@ export class ResultRecorder {
       groups.set(key, g);
     }
     const u = (result?.usage ?? {}) as unknown as Record<string, unknown>;
-    const main = [...groups.values()].find((g) => g.main && g.model === this.#mainModel);
+    const main = [...groups.values()].find(
+      (g) => g.main && canonicalModel(g.model) === canonicalModel(this.#mainModel ?? ''),
+    );
     if (main && Object.keys(u).length) {
       // result.usage covers every main-loop call of the turn with final output counts
       main.input = num(u.input_tokens);
@@ -912,9 +892,9 @@ export class ResultRecorder {
     }
     const byModel = new Map<string, ObservedGroup[]>();
     for (const group of groups.values()) {
-      const sameModel = byModel.get(group.model) ?? [];
+      const sameModel = byModel.get(canonicalModel(group.model)) ?? [];
       sameModel.push(group);
-      byModel.set(group.model, sameModel);
+      byModel.set(canonicalModel(group.model), sameModel);
     }
     return { groups, byModel, main };
   }
