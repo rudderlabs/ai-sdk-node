@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { aiInteraction, startInteraction, type LlmCall } from '../src/index.ts';
+import { aiInteraction, configure, startInteraction, type LlmCall } from '../src/index.ts';
 import { setup } from './helpers.ts';
 
 const span: LlmCall = {
@@ -11,6 +11,137 @@ const span: LlmCall = {
 };
 
 describe('call matching', () => {
+  it('merge_outcome_follows_report_order', async () => {
+    for (const appError of [false, true]) {
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, (i) => {
+        i.recordCall({ ...span, integration: 'openai' });
+        i.recordCall({
+          ...span,
+          integration: 'openai',
+          startedAt: 200,
+          endedAt: 210,
+          errorType: 'timeout',
+        });
+        i.recordCall(span);
+        i.end(appError ? { status: 'error', errorType: 'app_error' } : {});
+      });
+      expect(analytics.response()).toMatchObject({
+        llm_call_count: 2,
+        response_status: 'timeout',
+        error_type: 'timeout',
+      });
+    }
+    const analytics = setup();
+    await aiInteraction({ userId: 'u' }, (i) => {
+      i.recordCall({ ...span, integration: 'openai', errorType: 'timeout' });
+      i.recordCall({
+        ...span,
+        integration: 'openai',
+        model: 'gpt-4o-mini',
+        startedAt: 200,
+        endedAt: 210,
+      });
+      i.recordCall(span);
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'success',
+      primary_model: 'gpt-4o-mini',
+    });
+  });
+
+  it('merge_keeps_aggregate_call_count', async () => {
+    for (const spanFirst of [false, true]) {
+      for (const responseId of [undefined, 'aggregate']) {
+        for (const spanCount of [1, 5]) {
+          const analytics = setup({ credits: (call) => call.callCount * 2 });
+          await aiInteraction({ userId: 'u' }, (i) => {
+            const tracing = { ...span, responseId, callCount: spanCount, inputTokens: 10 };
+            const wrapper: LlmCall = {
+              ...span,
+              responseId,
+              integration: 'openai',
+              callCount: 3,
+              inputTokens: 300,
+              outputTokens: 30,
+            };
+            i.recordCall(spanFirst ? tracing : wrapper);
+            i.recordCall(spanFirst ? wrapper : tracing);
+          });
+          const callCount = Math.max(spanCount, 3);
+          expect(analytics.response()).toMatchObject({
+            llm_call_count: callCount,
+            total_input_tokens: 300,
+            total_output_tokens: 30,
+            total_credits: callCount * 2,
+            usage_breakdown: [
+              expect.objectContaining({ call_count: callCount, credits: callCount * 2 }),
+            ],
+          });
+        }
+      }
+    }
+  });
+
+  it('merge_keeps_known_finish_reason', async () => {
+    for (const spanFirst of [false, true]) {
+      for (const known of ['max_tokens', 'length', 'content_filter', 'stop']) {
+        for (const missing of [undefined, '', 'stop']) {
+          if (known === 'stop' && missing === 'stop') continue;
+          const analytics = setup();
+          await aiInteraction({ userId: 'u' }, (i) => {
+            const tracing = { ...span, finishReason: spanFirst ? known : missing };
+            const wrapper: LlmCall = {
+              ...span,
+              integration: 'openai',
+              finishReason: spanFirst ? missing : known,
+            };
+            i.recordCall(spanFirst ? tracing : wrapper);
+            i.recordCall(spanFirst ? wrapper : tracing);
+          });
+          expect(analytics.response()).toMatchObject({
+            finish_reason: known,
+            response_status:
+              known === 'stop' ? 'success' : known === 'content_filter' ? 'error' : 'incomplete',
+          });
+          expect(analytics.response().error_type).toBe(
+            known === 'stop' ? undefined : known === 'content_filter' ? known : 'length',
+          );
+        }
+      }
+    }
+  });
+
+  it('overflow_waits_for_pending_calls', () => {
+    for (const flush of ['merge', 'end', 'pause']) {
+      const analytics = setup({ emitLlmCalls: true, limits: { maxCallsPerInteraction: 1 } });
+      const i = startInteraction({ userId: 'u' });
+      i.recordCall({ ...span, inputTokens: 10 });
+      for (const [startedAt, inputTokens] of [
+        [200, 20],
+        [300, 30],
+      ] as const) {
+        i.recordCall({
+          ...span,
+          integration: 'openai',
+          startedAt,
+          endedAt: startedAt + 10,
+          inputTokens,
+        });
+        expect(analytics.named('ai_llm_response_received')).toHaveLength(0);
+      }
+      if (flush === 'merge') i.recordCall({ ...span, integration: 'openai', inputTokens: 100 });
+      else if (flush === 'pause') i.pause();
+      else i.end();
+      expect(
+        analytics.named('ai_llm_response_received').map((e) => e.properties.input_tokens),
+      ).toEqual([flush === 'merge' ? 100 : 10, 50]);
+      i.end();
+      expect(analytics.named('ai_llm_response_received')).toHaveLength(2);
+    }
+    configure({ limits: null });
+  });
+
   it.each([
     ['api_error', 'timeout', undefined, 'timeout', 'timeout'],
     ['timeout', 'rate_limit', undefined, 'error', 'rate_limit'],
@@ -34,7 +165,7 @@ describe('call matching', () => {
               errorType: laterError,
               finishReason,
             }),
-          ).toBe(false);
+          ).toBe(true);
           i.end(appError ? { status: 'error', errorType: 'app_error' } : {});
         });
         const response = analytics.response();
@@ -80,7 +211,7 @@ describe('call matching', () => {
         costUsd: 0.004,
         credits: 7,
       };
-      expect(i.recordCall(wrapper)).toBe(false);
+      expect(i.recordCall(wrapper)).toBe(true);
       expect(i.recordCall(wrapper)).toBe(false);
     });
     expect(analytics.response()).toMatchObject({
@@ -110,7 +241,7 @@ describe('call matching', () => {
           };
           i.recordCall(spanFirst ? tracing : wrapper);
           if (!spanFirst) expect(analytics.named('ai_llm_response_received')).toHaveLength(1);
-          expect(i.recordCall(spanFirst ? wrapper : tracing)).toBe(false);
+          expect(i.recordCall(spanFirst ? wrapper : tracing)).toBe(spanFirst);
         });
         expect(analytics.response()).toMatchObject({
           llm_call_count: 1,

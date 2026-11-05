@@ -37,6 +37,81 @@ const raw = () => new Anthropic({ apiKey: 'test', baseURL: llm.anthropicBaseUrl,
 const client = (options?: Parameters<typeof wrapAnthropic>[1]) => wrapAnthropic(raw(), options);
 
 describe('messages.create', () => {
+  it.each([false, true])('merged_wrapper_records_tools (stream: %s)', async (stream) => {
+    const analytics = setup({
+      toolBreakdown: true,
+      eventRules: { tools: { lookup_order: 'order_looked_up' } },
+    });
+    const message = {
+      id: 'msg_merge_tools',
+      type: 'message',
+      role: 'assistant',
+      model: 'claude-haiku-4-5',
+      content: [{ type: 'tool_use', id: 'tool_merge', name: 'lookup_order', input: {} }],
+      stop_reason: 'tool_use',
+      stop_sequence: null,
+      usage: { input_tokens: 20, output_tokens: 12 },
+    };
+    const reply = stream
+      ? {
+          sse: [
+            {
+              event: 'message_start',
+              data: { type: 'message_start', message: { ...message, content: [] } },
+            },
+            {
+              event: 'content_block_start',
+              data: { type: 'content_block_start', index: 0, content_block: message.content[0] },
+            },
+            {
+              event: 'content_block_stop',
+              data: { type: 'content_block_stop', index: 0 },
+            },
+            {
+              event: 'message_delta',
+              data: {
+                type: 'message_delta',
+                delta: { stop_reason: 'tool_use' },
+                usage: message.usage,
+              },
+            },
+            { event: 'message_stop', data: { type: 'message_stop' } },
+          ],
+        }
+      : { json: message };
+    llm.script('anthropic.messages', reply, reply);
+    await aiInteraction({ userId: 'u' }, async (i) => {
+      i.recordCall({
+        integration: 'tracing',
+        provider: 'anthropic',
+        model: message.model,
+        responseId: message.id,
+        inputTokens: 20,
+        outputTokens: 12,
+      });
+      const anthropic = client();
+      for (let n = 0; n < 2; n++) {
+        const result = await anthropic.messages.create({
+          model: message.model,
+          max_tokens: 20,
+          messages: ask('hi'),
+          stream,
+        });
+        if (stream) {
+          for await (const _ of result as AsyncIterable<unknown>) {
+            // Consume the stream through its terminal event.
+          }
+        }
+      }
+    });
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 1,
+      tool_call_count: 1,
+      tool_breakdown: [{ tool_name: 'lookup_order', call_count: 1 }],
+    });
+    expect(analytics.named('order_looked_up')).toHaveLength(1);
+  });
+
   it('normalises cache tokens into input tokens and prices cache reads and writes', async () => {
     const analytics = setup({ prices: PRICES });
     const anthropic = client();

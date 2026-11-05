@@ -315,7 +315,7 @@ it.each(['openai', 'tracing'] as const)(
     };
     const expected = run(false);
     expect(expected).toEqual({
-      accepted: false,
+      accepted: first === 'tracing',
       third: true,
       separate: true,
       calls: 3,

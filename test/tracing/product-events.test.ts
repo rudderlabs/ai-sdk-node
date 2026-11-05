@@ -440,7 +440,7 @@ describe('double reporting rule (Interaction.recordCall)', () => {
     // A later wrapper call with an id matches that unmatched span.
     expect(
       interaction.recordCall({ ...wrapper, startedAt: 0, endedAt: 100, responseId: 'b' }),
-    ).toBe(false);
+    ).toBe(true);
     // Both sides carrying (different) response ids are different calls.
     expect(interaction.recordCall({ ...span, startedAt: 0, endedAt: 100, responseId: 'c' })).toBe(
       true,

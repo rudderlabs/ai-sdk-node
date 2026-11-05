@@ -964,6 +964,7 @@ export class Interaction {
   readonly #calls: RecordedCall[] = [];
   /** Calls past `maxCallsPerInteraction`, folded per breakdown group. */
   readonly #overflow = new Map<string, RecordedCall>();
+  readonly #pendingOverflowCalls = new Map<string, RecordedCall>();
   /** Every call recorded, stored or folded; the last one and the last successful one. */
   #callCount = 0;
   #last: RecordedCall | undefined;
@@ -1250,6 +1251,7 @@ export class Interaction {
   /**
    * Reports one model call (or `callCount` aggregated calls). Returns `false` when the
    * call was ignored: a repeated provider response ID, or the interaction already ended.
+   * A wrapper merged into a span is accepted so its tool calls can still be recorded.
    */
   recordCall(call: LlmCall): boolean {
     try {
@@ -1307,6 +1309,7 @@ export class Interaction {
       }
       responseKey = key;
     }
+    retained ??= this.#twin(call, fromSpan, startedAt, endedAt);
     const inputTokens = count(call.inputTokens);
     const outputTokens = count(call.outputTokens);
     // Unknown stays absent; a reported 0 is kept. Never more than output, which already holds it.
@@ -1398,7 +1401,7 @@ export class Interaction {
           cacheWriteTokens: basis.cacheWriteTokens,
           serviceTier: basis.serviceTier,
           costUsd: basis.costUsd,
-          callCount: basis.callCount,
+          callCount: Math.max(basis.callCount, callCount, retained?.callCount ?? 1),
           agentName,
           callPurpose,
           fallbackUsed,
@@ -1469,8 +1472,10 @@ export class Interaction {
     if (responseKey) {
       const earlier = this.#seen.get(responseKey);
       if (earlier) {
-        if (earlier.fromSpan !== fromSpan && !earlier.matched) this.#mergeTwin(earlier, recorded);
-        else {
+        if (earlier.fromSpan !== fromSpan && !earlier.matched) {
+          this.#mergeTwin(earlier, recorded);
+          return !fromSpan;
+        } else {
           const repriced =
             (earlier.agentName === undefined && recorded.agentName !== undefined) ||
             (earlier.callPurpose === undefined && recorded.callPurpose !== undefined) ||
@@ -1492,7 +1497,7 @@ export class Interaction {
     const twin = this.#twin(call, fromSpan, startedAt, endedAt);
     if (twin) {
       this.#mergeTwin(twin, recorded);
-      return false;
+      return !fromSpan;
     }
     this.#callCount++;
     this.#noteCallOutcome(recorded);
@@ -1502,12 +1507,15 @@ export class Interaction {
     if (responseKey) this.#admitSeen(responseKey, recorded);
     if (state.config.emitLlmCalls) {
       recorded.callEventPending = true;
-      // Folded reports cannot acquire a twin; retained reports preserve call order.
-      if (this.#calls.at(-1) !== recorded) this.#emitPendingCall(recorded);
-      else {
-        this.#emitReadyCalls();
-        this.#flush();
+      // Folded reports wait behind the same barrier, with bounded grouped event totals.
+      if (this.#calls.at(-1) !== recorded) {
+        const key = breakdownKey(recorded);
+        const pending = this.#pendingOverflowCalls.get(key);
+        if (pending) foldCall(pending, recorded);
+        else this.#pendingOverflowCalls.set(key, { ...recorded });
       }
+      this.#emitReadyCalls();
+      this.#flush();
     } else this.#flush();
     return true;
   }
@@ -1517,21 +1525,23 @@ export class Interaction {
     // A merge does not advance the call count. Drop a generic app hint when
     // the latest report supplies a specific provider or finish-reason hint.
     if (
+      kept === this.#last &&
       this.#outcome?.errorType === 'app_error' &&
       (kept.errorType || FINISH_ERRORS.get(String(kept.finishReason)))
     )
       this.#outcome = undefined;
-    this.#noteCallOutcome(kept);
+    this.#noteCallOutcome(kept, this.#calls.indexOf(kept));
     if (kept.responseId)
       this.#admitSeen(JSON.stringify([kept.provider ?? '', kept.responseId]), kept);
     this.#emitReadyCalls();
   }
 
-  /** The latest provider hint, including a merged report, without counting another call. */
-  #noteCallOutcome(call: RecordedCall): void {
-    this.#last = call;
+  /** Reconcile outcomes at the call's first report position, including older merged twins. */
+  #noteCallOutcome(call: RecordedCall, seq = this.#callCount - 1): void {
+    const latest = seq === this.#callCount - 1;
+    if (latest) this.#last = call;
     if (!call.errorType) {
-      this.#lastOk = { call, seq: this.#callCount - 1 };
+      if (!this.#lastOk || seq >= this.#lastOk.seq) this.#lastOk = { call, seq };
       return;
     }
     if (this.#lastOk?.call === call) {
@@ -1539,13 +1549,13 @@ export class Interaction {
       for (let n = this.#calls.length - 1; n >= 0; n--) {
         const prior = this.#calls[n];
         if (prior && prior !== call && !prior.errorType) {
-          this.#lastOk = { call: prior, seq: this.#callCount - this.#calls.length + n };
+          this.#lastOk = { call: prior, seq: n };
           break;
         }
       }
     }
     // A failure learned after a success must remain unresolved for tasks.
-    if (this.#lastOk) this.#lastOk.seq = Math.min(this.#lastOk.seq, this.#callCount - 2);
+    if (latest && this.#lastOk) this.#lastOk.seq = Math.min(this.#lastOk.seq, this.#callCount - 2);
   }
 
   #admitSeen(key: string, call: RecordedCall): void {
@@ -1570,6 +1580,13 @@ export class Interaction {
 
   #emitPendingCalls(): void {
     for (const call of this.#calls) this.#emitPendingCall(call);
+    this.#emitOverflowCalls();
+  }
+
+  #emitOverflowCalls(): void {
+    const pending = [...this.#pendingOverflowCalls.values()];
+    this.#pendingOverflowCalls.clear();
+    for (const call of pending) this.#emitPendingCall(call);
   }
 
   #emitReadyCalls(): void {
@@ -1583,6 +1600,7 @@ export class Interaction {
         return;
       this.#emitPendingCall(call);
     }
+    this.#emitOverflowCalls();
   }
 
   /** A call past `maxCallsPerInteraction`: only its totals are kept, in its breakdown group. */
@@ -2815,6 +2833,8 @@ function creditedTotal(calls: readonly RecordedCall[]): number | undefined {
  */
 function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
   kept.matched = true;
+  if (later.callCount > kept.callCount && !kept.creditsExplicit) kept.credits = later.credits;
+  kept.callCount = Math.max(kept.callCount, later.callCount);
   const adapter = later.fromSpan ? kept : later;
   if (adapter === later && later.usageKnown && !later.errorType) {
     kept.inputTokens = later.inputTokens;
@@ -2844,10 +2864,13 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.usageKnown = true;
   }
   if (kept.costUsd === undefined && !kept.errorType) kept.costUsd = later.costUsd;
-  // The latest provider/finish-reason classification supersedes the earlier hint.
+  // The latest provider classification wins; a known finish failure stays more specific.
   kept.errorType = later.errorType;
   kept.errorCount = later.errorCount;
-  kept.finishReason = later.finishReason;
+  if (!FINISH_ERRORS.has(String(kept.finishReason)))
+    kept.finishReason = nonEmpty(later.finishReason) ?? kept.finishReason;
+  else if (FINISH_ERRORS.get(String(later.finishReason)) === 'length')
+    kept.finishReason = later.finishReason;
   if (kept.errorType === 'cancelled') kept.costUsd = kept.credits = undefined;
   kept.model ??= later.model;
   kept.requestedModel ??= later.requestedModel;

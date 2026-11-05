@@ -247,7 +247,7 @@ describe('audit canonical models', () => {
           };
           const reports = spanFirst ? [span, wrapper] : [wrapper, span];
           expect(interaction.recordCall(reports[0]!)).toBe(true);
-          expect(interaction.recordCall(reports[1]!)).toBe(false);
+          expect(interaction.recordCall(reports[1]!)).toBe(spanFirst);
         });
         expect(analytics.response()).toMatchObject({
           primary_model: 'claude-opus-5',
