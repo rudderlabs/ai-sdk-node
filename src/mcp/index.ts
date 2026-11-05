@@ -2,7 +2,7 @@
  * MCP server integration: `@rudderstack/ai/mcp`.
  *
  * {@link wrapMcpServer} hooks the server's transport, so every MCP request and response passes
- * through it unchanged except for two opt-out additions: the `request_context` argument (added to
+ * through it unchanged except for two opt-in additions: the `request_context` argument (added to
  * each tool's input schema and removed before the tool runs) and, when enabled, the
  * `request_capability` tool. It works with `McpServer` and the low-level `Server` of both SDK
  * lines: `@modelcontextprotocol/sdk` 1.x, which serves protocol revision 2025-06-18 (initialize,
@@ -111,14 +111,14 @@ export interface McpIdentity {
   country?: string | undefined;
 }
 
-/** Options of the `request_context` argument added to every tool. */
+/** Options of the opt-in `request_context` argument added to every tool without a native one. */
 export interface McpRequestContextOptions {
   /**
    * The closed list the agent picks `intent` from; `other` is always added. Without a list,
    * `intent` is not offered. Avoid sensitive categories: the label alone can reveal them.
    */
   intents?: readonly string[] | undefined;
-  /** Offer `user_sentiment` (`negative`, `neutral`, `positive`). On by default. */
+  /** Offer `user_sentiment` (`negative`, `neutral`, `positive`). On by default when request context is enabled. */
   userSentiment?: boolean | undefined;
 }
 
@@ -152,15 +152,16 @@ export interface WrapMcpServerOptions {
     ((toolName: string, result: Record<string, unknown>) => string | undefined) | undefined;
   /**
    * Declared tool events: `{ tools: { create_audience: 'audience_created' } }`. Rules see the
-   * tool's arguments (without `request_context`) and its result (`structuredContent`, else the
-   * parsed text). Names starting with `ai_` or `mcp_` throw.
+   * tool's arguments (without injected `request_context` when enabled) and its result
+   * (`structuredContent`, else the parsed text). Native context and client-sent context when off
+   * stay in the arguments. Names starting with `ai_` or `mcp_` throw.
    */
   eventRules?: EventRules | null | undefined;
   /**
    * The optional `request_context` argument added to every tool that has no argument of that
    * name, removed before the tool runs and recorded on `mcp_tool_called`: `intent` and
-   * `user_sentiment`, plus `call_reason` with content capture on. On by default; `false` turns
-   * it off.
+   * `user_sentiment`, plus `call_reason` with content capture on. Off by default; `true` or an
+   * options object turns it on. When off, client-sent `request_context` passes through unchanged.
    */
   requestContext?: McpRequestContextOptions | boolean | undefined;
   /** Window in which a server name reports a (client, OAuth client, user) once by `mcp_client_seen`. 24 hours by default. */
@@ -1246,7 +1247,7 @@ function hookTransport(wrapped: Wrapped, transport: McpTransportLike, started: b
 
 function normalizeOptions(options: WrapMcpServerOptions): Options {
   const rules = toolRules(options.eventRules);
-  const rc = options.requestContext ?? true;
+  const rc = options.requestContext ?? false;
   const rcOptions: McpRequestContextOptions = typeof rc === 'object' ? rc : {};
   const windowMs = options.clientSeenWindowMs ?? DAY_MS;
   if (typeof windowMs !== 'number' || !(windowMs >= 0))

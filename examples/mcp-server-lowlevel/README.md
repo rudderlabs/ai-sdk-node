@@ -14,6 +14,8 @@ Events for a session that calls `get_delivery_status`, calls `replay_failed_even
 
 Arguments, URIs, results and prompt text are never sent. All options: [docs/mcp.md](../../docs/mcp.md).
 
+Request context is off by default. This example opts in explicitly with `requestContext: { intents: ['debug_delivery'] }` so the agent can report why it called a tool. `requestContext: true` also enables it, without an intent list.
+
 ## Run
 
 From the repository root, build the package once, then:
