@@ -605,6 +605,7 @@ function validPending(value: unknown, fields: PendingFields, flags: string[]): b
 }
 
 const PENDING_CALL_FIELDS: PendingFields = [
+  ['call_event_pending', 'callEventPending', 'b'],
   ['provider', 'provider', 's'],
   ['model', 'model', 's'],
   ['requested_model', 'requestedModel', 's'],
@@ -2502,6 +2503,7 @@ export class Interaction {
         c.fromSpan === fromSpan ||
         c.matched ||
         (c.provider ?? '') !== (call.provider ?? '') ||
+        (c.agentName && call.agentName && c.agentName !== call.agentName) ||
         (c.responseId && call.responseId) ||
         !sameModel(c.model, call.model) ||
         c.startedAt > endedAt + 1 ||

@@ -11,6 +11,35 @@ const span: LlmCall = {
 };
 
 describe('call matching', () => {
+  it.each([false, true])(
+    'keeps overlapping reports from different agents separate (span first: %s)',
+    (spanFirst) => {
+      const analytics = setup({ emitLlmCalls: true });
+      const i = startInteraction({ userId: 'u' });
+      const tracing = { ...span, agentName: 'a', inputTokens: 10, outputTokens: 2 };
+      const wrapper: LlmCall = {
+        ...span,
+        integration: 'openai',
+        agentName: 'b',
+        inputTokens: 20,
+        outputTokens: 3,
+      };
+      i.recordCall(spanFirst ? tracing : wrapper);
+      i.recordCall(spanFirst ? wrapper : tracing);
+      i.end();
+      expect(analytics.response()).toMatchObject({
+        llm_call_count: 2,
+        total_input_tokens: 30,
+        total_output_tokens: 5,
+        usage_breakdown: expect.arrayContaining([
+          expect.objectContaining({ agent_name: 'a', call_count: 1 }),
+          expect.objectContaining({ agent_name: 'b', call_count: 1 }),
+        ]),
+      });
+      expect(analytics.named('ai_llm_response_received')).toHaveLength(2);
+    },
+  );
+
   it('merge_outcome_follows_report_order', async () => {
     for (const appError of [false, true]) {
       const analytics = setup();
