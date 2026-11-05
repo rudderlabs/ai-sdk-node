@@ -795,6 +795,162 @@ describe('trackedQuery', () => {
     },
   );
 
+  it.each([
+    ['claude-sonnet-4-5-latest', 'claude-sonnet-4-5-20250929', 'claude-sonnet-4-5'],
+    ['claude-3-5-sonnet', 'claude-3-5-sonnet-v2@20241022', 'claude-3-5-sonnet-v2'],
+  ])(
+    'matches usage alias %s before canonicalising emitted values',
+    async (alias, deployed, emitted) => {
+      const credits = vi.fn(() => 2);
+      const analytics = setup({ credits, emitLlmCalls: true });
+      registerPrice(deployed, { inputPerMtok: 3, outputPerMtok: 15 });
+      const final = result({
+        usage: { input_tokens: 60, output_tokens: 20 } as SDKResultMessage['usage'],
+        modelUsage: {
+          [alias]: {
+            ...result().modelUsage['claude-opus-4-1']!,
+            inputTokens: 60,
+            outputTokens: 20,
+            cacheReadInputTokens: 0,
+            cacheCreationInputTokens: 0,
+          },
+        },
+      });
+      Reflect.deleteProperty(final.modelUsage[alias]!, 'costUSD');
+      Reflect.deleteProperty(final, 'total_cost_usd');
+      async function* source() {
+        for (const id of ['first', 'second']) {
+          yield assistantMessage({
+            id,
+            model: deployed,
+            input: 30,
+            output: 10,
+            sessionId: final.session_id,
+          });
+        }
+        yield final;
+      }
+      await aiInteraction({ userId: 'u' }, async () => {
+        for await (const _ of trackMessages(source()));
+      });
+      expect(credits).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          model: deployed,
+          callCount: 2,
+          inputTokens: 60,
+          outputTokens: 20,
+          costUsd: 0.00048,
+        }),
+      );
+      expect(analytics.response()).toMatchObject({
+        primary_model: emitted,
+        llm_call_count: 2,
+        total_input_tokens: 60,
+        total_output_tokens: 20,
+        total_cost_usd: 0.00048,
+        total_credits: 2,
+        usage_breakdown: [expect.objectContaining({ model: emitted, call_count: 2 })],
+      });
+      expect(analytics.one('ai_llm_response_received').properties.model).toBe(emitted);
+    },
+  );
+
+  it.each([false, true])(
+    'conserves turn extras across deployed IDs (resumed: %s)',
+    async (resumed) => {
+      const older = 'claude-sonnet-4-5-20250929';
+      const newer = 'claude-sonnet-4-5-20251001';
+      // Reverse observation order too: server-tool ownership must not depend on it.
+      for (const reverse of [false, true]) {
+        const credits = vi.fn(() => 1);
+        const analytics = setup({ credits, emitLlmCalls: true });
+        for (const model of [older, newer])
+          registerPrice(model, {
+            inputPerMtok: 1,
+            outputPerMtok: 2,
+            cacheWritePerMtok: 5,
+            cacheWrite1hPerMtok: 10,
+            serverToolPerCall: { web_search: 0.01, web_fetch: 0.02 },
+          });
+        const final = result({
+          usage: {
+            input_tokens: 30,
+            output_tokens: 6,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 10,
+            cache_creation: { ephemeral_1h_input_tokens: 8 },
+            server_tool_use: { web_search_requests: 2, web_fetch_requests: 1 },
+            service_tier: 'standard',
+          } as SDKResultMessage['usage'],
+          modelUsage: {
+            'claude-sonnet-4-5-latest': {
+              ...result().modelUsage['claude-opus-4-1']!,
+              inputTokens: 30,
+              outputTokens: 6,
+              cacheReadInputTokens: 0,
+              cacheCreationInputTokens: 10,
+            },
+          },
+        });
+        Reflect.deleteProperty(final.modelUsage['claude-sonnet-4-5-latest']!, 'costUSD');
+        Reflect.deleteProperty(final, 'total_cost_usd');
+        const messages = [
+          [older, 10, 2, 3],
+          [newer, 20, 4, 7],
+        ] as const;
+        await aiInteraction({ userId: 'u' }, (interaction) => {
+          const recorder = new ResultRecorder(undefined, { resumed, remembered: false, env: {} });
+          for (const [model, input, output, write] of reverse
+            ? [...messages].reverse()
+            : messages) {
+            const message = assistantMessage({
+              id: model,
+              model,
+              input,
+              output,
+              sessionId: final.session_id,
+            });
+            if (message.type === 'assistant')
+              message.message.usage.cache_creation_input_tokens = write;
+            recorder.observe(interaction, message);
+          }
+          recorder.record(interaction, final);
+        });
+        expect(credits).toHaveBeenCalledTimes(2);
+        expect(credits).toHaveBeenCalledWith(
+          expect.objectContaining({ model: older, costUsd: 0.000039 }),
+        );
+        expect(credits).toHaveBeenCalledWith(
+          expect.objectContaining({ model: newer, costUsd: 0.040093 }),
+        );
+        expect(analytics.response()).toMatchObject({
+          llm_call_count: 2,
+          total_input_tokens: 40,
+          total_output_tokens: 6,
+          total_cost_usd: 0.040132,
+          usage_breakdown: [
+            expect.objectContaining({
+              model: 'claude-sonnet-4-5',
+              cache_write_tokens: 10,
+              cache_write_1h_tokens: 8,
+              server_tool_call_count: 3,
+              server_tool_cost_usd: 0.04,
+            }),
+          ],
+        });
+        const events = analytics.named('ai_llm_response_received').map((e) => e.properties);
+        expect(events.filter((e) => e.server_tool_call_count)).toHaveLength(1);
+        expect(events.map((e) => e.cache_write_1h_tokens).sort()).toEqual([2, 6]);
+        for (const event of events) {
+          expect(event.cache_write_1h_tokens as number).toBeLessThanOrEqual(
+            event.cache_write_tokens as number,
+          );
+          expect(event.service_tier).toBe('standard');
+        }
+      }
+    },
+  );
+
   it('records a cancelled call on the enclosing interaction when the caller stops early', async () => {
     const analytics = setup();
     await aiInteraction({ userId: 'u' }, async () => {

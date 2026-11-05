@@ -36,7 +36,7 @@ import {
 } from '../core/interaction.js';
 import { round8 } from '../core/pricing.js';
 import { state } from '../core/state.js';
-import { canonicalModel, normalizeProvider } from '../core/provider-normalization.js';
+import { normalizeProvider } from '../core/provider-normalization.js';
 import { toolResultValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, PauseReason, ResponseStatus } from '../core/types.js';
 
@@ -97,6 +97,15 @@ const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v)
 const costOf = (v: unknown): number | undefined =>
   typeof v === 'number' && Number.isFinite(v) ? v : undefined;
 
+const MODEL_SUFFIX_PARTS = [
+  /[:@][0-9a-z._-]+$/,
+  /-[0-9]{4}-[0-9]{2}-[0-9]{2}$/,
+  /-[0-9]{8}$/,
+  /-[0-9]{3,4}$/,
+  /-v[0-9]+(?:\.[0-9]+)*$/,
+  /-latest$/,
+];
+
 /** Provider-neutral model ID used only to match SDK usage aliases to observed calls. */
 function canonicalModelId(model: string): string {
   let value = model.toLowerCase();
@@ -133,11 +142,24 @@ function zeroed(result: SDKResultMessage): boolean {
   );
 }
 
+/** A Claude family name with provider prefixes and deploy/version suffixes removed. */
+function canonicalModelBase(model: string): string {
+  let value = canonicalModelId(model);
+  for (;;) {
+    const stripped = MODEL_SUFFIX_PARTS.reduce(
+      (current, pattern) => (pattern.test(current) ? current.replace(pattern, '') : current),
+      value,
+    );
+    if (stripped === value) return value;
+    value = stripped;
+  }
+}
+
 /** Tools that run a subagent (`Agent` is the newer name of `Task`). */
 const SUBAGENT_TOOLS = new Set(['Task', 'Agent']);
 
 function modelIdsMatch(a: string, b: string): boolean {
-  return canonicalModel(a) === canonicalModel(b);
+  return canonicalModelBase(a) === canonicalModelBase(b);
 }
 
 /**
@@ -676,6 +698,10 @@ export class ResultRecorder {
         const sorted = splitModelTotals(observed, d).sort(
           (a, b) => Number(a.main) - Number(b.main),
         );
+        const extras = allocateMainLoopExtras(
+          alias === primaryAlias ? sorted.filter((g) => g.main) : [],
+          result,
+        );
         const weights = sorted.map(priceWeight);
         const totalWeight = weights.reduce((a, w) => a + w, 0);
         // The model's thinking tokens follow each group's output tokens.
@@ -711,7 +737,7 @@ export class ResultRecorder {
             agentName: g.agentName,
             finishReason:
               g.main && alias === primaryAlias ? (result.stop_reason ?? undefined) : undefined,
-            ...(g.main && alias === primaryAlias ? mainLoopExtras(result) : {}),
+            ...extras.get(g),
           });
         });
         continue;
@@ -812,6 +838,10 @@ export class ResultRecorder {
         model,
       );
     const { groups, main } = this.#messageGroups(result);
+    const extras = allocateMainLoopExtras(
+      [...groups.values()].filter((g) => g.main),
+      result,
+    );
     // The main model's call is recorded last and carries the result's stop reason.
     for (const g of [...groups.values()].sort((a, b) => Number(a === main) - Number(b === main))) {
       interaction.recordCall({
@@ -825,7 +855,7 @@ export class ResultRecorder {
         callCount: g.calls,
         agentName: g.agentName,
         finishReason: g === main ? (result.stop_reason ?? undefined) : undefined,
-        ...(g === main ? mainLoopExtras(result) : {}),
+        ...extras.get(g),
       });
     }
     if (this.#mainModel)
@@ -890,7 +920,7 @@ export class ResultRecorder {
     }
     const u = (result?.usage ?? {}) as unknown as Record<string, unknown>;
     const mainGroups = [...groups.values()].filter(
-      (g) => g.main && canonicalModel(g.model) === canonicalModel(this.#mainModel ?? ''),
+      (g) => g.main && modelIdsMatch(g.model, this.#mainModel ?? ''),
     );
     const main = mainGroups.find((g) => g.model === this.#mainModel);
     if (main && Object.keys(u).length) {
@@ -1057,6 +1087,37 @@ function mainLoopExtras(
     serverToolCalls: Object.keys(serverToolCalls).length ? serverToolCalls : undefined,
     cacheWrite1hTokens: num(u.cache_creation?.ephemeral_1h_input_tokens),
   };
+}
+
+/** Additive turn extras are conserved across deployed main-loop IDs before pricing. */
+function allocateMainLoopExtras(
+  groups: ObservedGroup[],
+  result: SDKResultMessage,
+): Map<ObservedGroup, ReturnType<typeof mainLoopExtras>> {
+  // Largest weighted usage owns the indivisible server-tool counts; oldest ID breaks ties.
+  const sorted = [...groups].sort(
+    (a, b) => priceWeight(b) - priceWeight(a) || byRecency(a.model, b.model),
+  );
+  const extras = mainLoopExtras(result);
+  const writes = sorted.map((g) => g.cacheWrite);
+  const oneHour = allocate(
+    Math.min(
+      extras.cacheWrite1hTokens ?? 0,
+      writes.reduce((sum, n) => sum + n, 0),
+    ),
+    writes,
+    writes,
+  );
+  return new Map(
+    sorted.map((g, i) => [
+      g,
+      {
+        serviceTier: extras.serviceTier,
+        serverToolCalls: i === 0 ? extras.serverToolCalls : undefined,
+        cacheWrite1hTokens: oneHour[i] ?? 0,
+      },
+    ]),
+  );
 }
 
 function topModel(result: SDKResultMessage): string | undefined {
