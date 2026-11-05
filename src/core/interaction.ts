@@ -653,8 +653,8 @@ const PENDING_TOOL_FIELDS: PendingFields = [
 /** Response and request model names of one call: equal, or one extends the other (`gpt-4o-2024-08-06`). */
 const sameModel = (a: string | null | undefined, b: string | null | undefined): boolean => {
   if (!a || !b) return true;
-  const x = a.toLowerCase();
-  const y = b.toLowerCase();
+  const x = canonicalModel(a).toLowerCase();
+  const y = canonicalModel(b).toLowerCase();
   return x.startsWith(y) || y.startsWith(x);
 };
 
@@ -1676,8 +1676,11 @@ export class Interaction {
     if (hint) {
       if (hint.errorType && hint.errorType !== 'app_error' && hint.status !== 'success')
         return { status: hint.status, errorType: hint.errorType };
-    } else if (this.#last?.errorType && this.#last.errorType !== 'app_error') {
-      return { status: statusForErrorType(this.#last.errorType), errorType: this.#last.errorType };
+    } else {
+      const last = this.#last;
+      const errorType = last?.errorType ?? FINISH_ERRORS.get(String(last?.finishReason));
+      if (errorType && errorType !== 'app_error')
+        return { status: statusForErrorType(errorType), errorType };
     }
     return undefined;
   }

@@ -117,6 +117,52 @@ describe('audit content and reserved property guards', () => {
 });
 
 describe('audit app failure markers', () => {
+  it.each(['max_tokens', 'length', 'content_filter'])(
+    'preserves finish-reason classification %s across generic app markers',
+    async (finishReason) => {
+      for (const marker of ['noteOutcome', 'hintOutcome', 'end'] as const) {
+        const analytics = setup();
+        await aiInteraction({ userId: 'u' }, (interaction) => {
+          interaction.recordCall({ provider: 'anthropic', model: 'claude-opus-5', finishReason });
+          if (marker === 'end') interaction.end({ status: 'error', errorType: 'app_error' });
+          else interaction[marker]('error', 'app_error');
+        });
+        expect(analytics.response()).toMatchObject({
+          response_status: finishReason === 'content_filter' ? 'error' : 'incomplete',
+          error_type: finishReason === 'content_filter' ? 'content_filter' : 'length',
+          finish_reason: finishReason,
+        });
+      }
+    },
+  );
+
+  it.each(['retry', 'specific', 'success', 'provider error'])(
+    'respects later steps and overrides after a length finish: %s',
+    async (scenario) => {
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, (interaction) => {
+        interaction.recordCall({
+          model: 'm',
+          finishReason: 'max_tokens',
+          ...(scenario === 'provider error' ? { errorType: 'timeout' } : {}),
+        });
+        if (scenario === 'retry') interaction.recordCall({ model: 'm', finishReason: 'stop' });
+        if (scenario === 'specific') interaction.hintOutcome('error', 'validation');
+        if (scenario === 'success') interaction.hintOutcome('success');
+        interaction.end({ status: 'error', errorType: 'app_error' });
+      });
+      expect(analytics.response()).toMatchObject({
+        response_status: scenario === 'provider error' ? 'timeout' : 'error',
+        error_type:
+          scenario === 'provider error'
+            ? 'timeout'
+            : scenario === 'specific'
+              ? 'validation'
+              : 'app_error',
+      });
+    },
+  );
+
   it.each(['timeout', 'rate_limit', 'api_error'])(
     'preserves %s across generic app markers',
     async (errorType) => {
@@ -173,6 +219,51 @@ const modelCases = [
   ['gemini-2.5-pro', 'gemini-2.5-pro'],
 ];
 describe('audit canonical models', () => {
+  it.each([
+    ['aws.bedrock', 'us.anthropic.claude-opus-5-20261101-v1:0'],
+    ['openrouter', 'anthropic/claude-opus-5-20261101'],
+  ])('deduplicates %s wrapper/span reports in both orders', async (provider, raw) => {
+    for (const spanFirst of [false, true]) {
+      for (const spanModel of [raw, 'claude-opus-5']) {
+        const analytics = setup({
+          emitLlmCalls: true,
+          prices: { [raw]: { inputPerMtok: 2, outputPerMtok: 4 } },
+        });
+        await aiInteraction({ userId: 'u' }, (interaction) => {
+          const call = {
+            provider,
+            model: raw,
+            inputTokens: 1000,
+            outputTokens: 500,
+            startedAt: 100,
+            endedAt: 110,
+          };
+          const wrapper = { ...call, integration: 'anthropic' as const };
+          const span = {
+            ...call,
+            provider: provider === 'openrouter' ? 'anthropic' : provider,
+            model: spanModel,
+            integration: 'tracing' as const,
+          };
+          const reports = spanFirst ? [span, wrapper] : [wrapper, span];
+          expect(interaction.recordCall(reports[0]!)).toBe(true);
+          expect(interaction.recordCall(reports[1]!)).toBe(false);
+        });
+        expect(analytics.response()).toMatchObject({
+          primary_model: 'claude-opus-5',
+          llm_call_count: 1,
+          total_input_tokens: 1000,
+          total_output_tokens: 500,
+          total_cost_usd: 0.004,
+          usage_breakdown: [
+            expect.objectContaining({ model: 'claude-opus-5', call_count: 1, cost_usd: 0.004 }),
+          ],
+        });
+        expect(analytics.one('ai_llm_response_received').properties.model).toBe('claude-opus-5');
+      }
+    }
+  });
+
   it('keeps distinct Claude families in separate usage groups and prices them separately', async () => {
     const analytics = setup({
       prices: {
