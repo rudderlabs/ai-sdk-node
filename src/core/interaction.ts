@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { dropContentProperty, normalizePropertyKey } from './content.js';
+import { guardEventProperties, normalizePropertyKey } from './content.js';
 import { scheduleClassification } from './classify.js';
 import {
   ATTACHMENT_TYPES,
@@ -727,19 +727,7 @@ function customProperties(
   extra: Record<string, unknown> | undefined,
   capture: boolean,
 ): Record<string, unknown> {
-  return (
-    safe(
-      () =>
-        Object.fromEntries(
-          Object.entries(extra ?? {}).filter(
-            ([key]) =>
-              !dropContentProperty(key, capture) &&
-              !RESERVED_PROPERTIES.has(normalizePropertyKey(key)),
-          ),
-        ),
-      'end',
-    ) ?? {}
-  );
+  return safe(() => guardEventProperties(extra, capture, RESERVED_PROPERTIES), 'end') ?? {};
 }
 
 /** Optional SDK fields reserve their normalized name whenever the SDK emits them. */
@@ -2340,12 +2328,10 @@ export class Interaction {
       try {
         const extra = rule.properties(tool.args, tool.result);
         if (extra && typeof extra === 'object' && !Array.isArray(extra))
-          outcome.properties = Object.fromEntries(
-            Object.entries(extra).filter(
-              ([key]) =>
-                !dropContentProperty(key, this.captureContent) &&
-                !TOOL_EVENT_RESERVED.has(normalizePropertyKey(key)),
-            ),
+          outcome.properties = guardEventProperties(
+            extra,
+            this.captureContent,
+            TOOL_EVENT_RESERVED,
           );
       } catch (err) {
         reportError('user_callback', 'eventRules.properties', err);
@@ -2373,13 +2359,7 @@ export class Interaction {
       const outcome = tool.ruleOutcome ?? this.#toolRuleOutcome(tool);
       if (outcome.suppressed) return;
       const custom = outcome.properties;
-      const p: Record<string, unknown> = Object.fromEntries(
-        Object.entries(custom).filter(
-          ([key]) =>
-            !dropContentProperty(key, this.captureContent) &&
-            !TOOL_EVENT_RESERVED.has(normalizePropertyKey(key)),
-        ),
-      );
+      const p = guardEventProperties(custom, this.captureContent, TOOL_EVENT_RESERVED);
       const base = this.#base();
       // SDK overrides are no longer custom properties and must survive size trimming.
       let customKeys = Object.keys(p).filter((key) => !Object.hasOwn(base, key));

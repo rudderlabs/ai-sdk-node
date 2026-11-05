@@ -29,3 +29,16 @@ export function dropContentProperty(key: string, capture: boolean): boolean {
   );
   return true;
 }
+
+/** Filters custom event properties while preserving the original names of allowed keys. */
+export function guardEventProperties(
+  extra: Record<string, unknown> | undefined,
+  capture: boolean,
+  reserved: ReadonlySet<string>,
+): Record<string, unknown> {
+  return Object.fromEntries(
+    Object.entries(extra ?? {}).filter(
+      ([key]) => !dropContentProperty(key, capture) && !reserved.has(normalizePropertyKey(key)),
+    ),
+  );
+}

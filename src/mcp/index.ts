@@ -17,6 +17,7 @@
  * @packageDocumentation
  */
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { guardEventProperties } from '../core/content.js';
 import { debug, reportError, safe, warnOnce } from '../core/debug.js';
 import { emit, fitToolEventProperties } from '../core/emit.js';
 import { hasSensitive, redactText } from '../core/redact.js';
@@ -997,12 +998,12 @@ class Connection {
     if (rule.properties) {
       try {
         const extra = rule.properties(pending.args, value);
-        if (isObject(extra)) custom = extra;
+        if (isObject(extra)) custom = guardEventProperties(extra, this.capture(), OWNED);
       } catch (err) {
         debug('mcp tool rule properties() threw; sending without them', pending.name, err);
       }
     }
-    const p: Json = Object.fromEntries(Object.entries(custom).filter(([k]) => !OWNED.has(k)));
+    const p = custom;
     const customKeys = Object.keys(p);
     Object.assign(p, pending.ctx.base, { tool_name: pending.name, tool_status: status });
     send(pending.ctx, rule.event, fitToolEventProperties(rule.event, p, customKeys));
