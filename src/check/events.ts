@@ -408,12 +408,13 @@ export function check(
       }
       const argumentKeys = props.get('argument_keys');
       if (Array.isArray(argumentKeys) && argumentKeys.includes('request_context')) {
-        // A tool that declares its own request_context gets it untouched, and the SDK reads nothing from it.
+        // With request context off (the default), or a native argument, it passes through untouched.
+        // The SDK reads nothing from it; enabled injection must strip it when recording context.
         if (REQUEST_CONTEXT_FIELDS.some((k) => props.has(k))) {
           problems.push(`${where}: request_context reached the tool (argument_keys)`);
         } else {
           notes.push(
-            `${where}: request_context in argument_keys (fine if the tool declares its own)`,
+            `${where}: request_context in argument_keys (fine if tool declares it or request_context is off)`,
           );
         }
       }

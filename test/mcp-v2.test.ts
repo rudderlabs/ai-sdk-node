@@ -665,6 +665,42 @@ describe('wrapMcpServer on SDK 2.x: 2025-06-18 push elicitation', () => {
 });
 
 describe('wrapMcpServer on SDK 2.x: low-level Server', () => {
+  it.each([undefined, false])(
+    'keeps request context off with option %s on both revisions',
+    async (requestContext) => {
+      for (const revision of [LEGACY, MODERN] as const) {
+        const analytics = setup();
+        const seen: unknown[] = [];
+        const build = () => {
+          const server = new Server(
+            { name: 'off-mcp', version: '2.0.0' },
+            { capabilities: { tools: {} } },
+          );
+          server.setRequestHandler('tools/list', () => ({
+            tools: [{ name: 'lookup', inputSchema: { type: 'object' as const, properties: {} } }],
+          }));
+          server.setRequestHandler('tools/call', (request) => {
+            seen.push(request.params.arguments);
+            return { content: [] };
+          });
+          return wrapMcpServer(server, { requestContext, captureContent: true });
+        };
+        const client = await inMemory(revision === MODERN ? build : build(), { revision });
+        const { tools } = await client.listTools();
+        expect(tools[0]!.inputSchema.properties).toEqual({});
+        const args = {
+          request_context: { intent: 'lookup', user_sentiment: 'positive', call_reason: 'reason' },
+        };
+        await client.callTool({ name: 'lookup', arguments: args });
+        expect(seen).toEqual([args]);
+        const called = props(analytics, 'mcp_tool_called');
+        expect(called.argument_keys).toEqual(['request_context']);
+        for (const key of ['intent', 'user_sentiment', 'call_reason'])
+          expect(called).not.toHaveProperty(key);
+      }
+    },
+  );
+
   it('tracks method-keyed handlers and JSON-RPC errors on both revisions', async () => {
     for (const revision of [LEGACY, MODERN] as const) {
       const analytics = setup();
@@ -680,7 +716,7 @@ describe('wrapMcpServer on SDK 2.x: low-level Server', () => {
           if (request.params.name === 'lookup') return { content: [{ type: 'text', text: 'ok' }] };
           throw new ProtocolError(ProtocolErrorCode.InvalidParams, 'unknown tool');
         });
-        return wrapMcpServer(server);
+        return wrapMcpServer(server, { requestContext: true });
       };
       const client = await inMemory(revision === MODERN ? build : build(), { revision });
       const { tools } = await client.listTools();

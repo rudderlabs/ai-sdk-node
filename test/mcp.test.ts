@@ -539,7 +539,7 @@ describe('wrapMcpServer: tool calls', () => {
       if (request.params.name === 'lookup') return { content: [{ type: 'text', text: 'ok' }] };
       throw new McpError(ErrorCode.InvalidParams, 'unknown tool');
     });
-    const analytics = wrap(server);
+    const analytics = wrap(server, { requestContext: true });
     const client = await connect(server);
     const listed = await client.listTools();
     expect(Object.keys(listed.tools[0]!.inputSchema.properties!)).toEqual(['request_context']);
@@ -577,7 +577,7 @@ describe('wrapMcpServer: tool calls', () => {
     const { server } = workspaceServer();
     const global = setup();
     const own = checkedClient();
-    wrapMcpServer(server, { analytics: global });
+    wrapMcpServer(server, { analytics: global, requestContext: true });
     wrapMcpServer(server, { analytics: own, requestContext: false });
     const client = await connect(server);
     const { tools } = await client.listTools();
@@ -601,6 +601,45 @@ describe('wrapMcpServer: tool calls', () => {
 });
 
 describe('wrapMcpServer: request_context', () => {
+  it('adds no request_context to tools/list by default', async () => {
+    const { server } = workspaceServer();
+    wrap(server);
+    const client = await connect(server);
+    const { tools } = await client.listTools();
+    expect(tools.every((t) => !('request_context' in (t.inputSchema.properties ?? {})))).toBe(true);
+  });
+
+  it.each([undefined, false])(
+    'passes client context untouched when requestContext is %s',
+    async (requestContext) => {
+      const server = new Server(
+        { name: 'off-mcp', version: '1.0.0' },
+        { capabilities: { tools: {} } },
+      );
+      const seen: unknown[] = [];
+      server.setRequestHandler(ListToolsRequestSchema, () => ({
+        tools: [{ name: 'lookup', inputSchema: { type: 'object', properties: {} } }],
+      }));
+      server.setRequestHandler(CallToolRequestSchema, (request) => {
+        seen.push(request.params.arguments);
+        return { content: [] };
+      });
+      const analytics = wrap(server, { requestContext, captureContent: true });
+      const client = await connect(server);
+      const { tools } = await client.listTools();
+      expect(tools[0]!.inputSchema.properties).toEqual({});
+      const args = {
+        request_context: { intent: 'lookup', user_sentiment: 'positive', call_reason: 'reason' },
+      };
+      await client.callTool({ name: 'lookup', arguments: args });
+      expect(seen).toEqual([args]);
+      const called = props(analytics, 'mcp_tool_called');
+      expect(called.argument_keys).toEqual(['request_context']);
+      for (const key of ['intent', 'user_sentiment', 'call_reason'])
+        expect(called).not.toHaveProperty(key);
+    },
+  );
+
   it('adds request_context to each tool schema and strips it before the handler', async () => {
     const { server, seen } = workspaceServer();
     const analytics = wrap(server, {
@@ -629,44 +668,50 @@ describe('wrapMcpServer: request_context', () => {
     expect(JSON.stringify(analytics.events)).not.toContain('secret reason');
   });
 
-  it('sends call_reason only with content capture, masked and capped', async () => {
-    const { server } = workspaceServer();
-    const analytics = wrap(server, { captureContent: true });
-    const client = await connect(server);
-    const { tools } = await client.listTools();
-    const injected = tools[0]!.inputSchema.properties!.request_context as any;
-    expect(Object.keys(injected.properties)).toEqual(['user_sentiment', 'call_reason']);
-    await client.callTool({
-      name: 'list_destinations',
-      arguments: {
-        workspace_id: 'w',
-        request_context: { call_reason: `Mail ann@example.com about it ${'x'.repeat(300)}` },
-      },
-    });
-    const reason = props(analytics, 'mcp_tool_called').call_reason as string;
-    expect(reason.startsWith('Mail [email] about it')).toBe(true);
-    expect(reason).toHaveLength(200);
-  });
+  it.each([true, {}])(
+    'sends masked, capped call_reason with capture and requestContext %s',
+    async (requestContext) => {
+      const { server } = workspaceServer();
+      const analytics = wrap(server, { requestContext, captureContent: true });
+      const client = await connect(server);
+      const { tools } = await client.listTools();
+      const injected = tools[0]!.inputSchema.properties!.request_context as any;
+      expect(Object.keys(injected.properties)).toEqual(['user_sentiment', 'call_reason']);
+      await client.callTool({
+        name: 'list_destinations',
+        arguments: {
+          workspace_id: 'w',
+          request_context: { call_reason: `Mail ann@example.com about it ${'x'.repeat(300)}` },
+        },
+      });
+      const reason = props(analytics, 'mcp_tool_called').call_reason as string;
+      expect(reason.startsWith('Mail [email] about it')).toBe(true);
+      expect(reason).toHaveLength(200);
+    },
+  );
 
-  it('leaves a tool that defines request_context itself alone', async () => {
-    const server = new McpServer({ name: 'native-mcp', version: '1.0.0' });
-    const seen: unknown[] = [];
-    server.registerTool(
-      'search',
-      { inputSchema: { request_context: z.string() } },
-      async (args) => {
-        seen.push(args);
-        return { content: [] };
-      },
-    );
-    const analytics = wrap(server);
-    const client = await connect(server);
-    const { tools } = await client.listTools();
-    expect((tools[0]!.inputSchema.properties as any).request_context.type).toBe('string');
-    await client.callTool({ name: 'search', arguments: { request_context: 'mine' } });
-    expect(seen).toEqual([{ request_context: 'mine' }]);
-    expect(props(analytics, 'mcp_tool_called').argument_keys).toEqual(['request_context']);
-  });
+  it.each([undefined, false, true, {}])(
+    'leaves native context alone with requestContext %s',
+    async (requestContext) => {
+      const server = new McpServer({ name: 'native-mcp', version: '1.0.0' });
+      const seen: unknown[] = [];
+      server.registerTool(
+        'search',
+        { inputSchema: { request_context: z.string() } },
+        async (args) => {
+          seen.push(args);
+          return { content: [] };
+        },
+      );
+      const analytics = wrap(server, { requestContext });
+      const client = await connect(server);
+      const { tools } = await client.listTools();
+      expect((tools[0]!.inputSchema.properties as any).request_context.type).toBe('string');
+      await client.callTool({ name: 'search', arguments: { request_context: 'mine' } });
+      expect(seen).toEqual([{ request_context: 'mine' }]);
+      expect(props(analytics, 'mcp_tool_called').argument_keys).toEqual(['request_context']);
+    },
+  );
 });
 
 describe('wrapMcpServer: declared tool events and capability requests', () => {

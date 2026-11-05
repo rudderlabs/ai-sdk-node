@@ -16,6 +16,8 @@ Events for an agent that calls `list_destinations`, `create_audience` and `delet
 
 Tool arguments, results and elicitation messages are never sent. All options: [docs/mcp.md](../../docs/mcp.md).
 
+Request context is off by default. This example opts in explicitly with `requestContext: { intents: ['debug_delivery', 'build_audience', 'clean_up'] }` so the agent can report why it called a tool. `requestContext: true` also enables it, without an intent list.
+
 ## Run
 
 From the repository root, build the package once, then:

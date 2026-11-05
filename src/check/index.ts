@@ -51,7 +51,7 @@ check flags (repeat the list flags once per value):
   --failed-interaction <id>     interaction the app failed and caught: its answer must report the failure
   --mcp-server <name>           allowed MCP server_name values
   --mcp-intent <[server:]intent>
-                                allowed request_context intents (other is implied); without a server name
+                                allowed opt-in request_context intents (off by default; other is implied); without a server name
                                 allowed on every server
 
 exit code: 0 pass, 1 a check failed, 2 bad usage or an unreadable file

@@ -76,18 +76,18 @@ Both lines connect a server to a transport, and the integration reads the messag
 
 ## Options
 
-| Option               | Default                         | What it does                                                                                                                                                                               |
-| -------------------- | ------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| `analytics`          | `configure({ analytics })`      | The RudderStack client. Without one, events are dropped with a one-time warning.                                                                                                           |
-| `identify`           | none                            | `(authInfo, ctx) => ({ userId, anonymousId, accountId, oauthClientId, tokenScopes, authMethod, country })`, called once per request; tool context is in the second argument; may be async. |
-| `resolveClient`      | none                            | Fallback `(ctx) => ({ name, version })` when the request and connection provide no client details.                                                                                         |
-| `classifyToolError`  | none                            | `(toolName, result) => errorType` for tool error results; accepts only MCP error categories.                                                                                               |
-| `eventRules`         | none                            | Declared tool events, the same rules as `configure({ eventRules })`. Names starting with `ai_` or `mcp_` throw.                                                                            |
-| `requestContext`     | on                              | `{ intents, userSentiment }` for the injected `request_context` argument (`userSentiment` defaults to `true`; no `intents`, no `intent`); `false` turns it off.                            |
-| `clientSeenWindowMs` | 24 hours                        | Window in which a server name reports a (client, OAuth client, user) once by `mcp_client_seen`. Not a non-negative number: throws `TypeError`.                                             |
-| `captureContent`     | `configure({ captureContent })` | Sends `call_reason` and `capability_detail`, masked and capped at 200 characters.                                                                                                          |
-| `capabilityRequests` | off                             | `{ capabilities: ['bulk_export', ...] }` adds the `request_capability` tool; `other` is always added. `capabilities` not an array: throws `TypeError`.                                     |
-| `mcpEvents`          | off                             | Enables the experimental [MCP Events](#mcp-events-experimental) helpers.                                                                                                                   |
+| Option               | Default                         | What it does                                                                                                                                                                                          |
+| -------------------- | ------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `analytics`          | `configure({ analytics })`      | The RudderStack client. Without one, events are dropped with a one-time warning.                                                                                                                      |
+| `identify`           | none                            | `(authInfo, ctx) => ({ userId, anonymousId, accountId, oauthClientId, tokenScopes, authMethod, country })`, called once per request; tool context is in the second argument; may be async.            |
+| `resolveClient`      | none                            | Fallback `(ctx) => ({ name, version })` when the request and connection provide no client details.                                                                                                    |
+| `classifyToolError`  | none                            | `(toolName, result) => errorType` for tool error results; accepts only MCP error categories.                                                                                                          |
+| `eventRules`         | none                            | Declared tool events, the same rules as `configure({ eventRules })`. Names starting with `ai_` or `mcp_` throw.                                                                                       |
+| `requestContext`     | off                             | `true` or `{ intents, userSentiment }` enables the injected `request_context` argument (`userSentiment` defaults to `true` when enabled; no `intents`, no `intent`); `false` or omitted keeps it off. |
+| `clientSeenWindowMs` | 24 hours                        | Window in which a server name reports a (client, OAuth client, user) once by `mcp_client_seen`. Not a non-negative number: throws `TypeError`.                                                        |
+| `captureContent`     | `configure({ captureContent })` | Sends `call_reason` and `capability_detail`, masked and capped at 200 characters.                                                                                                                     |
+| `capabilityRequests` | off                             | `{ capabilities: ['bulk_export', ...] }` adds the `request_capability` tool; `other` is always added. `capabilities` not an array: throws `TypeError`.                                                |
+| `mcpEvents`          | off                             | Enables the experimental [MCP Events](#mcp-events-experimental) helpers.                                                                                                                              |
 
 `wrapMcpServer` throws `TypeError` when given neither an `McpServer` nor a low-level `Server`. After that, tracking never throws into the server: a failure inside the integration is logged with `RUDDERSTACK_AI_DEBUG=1` and the message passes through unchanged.
 
@@ -169,17 +169,17 @@ By default (no `trace_id` set, no `linkTraceId`) neither trace key is sent, so t
 
 ## Agent-reported context
 
-The server never sees the user's prompt. To learn why a tool was called, the integration adds one optional `request_context` object to each tool's input schema in `tools/list`, removes it from the arguments before the tool runs, and records it on `mcp_tool_called`:
+The server never sees the user's prompt. Request context is off by default. Opt in with `wrapMcpServer(server, { requestContext: true })` or an options object, for example `wrapMcpServer(server, { requestContext: { intents: ['debug_delivery'], userSentiment: false } })`. When enabled, the integration adds one optional `request_context` object to each tool's input schema in `tools/list`, removes it from the arguments before the tool runs, and records it on `mcp_tool_called`:
 
 - `intent`: from `requestContext.intents` (plus `other`); a value not in the list is sent as `other`. Without a list, `intent` is not offered. Avoid sensitive categories: the label alone can reveal them.
 - `user_sentiment`: `negative`, `neutral` or `positive`. `requestContext: { userSentiment: false }` drops it.
 - `call_reason`: one sentence on why the agent made the call; offered and sent only with `captureContent`, masked like other opt-in text and capped at 200 characters.
 
-A tool that already has a `request_context` argument keeps its own and receives it unchanged. The schema is added to copies of the tool definitions, never the server's own objects. Cost: a few tokens in every tool definition and a few output tokens per call, paid by whoever runs the agent. `requestContext: false` turns it off.
+A tool that already has a `request_context` argument keeps its own and receives it unchanged. The schema is added to copies of the tool definitions, never the server's own objects. Cost: a few tokens in every tool definition and a few output tokens per call, paid by whoever runs the agent. `requestContext: false` or omitting the option keeps it off: no schema is added, and a client-sent `request_context` argument is passed to the tool unchanged.
 
 ## Declared tool events
 
-`eventRules` takes the same rules as [chat declared tool events](events.md#declared-tool-events): an event name, or `{ event, properties(args, result), when(args, result) }`. `args` are the call's arguments without `request_context`; `result` is the tool's `structuredContent`, else its single text block parsed as JSON. The event carries `tool_name`, `tool_status`, the common MCP fields and the rule's properties (it cannot override the integration's own). Names starting with `ai_` or `mcp_` are reserved and throw.
+`eventRules` takes the same rules as [chat declared tool events](events.md#declared-tool-events): an event name, or `{ event, properties(args, result), when(args, result) }`. `args` are the call's arguments, with injected `request_context` removed only when enabled; native or client-sent context when off stays in `args`; `result` is the tool's `structuredContent`, else its single text block parsed as JSON. The event carries `tool_name`, `tool_status`, the common MCP fields and the rule's properties (it cannot override the integration's own). Names starting with `ai_` or `mcp_` are reserved and throw.
 
 `when()` returning false or throwing sends nothing; `properties()` throwing sends the event without its output. The event's properties have a 30,000-byte budget (serialized JSON, UTF-8), as every event does: when `properties()` output takes it over, the event is sent without that output and a warning is logged once.
 
