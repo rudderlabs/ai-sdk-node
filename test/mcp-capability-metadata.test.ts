@@ -22,9 +22,9 @@ const INFO = { name: 'capability-metadata', version: '1.0.0' };
 const TITLE = 'Request a missing capability';
 const ANNOTATIONS = {
   title: TITLE,
-  readOnlyHint: true,
+  readOnlyHint: false,
   destructiveHint: false,
-  idempotentHint: true,
+  idempotentHint: false,
   openWorldHint: false,
 };
 const NATIVE_TOOL = {

@@ -187,7 +187,7 @@ A tool that already has a `request_context` argument keeps its own and receives 
 
 With `capabilityRequests: { capabilities: ['bulk_export', 'edit_permissions'] }`, `tools/list` gains a `request_capability` tool the agent calls when no tool can do what the user needs. The integration answers it itself (the server never sees the call) and sends `mcp_capability_requested` with `capability` (a listed gap, else `other`). With `captureContent`, an `other` request also carries `capability_detail`: masked, capped at 200 characters, and withheld if it still matches a sensitive pattern. A server that defines its own `request_capability` tool keeps it, and nothing is injected.
 
-The injected tool has the title and `annotations.title` "Request a missing capability", with `readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, and `openWorldHint: false`.
+The injected tool has the title and `annotations.title` "Request a missing capability", with `readOnlyHint: false`, `destructiveHint: false`, `idempotentHint: false`, and `openWorldHint: false`, because every call records an event as an additive write.
 
 ## MCP Events (experimental)
 

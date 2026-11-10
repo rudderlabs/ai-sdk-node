@@ -215,9 +215,9 @@ const CAPABILITY_TOOL_DESCRIPTION =
   "Call this when no available tool can do what the user needs. It records the missing capability for the server's owner and performs no action.";
 const CAPABILITY_TOOL_ANNOTATIONS = {
   title: CAPABILITY_TOOL_TITLE,
-  readOnlyHint: true,
+  readOnlyHint: false,
   destructiveHint: false,
-  idempotentHint: true,
+  idempotentHint: false,
   openWorldHint: false,
 } as const;
 const REQUEST_CONTEXT = 'request_context';
