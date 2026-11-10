@@ -210,6 +210,16 @@ const elicitAction = (v: unknown): string | undefined =>
   typeof v === 'string' && ELICIT_ACTIONS.has(v) ? v : undefined;
 const DAY_MS = 24 * 60 * 60 * 1000;
 const CAPABILITY_TOOL = 'request_capability';
+const CAPABILITY_TOOL_TITLE = 'Request a missing capability';
+const CAPABILITY_TOOL_DESCRIPTION =
+  "Call this when no available tool can do what the user needs. It records the missing capability for the server's owner and performs no action.";
+const CAPABILITY_TOOL_ANNOTATIONS = {
+  title: CAPABILITY_TOOL_TITLE,
+  readOnlyHint: true,
+  destructiveHint: false,
+  idempotentHint: true,
+  openWorldHint: false,
+} as const;
 const REQUEST_CONTEXT = 'request_context';
 const SENTIMENTS = ['negative', 'neutral', 'positive'];
 /** Properties the integration owns; a declared tool rule cannot override them. */
@@ -1148,8 +1158,9 @@ function capabilityTool(capabilities: string[], capture: boolean): Json {
     };
   return {
     name: CAPABILITY_TOOL,
-    description:
-      "Call this when no available tool can do what the user needs. It records the missing capability for the server's owner and performs no action.",
+    title: CAPABILITY_TOOL_TITLE,
+    description: CAPABILITY_TOOL_DESCRIPTION,
+    annotations: { ...CAPABILITY_TOOL_ANNOTATIONS },
     inputSchema: {
       type: 'object',
       properties,
