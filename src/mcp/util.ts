@@ -134,13 +134,13 @@ const KNOWN_CAPABILITIES = new Set([
   'tasks',
 ]);
 
-/** Capability names a client declared, from the known set only (`{ roots: {}, x: {} }` → `['roots', 'unknown']`). */
+/** Capability names a client declared, from the known set only; sorted before replacement, as in the Python and Go SDKs (`{ roots: {}, a: {} }` → `['unknown', 'roots']`). */
 export function capabilityNames(caps: unknown): string[] | undefined {
   if (!isObject(caps)) return undefined;
   const declared = Object.keys(caps)
     .filter((k) => caps[k] !== undefined && caps[k] !== null)
-    .map((k) => (KNOWN_CAPABILITIES.has(k) ? k : 'unknown'))
-    .sort(byCodePoint);
+    .sort(byCodePoint)
+    .map((k) => (KNOWN_CAPABILITIES.has(k) ? k : 'unknown'));
   const unique = [...new Set(declared)];
   return unique.length ? unique : undefined;
 }

@@ -189,7 +189,7 @@ describe.each(['v1', 'v2'] as const)('MCP parity rules (%s)', (sdk) => {
     expect(analytics.one('mcp_tool_called').properties.protocol_version).toBe('unknown');
     const seen = analytics.one('mcp_client_seen').properties;
     expect(seen.protocol_version).toBe('unknown');
-    expect(seen.client_capabilities).toEqual(['roots', 'unknown']);
+    expect(seen.client_capabilities).toEqual(['unknown', 'roots']);
   });
 
   it('keeps ids 7 and "7" apart when they run concurrently', async () => {
