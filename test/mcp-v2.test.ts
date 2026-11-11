@@ -373,7 +373,7 @@ describe.each([LEGACY, MODERN] as const)('wrapMcpServer on SDK 2.x, in memory, %
     expect(invalid).toMatchObject({
       tool_status: 'error',
       error_type: 'invalid_request',
-      invalid_arguments: ['workspace_id', 'page_size'],
+      invalid_arguments: ['page_size', 'workspace_id'],
       argument_keys: ['page_size'],
     });
     expect(unknown).toMatchObject({ tool_name: 'unknown', tool_status: 'error' });

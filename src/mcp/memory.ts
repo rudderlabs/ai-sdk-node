@@ -21,7 +21,7 @@ export interface CallState {
   >;
   /** Tool-call position and last activity per account, user and scope. */
   scopes: BoundedMap<string, Scope>;
-  /** Calls per scope and argument hash (`${scopeKey}\0${hash}`), for `retry_count`. */
+  /** Calls per scope and argument hash (JSON array key), for `retry_count`. */
   argHashes: BoundedMap<string, number>;
 }
 
@@ -37,7 +37,6 @@ export interface ServerMemory {
   toolSchemas: BoundedMap<string, unknown>;
   /** Tools that define `request_context` themselves: never stripped. */
   nativeContext: BoundedSet<string>;
-  nativeCapabilityTool: boolean;
   resources: BoundedMap<string, string>;
   templates: Array<{ template: string; matcher: RegExp }>;
 }
@@ -90,7 +89,6 @@ export function serverMemory(name: string): ServerMemory {
     m = {
       toolSchemas: new BoundedMap('mcp.toolSchemas'),
       nativeContext: new BoundedSet('mcp.nativeContext'),
-      nativeCapabilityTool: false,
       resources: new BoundedMap('mcp.resources'),
       templates: [],
     };

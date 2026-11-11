@@ -385,7 +385,7 @@ describe('wrapMcpServer: tool calls', () => {
       tool_status: 'error',
       is_error_result: true,
       error_type: 'invalid_request',
-      invalid_arguments: ['workspace_id', 'page_size'],
+      invalid_arguments: ['page_size', 'workspace_id'],
       argument_keys: ['page_size'],
     });
     expect(JSON.stringify(analytics.events)).not.toContain('many-secret');
@@ -471,7 +471,7 @@ describe('wrapMcpServer: tool calls', () => {
     ]);
   });
 
-  it('caps names and lists read off the wire', async () => {
+  it('reports names and lists read off the wire as unknown', async () => {
     const server = new Server(
       { name: 'low-mcp', version: '2.0.0' },
       { capabilities: { tools: {} } },
@@ -502,8 +502,7 @@ describe('wrapMcpServer: tool calls', () => {
     await rpc(2, 'tools/call', { name: 't'.repeat(300), arguments: many });
     const seen = props(analytics, 'mcp_client_seen');
     expect(seen.client_name).toBe('c'.repeat(64));
-    expect(seen.client_capabilities).toHaveLength(100);
-    expect((seen.client_capabilities as string[]).every((c) => c.length === 64)).toBe(true);
+    expect(seen.client_capabilities).toEqual(['unknown']);
     const called = props(analytics, 'mcp_tool_called');
     expect(called.tool_name).toBe('unknown');
     expect(called.argument_keys).toEqual(['unknown']);

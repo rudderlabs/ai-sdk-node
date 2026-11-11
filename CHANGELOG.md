@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- SDK-6791: restrict MCP event tool and argument names to registered schemas, hash unsafe request IDs, clean client labels, and isolate session state by identified account and user.
+- SDK-6791: keep client-controlled text out of MCP events: tool, prompt, argument and capability names and protocol versions are registered or known values, else `unknown`; request IDs are integers, safe strings, `sha256:` hashes or `unknown`, and `7` and `"7"` stay distinct; declared-event callback properties are cleaned and `request_id` is the request's; client labels are cleaned; counters, remembered clients, connection clients and pending continuations (which expire after an hour) are keyed by raw account, user and session.
 
 - Release AI events spec v0.4.0 with the v0.4 server schema and conformance fixture; the migration checker accepts 0.3.0 and 0.4.0 captures. The client schema remains v0.2.
 - SDK-5989: explicit one-shot interactions and web/mobile client events for prompts, suggestions, feedback, exports, conversation/agent controls, limits and declared tools.

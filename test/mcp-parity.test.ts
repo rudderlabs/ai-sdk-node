@@ -1,0 +1,380 @@
+import {
+  InMemoryTransport as V2InMemoryTransport,
+  Server as V2Server,
+} from '@modelcontextprotocol/server';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import {
+  CallToolRequestSchema,
+  GetPromptRequestSchema,
+  ListPromptsRequestSchema,
+  ListToolsRequestSchema,
+} from '@modelcontextprotocol/sdk/types.js';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import { wrapMcpServer, type WrapMcpServerOptions } from '../src/mcp/index.ts';
+import { resetMcpMemory } from '../src/mcp/memory.ts';
+import { cleanProtocolVersion, eventRequestId, idKey } from '../src/mcp/util.ts';
+import { setup, FakeAnalytics } from './helpers.ts';
+
+/* eslint-disable @typescript-eslint/no-explicit-any -- raw JSON-RPC and untyped low-level handlers */
+/* eslint-disable @typescript-eslint/no-deprecated -- the low-level Server is covered on purpose */
+
+const captured: FakeAnalytics[] = [];
+const closers: Array<() => Promise<void>> = [];
+afterEach(async () => {
+  vi.useRealTimers();
+  await Promise.all(closers.splice(0).map((close) => close()));
+  resetMcpMemory();
+  for (const analytics of captured.splice(0)) expect(analytics.invalid()).toEqual([]);
+});
+
+const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
+const TOOLS: any[] = [
+  { name: 'first', inputSchema: { type: 'object', properties: { a: {}, z: {} } } },
+  { name: 'second', inputSchema: { type: 'object', properties: { a: {} } } },
+];
+
+type Sdk = 'v1' | 'v2';
+
+/** A low-level server whose tools and prompts are only known through its own list handlers. */
+function lowLevelServer(sdk: Sdk, name: string): any {
+  const tools = (cursor?: string): any =>
+    cursor === 'p2' ? { tools: [TOOLS[1]] } : { tools: [TOOLS[0]], nextCursor: 'p2' };
+  const prompts = { prompts: [{ name: 'greet' }] };
+  const call = async (toolName: string) => {
+    if (toolName === 'slow') await new Promise((resolve) => setTimeout(resolve, 20));
+    return { content: [] };
+  };
+  if (sdk === 'v1') {
+    const server = new Server({ name, version: '1' }, { capabilities: { tools: {}, prompts: {} } });
+    server.setRequestHandler(ListToolsRequestSchema, (r) => tools(r.params?.cursor));
+    server.setRequestHandler(CallToolRequestSchema, (r) => call(r.params.name));
+    server.setRequestHandler(ListPromptsRequestSchema, () => prompts);
+    server.setRequestHandler(GetPromptRequestSchema, () => ({ messages: [] }));
+    return server;
+  }
+  const server = new V2Server({ name, version: '1' }, { capabilities: { tools: {}, prompts: {} } });
+  server.setRequestHandler('tools/list', (r: any) => tools(r.params?.cursor));
+  server.setRequestHandler('tools/call', (r: any) => call(r.params.name));
+  server.setRequestHandler('prompts/list', () => prompts);
+  server.setRequestHandler('prompts/get', () => ({ messages: [] }));
+  return server;
+}
+
+async function wire(sdk: Sdk, server: any, options: WrapMcpServerOptions = {}) {
+  setup();
+  const analytics = new FakeAnalytics();
+  captured.push(analytics);
+  wrapMcpServer(server, { ...options, analytics });
+  const [client, transport] = (
+    sdk === 'v1' ? InMemoryTransport : V2InMemoryTransport
+  ).createLinkedPair() as [any, any];
+  const replies = new Map<unknown, (message: any) => void>();
+  client.onmessage = (message: any) => replies.get(message.id)?.(message);
+  await client.start();
+  await server.connect(transport);
+  closers.push(
+    () => client.close(),
+    () => server.close(),
+  );
+  const rpc = (method: string, params: unknown, id: unknown, user?: string) => {
+    const reply = new Promise<any>((resolve) => replies.set(id, resolve));
+    void client.send(
+      { jsonrpc: '2.0', id, method, params },
+      user ? { authInfo: { token: 't', clientId: 'app', scopes: [], extra: { user } } } : undefined,
+    );
+    // The event of a name looked up through the server's own handler follows the response.
+    return reply.then(async (message) => {
+      await tick();
+      return message;
+    });
+  };
+  return { analytics, rpc, client, transport };
+}
+
+describe('request id event values (R2)', () => {
+  it.each([
+    [7, '7'],
+    [-0, '0'],
+    [9007199254740991, '9007199254740991'],
+    [-9007199254740991, '-9007199254740991'],
+    [9007199254740992, 'unknown'],
+    [1e21, 'unknown'],
+    [1.5, 'unknown'],
+    [null, 'unknown'],
+    ['', 'unknown'],
+    [true, 'unknown'],
+    [{ a: 1 }, 'unknown'],
+    ['req-1', 'req-1'],
+    ['r'.repeat(64), 'r'.repeat(64)],
+    ['r'.repeat(65), 'sha256:' + ''],
+    ['req\n', 'sha256:' + ''],
+    ['SELECT email FROM customers', 'sha256:409abf7beb528a87'],
+  ])('maps %j', (id, expected) => {
+    const actual = eventRequestId(id);
+    if (expected === 'sha256:') expect(actual).toMatch(/^sha256:[0-9a-f]{16}$/);
+    else expect(actual).toBe(expected);
+  });
+
+  it('is absent without an id and keeps 7 and "7" apart as keys', () => {
+    expect(eventRequestId(undefined)).toBeUndefined();
+    expect(idKey(7)).not.toBe(idKey('7'));
+  });
+
+  it.each(['2025-06-18', '2026-07-28'])('keeps protocol version %s', (v) => {
+    expect(cleanProtocolVersion(v)).toBe(v);
+  });
+  it.each(['evil', '2025-06-18\n', '2025-6-18', ' 2025-06-18'])(
+    'rejects protocol version %j',
+    (v) => {
+      expect(cleanProtocolVersion(v)).toBe('unknown');
+    },
+  );
+});
+
+describe.each(['v1', 'v2'] as const)('MCP parity rules (%s)', (sdk) => {
+  it('resolves a low-level server tool with no prior tools/list, on every page', async () => {
+    const { analytics, rpc } = await wire(sdk, lowLevelServer(sdk, 'low-mcp'));
+    await rpc('tools/call', { name: 'first', arguments: { z: 1, a: 1, evil: 1 } }, 1);
+    await rpc('tools/call', { name: 'second', arguments: { a: 1, z: 1 } }, 2);
+    await rpc('tools/call', { name: 'nope', arguments: { a: 1 } }, 3);
+    expect(
+      analytics
+        .named('mcp_tool_called')
+        .map((e) => [e.properties.tool_name, e.properties.argument_keys]),
+    ).toEqual([
+      ['first', ['a', 'unknown', 'z']],
+      ['second', ['a', 'unknown']],
+      ['unknown', ['unknown']],
+    ]);
+  });
+
+  it('fires declared events for low-level tools only when the server lists them', async () => {
+    const { analytics, rpc } = await wire(sdk, lowLevelServer(sdk, 'low-mcp'), {
+      eventRules: { tools: { first: 'first_done', nope: 'nope_done' } },
+    });
+    await rpc('tools/call', { name: 'first', arguments: {} }, 1);
+    await rpc('tools/call', { name: 'nope', arguments: {} }, 2);
+    expect(analytics.named('first_done')).toHaveLength(1);
+    expect(analytics.named('nope_done')).toHaveLength(0);
+  });
+
+  it('reports a prompt as its name only when the server lists it', async () => {
+    const { analytics, rpc } = await wire(sdk, lowLevelServer(sdk, 'low-prompts'));
+    await rpc('prompts/get', { name: 'greet' }, 1);
+    await rpc('prompts/get', { name: 'jane.doe@acme.com' }, 2);
+    expect(analytics.named('mcp_prompt_used').map((e) => e.properties.prompt_name)).toEqual([
+      'greet',
+      'unknown',
+    ]);
+  });
+
+  it('maps a non-date protocol version and unknown capabilities to unknown', async () => {
+    const { analytics, rpc } = await wire(sdk, lowLevelServer(sdk, 'low-proto'));
+    await rpc(
+      'tools/call',
+      {
+        name: 'first',
+        arguments: {},
+        _meta: {
+          'io.modelcontextprotocol/protocolVersion': 'evil',
+          'io.modelcontextprotocol/clientInfo': { name: 'c', version: '1' },
+          'io.modelcontextprotocol/clientCapabilities': { roots: {}, 'jane@acme.com': {} },
+        },
+      },
+      1,
+    );
+    expect(analytics.one('mcp_tool_called').properties.protocol_version).toBe('unknown');
+    const seen = analytics.one('mcp_client_seen').properties;
+    expect(seen.protocol_version).toBe('unknown');
+    expect(seen.client_capabilities).toEqual(['roots', 'unknown']);
+  });
+
+  it('keeps ids 7 and "7" apart when they run concurrently', async () => {
+    const { analytics, rpc } = await wire(sdk, lowLevelServer(sdk, 'low-ids'), {
+      identify: (auth) => ({ userId: String(auth?.extra?.user) }),
+    });
+    await Promise.all([
+      rpc('tools/call', { name: 'slow', arguments: {} }, 7, 'alice'),
+      rpc('tools/call', { name: 'slow', arguments: {} }, '7', 'bob'),
+    ]);
+    const events = analytics.named('mcp_tool_called');
+    expect(events.map((e) => [e.userId, e.properties.request_id]).sort()).toEqual([
+      ['alice', '7'],
+      ['bob', '7'],
+    ]);
+  });
+
+  it('hashes an unsafe string id', async () => {
+    const { analytics, rpc } = await wire(sdk, lowLevelServer(sdk, 'low-hash'));
+    await rpc('tools/call', { name: 'first', arguments: {} }, 'SELECT email FROM customers');
+    expect(analytics.named('mcp_tool_called').map((e) => e.properties.request_id)).toEqual([
+      'sha256:409abf7beb528a87',
+    ]);
+  });
+
+  it('gives two users that share their first 300 characters independent counters', async () => {
+    const prefix = 'u'.repeat(300);
+    const { analytics, rpc } = await wire(sdk, lowLevelServer(sdk, 'low-users'), {
+      identify: (auth) => ({ userId: `${prefix}${String(auth?.extra?.user)}` }),
+    });
+    for (const [id, user] of [
+      [1, 'a'],
+      [2, 'b'],
+      [3, 'a'],
+    ] as const)
+      await rpc('tools/call', { name: 'first', arguments: {}, _meta: SESSION_META }, id, user);
+    expect(
+      analytics
+        .named('mcp_tool_called')
+        .map((e) => [e.properties.call_index, e.properties.retry_count]),
+    ).toEqual([
+      [0, 0],
+      [0, 0],
+      [1, 1],
+    ]);
+  });
+
+  it('never gives caller B the client A initialized the connection with', async () => {
+    const { analytics, rpc } = await wire(sdk, lowLevelServer(sdk, 'low-clients'), {
+      identify: (auth) => ({ userId: String(auth?.extra?.user) }),
+    });
+    await rpc(
+      'initialize',
+      {
+        protocolVersion: '2025-06-18',
+        capabilities: {},
+        clientInfo: { name: 'alice-client', version: '1' },
+      },
+      1,
+      'alice',
+    );
+    await rpc('tools/call', { name: 'first', arguments: {} }, 2, 'alice');
+    await rpc('tools/call', { name: 'first', arguments: {} }, 3, 'bob');
+    const names = analytics.named('mcp_tool_called').map((e) => e.properties.client_name);
+    expect(names).toEqual(['alice-client', undefined]);
+  });
+});
+
+const SESSION_META = { 'com.rudderstack/interaction_id': 'shared-interaction' };
+
+describe('callback properties (R2b)', () => {
+  it('cleans aliases, binds request_id to the request and emits snake_case only', async () => {
+    const server = new McpServer({ name: 'rules-mcp', version: '1' });
+    server.registerTool('lookup', { inputSchema: { a: z.string(), z: z.string() } }, () => ({
+      content: [],
+    }));
+    const { analytics, rpc } = await wire('v1', server, {
+      eventRules: {
+        tools: {
+          lookup: {
+            event: 'looked_up',
+            properties: () => ({
+              argumentKeys: ['z', 'jane@acme.com', 'a'],
+              'invalid-arguments': 'jane@acme.com',
+              clientTitle: '\u0007bad\n  title',
+              'Request-ID': 'forged',
+              toolName: 'forged',
+              client_version: 'forged',
+              keep: 'yes',
+            }),
+          },
+        },
+      },
+    });
+    await rpc('tools/call', { name: 'lookup', arguments: { a: 'x', z: 'y' } }, 'SELECT 1');
+    const p = analytics.one('looked_up').properties;
+    expect(p).toMatchObject({
+      argument_keys: ['a', 'unknown', 'z'],
+      invalid_arguments: ['unknown'],
+      client_title: 'bad title',
+      request_id: eventRequestId('SELECT 1'),
+      tool_name: 'lookup',
+      keep: 'yes',
+    });
+    for (const key of [
+      'argumentKeys',
+      'invalid-arguments',
+      'clientTitle',
+      'Request-ID',
+      'toolName',
+    ])
+      expect(p).not.toHaveProperty(key);
+    expect(p).not.toHaveProperty('client_version');
+  });
+});
+
+describe('elicitation continuations (R4)', () => {
+  it('scopes a pending continuation to its session and drops it after an hour', async () => {
+    const {
+      InMemoryTransport: T,
+      McpServer: M,
+      inputRequired,
+    } = await import('@modelcontextprotocol/server');
+    const { serveStdio } = await import('@modelcontextprotocol/server/stdio');
+    setup();
+    const analytics = new FakeAnalytics();
+    captured.push(analytics);
+    const question = {
+      message: 'Confirm?',
+      requestedSchema: { type: 'object' as const, properties: {} },
+    };
+    const build = () => {
+      const server = new M({ name: 'pending-mcp', version: '1' });
+      server.registerTool('pending', { inputSchema: z.object({}) }, (_args: any, ctx: any) =>
+        ctx.mcpReq.inputResponses
+          ? { content: [] }
+          : inputRequired({
+              inputRequests: { confirm: inputRequired.elicit(question) },
+              requestState: 'shared-state',
+            }),
+      );
+      return wrapMcpServer(server, { analytics });
+    };
+    const [client, transport] = T.createLinkedPair() as [any, any];
+    closers.push(serveStdio(build, { transport }).close);
+    const replies = new Map<unknown, (message: any) => void>();
+    client.onmessage = (message: any) => replies.get(message.id)?.(message);
+    await client.start();
+    const meta = (session: string) => ({
+      'com.rudderstack/interaction_id': session,
+      'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+      'io.modelcontextprotocol/clientInfo': { name: 'client', version: '1' },
+      'io.modelcontextprotocol/clientCapabilities': { elicitation: { form: {} } },
+    });
+    let next = 0;
+    const call = async (session: string, extra: object = {}) => {
+      const id = `r${++next}`;
+      const reply = new Promise<any>((resolve) => replies.set(id, resolve));
+      void client.send({
+        jsonrpc: '2.0',
+        id,
+        method: 'tools/call',
+        params: { name: 'pending', arguments: {}, _meta: meta(session), ...extra },
+      });
+      await reply;
+      await tick();
+    };
+    const answer = {
+      requestState: 'shared-state',
+      inputResponses: { confirm: { action: 'accept' } },
+    };
+    vi.useFakeTimers({ toFake: ['Date'] });
+    await call('session-1');
+    await call('session-2', answer);
+    expect(analytics.named('mcp_elicitation_completed').at(-1)?.properties).not.toHaveProperty(
+      'request_id',
+    );
+    await call('session-1', answer);
+    expect(analytics.named('mcp_elicitation_completed').at(-1)?.properties.request_id).toBe('r1');
+    await call('session-3');
+    vi.setSystemTime(Date.now() + 3_600_001);
+    await call('session-3', answer);
+    expect(analytics.named('mcp_elicitation_completed').at(-1)?.properties).not.toHaveProperty(
+      'request_id',
+    );
+    await tick();
+  });
+});

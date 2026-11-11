@@ -4,12 +4,12 @@
  * the per-message `extra` they pass along differ.
  */
 
-import { isObject, opaque, type Json } from './util.js';
+import { isObject, type Json } from './util.js';
 
 export interface SdkAdapter {
   /** `transport` of `mcp_client_seen`, from the transport's class. */
   transportKind(transport: object): string | undefined;
-  /** A request header, from the HTTP request the transport passed with a message. */
+  /** A request header as sent (uncapped), from the HTTP request the transport passed with a message. */
   header(extra: unknown, name: string): string | undefined;
   /** Whether the transport closing before a response is the client cancelling the request. */
   closeCancels(transport: object): boolean;
@@ -42,7 +42,8 @@ export const sdkV1: SdkAdapter = {
       typeof (headers as Json).get === 'function'
         ? (headers as { get(n: string): unknown }).get(name)
         : (headers as Json)[name];
-    return opaque(Array.isArray(value) ? value[0] : value);
+    const first: unknown = Array.isArray(value) ? value[0] : value;
+    return typeof first === 'string' ? first : undefined;
   },
   closeCancels: () => false,
 };
@@ -75,7 +76,7 @@ export const sdkV2: SdkAdapter = {
     const request: unknown = (extra as Json | undefined)?.request;
     const headers: unknown = isObject(request) ? request.headers : undefined;
     return typeof (headers as Json | undefined)?.get === 'function'
-      ? opaque((headers as Headers).get(name))
+      ? ((headers as Headers).get(name) ?? undefined)
       : undefined;
   },
   closeCancels: (transport) => className(transport) === 'PerRequestHTTPServerTransport',

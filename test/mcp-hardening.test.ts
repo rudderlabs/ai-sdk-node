@@ -14,7 +14,6 @@ import {
   trackMcpEventSubscription,
   type WrapMcpServerOptions,
 } from '../src/mcp/index.ts';
-import { eventRequestId } from '../src/mcp/util.ts';
 import { resetMcpMemory } from '../src/mcp/memory.ts';
 import { setup, FakeAnalytics } from './helpers.ts';
 
@@ -124,14 +123,6 @@ async function connected(
   return { analytics, server, tool, rpc };
 }
 
-it('hashes non-integer non-string request ids by their JSON text', () => {
-  expect(eventRequestId(1.5)).toBe(sha('1.5'));
-  expect(eventRequestId({ a: 1 })).toBe(sha('{"a":1}'));
-  expect(eventRequestId(7)).toBe('7');
-  expect(eventRequestId('')).toBeUndefined();
-  expect(eventRequestId(undefined)).toBeUndefined();
-});
-
 describe.each(['v1', 'v2'] as const)('MCP event hardening (%s)', (sdk) => {
   const connect = (
     options?: WrapMcpServerOptions,
@@ -147,6 +138,15 @@ describe.each(['v1', 'v2'] as const)('MCP event hardening (%s)', (sdk) => {
     tool.remove();
     await rpc('tools/call', { name: 'lookup', arguments: { id: 'ok' } });
     expect(analytics.named('looked_up')).toHaveLength(1);
+  });
+
+  it('sorts argument names by code point and replaces unregistered ones', async () => {
+    const { analytics, rpc } = await connect();
+    await rpc('tools/call', { name: 'lookup', arguments: { zebra: 1, id: 1, evil: 1 } });
+    expect(analytics.one('mcp_tool_called').properties).toMatchObject({
+      argument_keys: ['unknown', 'id', 'zebra'],
+      invalid_arguments: ['unknown', 'id', 'zebra'],
+    });
   });
 
   it('reports an unknown tool as unknown', async () => {
@@ -182,7 +182,7 @@ describe.each(['v1', 'v2'] as const)('MCP event hardening (%s)', (sdk) => {
     expect(analytics.one('looked_up').properties).toMatchObject({
       tool_name: 'lookup',
       argument_keys: ['id', 'unknown', 'zebra'],
-      invalid_arguments: ['unknown', 'id'],
+      invalid_arguments: ['id', 'unknown'],
       client_title: 'bad name',
     });
     expect(analytics.one('looked_up').properties.request_id).toBe('102');
