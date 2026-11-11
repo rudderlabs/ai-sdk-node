@@ -391,6 +391,8 @@ Options, every event and both protocol revisions: [docs/mcp.md](docs/mcp.md). Ru
 
 ### Intent classification
 
+`trackClassification({ interactionId, conversationId, intent, outcome, classifierModel, classifierDurationMs, classifierCostUsd })` sends `ai_interaction_classified` from your own pipeline for any interaction, including errored, cancelled or finished turns. It uses the same identity and context options as `trackScore`. See [Send your own classification](docs/events.md#send-your-own-classification).
+
 Opt-in. After each successful answer of an interaction you opened (`aiInteraction`, `startInteraction`, a task with `classify: true`), your own model client labels it with one of your intents and an outcome, sent as `ai_interaction_classified`. Nothing waits for it.
 
 ```ts
@@ -404,7 +406,7 @@ configure({
 // Or your own function: configure({ classifier: { classify: async (turn) => ({ intent, outcome }) } })
 ```
 
-Calls outside any interaction, and interactions an integration opened on its own (a LangChain run or `trackedQuery` turn outside `aiInteraction`), are never classified: wrap the request in `aiInteraction` to get labels, or pass `classify: true` to `trackedQuery`. `aiInteraction({ classify: false })` skips one. `intent` is `other` and `outcome` is `unclear` when the label is not in your lists, so both values are always possible, even with your own `intents` and `outcomes`. An interaction with neither prompt nor answer text is skipped with a warning: classification needs prompt or answer text (`promptText`, or `captureContent` for the answer). Input, limits, cost and privacy: [docs/events.md](docs/events.md#ai_interaction_classified).
+The classifier hook skips calls outside any interaction and interactions an integration opened on its own (a LangChain run or `trackedQuery` turn outside `aiInteraction`): wrap the request in `aiInteraction` to get labels, or pass `classify: true` to `trackedQuery`. `aiInteraction({ classify: false })` skips one. `intent` is `other` and `outcome` is `unclear` when the label is not in your lists, so both values are always possible, even with your own `intents` and `outcomes`. An interaction with neither prompt nor answer text is skipped with a warning: classification needs prompt or answer text (`promptText`, or `captureContent` for the answer). Input, limits, cost and privacy: [docs/events.md](docs/events.md#ai_interaction_classified).
 
 ### Declared tool events
 
@@ -495,7 +497,7 @@ const done = await flush(); // false if it ran out of time (flush_timeout) or yo
 | `ai_user_prompt_created`    | A user-triggered interaction starts (sent when its first model call starts)                   |
 | `ai_response_received`      | The interaction ends: status, models, tokens, cost, latency, tool counts                      |
 | `ai_user_action`            | `trackAction`: feedback, copy, share, report, regenerate, accept, reject, edit, click-through |
-| `ai_interaction_classified` | After a classified answer, with `intent` and `outcome`                                        |
+| `ai_interaction_classified` | From the classifier hook or `trackClassification`, with `intent` and `outcome`                |
 | `ai_interaction_scored`     | One per score: from your `evaluator`, or `trackScore`                                         |
 | `ai_limit_reached`          | `trackLimitReached`: a user or account hit a usage limit of your AI feature                   |
 | `ai_llm_response_received`  | One per model call, only with `emitLlmCalls: true` (do not sum it with the totals)            |
@@ -639,7 +641,7 @@ No API was removed. Events follow spec v0.3 (`context.wrapperLibrary.specVersion
 - **LangChain with Gemini**: thinking tokens LangChain.js leaves out of `output_tokens` (but not out of `total_tokens`) are now counted as output and `reasoning_tokens`, and priced. Gemini finish reasons are mapped as for Google Gen AI: `MAX_TOKENS` is `length` (an `incomplete` answer), `SAFETY` and the other blocked reasons `content_filter` (an `error`); before, both answers were `success`.
 - **Event size**: properties are kept within 30,000 bytes. An oversized event drops captured text, then `tool_breakdown` and `usage_breakdown` entries from the end (before: sent whole, and rejected by RudderStack over 32 KiB); a declared tool event drops its `properties()` output.
 - **Declared tool event names** starting with `mcp_` are rejected, like `ai_`.
-- **Classifier outcomes**: the default list adds `escalated` (`resolved`, `partial`, `unresolved`, `escalated`, `unclear`).
+- **Classifier outcomes**: the default list adds `escalated` (`resolved`, `partial`, `unresolved`, `escalated`, `unsupported`, `unclear`).
 - **`flush()`** waits at most 10 seconds per RudderStack client and resolves `false` when a client flush timed out, not only a classification.
 
 ## Upgrading from 0.2.0

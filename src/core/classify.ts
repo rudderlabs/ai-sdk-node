@@ -1,6 +1,9 @@
 import { createRequire } from 'node:module';
 import { debug, reportError, safe, warn, warnOnce } from './debug.js';
-import type { Interaction } from './interaction.js';
+import { nonEmpty, surfaceOf, versions, type Interaction } from './interaction.js';
+import { resolveIdentity, withSessionId } from './cookies.js';
+import { emit } from './emit.js';
+import type { Score, TrackScoreOptions } from './score.js';
 import { estimateCost } from './pricing.js';
 import { hasSensitive, redactText } from './redact.js';
 import { state } from './state.js';
@@ -41,7 +44,7 @@ export interface ClassifierOptions {
   classify?: ClassifyFn | undefined;
   /** Your intents. Anything else becomes `other`. Required with `client`. */
   intents?: readonly string[] | undefined;
-  /** Outcomes; anything else becomes `unclear`. Default `resolved`, `partial`, `unresolved`, `escalated`, `unclear`. */
+  /** Outcomes; anything else becomes `unclear`. Default `resolved`, `partial`, `unresolved`, `escalated`, `unsupported`, `unclear`. */
   outcomes?: readonly string[] | undefined;
   /** With `client`: also send `intent_summary`, one masked sentence about what the user tried to do. Default `false`. */
   intentSummary?: boolean | undefined;
@@ -429,6 +432,22 @@ export function parseReply(text: string): ClassifyResult | undefined {
   };
 }
 
+/** Shared label normalization for the classifier hook and app-sent classifications. */
+export function classificationLabels(
+  parsed: ClassifyResult,
+  intents: readonly string[] | undefined,
+  outcomes: readonly string[],
+): Record<string, unknown> {
+  const p: Record<string, unknown> = {};
+  const intent = typeof parsed.intent === 'string' ? parsed.intent : undefined;
+  p.intent = intent && (intents ? intents.includes(intent) : true) ? intent : 'other';
+  p.outcome =
+    typeof parsed.outcome === 'string' && outcomes.includes(parsed.outcome)
+      ? parsed.outcome
+      : 'unclear';
+  return p;
+}
+
 /**
  * `intent_summary` as sent: one sentence of at most 25 words and 280 characters, masked, and
  * withheld (`undefined`) when it still matches a sensitive pattern or masking fails.
@@ -624,13 +643,7 @@ async function classify(
     failed(new Error(`unparseable classifier reply for ${interaction.id}`));
     return;
   }
-  const p: Record<string, unknown> = {};
-  const intent = typeof parsed.intent === 'string' ? parsed.intent : undefined;
-  p.intent = intent && (config.intents ? config.intents.includes(intent) : true) ? intent : 'other';
-  p.outcome =
-    typeof parsed.outcome === 'string' && config.outcomes.includes(parsed.outcome)
-      ? parsed.outcome
-      : 'unclear';
+  const p = classificationLabels(parsed, config.intents, config.outcomes);
   if (custom || config.intentSummary) {
     const summary = summaryOf(parsed.intentSummary);
     if (summary) p.intent_summary = summary;
@@ -651,4 +664,116 @@ async function classify(
     if (cost !== undefined) p.classifier_cost_usd = cost;
   }
   send(p);
+}
+
+/** Options for {@link trackClassification}, with the same identity and context as {@link trackScore}. */
+export interface TrackClassificationOptions extends Omit<TrackScoreOptions, keyof Score> {
+  /** Non-empty intent. Unconfigured intents are sent as given; unknown configured intents become `other`. */
+  intent: string;
+  /** Unknown outcomes become `unclear`. */
+  outcome: string;
+  /** One masked sentence, capped at 280 characters and withheld when sensitive patterns remain. */
+  intentSummary?: string | undefined;
+  /** Who classified the turn. Defaults to `model`. */
+  classifier?: 'model' | 'custom' | undefined;
+  /** The classifier's model, when known. */
+  classifierModel?: string | undefined;
+  /** Classifier duration, non-negative and rounded to integer milliseconds. */
+  classifierDurationMs?: number | undefined;
+  /** Classifier cost in USD, finite and non-negative. Never added to the interaction's cost. */
+  classifierCostUsd?: number | undefined;
+}
+
+/**
+ * Sends `ai_interaction_classified` from your own pipeline for any interaction, including ended,
+ * errored or cancelled turns. No open interaction or classifier hook is needed. Never throws;
+ * missing IDs, an empty intent or a non-string outcome drop the event with a one-time warning.
+ *
+ * @example
+ * ```ts
+ * trackClassification({
+ *   interactionId, conversationId, intent: 'refund_request', outcome: 'resolved',
+ *   classifierModel: 'judge', classifierDurationMs: 640, classifierCostUsd: 0.00041,
+ * });
+ * ```
+ */
+export function trackClassification(options: TrackClassificationOptions): void {
+  safe(() => {
+    const o = options ?? ({} as TrackClassificationOptions);
+    const ctx = state.contextStore.getStore() ?? {};
+    const conversationId = nonEmpty(o.conversationId) ?? nonEmpty(ctx.conversationId);
+    if (!nonEmpty(o.interactionId) || !conversationId) {
+      warnOnce(
+        'track-classification-ids',
+        'ai_interaction_classified dropped: interactionId and conversationId are required',
+      );
+      return;
+    }
+    if (typeof o.intent !== 'string' || !o.intent) {
+      warnOnce(
+        'track-classification-intent',
+        'ai_interaction_classified dropped: intent is required',
+      );
+      return;
+    }
+    if (typeof o.outcome !== 'string') {
+      warnOnce(
+        'track-classification-outcome',
+        'ai_interaction_classified dropped: outcome must be a string',
+      );
+      return;
+    }
+    const config = state.config.classifier;
+    const labels = classificationLabels(o, config?.intents, config?.outcomes ?? DEFAULT_OUTCOMES);
+    const summary = summaryOf(o.intentSummary);
+    if (summary) labels.intent_summary = summary;
+    labels.classifier = o.classifier === 'custom' ? 'custom' : 'model';
+    if (o.classifier !== undefined && o.classifier !== 'model' && o.classifier !== 'custom')
+      warnOnce(
+        'track-classification-classifier',
+        'ai_interaction_classified: invalid classifier dropped; using model',
+      );
+    const model = nonEmpty(o.classifierModel);
+    if (model) labels.classifier_model = model;
+    for (const [key, value] of [
+      ['classifier_duration_ms', o.classifierDurationMs],
+      ['classifier_cost_usd', o.classifierCostUsd],
+    ] as const) {
+      if (value === undefined) continue;
+      if (typeof value === 'number' && Number.isFinite(value) && value >= 0)
+        labels[key] = key === 'classifier_duration_ms' ? Math.round(value) : value;
+      else
+        warnOnce(
+          `track-classification-${key}`,
+          `ai_interaction_classified: invalid ${key} dropped`,
+        );
+    }
+    const p: Record<string, unknown> = {
+      conversation_id: conversationId,
+      interaction_id: o.interactionId,
+    };
+    const feature = nonEmpty(o.feature) ?? nonEmpty(ctx.feature);
+    if (feature) p.feature = feature;
+    const surface = surfaceOf(o.surface) ?? surfaceOf(ctx.surface);
+    if (surface) p.surface = surface;
+    const accountId = nonEmpty(o.accountId) ?? nonEmpty(ctx.accountId);
+    const onBehalfOf = nonEmpty(o.onBehalfOf) ?? nonEmpty(ctx.onBehalfOf);
+    if (accountId) p.account_id = accountId;
+    if (onBehalfOf) p.on_behalf_of = onBehalfOf;
+    Object.assign(p, versions(o, ctx));
+    if (o.trigger === 'user' || o.trigger === 'system') p.trigger = o.trigger;
+    Object.assign(p, labels);
+    const identity = resolveIdentity({ userId: o.userId, anonymousId: o.anonymousId }, ctx);
+    emit(
+      o.analytics ?? ctx.analytics ?? state.config.analytics,
+      'ai_interaction_classified',
+      identity.userId,
+      identity.anonymousId,
+      p,
+      {
+        context: withSessionId(o.context ?? ctx.context, identity.sessionId),
+        integration: 'manual',
+      },
+    );
+  });
 }
