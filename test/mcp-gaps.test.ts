@@ -11,6 +11,7 @@ import {
   trackMcpEventSubscription,
   wrapMcpEventSender,
   wrapMcpServer,
+  type McpAuthInfo,
   type WrapMcpServerOptions,
 } from '../src/mcp/index.ts';
 import { resetMcpMemory, serverMemory } from '../src/mcp/memory.ts';
@@ -26,6 +27,7 @@ const closers: Array<() => Promise<void>> = [];
 afterEach(async () => {
   await Promise.all(closers.splice(0).map((close) => close()));
   resetMcpMemory();
+  vi.restoreAllMocks();
 });
 
 /** Raw requests have no session and need no initialize on a per-request server. */
@@ -62,6 +64,383 @@ async function rawServer(
   }
   return { analytics, rpc, client, transport, server };
 }
+
+const AUTH = {
+  token: 'secret-token',
+  clientId: 'oauth-app',
+  scopes: ['read'],
+  extra: { sub: 'user-a' },
+};
+const IDENTIFY: WrapMcpServerOptions['identify'] = (auth) => ({
+  userId: auth?.extra?.sub as string,
+});
+
+async function authenticatedServer(options: WrapMcpServerOptions = {}, auth: typeof AUTH = AUTH) {
+  const connected = await rawServer({ identify: IDENTIFY, ...options });
+  const onmessage = connected.transport.onmessage!;
+  connected.transport.onmessage = (message, extra) =>
+    onmessage(message, { ...extra, authInfo: auth });
+  return connected;
+}
+
+async function initializeClient(options: WrapMcpServerOptions = {}, clientInfo = CLIENT) {
+  const connected = await authenticatedServer(options);
+  await connected.rpc('initialize', {
+    protocolVersion: '2025-06-18',
+    clientInfo,
+    capabilities: { elicitation: {} },
+  });
+  return connected;
+}
+
+describe('MCP request identity and remembered clients', () => {
+  it.each([false, true])(
+    'remembers initialize across server instances with async identify=%s',
+    async (asyncIdentify) => {
+      const options = {
+        identify: asyncIdentify
+          ? async (auth: McpAuthInfo | undefined) => IDENTIFY(auth, auth)
+          : IDENTIFY,
+      };
+      const initialized = await initializeClient(options);
+      expect(initialized.analytics.one('mcp_client_seen').properties).toMatchObject({
+        client_name: CLIENT.name,
+        oauth_client_id: AUTH.clientId,
+        auth_method: 'oauth',
+      });
+      const { analytics, rpc } = await authenticatedServer(options);
+      await rpc('tools/call', { name: 'lookup', arguments: {} });
+      await new Promise((resolve) => setImmediate(resolve));
+      const p = analytics.one('mcp_tool_called').properties;
+      expect(p).toMatchObject({
+        client_name: CLIENT.name,
+        client_version: CLIENT.version,
+        oauth_client_id: AUTH.clientId,
+        auth_method: 'oauth',
+      });
+      for (const key of [
+        'mcp_session_id',
+        'protocol_version',
+        'client_capabilities',
+        'token_scopes',
+        'country',
+      ])
+        expect(p).not.toHaveProperty(key);
+      expect(analytics.named('mcp_client_seen')).toHaveLength(0);
+    },
+  );
+
+  it.each([
+    { ...AUTH, extra: { sub: 'user-b' } },
+    { ...AUTH, clientId: 'other-app' },
+  ])('does not attribute a different identity: %j', async (auth) => {
+    await initializeClient();
+    const { analytics, rpc } = await authenticatedServer({}, auth);
+    await rpc('tools/call', { name: 'lookup', arguments: {} });
+    expect(analytics.one('mcp_tool_called').properties).not.toHaveProperty('client_name');
+  });
+
+  it.each([0, 50])(
+    'does not remember with disabled or expired window: %i',
+    async (clientSeenWindowMs) => {
+      const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
+      await initializeClient({ clientSeenWindowMs });
+      now.mockReturnValue(1050);
+      const { analytics, rpc } = await authenticatedServer({ clientSeenWindowMs });
+      await rpc('tools/call', { name: 'lookup', arguments: {} });
+      expect(analytics.one('mcp_tool_called').properties).not.toHaveProperty('client_name');
+    },
+  );
+
+  it.each(['resolver', 'metadata'])('%s client info wins over remembered', async (source) => {
+    await initializeClient();
+    const { analytics, rpc } = await authenticatedServer({
+      resolveClient: () => ({ name: 'resolver' }),
+    });
+    await rpc('tools/call', {
+      name: 'lookup',
+      arguments: {},
+      ...(source === 'metadata' && {
+        _meta: { 'io.modelcontextprotocol/clientInfo': { name: 'metadata' } },
+      }),
+    });
+    expect(analytics.one('mcp_tool_called').properties.client_name).toBe(source);
+    expect(analytics.one('mcp_tool_called').properties).not.toHaveProperty('client_version');
+  });
+
+  it('the latest successful initialize wins; failed initialize does not replace it', async () => {
+    await initializeClient();
+    await initializeClient({}, { name: 'latest', version: '2.0.0' });
+    const failed = await authenticatedServer();
+    failed.server.setRequestHandler(InitializeRequestSchema, () => {
+      throw new Error('failed');
+    });
+    await failed.rpc('initialize', {
+      protocolVersion: '2025-06-18',
+      clientInfo: CLIENT,
+      capabilities: {},
+    });
+    const { analytics, rpc } = await authenticatedServer();
+    await rpc('tools/call', { name: 'lookup', arguments: {} });
+    expect(analytics.one('mcp_tool_called').properties).toMatchObject({
+      client_name: 'latest',
+      client_version: '2.0.0',
+    });
+  });
+
+  it('keeps NUL-containing OAuth and user tuples distinct', async () => {
+    const first = await authenticatedServer(
+      {},
+      {
+        ...AUTH,
+        clientId: 'a\0b',
+        extra: { sub: 'c' },
+      },
+    );
+    await first.rpc('initialize', {
+      protocolVersion: '2025-06-18',
+      clientInfo: CLIENT,
+      capabilities: {},
+    });
+    const { analytics, rpc } = await authenticatedServer(
+      {},
+      {
+        ...AUTH,
+        clientId: 'a',
+        extra: { sub: 'b\0c' },
+      },
+    );
+    await rpc('tools/call', { name: 'lookup', arguments: {} });
+    expect(analytics.one('mcp_tool_called').properties).not.toHaveProperty('client_name');
+  });
+
+  it('keeps the newer initialize when the older identity resolves last', async () => {
+    let resolveIdentity!: (id: { userId: string }) => void;
+    await initializeClient({
+      identify: () =>
+        new Promise((resolve) => {
+          resolveIdentity = resolve;
+        }),
+    });
+    await initializeClient({}, { name: 'newer', version: '2.0.0' });
+    resolveIdentity({ userId: 'user-a' });
+    await new Promise((resolve) => setImmediate(resolve));
+    const { analytics, rpc } = await authenticatedServer();
+    await rpc('tools/call', { name: 'lookup', arguments: {} });
+    expect(analytics.one('mcp_tool_called').properties).toMatchObject({
+      client_name: 'newer',
+      client_version: '2.0.0',
+    });
+  });
+
+  it.each([10, 10_000])(
+    'fixes expiry at initialize time despite delayed identity and rewrap window %i',
+    async (windowMs) => {
+      const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
+      let resolveIdentity!: (id: { userId: string }) => void;
+      const initialized = await initializeClient({
+        clientSeenWindowMs: 100,
+        identify: () =>
+          new Promise((resolve) => {
+            resolveIdentity = resolve;
+          }),
+      });
+      now.mockReturnValue(1050);
+      wrapMcpServer(initialized.server, { identify: IDENTIFY, clientSeenWindowMs: windowMs });
+      resolveIdentity({ userId: 'user-a' });
+      await new Promise((resolve) => setImmediate(resolve));
+      const { analytics, rpc } = await authenticatedServer({ clientSeenWindowMs: windowMs });
+      now.mockReturnValue(1099);
+      await rpc('tools/call', { name: 'lookup', arguments: {} });
+      now.mockReturnValue(1100);
+      await rpc('tools/call', { name: 'lookup', arguments: {} });
+      expect(
+        analytics.named('mcp_tool_called').map((event) => event.properties.client_name),
+      ).toEqual([CLIENT.name, undefined]);
+    },
+  );
+
+  it('does not revive an older client after the newer entry expires and is read', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    let resolveIdentity!: (id: { userId: string }) => void;
+    await initializeClient({
+      clientSeenWindowMs: 1000,
+      identify: () =>
+        new Promise((resolve) => {
+          resolveIdentity = resolve;
+        }),
+    });
+    await initializeClient({ clientSeenWindowMs: 10 }, { name: 'newer', version: '2.0.0' });
+    now.mockReturnValue(1010);
+    const { analytics, rpc } = await authenticatedServer();
+    await rpc('tools/call', { name: 'lookup', arguments: {} });
+    resolveIdentity({ userId: 'user-a' });
+    await new Promise((resolve) => setImmediate(resolve));
+    await rpc('tools/call', { name: 'lookup', arguments: {} });
+    expect(analytics.named('mcp_tool_called').map((event) => event.properties.client_name)).toEqual(
+      [undefined, undefined],
+    );
+  });
+
+  it('uses request order when initialize responses complete out of order', async () => {
+    const connected = await authenticatedServer();
+    let finishOlder!: (result: any) => void;
+    let receivedOlder!: () => void;
+    const received = new Promise<void>((resolve) => {
+      receivedOlder = resolve;
+    });
+    connected.server.setRequestHandler(InitializeRequestSchema, () => {
+      receivedOlder();
+      return new Promise((resolve) => {
+        finishOlder = resolve;
+      });
+    });
+    const older = connected.rpc('initialize', {
+      protocolVersion: '2025-06-18',
+      clientInfo: CLIENT,
+      capabilities: {},
+    });
+    await received;
+    connected.server.setRequestHandler(InitializeRequestSchema, () => ({
+      protocolVersion: '2025-06-18',
+      serverInfo: { name: 'gaps-mcp', version: '1.4.0' },
+      capabilities: {},
+    }));
+    await connected.rpc('initialize', {
+      protocolVersion: '2025-06-18',
+      clientInfo: { name: 'newer', version: '2.0.0' },
+      capabilities: {},
+    });
+    finishOlder({
+      protocolVersion: '2025-06-18',
+      serverInfo: { name: 'gaps-mcp', version: '1.4.0' },
+      capabilities: {},
+    });
+    await older;
+    await connected.rpc('tools/call', { name: 'lookup', arguments: {} });
+    expect(connected.analytics.one('mcp_tool_called').properties.client_name).toBe('newer');
+    const { analytics, rpc } = await authenticatedServer();
+    await rpc('tools/call', { name: 'lookup', arguments: {} });
+    expect(analytics.one('mcp_tool_called').properties.client_name).toBe('newer');
+  });
+
+  it.each([false, true])(
+    'keeps failed initialize out of connection state with a prior success=%s',
+    async (priorSuccess) => {
+      await initializeClient();
+      const connected = priorSuccess
+        ? await initializeClient({}, { name: 'connection', version: '2.0.0' })
+        : await authenticatedServer();
+      connected.server.setRequestHandler(InitializeRequestSchema, () => {
+        throw new Error('failed');
+      });
+      const response = await connected.rpc('initialize', {
+        protocolVersion: 'failed-version',
+        clientInfo: { name: 'failed', version: '9.0.0' },
+        capabilities: {},
+      });
+      expect(response).toHaveProperty('error');
+      await connected.rpc('tools/call', { name: 'lookup', arguments: {} });
+      const properties = connected.analytics.one('mcp_tool_called').properties;
+      expect(properties.client_name).toBe(priorSuccess ? 'connection' : CLIENT.name);
+      expect(properties.protocol_version).toBe(priorSuccess ? '2025-06-18' : undefined);
+    },
+  );
+
+  it.each([{ anonymousId: 'visitor' }, { userId: 'user-only' }, { oauthClientId: 'app-only' }, {}])(
+    'remembers only when at least one key component is known: %j',
+    async (id) => {
+      const options = { identify: () => id };
+      const first = await rawServer(options);
+      await first.rpc('initialize', {
+        protocolVersion: '2025-06-18',
+        clientInfo: CLIENT,
+        capabilities: {},
+      });
+      const { analytics, rpc } = await rawServer(options);
+      await rpc('tools/call', { name: 'lookup', arguments: {} });
+      expect(analytics.one('mcp_tool_called').properties.client_name).toBe(
+        Object.keys(id).length ? CLIENT.name : undefined,
+      );
+    },
+  );
+
+  it('does not change client-seen attribution when only the remembered client is available', async () => {
+    await initializeClient();
+    const { analytics, rpc } = await authenticatedServer();
+    await rpc('tools/call', {
+      name: 'lookup',
+      arguments: {},
+      _meta: { 'io.modelcontextprotocol/clientInfo': {} },
+    });
+    expect(analytics.one('mcp_tool_called').properties.client_name).toBe(CLIENT.name);
+    expect(analytics.one('mcp_client_seen').properties).not.toHaveProperty('client_name');
+    expect(analytics.one('mcp_client_seen').properties).not.toHaveProperty('client_version');
+  });
+
+  it('shares request identity and remembered clients across resource, prompt, capability and declared events', async () => {
+    await initializeClient();
+    const { analytics, rpc, server } = await authenticatedServer({
+      capabilityRequests: { capabilities: ['export'] },
+      mcpEvents: true,
+      eventRules: {
+        tools: {
+          lookup: {
+            event: 'workspace_looked_up',
+            properties: () => ({ oauth_client_id: 'spoofed', auth_method: 'spoofed' }),
+          },
+        },
+      },
+    });
+    await rpc('tools/call', { name: 'lookup', arguments: {} });
+    await rpc('resources/read', { uri: 'config://workspace' });
+    await rpc('prompts/get', { name: 'audit' });
+    await rpc('tools/call', { name: 'request_capability', arguments: { capability: 'export' } });
+    for (const event of analytics.events) {
+      expect(event.properties).toMatchObject({
+        client_name: CLIENT.name,
+        client_version: CLIENT.version,
+        oauth_client_id: AUTH.clientId,
+        auth_method: 'oauth',
+      });
+      expect(event.properties).not.toHaveProperty('token_scopes');
+      expect(event.properties).not.toHaveProperty('country');
+    }
+    trackMcpEventSubscription(server, {
+      action: 'created',
+      subscriptionId: 'sub',
+      eventName: 'update',
+    });
+    await wrapMcpEventSender(server, async () => ({ httpStatus: 200 }))({
+      subscriptionId: 'sub',
+      eventName: 'update',
+      eventId: 'event',
+    });
+    for (const name of ['mcp_event_subscription_changed', 'mcp_event_delivered']) {
+      expect(analytics.one(name).properties).not.toHaveProperty('oauth_client_id');
+      expect(analytics.one(name).properties).not.toHaveProperty('auth_method');
+    }
+  });
+
+  it.each([undefined, { userId: 'user', oauthClientId: 'override', authMethod: 'api_key' }])(
+    'uses the same identity defaults and omissions as client seen: %j',
+    async (id) => {
+      const { analytics, rpc } = await rawServer({ identify: () => id });
+      await rpc('initialize', {
+        protocolVersion: '2025-06-18',
+        clientInfo: CLIENT,
+        capabilities: {},
+      });
+      await rpc('tools/call', { name: 'lookup', arguments: {} });
+      const seen = analytics.one('mcp_client_seen').properties;
+      const call = analytics.one('mcp_tool_called').properties;
+      for (const key of ['oauth_client_id', 'auth_method']) {
+        expect(call[key]).toBe(seen[key]);
+        expect(Object.hasOwn(call, key)).toBe(Object.hasOwn(seen, key));
+      }
+    },
+  );
+});
 
 describe('MCP events contract', () => {
   it.each(['1.4.0', undefined])('includes server version only when known: %s', async (version) => {

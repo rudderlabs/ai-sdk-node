@@ -25,6 +25,7 @@ export const sdkV1: SdkAdapter = {
       case 'StdioServerTransport':
         return 'stdio';
       case 'StreamableHTTPServerTransport':
+      case 'StreamableHTTPTransport': // @hono/mcp
       case 'WebStandardStreamableHTTPServerTransport':
         return 'streamable_http';
       case 'SSEServerTransport':
@@ -61,6 +62,7 @@ export const sdkV2: SdkAdapter = {
     switch (name) {
       case 'StdioServerTransport':
         return 'stdio';
+      case 'StreamableHTTPTransport': // @hono/mcp
       case 'WebStandardStreamableHTTPServerTransport':
       case 'NodeStreamableHTTPServerTransport':
       case 'PerRequestHTTPServerTransport':

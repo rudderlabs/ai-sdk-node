@@ -779,13 +779,17 @@ describe('wrapMcpServer on SDK 2.x: Streamable HTTP', () => {
       client_version: CLIENT_INFO.version,
       oauth_client_id: 'mcpc_7Hq2Lx9P',
     });
-    // No session and no initialize on this request's server: only what the request says.
+    // A new server handles the call, using the client remembered from initialize.
     expect(props(analytics, 'mcp_tool_called')).toMatchObject({
       tool_name: 'list_destinations',
       protocol_version: LEGACY,
       tool_status: 'success',
+      client_name: CLIENT_INFO.name,
+      client_version: CLIENT_INFO.version,
+      oauth_client_id: 'mcpc_7Hq2Lx9P',
+      auth_method: 'oauth',
     });
-    expect(props(analytics, 'mcp_tool_called')).not.toHaveProperty('client_name');
+    expect(props(analytics, 'mcp_tool_called')).not.toHaveProperty('mcp_session_id');
   });
 
   it('resolves clients and picks workspace identity per stateless HTTP call', async () => {

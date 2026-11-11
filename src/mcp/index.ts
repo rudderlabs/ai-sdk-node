@@ -146,7 +146,7 @@ export interface WrapMcpServerOptions {
         ctx: McpIdentifyContext | undefined,
       ) => McpIdentity | null | undefined | PromiseLike<McpIdentity | null | undefined>)
     | undefined;
-  /** Fallback client details when initialize, per-call metadata and connection state give none. Throws are swallowed. */
+  /** Fallback client details before the remembered initialize client. Throws are swallowed. */
   resolveClient?: ((ctx: McpIdentifyContext | undefined) => McpClientInfo | undefined) | undefined;
   /** Classifies an `isError: true` tool result. Only spec MCP error categories are accepted. */
   classifyToolError?:
@@ -165,7 +165,10 @@ export interface WrapMcpServerOptions {
    * options object turns it on. When off, client-sent `request_context` passes through unchanged.
    */
   requestContext?: McpRequestContextOptions | boolean | undefined;
-  /** Window in which a server name reports a (client, OAuth client, user) once by `mcp_client_seen`. 24 hours by default. */
+  /**
+   * Client-seen window and remembered initialize client TTL per server name. 24 hours by default;
+   * 0 disables remembering. The latest initialize for an OAuth client and user wins.
+   */
   clientSeenWindowMs?: number | undefined;
   /**
    * Send agent-written text: `call_reason` and `capability_detail`, masked and capped at
@@ -228,6 +231,8 @@ const OWNED = new Set([
   'server_name',
   'server_version',
   'account_id',
+  'oauth_client_id',
+  'auth_method',
   'client_name',
   'client_version',
   'protocol_version',
@@ -383,6 +388,13 @@ function identity(
   );
 }
 
+/** The identity used to remember a client; never use the emitted ai_system fallback. */
+function clientKey(id: McpIdentity): string | undefined {
+  const oauthClient = opaque(id.oauthClientId);
+  const user = opaque(id.userId) ?? opaque(id.anonymousId);
+  return oauthClient || user ? JSON.stringify([oauthClient ?? '', user ?? '']) : undefined;
+}
+
 const isThenable = (v: unknown): v is PromiseLike<unknown> =>
   typeof v === 'object' && v !== null && typeof (v as Json).then === 'function';
 
@@ -399,17 +411,28 @@ const EVENT_OF: Record<string, [event: string, nameKey: string]> = {
 
 /** Per-connection hook: reads every message, emits events, adds the injected schema and tool. */
 class Connection {
-  /** Client details from `initialize` (2025-06-18). */
+  /** Client details from successful `initialize` (2025-06-18). */
   client: Json | undefined;
   capabilities: string[] | undefined;
   protocolVersion: string | undefined;
+  private initializeSequence = 0;
   readonly kind: string | undefined;
   /** Requests from the client still awaiting their response, by JSON-RPC id. */
   readonly incoming = new BoundedMap<string, Pending>('mcp.incoming');
   /** `initialize` requests awaiting their response, with the details for `mcp_client_seen`. */
   readonly initializing = new BoundedMap<
     string,
-    { identity: McpIdentity; extra: unknown; ctx: RequestCtx }
+    {
+      identity: McpIdentity;
+      extra: unknown;
+      ctx: RequestCtx;
+      client: Json | undefined;
+      capabilities: string[] | undefined;
+      protocolVersion: string | undefined;
+      sequence: number;
+      until: number;
+      remember: boolean;
+    }
   >('mcp.initializing');
   /**
    * 2026-07-28 requests awaiting their response, with the details for `mcp_client_seen`: a
@@ -526,8 +549,67 @@ class Connection {
     };
   }
 
+  /** Apply the resolved request identity, then the last initialize's client as a final fallback. */
+  private requestIdentity(ctx: RequestCtx, id: McpIdentity, useRemembered: boolean): void {
+    put(ctx.base, 'oauth_client_id', id.oauthClientId);
+    put(ctx.base, 'auth_method', opaque(id.authMethod));
+    if (
+      !useRemembered ||
+      opaque(ctx.base.client_name) ||
+      opaque(ctx.base.client_version) ||
+      !this.options.windowMs
+    )
+      return;
+    const key = clientKey(id);
+    if (key === undefined) return;
+    const remembered = this.wrapped.state.clients.get(key);
+    // Retain expired entries as order markers so a delayed older identity cannot revive them.
+    if (!remembered || remembered.until <= Date.now()) return;
+    put(ctx.base, 'client_name', remembered.name);
+    put(ctx.base, 'client_version', remembered.version);
+  }
+
+  /** Remember only name and version, after initialize succeeds and identify has resolved. */
+  private rememberClient(
+    ctx: RequestCtx,
+    id: McpIdentity,
+    client: Json | undefined,
+    sequence: number,
+    until: number,
+    remember: boolean,
+  ): void {
+    if (ctx.ready) {
+      ctx.ready.then(
+        () => safe(() => this.rememberClient(ctx, id, client, sequence, until, remember), 'mcp'),
+        (err: unknown) => reportError('internal', 'mcp', err),
+      );
+      return;
+    }
+    const key = clientKey(id);
+    const name = opaque(client?.name);
+    const version = opaque(client?.version);
+    if (!remember || key === undefined || (!name && !version)) return;
+    const existing = this.wrapped.state.clients.get(key);
+    if (existing && existing.sequence > sequence) return;
+    this.wrapped.state.clients.set(key, {
+      name,
+      version,
+      until,
+      sequence,
+    });
+  }
+
   private request(message: Json, extra: unknown): { message: Json; ctx?: RequestCtx } | null {
     const params: Json = isObject(message.params) ? message.params : {};
+    // Capture order and the current TTL before identify can resolve or options can be replaced.
+    const initialize =
+      message.method === 'initialize'
+        ? {
+            sequence: ++this.wrapped.state.initializeSequence,
+            until: Date.now() + this.options.windowMs,
+            remember: this.options.windowMs > 0,
+          }
+        : undefined;
     const authInfo = (extra as { authInfo?: McpAuthInfo } | undefined)?.authInfo;
     const identifyCtx: McpIdentifyContext | undefined =
       message.method === 'tools/call'
@@ -541,6 +623,12 @@ class Connection {
     // Filled in place once an async identify resolves.
     const id: McpIdentity = found instanceof Promise ? {} : found;
     const ctx = this.context(message, extra, id, identifyCtx);
+    // Client-seen keeps reporting only the existing sources, without the remembered fallback.
+    const requestClient = {
+      name: opaque(ctx.base.client_name),
+      version: opaque(ctx.base.client_version),
+    };
+    if (!(found instanceof Promise)) this.requestIdentity(ctx, id, message.method !== 'initialize');
     if (found instanceof Promise)
       // Never rejects: the request's events go out (anonymously) whatever the identity was.
       ctx.ready = found
@@ -549,6 +637,7 @@ class Connection {
           ctx.userId = opaque(resolved.userId);
           ctx.anonymousId = opaque(resolved.anonymousId);
           put(ctx.base, 'account_id', opaque(resolved.accountId));
+          this.requestIdentity(ctx, resolved, message.method !== 'initialize');
         })
         .catch((err: unknown) => {
           reportError('internal', 'mcp', err);
@@ -558,19 +647,24 @@ class Connection {
         });
     const method = message.method as string;
     const meta: Json = isObject(params._meta) ? params._meta : {};
-    if (method === 'initialize') {
-      this.client = isObject(params.clientInfo) ? params.clientInfo : undefined;
-      this.capabilities = capabilityNames(params.capabilities);
-      this.protocolVersion = opaque(params.protocolVersion);
-      this.initializing.set(ctx.requestId, { identity: id, extra, ctx });
+    if (initialize) {
+      const client = isObject(params.clientInfo) ? { ...params.clientInfo } : undefined;
+      this.initializing.set(ctx.requestId, {
+        identity: id,
+        extra,
+        ctx,
+        client,
+        capabilities: capabilityNames(params.capabilities),
+        protocolVersion: opaque(params.protocolVersion),
+        ...initialize,
+      });
       return { message, ctx };
     }
     if (META_PROTOCOL_VERSION in meta || META_CLIENT_INFO in meta) {
       // 2026-07-28: no initialize; every request names its client.
       const client: Json = {
         ...(isObject(meta[META_CLIENT_INFO]) ? meta[META_CLIENT_INFO] : {}),
-        name: opaque(ctx.base.client_name),
-        version: opaque(ctx.base.client_version),
+        ...requestClient,
       };
       const capabilities = capabilityNames(meta[META_CLIENT_CAPABILITIES]);
       this.seenPending.set(ctx.requestId, {
@@ -876,24 +970,39 @@ class Connection {
     const init = this.initializing.get(id);
     if (init) {
       this.initializing.delete(id);
-      const result: Json = isObject(message.result) ? message.result : {};
-      if (!this.server.version && isObject(result.serverInfo))
-        this.wrapped.serverVersion = opaque(result.serverInfo.version);
-      put(init.ctx.base, 'server_version', this.server.version);
-      this.protocolVersion = opaque(result.protocolVersion) ?? this.protocolVersion;
-      if (this.protocolVersion) init.ctx.base.protocol_version = this.protocolVersion;
-      if (isObject(message.result))
+      if (isObject(message.result)) {
+        const result = message.result;
+        const protocolVersion = opaque(result.protocolVersion) ?? init.protocolVersion;
+        if (init.sequence > this.initializeSequence) {
+          this.initializeSequence = init.sequence;
+          this.client = init.client;
+          this.capabilities = init.capabilities;
+          this.protocolVersion = protocolVersion;
+          if (!this.server.version && isObject(result.serverInfo))
+            this.wrapped.serverVersion = opaque(result.serverInfo.version);
+        }
+        put(init.ctx.base, 'server_version', this.server.version);
+        put(init.ctx.base, 'protocol_version', protocolVersion);
+        this.rememberClient(
+          init.ctx,
+          init.identity,
+          init.client,
+          init.sequence,
+          init.until,
+          init.remember,
+        );
         this.clientSeen(
           init.ctx,
           init.identity,
           init.extra,
           {
-            ...this.client,
+            ...init.client,
             name: opaque(init.ctx.base.client_name),
             version: opaque(init.ctx.base.client_version),
           },
-          this.capabilities,
+          init.capabilities,
         );
+      }
       return undefined;
     }
     if (this.listing.delete(id) && isObject(message.result) && Array.isArray(message.result.tools))
@@ -1211,6 +1320,9 @@ function send(
     () =>
       safe(() => {
         put(properties, 'account_id', properties.account_id ?? ctx.base?.account_id);
+        if (event !== 'mcp_client_seen')
+          for (const key of ['oauth_client_id', 'auth_method', 'client_name', 'client_version'])
+            put(properties, key, ctx.base?.[key]);
         deliver();
       }, 'mcp'),
     (err: unknown) => reportError('internal', 'mcp', err),
