@@ -1,3 +1,4 @@
+import { sdkV1, sdkV2 } from '../src/mcp/adapters.ts';
 import { describe, expect, it } from 'vitest';
 import {
   argumentsHash,
@@ -151,4 +152,27 @@ describe('mcp util', () => {
     expect(cap('😀😀😀', 2)).toBe('😀😀');
     expect(cap('abc', 5)).toBe('abc');
   });
+});
+
+// @hono/mcp exposes a Hono-context handleRequest and the MCP transport lifecycle.
+class StreamableHTTPTransport {
+  sessionIdGenerator = undefined;
+  handleRequest(_c: unknown) {
+    return Promise.resolve(new Response());
+  }
+  send(_message: unknown) {
+    return Promise.resolve();
+  }
+  start() {
+    return Promise.resolve();
+  }
+  close() {
+    return Promise.resolve();
+  }
+}
+
+it('detects the @hono/mcp StreamableHTTPTransport without a dependency', () => {
+  const transport = new StreamableHTTPTransport();
+  expect(sdkV1.transportKind(transport)).toBe('streamable_http');
+  expect(sdkV2.transportKind(transport)).toBe('streamable_http');
 });

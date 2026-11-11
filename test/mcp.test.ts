@@ -1044,7 +1044,9 @@ describe('wrapMcpServer: elicitation (2025-06-18)', () => {
     'records %s from elicitation/create',
     async (action) => {
       const server = confirmingServer();
-      const analytics = wrap(server);
+      const analytics = wrap(server, {
+        identify: () => ({ oauthClientId: 'elicit-app', authMethod: 'api_key' }),
+      });
       const client = await connect(server, { capabilities: { elicitation: { form: {} } } });
       client.setRequestHandler(ElicitRequestSchema, () =>
         action === 'accept' ? { action, content: { ok: true } } : { action },
@@ -1054,6 +1056,8 @@ describe('wrapMcpServer: elicitation (2025-06-18)', () => {
       const call = props(analytics, 'mcp_tool_called');
       expect(p).toMatchObject({
         elicitation_action: action,
+        oauth_client_id: 'elicit-app',
+        auth_method: 'api_key',
         tool_name: 'create_audience',
         request_id: call.request_id,
         interaction_id: call.interaction_id,
@@ -1510,6 +1514,13 @@ describe('wrapMcpServer: limits (maxMapEntries)', () => {
     for (const key of ['1', '2', '3']) state.clientSeen.set(key, 0);
     expect(state.clientSeen.size).toBe(2);
     expect(reports).toContainEqual(reached('mcp.clientSeen'));
+    ({ reports } = capped());
+    for (const key of ['1', '2', '3']) state.clients.set(key, { name: key, until: 1, sequence: 1 });
+    expect([...state.clients.keys()]).toEqual(['2', '3']);
+    expect(reports).toContainEqual(reached('mcp.clients'));
+    state.clients.set('2', { name: 'latest', until: 2, sequence: 2 });
+    state.clients.set('4', { name: 'new', until: 2, sequence: 2 });
+    expect([...state.clients.keys()]).toEqual(['2', '4']);
     ({ reports } = capped());
     for (const key of ['1', '2', '3']) state.scopes.set(key, { calls: 0, last: undefined });
     expect(state.scopes.size).toBe(2);

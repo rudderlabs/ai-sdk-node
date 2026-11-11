@@ -12,6 +12,13 @@ export interface Scope {
 export interface CallState {
   /** `mcp_client_seen` keys to when their window ends. */
   clientSeen: BoundedMap<string, number>;
+  /** Initialize order shared by all connections and instances of this server name. */
+  initializeSequence: number;
+  /** Client name and version from successful initialize requests, by OAuth client and user. */
+  clients: BoundedMap<
+    string,
+    { name?: string | undefined; version?: string | undefined; until: number; sequence: number }
+  >;
   /** Tool-call position and last activity per scope. */
   scopes: BoundedMap<string, Scope>;
   /** Calls per scope and argument hash (`${scopeKey}\0${hash}`), for `retry_count`. */
@@ -62,6 +69,8 @@ export function callState(name: string): CallState {
   if (!state) {
     state = {
       clientSeen: new BoundedMap('mcp.clientSeen'),
+      initializeSequence: 0,
+      clients: new BoundedMap('mcp.clients'),
       scopes: new BoundedMap('mcp.scopes'),
       argHashes: new BoundedMap('mcp.argHashes'),
     };
