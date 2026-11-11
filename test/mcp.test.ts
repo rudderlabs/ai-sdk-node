@@ -501,13 +501,12 @@ describe('wrapMcpServer: tool calls', () => {
     });
     await rpc(2, 'tools/call', { name: 't'.repeat(300), arguments: many });
     const seen = props(analytics, 'mcp_client_seen');
-    expect(seen.client_name).toBe('c'.repeat(256));
+    expect(seen.client_name).toBe('c'.repeat(64));
     expect(seen.client_capabilities).toHaveLength(100);
     expect((seen.client_capabilities as string[]).every((c) => c.length === 64)).toBe(true);
     const called = props(analytics, 'mcp_tool_called');
-    expect(called.tool_name).toBe('t'.repeat(256));
-    expect(called.argument_keys).toHaveLength(100);
-    expect((called.argument_keys as string[])[0]).toBe('k'.repeat(64));
+    expect(called.tool_name).toBe('unknown');
+    expect(called.argument_keys).toEqual(['unknown']);
   });
 
   it('forgets argument hashes past limits.maxMapEntries per server', async () => {
@@ -558,7 +557,7 @@ describe('wrapMcpServer: tool calls', () => {
       user_sentiment: 'positive',
     });
     expect(failed).toMatchObject({
-      tool_name: 'nope',
+      tool_name: 'unknown',
       tool_status: 'error',
       error_type: 'invalid_request',
     });
@@ -635,7 +634,7 @@ describe('wrapMcpServer: request_context', () => {
       await client.callTool({ name: 'lookup', arguments: args });
       expect(seen).toEqual([args]);
       const called = props(analytics, 'mcp_tool_called');
-      expect(called.argument_keys).toEqual(['request_context']);
+      expect(called.argument_keys).toEqual(['unknown']);
       for (const key of ['intent', 'user_sentiment', 'call_reason'])
         expect(called).not.toHaveProperty(key);
     },
@@ -1293,7 +1292,7 @@ describe('MCP Events (experimental)', () => {
     ).toEqual(['created', 'expired']);
   });
 
-  it('sorts argument_keys by code point', () => {
+  it('replaces subscription argument names without a registered tool schema', () => {
     const { server } = workspaceServer();
     const analytics = wrap(server, { mcpEvents: true });
     trackMcpEventSubscription(server, {
@@ -1302,13 +1301,7 @@ describe('MCP Events (experimental)', () => {
       eventName: 'e',
       arguments: { b: 1, '\u{1F600}': 1, a: 1, '\uFF5E': 1, B: 1 },
     });
-    expect(props(analytics, 'mcp_event_subscription_changed').argument_keys).toEqual([
-      'B',
-      'a',
-      'b',
-      '\uFF5E',
-      '\u{1F600}',
-    ]);
+    expect(props(analytics, 'mcp_event_subscription_changed').argument_keys).toEqual(['unknown']);
   });
 
   it('caps labels like the other SDKs', () => {
@@ -1385,7 +1378,7 @@ describe('MCP Events (experimental)', () => {
         server_name: 'workspace-mcp',
         account_id: 'workspace_acme',
         event_name: 'destination.delivery_failed',
-        argument_keys: ['destination_id'],
+        argument_keys: ['unknown'],
         delivery_mode: 'webhook',
         ttl_ms: 1000,
         client_name: 'claude-ai',

@@ -376,7 +376,7 @@ describe.each([LEGACY, MODERN] as const)('wrapMcpServer on SDK 2.x, in memory, %
       invalid_arguments: ['workspace_id', 'page_size'],
       argument_keys: ['page_size'],
     });
-    expect(unknown).toMatchObject({ tool_name: 'nope', tool_status: 'error' });
+    expect(unknown).toMatchObject({ tool_name: 'unknown', tool_status: 'error' });
     const sent = JSON.stringify(analytics.events);
     expect(sent).not.toContain('downstream exploded');
     expect(sent).not.toContain('many-secret');
@@ -694,7 +694,7 @@ describe('wrapMcpServer on SDK 2.x: low-level Server', () => {
         await client.callTool({ name: 'lookup', arguments: args });
         expect(seen).toEqual([args]);
         const called = props(analytics, 'mcp_tool_called');
-        expect(called.argument_keys).toEqual(['request_context']);
+        expect(called.argument_keys).toEqual(['unknown']);
         for (const key of ['intent', 'user_sentiment', 'call_reason'])
           expect(called).not.toHaveProperty(key);
       }
@@ -732,7 +732,7 @@ describe('wrapMcpServer on SDK 2.x: low-level Server', () => {
         protocol_version: revision,
         user_sentiment: 'positive',
       });
-      expect(failed).toMatchObject({ tool_name: 'nope', error_type: 'invalid_request' });
+      expect(failed).toMatchObject({ tool_name: 'unknown', error_type: 'invalid_request' });
     }
   });
 });

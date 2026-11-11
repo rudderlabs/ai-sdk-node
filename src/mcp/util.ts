@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 
 export type Json = Record<string, any>;
 
-/** Longest ID or name read off the wire (`_meta` values, client, session, tool); longer values are cut. */
+/** Longest ID or name read off the wire (`_meta` values, session, tool); longer values are cut. */
 export const MAX_ID_LENGTH = 256;
 /** Longest label (`delivery_mode`, `failure_reason`, an argument or capability name). */
 export const MAX_LABEL_LENGTH = 64;
@@ -37,6 +37,41 @@ export function cap(text: string, max: number): string {
 /** An opaque wire string, trimmed and length-capped; anything else, or a blank, is ignored. */
 export const opaque = (v: unknown, max = MAX_ID_LENGTH): string | undefined =>
   typeof v === 'string' ? cap(v.trim(), max) || undefined : undefined;
+
+/** Client labels: remove Unicode Cc, normalize Unicode White_Space, then cap code points. */
+export function clientLabel(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = value
+    .replace(/\p{Cc}/gu, '')
+    .replace(/\p{White_Space}+/gu, ' ')
+    .replace(/^ +| +$/g, '');
+  return cap(cleaned, MAX_LABEL_LENGTH) || undefined;
+}
+
+/** Event representation only (the protocol id is untouched); unsafe ids become a short hash, as the spec requires one. */
+export function eventRequestId(value: unknown): string | undefined {
+  if (typeof value === 'number' && Number.isInteger(value)) return String(value);
+  if (typeof value === 'string' && /^[A-Za-z0-9._:-]{1,64}$/.exec(value)?.[0] === value)
+    return value;
+  if (value === undefined || value === '') return undefined;
+  const text = typeof value === 'string' ? value : JSON.stringify(value);
+  if (text === undefined) return undefined;
+  return `sha256:${createHash('sha256').update(text, 'utf8').digest('hex').slice(0, 16)}`;
+}
+
+/** Preserve the existing order, replace unregistered names, and deduplicate capped names. */
+export function registeredNames(
+  keys: readonly string[],
+  schema: unknown,
+  sorted = false,
+): string[] {
+  const props: unknown = isObject(schema) ? schema.properties : undefined;
+  const ordered = sorted ? [...keys].sort(byCodePoint) : keys;
+  const cleaned = ordered.map((key) =>
+    isObject(props) && Object.hasOwn(props, key) ? cap(key, MAX_LABEL_LENGTH) : 'unknown',
+  );
+  return [...new Set(cleaned)].slice(0, MAX_LIST_ITEMS);
+}
 
 /** Names for a list property: at most {@link MAX_LIST_ITEMS}, each capped at {@link MAX_LABEL_LENGTH}. */
 export const names = (keys: readonly string[]): string[] =>

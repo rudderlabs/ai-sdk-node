@@ -2,7 +2,7 @@
 
 import { BoundedMap, BoundedSet } from '../core/bounded.js';
 
-/** Tool-call position and last activity per scope. */
+/** Tool-call position and last activity per account, user and scope. */
 export interface Scope {
   calls: number;
   last: number | undefined;
@@ -14,12 +14,12 @@ export interface CallState {
   clientSeen: BoundedMap<string, number>;
   /** Initialize order shared by all connections and instances of this server name. */
   initializeSequence: number;
-  /** Client name and version from successful initialize requests, by OAuth client and user. */
+  /** Client name and version from successful initialize requests, by account, OAuth client and user. */
   clients: BoundedMap<
     string,
     { name?: string | undefined; version?: string | undefined; until: number; sequence: number }
   >;
-  /** Tool-call position and last activity per scope. */
+  /** Tool-call position and last activity per account, user and scope. */
   scopes: BoundedMap<string, Scope>;
   /** Calls per scope and argument hash (`${scopeKey}\0${hash}`), for `retry_count`. */
   argHashes: BoundedMap<string, number>;
@@ -53,7 +53,12 @@ export const memory = {
   /** 2026-07-28 `input_required` elicitations awaiting the client's retry. */
   inputRequired: new BoundedMap<
     string,
-    { start: number; requestId: string; toolName: string; position?: Position | undefined }
+    {
+      start: number;
+      requestId: string | undefined;
+      toolName: string;
+      position?: Position | undefined;
+    }
   >('mcp.inputRequired'),
   /** Expiry timers of MCP Events subscriptions; a timer dropped at the cap is cleared. */
   expiries: new BoundedMap<string, ReturnType<typeof setTimeout>>(

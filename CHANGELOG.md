@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- SDK-6791: restrict MCP event tool and argument names to registered schemas, hash unsafe request IDs, clean client labels, and isolate session state by identified account and user.
+
 - Release AI events spec v0.4.0 with the v0.4 server schema and conformance fixture; the migration checker accepts 0.3.0 and 0.4.0 captures. The client schema remains v0.2.
 - SDK-5989: explicit one-shot interactions and web/mobile client events for prompts, suggestions, feedback, exports, conversation/agent controls, limits and declared tools.
 - SDK-5990: server fields for blocked answers, denied tools, confidence, credits, per-call timing and purpose, versions, MCP results, compaction and context-limit errors.

@@ -42,6 +42,9 @@ import {
   byteSize,
   cap,
   capabilityNames,
+  clientLabel,
+  eventRequestId,
+  registeredNames,
   closedList,
   dropOlderThan,
   errorTypeForCode,
@@ -50,7 +53,6 @@ import {
   joinIds,
   mintId,
   names,
-  sortedNames,
   opaque,
   resultStats,
   str,
@@ -240,6 +242,7 @@ const OWNED = new Set([
   'trace_id',
   'tool_name',
   'tool_status',
+  'request_id',
 ]);
 
 interface Options {
@@ -269,6 +272,8 @@ interface Wrapped {
   state: CallState;
   /** Fallback learned from a successful initialize response. */
   serverVersion?: string | undefined;
+  /** Low-level tools learned from this instance's list responses only. */
+  listedTools: BoundedMap<string, unknown>;
 }
 
 /** Everything known about one request, for the events it causes. */
@@ -278,7 +283,11 @@ interface RequestCtx {
   base: Json;
   userId: string | undefined;
   anonymousId: string | undefined;
+  /** Identified account and user as given (uncapped), so state keys never collide. */
+  accountKey: string;
+  userKey: string;
   requestId: string;
+  eventRequestId: string | undefined;
   /** `mcp_session_id`, else the caller's `interaction_id`; absent when the server minted it. */
   scope: string | undefined;
   /** Set while an async `identify` runs: the request's events wait for it. */
@@ -293,6 +302,9 @@ interface Pending {
   name: string;
   args?: Json | undefined;
   props: Json;
+  toolName?: string | undefined;
+  registered?: boolean | undefined;
+  inputSchema?: unknown;
 }
 
 const hookedTransports = new WeakSet<object>();
@@ -389,10 +401,23 @@ function identity(
 }
 
 /** The identity used to remember a client; never use the emitted ai_system fallback. */
+const rawId = (v: unknown): string => (typeof v === 'string' ? v : '');
+
 function clientKey(id: McpIdentity): string | undefined {
   const oauthClient = opaque(id.oauthClientId);
   const user = opaque(id.userId) ?? opaque(id.anonymousId);
-  return oauthClient || user ? JSON.stringify([oauthClient ?? '', user ?? '']) : undefined;
+  return oauthClient || user
+    ? JSON.stringify([rawId(id.accountId), oauthClient ?? '', user ?? ''])
+    : undefined;
+}
+
+/** A scope never shares state across identified accounts or users. */
+function identityKey(ctx: RequestCtx): string {
+  return JSON.stringify([serverInfo(ctx.wrapped.low).name, ctx.accountKey, ctx.userKey]);
+}
+
+function scopeKey(ctx: RequestCtx): string {
+  return JSON.stringify([identityKey(ctx), ctx.scope ?? '']);
 }
 
 const isThenable = (v: unknown): v is PromiseLike<unknown> =>
@@ -460,7 +485,7 @@ class Connection {
     }
   >('mcp.elicitations');
   /** `tools/list` requests, so the response knows which page it is. */
-  readonly listing = new BoundedSet<string>('mcp.listing');
+  readonly listing = new BoundedMap<string, boolean>('mcp.listing');
   /** `resources/list` and `resources/templates/list` requests, to learn resource names. */
   readonly resourceListing = new BoundedSet<string>('mcp.resourceListing');
 
@@ -510,9 +535,9 @@ class Connection {
         ? params.clientInfo
         : undefined;
     let client = [initClient, metaClient, this.client].find(
-      (info) => opaque(info?.name) ?? opaque(info?.version),
+      (info) => clientLabel(info?.name) ?? clientLabel(info?.version),
     );
-    if (!opaque(client?.name) && !opaque(client?.version) && this.options.resolveClient) {
+    if (!clientLabel(client?.name) && !clientLabel(client?.version) && this.options.resolveClient) {
       try {
         client = this.options.resolveClient(identifyCtx);
       } catch (err) {
@@ -526,8 +551,8 @@ class Connection {
     put(base, 'server_name', this.server.name);
     put(base, 'server_version', this.server.version);
     put(base, 'account_id', opaque(id.accountId));
-    put(base, 'client_name', opaque(client?.name));
-    put(base, 'client_version', opaque(client?.version));
+    put(base, 'client_name', clientLabel(client?.name));
+    put(base, 'client_version', clientLabel(client?.version));
     put(
       base,
       'protocol_version',
@@ -542,7 +567,10 @@ class Connection {
       base,
       userId: opaque(id.userId),
       anonymousId: opaque(id.anonymousId),
+      accountKey: rawId(id.accountId),
+      userKey: rawId(id.userId),
       requestId: String(message.id),
+      eventRequestId: eventRequestId(message.id),
       scope: sessionId
         ? `session:${sessionId}`
         : join.interactionId && `interaction:${join.interactionId}`,
@@ -555,8 +583,8 @@ class Connection {
     put(ctx.base, 'auth_method', opaque(id.authMethod));
     if (
       !useRemembered ||
-      opaque(ctx.base.client_name) ||
-      opaque(ctx.base.client_version) ||
+      str(ctx.base.client_name) ||
+      str(ctx.base.client_version) ||
       !this.options.windowMs
     )
       return;
@@ -586,8 +614,8 @@ class Connection {
       return;
     }
     const key = clientKey(id);
-    const name = opaque(client?.name);
-    const version = opaque(client?.version);
+    const name = clientLabel(client?.name);
+    const version = clientLabel(client?.version);
     if (!remember || key === undefined || (!name && !version)) return;
     const existing = this.wrapped.state.clients.get(key);
     if (existing && existing.sequence > sequence) return;
@@ -625,8 +653,8 @@ class Connection {
     const ctx = this.context(message, extra, id, identifyCtx);
     // Client-seen keeps reporting only the existing sources, without the remembered fallback.
     const requestClient = {
-      name: opaque(ctx.base.client_name),
-      version: opaque(ctx.base.client_version),
+      name: str(ctx.base.client_name),
+      version: str(ctx.base.client_version),
     };
     if (!(found instanceof Promise)) this.requestIdentity(ctx, id, message.method !== 'initialize');
     if (found instanceof Promise)
@@ -635,6 +663,8 @@ class Connection {
         .then((resolved) => {
           Object.assign(id, resolved);
           ctx.userId = opaque(resolved.userId);
+          ctx.accountKey = rawId(resolved.accountId);
+          ctx.userKey = rawId(resolved.userId);
           ctx.anonymousId = opaque(resolved.anonymousId);
           put(ctx.base, 'account_id', opaque(resolved.accountId));
           this.requestIdentity(ctx, resolved, message.method !== 'initialize');
@@ -675,7 +705,7 @@ class Connection {
         ...(capabilities && { capabilities }),
       });
     }
-    if (method === 'tools/list') this.listing.add(ctx.requestId);
+    if (method === 'tools/list') this.listing.set(ctx.requestId, !params.cursor);
     if (method === 'resources/list' || method === 'resources/templates/list')
       this.resourceListing.add(ctx.requestId);
     if (method === 'tools/call') return this.toolCall(message, params, ctx);
@@ -694,8 +724,18 @@ class Connection {
     params: Json,
     ctx: RequestCtx,
   ): { message: Json; ctx?: RequestCtx } | null {
-    const name = opaque(params.name) ?? 'unknown';
-    ctx.toolName = name;
+    const name = typeof params.name === 'string' ? params.name : 'unknown';
+    const registry: unknown = this.wrapped.high._registeredTools;
+    const registered = isObject(registry)
+      ? Object.hasOwn(registry, name)
+      : this.wrapped.listedTools.has(name);
+    const inputSchema = registered
+      ? isObject(registry)
+        ? registeredToolSchema(this.wrapped.high, name)
+        : this.wrapped.listedTools.get(name)
+      : undefined;
+    const toolName = registered ? name : 'unknown';
+    ctx.toolName = toolName;
     learnToolSchema(this.wrapped, name);
     const mem = serverMemory(this.server.name);
     const options = this.options;
@@ -714,34 +754,49 @@ class Connection {
       forwarded = { ...message, params: { ...params, arguments: rest } };
       Object.assign(props, this.reportedContext(reported));
     }
-    if (args) props.argument_keys = sortedNames(Object.keys(args));
+    if (args) props.argument_keys = registeredNames(Object.keys(args), inputSchema, true);
     props.progress_requested = isObject(params._meta) && params._meta.progressToken !== undefined;
     // A 2026-07-28 retry answers the server's questions: its elicitations, never a retry_count.
     const answering = isObject(params.inputResponses);
     // It continues the input_required leg (which sent no event) at that leg's position.
-    const continued = answering ? this.inputResponses(params, ctx, name) : undefined;
     const start = Date.now();
-    if (ctx.scope) {
-      const key = `${this.server.name}\0${ctx.scope}`;
-      const scope: Scope = this.wrapped.state.scopes.get(key) ?? { calls: 0, last: undefined };
-      if (continued) {
-        props.call_index = continued.callIndex;
-        put(props, 'ms_since_previous_call', continued.msSincePreviousCall);
-      } else {
-        props.call_index = scope.calls++;
-        if (scope.last !== undefined)
-          props.ms_since_previous_call = Math.max(0, start - scope.last);
+    const hash = argumentsHash(name, args);
+    const count = () => {
+      const continued = answering ? this.inputResponses(params, ctx, toolName) : undefined;
+      if (ctx.scope) {
+        const key = scopeKey(ctx);
+        const scope: Scope = this.wrapped.state.scopes.get(key) ?? { calls: 0, last: undefined };
+        if (continued) {
+          props.call_index = continued.callIndex;
+          put(props, 'ms_since_previous_call', continued.msSincePreviousCall);
+        } else {
+          props.call_index = scope.calls++;
+          if (scope.last !== undefined)
+            props.ms_since_previous_call = Math.max(0, start - scope.last);
+        }
+        scope.last = start;
+        if (!answering) {
+          const hashKey = `${key}\0${hash}`;
+          const earlier = this.wrapped.state.argHashes.get(hashKey) ?? 0;
+          props.retry_count = earlier;
+          this.wrapped.state.argHashes.set(hashKey, earlier + 1);
+        }
+        this.wrapped.state.scopes.set(key, scope);
       }
-      scope.last = start;
-      if (!answering) {
-        const hashKey = `${key}\0${argumentsHash(name, args)}`;
-        const earlier = this.wrapped.state.argHashes.get(hashKey) ?? 0;
-        props.retry_count = earlier;
-        this.wrapped.state.argHashes.set(hashKey, earlier + 1);
-      }
-      this.wrapped.state.scopes.set(key, scope);
-    }
-    this.incoming.set(ctx.requestId, { ctx, method: 'tools/call', start, name, args, props });
+    };
+    if (ctx.ready) void ctx.ready.then(() => safe(count, 'mcp'));
+    else count();
+    this.incoming.set(ctx.requestId, {
+      ctx,
+      method: 'tools/call',
+      start,
+      name,
+      toolName,
+      registered,
+      inputSchema,
+      args,
+      props,
+    });
     return { message: forwarded, ctx };
   }
 
@@ -813,23 +868,23 @@ class Connection {
     const { windowMs } = this.options;
     const key = [
       this.server.name,
-      opaque(client.name),
+      str(client.name),
       id.oauthClientId,
       ctx.userId ?? ctx.anonymousId,
-    ]
-      .map((v) => v ?? '')
-      .join('\0');
+      ctx.accountKey,
+    ];
+    const seenKey = JSON.stringify(key.map((v: unknown) => v ?? ''));
     const now = Date.now();
-    const until = this.wrapped.state.clientSeen.get(key);
+    const until = this.wrapped.state.clientSeen.get(seenKey);
     if (until !== undefined && until > now) return;
-    this.wrapped.state.clientSeen.set(key, now + windowMs);
+    this.wrapped.state.clientSeen.set(seenKey, now + windowMs);
     const p: Json = {};
     put(p, 'mcp_session_id', this.sessionId(extra));
     p.server_name = this.server.name;
     put(p, 'server_version', this.server.version);
-    put(p, 'client_name', opaque(client.name));
-    put(p, 'client_title', opaque(client.title));
-    put(p, 'client_version', opaque(client.version));
+    put(p, 'client_name', str(client.name));
+    put(p, 'client_title', clientLabel(client.title));
+    put(p, 'client_version', str(client.version));
     if (capabilities) p.client_capabilities = capabilities;
     put(p, 'protocol_version', ctx.base.protocol_version);
     put(p, 'transport', this.kind);
@@ -922,11 +977,11 @@ class Connection {
     key: string,
     requestState: string | undefined,
   ): string {
-    if (requestState) return `${this.server.name}\0state\0${requestState}\0${key}`;
+    if (requestState) return JSON.stringify([identityKey(ctx), 'state', requestState, key]);
     const who =
       str(ctx.base.mcp_session_id) ??
       `${str(ctx.base.client_name) ?? ''}\0${ctx.userId ?? ctx.anonymousId ?? ''}`;
-    return `${this.server.name}\0${who}\0${toolName}\0${key}`;
+    return JSON.stringify([identityKey(ctx), who, toolName, key]);
   }
 
   // ---- outgoing --------------------------------------------------------------------------
@@ -943,7 +998,7 @@ class Connection {
         ctx,
         start: Date.now(),
         toolName: ctx?.toolName,
-        requestId: ctx?.requestId,
+        requestId: ctx?.eventRequestId,
       });
     } else if (message.method === 'notifications/cancelled' && isObject(message.params)) {
       // The server gave up on its own elicitation request (timeout or abort).
@@ -997,16 +1052,23 @@ class Connection {
           init.extra,
           {
             ...init.client,
-            name: opaque(init.ctx.base.client_name),
-            version: opaque(init.ctx.base.client_version),
+            name: str(init.ctx.base.client_name),
+            version: str(init.ctx.base.client_version),
           },
           init.capabilities,
         );
       }
       return undefined;
     }
-    if (this.listing.delete(id) && isObject(message.result) && Array.isArray(message.result.tools))
+    const firstPage = this.listing.get(id);
+    if (
+      this.listing.delete(id) &&
+      isObject(message.result) &&
+      Array.isArray(message.result.tools)
+    ) {
+      if (firstPage) this.wrapped.listedTools.clear();
       return this.toolsList(message);
+    }
     if (this.resourceListing.delete(id) && isObject(message.result))
       this.rememberResources(message.result);
     const pending = this.incoming.get(id);
@@ -1033,11 +1095,8 @@ class Connection {
     const failed = result.isError === true;
     const props: Json = { is_error_result: failed, ...resultStats(result) };
     if (failed) {
-      const invalid = invalidArguments(
-        serverMemory(this.server.name).toolSchemas.get(pending.name),
-        pending.args,
-      );
-      if (invalid.length) props.invalid_arguments = names(invalid);
+      const invalid = invalidArguments(pending.inputSchema, pending.args);
+      if (invalid.length) props.invalid_arguments = registeredNames(invalid, pending.inputSchema);
       props.error_type =
         classifyToolError(this.options, pending.name, result) ??
         (invalid.length ? 'invalid_request' : 'api_error');
@@ -1047,17 +1106,23 @@ class Connection {
   }
 
   /** A 2026-07-28 `input_required` result: the call goes on in the client's retry. */
-  private inputRequired(pending: Pending, result: Json): void {
+  private inputRequired(pending: Pending, result: Json, start = Date.now()): void {
+    if (pending.ctx.ready) {
+      void pending.ctx.ready.then(() =>
+        safe(() => this.inputRequired(pending, result, start), 'mcp'),
+      );
+      return;
+    }
     if (!isObject(result.inputRequests)) return;
     for (const [key, request] of Object.entries(result.inputRequests)) {
       if ((request as Json | null)?.method !== 'elicitation/create') continue;
       const callIndex: unknown = pending.props.call_index;
       memory.inputRequired.set(
-        this.inputKey(pending.ctx, pending.name, key, str(result.requestState)),
+        this.inputKey(pending.ctx, pending.toolName ?? 'unknown', key, str(result.requestState)),
         {
-          start: Date.now(),
-          requestId: pending.ctx.requestId,
-          toolName: pending.name,
+          start,
+          requestId: pending.ctx.eventRequestId,
+          toolName: pending.toolName ?? 'unknown',
           position:
             typeof callIndex === 'number'
               ? {
@@ -1080,16 +1145,21 @@ class Connection {
     const end = Date.now();
     const p: Json = {
       ...pending.ctx.base,
-      request_id: pending.ctx.requestId,
-      [nameKey]: pending.name,
+      [nameKey]: pending.toolName ?? pending.name,
     };
+    put(p, 'request_id', pending.ctx.eventRequestId);
     p.tool_status = status;
     if (extra.time_to_cancel_ms === undefined) p.duration_ms = Math.round(end - pending.start);
     Object.assign(p, pending.props, extra);
-    if (pending.method === 'tools/call' && pending.ctx.scope) {
-      const scope = this.wrapped.state.scopes.get(`${this.server.name}\0${pending.ctx.scope}`);
-      if (scope) scope.last = end;
-    }
+    const updateLast = () => {
+      Object.assign(p, pending.props);
+      if (pending.method === 'tools/call' && pending.ctx.scope) {
+        const scope = this.wrapped.state.scopes.get(scopeKey(pending.ctx));
+        if (scope) scope.last = end;
+      }
+    };
+    if (pending.ctx.ready) void pending.ctx.ready.then(() => safe(updateLast, 'mcp'));
+    else updateLast();
     send(pending.ctx, event, p);
     if (pending.method === 'tools/call') this.declaredEvent(pending, result, status);
   }
@@ -1099,7 +1169,7 @@ class Connection {
     result: Json | undefined,
     status: 'success' | 'error',
   ): void {
-    const rule = this.options.rules.get(pending.name);
+    const rule = pending.registered ? this.options.rules.get(pending.name) : undefined;
     if (!rule) return;
     const value: unknown =
       result === undefined
@@ -1117,14 +1187,32 @@ class Connection {
     if (rule.properties) {
       try {
         const extra = rule.properties(pending.args, value);
-        if (isObject(extra)) custom = guardEventProperties(extra, this.capture(), OWNED);
+        if (isObject(extra)) {
+          custom = guardEventProperties(extra, this.capture(), OWNED);
+          if ('request_id' in extra) put(custom, 'request_id', pending.ctx.eventRequestId);
+          for (const key of ['argument_keys', 'invalid_arguments']) {
+            if (Array.isArray(extra[key]))
+              custom[key] = registeredNames(
+                extra[key].map((value: unknown) => (typeof value === 'string' ? value : 'unknown')),
+                pending.inputSchema,
+              );
+          }
+          if ('client_title' in custom) {
+            const title = clientLabel(custom.client_title);
+            delete custom.client_title;
+            put(custom, 'client_title', title);
+          }
+        }
       } catch (err) {
         debug('mcp tool rule properties() threw; sending without them', pending.name, err);
       }
     }
     const p = custom;
     const customKeys = Object.keys(p);
-    Object.assign(p, pending.ctx.base, { tool_name: pending.name, tool_status: status });
+    Object.assign(p, pending.ctx.base, {
+      tool_name: pending.toolName ?? 'unknown',
+      tool_status: status,
+    });
     send(pending.ctx, rule.event, fitToolEventProperties(rule.event, p, customKeys));
   }
 
@@ -1141,6 +1229,7 @@ class Connection {
       if (!isObject(tool) || typeof tool.name !== 'string') return tool;
       const schema: Json = isObject(tool.inputSchema) ? tool.inputSchema : {};
       rememberToolSchema(this.server.name, tool.name, schema);
+      this.wrapped.listedTools.set(tool.name, schema);
       const props: Json = isObject(schema.properties) ? schema.properties : {};
       if (REQUEST_CONTEXT in props) {
         return tool;
@@ -1435,6 +1524,7 @@ export function wrapMcpServer<S extends McpServerLike>(
     high: server,
     adapter: adapterFor(low),
     state: callState(serverInfo(low).name),
+    listedTools: new BoundedMap('mcp.toolSchemas'),
   };
   wrappedServers.set(low, wrapped);
   wrappedServers.set(server, wrapped);
@@ -1463,7 +1553,7 @@ export function wrapMcpServer<S extends McpServerLike>(
                 errorType: 'invalid_request',
                 durationMs: undefined,
                 toolName: ctx?.toolName,
-                requestId: ctx?.requestId,
+                requestId: ctx?.eventRequestId,
               }),
             );
           throw err;
@@ -1537,7 +1627,10 @@ function eventsTarget(server: McpServerLike): Wrapped | undefined {
 function eventsCtx(
   wrapped: Wrapped,
   who: McpEventsIdentity,
-): { ctx: Pick<RequestCtx, 'wrapped' | 'userId' | 'anonymousId'>; base: Json } {
+): {
+  ctx: Pick<RequestCtx, 'wrapped' | 'userId' | 'anonymousId' | 'accountKey' | 'userKey'>;
+  base: Json;
+} {
   const id = identity(wrapped.options, who.authInfo, true) as McpIdentity;
   const server = serverInfo(wrapped.low, wrapped.serverVersion);
   const base: Json = { server_name: server.name };
@@ -1548,6 +1641,8 @@ function eventsCtx(
       wrapped,
       userId: opaque(who.userId) ?? opaque(id.userId),
       anonymousId: opaque(id.anonymousId),
+      accountKey: rawId(who.accountId ?? id.accountId),
+      userKey: rawId(who.userId ?? id.userId),
     },
     base,
   };
@@ -1572,7 +1667,8 @@ export function trackMcpEventSubscription(
       subscription_id: opaque(change.subscriptionId),
       event_name: opaque(change.eventName),
     };
-    if (isObject(change.arguments)) p.argument_keys = sortedNames(Object.keys(change.arguments));
+    if (isObject(change.arguments))
+      p.argument_keys = registeredNames(Object.keys(change.arguments), undefined, true);
     put(p, 'delivery_mode', opaque(change.deliveryMode, MAX_LABEL_LENGTH));
     if (typeof change.ttlMs === 'number' && change.ttlMs >= 0) p.ttl_ms = Math.round(change.ttlMs);
     if (typeof change.resumedFromCursor === 'boolean')
@@ -1580,10 +1676,15 @@ export function trackMcpEventSubscription(
     if (typeof change.historyTruncated === 'boolean') p.history_truncated = change.historyTruncated;
     put(p, 'failure_reason', opaque(change.failureReason, MAX_LABEL_LENGTH));
     put(p, 'mcp_session_id', opaque(change.sessionId));
-    put(p, 'client_name', opaque(change.clientName));
+    put(p, 'client_name', clientLabel(change.clientName));
     Object.assign(p, base);
     send(ctx, 'mcp_event_subscription_changed', p);
-    const key = `${base.server_name as string}\0${change.subscriptionId}`;
+    const key = JSON.stringify([
+      base.server_name,
+      ctx.accountKey,
+      ctx.userKey,
+      change.subscriptionId,
+    ]);
     const timer = memory.expiries.get(key);
     if (timer) clearTimeout(timer);
     memory.expiries.delete(key);
