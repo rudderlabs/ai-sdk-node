@@ -291,6 +291,7 @@ interface RequestCtx {
   /** Identified account and user as given (uncapped), so state keys never collide. */
   accountKey: string;
   userKey: string;
+  /** Raw anonymous id, only while there is no user id. */
   anonKey: string;
   /** The JSON-RPC id with its type kept ({@link idKey}), for every pending-request map. */
   requestId: string;
@@ -446,7 +447,7 @@ const ownerKey = (id: Resolved | undefined): string => JSON.stringify(rawIdentit
 function clientKey(id: Resolved): string | undefined {
   const [account, user, anon, oauth] = rawIdentity(id);
   return opaque(id.oauthClientId) || opaque(id.userId) || opaque(id.anonymousId)
-    ? JSON.stringify([account, oauth, user, anon])
+    ? JSON.stringify([account, oauth, user || anon])
     : undefined;
 }
 
@@ -630,7 +631,7 @@ class Connection {
       anonymousId: opaque(id.anonymousId),
       accountKey: id.raw?.accountId ?? '',
       userKey: id.raw?.userId ?? '',
-      anonKey: id.raw?.anonymousId ?? '',
+      anonKey: id.raw?.userId ? '' : (id.raw?.anonymousId ?? ''),
       requestId: idKey(message.id),
       eventRequestId: eventRequestId(message.id),
       scope: sessionId
@@ -735,7 +736,7 @@ class Connection {
           ctx.userId = opaque(resolved.userId);
           ctx.accountKey = resolved.raw?.accountId ?? '';
           ctx.userKey = resolved.raw?.userId ?? '';
-          ctx.anonKey = resolved.raw?.anonymousId ?? '';
+          ctx.anonKey = resolved.raw?.userId ? '' : (resolved.raw?.anonymousId ?? '');
           ctx.anonymousId = opaque(resolved.anonymousId);
           put(ctx.base, 'account_id', opaque(resolved.accountId));
           this.requestIdentity(ctx, resolved, message.method !== 'initialize');
@@ -1884,7 +1885,7 @@ function eventsCtx(
       anonymousId: opaque(id.anonymousId),
       accountKey: who.accountId ?? id.raw?.accountId ?? '',
       userKey: who.userId ?? id.raw?.userId ?? '',
-      anonKey: id.raw?.anonymousId ?? '',
+      anonKey: (who.userId ?? id.raw?.userId) ? '' : (id.raw?.anonymousId ?? ''),
     },
     base,
   };

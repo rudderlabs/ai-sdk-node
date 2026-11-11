@@ -314,6 +314,29 @@ describe.each(['v1', 'v2'] as const)('MCP event hardening (%s)', (sdk) => {
     );
 
   if (sdk === 'v2')
+    it('keeps one state key for a known user across anonymous ids', async () => {
+      let anonymousId = 'anon-a';
+      const { analytics, rpc } = await connect(
+        { identify: () => ({ accountId: 'account', userId: 'alice', anonymousId }) },
+        undefined,
+        true,
+      );
+      const _meta = {
+        'com.rudderstack/interaction_id': 'shared-interaction',
+        'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+        'io.modelcontextprotocol/clientInfo': { name: 'client', version: '1' },
+        'io.modelcontextprotocol/clientCapabilities': { elicitation: { form: {} } },
+      };
+      await rpc('tools/call', { name: 'empty', arguments: {}, _meta });
+      anonymousId = 'anon-b';
+      await rpc('tools/call', { name: 'empty', arguments: {}, _meta });
+      expect(analytics.named('mcp_client_seen')).toHaveLength(1);
+      expect(
+        analytics.named('mcp_tool_called').map((event) => event.properties.call_index),
+      ).toEqual([0, 1]);
+    });
+
+  if (sdk === 'v2')
     it('counts calls per anonymous caller within a shared interaction', async () => {
       let anonymousId = 'anon-a';
       const { analytics, rpc } = await connect(
