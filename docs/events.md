@@ -454,6 +454,8 @@ Only with `configure({ emitLlmCalls: true })`: one per recorded model call, sent
 - When the integration saw the call start: `latency_ms` (request to last byte) and, for a streamed call, `time_to_first_token_ms`. Provider wrappers, LangChain.js and tracing spans time their calls; other integrations send `latency_ms` when they know the start; `recordCall` takes `startedAt`, `endedAt` and `firstTokenAt` (epoch ms).
 - Set by the app, on `recordCall` or a provider wrapper's options (`wrapOpenAI(client, { callPurpose: 'summarize', byok: true })`, also `wrapAnthropic`, `wrapBedrock`, `wrapGoogleGenAI`; `recordCall` values win): `call_purpose` (what the call was for; `usage_breakdown` entries are grouped by it too), `fallback_used` (a fallback model or provider served it) and `byok` (it ran on your end customer's own provider key).
 
+SDK-6797 adds optional `call_index` (1-based within the interaction) and `span_id` (the call's `ai_otel_span` ID with `emitSpans`, absent otherwise). With both `emitLlmCalls` and `captureContent`, the spec also allows `input_messages` in the OpenTelemetry GenAI message shape, `input_truncated`, `output_text` and `output_tool_calls` (`name` required, `arguments` any JSON). Opt-in. Treat as personal data; mask like `prompt_text`. Oversized inputs drop the oldest messages after the system prompt first; `input_truncated` is true when messages were dropped or shortened. These fields await later SDK implementation.
+
 Totals belong on `ai_response_received`; don't add these to it.
 
 ## MCP server events
