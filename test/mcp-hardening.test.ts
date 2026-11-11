@@ -278,6 +278,63 @@ describe.each(['v1', 'v2'] as const)('MCP event hardening (%s)', (sdk) => {
       },
     );
 
+  if (sdk === 'v2')
+    it.each([false, true])(
+      'keeps anonymous callers apart without session or interaction (async=%s)',
+      async (asyncIdentify) => {
+        let anonymousId = 'anon-a';
+        const { analytics, rpc } = await connect(
+          {
+            identify: () =>
+              asyncIdentify
+                ? Promise.resolve({ accountId: 'account', anonymousId })
+                : { accountId: 'account', anonymousId },
+          },
+          undefined,
+          true,
+        );
+        const _meta = {
+          'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+          'io.modelcontextprotocol/clientInfo': { name: 'client', version: '1' },
+          'io.modelcontextprotocol/clientCapabilities': { elicitation: { form: {} } },
+        };
+        const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+        const resume = {
+          requestState: 'shared-state',
+          inputResponses: { confirm: { action: 'accept', content: {} } },
+        };
+        await rpc('tools/call', { name: 'pending', arguments: {}, _meta }, 'a-request');
+        await settle();
+        anonymousId = 'anon-b';
+        await rpc('tools/call', { name: 'pending', arguments: {}, _meta, ...resume }, 'b-request');
+        await settle();
+        const completed = analytics.one('mcp_elicitation_completed').properties;
+        expect(completed).not.toHaveProperty('request_id');
+      },
+    );
+
+  if (sdk === 'v2')
+    it('counts calls per anonymous caller within a shared interaction', async () => {
+      let anonymousId = 'anon-a';
+      const { analytics, rpc } = await connect(
+        { identify: () => ({ accountId: 'account', anonymousId }) },
+        undefined,
+        true,
+      );
+      const _meta = {
+        'com.rudderstack/interaction_id': 'shared-interaction',
+        'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+        'io.modelcontextprotocol/clientInfo': { name: 'client', version: '1' },
+        'io.modelcontextprotocol/clientCapabilities': { elicitation: { form: {} } },
+      };
+      await rpc('tools/call', { name: 'empty', arguments: {}, _meta });
+      anonymousId = 'anon-b';
+      await rpc('tools/call', { name: 'empty', arguments: {}, _meta });
+      expect(
+        analytics.named('mcp_tool_called').map((event) => event.properties.call_index),
+      ).toEqual([0, 0]);
+    });
+
   it.each(['SELECT email FROM customers', 'req-1', 7, 'r'.repeat(65), 'r'.repeat(64), 'req\n'])(
     'filters request_id %j without changing the response id',
     async (id) => {

@@ -291,6 +291,7 @@ interface RequestCtx {
   /** Identified account and user as given (uncapped), so state keys never collide. */
   accountKey: string;
   userKey: string;
+  anonKey: string;
   /** The JSON-RPC id with its type kept ({@link idKey}), for every pending-request map. */
   requestId: string;
   eventRequestId: string | undefined;
@@ -445,15 +446,21 @@ const ownerKey = (id: Resolved | undefined): string => JSON.stringify(rawIdentit
 function clientKey(id: Resolved): string | undefined {
   const [account, user, anon, oauth] = rawIdentity(id);
   return opaque(id.oauthClientId) || opaque(id.userId) || opaque(id.anonymousId)
-    ? JSON.stringify([account, oauth, user || anon])
+    ? JSON.stringify([account, oauth, user, anon])
     : undefined;
 }
 
 /** State is never shared across servers, accounts, users or sessions: a JSON array of raw values. */
 function scopeParts(
-  ctx: Pick<RequestCtx, 'wrapped' | 'accountKey' | 'userKey' | 'scope'>,
+  ctx: Pick<RequestCtx, 'wrapped' | 'accountKey' | 'userKey' | 'anonKey' | 'scope'>,
 ): string[] {
-  return [serverInfo(ctx.wrapped.low).name, ctx.accountKey, ctx.userKey, ctx.scope ?? ''];
+  return [
+    serverInfo(ctx.wrapped.low).name,
+    ctx.accountKey,
+    ctx.userKey,
+    ctx.anonKey,
+    ctx.scope ?? '',
+  ];
 }
 
 const scopeKey = (ctx: RequestCtx): string => JSON.stringify(scopeParts(ctx));
@@ -623,6 +630,7 @@ class Connection {
       anonymousId: opaque(id.anonymousId),
       accountKey: id.raw?.accountId ?? '',
       userKey: id.raw?.userId ?? '',
+      anonKey: id.raw?.anonymousId ?? '',
       requestId: idKey(message.id),
       eventRequestId: eventRequestId(message.id),
       scope: sessionId
@@ -727,6 +735,7 @@ class Connection {
           ctx.userId = opaque(resolved.userId);
           ctx.accountKey = resolved.raw?.accountId ?? '';
           ctx.userKey = resolved.raw?.userId ?? '';
+          ctx.anonKey = resolved.raw?.anonymousId ?? '';
           ctx.anonymousId = opaque(resolved.anonymousId);
           put(ctx.base, 'account_id', opaque(resolved.accountId));
           this.requestIdentity(ctx, resolved, message.method !== 'initialize');
@@ -1857,7 +1866,10 @@ function eventsCtx(
   wrapped: Wrapped,
   who: McpEventsIdentity,
 ): {
-  ctx: Pick<RequestCtx, 'wrapped' | 'userId' | 'anonymousId' | 'accountKey' | 'userKey'>;
+  ctx: Pick<
+    RequestCtx,
+    'wrapped' | 'userId' | 'anonymousId' | 'accountKey' | 'userKey' | 'anonKey'
+  >;
   base: Json;
 } {
   const id = identity(wrapped.options, who.authInfo, true) as Resolved;
@@ -1872,6 +1884,7 @@ function eventsCtx(
       anonymousId: opaque(id.anonymousId),
       accountKey: who.accountId ?? id.raw?.accountId ?? '',
       userKey: who.userId ?? id.raw?.userId ?? '',
+      anonKey: id.raw?.anonymousId ?? '',
     },
     base,
   };
@@ -1912,6 +1925,7 @@ export function trackMcpEventSubscription(
       base.server_name,
       ctx.accountKey,
       ctx.userKey,
+      ctx.anonKey,
       change.subscriptionId,
     ]);
     const timer = memory.expiries.get(key);
