@@ -55,12 +55,14 @@ export type { CookieInput, RequestLike } from './core/cookies.js';
 export type { RedactFn } from './core/redact.js';
 export type { EventRules, ToolEventRule } from './core/tool-rules.js';
 export { aiTask, flush, shutdown, type FlushOptions, type TaskOptions } from './core/task.js';
-export type {
-  ClassifierOptions,
-  ClassifyFn,
-  ClassifyResult,
-  ClassifyTurn,
-  TurnMessage,
+export {
+  trackClassification,
+  type TrackClassificationOptions,
+  type ClassifierOptions,
+  type ClassifyFn,
+  type ClassifyResult,
+  type ClassifyTurn,
+  type TurnMessage,
 } from './core/classify.js';
 export {
   clearPrices,

@@ -11,11 +11,11 @@ Every event the SDK sends, with sample payloads. The JSON Schema is [`spec/ai-ev
 - [Declared tool events](#declared-tool-events): names you choose, opt-in.
 - [MCP server events](#mcp-server-events) (`mcp_*`): `wrapMcpServer` from `@rudderstack/ai/mcp`.
 
-All `ai_*` and chat declared tool events carry `conversation_id`, `interaction_id` and, when set, `feature`, `surface`, `account_id`, `on_behalf_of`, `trigger_source`, `trigger_event_id`, `task_name`, `parent_interaction_id`, `agent_version` and `variant` (`ai_user_action`: `account_id`, `on_behalf_of`, `surface`, `agent_version` and `variant`; see [Background agents](../README.md#background-agents)). `agent_version` (the agent or feature release that answered: a prompt, config or code version) and `variant` (an experiment arm) come from `aiContext`, `aiInteraction` or `aiTask` options (`agentVersion`, `variant`), or the `trackAction`, `trackScore` and `trackLimitReached` options; the spec version travels in `context.wrapperLibrary.specVersion` (see below). An event kept by [sampling](configuration.md#sampling) also carries `sample_rate`, `ai_*` and `mcp_*` alike. Generated `interaction_id` values are UUID v4; IDs you pass are sent unchanged. With `oneShot: true` and no explicit or context `conversationId`, an interaction uses its `interaction_id` as `conversation_id`. The default still mints a separate conversation ID. See the [schema](../spec/ai-events-v0.4.schema.json) for every field.
+All `ai_*` and chat declared tool events carry `conversation_id`, `interaction_id` and, when set, `feature`, `surface`, `account_id`, `on_behalf_of`, `trigger_source`, `trigger_event_id`, `task_name`, `parent_interaction_id`, `agent_version` and `variant` (`ai_user_action`: `account_id`, `on_behalf_of`, `surface`, `agent_version` and `variant`; see [Background agents](../README.md#background-agents)). `agent_version` (the agent or feature release that answered: a prompt, config or code version) and `variant` (an experiment arm) come from `aiContext`, `aiInteraction` or `aiTask` options (`agentVersion`, `variant`), or the `trackAction`, `trackScore`, `trackClassification` and `trackLimitReached` options; the spec version travels in `context.wrapperLibrary.specVersion` (see below). An event kept by [sampling](configuration.md#sampling) also carries `sample_rate`, `ai_*` and `mcp_*` alike. Generated `interaction_id` values are UUID v4; IDs you pass are sent unchanged. With `oneShot: true` and no explicit or context `conversationId`, an interaction uses its `interaction_id` as `conversation_id`. The default still mints a separate conversation ID. See the [schema](../spec/ai-events-v0.4.schema.json) for every field.
 
 Every event's `properties` stay within 30,000 serialized bytes, since RudderStack rejects an event over 32 KiB. An event over that budget loses its captured text first (`response_text`, `prompt_text`, `action_details.feedback_text`), then `tool_breakdown` and `usage_breakdown` entries from the end, so its metrics still arrive. A [declared tool event](#declared-tool-events) over it (on chat integrations or an MCP server) is sent without its `properties()` output. The budget covers the `mcp_*` events too.
 
-`surface` is where the user met the AI: `web`, `mobile`, `slack`, `teams`, `email`, `chatgpt_app`, `claude_app`, `ide`, `api` or `other`. The SDK cannot tell, so set it with `aiContext({ surface })`, `aiInteraction({ surface })`, `trackAction({ surface })` or `trackScore({ surface })`; a value outside the list is dropped with a warning. The SDK never sends `source`: its events are the server copies (absent means `server`), and only the browser sends `source: "client"`.
+`surface` is where the user met the AI: `web`, `mobile`, `slack`, `teams`, `email`, `chatgpt_app`, `claude_app`, `ide`, `api` or `other`. The SDK cannot tell, so set it with `aiContext({ surface })`, `aiInteraction({ surface })`, `trackAction({ surface })`, `trackScore({ surface })` or `trackClassification({ surface })`; a value outside the list is dropped with a warning. The SDK never sends `source`: its events are the server copies (absent means `server`), and only the browser sends `source: "client"`.
 
 ## ai_user_prompt_created
 
@@ -271,7 +271,7 @@ configure({
     client: new Anthropic(), // or an OpenAI client: your key, your provider; wrapped clients are fine
     model: 'claude-haiku-4-5',
     intents: ['refund_request', 'order_status', 'bug_report'], // required
-    outcomes: ['resolved', 'partial', 'unresolved', 'escalated', 'unclear'], // optional, this default
+    outcomes: ['resolved', 'partial', 'unresolved', 'escalated', 'unsupported', 'unclear'], // optional, this default
     intentSummary: false, // optional: also send a one-sentence, masked intent_summary
     timeoutMs: 5000, // optional
   },
@@ -309,6 +309,32 @@ configure({
 - **Failures.** A timeout, an unparseable reply or a throwing `classify` sends no event; the first failure in a process logs a warning (`RUDDERSTACK_AI_DEBUG=1` logs every one); `ai_response_received` is the denominator. Up to 16 classifications run at once and up to 1,000 wait; beyond that, work is dropped with a warning (at most once a minute) rather than queued without bound. The classifier's model call runs with OpenTelemetry tracing suppressed, so no exporter records it.
 - **Flushing.** `await flush()` waits for pending classifications, within the classifier timeout, then flushes the RudderStack clients. `aiTask` and the tracing processor's `forceFlush()` and `shutdown()` wait for them too.
 - **Privacy.** By default only closed-list values leave, so the event cannot carry text from the turn. `intent_summary` is the one free-text field: opt-in, one sentence of at most 25 words, [masked](../README.md#privacy), then capped at 280 characters, and withheld when it still matches a sensitive pattern; treat it as personal data, like `prompt_text`. Raw turns go only to your own provider, through your own client.
+
+### Send your own classification
+
+Use `trackClassification` when your app classifies turns in a separate pipeline. It works for any interaction ID, including errored, cancelled and finished interactions, without an open interaction or a configured classifier hook.
+
+```ts
+import { trackClassification } from '@rudderstack/ai';
+
+trackClassification({
+  interactionId,
+  conversationId,
+  intent: 'refund_request',
+  outcome: 'resolved',
+  intentSummary: 'Asked about a refund.',
+  classifier: 'model', // default; use 'custom' for your own classification function
+  classifierModel: 'post-turn-judge',
+  classifierDurationMs: 640,
+  classifierCostUsd: 0.00041,
+  userId: 'user_42',
+  trigger: 'user',
+});
+```
+
+Identity, context, client selection, sampling and `flush()` follow `trackScore`: explicit options take precedence over `aiContext`, then the global client. `conversationId` can come from the context; `interactionId` and a non-empty `intent` are required, and `outcome` must be a string. Invalid required fields drop the event with a one-time warning; the call never throws. `classifier` defaults to `model`; an invalid value warns once and uses that default. Invalid duration or cost values are omitted with a one-time warning; durations are rounded to integer milliseconds. Classifier cost never changes the interaction's `total_cost_usd`.
+
+Labels use the hook's normalization: unknown configured intents become `other`; without configured intents, the supplied intent is sent as given. Unknown outcomes become `unclear`, using configured outcomes or the hook's defaults `resolved`, `partial`, `unresolved`, `escalated`, `unsupported`, `unclear`. A supplied `intentSummary` uses the hook's masking, sensitive-pattern withholding and 280-character cap, including when content capture is off. Treat it as personal data. App-sent events carry the `manual` integration tag.
 
 ## ai_interaction_scored
 
@@ -449,6 +475,6 @@ Every event carries `context.wrapperLibrary` next to the `context.library` set b
 }
 ```
 
-`integration` is the integration that recorded the interaction's first model call (`openai`, `openai-agents`, `anthropic`, `bedrock`, `google-genai`, `vercel-ai-sdk`, `langchain`, `claude-agent-sdk`, or `tracing` / `tracing/vercel-ai-sdk` for [calls from spans](tracing.md#product-events-from-spans)), `mcp` for events from an MCP server wrapped with `wrapMcpServer`, or `manual` for `trackAction`, `trackScore` and interactions without calls. If your own context (`aiContext({ context })`, `aiInteraction({ context })`, `trackAction({ context })`) already has a `wrapperLibrary`, it is nested inside ours as `wrapperLibrary.wrapperLibrary`. Because the prompt event carries the integration too, it is sent when the first model call is recorded (or when the interaction ends), with its original `timestamp`.
+`integration` is the integration that recorded the interaction's first model call (`openai`, `openai-agents`, `anthropic`, `bedrock`, `google-genai`, `vercel-ai-sdk`, `langchain`, `claude-agent-sdk`, or `tracing` / `tracing/vercel-ai-sdk` for [calls from spans](tracing.md#product-events-from-spans)), `mcp` for events from an MCP server wrapped with `wrapMcpServer`, or `manual` for `trackAction`, `trackScore`, `trackClassification` and interactions without calls. If your own context (`aiContext({ context })`, `aiInteraction({ context })`, `trackAction({ context })`) already has a `wrapperLibrary`, it is nested inside ours as `wrapperLibrary.wrapperLibrary`. Because the prompt event carries the integration too, it is sent when the first model call is recorded (or when the interaction ends), with its original `timestamp`.
 
 Client events for web and mobile SDKs, including additions since v0.4: [client-events.md](client-events.md).
