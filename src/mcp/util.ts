@@ -6,7 +6,7 @@ import { createHash, randomUUID } from 'node:crypto';
 
 export type Json = Record<string, any>;
 
-/** Longest ID or name read off the wire (`_meta` values, client, session, tool); longer values are cut. */
+/** Longest ID or name read off the wire (`_meta` values, session, tool); longer values are cut. */
 export const MAX_ID_LENGTH = 256;
 /** Longest label (`delivery_mode`, `failure_reason`, an argument or capability name). */
 export const MAX_LABEL_LENGTH = 64;
@@ -38,6 +38,55 @@ export function cap(text: string, max: number): string {
 export const opaque = (v: unknown, max = MAX_ID_LENGTH): string | undefined =>
   typeof v === 'string' ? cap(v.trim(), max) || undefined : undefined;
 
+/** Client labels: remove Unicode Cc, normalize Unicode White_Space, then cap code points. */
+export function clientLabel(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = value
+    .replace(/\p{Cc}/gu, '')
+    .replace(/\p{White_Space}+/gu, ' ')
+    .replace(/^ +| +$/g, '');
+  return cap(cleaned, MAX_LABEL_LENGTH) || undefined;
+}
+
+/** Event representation of a JSON-RPC id (the protocol id is untouched); absent only when the request had none. */
+export function eventRequestId(value: unknown): string | undefined {
+  if (value === undefined) return undefined;
+  if (typeof value === 'number')
+    return Number.isInteger(value) && Math.abs(value) <= Number.MAX_SAFE_INTEGER
+      ? String(value)
+      : 'unknown';
+  if (typeof value !== 'string' || value === '') return 'unknown';
+  return `sha256:${createHash('sha256').update(value, 'utf8').digest('hex').slice(0, 16)}`;
+}
+
+/** A map key that keeps a JSON-RPC id's type: `7` and `"7"` are different requests. */
+export const idKey = (id: unknown): string =>
+  typeof id === 'string'
+    ? `s:${id}`
+    : typeof id === 'number'
+      ? `n:${id}`
+      : `j:${JSON.stringify(id) ?? ''}`;
+
+/** Only a date-shaped protocol revision is kept; any other value from the wire is `unknown`. */
+export const cleanProtocolVersion = (v: unknown): string | undefined =>
+  typeof v === 'string' && v !== ''
+    ? /^\d{4}-\d{2}-\d{2}$/.exec(v)?.[0] === v
+      ? v
+      : 'unknown'
+    : undefined;
+
+/**
+ * Exact names as supplied, sorted by code point; any name that is not a top-level property of the
+ * registered schema becomes `unknown`, and duplicates keep their first place.
+ */
+export function registeredNames(keys: readonly string[], schema: unknown): string[] {
+  const props: unknown = isObject(schema) ? schema.properties : undefined;
+  const cleaned = [...keys]
+    .sort(byCodePoint)
+    .map((key) => (isObject(props) && Object.hasOwn(props, key) ? key : 'unknown'));
+  return [...new Set(cleaned)].slice(0, MAX_LIST_ITEMS);
+}
+
 /** Names for a list property: at most {@link MAX_LIST_ITEMS}, each capped at {@link MAX_LABEL_LENGTH}. */
 export const names = (keys: readonly string[]): string[] =>
   keys.slice(0, MAX_LIST_ITEMS).map((k) => cap(k, MAX_LABEL_LENGTH));
@@ -52,10 +101,6 @@ function byCodePoint(a: string, b: string): number {
   }
   return a.length - b.length;
 }
-
-/** {@link names} sorted by code point first, so every SDK sends the same list whatever the client's order. */
-export const sortedNames = (keys: readonly string[]): string[] =>
-  names([...keys].sort(byCodePoint));
 
 /** The trace-id of a W3C `traceparent` (`00-<32 hex>-<16 hex>-<2 hex>`), never the all-zero one. */
 export function traceIdFromTraceparent(value: unknown): string | undefined {
@@ -79,13 +124,24 @@ export function joinIds(meta: unknown): { interactionId?: string; traceId?: stri
 
 export const mintId = (): string => randomUUID();
 
-/** Capability names a client declared (`{ elicitation: {}, roots: {} }` → `['elicitation', 'roots']`). */
+const KNOWN_CAPABILITIES = new Set([
+  'elicitation',
+  'experimental',
+  'extensions',
+  'roots',
+  'sampling',
+  'tasks',
+]);
+
+/** Capability names a client declared, from the known set only; sorted before replacement, as in the Python and Go SDKs (`{ roots: {}, a: {} }` → `['unknown', 'roots']`). */
 export function capabilityNames(caps: unknown): string[] | undefined {
   if (!isObject(caps)) return undefined;
-  const declared = sortedNames(
-    Object.keys(caps).filter((k) => caps[k] !== undefined && caps[k] !== null),
-  );
-  return declared.length ? declared : undefined;
+  const declared = Object.keys(caps)
+    .filter((k) => caps[k] !== undefined && caps[k] !== null)
+    .sort(byCodePoint)
+    .map((k) => (KNOWN_CAPABILITIES.has(k) ? k : 'unknown'));
+  const unique = [...new Set(declared)];
+  return unique.length ? unique : undefined;
 }
 
 /** JSON with object keys sorted at every level, so equal arguments hash equally. */

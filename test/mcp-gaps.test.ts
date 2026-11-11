@@ -4,6 +4,7 @@ import {
   CallToolRequestSchema,
   GetPromptRequestSchema,
   InitializeRequestSchema,
+  ListToolsRequestSchema,
   ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -14,7 +15,7 @@ import {
   type McpAuthInfo,
   type WrapMcpServerOptions,
 } from '../src/mcp/index.ts';
-import { resetMcpMemory, serverMemory } from '../src/mcp/memory.ts';
+import { resetMcpMemory } from '../src/mcp/memory.ts';
 import { setup } from './helpers.ts';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- raw JSON-RPC requests exercise stateless calls */
@@ -43,6 +44,10 @@ async function rawServer(
   );
   (server as any)._serverInfo.version = version;
   server.setRequestHandler(CallToolRequestSchema, () => result as any);
+  // Low-level servers have no registry: a tool counts as registered once it has been listed.
+  server.setRequestHandler(ListToolsRequestSchema, () => ({
+    tools: [{ name: 'lookup', inputSchema: { type: 'object' } }],
+  }));
   server.setRequestHandler(ReadResourceRequestSchema, () => ({ contents: [] }));
   server.setRequestHandler(GetPromptRequestSchema, () => ({ messages: [] }));
   wrapMcpServer(server, options);
@@ -514,6 +519,7 @@ describe('MCP events contract', () => {
         clientInfo: CLIENT,
         capabilities: {},
       });
+      await rpc('tools/list', {});
       await rpc('tools/call', { name: 'lookup', arguments: {} });
       await rpc('resources/read', { uri: 'config://workspace' });
       await rpc('prompts/get', { name: 'audit' });
@@ -635,6 +641,7 @@ describe('MCP events contract', () => {
       handlerDone();
       return { content: [] };
     });
+    await rpc('tools/list', {});
     await rpc('tools/call', {
       name: 'lookup',
       arguments: { workspace: { id: 'original-workspace' } },
@@ -685,6 +692,7 @@ describe('MCP events contract', () => {
       }),
       eventRules: { tools: { lookup: 'workspace_looked_up' } },
     });
+    await rpc('tools/list', {});
     for (const workspace of ['workspace-a', 'workspace-b'])
       await rpc('tools/call', {
         name: 'lookup',
@@ -768,7 +776,7 @@ describe('MCP events contract', () => {
   });
 
   it('ignores nonnumeric status and retains schema-invalid fallback', async () => {
-    const { analytics, rpc } = await rawServer(
+    const { analytics, rpc, server } = await rawServer(
       {},
       {
         isError: true,
@@ -776,11 +784,19 @@ describe('MCP events contract', () => {
         _meta: { 'com.rudderstack/http_status': '401' },
       },
     );
-    serverMemory('gaps-mcp').toolSchemas.set('lookup', {
-      type: 'object',
-      required: ['workspace_id'],
-      properties: { workspace_id: { type: 'string' } },
-    });
+    server.setRequestHandler(ListToolsRequestSchema, () => ({
+      tools: [
+        {
+          name: 'lookup',
+          inputSchema: {
+            type: 'object',
+            required: ['workspace_id'],
+            properties: { workspace_id: { type: 'string' } },
+          },
+        },
+      ],
+    }));
+    await rpc('tools/list', {});
     await rpc('tools/call', { name: 'lookup', arguments: {} });
     expect(analytics.one('mcp_tool_called').properties).toMatchObject({
       error_type: 'invalid_request',

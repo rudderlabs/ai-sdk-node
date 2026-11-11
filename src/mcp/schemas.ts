@@ -16,8 +16,11 @@ export function registeredToolNames(server: RegisteredServer): string[] {
 }
 
 export function registeredToolSchema(server: RegisteredServer, name: string): Json | undefined {
-  const tool: unknown = server._registeredTools?.[name];
-  if (!isObject(tool) || tool.enabled === false) return undefined;
+  const tool: unknown =
+    server._registeredTools && Object.hasOwn(server._registeredTools, name)
+      ? server._registeredTools[name]
+      : undefined;
+  if (!isObject(tool)) return undefined;
   // 2.x exposes the same JSON schema its tools/list handler advertises.
   if (typeof server.toolInputSchemaJson === 'function')
     return server.toolInputSchemaJson(name) as Json | undefined;
