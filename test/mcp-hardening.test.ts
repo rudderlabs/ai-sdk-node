@@ -270,7 +270,7 @@ describe.each(['v1', 'v2'] as const)('MCP event hardening (%s)', (sdk) => {
         });
         await new Promise<void>((resolve) => setImmediate(resolve));
         expect(analytics.named('mcp_elicitation_completed').at(-1)?.properties.request_id).toBe(
-          'alice-request',
+          'sha256:b6b894066734ef93',
         );
         expect(
           analytics.named('mcp_tool_called').map((event) => event.properties.call_index),
@@ -291,9 +291,7 @@ describe.each(['v1', 'v2'] as const)('MCP event hardening (%s)', (sdk) => {
       const response = await rpc('tools/call', { name: 'lookup', arguments: { id: 'ok' } }, id);
       expect(response.id).toBe(id);
       const p = analytics.one('mcp_tool_called').properties;
-      if (id === 'req-1' || id === 7 || id === 'r'.repeat(64))
-        expect(p.request_id).toBe(String(id));
-      else expect(p.request_id).toBe(sha(id as string));
+      expect(p.request_id).toBe(typeof id === 'number' ? String(id) : sha(id));
       expect(analytics.one('looked_up').properties.request_id).toBe(p.request_id);
     },
   );

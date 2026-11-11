@@ -94,7 +94,7 @@ async function wire(sdk: Sdk, server: any, options: WrapMcpServerOptions = {}) {
   return { analytics, rpc, client, transport };
 }
 
-describe('request id event values (R2)', () => {
+describe('request id event values (R3)', () => {
   it.each([
     [7, '7'],
     [-0, '0'],
@@ -107,15 +107,10 @@ describe('request id event values (R2)', () => {
     ['', 'unknown'],
     [true, 'unknown'],
     [{ a: 1 }, 'unknown'],
-    ['req-1', 'req-1'],
-    ['r'.repeat(64), 'r'.repeat(64)],
-    ['r'.repeat(65), 'sha256:' + ''],
-    ['req\n', 'sha256:' + ''],
+    ['req-1', 'sha256:9456bdfa12ea7695'],
     ['SELECT email FROM customers', 'sha256:409abf7beb528a87'],
   ])('maps %j', (id, expected) => {
-    const actual = eventRequestId(id);
-    if (expected === 'sha256:') expect(actual).toMatch(/^sha256:[0-9a-f]{16}$/);
-    else expect(actual).toBe(expected);
+    expect(eventRequestId(id)).toBe(expected);
   });
 
   it('is absent without an id and keeps 7 and "7" apart as keys', () => {
@@ -203,11 +198,11 @@ describe.each(['v1', 'v2'] as const)('MCP parity rules (%s)', (sdk) => {
     const events = analytics.named('mcp_tool_called');
     expect(events.map((e) => [e.userId, e.properties.request_id]).sort()).toEqual([
       ['alice', '7'],
-      ['bob', '7'],
+      ['bob', 'sha256:7902699be42c8a8e'],
     ]);
   });
 
-  it('hashes an unsafe string id', async () => {
+  it('hashes a string id', async () => {
     const { analytics, rpc } = await wire(sdk, lowLevelServer(sdk, 'low-hash'));
     await rpc('tools/call', { name: 'first', arguments: {} }, 'SELECT email FROM customers');
     expect(analytics.named('mcp_tool_called').map((e) => e.properties.request_id)).toEqual([
@@ -368,7 +363,9 @@ describe('elicitation continuations (R4)', () => {
       'request_id',
     );
     await call('session-1', answer);
-    expect(analytics.named('mcp_elicitation_completed').at(-1)?.properties.request_id).toBe('r1');
+    expect(analytics.named('mcp_elicitation_completed').at(-1)?.properties.request_id).toBe(
+      'sha256:82f3e9c695dc6b8d',
+    );
     await call('session-3');
     vi.setSystemTime(Date.now() + 3_600_001);
     await call('session-3', answer);

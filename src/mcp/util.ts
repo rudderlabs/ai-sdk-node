@@ -56,7 +56,6 @@ export function eventRequestId(value: unknown): string | undefined {
       ? String(value)
       : 'unknown';
   if (typeof value !== 'string' || value === '') return 'unknown';
-  if (/^[A-Za-z0-9._:-]{1,64}$/.exec(value)?.[0] === value) return value;
   return `sha256:${createHash('sha256').update(value, 'utf8').digest('hex').slice(0, 16)}`;
 }
 
