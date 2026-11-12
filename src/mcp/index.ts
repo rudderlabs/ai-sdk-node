@@ -1116,7 +1116,8 @@ class Connection {
       if (!injected && !(await this.listed('tools', name, extra, params._meta)))
         error = 'Choose a tool_name the server currently lists, or omit it.';
     }
-    this.seenAnswered(ctx.requestId, !error);
+    // A refusal is still an answered tool result, as for any other tool.
+    this.seenAnswered(ctx.requestId, true);
     if (!error) {
       const props: Json = { ...ctx.base, feedback_category: args.category as string };
       if (args.tool_name !== undefined) props.feedback_tool_name = args.tool_name as string;
