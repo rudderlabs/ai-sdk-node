@@ -10,6 +10,24 @@
 - SDK-5992: per-event sampling with stable interaction draws and `sample_rate` on kept events; answers remain unsampled by default.
 - SDK-5991: repeated pause/resume segments, JSON snapshot restoration and optional `ai_task_started` for new background runs.
 
+## [0.12.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.11.0...v0.12.0) (2026-11-12)
+
+
+### Features
+
+* add trackClassification for app-sent classifications ([#95](https://github.com/rudderlabs/ai-sdk-node/issues/95)) ([5148eb2](https://github.com/rudderlabs/ai-sdk-node/commit/5148eb28bb76515f02320981e1aab616455ad0eb))
+* **mcp:** add OAuth client and remembered client name to MCP events ([#93](https://github.com/rudderlabs/ai-sdk-node/issues/93)) ([8e1d44a](https://github.com/rudderlabs/ai-sdk-node/commit/8e1d44ae3557ca14bb350569284031094ebe0be5))
+* **mcp:** add opt-in submit_feedback tool and deprecate request_capability ([#99](https://github.com/rudderlabs/ai-sdk-node/issues/99)) ([399b94c](https://github.com/rudderlabs/ai-sdk-node/commit/399b94ce204fb97a6f1929442bdb5f667159a241))
+* **spec:** add per-call content and wrapper span contract ([#94](https://github.com/rudderlabs/ai-sdk-node/issues/94)) ([2f4a6c9](https://github.com/rudderlabs/ai-sdk-node/commit/2f4a6c9bd3e193bb79c8587d9a2e58c096f5cfb8))
+
+
+### Bug Fixes
+
+* **mcp:** give the request_capability tool a title and full annotations ([#91](https://github.com/rudderlabs/ai-sdk-node/issues/91)) ([6ffd378](https://github.com/rudderlabs/ai-sdk-node/commit/6ffd378c1035c7ea63cc8f3c452e0e84bd045c63))
+* **mcp:** keep client-controlled text out of MCP events ([#96](https://github.com/rudderlabs/ai-sdk-node/issues/96)) ([37a21e5](https://github.com/rudderlabs/ai-sdk-node/commit/37a21e59febea540b30527805a1930426551ad14))
+* **tracing:** mask strings inside structured content attributes ([#98](https://github.com/rudderlabs/ai-sdk-node/issues/98)) ([d0bf63c](https://github.com/rudderlabs/ai-sdk-node/commit/d0bf63c00d31ed05058b38c0f267a04e7c537257))
+* **tracing:** strip error text and content keys from all attribute locations ([#97](https://github.com/rudderlabs/ai-sdk-node/issues/97)) ([6c47de8](https://github.com/rudderlabs/ai-sdk-node/commit/6c47de8b57b4c4ae8c540aa95efd13e5b16400de))
+
 ## [0.11.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.10.0...v0.11.0) (2026-11-05)
 
 
