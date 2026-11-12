@@ -476,6 +476,28 @@ describe.each([LEGACY, MODERN] as const)('wrapMcpServer on SDK 2.x, in memory, %
     expect(analytics.named('mcp_tool_called')).toHaveLength(0);
   });
 
+  it('adds submit_feedback and answers it without calling the server', async () => {
+    const { client, analytics } = await connect({
+      feedbackRequests: { capabilities: ['bulk_export'] },
+    });
+    const { tools } = await client.listTools();
+    expect(tools.map((t) => t.name)).toContain('submit_feedback');
+    const result = await client.callTool({
+      name: 'submit_feedback',
+      arguments: { category: 'feature_request', capability: 'bulk_export' },
+      _meta: { 'com.rudderstack/interaction_id': 'int_9' },
+    });
+    expect(result.isError).toBeFalsy();
+    expect(props(analytics, 'mcp_feedback_submitted')).toMatchObject({
+      feedback_category: 'feature_request',
+      capability: 'bulk_export',
+      client_name: 'test-client',
+      protocol_version: revision,
+      interaction_id: 'int_9',
+    });
+    expect(analytics.named('mcp_tool_called')).toHaveLength(0);
+  });
+
   it('names resources by template or registered name and prompts by name, never by URI', async () => {
     const { client, analytics } = await connect();
     await client.listResources();

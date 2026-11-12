@@ -39,8 +39,8 @@ async function agentSession(client: Client): Promise<void> {
     _meta,
   });
   await client.callTool({
-    name: 'request_capability',
-    arguments: { capability: 'bulk_export' },
+    name: 'submit_feedback',
+    arguments: { category: 'feature_request', capability: 'bulk_export' },
     _meta,
   });
   await client.close();

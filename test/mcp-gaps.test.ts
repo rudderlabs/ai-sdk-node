@@ -557,6 +557,189 @@ describe('MCP events contract', () => {
     },
   );
 
+  it('shares request identity and remembered clients across resource, prompt, feedback and declared events', async () => {
+    await initializeClient();
+    const { analytics, rpc, server } = await authenticatedServer({
+      feedbackRequests: { capabilities: ['export'] },
+      mcpEvents: true,
+      eventRules: {
+        tools: {
+          lookup: {
+            event: 'workspace_looked_up',
+            properties: () => ({ oauth_client_id: 'spoofed', auth_method: 'spoofed' }),
+          },
+        },
+      },
+    });
+    await rpc('tools/call', { name: 'lookup', arguments: {} });
+    await rpc('resources/read', { uri: 'config://workspace' });
+    await rpc('prompts/get', { name: 'audit' });
+    await rpc('tools/call', {
+      name: 'submit_feedback',
+      arguments: { category: 'feature_request', capability: 'export' },
+    });
+    for (const event of analytics.events) {
+      expect(event.properties).toMatchObject({
+        client_name: CLIENT.name,
+        client_version: CLIENT.version,
+        oauth_client_id: AUTH.clientId,
+        auth_method: 'oauth',
+      });
+      expect(event.properties).not.toHaveProperty('token_scopes');
+      expect(event.properties).not.toHaveProperty('country');
+    }
+    trackMcpEventSubscription(server, {
+      action: 'created',
+      subscriptionId: 'sub',
+      eventName: 'update',
+    });
+    await wrapMcpEventSender(server, async () => ({ httpStatus: 200 }))({
+      subscriptionId: 'sub',
+      eventName: 'update',
+      eventId: 'event',
+    });
+    for (const name of ['mcp_event_subscription_changed', 'mcp_event_delivered']) {
+      expect(analytics.one(name).properties).not.toHaveProperty('oauth_client_id');
+      expect(analytics.one(name).properties).not.toHaveProperty('auth_method');
+    }
+  });
+
+  it.each([undefined, { userId: 'user', oauthClientId: 'override', authMethod: 'api_key' }])(
+    'uses the same identity defaults and omissions as client seen: %j',
+    async (id) => {
+      const { analytics, rpc } = await rawServer({ identify: () => id });
+      await rpc('initialize', {
+        protocolVersion: '2025-06-18',
+        clientInfo: CLIENT,
+        capabilities: {},
+      });
+      await rpc('tools/call', { name: 'lookup', arguments: {} });
+      const seen = analytics.one('mcp_client_seen').properties;
+      const call = analytics.one('mcp_tool_called').properties;
+      for (const key of ['oauth_client_id', 'auth_method']) {
+        expect(call[key]).toBe(seen[key]);
+        expect(Object.hasOwn(call, key)).toBe(Object.hasOwn(seen, key));
+      }
+    },
+  );
+});
+
+describe('MCP events contract', () => {
+  it.each(['1.4.0', undefined])('includes server version only when known: %s', async (version) => {
+    const { analytics, rpc, client, transport, server } = await rawServer(
+      { feedbackRequests: { capabilities: ['export'] }, mcpEvents: true },
+      { content: [] },
+      version,
+    );
+    await rpc('initialize', {
+      protocolVersion: '2025-06-18',
+      clientInfo: CLIENT,
+      capabilities: {},
+    });
+    await rpc('tools/call', { name: 'lookup', arguments: {} });
+    await rpc('resources/read', { uri: 'config://workspace' });
+    await rpc('prompts/get', { name: 'audit' });
+    await rpc('tools/call', {
+      name: 'submit_feedback',
+      arguments: { category: 'feature_request', capability: 'export' },
+    });
+    // A server-initiated elicitation outside any request still knows its server version.
+    await transport.send({
+      jsonrpc: '2.0',
+      id: 'elicit',
+      method: 'elicitation/create',
+      params: {},
+    } as any);
+    await client.send({ jsonrpc: '2.0', id: 'elicit', result: { action: 'decline' } });
+    trackMcpEventSubscription(server, {
+      action: 'created',
+      subscriptionId: 'sub-1',
+      eventName: 'comment.created',
+    });
+    await wrapMcpEventSender(server, async () => ({ httpStatus: 200 }))({
+      subscriptionId: 'sub-1',
+      eventName: 'comment.created',
+      eventId: 'event-1',
+    });
+    expect(analytics.names()).toEqual([
+      'mcp_client_seen',
+      'mcp_tool_called',
+      'mcp_resource_read',
+      'mcp_prompt_used',
+      'mcp_feedback_submitted',
+      'mcp_elicitation_completed',
+      'mcp_event_subscription_changed',
+      'mcp_event_delivered',
+    ]);
+    for (const event of analytics.events) {
+      if (version) expect(event.properties.server_version).toBe(version);
+      else expect(event.properties).not.toHaveProperty('server_version');
+    }
+  });
+
+  it.each([undefined, 'configured-version'])(
+    'learns initialize response version without overriding known version: %s',
+    async (knownVersion) => {
+      const { analytics, rpc, client, transport, server } = await rawServer(
+        {
+          feedbackRequests: { capabilities: ['export'] },
+          eventRules: { tools: { lookup: 'workspace_looked_up' } },
+          mcpEvents: true,
+        },
+        { content: [] },
+        knownVersion,
+      );
+      server.setRequestHandler(InitializeRequestSchema, () => ({
+        protocolVersion: '2025-06-18',
+        capabilities: {},
+        serverInfo: { name: 'gaps-mcp', version: 'response-version' },
+      }));
+      await rpc('initialize', {
+        protocolVersion: '2025-06-18',
+        clientInfo: CLIENT,
+        capabilities: {},
+      });
+      await rpc('tools/list', {});
+      await rpc('tools/call', { name: 'lookup', arguments: {} });
+      await rpc('resources/read', { uri: 'config://workspace' });
+      await rpc('prompts/get', { name: 'audit' });
+      await rpc('tools/call', {
+        name: 'submit_feedback',
+        arguments: { category: 'feature_request', capability: 'export' },
+      });
+      await transport.send({
+        jsonrpc: '2.0',
+        id: 'elicit',
+        method: 'elicitation/create',
+        params: {},
+      } as any);
+      await client.send({ jsonrpc: '2.0', id: 'elicit', result: { action: 'decline' } });
+      trackMcpEventSubscription(server, {
+        action: 'created',
+        subscriptionId: 'sub-1',
+        eventName: 'comment.created',
+      });
+      await wrapMcpEventSender(server, async () => ({ httpStatus: 200 }))({
+        subscriptionId: 'sub-1',
+        eventName: 'comment.created',
+        eventId: 'event-1',
+      });
+      expect(analytics.names()).toEqual([
+        'mcp_client_seen',
+        'mcp_tool_called',
+        'workspace_looked_up',
+        'mcp_resource_read',
+        'mcp_prompt_used',
+        'mcp_feedback_submitted',
+        'mcp_elicitation_completed',
+        'mcp_event_subscription_changed',
+        'mcp_event_delivered',
+      ]);
+      for (const event of analytics.events)
+        expect(event.properties.server_version).toBe(knownVersion ?? 'response-version');
+    },
+  );
+
   it('uses initialize client info without a session, ahead of metadata and the resolver', async () => {
     const resolveClient = vi.fn(() => ({ name: 'resolved' }));
     const { analytics, rpc } = await rawServer({ resolveClient });

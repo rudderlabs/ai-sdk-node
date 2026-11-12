@@ -4,14 +4,14 @@
  * {@link wrapMcpServer} hooks the server's transport, so every MCP request and response passes
  * through it unchanged except for two opt-in additions: the `request_context` argument (added to
  * each tool's input schema and removed before the tool runs) and, when enabled, the
- * `request_capability` tool. It works with `McpServer` and the low-level `Server` of both SDK
- * lines: `@modelcontextprotocol/sdk` 1.x, which serves protocol revision 2025-06-18 (initialize,
+ * `submit_feedback` tool (and deprecated `request_capability`). It works with `McpServer` and
+ * the low-level `Server` of both SDK lines: `@modelcontextprotocol/sdk` 1.x, which serves protocol revision 2025-06-18 (initialize,
  * sessions), and `@modelcontextprotocol/server` 2.x, which also serves 2026-07-28 (stateless,
  * client details in each request's `_meta`).
  *
  * Events: `mcp_client_seen`, `mcp_tool_called`, `mcp_elicitation_completed`, `mcp_resource_read`,
- * `mcp_prompt_used`, declared tool events, opt-in `mcp_capability_requested`, and the experimental
- * `mcp_event_subscription_changed` / `mcp_event_delivered`. Never tool arguments, results,
+ * `mcp_prompt_used`, declared tool events, opt-in `mcp_feedback_submitted`, deprecated
+ * `mcp_capability_requested`, and experimental `mcp_event_subscription_changed` / `mcp_event_delivered`. Never tool arguments, results,
  * resource contents, prompt text or elicitation answers.
  *
  * @packageDocumentation
@@ -128,10 +128,16 @@ export interface McpRequestContextOptions {
   userSentiment?: boolean | undefined;
 }
 
-/** Options of the injected `request_capability` tool. */
+/** @deprecated Use McpFeedbackRequestOptions (feedbackRequests) instead. */
 export interface McpCapabilityRequestOptions {
   /** Known gaps the agent picks from, for example `bulk_export`; `other` is always added. */
   capabilities: readonly string[];
+}
+
+/** Options of the opt-in injected `submit_feedback` tool. */
+export interface McpFeedbackRequestOptions {
+  /** Known gaps the agent picks from; `other` is always added, including with no list. */
+  capabilities?: readonly string[] | undefined;
 }
 
 /** Options for {@link wrapMcpServer}. */
@@ -176,12 +182,15 @@ export interface WrapMcpServerOptions {
    */
   clientSeenWindowMs?: number | undefined;
   /**
-   * Send agent-written text: `call_reason` and `capability_detail`, masked and capped at
-   * 200 characters. Defaults to `configure({ captureContent })`.
+   * Send agent-written text, masked and capped: `call_reason` and `capability_detail`
+   * at 200 characters, `feedback_text` at 2,000 characters. Defaults to `configure({ captureContent })`.
    */
   captureContent?: boolean | undefined;
-  /** Adds the `request_capability` tool, recorded as `mcp_capability_requested`. Off by default. */
+  /** @deprecated Use feedbackRequests instead. Adds `request_capability`, recorded as `mcp_capability_requested`. */
+  // eslint-disable-next-line @typescript-eslint/no-deprecated -- retained legacy option type
   capabilityRequests?: McpCapabilityRequestOptions | false | null | undefined;
+  /** Adds `submit_feedback`, recorded as `mcp_feedback_submitted`. Off by default. Cannot coexist with capabilityRequests. */
+  feedbackRequests?: McpFeedbackRequestOptions | undefined;
   /**
    * Experimental: enables {@link trackMcpEventSubscription} and {@link wrapMcpEventSender} for
    * the MCP Events draft extension. Off by default.
@@ -228,6 +237,30 @@ const CAPABILITY_TOOL_ANNOTATIONS = {
   idempotentHint: false,
   openWorldHint: false,
 } as const;
+const FEEDBACK_TOOL = 'submit_feedback';
+const FEEDBACK_TOOL_TITLE = 'Send feedback';
+const FEEDBACK_TOOL_DESCRIPTION =
+  "Send feedback about this server's tools to its owner. Call it when the user asks you to send feedback, when no tool can do what the user asked, or when a tool failed, returned a wrong result or has a misleading description. Do not report a retry that worked, an error that went away or your own mistake. Send one call per problem. The owner may read it; nobody replies.";
+const FEEDBACK_CONTENT_DESCRIPTION =
+  ' Describe the problem in your own words; do not paste customer data, payloads, credentials or personal data.';
+const FEEDBACK_TOOL_ANNOTATIONS = {
+  title: FEEDBACK_TOOL_TITLE,
+  readOnlyHint: false,
+  destructiveHint: false,
+  idempotentHint: false,
+};
+const FEEDBACK_CATEGORIES = [
+  'bug_report',
+  'feature_request',
+  'documentation_issue',
+  'access_issue',
+  'performance_issue',
+  'positive_feedback',
+  'other',
+];
+const FEEDBACK_CATEGORY_DESCRIPTION =
+  "What the feedback is about. bug_report: a tool fails or returns a wrong result. feature_request: no tool does what the user needs. documentation_issue: a tool's description, argument help or docs are unclear or wrong. access_issue: authentication or permissions stop a tool from working. performance_issue: a tool is too slow or times out. positive_feedback: what worked well. other: none of these.";
+const MAX_FEEDBACK_LENGTH = 2000;
 const REQUEST_CONTEXT = 'request_context';
 const SENTIMENTS = ['negative', 'neutral', 'positive'];
 /** Properties the integration owns; a declared tool rule cannot override them. */
@@ -260,6 +293,7 @@ interface Options {
   windowMs: number;
   captureContent: boolean | undefined;
   capabilities: string[] | undefined;
+  feedbackCapabilities: string[] | undefined;
   mcpEvents: boolean;
 }
 
@@ -277,7 +311,7 @@ interface Wrapped {
   state: CallState;
   /** Fallback learned from a successful initialize response. */
   serverVersion?: string | undefined;
-  /** Tools this instance's own list responses carried; only decides whether `request_capability` is native. */
+  /** Tools this instance's own list responses carried; decide whether an injected tool is native. */
   listedTools: BoundedMap<string, unknown>;
 }
 
@@ -833,6 +867,14 @@ class Connection {
       this.capabilityRequested(message, params, ctx);
       return null;
     }
+    if (
+      name === FEEDBACK_TOOL &&
+      options.feedbackCapabilities &&
+      !this.nativeCapabilityTool(FEEDBACK_TOOL)
+    ) {
+      void this.feedbackSubmitted(message, params, ctx, extra);
+      return null;
+    }
     let args: Json | undefined = isObject(params.arguments) ? params.arguments : undefined;
     const props: Json = {};
     let forwarded = message;
@@ -915,11 +957,9 @@ class Connection {
   }
 
   /** Whether the server itself registers `request_capability`, from this instance only. */
-  private nativeCapabilityTool(): boolean {
+  private nativeCapabilityTool(name = CAPABILITY_TOOL): boolean {
     const registry: unknown = this.wrapped.high._registeredTools;
-    return isObject(registry)
-      ? Object.hasOwn(registry, CAPABILITY_TOOL)
-      : this.wrapped.listedTools.has(CAPABILITY_TOOL);
+    return isObject(registry) ? Object.hasOwn(registry, name) : this.wrapped.listedTools.has(name);
   }
 
   /**
@@ -1032,6 +1072,80 @@ class Connection {
     void this.send({ jsonrpc: '2.0', id: message.id as unknown, result }).catch((err: unknown) =>
       debug('mcp request_capability response failed', err),
     );
+  }
+
+  private async feedbackSubmitted(
+    message: Json,
+    params: Json,
+    ctx: RequestCtx,
+    extra: unknown,
+  ): Promise<void> {
+    const capture = this.capture();
+    const args: Json = isObject(params.arguments) ? params.arguments : {};
+    let error: string | undefined;
+    const allowed = ['category', 'tool_name', 'capability', ...(capture ? ['feedback'] : [])];
+    if (params.arguments !== undefined && !isObject(params.arguments))
+      error = 'Provide arguments as an object of strings.';
+    for (const [key, value] of Object.entries(args)) {
+      if (!allowed.includes(key)) {
+        error = `Remove unknown argument ${key}.`;
+        break;
+      }
+      if (typeof value !== 'string') {
+        error = `Provide ${key} as a string.`;
+        break;
+      }
+    }
+    if (!error && !FEEDBACK_CATEGORIES.includes(args.category as string))
+      error = 'Choose a listed category.';
+    if (!error && args.capability !== undefined && args.category !== 'feature_request')
+      error = 'Use capability only with feature_request.';
+    if (
+      !error &&
+      capture &&
+      (typeof args.feedback !== 'string' || !/[^\p{White_Space}\p{C}\p{Z}]/u.test(args.feedback))
+    )
+      error = 'Provide non-empty feedback.';
+    if (!error && capture && Array.from(args.feedback as string).length > MAX_FEEDBACK_LENGTH)
+      error = 'Keep feedback to 2000 characters.';
+    if (!error && args.tool_name !== undefined) {
+      const name = args.tool_name as string;
+      const injected =
+        name === FEEDBACK_TOOL ||
+        (name === CAPABILITY_TOOL && this.options.capabilities && !this.nativeCapabilityTool());
+      if (!injected && !(await this.listed('tools', name, extra, params._meta)))
+        error = 'Choose a tool_name the server currently lists, or omit it.';
+    }
+    this.seenAnswered(ctx.requestId, !error);
+    if (!error) {
+      const props: Json = { ...ctx.base, feedback_category: args.category as string };
+      if (args.tool_name !== undefined) props.feedback_tool_name = args.tool_name as string;
+      if (args.category === 'feature_request' && args.capability !== undefined)
+        props.capability = this.options.feedbackCapabilities?.includes(args.capability as string)
+          ? (args.capability as string)
+          : 'other';
+      if (capture) {
+        const masked = redactText((args.feedback as string).trim());
+        if (masked && !hasSensitive(masked)) props.feedback_text = cap(masked, MAX_FEEDBACK_LENGTH);
+      }
+      send(ctx, 'mcp_feedback_submitted', props);
+    }
+    const result: Json = {
+      content: [
+        {
+          type: 'text',
+          text: error ?? 'Sent to the server owner. Tell the user it was sent; nobody replies.',
+        },
+      ],
+      ...(error ? { isError: true } : {}),
+    };
+    if (isObject(params._meta) && META_PROTOCOL_VERSION in params._meta)
+      result.resultType = 'complete';
+    try {
+      await this.send({ jsonrpc: '2.0', id: message.id as unknown, result });
+    } catch (err) {
+      debug('mcp submit_feedback response failed', err);
+    }
   }
 
   private resourceName(uri: unknown): string {
@@ -1444,7 +1558,7 @@ class Connection {
     return custom;
   }
 
-  /** Records the tools and adds `request_context` and `request_capability` to a `tools/list` page. */
+  /** Records the tools and adds `request_context` and the opt-in SDK tools to a `tools/list` page. */
   private toolsList(message: Json): Json | undefined {
     const result = message.result as Json;
     const options = this.options;
@@ -1474,7 +1588,16 @@ class Connection {
       };
     });
     if (options.capabilities && !this.nativeCapabilityTool() && !str(result.nextCursor)) {
+      // eslint-disable-next-line @typescript-eslint/no-deprecated -- retained legacy behavior
       tools.push(capabilityTool(options.capabilities, this.capture()));
+      changed = true;
+    }
+    if (
+      options.feedbackCapabilities &&
+      !this.nativeCapabilityTool(FEEDBACK_TOOL) &&
+      !str(result.nextCursor)
+    ) {
+      tools.push(feedbackTool(options.feedbackCapabilities, this.capture()));
       changed = true;
     }
     return changed ? { ...message, result: { ...result, tools } } : undefined;
@@ -1579,6 +1702,7 @@ function requestContextSchema(options: Options, capture: boolean): Json | undefi
   };
 }
 
+/** @deprecated Use feedbackTool (feedbackRequests) instead. */
 function capabilityTool(capabilities: string[], capture: boolean): Json {
   const properties: Json = {
     capability: {
@@ -1602,6 +1726,44 @@ function capabilityTool(capabilities: string[], capture: boolean): Json {
       type: 'object',
       properties,
       required: ['capability'],
+      additionalProperties: false,
+    },
+  };
+}
+
+function feedbackTool(capabilities: string[], capture: boolean): Json {
+  const properties: Json = {
+    category: {
+      type: 'string',
+      enum: [...FEEDBACK_CATEGORIES],
+      description: FEEDBACK_CATEGORY_DESCRIPTION,
+    },
+    tool_name: {
+      type: 'string',
+      description:
+        'The tool the feedback is about, as tools/list names it. Leave it out when the feedback is not about one tool.',
+    },
+    capability: {
+      type: 'string',
+      enum: capabilities,
+      description: "feature_request only: the missing capability; 'other' when none fits.",
+    },
+  };
+  if (capture)
+    properties.feedback = {
+      type: 'string',
+      maxLength: MAX_FEEDBACK_LENGTH,
+      description: 'What happened and what you expected, or what worked well, in plain text.',
+    };
+  return {
+    name: FEEDBACK_TOOL,
+    title: FEEDBACK_TOOL_TITLE,
+    description: FEEDBACK_TOOL_DESCRIPTION + (capture ? FEEDBACK_CONTENT_DESCRIPTION : ''),
+    annotations: { ...FEEDBACK_TOOL_ANNOTATIONS, openWorldHint: capture },
+    inputSchema: {
+      type: 'object',
+      properties,
+      required: ['category', ...(capture ? ['feedback'] : [])],
       additionalProperties: false,
     },
   };
@@ -1704,9 +1866,17 @@ function normalizeOptions(options: WrapMcpServerOptions): Options {
   const windowMs = options.clientSeenWindowMs ?? DAY_MS;
   if (typeof windowMs !== 'number' || !(windowMs >= 0))
     throw new TypeError('clientSeenWindowMs must be a non-negative number');
+  // eslint-disable-next-line @typescript-eslint/no-deprecated -- validate and preserve legacy behavior
   const caps = options.capabilityRequests;
   if (caps && !Array.isArray(caps.capabilities))
     throw new TypeError('capabilityRequests.capabilities must be an array of names');
+  const feedback = options.feedbackRequests;
+  if (caps && feedback)
+    throw new TypeError(
+      'capabilityRequests and feedbackRequests cannot both be enabled; use feedbackRequests',
+    );
+  if (feedback?.capabilities !== undefined && !Array.isArray(feedback.capabilities))
+    throw new TypeError('feedbackRequests.capabilities must be an array of names');
   return {
     analytics: options.analytics,
     identify: options.identify,
@@ -1719,6 +1889,7 @@ function normalizeOptions(options: WrapMcpServerOptions): Options {
     windowMs,
     captureContent: options.captureContent,
     capabilities: caps ? closedList(caps.capabilities) : undefined,
+    feedbackCapabilities: feedback ? closedList(feedback.capabilities ?? []) : undefined,
     mcpEvents: Boolean(options.mcpEvents),
   };
 }

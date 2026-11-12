@@ -39,7 +39,7 @@ async function agentSession(client: Client): Promise<void> {
   expect(tools.map((t) => t.name)).toEqual([
     'list_destinations',
     'create_audience',
-    'request_capability',
+    'submit_feedback',
   ]);
   expect(tools[0]!.inputSchema.properties).toHaveProperty('request_context');
   const _meta = { 'com.rudderstack/interaction_id': INTERACTION, traceparent: TRACEPARENT };
@@ -57,8 +57,8 @@ async function agentSession(client: Client): Promise<void> {
     _meta,
   });
   await client.callTool({
-    name: 'request_capability',
-    arguments: { capability: 'bulk_export' },
+    name: 'submit_feedback',
+    arguments: { category: 'feature_request', capability: 'bulk_export' },
     _meta,
   });
 }
@@ -73,7 +73,7 @@ function checkEvents(events: TrackedEvent[], transport: string, userId: string):
     'mcp_tool_called',
     'mcp_tool_called',
     'audience_created',
-    'mcp_capability_requested',
+    'mcp_feedback_submitted',
   ]);
   expect(events.every((e) => e.userId === userId)).toBe(true);
   const [seen, listed, created, declared, capability] = events.map((e) => e.properties!);
@@ -102,7 +102,11 @@ function checkEvents(events: TrackedEvent[], transport: string, userId: string):
     tool_status: 'success',
     audience_type: 'computed',
   });
-  expect(capability).toMatchObject({ capability: 'bulk_export', interaction_id: INTERACTION });
+  expect(capability).toMatchObject({
+    feedback_category: 'feature_request',
+    capability: 'bulk_export',
+    interaction_id: INTERACTION,
+  });
   const sent = JSON.stringify(events);
   expect(sent).not.toContain('ws_secret_1');
   expect(sent).not.toContain('Churn risk secret');
