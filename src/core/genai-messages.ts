@@ -38,18 +38,11 @@ export const toolResponsePart = (id: unknown, response: unknown): GenAiPart => (
   ...(response === undefined ? {} : { response }),
 });
 
-/** A file or image given by URL. */
-export const uriPart = (modality: string, uri: unknown, mimeType?: unknown): GenAiPart[] =>
-  typeof uri === 'string' && uri !== ''
-    ? [
-        {
-          type: 'uri',
-          modality,
-          uri,
-          ...(typeof mimeType === 'string' && mimeType ? { mime_type: mimeType } : {}),
-        },
-      ]
-    : [];
+/** The media type of a `data:` URI (`data:image/png;base64,...`), when it names one. */
+export const dataUriMime = (uri: string): string | undefined => {
+  const mime = /^data:([^;,]*)/i.exec(uri)?.[1];
+  return mime === '' ? undefined : mime;
+};
 
 /** Inline binary (base64 images, audio, files): its kind only, never the bytes. */
 export const blobPart = (modality: string, mimeType?: unknown): GenAiPart => ({
@@ -57,6 +50,23 @@ export const blobPart = (modality: string, mimeType?: unknown): GenAiPart => ({
   modality,
   ...(typeof mimeType === 'string' && mimeType ? { mime_type: mimeType } : {}),
 });
+
+/** A file or image given by URL; a `data:` URI is inline data, so it becomes a blob without bytes. */
+export const uriPart = (modality: string, uri: unknown, mimeType?: unknown): GenAiPart[] => {
+  if (typeof uri !== 'string' || uri === '') return [];
+  if (/^data:/i.test(uri))
+    return [
+      blobPart(modality, typeof mimeType === 'string' && mimeType ? mimeType : dataUriMime(uri)),
+    ];
+  return [
+    {
+      type: 'uri',
+      modality,
+      uri,
+      ...(typeof mimeType === 'string' && mimeType ? { mime_type: mimeType } : {}),
+    },
+  ];
+};
 
 /** A part the SDK does not map: its type name only. */
 export const otherPart = (type: unknown): GenAiPart[] =>

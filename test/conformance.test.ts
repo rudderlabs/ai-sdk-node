@@ -579,8 +579,12 @@ async function runStep(step: Json, state: RunState): Promise<void> {
         responseText: step.response_text as string,
         extraProperties: step.extra_properties as Json,
       });
-      if (typeof step.save_as === 'string')
-        (state.saved ??= new Map()).set(step.save_as, JSON.stringify(paused));
+      if (typeof step.save_as === 'string') {
+        const snapshot: Json = { ...paused };
+        for (const key of (step.drop_keys as string[] | undefined) ?? [])
+          Reflect.deleteProperty(snapshot, key);
+        (state.saved ??= new Map()).set(step.save_as, JSON.stringify(snapshot));
+      }
       return;
     }
     case 'resume':

@@ -230,3 +230,88 @@ describe('size cap', () => {
     expect(p).not.toHaveProperty('input_truncated');
   });
 });
+
+describe('data URIs', () => {
+  const run = (parts: unknown[]) => {
+    const analytics = setup({ emitLlmCalls: true, captureContent: true });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall({ ...call, inputMessages: [{ role: 'user', parts }] as never });
+    i.end();
+    return JSON.stringify(analytics.events);
+  };
+
+  it('never sends the bytes of a data: URI, whichever way the part arrives', () => {
+    const out = run([
+      { type: 'uri', modality: 'image', uri: 'data:image/png;base64,SECRETBYTES' },
+      {
+        type: 'uri',
+        modality: 'image',
+        uri: 'DATA:image/jpeg;base64,MORESECRET',
+        mime_type: 'image/x',
+      },
+      { type: 'blob', modality: 'image', mime_type: 'image/png', content: 'BLOBSECRET' },
+      { type: 'uri', modality: 'image', uri: 'https://example.com/a.png' },
+    ]);
+    expect(out).not.toMatch(/SECRETBYTES|MORESECRET|BLOBSECRET|base64/);
+    expect(out).toContain('"type":"blob","modality":"image","mime_type":"image/png"');
+    expect(out).toContain('"mime_type":"image/x"');
+    expect(out).toContain('https://example.com/a.png');
+  });
+
+  it('turns a data: URI built by uriPart into a blob part', async () => {
+    const { uriPart } = await import('../src/core/genai-messages.ts');
+    expect(uriPart('image', 'data:image/png;base64,AAAA')).toEqual([
+      { type: 'blob', modality: 'image', mime_type: 'image/png' },
+    ]);
+    expect(uriPart('image', 'https://x/y.png')).toEqual([
+      { type: 'uri', modality: 'image', uri: 'https://x/y.png' },
+    ]);
+  });
+});
+
+describe('shortening', () => {
+  const sized = (input: unknown[]) => {
+    const analytics = setup({ emitLlmCalls: true, captureContent: true });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall({ ...call, inputMessages: input as never });
+    i.end();
+    return llmEvents(analytics)[0]!;
+  };
+
+  it('cuts only as many characters as the excess bytes (ASCII fills the cap exactly)', () => {
+    const p = sized([text('system', 'S'), text('user', 'a'.repeat(40_000))]);
+    expect(Buffer.byteLength(JSON.stringify(p))).toBe(MAX_PROPERTIES_BYTES);
+    expect(p.input_truncated).toBe(true);
+  });
+
+  it('cuts multi-byte text by its encoded size, never below the cap by more than one character', () => {
+    const p = sized([text('system', 'S'), text('user', '€'.repeat(20_000))]);
+    const size = Buffer.byteLength(JSON.stringify(p));
+    expect(size).toBeLessThanOrEqual(MAX_PROPERTIES_BYTES);
+    expect(size).toBeGreaterThan(MAX_PROPERTIES_BYTES - 3);
+  });
+
+  it('shortens the system prompt only when nothing else can be shortened', () => {
+    const p = sized([text('system', 's'.repeat(25_000)), text('user', 'u'.repeat(25_000))]);
+    const [system, user] = p.input_messages as Array<{ parts: Array<{ content: string }> }>;
+    expect(system?.parts[0]?.content).toHaveLength(25_000);
+    expect(user?.parts[0]?.content.length).toBeLessThan(5_000);
+    const q = sized([text('system', 's'.repeat(40_000)), text('user', 'u')]);
+    const [sys2, user2] = q.input_messages as Array<{ parts: Array<{ content: string }> }>;
+    expect(user2?.parts[0]?.content).toBe('');
+    expect(sys2?.parts[0]?.content.length).toBeLessThan(30_000);
+  });
+});
+
+describe('call_index with a merged twin', () => {
+  it('counts the larger callCount of a later twin', () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const i = startInteraction({ userId: 'u' });
+    const times = { startedAt: 1000, endedAt: 2000 };
+    i.recordCall({ ...call, responseId: 'twin', integration: 'tracing', ...times });
+    i.recordCall({ ...call, responseId: 'twin', integration: 'openai', callCount: 3, ...times });
+    i.recordCall({ ...call, responseId: 'next' });
+    i.end();
+    expect(llmEvents(analytics).map((p) => p.call_index)).toEqual([1, 4]);
+  });
+});

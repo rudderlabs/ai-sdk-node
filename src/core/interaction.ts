@@ -1574,6 +1574,8 @@ export class Interaction {
   }
 
   #mergeTwin(kept: RecordedCall, later: RecordedCall): void {
+    // A twin that stands for more calls takes more places in `call_index`.
+    this.#callSeq += Math.max(0, later.callCount - kept.callCount);
     mergeTwin(kept, later);
     // A merge does not advance the call count. Drop a generic app hint when
     // the latest report supplies a specific provider or finish-reason hint.

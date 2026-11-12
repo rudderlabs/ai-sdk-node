@@ -1,6 +1,7 @@
 // Per-call content of `ai_llm_response_received` (SDK-6798): input messages, output text and
 // requested tool calls, in the OpenTelemetry GenAI shapes. Opt-in: `emitLlmCalls` + `captureContent`.
 import { maskValue, MAX_MASKED_CODE_POINTS, redactText } from './redact.js';
+import { dataUriMime } from './genai-messages.js';
 import { parseToolValue } from './tool-rules.js';
 
 /** One part of a GenAI message: `{ type: 'text', content }`, `tool_call`, `tool_call_response`... */
@@ -54,12 +55,36 @@ function capStrings(value: unknown, hit: { cut: boolean }): unknown {
   return value;
 }
 
+/** A part never carries inline bytes: `blob` loses its `content`, a `data:` URI becomes a blob. */
+function inlineFree(part: GenAiPart): GenAiPart {
+  if (part.type === 'blob') {
+    const { content: _bytes, ...rest } = part;
+    return rest;
+  }
+  if (part.type === 'uri' && typeof part.uri === 'string' && /^data:/i.test(part.uri)) {
+    const { uri, mime_type: mime, ...rest } = part;
+    return {
+      ...rest,
+      type: 'blob',
+      ...(typeof mime === 'string' && mime !== '' ? { mime_type: mime } : dataMime(uri)),
+    };
+  }
+  return part;
+}
+
+const dataMime = (uri: string): { mime_type?: string } => {
+  const mime = dataUriMime(uri);
+  return mime ? { mime_type: mime } : {};
+};
+
 /** Messages as `{ role, parts: [{ type, ... }] }`; anything else is skipped. */
 function wellFormed(messages: unknown): GenAiMessage[] {
   if (!Array.isArray(messages)) return [];
   return messages.flatMap((m: unknown): GenAiMessage[] => {
     if (!isObject(m) || typeof m.role !== 'string' || !Array.isArray(m.parts)) return [];
-    const parts = m.parts.filter((p): p is GenAiPart => isObject(p) && typeof p.type === 'string');
+    const parts = m.parts
+      .filter((p): p is GenAiPart => isObject(p) && typeof p.type === 'string')
+      .map(inlineFree);
     return [{ ...m, role: m.role, parts }];
   });
 }
@@ -105,29 +130,40 @@ export function captureCallContent(call: {
 
 const bytes = (v: unknown): number => Buffer.byteLength(JSON.stringify(v), 'utf8');
 
-/** Where a string lives inside a message, so it can be cut in place. */
+/** UTF-8 bytes one code point takes inside a compact JSON string (escapes counted). */
+const jsonBytes = (ch: string): number => Buffer.byteLength(JSON.stringify(ch), 'utf8') - 2;
+
+/** A string a trim may shorten, and where it lives. */
 interface Leaf {
   holder: Record<string, unknown> | unknown[];
   key: string | number;
   length: number;
+  system: boolean;
 }
 
-function leaves(value: unknown, out: Leaf[]): void {
+/** Keys whose strings count as content: a part's `content`, `response` and `arguments`, at any depth. */
+const CONTENT_KEYS = new Set(['content', 'response', 'arguments']);
+
+function leaves(value: unknown, out: Leaf[], system: boolean, inContent = false): void {
   const visit = (holder: Record<string, unknown> | unknown[], key: string | number): void => {
     const v = (holder as Record<string | number, unknown>)[key];
-    if (typeof v === 'string') out.push({ holder, key, length: Array.from(v).length });
-    else if (Array.isArray(v) || isObject(v)) leaves(v, out);
+    const content = inContent || (typeof key === 'string' && CONTENT_KEYS.has(key));
+    if (typeof v === 'string') {
+      if (content) out.push({ holder, key, length: Array.from(v).length, system });
+    } else if (Array.isArray(v) || isObject(v)) leaves(v, out, system, content);
   };
   if (Array.isArray(value)) value.forEach((_, i) => visit(value, i));
-  else if (isObject(value))
-    for (const key of Object.keys(value)) if (key !== 'type' && key !== 'role') visit(value, key);
+  else if (isObject(value)) for (const key of Object.keys(value)) visit(value, key);
 }
 
 /**
- * Input messages within `over` bytes of the budget. First the oldest messages after the leading
- * system messages go, one at a time, always keeping the last message; then the longest string
- * (first on a tie) loses its tail, `over` code points at a time. Returns `undefined` when even empty
- * strings do not fit.
+ * Input messages within `over` bytes of the budget (the event's compact JSON, in UTF-8 bytes).
+ * 1. The oldest messages after the leading `system` ones go, one at a time, each saving its
+ *    compact JSON bytes + 1; the last message always stays.
+ * 2. Then the longest content string loses its tail, from the end, only as many code points as
+ *    their encoded bytes need to cover `over`. Ties go to the first in message order. Strings of
+ *    `system` messages are shortened only when no other string has anything left to cut.
+ * Returns `undefined` when every string is empty and it still does not fit.
  */
 export function trimInputMessages(
   messages: GenAiMessage[],
@@ -142,19 +178,17 @@ export function trimInputMessages(
   }
   if (over <= 0) return kept;
   const copy = structuredClone(kept);
-  for (;;) {
+  while (over > 0) {
     const all: Leaf[] = [];
-    leaves(copy, all);
-    const longest = all.reduce<Leaf | undefined>(
-      (best, l) => (l.length > (best?.length ?? 0) ? l : best),
-      undefined,
-    );
-    if (!longest) return undefined;
-    const holder = longest.holder as Record<string | number, string>;
-    const text = Array.from(holder[longest.key] ?? '');
-    const before = bytes(text.join(''));
-    holder[longest.key] = text.slice(0, Math.max(0, text.length - over)).join('');
-    over -= before - bytes(holder[longest.key]);
-    if (over <= 0) return copy;
+    copy.forEach((m) => leaves(m, all, m.role === 'system'));
+    const longest = (pool: Leaf[]) =>
+      pool.reduce<Leaf | undefined>((b, l) => (l.length > (b?.length ?? 0) ? l : b), undefined);
+    const target = longest(all.filter((l) => !l.system)) ?? longest(all.filter((l) => l.system));
+    if (!target) return undefined;
+    const holder = target.holder as Record<string | number, string>;
+    const chars = Array.from(holder[target.key] ?? '');
+    while (chars.length > 0 && over > 0) over -= jsonBytes(chars.pop() ?? '');
+    holder[target.key] = chars.join('');
   }
+  return copy;
 }

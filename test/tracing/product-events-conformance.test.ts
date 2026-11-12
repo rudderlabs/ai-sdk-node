@@ -800,6 +800,40 @@ const CASES: Case[] = [
     ],
   },
   {
+    name: 'per_call_content_data_uri_never_sent',
+    description:
+      'A data: URI image (OpenInference image.url, or a gen_ai uri part) is sent as a blob part with its media type and no bytes; blob parts lose their content; a https URL stays a uri part.',
+    config: { emitLlmCalls: true, captureContent: true, perCallContent: true, prices: PRICES },
+    interaction: INTERACTION,
+    steps: [
+      span('chat gpt-5', 100, 900, {
+        ...openaiChat({ 'gen_ai.response.id': 'chatcmpl-1' }),
+        'llm.input_messages.0.message.role': 'user',
+        'llm.input_messages.0.message.contents.0.message_content.type': 'text',
+        'llm.input_messages.0.message.contents.0.message_content.text': 'What is this?',
+        'llm.input_messages.0.message.contents.1.message_content.type': 'image',
+        'llm.input_messages.0.message.contents.1.message_content.image.image.url':
+          'data:image/png;base64,SECRETIMAGEBYTES',
+        'llm.input_messages.0.message.contents.2.message_content.type': 'image',
+        'llm.input_messages.0.message.contents.2.message_content.image.image.url':
+          'https://example.com/a.png',
+      }),
+      span('chat gpt-5', 1000, 1900, {
+        ...openaiChat({ 'gen_ai.response.id': 'chatcmpl-2' }),
+        'gen_ai.input.messages': JSON.stringify([
+          {
+            role: 'user',
+            parts: [
+              { type: 'uri', modality: 'image', uri: 'data:image/jpeg;base64,SECRETURIBYTES' },
+              { type: 'blob', modality: 'audio', mime_type: 'audio/wav', content: 'SECRETBLOB' },
+            ],
+          },
+        ]),
+      }),
+      end,
+    ],
+  },
+  {
     name: 'per_call_content_capture_off',
     description:
       'With emitLlmCalls but captureContent off, only call_index is added: none of the four content fields, whatever the span carries.',
