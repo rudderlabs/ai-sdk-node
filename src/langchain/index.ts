@@ -3,6 +3,7 @@
  *
  * @packageDocumentation
  */
+import { MAX_MASKED_CODE_POINTS } from '../core/redact.js';
 import { BaseCallbackHandler } from '@langchain/core/callbacks/base';
 import type { Serialized } from '@langchain/core/load/serializable';
 import type { LLMResult } from '@langchain/core/outputs';
@@ -376,7 +377,8 @@ interface RunEntry {
   /** A model run that has not ended yet, with the usage streamed so far. */
   open?: { usage: Tokens | undefined } | undefined;
   /** Per-call content, kept only while the interaction captures it. */
-  content?: { input?: GenAiMessage[]; text: string; toolChunks: ToolChunks } | undefined;
+  content?:
+    { input?: GenAiMessage[]; text: string; points: number; toolChunks: ToolChunks } | undefined;
   /** Last callback for this run (epoch ms). */
   seen: number;
 }
@@ -568,7 +570,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     entry.startedAt = Date.now();
     entry.open = { usage: undefined };
     entry.content = entry.interaction.capturesCallContent
-      ? { text: '', toolChunks: new Map() }
+      ? { text: '', points: 0, toolChunks: new Map() }
       : undefined;
     const provider = str(metadata?.ls_provider);
     // LangChain ls_provider -> OpenTelemetry gen_ai.provider.name
@@ -673,7 +675,11 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       // An empty role-only chunk is not a token; a tool-call chunk is.
       const toolChunks = message?.tool_call_chunks;
       if (entry.content) {
-        entry.content.text += token;
+        // `output_text` is cut at the masking cap, so stop buffering once it is reached.
+        if (entry.content.points < MAX_MASKED_CODE_POINTS) {
+          entry.content.text += token;
+          entry.content.points += Array.from(token).length;
+        }
         if (Array.isArray(toolChunks))
           for (const raw of toolChunks) {
             const c = obj(raw);

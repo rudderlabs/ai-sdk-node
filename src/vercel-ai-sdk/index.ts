@@ -31,6 +31,7 @@ import {
 } from '../core/genai-messages.js';
 import { interactionForCall, type Interaction, type ToolCall } from '../core/interaction.js';
 import { reportedCost } from '../core/pricing.js';
+import { MAX_MASKED_CODE_POINTS } from '../core/redact.js';
 import { normalizeProvider } from '../core/provider-normalization.js';
 import { state } from '../core/state.js';
 import { parseToolValue } from '../core/tool-rules.js';
@@ -625,6 +626,7 @@ export function rudderstackMiddleware(
           toolCalls: ToolCall[];
           toolResults: ToolResultPart[];
           text: string;
+          points: number;
           inputMessages?: GenAiMessage[] | undefined;
           approval?: boolean;
           firstTokenAt?: number;
@@ -632,6 +634,7 @@ export function rudderstackMiddleware(
           toolCalls: [],
           toolResults: [],
           text: '',
+          points: 0,
           inputMessages,
         };
         let done = false;
@@ -667,8 +670,14 @@ export function rudderstackMiddleware(
                   break;
                 case 'text-delta':
                   interaction.firstTokenAt((seen.firstTokenAt ??= Date.now()));
-                  if (interaction.keepsText || interaction.capturesCallContent)
+                  // Capture alone stops at the masking cap, where `output_text` is cut.
+                  if (
+                    interaction.keepsText ||
+                    (interaction.capturesCallContent && seen.points < MAX_MASKED_CODE_POINTS)
+                  ) {
                     seen.text += part.delta;
+                    seen.points += Array.from(part.delta).length;
+                  }
                   break;
                 case 'reasoning-delta':
                 case 'tool-input-start':
