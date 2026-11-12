@@ -14,7 +14,7 @@ import type { SpanContent } from './otlp.js';
 
 const contentKeys = new Set(CONTENT_ATTRIBUTE_KEYS);
 
-/** True when an attribute key holds prompt/completion content (see `CONTENT_ATTRIBUTE_KEYS`). */
+/** True when an attribute key holds prompt/completion or error text (see `CONTENT_ATTRIBUTE_KEYS`). */
 export function isContentAttribute(key: string): boolean {
   return (
     contentKeys.has(key) || CONTENT_ATTRIBUTE_PREFIXES.some((prefix) => key.startsWith(prefix))
@@ -40,10 +40,28 @@ function stripAttributes(attributes: Attributes): Attributes {
   return result;
 }
 
-/** Removes content attributes and content events; other events keep their non-content attributes. */
+/** Applies the same known-key policy to every attribute location without changing the input. */
+function mapAttributeLocations(
+  content: SpanContent,
+  transform: (attributes: Attributes) => Attributes,
+): SpanContent {
+  return {
+    ...content,
+    attributes: transform(content.attributes),
+    resourceAttributes: content.resourceAttributes && transform(content.resourceAttributes),
+    scopeAttributes: content.scopeAttributes && transform(content.scopeAttributes),
+    links: content.links?.map((link) => ({
+      ...link,
+      attributes: transform(link.attributes ?? {}),
+    })),
+  };
+}
+
+/** Removes known content, status descriptions and exception text; keeps codes and other fields. */
 export function stripContent(content: SpanContent): SpanContent {
   return {
-    attributes: stripAttributes(content.attributes),
+    ...mapAttributeLocations(content, stripAttributes),
+    status: content.status && { code: content.status.code },
     events: content.events
       .filter((event) => !isContentEvent(event.name))
       .map((event): TimedEvent =>
@@ -80,11 +98,19 @@ function maskAttributes(attributes: Attributes, all: boolean): Attributes {
  * events, are masked like other opt-in text; a value the masking withholds is removed.
  */
 export function maskContent(content: SpanContent): SpanContent {
+  const message = content.status?.message ? redactText(content.status.message) : undefined;
   return {
-    attributes: maskAttributes(content.attributes, false),
+    ...mapAttributeLocations(content, (attributes) => maskAttributes(attributes, false)),
+    status: content.status && {
+      code: content.status.code,
+      ...(message ? { message } : {}),
+    },
     events: content.events.map((event): TimedEvent =>
       event.attributes
-        ? { ...event, attributes: maskAttributes(event.attributes, isContentEvent(event.name)) }
+        ? {
+            ...event,
+            attributes: maskAttributes(event.attributes, isContentEvent(event.name)),
+          }
         : event,
     ),
   };

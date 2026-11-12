@@ -2,6 +2,7 @@ import { SpanKind, SpanStatusCode, context, trace, type Attributes } from '@open
 import { assertSpanEventsConform, spanSchemaErrors } from '@internal/testkit';
 import { describe, expect, it } from 'vitest';
 import { spanToTrackMessage } from '../../src/tracing/mapper.ts';
+import type { OtlpTraceRequest } from '../../src/tracing/otlp.ts';
 import type { SpanTrackMessage } from '../../src/tracing/types.ts';
 import { setup } from '../helpers.ts';
 import { VERSION } from '../../src/version.ts';
@@ -137,8 +138,9 @@ describe('spanToTrackMessage', () => {
       parent_span_id: parent.spanContext().spanId,
       span_kind: 'internal',
       status_code: 'error',
-      status_message: 'boom',
     });
+    expect(c!.properties).not.toHaveProperty('status_message');
+    expect(otlpSpan(c!).status).toEqual({ code: SpanStatusCode.ERROR });
     expect(c!.userId).toBe('u-1');
     expect(c!.anonymousId).toBe(child.spanContext().traceId);
     expect(p!.properties).toMatchObject({
@@ -381,6 +383,158 @@ describe('content capture', () => {
       expect(keys.filter((k) => k.startsWith('ai.request.headers'))).toEqual([]);
       expect(keys.includes('ai.response.providerMetadata')).toBe(captureContent);
     }
+  });
+
+  it.each([false, true])(
+    'applies captureContent=%s to status and exception text',
+    (captureContent) => {
+      setup({ global: false });
+      const { tracer, messages } = setupTracing({ captureContent });
+      const span = tracer.startSpan('chat', { attributes: { 'gen_ai.operation.name': 'chat' } });
+      span.setStatus({ code: SpanStatusCode.ERROR, message: 'failed for jane@example.com' });
+      span.addEvent('exception', {
+        'exception.type': 'PromptError',
+        'exception.message': 'prompt from jane@example.com',
+        'exception.stacktrace': 'PromptError at jane@example.com',
+        'exception.escaped': true,
+        'app.detail': 'jane@example.com',
+      });
+      span.end();
+      const message = messages[0]!;
+      const encoded = otlpSpan(message);
+      const attributes = Object.fromEntries(
+        encoded.events[0]!.attributes.map((a) => [a.key, a.value]),
+      );
+      expect(message.properties.status_code).toBe('error');
+      expect(encoded.status.code).toBe(SpanStatusCode.ERROR);
+      expect(attributes['exception.type']).toEqual({ stringValue: 'PromptError' });
+      expect(attributes['exception.escaped']).toEqual({ boolValue: true });
+      expect(attributes['app.detail']).toEqual({ stringValue: 'jane@example.com' });
+      if (captureContent) {
+        expect(message.properties.status_message).toBe('failed for [email]');
+        expect(encoded.status.message).toBe('failed for [email]');
+        expect(attributes['exception.message']).toEqual({ stringValue: 'prompt from [email]' });
+        expect(attributes['exception.stacktrace']).toEqual({
+          stringValue: 'PromptError at [email]',
+        });
+      } else {
+        expect(message.properties).not.toHaveProperty('status_message');
+        expect(encoded.status).not.toHaveProperty('message');
+        expect(attributes).not.toHaveProperty('exception.message');
+        expect(attributes).not.toHaveProperty('exception.stacktrace');
+      }
+    },
+  );
+
+  describe.each([false, true])('exception attributes with captureContent=%s', (captureContent) => {
+    it.each(['span', 'resource', 'scope', 'link', 'operation.error', 'request.failed'])(
+      'protects error text on %s',
+      (location) => {
+        setup({ global: false });
+        const attributes = {
+          'exception.type': 'PromptError',
+          'exception.message': 'prompt from jane@example.com',
+          'exception.stacktrace': 'PromptError at jane@example.com',
+        };
+        const span = fixtureToSpan({
+          ...base,
+          attributes: location === 'span' ? attributes : (base.attributes ?? {}),
+          resource: location === 'resource' ? attributes : {},
+          scope: { name: 'test', attributes: location === 'scope' ? attributes : {} },
+          links:
+            location === 'link' ? [{ traceId: base.traceId, spanId: base.spanId, attributes }] : [],
+          events: location.includes('.')
+            ? [{ name: location, timeUnixNano: base.startTimeUnixNano, attributes }]
+            : [],
+        });
+        const message = spanToTrackMessage(span, { captureContent })!;
+        const resource = (message.properties.otlp as OtlpTraceRequest).resourceSpans[0];
+        const encoded = otlpSpan(message);
+        const locations: Record<string, typeof encoded.attributes> = {
+          span: encoded.attributes,
+          resource: resource.resource.attributes,
+          scope: resource.scopeSpans[0].scope.attributes ?? [],
+          link: encoded.links[0]?.attributes ?? [],
+          'operation.error': encoded.events[0]?.attributes ?? [],
+          'request.failed': encoded.events[0]?.attributes ?? [],
+        };
+        expect(Object.fromEntries(locations[location]!.map((a) => [a.key, a.value]))).toEqual({
+          'exception.type': { stringValue: 'PromptError' },
+          ...(captureContent
+            ? {
+                'exception.message': { stringValue: 'prompt from [email]' },
+                'exception.stacktrace': { stringValue: 'PromptError at [email]' },
+              }
+            : {}),
+        });
+        expect(JSON.stringify(message)).not.toContain('jane@example.com');
+        expect(attributes).toEqual({
+          'exception.type': 'PromptError',
+          'exception.message': 'prompt from jane@example.com',
+          'exception.stacktrace': 'PromptError at jane@example.com',
+        });
+      },
+    );
+  });
+
+  it('withholds error text and content in every location when redaction fails', () => {
+    setup({
+      global: false,
+      redact: () => {
+        throw new Error('redaction failed');
+      },
+    });
+    const attributes = {
+      'exception.message': 'jane@example.com',
+      'exception.stacktrace': 'jane@example.com',
+      'gen_ai.input.messages': 'jane@example.com',
+      'ai.prompt.tools': ['jane@example.com', 'plain'],
+      'app.prompt': 'jane@example.com',
+      'url.full': 'https://example.com/private',
+    };
+    const span = fixtureToSpan({
+      ...base,
+      attributes,
+      resource: attributes,
+      scope: { name: 'test', attributes },
+      links: [{ traceId: base.traceId, spanId: base.spanId, attributes }],
+      status: { code: 'error', message: 'jane@example.com' },
+      events: [
+        {
+          name: 'exception',
+          timeUnixNano: base.startTimeUnixNano,
+          attributes: {
+            'exception.type': 'PromptError',
+            'exception.message': 'jane@example.com',
+            'exception.stacktrace': 'jane@example.com',
+          },
+        },
+      ],
+    });
+    const original = structuredClone({
+      attributes: span.attributes,
+      links: span.links,
+      status: span.status,
+    });
+    const message = spanToTrackMessage(span, { captureContent: true })!;
+    const resource = (message.properties.otlp as OtlpTraceRequest).resourceSpans[0];
+    const encoded = otlpSpan(message);
+    const kept = [{ key: 'app.prompt', value: { stringValue: 'jane@example.com' } }];
+    for (const location of [
+      encoded.attributes,
+      resource.resource.attributes,
+      resource.scopeSpans[0].scope.attributes,
+      encoded.links[0]!.attributes,
+    ])
+      expect(location).toEqual(kept);
+    expect(message.properties).not.toHaveProperty('status_message');
+    expect(encoded.status).toEqual({ code: SpanStatusCode.ERROR });
+    expect(encoded.events[0]!.attributes).toEqual([
+      { key: 'exception.type', value: { stringValue: 'PromptError' } },
+    ]);
+    expect({ attributes: span.attributes, links: span.links, status: span.status }).toEqual(
+      original,
+    );
   });
 });
 

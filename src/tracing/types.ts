@@ -62,7 +62,8 @@ export interface RudderStackTracingOptions {
   /**
    * Keep prompt/completion content (messages, tool arguments/results, span events). Defaults to
    * `configure()`'s `captureContent` (off): content attributes listed in
-   * `CONTENT_ATTRIBUTE_KEYS`/`CONTENT_ATTRIBUTE_PREFIXES` are removed.
+   * `CONTENT_ATTRIBUTE_KEYS`/`CONTENT_ATTRIBUTE_PREFIXES` are removed from all attribute locations,
+   * including exception message/stacktrace text, along with status descriptions.
    */
   captureContent?: boolean | undefined;
   /** Export every span, not only AI spans. Default `false`. Ignored when `filter` is set. */

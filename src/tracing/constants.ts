@@ -33,11 +33,14 @@ export const TRUNCATION_SUFFIX = '...[truncated]';
 export const MIN_TRUNCATED_VALUE_BYTES = 256;
 
 /**
- * Attribute keys that hold prompt/completion content, removed unless `captureContent` is true.
- * Covers GenAI semconv, OpenInference and Vercel AI SDK keys. Must stay identical to the Python
- * SDK's `CONTENT_ATTRIBUTE_KEYS`.
+ * Attribute keys that hold prompt/completion or error text, removed unless `captureContent` is true.
+ * Covers exception text, GenAI semconv, OpenInference and Vercel AI SDK keys. Must stay identical
+ * to the Python SDK's `CONTENT_ATTRIBUTE_KEYS`.
  */
 export const CONTENT_ATTRIBUTE_KEYS: readonly string[] = [
+  // Exception text is content in every attribute location, including non-exception events.
+  'exception.message',
+  'exception.stacktrace',
   // OpenTelemetry GenAI semantic conventions
   'gen_ai.input.messages',
   'gen_ai.output.messages',

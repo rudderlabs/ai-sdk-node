@@ -135,16 +135,30 @@ function encodeLink(link: Link): OtlpLink {
 export interface SpanContent {
   attributes: Attributes;
   events: readonly TimedEvent[];
+  resourceAttributes?: Attributes | undefined;
+  scopeAttributes?: Attributes | undefined;
+  links?: readonly Link[] | undefined;
+  status?: ReadableSpan['status'] | undefined;
+}
+
+/** Scope attributes can be supplied by instrumentation even though OTel JS's type omits them. */
+export function getScopeAttributes(span: ReadableSpan): Attributes | undefined {
+  return (
+    span.instrumentationScope as ReadableSpan['instrumentationScope'] & {
+      attributes?: Attributes;
+    }
+  ).attributes;
 }
 
 /**
  * Encodes one span as a complete OTLP/JSON `ExportTraceServiceRequest`, forwardable verbatim to any
- * OTLP `/v1/traces` endpoint. `content` overrides the span's attributes and events (content stripping).
+ * OTLP `/v1/traces` endpoint. `content` overrides fields processed by the content privacy policy.
  */
 export function spanToOtlp(span: ReadableSpan, content: SpanContent): OtlpTraceRequest {
   const ctx = span.spanContext();
   const parentSpanId = span.parentSpanContext?.spanId;
   const traceState = ctx.traceState?.serialize();
+  const status = content.status ?? span.status;
   const encoded: OtlpSpan = {
     traceId: ctx.traceId,
     spanId: ctx.spanId,
@@ -157,10 +171,8 @@ export function spanToOtlp(span: ReadableSpan, content: SpanContent): OtlpTraceR
     endTimeUnixNano: hrTimeToNanos(span.endTime).toString(),
     attributes: toKeyValues(content.attributes),
     events: content.events.map(encodeEvent),
-    links: span.links.map(encodeLink),
-    status: span.status.message
-      ? { code: span.status.code, message: span.status.message }
-      : { code: span.status.code },
+    links: (content.links ?? span.links).map(encodeLink),
+    status: status.message ? { code: status.code, message: status.message } : { code: status.code },
   };
   withDropped(encoded, 'droppedAttributesCount', span.droppedAttributesCount);
   withDropped(encoded, 'droppedEventsCount', span.droppedEventsCount);
@@ -170,6 +182,8 @@ export function spanToOtlp(span: ReadableSpan, content: SpanContent): OtlpTraceR
     name: span.instrumentationScope.name,
   };
   if (span.instrumentationScope.version) scope.version = span.instrumentationScope.version;
+  const scopeAttributes = content.scopeAttributes ?? getScopeAttributes(span);
+  if (scopeAttributes) scope.attributes = toKeyValues(scopeAttributes);
   const scopeSpans: OtlpTraceRequest['resourceSpans'][0]['scopeSpans'][0] = {
     scope,
     spans: [encoded],
@@ -178,7 +192,7 @@ export function spanToOtlp(span: ReadableSpan, content: SpanContent): OtlpTraceR
     scopeSpans.schemaUrl = span.instrumentationScope.schemaUrl;
 
   const resourceSpans: OtlpTraceRequest['resourceSpans'][0] = {
-    resource: { attributes: toKeyValues(span.resource.attributes) },
+    resource: { attributes: toKeyValues(content.resourceAttributes ?? span.resource.attributes) },
     scopeSpans: [scopeSpans],
   };
   // `Resource.schemaUrl` only exists from @opentelemetry/resources 2.1.
