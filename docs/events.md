@@ -460,7 +460,7 @@ Totals belong on `ai_response_received`; don't add these to it.
 
 ## MCP server events
 
-An MCP server wrapped with `wrapMcpServer` (`@rudderstack/ai/mcp`) sends its own events, with `context.wrapperLibrary.integration: "mcp"`: `mcp_client_seen`, `mcp_tool_called`, `mcp_elicitation_completed`, `mcp_resource_read`, `mcp_prompt_used`, `mcp_capability_requested` (opt-in), declared tool events from its own `eventRules`, and, with the experimental MCP Events helpers, `mcp_event_subscription_changed` and `mcp_event_delivered`. They follow the same 30,000-byte properties budget. Fields, options and how each signal is derived: [docs/mcp.md](mcp.md#events).
+An MCP server wrapped with `wrapMcpServer` (`@rudderstack/ai/mcp`) sends its own events, with `context.wrapperLibrary.integration: "mcp"`: `mcp_client_seen`, `mcp_tool_called`, `mcp_elicitation_completed`, `mcp_resource_read`, `mcp_prompt_used`, `mcp_feedback_submitted` (opt-in), `mcp_capability_requested` (deprecated: use `feedbackRequests`), declared tool events from its own `eventRules`, and, with the experimental MCP Events helpers, `mcp_event_subscription_changed` and `mcp_event_delivered`. They follow the same 30,000-byte properties budget. Fields, options and how each signal is derived: [docs/mcp.md](mcp.md#events).
 
 ## context.wrapperLibrary
 

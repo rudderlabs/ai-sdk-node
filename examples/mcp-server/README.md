@@ -10,7 +10,7 @@ Events sent for an agent that lists the tools, calls `list_destinations` and `cr
 - `mcp_client_seen`: client name and version, transport, auth method, OAuth client and scopes;
 - `mcp_tool_called` per call: status, duration, argument names, result size, `intent` and `user_sentiment` from the injected `request_context`, and `interaction_id` / `trace_id` when the agent sends them in `_meta`;
 - `audience_created`, a declared tool event with `audience_type`;
-- `mcp_capability_requested` from the injected `request_capability` tool.
+- `mcp_feedback_submitted` from the injected `submit_feedback` tool.
 
 Tool arguments and results are never sent. All options: [docs/mcp.md](../../docs/mcp.md).
 
@@ -52,6 +52,6 @@ After `npm run demo`, in the source's **Live Events** view in RudderStack (or th
 - one `mcp_client_seen` with the client name and version and `transport`; over HTTP also the auth method, OAuth client and scopes;
 - `mcp_tool_called` for `list_destinations` and `create_audience`, with `tool_status`, `duration_ms`, `argument_keys`, `intent` and `user_sentiment`, and `interaction_id` / `trace_id` when the agent sent them;
 - `audience_created` with `audience_type`;
-- `mcp_capability_requested` from the injected `request_capability` tool.
+- `mcp_feedback_submitted` from the injected `submit_feedback` tool.
 
 `userId` is `MCP_LOCAL_USER_ID` over stdio and the OAuth subject over HTTP. No event carries tool arguments or results.

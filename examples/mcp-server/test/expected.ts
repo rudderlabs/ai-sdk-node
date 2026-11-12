@@ -7,7 +7,7 @@ export const LOCAL_USER = '3f2b8c1e-7a4d-4e9b-b6c5-0d1e2f3a4b5c';
 const TRACE_ID = '4bf92f3577b34da6a3ce929d0e0e4736';
 
 export const ready = (events: TrackedEvent[]): boolean =>
-  events.filter((e) => e.event === 'mcp_capability_requested').length >= 2;
+  events.filter((e) => e.event === 'mcp_feedback_submitted').length >= 2;
 
 export function checkEvents(events: TrackedEvent[]): void {
   const sessions = [
@@ -33,7 +33,7 @@ export function checkEvents(events: TrackedEvent[]): void {
         'mcp_tool_called',
         'mcp_tool_called',
         'audience_created',
-        'mcp_capability_requested',
+        'mcp_feedback_submitted',
       ],
       transport,
     );
@@ -72,6 +72,7 @@ export function checkEvents(events: TrackedEvent[]): void {
       interaction_id: interaction,
     });
     assert.partialDeepStrictEqual(capability, {
+      feedback_category: 'feature_request',
       capability: 'bulk_export',
       interaction_id: interaction,
     });

@@ -76,7 +76,7 @@ function buildServer(): McpServer {
       },
     },
     requestContext: { intents: ['debug_delivery', 'build_audience'] },
-    capabilityRequests: { capabilities: ['bulk_export', 'edit_permissions'] },
+    feedbackRequests: { capabilities: ['bulk_export', 'edit_permissions'] },
   });
   return server;
 }

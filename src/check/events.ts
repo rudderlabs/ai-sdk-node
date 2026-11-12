@@ -50,6 +50,7 @@ const MCP_EVENTS = new Set([
   'mcp_tool_called',
   'mcp_elicitation_completed',
   'mcp_capability_requested',
+  'mcp_feedback_submitted',
   'mcp_resource_read',
   'mcp_prompt_used',
   'mcp_event_subscription_changed',
