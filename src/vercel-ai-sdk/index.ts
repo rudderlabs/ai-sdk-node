@@ -7,6 +7,7 @@
  * @packageDocumentation
  */
 import type { LanguageModelMiddleware } from 'ai';
+import type { GenAiMessage, GenAiPart, GenAiToolCall } from '../core/call-content.js';
 import { safe } from '../core/debug.js';
 import {
   errorTypeForError,
@@ -15,6 +16,17 @@ import {
   statusForErrorType,
   wasRecorded,
 } from '../core/errors.js';
+import {
+  blobPart,
+  message,
+  messages,
+  otherPart,
+  reasoningPart,
+  textPart,
+  toolCallPart,
+  toolResponsePart,
+  uriPart,
+} from '../core/genai-messages.js';
 import { interactionForCall, type Interaction, type ToolCall } from '../core/interaction.js';
 import { reportedCost } from '../core/pricing.js';
 import { normalizeProvider } from '../core/provider-normalization.js';
@@ -231,6 +243,69 @@ const toolCallOf = (
   agentName,
 });
 
+/** `image/png` -> `image`; the GenAI modalities, else `file`. */
+const modalityOf = (mediaType: unknown): string => {
+  const top = typeof mediaType === 'string' ? mediaType.split('/')[0] : undefined;
+  return top === 'image' || top === 'audio' || top === 'video' ? top : 'file';
+};
+
+/** A file part's data: a URL is a `uri`, inline bytes or base64 a `blob` (kind only). */
+function filePart(part: { data?: unknown; mediaType?: unknown }): GenAiPart[] {
+  const modality = modalityOf(part.mediaType);
+  const { data } = part;
+  if (data instanceof URL) return uriPart(modality, data.href, part.mediaType);
+  return [blobPart(modality, part.mediaType)];
+}
+
+/** A tool result's payload as the SDK sent it: `output.value`, or the whole output when it has none. */
+const toolOutputOf = (part: { output?: { value?: unknown } }): unknown =>
+  part.output && 'value' in part.output ? part.output.value : part.output;
+
+/** The prompt a model call was sent (language model prompt, v5-v7) as GenAI messages. */
+function promptMessages(prompt: unknown): GenAiMessage[] {
+  if (!Array.isArray(prompt)) return [];
+  const out: Array<GenAiMessage | undefined> = [];
+  for (const m of prompt as Array<{ role?: string; content?: unknown } | null>) {
+    if (!m) continue;
+    if (m.role === 'system') {
+      out.push(message('system', textPart(m.content)));
+      continue;
+    }
+    if (!Array.isArray(m.content)) continue;
+    const parts: GenAiPart[] = [];
+    // A tool result is its own `tool` message, also when the provider ran the tool in an assistant turn.
+    const results: GenAiPart[] = [];
+    for (const part of m.content as Array<Record<string, unknown> | null>) {
+      if (!part) continue;
+      switch (part.type) {
+        case 'text':
+          parts.push(...textPart(part.text));
+          break;
+        case 'reasoning':
+          parts.push(...reasoningPart(part.text));
+          break;
+        case 'file':
+          parts.push(...filePart(part));
+          break;
+        case 'tool-call':
+          parts.push(...toolCallPart(part.toolCallId, part.toolName, part.input));
+          break;
+        case 'tool-result':
+          results.push(toolResponsePart(part.toolCallId, toolOutputOf(part)));
+          break;
+        default:
+          parts.push(...otherPart(part.type));
+      }
+    }
+    if (m.role === 'tool') out.push(message('tool', [...results, ...parts]));
+    else out.push(message(m.role ?? 'user', parts), message('tool', results));
+  }
+  return messages(out);
+}
+
+const outputToolCallsOf = (calls: ToolCall[]): GenAiToolCall[] =>
+  calls.map((c) => ({ name: c.name ?? '', arguments: c.args }));
+
 interface ModelInfo {
   provider?: unknown;
   modelId?: unknown;
@@ -297,6 +372,7 @@ export function rudderstackMiddleware(
       toolCalls: ToolCall[];
       toolResults: ToolResultPart[];
       text?: string | undefined;
+      inputMessages?: GenAiMessage[] | undefined;
       approval?: boolean;
       cancelled: boolean;
       startedAt: number;
@@ -325,6 +401,8 @@ export function rudderstackMiddleware(
       endedAt,
       firstTokenAt: r.firstTokenAt,
       outputText: r.text === '' ? undefined : r.text,
+      inputMessages: r.inputMessages,
+      outputToolCalls: interaction.capturesCallContent ? outputToolCallsOf(r.toolCalls) : undefined,
     });
     if (recorded && r.toolCalls.length) {
       interaction.recordToolCall(r.toolCalls.length, r.toolCalls);
@@ -342,10 +420,11 @@ export function rudderstackMiddleware(
     model: ModelInfo,
     err: unknown,
     startedAt: number,
+    inputMessages?: GenAiMessage[],
   ): void => {
     const endedAt = Date.now();
-    if (ephemeral)
-      return recordError(interaction, ephemeral, model, err, startedAt, undefined, endedAt);
+    const seen = { toolCalls: [], toolResults: [], inputMessages };
+    if (ephemeral) return recordError(interaction, ephemeral, model, err, startedAt, seen, endedAt);
     // An answer this error ends before the attempt is recorded still takes the call's error_type.
     if (!wasRecorded(err)) noteCallErrorType(err, errorTypeForError(err));
     let waiting = pending.get(interaction);
@@ -355,7 +434,7 @@ export function rudderstackMiddleware(
       model,
       record: () => {
         if (waiting.delete(attempt))
-          recordError(interaction, ephemeral, model, err, startedAt, undefined, endedAt);
+          recordError(interaction, ephemeral, model, err, startedAt, seen, endedAt);
       },
     };
     waiting.add(attempt);
@@ -376,6 +455,8 @@ export function rudderstackMiddleware(
       responseId?: string;
       modelId?: string;
       firstTokenAt?: number;
+      text?: string;
+      inputMessages?: GenAiMessage[] | undefined;
     },
     endedAt = Date.now(),
   ): void => {
@@ -399,6 +480,10 @@ export function rudderstackMiddleware(
           startedAt,
           endedAt,
           firstTokenAt: seen?.firstTokenAt,
+          // what arrived before the failure
+          outputText: seen?.text === '' ? undefined : seen?.text,
+          inputMessages: seen?.inputMessages,
+          outputToolCalls: seen?.toolCalls.length ? outputToolCallsOf(seen.toolCalls) : undefined,
         });
       }
       // tools the model already invoked still count
@@ -427,13 +512,26 @@ export function rudderstackMiddleware(
       safe(() => begin(interaction, attemptKey(params), model), WHERE);
       safe(() => recordPromptToolResults(interaction, params.prompt), WHERE);
       safe(() => interaction.keepMessages(params.prompt), WHERE);
+      const inputMessages = safe(
+        () => (interaction.capturesCallContent ? promptMessages(params.prompt) : undefined),
+        WHERE,
+      );
       let result: Awaited<ReturnType<typeof doGenerate>>;
       try {
         result = await doGenerate();
       } catch (err) {
         // The provider's error is rethrown as is, whatever recording it does.
         safe(
-          () => failed(interaction, ephemeral, attemptKey(params), model, err, startedAt),
+          () =>
+            failed(
+              interaction,
+              ephemeral,
+              attemptKey(params),
+              model,
+              err,
+              startedAt,
+              inputMessages,
+            ),
           WHERE,
         );
         throw err;
@@ -453,6 +551,7 @@ export function rudderstackMiddleware(
           toolResults: content,
           text: content.map((c) => (c.type === 'text' ? c.text : '')).join(''),
           approval: content.some((c) => c.type === 'tool-approval-request'),
+          inputMessages,
           cancelled: false,
           startedAt,
         });
@@ -473,12 +572,25 @@ export function rudderstackMiddleware(
       safe(() => begin(interaction, attemptKey(params), model), WHERE);
       safe(() => recordPromptToolResults(interaction, params.prompt), WHERE);
       safe(() => interaction.keepMessages(params.prompt), WHERE);
+      const inputMessages = safe(
+        () => (interaction.capturesCallContent ? promptMessages(params.prompt) : undefined),
+        WHERE,
+      );
       let result: Awaited<ReturnType<typeof doStream>>;
       try {
         result = await doStream();
       } catch (err) {
         safe(
-          () => failed(interaction, ephemeral, attemptKey(params), model, err, startedAt),
+          () =>
+            failed(
+              interaction,
+              ephemeral,
+              attemptKey(params),
+              model,
+              err,
+              startedAt,
+              inputMessages,
+            ),
           WHERE,
         );
         throw err;
@@ -496,12 +608,14 @@ export function rudderstackMiddleware(
           toolCalls: ToolCall[];
           toolResults: ToolResultPart[];
           text: string;
+          inputMessages?: GenAiMessage[] | undefined;
           approval?: boolean;
           firstTokenAt?: number;
         } = {
           toolCalls: [],
           toolResults: [],
           text: '',
+          inputMessages,
         };
         let done = false;
         // Set when the provider's stream itself fails: the pipe then cancels the transformer too.
@@ -536,7 +650,8 @@ export function rudderstackMiddleware(
                   break;
                 case 'text-delta':
                   interaction.firstTokenAt((seen.firstTokenAt ??= Date.now()));
-                  if (interaction.keepsText) seen.text += part.delta;
+                  if (interaction.keepsText || interaction.capturesCallContent)
+                    seen.text += part.delta;
                   break;
                 case 'reasoning-delta':
                 case 'tool-input-start':

@@ -1,7 +1,7 @@
 import type { Attributes } from '@opentelemetry/api';
 import type { TimedEvent } from '@opentelemetry/sdk-trace-base';
 import type { AttributeValue } from '@opentelemetry/api';
-import { redactText } from '../core/redact.js';
+import { maskValue, redactText } from '../core/redact.js';
 import {
   ALWAYS_STRIPPED_ATTRIBUTE_KEYS,
   ALWAYS_STRIPPED_ATTRIBUTE_PREFIXES,
@@ -68,31 +68,6 @@ export function stripContent(content: SpanContent): SpanContent {
         event.attributes ? { ...event, attributes: stripAttributes(event.attributes) } : event,
       ),
   };
-}
-
-// Every nested string through `configure({ redact })`; any withheld string drops the whole value.
-function maskValue(value: unknown): unknown {
-  if (typeof value === 'string') return redactText(value);
-  if (Array.isArray(value)) {
-    const masked: unknown[] = [];
-    for (const item of value) {
-      const m = maskValue(item);
-      if (m === undefined && item !== undefined) return undefined;
-      masked.push(m);
-    }
-    return masked;
-  }
-  // OTLP encodes byte arrays as bytesValue, not as structured objects.
-  if (value !== null && typeof value === 'object' && !(value instanceof Uint8Array)) {
-    const masked: [string, unknown][] = [];
-    for (const [key, item] of Object.entries(value)) {
-      const m = maskValue(item);
-      if (m === undefined && item !== undefined) return undefined;
-      masked.push([key, m]);
-    }
-    return Object.fromEntries(masked);
-  }
-  return value;
 }
 
 function maskAttributes(attributes: Attributes, all: boolean): Attributes {

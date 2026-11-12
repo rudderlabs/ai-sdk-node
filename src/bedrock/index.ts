@@ -15,6 +15,18 @@ import {
   type CallOptions,
   type Interaction,
 } from '../core/interaction.js';
+import type { GenAiMessage, GenAiPart, GenAiToolCall } from '../core/call-content.js';
+import {
+  blobPart,
+  message,
+  messages as keepMessages,
+  otherPart,
+  reasoningPart,
+  textPart,
+  toolCallPart,
+  toolResponsePart,
+  uriPart,
+} from '../core/genai-messages.js';
 import { state } from '../core/state.js';
 import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
@@ -102,6 +114,89 @@ function toolResultValue(content: unknown): unknown {
   return content;
 }
 
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === 'object' && !Array.isArray(v);
+
+/** An image, video or document block: its S3 location as a URI, inline bytes as a bare blob. */
+function mediaPart(modality: string, block: unknown, mime?: string): GenAiPart[] {
+  const source = isRecord(block) && isRecord(block.source) ? block.source : {};
+  const s3 = isRecord(source.s3Location) ? source.s3Location : undefined;
+  return s3 ? uriPart(modality, s3.uri, mime) : [blobPart(modality, mime)];
+}
+
+/** One Converse content block as GenAI parts, or a tool result (`response`) to send as its own message. */
+function blockParts(block: unknown): { parts: GenAiPart[]; response?: GenAiPart } {
+  if (!isRecord(block)) return { parts: [] };
+  const key = Object.keys(block)[0] ?? '';
+  const format = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
+  if (typeof block.text === 'string') return { parts: textPart(block.text) };
+  if (isRecord(block.toolUse))
+    return {
+      parts: toolCallPart(block.toolUse.toolUseId, block.toolUse.name, block.toolUse.input),
+    };
+  if (isRecord(block.toolResult))
+    return {
+      parts: [],
+      response: toolResponsePart(block.toolResult.toolUseId, block.toolResult.content),
+    };
+  if (isRecord(block.reasoningContent))
+    return isRecord(block.reasoningContent.reasoningText)
+      ? { parts: reasoningPart(block.reasoningContent.reasoningText.text) }
+      : { parts: otherPart('reasoningContent') };
+  const image = isRecord(block.image) ? block.image : undefined;
+  if (image)
+    return {
+      parts: mediaPart(
+        'image',
+        image,
+        image.format ? `image/${format(image.format) ?? ''}` : undefined,
+      ),
+    };
+  if (isRecord(block.video)) return { parts: mediaPart('video', block.video) };
+  if (isRecord(block.document)) return { parts: mediaPart('file', block.document) };
+  return { parts: otherPart(key) };
+}
+
+/** Content blocks as messages: a tool result is its own `tool` message, in order. */
+function contentMessages(role: string, content: unknown): GenAiMessage[] {
+  if (!Array.isArray(content)) return [];
+  const out: GenAiMessage[] = [];
+  let current: GenAiPart[] = [];
+  const flush = (): void => {
+    if (current.length) out.push(message(role, current));
+    current = [];
+  };
+  for (const block of content) {
+    const { parts, response } = blockParts(block);
+    if (response) {
+      flush();
+      out.push(message('tool', [response]));
+    } else current.push(...parts);
+  }
+  flush();
+  return out;
+}
+
+/** The conversation Converse was sent: system blocks first, then every message. */
+function inputMessagesOf(
+  input: { system?: unknown; messages?: unknown } | undefined,
+): GenAiMessage[] {
+  const system = Array.isArray(input?.system)
+    ? message(
+        'system',
+        input.system.flatMap((b: unknown) => blockParts(b).parts),
+      )
+    : undefined;
+  const turns = Array.isArray(input?.messages)
+    ? input.messages.flatMap((m: unknown) =>
+        isRecord(m)
+          ? contentMessages(m.role === 'assistant' ? 'assistant' : 'user', m.content)
+          : [],
+      )
+    : [];
+  return keepMessages([system, ...turns]);
+}
+
 function recordToolResults(interaction: Interaction, messages: unknown): void {
   if (!Array.isArray(messages)) return;
   for (const message of messages) {
@@ -125,6 +220,17 @@ function recordResponse(
   startedAt: number,
 ): void {
   const blocks = output.output?.message?.content ?? [];
+  const tools = blocks
+    .filter((block) => block.toolUse)
+    .map((block) => ({
+      id: block.toolUse?.toolUseId,
+      name: block.toolUse?.name,
+      args: block.toolUse?.input,
+    }));
+  const outputToolCalls: GenAiToolCall[] | undefined =
+    interaction.capturesCallContent && tools.length
+      ? tools.flatMap((t) => (t.name ? [{ name: t.name, arguments: parseToolValue(t.args) }] : []))
+      : undefined;
   const recorded = interaction.recordCall({
     provider: PROVIDER,
     integration: INTEGRATION,
@@ -135,14 +241,8 @@ function recordResponse(
     usageKnown: output.usage != null,
     startedAt,
     outputText: blocks.map((block) => block.text ?? '').join('') || undefined,
+    outputToolCalls,
   });
-  const tools = blocks
-    .filter((block) => block.toolUse)
-    .map((block) => ({
-      id: block.toolUse?.toolUseId,
-      name: block.toolUse?.name,
-      args: block.toolUse?.input,
-    }));
   if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
 }
 
@@ -201,16 +301,21 @@ export function wrapBedrock<T extends Sender>(
     const startedAt = Date.now();
     // Anything the SDK cannot do here sends the command untracked.
     const resolved = safe(() => {
-      const input = (command as { input?: { modelId?: unknown; messages?: unknown } }).input;
+      const input = (
+        command as { input?: { modelId?: unknown; messages?: unknown; system?: unknown } }
+      ).input;
       const model = typeof input?.modelId === 'string' ? input.modelId : undefined;
       const [interaction, ephemeral] = interactionForCall({
         analytics: options.analytics,
         integration: INTEGRATION,
       });
-      return { input, model, interaction, ephemeral };
+      const inputMessages = interaction.capturesCallContent ? inputMessagesOf(input) : undefined;
+      return { input, model, interaction, ephemeral, inputMessages };
     }, 'bedrock');
     if (!resolved) return send(command, ...args);
-    const { input, model, interaction, ephemeral } = resolved;
+    const { input, model, interaction, ephemeral, inputMessages } = resolved;
+    // The command's own messages become the call's `input_messages`; the caller's are never changed.
+    const callDetails = inputMessages ? { ...scopedDetails, inputMessages } : scopedDetails;
     safe(() => {
       recordToolResults(interaction, input?.messages);
       interaction.keepMessages(input?.messages);
@@ -222,7 +327,7 @@ export function wrapBedrock<T extends Sender>(
       if (!wasRecorded(error))
         safe(() => {
           const errorType = errorTypeForError(error);
-          withCallDetails(scopedDetails, () =>
+          withCallDetails(callDetails, () =>
             interaction.recordCall({
               provider: PROVIDER,
               integration: INTEGRATION,
@@ -253,7 +358,7 @@ export function wrapBedrock<T extends Sender>(
           model,
         );
         observer.startedAt = startedAt;
-        observer.details = scopedDetails;
+        observer.details = callDetails;
         observer.responseId = output.$metadata?.requestId;
         const wrapped = wrapStream(stream, observer, interaction, close);
         output.stream = wrapped;
@@ -263,14 +368,14 @@ export function wrapBedrock<T extends Sender>(
       safe(() => close?.(), 'bedrock');
       if (streaming && safe(() => output.stream, 'bedrock')) return result;
       safe(() => {
-        withCallDetails(scopedDetails, () => recordResponse(interaction, output, model, startedAt));
+        withCallDetails(callDetails, () => recordResponse(interaction, output, model, startedAt));
         if (ephemeral) interaction.end();
       }, 'bedrock');
       return result;
     };
     let pending: unknown;
     try {
-      pending = withCallDetails(scopedDetails, () => send(command, ...args));
+      pending = withCallDetails(callDetails, () => send(command, ...args));
     } catch (error) {
       return fail(error);
     }

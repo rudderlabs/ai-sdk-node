@@ -112,6 +112,7 @@ interface Scenario {
   expected: Json[];
   exact_numbers?: boolean;
   exact_call_timing?: boolean;
+  per_call_content?: boolean;
 }
 
 /** A declared tool rule in fixture form: functions named by behaviour. */
@@ -861,7 +862,7 @@ async function runStep(step: Json, state: RunState): Promise<void> {
 // ------------------------------------------------------------ normalisation and comparison
 
 /** Applies the fixture's normalisation rules to one emitted track message. */
-function normalise(events: Json[], exactCallTiming = false): Json[] {
+function normalise(events: Json[], exactCallTiming = false, perCallContent = false): Json[] {
   const ids = new Map<string, string>();
   const counters = { int: 0, conv: 0 };
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -882,6 +883,8 @@ function normalise(events: Json[], exactCallTiming = false): Json[] {
     if ('parent_interaction_id' in props)
       props.parent_interaction_id = symbol(props.parent_interaction_id, 'int');
     props.conversation_id = symbol(props.conversation_id, 'conv');
+    // Scenarios from before SDK-6798 do not list call_index; `per_call_content` scenarios do.
+    if (!perCallContent && e.event === 'ai_llm_response_received') delete props.call_index;
     const measured = (v: unknown) => (typeof v === 'number' && v >= 0 ? '<number>' : v);
     for (const k of [
       'latency_ms',
@@ -969,7 +972,11 @@ describe('cross-SDK conformance fixture', () => {
     } finally {
       warn.mockRestore();
     }
-    const actual = normalise(analytics.events as unknown as Json[], scenario.exact_call_timing);
+    const actual = normalise(
+      analytics.events as unknown as Json[],
+      scenario.exact_call_timing,
+      scenario.per_call_content,
+    );
     if (UPDATE) scenario.expected = actual;
     if (UPDATE_ONLY.has(scenario.name)) {
       updated.set(scenario.name, actual);

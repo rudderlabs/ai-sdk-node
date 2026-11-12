@@ -24,6 +24,18 @@ import {
   type CallOptions,
   type Interaction,
 } from '../core/interaction.js';
+import type { GenAiMessage, GenAiPart, GenAiToolCall } from '../core/call-content.js';
+import {
+  blobPart,
+  message,
+  messages as keepMessages,
+  otherPart,
+  reasoningPart,
+  textPart,
+  toolCallPart,
+  toolResponsePart,
+  uriPart,
+} from '../core/genai-messages.js';
 import { geminiFinishReason } from '../core/provider-normalization.js';
 import { state } from '../core/state.js';
 import type { AnalyticsClient } from '../core/types.js';
@@ -170,6 +182,92 @@ function afcTurns(response: GenResponse): Array<[Content, Content]> {
   return turns;
 }
 
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === 'object' && !Array.isArray(v);
+
+/** `image/png` as `image`; anything but image, audio or video is a `file`. */
+const modalityOf = (mime: unknown): string => {
+  const kind = typeof mime === 'string' ? mime.split('/')[0] : undefined;
+  return kind === 'image' || kind === 'audio' || kind === 'video' ? kind : 'file';
+};
+
+/** Part fields that qualify another field instead of being a part kind. */
+const PART_META = new Set(['thought', 'thoughtSignature', 'videoMetadata', 'mediaResolution']);
+
+/** One request part as GenAI parts, or a function response to send as its own `tool` message. */
+function inputPart(part: unknown): { parts: GenAiPart[]; response?: GenAiPart } {
+  if (typeof part === 'string') return { parts: textPart(part) };
+  if (!isRecord(part)) return { parts: [] };
+  if (typeof part.text === 'string')
+    return { parts: part.thought === true ? reasoningPart(part.text) : textPart(part.text) };
+  if (isRecord(part.functionCall))
+    return {
+      parts: toolCallPart(part.functionCall.id, part.functionCall.name, part.functionCall.args),
+    };
+  if (isRecord(part.functionResponse))
+    return {
+      parts: [],
+      response: toolResponsePart(part.functionResponse.id, part.functionResponse.response),
+    };
+  if (isRecord(part.inlineData))
+    return { parts: [blobPart(modalityOf(part.inlineData.mimeType), part.inlineData.mimeType)] };
+  if (isRecord(part.fileData))
+    return {
+      parts: uriPart(
+        modalityOf(part.fileData.mimeType),
+        part.fileData.fileUri,
+        part.fileData.mimeType,
+      ),
+    };
+  return { parts: otherPart(Object.keys(part).find((k) => !PART_META.has(k))) };
+}
+
+/** Parts under `role`; a function response is its own `tool` message, in order. */
+function partMessages(role: string, parts: unknown[]): GenAiMessage[] {
+  const out: GenAiMessage[] = [];
+  let current: GenAiPart[] = [];
+  const flush = (): void => {
+    if (current.length) out.push(message(role, current));
+    current = [];
+  };
+  for (const part of parts) {
+    const mapped = inputPart(part);
+    if (mapped.response) {
+      flush();
+      out.push(message('tool', [mapped.response]));
+    } else current.push(...mapped.parts);
+  }
+  flush();
+  return out;
+}
+
+const hasParts = (v: unknown): v is { role?: unknown; parts: unknown[] } =>
+  isRecord(v) && Array.isArray(v.parts);
+
+/**
+ * Request contents (a string, a part, a content, or an array of those) as messages. Like the
+ * SDK, an array of strings and parts is one user turn.
+ */
+function contentMessages(value: unknown): GenAiMessage[] {
+  if (Array.isArray(value)) {
+    if (value.some(hasParts)) return value.flatMap(contentMessages);
+    return partMessages('user', value);
+  }
+  if (hasParts(value))
+    return partMessages(value.role === 'model' ? 'assistant' : 'user', value.parts);
+  return partMessages('user', [value]);
+}
+
+/** The conversation sent on the call's first request: system instruction, history, the new turn. */
+function inputMessagesOf(...sources: unknown[]): GenAiMessage[] {
+  const [system, ...turns] = sources;
+  const instruction = system === undefined ? [] : contentMessages(system);
+  return keepMessages([
+    ...instruction.map((m) => message('system', m.parts)),
+    ...turns.flatMap(contentMessages),
+  ]);
+}
+
 function recordResponse(
   provider: string,
   interaction: Interaction,
@@ -180,6 +278,18 @@ function recordResponse(
   const usage = usageOf(response.usageMetadata);
   const turns = afcTurns(response);
   const parts = responseParts(response);
+  const calls = [...turns.flatMap(([call]) => partsOf(call)), ...parts].flatMap((p) =>
+    p.functionCall
+      ? [{ id: p.functionCall.id, name: p.functionCall.name, args: p.functionCall.args }]
+      : p.executableCode
+        ? [{ id: undefined, name: CODE_EXECUTION, args: undefined }]
+        : [],
+  );
+  // With automatic function calling the output is the final text and every call it made, as streamed.
+  const outputToolCalls: GenAiToolCall[] | undefined =
+    interaction.capturesCallContent && calls.length
+      ? calls.flatMap((c) => (c.name ? [{ name: c.name, arguments: c.args }] : []))
+      : undefined;
   const recorded = interaction.recordCall({
     integration: INTEGRATION,
     provider,
@@ -193,15 +303,9 @@ function recordResponse(
     finishReason: finishReasonOf(response, hasCall(parts)),
     startedAt,
     outputText: textOf(parts) || undefined,
+    outputToolCalls,
   });
   if (!recorded) return;
-  const calls = [...turns.flatMap(([call]) => partsOf(call)), ...parts].flatMap((p) =>
-    p.functionCall
-      ? [{ id: p.functionCall.id, name: p.functionCall.name, args: p.functionCall.args }]
-      : p.executableCode
-        ? [{ id: undefined, name: CODE_EXECUTION, args: undefined }]
-        : [],
-  );
   if (calls.length) interaction.recordToolCall(calls.length, calls);
   for (const [, result] of turns) recordFunctionResponses(interaction, partsOf(result));
 }
@@ -392,10 +496,25 @@ export function wrapGoogleGenAI<T extends object>(
           analytics: options.analytics,
           integration: INTEGRATION,
         });
-        return { model, request, interaction, ephemeral };
+        let inputMessages: GenAiMessage[] | undefined;
+        if (interaction.capturesCallContent) {
+          const config = (isRecord(params.config) ? params.config : undefined) ?? {};
+          const chat = owner as { getHistory?: (curated: boolean) => unknown; config?: unknown };
+          // A chat sends its curated history before the new message.
+          const history = chat.getHistory?.(true);
+          const chatConfig = isRecord(chat.config) ? chat.config : {};
+          inputMessages = inputMessagesOf(
+            config.systemInstruction ?? chatConfig.systemInstruction,
+            history,
+            request,
+          );
+        }
+        return { model, request, interaction, ephemeral, inputMessages };
       }, 'google-genai');
       if (!resolved) return original.apply(owner, args);
-      const { model, request, interaction, ephemeral } = resolved;
+      const { model, request, interaction, ephemeral, inputMessages } = resolved;
+      // The request's own contents become the call's `input_messages`; the caller's are never changed.
+      const callDetails = inputMessages ? { ...scopedDetails, inputMessages } : scopedDetails;
       safe(() => {
         interaction.keepMessages(request);
         recordFunctionResponses(interaction, requestParts(request));
@@ -404,7 +523,7 @@ export function wrapGoogleGenAI<T extends object>(
         safe(() => {
           if (wasRecorded(error)) return;
           const errorType = errorTypeForError(error);
-          withCallDetails(scopedDetails, () =>
+          withCallDetails(callDetails, () =>
             interaction.recordCall({
               integration: INTEGRATION,
               provider,
@@ -420,7 +539,7 @@ export function wrapGoogleGenAI<T extends object>(
       };
       let pending: unknown;
       try {
-        pending = withCallDetails(scopedDetails, () => original.apply(owner, args));
+        pending = withCallDetails(callDetails, () => original.apply(owner, args));
       } catch (error) {
         return fail(error);
       }
@@ -438,13 +557,13 @@ export function wrapGoogleGenAI<T extends object>(
                 model,
               );
               observer.startedAt = startedAt;
-              observer.details = scopedDetails;
+              observer.details = callDetails;
               return wrapStream(result, observer, interaction);
             }, 'google-genai') ?? result
           );
         }
         safe(() => {
-          withCallDetails(scopedDetails, () =>
+          withCallDetails(callDetails, () =>
             recordResponse(provider, interaction, result as GenResponse, model, startedAt),
           );
           if (ephemeral) interaction.end();

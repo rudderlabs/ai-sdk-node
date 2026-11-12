@@ -37,6 +37,8 @@ interface Case {
   config: {
     captureContent?: boolean;
     emitLlmCalls?: boolean;
+    /** Keep `call_index` in the expected events (cases from before SDK-6798 do not list it). */
+    perCallContent?: boolean;
     toolBreakdown?: boolean;
     prices?: Record<string, ModelPrice>;
     /** `processor_only`: the client goes to the span processor only, not to `configure()`. */
@@ -733,6 +735,92 @@ const CASES: Case[] = [
       { op: 'flush' },
     ],
   },
+  {
+    name: 'per_call_content_all_conventions',
+    description:
+      'With emitLlmCalls and captureContent, each LLM-call span sends call_index, input_messages, output_text and output_tool_calls read from gen_ai.*.messages, legacy gen_ai.prompt/completion.N and OpenInference llm.*_messages.N, masked.',
+    config: { emitLlmCalls: true, captureContent: true, perCallContent: true, prices: PRICES },
+    interaction: INTERACTION,
+    steps: [
+      span(
+        'chat gpt-5',
+        100,
+        900,
+        openaiChat({
+          'gen_ai.response.id': 'chatcmpl-1',
+          'gen_ai.system_instructions': JSON.stringify([{ type: 'text', content: 'Be brief.' }]),
+          'gen_ai.input.messages': JSON.stringify([
+            { role: 'user', parts: [{ type: 'text', content: 'Order 1234 for ann@example.com?' }] },
+            {
+              role: 'assistant',
+              parts: [
+                { type: 'tool_call', id: 'call_0', name: 'lookup_order', arguments: { id: '1' } },
+              ],
+            },
+            {
+              role: 'tool',
+              parts: [{ type: 'tool_call_response', id: 'call_0', response: 'shipped' }],
+            },
+          ]),
+          'gen_ai.output.messages': JSON.stringify([
+            {
+              role: 'assistant',
+              parts: [
+                { type: 'text', content: 'Checking.' },
+                {
+                  type: 'tool_call',
+                  id: 'call_1',
+                  name: 'get_tracking',
+                  arguments: { id: '1234' },
+                },
+              ],
+              finish_reason: 'tool_calls',
+            },
+          ]),
+        }),
+      ),
+      span('chat gpt-5', 1000, 1900, {
+        ...openaiChat({ 'gen_ai.response.id': 'chatcmpl-2' }),
+        'gen_ai.prompt.0.role': 'system',
+        'gen_ai.prompt.0.content': 'Be brief.',
+        'gen_ai.prompt.1.role': 'user',
+        'gen_ai.prompt.1.content': 'Thanks',
+        'gen_ai.completion.0.role': 'assistant',
+        'gen_ai.completion.0.content': 'You are welcome.',
+      }),
+      span('chat gpt-5', 2000, 2900, {
+        ...openaiChat({ 'gen_ai.response.id': 'chatcmpl-3' }),
+        'llm.input_messages.0.message.role': 'user',
+        'llm.input_messages.0.message.content': 'Bye',
+        'llm.output_messages.0.message.role': 'assistant',
+        'llm.output_messages.0.message.tool_calls.0.tool_call.function.name': 'close_ticket',
+        'llm.output_messages.0.message.tool_calls.0.tool_call.function.arguments': '{"id":"1234"}',
+      }),
+      end,
+    ],
+  },
+  {
+    name: 'per_call_content_capture_off',
+    description:
+      'With emitLlmCalls but captureContent off, only call_index is added: none of the four content fields, whatever the span carries.',
+    config: { emitLlmCalls: true, perCallContent: true, prices: PRICES },
+    interaction: INTERACTION,
+    steps: [
+      span(
+        'chat gpt-5',
+        100,
+        900,
+        openaiChat({
+          'gen_ai.response.id': 'chatcmpl-1',
+          'gen_ai.input.messages': JSON.stringify([
+            { role: 'user', parts: [{ type: 'text', content: 'Where is my order?' }] },
+          ]),
+          'gen_ai.output.messages': output('It shipped.'),
+        }),
+      ),
+      end,
+    ],
+  },
 ];
 
 /** Shifts fixture times (T0-based) onto the wall clock at which the interaction starts. */
@@ -812,6 +900,7 @@ async function run(c: Case): Promise<Json[]> {
     .filter((e) => e.event !== 'ai_otel_span')
     .map((e) => {
       const properties: Json = { ...e.properties };
+      if (!c.config.perCallContent) delete properties.call_index;
       for (const k of ['latency_ms', 'time_to_first_token_ms', 'classifier_duration_ms']) {
         if (typeof properties[k] === 'number' && properties[k] >= 0) properties[k] = '<number>';
       }
@@ -836,7 +925,7 @@ if (process.env.UPDATE_FIXTURES || !existsSync(FIXTURE)) {
   for (const c of CASES) cases.push({ ...c, expected: await run(c) });
   const fixture = {
     description:
-      'productEvents (explicit mode): each case starts an interaction (startInteraction(interaction) under config), then runs steps in order: "span" ends that span through the span processor created with productEvents (its onEnd only; the span already carries rudderstack.interaction_id as onStart would set it), "wrapper_call" calls interaction.recordCall with the call fields plus its window and then recordToolCall(toolCallIds) when it was recorded, "end" ends the interaction (responseText optional), "flush" awaits the span processor\'s forceFlush. config: captureContent, emitLlmCalls, toolBreakdown and prices go to configure(); the span processor is always created with the in-memory client (ai_otel_span events it exports are not compared); analytics "processor_only" also clears the configure() client (configure({ analytics: null })), otherwise the same client is the configure() client; classifier { intents?, outcomes?, classify: { intent?, outcome?, intent_summary? }, delay_ms? } is configure({ classifier: { classify, intents, outcomes } }) with a classify that returns those fields after delay_ms. Span, event and wrapper-call times are nanoseconds based at 1760000000000000000; drivers add (wall clock in ns taken just before the interaction starts) - 1760000000000000000 to every one of them. expected is every product event in order, without timestamp/messageId, context.wrapperLibrary without name/version, latency_ms, time_to_first_token_ms and classifier_duration_ms replaced by "<number>". Generated by ai-sdk-node test/tracing/product-events-conformance.test.ts.',
+      'productEvents (explicit mode): each case starts an interaction (startInteraction(interaction) under config), then runs steps in order: "span" ends that span through the span processor created with productEvents (its onEnd only; the span already carries rudderstack.interaction_id as onStart would set it), "wrapper_call" calls interaction.recordCall with the call fields plus its window and then recordToolCall(toolCallIds) when it was recorded, "end" ends the interaction (responseText optional), "flush" awaits the span processor\'s forceFlush. config: captureContent, emitLlmCalls, toolBreakdown and prices go to configure(); the span processor is always created with the in-memory client (ai_otel_span events it exports are not compared); analytics "processor_only" also clears the configure() client (configure({ analytics: null })), otherwise the same client is the configure() client; classifier { intents?, outcomes?, classify: { intent?, outcome?, intent_summary? }, delay_ms? } is configure({ classifier: { classify, intents, outcomes } }) with a classify that returns those fields after delay_ms. Span, event and wrapper-call times are nanoseconds based at 1760000000000000000; drivers add (wall clock in ns taken just before the interaction starts) - 1760000000000000000 to every one of them. expected is every product event in order, without timestamp/messageId, context.wrapperLibrary without name/version, latency_ms, time_to_first_token_ms and classifier_duration_ms replaced by "<number>". config.perCallContent (SDK-6798, default false): keep call_index in ai_llm_response_received; without it drivers delete call_index from those events before comparing, so older cases need not list it. With captureContent and emitLlmCalls the span input and output become input_messages, output_text and output_tool_calls. Generated by ai-sdk-node test/tracing/product-events-conformance.test.ts.',
     schema_version: '0.1',
     cases,
   };

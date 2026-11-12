@@ -15,6 +15,7 @@ import {
   type CallDetails,
   type Interaction,
 } from '../core/interaction.js';
+import type { GenAiMessage, GenAiToolCall } from '../core/call-content.js';
 import { state } from '../core/state.js';
 import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, Integration } from '../core/types.js';
@@ -203,6 +204,11 @@ export interface InterceptorSpec {
   analytics: AnalyticsClient | undefined;
   /** App-set call fields from the wrapper's options. */
   details?: CallDetails | undefined;
+  /**
+   * The request's messages in the GenAI shape, for `input_messages`. Called only when the call's
+   * content is captured (`emitLlmCalls` and `captureContent`).
+   */
+  inputMessages?: (params: Record<string, unknown>) => GenAiMessage[];
   /** Sees the request, before it is sent (e.g. tool results of earlier calls). */
   onRequest?: (interaction: Interaction, params: Record<string, unknown>) => void;
   /** A request passed through untracked (e.g. a background response that is only queued). */
@@ -281,7 +287,7 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
   return (original) =>
     function intercepted(...args: unknown[]): unknown {
       const inherited = currentCallDetails();
-      const scopedDetails = {
+      const scopedDetails: CallDetails = {
         ...details,
         ...Object.fromEntries(
           Object.entries(inherited ?? {}).filter(([, value]) => value !== undefined),
@@ -321,6 +327,9 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
           const tracked = interaction;
           const request = params;
           if (onRequest) safe(() => onRequest(tracked, request), 'intercept');
+          const inputMessages = spec.inputMessages;
+          if (inputMessages && tracked.capturesCallContent)
+            scopedDetails.inputMessages = safe(() => inputMessages(request), 'intercept');
           safe(() => tracked.keepMessages(request.messages ?? request.input), 'intercept');
         }
         // A streaming request counts as an open stream from the start, so an answer whose handler
@@ -513,7 +522,7 @@ export class BaseStreamObserver implements StreamObserver {
   firstTokenAt: number | undefined;
   /** App-set call fields from the wrapper's options. */
   details: CallDetails | undefined;
-  /** Answer text streamed so far, kept only for the classifier. */
+  /** Answer text streamed so far, kept only for the classifier and for `output_text`. */
   text = '';
   /** Gateway/provider-reported cost, when exposed in the stream. */
   costUsd: number | undefined;
@@ -561,7 +570,11 @@ export class BaseStreamObserver implements StreamObserver {
 
   /** Appends streamed answer text, when the interaction's classifier needs it. */
   noteText(chunk: unknown): void {
-    if (typeof chunk === 'string' && this.interaction.keepsText) this.text += chunk;
+    if (
+      typeof chunk === 'string' &&
+      (this.interaction.keepsText || this.interaction.capturesCallContent)
+    )
+      this.text += chunk;
   }
 
   /** Appends a streamed chunk of a tool call's JSON arguments. */
@@ -569,6 +582,14 @@ export class BaseStreamObserver implements StreamObserver {
     const tool = this.tools.get(key);
     if (!tool || typeof chunk !== 'string' || chunk === '') return;
     tool.args = (typeof tool.args === 'string' ? tool.args : '') + chunk;
+  }
+
+  /** The tools seen so far as `output_tool_calls`, only when the call's content is captured. */
+  #toolCalls(): GenAiToolCall[] | undefined {
+    if (!this.tools.size || !this.interaction.capturesCallContent) return undefined;
+    return [...this.tools.values()].flatMap((t) =>
+      t.name ? [{ name: t.name, arguments: parseToolValue(t.args) }] : [],
+    );
   }
 
   #recordTools(): void {
@@ -609,6 +630,9 @@ export class BaseStreamObserver implements StreamObserver {
             cacheWriteTokens: this.cacheWriteTokens,
             cacheWrite1hTokens: this.cacheWrite1hTokens,
             usageKnown: false,
+            // What arrived before the failure or cut-off.
+            outputText: this.text || undefined,
+            outputToolCalls: this.#toolCalls(),
           });
           markRecorded(err, errorType);
         }
@@ -648,6 +672,7 @@ export class BaseStreamObserver implements StreamObserver {
         (this.inputTokens !== undefined || this.outputTokens !== undefined),
       startedAt: this.startedAt,
       outputText: this.text || undefined,
+      outputToolCalls: this.#toolCalls(),
     });
     if (recorded) this.#recordTools();
     if (this.ephemeral) this.interaction.end();

@@ -8,6 +8,19 @@
  *
  * @packageDocumentation
  */
+import type { GenAiMessage, GenAiPart } from '../core/call-content.js';
+import {
+  blobPart,
+  message,
+  messages,
+  otherPart,
+  reasoningPart,
+  textPart,
+  toolCallPart,
+  toolCalls,
+  toolResponsePart,
+  uriPart,
+} from '../core/genai-messages.js';
 import { callOptions, type CallOptions, type Interaction } from '../core/interaction.js';
 import { toolResultValue } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
@@ -175,6 +188,79 @@ class MessagesObserver extends BaseStreamObserver {
   }
 }
 
+type Block = Record<string, unknown>;
+
+/** An image or document block: inline data keeps its kind only. */
+function sourcePart(modality: string, block: Block): GenAiPart[] {
+  const source = block.source as { type?: string; media_type?: string; url?: string } | undefined;
+  return source?.type === 'url'
+    ? uriPart(modality, source.url, source.media_type)
+    : [blobPart(modality, source?.media_type)];
+}
+
+/** Content blocks of one message as parts; `tool_result` blocks are split out by the caller. */
+function blockParts(block: Block): GenAiPart[] {
+  switch (block.type) {
+    case 'text':
+      return textPart(block.text);
+    case 'thinking':
+      return reasoningPart(block.thinking);
+    case 'image':
+      return sourcePart('image', block);
+    case 'document':
+      return sourcePart('document', block);
+    case 'tool_use':
+    case 'server_tool_use':
+    case 'mcp_tool_use':
+      return toolCallPart(block.id, block.name, block.input);
+    default:
+      return otherPart(block.type);
+  }
+}
+
+/** A `tool_result` content: text as a string, anything else as its parts. */
+function toolResultResponse(content: unknown): unknown {
+  if (!Array.isArray(content)) return content;
+  const parts = (content as Block[]).flatMap(blockParts);
+  return parts.every((p) => p.type === 'text') ? parts.map((p) => p.content).join('') : parts;
+}
+
+/** `system` and `messages` of a request as GenAI messages; a `tool_result` block is a `tool` message. */
+function inputMessages(params: Record<string, unknown>): GenAiMessage[] {
+  const system = params.system;
+  const out = [
+    message(
+      'system',
+      typeof system === 'string'
+        ? textPart(system)
+        : Array.isArray(system)
+          ? (system as Block[]).flatMap(blockParts)
+          : [],
+    ),
+  ];
+  for (const m of Array.isArray(params.messages) ? (params.messages as Block[]) : []) {
+    const role = String(m.role);
+    if (typeof m.content === 'string') {
+      out.push(message(role, textPart(m.content)));
+      continue;
+    }
+    let parts: GenAiPart[] = [];
+    for (const block of Array.isArray(m.content) ? (m.content as Block[]) : []) {
+      if (block?.type !== 'tool_result') {
+        parts.push(...blockParts(block ?? {}));
+        continue;
+      }
+      out.push(message(role, parts));
+      parts = [];
+      out.push(
+        message('tool', [toolResponsePart(block.tool_use_id, toolResultResponse(block.content))]),
+      );
+    }
+    out.push(message(role, parts));
+  }
+  return messages(out);
+}
+
 function recordMessage(
   provider: string,
   interaction: Interaction,
@@ -184,6 +270,14 @@ function recordMessage(
 ): void {
   const usage = message.usage;
   const { total, read, write, write1h } = normalise(usage);
+  const tools = (message.content ?? [])
+    .filter((b) => b.type && TOOL_BLOCKS.has(b.type))
+    .map((b) => ({
+      id: b.id,
+      name: b.name,
+      mcpServer: b.type === 'mcp_tool_use' ? b.server_name : undefined,
+      args: b.input,
+    }));
   const recorded = interaction.recordCall({
     integration: INTEGRATION,
     provider,
@@ -204,15 +298,8 @@ function recordMessage(
     outputText:
       (message.content ?? []).map((b) => (b.type === 'text' ? (b.text ?? '') : '')).join('') ||
       undefined,
+    outputToolCalls: toolCalls(tools),
   });
-  const tools = (message.content ?? [])
-    .filter((b) => b.type && TOOL_BLOCKS.has(b.type))
-    .map((b) => ({
-      id: b.id,
-      name: b.name,
-      mcpServer: b.type === 'mcp_tool_use' ? b.server_name : undefined,
-      args: b.input,
-    }));
   if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
 }
 
@@ -248,6 +335,7 @@ function messagesInterceptor(
     analytics,
     details,
     onRequest: recordToolResults,
+    inputMessages,
     onResponse: (interaction, message, requestedModel, startedAt) =>
       recordMessage(provider, interaction, message as Message, requestedModel, startedAt),
     makeObserver: (interaction, ephemeral, model) =>

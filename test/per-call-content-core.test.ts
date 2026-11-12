@@ -1,0 +1,232 @@
+import { describe, expect, it } from 'vitest';
+import { configure, startInteraction } from '../src/index.ts';
+import { MAX_PROPERTIES_BYTES } from '../src/core/emit.ts';
+import { setup } from './helpers.ts';
+
+const call = { provider: 'openai', model: 'gpt-4o-mini', inputTokens: 10, outputTokens: 5 };
+const text = (role: string, content: string) => ({ role, parts: [{ type: 'text', content }] });
+const llmEvents = (analytics: ReturnType<typeof setup>) =>
+  analytics.named('ai_llm_response_received').map((e) => e.properties);
+const CONTENT_FIELDS = ['input_messages', 'input_truncated', 'output_text', 'output_tool_calls'];
+
+describe('call_index', () => {
+  it('counts calls from 1 in report order, by callCount, whatever the content settings', () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall({ ...call, responseId: 'a' });
+    i.recordCall({ ...call, responseId: 'b', callCount: 3 });
+    i.recordCall({ ...call, responseId: 'c' });
+    i.end();
+    const events = llmEvents(analytics);
+    expect(events.map((p) => p.call_index)).toEqual([1, 2, 5]);
+    for (const p of events) for (const key of CONTENT_FIELDS) expect(p).not.toHaveProperty(key);
+  });
+
+  it('is absent when emitLlmCalls is off (no call event at all)', () => {
+    const analytics = setup({ captureContent: true });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall({ ...call, inputMessages: [text('user', 'hi')], outputText: 'yo' });
+    i.end();
+    expect(analytics.named('ai_llm_response_received')).toHaveLength(0);
+    expect(JSON.stringify(analytics.events)).not.toContain('yo');
+  });
+
+  it('keeps counting across a pause and resume', () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall({ ...call, responseId: 'a' });
+    i.pause();
+    i.resume();
+    i.recordCall({ ...call, responseId: 'b' });
+    i.end();
+    expect(llmEvents(analytics).map((p) => p.call_index)).toEqual([1, 2]);
+  });
+
+  it('continues after a JSON-restored pause', () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const first = startInteraction({ userId: 'u' });
+    first.recordCall({ ...call, responseId: 'a' });
+    const snapshot = JSON.parse(JSON.stringify(first.pause())) as never;
+    const second = startInteraction({ resume: snapshot });
+    second.recordCall({ ...call, responseId: 'b' });
+    second.end();
+    expect(llmEvents(analytics).map((p) => p.call_index)).toEqual([1, 2]);
+  });
+});
+
+describe('per-call content on recordCall', () => {
+  it('sends input and output with emitLlmCalls and captureContent', () => {
+    const analytics = setup({ emitLlmCalls: true, captureContent: true });
+    const i = startInteraction({ userId: 'u' });
+    const input = [text('system', 'Be brief.'), text('user', 'Where is my order?')];
+    i.recordCall({
+      ...call,
+      inputMessages: input,
+      outputText: 'Checking.',
+      outputToolCalls: [{ name: 'lookup', arguments: '{"order":"1"}' }, { name: 'noop' }],
+    });
+    i.end();
+    const [p] = llmEvents(analytics);
+    expect(p).toMatchObject({
+      call_index: 1,
+      input_messages: input,
+      output_text: 'Checking.',
+      output_tool_calls: [{ name: 'lookup', arguments: { order: '1' } }, { name: 'noop' }],
+    });
+    expect(p).not.toHaveProperty('input_truncated');
+  });
+
+  it('sends only call_index with captureContent off', () => {
+    const analytics = setup({ emitLlmCalls: true, captureContent: false });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall({
+      ...call,
+      inputMessages: [text('user', 'secret')],
+      outputText: 'secret',
+      outputToolCalls: [{ name: 'lookup' }],
+    });
+    i.end();
+    const [p] = llmEvents(analytics);
+    expect(p?.call_index).toBe(1);
+    for (const key of CONTENT_FIELDS) expect(p).not.toHaveProperty(key);
+    expect(JSON.stringify(analytics.events)).not.toContain('secret');
+  });
+
+  it("follows the interaction's own captureContent over the global one", () => {
+    const analytics = setup({ emitLlmCalls: true, captureContent: false });
+    const i = startInteraction({ userId: 'u', captureContent: true });
+    i.recordCall({ ...call, outputText: 'visible' });
+    i.end();
+    expect(llmEvents(analytics)[0]?.output_text).toBe('visible');
+  });
+
+  it('masks every string like prompt_text, in messages and tool arguments', () => {
+    const analytics = setup({ emitLlmCalls: true, captureContent: true });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall({
+      ...call,
+      inputMessages: [
+        text('user', 'mail me at ann@example.com'),
+        {
+          role: 'assistant',
+          parts: [
+            { type: 'tool_call', id: 't1', name: 'send', arguments: { to: 'bob@example.com' } },
+          ],
+        },
+      ],
+      outputText: 'sent to cy@example.com',
+      outputToolCalls: [{ name: 'send', arguments: { to: 'di@example.com' } }],
+    });
+    i.end();
+    const text_ = JSON.stringify(analytics.events);
+    expect(text_).not.toContain('@example.com');
+    const [p] = llmEvents(analytics);
+    expect(p?.output_text).toBe('sent to [email]');
+    expect(p?.output_tool_calls).toEqual([{ name: 'send', arguments: { to: '[email]' } }]);
+  });
+
+  it('withholds a field whose redaction fails, like prompt_text', () => {
+    const analytics = setup({
+      emitLlmCalls: true,
+      captureContent: true,
+      redact: (t) => {
+        if (t.includes('boom')) throw new Error('hook failed');
+        return t;
+      },
+      onError: () => undefined,
+    });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall({
+      ...call,
+      inputMessages: [text('user', 'ok'), text('user', 'boom')],
+      outputText: 'fine',
+      outputToolCalls: [{ name: 'f', arguments: { q: 'boom' } }],
+    });
+    i.end();
+    const [p] = llmEvents(analytics);
+    expect(p?.output_text).toBe('fine');
+    for (const key of ['input_messages', 'input_truncated', 'output_tool_calls'])
+      expect(p).not.toHaveProperty(key);
+  });
+
+  it('sends nothing for calls past maxCallsPerInteraction', () => {
+    const analytics = setup({ emitLlmCalls: true, captureContent: true });
+    configure({ limits: { maxCallsPerInteraction: 1 } });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall({ ...call, responseId: 'a', outputText: 'one' });
+    i.recordCall({ ...call, responseId: 'b', outputText: 'two' });
+    i.recordCall({ ...call, responseId: 'c', outputText: 'three' });
+    i.end();
+    const events = llmEvents(analytics);
+    expect(events.map((p) => [p.call_index, p.output_text])).toEqual([
+      [1, 'one'],
+      [2, undefined],
+      [3, undefined],
+    ]);
+  });
+});
+
+describe('size cap', () => {
+  const big = (n: number) => 'x'.repeat(n);
+  const run = (input: unknown[], output?: string) => {
+    const analytics = setup({ emitLlmCalls: true, captureContent: true });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall({ ...call, inputMessages: input as never, outputText: output });
+    i.end();
+    const [p] = llmEvents(analytics);
+    return p!;
+  };
+
+  it('keeps everything that fits and sets no input_truncated', () => {
+    const p = run([text('system', 'S'), text('user', 'U')], 'out');
+    expect(p.input_messages).toHaveLength(2);
+    expect(p).not.toHaveProperty('input_truncated');
+  });
+
+  it('drops the oldest messages after the system prompt first', () => {
+    const history = [
+      text('system', 'SYSTEM'),
+      ...Array.from({ length: 9 }, (_, n) =>
+        text(n % 2 ? 'assistant' : 'user', `${n}:${big(4000)}`),
+      ),
+      text('user', 'LAST'),
+    ];
+    const p = run(history, 'out');
+    const kept = p.input_messages as Array<{ role: string; parts: Array<{ content: string }> }>;
+    expect(p.input_truncated).toBe(true);
+    expect(kept[0]?.parts[0]?.content).toBe('SYSTEM');
+    expect(kept.at(-1)?.parts[0]?.content).toBe('LAST');
+    // the middle keeps the newest of the history, contiguous
+    const middle = kept.slice(1, -1).map((m) => Number(m.parts[0]?.content.split(':')[0]));
+    expect(middle.length).toBeGreaterThan(0);
+    expect(middle.length).toBeLessThan(9);
+    expect(middle).toEqual(
+      Array.from({ length: middle.length }, (_, n) => 8 - middle.length + 1 + n),
+    );
+    expect(JSON.stringify(p).length).toBeLessThanOrEqual(MAX_PROPERTIES_BYTES);
+  });
+
+  it('shortens the longest string when dropping messages is not enough', () => {
+    const p = run([text('system', 'S'), text('user', big(40_000))], 'out');
+    const kept = p.input_messages as Array<{ parts: Array<{ content: string }> }>;
+    expect(p.input_truncated).toBe(true);
+    expect(kept).toHaveLength(2);
+    expect(kept[0]?.parts[0]?.content).toBe('S');
+    expect(kept[1]?.parts[0]?.content.length).toBeLessThan(30_000);
+    expect(kept[1]?.parts[0]?.content.length).toBeGreaterThan(20_000);
+    expect(Buffer.byteLength(JSON.stringify(p))).toBeLessThanOrEqual(MAX_PROPERTIES_BYTES);
+  });
+
+  it('measures the cap in bytes', () => {
+    const p = run([text('system', 'S'), text('user', '€'.repeat(12_000))], 'out');
+    expect(p.input_truncated).toBe(true);
+    expect(Buffer.byteLength(JSON.stringify(p))).toBeLessThanOrEqual(MAX_PROPERTIES_BYTES);
+  });
+
+  it('drops output_text before sacrificing the input when the rest alone is over the cap', () => {
+    const p = run([text('system', 'S'), text('user', 'U')], big(31_000));
+    expect(p).not.toHaveProperty('output_text');
+    expect(p.input_messages).toHaveLength(2);
+    expect(p).not.toHaveProperty('input_truncated');
+  });
+});
