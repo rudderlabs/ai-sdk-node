@@ -398,6 +398,200 @@ const CASES: Case[] = [
       span({ spanId: '00000000000000b2', attributes: { 'gen_ai.operation.name': 'chat' } }),
     ],
   },
+  {
+    name: 'error_text_stripped_by_default',
+    options: {},
+    compare: 'exact',
+    span: {
+      traceId: '4bf92f3577b34da6a3ce929d0e0e4736',
+      spanId: '00f067aa0ba902b7',
+      name: 'chat gpt-5',
+      kind: 'client',
+      startTimeUnixNano: '1760000000000000000',
+      endTimeUnixNano: '1760000002500250001',
+      resource: {
+        'service.name': 'chat-api',
+        'telemetry.sdk.language': 'fixture',
+      },
+      scope: {
+        name: 'fixture-instrumentation',
+        version: '1.0.0',
+      },
+      attributes: {
+        'gen_ai.operation.name': 'chat',
+      },
+      events: [
+        {
+          name: 'exception',
+          timeUnixNano: '1760000000100000000',
+          attributes: {
+            'exception.type': 'PromptError',
+            'exception.message':
+              'Could not answer prompt: email jane.doe@example.com, card 4111 1111 1111 1111',
+            'exception.stacktrace':
+              'PromptError: prompt for jane.doe@example.com\n  at chat (card 4111 1111 1111 1111)',
+            'exception.escaped': true,
+          },
+        },
+      ],
+      status: {
+        code: 'error',
+        message: 'Failed prompt: email jane.doe@example.com, card 4111 1111 1111 1111',
+      },
+    },
+  },
+  {
+    name: 'error_text_kept_with_capture',
+    options: {
+      captureContent: true,
+    },
+    compare: 'exact',
+    span: {
+      traceId: '4bf92f3577b34da6a3ce929d0e0e4736',
+      spanId: '00f067aa0ba902b7',
+      name: 'chat gpt-5',
+      kind: 'client',
+      startTimeUnixNano: '1760000000000000000',
+      endTimeUnixNano: '1760000002500250001',
+      resource: {
+        'service.name': 'chat-api',
+        'telemetry.sdk.language': 'fixture',
+      },
+      scope: {
+        name: 'fixture-instrumentation',
+        version: '1.0.0',
+      },
+      attributes: {
+        'gen_ai.operation.name': 'chat',
+      },
+      events: [
+        {
+          name: 'exception',
+          timeUnixNano: '1760000000100000000',
+          attributes: {
+            'exception.type': 'PromptError',
+            'exception.message':
+              'Could not answer prompt: email jane.doe@example.com, card 4111 1111 1111 1111',
+            'exception.stacktrace':
+              'PromptError: prompt for jane.doe@example.com\n  at chat (card 4111 1111 1111 1111)',
+            'exception.escaped': true,
+          },
+        },
+      ],
+      status: {
+        code: 'error',
+        message: 'Failed prompt: email jane.doe@example.com, card 4111 1111 1111 1111',
+      },
+    },
+  },
+  {
+    name: 'content_keys_stripped_from_resource_scope_and_links',
+    options: {},
+    compare: 'exact',
+    span: {
+      traceId: '4bf92f3577b34da6a3ce929d0e0e4736',
+      spanId: '00f067aa0ba902b7',
+      name: 'chat gpt-5',
+      kind: 'client',
+      startTimeUnixNano: '1760000000000000000',
+      endTimeUnixNano: '1760000002500250001',
+      resource: {
+        'service.name': 'chat-api',
+        'gen_ai.input.messages':
+          '[{"role":"user","parts":[{"type":"text","content":"I am jane.doe@example.com, card 4111 1111 1111 1111"}]}]',
+        'input.value': 'reach me at jane.doe@example.com',
+        'ai.request.headers.authorization': 'Bearer gw-0123456789abcdef0123',
+        'http.request.header.authorization': 'Bearer request-secret',
+        'http.response.header.set-cookie': 'sid=response-secret',
+      },
+      scope: {
+        name: 'fixture-instrumentation',
+        version: '1.0.0',
+        attributes: {
+          'scope.component': 'chat-instrumentation',
+          'gen_ai.input.messages':
+            '[{"role":"user","parts":[{"type":"text","content":"I am jane.doe@example.com, card 4111 1111 1111 1111"}]}]',
+          'input.value': 'reach me at jane.doe@example.com',
+          'ai.request.headers.authorization': 'Bearer gw-0123456789abcdef0123',
+          'http.request.header.authorization': 'Bearer request-secret',
+          'http.response.header.set-cookie': 'sid=response-secret',
+        },
+      },
+      attributes: {
+        'gen_ai.operation.name': 'chat',
+      },
+      links: [
+        {
+          traceId: '11111111111111111111111111111111',
+          spanId: '2222222222222222',
+          attributes: {
+            'link.relationship': 'retry',
+            'gen_ai.input.messages':
+              '[{"role":"user","parts":[{"type":"text","content":"I am jane.doe@example.com, card 4111 1111 1111 1111"}]}]',
+            'input.value': 'reach me at jane.doe@example.com',
+            'ai.request.headers.authorization': 'Bearer gw-0123456789abcdef0123',
+            'http.request.header.authorization': 'Bearer request-secret',
+            'http.response.header.set-cookie': 'sid=response-secret',
+          },
+        },
+      ],
+    },
+  },
+  {
+    name: 'content_keys_in_resource_scope_and_links_with_capture',
+    options: {
+      captureContent: true,
+    },
+    compare: 'exact',
+    span: {
+      traceId: '4bf92f3577b34da6a3ce929d0e0e4736',
+      spanId: '00f067aa0ba902b7',
+      name: 'chat gpt-5',
+      kind: 'client',
+      startTimeUnixNano: '1760000000000000000',
+      endTimeUnixNano: '1760000002500250001',
+      resource: {
+        'service.name': 'chat-api',
+        'gen_ai.input.messages':
+          '[{"role":"user","parts":[{"type":"text","content":"I am jane.doe@example.com, card 4111 1111 1111 1111"}]}]',
+        'input.value': 'reach me at jane.doe@example.com',
+        'ai.request.headers.authorization': 'Bearer gw-0123456789abcdef0123',
+        'http.request.header.authorization': 'Bearer request-secret',
+        'http.response.header.set-cookie': 'sid=response-secret',
+      },
+      scope: {
+        name: 'fixture-instrumentation',
+        version: '1.0.0',
+        attributes: {
+          'scope.component': 'chat-instrumentation',
+          'gen_ai.input.messages':
+            '[{"role":"user","parts":[{"type":"text","content":"I am jane.doe@example.com, card 4111 1111 1111 1111"}]}]',
+          'input.value': 'reach me at jane.doe@example.com',
+          'ai.request.headers.authorization': 'Bearer gw-0123456789abcdef0123',
+          'http.request.header.authorization': 'Bearer request-secret',
+          'http.response.header.set-cookie': 'sid=response-secret',
+        },
+      },
+      attributes: {
+        'gen_ai.operation.name': 'chat',
+      },
+      links: [
+        {
+          traceId: '11111111111111111111111111111111',
+          spanId: '2222222222222222',
+          attributes: {
+            'link.relationship': 'retry',
+            'gen_ai.input.messages':
+              '[{"role":"user","parts":[{"type":"text","content":"I am jane.doe@example.com, card 4111 1111 1111 1111"}]}]',
+            'input.value': 'reach me at jane.doe@example.com',
+            'ai.request.headers.authorization': 'Bearer gw-0123456789abcdef0123',
+            'http.request.header.authorization': 'Bearer request-secret',
+            'http.response.header.set-cookie': 'sid=response-secret',
+          },
+        },
+      ],
+    },
+  },
 ];
 
 /** The fixture span after the span processor's `onStart` ran under the case's AI context. */
@@ -455,11 +649,25 @@ function build(c: Case) {
   return message ? wire(message) : null;
 }
 
+/** OTLP attributes are maps; their KeyValue array order is not part of the wire contract. */
+function normalizeAttributeOrder(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(normalizeAttributeOrder);
+  if (value === null || typeof value !== 'object') return value;
+  return Object.fromEntries(
+    Object.entries(value).map(([key, child]) => [
+      key,
+      key === 'attributes' && Array.isArray(child)
+        ? [...child].sort((a, b) => a.key.localeCompare(b.key)).map(normalizeAttributeOrder)
+        : normalizeAttributeOrder(child),
+    ]),
+  );
+}
+
 describe('cross-language conformance fixture', () => {
   if (process.env.UPDATE_FIXTURES || !existsSync(FIXTURE)) {
     const fixture = {
       description:
-        "Span inputs and the exact ai_otel_span message (minus context.wrapperLibrary and the type key the RudderStack client adds) both SDKs must produce. Cases with aiContext/interaction run the span processor (created with linkTraceId when the case sets it) onStart under that AI context (and interaction) first; expectedInteractionTraceId is the interaction trace id afterwards (null: none); expectedExportedByDefault is whether the default AI-span filter exports the started span. Generated by ai-sdk-node test/tracing/conformance.test.ts. With captureContent, string values of content attributes and every attribute of content events are masked as spec/fixtures/redaction-v0.1.json specifies (a withheld value is removed); ai.request.headers.*, http.request.header.* and http.response.header.* attributes and the client address, user agent and URL attributes (client.address, http.client_ip, net.peer.ip, network.peer.address, user_agent.original, http.user_agent, url.full, url.path, url.query, http.url, http.target) are never exported. A case with `spans` (instead of `span`) exports them in one batch through the exporter; `client.throw_on_span_id` makes the client's track() throw for that span's message; `expected` is then the list of messages the client received (the export result is FAILED).",
+        "Span inputs and the exact ai_otel_span message (minus context.wrapperLibrary and the type key the RudderStack client adds) both SDKs must produce. Cases with aiContext/interaction run the span processor (created with linkTraceId when the case sets it) onStart under that AI context (and interaction) first; expectedInteractionTraceId is the interaction trace id afterwards (null: none); expectedExportedByDefault is whether the default AI-span filter exports the started span. Generated by ai-sdk-node test/tracing/conformance.test.ts. With captureContent, string values of content attributes and every attribute of content events are masked as spec/fixtures/redaction-v0.1.json specifies (a withheld value is removed); ai.request.headers.*, http.request.header.* and http.response.header.* attributes and the client address, user agent and URL attributes (client.address, http.client_ip, net.peer.ip, network.peer.address, user_agent.original, http.user_agent, url.full, url.path, url.query, http.url, http.target) are never exported. A case with `spans` (instead of `span`) exports them in one batch through the exporter; `client.throw_on_span_id` makes the client's track() throw for that span's message; `expected` is then the list of messages the client received (the export result is FAILED). Span inputs optionally include scope.attributes (an attribute map) and links (an array of {traceId, spanId, attributes}, with attributes an attribute map).",
       schema_version: '0.1',
       cases: CASES.map((c) => ({ ...c, expected: build(c) })),
     };
@@ -486,7 +694,7 @@ describe('cross-language conformance fixture', () => {
       if (c.expectedExportedByDefault !== undefined)
         expect(isAiSpan(startedSpan(c).span)).toBe(c.expectedExportedByDefault);
       if (c.compare === 'exact') {
-        expect(actual).toEqual(c.expected);
+        expect(normalizeAttributeOrder(actual)).toEqual(normalizeAttributeOrder(c.expected));
       } else {
         expect(actual.properties!.truncated).toBe(true);
         expect(actual.messageId).toBe(c.expected.messageId);

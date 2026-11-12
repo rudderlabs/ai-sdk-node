@@ -59,7 +59,8 @@ export interface FixtureSpan {
   events?: { name: string; timeUnixNano: string; attributes?: Attributes }[];
   status?: { code: 'unset' | 'ok' | 'error'; message?: string };
   resource?: Attributes;
-  scope?: { name: string; version?: string };
+  scope?: { name: string; version?: string; attributes?: Attributes };
+  links?: { traceId: string; spanId: string; attributes?: Attributes }[];
 }
 
 const KINDS = {
@@ -95,7 +96,10 @@ export function fixtureToSpan(f: FixtureSpan): ReadableSpan {
       ...(f.status?.message ? { message: f.status.message } : {}),
     },
     attributes: f.attributes ?? {},
-    links: [],
+    links: (f.links ?? []).map((link) => ({
+      context: { traceId: link.traceId, spanId: link.spanId, traceFlags: 1 },
+      attributes: link.attributes ?? {},
+    })),
     events: (f.events ?? []).map((e) => ({
       name: e.name,
       time: hr(e.timeUnixNano),

@@ -13,7 +13,7 @@ import {
 import { maskContent, stripContent } from './content.js';
 import { summarizeGenAi } from './genai.js';
 import { defaultIdentity } from './identity.js';
-import { hrTimeToNanos, spanToOtlp } from './otlp.js';
+import { getScopeAttributes, hrTimeToNanos, spanToOtlp } from './otlp.js';
 import { jsonByteLength, truncateToFit } from './truncate.js';
 import type {
   GenAiSummary,
@@ -103,9 +103,15 @@ export function spanToTrackMessage(
   const endNanos = hrTimeToNanos(span.endTime);
   const durationNanos = endNanos > startNanos ? endNanos - startNanos : 0n;
 
-  const content = options.captureContent
-    ? maskContent({ attributes: span.attributes, events: span.events })
-    : stripContent({ attributes: span.attributes, events: span.events });
+  const rawContent = {
+    attributes: span.attributes,
+    events: span.events,
+    resourceAttributes: span.resource.attributes,
+    scopeAttributes: getScopeAttributes(span),
+    links: span.links,
+    status: span.status,
+  };
+  const content = options.captureContent ? maskContent(rawContent) : stripContent(rawContent);
   const otlp = spanToOtlp(span, content);
 
   const properties: Record<string, unknown> = {
@@ -120,7 +126,7 @@ export function spanToTrackMessage(
     duration_ms: Number(durationNanos / 1000n) / 1000,
     status_code: STATUS_NAMES[span.status.code] ?? 'unset',
   };
-  if (span.status.message) properties.status_message = span.status.message;
+  if (content.status?.message) properties.status_message = content.status.message;
   const sessionId = spanOrResourceString(span, 'session.id') ?? preset.resolveSessionId?.(span);
   if (sessionId) properties.session_id = sessionId;
   const interactionId = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]);
