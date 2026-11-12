@@ -18,6 +18,8 @@ import {
 } from '../core/errors.js';
 import {
   blobPart,
+  modalityOf,
+  responseOf,
   message,
   messages,
   otherPart,
@@ -243,12 +245,6 @@ const toolCallOf = (
   agentName,
 });
 
-/** `image/png` -> `image`; the GenAI modalities, else `file`. */
-const modalityOf = (mediaType: unknown): string => {
-  const top = typeof mediaType === 'string' ? mediaType.split('/')[0] : undefined;
-  return top === 'image' || top === 'audio' || top === 'video' ? top : 'file';
-};
-
 /** A file part's data: a URL is a `uri`, inline bytes or base64 a `blob` (kind only). */
 function filePart(part: { data?: unknown; mediaType?: unknown }): GenAiPart[] {
   const modality = modalityOf(part.mediaType);
@@ -258,8 +254,29 @@ function filePart(part: { data?: unknown; mediaType?: unknown }): GenAiPart[] {
 }
 
 /** A tool result's payload as the SDK sent it: `output.value`, or the whole output when it has none. */
-const toolOutputOf = (part: { output?: { value?: unknown } }): unknown =>
-  part.output && 'value' in part.output ? part.output.value : part.output;
+const toolOutputOf = (part: { output?: { type?: unknown; value?: unknown } }): unknown => {
+  const { output } = part;
+  if (output?.type === 'content' && Array.isArray(output.value))
+    return responseOf((output.value as Array<Record<string, unknown>>).flatMap(contentOutputPart));
+  return output && 'value' in output ? output.value : output;
+};
+
+/** One part of a `content` tool output: text, or media as a kind-only blob (never the data). */
+function contentOutputPart(part: Record<string, unknown>): GenAiPart[] {
+  switch (part.type) {
+    case 'text':
+      return textPart(part.text);
+    case 'media':
+    case 'image-data':
+    case 'file-data':
+      return [blobPart(modalityOf(part.mediaType), part.mediaType)];
+    case 'image-url':
+    case 'file-url':
+      return uriPart(modalityOf(part.mediaType), part.url, part.mediaType);
+    default:
+      return otherPart(part.type);
+  }
+}
 
 /** The prompt a model call was sent (language model prompt, v5-v7) as GenAI messages. */
 function promptMessages(prompt: unknown): GenAiMessage[] {

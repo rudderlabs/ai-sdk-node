@@ -830,6 +830,30 @@ const CASES: Case[] = [
           },
         ]),
       }),
+      span('chat gpt-5', 2000, 2900, {
+        ...openaiChat({ 'gen_ai.response.id': 'chatcmpl-3' }),
+        'gen_ai.input.messages': JSON.stringify([
+          {
+            role: 'tool',
+            parts: [
+              {
+                type: 'tool_call_response',
+                id: 'call_1',
+                response: {
+                  image: {
+                    type: 'image',
+                    source_type: 'base64',
+                    data: 'SECRETTOOLB64',
+                    mime_type: 'image/png',
+                  },
+                  bytes: { 0: 83, 1: 69 },
+                  note: 'ok',
+                },
+              },
+            ],
+          },
+        ]),
+      }),
       end,
     ],
   },

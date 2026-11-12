@@ -315,3 +315,77 @@ describe('call_index with a merged twin', () => {
     expect(llmEvents(analytics).map((p) => p.call_index)).toEqual([1, 4]);
   });
 });
+
+describe('review fixes', () => {
+  it('does not run the redact hook for content once the interaction is over', () => {
+    let calls = 0;
+    const analytics = setup({
+      emitLlmCalls: true,
+      captureContent: true,
+      redact: (t) => {
+        calls++;
+        return t;
+      },
+      credits: () => {
+        i.end(); // the hook ends the interaction before content would be built
+        return 1;
+      },
+    });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall({ ...call, inputMessages: [text('user', 'hi')], outputText: 'yo' });
+    expect(calls).toBe(0);
+    expect(
+      analytics.named('ai_llm_response_received').every((e) => !('output_text' in e.properties)),
+    ).toBe(true);
+  });
+
+  it('stops buffering streamed text at the masking cap', async () => {
+    setup({ emitLlmCalls: true, captureContent: true });
+    const { BaseStreamObserver } = await import('../src/internal/intercept.ts');
+    const i = startInteraction({ userId: 'u' });
+    const observer = new BaseStreamObserver('openai', 'openai', i, false, 'm');
+    for (let n = 0; n < 10; n++) observer.noteText('a'.repeat(20_000));
+    expect(observer.text.length).toBe(40_000);
+    i.end();
+  });
+
+  it('restores call_index of a pending call from a snapshot', () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const i = startInteraction({
+      resume: {
+        interaction_id: 'pending-run',
+        conversation_id: 'c',
+        trigger: 'user',
+        user_id: 'u',
+        pause_count: 1,
+        total_paused_ms: 0,
+        paused_at: 1,
+        call_sequence: 5,
+        pending_calls: [
+          {
+            provider: 'openai',
+            model: 'm',
+            call_event_pending: true,
+            call_index: 5,
+            input_tokens: 3,
+            output_tokens: 1,
+            matched: true,
+          },
+        ],
+      } as never,
+    });
+    i.recordCall({ ...call, responseId: 'next' });
+    i.end();
+    expect(llmEvents(analytics).map((p) => p.call_index)).toEqual([5, 6]);
+  });
+
+  it('writes call_index of pending calls into the snapshot only with emitLlmCalls', () => {
+    for (const emitLlmCalls of [true, false]) {
+      setup({ emitLlmCalls });
+      const i = startInteraction({ userId: 'u' });
+      i.recordCall({ ...call, responseId: 'a' });
+      const snapshot = i.pause() as unknown as { pending_calls?: Array<Record<string, unknown>> };
+      for (const p of snapshot.pending_calls ?? []) expect('call_index' in p).toBe(emitLlmCalls);
+    }
+  });
+});

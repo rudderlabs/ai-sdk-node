@@ -48,7 +48,9 @@ import {
   type StartInteractionOptions,
 } from '../core/interaction.js';
 import {
+  audioMime,
   blobPart,
+  fileRefPart,
   message,
   messages,
   otherPart,
@@ -239,8 +241,9 @@ const roleOf = (value: unknown): string => {
 /** An image or file by URL, or inline as a data URL (kind only, never the bytes); else its type name. */
 function mediaPart(modality: string, value: unknown, type: string): GenAiPart[] {
   const url = text(object(value)?.url) ?? text(value);
-  if (url?.startsWith('data:')) return [blobPart(modality, /^data:([^;,]*)/.exec(url)?.[1])];
-  return url && /^[a-z][a-z\d+.-]*:\/\//i.test(url) ? uriPart(modality, url) : otherPart(type);
+  return url && /^(data:|[a-z][a-z\d+.-]*:\/\/)/i.test(url)
+    ? uriPart(modality, url)
+    : otherPart(type);
 }
 
 /** Parts of a Responses or Chat Completions message content. */
@@ -255,8 +258,11 @@ function contentParts(content: unknown): GenAiPart[] {
     if (type === 'input_image' || type === 'image') return mediaPart('image', part.image, type);
     if (type === 'image_url') return mediaPart('image', part.image_url, type);
     if (type === 'input_file' || type === 'file')
-      return mediaPart('file', part.file ?? part.file_data ?? part.file_url, type);
-    if (type === 'input_audio' || type === 'audio') return [blobPart('audio')];
+      return typeof part.file_id === 'string'
+        ? fileRefPart('document', part.file_id)
+        : mediaPart('document', part.file ?? part.file_data ?? part.file_url, type);
+    if (type === 'input_audio' || type === 'audio')
+      return [blobPart('audio', audioMime(object(part.input_audio)?.format))];
     return otherPart(type);
   });
 }

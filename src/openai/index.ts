@@ -7,7 +7,10 @@ import { errorTypeForError, statusForErrorType } from '../core/errors.js';
 import { callOptions, nonEmpty, type CallOptions, type Interaction } from '../core/interaction.js';
 import type { GenAiMessage, GenAiPart } from '../core/call-content.js';
 import {
+  audioMime,
   blobPart,
+  fileRefPart,
+  responseOf,
   message,
   messages,
   otherPart,
@@ -156,9 +159,17 @@ const itemToolArgs = (item: ResponsesItem): unknown =>
 
 /** A URL or `data:` URI as a part: inline data keeps its kind only. */
 function mediaPart(modality: string, url: unknown): GenAiPart[] {
-  if (typeof url !== 'string') return [];
-  const inline = /^data:([^;,]*)/.exec(url);
-  return inline ? [blobPart(modality, inline[1])] : uriPart(modality, url);
+  return uriPart(modality, url);
+}
+
+/** An OpenAI file input: by `file_id`, URL, or inline `file_data` (kind only). */
+function filePart(part: Record<string, unknown>): GenAiPart[] {
+  const file = (part.file ?? part) as Record<string, unknown>;
+  if (typeof file.file_id === 'string') return fileRefPart('document', file.file_id);
+  if (typeof file.file_url === 'string') return uriPart('document', file.file_url);
+  return typeof file.file_data === 'string'
+    ? uriPart('document', file.file_data)
+    : otherPart(part.type);
 }
 
 /** Content of an OpenAI message or Responses item: a string, or typed parts. */
@@ -178,9 +189,19 @@ function openaiParts(content: unknown): GenAiPart[] {
       case 'image_url':
         return mediaPart('image', (part.image_url as { url?: unknown } | undefined)?.url);
       case 'input_image':
-        return mediaPart('image', part.image_url);
+        return typeof part.file_id === 'string'
+          ? fileRefPart('image', part.file_id)
+          : mediaPart('image', part.image_url);
       case 'input_audio':
-        return [blobPart('audio', (part.input_audio as { format?: unknown } | undefined)?.format)];
+        return [
+          blobPart(
+            'audio',
+            audioMime((part.input_audio as { format?: unknown } | undefined)?.format),
+          ),
+        ];
+      case 'file':
+      case 'input_file':
+        return filePart(part);
       default:
         return otherPart(type);
     }
@@ -213,8 +234,7 @@ function chatInputMessages(params: Record<string, unknown>): GenAiMessage[] {
 /** A tool result's content: text as a string, anything else as its parts. */
 function textOrParts(content: unknown): unknown {
   if (typeof content === 'string' || content === undefined) return content;
-  const parts = openaiParts(content);
-  return parts.every((p) => p.type === 'text') ? parts.map((p) => p.content).join('') : parts;
+  return responseOf(openaiParts(content));
 }
 
 /** Responses `instructions` and `input` as GenAI messages. */
@@ -393,7 +413,7 @@ function chatInterceptor(
         usageKnown: usage != null,
         startedAt,
         outputText: choice?.message?.content ?? undefined,
-        outputToolCalls: toolCalls(tools),
+        outputToolCalls: interaction.capturesCallContent ? toolCalls(tools) : undefined,
       });
       // a repeated response (same ID) must not add its tool calls again
       if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
@@ -501,7 +521,7 @@ function recordResponse(
     usageKnown: usageKnown && usage != null,
     startedAt,
     outputText: response.output_text ?? responsesText(response),
-    outputToolCalls: toolCalls(tools),
+    outputToolCalls: interaction.capturesCallContent ? toolCalls(tools) : undefined,
   });
   // a repeated response (same ID) must not add its tool calls again
   if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);

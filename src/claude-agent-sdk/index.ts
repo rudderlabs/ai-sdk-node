@@ -37,6 +37,7 @@ import {
 } from '../core/interaction.js';
 import {
   blobPart,
+  fileRefPart,
   message,
   messages,
   otherPart,
@@ -302,6 +303,7 @@ const isObject = (v: unknown): v is Record<string, unknown> =>
 function sourcePart(modality: string, block: Record<string, unknown>): GenAiPart[] {
   const source = isObject(block.source) ? block.source : {};
   if (source.type === 'url') return uriPart(modality, source.url);
+  if (source.type === 'file') return fileRefPart(modality, source.file_id, source.media_type);
   if (source.type === 'text') return textPart(source.data);
   return source.type === 'base64' || source.data !== undefined
     ? [blobPart(modality, source.media_type)]
@@ -325,7 +327,7 @@ function userMessages(content: unknown): GenAiMessage[] {
       out.push(message('tool', [toolResponsePart(value.tool_use_id, withoutBytes(value.content))]));
     } else if (type === 'text') parts.push(...textPart(value.text));
     else if (type === 'image') parts.push(...sourcePart('image', value));
-    else if (type === 'document') parts.push(...sourcePart('file', value));
+    else if (type === 'document') parts.push(...sourcePart('document', value));
     else parts.push(...otherPart(type));
   }
   flush();

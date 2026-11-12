@@ -68,6 +68,35 @@ export const uriPart = (modality: string, uri: unknown, mimeType?: unknown): Gen
   ];
 };
 
+/** `image`, `audio` or `video` from a media type (`image/png`); anything else is a `document`. */
+export const modalityOf = (mimeType: unknown): string => {
+  const top = typeof mimeType === 'string' ? mimeType.split('/')[0] : undefined;
+  return top === 'image' || top === 'audio' || top === 'video' ? top : 'document';
+};
+
+/** `audio/<format>` for an audio format name (`mp3` is `audio/mpeg`). */
+export const audioMime = (format: unknown): string | undefined =>
+  typeof format === 'string' && format !== ''
+    ? `audio/${format.toLowerCase() === 'mp3' ? 'mpeg' : format.toLowerCase()}`
+    : undefined;
+
+/** A file the provider holds, by its ID: `{ type: 'file', modality, mime_type?, file_id }`. */
+export const fileRefPart = (modality: string, fileId: unknown, mimeType?: unknown): GenAiPart[] =>
+  typeof fileId === 'string' && fileId !== ''
+    ? [
+        {
+          type: 'file',
+          modality,
+          ...(typeof mimeType === 'string' && mimeType ? { mime_type: mimeType } : {}),
+          file_id: fileId,
+        },
+      ]
+    : [];
+
+/** A tool result built from parts: text only is one string, anything else the list of parts. */
+export const responseOf = (parts: GenAiPart[]): unknown =>
+  parts.every((p) => p.type === 'text') ? parts.map((p) => p.content).join('') : parts;
+
 /** A part the SDK does not map: its type name only. */
 export const otherPart = (type: unknown): GenAiPart[] =>
   typeof type === 'string' && type !== '' ? [{ type }] : [];

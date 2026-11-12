@@ -123,7 +123,7 @@ describe('Google Gen AI per-call content', () => {
         parts: [
           { type: 'text', content: 'Thanks, and this image?' },
           { type: 'blob', modality: 'image', mime_type: 'image/png' },
-          { type: 'uri', modality: 'file', uri: 'gs://b/a.pdf', mime_type: 'application/pdf' },
+          { type: 'uri', modality: 'document', uri: 'gs://b/a.pdf', mime_type: 'application/pdf' },
         ],
       },
     ]);
@@ -392,16 +392,14 @@ describe('Bedrock per-call content', () => {
       },
       {
         role: 'tool',
-        parts: [
-          { type: 'tool_call_response', id: 't1', response: [{ json: { status: 'shipped' } }] },
-        ],
+        parts: [{ type: 'tool_call_response', id: 't1', response: { status: 'shipped' } }],
       },
       {
         role: 'user',
         parts: [
           { type: 'text', content: 'And this picture and file?' },
           { type: 'blob', modality: 'image', mime_type: 'image/png' },
-          { type: 'uri', modality: 'file', uri: 's3://bucket/a.pdf' },
+          { type: 'uri', modality: 'document', uri: 's3://bucket/a.pdf' },
           { type: 'guardContent' },
         ],
       },

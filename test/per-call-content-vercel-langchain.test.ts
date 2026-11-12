@@ -110,7 +110,7 @@ describe('vercel-ai-sdk per-call content', () => {
           role: 'user',
           parts: [
             { type: 'uri', modality: 'image', uri: 'https://x.test/a.png', mime_type: 'image/png' },
-            { type: 'blob', modality: 'file', mime_type: 'application/pdf' },
+            { type: 'blob', modality: 'document', mime_type: 'application/pdf' },
           ],
         },
       ],

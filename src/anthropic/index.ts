@@ -11,6 +11,8 @@
 import type { GenAiMessage, GenAiPart } from '../core/call-content.js';
 import {
   blobPart,
+  fileRefPart,
+  responseOf,
   message,
   messages,
   otherPart,
@@ -192,10 +194,30 @@ type Block = Record<string, unknown>;
 
 /** An image or document block: inline data keeps its kind only. */
 function sourcePart(modality: string, block: Block): GenAiPart[] {
-  const source = block.source as { type?: string; media_type?: string; url?: string } | undefined;
-  return source?.type === 'url'
-    ? uriPart(modality, source.url, source.media_type)
-    : [blobPart(modality, source?.media_type)];
+  const source = block.source as
+    | {
+        type?: string;
+        media_type?: string;
+        url?: string;
+        file_id?: string;
+        data?: string;
+        content?: unknown;
+      }
+    | undefined;
+  switch (source?.type) {
+    case 'url':
+      return uriPart(modality, source.url, source.media_type);
+    case 'file':
+      return fileRefPart(modality, source.file_id, source.media_type);
+    case 'text':
+      return textPart(source.data);
+    case 'content':
+      return Array.isArray(source.content) ? (source.content as Block[]).flatMap(blockParts) : [];
+    case 'base64':
+      return [blobPart(modality, source.media_type)];
+    default:
+      return otherPart(block.type);
+  }
 }
 
 /** Content blocks of one message as parts; `tool_result` blocks are split out by the caller. */
@@ -221,8 +243,7 @@ function blockParts(block: Block): GenAiPart[] {
 /** A `tool_result` content: text as a string, anything else as its parts. */
 function toolResultResponse(content: unknown): unknown {
   if (!Array.isArray(content)) return content;
-  const parts = (content as Block[]).flatMap(blockParts);
-  return parts.every((p) => p.type === 'text') ? parts.map((p) => p.content).join('') : parts;
+  return responseOf((content as Block[]).flatMap(blockParts));
 }
 
 /** `system` and `messages` of a request as GenAI messages; a `tool_result` block is a `tool` message. */
@@ -298,7 +319,7 @@ function recordMessage(
     outputText:
       (message.content ?? []).map((b) => (b.type === 'text' ? (b.text ?? '') : '')).join('') ||
       undefined,
-    outputToolCalls: toolCalls(tools),
+    outputToolCalls: interaction.capturesCallContent ? toolCalls(tools) : undefined,
   });
   if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
 }

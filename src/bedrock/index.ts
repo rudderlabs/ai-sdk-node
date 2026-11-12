@@ -18,6 +18,7 @@ import {
 import type { GenAiMessage, GenAiPart, GenAiToolCall } from '../core/call-content.js';
 import {
   blobPart,
+  responseOf,
   message,
   messages as keepMessages,
   otherPart,
@@ -124,6 +125,18 @@ function mediaPart(modality: string, block: unknown, mime?: string): GenAiPart[]
   return s3 ? uriPart(modality, s3.uri, mime) : [blobPart(modality, mime)];
 }
 
+/** A `toolResult` content as sent: one `json` block is its value, text only a string, else parts. */
+function toolResultResponse(content: unknown): unknown {
+  if (!Array.isArray(content)) return content;
+  const [only] = content as unknown[];
+  if (content.length === 1 && isRecord(only) && 'json' in only) return only.json;
+  return responseOf(
+    content.flatMap((b: unknown) =>
+      isRecord(b) && 'json' in b ? [{ type: 'json', content: b.json }] : blockParts(b).parts,
+    ),
+  );
+}
+
 /** One Converse content block as GenAI parts, or a tool result (`response`) to send as its own message. */
 function blockParts(block: unknown): { parts: GenAiPart[]; response?: GenAiPart } {
   if (!isRecord(block)) return { parts: [] };
@@ -137,7 +150,10 @@ function blockParts(block: unknown): { parts: GenAiPart[]; response?: GenAiPart 
   if (isRecord(block.toolResult))
     return {
       parts: [],
-      response: toolResponsePart(block.toolResult.toolUseId, block.toolResult.content),
+      response: toolResponsePart(
+        block.toolResult.toolUseId,
+        toolResultResponse(block.toolResult.content),
+      ),
     };
   if (isRecord(block.reasoningContent))
     return isRecord(block.reasoningContent.reasoningText)
@@ -153,7 +169,7 @@ function blockParts(block: unknown): { parts: GenAiPart[]; response?: GenAiPart 
       ),
     };
   if (isRecord(block.video)) return { parts: mediaPart('video', block.video) };
-  if (isRecord(block.document)) return { parts: mediaPart('file', block.document) };
+  if (isRecord(block.document)) return { parts: mediaPart('document', block.document) };
   return { parts: otherPart(key) };
 }
 

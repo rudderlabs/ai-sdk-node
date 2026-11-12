@@ -27,6 +27,7 @@ import {
 import type { GenAiMessage, GenAiPart, GenAiToolCall } from '../core/call-content.js';
 import {
   blobPart,
+  modalityOf,
   message,
   messages as keepMessages,
   otherPart,
@@ -184,12 +185,6 @@ function afcTurns(response: GenResponse): Array<[Content, Content]> {
 
 const isRecord = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === 'object' && !Array.isArray(v);
-
-/** `image/png` as `image`; anything but image, audio or video is a `file`. */
-const modalityOf = (mime: unknown): string => {
-  const kind = typeof mime === 'string' ? mime.split('/')[0] : undefined;
-  return kind === 'image' || kind === 'audio' || kind === 'video' ? kind : 'file';
-};
 
 /** Part fields that qualify another field instead of being a part kind. */
 const PART_META = new Set(['thought', 'thoughtSignature', 'videoMetadata', 'mediaResolution']);

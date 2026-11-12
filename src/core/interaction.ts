@@ -633,6 +633,7 @@ const PENDING_CALL_FIELDS: PendingFields = [
   ['requested_model', 'requestedModel', 's'],
   ['agent_name', 'agentName', 's'],
   ['call_count', 'callCount', 'i'],
+  ['call_index', 'callIndex', 'pi'],
   ['error_count', 'errorCount', 'i'],
   ['input_tokens', 'inputTokens', 'i'],
   ['output_tokens', 'outputTokens', 'i'],
@@ -1453,14 +1454,13 @@ export class Interaction {
       }
     }
     // Masked here, so an event never holds unmasked content; sent and dropped with the call event.
-    const content =
-      state.config.emitLlmCalls && this.captureContent
-        ? captureCallContent({
-            inputMessages: call.inputMessages ?? ambientDetails?.inputMessages,
-            outputText: call.outputText,
-            outputToolCalls: call.outputToolCalls,
-          })
-        : undefined;
+    const content = this.capturesCallContent
+      ? captureCallContent({
+          inputMessages: call.inputMessages ?? ambientDetails?.inputMessages,
+          outputText: call.outputText,
+          outputToolCalls: call.outputToolCalls,
+        })
+      : undefined;
     if (this.ended) return false;
     // A retained key (restored from a snapshot) has no record to merge into.
     if (responseKey && this.#seen.has(responseKey) && !this.#seen.get(responseKey)) return false;
@@ -2200,8 +2200,14 @@ export class Interaction {
     if (this.#primary) s.primary = { ...this.#primary };
     if (this.#outcome) s.outcome_hint = { ...this.#outcome };
     const calls = this.#allCalls();
+    // `call_index` is only needed by call events, which `emitLlmCalls` sends.
+    const callRecord = (c: RecordedCall): Record<string, unknown> => {
+      const record = pendingRecord(c, PENDING_CALL_FIELDS);
+      if (!state.config.emitLlmCalls) Reflect.deleteProperty(record, 'call_index');
+      return record;
+    };
     const pending: Array<Record<string, unknown>> = calls.map((c) => ({
-      ...pendingRecord(c, PENDING_CALL_FIELDS),
+      ...callRecord(c),
       ...(c.overflow?.unpricedOk ? { unpriced: true } : {}),
       ...(c.overflow?.unpricedServerTools ? { fees_unknown: true } : {}),
       ...(c === this.#last ? { last: true } : {}),
@@ -2212,7 +2218,7 @@ export class Interaction {
     for (const c of new Set([this.#last, lastOk])) {
       if (c && !calls.includes(c))
         pending.push({
-          ...pendingRecord(c, PENDING_CALL_FIELDS),
+          ...callRecord(c),
           history_only: true,
           ...(c === this.#last ? { last: true } : {}),
           ...(c === lastOk ? { last_ok: true } : {}),

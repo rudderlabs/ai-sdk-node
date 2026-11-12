@@ -19,6 +19,9 @@ import {
 import { currentInteraction } from '../core/context.js';
 import {
   blobPart,
+  fileRefPart,
+  modalityOf,
+  responseOf,
   message,
   messages,
   otherPart,
@@ -234,9 +237,6 @@ function usageOf(output: LLMResult, provider?: string) {
 const obj = (v: unknown): Record<string, unknown> | undefined =>
   v && typeof v === 'object' ? (v as Record<string, unknown>) : undefined;
 
-/** `data:image/png;base64,...` -> `image/png` */
-const dataUrlMime = (url: string): string | undefined => /^data:([^;,]+)/.exec(url)?.[1];
-
 const ROLES: Record<string, string> = {
   human: 'user',
   user: 'user',
@@ -250,14 +250,16 @@ const ROLES: Record<string, string> = {
 
 /** A media content block (`image_url`, `image`, `audio`, `file`) as a `uri` or `blob` part. */
 function mediaPart(b: Record<string, unknown>): GenAiPart[] {
-  const modality = b.type === 'image_url' ? 'image' : String(b.type);
   const mime = str(b.mime_type) ?? str(b.mimeType) ?? str(obj(b.source)?.media_type);
+  const modality =
+    b.type === 'image_url' || b.type === 'image'
+      ? 'image'
+      : b.type === 'audio'
+        ? 'audio'
+        : modalityOf(mime);
   const url = str(b.type === 'image_url' ? (obj(b.image_url)?.url ?? b.image_url) : b.url);
-  if (url) {
-    return url.startsWith('data:')
-      ? [blobPart(modality, mime ?? dataUrlMime(url))]
-      : uriPart(modality, url, mime);
-  }
+  if (url) return uriPart(modality, url, mime);
+  if (b.source_type === 'id') return fileRefPart(modality, b.id ?? b.file_id, mime);
   // inline base64 / bytes: the kind only
   return [blobPart(modality, mime)];
 }
@@ -285,11 +287,16 @@ function contentParts(content: unknown, calls: boolean): GenAiPart[] {
       case 'function_call':
         return calls ? [] : toolCallPart(b.id, b.name, b.input ?? b.args ?? b.arguments);
       case 'tool_result':
-        return [toolResponsePart(b.tool_use_id, b.content)];
+        return [toolResponsePart(b.tool_use_id, toolContent(b.content))];
       default:
         return otherPart(b.type);
     }
   });
+}
+
+/** A tool message's content: a string as is, content blocks as text or parts (never media data). */
+function toolContent(content: unknown): unknown {
+  return Array.isArray(content) ? responseOf(contentParts(content, false)) : content;
 }
 
 /** Tool calls an AI message carries: LangChain's `tool_calls`, else the OpenAI-shaped kwargs. */
@@ -316,7 +323,8 @@ function chatMessages(list: unknown): GenAiMessage[] {
       const kind = typeof type === 'string' ? type : undefined;
       // A generic ChatMessage carries its own role.
       const role = ROLES[kind ?? ''] ?? str(m.role) ?? kind ?? 'user';
-      if (role === 'tool') return message('tool', [toolResponsePart(m.tool_call_id, m.content)]);
+      if (role === 'tool')
+        return message('tool', [toolResponsePart(m.tool_call_id, toolContent(m.content))]);
       const calls = role === 'assistant' ? messageToolCalls(m) : [];
       return message(role, [...contentParts(m.content, calls.length > 0), ...calls]);
     }),

@@ -16,6 +16,7 @@ import {
   type Interaction,
 } from '../core/interaction.js';
 import type { GenAiMessage, GenAiToolCall } from '../core/call-content.js';
+import { MAX_MASKED_CODE_POINTS } from '../core/redact.js';
 import { state } from '../core/state.js';
 import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, Integration } from '../core/types.js';
@@ -524,6 +525,7 @@ export class BaseStreamObserver implements StreamObserver {
   details: CallDetails | undefined;
   /** Answer text streamed so far, kept only for the classifier and for `output_text`. */
   text = '';
+  #points = 0;
   /** Gateway/provider-reported cost, when exposed in the stream. */
   costUsd: number | undefined;
   /** Service tier the provider reported (raw; the core normalises it). */
@@ -570,11 +572,13 @@ export class BaseStreamObserver implements StreamObserver {
 
   /** Appends streamed answer text, when the interaction's classifier needs it. */
   noteText(chunk: unknown): void {
-    if (
-      typeof chunk === 'string' &&
-      (this.interaction.keepsText || this.interaction.capturesCallContent)
-    )
+    if (typeof chunk !== 'string') return;
+    if (this.interaction.keepsText) this.text += chunk;
+    // `output_text` is cut at the masking cap, so stop buffering once it is reached.
+    else if (this.#points < MAX_MASKED_CODE_POINTS && this.interaction.capturesCallContent) {
       this.text += chunk;
+      this.#points += Array.from(chunk).length;
+    }
   }
 
   /** Appends a streamed chunk of a tool call's JSON arguments. */

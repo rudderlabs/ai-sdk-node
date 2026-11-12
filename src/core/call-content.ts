@@ -77,6 +77,60 @@ const dataMime = (uri: string): { mime_type?: string } => {
   return mime ? { mime_type: mime } : {};
 };
 
+const DATA_URI = /^data:([a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+)?(;[^,]*)?,/i;
+const PAYLOAD_KEYS = new Set(['data', 'bytes', 'base64', 'b64_json']);
+const MEDIA_KEYS = new Set(['mime_type', 'mimeType', 'media_type', 'mediaType', 'source_type']);
+const MEDIA_TYPES = new Set([
+  'image',
+  'audio',
+  'video',
+  'document',
+  'file',
+  'media',
+  'blob',
+  'image-data',
+  'file-data',
+  'input_audio',
+  'input_image',
+  'input_file',
+]);
+
+/** Native byte buffers, `{ "0": 1, "1": 2 }` byte objects and `{ type: 'Buffer', data: [...] }`. */
+function isBytes(v: unknown): boolean {
+  if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) return true;
+  if (!isObject(v)) return false;
+  const keys = Object.keys(v);
+  const byte = (n: unknown): boolean =>
+    Number.isInteger(n) && (n as number) >= 0 && (n as number) <= 255;
+  if (v.type === 'Buffer' && Array.isArray(v.data)) return v.data.every(byte);
+  return keys.length > 0 && keys.every((k) => /^\d+$/.test(k) && byte(v[k]));
+}
+
+/**
+ * Removes inline binary from any value: byte arrays are deleted (from their object or array), a
+ * `data:` URI string becomes `data:<media type>`, and an object that looks like media (a
+ * `mime_type`, `mimeType`, `media_type`, `mediaType` or `source_type` key, or a media
+ * `type`) loses its `data`, `bytes`, `base64` and `b64_json` keys.
+ */
+export function stripBinary(value: unknown): unknown {
+  if (typeof value === 'string') {
+    const uri = DATA_URI.exec(value);
+    return uri ? `data:${uri[1] ?? ''}` : value;
+  }
+  if (Array.isArray(value)) return value.filter((v) => !isBytes(v)).map(stripBinary);
+  if (isObject(value)) {
+    const media =
+      Object.keys(value).some((k) => MEDIA_KEYS.has(k)) ||
+      (typeof value.type === 'string' && MEDIA_TYPES.has(value.type));
+    return Object.fromEntries(
+      Object.entries(value)
+        .filter(([k, v]) => !isBytes(v) && !(media && PAYLOAD_KEYS.has(k)))
+        .map(([k, v]) => [k, stripBinary(v)]),
+    );
+  }
+  return value;
+}
+
 /** Messages as `{ role, parts: [{ type, ... }] }`; anything else is skipped. */
 function wellFormed(messages: unknown): GenAiMessage[] {
   if (!Array.isArray(messages)) return [];
@@ -102,7 +156,7 @@ export function captureCallContent(call: {
   const messages = wellFormed(call.inputMessages);
   if (messages.length) {
     const hit = { cut: false };
-    const masked = maskValue(capStrings(messages, hit)) as GenAiMessage[] | undefined;
+    const masked = maskValue(capStrings(stripBinary(messages), hit)) as GenAiMessage[] | undefined;
     if (masked) {
       content.inputMessages = masked;
       if (hit.cut) content.inputTruncated = true;
@@ -121,7 +175,7 @@ export function captureCallContent(call: {
     });
     if (calls.length) {
       const hit = { cut: false };
-      const masked = maskValue(capStrings(calls, hit)) as GenAiToolCall[] | undefined;
+      const masked = maskValue(capStrings(stripBinary(calls), hit)) as GenAiToolCall[] | undefined;
       if (masked) content.outputToolCalls = masked;
     }
   }
