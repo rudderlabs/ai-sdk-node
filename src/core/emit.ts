@@ -8,6 +8,7 @@ import {
   RudderStackAiError,
   warnOnce,
 } from './debug.js';
+import { trimInputMessages, type GenAiMessage } from './call-content.js';
 import { armExitFlush } from './exit.js';
 import { sample, samplingProperties } from './sample.js';
 import { state } from './state.js';
@@ -56,8 +57,9 @@ const propertiesBytes = (p: Record<string, unknown>): number => {
 
 /**
  * `properties` within {@link MAX_PROPERTIES_BYTES}, so an oversized event keeps its metrics rather
- * than being dropped whole: captured text goes first (`response_text`, `prompt_text`,
- * `action_details.feedback_text`), then `tool_breakdown` and `usage_breakdown` entries from the end.
+ * than being dropped whole: a call's `input_messages` shrink first (oldest after the system prompt,
+ * then the longest strings), then captured text goes (`output_text`, `output_tool_calls`,
+ * `response_text`, `prompt_text`, `action_details.feedback_text`), then `tool_breakdown` and `usage_breakdown` entries from the end.
  */
 export function fitProperties(
   event: string,
@@ -70,7 +72,30 @@ export function fitProperties(
     warnOnce('event-too-large', `${event} was over ${MAX_PROPERTIES_BYTES} bytes; trimmed it`);
     return p;
   };
-  for (const key of ['response_text', 'prompt_text']) {
+  if (Array.isArray(p.input_messages)) {
+    // Output that overflows on its own goes first, so the input is not shortened for nothing.
+    const { input_messages: input, ...rest } = p;
+    for (const key of ['output_text', 'output_tool_calls']) {
+      if (propertiesBytes(rest) <= MAX_PROPERTIES_BYTES) break;
+      Reflect.deleteProperty(rest, key);
+      Reflect.deleteProperty(p, key);
+    }
+    p.input_messages = input;
+    if (fits()) return trimmed();
+    // Oldest messages after the system prompt go first, then the longest strings are shortened.
+    p.input_truncated = true;
+    const fitted = trimInputMessages(
+      p.input_messages as GenAiMessage[],
+      propertiesBytes(p) - MAX_PROPERTIES_BYTES,
+    );
+    if (fitted) p.input_messages = fitted;
+    else {
+      Reflect.deleteProperty(p, 'input_messages');
+      Reflect.deleteProperty(p, 'input_truncated');
+    }
+    if (fits()) return trimmed();
+  }
+  for (const key of ['output_text', 'output_tool_calls', 'response_text', 'prompt_text']) {
     if (!(key in p)) continue;
     Reflect.deleteProperty(p, key);
     if (fits()) return trimmed();

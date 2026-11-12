@@ -18,6 +18,7 @@ import type {
   SDKUserMessage,
 } from '@anthropic-ai/claude-agent-sdk';
 import { BoundedMap, BoundedSet } from '../core/bounded.js';
+import type { GenAiMessage, GenAiPart, GenAiToolCall } from '../core/call-content.js';
 import { currentContext, currentInteraction } from '../core/context.js';
 import { reportError, RudderStackAiError, safe, warnOnce } from '../core/debug.js';
 import {
@@ -34,6 +35,18 @@ import {
   type LlmCall,
   type StartInteractionOptions,
 } from '../core/interaction.js';
+import {
+  blobPart,
+  fileRefPart,
+  message,
+  messages,
+  otherPart,
+  reasoningPart,
+  textPart,
+  toolCallPart,
+  toolResponsePart,
+  uriPart,
+} from '../core/genai-messages.js';
 import { round8 } from '../core/pricing.js';
 import { state } from '../core/state.js';
 import { normalizeProvider } from '../core/provider-normalization.js';
@@ -261,6 +274,109 @@ const FRESH = 'fresh';
 const subagentName = (value: unknown): string | undefined =>
   typeof value === 'string' ? nonEmpty(value.trim()) : undefined;
 
+/** The prompt each turn's interaction was started with, as the first user message of its history. */
+const turnPrompts = new WeakMap<Interaction, string>();
+
+/**
+ * What the message stream shows of one API call: the conversation up to it (this stream's prompt,
+ * assistant messages and tool results; the CLI's own system prompt, memory files, tool definitions
+ * and history from before the stream are never exposed) and what the model answered.
+ */
+interface CallDraft {
+  input: GenAiMessage[];
+  parts: GenAiPart[];
+  text: string;
+  tools: GenAiToolCall[];
+}
+
+/** One conversation: the main loop, or a subagent (its launching tool-use ID). */
+interface Thread {
+  history: GenAiMessage[];
+  /** The latest call, added to the history once something follows it. */
+  pending?: CallDraft | undefined;
+}
+
+const isObject = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === 'object' && !Array.isArray(v);
+
+/** An image or document block: its kind, URL or media type, never the bytes. */
+function sourcePart(modality: string, block: Record<string, unknown>): GenAiPart[] {
+  const source = isObject(block.source) ? block.source : {};
+  if (source.type === 'url') return uriPart(modality, source.url);
+  if (source.type === 'file') return fileRefPart(modality, source.file_id, source.media_type);
+  if (source.type === 'text') return textPart(source.data);
+  return source.type === 'base64' || source.data !== undefined
+    ? [blobPart(modality, source.media_type)]
+    : otherPart(block.type);
+}
+
+/** User-side blocks as GenAI messages: tool results become `tool` messages, the rest `user`. */
+function userMessages(content: unknown): GenAiMessage[] {
+  if (typeof content === 'string') return messages([message('user', textPart(content))]);
+  const out: Array<GenAiMessage | undefined> = [];
+  let parts: GenAiPart[] = [];
+  const flush = (): void => {
+    out.push(message('user', parts));
+    parts = [];
+  };
+  for (const value of Array.isArray(content) ? content : []) {
+    if (!isObject(value)) continue;
+    const { type } = value;
+    if (type === 'tool_result') {
+      flush();
+      out.push(message('tool', [toolResponsePart(value.tool_use_id, withoutBytes(value.content))]));
+    } else if (type === 'text') parts.push(...textPart(value.text));
+    else if (type === 'image') parts.push(...sourcePart('image', value));
+    else if (type === 'document') parts.push(...sourcePart('document', value));
+    else parts.push(...otherPart(type));
+  }
+  flush();
+  return messages(out);
+}
+
+/** A tool result as the CLI sent it, with inline image and file bytes left out. */
+function withoutBytes(content: unknown): unknown {
+  if (!Array.isArray(content)) return content;
+  return content.map((block: unknown) => {
+    if (!isObject(block) || !isObject(block.source) || block.source.data === undefined)
+      return block;
+    const { data: _data, ...source } = block.source;
+    return { ...block, source };
+  });
+}
+
+/** Adds an assistant message's blocks to the call's answer. */
+function draftBlocks(draft: CallDraft, content: unknown): void {
+  for (const value of Array.isArray(content) ? content : []) {
+    if (!isObject(value)) continue;
+    const { type } = value;
+    if (type === 'text') {
+      if (typeof value.text === 'string') draft.text += value.text;
+      draft.parts.push(...textPart(value.text));
+    } else if (type === 'thinking') draft.parts.push(...reasoningPart(value.thinking));
+    else if (type === 'tool_use' || type === 'server_tool_use' || type === 'mcp_tool_use') {
+      if (typeof value.name === 'string' && value.name)
+        draft.tools.push({ name: value.name, arguments: value.input });
+      draft.parts.push(...toolCallPart(value.id, value.name, value.input));
+    } else draft.parts.push(...otherPart(type));
+  }
+}
+
+/** A call's content for `recordCall`; nothing for a call the stream did not show. */
+const draftContent = (
+  call: ObservedCall,
+): Pick<LlmCall, 'inputMessages' | 'outputText' | 'outputToolCalls'> => ({
+  inputMessages: call.draft?.input.length ? call.draft.input : undefined,
+  outputText: nonEmpty(call.draft?.text),
+  outputToolCalls: call.draft?.tools.length ? call.draft.tools : undefined,
+});
+
+/** The system prompt the app gave the CLI, when it is plain text (a preset's text is not exposed). */
+function systemPromptText(value: unknown): string | undefined {
+  const prompt = isObject(value) && value.type === 'custom' ? value.prompt : value;
+  return typeof prompt === 'string' && prompt ? prompt : undefined;
+}
+
 /**
  * Turns SDK results into calls. `modelUsage` and `total_cost_usd` are cumulative over
  * a session, so each result is recorded as the difference from the previous one (the
@@ -296,6 +412,12 @@ export class ResultRecorder {
   #turnMessages = new BoundedMap<string, ObservedCall>('claude-agent-sdk.turnMessages');
   /** A baseline not yet checked against a result. */
   #baselinePending = false;
+  /** Conversations seen on the stream (main loop `''`, subagents by launching tool-use ID), for per-call input. */
+  #threads = new BoundedMap<string, Thread>('claude-agent-sdk.threads');
+  /** Prompts subagents were launched with: the first message of their conversation. */
+  #taskPrompts = new BoundedMap<string, string>('claude-agent-sdk.taskPrompts');
+  #prompted = new WeakSet<Interaction>();
+  readonly #system: GenAiMessage[];
   /** A result mapped without its message stream cannot identify CLI-only usage rows. */
   readonly #standalone: boolean;
   readonly #agentName: string | undefined;
@@ -365,14 +487,17 @@ export class ResultRecorder {
       remembered = true,
       agentName,
       env = process.env,
+      systemPrompt,
     }: {
       baseline?: ClaudeUsageBaseline | undefined;
       resumed?: boolean;
       remembered?: boolean;
       agentName?: string | undefined;
       env?: NodeJS.ProcessEnv | undefined;
+      systemPrompt?: string | undefined;
     } = {},
   ) {
+    this.#system = messages([message('system', textPart(systemPrompt))]);
     this.#agentName = nonEmpty(agentName);
     this.#env = env;
     this.#standalone = callsByModel !== undefined;
@@ -448,6 +573,9 @@ export class ResultRecorder {
           cacheRead: num(u.cache_read_input_tokens),
           cacheWrite: num(u.cache_creation_input_tokens),
           usageKnown: hasUsage,
+          draft: interaction.capturesCallContent
+            ? this.#startDraft(interaction, parentId)
+            : undefined,
         });
       } else if (m.id) {
         // streamed messages carry the message_start usage: keep the highest output count seen
@@ -462,6 +590,8 @@ export class ResultRecorder {
           });
         }
       }
+      const draft = m.id ? this.#turnMessages.get(m.id)?.draft : undefined;
+      if (draft) draftBlocks(draft, m.content);
       if (message.parent_tool_use_id) {
         this.#subagentsResolved.add(message.parent_tool_use_id);
         if (m.id) this.#lastSubagentMessage.set(message.parent_tool_use_id, m.id);
@@ -500,15 +630,71 @@ export class ResultRecorder {
                 ? subagentName((block.input as { subagent_type?: unknown } | null)?.subagent_type)
                 : undefined;
             if (subagent) this.#taskAgents.set(block.id, subagent);
+            const launched = (block.input as { prompt?: unknown } | null)?.prompt;
+            if (SUBAGENT_TOOLS.has(block.name) && typeof launched === 'string')
+              this.#taskPrompts.set(block.id, launched);
           }
         } else if (block.type === 'text' && block.text) interaction.firstTokenAt();
       }
     } else if (message.type === 'user') {
+      this.#observeInput(interaction, message);
       this.#observeToolResults(interaction, message);
     } else if (message.type === 'stream_event' && message.event.type === 'content_block_delta') {
       interaction.firstTokenAt();
     }
     return message.type === 'result';
+  }
+
+  /** A call starts: its input is the conversation so far, led by the app's system prompt on the main loop. */
+  #startDraft(interaction: Interaction, parentId: string | undefined): CallDraft {
+    const thread = this.#thread(parentId);
+    this.#commit(thread);
+    if (!parentId && !this.#prompted.has(interaction)) {
+      this.#prompted.add(interaction);
+      const prompt = turnPrompts.get(interaction);
+      if (prompt) thread.history.push(...messages([message('user', textPart(prompt))]));
+    } else if (parentId && !thread.history.length) {
+      const launched = this.#taskPrompts.get(parentId);
+      if (launched) thread.history.push(...messages([message('user', textPart(launched))]));
+    }
+    const draft: CallDraft = {
+      input: [...(parentId ? [] : this.#system), ...thread.history],
+      parts: [],
+      text: '',
+      tools: [],
+    };
+    thread.pending = draft;
+    return draft;
+  }
+
+  #thread(parentId: string | undefined): Thread {
+    const key = parentId ?? '';
+    let thread = this.#threads.get(key);
+    if (!thread) {
+      thread = { history: [] };
+      this.#threads.set(key, thread);
+    }
+    return thread;
+  }
+
+  /** The latest call joins the history once something follows it. */
+  #commit(thread: Thread): void {
+    const { pending } = thread;
+    thread.pending = undefined;
+    if (pending) thread.history.push(...messages([message('assistant', pending.parts)]));
+    const max = state.config.limits.maxMapEntries;
+    if (thread.history.length > max) thread.history.splice(0, thread.history.length - max);
+  }
+
+  /** User-side messages (tool results, extra prompts) join their conversation's history. */
+  #observeInput(interaction: Interaction, user: SDKUserMessage): void {
+    if (!interaction.capturesCallContent) return;
+    // A detached call is still running: nothing was sent for it yet.
+    if ((user.tool_use_result as { detachedToolCall?: unknown } | undefined)?.detachedToolCall)
+      return;
+    const thread = this.#thread(user.parent_tool_use_id ?? undefined);
+    this.#commit(thread);
+    thread.history.push(...userMessages(user.message.content));
   }
 
   /** A tool_result answers a tool_use seen earlier in this run: its outcome and how long it took. */
@@ -723,22 +909,26 @@ export class ResultRecorder {
                 ? round8(Math.max(d.cost - allocated, 0))
                 : round8(totalWeight ? (d.cost * (weights[i] ?? 0)) / totalWeight : 0);
           if (costUsd !== undefined) allocated = round8(allocated + costUsd);
-          interaction.recordCall({
-            integration: INTEGRATION,
-            provider: this.#providerOf(d.provider, g.model),
-            model: g.model,
-            inputTokens: g.input + g.cacheRead + g.cacheWrite,
-            outputTokens: g.output,
-            ...(thinking ? { reasoningTokens: Math.min(thinking[i] ?? 0, g.output) } : {}),
-            cachedInputTokens: g.cacheRead,
-            cacheWriteTokens: g.cacheWrite,
-            costUsd,
-            callCount: g.calls,
-            agentName: g.agentName,
-            finishReason:
-              g.main && alias === primaryAlias ? (result.stop_reason ?? undefined) : undefined,
-            ...extras.get(g),
-          });
+          recordGroup(
+            interaction,
+            {
+              integration: INTEGRATION,
+              provider: this.#providerOf(d.provider, g.model),
+              model: g.model,
+              inputTokens: g.input + g.cacheRead + g.cacheWrite,
+              outputTokens: g.output,
+              ...(thinking ? { reasoningTokens: Math.min(thinking[i] ?? 0, g.output) } : {}),
+              cachedInputTokens: g.cacheRead,
+              cacheWriteTokens: g.cacheWrite,
+              costUsd,
+              callCount: g.calls,
+              agentName: g.agentName,
+              finishReason:
+                g.main && alias === primaryAlias ? (result.stop_reason ?? undefined) : undefined,
+              ...extras.get(g),
+            },
+            g,
+          );
         });
         continue;
       }
@@ -844,19 +1034,23 @@ export class ResultRecorder {
     );
     // The main model's call is recorded last and carries the result's stop reason.
     for (const g of [...groups.values()].sort((a, b) => Number(a === main) - Number(b === main))) {
-      interaction.recordCall({
-        integration: INTEGRATION,
-        provider: providerFor(g.model),
-        model: g.model,
-        inputTokens: g.input + g.cacheRead + g.cacheWrite,
-        outputTokens: g.output,
-        cachedInputTokens: g.cacheRead,
-        cacheWriteTokens: g.cacheWrite,
-        callCount: g.calls,
-        agentName: g.agentName,
-        finishReason: g === main ? (result.stop_reason ?? undefined) : undefined,
-        ...extras.get(g),
-      });
+      recordGroup(
+        interaction,
+        {
+          integration: INTEGRATION,
+          provider: providerFor(g.model),
+          model: g.model,
+          inputTokens: g.input + g.cacheRead + g.cacheWrite,
+          outputTokens: g.output,
+          cachedInputTokens: g.cacheRead,
+          cacheWriteTokens: g.cacheWrite,
+          callCount: g.calls,
+          agentName: g.agentName,
+          finishReason: g === main ? (result.stop_reason ?? undefined) : undefined,
+          ...extras.get(g),
+        },
+        g,
+      );
     }
     if (this.#mainModel)
       this.#selectPrimary(interaction, this.#mainModel, providerFor(this.#mainModel));
@@ -887,6 +1081,7 @@ export class ResultRecorder {
         agentName: c.agentName,
         // a message without usage: tokens unknown, so the call stays unpriced
         usageKnown: c.usageKnown !== false,
+        ...(interaction.capturesCallContent ? draftContent(c) : {}),
       });
     if (this.#mainModel)
       interaction.primaryModel(this.#mainModel, this.#providerOf(undefined, this.#mainModel));
@@ -905,6 +1100,8 @@ export class ResultRecorder {
       const key = JSON.stringify([c.agentName ?? '', c.main, c.model]);
       const g = groups.get(key) ?? {
         ...c,
+        draft: undefined,
+        msgs: [],
         input: 0,
         output: 0,
         cacheRead: 0,
@@ -916,6 +1113,7 @@ export class ResultRecorder {
       g.cacheRead += c.cacheRead;
       g.cacheWrite += c.cacheWrite;
       g.calls += 1;
+      g.msgs.push(c);
       groups.set(key, g);
     }
     const u = (result?.usage ?? {}) as unknown as Record<string, unknown>;
@@ -945,6 +1143,79 @@ export class ResultRecorder {
   }
 }
 
+/**
+ * Records a group's call. With per-call content captured it is recorded as the calls it adds up
+ * (the SDK reports totals per model; each call's share follows its own streamed usage, and the
+ * shares add up to the group's totals), so every call carries its own input and output.
+ */
+function recordGroup(interaction: Interaction, call: LlmCall, g: ObservedGroup): void {
+  const calls = g.msgs;
+  if (!interaction.capturesCallContent || !calls.length) {
+    interaction.recordCall(call);
+    return;
+  }
+  const [only] = calls;
+  if (only && calls.length === 1) {
+    interaction.recordCall({ ...call, ...draftContent(only) });
+    return;
+  }
+  const even = calls.map(() => 1);
+  const cacheRead = allocate(
+    call.cachedInputTokens ?? 0,
+    calls.map((c) => c.cacheRead),
+    even,
+  );
+  const cacheWrite = allocate(
+    call.cacheWriteTokens ?? 0,
+    calls.map((c) => c.cacheWrite),
+    even,
+  );
+  const fresh = allocate(
+    Math.max(
+      (call.inputTokens ?? 0) - (call.cachedInputTokens ?? 0) - (call.cacheWriteTokens ?? 0),
+      0,
+    ),
+    calls.map((c) => c.input),
+    even,
+  );
+  const output = allocate(
+    call.outputTokens ?? 0,
+    calls.map((c) => c.output),
+    even,
+  );
+  const thinking =
+    call.reasoningTokens === undefined ? undefined : allocate(call.reasoningTokens, output, even);
+  const oneHour = allocate(call.cacheWrite1hTokens ?? 0, cacheWrite, even);
+  const weights = calls.map(priceWeight);
+  const totalWeight = weights.reduce((a, w) => a + w, 0);
+  let allocated = 0;
+  calls.forEach((c, i) => {
+    const last = i === calls.length - 1;
+    const costUsd =
+      call.costUsd === undefined
+        ? undefined
+        : last
+          ? round8(Math.max(call.costUsd - allocated, 0))
+          : round8(totalWeight ? (call.costUsd * (weights[i] ?? 0)) / totalWeight : 0);
+    if (costUsd !== undefined) allocated = round8(allocated + costUsd);
+    interaction.recordCall({
+      ...call,
+      inputTokens: (fresh[i] ?? 0) + (cacheRead[i] ?? 0) + (cacheWrite[i] ?? 0),
+      outputTokens: output[i] ?? 0,
+      reasoningTokens: thinking ? Math.min(thinking[i] ?? 0, output[i] ?? 0) : undefined,
+      cachedInputTokens: cacheRead[i] ?? 0,
+      cacheWriteTokens: cacheWrite[i] ?? 0,
+      cacheWrite1hTokens: oneHour[i] ?? 0,
+      costUsd,
+      callCount: 1,
+      // the SDK reports hosted tool runs per turn, not per call: the first call carries them
+      serverToolCalls: i === 0 ? call.serverToolCalls : undefined,
+      finishReason: last ? call.finishReason : undefined,
+      ...draftContent(c),
+    });
+  });
+}
+
 interface ObservedCall {
   model: string;
   /** Main loop (no `parent_tool_use_id`) rather than a subagent. */
@@ -956,10 +1227,14 @@ interface ObservedCall {
   cacheWrite: number;
   /** `false` when the message reported no usage. */
   usageKnown?: boolean;
+  /** What the stream showed of the call, kept only while per-call content is captured. */
+  draft?: CallDraft | undefined;
 }
 
 interface ObservedGroup extends ObservedCall {
   calls: number;
+  /** The calls this group adds up, in order. */
+  msgs: ObservedCall[];
   /** Tokens known exactly (the main loop's, from `result.usage`). */
   exact?: boolean;
 }
@@ -1011,7 +1286,9 @@ function splitModelTotals(groups: readonly ObservedGroup[], totals: UsageTotals)
   }));
 }
 
-const priceWeight = (g: ObservedGroup): number =>
+const priceWeight = (
+  g: Pick<ObservedCall, 'input' | 'output' | 'cacheRead' | 'cacheWrite'>,
+): number =>
   g.input * PRICE_WEIGHTS.input +
   g.cacheRead * PRICE_WEIGHTS.cacheRead +
   g.cacheWrite * PRICE_WEIGHTS.cacheWrite +
@@ -1345,6 +1622,7 @@ export function trackedQuery(
       prompt: watch ?? 'string',
       env: options?.env ?? process.env,
       aborted: () => options?.abortController?.signal.aborted === true,
+      systemPrompt: systemPromptText(options?.systemPrompt),
     },
   );
   // Keep the Query control methods available on the returned object.
@@ -1397,6 +1675,7 @@ function track(
     prompt,
     aborted = () => false,
     env,
+    systemPrompt,
   }: {
     resumed: boolean;
     remembered?: boolean;
@@ -1404,6 +1683,8 @@ function track(
     prompt: 'string' | PromptWatch | undefined;
     aborted?: () => boolean;
     env?: NodeJS.ProcessEnv | undefined;
+    /** The app's plain-text system prompt, shown as the first input message of main-loop calls. */
+    systemPrompt?: string | undefined;
   },
 ): AsyncGenerator<SDKMessage, void, undefined> {
   const {
@@ -1429,6 +1710,7 @@ function track(
     remembered,
     agentName,
     env,
+    systemPrompt,
   });
   let primaryOrder = 0;
   const markPrimary = (interaction: Interaction): void => {
@@ -1444,15 +1726,17 @@ function track(
     sent: SentPrompt | undefined,
     trigger: 'user' | 'system' = 'user',
   ): Interaction => {
+    const promptText = sent?.text ?? (first ? options.promptText : undefined);
     const interaction = startInteraction({
       ...options,
       // A turn's own user message text, else the first turn's known prompt.
-      promptText: sent?.text ?? (first ? options.promptText : undefined),
+      promptText,
       ...(trigger === 'system' ? { trigger, emitPrompt: false } : {}),
       startedAt: sent?.at,
       adapterAnalytics: analytics,
     });
     first = false;
+    if (promptText && interaction.capturesCallContent) turnPrompts.set(interaction, promptText);
     interaction.integration ??= INTEGRATION;
     // Later turns stay in the first turn's conversation.
     options.conversationId = interaction.conversationId;
@@ -1513,6 +1797,8 @@ function track(
         outer.adoptAnalytics(analytics);
         outer.integration ??= INTEGRATION;
         outer.keepPrompt(interactionOptions.promptText);
+        if (interactionOptions.promptText && outer.capturesCallContent)
+          turnPrompts.set(outer, interactionOptions.promptText);
         const interaction = outer;
         detachBeforeEnd = interaction.beforeEnd(() => {
           if (streamOpen && (!sawResult || turnOpen))

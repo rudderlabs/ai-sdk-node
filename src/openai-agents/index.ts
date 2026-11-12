@@ -32,6 +32,7 @@ import type {
 } from '@openai/agents';
 import { BoundedMap, BoundedSet } from '../core/bounded.js';
 import { currentInteraction } from '../core/context.js';
+import type { GenAiMessage, GenAiPart, GenAiToolCall } from '../core/call-content.js';
 import { debugError, errorKind, safe, warnOnce } from '../core/debug.js';
 import {
   answerEnd,
@@ -46,6 +47,19 @@ import {
   type Interaction,
   type StartInteractionOptions,
 } from '../core/interaction.js';
+import {
+  audioMime,
+  blobPart,
+  fileRefPart,
+  message,
+  messages,
+  otherPart,
+  reasoningPart,
+  textPart,
+  toolCallPart,
+  toolResponsePart,
+  uriPart,
+} from '../core/genai-messages.js';
 import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, ResponseStatus } from '../core/types.js';
 import { mcpMeta } from '../internal/mcp-meta.js';
@@ -110,6 +124,8 @@ interface RunTracking {
   streamResponseId?: string | undefined;
   /** Set once the trace processor saw a top-level model call of this run start. */
   modelSpans?: boolean;
+  /** A `callModelInputFilter` may rewrite what the model is sent, so the agent's own prompt is not shown. */
+  inputFiltered?: boolean;
   /** The last top-level model call, when it failed: the run's error is that call's failure. */
   failedCall?:
     | {
@@ -117,6 +133,7 @@ interface RunTracking {
         responseId: string | undefined;
         startedAt: number | undefined;
         endedAt: number | undefined;
+        content: CallContent;
       }
     | undefined;
 }
@@ -209,6 +226,144 @@ function toolName(item: Record<string, unknown>): string | undefined {
   return name?.endsWith('_call') ? name.slice(0, -'_call'.length) : name;
 }
 
+/** Per-call content of a model call, for `ai_llm_response_received` (set only when it is captured). */
+interface CallContent {
+  inputMessages?: GenAiMessage[] | undefined;
+  outputText?: string | undefined;
+  outputToolCalls?: GenAiToolCall[] | undefined;
+}
+
+const roleOf = (value: unknown): string => {
+  const role = text(value);
+  return role === 'developer' ? 'system' : (role ?? 'user');
+};
+
+/** An image or file by URL, or inline as a data URL (kind only, never the bytes); else its type name. */
+function mediaPart(modality: string, value: unknown, type: string): GenAiPart[] {
+  const url = text(object(value)?.url) ?? text(value);
+  return url && /^(data:|[a-z][a-z\d+.-]*:\/\/)/i.test(url)
+    ? uriPart(modality, url)
+    : otherPart(type);
+}
+
+/** Parts of a Responses or Chat Completions message content. */
+function contentParts(content: unknown): GenAiPart[] {
+  if (typeof content === 'string') return textPart(content);
+  return (Array.isArray(content) ? content : []).flatMap((value): GenAiPart[] => {
+    const part = object(value);
+    const type = text(part?.type);
+    if (!part || !type) return [];
+    if (type === 'input_text' || type === 'output_text' || type === 'text')
+      return textPart(part.text);
+    if (type === 'input_image' || type === 'image') return mediaPart('image', part.image, type);
+    if (type === 'image_url') return mediaPart('image', part.image_url, type);
+    if (type === 'input_file' || type === 'file')
+      return typeof part.file_id === 'string'
+        ? fileRefPart('document', part.file_id)
+        : mediaPart('document', part.file ?? part.file_data ?? part.file_url, type);
+    if (type === 'input_audio' || type === 'audio')
+      return [blobPart('audio', audioMime(object(part.input_audio)?.format))];
+    return otherPart(type);
+  });
+}
+
+/** A tool result as the Agents SDK holds it: a text wrapper is its string; images and files keep only their kind. */
+function toolOutput(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(toolOutput);
+  const output = object(value);
+  const type = text(output?.type);
+  if (!output || !type) return value;
+  return type === 'text' && typeof output.text === 'string' ? output.text : { type };
+}
+
+/** The conversation a response span sent (`_input`): text, or message, tool call and result items. */
+function responseInput(input: unknown): GenAiMessage[] {
+  if (typeof input === 'string') return messages([message('user', textPart(input))]);
+  return messages(
+    (Array.isArray(input) ? input : []).map((value) => {
+      const item = object(value);
+      const type = text(item?.type);
+      if (!item) return undefined;
+      const callId = item.callId ?? item.call_id;
+      if (type === 'function_call' || type === 'custom_tool_call')
+        return message('assistant', toolCallPart(callId, item.name, item.arguments ?? item.input));
+      if (
+        type === 'function_call_result' ||
+        type === 'function_call_output' ||
+        type === 'custom_tool_call_output'
+      )
+        return message('tool', [toolResponsePart(callId, toolOutput(item.output))]);
+      if (type === 'reasoning') {
+        const texts = [item.content, item.summary].flatMap((list) =>
+          (Array.isArray(list) ? list : []).flatMap((c) => reasoningPart(object(c)?.text)),
+        );
+        return message('assistant', texts.length ? texts : otherPart(type));
+      }
+      if (type === undefined || type === 'message')
+        return message(roleOf(item.role), contentParts(item.content));
+      // Hosted and other tool items keep only their kind.
+      return message(
+        type.endsWith('_output') || type.endsWith('_result') ? 'tool' : 'assistant',
+        otherPart(type),
+      );
+    }),
+  );
+}
+
+/** The conversation a generation span sent: Chat Completions messages, system prompt first. */
+function chatInput(input: unknown): GenAiMessage[] {
+  return messages(
+    (Array.isArray(input) ? input : []).map((value) => {
+      const item = object(value);
+      if (!item) return undefined;
+      const role = text(item.role);
+      if (role === 'tool' || role === 'function')
+        return message('tool', [toolResponsePart(item.tool_call_id, item.content)]);
+      const calls = (Array.isArray(item.tool_calls) ? item.tool_calls : []).flatMap((c) => {
+        const call = object(c);
+        const fn = object(call?.function) ?? object(call?.custom);
+        return toolCallPart(call?.id, fn?.name, fn?.arguments ?? fn?.input);
+      });
+      return message(roleOf(role), [...contentParts(item.content), ...calls]);
+    }),
+  );
+}
+
+/** The model's text and requested tool calls in a raw provider response or a `ModelResponse`. */
+function callOutput(raw: Record<string, unknown> | undefined): CallContent {
+  const chat = object(object((Array.isArray(raw?.choices) ? raw.choices : [])[0])?.message);
+  const answer = [
+    typeof chat?.content === 'string' ? chat.content : '',
+    ...(Array.isArray(raw?.output) ? raw.output : [])
+      .map(object)
+      .flatMap((item) =>
+        text(item?.type) === 'message' && Array.isArray(item?.content)
+          ? item.content.map((c) =>
+              text(object(c)?.type) === 'output_text' ? object(c)?.text : '',
+            )
+          : [],
+      ),
+  ]
+    .filter((part) => typeof part === 'string')
+    .join('');
+  const calls = rawToolCalls(raw).flatMap((call): GenAiToolCall[] =>
+    call.name
+      ? [{ name: call.name, ...(call.args === undefined ? {} : { arguments: call.args }) }]
+      : [],
+  );
+  return {
+    outputText: answer || undefined,
+    outputToolCalls: calls.length ? calls : undefined,
+  };
+}
+
+/** The agent's own prompt, which a Responses request carries outside its input items. */
+function agentPrompt(run: RunTracking): GenAiMessage[] {
+  const agent = run.currentAgent;
+  if (run.inputFiltered || typeof agent.instructions !== 'string' || agent.prompt) return [];
+  return messages([message('system', textPart(agent.instructions))]);
+}
+
 /** The agent whose run items came from this response (matched by item or call ID). */
 function responseAgent(
   response: Record<string, unknown>,
@@ -255,6 +410,8 @@ function recordResponses(
       finishReason: finishReason(provider),
       usageKnown: usage !== undefined,
       agentName,
+      // The request is not kept on a ModelResponse: only what came back.
+      ...(interaction.capturesCallContent ? callOutput(response) : {}),
     });
     const tools = (Array.isArray(response.output) ? response.output : [])
       .map(object)
@@ -330,6 +487,7 @@ function recordFailedCall(interaction: Interaction, run: RunTracking, error: unk
     errorType,
     usageKnown: false,
     agentName: run.currentAgent.name,
+    ...run.failedCall?.content,
   });
 }
 
@@ -543,6 +701,16 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     if (truncated && !nested) run.truncated = true;
     const usage =
       object(raw?.usage) ?? (data.type === 'generation' ? object(data.usage) : undefined);
+    // The span holds the request (only with sensitive trace data on) and what came back.
+    const input = interaction.capturesCallContent
+      ? [
+          ...(data.type === 'response' && !nested ? agentPrompt(run) : []),
+          ...(data.type === 'response' ? responseInput(data._input) : chatInput(data.input)),
+        ]
+      : [];
+    const content: CallContent = interaction.capturesCallContent
+      ? { inputMessages: input.length ? input : undefined, ...callOutput(raw) }
+      : {};
     if (failed && !nested) {
       // Recorded with the run's error, which this failure raises.
       run.failedCall = {
@@ -550,6 +718,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
         responseId: data.type === 'response' ? (data.response_id ?? text(raw?.id)) : text(raw?.id),
         startedAt: span.startedAt ? Date.parse(span.startedAt) : undefined,
         endedAt: span.endedAt ? Date.parse(span.endedAt) : undefined,
+        content,
       };
       return;
     }
@@ -570,6 +739,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       agentName,
       startedAt: span.startedAt ? Date.parse(span.startedAt) : undefined,
       endedAt: span.endedAt ? Date.parse(span.endedAt) : undefined,
+      ...content,
     });
     // The run's own tool calls as the model makes them (a nested run's tools are not tracked).
     if (!nested && !failed) recordRawToolCalls(interaction, raw, agentName);
@@ -577,18 +747,16 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
 }
 
 /** Tool calls in a raw provider response: Responses `*_call` items or Chat Completions `tool_calls`. */
-function recordRawToolCalls(
-  interaction: Interaction,
+function rawToolCalls(
   raw: Record<string, unknown> | undefined,
-  agentName: string | undefined,
-): void {
+): Array<{ id: string | undefined; name: string | undefined; args: unknown }> {
   const message = object(object((Array.isArray(raw?.choices) ? raw.choices : [])[0])?.message);
-  const calls = [
+  return [
     ...(Array.isArray(raw?.output) ? raw.output : [])
       .map(object)
       .filter((item): item is Record<string, unknown> => isToolCall(text(item?.type)))
       .map((item) => ({
-        id: text(item.call_id) ?? text(item.id),
+        id: text(item.call_id) ?? text(item.callId) ?? text(item.id),
         name: toolName(item),
         args: parseToolValue(item.arguments ?? item.input),
       })),
@@ -602,6 +770,14 @@ function recordRawToolCalls(
       };
     }),
   ];
+}
+
+function recordRawToolCalls(
+  interaction: Interaction,
+  raw: Record<string, unknown> | undefined,
+  agentName: string | undefined,
+): void {
+  const calls = rawToolCalls(raw);
   if (calls.length)
     interaction.recordToolCall(
       calls.length,
@@ -677,6 +853,9 @@ async function begin(
     currentAgent: agent,
     toolStarts: new BoundedMap('openai-agents.toolStarts'),
     callsAtStart: interaction.callCount,
+    inputFiltered:
+      runner.config.callModelInputFilter !== undefined ||
+      object(runOptions)?.callModelInputFilter !== undefined,
   };
   runs.set(interaction, run);
   interaction.callStarted(INTEGRATION);

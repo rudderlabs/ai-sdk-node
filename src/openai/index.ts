@@ -5,6 +5,21 @@
  */
 import { errorTypeForError, statusForErrorType } from '../core/errors.js';
 import { callOptions, nonEmpty, type CallOptions, type Interaction } from '../core/interaction.js';
+import type { GenAiMessage, GenAiPart } from '../core/call-content.js';
+import {
+  audioMime,
+  blobPart,
+  fileRefPart,
+  responseOf,
+  message,
+  messages,
+  otherPart,
+  textPart,
+  toolCallPart,
+  toolCalls,
+  toolResponsePart,
+  uriPart,
+} from '../core/genai-messages.js';
 import { reportedCost } from '../core/pricing.js';
 import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
@@ -142,6 +157,118 @@ const chatToolArgs = (tc: ChatToolCall): unknown =>
 const itemToolArgs = (item: ResponsesItem): unknown =>
   parseToolValue(nonEmpty(item.arguments) ?? nonEmpty(item.input));
 
+/** A URL or `data:` URI as a part: inline data keeps its kind only. */
+function mediaPart(modality: string, url: unknown): GenAiPart[] {
+  return uriPart(modality, url);
+}
+
+/** An OpenAI file input: by `file_id`, URL, or inline `file_data` (kind only). */
+function filePart(part: Record<string, unknown>): GenAiPart[] {
+  const file = (part.file ?? part) as Record<string, unknown>;
+  if (typeof file.file_id === 'string') return fileRefPart('document', file.file_id);
+  if (typeof file.file_url === 'string') return uriPart('document', file.file_url);
+  // `file_data` is a `data:` URI or raw base64: either way, kind only.
+  return typeof file.file_data === 'string'
+    ? /^data:/i.test(file.file_data)
+      ? uriPart('document', file.file_data)
+      : [blobPart('document')]
+    : otherPart(part.type);
+}
+
+/** Content of an OpenAI message or Responses item: a string, or typed parts. */
+function openaiParts(content: unknown): GenAiPart[] {
+  if (typeof content === 'string') return textPart(content);
+  if (!Array.isArray(content)) return [];
+  return content.flatMap((c: unknown): GenAiPart[] => {
+    const part = (c ?? {}) as Record<string, unknown>;
+    const type = typeof part.type === 'string' ? part.type : undefined;
+    switch (type) {
+      case 'text':
+      case 'input_text':
+      case 'output_text':
+        return textPart(part.text);
+      case 'refusal':
+        return textPart(part.refusal);
+      case 'image_url':
+        return mediaPart('image', (part.image_url as { url?: unknown } | undefined)?.url);
+      case 'input_image':
+        return typeof part.file_id === 'string'
+          ? fileRefPart('image', part.file_id)
+          : mediaPart('image', part.image_url);
+      case 'input_audio':
+        return [
+          blobPart(
+            'audio',
+            audioMime((part.input_audio as { format?: unknown } | undefined)?.format),
+          ),
+        ];
+      case 'file':
+      case 'input_file':
+        return filePart(part);
+      default:
+        return otherPart(type);
+    }
+  });
+}
+
+/** Chat Completions `messages` as GenAI messages (`developer` is `system`). */
+function chatInputMessages(params: Record<string, unknown>): GenAiMessage[] {
+  if (!Array.isArray(params.messages)) return [];
+  return messages(
+    (params.messages as Array<Record<string, unknown> | null>).map((m) => {
+      if (!m) return undefined;
+      if (m.role === 'tool' || m.role === 'function')
+        return message('tool', [
+          toolResponsePart(m.tool_call_id ?? m.name, textOrParts(m.content)),
+        ]);
+      const calls = Array.isArray(m.tool_calls) ? (m.tool_calls as ChatToolCall[]) : [];
+      const legacy = m.function_call as { name?: unknown; arguments?: unknown } | undefined;
+      return message(m.role === 'developer' ? 'system' : String(m.role), [
+        ...openaiParts(m.content),
+        ...calls.flatMap((t) =>
+          toolCallPart(t.id, chatToolName(t), t.function?.arguments ?? t.custom?.input),
+        ),
+        ...(legacy ? toolCallPart(undefined, legacy.name, legacy.arguments) : []),
+      ]);
+    }),
+  );
+}
+
+/** A tool result's content: text as a string, anything else as its parts. */
+function textOrParts(content: unknown): unknown {
+  if (typeof content === 'string' || content === undefined) return content;
+  return responseOf(openaiParts(content));
+}
+
+/** Responses `instructions` and `input` as GenAI messages. */
+function responsesInputMessages(params: Record<string, unknown>): GenAiMessage[] {
+  const input = params.input;
+  const items = Array.isArray(input) ? (input as Array<Record<string, unknown> | null>) : [];
+  return messages([
+    typeof params.instructions === 'string'
+      ? message('system', textPart(params.instructions))
+      : undefined,
+    typeof input === 'string' ? message('user', textPart(input)) : undefined,
+    ...items.map((item) => {
+      if (!item) return undefined;
+      const type = typeof item.type === 'string' ? item.type : 'message';
+      if (type === 'function_call' || type === 'custom_tool_call')
+        return message(
+          'assistant',
+          toolCallPart(item.call_id ?? item.id, item.name, item.arguments ?? item.input),
+        );
+      if (type.endsWith('_call_output'))
+        return message('tool', [toolResponsePart(item.call_id, textOrParts(item.output))]);
+      if (type === 'message')
+        return message(
+          item.role === 'developer' ? 'system' : String(item.role),
+          openaiParts(item.content),
+        );
+      return message('assistant', otherPart(type));
+    }),
+  ]);
+}
+
 /**
  * The finish reason `chat.completions.parse()` throws on after the call returned (any choice cut off
  * or filtered): the app gets an exception, so the answer fails. A completed call otherwise succeeds.
@@ -255,6 +382,7 @@ function chatInterceptor(
     analytics,
     details,
     onRequest: recordChatToolResults,
+    inputMessages: chatInputMessages,
     onResponse(interaction, raw, requestedModel, startedAt, options, httpResponse) {
       const gateway = gatewayHeaders(httpResponse);
       const response = raw as ChatResponse;
@@ -264,6 +392,14 @@ function chatInterceptor(
       const finishReason = choice?.message?.refusal
         ? 'refusal'
         : (choice?.finish_reason ?? undefined);
+      // every returned choice was generated: count the tool calls of all of them
+      const tools = (response.choices ?? []).flatMap((c) =>
+        (c.message?.tool_calls ?? []).map((t) => ({
+          id: t.id,
+          name: chatToolName(t),
+          args: chatToolArgs(t),
+        })),
+      );
       const recorded = interaction.recordCall({
         integration: INTEGRATION,
         provider,
@@ -280,15 +416,8 @@ function chatInterceptor(
         usageKnown: usage != null,
         startedAt,
         outputText: choice?.message?.content ?? undefined,
+        outputToolCalls: interaction.capturesCallContent ? toolCalls(tools) : undefined,
       });
-      // every returned choice was generated: count the tool calls of all of them
-      const tools = (response.choices ?? []).flatMap((c) =>
-        (c.message?.tool_calls ?? []).map((t) => ({
-          id: t.id,
-          name: chatToolName(t),
-          args: chatToolArgs(t),
-        })),
-      );
       // a repeated response (same ID) must not add its tool calls again
       if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
       const thrown = parseThrows(response, options);
@@ -395,6 +524,7 @@ function recordResponse(
     usageKnown: usageKnown && usage != null,
     startedAt,
     outputText: response.output_text ?? responsesText(response),
+    outputToolCalls: interaction.capturesCallContent ? toolCalls(tools) : undefined,
   });
   // a repeated response (same ID) must not add its tool calls again
   if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
@@ -473,6 +603,7 @@ function responsesInterceptor(
     analytics,
     details,
     onRequest: recordResponsesToolResults,
+    inputMessages: responsesInputMessages,
     // A non-streamed background response is only queued: its outcome comes from polling, which is
     // not tracked, so the call passes through rather than leave an answer that never ends.
     untracked: (params) => params.background === true && params.stream !== true,

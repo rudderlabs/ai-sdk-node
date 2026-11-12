@@ -1,5 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import { guardEventProperties, normalizePropertyKey } from './content.js';
+import {
+  captureCallContent,
+  type CallContent,
+  type GenAiMessage,
+  type GenAiToolCall,
+} from './call-content.js';
 import { scheduleClassification } from './classify.js';
 import {
   ATTACHMENT_TYPES,
@@ -209,6 +215,14 @@ export interface LlmCall {
    * one is the answer's `response_text` when `end()` gets none.
    */
   outputText?: string | undefined;
+  /**
+   * What was sent on this call: system prompt, history and tool results, as GenAI messages
+   * (`[{ role, parts: [{ type: 'text', content }] }]`). Sent as `input_messages` (with
+   * `input_truncated` when the size cap cut it) only with `emitLlmCalls` and `captureContent`.
+   */
+  inputMessages?: GenAiMessage[] | undefined;
+  /** Tool calls the model requested (`name`, JSON or JSON-string `arguments`), sent as `output_tool_calls` under the same rule. */
+  outputToolCalls?: GenAiToolCall[] | undefined;
 }
 
 /** Options for {@link Interaction.end}. */
@@ -269,6 +283,8 @@ export interface PausedInteraction {
   report_count?: number;
   successful_call_sequence?: number;
   pending_compactions?: number;
+  /** Model calls reported across all segments, so `call_index` continues after restoration. Since v0.4 (SDK-6798). */
+  call_sequence?: number;
   user_id?: string;
   anonymous_id?: string;
   feature?: string;
@@ -309,7 +325,7 @@ function resumeOptions(resume: unknown): InteractionOptions | undefined {
     !integer(r.pause_count, 1) ||
     !integer(r.total_paused_ms, 0) ||
     !integer(r.paused_at, 0) ||
-    ['report_count', 'successful_call_sequence', 'pending_compactions'].some(
+    ['report_count', 'successful_call_sequence', 'pending_compactions', 'call_sequence'].some(
       (key) => key in r && !integer(r[key as keyof PausedInteraction], 0),
     ) ||
     !validPending(r.pending_calls, PENDING_CALL_FIELDS, [
@@ -451,7 +467,7 @@ export const callOptions = (options: CallOptions): CallOptions => ({
 });
 
 /** Call fields an integration knows when it records the call (see {@link withCallDetails}). */
-export type CallDetails = CallOptions & Pick<LlmCall, 'firstTokenAt'>;
+export type CallDetails = CallOptions & Pick<LlmCall, 'firstTokenAt' | 'inputMessages'>;
 
 let ambientDetails: CallDetails | undefined;
 
@@ -521,6 +537,10 @@ interface RecordedCall {
   matched: boolean;
   /** Waiting for authoritative twin data or segment finalization. */
   callEventPending?: boolean;
+  /** 1-based order of the call in its interaction (the first call a folded or aggregate report stands for). */
+  callIndex?: number;
+  /** Masked input and output text, until the call event is sent. */
+  content?: CallContent | undefined;
   /** Folds calls past `maxCallsPerInteraction`; `costUsd` and `credits` are then the priced sums. */
   overflow?: {
     unpricedOk: boolean;
@@ -613,6 +633,7 @@ const PENDING_CALL_FIELDS: PendingFields = [
   ['requested_model', 'requestedModel', 's'],
   ['agent_name', 'agentName', 's'],
   ['call_count', 'callCount', 'i'],
+  ['call_index', 'callIndex', 'pi'],
   ['error_count', 'errorCount', 'i'],
   ['input_tokens', 'inputTokens', 'i'],
   ['output_tokens', 'outputTokens', 'i'],
@@ -970,6 +991,8 @@ export class Interaction {
   readonly #pendingOverflowCalls = new Map<string, RecordedCall>();
   /** Every call recorded, stored or folded; the last one and the last successful one. */
   #callCount = 0;
+  /** Calls reported so far in the interaction, across pauses: the base of `call_index`. */
+  #callSeq = 0;
   #last: RecordedCall | undefined;
   #lastOk: { call: RecordedCall; seq: number } | undefined;
   readonly #seen = new Map<string, RecordedCall | undefined>();
@@ -1148,6 +1171,14 @@ export class Interaction {
     if (!analytics || this.#adapterAnalytics) return;
     this.#adapterAnalytics = analytics;
     this.#flush();
+  }
+
+  /**
+   * @internal Whether integrations should hand over each call's input and output (`input_messages`,
+   * `output_text`, `output_tool_calls`): `emitLlmCalls` and content capture are both on.
+   */
+  get capturesCallContent(): boolean {
+    return !this.ended && !this.#untracked && state.config.emitLlmCalls && this.captureContent;
   }
 
   /** @internal Whether integrations should hand over prompt, history and answer text (classifier, evaluator). */
@@ -1422,6 +1453,14 @@ export class Interaction {
         reportError('user_callback', 'credits', err);
       }
     }
+    // Masked here, so an event never holds unmasked content; sent and dropped with the call event.
+    const content = this.capturesCallContent
+      ? captureCallContent({
+          inputMessages: call.inputMessages ?? ambientDetails?.inputMessages,
+          outputText: call.outputText,
+          outputToolCalls: call.outputToolCalls,
+        })
+      : undefined;
     if (this.ended) return false;
     // A retained key (restored from a snapshot) has no record to merge into.
     if (responseKey && this.#seen.has(responseKey) && !this.#seen.get(responseKey)) return false;
@@ -1475,6 +1514,7 @@ export class Interaction {
       startedAt,
       endedAt,
       matched: false,
+      content,
     };
     if (responseKey) {
       const earlier = this.#seen.get(responseKey);
@@ -1507,10 +1547,16 @@ export class Interaction {
       return !fromSpan;
     }
     this.#callCount++;
+    recorded.callIndex = this.#callSeq + 1;
+    this.#callSeq += callCount;
     this.#noteCallOutcome(recorded);
     const max = state.config.limits.maxCallsPerInteraction;
     if (this.#calls.length < max) this.#calls.push(recorded);
-    else this.#fold(recorded, max);
+    else {
+      // Calls past the cap only keep totals: no content.
+      recorded.content = undefined;
+      this.#fold(recorded, max);
+    }
     if (responseKey) this.#admitSeen(responseKey, recorded);
     if (state.config.emitLlmCalls) {
       recorded.callEventPending = true;
@@ -1528,6 +1574,8 @@ export class Interaction {
   }
 
   #mergeTwin(kept: RecordedCall, later: RecordedCall): void {
+    // A twin that stands for more calls takes more places in `call_index`.
+    this.#callSeq += Math.max(0, later.callCount - kept.callCount);
     mergeTwin(kept, later);
     // A merge does not advance the call count. Drop a generic app hint when
     // the latest report supplies a specific provider or finish-reason hint.
@@ -1581,6 +1629,7 @@ export class Interaction {
     call.callEventPending = false;
     safe(() => {
       const props = this.#callEvent(call);
+      call.content = undefined;
       this.#send('ai_llm_response_received', () => props);
     });
   }
@@ -2104,6 +2153,7 @@ export class Interaction {
     if (this.#lastOk && snapshot.successful_call_sequence !== undefined)
       this.#lastOk.seq = snapshot.successful_call_sequence - 1;
     this.#compactions = snapshot.pending_compactions ?? 0;
+    this.#callSeq = snapshot.call_sequence ?? 0;
     for (const p of Array.isArray(snapshot.pending_tools) ? snapshot.pending_tools : []) {
       if (!p || typeof p !== 'object') continue;
       const t = restorePending(p, PENDING_TOOL_FIELDS) as unknown as RecordedTool;
@@ -2138,6 +2188,8 @@ export class Interaction {
       successful_call_sequence: this.#lastOk ? this.#lastOk.seq + 1 : 0,
       pending_compactions: this.#compactions,
     };
+    // Only `call_index` needs it, which is sent with `emitLlmCalls`.
+    if (this.#callSeq && state.config.emitLlmCalls) s.call_sequence = this.#callSeq;
     if (this.#seen.size)
       s.seen_response_ids = [...this.#seen.keys()]
         .map((key) => JSON.parse(key) as [string, string])
@@ -2148,8 +2200,14 @@ export class Interaction {
     if (this.#primary) s.primary = { ...this.#primary };
     if (this.#outcome) s.outcome_hint = { ...this.#outcome };
     const calls = this.#allCalls();
+    // `call_index` is only needed by call events, which `emitLlmCalls` sends.
+    const callRecord = (c: RecordedCall): Record<string, unknown> => {
+      const record = pendingRecord(c, PENDING_CALL_FIELDS);
+      if (!state.config.emitLlmCalls) Reflect.deleteProperty(record, 'call_index');
+      return record;
+    };
     const pending: Array<Record<string, unknown>> = calls.map((c) => ({
-      ...pendingRecord(c, PENDING_CALL_FIELDS),
+      ...callRecord(c),
       ...(c.overflow?.unpricedOk ? { unpriced: true } : {}),
       ...(c.overflow?.unpricedServerTools ? { fees_unknown: true } : {}),
       ...(c === this.#last ? { last: true } : {}),
@@ -2160,7 +2218,7 @@ export class Interaction {
     for (const c of new Set([this.#last, lastOk])) {
       if (c && !calls.includes(c))
         pending.push({
-          ...pendingRecord(c, PENDING_CALL_FIELDS),
+          ...callRecord(c),
           history_only: true,
           ...(c === this.#last ? { last: true } : {}),
           ...(c === lastOk ? { last_ok: true } : {}),
@@ -2548,6 +2606,14 @@ export class Interaction {
     if (c.responseId) p.response_id = c.responseId;
     if (c.finishReason) p.finish_reason = String(c.finishReason);
     if (c.errorType) p.error_type = c.errorType;
+    if (c.callIndex !== undefined) p.call_index = c.callIndex;
+    const content = c.content;
+    if (content?.inputMessages) {
+      p.input_messages = content.inputMessages;
+      if (content.inputTruncated) p.input_truncated = true;
+    }
+    if (content?.outputText !== undefined) p.output_text = content.outputText;
+    if (content?.outputToolCalls) p.output_tool_calls = content.outputToolCalls;
     return p;
   }
 
@@ -2841,6 +2907,8 @@ function creditedTotal(calls: readonly RecordedCall[]): number | undefined {
  */
 function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
   kept.matched = true;
+  // The adapter's view of the call wins; a span fills in what it lacks.
+  kept.content = later.fromSpan ? (kept.content ?? later.content) : (later.content ?? kept.content);
   if (later.callCount > kept.callCount && !kept.creditsExplicit) kept.credits = later.credits;
   kept.callCount = Math.max(kept.callCount, later.callCount);
   const adapter = later.fromSpan ? kept : later;

@@ -3,10 +3,12 @@
  *
  * @packageDocumentation
  */
+import { MAX_MASKED_CODE_POINTS } from '../core/redact.js';
 import { BaseCallbackHandler } from '@langchain/core/callbacks/base';
 import type { Serialized } from '@langchain/core/load/serializable';
 import type { LLMResult } from '@langchain/core/outputs';
 import { BoundedMap } from '../core/bounded.js';
+import type { GenAiMessage, GenAiPart, GenAiToolCall } from '../core/call-content.js';
 import { safe, warnOnce } from '../core/debug.js';
 import {
   answerEnd,
@@ -16,6 +18,20 @@ import {
   wasRecorded,
 } from '../core/errors.js';
 import { currentInteraction } from '../core/context.js';
+import {
+  blobPart,
+  fileRefPart,
+  modalityOf,
+  responseOf,
+  message,
+  messages,
+  otherPart,
+  reasoningPart,
+  textPart,
+  toolCallPart,
+  toolResponsePart,
+  uriPart,
+} from '../core/genai-messages.js';
 import { startInteraction, type EndOptions, type Interaction } from '../core/interaction.js';
 import { geminiFinishReason, normalizeProvider } from '../core/provider-normalization.js';
 import { parseToolValue } from '../core/tool-rules.js';
@@ -219,6 +235,131 @@ function usageOf(output: LLMResult, provider?: string) {
   };
 }
 
+const obj = (v: unknown): Record<string, unknown> | undefined =>
+  v && typeof v === 'object' ? (v as Record<string, unknown>) : undefined;
+
+const ROLES: Record<string, string> = {
+  human: 'user',
+  user: 'user',
+  ai: 'assistant',
+  assistant: 'assistant',
+  system: 'system',
+  developer: 'system',
+  tool: 'tool',
+  function: 'tool',
+};
+
+/** A media content block (`image_url`, `image`, `audio`, `file`) as a `uri` or `blob` part. */
+function mediaPart(b: Record<string, unknown>): GenAiPart[] {
+  const mime = str(b.mime_type) ?? str(b.mimeType) ?? str(obj(b.source)?.media_type);
+  const modality =
+    b.type === 'image_url' || b.type === 'image'
+      ? 'image'
+      : b.type === 'audio'
+        ? 'audio'
+        : modalityOf(mime);
+  const url = str(b.type === 'image_url' ? (obj(b.image_url)?.url ?? b.image_url) : b.url);
+  if (url) return uriPart(modality, url, mime);
+  if (b.source_type === 'id') return fileRefPart(modality, b.id ?? b.file_id, mime);
+  // inline base64 / bytes: the kind only
+  return [blobPart(modality, mime)];
+}
+
+/** Parts of a message's `content` (a string or content blocks). `calls`: the message's tool calls are listed apart. */
+function contentParts(content: unknown, calls: boolean): GenAiPart[] {
+  if (typeof content === 'string') return textPart(content);
+  if (!Array.isArray(content)) return [];
+  return content.flatMap((raw): GenAiPart[] => {
+    const b = obj(raw);
+    if (!b) return typeof raw === 'string' ? textPart(raw) : [];
+    switch (b.type) {
+      case 'text':
+        return textPart(b.text);
+      case 'thinking':
+      case 'reasoning':
+        return reasoningPart(b.thinking ?? b.reasoning ?? b.text);
+      case 'image_url':
+      case 'image':
+      case 'audio':
+      case 'file':
+        return mediaPart(b);
+      case 'tool_use':
+      case 'tool_call':
+      case 'function_call':
+        return calls ? [] : toolCallPart(b.id, b.name, b.input ?? b.args ?? b.arguments);
+      case 'tool_result':
+        return [toolResponsePart(b.tool_use_id, toolContent(b.content))];
+      default:
+        return otherPart(b.type);
+    }
+  });
+}
+
+/** A tool message's content: a string as is, content blocks as text or parts (never media data). */
+function toolContent(content: unknown): unknown {
+  return Array.isArray(content) ? responseOf(contentParts(content, false)) : content;
+}
+
+/** Tool calls an AI message carries: LangChain's `tool_calls`, else the OpenAI-shaped kwargs. */
+function messageToolCalls(m: Record<string, unknown>): GenAiPart[] {
+  const own = Array.isArray(m.tool_calls) ? m.tool_calls : [];
+  if (own.length) return own.flatMap((c) => toolCallPart(obj(c)?.id, obj(c)?.name, obj(c)?.args));
+  const raw = obj(m.additional_kwargs)?.tool_calls;
+  return Array.isArray(raw)
+    ? raw.flatMap((c) =>
+        toolCallPart(obj(c)?.id, obj(obj(c)?.function)?.name, obj(obj(c)?.function)?.arguments),
+      )
+    : [];
+}
+
+/** One prompt's chat messages (LangChain message objects) as GenAI messages. */
+function chatMessages(list: unknown): GenAiMessage[] {
+  if (!Array.isArray(list)) return [];
+  return messages(
+    list.map((raw): GenAiMessage | undefined => {
+      const m = obj(raw);
+      if (!m) return undefined;
+      const type =
+        typeof m._getType === 'function' ? (m._getType as () => unknown).call(m) : m.type;
+      const kind = typeof type === 'string' ? type : undefined;
+      // A generic ChatMessage carries its own role.
+      const role = ROLES[kind ?? ''] ?? str(m.role) ?? kind ?? 'user';
+      if (role === 'tool')
+        return message('tool', [toolResponsePart(m.tool_call_id, toolContent(m.content))]);
+      const calls = role === 'assistant' ? messageToolCalls(m) : [];
+      return message(role, [...contentParts(m.content, calls.length > 0), ...calls]);
+    }),
+  );
+}
+
+/** Tool calls a generation requested. */
+function generationToolCalls(m: Record<string, unknown> | undefined): GenAiToolCall[] {
+  if (!m) return [];
+  return messageToolCalls(m).flatMap((p) =>
+    p.type === 'tool_call' && typeof p.name === 'string'
+      ? [{ name: p.name, ...('arguments' in p ? { arguments: p.arguments } : {}) }]
+      : [],
+  );
+}
+
+/** Streamed tool-call chunks of one run, by index: the name and the arguments' JSON so far. */
+type ToolChunks = Map<number, { name?: string; args: string }>;
+
+const streamedToolCalls = (chunks: ToolChunks | undefined): GenAiToolCall[] =>
+  [...(chunks?.values() ?? [])].flatMap((c) =>
+    c.name ? [{ name: c.name, ...(c.args ? { arguments: parseToolValue(c.args) } : {}) }] : [],
+  );
+
+/** What a call that never finished (error, cancel) sent and what had streamed in by then. */
+const streamedContent = (entry: RunEntry) =>
+  entry.content
+    ? {
+        inputMessages: entry.content.input,
+        outputText: entry.content.text || undefined,
+        outputToolCalls: streamedToolCalls(entry.content.toolChunks),
+      }
+    : {};
+
 interface RunEntry {
   interaction: Interaction;
   /** This run created the interaction and ends it. */
@@ -235,6 +376,9 @@ interface RunEntry {
   parentTool?: string | undefined;
   /** A model run that has not ended yet, with the usage streamed so far. */
   open?: { usage: Tokens | undefined } | undefined;
+  /** Per-call content, kept only while the interaction captures it. */
+  content?:
+    { input?: GenAiMessage[]; text: string; points: number; toolChunks: ToolChunks } | undefined;
   /** Last callback for this run (epoch ms). */
   seen: number;
 }
@@ -378,6 +522,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       usageKnown: false,
       startedAt: entry.startedAt,
       firstTokenAt: entry.firstTokenAt,
+      ...streamedContent(entry),
     });
   }
 
@@ -424,6 +569,9 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     if (!entry) return;
     entry.startedAt = Date.now();
     entry.open = { usage: undefined };
+    entry.content = entry.interaction.capturesCallContent
+      ? { text: '', points: 0, toolChunks: new Map() }
+      : undefined;
     const provider = str(metadata?.ls_provider);
     // LangChain ls_provider -> OpenTelemetry gen_ai.provider.name
     entry.provider = normalizeProvider(provider);
@@ -483,19 +631,25 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       // One message list per prompt; the classifier reads the first.
       if (Array.isArray(messages))
         this.#runs.get(runId)?.interaction.keepMessages(messages[0] as unknown);
+      const content = this.#runs.get(runId)?.content;
+      if (content && Array.isArray(messages)) content.input = chatMessages(messages[0]);
     });
   }
 
   override handleLLMStart(
     _llm: Serialized,
-    _prompts: string[],
+    prompts: string[],
     runId: string,
     parentRunId?: string,
     extraParams?: Record<string, unknown>,
     tags?: string[],
     metadata?: Record<string, unknown>,
   ): void {
-    safe(() => this.#modelStart(runId, parentRunId, extraParams, tags, metadata));
+    safe(() => {
+      this.#modelStart(runId, parentRunId, extraParams, tags, metadata);
+      const content = this.#runs.get(runId)?.content;
+      if (content) content.input = messages([message('user', textPart(prompts?.[0]))]);
+    });
   }
 
   override handleLLMNewToken(
@@ -520,6 +674,23 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       }
       // An empty role-only chunk is not a token; a tool-call chunk is.
       const toolChunks = message?.tool_call_chunks;
+      if (entry.content) {
+        // `output_text` is cut at the masking cap, so stop buffering once it is reached.
+        if (entry.content.points < MAX_MASKED_CODE_POINTS) {
+          entry.content.text += token;
+          entry.content.points += Array.from(token).length;
+        }
+        if (Array.isArray(toolChunks))
+          for (const raw of toolChunks) {
+            const c = obj(raw);
+            const index = typeof c?.index === 'number' ? c.index : 0;
+            const call = entry.content.toolChunks.get(index) ?? { args: '' };
+            const name = str(c?.name);
+            if (!call.name && name) call.name = name;
+            if (typeof c?.args === 'string') call.args += c.args;
+            entry.content.toolChunks.set(index, call);
+          }
+      }
       if (token || (Array.isArray(toolChunks) && toolChunks.length > 0)) {
         entry.firstTokenAt ??= Date.now();
         entry.interaction.firstTokenAt();
@@ -564,6 +735,13 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
         usageKnown: u.known,
         startedAt: entry.startedAt,
         firstTokenAt: entry.firstTokenAt,
+        ...(entry.content
+          ? {
+              inputMessages: entry.content.input,
+              outputText: str((gen as { text?: unknown } | undefined)?.text),
+              outputToolCalls: generationToolCalls(obj(gen?.message)),
+            }
+          : {}),
       });
       this.#finish(runId);
     });
@@ -594,6 +772,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
           errorType,
           startedAt: entry.startedAt,
           firstTokenAt: entry.firstTokenAt,
+          ...streamedContent(entry),
         });
       }
       this.#finish(runId, { status: statusForErrorType(errorType), errorType });

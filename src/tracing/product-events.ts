@@ -7,6 +7,7 @@ import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, Integration } from '../core/types.js';
 import { asCount, asString } from './attributes.js';
 import { INTERACTION_ID_ATTRIBUTE } from './constants.js';
+import { spanCallContent } from './call-content.js';
 import { summarizeGenAi } from './genai.js';
 import type { IntegrationPreset, SpanCall, SpanRole } from './types.js';
 
@@ -182,6 +183,8 @@ export function recordSpan(
     ]);
     return;
   }
+  // Built only when the event will carry content; core masks and caps it.
+  const content = interaction.capturesCallContent ? spanCallContent(span) : undefined;
   interaction.recordCall({
     integration: preset.integration as Integration,
     provider: call.provider,
@@ -201,6 +204,8 @@ export function recordSpan(
     firstTokenAt:
       call.timeToFirstTokenMs === undefined ? undefined : startedAt + call.timeToFirstTokenMs,
     outputText: call.outputText,
+    inputMessages: content?.inputMessages,
+    outputToolCalls: content?.outputToolCalls,
   });
   if (call.timeToFirstTokenMs !== undefined)
     interaction.firstTokenAt(startedAt + call.timeToFirstTokenMs);
