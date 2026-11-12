@@ -389,3 +389,100 @@ describe('review fixes', () => {
     }
   });
 });
+
+describe('cyclic and deep values', () => {
+  const cyclic = () => {
+    const a: Record<string, unknown> = { name: 'a' };
+    a.self = a;
+    return a;
+  };
+  const deep = (n: number) => {
+    let v: unknown = 'leaf';
+    for (let i = 0; i < n; i++) v = { next: v };
+    return v;
+  };
+  const record = (extra: Record<string, unknown>) => {
+    const analytics = setup({ emitLlmCalls: true, captureContent: true, onError: () => undefined });
+    const i = startInteraction({ userId: 'u' });
+    expect(() => i.recordCall({ ...call, outputText: 'kept', ...extra } as never)).not.toThrow();
+    i.end();
+    return llmEvents(analytics)[0];
+  };
+
+  it('does not throw for a cycle in a tool response, tool arguments or a part, and still sends the call', () => {
+    for (const extra of [
+      {
+        inputMessages: [
+          { role: 'tool', parts: [{ type: 'tool_call_response', id: 't', response: cyclic() }] },
+        ],
+      },
+      {
+        inputMessages: [
+          { role: 'assistant', parts: [{ type: 'tool_call', name: 'f', arguments: cyclic() }] },
+        ],
+      },
+      { inputMessages: [{ role: 'user', parts: [cyclic()] }] },
+      { outputToolCalls: [{ name: 'f', arguments: cyclic() }] },
+    ]) {
+      const p = record(extra);
+      expect(p?.call_index).toBe(1);
+      expect(p?.output_text).toBe('kept');
+      expect(JSON.stringify(p)).toBeTypeOf('string');
+    }
+  });
+
+  it('cuts a value nested deeper than 64 levels, without a stack overflow', () => {
+    const p = record({
+      inputMessages: [
+        { role: 'tool', parts: [{ type: 'tool_call_response', response: deep(100_000) }] },
+      ],
+    });
+    expect(p?.call_index).toBe(1);
+    expect(p?.output_text).toBe('kept');
+    let depth = 0;
+    for (let v: unknown = p?.input_messages; v && typeof v === 'object'; depth++)
+      v = Array.isArray(v) ? v[0] : Object.values(v)[0];
+    expect(depth).toBeLessThanOrEqual(64);
+    expect(JSON.stringify(p)).not.toContain('leaf');
+  });
+
+  it('drops the cyclic reference and keeps the rest of the object', () => {
+    const p = record({
+      inputMessages: [
+        { role: 'tool', parts: [{ type: 'tool_call_response', response: cyclic() }] },
+      ],
+    });
+    expect(p?.input_messages).toEqual([
+      { role: 'tool', parts: [{ type: 'tool_call_response', response: { name: 'a' } }] },
+    ]);
+  });
+
+  it('survives bigint, functions and odd values in arguments', () => {
+    const p = record({
+      outputToolCalls: [
+        { name: 'f', arguments: { n: 10n, f: () => 1, d: new Date(0), s: Symbol('x') } },
+      ],
+    });
+    expect(p?.output_tool_calls).toEqual([
+      { name: 'f', arguments: { n: '10', d: '1970-01-01T00:00:00.000Z' } },
+    ]);
+  });
+
+  it('keeps a shared (non-cyclic) object that appears twice', () => {
+    const shared = { x: 1 };
+    const p = record({
+      inputMessages: [
+        {
+          role: 'tool',
+          parts: [{ type: 'tool_call_response', response: { a: shared, b: shared } }],
+        },
+      ],
+    });
+    expect(p?.input_messages).toEqual([
+      {
+        role: 'tool',
+        parts: [{ type: 'tool_call_response', response: { a: { x: 1 }, b: { x: 1 } } }],
+      },
+    ]);
+  });
+});

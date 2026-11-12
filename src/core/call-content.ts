@@ -1,5 +1,6 @@
 // Per-call content of `ai_llm_response_received` (SDK-6798): input messages, output text and
 // requested tool calls, in the OpenTelemetry GenAI shapes. Opt-in: `emitLlmCalls` + `captureContent`.
+import { debug } from './debug.js';
 import { maskValue, MAX_MASKED_CODE_POINTS, redactText } from './redact.js';
 import { dataUriMime } from './genai-messages.js';
 import { parseToolValue } from './tool-rules.js';
@@ -131,6 +132,44 @@ export function stripBinary(value: unknown): unknown {
   return value;
 }
 
+const MAX_DEPTH = 64;
+
+/**
+ * A plain JSON-safe copy of caller data: a value that refers back to an object on its own path
+ * (a cycle) or sits deeper than 64 levels is left out (its key or array element is dropped);
+ * `bigint` becomes a string, a `Date` its ISO string; functions, symbols and `undefined` are left
+ * out. Byte views stay as they are, for {@link stripBinary} to remove.
+ */
+export function plain(value: unknown, path: object[] = []): unknown {
+  switch (typeof value) {
+    case 'bigint':
+      return String(value);
+    case 'function':
+    case 'symbol':
+    case 'undefined':
+      return undefined;
+    case 'object':
+      break;
+    default:
+      return value;
+  }
+  if (value === null || ArrayBuffer.isView(value) || value instanceof ArrayBuffer) return value;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value.toISOString();
+  if (path.length >= MAX_DEPTH || path.includes(value)) return undefined;
+  path.push(value);
+  try {
+    if (Array.isArray(value)) return value.map((v) => plain(v, path) ?? null);
+    return Object.fromEntries(
+      Object.entries(value).flatMap(([k, v]) => {
+        const p = plain(v, path);
+        return p === undefined ? [] : [[k, p]];
+      }),
+    );
+  } finally {
+    path.pop();
+  }
+}
+
 /** Messages as `{ role, parts: [{ type, ... }] }`; anything else is skipped. */
 function wellFormed(messages: unknown): GenAiMessage[] {
   if (!Array.isArray(messages)) return [];
@@ -153,32 +192,42 @@ export function captureCallContent(call: {
   outputToolCalls?: unknown;
 }): CallContent | undefined {
   const content: CallContent = {};
-  const messages = wellFormed(call.inputMessages);
-  if (messages.length) {
+  // Each field is built on its own: one that cannot be (odd caller data) is left out, never thrown.
+  const attempt = (build: () => void): void => {
+    try {
+      build();
+    } catch (err) {
+      debug('call content field dropped', err);
+    }
+  };
+  attempt(() => {
+    const messages = wellFormed(plain(call.inputMessages));
+    if (!messages.length) return;
     const hit = { cut: false };
     const masked = maskValue(capStrings(stripBinary(messages), hit)) as GenAiMessage[] | undefined;
-    if (masked) {
-      content.inputMessages = masked;
-      if (hit.cut) content.inputTruncated = true;
-    }
-  }
-  if (typeof call.outputText === 'string' && call.outputText !== '') {
+    if (!masked) return;
+    content.inputMessages = masked;
+    if (hit.cut) content.inputTruncated = true;
+  });
+  attempt(() => {
+    if (typeof call.outputText !== 'string' || call.outputText === '') return;
     const text = redactText(cut(call.outputText, MAX_MASKED_CODE_POINTS));
     if (text !== undefined) content.outputText = text;
-  }
-  if (Array.isArray(call.outputToolCalls)) {
-    const calls = (call.outputToolCalls as unknown[]).flatMap((t): GenAiToolCall[] => {
+  });
+  attempt(() => {
+    const raw = plain(call.outputToolCalls);
+    if (!Array.isArray(raw)) return;
+    const calls = raw.flatMap((t): GenAiToolCall[] => {
       if (!isObject(t) || typeof t.name !== 'string' || t.name === '') return [];
       return t.arguments === undefined
         ? [{ name: t.name }]
         : [{ name: t.name, arguments: parseToolValue(t.arguments) }];
     });
-    if (calls.length) {
-      const hit = { cut: false };
-      const masked = maskValue(capStrings(stripBinary(calls), hit)) as GenAiToolCall[] | undefined;
-      if (masked) content.outputToolCalls = masked;
-    }
-  }
+    if (!calls.length) return;
+    const hit = { cut: false };
+    const masked = maskValue(capStrings(stripBinary(calls), hit)) as GenAiToolCall[] | undefined;
+    if (masked) content.outputToolCalls = masked;
+  });
   return Object.keys(content).length ? content : undefined;
 }
 
