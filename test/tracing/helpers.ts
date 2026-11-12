@@ -55,12 +55,12 @@ export interface FixtureSpan {
   kind: 'internal' | 'server' | 'client' | 'producer' | 'consumer';
   startTimeUnixNano: string;
   endTimeUnixNano: string;
-  attributes?: Attributes;
-  events?: { name: string; timeUnixNano: string; attributes?: Attributes }[];
+  attributes?: Record<string, unknown>;
+  events?: { name: string; timeUnixNano: string; attributes?: Record<string, unknown> }[];
   status?: { code: 'unset' | 'ok' | 'error'; message?: string };
-  resource?: Attributes;
-  scope?: { name: string; version?: string; attributes?: Attributes };
-  links?: { traceId: string; spanId: string; attributes?: Attributes }[];
+  resource?: Record<string, unknown>;
+  scope?: { name: string; version?: string; attributes?: Record<string, unknown> };
+  links?: { traceId: string; spanId: string; attributes?: Record<string, unknown> }[];
 }
 
 const KINDS = {
@@ -95,18 +95,18 @@ export function fixtureToSpan(f: FixtureSpan): ReadableSpan {
       code: STATUS[f.status?.code ?? 'unset'],
       ...(f.status?.message ? { message: f.status.message } : {}),
     },
-    attributes: f.attributes ?? {},
+    attributes: (f.attributes ?? {}) as Attributes,
     links: (f.links ?? []).map((link) => ({
       context: { traceId: link.traceId, spanId: link.spanId, traceFlags: 1 },
-      attributes: link.attributes ?? {},
+      attributes: (link.attributes ?? {}) as Attributes,
     })),
     events: (f.events ?? []).map((e) => ({
       name: e.name,
       time: hr(e.timeUnixNano),
-      attributes: e.attributes ?? {},
+      attributes: (e.attributes ?? {}) as Attributes,
     })),
     ended: true,
-    resource: resourceFromAttributes(f.resource ?? {}),
+    resource: resourceFromAttributes((f.resource ?? {}) as Attributes),
     instrumentationScope: f.scope ?? { name: 'fixture' },
     droppedAttributesCount: 0,
     droppedEventsCount: 0,

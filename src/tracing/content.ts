@@ -70,17 +70,29 @@ export function stripContent(content: SpanContent): SpanContent {
   };
 }
 
-// A string (or each string of an array) through `configure({ redact })`; `undefined` when withheld.
-function maskValue(value: AttributeValue | undefined): AttributeValue | undefined {
+// Every nested string through `configure({ redact })`; any withheld string drops the whole value.
+function maskValue(value: unknown): unknown {
   if (typeof value === 'string') return redactText(value);
-  if (!Array.isArray(value)) return value;
-  const masked: unknown[] = [];
-  for (const item of value as unknown[]) {
-    const m = typeof item === 'string' ? redactText(item) : item;
-    if (m === undefined && item !== undefined) return undefined;
-    masked.push(m);
+  if (Array.isArray(value)) {
+    const masked: unknown[] = [];
+    for (const item of value) {
+      const m = maskValue(item);
+      if (m === undefined && item !== undefined) return undefined;
+      masked.push(m);
+    }
+    return masked;
   }
-  return masked as AttributeValue;
+  // OTLP encodes byte arrays as bytesValue, not as structured objects.
+  if (value !== null && typeof value === 'object' && !(value instanceof Uint8Array)) {
+    const masked: [string, unknown][] = [];
+    for (const [key, item] of Object.entries(value)) {
+      const m = maskValue(item);
+      if (m === undefined && item !== undefined) return undefined;
+      masked.push([key, m]);
+    }
+    return Object.fromEntries(masked);
+  }
+  return value;
 }
 
 function maskAttributes(attributes: Attributes, all: boolean): Attributes {
@@ -88,14 +100,14 @@ function maskAttributes(attributes: Attributes, all: boolean): Attributes {
   for (const [key, value] of Object.entries(attributes)) {
     if (alwaysStripped(key)) continue;
     const kept = all || isContentAttribute(key) ? maskValue(value) : value;
-    if (kept !== undefined) result[key] = kept;
+    if (kept !== undefined) result[key] = kept as AttributeValue;
   }
   return result;
 }
 
 /**
- * Captured content as sent: string values of content attributes, and every attribute of content
- * events, are masked like other opt-in text; a value the masking withholds is removed.
+ * Captured content as sent: every string inside content attributes and attributes of content
+ * events is masked like other opt-in text; any withheld string removes the whole attribute.
  */
 export function maskContent(content: SpanContent): SpanContent {
   const message = content.status?.message ? redactText(content.status.message) : undefined;
