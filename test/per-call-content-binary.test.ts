@@ -21,7 +21,7 @@ import { setup } from './helpers.ts';
 const CONTENT = { captureContent: true, emitLlmCalls: true } as const;
 const llm1 = (a: ReturnType<typeof setup>) => a.one('ai_llm_response_received').properties;
 const wire = (a: ReturnType<typeof setup>) => JSON.stringify(a.events);
-const LEAK = /SECRETBYTES|SECRETB64|c2VjcmV0|\bbase64,/;
+const LEAK = /SECRETBYTES|SECRETB64|SECRETB64RAW|c2VjcmV0|\bbase64,/;
 
 describe('generic binary sanitiser', () => {
   const run = (parts: unknown[]) => {
@@ -289,6 +289,7 @@ describe('modality and file parts', () => {
               { type: 'input_audio', input_audio: { data: 'SECRETB64', format: 'wav' } },
               { type: 'file', file: { file_id: 'file-1' } },
               { type: 'file', file: { file_data: 'data:application/pdf;base64,SECRETB64' } },
+              { type: 'file', file: { file_data: 'SECRETB64RAW' } },
             ],
           },
         ] as never,
@@ -302,6 +303,7 @@ describe('modality and file parts', () => {
               { type: 'input_image', file_id: 'file-2' },
               { type: 'input_file', file_id: 'file-3' },
               { type: 'input_file', file_url: 'https://x.test/a.pdf' },
+              { type: 'input_file', file_data: 'SECRETB64RAW', filename: 'a.pdf' },
             ],
           },
         ] as never,
@@ -313,11 +315,13 @@ describe('modality and file parts', () => {
       { type: 'blob', modality: 'audio', mime_type: 'audio/wav' },
       { type: 'file', modality: 'document', file_id: 'file-1' },
       { type: 'blob', modality: 'document', mime_type: 'application/pdf' },
+      { type: 'blob', modality: 'document' },
     ]);
     expect((responses?.input_messages as Array<{ parts: unknown[] }>)[0]?.parts).toEqual([
       { type: 'file', modality: 'image', file_id: 'file-2' },
       { type: 'file', modality: 'document', file_id: 'file-3' },
       { type: 'uri', modality: 'document', uri: 'https://x.test/a.pdf' },
+      { type: 'blob', modality: 'document' },
     ]);
     expect(wire(analytics)).not.toMatch(LEAK);
   });

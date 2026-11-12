@@ -167,8 +167,11 @@ function filePart(part: Record<string, unknown>): GenAiPart[] {
   const file = (part.file ?? part) as Record<string, unknown>;
   if (typeof file.file_id === 'string') return fileRefPart('document', file.file_id);
   if (typeof file.file_url === 'string') return uriPart('document', file.file_url);
+  // `file_data` is a `data:` URI or raw base64: either way, kind only.
   return typeof file.file_data === 'string'
-    ? uriPart('document', file.file_data)
+    ? /^data:/i.test(file.file_data)
+      ? uriPart('document', file.file_data)
+      : [blobPart('document')]
     : otherPart(part.type);
 }
 
