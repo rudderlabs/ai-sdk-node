@@ -994,6 +994,7 @@ export class Interaction {
   /** Calls reported so far in the interaction, across pauses: the base of `call_index`. */
   #callSeq = 0;
   #last: RecordedCall | undefined;
+  #accepted: RecordedCall | undefined; // its length cap no longer decides the outcome (acceptOutput)
   #lastOk: { call: RecordedCall; seq: number } | undefined;
   readonly #seen = new Map<string, RecordedCall | undefined>();
   readonly #tools: RecordedTool[] = [];
@@ -1582,7 +1583,7 @@ export class Interaction {
     if (
       kept === this.#last &&
       this.#outcome?.errorType === 'app_error' &&
-      (kept.errorType || FINISH_ERRORS.get(String(kept.finishReason)))
+      (kept.errorType || this.#finishError(kept))
     )
       this.#outcome = undefined;
     this.#noteCallOutcome(kept, this.#calls.indexOf(kept));
@@ -1809,6 +1810,24 @@ export class Interaction {
     this.hintOutcome(status, errorType);
   }
 
+  /**
+   * Marks the latest call's output as accepted although it stopped at the output token cap, so that
+   * cap no longer makes the answer incomplete or turns a later `app_error` into `length`. The call
+   * keeps its `finish_reason`. A later call that hits the cap counts again.
+   */
+  acceptOutput(): void {
+    this.#accepted = this.#last;
+    // An adapter may have reported the same cap as a hint for this call.
+    if (this.#outcome?.errorType === 'length' && this.#outcome.calls === this.#callCount)
+      this.#outcome = undefined;
+  }
+
+  /** The error type c's finish reason gives the answer; an accepted cap gives none. */
+  #finishError(c: RecordedCall): string | undefined {
+    const type = FINISH_ERRORS.get(String(c.finishReason));
+    return type === 'length' && c === this.#accepted ? undefined : type;
+  }
+
   /** The current failed provider step, unless a later call or explicit outcome replaced it. */
   #providerFailure(): { status: ResponseStatus; errorType: string } | undefined {
     const hint = this.#outcome?.calls === this.#callCount ? this.#outcome : undefined;
@@ -1817,7 +1836,7 @@ export class Interaction {
         return { status: hint.status, errorType: hint.errorType };
     } else {
       const last = this.#last;
-      const errorType = last?.errorType ?? FINISH_ERRORS.get(String(last?.finishReason));
+      const errorType = last?.errorType ?? (last && this.#finishError(last));
       if (errorType && errorType !== 'app_error')
         return { status: statusForErrorType(errorType), errorType };
     }
@@ -2648,7 +2667,7 @@ export class Interaction {
     }
     if (!status) {
       // A last answer cut off at the output-token limit, or filtered, did not finish.
-      const finished = last && FINISH_ERRORS.get(String(last.finishReason));
+      const finished = last && this.#finishError(last);
       if (last?.errorType) {
         status = statusForErrorType(last.errorType);
         errorType ??= last.errorType;

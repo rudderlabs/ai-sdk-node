@@ -2272,6 +2272,31 @@ describe('recordClaudeResult', () => {
     });
   });
 
+  it('acceptOutput clears the cap the adapter reported for an enclosed result', async () => {
+    const analytics = setup();
+    const capped = () => result({ stop_reason: 'max_tokens' });
+    await aiInteraction({ userId: 'u' }, (interaction) => {
+      recordClaudeResult(capped(), { end: false });
+      interaction.acceptOutput();
+    });
+    await aiInteraction({ userId: 'u' }, (interaction) => {
+      recordClaudeResult(capped(), { end: false });
+      interaction.acceptOutput();
+      interaction.end({ status: 'error', errorType: 'app_error' });
+    });
+    await aiInteraction({ userId: 'u' }, (interaction) => {
+      recordClaudeResult(capped(), { end: false });
+      interaction.hintOutcome('error', 'rate_limit');
+      interaction.acceptOutput();
+    });
+    const [success, appError, unrelated] = analytics
+      .named('ai_response_received')
+      .map((m) => m.properties);
+    expect(success).toMatchObject({ response_status: 'success', finish_reason: 'max_tokens' });
+    expect(appError).toMatchObject({ response_status: 'error', error_type: 'app_error' });
+    expect(unrelated).toMatchObject({ response_status: 'error', error_type: 'rate_limit' });
+  });
+
   it('reports a run stopped at its budget as incomplete', () => {
     setup();
     const props = recordClaudeResult(
