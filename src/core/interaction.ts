@@ -1768,6 +1768,9 @@ export class Interaction {
    */
   acceptOutput(): void {
     this.#accepted = this.#last;
+    // An adapter may have reported the same cap as a hint for this call.
+    if (this.#outcome?.errorType === 'length' && this.#outcome.calls === this.#callCount)
+      this.#outcome = undefined;
   }
 
   /** The error type c's finish reason gives the answer; an accepted cap gives none. */
