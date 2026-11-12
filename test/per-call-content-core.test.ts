@@ -404,7 +404,7 @@ describe('cyclic and deep values', () => {
   const record = (extra: Record<string, unknown>) => {
     const analytics = setup({ emitLlmCalls: true, captureContent: true, onError: () => undefined });
     const i = startInteraction({ userId: 'u' });
-    expect(() => i.recordCall({ ...call, outputText: 'kept', ...extra } as never)).not.toThrow();
+    expect(() => i.recordCall({ ...call, outputText: 'kept', ...extra })).not.toThrow();
     i.end();
     return llmEvents(analytics)[0];
   };
