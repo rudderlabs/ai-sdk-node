@@ -11,7 +11,7 @@
     "node": ">=24"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "0.3.311",
+    "@anthropic-ai/claude-agent-sdk": "0.3.318",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@rudderstack/ai": "file:../..",
     "@rudderstack/rudder-sdk-node": "3.1.1",
