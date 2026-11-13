@@ -529,7 +529,11 @@ export function wrapGoogleGenAI<T extends object>(
         : scopedDetails;
       callDetails.wrapperSpan = invocation
         ? invocation.wrapperSpan
-        : beginWrapperSpan(interaction, startedAt);
+        : beginWrapperSpan(interaction, startedAt, {
+            provider,
+            integration: INTEGRATION,
+            model,
+          });
       if (state.config.emitSpans && isWrapperMethod(original))
         return withWrapperSpan(callDetails.wrapperSpan, () =>
           withCallDetails({ ...callDetails, wrapperSpan: undefined }, () =>
@@ -592,24 +596,37 @@ export function wrapGoogleGenAI<T extends object>(
           // The caller's stream, untracked, when it cannot be observed.
           return (
             safe(() => {
-              const observer = new GoogleStreamObserver(
-                provider,
-                INTEGRATION,
-                interaction,
-                ephemeral,
-                model,
-                model,
-              );
-              observer.startedAt = startedAt;
-              observer.details = callDetails;
-              return wrapStream(
-                result,
-                observer,
-                interaction,
-                undefined,
-                (args[0] as { config?: { abortSignal?: AbortSignal } } | undefined)?.config
-                  ?.abortSignal,
-              );
+              try {
+                const observer = new GoogleStreamObserver(
+                  provider,
+                  INTEGRATION,
+                  interaction,
+                  ephemeral,
+                  model,
+                  model,
+                );
+                observer.startedAt = startedAt;
+                observer.details = callDetails;
+                return wrapStream(
+                  result,
+                  observer,
+                  interaction,
+                  undefined,
+                  (args[0] as { config?: { abortSignal?: AbortSignal } } | undefined)?.config
+                    ?.abortSignal,
+                );
+              } catch (error) {
+                if (callDetails.wrapperSpan) callDetails.wrapperSpan.error = error;
+                finishWrapperSpan(callDetails.wrapperSpan, interaction, {
+                  provider,
+                  integration: INTEGRATION,
+                  model,
+                  startedAt,
+                  usageKnown: false,
+                  errorType: errorTypeForError(error),
+                });
+                throw error;
+              }
             }, 'google-genai') ?? result
           );
         }

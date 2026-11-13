@@ -16,7 +16,16 @@ export function wrapperMethod<T extends (...args: never[]) => unknown>(method: T
   return method;
 }
 
-export const isWrapperMethod = (method: object): boolean => methods.has(method);
+export function isWrapperMethod(method: object): boolean {
+  const seen = new Set<object>();
+  let current: unknown = method;
+  while (typeof current === 'function' && !seen.has(current)) {
+    if (methods.has(current)) return true;
+    seen.add(current);
+    current = (current as { __wrapped__?: unknown }).__wrapped__;
+  }
+  return false;
+}
 
 /** Preserve the marker when a proxy binds an intercepted method to its resource. */
 export function bindWrapperMethod<T extends (...args: never[]) => unknown>(

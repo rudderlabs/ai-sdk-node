@@ -1,4 +1,9 @@
-import { beginWrapperSpan, finishWrapperSpan, withWrapperSpan } from '../core/span.js';
+import {
+  beginWrapperSpan,
+  finishWrapperSpan,
+  registerPendingWrapperSpan,
+  withWrapperSpan,
+} from '../core/span.js';
 // Shared machinery for the provider client wrappers. Nothing here modifies the
 // customer's client: a Proxy swaps in interceptors at specific method paths.
 
@@ -138,6 +143,7 @@ export function wrapStream<S extends object>(
     if (finished) return;
     finished = true;
     safe(() => removeAbortListener?.(), 'stream');
+    safe(() => removeEndListener(), 'stream');
     const details =
       observer instanceof BaseStreamObserver
         ? { ...observer.details, firstTokenAt: observer.firstTokenAt }
@@ -147,8 +153,13 @@ export function wrapStream<S extends object>(
   };
   // An answer that ends while this stream is still open (never read, or read later) counts
   // this call as cancelled. The stream itself is the caller's: it is never closed here.
-  interaction.beforeEnd(() => finish('cancelled'));
+  const removeEndListener = interaction.beforeEnd(() => finish('cancelled'));
   if (observer instanceof BaseStreamObserver && observer.details?.wrapperSpan) {
+    registerPendingWrapperSpan(observer.details.wrapperSpan, () => finish('cancelled'));
+    // The end callback has already run when a response arrives after its owner ended.
+    if (interaction.ended) finish('cancelled');
+  }
+  if (!finished && observer instanceof BaseStreamObserver && observer.details?.wrapperSpan) {
     safe(() => {
       const signals = new Set([
         cancellationSignal,
@@ -394,7 +405,11 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         if (interaction) {
           scopedDetails.wrapperSpan = invocation
             ? invocation.wrapperSpan
-            : beginWrapperSpan(interaction, startedAt);
+            : beginWrapperSpan(interaction, startedAt, {
+                provider,
+                integration,
+                model: typeof params?.model === 'string' ? params.model : undefined,
+              });
         }
         model = typeof params?.model === 'string' ? params.model : undefined;
         const onRequest = spec.onRequest;
@@ -465,30 +480,47 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         const tracked = interaction;
         if (!tracked) return result;
         if (isStream && result && typeof result === 'object') {
-          const observer = safe(
-            () => spec.makeObserver(tracked, ephemeral, model, streamState, httpResponse),
-            'intercept',
-          );
-          if (observer instanceof BaseStreamObserver) {
-            observer.startedAt = startedAt;
-            observer.details = scopedDetails;
-          }
-          if (observer) {
-            const wrapped = safe(
-              () =>
-                wrapStream(
-                  result,
-                  observer,
-                  tracked,
-                  closeStream,
-                  (args[1] as { signal?: AbortSignal } | undefined)?.signal,
-                ),
-              'intercept',
-            );
-            if (wrapped) return wrapped;
-            closeStream?.();
-            return result; // the caller's stream, untracked
-          }
+          let observerCreated = false;
+          const wrapped = safe(() => {
+            try {
+              const observer = spec.makeObserver(
+                tracked,
+                ephemeral,
+                model,
+                streamState,
+                httpResponse,
+              );
+              if (!observer) {
+                finishWrapperSpan(scopedDetails.wrapperSpan, tracked, {
+                  provider,
+                  integration,
+                  model,
+                  startedAt,
+                  usageKnown: false,
+                });
+                return undefined;
+              }
+              observerCreated = true;
+              if (observer instanceof BaseStreamObserver) {
+                observer.startedAt = startedAt;
+                observer.details = scopedDetails;
+              }
+              return wrapStream(
+                result,
+                observer,
+                tracked,
+                closeStream,
+                (args[1] as { signal?: AbortSignal } | undefined)?.signal,
+              );
+            } catch (err) {
+              onParseError(err);
+              throw err;
+            }
+          }, 'intercept');
+          if (wrapped) return wrapped;
+          closeStream?.();
+          // Main falls back to response extraction when observer construction fails.
+          if (observerCreated || scopedDetails.wrapperSpan) return result;
         }
         closeStream?.();
         safe(() => {

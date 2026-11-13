@@ -115,6 +115,8 @@ interface State {
   clientSeen: WeakSet<object>;
   /** Provider streams the wrappers track, to the callbacks that run when each one finishes. */
   trackedStreams: WeakMap<object, Array<() => void>>;
+  /** Pending wrapper completions shared across ESM, CommonJS and other loaded SDK copies. */
+  pendingWrapperSpans: Map<object, () => void>;
   /** Interactions a span processor with `linkTraceId` linked to their spans' trace. */
   traceLinked: WeakSet<object>;
   /** Events were sent since the last flush: the exit hook has something to do. */
@@ -184,6 +186,7 @@ const fresh = (): State => ({
   clients: new Set<WeakRef<object>>(),
   clientSeen: new WeakSet<object>(),
   trackedStreams: new WeakMap<object, Array<() => void>>(),
+  pendingWrapperSpans: new Map<object, () => void>(),
   traceLinked: new WeakSet<object>(),
   unflushed: false,
   shuttingDown: false,

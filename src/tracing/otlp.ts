@@ -83,9 +83,19 @@ export function hrTimeToNanos(time: HrTime): bigint {
 function toAnyValue(value: unknown): OtlpAnyValue {
   if (typeof value === 'string') return { stringValue: value };
   if (typeof value === 'boolean') return { boolValue: value };
-  if (typeof value === 'bigint') return { intValue: value.toString() };
+  if (typeof value === 'bigint') {
+    if (value >= -(2n ** 63n) && value < 2n ** 63n) return { intValue: value.toString() };
+    const number = Number(value);
+    return {
+      doubleValue: Number.isFinite(number) ? number : number > 0 ? 'Infinity' : '-Infinity',
+    };
+  }
   if (typeof value === 'number') {
-    if (Number.isInteger(value)) return { intValue: value.toString() };
+    if (Number.isInteger(value) && value >= -(2 ** 63) && value < 2 ** 63) {
+      const integer = value.toString();
+      // Preserve main's decimal spelling, except where rounding spells an out-of-range int64.
+      return { intValue: BigInt(integer) >= -(2n ** 63n) ? integer : BigInt(value).toString() };
+    }
     // proto3 JSON spells non-finite doubles as strings.
     if (Number.isNaN(value)) return { doubleValue: 'NaN' };
     if (!Number.isFinite(value)) return { doubleValue: value > 0 ? 'Infinity' : '-Infinity' };

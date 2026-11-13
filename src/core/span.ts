@@ -101,15 +101,21 @@ function spanParent(interaction: Interaction | undefined, active: SdkSpanContext
     parentSpanId: candidate?.traceId === traceId ? candidate.spanId : undefined,
   };
 }
+/** @internal Streaming completion retains the observer's partial usage and cancellation status. */
+export function registerPendingWrapperSpan(ctx: WrapperSpan, finish: () => void): void {
+  if (!ctx.ended) state.pendingWrapperSpans.set(ctx, finish);
+}
+
 export function beginWrapperSpan(
   interaction: Interaction,
   startedAt: number,
+  call: LlmCall = {},
 ): WrapperSpan | undefined {
   return safe(() => {
     if (!state.config.emitSpans || state.untracked.getStore() || interaction.ended)
       return undefined;
     const active = sdkParent(interaction);
-    return {
+    const ctx: WrapperSpan = {
       ...capturedDestination(interaction),
       ...spanParent(interaction, active),
       interactionId: interaction.id,
@@ -118,6 +124,15 @@ export function beginWrapperSpan(
       ended: false,
       parent: active,
     };
+    registerPendingWrapperSpan(ctx, () =>
+      finishWrapperSpan(ctx, interaction, {
+        ...call,
+        startedAt,
+        errorType: 'cancelled',
+        usageKnown: false,
+      }),
+    );
+    return ctx;
   }, 'span.begin');
 }
 function hrTime(ms: number): [number, number] {
@@ -215,6 +230,7 @@ export function finishWrapperSpan(
 ): string | undefined {
   if (!ctx || ctx.ended || ctx.interaction !== interaction) return undefined;
   ctx.ended = true;
+  state.pendingWrapperSpans.delete(ctx);
   safe(() => {
     const attributes: Record<string, unknown> = {
       'rudderstack.span_source': 'wrapper',
@@ -267,7 +283,8 @@ const noop: SpanHandle = Object.freeze({
 export function span<T>(options: SpanOptions, cb: (handle: SpanHandle) => T): T {
   if (!state.config.emitSpans || state.untracked.getStore()) return cb(noop);
   const prepared = safe(() => {
-    const interaction = state.interactionStore.getStore();
+    const ambient = state.interactionStore.getStore();
+    const interaction = ambient?.ended ? undefined : ambient;
     const active = sdkParent(interaction);
     const ctx: WrapperSpan = {
       ...capturedDestination(interaction),

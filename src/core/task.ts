@@ -277,6 +277,7 @@ export async function flush({ timeoutMs }: FlushOptions = {}): Promise<boolean> 
   const until = deadline(ms);
   const failures = new Failures('flush');
   try {
+    for (const finish of [...state.pendingWrapperSpans.values()]) safe(finish, 'span.flush');
     state.unflushed = false;
     const finished = await Promise.race([pendingClassifications(ms), until.wait]);
     rememberClient(state.config.analytics);

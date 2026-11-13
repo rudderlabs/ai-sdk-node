@@ -354,7 +354,11 @@ export function wrapBedrock<T extends Sender>(
       : scopedDetails;
     callDetails.wrapperSpan = invocation
       ? invocation.wrapperSpan
-      : beginWrapperSpan(interaction, startedAt);
+      : beginWrapperSpan(interaction, startedAt, {
+          provider: PROVIDER,
+          integration: INTEGRATION,
+          model,
+        });
     if (state.config.emitSpans && isWrapperMethod(send))
       return withWrapperSpan(callDetails.wrapperSpan, () =>
         withCallDetails({ ...callDetails, wrapperSpan: undefined }, () =>
@@ -409,30 +413,46 @@ export function wrapBedrock<T extends Sender>(
       const output = (result ?? {}) as ConverseOutput;
       // The caller's output is returned as is whatever tracking does; a stream that cannot be
       // observed (or swapped in, on a frozen output) stays untracked.
-      const tracked = safe(() => {
-        if (!streaming || !output.stream) return false;
-        const stream = output.stream;
-        if (!close) return false;
-        output.stream = stream; // throws on a frozen output, before anything is observed
-        const observer = new ConverseStreamObserver(
-          PROVIDER,
-          INTEGRATION,
-          interaction,
-          ephemeral,
+      const extractionFailed = (error: unknown): void => {
+        if (callDetails.wrapperSpan) callDetails.wrapperSpan.error = error;
+        finishWrapperSpan(callDetails.wrapperSpan, interaction, {
+          provider: PROVIDER,
+          integration: INTEGRATION,
           model,
-        );
-        observer.startedAt = startedAt;
-        observer.details = callDetails;
-        observer.responseId = output.$metadata?.requestId;
-        const wrapped = wrapStream(
-          stream,
-          observer,
-          interaction,
-          close,
-          (args[0] as { abortSignal?: AbortSignal } | undefined)?.abortSignal,
-        );
-        output.stream = wrapped;
-        return true;
+          startedAt,
+          usageKnown: false,
+          errorType: errorTypeForError(error),
+        });
+      };
+      const tracked = safe(() => {
+        try {
+          if (!streaming || !output.stream) return false;
+          const stream = output.stream;
+          if (!close) return false;
+          output.stream = stream; // throws on a frozen output, before anything is observed
+          const observer = new ConverseStreamObserver(
+            PROVIDER,
+            INTEGRATION,
+            interaction,
+            ephemeral,
+            model,
+          );
+          observer.startedAt = startedAt;
+          observer.details = callDetails;
+          observer.responseId = output.$metadata?.requestId;
+          const wrapped = wrapStream(
+            stream,
+            observer,
+            interaction,
+            close,
+            (args[0] as { abortSignal?: AbortSignal } | undefined)?.abortSignal,
+          );
+          output.stream = wrapped;
+          return true;
+        } catch (error) {
+          extractionFailed(error);
+          throw error;
+        }
       }, 'bedrock');
       if (tracked) return result;
       safe(() => close?.(), 'bedrock');
