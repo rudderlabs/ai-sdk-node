@@ -266,9 +266,59 @@ describe.each(['v1', 'v2'] as const)('MCP parity rules (%s)', (sdk) => {
     },
   );
 
-  it.each([false, true])(
-    'counts a cancelled held tools/call with async identify=%s',
-    async (asyncIdentify) => {
+  describe.each(['capabilityRequests', 'feedbackRequests'] as const)('%s matching', (option) => {
+    it.each([
+      [
+        '\u0009\u000a\u000b\u000c\u000d\u0020\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000',
+        'bulk_export',
+        'bulk_export',
+      ],
+      ['\u001c', '\u001cbulk_export\u001c', '\u001cbulk_export\u001c'],
+      ['\ufeff', '\ufeffbulk_export\ufeff', '\ufeffbulk_export\ufeff'],
+      ['\u001c', 'bulk_export', 'other'],
+      ['\ufeff', 'bulk_export', 'other'],
+    ])(
+      'matches submitted capabilities using Unicode White_Space %j',
+      async (padding, configured, expected) => {
+        const feedback = option === 'feedbackRequests';
+        const { analytics, rpc } = await wire(sdk, lowLevelServer(sdk, `submitted-${option}`), {
+          [option]: { capabilities: [configured] },
+          captureContent: false,
+        });
+        const name = feedback ? 'submit_feedback' : 'request_capability';
+        const { result: listing } = await rpc('tools/list', { cursor: 'p2' }, 1);
+        expect(
+          listing.tools.find((tool: any) => tool.name === name).inputSchema.properties.capability
+            .enum,
+        ).toEqual([configured, 'other']);
+        const { result } = await rpc(
+          'tools/call',
+          {
+            name,
+            arguments: {
+              capability: `${padding}bulk_export${padding}`,
+              ...(feedback ? { category: 'feature_request' } : {}),
+            },
+          },
+          2,
+        );
+        expect(result.isError).not.toBe(true);
+        expect(
+          analytics.one(feedback ? 'mcp_feedback_submitted' : 'mcp_capability_requested').properties
+            .capability,
+        ).toBe(expected);
+      },
+    );
+  });
+
+  it.each([
+    [false, false],
+    [false, true],
+    [true, false],
+    [true, true],
+  ])(
+    'counts a cancelled held tools/call without unresolved request_context with async identify=%s, prior native context=%s',
+    async (asyncIdentify, priorNativeContext) => {
       const server = lowLevelServer(sdk, 'cancel-context-lookup');
       let release!: (result: any) => void;
       let releaseIdentity: (() => void) | undefined;
@@ -276,17 +326,34 @@ describe.each(['v1', 'v2'] as const)('MCP parity rules (%s)', (sdk) => {
       const identify = vi.fn(() =>
         asyncIdentify ? tick().then(() => ({ userId: 'alice' })) : { userId: 'alice' },
       );
-      const listing = vi.fn((_r: any, _extra: any): any => ({ tools: [TOOLS[0]] }));
+      const tool = priorNativeContext
+        ? {
+            ...TOOLS[0],
+            inputSchema: {
+              type: 'object',
+              properties: { a: {}, request_context: { type: 'object' } },
+            },
+          }
+        : TOOLS[0];
+      const listing = vi.fn((_r: any, _extra: any): any => ({ tools: [tool] }));
       const called = vi.fn(() => ({ content: [] }));
       server.setRequestHandler(sdk === 'v1' ? ListToolsRequestSchema : 'tools/list', listing);
       server.setRequestHandler(sdk === 'v1' ? CallToolRequestSchema : 'tools/call', called);
       const { analytics, client, rpc } = await wire(sdk, server, {
-        requestContext: true,
+        requestContext: { intents: ['debug_delivery'], userSentiment: true },
+        captureContent: true,
         identify,
       });
       const params = {
         name: 'first',
-        arguments: { request_context: { intent: 'other' } },
+        arguments: {
+          a: 1,
+          request_context: {
+            intent: 'debug_delivery',
+            user_sentiment: 'positive',
+            call_reason: 'Check delivery status',
+          },
+        },
         _meta: SESSION_META,
       };
       await rpc('tools/call', params, 6);
@@ -338,14 +405,14 @@ describe.each(['v1', 'v2'] as const)('MCP parity rules (%s)', (sdk) => {
         auth_method: 'none',
         interaction_id: 'shared-interaction',
         tool_name: 'unknown',
-        argument_keys: [],
+        argument_keys: ['unknown'],
         progress_requested: false,
         request_id: '7',
         tool_status: 'error',
         error_type: 'cancelled',
         time_to_cancel_ms: expect.any(Number),
         call_index: 1,
-        retry_count: 1,
+        retry_count: priorNativeContext ? 0 : 1,
         ms_since_previous_call: expect.any(Number),
       });
       await rpc('tools/call', params, 8);
@@ -355,8 +422,8 @@ describe.each(['v1', 'v2'] as const)('MCP parity rules (%s)', (sdk) => {
           .map((event) => [event.properties.call_index, event.properties.retry_count]),
       ).toEqual([
         [0, 0],
-        [1, 1],
-        [2, 2],
+        [1, priorNativeContext ? 0 : 1],
+        [2, priorNativeContext ? 1 : 2],
       ]);
     },
   );

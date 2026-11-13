@@ -919,10 +919,10 @@ class Connection {
         start: Date.now(),
         name,
         toolName: 'unknown',
-        args:
-          args && !mem.nativeContext.has(name)
-            ? Object.fromEntries(Object.entries(args).filter(([key]) => key !== REQUEST_CONTEXT))
-            : args,
+        // Ownership is unresolved; a previous schema cannot make this analytics context.
+        args: args
+          ? Object.fromEntries(Object.entries(args).filter(([key]) => key !== REQUEST_CONTEXT))
+          : args,
         props: {
           progress_requested: isObject(params._meta) && params._meta.progressToken !== undefined,
         },
@@ -1193,10 +1193,9 @@ class Connection {
   private capabilityRequested(message: Json, params: Json, ctx: RequestCtx): void {
     const args: Json = isObject(params.arguments) ? params.arguments : {};
     const known = this.options.capabilities ?? [];
-    const capability =
-      typeof args.capability === 'string' && known.includes(args.capability)
-        ? args.capability
-        : 'other';
+    const submitted =
+      typeof args.capability === 'string' ? args.capability.replace(WHITE_SPACE_TRIM, '') : '';
+    const capability = known.includes(submitted) ? submitted : 'other';
     const props: Json = { ...ctx.base, capability };
     if (capability === 'other' && this.capture() && typeof args.detail === 'string') {
       const masked = redactText(args.detail.trim());
@@ -1261,10 +1260,12 @@ class Connection {
     if (!error) {
       const props: Json = { ...ctx.base, feedback_category: args.category as string };
       if (args.tool_name !== undefined) props.feedback_tool_name = args.tool_name as string;
-      if (args.category === 'feature_request' && args.capability !== undefined)
-        props.capability = this.options.feedbackCapabilities?.includes(args.capability as string)
-          ? (args.capability as string)
+      if (args.category === 'feature_request' && args.capability !== undefined) {
+        const submitted = (args.capability as string).replace(WHITE_SPACE_TRIM, '');
+        props.capability = this.options.feedbackCapabilities?.includes(submitted)
+          ? submitted
           : 'other';
+      }
       if (capture) {
         const masked = redactText((args.feedback as string).trim());
         if (masked && !hasSensitive(masked)) props.feedback_text = cap(masked, MAX_FEEDBACK_LENGTH);
