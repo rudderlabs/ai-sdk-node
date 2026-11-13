@@ -1,6 +1,6 @@
 # Tracing
 
-`@rudderstack/ai/tracing` is an optional OpenTelemetry span exporter. Use it when you also want each model and tool span (latency per call, raw OTLP for an LLM observability tool), or when you would rather instrument with OpenTelemetry than wrap clients. Keep your normal OpenTelemetry instrumentation (official `gen_ai` instrumentations, OpenInference, OpenLLMetry, the Vercel AI SDK's `@ai-sdk/otel`); each finished AI span becomes one `ai_otel_span` track event, following [`spec/ai-otel-span-v0.1.schema.json`](../spec/ai-otel-span-v0.1.schema.json). `properties.otlp` is a complete OTLP/JSON `ExportTraceServiceRequest`, so a RudderStack destination can forward it verbatim to Langfuse, Braintrust or any OTLP `/v1/traces` endpoint.
+`emitSpans` provides SDK wrapper and manual spans; `@rudderstack/ai/tracing` also provides an optional OpenTelemetry span exporter. Use it when you also want each model and tool span (latency per call, raw OTLP for an LLM observability tool), or when you would rather instrument with OpenTelemetry than wrap clients. Keep your normal OpenTelemetry instrumentation (official `gen_ai` instrumentations, OpenInference, OpenLLMetry, the Vercel AI SDK's `@ai-sdk/otel`); each finished AI span becomes one `ai_otel_span` track event, following [`spec/ai-otel-span-v0.1.schema.json`](../spec/ai-otel-span-v0.1.schema.json). `properties.otlp` is a complete OTLP/JSON `ExportTraceServiceRequest`, so a RudderStack destination can forward it verbatim to Langfuse, Braintrust or any OTLP `/v1/traces` endpoint.
 
 |            | Product events (default)                                  | Tracing (`@rudderstack/ai/tracing`)                                |
 | ---------- | --------------------------------------------------------- | ------------------------------------------------------------------ |
@@ -16,6 +16,39 @@ Install the OpenTelemetry peers (OpenTelemetry JS 2.x: `@opentelemetry/api` `^1.
 npm install --save-exact @opentelemetry/api @opentelemetry/sdk-trace-base @opentelemetry/sdk-trace-node
 npm install --save-exact ai @ai-sdk/otel   # Vercel AI SDK v7 preset
 ```
+
+## SDK wrapper and manual spans
+
+`configure({ emitSpans: true })` emits one `ai_otel_span` per logical request through the OpenAI, Anthropic, Bedrock and Google GenAI provider wrappers. It defaults to false and is independent of `emitLlmCalls`. No OpenTelemetry SDK installation is needed. Each chat span starts at request entry, covers SDK retries and stream-usage fallback, and ends once at accepted call admission, including failed, aborted, broken or unread streams. Spans bypass product-event sampling and still emit for calls beyond the retention limit. With `emitLlmCalls`, retained call events carry the matching `span_id`, including delayed events and events restored from pause snapshots; overflow aggregates omit it.
+
+The main entry exports `span()` for tool, retrieval and agent operations:
+
+```ts
+import { configure, span } from '@rudderstack/ai';
+
+configure({ analytics, emitSpans: true });
+const result = await span(
+  {
+    name: 'lookup_order',
+    operation: 'execute_tool',
+    attributes: { 'gen_ai.tool.name': 'lookup_order' },
+  },
+  async (handle) => {
+    handle.setAttributes({ 'app.order_found': true });
+    return lookupOrder();
+  },
+);
+```
+
+Operations are `execute_tool`, `retrieval` and `invoke_agent`. Synchronous callbacks return synchronously; promises end after settlement. Errors are recorded and rethrown unchanged. Handles expose readonly `traceId` and `spanId`, `setAttributes()` and idempotent `end()`. With `emitSpans` off, the callback receives a no-op handle (empty IDs).
+
+Manual and wrapper spans nest under the nearest active SDK span through async context. With no SDK parent, a valid active OpenTelemetry context is used if the optional API is available. Otherwise, spans share a random nonzero W3C trace within the interaction, persisted across JSON pause/resume. There is no interaction root span. These internal W3C IDs are independent of the application's `traceId` and `linkTraceId` settings.
+
+All SDK spans keep `context.wrapperLibrary.integration: "tracing"` and schema v0.1. The OTLP attribute `rudderstack.span_source` is `wrapper` or `manual`. Chat spans include GenAI provider, request/response model, tokens, finish reasons and error status. Content follows `captureContent`: input/output messages work even with `emitLlmCalls` off, are masked once and share the exporter's sensitive-key stripping and size truncation. Nested byte containers and cyclic edges are stripped; Maps use stringified primitive keys and omit object or symbol keys; Sets become arrays.
+
+Google GenAI automatic function calling is a platform limit: one chat span covers the entire request and its AFC turns, and only the final response report has `span_id`. The Node wrapper currently combines those turns into that final product call report. Framework integrations do not emit spans through `emitSpans`.
+
+Interim behavior: enabling both `emitSpans` and the OpenTelemetry processor can produce two spans for the same call until processor deduplication is implemented.
 
 ## Entry points
 

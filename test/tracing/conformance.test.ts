@@ -61,6 +61,34 @@ const span = (overrides: Partial<FixtureSpan>): FixtureSpan => ({
 
 const CASES: Case[] = [
   {
+    name: 'SDK wrapper span source uses tracing integration',
+    options: {},
+    compare: 'exact',
+    span: span({
+      attributes: {
+        'gen_ai.operation.name': 'chat',
+        'rudderstack.span_source': 'wrapper',
+        'rudderstack.interaction_id': INTERACTION_ID,
+      },
+    }),
+  },
+  {
+    name: 'SDK manual span source with nesting and error',
+    options: { captureContent: true },
+    compare: 'exact',
+    span: span({
+      name: 'lookup',
+      kind: 'internal',
+      parentSpanId: '0000000000000001',
+      attributes: {
+        'gen_ai.operation.name': 'retrieval',
+        'rudderstack.span_source': 'manual',
+        'rudderstack.interaction_id': INTERACTION_ID,
+      },
+      status: { code: 'error', message: 'failed a@example.com' },
+    }),
+  },
+  {
     name: 'genai chat span with every summary field and identity',
     options: {},
     compare: 'exact',

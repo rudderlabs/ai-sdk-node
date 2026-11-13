@@ -1,4 +1,4 @@
-import type { Attributes } from '@opentelemetry/api';
+import type { SpanAttributes as Attributes } from '../../src/tracing/normalized-types.ts';
 import { describe, expect, it, vi } from 'vitest';
 import { maskContent, stripContent } from '../../src/tracing/content.ts';
 import type { SpanContent } from '../../src/tracing/otlp.ts';
@@ -67,15 +67,7 @@ describe.each(locations)('structured content in %s attributes', (location) => {
     expect(attributesAt(output, location)).toEqual({
       [key]: {
         text: '[email]',
-        nested: [
-          7,
-          false,
-          null,
-          undefined,
-          9n,
-          new Uint8Array([1, 2]),
-          { items: [['[custom]', '']] },
-        ],
+        nested: [7, false, null, undefined, 9n, { items: [['[custom]', '']] }],
       },
       other: 42,
     });
@@ -123,4 +115,17 @@ describe.each(locations)('structured content in %s attributes', (location) => {
     if (location === 'content_event') expect(stripped.events).toEqual([]);
     else expect(attributesAt(stripped, location)).toEqual({});
   });
+});
+
+it('normalises cycles, Maps, Sets and bytes before masking captured attributes', () => {
+  setup();
+  const value: Record<string, unknown> = {
+    map: new Map([[1, 'a@example.com']]),
+    bytes: new Uint8Array([1]),
+    set: new Set(['a@example.com']),
+  };
+  value.self = value;
+  expect(
+    maskContent({ attributes: { 'gen_ai.input.messages': value }, events: [] }).attributes,
+  ).toEqual({ 'gen_ai.input.messages': { map: { '1': '[email]' }, set: ['[email]'] } });
 });

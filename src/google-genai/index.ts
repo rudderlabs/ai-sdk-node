@@ -1,3 +1,4 @@
+import { beginWrapperSpan } from '../core/span.js';
 /**
  * Google Gen AI client wrapper: `@rudderstack/ai/google-genai`.
  *
@@ -22,6 +23,7 @@ import {
   interactionForCall,
   withCallDetails,
   type CallOptions,
+  type CallDetails,
   type Interaction,
 } from '../core/interaction.js';
 import type { GenAiMessage, GenAiPart, GenAiToolCall } from '../core/call-content.js';
@@ -282,7 +284,7 @@ function recordResponse(
   );
   // With automatic function calling the output is the final text and every call it made, as streamed.
   const outputToolCalls: GenAiToolCall[] | undefined =
-    interaction.capturesCallContent && calls.length
+    interaction.capturesWrapperContent && calls.length
       ? calls.flatMap((c) => (c.name ? [{ name: c.name, arguments: c.args }] : []))
       : undefined;
   const recorded = interaction.recordCall({
@@ -492,7 +494,7 @@ export function wrapGoogleGenAI<T extends object>(
           integration: INTEGRATION,
         });
         let inputMessages: GenAiMessage[] | undefined;
-        if (interaction.capturesCallContent) {
+        if (interaction.capturesWrapperContent) {
           const config = (isRecord(params.config) ? params.config : undefined) ?? {};
           const chat = owner as { getHistory?: (curated: boolean) => unknown; config?: unknown };
           // A chat sends its curated history before the new message.
@@ -509,7 +511,10 @@ export function wrapGoogleGenAI<T extends object>(
       if (!resolved) return original.apply(owner, args);
       const { model, request, interaction, ephemeral, inputMessages } = resolved;
       // The request's own contents become the call's `input_messages`; the caller's are never changed.
-      const callDetails = inputMessages ? { ...scopedDetails, inputMessages } : scopedDetails;
+      const callDetails: CallDetails = inputMessages
+        ? { ...scopedDetails, inputMessages }
+        : scopedDetails;
+      callDetails.wrapperSpan = beginWrapperSpan(interaction, startedAt);
       safe(() => {
         interaction.keepMessages(request);
         recordFunctionResponses(interaction, requestParts(request));

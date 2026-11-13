@@ -1,4 +1,4 @@
-import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
+import type { NormalizedSpan } from './normalized-types.js';
 
 /** Reads a non-empty string (numbers and bigints are stringified) from an attribute value. */
 export function asString(value: unknown): string | undefined {
@@ -15,6 +15,6 @@ export function asCount(value: unknown): number | undefined {
 }
 
 /** Reads a string attribute from the span, falling back to its resource. */
-export function spanOrResourceString(span: ReadableSpan, key: string): string | undefined {
+export function spanOrResourceString(span: NormalizedSpan, key: string): string | undefined {
   return asString(span.attributes[key]) ?? asString(span.resource.attributes[key]);
 }

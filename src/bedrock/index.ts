@@ -1,3 +1,4 @@
+import { beginWrapperSpan } from '../core/span.js';
 /** Native Amazon Bedrock Runtime Converse wrapper: `@rudderstack/ai/bedrock`. */
 import { ConverseCommand, ConverseStreamCommand } from '@aws-sdk/client-bedrock-runtime';
 import { safe } from '../core/debug.js';
@@ -13,6 +14,7 @@ import {
   interactionForCall,
   withCallDetails,
   type CallOptions,
+  type CallDetails,
   type Interaction,
 } from '../core/interaction.js';
 import type { GenAiMessage, GenAiPart, GenAiToolCall } from '../core/call-content.js';
@@ -244,7 +246,7 @@ function recordResponse(
       args: block.toolUse?.input,
     }));
   const outputToolCalls: GenAiToolCall[] | undefined =
-    interaction.capturesCallContent && tools.length
+    interaction.capturesWrapperContent && tools.length
       ? tools.flatMap((t) => (t.name ? [{ name: t.name, arguments: parseToolValue(t.args) }] : []))
       : undefined;
   const recorded = interaction.recordCall({
@@ -325,13 +327,16 @@ export function wrapBedrock<T extends Sender>(
         analytics: options.analytics,
         integration: INTEGRATION,
       });
-      const inputMessages = interaction.capturesCallContent ? inputMessagesOf(input) : undefined;
+      const inputMessages = interaction.capturesWrapperContent ? inputMessagesOf(input) : undefined;
       return { input, model, interaction, ephemeral, inputMessages };
     }, 'bedrock');
     if (!resolved) return send(command, ...args);
     const { input, model, interaction, ephemeral, inputMessages } = resolved;
     // The command's own messages become the call's `input_messages`; the caller's are never changed.
-    const callDetails = inputMessages ? { ...scopedDetails, inputMessages } : scopedDetails;
+    const callDetails: CallDetails = inputMessages
+      ? { ...scopedDetails, inputMessages }
+      : scopedDetails;
+    callDetails.wrapperSpan = beginWrapperSpan(interaction, startedAt);
     safe(() => {
       recordToolResults(interaction, input?.messages);
       interaction.keepMessages(input?.messages);

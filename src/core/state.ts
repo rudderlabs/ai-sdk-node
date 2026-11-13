@@ -1,3 +1,4 @@
+import type { SdkSpanContext } from './span.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ClassifierConfig } from './classify.js';
 import type { CreditsFn } from './pricing.js';
@@ -68,6 +69,7 @@ interface State {
     analytics: AnalyticsClient | null;
     captureContent: boolean;
     emitLlmCalls: boolean;
+    emitSpans: boolean;
     emitTaskStarted: boolean;
     toolBreakdown: boolean;
     identityFromCookies: boolean;
@@ -94,6 +96,7 @@ interface State {
     /** Share of each event to keep, by event name; events without a rate are all sent. */
     sampleRates: Map<string, number>;
   };
+  spanStore: AsyncLocalStorage<SdkSpanContext>;
   contextStore: AsyncLocalStorage<AiContextValues>;
   interactionStore: AsyncLocalStorage<Interaction>;
   prices: Map<string, Price>;
@@ -153,6 +156,7 @@ const fresh = (): State => ({
     analytics: null,
     captureContent: false,
     emitLlmCalls: false,
+    emitSpans: false,
     emitTaskStarted: false,
     toolBreakdown: false,
     identityFromCookies: true,
@@ -168,6 +172,7 @@ const fresh = (): State => ({
     flushOnExit: true,
     sampleRates: new Map(),
   },
+  spanStore: new AsyncLocalStorage<SdkSpanContext>(),
   contextStore: new AsyncLocalStorage<AiContextValues>(),
   interactionStore: new AsyncLocalStorage<Interaction>(),
   prices: new Map<string, Price>(),

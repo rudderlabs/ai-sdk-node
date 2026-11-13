@@ -47,6 +47,8 @@ export interface ConfigureOptions {
    * them to keep call order; otherwise known wrapper reports emit immediately.
    */
   emitLlmCalls?: boolean;
+  /** Emit wrapper chat spans and manual spans. Off by default; independent of emitLlmCalls. */
+  emitSpans?: boolean;
   /** Also emit `ai_task_started` when an `aiTask` run starts (not when it resumes). Off by default. */
   emitTaskStarted?: boolean;
   /**
@@ -192,6 +194,7 @@ export function configure(options: ConfigureOptions = {}): void {
     rearmWarning('track-failed');
   }
   if ('captureContent' in options) state.config.captureContent = Boolean(options.captureContent);
+  if ('emitSpans' in options) state.config.emitSpans = Boolean(options.emitSpans);
   if ('emitLlmCalls' in options) state.config.emitLlmCalls = Boolean(options.emitLlmCalls);
   if ('emitTaskStarted' in options) state.config.emitTaskStarted = Boolean(options.emitTaskStarted);
   if ('toolBreakdown' in options) state.config.toolBreakdown = Boolean(options.toolBreakdown);

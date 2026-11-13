@@ -1,0 +1,142 @@
+import { debug } from '../core/debug.js';
+import type { NormalizedSpan } from './normalized-types.js';
+import { LIBRARY_NAME } from '../core/constants.js';
+import { VERSION } from '../version.js';
+import { asString, spanOrResourceString } from './attributes.js';
+import {
+  DEFAULT_EVENT_NAME,
+  DEFAULT_MAX_EVENT_BYTES,
+  INTERACTION_ID_ATTRIBUTE,
+  SCHEMA_VERSION,
+  TRACING_INTEGRATION,
+} from './constants.js';
+import { maskContent, stripContent } from './content.js';
+import { summarizeGenAi } from './genai.js';
+import { defaultIdentity } from './identity.js';
+import { getScopeAttributes, hrTimeToNanos, spanToOtlp } from './otlp.js';
+import { jsonByteLength, truncateToFit } from './truncate.js';
+import type { GenAiSummary, SpanIdentity, SpanTrackMessage, WrapperLibrary } from './types.js';
+
+const SPAN_KIND_NAMES: Record<number, string> = {
+  0: 'internal',
+  1: 'server',
+  2: 'client',
+  3: 'producer',
+  4: 'consumer',
+};
+
+const STATUS_NAMES: Record<number, string> = {
+  0: 'unset',
+  1: 'ok',
+  2: 'error',
+};
+
+export interface NormalizedSpanOptions {
+  captureContent?: boolean | undefined;
+  contentMasked?: boolean | undefined;
+  eventName?: string | undefined;
+  maxEventBytes?: number | undefined;
+  identity?: SpanIdentity | undefined;
+  extraProperties?: Record<string, unknown> | undefined;
+  sessionId?: string | undefined;
+  conversationId?: string | undefined;
+  genAi?: GenAiSummary | undefined;
+  integration?: string | undefined;
+  wrapperLibrary?: WrapperLibrary | undefined;
+}
+
+/** UTC ISO 8601 with millisecond precision, truncating (not rounding) sub-millisecond digits. */
+function nanosToIso(nanos: bigint): string {
+  return new Date(Number(nanos / 1_000_000n)).toISOString();
+}
+
+function wrapperLibrary(options: NormalizedSpanOptions): WrapperLibrary {
+  const library: WrapperLibrary = {
+    name: LIBRARY_NAME,
+    version: VERSION,
+    integration: options.integration ?? TRACING_INTEGRATION,
+  };
+  if (options.wrapperLibrary) library.wrapperLibrary = options.wrapperLibrary;
+  return library;
+}
+
+/**
+ * Maps one finished span to a RudderStack `ai_otel_span` track message, or `undefined` when it
+ * cannot fit `maxEventBytes` even after truncation.
+ */
+export function normalizedSpanToTrackMessage(
+  span: NormalizedSpan,
+  options: NormalizedSpanOptions = {},
+): SpanTrackMessage | undefined {
+  const ctx = span.spanContext();
+  const startNanos = hrTimeToNanos(span.startTime);
+  const endNanos = hrTimeToNanos(span.endTime);
+  const durationNanos = endNanos > startNanos ? endNanos - startNanos : 0n;
+
+  const rawContent = {
+    attributes: span.attributes,
+    events: span.events,
+    resourceAttributes: span.resource.attributes,
+    scopeAttributes: getScopeAttributes(span),
+    links: span.links,
+    status: span.status,
+  };
+  const content = options.captureContent
+    ? maskContent(rawContent, options.contentMasked)
+    : stripContent(rawContent);
+  const otlp = spanToOtlp(span, content);
+
+  const properties: Record<string, unknown> = {
+    schema_version: SCHEMA_VERSION,
+    trace_id: ctx.traceId,
+    span_id: ctx.spanId,
+    parent_span_id: asString(span.parentSpanContext?.spanId) ?? null,
+    span_name: span.name,
+    span_kind: SPAN_KIND_NAMES[span.kind] ?? 'internal',
+    start_time: nanosToIso(startNanos),
+    end_time: nanosToIso(endNanos),
+    duration_ms: Number(durationNanos / 1000n) / 1000,
+    status_code: STATUS_NAMES[span.status.code] ?? 'unset',
+  };
+  if (content.status?.message) properties.status_message = content.status.message;
+  const sessionId = spanOrResourceString(span, 'session.id') ?? options.sessionId;
+  if (sessionId) properties.session_id = sessionId;
+  const interactionId = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]);
+  if (interactionId) properties.interaction_id = interactionId;
+  const conversationId =
+    asString(span.attributes['gen_ai.conversation.id']) ?? options.conversationId;
+  if (conversationId) properties.conversation_id = conversationId;
+  const genAi = options.genAi ?? summarizeGenAi(span);
+  if (Object.keys(genAi).length > 0) properties.gen_ai = genAi;
+  properties.truncated = false;
+  properties.otlp = otlp;
+  const extra = options.extraProperties;
+  for (const [key, value] of Object.entries(extra ?? {})) {
+    if (!(key in properties)) properties[key] = value;
+  }
+
+  const identity = options.identity ?? defaultIdentity(span);
+  const timestamp = new Date(Number(endNanos / 1_000_000n));
+  const message: SpanTrackMessage = {
+    event: options.eventName ?? DEFAULT_EVENT_NAME,
+    ...(identity.userId ? { userId: identity.userId } : {}),
+    // Always set so every span of a trace shares one anonymous profile, stitched to the user by
+    // the span(s) that carry `user.id`.
+    anonymousId: asString(identity.anonymousId) ?? ctx.traceId,
+    messageId: `${ctx.traceId}-${ctx.spanId}`,
+    timestamp,
+    properties,
+    context: { wrapperLibrary: wrapperLibrary(options) },
+  };
+
+  const maxBytes = options.maxEventBytes ?? DEFAULT_MAX_EVENT_BYTES;
+  const { truncated, fits } = truncateToFit(otlp, () => jsonByteLength(message), maxBytes);
+  properties.truncated = truncated;
+  if (!fits) {
+    debug(
+      `[rudderstack-ai] span ${ctx.spanId} (${span.name}) exceeds maxEventBytes=${maxBytes} after truncation; dropped`,
+    );
+    return undefined;
+  }
+  return message;
+}

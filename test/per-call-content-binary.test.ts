@@ -380,3 +380,22 @@ describe('modality and file parts', () => {
     expect(wire(analytics)).not.toMatch(LEAK);
   });
 });
+
+it('strips nested bytes in classes, arrays, Maps and Sets without following cycles', async () => {
+  const { stripBinary } = await import('../src/core/call-content.ts');
+  class Box {
+    bytes = new Uint8Array([1, 2]);
+    text = 'keep';
+  }
+  const cycle: Record<string, unknown> = {
+    box: new Box(),
+    set: new Set([new Box(), new Uint8Array([3])]),
+    map: new Map([[1, new Box()]]),
+  };
+  cycle.self = cycle;
+  expect(stripBinary(cycle)).toEqual({
+    box: { text: 'keep' },
+    set: [{ text: 'keep' }],
+    map: { '1': { text: 'keep' } },
+  });
+});

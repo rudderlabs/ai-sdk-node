@@ -1,3 +1,4 @@
+import { finishWrapperSpan, newTraceId, type WrapperSpan } from './span.js';
 import { randomUUID } from 'node:crypto';
 import { guardEventProperties, normalizePropertyKey } from './content.js';
 import {
@@ -278,6 +279,8 @@ export interface PausedInteraction {
   seen_response_ids?: Array<[string, string]>;
   /** Usage accepted after the paused segment closed, carried into the next segment. Since v0.4. */
   pending_calls?: Array<Record<string, unknown>>;
+  /** Internal W3C trace for SDK spans; independent of application trace_id. */
+  sdk_trace_id?: string;
   pending_tools?: Array<Record<string, unknown>>;
   /** Report ordering and post-capture compactions, independent of usage totals. */
   report_count?: number;
@@ -467,7 +470,8 @@ export const callOptions = (options: CallOptions): CallOptions => ({
 });
 
 /** Call fields an integration knows when it records the call (see {@link withCallDetails}). */
-export type CallDetails = CallOptions & Pick<LlmCall, 'firstTokenAt' | 'inputMessages'>;
+export type CallDetails = CallOptions &
+  Pick<LlmCall, 'firstTokenAt' | 'inputMessages'> & { wrapperSpan?: WrapperSpan | undefined };
 
 let ambientDetails: CallDetails | undefined;
 
@@ -539,6 +543,7 @@ interface RecordedCall {
   callEventPending?: boolean;
   /** 1-based order of the call in its interaction (the first call a folded or aggregate report stands for). */
   callIndex?: number;
+  spanId?: string | undefined;
   /** Masked input and output text, until the call event is sent. */
   content?: CallContent | undefined;
   /** Folds calls past `maxCallsPerInteraction`; `costUsd` and `credits` are then the priced sums. */
@@ -634,6 +639,7 @@ const PENDING_CALL_FIELDS: PendingFields = [
   ['agent_name', 'agentName', 's'],
   ['call_count', 'callCount', 'i'],
   ['call_index', 'callIndex', 'pi'],
+  ['span_id', 'spanId', 's'],
   ['error_count', 'errorCount', 'i'],
   ['input_tokens', 'inputTokens', 'i'],
   ['output_tokens', 'outputTokens', 'i'],
@@ -971,6 +977,12 @@ export class Interaction {
   /** App-set `confidence`. */
   confidence: Confidence | undefined;
   traceId: string | undefined;
+  /** @internal W3C trace shared by SDK spans, persisted in pause snapshots. */
+  #sdkTraceId: string | undefined;
+  /** @internal The lazily allocated SDK span trace; independent of application traceId. */
+  get sdkTraceId(): string {
+    return (this.#sdkTraceId ??= newTraceId());
+  }
   /** Adapter that recorded the first call; tags every event of the interaction. */
   integration: Integration | undefined;
   /** Whether the final `ai_response_received` has been emitted. */
@@ -1084,6 +1096,10 @@ export class Interaction {
     this.surface = o.surface;
     this.intent = o.intent;
     this.traceId = o.traceId;
+    this.#sdkTraceId =
+      r?.sdk_trace_id && /^[a-f0-9]{32}$/.test(r.sdk_trace_id) && !/^0+$/.test(r.sdk_trace_id)
+        ? r.sdk_trace_id
+        : undefined;
     this.trigger = o.trigger;
     this.accountId = o.accountId;
     this.onBehalfOf = o.onBehalfOf;
@@ -1174,12 +1190,19 @@ export class Interaction {
     this.#flush();
   }
 
-  /**
-   * @internal Whether integrations should hand over each call's input and output (`input_messages`,
-   * `output_text`, `output_tool_calls`): `emitLlmCalls` and content capture are both on.
-   */
+  /** @internal Whether integrations should acquire content for product call events. */
   get capturesCallContent(): boolean {
     return !this.ended && !this.#untracked && state.config.emitLlmCalls && this.captureContent;
+  }
+
+  /** @internal Provider wrapper content acquisition is independent of product publication. */
+  get capturesWrapperContent(): boolean {
+    return (
+      !this.ended &&
+      !this.#untracked &&
+      (state.config.emitLlmCalls || state.config.emitSpans) &&
+      this.captureContent
+    );
   }
 
   /** @internal Whether integrations should hand over prompt, history and answer text (classifier, evaluator). */
@@ -1455,13 +1478,14 @@ export class Interaction {
       }
     }
     // Masked here, so an event never holds unmasked content; sent and dropped with the call event.
-    const content = this.capturesCallContent
-      ? captureCallContent({
-          inputMessages: call.inputMessages ?? ambientDetails?.inputMessages,
-          outputText: call.outputText,
-          outputToolCalls: call.outputToolCalls,
-        })
-      : undefined;
+    const content =
+      this.capturesCallContent || (ambientDetails?.wrapperSpan && this.capturesWrapperContent)
+        ? captureCallContent({
+            inputMessages: call.inputMessages ?? ambientDetails?.inputMessages,
+            outputText: call.outputText,
+            outputToolCalls: call.outputToolCalls,
+          })
+        : undefined;
     if (this.ended) return false;
     // A retained key (restored from a snapshot) has no record to merge into.
     if (responseKey && this.#seen.has(responseKey) && !this.#seen.get(responseKey)) return false;
@@ -1521,6 +1545,7 @@ export class Interaction {
       const earlier = this.#seen.get(responseKey);
       if (earlier) {
         if (earlier.fromSpan !== fromSpan && !earlier.matched) {
+          recorded.spanId = finishWrapperSpan(ambientDetails?.wrapperSpan, this, call, content);
           this.#mergeTwin(earlier, recorded);
           return !fromSpan;
         } else {
@@ -1544,6 +1569,7 @@ export class Interaction {
     // The credit hook may have recorded (or matched) a twin, so select it after re-entry.
     const twin = this.#twin(call, fromSpan, startedAt, endedAt);
     if (twin) {
+      recorded.spanId = finishWrapperSpan(ambientDetails?.wrapperSpan, this, call, content);
       this.#mergeTwin(twin, recorded);
       return !fromSpan;
     }
@@ -1551,14 +1577,17 @@ export class Interaction {
     recorded.callIndex = this.#callSeq + 1;
     this.#callSeq += callCount;
     this.#noteCallOutcome(recorded);
+    // Reserve admission before calling the transport: track() can reenter recordCall().
+    if (responseKey) this.#admitSeen(responseKey, recorded);
+    recorded.spanId = finishWrapperSpan(ambientDetails?.wrapperSpan, this, call, content);
     const max = state.config.limits.maxCallsPerInteraction;
     if (this.#calls.length < max) this.#calls.push(recorded);
     else {
       // Calls past the cap only keep totals: no content.
       recorded.content = undefined;
+      recorded.spanId = undefined;
       this.#fold(recorded, max);
     }
-    if (responseKey) this.#admitSeen(responseKey, recorded);
     if (state.config.emitLlmCalls) {
       recorded.callEventPending = true;
       // Folded reports wait behind the same barrier, with bounded grouped event totals.
@@ -2207,6 +2236,7 @@ export class Interaction {
       successful_call_sequence: this.#lastOk ? this.#lastOk.seq + 1 : 0,
       pending_compactions: this.#compactions,
     };
+    if (this.#sdkTraceId) s.sdk_trace_id = this.#sdkTraceId;
     // Only `call_index` needs it, which is sent with `emitLlmCalls`.
     if (this.#callSeq && state.config.emitLlmCalls) s.call_sequence = this.#callSeq;
     if (this.#seen.size)
@@ -2626,6 +2656,7 @@ export class Interaction {
     if (c.finishReason) p.finish_reason = String(c.finishReason);
     if (c.errorType) p.error_type = c.errorType;
     if (c.callIndex !== undefined) p.call_index = c.callIndex;
+    if (c.spanId) p.span_id = c.spanId;
     const content = c.content;
     if (content?.inputMessages) {
       p.input_messages = content.inputMessages;
@@ -2926,6 +2957,7 @@ function creditedTotal(calls: readonly RecordedCall[]): number | undefined {
  */
 function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
   kept.matched = true;
+  kept.spanId ??= later.spanId;
   // The adapter's view of the call wins; a span fills in what it lacks.
   kept.content = later.fromSpan ? (kept.content ?? later.content) : (later.content ?? kept.content);
   if (later.callCount > kept.callCount && !kept.creditsExplicit) kept.credits = later.credits;

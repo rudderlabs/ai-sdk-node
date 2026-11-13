@@ -91,6 +91,7 @@ interface Scenario {
   config: {
     capture_content?: boolean;
     emit_llm_calls?: boolean;
+    emit_spans?: boolean;
     emit_task_started?: boolean;
     tool_breakdown?: boolean;
     identity_from_cookies?: boolean;
@@ -869,6 +870,13 @@ async function runStep(step: Json, state: RunState): Promise<void> {
 function normalise(events: Json[], exactCallTiming = false, perCallContent = false): Json[] {
   const ids = new Map<string, string>();
   const counters = { int: 0, conv: 0 };
+  const spanIds = new Map<unknown, string>();
+  const traceIds = new Map<unknown, string>();
+  const spanSymbol = (id: unknown) => {
+    if (id === null || id === undefined) return null;
+    if (!spanIds.has(id)) spanIds.set(id, `$span${spanIds.size + 1}`);
+    return spanIds.get(id);
+  };
   const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
   const symbol = (value: unknown, kind: 'int' | 'conv') => {
     if (typeof value !== 'string' || !UUID.test(value)) return value;
@@ -879,10 +887,42 @@ function normalise(events: Json[], exactCallTiming = false, perCallContent = fal
     return ids.get(key);
   };
   return events.map((e) => {
+    if (e.event === 'ai_otel_span') {
+      const props = e.properties as Json;
+      if (!traceIds.has(props.trace_id)) traceIds.set(props.trace_id, `$trace${traceIds.size + 1}`);
+      const otlp = props.otlp as {
+        resourceSpans: Array<{
+          scopeSpans: Array<{
+            spans: Array<{ attributes: Array<{ key: string; value: { stringValue?: string } }> }>;
+          }>;
+        }>;
+      };
+      const source = otlp.resourceSpans[0]!.scopeSpans[0]!.spans[0]!.attributes.find(
+        (a) => a.key === 'rudderstack.span_source',
+      )?.value.stringValue;
+      return {
+        event: e.event,
+        ...(e.userId ? { userId: e.userId } : {}),
+        properties: {
+          interaction_id: symbol(props.interaction_id, 'int'),
+          conversation_id: symbol(props.conversation_id, 'conv'),
+          trace_id: traceIds.get(props.trace_id),
+          span_id: spanSymbol(props.span_id),
+          parent_span_id: spanSymbol(props.parent_span_id),
+          span_name: props.span_name,
+          span_kind: props.span_kind,
+          status_code: props.status_code,
+          duration_ms: '<number>',
+          gen_ai: props.gen_ai,
+          span_source: source,
+        },
+      };
+    }
     const out: Json = { event: e.event };
     if (e.userId) out.userId = e.userId;
     if (e.anonymousId) out.anonymousId = e.anonymousId;
     const props = { ...(e.properties as Json) };
+    if (props.span_id) props.span_id = spanSymbol(props.span_id);
     props.interaction_id = symbol(props.interaction_id, 'int');
     if ('parent_interaction_id' in props)
       props.parent_interaction_id = symbol(props.parent_interaction_id, 'int');
@@ -954,6 +994,7 @@ describe('cross-SDK conformance fixture', () => {
     const analytics = setup({
       captureContent: scenario.config.capture_content ?? false,
       emitLlmCalls: scenario.config.emit_llm_calls ?? false,
+      emitSpans: scenario.config.emit_spans ?? false,
       emitTaskStarted: scenario.config.emit_task_started ?? false,
       toolBreakdown: scenario.config.tool_breakdown ?? false,
       identityFromCookies: scenario.config.identity_from_cookies ?? true,

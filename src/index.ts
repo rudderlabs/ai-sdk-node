@@ -99,3 +99,5 @@ export type {
   Trigger,
 } from './core/types.js';
 export { VERSION } from './version.js';
+
+export { span, type SpanOptions, type SpanHandle } from './core/span.js';

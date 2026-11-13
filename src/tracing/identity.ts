@@ -1,4 +1,4 @@
-import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
+import type { NormalizedSpan } from './normalized-types.js';
 import { spanOrResourceString } from './attributes.js';
 import {
   ANONYMOUS_ID_ATTRIBUTE,
@@ -13,7 +13,7 @@ import type { SpanIdentity } from './types.js';
  * `traceloop.association.properties.session_id` → `anonymousId`. Each key is read from the span
  * then its resource. The exporter falls back to the trace id for `anonymousId`.
  */
-export function defaultIdentity(span: ReadableSpan): SpanIdentity {
+export function defaultIdentity(span: NormalizedSpan): SpanIdentity {
   return {
     userId:
       spanOrResourceString(span, 'user.id') ??

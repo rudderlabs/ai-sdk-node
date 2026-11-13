@@ -1,3 +1,4 @@
+import { beginWrapperSpan } from '../core/span.js';
 // Shared machinery for the provider client wrappers. Nothing here modifies the
 // customer's client: a Proxy swaps in interceptors at specific method paths.
 
@@ -207,7 +208,7 @@ export interface InterceptorSpec {
   details?: CallDetails | undefined;
   /**
    * The request's messages in the GenAI shape, for `input_messages`. Called only when the call's
-   * content is captured (`emitLlmCalls` and `captureContent`).
+   * content is captured (`captureContent` and either `emitLlmCalls` or `emitSpans`).
    */
   inputMessages?: (params: Record<string, unknown>) => GenAiMessage[];
   /** Sees the request, before it is sent (e.g. tool results of earlier calls). */
@@ -322,6 +323,7 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
           'intercept',
         );
         [interaction, ephemeral] = resolved ?? [undefined, false];
+        if (interaction) scopedDetails.wrapperSpan = beginWrapperSpan(interaction, startedAt);
         model = typeof params?.model === 'string' ? params.model : undefined;
         const onRequest = spec.onRequest;
         if (interaction && params) {
@@ -329,7 +331,7 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
           const request = params;
           if (onRequest) safe(() => onRequest(tracked, request), 'intercept');
           const inputMessages = spec.inputMessages;
-          if (inputMessages && tracked.capturesCallContent)
+          if (inputMessages && tracked.capturesWrapperContent)
             scopedDetails.inputMessages = safe(() => inputMessages(request), 'intercept');
           safe(() => tracked.keepMessages(request.messages ?? request.input), 'intercept');
         }
@@ -575,7 +577,7 @@ export class BaseStreamObserver implements StreamObserver {
     if (typeof chunk !== 'string') return;
     if (this.interaction.keepsText) this.text += chunk;
     // `output_text` is cut at the masking cap, so stop buffering once it is reached.
-    else if (this.#points < MAX_MASKED_CODE_POINTS && this.interaction.capturesCallContent) {
+    else if (this.#points < MAX_MASKED_CODE_POINTS && this.interaction.capturesWrapperContent) {
       this.text += chunk;
       this.#points += Array.from(chunk).length;
     }
@@ -590,7 +592,7 @@ export class BaseStreamObserver implements StreamObserver {
 
   /** The tools seen so far as `output_tool_calls`, only when the call's content is captured. */
   #toolCalls(): GenAiToolCall[] | undefined {
-    if (!this.tools.size || !this.interaction.capturesCallContent) return undefined;
+    if (!this.tools.size || !this.interaction.capturesWrapperContent) return undefined;
     return [...this.tools.values()].flatMap((t) =>
       t.name ? [{ name: t.name, arguments: parseToolValue(t.args) }] : [],
     );

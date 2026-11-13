@@ -1,6 +1,7 @@
-import type { Attributes } from '@opentelemetry/api';
-import type { TimedEvent } from '@opentelemetry/sdk-trace-base';
-import type { AttributeValue } from '@opentelemetry/api';
+import type {
+  SpanAttributes as Attributes,
+  NormalizedEvent as TimedEvent,
+} from './normalized-types.js';
 import { maskValue, redactText } from '../core/redact.js';
 import {
   ALWAYS_STRIPPED_ATTRIBUTE_KEYS,
@@ -70,12 +71,12 @@ export function stripContent(content: SpanContent): SpanContent {
   };
 }
 
-function maskAttributes(attributes: Attributes, all: boolean): Attributes {
+function maskAttributes(attributes: Attributes, all: boolean, masked = false): Attributes {
   const result: Attributes = {};
   for (const [key, value] of Object.entries(attributes)) {
     if (alwaysStripped(key)) continue;
-    const kept = all || isContentAttribute(key) ? maskValue(value) : value;
-    if (kept !== undefined) result[key] = kept as AttributeValue;
+    const kept = !masked && (all || isContentAttribute(key)) ? maskValue(value) : value;
+    if (kept !== undefined) result[key] = kept;
   }
   return result;
 }
@@ -84,10 +85,10 @@ function maskAttributes(attributes: Attributes, all: boolean): Attributes {
  * Captured content as sent: every string inside content attributes and attributes of content
  * events is masked like other opt-in text; any withheld string removes the whole attribute.
  */
-export function maskContent(content: SpanContent): SpanContent {
+export function maskContent(content: SpanContent, masked = false): SpanContent {
   const message = content.status?.message ? redactText(content.status.message) : undefined;
   return {
-    ...mapAttributeLocations(content, (attributes) => maskAttributes(attributes, false)),
+    ...mapAttributeLocations(content, (attributes) => maskAttributes(attributes, false, masked)),
     status: content.status && {
       code: content.status.code,
       ...(message ? { message } : {}),
@@ -96,7 +97,7 @@ export function maskContent(content: SpanContent): SpanContent {
       event.attributes
         ? {
             ...event,
-            attributes: maskAttributes(event.attributes, isContentEvent(event.name)),
+            attributes: maskAttributes(event.attributes, isContentEvent(event.name), masked),
           }
         : event,
     ),

@@ -79,6 +79,7 @@ export function setup({
     analytics: global ? analytics : null,
     captureContent: false,
     emitLlmCalls: false,
+    emitSpans: false,
     emitTaskStarted: false,
     toolBreakdown: false,
     identityFromCookies: true,

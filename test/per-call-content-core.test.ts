@@ -486,3 +486,22 @@ describe('cyclic and deep values', () => {
     ]);
   });
 });
+
+it('normalises primitive Map keys and drops unsupported keys and cyclic values', async () => {
+  const { plain, stripBinary } = await import('../src/core/call-content.ts');
+  const cycle: Record<string, unknown> = { text: 'keep' };
+  cycle.self = cycle;
+  expect(
+    stripBinary(
+      plain(
+        new Map<unknown, unknown>([
+          [1, 'one'],
+          [true, 'yes'],
+          [2n, cycle],
+          [{}, 'drop'],
+          [Symbol('x'), 'drop'],
+        ]),
+      ),
+    ),
+  ).toEqual({ '1': 'one', true: 'yes', '2': { text: 'keep' } });
+});

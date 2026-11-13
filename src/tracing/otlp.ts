@@ -1,5 +1,11 @@
-import type { Attributes, HrTime, Link } from '@opentelemetry/api';
-import type { ReadableSpan, TimedEvent } from '@opentelemetry/sdk-trace-base';
+import { stripBinary } from '../core/normalize.js';
+import type {
+  SpanAttributes as Attributes,
+  SpanTime as HrTime,
+  NormalizedLink as Link,
+  NormalizedSpan,
+  NormalizedEvent as TimedEvent,
+} from './normalized-types.js';
 
 /** OTLP/JSON `AnyValue`. */
 export type OtlpAnyValue =
@@ -85,16 +91,19 @@ function toAnyValue(value: unknown): OtlpAnyValue {
     if (!Number.isFinite(value)) return { doubleValue: value > 0 ? 'Infinity' : '-Infinity' };
     return { doubleValue: value };
   }
-  if (value instanceof Uint8Array) return { bytesValue: Buffer.from(value).toString('base64') };
   if (Array.isArray(value)) return { arrayValue: { values: value.map(toAnyValue) } };
   if (value !== null && typeof value === 'object') {
-    return { kvlistValue: { values: toKeyValues(value as Record<string, unknown>) } };
+    return { kvlistValue: { values: encodeKeyValues(value as Record<string, unknown>) } };
   }
   return {};
 }
 
 /** Encodes attributes as OTLP/JSON `KeyValue`s, keeping insertion order and skipping `undefined`. */
 export function toKeyValues(attributes: Attributes | Record<string, unknown>): OtlpKeyValue[] {
+  return encodeKeyValues(stripBinary(attributes) as Record<string, unknown>);
+}
+
+function encodeKeyValues(attributes: Record<string, unknown>): OtlpKeyValue[] {
   const result: OtlpKeyValue[] = [];
   for (const [key, value] of Object.entries(attributes)) {
     if (value === undefined) continue;
@@ -138,13 +147,13 @@ export interface SpanContent {
   resourceAttributes?: Attributes | undefined;
   scopeAttributes?: Attributes | undefined;
   links?: readonly Link[] | undefined;
-  status?: ReadableSpan['status'] | undefined;
+  status?: NormalizedSpan['status'] | undefined;
 }
 
 /** Scope attributes can be supplied by instrumentation even though OTel JS's type omits them. */
-export function getScopeAttributes(span: ReadableSpan): Attributes | undefined {
+export function getScopeAttributes(span: NormalizedSpan): Attributes | undefined {
   return (
-    span.instrumentationScope as ReadableSpan['instrumentationScope'] & {
+    span.instrumentationScope as NormalizedSpan['instrumentationScope'] & {
       attributes?: Attributes;
     }
   ).attributes;
@@ -154,7 +163,7 @@ export function getScopeAttributes(span: ReadableSpan): Attributes | undefined {
  * Encodes one span as a complete OTLP/JSON `ExportTraceServiceRequest`, forwardable verbatim to any
  * OTLP `/v1/traces` endpoint. `content` overrides fields processed by the content privacy policy.
  */
-export function spanToOtlp(span: ReadableSpan, content: SpanContent): OtlpTraceRequest {
+export function spanToOtlp(span: NormalizedSpan, content: SpanContent): OtlpTraceRequest {
   const ctx = span.spanContext();
   const parentSpanId = span.parentSpanContext?.spanId;
   const traceState = ctx.traceState?.serialize();
