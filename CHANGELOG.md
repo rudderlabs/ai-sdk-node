@@ -10,6 +10,22 @@
 - SDK-5992: per-event sampling with stable interaction draws and `sample_rate` on kept events; answers remain unsampled by default.
 - SDK-5991: repeated pause/resume segments, JSON snapshot restoration and optional `ai_task_started` for new background runs.
 
+## [0.13.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.12.0...v0.13.0) (2026-11-13)
+
+
+### Features
+
+* add acceptOutput so an accepted token cap does not decide the outcome ([#102](https://github.com/rudderlabs/ai-sdk-node/issues/102)) ([2cacac9](https://github.com/rudderlabs/ai-sdk-node/commit/2cacac98cccf01636bc231bb026c35e27ea991a7))
+* add per-call input and output text to ai_llm_response_received ([#101](https://github.com/rudderlabs/ai-sdk-node/issues/101)) ([ab2bfcc](https://github.com/rudderlabs/ai-sdk-node/commit/ab2bfccfa3869bb509bdfaf470baa79e409e3e26))
+* emit wrapper and manual spans with emitSpans ([#106](https://github.com/rudderlabs/ai-sdk-node/issues/106)) ([e022381](https://github.com/rudderlabs/ai-sdk-node/commit/e022381d269dd75831a4f28b6cd10ffb53e67a47))
+* export maskText and trim intents and labels like Python and Go ([#108](https://github.com/rudderlabs/ai-sdk-node/issues/108)) ([c878224](https://github.com/rudderlabs/ai-sdk-node/commit/c8782249ee677bc2782476e1c0c531e4658cc068))
+* **mcp:** add clientInfoFallback, resolved after remembered clients ([#107](https://github.com/rudderlabs/ai-sdk-node/issues/107)) ([ae7550c](https://github.com/rudderlabs/ai-sdk-node/commit/ae7550cce7cf065b1368a78bf499bb4e04f54cb0))
+
+
+### Miscellaneous
+
+* normalise the SDK version in recorded spans-off fixtures ([#111](https://github.com/rudderlabs/ai-sdk-node/issues/111)) ([87d848c](https://github.com/rudderlabs/ai-sdk-node/commit/87d848c67e866c94689fea61f25b913210aa4070))
+
 ## [0.12.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.11.0...v0.12.0) (2026-11-12)
 
 
