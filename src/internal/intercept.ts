@@ -1,3 +1,9 @@
+import {
+  beginWrapperSpan,
+  finishWrapperSpan,
+  registerPendingWrapperSpan,
+  withWrapperSpan,
+} from '../core/span.js';
 // Shared machinery for the provider client wrappers. Nothing here modifies the
 // customer's client: a Proxy swaps in interceptors at specific method paths.
 
@@ -15,11 +21,18 @@ import {
   type CallDetails,
   type Interaction,
 } from '../core/interaction.js';
-import type { GenAiMessage, GenAiToolCall } from '../core/call-content.js';
+import { captureCallContent, type GenAiMessage, type GenAiToolCall } from '../core/call-content.js';
 import { MAX_MASKED_CODE_POINTS } from '../core/redact.js';
 import { state } from '../core/state.js';
 import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, Integration } from '../core/types.js';
+import {
+  bindWrapperMethod,
+  isWrapperMethod,
+  takeWrapperInvocation,
+  withWrapperInvocation,
+  wrapperMethod,
+} from './wrapper-invocation.js';
 
 export type AnyFn = (...args: never[]) => unknown;
 type Interceptor = (original: (...args: unknown[]) => unknown) => (...args: unknown[]) => unknown;
@@ -80,7 +93,7 @@ export function wrapClient<T extends object>(
         if (typeof value === 'function') {
           if (interceptor) {
             return cached(key, value, () =>
-              interceptor((value as AnyFn).bind(obj) as (...a: unknown[]) => unknown),
+              interceptor(bindWrapperMethod(value as AnyFn, obj) as (...a: unknown[]) => unknown),
             );
           }
           const self: object = resources.has(pathKey) ? (receiver as object) : obj;
@@ -122,30 +135,112 @@ export function wrapStream<S extends object>(
   observer: StreamObserver,
   interaction: Interaction,
   closed: () => void = interaction.streamOpened(),
+  cancellationSignal?: AbortSignal,
 ): S {
   let finished = false;
+  let finishing = false;
+  let removeAbortListener: (() => void) | undefined;
   const finish = (end: StreamEnd, err?: unknown): void => {
-    if (finished) return;
-    finished = true;
+    if (finished || finishing) return;
+    finishing = true;
+    safe(() => removeAbortListener?.(), 'stream');
+    safe(() => removeEndListener(), 'stream');
     const details =
       observer instanceof BaseStreamObserver
         ? { ...observer.details, firstTokenAt: observer.firstTokenAt }
         : undefined;
-    safe(() => withCallDetails(details, () => observer.finish(end, err)), 'stream');
+    safe(() => {
+      try {
+        withCallDetails(details, () => observer.finish(end, err));
+      } catch (error) {
+        if (observer instanceof BaseStreamObserver) {
+          if (details?.wrapperSpan) details.wrapperSpan.error = error;
+          finishWrapperSpan(details?.wrapperSpan, interaction, {
+            provider: observer.provider,
+            integration: observer.integration,
+            model: observer.model,
+            startedAt: observer.startedAt,
+            errorType: errorTypeForError(error),
+            usageKnown: false,
+          });
+        }
+        throw error;
+      } finally {
+        finished = true;
+        finishing = false;
+      }
+    }, 'stream');
     safe(closed, 'stream');
   };
   // An answer that ends while this stream is still open (never read, or read later) counts
   // this call as cancelled. The stream itself is the caller's: it is never closed here.
-  interaction.beforeEnd(() => finish('cancelled'));
+  const removeEndListener = interaction.beforeEnd(() => finish('cancelled'));
+  if (observer instanceof BaseStreamObserver && observer.details?.wrapperSpan) {
+    registerPendingWrapperSpan(observer.details.wrapperSpan, () => finish('cancelled'));
+    // The end callback has already run when a response arrives after its owner ended.
+    if (interaction.ended) finish('cancelled');
+  }
+  if (!finished && observer instanceof BaseStreamObserver && observer.details?.wrapperSpan) {
+    safe(() => {
+      const signals = new Set([
+        cancellationSignal,
+        (stream as { controller?: AbortController }).controller?.signal,
+      ]);
+      const abort = () => finish('cancelled');
+      removeAbortListener = () => {
+        for (const signal of signals) signal?.removeEventListener('abort', abort);
+      };
+      for (const signal of signals) signal?.addEventListener('abort', abort, { once: true });
+      for (const signal of signals) if (signal?.aborted) abort();
+    }, 'stream');
+  }
 
   async function* iterate(): AsyncGenerator<unknown, void, undefined> {
     let completed = false;
+    let threw = false;
     try {
-      for await (const chunk of stream as AsyncIterable<unknown>) {
-        const keep = safe(() => observer.onChunk(chunk), 'stream');
-        if (keep !== false) yield chunk;
+      const ctx =
+        observer instanceof BaseStreamObserver ? observer.details?.wrapperSpan : undefined;
+      const iterator = withWrapperSpan(ctx, () =>
+        (stream as AsyncIterable<unknown>)[Symbol.asyncIterator](),
+      );
+      try {
+        while (true) {
+          let next: IteratorResult<unknown>;
+          try {
+            next = await withWrapperSpan(ctx, () => iterator.next());
+          } catch (err) {
+            threw = true;
+            throw err;
+          }
+          if (next.done) {
+            completed = true;
+            break;
+          }
+          const keep = safe(() => observer.onChunk(next.value), 'stream');
+          if (keep !== false) {
+            try {
+              yield next.value;
+            } catch (err) {
+              // Explicit iterator.throw(): cleanup cannot replace or delay this error.
+              threw = true;
+              try {
+                void Promise.resolve(withWrapperSpan(ctx, () => iterator.return?.())).catch(
+                  () => undefined,
+                );
+              } catch {
+                /* Ignore cleanup while an error is in flight. */
+              }
+              throw err;
+            }
+          }
+        }
+      } finally {
+        if (!completed && !threw) {
+          // A normal break/return awaits upstream cleanup, as for-await does.
+          await withWrapperSpan(ctx, () => iterator.return?.());
+        }
       }
-      completed = true;
     } catch (err) {
       finish('error', err);
       throw err;
@@ -163,7 +258,13 @@ export function wrapStream<S extends object>(
     get(obj, prop) {
       if (prop === Symbol.asyncIterator) return () => iterate();
       // Same encoding as the SDKs' own toReadableStream(), but fed from the observed iterator.
-      if (prop === 'toReadableStream') return () => toReadableStream(iterate());
+      if (prop === 'toReadableStream')
+        return () =>
+          toReadableStream(iterate(), () => {
+            if (!(observer instanceof BaseStreamObserver) || !observer.details?.wrapperSpan) return;
+            finish('cancelled');
+            safe(() => (stream as { controller?: AbortController }).controller?.abort(), 'stream');
+          });
       const value: unknown = Reflect.get(obj, prop, obj);
       return typeof value === 'function' ? (value as AnyFn).bind(obj) : value;
     },
@@ -172,6 +273,7 @@ export function wrapStream<S extends object>(
 
 function toReadableStream(
   iterator: AsyncGenerator<unknown, void, undefined>,
+  cancel: () => void,
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   return new ReadableStream({
@@ -185,6 +287,7 @@ function toReadableStream(
       }
     },
     async cancel() {
+      cancel();
       await iterator.return();
     },
   });
@@ -207,7 +310,7 @@ export interface InterceptorSpec {
   details?: CallDetails | undefined;
   /**
    * The request's messages in the GenAI shape, for `input_messages`. Called only when the call's
-   * content is captured (`emitLlmCalls` and `captureContent`).
+   * content is captured (`captureContent` and either `emitLlmCalls` or `emitSpans`).
    */
   inputMessages?: (params: Record<string, unknown>) => GenAiMessage[];
   /** Sees the request, before it is sent (e.g. tool results of earlier calls). */
@@ -286,7 +389,9 @@ function refusal(err: unknown, names: readonly string[]): 'named' | 'unclear' | 
 export function buildInterceptor(spec: InterceptorSpec): Interceptor {
   const { provider, integration, analytics, details } = spec;
   return (original) =>
-    function intercepted(...args: unknown[]): unknown {
+    wrapperMethod(function intercepted(...args: unknown[]): unknown {
+      const invocation = takeWrapperInvocation();
+      const delegate = state.config.emitSpans && isWrapperMethod(original);
       const inherited = currentCallDetails();
       const scopedDetails: CallDetails = {
         ...details,
@@ -310,7 +415,7 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
           return original(...args);
         isStream = params?.stream === true;
         const prepareStream = spec.prepareStream;
-        if (isStream && params && prepareStream) {
+        if (!delegate && isStream && params && prepareStream) {
           const input = params;
           const prepared = safe(() => prepareStream(input), 'intercept');
           if (prepared) ({ params, state: streamState, fallback } = prepared);
@@ -318,30 +423,57 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         // The SDK's own calls (the classifier) are never tracked.
         const resolved = safe(
           () =>
-            state.untracked.getStore() ? undefined : interactionForCall({ analytics, integration }),
+            state.untracked.getStore()
+              ? undefined
+              : invocation
+                ? ([invocation.interaction, invocation.ephemeral] as const)
+                : interactionForCall({ analytics, integration }),
           'intercept',
         );
         [interaction, ephemeral] = resolved ?? [undefined, false];
+        if (interaction) {
+          scopedDetails.wrapperSpan = invocation
+            ? invocation.wrapperSpan
+            : beginWrapperSpan(interaction, startedAt, {
+                provider,
+                integration,
+                model: typeof params?.model === 'string' ? params.model : undefined,
+              });
+        }
         model = typeof params?.model === 'string' ? params.model : undefined;
         const onRequest = spec.onRequest;
-        if (interaction && params) {
+        if (!delegate && interaction && params) {
           const tracked = interaction;
           const request = params;
           if (onRequest) safe(() => onRequest(tracked, request), 'intercept');
           const inputMessages = spec.inputMessages;
-          if (inputMessages && tracked.capturesCallContent)
+          if (inputMessages && tracked.capturesWrapperContent)
             scopedDetails.inputMessages = safe(() => inputMessages(request), 'intercept');
           safe(() => tracked.keepMessages(request.messages ?? request.input), 'intercept');
         }
         // A streaming request counts as an open stream from the start, so an answer whose handler
         // returns a helper built on it (e.g. `messages.stream()`) stays open until it is read.
         const tracked = interaction;
-        opened = tracked && isStream ? safe(() => tracked.streamOpened(), 'intercept') : undefined;
+        opened =
+          !delegate && tracked && isStream
+            ? safe(() => tracked.streamOpened(), 'intercept')
+            : undefined;
       } catch (err) {
         // Nothing the SDK does before the request may stop it: sent as the caller wrote it.
         reportError('internal', 'intercept', err);
         safe(() => opened?.(), 'intercept');
         return original(...args);
+      }
+      if (delegate && interaction) {
+        const tracked = interaction;
+        return withWrapperSpan(scopedDetails.wrapperSpan, () =>
+          withCallDetails({ ...scopedDetails, wrapperSpan: undefined }, () =>
+            withWrapperInvocation(
+              { interaction: tracked, ephemeral, wrapperSpan: scopedDetails.wrapperSpan },
+              () => original(...args),
+            ),
+          ),
+        );
       }
       const closeStream = opened && (() => safe(() => opened?.(), 'intercept'));
       let failed = false;
@@ -349,9 +481,19 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
       const onError = (err: unknown): void => {
         safe(() => {
           closeStream?.();
-          if (!interaction || failed || wasRecorded(err)) return;
+          if (!interaction || failed) return;
           failed = true;
           const errorType = errorTypeForError(err);
+          if (scopedDetails.wrapperSpan) scopedDetails.wrapperSpan.error = err;
+          if (wasRecorded(err)) {
+            finishWrapperSpan(
+              scopedDetails.wrapperSpan,
+              interaction,
+              { provider, model, errorType, integration, startedAt, usageKnown: false },
+              interaction.capturesWrapperContent ? captureCallContent(scopedDetails) : undefined,
+            );
+            return;
+          }
           withCallDetails(scopedDetails, () =>
             interaction.recordCall({ provider, model, errorType, integration, startedAt }),
           );
@@ -367,58 +509,150 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         const tracked = interaction;
         if (!tracked) return result;
         if (isStream && result && typeof result === 'object') {
-          const observer = safe(
-            () => spec.makeObserver(tracked, ephemeral, model, streamState, httpResponse),
-            'intercept',
-          );
-          if (observer instanceof BaseStreamObserver) {
-            observer.startedAt = startedAt;
-            observer.details = scopedDetails;
-          }
-          if (observer) {
-            const wrapped = safe(
-              () => wrapStream(result, observer, tracked, closeStream),
-              'intercept',
-            );
-            if (wrapped) return wrapped;
-            closeStream?.();
-            return result; // the caller's stream, untracked
-          }
+          let observerCreated = false;
+          const wrapped = safe(() => {
+            try {
+              const observer = spec.makeObserver(
+                tracked,
+                ephemeral,
+                model,
+                streamState,
+                httpResponse,
+              );
+              if (!observer) {
+                finishWrapperSpan(scopedDetails.wrapperSpan, tracked, {
+                  provider,
+                  integration,
+                  model,
+                  startedAt,
+                  usageKnown: false,
+                });
+                return undefined;
+              }
+              observerCreated = true;
+              if (observer instanceof BaseStreamObserver) {
+                observer.startedAt = startedAt;
+                observer.details = scopedDetails;
+              }
+              return wrapStream(
+                result,
+                observer,
+                tracked,
+                closeStream,
+                (args[1] as { signal?: AbortSignal } | undefined)?.signal,
+              );
+            } catch (err) {
+              onParseError(err);
+              throw err;
+            }
+          }, 'intercept');
+          if (wrapped) return wrapped;
+          closeStream?.();
+          // Main falls back to response extraction when observer construction fails.
+          if (observerCreated || scopedDetails.wrapperSpan) return result;
         }
         closeStream?.();
         safe(() => {
-          const recorded = withCallDetails(scopedDetails, () =>
-            spec.onResponse(tracked, result, model, startedAt, args[1], httpResponse),
-          );
-          if (ephemeral && recorded !== false) tracked.end();
+          try {
+            const recorded = withCallDetails(scopedDetails, () =>
+              spec.onResponse(tracked, result, model, startedAt, args[1], httpResponse),
+            );
+            if (ephemeral && recorded !== false) tracked.end();
+          } catch (err) {
+            onParseError(err);
+            throw err;
+          }
         }, 'intercept');
         return result;
       };
 
       let pending: unknown;
       try {
-        pending = withCallDetails(scopedDetails, () => original(params, ...args.slice(1)));
+        pending = withWrapperSpan(scopedDetails.wrapperSpan, () =>
+          withCallDetails({ ...scopedDetails, wrapperSpan: undefined }, () =>
+            original(params, ...args.slice(1)),
+          ),
+        );
       } catch (err) {
         onError(err);
         throw err;
       }
+      const onRawResponse = (response: Response): void => {
+        if (!interaction) return;
+        closeStream?.();
+        finishWrapperSpan(
+          scopedDetails.wrapperSpan,
+          interaction,
+          {
+            provider,
+            model,
+            requestedModel: model,
+            integration,
+            startedAt,
+            usageKnown: false,
+            ...(response.ok ? {} : { errorType: 'api_error' }),
+          },
+          undefined,
+          response.status,
+        );
+      };
+      const onRawRequest = (): void => {
+        if (scopedDetails.wrapperSpan) scopedDetails.wrapperSpan.rawResponse = true;
+      };
+      // Parse failures were never product calls. Finish only the invocation span, lazily when
+      // the caller consumes parsed data, so raw-response callers retain the untouched body.
+      const onParseError = (err: unknown): void => {
+        if (!interaction) return;
+        if (scopedDetails.wrapperSpan) scopedDetails.wrapperSpan.error = err;
+        finishWrapperSpan(
+          scopedDetails.wrapperSpan,
+          interaction,
+          {
+            provider,
+            model,
+            integration,
+            startedAt,
+            usageKnown: false,
+            errorType: errorTypeForError(err),
+          },
+          interaction.capturesWrapperContent ? captureCallContent(scopedDetails) : undefined,
+        );
+      };
       if (fallback && isApiPromise(pending))
-        return withFallback(pending, fallback, onSuccess, onError, (retry) => {
-          streamState = retry.state;
-          return withCallDetails(scopedDetails, () => original(retry.params, ...args.slice(1)));
-        });
+        return withFallback(
+          pending,
+          fallback,
+          onSuccess,
+          onError,
+          (retry) => {
+            streamState = retry.state;
+            return withWrapperSpan(scopedDetails.wrapperSpan, () =>
+              withCallDetails({ ...scopedDetails, wrapperSpan: undefined }, () =>
+                original(retry.params, ...args.slice(1)),
+              ),
+            );
+          },
+          onRawResponse,
+          onParseError,
+          onRawRequest,
+        );
       if (isApiPromise(pending)) {
         // HTTP failures surface on responsePromise; the caller still gets the original rejection.
         pending.responsePromise.then(undefined, onError);
         // No eager parse here: it would consume the body that `.asResponse()` callers read. The
         // transform also gets the raw response, for gateway headers.
-        return pending._thenUnwrap((data, props) => onSuccess(data, props?.response));
+        return observeRawResponse(
+          pending._thenUnwrap((data, props) => onSuccess(data, props?.response)) as ApiPromiseFull,
+          onRawResponse,
+          onParseError,
+          onRawRequest,
+        );
       }
       return Promise.resolve(pending).then(onSuccess, (err: unknown) => {
         onError(err);
         throw err;
       });
-    };
+    });
 }
 
 type ApiPromiseFull = ApiPromiseLike &
@@ -427,6 +661,47 @@ type ApiPromiseFull = ApiPromiseLike &
     asResponse(): Promise<unknown>;
     finally(onFinally?: () => void): Promise<unknown>;
   };
+
+function observeRawResponse(
+  promise: ApiPromiseFull,
+  onResponse: (response: Response) => void,
+  onParseError: (err: unknown) => void,
+  onRawRequest: () => void,
+): ApiPromiseFull {
+  const rejected = (err: unknown): never => {
+    safe(() => onParseError(err), 'intercept');
+    throw err;
+  };
+  const parsed = () => Promise.resolve(promise).catch(rejected);
+  return new Proxy(promise, {
+    get(target, prop) {
+      if (prop === 'then')
+        return (ok?: (value: unknown) => unknown, ko?: (err: unknown) => unknown) =>
+          parsed().then(ok, ko);
+      if (prop === 'catch') return (ko?: (err: unknown) => unknown) => parsed().catch(ko);
+      if (prop === 'finally') return (done?: () => void) => parsed().finally(done);
+      if (prop === 'withResponse') return () => target.withResponse().catch(rejected);
+      if (prop === '_thenUnwrap')
+        return (transform: (data: unknown, props?: { response?: Response }) => unknown) =>
+          observeRawResponse(
+            target._thenUnwrap(transform) as ApiPromiseFull,
+            onResponse,
+            onParseError,
+            onRawRequest,
+          );
+      if (prop === 'asResponse')
+        return () => {
+          onRawRequest();
+          return target.asResponse().then((response) => {
+            safe(() => onResponse(response as Response), 'intercept');
+            return response;
+          });
+        };
+      const value: unknown = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? (value as AnyFn).bind(target) : value;
+    },
+  });
+}
 
 /**
  * A request sent with params a host may reject: when the host refuses it (see `refusal`), it is sent
@@ -440,6 +715,9 @@ function withFallback(
   onSuccess: (data: unknown, httpResponse?: Response) => unknown,
   onError: (err: unknown) => void,
   resend: (retry: NonNullable<PreparedStream['fallback']>) => unknown,
+  onRawResponse: (response: Response) => void,
+  onParseError: (err: unknown) => void,
+  onRawRequest: () => void,
 ): unknown {
   // Boxed: an APIPromise is thenable, and resolving with it would parse it here.
   const answered = first.responsePromise.then(
@@ -457,9 +735,12 @@ function withFallback(
   );
   answered.then(undefined, onError);
   const chosen = answered.then(({ promise }) => ({
-    promise: promise._thenUnwrap((data, props) =>
-      onSuccess(data, props?.response),
-    ) as ApiPromiseFull,
+    promise: observeRawResponse(
+      promise._thenUnwrap((data, props) => onSuccess(data, props?.response)) as ApiPromiseFull,
+      onRawResponse,
+      onParseError,
+      onRawRequest,
+    ),
   }));
   chosen.then(undefined, () => undefined); // the caller sees the rejection when it awaits
   const settled = () => chosen.then(({ promise }) => promise as PromiseLike<unknown>);
@@ -476,7 +757,15 @@ function withFallback(
         case 'withResponse':
           return () => chosen.then(({ promise }) => promise.withResponse());
         case 'asResponse':
-          return () => chosen.then(({ promise }) => promise.asResponse());
+          return () => {
+            onRawRequest();
+            return chosen
+              .then(({ promise }) => promise.asResponse())
+              .then((response) => {
+                safe(() => onRawResponse(response as Response), 'intercept');
+                return response;
+              });
+          };
         default: {
           const value: unknown = Reflect.get(obj, prop, obj);
           return typeof value === 'function' ? (value as AnyFn).bind(obj) : value;
@@ -517,6 +806,8 @@ export class BaseStreamObserver implements StreamObserver {
   >();
   /** Set when the stream ended without the provider's terminal event. */
   incomplete = false;
+  /** A provider terminal already observed takes precedence over later cancellation. */
+  terminalObserved = false;
   /** When the call started (epoch ms). */
   startedAt: number | undefined;
   /** When the first streamed output arrived (epoch ms). */
@@ -575,7 +866,7 @@ export class BaseStreamObserver implements StreamObserver {
     if (typeof chunk !== 'string') return;
     if (this.interaction.keepsText) this.text += chunk;
     // `output_text` is cut at the masking cap, so stop buffering once it is reached.
-    else if (this.#points < MAX_MASKED_CODE_POINTS && this.interaction.capturesCallContent) {
+    else if (this.#points < MAX_MASKED_CODE_POINTS && this.interaction.capturesWrapperContent) {
       this.text += chunk;
       this.#points += Array.from(chunk).length;
     }
@@ -590,7 +881,7 @@ export class BaseStreamObserver implements StreamObserver {
 
   /** The tools seen so far as `output_tool_calls`, only when the call's content is captured. */
   #toolCalls(): GenAiToolCall[] | undefined {
-    if (!this.tools.size || !this.interaction.capturesCallContent) return undefined;
+    if (!this.tools.size || !this.interaction.capturesWrapperContent) return undefined;
     return [...this.tools.values()].flatMap((t) =>
       t.name ? [{ name: t.name, arguments: parseToolValue(t.args) }] : [],
     );
@@ -605,12 +896,21 @@ export class BaseStreamObserver implements StreamObserver {
   }
 
   finish(end: StreamEnd, err?: unknown): void {
+    if (
+      this.details?.wrapperSpan &&
+      this.terminalObserved &&
+      (end === 'cancelled' || (end === 'error' && errorTypeForError(err) === 'cancelled'))
+    ) {
+      end = 'completed';
+      err = undefined;
+    }
     if (end === 'completed' && this.incomplete) {
       // The stream ended without the provider's terminal event: the answer was cut off.
       end = 'error';
       err = { name: 'APIError' };
     }
     if (end === 'error') {
+      if (this.details?.wrapperSpan) this.details.wrapperSpan.error = err;
       const errorType = errorTypeForError(err);
       // An aborted request is the consumer going away, not a provider failure.
       if (errorType !== 'cancelled') {
@@ -639,6 +939,29 @@ export class BaseStreamObserver implements StreamObserver {
             outputToolCalls: this.#toolCalls(),
           });
           markRecorded(err, errorType);
+        } else {
+          // Error identity deduplicates product calls, not separate stream invocations.
+          finishWrapperSpan(
+            this.details?.wrapperSpan,
+            this.interaction,
+            {
+              provider: this.provider,
+              model: this.model,
+              requestedModel: this.requestedModel,
+              responseId: this.responseId,
+              errorType,
+              integration: this.integration,
+              startedAt: this.startedAt,
+              usageKnown: false,
+            },
+            this.interaction.capturesWrapperContent
+              ? captureCallContent({
+                  inputMessages: this.details?.inputMessages,
+                  outputText: this.text || undefined,
+                  outputToolCalls: this.#toolCalls(),
+                })
+              : undefined,
+          );
         }
         // tools the model already invoked still count
         this.#recordTools();

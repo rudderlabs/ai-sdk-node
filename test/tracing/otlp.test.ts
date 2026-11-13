@@ -39,7 +39,6 @@ describe('toKeyValues', () => {
       { key: 'nan', value: { doubleValue: 'NaN' } },
       { key: 'inf', value: { doubleValue: 'Infinity' } },
       { key: 'ninf', value: { doubleValue: '-Infinity' } },
-      { key: 'bytes', value: { bytesValue: 'AQID' } },
       {
         key: 'arr',
         value: { arrayValue: { values: [{ stringValue: 'a' }, {}, { intValue: '2' }] } },
@@ -135,4 +134,30 @@ describe('spanToOtlp', () => {
       droppedLinksCount: 3,
     });
   });
+});
+
+it('normalises cycles, Maps, Sets and bytes before OTLP encoding', () => {
+  const value: Record<string, unknown> = {
+    map: new Map([[1, 'keep']]),
+    bytes: new Uint8Array([1]),
+    set: new Set(['keep']),
+  };
+  value.self = value;
+  const encoded = toKeyValues({ value });
+  expect(encoded).toEqual([
+    {
+      key: 'value',
+      value: {
+        kvlistValue: {
+          values: [
+            {
+              key: 'map',
+              value: { kvlistValue: { values: [{ key: '1', value: { stringValue: 'keep' } }] } },
+            },
+            { key: 'set', value: { arrayValue: { values: [{ stringValue: 'keep' }] } } },
+          ],
+        },
+      },
+    },
+  ]);
 });

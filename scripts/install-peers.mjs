@@ -49,4 +49,9 @@ const specs = Object.entries(peerDependencies).flatMap(([name, range]) => {
 });
 
 console.log(`installing ${mode} peers: ${specs.join(' ')}`);
-execFileSync('npm', ['install', '--no-save', '--ignore-scripts', ...specs], { stdio: 'inherit' });
+// Pinned development adapters can require newer peers than this library's minimums.
+// Allow those conflicts while still installing tooling peers (e.g. Vitest's Vite).
+// --legacy-peer-deps ignores all peers and prunes tooling installed by npm ci.
+execFileSync('npm', ['install', '--no-save', '--ignore-scripts', '--force', ...specs], {
+  stdio: 'inherit',
+});

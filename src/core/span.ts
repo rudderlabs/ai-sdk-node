@@ -1,0 +1,366 @@
+import type * as OtelApi from '@opentelemetry/api';
+import { randomBytes } from 'node:crypto';
+import { createRequire } from 'node:module';
+import type { NormalizedSpan } from '../tracing/normalized-types.js';
+import { normalizedSpanToTrackMessage } from '../tracing/normalized.js';
+import { LIBRARY_NAME, SYSTEM_ANONYMOUS_ID } from './constants.js';
+import { resolveIdentity } from './cookies.js';
+import { stripBinary } from './normalize.js';
+import type { AnalyticsClient, MessageContext } from './types.js';
+import type { WrapperLibrary as SpanTrackWrapper, SpanIdentity } from '../tracing/types.js';
+import { rememberClient } from './emit.js';
+import { reportError, safe } from './debug.js';
+import type { CallContent } from './call-content.js';
+import type { Interaction, LlmCall } from './interaction.js';
+import { state } from './state.js';
+import { VERSION } from '../version.js';
+
+export interface SpanOptions {
+  name: string;
+  operation: 'execute_tool' | 'retrieval' | 'invoke_agent';
+  attributes?: Record<string, unknown>;
+}
+export interface SpanHandle {
+  readonly traceId: string;
+  readonly spanId: string;
+  setAttributes(attributes: Record<string, unknown>): void;
+  end(): void;
+}
+export interface SdkSpanContext {
+  interactionId?: string | undefined;
+  interaction?: Interaction | undefined;
+  traceId: string;
+  spanId: string;
+  ended: boolean;
+  parent?: SdkSpanContext | undefined;
+}
+export interface WrapperSpan extends SdkSpanContext {
+  startedAt: number;
+  analytics: AnalyticsClient | null | undefined;
+  identity: SpanIdentity;
+  messageContext: MessageContext | undefined;
+  captureContent: boolean;
+  recording?: boolean | undefined;
+  finishing?: boolean | undefined;
+  rawResponse?: boolean | undefined;
+  error?: unknown;
+  parentSpanId?: string | undefined;
+}
+const validTrace = (id: unknown): id is string =>
+  typeof id === 'string' && /^[a-f0-9]{32}$/.test(id) && !/^0+$/.test(id);
+const validSpan = (id: unknown): id is string =>
+  typeof id === 'string' && /^[a-f0-9]{16}$/.test(id) && !/^0+$/.test(id);
+function randomId(bytes: number): string {
+  let id: string;
+  do {
+    id = randomBytes(bytes).toString('hex');
+  } while (/^0+$/.test(id));
+  return id;
+}
+export const newTraceId = (): string => randomId(16);
+
+function sdkParent(interaction: Interaction | undefined): SdkSpanContext | undefined {
+  let active = state.spanStore.getStore();
+  while (active && (active.ended || active.interaction !== interaction)) active = active.parent;
+  return active;
+}
+
+// Optional API bridge: no import of the OTel SDK or mandatory dependency on its API.
+function otelParent(): { traceId: string; spanId: string } | undefined {
+  try {
+    const api = createRequire(import.meta.url)('@opentelemetry/api') as typeof OtelApi;
+    const ctx = api.trace.getSpanContext(api.context.active());
+    if (validTrace(ctx?.traceId) && validSpan(ctx?.spanId)) return ctx;
+  } catch {
+    /* API absent: SDK spans still work. */
+  }
+  return undefined;
+}
+function capturedDestination(interaction: Interaction | undefined) {
+  const context = state.contextStore.getStore();
+  const identity = interaction
+    ? { userId: interaction.userId, anonymousId: interaction.anonymousId }
+    : resolveIdentity({}, context);
+  return {
+    interaction,
+    analytics: interaction ? interaction.analytics : (context?.analytics ?? state.config.analytics),
+    identity: {
+      userId: identity.userId,
+      anonymousId: identity.anonymousId ?? (identity.userId ? undefined : SYSTEM_ANONYMOUS_ID),
+    },
+    messageContext: stripBinary(interaction ? interaction.spanMessageContext : context?.context) as
+      MessageContext | undefined,
+    captureContent: interaction?.captureContent ?? state.config.captureContent,
+  };
+}
+function spanParent(interaction: Interaction | undefined, active: SdkSpanContext | undefined) {
+  const candidate = active ?? otelParent();
+  const traceId = interaction
+    ? interaction.spanTraceId(candidate?.traceId)
+    : (candidate?.traceId ?? newTraceId());
+  return {
+    traceId,
+    parentSpanId: candidate?.traceId === traceId ? candidate.spanId : undefined,
+  };
+}
+/** @internal Streaming completion retains the observer's partial usage and cancellation status. */
+export function registerPendingWrapperSpan(ctx: WrapperSpan, finish: () => void): void {
+  if (!ctx.ended) state.pendingWrapperSpans.set(ctx, finish);
+}
+
+export function beginWrapperSpan(
+  interaction: Interaction,
+  startedAt: number,
+  call: LlmCall = {},
+): WrapperSpan | undefined {
+  return safe(() => {
+    if (!state.config.emitSpans || state.untracked.getStore() || interaction.ended)
+      return undefined;
+    const active = sdkParent(interaction);
+    const ctx: WrapperSpan = {
+      ...capturedDestination(interaction),
+      ...spanParent(interaction, active),
+      interactionId: interaction.id,
+      spanId: randomId(8),
+      startedAt,
+      ended: false,
+      parent: active,
+    };
+    registerPendingWrapperSpan(ctx, () => {
+      // A synchronous report can reenter flush from a credits or transport callback.
+      // Its owning completion finishes before flush resumes after its first await.
+      if (ctx.recording) return;
+      finishWrapperSpan(ctx, interaction, {
+        ...call,
+        startedAt,
+        errorType: 'cancelled',
+        usageKnown: false,
+      });
+    });
+    return ctx;
+  }, 'span.begin');
+}
+function hrTime(ms: number): [number, number] {
+  return [Math.floor(ms / 1000), Math.floor((ms % 1000) * 1_000_000)];
+}
+function send(
+  ctx: WrapperSpan,
+  name: string,
+  attributes: Record<string, unknown>,
+  interaction: Interaction | undefined,
+  error?: unknown,
+  contentMasked = false,
+  failed = error !== undefined,
+): void {
+  safe(() => {
+    const analytics = ctx.analytics;
+    if (!analytics) return;
+    const endedAt = Date.now();
+    const errorMessage =
+      error instanceof Error ? error.message : typeof error === 'string' ? error : undefined;
+    const { userId, anonymousId } = ctx.identity;
+    const attrs = {
+      ...attributes,
+      ...(interaction
+        ? {
+            'rudderstack.interaction_id': interaction.id,
+            'gen_ai.conversation.id': interaction.conversationId,
+          }
+        : {}),
+      ...(userId ? { 'user.id': userId } : {}),
+      ...(anonymousId ? { 'rudderstack.anonymous_id': anonymousId } : {}),
+    };
+    const normalized: NormalizedSpan = {
+      name,
+      kind: attributes['gen_ai.operation.name'] === 'chat' ? 2 : 0,
+      spanContext: () => ({ traceId: ctx.traceId, spanId: ctx.spanId, traceFlags: 1 }),
+      parentSpanContext: ctx.parentSpanId
+        ? { traceId: ctx.traceId, spanId: ctx.parentSpanId, traceFlags: 1 }
+        : undefined,
+      startTime: hrTime(ctx.startedAt),
+      endTime: hrTime(Math.max(ctx.startedAt, endedAt)),
+      status: { code: failed ? 2 : 1, ...(errorMessage ? { message: errorMessage } : {}) },
+      attributes: attrs,
+      events: !failed
+        ? []
+        : [
+            {
+              name: 'exception',
+              time: hrTime(endedAt),
+              attributes: {
+                'exception.type':
+                  error !== null && (typeof error === 'object' || typeof error === 'function')
+                    ? (error.constructor?.name ?? typeof error)
+                    : typeof error,
+                ...(errorMessage ? { 'exception.message': errorMessage } : {}),
+              },
+            },
+          ],
+      links: [],
+      resource: { attributes: {} },
+      instrumentationScope: { name: LIBRARY_NAME, version: VERSION },
+      droppedAttributesCount: 0,
+      droppedEventsCount: 0,
+      droppedLinksCount: 0,
+    };
+    const message = normalizedSpanToTrackMessage(normalized, {
+      captureContent: ctx.captureContent,
+      contentMasked,
+      identity: ctx.identity,
+      messageContext: ctx.messageContext,
+      wrapperLibrary: ctx.messageContext?.wrapperLibrary as SpanTrackWrapper | undefined,
+      traceIdentityFallback: false,
+    });
+    if (!message) return;
+    rememberClient(analytics);
+    state.unflushed = true;
+    const result = analytics.track(message);
+    if (result && typeof (result as unknown as PromiseLike<unknown>).then === 'function')
+      void Promise.resolve(result).catch((error: unknown) =>
+        reportError('internal', 'span.track', error),
+      );
+  }, 'span');
+}
+/** @internal Runs provider work under its invocation span without changing the caller context. */
+export function withWrapperSpan<T>(ctx: WrapperSpan | undefined, cb: () => T): T {
+  return ctx ? state.spanStore.run(ctx, cb) : cb();
+}
+/** @internal Completion is independent of product-call admission and retention. */
+export function finishWrapperSpan(
+  ctx: WrapperSpan | undefined,
+  interaction: Interaction,
+  call: LlmCall,
+  content?: CallContent,
+  httpStatus?: number,
+): string | undefined {
+  if (!ctx || ctx.ended || ctx.finishing || ctx.interaction !== interaction) return undefined;
+  ctx.finishing = true;
+  try {
+    safe(() => {
+      const attributes: Record<string, unknown> = {
+        'rudderstack.span_source': 'wrapper',
+        'http.response.status_code': httpStatus,
+        'gen_ai.operation.name': 'chat',
+        'gen_ai.provider.name': call.provider,
+        'gen_ai.request.model': call.requestedModel ?? call.model,
+        'gen_ai.response.model': call.model,
+        'gen_ai.response.id': call.responseId,
+        'gen_ai.usage.input_tokens': call.usageKnown === false ? undefined : call.inputTokens,
+        'gen_ai.usage.output_tokens': call.usageKnown === false ? undefined : call.outputTokens,
+        'gen_ai.response.finish_reasons': call.finishReason ? [call.finishReason] : undefined,
+      };
+      if (!ctx.rawResponse && content?.inputMessages)
+        attributes['gen_ai.input.messages'] = content.inputMessages;
+      if (!ctx.rawResponse && (content?.outputText !== undefined || content?.outputToolCalls))
+        attributes['gen_ai.output.messages'] = [
+          {
+            role: 'assistant',
+            parts: [
+              ...(content.outputText !== undefined
+                ? [{ type: 'text', content: content.outputText }]
+                : []),
+              ...(content.outputToolCalls ?? []).map((t) => ({
+                type: 'tool_call',
+                name: t.name,
+                arguments: t.arguments,
+              })),
+            ],
+          },
+        ];
+      send(
+        ctx,
+        `chat ${call.requestedModel ?? call.model ?? ''}`.trim(),
+        attributes,
+        interaction,
+        ctx.rawResponse ? call.errorType : (ctx.error ?? call.errorType),
+        true,
+        call.errorType !== undefined,
+      );
+    }, 'span.finish');
+  } finally {
+    ctx.ended = true;
+    ctx.finishing = false;
+    state.pendingWrapperSpans.delete(ctx);
+  }
+  return ctx.spanId;
+}
+const noop: SpanHandle = Object.freeze({
+  traceId: '',
+  spanId: '',
+  setAttributes: () => undefined,
+  end: () => undefined,
+});
+/** Runs a manual operation span; synchronous callbacks remain synchronous. */
+export function span<T>(options: SpanOptions, cb: (handle: SpanHandle) => T): T {
+  if (!state.config.emitSpans || state.untracked.getStore()) return cb(noop);
+  const prepared = safe(() => {
+    const ambient = state.interactionStore.getStore();
+    const interaction = ambient?.ended ? undefined : ambient;
+    const active = sdkParent(interaction);
+    const ctx: WrapperSpan = {
+      ...capturedDestination(interaction),
+      ...spanParent(interaction, active),
+      interactionId: interaction?.id,
+      spanId: randomId(8),
+      startedAt: Date.now(),
+      ended: false,
+      parent: active,
+    };
+    const attributes: Record<string, unknown> = {
+      ...options.attributes,
+      'gen_ai.operation.name': options.operation,
+      'rudderstack.span_source': 'manual',
+    };
+    return { interaction, ctx, attributes, name: options.name, operation: options.operation };
+  }, 'span.begin');
+  if (!prepared) return cb(noop);
+  const { interaction, ctx, name, operation } = prepared;
+  let { attributes } = prepared;
+  const end = (error?: unknown, failed = false): void => {
+    if (ctx.ended) return;
+    ctx.ended = true;
+    safe(() => send(ctx, name, attributes, interaction, error, false, failed), 'span.end');
+  };
+  const handle: SpanHandle = Object.freeze({
+    traceId: ctx.traceId,
+    spanId: ctx.spanId,
+    setAttributes: (more: Record<string, unknown>) => {
+      safe(() => {
+        if (!ctx.ended)
+          attributes = {
+            ...attributes,
+            ...more,
+            'gen_ai.operation.name': operation,
+            'rudderstack.span_source': 'manual',
+          };
+      }, 'span.attributes');
+    },
+    end: () => end(),
+  });
+  return state.spanStore.run(ctx, () => {
+    try {
+      const result = cb(handle);
+      if (
+        safe(
+          () => result && typeof (result as unknown as PromiseLike<unknown>).then === 'function',
+          'span.result',
+        )
+      )
+        return Promise.resolve(result).then(
+          (value) => {
+            end();
+            return value;
+          },
+          (error: unknown) => {
+            end(error, true);
+            throw error;
+          },
+        ) as T;
+      end();
+      return result;
+    } catch (error) {
+      end(error, true);
+      throw error;
+    }
+  });
+}

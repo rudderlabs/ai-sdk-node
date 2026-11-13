@@ -1,3 +1,4 @@
+import { beginWrapperSpan, finishWrapperSpan, withWrapperSpan } from '../core/span.js';
 /** Native Amazon Bedrock Runtime Converse wrapper: `@rudderstack/ai/bedrock`. */
 import { ConverseCommand, ConverseStreamCommand } from '@aws-sdk/client-bedrock-runtime';
 import { safe } from '../core/debug.js';
@@ -13,9 +14,15 @@ import {
   interactionForCall,
   withCallDetails,
   type CallOptions,
+  type CallDetails,
   type Interaction,
 } from '../core/interaction.js';
-import type { GenAiMessage, GenAiPart, GenAiToolCall } from '../core/call-content.js';
+import {
+  captureCallContent,
+  type GenAiMessage,
+  type GenAiPart,
+  type GenAiToolCall,
+} from '../core/call-content.js';
 import {
   blobPart,
   responseOf,
@@ -32,6 +39,13 @@ import { state } from '../core/state.js';
 import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
 import { BaseStreamObserver, wrapStream, type Wrapped } from '../internal/intercept.js';
+import {
+  bindWrapperMethod,
+  isWrapperMethod,
+  takeWrapperInvocation,
+  withWrapperInvocation,
+  wrapperMethod,
+} from '../internal/wrapper-invocation.js';
 
 /** Options for {@link wrapBedrock}. */
 export interface WrapBedrockOptions extends CallOptions {
@@ -244,7 +258,7 @@ function recordResponse(
       args: block.toolUse?.input,
     }));
   const outputToolCalls: GenAiToolCall[] | undefined =
-    interaction.capturesCallContent && tools.length
+    interaction.capturesWrapperContent && tools.length
       ? tools.flatMap((t) => (t.name ? [{ name: t.name, arguments: parseToolValue(t.args) }] : []))
       : undefined;
   const recorded = interaction.recordCall({
@@ -280,6 +294,7 @@ class ConverseStreamObserver extends BaseStreamObserver {
     if (event.messageStop) {
       this.finishReason = finishReason(event.messageStop.stopReason);
       this.incomplete = false;
+      this.terminalObserved = true;
     }
     const usage = event.metadata?.usage;
     if (usage) Object.assign(this, tokens(usage));
@@ -297,9 +312,11 @@ export function wrapBedrock<T extends Sender>(
   client: T,
   options: WrapBedrockOptions = {},
 ): Wrapped<T> {
-  const send = client.send.bind(client);
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- the helper binds send and preserves its wrapper marker
+  const send = bindWrapperMethod(client.send, client);
   const details = callOptions(options);
-  const trackedSend = (command: unknown, ...args: unknown[]): unknown => {
+  const trackedSend = wrapperMethod((command: unknown, ...args: unknown[]): unknown => {
+    const invocation = takeWrapperInvocation();
     const inherited = currentCallDetails();
     const scopedDetails = {
       ...details,
@@ -321,17 +338,42 @@ export function wrapBedrock<T extends Sender>(
         command as { input?: { modelId?: unknown; messages?: unknown; system?: unknown } }
       ).input;
       const model = typeof input?.modelId === 'string' ? input.modelId : undefined;
-      const [interaction, ephemeral] = interactionForCall({
-        analytics: options.analytics,
-        integration: INTEGRATION,
-      });
-      const inputMessages = interaction.capturesCallContent ? inputMessagesOf(input) : undefined;
-      return { input, model, interaction, ephemeral, inputMessages };
+      const [interaction, ephemeral] = invocation
+        ? [invocation.interaction, invocation.ephemeral]
+        : interactionForCall({
+            analytics: options.analytics,
+            integration: INTEGRATION,
+          });
+      const wrapperSpan = invocation
+        ? invocation.wrapperSpan
+        : beginWrapperSpan(interaction, startedAt, {
+            provider: PROVIDER,
+            integration: INTEGRATION,
+            model,
+          });
+      const inputMessages = interaction.capturesWrapperContent
+        ? wrapperSpan
+          ? safe(() => inputMessagesOf(input), 'bedrock')
+          : inputMessagesOf(input)
+        : undefined;
+      return { input, model, interaction, ephemeral, inputMessages, wrapperSpan };
     }, 'bedrock');
     if (!resolved) return send(command, ...args);
-    const { input, model, interaction, ephemeral, inputMessages } = resolved;
+    const { input, model, interaction, ephemeral, inputMessages, wrapperSpan } = resolved;
     // The command's own messages become the call's `input_messages`; the caller's are never changed.
-    const callDetails = inputMessages ? { ...scopedDetails, inputMessages } : scopedDetails;
+    const callDetails: CallDetails = inputMessages
+      ? { ...scopedDetails, inputMessages }
+      : scopedDetails;
+    callDetails.wrapperSpan = wrapperSpan;
+    if (state.config.emitSpans && isWrapperMethod(send))
+      return withWrapperSpan(callDetails.wrapperSpan, () =>
+        withCallDetails({ ...callDetails, wrapperSpan: undefined }, () =>
+          withWrapperInvocation(
+            { interaction, ephemeral, wrapperSpan: callDetails.wrapperSpan },
+            () => send(command, ...args),
+          ),
+        ),
+      );
     safe(() => {
       recordToolResults(interaction, input?.messages);
       interaction.keepMessages(input?.messages);
@@ -340,63 +382,116 @@ export function wrapBedrock<T extends Sender>(
     const close = streaming ? safe(() => interaction.streamOpened(), 'bedrock') : undefined;
     const fail = (error: unknown): never => {
       safe(() => close?.(), 'bedrock');
-      if (!wasRecorded(error))
-        safe(() => {
-          const errorType = errorTypeForError(error);
-          withCallDetails(callDetails, () =>
-            interaction.recordCall({
+      safe(() => {
+        const errorType = errorTypeForError(error);
+        if (callDetails.wrapperSpan) callDetails.wrapperSpan.error = error;
+        if (wasRecorded(error)) {
+          finishWrapperSpan(
+            callDetails.wrapperSpan,
+            interaction,
+            {
               provider: PROVIDER,
               integration: INTEGRATION,
               model,
               errorType,
               startedAt,
-            }),
+              usageKnown: false,
+            },
+            interaction.capturesWrapperContent ? captureCallContent(callDetails) : undefined,
           );
-          markRecorded(error, errorType);
-          if (ephemeral) interaction.end({ status: statusForErrorType(errorType), errorType });
-        }, 'bedrock');
+          return;
+        }
+        withCallDetails(callDetails, () =>
+          interaction.recordCall({
+            provider: PROVIDER,
+            integration: INTEGRATION,
+            model,
+            errorType,
+            startedAt,
+          }),
+        );
+        markRecorded(error, errorType);
+        if (ephemeral) interaction.end({ status: statusForErrorType(errorType), errorType });
+      }, 'bedrock');
       throw error;
     };
     const observe = (result: unknown): unknown => {
       const output = (result ?? {}) as ConverseOutput;
       // The caller's output is returned as is whatever tracking does; a stream that cannot be
       // observed (or swapped in, on a frozen output) stays untracked.
-      const tracked = safe(() => {
-        if (!streaming || !output.stream) return false;
-        const stream = output.stream;
-        if (!close) return false;
-        output.stream = stream; // throws on a frozen output, before anything is observed
-        const observer = new ConverseStreamObserver(
-          PROVIDER,
-          INTEGRATION,
-          interaction,
-          ephemeral,
+      const extractionFailed = (error: unknown): void => {
+        if (callDetails.wrapperSpan) callDetails.wrapperSpan.error = error;
+        finishWrapperSpan(callDetails.wrapperSpan, interaction, {
+          provider: PROVIDER,
+          integration: INTEGRATION,
           model,
-        );
-        observer.startedAt = startedAt;
-        observer.details = callDetails;
-        observer.responseId = output.$metadata?.requestId;
-        const wrapped = wrapStream(stream, observer, interaction, close);
-        output.stream = wrapped;
-        return true;
+          startedAt,
+          usageKnown: false,
+          errorType: errorTypeForError(error),
+        });
+      };
+      const tracked = safe(() => {
+        try {
+          if (!streaming || !output.stream) return false;
+          const stream = output.stream;
+          if (!close) return false;
+          output.stream = stream; // throws on a frozen output, before anything is observed
+          const observer = new ConverseStreamObserver(
+            PROVIDER,
+            INTEGRATION,
+            interaction,
+            ephemeral,
+            model,
+          );
+          observer.startedAt = startedAt;
+          observer.details = callDetails;
+          observer.responseId = output.$metadata?.requestId;
+          const wrapped = wrapStream(
+            stream,
+            observer,
+            interaction,
+            close,
+            (args[0] as { abortSignal?: AbortSignal } | undefined)?.abortSignal,
+          );
+          output.stream = wrapped;
+          return true;
+        } catch (error) {
+          extractionFailed(error);
+          throw error;
+        }
       }, 'bedrock');
       if (tracked) return result;
       safe(() => close?.(), 'bedrock');
       if (streaming && safe(() => output.stream, 'bedrock')) return result;
       safe(() => {
-        withCallDetails(callDetails, () => recordResponse(interaction, output, model, startedAt));
-        if (ephemeral) interaction.end();
+        try {
+          withCallDetails(callDetails, () => recordResponse(interaction, output, model, startedAt));
+          if (ephemeral) interaction.end();
+        } catch (error) {
+          if (callDetails.wrapperSpan) callDetails.wrapperSpan.error = error;
+          finishWrapperSpan(callDetails.wrapperSpan, interaction, {
+            provider: PROVIDER,
+            integration: INTEGRATION,
+            model,
+            startedAt,
+            usageKnown: false,
+            errorType: errorTypeForError(error),
+          });
+          throw error;
+        }
       }, 'bedrock');
       return result;
     };
     let pending: unknown;
     try {
-      pending = withCallDetails(callDetails, () => send(command, ...args));
+      pending = withWrapperSpan(callDetails.wrapperSpan, () =>
+        withCallDetails({ ...callDetails, wrapperSpan: undefined }, () => send(command, ...args)),
+      );
     } catch (error) {
       return fail(error);
     }
     return Promise.resolve(pending).then(observe, fail);
-  };
+  });
   return new Proxy(client, {
     get(target, property, receiver) {
       if (property === 'unwrapped') return client;

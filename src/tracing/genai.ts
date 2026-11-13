@@ -1,4 +1,5 @@
-import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
+import { stripBinary } from '../core/normalize.js';
+import type { NormalizedSpan } from './normalized-types.js';
 import { asCount, asString } from './attributes.js';
 import type { GenAiSummary } from './types.js';
 
@@ -10,8 +11,8 @@ function asStringArray(value: unknown): string[] | undefined {
 }
 
 /** Builds `properties.gen_ai` from OpenTelemetry GenAI semantic-convention attributes. */
-export function summarizeGenAi(span: ReadableSpan): GenAiSummary {
-  const a = span.attributes;
+export function summarizeGenAi(span: NormalizedSpan): GenAiSummary {
+  const a = stripBinary(span.attributes) as NormalizedSpan['attributes'];
   const summary: GenAiSummary = {};
   const set = <K extends keyof GenAiSummary>(key: K, value: GenAiSummary[K] | undefined): void => {
     if (value !== undefined) summary[key] = value;

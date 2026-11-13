@@ -20,6 +20,7 @@ import {
   toolResponsePart,
   uriPart,
 } from '../core/genai-messages.js';
+import { state } from '../core/state.js';
 import { reportedCost } from '../core/pricing.js';
 import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
@@ -327,6 +328,7 @@ function chatInterceptor(
   details: CallOptions,
 ) {
   class ChatObserver extends BaseStreamObserver {
+    override incomplete = state.config.emitSpans;
     readonly #injected: boolean;
 
     constructor(
@@ -368,8 +370,11 @@ function chatInterceptor(
           this.noteToolArgs(key, tc.function?.arguments ?? tc.custom?.input);
         }
         // the answer's finish reason is the first choice's
-        if (choice.finish_reason && (choice.index ?? 0) === 0)
+        if (choice.finish_reason && (choice.index ?? 0) === 0) {
           this.finishReason = choice.finish_reason;
+          this.incomplete = false;
+          this.terminalObserved = true;
+        }
       }
       // Hide the usage-only chunk we asked for, so the caller sees exactly what they requested.
       return !(this.#injected && choices.length === 0 && chunk.usage);
@@ -416,7 +421,7 @@ function chatInterceptor(
         usageKnown: usage != null,
         startedAt,
         outputText: choice?.message?.content ?? undefined,
-        outputToolCalls: interaction.capturesCallContent ? toolCalls(tools) : undefined,
+        outputToolCalls: interaction.capturesWrapperContent ? toolCalls(tools) : undefined,
       });
       // a repeated response (same ID) must not add its tool calls again
       if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
@@ -524,7 +529,7 @@ function recordResponse(
     usageKnown: usageKnown && usage != null,
     startedAt,
     outputText: response.output_text ?? responsesText(response),
-    outputToolCalls: interaction.capturesCallContent ? toolCalls(tools) : undefined,
+    outputToolCalls: interaction.capturesWrapperContent ? toolCalls(tools) : undefined,
   });
   // a repeated response (same ID) must not add its tool calls again
   if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
@@ -575,12 +580,16 @@ function responsesInterceptor(
       ) {
         this.#final = event.response;
         this.incomplete = false;
+        this.terminalObserved = true;
       }
       return true;
     }
 
     override finish(end: StreamEnd, err?: unknown): void {
-      if (this.#final && end !== 'error') {
+      if (
+        this.#final &&
+        (end !== 'error' || (this.details?.wrapperSpan && errorTypeForError(err) === 'cancelled'))
+      ) {
         recordResponse(
           provider,
           this.interaction,

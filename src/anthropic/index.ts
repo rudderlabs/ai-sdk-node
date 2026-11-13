@@ -183,6 +183,7 @@ class MessagesObserver extends BaseStreamObserver {
         break;
       case 'message_stop':
         this.incomplete = false;
+        this.terminalObserved = true;
         break;
       default:
     }
@@ -319,7 +320,7 @@ function recordMessage(
     outputText:
       (message.content ?? []).map((b) => (b.type === 'text' ? (b.text ?? '') : '')).join('') ||
       undefined,
-    outputToolCalls: interaction.capturesCallContent ? toolCalls(tools) : undefined,
+    outputToolCalls: interaction.capturesWrapperContent ? toolCalls(tools) : undefined,
   });
   if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
 }

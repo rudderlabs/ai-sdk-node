@@ -1,6 +1,6 @@
 # Tracing
 
-`@rudderstack/ai/tracing` is an optional OpenTelemetry span exporter. Use it when you also want each model and tool span (latency per call, raw OTLP for an LLM observability tool), or when you would rather instrument with OpenTelemetry than wrap clients. Keep your normal OpenTelemetry instrumentation (official `gen_ai` instrumentations, OpenInference, OpenLLMetry, the Vercel AI SDK's `@ai-sdk/otel`); each finished AI span becomes one `ai_otel_span` track event, following [`spec/ai-otel-span-v0.1.schema.json`](../spec/ai-otel-span-v0.1.schema.json). `properties.otlp` is a complete OTLP/JSON `ExportTraceServiceRequest`, so a RudderStack destination can forward it verbatim to Langfuse, Braintrust or any OTLP `/v1/traces` endpoint.
+`emitSpans` provides SDK wrapper and manual spans; `@rudderstack/ai/tracing` also provides an optional OpenTelemetry span exporter. Use it when you also want each model and tool span (latency per call, raw OTLP for an LLM observability tool), or when you would rather instrument with OpenTelemetry than wrap clients. Keep your normal OpenTelemetry instrumentation (official `gen_ai` instrumentations, OpenInference, OpenLLMetry, the Vercel AI SDK's `@ai-sdk/otel`); each finished AI span becomes one `ai_otel_span` track event, following [`spec/ai-otel-span-v0.1.schema.json`](../spec/ai-otel-span-v0.1.schema.json). `properties.otlp` is a complete OTLP/JSON `ExportTraceServiceRequest`, so a RudderStack destination can forward it verbatim to Langfuse, Braintrust or any OTLP `/v1/traces` endpoint.
 
 |            | Product events (default)                                  | Tracing (`@rudderstack/ai/tracing`)                                |
 | ---------- | --------------------------------------------------------- | ------------------------------------------------------------------ |
@@ -10,12 +10,47 @@
 
 Use both and they join on `interaction_id`, and on `trace_id` with `linkTraceId` ([the join](#the-join)).
 
-Install the OpenTelemetry peers (OpenTelemetry JS 2.x: `@opentelemetry/api` `^1.9.0`, `@opentelemetry/sdk-trace-base` and `-node` `^2.0.0`):
+Install the pinned OpenTelemetry peers (`@opentelemetry/api` `1.9.1`, `@opentelemetry/sdk-trace-base` and `-node` `2.12.0`):
 
 ```sh
-npm install --save-exact @opentelemetry/api @opentelemetry/sdk-trace-base @opentelemetry/sdk-trace-node
-npm install --save-exact ai @ai-sdk/otel   # Vercel AI SDK v7 preset
+npm install --save-exact @opentelemetry/api@1.9.1 @opentelemetry/sdk-trace-base@2.12.0 @opentelemetry/sdk-trace-node@2.12.0
+npm install --save-exact ai@7.0.154 @ai-sdk/otel@1.0.154   # Vercel AI SDK v7 preset
 ```
+
+## SDK wrapper and manual spans
+
+`configure({ emitSpans: true })` emits one `ai_otel_span` per logical request through the OpenAI, Anthropic, Bedrock and Google GenAI provider wrappers. It defaults to false and is independent of `emitLlmCalls`. No OpenTelemetry SDK installation is needed. Each chat span starts at request entry, covers SDK retries and stream-usage fallback, and ends once when the invocation settles, independently of product-call admission, including failed, aborted and broken streams. An unread stream finishes when its request signal is cancelled or its interaction ends. A stream response that arrives after its interaction ended finishes as unread/cancelled too. At the latest, `flush()` or `shutdown()` finishes every still-pending wrapper span exactly once as unread/cancelled, using the same error status as an unread stream inside an interaction. Request cancellation finishes the span even while the provider decoder is blocked; the SDK does not read or close the provider stream. Spans bypass product-event sampling and still emit for calls beyond the retention limit. With `emitSpans`, retained provider call events carry the matching `span_id`, including delayed events and events restored from pause snapshots; overflow aggregates omit it.
+
+`asResponse()` finishes only the wrapper span, preserving the unread response body; it records HTTP status without parsed usage or content. `withResponse()` parses and observes the returned data, including streams. Rewrapping a client emits one invocation span on these paths too. Callback reports and internal fallback resends cannot claim that span. New manual or wrapper spans never inherit an ended ambient interaction: they capture the current context, identity and analytics client, without its trace, parent or interaction ID. This also applies to callbacks that run after the interaction ends.
+
+The main entry exports `span()` for tool, retrieval and agent operations:
+
+```ts
+import { configure, span } from '@rudderstack/ai';
+
+configure({ analytics, emitSpans: true });
+const result = await span(
+  {
+    name: 'lookup_order',
+    operation: 'execute_tool',
+    attributes: { 'gen_ai.tool.name': 'lookup_order' },
+  },
+  async (handle) => {
+    handle.setAttributes({ 'app.order_found': true });
+    return lookupOrder();
+  },
+);
+```
+
+Operations are `execute_tool`, `retrieval` and `invoke_agent`. Synchronous callbacks return synchronously; promises end after settlement. Errors are recorded and rethrown unchanged. Handles expose readonly `traceId` and `spanId`, `setAttributes()` and idempotent `end()`. With `emitSpans` off, the callback receives a no-op handle (empty IDs). Span setup, capture, normalisation and completion failures use the SDK’s `onError`/warning path and drop or degrade the span; provider work and manual callbacks still run. Standalone manual spans capture identity and track context from the start context; without identity they use the product-event fallback, `anonymousId: "ai_system"`. Ending a span under another context preserves its captured identity.
+
+Manual and wrapper spans nest under the nearest active SDK span through async context. With no SDK parent, a valid active OpenTelemetry context is used if the optional API is available. Otherwise, spans share a random nonzero W3C trace within the interaction, persisted across JSON pause/resume. There is no interaction root span. These internal W3C IDs are independent of the application's `traceId` and `linkTraceId` settings.
+
+All SDK spans keep `context.wrapperLibrary.integration: "tracing"` and schema v0.1. The OTLP attribute `rudderstack.span_source` is `wrapper` or `manual`. Chat spans include GenAI provider, request/response model, tokens, finish reasons and error status. Content follows `captureContent`: input/output messages work even with `emitLlmCalls` off, are masked once and share the exporter's sensitive-key stripping and size truncation. Nested byte containers and cyclic edges are stripped; Maps use stringified primitive keys and omit object or symbol keys; Sets become arrays.
+
+Google GenAI automatic function calling is a platform limit: one chat span covers the entire request and its AFC turns, and only the final response report has `span_id`. The Node wrapper currently combines those turns into that final product call report. Framework integrations do not emit spans through `emitSpans`.
+
+Interim behavior: enabling both `emitSpans` and the OpenTelemetry processor can produce two spans for the same call until processor deduplication is implemented.
 
 ## Entry points
 
@@ -138,7 +173,7 @@ Accepted by `RudderStackSpanExporter`, `createSpanProcessor` (`SpanProcessorOpti
 | `exportAllSpans`                          | `false`                                    | Export every span, not only AI spans.                                                                                                                                                               |
 | `filter`                                  | `isAiSpan`                                 | Custom `(span) => boolean`; replaces the default filter and `exportAllSpans`.                                                                                                                       |
 | `resolveIdentity`                         | see [Identity](#identity)                  | `(span) => ({ userId?, anonymousId? })`.                                                                                                                                                            |
-| `maxEventBytes`                           | `32000`                                    | Serialized event budget; longer attribute values get truncated.                                                                                                                                     |
+| `maxEventBytes`                           | `32000`                                    | Budget for the event the SDK builds, including properties, context and identity; longer attribute values get truncated.                                                                             |
 | `eventName`                               | `ai_otel_span`                             | Track event name.                                                                                                                                                                                   |
 | `extraProperties`                         | -                                          | Object or `(span) => object` merged into `properties` (cannot override SDK keys).                                                                                                                   |
 | `processor`                               | `batch`                                    | Processor/setup only. `simple` exports each span as it ends (serverless).                                                                                                                           |
@@ -151,6 +186,8 @@ Accepted by `RudderStackSpanExporter`, `createSpanProcessor` (`SpanProcessorOpti
 **AI spans** (default filter): spans with any `gen_ai.*` attribute (GenAI semantic conventions), an OpenInference `openinference.span.kind` attribute, or an AI SDK `ai.operationId` attribute.
 
 ## Identity
+
+SDK wrapper and manual spans use the identity captured when they start, with `ai_system` as the anonymous product-event fallback. The following defaults apply to the optional OpenTelemetry exporter.
 
 `userId` comes from `user.id`, then Traceloop's `traceloop.association.properties.user_id`; `anonymousId` from `rudderstack.anonymous_id`, then `session.id`, then `traceloop.association.properties.session_id` (each from the span, then resource attributes), else the trace id, so every span of a trace lands on one anonymous profile and the span that carries `user.id` stitches it to the user. The span processor copies identity attributes from parent to child spans, because instrumentations usually set them on the root span only.
 
@@ -175,7 +212,7 @@ When a span starts inside `aiContext()` or an interaction, the span processor ad
 - `gen_ai.conversation.id` from its `conversationId`, on AI spans only (so HTTP or database spans do not start passing the AI-span filter);
 - `rudderstack.interaction_id` from the active interaction.
 
-Each span event carries `properties.interaction_id` and `properties.conversation_id`: join on them in the warehouse. `trace_id` is opt-in. By default `ai_response_received.trace_id` is only what the app set (`traceId` or `setTraceId()`). With `linkTraceId: true` on the processor (`registerTracing`, `createSpanProcessor` and the Vercel AI SDK variants), the first span started inside an interaction that has no `trace_id` (any span, not only AI spans) sets it to that span's trace id, so `ai_response_received.trace_id` matches the spans' `trace_id`. An app value wins: one passed as `traceId` is kept, and a later `setTraceId()` replaces the linked one. MCP tool calls from the OpenAI Agents SDK follow the same rule through `rudderStackMcpToolMeta()`: `com.rudderstack/interaction_id` always, `com.rudderstack/trace_id` when the interaction has a `trace_id`, and the W3C `traceparent` only when `linkTraceId` linked the interaction and the active span is in that trace. With neither an app value nor `linkTraceId`, the answer and its MCP tool calls have no `trace_id` ([MCP joins](mcp.md#joining-the-calling-agent)). [`examples/chat-app`](../examples/chat-app) shows it with `RUDDERSTACK_TRACING=1`, and [`examples/tracing-nextjs`](../examples/tracing-nextjs) in a Next.js route handler.
+Span events carry `properties.interaction_id` and `properties.conversation_id` when available: join on them in the warehouse. `trace_id` is opt-in. By default `ai_response_received.trace_id` is only what the app set (`traceId` or `setTraceId()`). With `linkTraceId: true` on the processor (`registerTracing`, `createSpanProcessor` and the Vercel AI SDK variants), the first span started inside an interaction that has no `trace_id` (any span, not only AI spans) sets it to that span's trace id, so `ai_response_received.trace_id` matches the spans' `trace_id`. An app value wins: one passed as `traceId` is kept, and a later `setTraceId()` replaces the linked one. MCP tool calls from the OpenAI Agents SDK follow the same rule through `rudderStackMcpToolMeta()`: `com.rudderstack/interaction_id` always, `com.rudderstack/trace_id` when the interaction has a `trace_id`, and the W3C `traceparent` only when `linkTraceId` linked the interaction and the active span is in that trace. With neither an app value nor `linkTraceId`, the answer and its MCP tool calls have no `trace_id` ([MCP joins](mcp.md#joining-the-calling-agent)). [`examples/chat-app`](../examples/chat-app) shows it with `RUDDERSTACK_TRACING=1`, and [`examples/tracing-nextjs`](../examples/tracing-nextjs) in a Next.js route handler.
 
 ## Product events from spans
 
@@ -236,7 +273,7 @@ Other events keep their non-content attributes. Set `captureContent: true` (or `
 
 ## Size limits, forwarding and diagnostics
 
-- The exporter keeps each event within `maxEventBytes` (default 32000, leaving room for fields the RudderStack client adds). When the serialized event exceeds it, the exporter repeatedly shortens the longest attribute string value inside `otlp` (UTF-8 safe, suffixed `...[truncated]`) and sets `truncated: true`. A span that still does not fit is dropped with a diagnostic warning.
+- The exporter keeps the event the SDK builds (properties, context and identity) within `maxEventBytes` (default 32000). The analytics client may add its own small envelope fields: type, channel, library, integrations and timestamps. These added fields are outside this budget. When the serialized event exceeds it, the exporter repeatedly shortens the longest attribute string value inside `otlp` (UTF-8 safe, suffixed `...[truncated]`) and sets `truncated: true`. A span that still does not fit is dropped with a diagnostic warning.
 - `properties.otlp` is standard OTLP/JSON (hex ids, nanosecond timestamps and int64 values as strings), forwardable as is: `POST <endpoint>/v1/traces` with `content-type: application/json`. Tests can post every payload to a real OpenTelemetry Collector.
 - Tracing never throws into your app. Mapping errors are logged through OpenTelemetry's `diag` logger (`diag.setLogger(new DiagConsoleLogger(), DiagLogLevel.WARN)`), and a failing RudderStack client produces a `FAILED` export result (delivery errors themselves go to the client's `errorHandler` option).
 
@@ -258,3 +295,5 @@ Other events keep their non-content attributes. Set `captureContent: true` (or `
 - With `captureContent: true`, content inside exported spans is masked by default; `redact: false` restores 0.2.0 behaviour.
 - The span processor adds `user.id`, `rudderstack.anonymous_id` and the other AI-context attributes to AI spans only, and spans inside `aiTask` never take the requesting person's identity.
 - With `productEvents`, span-built events now go to the tracing setup's client (`registerTracing({ analytics })`), not only `configure()`'s.
+
+Wrapped OpenAI and Anthropic calls consumed with `.asResponse()` emit one wrapper span when the raw HTTP response settles, without reading its body. Its status follows the HTTP response and it includes `http.response.status_code`; usage and response content are unavailable. `.withResponse()` parses normally and includes available usage. Reading or parsing the same request again never emits another span. A request that settles after its interaction ends still emits its span with the original interaction, trace and parent IDs; its product call event remains dropped. Separate requests with the same provider response ID each emit a span, while the deduplicated product call event joins the first request's span.

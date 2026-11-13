@@ -3,6 +3,7 @@
 // Then checks that only the tracing entries load OpenTelemetry: their built import graphs, and
 // the packed tarball installed without any optional peer; and that the cookie decoder loads only
 // when cookies are read, and that the `rudderstack-ai` bin checks a capture with its bundled schemas.
+// Also checks that ESM flush drains unread spans opened by the CommonJS SDK copy.
 // Run after `npm run build`.
 import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -101,7 +102,9 @@ try {
     stdio: 'ignore',
   });
   const smoke = `
+    import assert from 'node:assert/strict';
     import { createRequire } from 'node:module';
+    import { configure, flush } from '@rudderstack/ai';
     const require = createRequire(import.meta.url);
     for (const entry of ['@rudderstack/ai', '@rudderstack/ai/openai', '@rudderstack/ai/anthropic', '@rudderstack/ai/vercel-ai-sdk', '@rudderstack/ai/mcp', '@rudderstack/ai/middleware', '@rudderstack/ai/testing']) {
       await import(entry);
@@ -120,12 +123,32 @@ try {
     } catch (err) {
       if (err.code !== 'ERR_MODULE_NOT_FOUND' || !String(err.message).includes('@opentelemetry/')) throw err;
     }
+
+    // D18: ESM flush must drain the CommonJS copy's unread span exactly once.
+    const spans = [];
+    configure({
+      analytics: { track(message) { if (message.event === 'ai_otel_span') spans.push(message); } },
+      emitSpans: true,
+      flushOnExit: false,
+    });
+    const { wrapGoogleGenAI } = require('@rudderstack/ai/google-genai');
+    const stream = await wrapGoogleGenAI({
+      models: { generateContentStream: async () => (async function* () { yield {}; })() },
+    }).models.generateContentStream({});
+    assert.equal(spans.length, 0, 'unread CommonJS span must stay pending until flush');
+    assert.equal(await flush(), true);
+    assert.equal(spans.length, 1, 'ESM flush must drain the unread CommonJS span');
+    assert.equal(spans[0].properties.status_code, 'error');
+    for await (const _ of stream);
+    assert.equal(await flush(), true);
+    assert.equal(spans.length, 1, 'consuming the stream and flushing again must not duplicate the span');
   `;
   execFileSync(process.execPath, ['--input-type=module', '-e', smoke], {
     cwd: dir,
     stdio: 'inherit',
   });
   console.log('entries without OpenTelemetry installed: OK; cookie decoder loaded only on use');
+  console.log('ESM flush drains unread CommonJS spans exactly once: OK');
 
   // 3. The installed bin finds its bundled schemas: a known-good capture passes.
   const report = execFileSync(

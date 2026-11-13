@@ -653,3 +653,53 @@ it('applies nested Google wrapper metadata before per-call delivery', async () =
     byok: true,
   });
 });
+
+it.each(['models', 'chat'] as const)(
+  'N17/D34 real Gemini %s AFC cancellation during tool execution finishes once',
+  async (resource) => {
+    const analytics = setup({ emitSpans: true, emitLlmCalls: true });
+    let release!: () => void;
+    const toolStarted = vi.fn();
+    const tool: CallableTool = {
+      tool: weatherTool.tool,
+      callTool: async (calls) => {
+        toolStarted();
+        await new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        return weatherTool.callTool(calls);
+      },
+    };
+    llm.script(
+      'google.stream',
+      sse(reply([weather('w1')], { promptTokenCount: 1, candidatesTokenCount: 2 })),
+      sse(reply([{ text: 'answer' }], { promptTokenCount: 3, candidatesTokenCount: 4 })),
+    );
+    const controller = new AbortController();
+    const wrapped = wrapGoogleGenAI(client());
+    const stream =
+      resource === 'models'
+        ? await wrapped.models.generateContentStream({
+            model: MODEL,
+            contents: 'weather',
+            config: { tools: [tool], abortSignal: controller.signal },
+          })
+        : await wrapped.chats
+            .create({ model: MODEL, config: { tools: [tool], abortSignal: controller.signal } })
+            .sendMessageStream({ message: 'weather' });
+    const reading = (async () => {
+      for await (const _ of stream);
+    })().catch(() => undefined);
+    await vi.waitFor(() => expect(toolStarted).toHaveBeenCalledOnce());
+    try {
+      controller.abort();
+      expect(analytics.one('ai_otel_span').properties.status_code).toBe('error');
+      expect(analytics.one('ai_llm_response_received').properties.error_type).toBe('cancelled');
+    } finally {
+      release();
+      await reading;
+    }
+    expect(analytics.named('ai_otel_span')).toHaveLength(1);
+    expect(analytics.named('ai_llm_response_received')).toHaveLength(1);
+  },
+);

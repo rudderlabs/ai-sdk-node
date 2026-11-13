@@ -1,10 +1,11 @@
+import type { SdkSpanContext } from './span.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ClassifierConfig } from './classify.js';
 import type { CreditsFn } from './pricing.js';
 import type { EvaluateFn } from './score.js';
 import type { CookieInput, RequestLike } from './cookies.js';
 import type { OnErrorFn } from './debug.js';
-import type { Interaction } from './interaction.js';
+import type { CallDetails, Interaction } from './interaction.js';
 import type { RedactFn } from './redact.js';
 import type { ToolEventRule } from './tool-rules.js';
 import type { AnalyticsClient, MessageContext, Surface } from './types.js';
@@ -68,6 +69,7 @@ interface State {
     analytics: AnalyticsClient | null;
     captureContent: boolean;
     emitLlmCalls: boolean;
+    emitSpans: boolean;
     emitTaskStarted: boolean;
     toolBreakdown: boolean;
     identityFromCookies: boolean;
@@ -94,6 +96,9 @@ interface State {
     /** Share of each event to keep, by event name; events without a rate are all sent. */
     sampleRates: Map<string, number>;
   };
+  spanStore: AsyncLocalStorage<SdkSpanContext>;
+  /** Synchronous wrapper metadata shared across package copies. */
+  callDetails: CallDetails | undefined;
   contextStore: AsyncLocalStorage<AiContextValues>;
   interactionStore: AsyncLocalStorage<Interaction>;
   prices: Map<string, Price>;
@@ -112,6 +117,8 @@ interface State {
   clientSeen: WeakSet<object>;
   /** Provider streams the wrappers track, to the callbacks that run when each one finishes. */
   trackedStreams: WeakMap<object, Array<() => void>>;
+  /** Pending wrapper completions shared across ESM, CommonJS and other loaded SDK copies. */
+  pendingWrapperSpans: Map<object, () => void>;
   /** Interactions a span processor with `linkTraceId` linked to their spans' trace. */
   traceLinked: WeakSet<object>;
   /** Events were sent since the last flush: the exit hook has something to do. */
@@ -153,6 +160,7 @@ const fresh = (): State => ({
     analytics: null,
     captureContent: false,
     emitLlmCalls: false,
+    emitSpans: false,
     emitTaskStarted: false,
     toolBreakdown: false,
     identityFromCookies: true,
@@ -168,6 +176,8 @@ const fresh = (): State => ({
     flushOnExit: true,
     sampleRates: new Map(),
   },
+  spanStore: new AsyncLocalStorage<SdkSpanContext>(),
+  callDetails: undefined,
   contextStore: new AsyncLocalStorage<AiContextValues>(),
   interactionStore: new AsyncLocalStorage<Interaction>(),
   prices: new Map<string, Price>(),
@@ -179,6 +189,7 @@ const fresh = (): State => ({
   clients: new Set<WeakRef<object>>(),
   clientSeen: new WeakSet<object>(),
   trackedStreams: new WeakMap<object, Array<() => void>>(),
+  pendingWrapperSpans: new Map<object, () => void>(),
   traceLinked: new WeakSet<object>(),
   unflushed: false,
   shuttingDown: false,

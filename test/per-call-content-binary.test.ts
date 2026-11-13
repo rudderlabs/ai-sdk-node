@@ -36,7 +36,7 @@ describe('generic binary sanitiser', () => {
     return llm1(analytics).input_messages as Array<{ parts: Array<Record<string, unknown>> }>;
   };
 
-  it('drops byte arrays and numeric-keyed byte objects, replaces data: URIs, drops media payload keys', () => {
+  it('drops native and serialized bytes, preserves numeric objects, replaces data: URIs and drops media payload keys', () => {
     const [m] = run([
       {
         type: 'tool_call_response',
@@ -61,6 +61,7 @@ describe('generic binary sanitiser', () => {
       },
     ]);
     expect(m?.parts[0]?.response).toEqual({
+      asObject: { 0: 1, 1: 2, 2: 255 },
       image: { type: 'image', source_type: 'base64', mime_type: 'image/png' },
       inline: { inlineData: { mimeType: 'image/png' } },
       url: 'data:image/png',
@@ -379,4 +380,48 @@ describe('modality and file parts', () => {
     ]);
     expect(wire(analytics)).not.toMatch(LEAK);
   });
+});
+
+it('strips nested bytes in classes, arrays, Maps and Sets without following cycles', async () => {
+  const { stripBinary } = await import('../src/core/call-content.ts');
+  class Box {
+    bytes = new Uint8Array([1, 2]);
+    text = 'keep';
+  }
+  const cycle: Record<string, unknown> = {
+    box: new Box(),
+    set: new Set([new Box(), new Uint8Array([3])]),
+    map: new Map([[1, new Box()]]),
+  };
+  cycle.self = cycle;
+  expect(stripBinary(cycle)).toEqual({
+    box: { text: 'keep' },
+    set: [{ text: 'keep' }],
+    map: { '1': { text: 'keep' } },
+  });
+});
+
+it('preserves numeric Maps and ordinary numeric objects while stripping real and serialized bytes', async () => {
+  const { stripBinary } = await import('../src/core/normalize.ts');
+  expect(
+    stripBinary({
+      map: new Map([
+        [1, 7],
+        [2, 8],
+      ]),
+      object: { 0: 7, 1: 8 },
+      bytes: Buffer.from([7, 8]),
+      serialized: { type: 'Buffer', data: [7, 8] },
+    }),
+  ).toEqual({
+    map: { '1': 7, '2': 8 },
+    object: { '0': 7, '1': 8 },
+  });
+});
+
+it('preserves null array placeholders for functions symbols and undefined', async () => {
+  const { plain, stripBinary } = await import('../src/core/normalize.ts');
+  const value = [1, () => 2, Symbol('s'), undefined, 3];
+  expect(plain(value)).toEqual([1, null, null, null, 3]);
+  expect(stripBinary(value)).toEqual([1, null, null, null, 3]);
 });

@@ -1,3 +1,10 @@
+import { beginWrapperSpan, finishWrapperSpan, withWrapperSpan } from '../core/span.js';
+import {
+  isWrapperMethod,
+  takeWrapperInvocation,
+  withWrapperInvocation,
+  wrapperMethod,
+} from '../internal/wrapper-invocation.js';
 /**
  * Google Gen AI client wrapper: `@rudderstack/ai/google-genai`.
  *
@@ -22,9 +29,15 @@ import {
   interactionForCall,
   withCallDetails,
   type CallOptions,
+  type CallDetails,
   type Interaction,
 } from '../core/interaction.js';
-import type { GenAiMessage, GenAiPart, GenAiToolCall } from '../core/call-content.js';
+import {
+  captureCallContent,
+  type GenAiMessage,
+  type GenAiPart,
+  type GenAiToolCall,
+} from '../core/call-content.js';
 import {
   blobPart,
   modalityOf,
@@ -282,7 +295,7 @@ function recordResponse(
   );
   // With automatic function calling the output is the final text and every call it made, as streamed.
   const outputToolCalls: GenAiToolCall[] | undefined =
-    interaction.capturesCallContent && calls.length
+    interaction.capturesWrapperContent && calls.length
       ? calls.flatMap((c) => (c.name ? [{ name: c.name, arguments: c.args }] : []))
       : undefined;
   const recorded = interaction.recordCall({
@@ -351,6 +364,8 @@ function fromRequest(err: unknown): boolean {
  * history on later chunks, their calls counted and their usage unknown.
  */
 class GoogleStreamObserver extends BaseStreamObserver {
+  override incomplete = state.config.emitSpans;
+  automaticFunctionCalling = false;
   #done: Usage | undefined;
   #current: Usage | undefined;
   #requests = 1;
@@ -367,6 +382,8 @@ class GoogleStreamObserver extends BaseStreamObserver {
       this.#current = undefined;
       this.#requests += 1;
       this.#requestFinished = false;
+      this.terminalObserved = false;
+      this.incomplete = !!this.details?.wrapperSpan;
       this.#requestCalledTool = false;
     }
     this.model = chunk.modelVersion ?? this.model;
@@ -386,6 +403,8 @@ class GoogleStreamObserver extends BaseStreamObserver {
     if (reason) {
       this.finishReason = reason;
       this.#requestFinished = true;
+      this.terminalObserved = !(this.automaticFunctionCalling && this.#requestCalledTool);
+      this.incomplete = !!this.details?.wrapperSpan && !this.terminalObserved;
     }
     const turns = afcTurns(chunk);
     if (turns.length > this.#historyTurns.length) this.#historyTurns = turns;
@@ -470,9 +489,9 @@ export function wrapGoogleGenAI<T extends object>(
     ((client as { vertexai?: unknown }).vertexai === true ? 'gcp.vertex_ai' : 'gcp.gemini');
   const details = callOptions(options);
 
-  const tracked =
-    (original: Method, owner: object, stream: boolean, chatModel?: string): Method =>
-    (...args: unknown[]) => {
+  const tracked = (original: Method, owner: object, stream: boolean, chatModel?: string): Method =>
+    wrapperMethod((...args: unknown[]) => {
+      const invocation = takeWrapperInvocation();
       const inherited = currentCallDetails();
       const scopedDetails = {
         ...details,
@@ -487,37 +506,74 @@ export function wrapGoogleGenAI<T extends object>(
         const params = (args[0] ?? {}) as Record<string, unknown>;
         const model = typeof params.model === 'string' ? params.model : chatModel;
         const request = params.contents ?? params.message;
-        const [interaction, ephemeral] = interactionForCall({
-          analytics: options.analytics,
-          integration: INTEGRATION,
-        });
-        let inputMessages: GenAiMessage[] | undefined;
-        if (interaction.capturesCallContent) {
+        const [interaction, ephemeral] = invocation
+          ? [invocation.interaction, invocation.ephemeral]
+          : interactionForCall({
+              analytics: options.analytics,
+              integration: INTEGRATION,
+            });
+        const wrapperSpan = invocation
+          ? invocation.wrapperSpan
+          : beginWrapperSpan(interaction, startedAt, { provider, integration: INTEGRATION, model });
+        const captureInput = (): GenAiMessage[] => {
           const config = (isRecord(params.config) ? params.config : undefined) ?? {};
           const chat = owner as { getHistory?: (curated: boolean) => unknown; config?: unknown };
           // A chat sends its curated history before the new message.
           const history = chat.getHistory?.(true);
           const chatConfig = isRecord(chat.config) ? chat.config : {};
-          inputMessages = inputMessagesOf(
+          return inputMessagesOf(
             config.systemInstruction ?? chatConfig.systemInstruction,
             history,
             request,
           );
-        }
-        return { model, request, interaction, ephemeral, inputMessages };
+        };
+        const inputMessages = interaction.capturesWrapperContent
+          ? wrapperSpan
+            ? safe(captureInput, 'google-genai')
+            : captureInput()
+          : undefined;
+        return { model, request, interaction, ephemeral, inputMessages, wrapperSpan };
       }, 'google-genai');
       if (!resolved) return original.apply(owner, args);
-      const { model, request, interaction, ephemeral, inputMessages } = resolved;
+      const { model, request, interaction, ephemeral, inputMessages, wrapperSpan } = resolved;
       // The request's own contents become the call's `input_messages`; the caller's are never changed.
-      const callDetails = inputMessages ? { ...scopedDetails, inputMessages } : scopedDetails;
+      const callDetails: CallDetails = inputMessages
+        ? { ...scopedDetails, inputMessages }
+        : scopedDetails;
+      callDetails.wrapperSpan = wrapperSpan;
+      if (state.config.emitSpans && isWrapperMethod(original))
+        return withWrapperSpan(callDetails.wrapperSpan, () =>
+          withCallDetails({ ...callDetails, wrapperSpan: undefined }, () =>
+            withWrapperInvocation(
+              { interaction, ephemeral, wrapperSpan: callDetails.wrapperSpan },
+              () => original.apply(owner, args),
+            ),
+          ),
+        );
       safe(() => {
         interaction.keepMessages(request);
         recordFunctionResponses(interaction, requestParts(request));
       }, 'google-genai');
       const fail = (error: unknown): never => {
         safe(() => {
-          if (wasRecorded(error)) return;
           const errorType = errorTypeForError(error);
+          if (callDetails.wrapperSpan) callDetails.wrapperSpan.error = error;
+          if (wasRecorded(error)) {
+            finishWrapperSpan(
+              callDetails.wrapperSpan,
+              interaction,
+              {
+                integration: INTEGRATION,
+                provider,
+                model,
+                errorType,
+                startedAt,
+                usageKnown: false,
+              },
+              interaction.capturesWrapperContent ? captureCallContent(callDetails) : undefined,
+            );
+            return;
+          }
           withCallDetails(callDetails, () =>
             interaction.recordCall({
               integration: INTEGRATION,
@@ -534,7 +590,11 @@ export function wrapGoogleGenAI<T extends object>(
       };
       let pending: unknown;
       try {
-        pending = withCallDetails(callDetails, () => original.apply(owner, args));
+        pending = withWrapperSpan(callDetails.wrapperSpan, () =>
+          withCallDetails({ ...callDetails, wrapperSpan: undefined }, () =>
+            original.apply(owner, args),
+          ),
+        );
       } catch (error) {
         return fail(error);
       }
@@ -543,29 +603,85 @@ export function wrapGoogleGenAI<T extends object>(
           // The caller's stream, untracked, when it cannot be observed.
           return (
             safe(() => {
-              const observer = new GoogleStreamObserver(
-                provider,
-                INTEGRATION,
-                interaction,
-                ephemeral,
-                model,
-                model,
-              );
-              observer.startedAt = startedAt;
-              observer.details = callDetails;
-              return wrapStream(result, observer, interaction);
+              try {
+                const observer = new GoogleStreamObserver(
+                  provider,
+                  INTEGRATION,
+                  interaction,
+                  ephemeral,
+                  model,
+                  model,
+                );
+                observer.startedAt = startedAt;
+                observer.details = callDetails;
+                const params = (args[0] ?? {}) as { config?: unknown };
+                const requestConfig = params.config;
+                const chatConfig = (owner as { config?: unknown }).config;
+                const config = isRecord(requestConfig)
+                  ? requestConfig
+                  : isRecord(chatConfig)
+                    ? chatConfig
+                    : {};
+                if (wrapperSpan) {
+                  const afc = isRecord(config.automaticFunctionCalling)
+                    ? config.automaticFunctionCalling
+                    : {};
+                  const maxCalls = afc.maximumRemoteCalls;
+                  observer.automaticFunctionCalling =
+                    !afc.disable &&
+                    (maxCalls === undefined ||
+                      (typeof maxCalls === 'number' &&
+                        Number.isInteger(maxCalls) &&
+                        maxCalls > 0)) &&
+                    Array.isArray(config.tools) &&
+                    config.tools.some(
+                      (tool: unknown) => isRecord(tool) && typeof tool.callTool === 'function',
+                    );
+                }
+                return wrapStream(
+                  result,
+                  observer,
+                  interaction,
+                  undefined,
+                  config.abortSignal as AbortSignal | undefined,
+                );
+              } catch (error) {
+                if (callDetails.wrapperSpan) callDetails.wrapperSpan.error = error;
+                finishWrapperSpan(callDetails.wrapperSpan, interaction, {
+                  provider,
+                  integration: INTEGRATION,
+                  model,
+                  startedAt,
+                  usageKnown: false,
+                  errorType: errorTypeForError(error),
+                });
+                throw error;
+              }
             }, 'google-genai') ?? result
           );
         }
         safe(() => {
-          withCallDetails(callDetails, () =>
-            recordResponse(provider, interaction, result as GenResponse, model, startedAt),
-          );
-          if (ephemeral) interaction.end();
+          try {
+            withCallDetails(callDetails, () =>
+              recordResponse(provider, interaction, result as GenResponse, model, startedAt),
+            );
+            if (ephemeral) interaction.end();
+          } catch (error) {
+            if (callDetails.wrapperSpan) callDetails.wrapperSpan.error = error;
+            finishWrapperSpan(callDetails.wrapperSpan, interaction, {
+              provider,
+              integration: INTEGRATION,
+              model,
+              startedAt,
+              usageKnown: false,
+              errorType: errorTypeForError(error),
+            });
+            throw error;
+          }
         }, 'google-genai');
         return result;
       }, fail);
-    };
+    });
 
   const proxy = (target: object, methods: Record<string, (value: Method) => unknown>): object =>
     new Proxy(target, {
