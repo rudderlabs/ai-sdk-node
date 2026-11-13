@@ -345,6 +345,9 @@ interface RequestCtx {
   toolName?: string | undefined;
 }
 
+type Forwarded = { message: Json; ctx?: RequestCtx } | null;
+type Incoming = Forwarded | Promise<Forwarded>;
+
 interface Pending {
   ctx: RequestCtx;
   method: string;
@@ -610,7 +613,7 @@ class Connection {
   // ---- incoming --------------------------------------------------------------------------
 
   /** Handles one message from the client; returns the message the server should see, or null to swallow it. */
-  incomingMessage(message: Json, extra: unknown): { message: Json; ctx?: RequestCtx } | null {
+  incomingMessage(message: Json, extra: unknown): Incoming {
     if (typeof message.method === 'string' && 'id' in message) return this.request(message, extra);
     if (message.method === 'notifications/cancelled') this.cancelled(message.params);
     else if (!('method' in message) && 'id' in message) this.elicitationResponse(message);
@@ -740,7 +743,7 @@ class Connection {
     });
   }
 
-  private request(message: Json, extra: unknown): { message: Json; ctx?: RequestCtx } | null {
+  private request(message: Json, extra: unknown): Incoming {
     const params: Json = isObject(message.params) ? message.params : {};
     const meta: Json = isObject(params._meta) ? params._meta : {};
     // Capture order and the current TTL before identify can resolve or options can be replaced.
@@ -878,11 +881,25 @@ class Connection {
     params: Json,
     ctx: RequestCtx,
     extra: unknown,
-  ): { message: Json; ctx?: RequestCtx } | null {
+    listedTool?: Json | null,
+  ): Incoming {
     const name = typeof params.name === 'string' ? params.name : 'unknown';
     const registry: unknown = this.wrapped.high._registeredTools;
-    const registered = isObject(registry) && Object.hasOwn(registry, name);
-    const inputSchema = registered ? registeredToolSchema(this.wrapped.high, name) : undefined;
+    // The transport callback is synchronous; defer only calls that need a native-context decision.
+    if (
+      !isObject(registry) &&
+      listedTool === undefined &&
+      this.options.requestContext &&
+      isObject(params.arguments) &&
+      REQUEST_CONTEXT in params.arguments
+    )
+      return this.listed('tools', name, extra, params._meta).then((found) =>
+        this.toolCall(message, params, ctx, extra, found ?? null),
+      );
+    const registered = isObject(registry) ? Object.hasOwn(registry, name) : !!listedTool;
+    const inputSchema: unknown = isObject(registry)
+      ? registeredToolSchema(this.wrapped.high, name)
+      : listedTool?.inputSchema;
     const toolName = registered ? name : 'unknown';
     ctx.toolName = toolName;
     learnToolSchema(this.wrapped, name);
@@ -905,7 +922,13 @@ class Connection {
     let args: Json | undefined = isObject(params.arguments) ? params.arguments : undefined;
     const props: Json = {};
     let forwarded = message;
-    if (options.requestContext && args && REQUEST_CONTEXT in args && !mem.nativeContext.has(name)) {
+    const nativeContext =
+      listedTool === undefined
+        ? mem.nativeContext.has(name)
+        : isObject(inputSchema) &&
+          isObject(inputSchema.properties) &&
+          REQUEST_CONTEXT in inputSchema.properties;
+    if (options.requestContext && args && REQUEST_CONTEXT in args && !nativeContext) {
       const { [REQUEST_CONTEXT]: reported, ...rest } = args;
       args = rest;
       forwarded = { ...message, params: { ...params, arguments: rest } };
@@ -961,7 +984,7 @@ class Connection {
       }
     };
     const waits: Array<Promise<unknown>> = [];
-    if (isObject(registry)) argumentKeys();
+    if (isObject(registry) || listedTool !== undefined) argumentKeys();
     else {
       // A low-level server has no registry: ask its own tools/list handler, now, never a past listing.
       waits.push(
@@ -1061,8 +1084,8 @@ class Connection {
     const out: Json = {};
     if (!isObject(value)) return out;
     const { intents, userSentiment } = this.options;
-    if (intents && typeof value.intent === 'string' && value.intent)
-      out.intent = intents.includes(value.intent) ? value.intent : 'other';
+    const intent = typeof value.intent === 'string' ? value.intent.trim() : '';
+    if (intents && intent) out.intent = intents.includes(intent) ? intent : 'other';
     const sentiment = str(value.user_sentiment);
     if (userSentiment && sentiment && SENTIMENTS.includes(sentiment))
       out.user_sentiment = sentiment;
@@ -1873,10 +1896,21 @@ function hookTransport(wrapped: Wrapped, transport: McpTransportLike, started: b
       const handled = isObject(message)
         ? safe(() => conn.incomingMessage(message, extra))
         : undefined;
-      if (handled === null) return;
-      const forwarded = handled?.message ?? message;
-      if (handled?.ctx) requestStore.run(handled.ctx, () => inner(forwarded, extra));
-      else inner(forwarded, extra);
+      const forward = (resolved: Forwarded | undefined) => {
+        if (resolved === null) return;
+        const forwarded = resolved?.message ?? message;
+        if (resolved?.ctx) requestStore.run(resolved.ctx, () => inner(forwarded, extra));
+        else inner(forwarded, extra);
+      };
+      if (handled instanceof Promise)
+        void handled.then(
+          (resolved) => safe(() => forward(resolved), 'mcp'),
+          (err: unknown) => {
+            reportError('internal', 'mcp', err);
+            safe(() => forward(undefined), 'mcp');
+          },
+        );
+      else forward(handled);
     };
   };
   if (started) {

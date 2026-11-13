@@ -48,6 +48,12 @@ configure({
 
 **No client:** events with no RudderStack client anywhere are dropped, with one warning per process; so is a failing client's first `track()` error. Both warnings come back after `configure({ analytics })`.
 
+## Privacy and masking
+
+Captured text uses the [built-in patterns and your `redact` hook](../README.md#privacy).
+
+- `maskText(text): string | undefined` from `@rudderstack/ai` applies the same patterns to text you send yourself, such as free text a [declared tool event](events.md#declared-tool-events) rule's `properties` returns: the SDK sends those as returned. It ignores `configure({ redact })` and the hooks; `undefined` means the text is over 32,000 code points, which you should not send.
+
 ## Sampling
 
 `sampleRates` cuts the volume of high-frequency events, such as `ai_llm_response_received` and `mcp_tool_called`, at the source:

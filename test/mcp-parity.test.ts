@@ -1,6 +1,7 @@
 import {
   InMemoryTransport as V2InMemoryTransport,
   Server as V2Server,
+  McpServer as V2McpServer,
 } from '@modelcontextprotocol/server';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -130,6 +131,96 @@ describe('request id event values (R3)', () => {
 });
 
 describe.each(['v1', 'v2'] as const)('MCP parity rules (%s)', (sdk) => {
+  it.each([false, true])(
+    'preserves high-level native context registered after wrapping: %s',
+    async (late) => {
+      const server: any = new (sdk === 'v1' ? McpServer : V2McpServer)({
+        name: 'native-high',
+        version: '1',
+      });
+      server.registerTool('seed', { inputSchema: z.object({}) }, async () => ({ content: [] }));
+      const called = vi.fn(async (_args: any) => ({ content: [] }));
+      const register = () =>
+        server.registerTool(
+          'native',
+          {
+            inputSchema: z.object({ request_context: z.object({ intent: z.string() }) }),
+          },
+          called,
+        );
+      if (!late) register();
+      const { analytics, rpc } = await wire(sdk, server, {
+        requestContext: { intents: ['debug_delivery'] },
+      });
+      if (late) register();
+      const args = { request_context: { intent: 'debug_delivery' } };
+      await rpc('tools/call', { name: 'native', arguments: args }, 1);
+      expect(called.mock.calls[0]?.[0]).toEqual(args);
+      expect(analytics.one('mcp_tool_called').properties).not.toHaveProperty('intent');
+    },
+  );
+
+  it.each(['before listing', 'after listing', 'added after wrapping', 'updated after listing'])(
+    'preserves a low-level native request_context %s',
+    async (when) => {
+      const server = lowLevelServer(sdk, 'native-context');
+      const native = {
+        name: 'native',
+        inputSchema: { type: 'object', properties: { request_context: { type: 'object' } } },
+      };
+      let tools: any[] = when === 'added after wrapping' ? [] : [native];
+      if (when === 'updated after listing')
+        tools = [{ name: 'native', inputSchema: { type: 'object', properties: {} } }];
+      const listing = vi.fn(async (r: any) => {
+        await tick();
+        return r.params?.cursor === 'p2' ? { tools } : { tools: [TOOLS[0]], nextCursor: 'p2' };
+      });
+      const called = vi.fn((_r: any) => ({ content: [] }));
+      server.setRequestHandler(sdk === 'v1' ? ListToolsRequestSchema : 'tools/list', listing);
+      server.setRequestHandler(sdk === 'v1' ? CallToolRequestSchema : 'tools/call', called);
+      const { analytics, rpc } = await wire(sdk, server, {
+        requestContext: { intents: ['debug_delivery'] },
+        captureContent: true,
+      });
+      if (when === 'after listing' || when === 'updated after listing') {
+        await rpc('tools/list', {}, 1);
+        await rpc('tools/list', { cursor: 'p2' }, 2);
+      }
+      tools = [native];
+      const args = {
+        request_context: {
+          intent: 'debug_delivery',
+          user_sentiment: 'negative',
+          call_reason: 'native payload',
+          extra: { untouched: true },
+        },
+      };
+      await rpc('tools/call', { name: 'native', arguments: args }, 3);
+      expect(called.mock.calls[0]?.[0].params.arguments).toEqual(args);
+      await expect.poll(() => analytics.named('mcp_tool_called').length).toBe(1);
+      const props = analytics.one('mcp_tool_called').properties;
+      expect(props.tool_name).toBe('native');
+      expect(props.argument_keys).toEqual(['request_context']);
+      for (const key of ['intent', 'user_sentiment', 'call_reason'])
+        expect(props).not.toHaveProperty(key);
+    },
+  );
+
+  it.each([
+    [' debug_delivery ', 'debug_delivery'],
+    [' unlisted ', 'other'],
+    [' \t\n ', undefined],
+    ['', undefined],
+  ])('normalizes reported request_context intent %j', async (intent, expected) => {
+    const { analytics, rpc } = await wire(sdk, lowLevelServer(sdk, 'intent-context'), {
+      requestContext: { intents: ['debug_delivery'] },
+    });
+    await rpc('tools/call', { name: 'first', arguments: { request_context: { intent } } }, 1);
+    const props = analytics.one('mcp_tool_called').properties;
+    expect(props.intent).toBe(expected);
+    if (expected === undefined) expect(props).not.toHaveProperty('intent');
+  });
+
   it('resolves a low-level server tool with no prior tools/list, on every page', async () => {
     const { analytics, rpc } = await wire(sdk, lowLevelServer(sdk, 'low-mcp'));
     await rpc('tools/call', { name: 'first', arguments: { z: 1, a: 1, evil: 1 } }, 1);

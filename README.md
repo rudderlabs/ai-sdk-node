@@ -472,6 +472,7 @@ configure({
 - **Limits**: patterns catch fixed shapes only. Names, postal addresses and free-form IDs are not caught; some order numbers look like phone numbers and get masked. Use the hook, or leave capture off.
 - **Fail closed**: if the hook throws or returns a non-string, the field is dropped. Text over 32,000 characters is withheld rather than masked.
 - `redact: false` turns masking off; `redact: true` restores the built-ins only. Both SDKs share the patterns ([`spec/fixtures/redaction-v0.1.json`](spec/fixtures/redaction-v0.1.json)).
+- `maskText(text): string | undefined` applies the built-ins to text you send yourself, such as a declared tool event's `properties`, which are sent as returned.
 - Keep personal data in RudderStack `identify` calls, not in AI events: the `userId` on every event joins it to that profile.
 
 ## Serverless and workers
