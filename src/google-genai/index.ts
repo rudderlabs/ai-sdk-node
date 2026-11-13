@@ -1,4 +1,4 @@
-import { beginWrapperSpan, withWrapperSpan } from '../core/span.js';
+import { beginWrapperSpan, finishWrapperSpan, withWrapperSpan } from '../core/span.js';
 /**
  * Google Gen AI client wrapper: `@rudderstack/ai/google-genai`.
  *
@@ -26,7 +26,12 @@ import {
   type CallDetails,
   type Interaction,
 } from '../core/interaction.js';
-import type { GenAiMessage, GenAiPart, GenAiToolCall } from '../core/call-content.js';
+import {
+  captureCallContent,
+  type GenAiMessage,
+  type GenAiPart,
+  type GenAiToolCall,
+} from '../core/call-content.js';
 import {
   blobPart,
   modalityOf,
@@ -521,8 +526,23 @@ export function wrapGoogleGenAI<T extends object>(
       }, 'google-genai');
       const fail = (error: unknown): never => {
         safe(() => {
-          if (wasRecorded(error)) return;
           const errorType = errorTypeForError(error);
+          if (wasRecorded(error)) {
+            finishWrapperSpan(
+              callDetails.wrapperSpan,
+              interaction,
+              {
+                integration: INTEGRATION,
+                provider,
+                model,
+                errorType,
+                startedAt,
+                usageKnown: false,
+              },
+              interaction.capturesWrapperContent ? captureCallContent(callDetails) : undefined,
+            );
+            return;
+          }
           withCallDetails(callDetails, () =>
             interaction.recordCall({
               integration: INTEGRATION,

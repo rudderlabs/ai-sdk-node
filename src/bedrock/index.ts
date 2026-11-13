@@ -1,4 +1,4 @@
-import { beginWrapperSpan } from '../core/span.js';
+import { beginWrapperSpan, finishWrapperSpan } from '../core/span.js';
 /** Native Amazon Bedrock Runtime Converse wrapper: `@rudderstack/ai/bedrock`. */
 import { ConverseCommand, ConverseStreamCommand } from '@aws-sdk/client-bedrock-runtime';
 import { safe } from '../core/debug.js';
@@ -17,7 +17,12 @@ import {
   type CallDetails,
   type Interaction,
 } from '../core/interaction.js';
-import type { GenAiMessage, GenAiPart, GenAiToolCall } from '../core/call-content.js';
+import {
+  captureCallContent,
+  type GenAiMessage,
+  type GenAiPart,
+  type GenAiToolCall,
+} from '../core/call-content.js';
 import {
   blobPart,
   responseOf,
@@ -345,21 +350,36 @@ export function wrapBedrock<T extends Sender>(
     const close = streaming ? safe(() => interaction.streamOpened(), 'bedrock') : undefined;
     const fail = (error: unknown): never => {
       safe(() => close?.(), 'bedrock');
-      if (!wasRecorded(error))
-        safe(() => {
-          const errorType = errorTypeForError(error);
-          withCallDetails(callDetails, () =>
-            interaction.recordCall({
+      safe(() => {
+        const errorType = errorTypeForError(error);
+        if (wasRecorded(error)) {
+          finishWrapperSpan(
+            callDetails.wrapperSpan,
+            interaction,
+            {
               provider: PROVIDER,
               integration: INTEGRATION,
               model,
               errorType,
               startedAt,
-            }),
+              usageKnown: false,
+            },
+            interaction.capturesWrapperContent ? captureCallContent(callDetails) : undefined,
           );
-          markRecorded(error, errorType);
-          if (ephemeral) interaction.end({ status: statusForErrorType(errorType), errorType });
-        }, 'bedrock');
+          return;
+        }
+        withCallDetails(callDetails, () =>
+          interaction.recordCall({
+            provider: PROVIDER,
+            integration: INTEGRATION,
+            model,
+            errorType,
+            startedAt,
+          }),
+        );
+        markRecorded(error, errorType);
+        if (ephemeral) interaction.end({ status: statusForErrorType(errorType), errorType });
+      }, 'bedrock');
       throw error;
     };
     const observe = (result: unknown): unknown => {

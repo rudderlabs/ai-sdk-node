@@ -16,7 +16,7 @@ import {
   type CallDetails,
   type Interaction,
 } from '../core/interaction.js';
-import type { GenAiMessage, GenAiToolCall } from '../core/call-content.js';
+import { captureCallContent, type GenAiMessage, type GenAiToolCall } from '../core/call-content.js';
 import { MAX_MASKED_CODE_POINTS } from '../core/redact.js';
 import { state } from '../core/state.js';
 import { parseToolValue } from '../core/tool-rules.js';
@@ -364,9 +364,18 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
       const onError = (err: unknown): void => {
         safe(() => {
           closeStream?.();
-          if (!interaction || failed || wasRecorded(err)) return;
+          if (!interaction || failed) return;
           failed = true;
           const errorType = errorTypeForError(err);
+          if (wasRecorded(err)) {
+            finishWrapperSpan(
+              scopedDetails.wrapperSpan,
+              interaction,
+              { provider, model, errorType, integration, startedAt, usageKnown: false },
+              interaction.capturesWrapperContent ? captureCallContent(scopedDetails) : undefined,
+            );
+            return;
+          }
           withCallDetails(scopedDetails, () =>
             interaction.recordCall({ provider, model, errorType, integration, startedAt }),
           );
@@ -712,6 +721,29 @@ export class BaseStreamObserver implements StreamObserver {
             outputToolCalls: this.#toolCalls(),
           });
           markRecorded(err, errorType);
+        } else {
+          // Error identity deduplicates product calls, not separate stream invocations.
+          finishWrapperSpan(
+            this.details?.wrapperSpan,
+            this.interaction,
+            {
+              provider: this.provider,
+              model: this.model,
+              requestedModel: this.requestedModel,
+              responseId: this.responseId,
+              errorType,
+              integration: this.integration,
+              startedAt: this.startedAt,
+              usageKnown: false,
+            },
+            this.interaction.capturesWrapperContent
+              ? captureCallContent({
+                  inputMessages: this.details?.inputMessages,
+                  outputText: this.text || undefined,
+                  outputToolCalls: this.#toolCalls(),
+                })
+              : undefined,
+          );
         }
         // tools the model already invoked still count
         this.#recordTools();
