@@ -128,6 +128,12 @@ async function run(name, content, explicit, work) {
     credits: null,
   });
   const checkpoints = {};
+  // The package version changes with every release; the recorded bytes must not.
+  const snapshot = () =>
+    JSON.stringify(events).replace(
+      /("name":"@rudderstack\/ai","version":")[^"]*"/g,
+      '$1<sdk-version>"',
+    );
   const action = async (interaction) => {
     try {
       await work(interaction);
@@ -135,13 +141,13 @@ async function run(name, content, explicit, work) {
       if (name.includes('/retry-503-200/')) throw error;
       /* Provider errors are part of the matrix. */
     }
-    checkpoints.beforeEnd = JSON.stringify(events);
+    checkpoints.beforeEnd = snapshot();
   };
   if (explicit) await aiInteraction({ userId: 'u' }, action);
   else await action();
-  checkpoints.beforeFlush = JSON.stringify(events);
+  checkpoints.beforeFlush = snapshot();
   await flush();
-  checkpoints.afterFlush = JSON.stringify(events);
+  checkpoints.afterFlush = snapshot();
   results[name] = checkpoints;
 }
 for (const provider of ['openai', 'responses', 'anthropic', 'bedrock', 'google', 'google.chat'])
