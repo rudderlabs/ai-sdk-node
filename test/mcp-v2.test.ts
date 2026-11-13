@@ -233,6 +233,103 @@ function wrap(server: object, options: WrapMcpServerOptions = {}): FakeAnalytics
 
 const props = (analytics: FakeAnalytics, name: string) => analytics.one(name).properties;
 
+describe('held low-level calls preserve SDK 2.x HTTP context', () => {
+  it.each([LEGACY, MODERN] as const)(
+    'preserves native request_context with tenant headers and auth on %s',
+    async (revision) => {
+      const analytics = setup();
+      const native = {
+        name: 'native',
+        inputSchema: {
+          type: 'object' as const,
+          properties: { request_context: { type: 'object' } },
+        },
+      };
+      const listing = vi.fn((_request: any, ctx: any) => ({
+        tools:
+          ctx.http?.req?.headers.get('x-tenant') === 'acme' && ctx.http?.authInfo === AUTH
+            ? [native]
+            : [],
+      }));
+      const called = vi.fn((_request: any, _ctx: any) => ({ content: [] }));
+      const handler = createMcpHandler(() => {
+        const server = new Server(
+          { name: 'tenant-native-context', version: '1' },
+          { capabilities: { tools: {} } },
+        );
+        server.setRequestHandler('tools/list', listing);
+        server.setRequestHandler('tools/call', called);
+        return wrapMcpServer(server, { analytics, requestContext: true });
+      });
+      closers.push(() => handler.close());
+      const rpc = async (method: string, params: Record<string, unknown>, id: number) => {
+        const request = new Request('http://localhost/mcp', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+            'MCP-Protocol-Version': revision,
+            'Mcp-Method': method,
+            ...(method === 'tools/call' && { 'Mcp-Name': 'native' }),
+            'x-tenant': 'acme',
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id,
+            method,
+            params: {
+              ...params,
+              _meta:
+                revision === MODERN
+                  ? {
+                      'io.modelcontextprotocol/protocolVersion': revision,
+                      'io.modelcontextprotocol/clientInfo': CLIENT_INFO,
+                      'io.modelcontextprotocol/clientCapabilities': {},
+                    }
+                  : {},
+            },
+          }),
+        });
+        const response = await handler.fetch(request, { authInfo: AUTH });
+        const text = await response.text();
+        expect(response.status, text).toBe(200);
+        const body = JSON.parse(
+          response.headers.get('content-type')?.includes('text/event-stream')
+            ? text
+                .split('\n')
+                .find((line) => line.startsWith('data: '))!
+                .slice(6)
+            : text,
+        );
+        expect(body).not.toHaveProperty('error');
+        return { request, result: body.result };
+      };
+      const listed = await rpc('tools/list', {}, 1);
+      expect(listed.result.tools).toEqual([native]);
+      expect(serverMemory('tenant-native-context').nativeContext.has('native')).toBe(true);
+      const args = { request_context: { intent: 'native payload', tenant: 'acme' } };
+      const call = await rpc('tools/call', { name: 'native', arguments: args }, 2);
+      expect(called).toHaveBeenCalledOnce();
+      expect(called.mock.calls[0]![0].params.arguments).toEqual(args);
+      expect(listing).toHaveBeenCalledTimes(2);
+      expect(Object.fromEntries(listing.mock.calls[0]![1].http.req.headers)).toEqual(
+        Object.fromEntries(listed.request.headers),
+      );
+      expect(Object.fromEntries(listing.mock.calls[1]![1].http.req.headers)).toEqual(
+        Object.fromEntries(call.request.headers),
+      );
+      expect(listing.mock.calls[1]![1].http.req).toBe(called.mock.calls[0]![1].http.req);
+      expect(listing.mock.calls[1]![1].http.authInfo).toBe(called.mock.calls[0]![1].http.authInfo);
+      expect(serverMemory('tenant-native-context').nativeContext.has('native')).toBe(true);
+      expect(analytics.one('mcp_tool_called').properties.argument_keys).toEqual([
+        'request_context',
+      ]);
+      expect(analytics.one('mcp_tool_called').properties).not.toHaveProperty('intent');
+      expect(analytics.invalid()).toEqual([]);
+    },
+  );
+});
+
 describe('held low-level calls preserve SDK 2.x HTTP statuses', () => {
   it.each([
     ['missing handler', undefined, 404, ProtocolErrorCode.MethodNotFound],

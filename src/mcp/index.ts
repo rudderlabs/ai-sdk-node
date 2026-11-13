@@ -1109,7 +1109,7 @@ class Connection {
       const { progressToken: _ignored, ...cleanMeta } = isObject(meta) ? meta : ({} as Json);
       const authInfo = (extra as { authInfo?: McpAuthInfo } | undefined)?.authInfo;
       const unavailable = () => Promise.reject(new Error('unavailable while resolving names'));
-      const context = {
+      const baseContext = {
         signal,
         sessionId: this.transport.sessionId,
         authInfo,
@@ -1129,6 +1129,17 @@ class Connection {
         },
         http: authInfo ? { authInfo } : undefined,
       };
+      // SDK 2.x builds http.req (and HTTP helpers) from this call's transport extra.
+      // SDK 1.x handlers receive requestInfo/authInfo directly in the extra above.
+      const buildContext: unknown = this.wrapped.low.buildContext;
+      const context =
+        typeof buildContext === 'function'
+          ? (buildContext as (ctx: unknown, extra: unknown) => unknown).call(
+              this.wrapped.low,
+              baseContext,
+              extra,
+            )
+          : baseContext;
       let cursor: string | undefined;
       for (let page = 0; page < MAX_LIST_PAGES; page++) {
         signal.throwIfAborted();
