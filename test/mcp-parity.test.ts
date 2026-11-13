@@ -1,6 +1,7 @@
 import {
   InMemoryTransport as V2InMemoryTransport,
   Server as V2Server,
+  McpServer as V2McpServer,
 } from '@modelcontextprotocol/server';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -130,6 +131,179 @@ describe('request id event values (R3)', () => {
 });
 
 describe.each(['v1', 'v2'] as const)('MCP parity rules (%s)', (sdk) => {
+  it.each([false, true])(
+    'preserves high-level native context registered after wrapping: %s',
+    async (late) => {
+      const server: any = new (sdk === 'v1' ? McpServer : V2McpServer)({
+        name: 'native-high',
+        version: '1',
+      });
+      server.registerTool('seed', { inputSchema: z.object({}) }, async () => ({ content: [] }));
+      const called = vi.fn(async (_args: any) => ({ content: [] }));
+      const register = () =>
+        server.registerTool(
+          'native',
+          {
+            inputSchema: z.object({ request_context: z.object({ intent: z.string() }) }),
+          },
+          called,
+        );
+      if (!late) register();
+      const { analytics, rpc } = await wire(sdk, server, {
+        requestContext: { intents: ['debug_delivery'] },
+      });
+      if (late) register();
+      const args = { request_context: { intent: 'debug_delivery' } };
+      await rpc('tools/call', { name: 'native', arguments: args }, 1);
+      expect(called.mock.calls[0]?.[0]).toEqual(args);
+      expect(analytics.one('mcp_tool_called').properties).not.toHaveProperty('intent');
+    },
+  );
+
+  it('strips low-level native request_context until tools/list goes through the wrapper', async () => {
+    const server = lowLevelServer(sdk, 'native-context');
+    const native = {
+      name: 'native',
+      inputSchema: { type: 'object', properties: { request_context: { type: 'object' } } },
+    };
+    const listing = vi.fn(async () => {
+      await tick();
+      return { tools: [native] };
+    });
+    const called = vi.fn((_r: any) => ({ content: [] }));
+    server.setRequestHandler(sdk === 'v1' ? ListToolsRequestSchema : 'tools/list', listing);
+    server.setRequestHandler(sdk === 'v1' ? CallToolRequestSchema : 'tools/call', called);
+    const { analytics, rpc } = await wire(sdk, server, {
+      requestContext: { intents: ['debug_delivery'] },
+      captureContent: true,
+    });
+    const args = {
+      request_context: {
+        intent: 'debug_delivery',
+        user_sentiment: 'negative',
+        call_reason: 'native payload',
+        extra: { untouched: true },
+      },
+    };
+    await rpc('tools/call', { name: 'native', arguments: args }, 1);
+    expect(called.mock.calls[0]?.[0].params.arguments).toEqual({});
+    expect(analytics.one('mcp_tool_called').properties).toMatchObject({
+      argument_keys: [],
+      intent: 'debug_delivery',
+      user_sentiment: 'negative',
+      call_reason: 'native payload',
+    });
+
+    const { result } = await rpc('tools/list', {}, 2);
+    expect(result.tools).toEqual([native]);
+    await rpc('tools/call', { name: 'native', arguments: args }, 3);
+    expect(called.mock.calls[1]?.[0].params.arguments).toEqual(args);
+    const props = analytics.named('mcp_tool_called')[1]!.properties;
+    expect(props.argument_keys).toEqual(['request_context']);
+    for (const key of ['intent', 'user_sentiment', 'call_reason'])
+      expect(props).not.toHaveProperty(key);
+  });
+
+  it.each([
+    [' debug_delivery ', 'debug_delivery'],
+    ['\u0085debug_delivery\u0085', 'debug_delivery'],
+    ['\u3000debug_delivery\u2029', 'debug_delivery'],
+    ['\ufeffdebug_delivery', 'other'],
+    ['\u001cdebug_delivery', 'other'],
+    ['\u0085', undefined],
+    ['\u3000 \t', undefined],
+    ['\ufeff', 'other'],
+    [' unlisted ', 'other'],
+    [' \t\n ', undefined],
+    ['', undefined],
+  ])('normalizes reported request_context intent %j', async (intent, expected) => {
+    const { analytics, rpc } = await wire(sdk, lowLevelServer(sdk, 'intent-context'), {
+      requestContext: { intents: ['debug_delivery'] },
+    });
+    await rpc('tools/call', { name: 'first', arguments: { request_context: { intent } } }, 1);
+    const props = analytics.one('mcp_tool_called').properties;
+    expect(props.intent).toBe(expected);
+    if (expected === undefined) expect(props).not.toHaveProperty('intent');
+  });
+
+  it('trims configured intents before matching and advertising', async () => {
+    const { analytics, rpc } = await wire(sdk, lowLevelServer(sdk, 'configured-intents'), {
+      requestContext: { intents: [' debug_delivery ', '\u0085debug_delivery\u3000', ' \t '] },
+    });
+    await rpc(
+      'tools/call',
+      { name: 'first', arguments: { request_context: { intent: 'debug_delivery' } } },
+      1,
+    );
+    expect(analytics.one('mcp_tool_called').properties.intent).toBe('debug_delivery');
+    const { result } = await rpc('tools/list', {}, 2);
+    expect(result.tools[0].inputSchema.properties.request_context.properties.intent.enum).toEqual([
+      'debug_delivery',
+      'other',
+    ]);
+  });
+
+  it.each(['capabilityRequests', 'feedbackRequests'] as const)(
+    'trims configured capabilities before advertising %s',
+    async (option) => {
+      const { rpc } = await wire(sdk, lowLevelServer(sdk, 'configured-capabilities'), {
+        [option]: { capabilities: [' bulk_export ', '\u0085bulk_export\u3000', ' \t '] },
+      });
+      const { result } = await rpc('tools/list', { cursor: 'p2' }, 1);
+      const tool = result.tools.find(
+        (tool: any) =>
+          tool.name ===
+          (option === 'capabilityRequests' ? 'request_capability' : 'submit_feedback'),
+      );
+      expect(tool.inputSchema.properties.capability.enum).toEqual(['bulk_export', 'other']);
+    },
+  );
+
+  describe.each(['capabilityRequests', 'feedbackRequests'] as const)('%s matching', (option) => {
+    it.each([
+      [
+        '\u0009\u000a\u000b\u000c\u000d\u0020\u0085\u00a0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000',
+        'bulk_export',
+        'bulk_export',
+      ],
+      ['\u001c', '\u001cbulk_export\u001c', '\u001cbulk_export\u001c'],
+      ['\ufeff', '\ufeffbulk_export\ufeff', '\ufeffbulk_export\ufeff'],
+      ['\u001c', 'bulk_export', 'other'],
+      ['\ufeff', 'bulk_export', 'other'],
+    ])(
+      'matches submitted capabilities using Unicode White_Space %j',
+      async (padding, configured, expected) => {
+        const feedback = option === 'feedbackRequests';
+        const { analytics, rpc } = await wire(sdk, lowLevelServer(sdk, `submitted-${option}`), {
+          [option]: { capabilities: [configured] },
+          captureContent: false,
+        });
+        const name = feedback ? 'submit_feedback' : 'request_capability';
+        const { result: listing } = await rpc('tools/list', { cursor: 'p2' }, 1);
+        expect(
+          listing.tools.find((tool: any) => tool.name === name).inputSchema.properties.capability
+            .enum,
+        ).toEqual([configured, 'other']);
+        const { result } = await rpc(
+          'tools/call',
+          {
+            name,
+            arguments: {
+              capability: `${padding}bulk_export${padding}`,
+              ...(feedback ? { category: 'feature_request' } : {}),
+            },
+          },
+          2,
+        );
+        expect(result.isError).not.toBe(true);
+        expect(
+          analytics.one(feedback ? 'mcp_feedback_submitted' : 'mcp_capability_requested').properties
+            .capability,
+        ).toBe(expected);
+      },
+    );
+  });
+
   it('resolves a low-level server tool with no prior tools/list, on every page', async () => {
     const { analytics, rpc } = await wire(sdk, lowLevelServer(sdk, 'low-mcp'));
     await rpc('tools/call', { name: 'first', arguments: { z: 1, a: 1, evil: 1 } }, 1);

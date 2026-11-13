@@ -183,7 +183,7 @@ The server never sees the user's prompt. Request context is off by default. Opt 
 - `user_sentiment`: `negative`, `neutral` or `positive`. `requestContext: { userSentiment: false }` drops it.
 - `call_reason`: one sentence on why the agent made the call; offered and sent only with `captureContent`, masked like other opt-in text and capped at 200 characters.
 
-A tool that already has a `request_context` argument keeps its own and receives it unchanged. The schema is added to copies of the tool definitions, never the server's own objects. Cost: a few tokens in every tool definition and a few output tokens per call, paid by whoever runs the agent. `requestContext: false` or omitting the option keeps it off: no schema is added, and a client-sent `request_context` argument is passed to the tool unchanged.
+A high-level `McpServer` tool that already has a `request_context` argument keeps its own and receives it unchanged. On a low-level `Server`, `request_context` is a reserved argument name: a tool's own `request_context` is kept only once the SDK has seen the tool in a `tools/list`; name tool arguments something else. The schema is added to copies of the tool definitions, never the server's own objects. Cost: a few tokens in every tool definition and a few output tokens per call, paid by whoever runs the agent. `requestContext: false` or omitting the option keeps it off: no schema is added, and a client-sent `request_context` argument is passed to the tool unchanged.
 
 ## Declared tool events
 

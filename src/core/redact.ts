@@ -230,6 +230,18 @@ export function maskBuiltIn(text: string): string {
   return out;
 }
 
+/**
+ * Masks text with the built-in patterns, the ones that mask captured text: emails, phone
+ * numbers, payment cards, IP addresses, IDs and API keys or tokens become [email], [phone],
+ * [card], [ip], [ssn], [iban] and [secret]. Use it on free text you send yourself, such as what
+ * a `ToolEventRule`'s `properties` returns: the SDK sends those properties as returned.
+ * It ignores `configure({ redact })` and the redact hooks. Returns `undefined` when the text
+ * is over 32,000 code points: do not send it. Built-in masking in Node.js cannot time out.
+ */
+export function maskText(text: string): string | undefined {
+  return tooLong(text) ? undefined : maskBuiltIn(text);
+}
+
 /** Whether any built-in pattern matches `text`. */
 export function hasSensitive(text: string): boolean {
   return maskBuiltIn(text) !== text;

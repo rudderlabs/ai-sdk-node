@@ -52,7 +52,7 @@ export {
 } from './core/interaction.js';
 /* eslint-enable @typescript-eslint/no-deprecated */
 export type { CookieInput, RequestLike } from './core/cookies.js';
-export type { RedactFn } from './core/redact.js';
+export { maskText, type RedactFn } from './core/redact.js';
 export type { EventRules, ToolEventRule } from './core/tool-rules.js';
 export { aiTask, flush, shutdown, type FlushOptions, type TaskOptions } from './core/task.js';
 export {

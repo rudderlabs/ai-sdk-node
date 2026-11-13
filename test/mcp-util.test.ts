@@ -152,6 +152,28 @@ describe('mcp util', () => {
     expect(cap('😀😀😀', 2)).toBe('😀😀');
     expect(cap('abc', 5)).toBe('abc');
   });
+
+  it('trims only Unicode White_Space before dropping blanks and duplicate labels', () => {
+    const whitespace =
+      '\u0009\u000a\u000b\u000c\u000d\u0020\u0085\u00a0\u1680' +
+      '\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a' +
+      '\u2028\u2029\u202f\u205f\u3000';
+    expect(
+      closedList([
+        `${whitespace}debug_delivery${whitespace}`,
+        ' debug_delivery ',
+        whitespace,
+        ' other ',
+        '\ufeffdebug_delivery\ufeff',
+        '\u001cdebug_delivery\u001c',
+      ]),
+    ).toEqual([
+      'debug_delivery',
+      'other',
+      '\ufeffdebug_delivery\ufeff',
+      '\u001cdebug_delivery\u001c',
+    ]);
+  });
 });
 
 // @hono/mcp exposes a Hono-context handleRequest and the MCP transport lifecycle.

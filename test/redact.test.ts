@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { aiInteraction, configure, trackAction } from '../src/index.ts';
+import { aiInteraction, configure, maskText, trackAction } from '../src/index.ts';
 import { maskBuiltIn, redactText, RULE_SOURCES } from '../src/core/redact.ts';
 import { setup } from './helpers.ts';
 
@@ -24,6 +24,38 @@ describe('built-in masking (shared fixture)', () => {
 
   it('compiles exactly the rule sources the fixture lists', () => {
     expect(RULE_SOURCES).toEqual(fixture.rules);
+  });
+});
+
+describe('public maskText', () => {
+  it.each(fixture.cases.map((c) => [c.name, c] as const))('%s', (_name, c) => {
+    const input = c.input.repeat(c.repeat ?? 1);
+    const expected = c.expected === null ? undefined : c.expected.repeat(c.repeat ?? 1);
+    expect(maskText(input)).toBe(expected);
+  });
+
+  it('ignores redaction settings and hooks', () => {
+    setup({ redact: false });
+    expect(maskText('jane@example.com')).toBe('[email]');
+    let calls = 0;
+    configure({
+      redact: () => {
+        calls++;
+        return 'hook';
+      },
+    });
+    expect(maskText('jane@example.com')).toBe('[email]');
+    expect(calls).toBe(0);
+  });
+
+  it('masks exactly 32000 code points and withholds 32001, including astral characters', () => {
+    setup({ redact: false });
+    for (const char of ['a', '😀']) {
+      const suffix = ' jane@example.com';
+      const text = char.repeat(32_000 - suffix.length) + suffix;
+      expect(maskText(text)).toBe(char.repeat(32_000 - suffix.length) + ' [email]');
+      expect(maskText(char + text)).toBeUndefined();
+    }
   });
 });
 

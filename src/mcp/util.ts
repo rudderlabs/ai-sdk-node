@@ -14,6 +14,7 @@ export const MAX_LABEL_LENGTH = 64;
 export const MAX_LIST_ITEMS = 100;
 /** Longest agent-written text (`call_reason`, `capability_detail`) sent, in code points. */
 export const MAX_TEXT_LENGTH = 200;
+export const WHITE_SPACE_TRIM = /^\p{White_Space}+|\p{White_Space}+$/gu;
 
 export const META_INTERACTION_ID = 'com.rudderstack/interaction_id';
 export const META_TRACE_ID = 'com.rudderstack/trace_id';
@@ -269,7 +270,11 @@ export function errorTypeForCode(code: unknown): string {
 /** A list of short names (intents, capabilities) without blanks or duplicates, plus `other`. */
 export function closedList(values: readonly unknown[] | undefined): string[] {
   const out: string[] = [];
-  for (const v of values ?? []) if (typeof v === 'string' && v && !out.includes(v)) out.push(v);
+  for (const value of values ?? []) {
+    if (typeof value !== 'string') continue;
+    const v = value.replace(WHITE_SPACE_TRIM, '');
+    if (v && !out.includes(v)) out.push(v);
+  }
   if (!out.includes('other')) out.push('other');
   return out;
 }

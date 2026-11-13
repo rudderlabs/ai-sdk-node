@@ -34,6 +34,7 @@ import { registeredToolNames, registeredToolSchema } from './schemas.js';
 import { BoundedMap, BoundedSet } from '../core/bounded.js';
 import {
   MAX_LABEL_LENGTH,
+  WHITE_SPACE_TRIM,
   META_INTERACTION_ID,
   META_CLIENT_CAPABILITIES,
   META_CLIENT_INFO,
@@ -1061,8 +1062,9 @@ class Connection {
     const out: Json = {};
     if (!isObject(value)) return out;
     const { intents, userSentiment } = this.options;
-    if (intents && typeof value.intent === 'string' && value.intent)
-      out.intent = intents.includes(value.intent) ? value.intent : 'other';
+    const intent =
+      typeof value.intent === 'string' ? value.intent.replace(WHITE_SPACE_TRIM, '') : '';
+    if (intents && intent) out.intent = intents.includes(intent) ? intent : 'other';
     const sentiment = str(value.user_sentiment);
     if (userSentiment && sentiment && SENTIMENTS.includes(sentiment))
       out.user_sentiment = sentiment;
@@ -1080,10 +1082,9 @@ class Connection {
   private capabilityRequested(message: Json, params: Json, ctx: RequestCtx): void {
     const args: Json = isObject(params.arguments) ? params.arguments : {};
     const known = this.options.capabilities ?? [];
-    const capability =
-      typeof args.capability === 'string' && known.includes(args.capability)
-        ? args.capability
-        : 'other';
+    const submitted =
+      typeof args.capability === 'string' ? args.capability.replace(WHITE_SPACE_TRIM, '') : '';
+    const capability = known.includes(submitted) ? submitted : 'other';
     const props: Json = { ...ctx.base, capability };
     if (capability === 'other' && this.capture() && typeof args.detail === 'string') {
       const masked = redactText(args.detail.trim());
@@ -1148,10 +1149,12 @@ class Connection {
     if (!error) {
       const props: Json = { ...ctx.base, feedback_category: args.category as string };
       if (args.tool_name !== undefined) props.feedback_tool_name = args.tool_name as string;
-      if (args.category === 'feature_request' && args.capability !== undefined)
-        props.capability = this.options.feedbackCapabilities?.includes(args.capability as string)
-          ? (args.capability as string)
+      if (args.category === 'feature_request' && args.capability !== undefined) {
+        const submitted = (args.capability as string).replace(WHITE_SPACE_TRIM, '');
+        props.capability = this.options.feedbackCapabilities?.includes(submitted)
+          ? submitted
           : 'other';
+      }
       if (capture) {
         const masked = redactText((args.feedback as string).trim());
         if (masked && !hasSensitive(masked)) props.feedback_text = cap(masked, MAX_FEEDBACK_LENGTH);
