@@ -896,9 +896,14 @@ class Connection {
     const name = typeof params.name === 'string' ? params.name : 'unknown';
     const registry: unknown = this.wrapped.high._registeredTools;
     const mem = serverMemory(this.server.name);
+    const handlers: unknown = this.wrapped.low._requestHandlers;
+    const dispatchable =
+      (handlers instanceof Map && typeof handlers.get('tools/call') === 'function') ||
+      typeof this.wrapped.low.fallbackRequestHandler === 'function';
     // The transport callback is synchronous; defer only calls that need a native-context decision.
     if (
       !isObject(registry) &&
+      dispatchable &&
       !lookupComplete &&
       this.options.requestContext &&
       isObject(params.arguments) &&
@@ -924,7 +929,7 @@ class Connection {
       };
       const hash = argumentsHash(name, held.args);
       held.countOnCancel = () => {
-        const count = () => this.countToolCall(held, params, hash);
+        const count = () => this.countToolCall(held, params, hash, name);
         if (ctx.ready) held.gate = ctx.ready.then(() => safe(count, 'mcp'));
         else count();
       };
@@ -1043,12 +1048,17 @@ class Connection {
   }
 
   /** Shared by ordinary calls and calls cancelled while their schema lookup is held. */
-  private countToolCall(pending: Pending, params: Json, hash: string): void {
+  private countToolCall(
+    pending: Pending,
+    params: Json,
+    hash: string,
+    continuationToolName = pending.toolName ?? 'unknown',
+  ): void {
     const { ctx, props, start } = pending;
     // A 2026-07-28 answer continues its input_required leg without a retry_count.
     const answering = isObject(params.inputResponses);
     const continued = answering
-      ? this.inputResponses(params, ctx, pending.toolName ?? 'unknown')
+      ? this.inputResponses(params, ctx, continuationToolName)
       : undefined;
     if (ctx.scope) {
       const key = scopeKey(ctx);
@@ -1135,7 +1145,14 @@ class Connection {
           : undefined;
         if (found) return found;
         cursor = isObject(result) ? str(result.nextCursor) : undefined;
-        if (!cursor) return null;
+        if (!cursor) {
+          if (kind === 'tools') {
+            const mem = serverMemory(this.server.name);
+            mem.toolSchemas.delete(name);
+            mem.nativeContext.delete(name);
+          }
+          return null;
+        }
       }
     } catch (err) {
       debug('mcp name lookup failed', err);

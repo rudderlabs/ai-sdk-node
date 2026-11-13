@@ -233,6 +233,81 @@ function wrap(server: object, options: WrapMcpServerOptions = {}): FakeAnalytics
 
 const props = (analytics: FakeAnalytics, name: string) => analytics.one(name).properties;
 
+describe('held low-level calls preserve SDK 2.x HTTP statuses', () => {
+  it.each([
+    ['missing handler', undefined, 404, ProtocolErrorCode.MethodNotFound],
+    [
+      'handler method error',
+      ProtocolErrorCode.MethodNotFound,
+      200,
+      ProtocolErrorCode.MethodNotFound,
+    ],
+    ['handler params error', ProtocolErrorCode.InvalidParams, 200, ProtocolErrorCode.InvalidParams],
+    [
+      'handler internal error',
+      ProtocolErrorCode.InternalError,
+      200,
+      ProtocolErrorCode.InternalError,
+    ],
+    [
+      'missing client capability',
+      ProtocolErrorCode.MissingRequiredClientCapability,
+      400,
+      ProtocolErrorCode.MissingRequiredClientCapability,
+    ],
+  ] as const)(
+    'preserves %s with request_context enabled',
+    async (_name, thrownCode, status, code) => {
+      const analytics = setup();
+      const handler = createMcpHandler(() => {
+        const server = new Server(
+          { name: 'dispatch-status', version: '1' },
+          { capabilities: { tools: {} } },
+        );
+        server.setRequestHandler('tools/list', async () => {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          return { tools: [{ name: 'first', inputSchema: { type: 'object', properties: {} } }] };
+        });
+        if (thrownCode !== undefined)
+          server.setRequestHandler('tools/call', () => {
+            throw new ProtocolError(thrownCode, 'dispatch failed');
+          });
+        return wrapMcpServer(server, { analytics, requestContext: true });
+      });
+      closers.push(() => handler.close());
+      const response = await handler.fetch(
+        new Request('http://localhost/mcp', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Accept: 'application/json, text/event-stream',
+            'MCP-Protocol-Version': MODERN,
+            'Mcp-Method': 'tools/call',
+            'Mcp-Name': 'first',
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: {
+              name: 'first',
+              arguments: { request_context: { intent: 'other' } },
+              _meta: {
+                'io.modelcontextprotocol/protocolVersion': MODERN,
+                'io.modelcontextprotocol/clientInfo': CLIENT_INFO,
+                'io.modelcontextprotocol/clientCapabilities': {},
+              },
+            },
+          }),
+        }),
+      );
+      const body = await response.json();
+      expect(response.status, JSON.stringify(body)).toBe(status);
+      expect(body.error.code).toBe(code);
+    },
+  );
+});
+
 describe.each([LEGACY, MODERN] as const)('wrapMcpServer on SDK 2.x, in memory, %s', (revision) => {
   /** One wrapped server per connection, as `serveStdio` pins one instance per connection. */
   async function connect(
