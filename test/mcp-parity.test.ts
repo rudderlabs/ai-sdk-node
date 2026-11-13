@@ -208,6 +208,13 @@ describe.each(['v1', 'v2'] as const)('MCP parity rules (%s)', (sdk) => {
 
   it.each([
     [' debug_delivery ', 'debug_delivery'],
+    ['\u0085debug_delivery\u0085', 'debug_delivery'],
+    ['\u3000debug_delivery\u2029', 'debug_delivery'],
+    ['\ufeffdebug_delivery', 'other'],
+    ['\u001cdebug_delivery', 'other'],
+    ['\u0085', undefined],
+    ['\u3000 \t', undefined],
+    ['\ufeff', 'other'],
     [' unlisted ', 'other'],
     [' \t\n ', undefined],
     ['', undefined],
