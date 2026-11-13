@@ -1,4 +1,4 @@
-// Record the spans-off product event bytes from an explicitly chosen baseline:
+// Record the spans-off product event bytes at before-end and flush checkpoints from an explicitly chosen baseline:
 //   git fetch origin main
 //   node scripts/generate-spans-off-fixture.mjs origin/main
 // Uses the installed, pinned dependencies and the current matrix runner. No network access.
@@ -39,6 +39,10 @@ try {
     }),
   );
   if (Object.keys(events).length !== 324) throw new Error('Expected 324 spans-off scenarios');
+  for (const checkpoints of Object.values(events)) {
+    if (Object.keys(checkpoints).join() !== 'beforeEnd,beforeFlush,afterFlush')
+      throw new Error('Missing spans-off emission checkpoints');
+  }
   writeFileSync(
     join(root, 'test/fixtures/spans-off-main.json'),
     `${JSON.stringify({ source: { ref, commit }, events }, null, 2)}\n`,

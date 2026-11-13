@@ -127,6 +127,7 @@ async function run(name, content, explicit, work) {
     eventRules: null,
     credits: null,
   });
+  const checkpoints = {};
   const action = async (interaction) => {
     try {
       await work(interaction);
@@ -134,11 +135,14 @@ async function run(name, content, explicit, work) {
       if (name.includes('/retry-503-200/')) throw error;
       /* Provider errors are part of the matrix. */
     }
+    checkpoints.beforeEnd = JSON.stringify(events);
   };
   if (explicit) await aiInteraction({ userId: 'u' }, action);
   else await action();
+  checkpoints.beforeFlush = JSON.stringify(events);
   await flush();
-  results[name] = JSON.stringify(events);
+  checkpoints.afterFlush = JSON.stringify(events);
+  results[name] = checkpoints;
 }
 for (const provider of ['openai', 'responses', 'anthropic', 'bedrock', 'google', 'google.chat'])
   for (const content of [false, true])
