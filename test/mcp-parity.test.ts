@@ -14,6 +14,7 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
+import { configure } from '../src/index.ts';
 import { wrapMcpServer, type WrapMcpServerOptions } from '../src/mcp/index.ts';
 import { resetMcpMemory } from '../src/mcp/memory.ts';
 import { cleanProtocolVersion, eventRequestId, idKey } from '../src/mcp/util.ts';
@@ -28,6 +29,7 @@ afterEach(async () => {
   vi.useRealTimers();
   await Promise.all(closers.splice(0).map((close) => close()));
   resetMcpMemory();
+  configure({ limits: null });
   for (const analytics of captured.splice(0)) expect(analytics.invalid()).toEqual([]);
 });
 
@@ -273,6 +275,106 @@ describe.each(['v1', 'v2'] as const)('MCP parity rules (%s)', (sdk) => {
     expect(eventsWhileHeld[0]?.properties).not.toHaveProperty('duration_ms');
     expect(analytics.named('mcp_tool_called')).toHaveLength(1);
   });
+
+  it.each(['cancel', 'close'])('aborts held lookups beyond maxMapEntries on %s', async (action) => {
+    const server = lowLevelServer(sdk, 'held-context-overflow');
+    const lookups: Array<{ signal: AbortSignal; release: (result: any) => void }> = [];
+    const listing = vi.fn(
+      (_r: any, extra: any) =>
+        new Promise((release) => lookups.push({ signal: extra.signal, release })),
+    );
+    const called = vi.fn((_r: any, _extra: any) => ({ content: [] }));
+    server.setRequestHandler(sdk === 'v1' ? ListToolsRequestSchema : 'tools/list', listing);
+    server.setRequestHandler(sdk === 'v1' ? CallToolRequestSchema : 'tools/call', called);
+    const { analytics, client } = await wire(sdk, server, { requestContext: true });
+    configure({ limits: { maxMapEntries: 2 } });
+    for (const id of [1, 2, 3]) {
+      await client.send({
+        jsonrpc: '2.0',
+        id,
+        method: 'tools/call',
+        params: { name: 'first', arguments: { a: id, request_context: { intent: 'other' } } },
+      });
+    }
+    await tick();
+    expect(lookups).toHaveLength(3);
+    if (action === 'close') await client.close();
+    else
+      await client.send({
+        jsonrpc: '2.0',
+        method: 'notifications/cancelled',
+        params: { requestId: 1 },
+      });
+    await tick();
+    const abortedWhileHeld = lookups.map(({ signal }) => signal.aborted);
+    const eventsWhileHeld = [...analytics.named('mcp_tool_called')];
+    for (const { release } of lookups) release({ tools: [TOOLS[0]] });
+    await tick();
+    expect(abortedWhileHeld).toEqual(
+      action === 'close' ? [true, true, true] : [true, false, false],
+    );
+    expect(called.mock.calls.map(([r]) => r.params.arguments.a)).toEqual(
+      action === 'close' ? [] : [2, 3],
+    );
+    expect(
+      called.mock.calls.every(
+        ([, extra]) => !(sdk === 'v1' ? extra.signal : extra.mcpReq.signal).aborted,
+      ),
+    ).toBe(true);
+    expect(eventsWhileHeld.map((event) => event.properties.request_id)).toEqual(
+      action === 'close' ? ['1', '2', '3'] : ['1'],
+    );
+    for (const event of eventsWhileHeld)
+      expect(event.properties).toMatchObject({ tool_status: 'error', error_type: 'cancelled' });
+    expect(analytics.named('mcp_tool_called')).toHaveLength(3);
+  });
+
+  it.each(['native', 'non-native', 'unknown'])(
+    'uses remembered context after a failed lookup for a %s tool',
+    async (kind) => {
+      const server = lowLevelServer(sdk, 'failed-context-lookup');
+      const tools =
+        kind === 'unknown'
+          ? []
+          : [
+              {
+                name: 'first',
+                inputSchema: {
+                  type: 'object',
+                  properties: kind === 'native' ? { request_context: { type: 'object' } } : {},
+                },
+              },
+            ];
+      const listing = vi.fn(() => ({ tools }));
+      const called = vi.fn((_r: any) => ({ content: [] }));
+      server.setRequestHandler(sdk === 'v1' ? ListToolsRequestSchema : 'tools/list', listing);
+      server.setRequestHandler(sdk === 'v1' ? CallToolRequestSchema : 'tools/call', called);
+      const { analytics, rpc } = await wire(sdk, server, {
+        requestContext: { intents: ['debug_delivery'] },
+      });
+      await rpc('tools/list', {}, 1);
+      listing.mockImplementation(() => {
+        throw new Error('listing unavailable');
+      });
+      const args = { request_context: { intent: 'other', extra: { untouched: true } } };
+      await rpc('tools/call', { name: 'first', arguments: args }, 2);
+      expect(called.mock.calls[0]?.[0].params.arguments).toEqual(kind === 'native' ? args : {});
+      const props = analytics.one('mcp_tool_called').properties;
+      expect(props.tool_name).toBe(kind === 'unknown' ? 'unknown' : 'first');
+      if (kind === 'native') expect(props).not.toHaveProperty('intent');
+      else expect(props.intent).toBe('other');
+      expect(listing).toHaveBeenCalledTimes(2);
+      if (kind === 'native') {
+        listing.mockReturnValue({ tools: [] });
+        await rpc('tools/call', { name: 'first', arguments: args }, 3);
+        expect(called.mock.calls[1]?.[0].params.arguments).toEqual({});
+        expect(analytics.named('mcp_tool_called')[1]?.properties).toMatchObject({
+          tool_name: 'unknown',
+          intent: 'other',
+        });
+      }
+    },
+  );
 
   it('never forwards a held tools/call after transport close during lookup', async () => {
     const server = lowLevelServer(sdk, 'close-context-lookup');

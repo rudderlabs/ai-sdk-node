@@ -540,6 +540,8 @@ class Connection {
   readonly kind: string | undefined;
   /** Requests from the client still awaiting their response, by JSON-RPC id. */
   readonly incoming = new BoundedMap<string, Pending>('mcp.incoming');
+  /** Calls held at the transport; retained until handoff or cancellation, bounded by active lookups. */
+  readonly heldCalls = new Map<string, Pending>();
   /** `initialize` requests awaiting their response, with the details for `mcp_client_seen`. */
   readonly initializing = new BoundedMap<
     string,
@@ -887,13 +889,15 @@ class Connection {
     ctx: RequestCtx,
     extra: unknown,
     listedTool?: Json | null,
+    lookupComplete = false,
   ): Incoming {
     const name = typeof params.name === 'string' ? params.name : 'unknown';
     const registry: unknown = this.wrapped.high._registeredTools;
+    const mem = serverMemory(this.server.name);
     // The transport callback is synchronous; defer only calls that need a native-context decision.
     if (
       !isObject(registry) &&
-      listedTool === undefined &&
+      !lookupComplete &&
       this.options.requestContext &&
       isObject(params.arguments) &&
       REQUEST_CONTEXT in params.arguments
@@ -901,7 +905,7 @@ class Connection {
       const lookup = new AbortController();
       ctx.lookup = lookup;
       // Register cancellation before invoking tools/list; no schema is known yet.
-      this.incoming.set(ctx.requestId, {
+      this.heldCalls.set(ctx.requestId, {
         ctx,
         method: 'tools/call',
         start: Date.now(),
@@ -919,21 +923,32 @@ class Connection {
         cancelled,
         this.listed('tools', name, extra, params._meta, lookup.signal),
       ])
-        .then((found) =>
-          lookup.signal.aborted || this.isClosed
-            ? null
-            : this.toolCall(message, params, ctx, extra, found ?? null),
-        )
+        .then((found) => {
+          const resolved =
+            lookup.signal.aborted || this.isClosed
+              ? null
+              : this.toolCall(message, params, ctx, extra, found, true);
+          if (resolved === null) this.heldCalls.delete(ctx.requestId);
+          return resolved;
+        })
+        .catch((err: unknown) => {
+          this.heldCalls.delete(ctx.requestId);
+          throw err;
+        })
         .finally(() => lookup.signal.removeEventListener('abort', abort));
     }
-    const registered = isObject(registry) ? Object.hasOwn(registry, name) : !!listedTool;
+    const remembered = lookupComplete && listedTool === undefined;
+    const registered = isObject(registry)
+      ? Object.hasOwn(registry, name)
+      : !!listedTool || (remembered && (mem.toolSchemas.has(name) || mem.nativeContext.has(name)));
     const inputSchema: unknown = isObject(registry)
       ? registeredToolSchema(this.wrapped.high, name)
-      : listedTool?.inputSchema;
+      : remembered
+        ? mem.toolSchemas.get(name)
+        : listedTool?.inputSchema;
     const toolName = registered ? name : 'unknown';
     ctx.toolName = toolName;
     learnToolSchema(this.wrapped, name);
-    const mem = serverMemory(this.server.name);
     const options = this.options;
     if (name === CAPABILITY_TOOL && options.capabilities && !this.nativeCapabilityTool()) {
       // Answered here, so it succeeds.
@@ -1014,7 +1029,7 @@ class Connection {
       }
     };
     const waits: Array<Promise<unknown>> = [];
-    if (isObject(registry) || listedTool !== undefined) argumentKeys();
+    if (isObject(registry) || lookupComplete) argumentKeys();
     else {
       // A low-level server has no registry: ask its own tools/list handler, now, never a past listing.
       waits.push(
@@ -1044,7 +1059,8 @@ class Connection {
 
   /**
    * The tool or prompt `name`, found through the server's own `tools/list` or `prompts/list`
-   * handler (every page), called as it is now. Nothing found, or any failure, is `undefined`.
+   * handler (every page), called as it is now. Nothing found is `null`; failure is `undefined`,
+   * so a held call can fall back to remembered native context without mistaking removal for failure.
    */
   private async listed(
     kind: 'tools' | 'prompts',
@@ -1052,7 +1068,7 @@ class Connection {
     extra: unknown,
     meta: unknown,
     signal = new AbortController().signal,
-  ): Promise<Json | undefined> {
+  ): Promise<Json | null | undefined> {
     try {
       const method = `${kind}/list`;
       const handlers: unknown = this.wrapped.low._requestHandlers;
@@ -1098,12 +1114,13 @@ class Connection {
           : undefined;
         if (found) return found;
         cursor = isObject(result) ? str(result.nextCursor) : undefined;
-        if (!cursor) return undefined;
+        if (!cursor) return null;
       }
     } catch (err) {
-      debug('mcp name lookup failed; reported as unknown', err);
+      debug('mcp name lookup failed', err);
+      return undefined;
     }
-    return undefined;
+    return null;
   }
 
   /** Runs `run` once a name lookup (and an async identify) has settled. */
@@ -1302,16 +1319,17 @@ class Connection {
   private cancelled(params: unknown): boolean {
     if (!isObject(params)) return false;
     const id = idKey(params.requestId);
-    const held = !!this.incoming.get(id)?.ctx.lookup;
+    const held = this.heldCalls.has(id);
     this.cancelledKey(id);
     // The server has seen neither this held call nor its cancellation.
     return held;
   }
 
   private cancelledKey(id: string): void {
-    const pending = this.incoming.get(id);
+    const pending = this.incoming.get(id) ?? this.heldCalls.get(id);
     if (!pending) return;
     this.incoming.delete(id);
+    this.heldCalls.delete(id);
     pending.ctx.lookup?.abort();
     this.seenPending.delete(id);
     const ms = Math.round(Date.now() - pending.start);
@@ -1324,7 +1342,7 @@ class Connection {
   closed(): void {
     this.isClosed = true;
     // A held call has not reached the server and must never do so after any transport closes.
-    for (const [key, pending] of this.incoming) if (pending.ctx.lookup) this.cancelledKey(key);
+    for (const key of this.heldCalls.keys()) this.cancelledKey(key);
     if (!this.wrapped.adapter.closeCancels(this.transport)) return;
     for (const key of [...this.incoming.keys()]) this.cancelledKey(key);
   }
@@ -1942,7 +1960,10 @@ function hookTransport(wrapped: Wrapped, transport: McpTransportLike, started: b
       const forward = (resolved: Forwarded | undefined) => {
         if (resolved === null || conn.isClosed || resolved?.ctx?.lookup?.signal.aborted) return;
         // Keep cancellation active until this synchronous handoff to the server.
-        if (resolved?.ctx) resolved.ctx.lookup = undefined;
+        if (resolved?.ctx) {
+          conn.heldCalls.delete(resolved.ctx.requestId);
+          resolved.ctx.lookup = undefined;
+        }
         const forwarded = resolved?.message ?? message;
         if (resolved?.ctx) requestStore.run(resolved.ctx, () => inner(forwarded, extra));
         else inner(forwarded, extra);
