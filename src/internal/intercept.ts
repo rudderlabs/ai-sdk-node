@@ -1,4 +1,4 @@
-import { beginWrapperSpan } from '../core/span.js';
+import { beginWrapperSpan, finishWrapperSpan, withWrapperSpan } from '../core/span.js';
 // Shared machinery for the provider client wrappers. Nothing here modifies the
 // customer's client: a Proxy swaps in interceptors at specific method paths.
 
@@ -142,11 +142,24 @@ export function wrapStream<S extends object>(
   async function* iterate(): AsyncGenerator<unknown, void, undefined> {
     let completed = false;
     try {
-      for await (const chunk of stream as AsyncIterable<unknown>) {
-        const keep = safe(() => observer.onChunk(chunk), 'stream');
-        if (keep !== false) yield chunk;
+      const ctx =
+        observer instanceof BaseStreamObserver ? observer.details?.wrapperSpan : undefined;
+      const iterator = withWrapperSpan(ctx, () =>
+        (stream as AsyncIterable<unknown>)[Symbol.asyncIterator](),
+      );
+      try {
+        while (true) {
+          const next = await withWrapperSpan(ctx, () => iterator.next());
+          if (next.done) {
+            completed = true;
+            break;
+          }
+          const keep = safe(() => observer.onChunk(next.value), 'stream');
+          if (keep !== false) yield next.value;
+        }
+      } finally {
+        if (!completed) await withWrapperSpan(ctx, () => iterator.return?.());
       }
-      completed = true;
     } catch (err) {
       finish('error', err);
       throw err;
@@ -399,22 +412,55 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
 
       let pending: unknown;
       try {
-        pending = withCallDetails(scopedDetails, () => original(params, ...args.slice(1)));
+        pending = withWrapperSpan(scopedDetails.wrapperSpan, () =>
+          withCallDetails(scopedDetails, () => original(params, ...args.slice(1))),
+        );
       } catch (err) {
         onError(err);
         throw err;
       }
+      const onRawResponse = (response: Response): void => {
+        if (!interaction) return;
+        closeStream?.();
+        finishWrapperSpan(
+          scopedDetails.wrapperSpan,
+          interaction,
+          {
+            provider,
+            model,
+            requestedModel: model,
+            integration,
+            startedAt,
+            usageKnown: false,
+            ...(response.ok ? {} : { errorType: 'api_error' }),
+          },
+          undefined,
+          response.status,
+        );
+      };
       if (fallback && isApiPromise(pending))
-        return withFallback(pending, fallback, onSuccess, onError, (retry) => {
-          streamState = retry.state;
-          return withCallDetails(scopedDetails, () => original(retry.params, ...args.slice(1)));
-        });
+        return withFallback(
+          pending,
+          fallback,
+          onSuccess,
+          onError,
+          (retry) => {
+            streamState = retry.state;
+            return withWrapperSpan(scopedDetails.wrapperSpan, () =>
+              withCallDetails(scopedDetails, () => original(retry.params, ...args.slice(1))),
+            );
+          },
+          onRawResponse,
+        );
       if (isApiPromise(pending)) {
         // HTTP failures surface on responsePromise; the caller still gets the original rejection.
         pending.responsePromise.then(undefined, onError);
         // No eager parse here: it would consume the body that `.asResponse()` callers read. The
         // transform also gets the raw response, for gateway headers.
-        return pending._thenUnwrap((data, props) => onSuccess(data, props?.response));
+        return observeRawResponse(
+          pending._thenUnwrap((data, props) => onSuccess(data, props?.response)) as ApiPromiseFull,
+          onRawResponse,
+        );
       }
       return Promise.resolve(pending).then(onSuccess, (err: unknown) => {
         onError(err);
@@ -430,6 +476,24 @@ type ApiPromiseFull = ApiPromiseLike &
     finally(onFinally?: () => void): Promise<unknown>;
   };
 
+function observeRawResponse(
+  promise: ApiPromiseFull,
+  onResponse: (response: Response) => void,
+): ApiPromiseFull {
+  return new Proxy(promise, {
+    get(target, prop) {
+      if (prop === 'asResponse')
+        return () =>
+          target.asResponse().then((response) => {
+            safe(() => onResponse(response as Response), 'intercept');
+            return response;
+          });
+      const value: unknown = Reflect.get(target, prop, target);
+      return typeof value === 'function' ? (value as AnyFn).bind(target) : value;
+    },
+  });
+}
+
 /**
  * A request sent with params a host may reject: when the host refuses it (see `refusal`), it is sent
  * once more as the caller wrote it, and only the outcome of the request that answered is recorded.
@@ -442,6 +506,7 @@ function withFallback(
   onSuccess: (data: unknown, httpResponse?: Response) => unknown,
   onError: (err: unknown) => void,
   resend: (retry: NonNullable<PreparedStream['fallback']>) => unknown,
+  onRawResponse: (response: Response) => void,
 ): unknown {
   // Boxed: an APIPromise is thenable, and resolving with it would parse it here.
   const answered = first.responsePromise.then(
@@ -478,7 +543,13 @@ function withFallback(
         case 'withResponse':
           return () => chosen.then(({ promise }) => promise.withResponse());
         case 'asResponse':
-          return () => chosen.then(({ promise }) => promise.asResponse());
+          return () =>
+            chosen
+              .then(({ promise }) => promise.asResponse())
+              .then((response) => {
+                safe(() => onRawResponse(response as Response), 'intercept');
+                return response;
+              });
         default: {
           const value: unknown = Reflect.get(obj, prop, obj);
           return typeof value === 'function' ? (value as AnyFn).bind(obj) : value;

@@ -1,3 +1,4 @@
+import type { OtlpTraceRequest } from '../src/tracing/otlp.ts';
 import { describe, expect, it } from 'vitest';
 import { aiInteraction, configure, span, startInteraction } from '../src/index.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
@@ -292,14 +293,16 @@ it('shares already masked content between product events and spans without apply
   expect(serialized).not.toContain('hi [email]!!');
 });
 
-it('does not replay a span when the wrapper response is reported twice', async () => {
+it('emits each invocation span and joins the first duplicate response', async () => {
   const a = setup({ emitSpans: true, emitLlmCalls: true });
   await aiInteraction({ userId: 'u' }, async () => {
     await client().chat.completions.create(request);
     await client().chat.completions.create(request);
   });
-  expect(a.named('ai_otel_span')).toHaveLength(1);
-  expect(a.named('ai_llm_response_received')).toHaveLength(1);
+  expect(a.named('ai_otel_span')).toHaveLength(2);
+  expect(a.one('ai_llm_response_received').properties.span_id).toBe(
+    a.named('ai_otel_span')[0]!.properties.span_id,
+  );
 });
 
 it('keeps admission duplicate-safe when span transport reenters the interaction', async () => {
@@ -359,3 +362,175 @@ it('keeps framework content acquisition gated by product calls', () => {
   expect(i.capturesWrapperContent).toBe(true);
   i.end();
 });
+
+it.each([false, true])(
+  'keeps primitive exception text content-controlled, capture=%s',
+  (captureContent) => {
+    const a = setup({ emitSpans: true, captureContent });
+    expect(() =>
+      span({ name: 'tool', operation: 'execute_tool' }, () => {
+        // eslint-disable-next-line @typescript-eslint/only-throw-error -- regression for application throws
+        throw 'failed a@example.com';
+      }),
+    ).toThrow('failed a@example.com');
+    const s = a.one('ai_otel_span');
+    const otlp = s.properties.otlp as OtlpTraceRequest;
+    expect(otlp.resourceSpans[0].scopeSpans[0].spans[0].events[0]!.attributes).toContainEqual({
+      key: 'exception.type',
+      value: { stringValue: 'string' },
+    });
+    expect(JSON.stringify(s)).not.toContain('a@example.com');
+    if (captureContent) expect(s.properties.status_message).toBe('failed [email]');
+    else expect(s.properties).not.toHaveProperty('status_message');
+  },
+);
+
+it.each([false, true])(
+  'admits usage and ordering before span transport ends interaction, overflow=%s',
+  async (overflow) => {
+    const a = setup({
+      emitSpans: true,
+      emitLlmCalls: true,
+      limits: { maxCallsPerInteraction: overflow ? 1 : 10 },
+    });
+    const i = startInteraction({ userId: 'u' });
+    if (overflow) await i.run(() => client().chat.completions.create(request));
+    const c = wrapOpenAI({
+      chat: { completions: { create: async (_request: unknown) => ({ ...response, id: 'r2' }) } },
+    });
+    const track = a.track.bind(a);
+    a.track = (message) => {
+      if (message.event === 'ai_otel_span') throw new Error('transport failure');
+      track(message);
+    };
+    configure({
+      onError: () => {
+        i.end();
+        throw new Error('hook failure');
+      },
+    });
+    await i.run(() => c.chat.completions.create(request));
+    i.end();
+    const n = overflow ? 2 : 1;
+    expect(a.response()).toMatchObject({
+      llm_call_count: n,
+      total_input_tokens: 10 * n,
+      total_output_tokens: 5 * n,
+    });
+    expect(a.named('ai_llm_response_received')).toHaveLength(n);
+    expect(a.names().indexOf('ai_llm_response_received')).toBeLessThan(
+      a.names().indexOf('ai_response_received'),
+    );
+    configure({ limits: null });
+  },
+);
+
+it('emits a late wrapper span with original interaction trace and parent', async () => {
+  const a = setup({ emitSpans: true, emitLlmCalls: true, captureContent: true });
+  const i = startInteraction({ userId: 'u' });
+  let resolve!: (value: typeof response) => void;
+  const c = wrapOpenAI({
+    chat: {
+      completions: {
+        create: (_request: unknown) =>
+          new Promise<typeof response>((done) => {
+            resolve = done;
+          }),
+      },
+    },
+  });
+  let parentId = '';
+  const pending = i.run(() =>
+    span({ name: 'parent', operation: 'invoke_agent' }, (h) => {
+      parentId = h.spanId;
+      return c.chat.completions.create(request);
+    }),
+  );
+  i.end();
+  resolve(response);
+  await pending;
+  const wrapper = a.named('ai_otel_span').find((s) => s.properties.span_name !== 'parent')!;
+  expect(wrapper?.properties).toMatchObject({
+    interaction_id: i.id,
+    trace_id: i.sdkTraceId,
+    parent_span_id: parentId,
+  });
+  expect(a.named('ai_llm_response_received')).toHaveLength(0);
+  expect(a.response().llm_call_count).toBe(0);
+  expect(JSON.stringify(wrapper)).toContain('hi [email]');
+  expect(JSON.stringify(wrapper)).not.toContain('a@example.com');
+});
+
+it.each(['openai', 'google'] as const)(
+  'parents nested manual spans during concurrent %s calls and stream reads without leaking',
+  async (provider) => {
+    const { wrapGoogleGenAI } = await import('../src/google-genai/index.ts');
+    const a = setup({ emitSpans: true });
+    const i = startInteraction({ userId: 'u' });
+    let seq = 0;
+    const perform = async (params: { stream?: boolean }) => {
+      const id = String(++seq);
+      await Promise.resolve();
+      span({ name: `tool-${id}`, operation: 'execute_tool' }, () => undefined);
+      const data =
+        provider === 'openai'
+          ? { ...response, id }
+          : {
+              responseId: id,
+              modelVersion: 'm',
+              candidates: [{ content: { parts: [{ text: 'hi' }] }, finishReason: 'STOP' }],
+            };
+      if (!params.stream) return data;
+      return (async function* () {
+        await Promise.resolve();
+        span({ name: `stream-tool-${id}`, operation: 'execute_tool' }, () => undefined);
+        yield data;
+      })();
+    };
+    const call =
+      provider === 'openai'
+        ? (stream: boolean) =>
+            wrapOpenAI({ chat: { completions: { create: perform } } }).chat.completions.create({
+              stream,
+            })
+        : (stream: boolean) => {
+            const c = wrapGoogleGenAI({
+              models: {
+                generateContent: (_params: unknown) => perform({}),
+                generateContentStream: (_params: unknown) => perform({ stream: true }),
+              },
+            });
+            return stream
+              ? c.models.generateContentStream({ model: 'm' })
+              : c.models.generateContent({ model: 'm' });
+          };
+    await i.run(async () => {
+      await Promise.all([call(false), call(false)]);
+      const result = await call(true);
+      for await (const _ of result as AsyncIterable<unknown>) {
+        span({ name: 'consumer', operation: 'retrieval' }, () => undefined);
+      }
+      span({ name: 'outside', operation: 'retrieval' }, () => undefined);
+    });
+    i.end();
+    const wrappers = a
+      .named('ai_otel_span')
+      .filter((s) => (s.properties.gen_ai as { operation_name: string }).operation_name === 'chat');
+    const tools = a
+      .named('ai_otel_span')
+      .filter((s) => String(s.properties.span_name).includes('tool-'));
+    expect(wrappers).toHaveLength(3);
+    expect(tools).toHaveLength(4);
+    for (const tool of tools) {
+      const id = String(tool.properties.span_name).split('-').at(-1);
+      const wrapper = wrappers[Number(id) - 1]!;
+      expect(tool.properties.parent_span_id).toBe(wrapper.properties.span_id);
+      expect(tool.properties.trace_id).toBe(wrapper.properties.trace_id);
+    }
+    for (const name of ['outside', 'consumer'])
+      expect(
+        a.named('ai_otel_span').find((s) => s.properties.span_name === name)!.properties
+          .parent_span_id,
+      ).toBeNull();
+  },
+);

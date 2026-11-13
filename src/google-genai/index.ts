@@ -1,4 +1,4 @@
-import { beginWrapperSpan } from '../core/span.js';
+import { beginWrapperSpan, withWrapperSpan } from '../core/span.js';
 /**
  * Google Gen AI client wrapper: `@rudderstack/ai/google-genai`.
  *
@@ -539,7 +539,9 @@ export function wrapGoogleGenAI<T extends object>(
       };
       let pending: unknown;
       try {
-        pending = withCallDetails(callDetails, () => original.apply(owner, args));
+        pending = withWrapperSpan(callDetails.wrapperSpan, () =>
+          withCallDetails(callDetails, () => original.apply(owner, args)),
+        );
       } catch (error) {
         return fail(error);
       }

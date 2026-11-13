@@ -67,7 +67,7 @@ describe.each(locations)('structured content in %s attributes', (location) => {
     expect(attributesAt(output, location)).toEqual({
       [key]: {
         text: '[email]',
-        nested: [7, false, null, undefined, 9n, { items: [['[custom]', '']] }],
+        nested: [7, false, null, null, 9n, { items: [['[custom]', '']] }],
       },
       other: 42,
     });

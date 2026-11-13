@@ -19,7 +19,7 @@ npm install --save-exact ai @ai-sdk/otel   # Vercel AI SDK v7 preset
 
 ## SDK wrapper and manual spans
 
-`configure({ emitSpans: true })` emits one `ai_otel_span` per logical request through the OpenAI, Anthropic, Bedrock and Google GenAI provider wrappers. It defaults to false and is independent of `emitLlmCalls`. No OpenTelemetry SDK installation is needed. Each chat span starts at request entry, covers SDK retries and stream-usage fallback, and ends once at accepted call admission, including failed, aborted, broken or unread streams. Spans bypass product-event sampling and still emit for calls beyond the retention limit. With `emitLlmCalls`, retained call events carry the matching `span_id`, including delayed events and events restored from pause snapshots; overflow aggregates omit it.
+`configure({ emitSpans: true })` emits one `ai_otel_span` per logical request through the OpenAI, Anthropic, Bedrock and Google GenAI provider wrappers. It defaults to false and is independent of `emitLlmCalls`. No OpenTelemetry SDK installation is needed. Each chat span starts at request entry, covers SDK retries and stream-usage fallback, and ends once when the invocation settles, independently of product-call admission, including failed, aborted, broken or unread streams. Spans bypass product-event sampling and still emit for calls beyond the retention limit. With `emitLlmCalls`, retained call events carry the matching `span_id`, including delayed events and events restored from pause snapshots; overflow aggregates omit it.
 
 The main entry exports `span()` for tool, retrieval and agent operations:
 
@@ -291,3 +291,5 @@ Other events keep their non-content attributes. Set `captureContent: true` (or `
 - With `captureContent: true`, content inside exported spans is masked by default; `redact: false` restores 0.2.0 behaviour.
 - The span processor adds `user.id`, `rudderstack.anonymous_id` and the other AI-context attributes to AI spans only, and spans inside `aiTask` never take the requesting person's identity.
 - With `productEvents`, span-built events now go to the tracing setup's client (`registerTracing({ analytics })`), not only `configure()`'s.
+
+Wrapped OpenAI and Anthropic calls consumed with `.asResponse()` emit one wrapper span when the raw HTTP response settles, without reading its body. Its status follows the HTTP response and it includes `http.response.status_code`; usage and response content are unavailable. `.withResponse()` parses normally and includes available usage. Reading or parsing the same request again never emits another span. A request that settles after its interaction ends still emits its span with the original interaction, trace and parent IDs; its product call event remains dropped. Separate requests with the same provider response ID each emit a span, while the deduplicated product call event joins the first request's span.

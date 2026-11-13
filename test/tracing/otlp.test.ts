@@ -144,7 +144,20 @@ it('normalises cycles, Maps, Sets and bytes before OTLP encoding', () => {
   };
   value.self = value;
   const encoded = toKeyValues({ value });
-  expect(JSON.stringify(encoded)).not.toContain('bytesValue');
-  expect(JSON.stringify(encoded)).toContain('keep');
-  expect(JSON.stringify(encoded)).not.toContain('self');
+  expect(encoded).toEqual([
+    {
+      key: 'value',
+      value: {
+        kvlistValue: {
+          values: [
+            {
+              key: 'map',
+              value: { kvlistValue: { values: [{ key: '1', value: { stringValue: 'keep' } }] } },
+            },
+            { key: 'set', value: { arrayValue: { values: [{ stringValue: 'keep' }] } } },
+          ],
+        },
+      },
+    },
+  ]);
 });

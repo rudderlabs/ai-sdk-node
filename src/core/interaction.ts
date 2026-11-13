@@ -1198,7 +1198,7 @@ export class Interaction {
   /** @internal Provider wrapper content acquisition is independent of product publication. */
   get capturesWrapperContent(): boolean {
     return (
-      !this.ended &&
+      (!this.ended || state.config.emitSpans) &&
       !this.#untracked &&
       (state.config.emitLlmCalls || state.config.emitSpans) &&
       this.captureContent
@@ -1312,23 +1312,38 @@ export class Interaction {
    * A wrapper merged into a span is accepted so its tool calls can still be recorded.
    */
   recordCall(call: LlmCall): boolean {
+    const wrapperSpan = ambientDetails?.wrapperSpan;
+    const completion: { call: LlmCall; content?: CallContent | undefined; captured: boolean } = {
+      call,
+      captured: false,
+    };
+    const inputMessages = call.inputMessages ?? ambientDetails?.inputMessages;
+    const finish = (): void => {
+      if (!wrapperSpan || wrapperSpan.ended) return;
+      if (!completion.captured && this.capturesWrapperContent)
+        completion.content = captureCallContent({ ...completion.call, inputMessages });
+      finishWrapperSpan(wrapperSpan, this, completion.call, completion.content);
+    };
     try {
-      const recorded = this.#recordCall(call);
+      const recorded = this.#recordCall(call, completion, finish);
       this.#reportCap();
       return recorded;
     } catch (err) {
       reportError('internal', 'recordCall', err);
       return false;
+    } finally {
+      // Duplicate and late reports complete their invocation independently of admission.
+      finish();
     }
   }
 
-  #recordCall(input: LlmCall): boolean {
+  #recordCall(
+    input: LlmCall,
+    completion: { call: LlmCall; content?: CallContent | undefined; captured: boolean },
+    finish: () => void,
+  ): boolean {
     if (this.#untracked) return false;
-    if (this.ended) {
-      debug('call reported after interaction ended', this.id);
-      return false;
-    }
-    this.#settled = true;
+    if (!this.ended) this.#settled = true;
     // A model or provider that is not a string is dropped, not thrown on; the call still counts.
     const text = (v: unknown): string | null | undefined =>
       typeof v === 'string' || v === null ? v : undefined;
@@ -1338,6 +1353,11 @@ export class Interaction {
       provider: routedProvider(call.provider, call.model),
       requestedModel: routedModel(text(call.requestedModel), call.model),
     };
+    completion.call = call;
+    if (this.ended) {
+      debug('call reported after interaction ended', this.id);
+      return false;
+    }
     this.integration ??= call.integration;
     const fromSpan = isSpanIntegration(call.integration);
     const endedAt = call.endedAt ?? Date.now();
@@ -1486,6 +1506,8 @@ export class Interaction {
             outputToolCalls: call.outputToolCalls,
           })
         : undefined;
+    completion.content = content;
+    completion.captured = true;
     if (this.ended) return false;
     // A retained key (restored from a snapshot) has no record to merge into.
     if (responseKey && this.#seen.has(responseKey) && !this.#seen.get(responseKey)) return false;
@@ -1540,12 +1562,12 @@ export class Interaction {
       endedAt,
       matched: false,
       content,
+      spanId: ambientDetails?.wrapperSpan?.spanId,
     };
     if (responseKey) {
       const earlier = this.#seen.get(responseKey);
       if (earlier) {
         if (earlier.fromSpan !== fromSpan && !earlier.matched) {
-          recorded.spanId = finishWrapperSpan(ambientDetails?.wrapperSpan, this, call, content);
           this.#mergeTwin(earlier, recorded);
           return !fromSpan;
         } else {
@@ -1569,7 +1591,6 @@ export class Interaction {
     // The credit hook may have recorded (or matched) a twin, so select it after re-entry.
     const twin = this.#twin(call, fromSpan, startedAt, endedAt);
     if (twin) {
-      recorded.spanId = finishWrapperSpan(ambientDetails?.wrapperSpan, this, call, content);
       this.#mergeTwin(twin, recorded);
       return !fromSpan;
     }
@@ -1579,7 +1600,6 @@ export class Interaction {
     this.#noteCallOutcome(recorded);
     // Reserve admission before calling the transport: track() can reenter recordCall().
     if (responseKey) this.#admitSeen(responseKey, recorded);
-    recorded.spanId = finishWrapperSpan(ambientDetails?.wrapperSpan, this, call, content);
     const max = state.config.limits.maxCallsPerInteraction;
     if (this.#calls.length < max) this.#calls.push(recorded);
     else {
@@ -1597,9 +1617,14 @@ export class Interaction {
         if (pending) foldCall(pending, recorded);
         else this.#pendingOverflowCalls.set(key, { ...recorded });
       }
+      // All usage and pending product events are admitted before transport can reenter.
+      finish();
       this.#emitReadyCalls();
       this.#flush();
-    } else this.#flush();
+    } else {
+      finish();
+      this.#flush();
+    }
     return true;
   }
 

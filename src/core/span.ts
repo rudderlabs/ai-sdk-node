@@ -124,7 +124,10 @@ function send(
               name: 'exception',
               time: hrTime(endedAt),
               attributes: {
-                'exception.type': error instanceof Error ? error.name : String(error),
+                'exception.type':
+                  error !== null && (typeof error === 'object' || typeof error === 'function')
+                    ? (error.constructor?.name ?? typeof error)
+                    : typeof error,
                 ...(errorMessage ? { 'exception.message': errorMessage } : {}),
               },
             },
@@ -150,24 +153,30 @@ function send(
       );
   }, 'span');
 }
-/** @internal Emitted at accepted wrapper call admission, including calls beyond retention limits. */
+/** @internal Runs provider work under its invocation span without changing the caller context. */
+export function withWrapperSpan<T>(ctx: WrapperSpan | undefined, cb: () => T): T {
+  return ctx ? state.spanStore.run(ctx, cb) : cb();
+}
+/** @internal Completion is independent of product-call admission and retention. */
 export function finishWrapperSpan(
   ctx: WrapperSpan | undefined,
   interaction: Interaction,
   call: LlmCall,
   content?: CallContent,
+  httpStatus?: number,
 ): string | undefined {
   if (!ctx || ctx.ended) return undefined;
   ctx.ended = true;
   const attributes: Record<string, unknown> = {
     'rudderstack.span_source': 'wrapper',
+    'http.response.status_code': httpStatus,
     'gen_ai.operation.name': 'chat',
     'gen_ai.provider.name': call.provider,
     'gen_ai.request.model': call.requestedModel ?? call.model,
     'gen_ai.response.model': call.model,
     'gen_ai.response.id': call.responseId,
-    'gen_ai.usage.input_tokens': call.inputTokens,
-    'gen_ai.usage.output_tokens': call.outputTokens,
+    'gen_ai.usage.input_tokens': call.usageKnown === false ? undefined : call.inputTokens,
+    'gen_ai.usage.output_tokens': call.usageKnown === false ? undefined : call.outputTokens,
     'gen_ai.response.finish_reasons': call.finishReason ? [call.finishReason] : undefined,
   };
   if (content?.inputMessages) attributes['gen_ai.input.messages'] = content.inputMessages;

@@ -19,15 +19,13 @@ const MEDIA_TYPES = new Set([
   'input_file',
 ]);
 
-/** Native byte buffers, `{ "0": 1, "1": 2 }` byte objects and `{ type: 'Buffer', data: [...] }`. */
+/** Native byte buffers and the serialized `{ type: 'Buffer', data: [...] }` shape. */
 function isBytes(v: unknown): boolean {
   if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) return true;
   if (!isObject(v)) return false;
-  const keys = Object.keys(v);
   const byte = (n: unknown): boolean =>
     Number.isInteger(n) && (n as number) >= 0 && (n as number) <= 255;
-  if (v.type === 'Buffer' && Array.isArray(v.data)) return v.data.every(byte);
-  return keys.length > 0 && keys.every((k) => /^\d+$/.test(k) && byte(v[k]));
+  return v.type === 'Buffer' && Array.isArray(v.data) && v.data.every(byte);
 }
 
 /**
@@ -61,7 +59,7 @@ const MAX_DEPTH = 64;
  * A plain JSON-safe copy of caller data: a value that refers back to an object on its own path
  * (a cycle) or sits deeper than 64 levels is left out (its key or array element is dropped);
  * `bigint` becomes a string, a `Date` its ISO string; functions, symbols and `undefined` are left
- * out. Byte views stay as they are, for {@link stripBinary} to remove.
+ * out of objects and become null placeholders in arrays. Byte views stay as they are, for {@link stripBinary} to remove.
  */
 export function plain(value: unknown, path: object[] = [], preserveBigint = false): unknown {
   switch (typeof value) {
@@ -84,7 +82,9 @@ export function plain(value: unknown, path: object[] = [], preserveBigint = fals
     if (Array.isArray(value) || value instanceof Set)
       return Array.from(value).flatMap((v) => {
         const p = plain(v, path, preserveBigint);
-        return p === undefined ? (v === undefined ? [preserveBigint ? undefined : null] : []) : [p];
+        if (p !== undefined) return [p];
+        // JSON array positions survive unsupported leaves; only cycles/depth edges disappear.
+        return ['undefined', 'function', 'symbol'].includes(typeof v) ? [null] : [];
       });
     const entries =
       value instanceof Map

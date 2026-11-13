@@ -51819,7 +51819,7 @@
     },
     {
       "name": "per_call_content_binary_never_sent",
-      "description": "RudderStack per-call content: tool results and parts never carry bytes: byte-array objects are removed, data: URI strings become data:<media type>, and base64 payload keys (data, bytes, base64, b64_json) of media-shaped objects are removed; plain data keys stay.",
+      "description": "RudderStack per-call content: tool results and parts never carry bytes: serialized byte-buffer objects are removed and ordinary numeric-keyed objects are kept, data: URI strings become data:<media type>, and base64 payload keys (data, bytes, base64, b64_json) of media-shaped objects are removed; plain data keys stay.",
       "config": {
         "emit_llm_calls": true,
         "capture_content": true
@@ -51873,6 +51873,11 @@
                     "type": "tool_call_response",
                     "id": "t1",
                     "response": {
+                        "bytes": {
+                          "0": 83,
+                          "1": 69,
+                          "2": 67
+                        },
                       "image": {
                         "type": "image",
                         "source_type": "base64",
