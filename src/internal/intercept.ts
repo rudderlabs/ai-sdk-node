@@ -130,11 +130,14 @@ export function wrapStream<S extends object>(
   observer: StreamObserver,
   interaction: Interaction,
   closed: () => void = interaction.streamOpened(),
+  cancellationSignal?: AbortSignal,
 ): S {
   let finished = false;
+  let removeAbortListener: (() => void) | undefined;
   const finish = (end: StreamEnd, err?: unknown): void => {
     if (finished) return;
     finished = true;
+    safe(() => removeAbortListener?.(), 'stream');
     const details =
       observer instanceof BaseStreamObserver
         ? { ...observer.details, firstTokenAt: observer.firstTokenAt }
@@ -145,6 +148,20 @@ export function wrapStream<S extends object>(
   // An answer that ends while this stream is still open (never read, or read later) counts
   // this call as cancelled. The stream itself is the caller's: it is never closed here.
   interaction.beforeEnd(() => finish('cancelled'));
+  if (observer instanceof BaseStreamObserver && observer.details?.wrapperSpan) {
+    safe(() => {
+      const signals = new Set([
+        cancellationSignal,
+        (stream as { controller?: AbortController }).controller?.signal,
+      ]);
+      const abort = () => finish('cancelled');
+      removeAbortListener = () => {
+        for (const signal of signals) signal?.removeEventListener('abort', abort);
+      };
+      for (const signal of signals) signal?.addEventListener('abort', abort, { once: true });
+      for (const signal of signals) if (signal?.aborted) abort();
+    }, 'stream');
+  }
 
   async function* iterate(): AsyncGenerator<unknown, void, undefined> {
     let completed = false;
@@ -169,19 +186,27 @@ export function wrapStream<S extends object>(
             break;
           }
           const keep = safe(() => observer.onChunk(next.value), 'stream');
-          if (keep !== false) yield next.value;
+          if (keep !== false) {
+            try {
+              yield next.value;
+            } catch (err) {
+              // Explicit iterator.throw(): cleanup cannot replace or delay this error.
+              threw = true;
+              try {
+                void Promise.resolve(withWrapperSpan(ctx, () => iterator.return?.())).catch(
+                  () => undefined,
+                );
+              } catch {
+                /* Ignore cleanup while an error is in flight. */
+              }
+              throw err;
+            }
+          }
         }
       } finally {
         if (!completed && !threw) {
-          // Closing a stream must not replace or delay a consumer error, including
-          // for-await's implicit return() when the consumer throws outside this iterator.
-          try {
-            void Promise.resolve(withWrapperSpan(ctx, () => iterator.return?.())).catch(
-              () => undefined,
-            );
-          } catch {
-            /* Cleanup errors are ignored. */
-          }
+          // A normal break/return awaits upstream cleanup, as for-await does.
+          await withWrapperSpan(ctx, () => iterator.return?.());
         }
       }
     } catch (err) {
@@ -450,7 +475,14 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
           }
           if (observer) {
             const wrapped = safe(
-              () => wrapStream(result, observer, tracked, closeStream),
+              () =>
+                wrapStream(
+                  result,
+                  observer,
+                  tracked,
+                  closeStream,
+                  (args[1] as { signal?: AbortSignal } | undefined)?.signal,
+                ),
               'intercept',
             );
             if (wrapped) return wrapped;
@@ -460,10 +492,15 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         }
         closeStream?.();
         safe(() => {
-          const recorded = withCallDetails(scopedDetails, () =>
-            spec.onResponse(tracked, result, model, startedAt, args[1], httpResponse),
-          );
-          if (ephemeral && recorded !== false) tracked.end();
+          try {
+            const recorded = withCallDetails(scopedDetails, () =>
+              spec.onResponse(tracked, result, model, startedAt, args[1], httpResponse),
+            );
+            if (ephemeral && recorded !== false) tracked.end();
+          } catch (err) {
+            onParseError(err);
+            throw err;
+          }
         }, 'intercept');
         return result;
       };
@@ -526,7 +563,9 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
           (retry) => {
             streamState = retry.state;
             return withWrapperSpan(scopedDetails.wrapperSpan, () =>
-              withCallDetails(scopedDetails, () => original(retry.params, ...args.slice(1))),
+              withCallDetails({ ...scopedDetails, wrapperSpan: undefined }, () =>
+                original(retry.params, ...args.slice(1)),
+              ),
             );
           },
           onRawResponse,

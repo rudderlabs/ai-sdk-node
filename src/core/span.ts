@@ -105,17 +105,20 @@ export function beginWrapperSpan(
   interaction: Interaction,
   startedAt: number,
 ): WrapperSpan | undefined {
-  if (!state.config.emitSpans || state.untracked.getStore() || interaction.ended) return undefined;
-  const active = sdkParent(interaction);
-  return {
-    ...capturedDestination(interaction),
-    ...spanParent(interaction, active),
-    interactionId: interaction.id,
-    spanId: randomId(8),
-    startedAt,
-    ended: false,
-    parent: active,
-  };
+  return safe(() => {
+    if (!state.config.emitSpans || state.untracked.getStore() || interaction.ended)
+      return undefined;
+    const active = sdkParent(interaction);
+    return {
+      ...capturedDestination(interaction),
+      ...spanParent(interaction, active),
+      interactionId: interaction.id,
+      spanId: randomId(8),
+      startedAt,
+      ended: false,
+      parent: active,
+    };
+  }, 'span.begin');
 }
 function hrTime(ms: number): [number, number] {
   return [Math.floor(ms / 1000), Math.floor((ms % 1000) * 1_000_000)];
@@ -212,44 +215,46 @@ export function finishWrapperSpan(
 ): string | undefined {
   if (!ctx || ctx.ended || ctx.interaction !== interaction) return undefined;
   ctx.ended = true;
-  const attributes: Record<string, unknown> = {
-    'rudderstack.span_source': 'wrapper',
-    'http.response.status_code': httpStatus,
-    'gen_ai.operation.name': 'chat',
-    'gen_ai.provider.name': call.provider,
-    'gen_ai.request.model': call.requestedModel ?? call.model,
-    'gen_ai.response.model': call.model,
-    'gen_ai.response.id': call.responseId,
-    'gen_ai.usage.input_tokens': call.usageKnown === false ? undefined : call.inputTokens,
-    'gen_ai.usage.output_tokens': call.usageKnown === false ? undefined : call.outputTokens,
-    'gen_ai.response.finish_reasons': call.finishReason ? [call.finishReason] : undefined,
-  };
-  if (content?.inputMessages) attributes['gen_ai.input.messages'] = content.inputMessages;
-  if (content?.outputText !== undefined || content?.outputToolCalls)
-    attributes['gen_ai.output.messages'] = [
-      {
-        role: 'assistant',
-        parts: [
-          ...(content.outputText !== undefined
-            ? [{ type: 'text', content: content.outputText }]
-            : []),
-          ...(content.outputToolCalls ?? []).map((t) => ({
-            type: 'tool_call',
-            name: t.name,
-            arguments: t.arguments,
-          })),
-        ],
-      },
-    ];
-  send(
-    ctx,
-    `chat ${call.requestedModel ?? call.model ?? ''}`.trim(),
-    attributes,
-    interaction,
-    ctx.error ?? call.errorType,
-    true,
-    call.errorType !== undefined,
-  );
+  safe(() => {
+    const attributes: Record<string, unknown> = {
+      'rudderstack.span_source': 'wrapper',
+      'http.response.status_code': httpStatus,
+      'gen_ai.operation.name': 'chat',
+      'gen_ai.provider.name': call.provider,
+      'gen_ai.request.model': call.requestedModel ?? call.model,
+      'gen_ai.response.model': call.model,
+      'gen_ai.response.id': call.responseId,
+      'gen_ai.usage.input_tokens': call.usageKnown === false ? undefined : call.inputTokens,
+      'gen_ai.usage.output_tokens': call.usageKnown === false ? undefined : call.outputTokens,
+      'gen_ai.response.finish_reasons': call.finishReason ? [call.finishReason] : undefined,
+    };
+    if (content?.inputMessages) attributes['gen_ai.input.messages'] = content.inputMessages;
+    if (content?.outputText !== undefined || content?.outputToolCalls)
+      attributes['gen_ai.output.messages'] = [
+        {
+          role: 'assistant',
+          parts: [
+            ...(content.outputText !== undefined
+              ? [{ type: 'text', content: content.outputText }]
+              : []),
+            ...(content.outputToolCalls ?? []).map((t) => ({
+              type: 'tool_call',
+              name: t.name,
+              arguments: t.arguments,
+            })),
+          ],
+        },
+      ];
+    send(
+      ctx,
+      `chat ${call.requestedModel ?? call.model ?? ''}`.trim(),
+      attributes,
+      interaction,
+      ctx.error ?? call.errorType,
+      true,
+      call.errorType !== undefined,
+    );
+  }, 'span.finish');
   return ctx.spanId;
 }
 const noop: SpanHandle = Object.freeze({
@@ -261,45 +266,58 @@ const noop: SpanHandle = Object.freeze({
 /** Runs a manual operation span; synchronous callbacks remain synchronous. */
 export function span<T>(options: SpanOptions, cb: (handle: SpanHandle) => T): T {
   if (!state.config.emitSpans || state.untracked.getStore()) return cb(noop);
-  const interaction = state.interactionStore.getStore();
-  const active = sdkParent(interaction);
-  const ctx: WrapperSpan = {
-    ...capturedDestination(interaction),
-    ...spanParent(interaction, active),
-    interactionId: interaction?.id,
-    spanId: randomId(8),
-    startedAt: Date.now(),
-    ended: false,
-    parent: active,
-  };
-  let attributes = {
-    ...options.attributes,
-    'gen_ai.operation.name': options.operation,
-    'rudderstack.span_source': 'manual',
-  };
+  const prepared = safe(() => {
+    const interaction = state.interactionStore.getStore();
+    const active = sdkParent(interaction);
+    const ctx: WrapperSpan = {
+      ...capturedDestination(interaction),
+      ...spanParent(interaction, active),
+      interactionId: interaction?.id,
+      spanId: randomId(8),
+      startedAt: Date.now(),
+      ended: false,
+      parent: active,
+    };
+    const attributes: Record<string, unknown> = {
+      ...options.attributes,
+      'gen_ai.operation.name': options.operation,
+      'rudderstack.span_source': 'manual',
+    };
+    return { interaction, ctx, attributes, name: options.name, operation: options.operation };
+  }, 'span.begin');
+  if (!prepared) return cb(noop);
+  const { interaction, ctx, name, operation } = prepared;
+  let { attributes } = prepared;
   const end = (error?: unknown, failed = false): void => {
     if (ctx.ended) return;
     ctx.ended = true;
-    send(ctx, options.name, attributes, interaction, error, false, failed);
+    safe(() => send(ctx, name, attributes, interaction, error, false, failed), 'span.end');
   };
   const handle: SpanHandle = Object.freeze({
     traceId: ctx.traceId,
     spanId: ctx.spanId,
     setAttributes: (more: Record<string, unknown>) => {
-      if (!ctx.ended)
-        attributes = {
-          ...attributes,
-          ...more,
-          'gen_ai.operation.name': options.operation,
-          'rudderstack.span_source': 'manual',
-        };
+      safe(() => {
+        if (!ctx.ended)
+          attributes = {
+            ...attributes,
+            ...more,
+            'gen_ai.operation.name': operation,
+            'rudderstack.span_source': 'manual',
+          };
+      }, 'span.attributes');
     },
     end: () => end(),
   });
   return state.spanStore.run(ctx, () => {
     try {
       const result = cb(handle);
-      if (result && typeof (result as unknown as PromiseLike<unknown>).then === 'function')
+      if (
+        safe(
+          () => result && typeof (result as unknown as PromiseLike<unknown>).then === 'function',
+          'span.result',
+        )
+      )
         return Promise.resolve(result).then(
           (value) => {
             end();

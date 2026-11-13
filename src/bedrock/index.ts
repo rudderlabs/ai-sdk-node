@@ -424,7 +424,13 @@ export function wrapBedrock<T extends Sender>(
         observer.startedAt = startedAt;
         observer.details = callDetails;
         observer.responseId = output.$metadata?.requestId;
-        const wrapped = wrapStream(stream, observer, interaction, close);
+        const wrapped = wrapStream(
+          stream,
+          observer,
+          interaction,
+          close,
+          (args[0] as { abortSignal?: AbortSignal } | undefined)?.abortSignal,
+        );
         output.stream = wrapped;
         return true;
       }, 'bedrock');
@@ -432,8 +438,21 @@ export function wrapBedrock<T extends Sender>(
       safe(() => close?.(), 'bedrock');
       if (streaming && safe(() => output.stream, 'bedrock')) return result;
       safe(() => {
-        withCallDetails(callDetails, () => recordResponse(interaction, output, model, startedAt));
-        if (ephemeral) interaction.end();
+        try {
+          withCallDetails(callDetails, () => recordResponse(interaction, output, model, startedAt));
+          if (ephemeral) interaction.end();
+        } catch (error) {
+          if (callDetails.wrapperSpan) callDetails.wrapperSpan.error = error;
+          finishWrapperSpan(callDetails.wrapperSpan, interaction, {
+            provider: PROVIDER,
+            integration: INTEGRATION,
+            model,
+            startedAt,
+            usageKnown: false,
+            errorType: errorTypeForError(error),
+          });
+          throw error;
+        }
       }, 'bedrock');
       return result;
     };

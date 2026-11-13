@@ -1344,7 +1344,10 @@ export class Interaction {
     const finish = (): void => {
       if (!wrapperSpan || wrapperSpan.ended) return;
       if (!completion.captured && this.capturesWrapperContent)
-        completion.content = captureCallContent({ ...completion.call, inputMessages });
+        completion.content = safe(
+          () => captureCallContent({ ...completion.call, inputMessages }),
+          'span.capture',
+        );
       finishWrapperSpan(wrapperSpan, this, completion.call, completion.content);
     };
     try {
@@ -1356,7 +1359,7 @@ export class Interaction {
       return false;
     } finally {
       // Duplicate and late reports complete their invocation independently of admission.
-      finish();
+      safe(finish, 'span.finish');
     }
   }
 
@@ -1496,22 +1499,24 @@ export class Interaction {
       basis.usageKnown
     ) {
       try {
-        const raw = creditsFn({
-          provider: basis.provider,
-          model: basis.rawModel ?? basis.model,
-          inputTokens: basis.inputTokens,
-          outputTokens: basis.outputTokens,
-          reasoningTokens: basis.reasoningTokens,
-          cachedInputTokens: basis.cachedInputTokens,
-          cacheWriteTokens: basis.cacheWriteTokens,
-          serviceTier: basis.serviceTier,
-          costUsd: basis.costUsd,
-          callCount: Math.max(basis.callCount, callCount, retained?.callCount ?? 1),
-          agentName,
-          callPurpose,
-          fallbackUsed,
-          byok,
-        });
+        const raw = withCallDetails({ ...ambientDetails, wrapperSpan: undefined }, () =>
+          creditsFn({
+            provider: basis.provider,
+            model: basis.rawModel ?? basis.model,
+            inputTokens: basis.inputTokens,
+            outputTokens: basis.outputTokens,
+            reasoningTokens: basis.reasoningTokens,
+            cachedInputTokens: basis.cachedInputTokens,
+            cacheWriteTokens: basis.cacheWriteTokens,
+            serviceTier: basis.serviceTier,
+            costUsd: basis.costUsd,
+            callCount: Math.max(basis.callCount, callCount, retained?.callCount ?? 1),
+            agentName,
+            callPurpose,
+            fallbackUsed,
+            byok,
+          }),
+        );
         if (raw != null && creditsOf(raw) === undefined)
           throw new TypeError(
             'credits must return a finite non-negative number, null or undefined',

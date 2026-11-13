@@ -531,16 +531,17 @@ it.each(['openai', 'bedrock', 'google'] as const)(
 );
 
 it.each([false, true])(
-  'D8 consumer loop errors never wait for iterator cleanup, emitSpans=%s',
+  'D12 implicit consumer loop close preserves the original error after cleanup, emitSpans=%s',
   async (emitSpans) => {
     setup({ emitSpans });
-    for (const cleanup of ['hang', 'reject', 'throw'] as const) {
+    // The iterator receives return() for both break and a loop-body error.
+    for (const cleanup of ['resolve', 'reject', 'throw'] as const) {
       const error = new Error('consumer loop failure');
       const close = vi.fn(() => {
         if (cleanup === 'throw') throw new Error('cleanup failure');
         return cleanup === 'reject'
           ? Promise.reject(new Error('cleanup failure'))
-          : new Promise<IteratorResult<unknown>>(() => undefined);
+          : Promise.resolve({ done: true, value: undefined });
       });
       const raw = {
         [Symbol.asyncIterator]: () => ({

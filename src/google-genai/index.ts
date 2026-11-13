@@ -602,15 +602,35 @@ export function wrapGoogleGenAI<T extends object>(
               );
               observer.startedAt = startedAt;
               observer.details = callDetails;
-              return wrapStream(result, observer, interaction);
+              return wrapStream(
+                result,
+                observer,
+                interaction,
+                undefined,
+                (args[0] as { config?: { abortSignal?: AbortSignal } } | undefined)?.config
+                  ?.abortSignal,
+              );
             }, 'google-genai') ?? result
           );
         }
         safe(() => {
-          withCallDetails(callDetails, () =>
-            recordResponse(provider, interaction, result as GenResponse, model, startedAt),
-          );
-          if (ephemeral) interaction.end();
+          try {
+            withCallDetails(callDetails, () =>
+              recordResponse(provider, interaction, result as GenResponse, model, startedAt),
+            );
+            if (ephemeral) interaction.end();
+          } catch (error) {
+            if (callDetails.wrapperSpan) callDetails.wrapperSpan.error = error;
+            finishWrapperSpan(callDetails.wrapperSpan, interaction, {
+              provider,
+              integration: INTEGRATION,
+              model,
+              startedAt,
+              usageKnown: false,
+              errorType: errorTypeForError(error),
+            });
+            throw error;
+          }
         }, 'google-genai');
         return result;
       }, fail);
