@@ -380,6 +380,7 @@ class GoogleStreamObserver extends BaseStreamObserver {
       this.#current = undefined;
       this.#requests += 1;
       this.#requestFinished = false;
+      this.terminalObserved = false;
       this.#requestCalledTool = false;
     }
     this.model = chunk.modelVersion ?? this.model;
@@ -399,6 +400,7 @@ class GoogleStreamObserver extends BaseStreamObserver {
     if (reason) {
       this.finishReason = reason;
       this.#requestFinished = true;
+      this.terminalObserved = true;
     }
     const turns = afcTurns(chunk);
     if (turns.length > this.#historyTurns.length) this.#historyTurns = turns;
@@ -506,34 +508,35 @@ export function wrapGoogleGenAI<T extends object>(
               analytics: options.analytics,
               integration: INTEGRATION,
             });
-        let inputMessages: GenAiMessage[] | undefined;
-        if (interaction.capturesWrapperContent) {
+        const wrapperSpan = invocation
+          ? invocation.wrapperSpan
+          : beginWrapperSpan(interaction, startedAt, { provider, integration: INTEGRATION, model });
+        const captureInput = (): GenAiMessage[] => {
           const config = (isRecord(params.config) ? params.config : undefined) ?? {};
           const chat = owner as { getHistory?: (curated: boolean) => unknown; config?: unknown };
           // A chat sends its curated history before the new message.
           const history = chat.getHistory?.(true);
           const chatConfig = isRecord(chat.config) ? chat.config : {};
-          inputMessages = inputMessagesOf(
+          return inputMessagesOf(
             config.systemInstruction ?? chatConfig.systemInstruction,
             history,
             request,
           );
-        }
-        return { model, request, interaction, ephemeral, inputMessages };
+        };
+        const inputMessages = interaction.capturesWrapperContent
+          ? wrapperSpan
+            ? safe(captureInput, 'google-genai')
+            : captureInput()
+          : undefined;
+        return { model, request, interaction, ephemeral, inputMessages, wrapperSpan };
       }, 'google-genai');
       if (!resolved) return original.apply(owner, args);
-      const { model, request, interaction, ephemeral, inputMessages } = resolved;
+      const { model, request, interaction, ephemeral, inputMessages, wrapperSpan } = resolved;
       // The request's own contents become the call's `input_messages`; the caller's are never changed.
       const callDetails: CallDetails = inputMessages
         ? { ...scopedDetails, inputMessages }
         : scopedDetails;
-      callDetails.wrapperSpan = invocation
-        ? invocation.wrapperSpan
-        : beginWrapperSpan(interaction, startedAt, {
-            provider,
-            integration: INTEGRATION,
-            model,
-          });
+      callDetails.wrapperSpan = wrapperSpan;
       if (state.config.emitSpans && isWrapperMethod(original))
         return withWrapperSpan(callDetails.wrapperSpan, () =>
           withCallDetails({ ...callDetails, wrapperSpan: undefined }, () =>

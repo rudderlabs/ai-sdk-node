@@ -20,6 +20,7 @@ import {
   toolResponsePart,
   uriPart,
 } from '../core/genai-messages.js';
+import { state } from '../core/state.js';
 import { reportedCost } from '../core/pricing.js';
 import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
@@ -327,7 +328,7 @@ function chatInterceptor(
   details: CallOptions,
 ) {
   class ChatObserver extends BaseStreamObserver {
-    override incomplete = true;
+    override incomplete = state.config.emitSpans;
     readonly #injected: boolean;
 
     constructor(
@@ -372,6 +373,7 @@ function chatInterceptor(
         if (choice.finish_reason && (choice.index ?? 0) === 0) {
           this.finishReason = choice.finish_reason;
           this.incomplete = false;
+          this.terminalObserved = true;
         }
       }
       // Hide the usage-only chunk we asked for, so the caller sees exactly what they requested.
@@ -578,12 +580,16 @@ function responsesInterceptor(
       ) {
         this.#final = event.response;
         this.incomplete = false;
+        this.terminalObserved = true;
       }
       return true;
     }
 
     override finish(end: StreamEnd, err?: unknown): void {
-      if (this.#final && end !== 'error') {
+      if (
+        this.#final &&
+        (end !== 'error' || (this.details?.wrapperSpan && errorTypeForError(err) === 'cancelled'))
+      ) {
         recordResponse(
           provider,
           this.interaction,

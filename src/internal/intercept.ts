@@ -237,7 +237,13 @@ export function wrapStream<S extends object>(
     get(obj, prop) {
       if (prop === Symbol.asyncIterator) return () => iterate();
       // Same encoding as the SDKs' own toReadableStream(), but fed from the observed iterator.
-      if (prop === 'toReadableStream') return () => toReadableStream(iterate());
+      if (prop === 'toReadableStream')
+        return () =>
+          toReadableStream(iterate(), () => {
+            if (!(observer instanceof BaseStreamObserver) || !observer.details?.wrapperSpan) return;
+            finish('cancelled');
+            safe(() => (stream as { controller?: AbortController }).controller?.abort(), 'stream');
+          });
       const value: unknown = Reflect.get(obj, prop, obj);
       return typeof value === 'function' ? (value as AnyFn).bind(obj) : value;
     },
@@ -246,6 +252,7 @@ export function wrapStream<S extends object>(
 
 function toReadableStream(
   iterator: AsyncGenerator<unknown, void, undefined>,
+  cancel: () => void,
 ): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   return new ReadableStream({
@@ -259,6 +266,7 @@ function toReadableStream(
       }
     },
     async cancel() {
+      cancel();
       await iterator.return();
     },
   });
@@ -764,6 +772,8 @@ export class BaseStreamObserver implements StreamObserver {
   >();
   /** Set when the stream ended without the provider's terminal event. */
   incomplete = false;
+  /** A provider terminal already observed takes precedence over later cancellation. */
+  terminalObserved = false;
   /** When the call started (epoch ms). */
   startedAt: number | undefined;
   /** When the first streamed output arrived (epoch ms). */
@@ -852,6 +862,14 @@ export class BaseStreamObserver implements StreamObserver {
   }
 
   finish(end: StreamEnd, err?: unknown): void {
+    if (
+      this.details?.wrapperSpan &&
+      this.terminalObserved &&
+      (end === 'cancelled' || (end === 'error' && errorTypeForError(err) === 'cancelled'))
+    ) {
+      end = 'completed';
+      err = undefined;
+    }
     if (end === 'completed' && this.incomplete) {
       // The stream ended without the provider's terminal event: the answer was cut off.
       end = 'error';

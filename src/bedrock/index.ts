@@ -294,6 +294,7 @@ class ConverseStreamObserver extends BaseStreamObserver {
     if (event.messageStop) {
       this.finishReason = finishReason(event.messageStop.stopReason);
       this.incomplete = false;
+      this.terminalObserved = true;
     }
     const usage = event.metadata?.usage;
     if (usage) Object.assign(this, tokens(usage));
@@ -343,22 +344,27 @@ export function wrapBedrock<T extends Sender>(
             analytics: options.analytics,
             integration: INTEGRATION,
           });
-      const inputMessages = interaction.capturesWrapperContent ? inputMessagesOf(input) : undefined;
-      return { input, model, interaction, ephemeral, inputMessages };
+      const wrapperSpan = invocation
+        ? invocation.wrapperSpan
+        : beginWrapperSpan(interaction, startedAt, {
+            provider: PROVIDER,
+            integration: INTEGRATION,
+            model,
+          });
+      const inputMessages = interaction.capturesWrapperContent
+        ? wrapperSpan
+          ? safe(() => inputMessagesOf(input), 'bedrock')
+          : inputMessagesOf(input)
+        : undefined;
+      return { input, model, interaction, ephemeral, inputMessages, wrapperSpan };
     }, 'bedrock');
     if (!resolved) return send(command, ...args);
-    const { input, model, interaction, ephemeral, inputMessages } = resolved;
+    const { input, model, interaction, ephemeral, inputMessages, wrapperSpan } = resolved;
     // The command's own messages become the call's `input_messages`; the caller's are never changed.
     const callDetails: CallDetails = inputMessages
       ? { ...scopedDetails, inputMessages }
       : scopedDetails;
-    callDetails.wrapperSpan = invocation
-      ? invocation.wrapperSpan
-      : beginWrapperSpan(interaction, startedAt, {
-          provider: PROVIDER,
-          integration: INTEGRATION,
-          model,
-        });
+    callDetails.wrapperSpan = wrapperSpan;
     if (state.config.emitSpans && isWrapperMethod(send))
       return withWrapperSpan(callDetails.wrapperSpan, () =>
         withCallDetails({ ...callDetails, wrapperSpan: undefined }, () =>

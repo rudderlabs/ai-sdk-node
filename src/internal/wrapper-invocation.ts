@@ -7,12 +7,18 @@ interface WrapperInvocation {
   wrapperSpan: WrapperSpan | undefined;
 }
 
-const methods = new WeakSet<object>();
-let pending: WrapperInvocation | undefined;
+// All installed copies and both package formats must recognize the same interceptors.
+const KEY = Symbol.for('@rudderstack/ai.wrapper-invocation');
+interface Registry {
+  methods: WeakSet<object>;
+  pending: WrapperInvocation | undefined;
+}
+const holder = globalThis as typeof globalThis & { [KEY]?: Registry };
+const registry = (holder[KEY] ??= { methods: new WeakSet<object>(), pending: undefined });
 
 /** Marks provider interceptors so only another wrapper can inherit an invocation. */
 export function wrapperMethod<T extends (...args: never[]) => unknown>(method: T): T {
-  methods.add(method);
+  registry.methods.add(method);
   return method;
 }
 
@@ -20,7 +26,7 @@ export function isWrapperMethod(method: object): boolean {
   const seen = new Set<object>();
   let current: unknown = method;
   while (typeof current === 'function' && !seen.has(current)) {
-    if (methods.has(current)) return true;
+    if (registry.methods.has(current)) return true;
     seen.add(current);
     current = (current as { __wrapped__?: unknown }).__wrapped__;
   }
@@ -38,17 +44,17 @@ export function bindWrapperMethod<T extends (...args: never[]) => unknown>(
 
 /** A synchronous, single-use handoff to the next wrapper, never to provider callbacks. */
 export function withWrapperInvocation<T>(invocation: WrapperInvocation, cb: () => T): T {
-  const outer = pending;
-  pending = invocation;
+  const outer = registry.pending;
+  registry.pending = invocation;
   try {
     return cb();
   } finally {
-    pending = outer;
+    registry.pending = outer;
   }
 }
 
 export function takeWrapperInvocation(): WrapperInvocation | undefined {
-  const invocation = pending;
-  pending = undefined;
+  const invocation = registry.pending;
+  registry.pending = undefined;
   return invocation;
 }

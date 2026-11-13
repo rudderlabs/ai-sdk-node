@@ -183,6 +183,7 @@ class MessagesObserver extends BaseStreamObserver {
         break;
       case 'message_stop':
         this.incomplete = false;
+        this.terminalObserved = true;
         break;
       default:
     }

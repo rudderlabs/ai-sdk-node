@@ -5,7 +5,7 @@ import type { CreditsFn } from './pricing.js';
 import type { EvaluateFn } from './score.js';
 import type { CookieInput, RequestLike } from './cookies.js';
 import type { OnErrorFn } from './debug.js';
-import type { Interaction } from './interaction.js';
+import type { CallDetails, Interaction } from './interaction.js';
 import type { RedactFn } from './redact.js';
 import type { ToolEventRule } from './tool-rules.js';
 import type { AnalyticsClient, MessageContext, Surface } from './types.js';
@@ -97,6 +97,8 @@ interface State {
     sampleRates: Map<string, number>;
   };
   spanStore: AsyncLocalStorage<SdkSpanContext>;
+  /** Synchronous wrapper metadata shared across package copies. */
+  callDetails: CallDetails | undefined;
   contextStore: AsyncLocalStorage<AiContextValues>;
   interactionStore: AsyncLocalStorage<Interaction>;
   prices: Map<string, Price>;
@@ -175,6 +177,7 @@ const fresh = (): State => ({
     sampleRates: new Map(),
   },
   spanStore: new AsyncLocalStorage<SdkSpanContext>(),
+  callDetails: undefined,
   contextStore: new AsyncLocalStorage<AiContextValues>(),
   interactionStore: new AsyncLocalStorage<Interaction>(),
   prices: new Map<string, Price>(),

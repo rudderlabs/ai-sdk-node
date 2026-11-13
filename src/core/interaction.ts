@@ -477,17 +477,22 @@ export type CallDetails = CallOptions &
 let ambientDetails: CallDetails | undefined;
 
 /** @internal Captures metadata from an enclosing provider wrapper. */
-export const currentCallDetails = (): CallDetails | undefined => ambientDetails;
+export const currentCallDetails = (): CallDetails | undefined =>
+  state.config.emitSpans ? state.callDetails : ambientDetails;
 
 /** @internal Runs `fn` (synchronous) with `details` as defaults for the calls it records. */
 export function withCallDetails<T>(details: CallDetails | undefined, fn: () => T): T {
   if (!details) return fn();
-  const outer = ambientDetails;
-  ambientDetails = details;
+  // Preserve main's module-local metadata when spans are disabled.
+  const shared = state.config.emitSpans;
+  const outer = shared ? state.callDetails : ambientDetails;
+  if (shared) state.callDetails = details;
+  else ambientDetails = details;
   try {
     return fn();
   } finally {
-    ambientDetails = outer;
+    if (shared) state.callDetails = outer;
+    else ambientDetails = outer;
   }
 }
 
@@ -1321,7 +1326,7 @@ export class Interaction {
    * A wrapper merged into a span is accepted so its tool calls can still be recorded.
    */
   recordCall(call: LlmCall): boolean {
-    const details = ambientDetails;
+    const details = currentCallDetails();
     const candidate = details?.wrapperSpan;
     if (!candidate) return this.#completeCall(call);
     const wrapperSpan =
@@ -1335,17 +1340,20 @@ export class Interaction {
   }
 
   #completeCall(call: LlmCall): boolean {
-    const wrapperSpan = ambientDetails?.wrapperSpan;
+    const wrapperSpan = currentCallDetails()?.wrapperSpan;
     const completion: { call: LlmCall; content?: CallContent | undefined; captured: boolean } = {
       call,
       captured: false,
     };
-    const inputMessages = call.inputMessages ?? ambientDetails?.inputMessages;
     const finish = (): void => {
       if (!wrapperSpan || wrapperSpan.ended) return;
       if (!completion.captured && this.capturesWrapperContent)
         completion.content = safe(
-          () => captureCallContent({ ...completion.call, inputMessages }),
+          () =>
+            captureCallContent({
+              ...completion.call,
+              inputMessages: completion.call.inputMessages ?? currentCallDetails()?.inputMessages,
+            }),
           'span.capture',
         );
       finishWrapperSpan(wrapperSpan, this, completion.call, completion.content);
@@ -1398,7 +1406,7 @@ export class Interaction {
       if (this.#seen.has(key)) {
         // Repeated reports need no hook call, unless they can enrich the retained report.
         if (!earlier) return false;
-        const details = ambientDetails;
+        const details = currentCallDetails();
         const enriches =
           (call.agentName !== undefined && earlier.agentName === undefined) ||
           ((nonEmpty(call.callPurpose) ?? nonEmpty(details?.callPurpose)) !== undefined &&
@@ -1456,12 +1464,14 @@ export class Interaction {
     const callCount = Math.max(count(call.callCount), 1);
     // A repeat that enriches a retained report is priced from the merged report.
     const callPurpose =
-      retained?.callPurpose ?? nonEmpty(call.callPurpose) ?? nonEmpty(ambientDetails?.callPurpose);
+      retained?.callPurpose ??
+      nonEmpty(call.callPurpose) ??
+      nonEmpty(currentCallDetails()?.callPurpose);
     const flag = (v: unknown, fallback: unknown) =>
       typeof v === 'boolean' ? v : typeof fallback === 'boolean' ? fallback : undefined;
     const fallbackUsed =
-      retained?.fallbackUsed ?? flag(call.fallbackUsed, ambientDetails?.fallbackUsed);
-    const byok = retained?.byok ?? flag(call.byok, ambientDetails?.byok);
+      retained?.fallbackUsed ?? flag(call.fallbackUsed, currentCallDetails()?.fallbackUsed);
+    const byok = retained?.byok ?? flag(call.byok, currentCallDetails()?.byok);
     const agentName = retained?.agentName ?? call.agentName;
     // Credits follow the cost rules: never for a cancelled call, the hook only for a successful one.
     let credits = call.errorType === 'cancelled' ? undefined : creditsOf(call.credits);
@@ -1499,7 +1509,7 @@ export class Interaction {
       basis.usageKnown
     ) {
       try {
-        const raw = withCallDetails({ ...ambientDetails, wrapperSpan: undefined }, () =>
+        const raw = withCallDetails({ ...currentCallDetails(), wrapperSpan: undefined }, () =>
           creditsFn({
             provider: basis.provider,
             model: basis.rawModel ?? basis.model,
@@ -1528,9 +1538,9 @@ export class Interaction {
     }
     // Masked here, so an event never holds unmasked content; sent and dropped with the call event.
     const content =
-      this.capturesCallContent || (ambientDetails?.wrapperSpan && this.capturesWrapperContent)
+      this.capturesCallContent || (currentCallDetails()?.wrapperSpan && this.capturesWrapperContent)
         ? captureCallContent({
-            inputMessages: call.inputMessages ?? ambientDetails?.inputMessages,
+            inputMessages: call.inputMessages ?? currentCallDetails()?.inputMessages,
             outputText: call.outputText,
             outputToolCalls: call.outputToolCalls,
           })
@@ -1549,7 +1559,7 @@ export class Interaction {
       typeof call.startedAt === 'number' &&
       Number.isFinite(call.startedAt) &&
       Number.isFinite(endedAt - startedAt);
-    const firstTokenAt = call.firstTokenAt ?? ambientDetails?.firstTokenAt;
+    const firstTokenAt = call.firstTokenAt ?? currentCallDetails()?.firstTokenAt;
     const recorded: RecordedCall = {
       provider: call.provider,
       model: call.model ? canonicalModel(call.model) : call.model,
@@ -1591,7 +1601,7 @@ export class Interaction {
       endedAt,
       matched: false,
       content,
-      spanId: ambientDetails?.wrapperSpan?.spanId,
+      spanId: currentCallDetails()?.wrapperSpan?.spanId,
     };
     if (responseKey) {
       const earlier = this.#seen.get(responseKey);
