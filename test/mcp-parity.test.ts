@@ -332,7 +332,13 @@ describe.each(['v1', 'v2'] as const)('MCP parity rules (%s)', (sdk) => {
       expect(listing).toHaveBeenCalledOnce();
       expect(abortedWhileHeld).toBe(true);
       expect(eventsWhileHeld).toHaveLength(2);
-      expect(eventsWhileHeld[1]?.properties).toMatchObject({
+      expect(eventsWhileHeld[1]?.properties).toEqual({
+        server_name: 'cancel-context-lookup',
+        server_version: '1',
+        auth_method: 'none',
+        interaction_id: 'shared-interaction',
+        tool_name: 'unknown',
+        argument_keys: [],
         progress_requested: false,
         request_id: '7',
         tool_status: 'error',
@@ -342,7 +348,6 @@ describe.each(['v1', 'v2'] as const)('MCP parity rules (%s)', (sdk) => {
         retry_count: 1,
         ms_since_previous_call: expect.any(Number),
       });
-      expect(eventsWhileHeld[1]?.properties).not.toHaveProperty('duration_ms');
       await rpc('tools/call', params, 8);
       expect(
         analytics

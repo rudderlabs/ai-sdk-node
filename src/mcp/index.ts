@@ -929,6 +929,7 @@ class Connection {
       };
       const hash = argumentsHash(name, held.args);
       held.countOnCancel = () => {
+        held.props.argument_keys = registeredNames(Object.keys(held.args ?? {}), undefined);
         const count = () => this.countToolCall(held, params, hash, name);
         if (ctx.ready) held.gate = ctx.ready.then(() => safe(count, 'mcp'));
         else count();
