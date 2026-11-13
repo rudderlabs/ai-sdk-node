@@ -75,7 +75,12 @@ function maskAttributes(attributes: Attributes, all: boolean, masked = false): A
   const result: Attributes = {};
   for (const [key, value] of Object.entries(attributes)) {
     if (alwaysStripped(key)) continue;
-    const kept = !masked && (all || isContentAttribute(key)) ? maskValue(value) : value;
+    const kept =
+      (!masked && (all || isContentAttribute(key))) ||
+      key === 'exception.message' ||
+      key === 'exception.stacktrace'
+        ? maskValue(value)
+        : value;
     if (kept !== undefined) result[key] = kept;
   }
   return result;

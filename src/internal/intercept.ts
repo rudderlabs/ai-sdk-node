@@ -165,7 +165,17 @@ export function wrapStream<S extends object>(
           if (keep !== false) yield next.value;
         }
       } finally {
-        if (!completed && !threw) await withWrapperSpan(ctx, () => iterator.return?.());
+        if (!completed && !threw) {
+          // Closing a stream must not replace or delay a consumer error, including
+          // for-await's implicit return() when the consumer throws outside this iterator.
+          try {
+            void Promise.resolve(withWrapperSpan(ctx, () => iterator.return?.())).catch(
+              () => undefined,
+            );
+          } catch {
+            /* Cleanup errors are ignored. */
+          }
+        }
       }
     } catch (err) {
       finish('error', err);
@@ -374,6 +384,7 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
           if (!interaction || failed) return;
           failed = true;
           const errorType = errorTypeForError(err);
+          if (scopedDetails.wrapperSpan) scopedDetails.wrapperSpan.error = err;
           if (wasRecorded(err)) {
             finishWrapperSpan(
               scopedDetails.wrapperSpan,
@@ -429,7 +440,9 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
       let pending: unknown;
       try {
         pending = withWrapperSpan(scopedDetails.wrapperSpan, () =>
-          withCallDetails(scopedDetails, () => original(params, ...args.slice(1))),
+          withCallDetails({ ...scopedDetails, wrapperSpan: undefined }, () =>
+            original(params, ...args.slice(1)),
+          ),
         );
       } catch (err) {
         onError(err);
@@ -458,6 +471,7 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
       // the caller consumes parsed data, so raw-response callers retain the untouched body.
       const onParseError = (err: unknown): void => {
         if (!interaction) return;
+        if (scopedDetails.wrapperSpan) scopedDetails.wrapperSpan.error = err;
         finishWrapperSpan(
           scopedDetails.wrapperSpan,
           interaction,
@@ -742,6 +756,7 @@ export class BaseStreamObserver implements StreamObserver {
       err = { name: 'APIError' };
     }
     if (end === 'error') {
+      if (this.details?.wrapperSpan) this.details.wrapperSpan.error = err;
       const errorType = errorTypeForError(err);
       // An aborted request is the consumer going away, not a provider failure.
       if (errorType !== 'cancelled') {

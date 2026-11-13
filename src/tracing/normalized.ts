@@ -1,3 +1,4 @@
+import { stripBinary } from '../core/normalize.js';
 import { debug } from '../core/debug.js';
 import type { NormalizedSpan } from './normalized-types.js';
 import { LIBRARY_NAME } from '../core/constants.js';
@@ -37,6 +38,9 @@ export interface NormalizedSpanOptions {
   eventName?: string | undefined;
   maxEventBytes?: number | undefined;
   identity?: SpanIdentity | undefined;
+  /** SDK spans use product identity; only the OTel processor defaults to trace identity. */
+  traceIdentityFallback?: boolean | undefined;
+  messageContext?: Record<string, unknown> | undefined;
   extraProperties?: Record<string, unknown> | undefined;
   sessionId?: string | undefined;
   conversationId?: string | undefined;
@@ -74,7 +78,7 @@ export function normalizedSpanToTrackMessage(
   const durationNanos = endNanos > startNanos ? endNanos - startNanos : 0n;
 
   const rawContent = {
-    attributes: span.attributes,
+    attributes: stripBinary(span.attributes) as typeof span.attributes,
     events: span.events,
     resourceAttributes: span.resource.attributes,
     scopeAttributes: getScopeAttributes(span),
@@ -106,7 +110,7 @@ export function normalizedSpanToTrackMessage(
   const conversationId =
     asString(span.attributes['gen_ai.conversation.id']) ?? options.conversationId;
   if (conversationId) properties.conversation_id = conversationId;
-  const genAi = options.genAi ?? summarizeGenAi(span);
+  const genAi = options.genAi ?? summarizeGenAi({ ...span, attributes: content.attributes });
   if (Object.keys(genAi).length > 0) properties.gen_ai = genAi;
   properties.truncated = false;
   properties.otlp = otlp;
@@ -117,16 +121,20 @@ export function normalizedSpanToTrackMessage(
 
   const identity = options.identity ?? defaultIdentity(span);
   const timestamp = new Date(Number(endNanos / 1_000_000n));
+  const anonymousId =
+    asString(identity.anonymousId) ??
+    (options.traceIdentityFallback === false ? undefined : ctx.traceId);
   const message: SpanTrackMessage = {
     event: options.eventName ?? DEFAULT_EVENT_NAME,
     ...(identity.userId ? { userId: identity.userId } : {}),
-    // Always set so every span of a trace shares one anonymous profile, stitched to the user by
-    // the span(s) that carry `user.id`.
-    anonymousId: asString(identity.anonymousId) ?? ctx.traceId,
+    ...(anonymousId ? { anonymousId } : {}),
     messageId: `${ctx.traceId}-${ctx.spanId}`,
     timestamp,
     properties,
-    context: { wrapperLibrary: wrapperLibrary(options) },
+    context: {
+      ...options.messageContext,
+      wrapperLibrary: wrapperLibrary(options),
+    },
   };
 
   const maxBytes = options.maxEventBytes ?? DEFAULT_MAX_EVENT_BYTES;

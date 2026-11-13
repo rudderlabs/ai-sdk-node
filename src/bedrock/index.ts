@@ -352,6 +352,7 @@ export function wrapBedrock<T extends Sender>(
       safe(() => close?.(), 'bedrock');
       safe(() => {
         const errorType = errorTypeForError(error);
+        if (callDetails.wrapperSpan) callDetails.wrapperSpan.error = error;
         if (wasRecorded(error)) {
           finishWrapperSpan(
             callDetails.wrapperSpan,
@@ -417,7 +418,7 @@ export function wrapBedrock<T extends Sender>(
     let pending: unknown;
     try {
       pending = withWrapperSpan(callDetails.wrapperSpan, () =>
-        withCallDetails(callDetails, () => send(command, ...args)),
+        withCallDetails({ ...callDetails, wrapperSpan: undefined }, () => send(command, ...args)),
       );
     } catch (error) {
       return fail(error);

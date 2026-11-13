@@ -100,7 +100,7 @@ it.each(['manual', 'wrapper'] as const)(
     }
     const task = nested.find((event) => event.properties.span_name === 'task-tool')!;
     const bob = nested.find((event) => event.properties.span_name === 'bob-tool')!;
-    expect(task.anonymousId).toBe(task.properties.trace_id);
+    expect(task.anonymousId).toBe('ai_system');
     expect(task).not.toHaveProperty('userId');
     expect(bob.userId).toBe('bob');
     expect(task.anonymousId).not.toBe(bob.anonymousId);

@@ -1,3 +1,4 @@
+import { stripBinary } from '../core/normalize.js';
 import { diag } from '@opentelemetry/api';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { TRACING_INTEGRATION } from './constants.js';
@@ -56,8 +57,11 @@ export function spanToTrackMessage(
   options: MapperOptions = {},
   preset: IntegrationPreset = OTEL_PRESET,
 ): SpanTrackMessage | undefined {
-  let genAi = summarizeGenAi(span);
-  if (preset.summarizeGenAi) genAi = preset.summarizeGenAi(span, genAi);
+  const normalized = Object.assign(Object.create(span) as ReadableSpan, {
+    attributes: stripBinary(span.attributes) as ReadableSpan['attributes'],
+  });
+  let genAi = summarizeGenAi(normalized);
+  if (preset.summarizeGenAi) genAi = preset.summarizeGenAi(normalized, genAi);
   return normalizedSpanToTrackMessage(span, {
     captureContent: options.captureContent,
     eventName: options.eventName,

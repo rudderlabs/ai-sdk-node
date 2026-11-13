@@ -527,6 +527,7 @@ export function wrapGoogleGenAI<T extends object>(
       const fail = (error: unknown): never => {
         safe(() => {
           const errorType = errorTypeForError(error);
+          if (callDetails.wrapperSpan) callDetails.wrapperSpan.error = error;
           if (wasRecorded(error)) {
             finishWrapperSpan(
               callDetails.wrapperSpan,
@@ -560,7 +561,9 @@ export function wrapGoogleGenAI<T extends object>(
       let pending: unknown;
       try {
         pending = withWrapperSpan(callDetails.wrapperSpan, () =>
-          withCallDetails(callDetails, () => original.apply(owner, args)),
+          withCallDetails({ ...callDetails, wrapperSpan: undefined }, () =>
+            original.apply(owner, args),
+          ),
         );
       } catch (error) {
         return fail(error);

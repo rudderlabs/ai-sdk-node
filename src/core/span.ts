@@ -3,7 +3,11 @@ import { randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 import type { NormalizedSpan } from '../tracing/normalized-types.js';
 import { normalizedSpanToTrackMessage } from '../tracing/normalized.js';
-import { LIBRARY_NAME } from './constants.js';
+import { LIBRARY_NAME, SYSTEM_ANONYMOUS_ID } from './constants.js';
+import { resolveIdentity } from './cookies.js';
+import { stripBinary } from './normalize.js';
+import type { AnalyticsClient, MessageContext } from './types.js';
+import type { WrapperLibrary as SpanTrackWrapper, SpanIdentity } from '../tracing/types.js';
 import { rememberClient } from './emit.js';
 import { reportError, safe } from './debug.js';
 import type { CallContent } from './call-content.js';
@@ -24,6 +28,7 @@ export interface SpanHandle {
 }
 export interface SdkSpanContext {
   interactionId?: string | undefined;
+  interaction?: Interaction | undefined;
   traceId: string;
   spanId: string;
   ended: boolean;
@@ -31,6 +36,12 @@ export interface SdkSpanContext {
 }
 export interface WrapperSpan extends SdkSpanContext {
   startedAt: number;
+  analytics: AnalyticsClient | null | undefined;
+  identity: SpanIdentity;
+  messageContext: MessageContext | undefined;
+  captureContent: boolean;
+  recording?: boolean | undefined;
+  error?: unknown;
   parentSpanId?: string | undefined;
 }
 const validTrace = (id: unknown): id is string =>
@@ -48,8 +59,7 @@ export const newTraceId = (): string => randomId(16);
 
 function sdkParent(interaction: Interaction | undefined): SdkSpanContext | undefined {
   let active = state.spanStore.getStore();
-  while (active && (active.ended || active.interactionId !== interaction?.id))
-    active = active.parent;
+  while (active && (active.ended || active.interaction !== interaction)) active = active.parent;
   return active;
 }
 
@@ -64,19 +74,45 @@ function otelParent(): { traceId: string; spanId: string } | undefined {
   }
   return undefined;
 }
+function capturedDestination(interaction: Interaction | undefined) {
+  const context = state.contextStore.getStore();
+  const identity = interaction
+    ? { userId: interaction.userId, anonymousId: interaction.anonymousId }
+    : resolveIdentity({}, context);
+  return {
+    interaction,
+    analytics: interaction ? interaction.analytics : (context?.analytics ?? state.config.analytics),
+    identity: {
+      userId: identity.userId,
+      anonymousId: identity.anonymousId ?? (identity.userId ? undefined : SYSTEM_ANONYMOUS_ID),
+    },
+    messageContext: stripBinary(interaction ? interaction.spanMessageContext : context?.context) as
+      MessageContext | undefined,
+    captureContent: interaction?.captureContent ?? state.config.captureContent,
+  };
+}
+function spanParent(interaction: Interaction | undefined, active: SdkSpanContext | undefined) {
+  const candidate = active ?? otelParent();
+  const traceId = interaction
+    ? interaction.spanTraceId(candidate?.traceId)
+    : (candidate?.traceId ?? newTraceId());
+  return {
+    traceId,
+    parentSpanId: candidate?.traceId === traceId ? candidate.spanId : undefined,
+  };
+}
 export function beginWrapperSpan(
   interaction: Interaction,
   startedAt: number,
 ): WrapperSpan | undefined {
   if (!state.config.emitSpans || state.untracked.getStore() || interaction.ended) return undefined;
   const active = sdkParent(interaction);
-  const parent = active ?? otelParent();
   return {
+    ...capturedDestination(interaction),
+    ...spanParent(interaction, active),
     interactionId: interaction.id,
-    traceId: parent?.traceId ?? interaction.sdkTraceId,
     spanId: randomId(8),
     startedAt,
-    parentSpanId: parent?.spanId,
     ended: false,
     parent: active,
   };
@@ -94,14 +130,12 @@ function send(
   failed = error !== undefined,
 ): void {
   safe(() => {
-    const analytics =
-      interaction?.analytics ?? state.contextStore.getStore()?.analytics ?? state.config.analytics;
+    const analytics = ctx.analytics;
     if (!analytics) return;
     const endedAt = Date.now();
     const errorMessage =
       error instanceof Error ? error.message : typeof error === 'string' ? error : undefined;
-    const userId = interaction?.userId;
-    const anonymousId = interaction?.anonymousId;
+    const { userId, anonymousId } = ctx.identity;
     const attrs = {
       ...attributes,
       ...(interaction
@@ -147,8 +181,12 @@ function send(
       droppedLinksCount: 0,
     };
     const message = normalizedSpanToTrackMessage(normalized, {
-      captureContent: interaction?.captureContent ?? state.config.captureContent,
+      captureContent: ctx.captureContent,
       contentMasked,
+      identity: ctx.identity,
+      messageContext: ctx.messageContext,
+      wrapperLibrary: ctx.messageContext?.wrapperLibrary as SpanTrackWrapper | undefined,
+      traceIdentityFallback: false,
     });
     if (!message) return;
     rememberClient(analytics);
@@ -172,7 +210,7 @@ export function finishWrapperSpan(
   content?: CallContent,
   httpStatus?: number,
 ): string | undefined {
-  if (!ctx || ctx.ended) return undefined;
+  if (!ctx || ctx.ended || ctx.interaction !== interaction) return undefined;
   ctx.ended = true;
   const attributes: Record<string, unknown> = {
     'rudderstack.span_source': 'wrapper',
@@ -208,8 +246,9 @@ export function finishWrapperSpan(
     `chat ${call.requestedModel ?? call.model ?? ''}`.trim(),
     attributes,
     interaction,
-    call.errorType,
+    ctx.error ?? call.errorType,
     true,
+    call.errorType !== undefined,
   );
   return ctx.spanId;
 }
@@ -224,15 +263,14 @@ export function span<T>(options: SpanOptions, cb: (handle: SpanHandle) => T): T 
   if (!state.config.emitSpans || state.untracked.getStore()) return cb(noop);
   const interaction = state.interactionStore.getStore();
   const active = sdkParent(interaction);
-  const parent = active ?? otelParent();
   const ctx: WrapperSpan = {
+    ...capturedDestination(interaction),
+    ...spanParent(interaction, active),
     interactionId: interaction?.id,
-    traceId: parent?.traceId ?? interaction?.sdkTraceId ?? newTraceId(),
     spanId: randomId(8),
     startedAt: Date.now(),
     ended: false,
     parent: active,
-    parentSpanId: parent?.spanId,
   };
   let attributes = {
     ...options.attributes,

@@ -21,6 +21,7 @@ import { resolveIdentity, withSessionId, type CookieInput, type RequestLike } fr
 import { debug, reportError, RudderStackAiError, safe, warnOnce } from './debug.js';
 import { emit, fitResponseProperties, fitToolEventProperties } from './emit.js';
 import { answerEnd, normalizeToolErrorType, statusForErrorType } from './errors.js';
+import { stripBinary } from './normalize.js';
 import { creditsOf, priceCall, round8 } from './pricing.js';
 import {
   canonicalModel,
@@ -981,7 +982,15 @@ export class Interaction {
   #sdkTraceId: string | undefined;
   /** @internal The lazily allocated SDK span trace; independent of application traceId. */
   get sdkTraceId(): string {
-    return (this.#sdkTraceId ??= newTraceId());
+    return this.spanTraceId();
+  }
+  /** @internal The first SDK span fixes the trace, including an inherited OTel trace. */
+  spanTraceId(parentTraceId?: string): string {
+    return (this.#sdkTraceId ??= parentTraceId ?? newTraceId());
+  }
+  /** @internal Start context copied into SDK span messages. */
+  get spanMessageContext(): MessageContext | undefined {
+    return this.#context;
   }
   /** Adapter that recorded the first call; tags every event of the interaction. */
   integration: Integration | undefined;
@@ -1312,6 +1321,20 @@ export class Interaction {
    * A wrapper merged into a span is accepted so its tool calls can still be recorded.
    */
   recordCall(call: LlmCall): boolean {
+    const details = ambientDetails;
+    const candidate = details?.wrapperSpan;
+    if (!candidate) return this.#completeCall(call);
+    const wrapperSpan =
+      candidate.interaction === this && !candidate.recording ? candidate : undefined;
+    if (wrapperSpan) wrapperSpan.recording = true;
+    // Hooks can reenter recordCall; only the owning report may complete or join this invocation.
+    return withCallDetails(
+      candidate && candidate.interaction !== this ? {} : { ...details, wrapperSpan },
+      () => this.#completeCall(call),
+    );
+  }
+
+  #completeCall(call: LlmCall): boolean {
     const wrapperSpan = ambientDetails?.wrapperSpan;
     const completion: { call: LlmCall; content?: CallContent | undefined; captured: boolean } = {
       call,
@@ -1352,6 +1375,7 @@ export class Interaction {
       ...call,
       provider: routedProvider(call.provider, call.model),
       requestedModel: routedModel(text(call.requestedModel), call.model),
+      finishReason: text(stripBinary(call.finishReason)) ?? undefined,
     };
     completion.call = call;
     if (this.ended) {
