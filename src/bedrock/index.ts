@@ -1,4 +1,4 @@
-import { beginWrapperSpan, finishWrapperSpan } from '../core/span.js';
+import { beginWrapperSpan, finishWrapperSpan, withWrapperSpan } from '../core/span.js';
 /** Native Amazon Bedrock Runtime Converse wrapper: `@rudderstack/ai/bedrock`. */
 import { ConverseCommand, ConverseStreamCommand } from '@aws-sdk/client-bedrock-runtime';
 import { safe } from '../core/debug.js';
@@ -416,7 +416,9 @@ export function wrapBedrock<T extends Sender>(
     };
     let pending: unknown;
     try {
-      pending = withCallDetails(callDetails, () => send(command, ...args));
+      pending = withWrapperSpan(callDetails.wrapperSpan, () =>
+        withCallDetails(callDetails, () => send(command, ...args)),
+      );
     } catch (error) {
       return fail(error);
     }

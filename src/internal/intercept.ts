@@ -141,6 +141,7 @@ export function wrapStream<S extends object>(
 
   async function* iterate(): AsyncGenerator<unknown, void, undefined> {
     let completed = false;
+    let threw = false;
     try {
       const ctx =
         observer instanceof BaseStreamObserver ? observer.details?.wrapperSpan : undefined;
@@ -149,7 +150,13 @@ export function wrapStream<S extends object>(
       );
       try {
         while (true) {
-          const next = await withWrapperSpan(ctx, () => iterator.next());
+          let next: IteratorResult<unknown>;
+          try {
+            next = await withWrapperSpan(ctx, () => iterator.next());
+          } catch (err) {
+            threw = true;
+            throw err;
+          }
           if (next.done) {
             completed = true;
             break;
@@ -158,7 +165,7 @@ export function wrapStream<S extends object>(
           if (keep !== false) yield next.value;
         }
       } finally {
-        if (!completed) await withWrapperSpan(ctx, () => iterator.return?.());
+        if (!completed && !threw) await withWrapperSpan(ctx, () => iterator.return?.());
       }
     } catch (err) {
       finish('error', err);
@@ -447,6 +454,24 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
           response.status,
         );
       };
+      // Parse failures were never product calls. Finish only the invocation span, lazily when
+      // the caller consumes parsed data, so raw-response callers retain the untouched body.
+      const onParseError = (err: unknown): void => {
+        if (!interaction) return;
+        finishWrapperSpan(
+          scopedDetails.wrapperSpan,
+          interaction,
+          {
+            provider,
+            model,
+            integration,
+            startedAt,
+            usageKnown: false,
+            errorType: errorTypeForError(err),
+          },
+          interaction.capturesWrapperContent ? captureCallContent(scopedDetails) : undefined,
+        );
+      };
       if (fallback && isApiPromise(pending))
         return withFallback(
           pending,
@@ -460,6 +485,7 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
             );
           },
           onRawResponse,
+          onParseError,
         );
       if (isApiPromise(pending)) {
         // HTTP failures surface on responsePromise; the caller still gets the original rejection.
@@ -469,6 +495,7 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         return observeRawResponse(
           pending._thenUnwrap((data, props) => onSuccess(data, props?.response)) as ApiPromiseFull,
           onRawResponse,
+          onParseError,
         );
       }
       return Promise.resolve(pending).then(onSuccess, (err: unknown) => {
@@ -488,9 +515,28 @@ type ApiPromiseFull = ApiPromiseLike &
 function observeRawResponse(
   promise: ApiPromiseFull,
   onResponse: (response: Response) => void,
+  onParseError: (err: unknown) => void,
 ): ApiPromiseFull {
+  const rejected = (err: unknown): never => {
+    safe(() => onParseError(err), 'intercept');
+    throw err;
+  };
+  const parsed = () => Promise.resolve(promise).catch(rejected);
   return new Proxy(promise, {
     get(target, prop) {
+      if (prop === 'then')
+        return (ok?: (value: unknown) => unknown, ko?: (err: unknown) => unknown) =>
+          parsed().then(ok, ko);
+      if (prop === 'catch') return (ko?: (err: unknown) => unknown) => parsed().catch(ko);
+      if (prop === 'finally') return (done?: () => void) => parsed().finally(done);
+      if (prop === 'withResponse') return () => target.withResponse().catch(rejected);
+      if (prop === '_thenUnwrap')
+        return (transform: (data: unknown, props?: { response?: Response }) => unknown) =>
+          observeRawResponse(
+            target._thenUnwrap(transform) as ApiPromiseFull,
+            onResponse,
+            onParseError,
+          );
       if (prop === 'asResponse')
         return () =>
           target.asResponse().then((response) => {
@@ -516,6 +562,7 @@ function withFallback(
   onError: (err: unknown) => void,
   resend: (retry: NonNullable<PreparedStream['fallback']>) => unknown,
   onRawResponse: (response: Response) => void,
+  onParseError: (err: unknown) => void,
 ): unknown {
   // Boxed: an APIPromise is thenable, and resolving with it would parse it here.
   const answered = first.responsePromise.then(
@@ -533,9 +580,11 @@ function withFallback(
   );
   answered.then(undefined, onError);
   const chosen = answered.then(({ promise }) => ({
-    promise: promise._thenUnwrap((data, props) =>
-      onSuccess(data, props?.response),
-    ) as ApiPromiseFull,
+    promise: observeRawResponse(
+      promise._thenUnwrap((data, props) => onSuccess(data, props?.response)) as ApiPromiseFull,
+      onRawResponse,
+      onParseError,
+    ),
   }));
   chosen.then(undefined, () => undefined); // the caller sees the rejection when it awaits
   const settled = () => chosen.then(({ promise }) => promise as PromiseLike<unknown>);

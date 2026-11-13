@@ -23,6 +23,7 @@ export interface SpanHandle {
   end(): void;
 }
 export interface SdkSpanContext {
+  interactionId?: string | undefined;
   traceId: string;
   spanId: string;
   ended: boolean;
@@ -45,6 +46,13 @@ function randomId(bytes: number): string {
 }
 export const newTraceId = (): string => randomId(16);
 
+function sdkParent(interaction: Interaction | undefined): SdkSpanContext | undefined {
+  let active = state.spanStore.getStore();
+  while (active && (active.ended || active.interactionId !== interaction?.id))
+    active = active.parent;
+  return active;
+}
+
 // Optional API bridge: no import of the OTel SDK or mandatory dependency on its API.
 function otelParent(): { traceId: string; spanId: string } | undefined {
   try {
@@ -61,10 +69,10 @@ export function beginWrapperSpan(
   startedAt: number,
 ): WrapperSpan | undefined {
   if (!state.config.emitSpans || state.untracked.getStore() || interaction.ended) return undefined;
-  let active = state.spanStore.getStore();
-  while (active?.ended) active = active.parent;
+  const active = sdkParent(interaction);
   const parent = active ?? otelParent();
   return {
+    interactionId: interaction.id,
     traceId: parent?.traceId ?? interaction.sdkTraceId,
     spanId: randomId(8),
     startedAt,
@@ -92,9 +100,8 @@ function send(
     const endedAt = Date.now();
     const errorMessage =
       error instanceof Error ? error.message : typeof error === 'string' ? error : undefined;
-    const scope = state.contextStore.getStore();
-    const userId = interaction?.userId ?? scope?.userId;
-    const anonymousId = interaction?.anonymousId ?? scope?.anonymousId;
+    const userId = interaction?.userId;
+    const anonymousId = interaction?.anonymousId;
     const attrs = {
       ...attributes,
       ...(interaction
@@ -216,10 +223,10 @@ const noop: SpanHandle = Object.freeze({
 export function span<T>(options: SpanOptions, cb: (handle: SpanHandle) => T): T {
   if (!state.config.emitSpans || state.untracked.getStore()) return cb(noop);
   const interaction = state.interactionStore.getStore();
-  let active = state.spanStore.getStore();
-  while (active?.ended) active = active.parent;
+  const active = sdkParent(interaction);
   const parent = active ?? otelParent();
   const ctx: WrapperSpan = {
+    interactionId: interaction?.id,
     traceId: parent?.traceId ?? interaction?.sdkTraceId ?? newTraceId(),
     spanId: randomId(8),
     startedAt: Date.now(),
