@@ -100,6 +100,169 @@ async function initializeClient(options: WrapMcpServerOptions = {}, clientInfo =
 
 describe('MCP request identity and remembered clients', () => {
   it.each([false, true])(
+    'uses clientInfoFallback for calls and client-seen with async identify=%s',
+    async (asyncIdentify) => {
+      const identify = vi.fn<NonNullable<WrapMcpServerOptions['identify']>>(() =>
+        asyncIdentify ? Promise.resolve({ userId: 'user-a' }) : { userId: 'user-a' },
+      );
+      const clientInfoFallback = vi.fn(() => CLIENT);
+      const { analytics, rpc } = await rawServer({ identify, clientInfoFallback });
+      const reply = await rpc('tools/call', {
+        name: 'lookup',
+        arguments: { workspace_id: 'workspace-a' },
+        _meta: { 'io.modelcontextprotocol/clientInfo': {} },
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(reply.result).toEqual({ content: [] });
+      expect(clientInfoFallback).toHaveBeenCalledExactlyOnceWith(identify.mock.calls[0]?.[1]);
+      for (const event of ['mcp_tool_called', 'mcp_client_seen'])
+        expect(analytics.one(event).properties).toMatchObject({
+          client_name: CLIENT.name,
+          client_version: CLIENT.version,
+        });
+    },
+  );
+
+  it.each(['initialize', 'metadata', 'connection'])(
+    '%s client wins over clientInfoFallback',
+    async (source) => {
+      const clientInfoFallback = vi.fn(() => ({ name: 'fallback' }));
+      const { analytics, rpc } =
+        source === 'connection'
+          ? await initializeClient({ clientInfoFallback })
+          : await authenticatedServer({ clientInfoFallback });
+      if (source === 'initialize') {
+        await rpc('initialize', {
+          protocolVersion: '2025-06-18',
+          clientInfo: CLIENT,
+          capabilities: {},
+        });
+        expect(analytics.one('mcp_client_seen').properties.client_name).toBe(CLIENT.name);
+      } else {
+        await rpc('tools/call', {
+          name: 'lookup',
+          arguments: {},
+          ...(source === 'metadata' && { _meta: META }),
+        });
+        expect(analytics.one('mcp_tool_called').properties.client_name).toBe(CLIENT.name);
+      }
+      expect(clientInfoFallback).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([undefined, { name: '  ', version: '' }])(
+    'uses clientInfoFallback when resolveClient returns no known client: %j',
+    async (client) => {
+      const { analytics, rpc } = await rawServer({
+        resolveClient: () => client,
+        clientInfoFallback: () => CLIENT,
+      });
+      await rpc('tools/call', { name: 'lookup', arguments: {} });
+      expect(analytics.one('mcp_tool_called').properties.client_name).toBe(CLIENT.name);
+    },
+  );
+
+  it.each([false, true])(
+    'remembered client wins over clientInfoFallback with async identify=%s',
+    async (asyncIdentify) => {
+      await initializeClient();
+      const clientInfoFallback = vi.fn(() => ({ name: 'fallback' }));
+      const { analytics, rpc } = await authenticatedServer({
+        identify: asyncIdentify ? async (auth) => IDENTIFY(auth, auth) : IDENTIFY,
+        clientInfoFallback,
+      });
+      const reply = await rpc('tools/call', { name: 'lookup', arguments: {} });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(reply.result).toEqual({ content: [] });
+      expect(analytics.one('mcp_tool_called').properties).toMatchObject({
+        client_name: CLIENT.name,
+        client_version: CLIENT.version,
+      });
+      expect(clientInfoFallback).not.toHaveBeenCalled();
+    },
+  );
+
+  it('resolveClient still wins over remembered client with clientInfoFallback configured', async () => {
+    await initializeClient();
+    const clientInfoFallback = vi.fn(() => ({ name: 'fallback' }));
+    const { analytics, rpc } = await authenticatedServer({
+      resolveClient: () => ({ name: 'resolver' }),
+      clientInfoFallback,
+    });
+    await rpc('tools/call', { name: 'lookup', arguments: {} });
+    expect(analytics.one('mcp_tool_called').properties.client_name).toBe('resolver');
+    expect(clientInfoFallback).not.toHaveBeenCalled();
+  });
+
+  it('keeps tool calls working when clientInfoFallback throws', async () => {
+    const clientInfoFallback = vi.fn(() => {
+      throw new Error('secret-fallback-error');
+    });
+    const { analytics, rpc } = await rawServer({ clientInfoFallback });
+    const reply = await rpc('tools/call', { name: 'lookup', arguments: {} });
+    expect(reply.result).toEqual({ content: [] });
+    expect(analytics.one('mcp_tool_called').properties).not.toHaveProperty('client_name');
+    expect(clientInfoFallback).toHaveBeenCalledOnce();
+    expect(JSON.stringify(analytics.events)).not.toContain('secret-fallback-error');
+  });
+
+  it.each(['Promise', 'thenable'])(
+    'swallows a rejected %s returned by clientInfoFallback',
+    async (kind) => {
+      const error = new Error('secret-fallback-rejection');
+      const returned =
+        kind === 'Promise'
+          ? Promise.reject(error)
+          : {
+              ...CLIENT,
+              then: (_resolve: unknown, reject: (reason: unknown) => void) => reject(error),
+            };
+      const then = vi.spyOn(returned, 'then');
+      let fallbackCalls = 0;
+      const clientInfoFallback = () => {
+        fallbackCalls++;
+        return returned as never;
+      };
+      const { analytics, rpc } = await rawServer({ clientInfoFallback });
+      const reply = await rpc('tools/call', { name: 'lookup', arguments: {} });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(reply.result).toEqual({ content: [] });
+      expect(then.mock.calls.some((call) => typeof call[1] === 'function')).toBe(true);
+      expect(analytics.one('mcp_tool_called').properties).not.toHaveProperty('client_name');
+      expect(analytics.one('mcp_tool_called').properties).not.toHaveProperty('client_version');
+      expect(fallbackCalls).toBe(1);
+      expect(JSON.stringify(analytics.events)).not.toContain('secret-fallback-rejection');
+    },
+  );
+
+  it.each(['resolveClient', 'clientInfoFallback'] as const)(
+    '%s labels initialize after identify resolves later than the response',
+    async (resolver) => {
+      let resolveIdentify!: (identity: { userId: string }) => void;
+      const identified = new Promise<{ userId: string }>((resolve) => {
+        resolveIdentify = resolve;
+      });
+      const { analytics, rpc } = await rawServer({
+        identify: () => identified,
+        [resolver]: () => CLIENT,
+      });
+      const reply = await rpc('initialize', {
+        protocolVersion: '2025-06-18',
+        clientInfo: { name: '  ', version: '' },
+        capabilities: {},
+      });
+      expect(reply.result).toBeDefined();
+      expect(analytics.named('mcp_client_seen')).toHaveLength(0);
+      resolveIdentify({ userId: 'user-a' });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(analytics.one('mcp_client_seen')).toMatchObject({
+        userId: 'user-a',
+        properties: { client_name: CLIENT.name, client_version: CLIENT.version },
+      });
+    },
+  );
+
+  it.each([false, true])(
     'remembers initialize across server instances with async identify=%s',
     async (asyncIdentify) => {
       const options = {

@@ -86,7 +86,7 @@ export interface McpAuthInfo {
   [key: string]: unknown;
 }
 
-/** Auth info plus the current tool call, passed as identify's second argument and to resolveClient. */
+/** Auth info plus the current tool call, passed to identify and the client resolvers. */
 export interface McpIdentifyContext extends McpAuthInfo {
   /** The current tool's name; absent for other requests. */
   toolName?: string | undefined;
@@ -94,7 +94,7 @@ export interface McpIdentifyContext extends McpAuthInfo {
   arguments?: Record<string, unknown> | undefined;
 }
 
-/** Client details returned by `resolveClient`. */
+/** Client details returned by `resolveClient` and `clientInfoFallback`. */
 export interface McpClientInfo {
   name?: string | undefined;
   version?: string | undefined;
@@ -159,6 +159,13 @@ export interface WrapMcpServerOptions {
     | undefined;
   /** Fallback client details before the remembered initialize client. Throws are swallowed. */
   resolveClient?: ((ctx: McpIdentifyContext | undefined) => McpClientInfo | undefined) | undefined;
+  /**
+   * Client details only when initialize, per-call metadata, connection/session state,
+   * resolveClient and remembered clients provide no name or version. Throws are swallowed.
+   * Feeds client-seen on the same requests as resolveClient.
+   */
+  clientInfoFallback?:
+    ((ctx: McpIdentifyContext | undefined) => McpClientInfo | undefined) | undefined;
   /** Classifies an `isError: true` tool result. Only spec MCP error categories are accepted. */
   classifyToolError?:
     ((toolName: string, result: Record<string, unknown>) => string | undefined) | undefined;
@@ -285,6 +292,7 @@ interface Options {
   analytics: AnalyticsClient | null | undefined;
   identify: WrapMcpServerOptions['identify'];
   resolveClient: WrapMcpServerOptions['resolveClient'];
+  clientInfoFallback: WrapMcpServerOptions['clientInfoFallback'];
   classifyToolError: WrapMcpServerOptions['classifyToolError'];
   rules: Map<string, ToolEventRule>;
   intents: string[] | undefined;
@@ -674,7 +682,7 @@ class Connection {
     };
   }
 
-  /** Apply the resolved request identity, then the last initialize's client as a final fallback. */
+  /** Apply the resolved request identity, then the last initialize's client. */
   private requestIdentity(ctx: RequestCtx, id: Resolved, useRemembered: boolean): void {
     put(ctx.base, 'oauth_client_id', id.oauthClientId);
     put(ctx.base, 'auth_method', opaque(id.authMethod));
@@ -734,6 +742,7 @@ class Connection {
 
   private request(message: Json, extra: unknown): { message: Json; ctx?: RequestCtx } | null {
     const params: Json = isObject(message.params) ? message.params : {};
+    const meta: Json = isObject(params._meta) ? params._meta : {};
     // Capture order and the current TTL before identify can resolve or options can be replaced.
     const initialize =
       message.method === 'initialize'
@@ -756,12 +765,35 @@ class Connection {
     // Filled in place once an async identify resolves.
     const id: Resolved = found instanceof Promise ? {} : found;
     const ctx = this.context(message, extra, id, !(found instanceof Promise), identifyCtx);
-    // Client-seen keeps reporting only the existing sources, without the remembered fallback.
-    const requestClient = {
+    // Client-seen includes resolver details, but never the remembered client alone.
+    const requestClient: Json = {
+      ...(isObject(meta[META_CLIENT_INFO]) ? meta[META_CLIENT_INFO] : {}),
       name: str(ctx.base.client_name),
       version: str(ctx.base.client_version),
     };
-    if (!(found instanceof Promise)) this.requestIdentity(ctx, id, message.method !== 'initialize');
+    const resolveRequestClient = (resolved: Resolved): void => {
+      this.requestIdentity(ctx, resolved, message.method !== 'initialize');
+      if (
+        str(ctx.base.client_name) ||
+        str(ctx.base.client_version) ||
+        !this.options.clientInfoFallback
+      )
+        return;
+      try {
+        const client = this.options.clientInfoFallback(identifyCtx);
+        if (isThenable(client)) {
+          Promise.resolve(client).catch(() => undefined);
+          return;
+        }
+        requestClient.name = clientLabel(client?.name);
+        requestClient.version = clientLabel(client?.version);
+        put(ctx.base, 'client_name', requestClient.name);
+        put(ctx.base, 'client_version', requestClient.version);
+      } catch (err) {
+        reportError('user_callback', 'mcp.clientInfoFallback', err);
+      }
+    };
+    if (!(found instanceof Promise)) resolveRequestClient(id);
     if (found instanceof Promise)
       // Never rejects: the request's events go out (anonymously) whatever the identity was.
       ctx.ready = found
@@ -773,7 +805,7 @@ class Connection {
           ctx.anonKey = resolved.raw?.userId ? '' : (resolved.raw?.anonymousId ?? '');
           ctx.anonymousId = opaque(resolved.anonymousId);
           put(ctx.base, 'account_id', opaque(resolved.accountId));
-          this.requestIdentity(ctx, resolved, message.method !== 'initialize');
+          resolveRequestClient(resolved);
         })
         .catch((err: unknown) => {
           reportError('internal', 'mcp', err);
@@ -782,7 +814,6 @@ class Connection {
           ctx.ready = undefined;
         });
     const method = message.method as string;
-    const meta: Json = isObject(params._meta) ? params._meta : {};
     if (initialize) {
       const client = isObject(params.clientInfo) ? { ...params.clientInfo } : undefined;
       this.initializing.set(ctx.requestId, {
@@ -798,16 +829,12 @@ class Connection {
     }
     if (META_PROTOCOL_VERSION in meta || META_CLIENT_INFO in meta) {
       // 2026-07-28: no initialize; every request names its client.
-      const client: Json = {
-        ...(isObject(meta[META_CLIENT_INFO]) ? meta[META_CLIENT_INFO] : {}),
-        ...requestClient,
-      };
       const capabilities = capabilityNames(meta[META_CLIENT_CAPABILITIES]);
       this.seenPending.set(ctx.requestId, {
         ctx,
         identity: id,
         extra,
-        client,
+        client: requestClient,
         ...(capabilities && { capabilities }),
       });
     }
@@ -1364,17 +1391,21 @@ class Connection {
           init.until,
           init.remember,
         );
-        this.clientSeen(
-          init.ctx,
-          init.identity,
-          init.extra,
-          {
-            ...init.client,
-            name: str(init.ctx.base.client_name),
-            version: str(init.ctx.base.client_version),
-          },
-          init.capabilities,
-        );
+        const seen = () =>
+          this.clientSeen(
+            init.ctx,
+            init.identity,
+            init.extra,
+            {
+              ...init.client,
+              name: str(init.ctx.base.client_name),
+              version: str(init.ctx.base.client_version),
+            },
+            init.capabilities,
+          );
+        // Snapshot labels after identify has applied the fallback.
+        if (init.ctx.ready) void init.ctx.ready.then(() => safe(seen, 'mcp'));
+        else seen();
       }
       return undefined;
     }
@@ -1882,6 +1913,7 @@ function normalizeOptions(options: WrapMcpServerOptions): Options {
     analytics: options.analytics,
     identify: options.identify,
     resolveClient: options.resolveClient,
+    clientInfoFallback: options.clientInfoFallback,
     classifyToolError: options.classifyToolError,
     rules,
     intents: rcOptions.intents?.length ? closedList(rcOptions.intents) : undefined,
