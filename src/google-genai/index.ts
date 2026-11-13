@@ -1,4 +1,10 @@
 import { beginWrapperSpan, finishWrapperSpan, withWrapperSpan } from '../core/span.js';
+import {
+  isWrapperMethod,
+  takeWrapperInvocation,
+  withWrapperInvocation,
+  wrapperMethod,
+} from '../internal/wrapper-invocation.js';
 /**
  * Google Gen AI client wrapper: `@rudderstack/ai/google-genai`.
  *
@@ -477,9 +483,9 @@ export function wrapGoogleGenAI<T extends object>(
     ((client as { vertexai?: unknown }).vertexai === true ? 'gcp.vertex_ai' : 'gcp.gemini');
   const details = callOptions(options);
 
-  const tracked =
-    (original: Method, owner: object, stream: boolean, chatModel?: string): Method =>
-    (...args: unknown[]) => {
+  const tracked = (original: Method, owner: object, stream: boolean, chatModel?: string): Method =>
+    wrapperMethod((...args: unknown[]) => {
+      const invocation = takeWrapperInvocation();
       const inherited = currentCallDetails();
       const scopedDetails = {
         ...details,
@@ -494,10 +500,12 @@ export function wrapGoogleGenAI<T extends object>(
         const params = (args[0] ?? {}) as Record<string, unknown>;
         const model = typeof params.model === 'string' ? params.model : chatModel;
         const request = params.contents ?? params.message;
-        const [interaction, ephemeral] = interactionForCall({
-          analytics: options.analytics,
-          integration: INTEGRATION,
-        });
+        const [interaction, ephemeral] = invocation
+          ? [invocation.interaction, invocation.ephemeral]
+          : interactionForCall({
+              analytics: options.analytics,
+              integration: INTEGRATION,
+            });
         let inputMessages: GenAiMessage[] | undefined;
         if (interaction.capturesWrapperContent) {
           const config = (isRecord(params.config) ? params.config : undefined) ?? {};
@@ -519,7 +527,18 @@ export function wrapGoogleGenAI<T extends object>(
       const callDetails: CallDetails = inputMessages
         ? { ...scopedDetails, inputMessages }
         : scopedDetails;
-      callDetails.wrapperSpan = beginWrapperSpan(interaction, startedAt);
+      callDetails.wrapperSpan = invocation
+        ? invocation.wrapperSpan
+        : beginWrapperSpan(interaction, startedAt);
+      if (state.config.emitSpans && isWrapperMethod(original))
+        return withWrapperSpan(callDetails.wrapperSpan, () =>
+          withCallDetails({ ...callDetails, wrapperSpan: undefined }, () =>
+            withWrapperInvocation(
+              { interaction, ephemeral, wrapperSpan: callDetails.wrapperSpan },
+              () => original.apply(owner, args),
+            ),
+          ),
+        );
       safe(() => {
         interaction.keepMessages(request);
         recordFunctionResponses(interaction, requestParts(request));
@@ -595,7 +614,7 @@ export function wrapGoogleGenAI<T extends object>(
         }, 'google-genai');
         return result;
       }, fail);
-    };
+    });
 
   const proxy = (target: object, methods: Record<string, (value: Method) => unknown>): object =>
     new Proxy(target, {

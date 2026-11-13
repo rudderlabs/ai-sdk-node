@@ -39,6 +39,13 @@ import { state } from '../core/state.js';
 import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
 import { BaseStreamObserver, wrapStream, type Wrapped } from '../internal/intercept.js';
+import {
+  bindWrapperMethod,
+  isWrapperMethod,
+  takeWrapperInvocation,
+  withWrapperInvocation,
+  wrapperMethod,
+} from '../internal/wrapper-invocation.js';
 
 /** Options for {@link wrapBedrock}. */
 export interface WrapBedrockOptions extends CallOptions {
@@ -304,9 +311,11 @@ export function wrapBedrock<T extends Sender>(
   client: T,
   options: WrapBedrockOptions = {},
 ): Wrapped<T> {
-  const send = client.send.bind(client);
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- the helper binds send and preserves its wrapper marker
+  const send = bindWrapperMethod(client.send, client);
   const details = callOptions(options);
-  const trackedSend = (command: unknown, ...args: unknown[]): unknown => {
+  const trackedSend = wrapperMethod((command: unknown, ...args: unknown[]): unknown => {
+    const invocation = takeWrapperInvocation();
     const inherited = currentCallDetails();
     const scopedDetails = {
       ...details,
@@ -328,10 +337,12 @@ export function wrapBedrock<T extends Sender>(
         command as { input?: { modelId?: unknown; messages?: unknown; system?: unknown } }
       ).input;
       const model = typeof input?.modelId === 'string' ? input.modelId : undefined;
-      const [interaction, ephemeral] = interactionForCall({
-        analytics: options.analytics,
-        integration: INTEGRATION,
-      });
+      const [interaction, ephemeral] = invocation
+        ? [invocation.interaction, invocation.ephemeral]
+        : interactionForCall({
+            analytics: options.analytics,
+            integration: INTEGRATION,
+          });
       const inputMessages = interaction.capturesWrapperContent ? inputMessagesOf(input) : undefined;
       return { input, model, interaction, ephemeral, inputMessages };
     }, 'bedrock');
@@ -341,7 +352,18 @@ export function wrapBedrock<T extends Sender>(
     const callDetails: CallDetails = inputMessages
       ? { ...scopedDetails, inputMessages }
       : scopedDetails;
-    callDetails.wrapperSpan = beginWrapperSpan(interaction, startedAt);
+    callDetails.wrapperSpan = invocation
+      ? invocation.wrapperSpan
+      : beginWrapperSpan(interaction, startedAt);
+    if (state.config.emitSpans && isWrapperMethod(send))
+      return withWrapperSpan(callDetails.wrapperSpan, () =>
+        withCallDetails({ ...callDetails, wrapperSpan: undefined }, () =>
+          withWrapperInvocation(
+            { interaction, ephemeral, wrapperSpan: callDetails.wrapperSpan },
+            () => send(command, ...args),
+          ),
+        ),
+      );
     safe(() => {
       recordToolResults(interaction, input?.messages);
       interaction.keepMessages(input?.messages);
@@ -424,7 +446,7 @@ export function wrapBedrock<T extends Sender>(
       return fail(error);
     }
     return Promise.resolve(pending).then(observe, fail);
-  };
+  });
   return new Proxy(client, {
     get(target, property, receiver) {
       if (property === 'unwrapped') return client;

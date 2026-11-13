@@ -21,6 +21,13 @@ import { MAX_MASKED_CODE_POINTS } from '../core/redact.js';
 import { state } from '../core/state.js';
 import { parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, Integration } from '../core/types.js';
+import {
+  bindWrapperMethod,
+  isWrapperMethod,
+  takeWrapperInvocation,
+  withWrapperInvocation,
+  wrapperMethod,
+} from './wrapper-invocation.js';
 
 export type AnyFn = (...args: never[]) => unknown;
 type Interceptor = (original: (...args: unknown[]) => unknown) => (...args: unknown[]) => unknown;
@@ -81,7 +88,7 @@ export function wrapClient<T extends object>(
         if (typeof value === 'function') {
           if (interceptor) {
             return cached(key, value, () =>
-              interceptor((value as AnyFn).bind(obj) as (...a: unknown[]) => unknown),
+              interceptor(bindWrapperMethod(value as AnyFn, obj) as (...a: unknown[]) => unknown),
             );
           }
           const self: object = resources.has(pathKey) ? (receiver as object) : obj;
@@ -317,7 +324,9 @@ function refusal(err: unknown, names: readonly string[]): 'named' | 'unclear' | 
 export function buildInterceptor(spec: InterceptorSpec): Interceptor {
   const { provider, integration, analytics, details } = spec;
   return (original) =>
-    function intercepted(...args: unknown[]): unknown {
+    wrapperMethod(function intercepted(...args: unknown[]): unknown {
+      const invocation = takeWrapperInvocation();
+      const delegate = state.config.emitSpans && isWrapperMethod(original);
       const inherited = currentCallDetails();
       const scopedDetails: CallDetails = {
         ...details,
@@ -341,7 +350,7 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
           return original(...args);
         isStream = params?.stream === true;
         const prepareStream = spec.prepareStream;
-        if (isStream && params && prepareStream) {
+        if (!delegate && isStream && params && prepareStream) {
           const input = params;
           const prepared = safe(() => prepareStream(input), 'intercept');
           if (prepared) ({ params, state: streamState, fallback } = prepared);
@@ -349,14 +358,22 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         // The SDK's own calls (the classifier) are never tracked.
         const resolved = safe(
           () =>
-            state.untracked.getStore() ? undefined : interactionForCall({ analytics, integration }),
+            state.untracked.getStore()
+              ? undefined
+              : invocation
+                ? ([invocation.interaction, invocation.ephemeral] as const)
+                : interactionForCall({ analytics, integration }),
           'intercept',
         );
         [interaction, ephemeral] = resolved ?? [undefined, false];
-        if (interaction) scopedDetails.wrapperSpan = beginWrapperSpan(interaction, startedAt);
+        if (interaction) {
+          scopedDetails.wrapperSpan = invocation
+            ? invocation.wrapperSpan
+            : beginWrapperSpan(interaction, startedAt);
+        }
         model = typeof params?.model === 'string' ? params.model : undefined;
         const onRequest = spec.onRequest;
-        if (interaction && params) {
+        if (!delegate && interaction && params) {
           const tracked = interaction;
           const request = params;
           if (onRequest) safe(() => onRequest(tracked, request), 'intercept');
@@ -368,12 +385,26 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         // A streaming request counts as an open stream from the start, so an answer whose handler
         // returns a helper built on it (e.g. `messages.stream()`) stays open until it is read.
         const tracked = interaction;
-        opened = tracked && isStream ? safe(() => tracked.streamOpened(), 'intercept') : undefined;
+        opened =
+          !delegate && tracked && isStream
+            ? safe(() => tracked.streamOpened(), 'intercept')
+            : undefined;
       } catch (err) {
         // Nothing the SDK does before the request may stop it: sent as the caller wrote it.
         reportError('internal', 'intercept', err);
         safe(() => opened?.(), 'intercept');
         return original(...args);
+      }
+      if (delegate && interaction) {
+        const tracked = interaction;
+        return withWrapperSpan(scopedDetails.wrapperSpan, () =>
+          withCallDetails({ ...scopedDetails, wrapperSpan: undefined }, () =>
+            withWrapperInvocation(
+              { interaction: tracked, ephemeral, wrapperSpan: scopedDetails.wrapperSpan },
+              () => original(...args),
+            ),
+          ),
+        );
       }
       const closeStream = opened && (() => safe(() => opened?.(), 'intercept'));
       let failed = false;
@@ -516,7 +547,7 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         onError(err);
         throw err;
       });
-    };
+    });
 }
 
 type ApiPromiseFull = ApiPromiseLike &
