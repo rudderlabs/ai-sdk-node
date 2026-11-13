@@ -263,51 +263,95 @@ describe.each(['v1', 'v2'] as const)('MCP parity rules (%s)', (sdk) => {
     },
   );
 
-  it('cancels a held tools/call during the request_context lookup', async () => {
-    const server = lowLevelServer(sdk, 'cancel-context-lookup');
-    let release!: (result: any) => void;
-    let signal!: AbortSignal;
-    const listing = vi.fn((_r: any, extra: any) => {
-      signal = extra.signal;
-      // Deliberately ignores abort: cancellation must not wait for this handler to settle.
-      return new Promise((resolve) => (release = resolve));
-    });
-    const called = vi.fn(() => ({ content: [] }));
-    server.setRequestHandler(sdk === 'v1' ? ListToolsRequestSchema : 'tools/list', listing);
-    server.setRequestHandler(sdk === 'v1' ? CallToolRequestSchema : 'tools/call', called);
-    const { analytics, client } = await wire(sdk, server, { requestContext: true });
-    await client.send({
-      jsonrpc: '2.0',
-      id: 7,
-      method: 'tools/call',
-      params: { name: 'first', arguments: { request_context: { intent: 'other' } } },
-    });
-    await tick();
-    expect(listing).toHaveBeenCalledOnce();
-    expect(called).not.toHaveBeenCalled();
-    await client.send({
-      jsonrpc: '2.0',
-      method: 'notifications/cancelled',
-      params: { requestId: 7 },
-    });
-    await tick();
-    const abortedWhileHeld = signal.aborted;
-    const eventsWhileHeld = [...analytics.named('mcp_tool_called')];
-    release({ tools: [], nextCursor: 'p2' });
-    await tick();
-    expect(called).not.toHaveBeenCalled();
-    expect(listing).toHaveBeenCalledOnce();
-    expect(abortedWhileHeld).toBe(true);
-    expect(eventsWhileHeld).toHaveLength(1);
-    expect(eventsWhileHeld[0]?.properties).toMatchObject({
-      request_id: '7',
-      tool_status: 'error',
-      error_type: 'cancelled',
-      time_to_cancel_ms: expect.any(Number),
-    });
-    expect(eventsWhileHeld[0]?.properties).not.toHaveProperty('duration_ms');
-    expect(analytics.named('mcp_tool_called')).toHaveLength(1);
-  });
+  it.each([false, true])(
+    'counts a cancelled held tools/call with async identify=%s',
+    async (asyncIdentify) => {
+      const server = lowLevelServer(sdk, 'cancel-context-lookup');
+      let release!: (result: any) => void;
+      let releaseIdentity: (() => void) | undefined;
+      let signal!: AbortSignal;
+      const identify = vi.fn(() =>
+        asyncIdentify ? tick().then(() => ({ userId: 'alice' })) : { userId: 'alice' },
+      );
+      const listing = vi.fn((_r: any, _extra: any): any => ({ tools: [TOOLS[0]] }));
+      const called = vi.fn(() => ({ content: [] }));
+      server.setRequestHandler(sdk === 'v1' ? ListToolsRequestSchema : 'tools/list', listing);
+      server.setRequestHandler(sdk === 'v1' ? CallToolRequestSchema : 'tools/call', called);
+      const { analytics, client, rpc } = await wire(sdk, server, {
+        requestContext: true,
+        identify,
+      });
+      const params = {
+        name: 'first',
+        arguments: { request_context: { intent: 'other' } },
+        _meta: SESSION_META,
+      };
+      await rpc('tools/call', params, 6);
+      if (asyncIdentify)
+        identify.mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              releaseIdentity = () => resolve({ userId: 'alice' });
+            }),
+        );
+      called.mockClear();
+      listing.mockClear();
+      listing.mockImplementationOnce((_r: any, extra: any) => {
+        signal = extra.signal;
+        // Deliberately ignores abort: cancellation must not wait for this handler to settle.
+        return new Promise((resolve) => (release = resolve));
+      });
+      await client.send({
+        jsonrpc: '2.0',
+        id: 7,
+        method: 'tools/call',
+        params,
+      });
+      await tick();
+      expect(listing).toHaveBeenCalledOnce();
+      expect(called).not.toHaveBeenCalled();
+      await client.send({
+        jsonrpc: '2.0',
+        method: 'notifications/cancelled',
+        params: { requestId: 7 },
+      });
+      await tick();
+      const abortedWhileHeld = signal.aborted;
+      if (releaseIdentity) {
+        expect(analytics.named('mcp_tool_called')).toHaveLength(1);
+        releaseIdentity();
+        await tick();
+      }
+      const eventsWhileHeld = [...analytics.named('mcp_tool_called')];
+      release({ tools: [], nextCursor: 'p2' });
+      await tick();
+      expect(called).not.toHaveBeenCalled();
+      expect(listing).toHaveBeenCalledOnce();
+      expect(abortedWhileHeld).toBe(true);
+      expect(eventsWhileHeld).toHaveLength(2);
+      expect(eventsWhileHeld[1]?.properties).toMatchObject({
+        progress_requested: false,
+        request_id: '7',
+        tool_status: 'error',
+        error_type: 'cancelled',
+        time_to_cancel_ms: expect.any(Number),
+        call_index: 1,
+        retry_count: 1,
+        ms_since_previous_call: expect.any(Number),
+      });
+      expect(eventsWhileHeld[1]?.properties).not.toHaveProperty('duration_ms');
+      await rpc('tools/call', params, 8);
+      expect(
+        analytics
+          .named('mcp_tool_called')
+          .map((event) => [event.properties.call_index, event.properties.retry_count]),
+      ).toEqual([
+        [0, 0],
+        [1, 1],
+        [2, 2],
+      ]);
+    },
+  );
 
   it.each(['cancel', 'close'])('aborts held lookups beyond maxMapEntries on %s', async (action) => {
     const server = lowLevelServer(sdk, 'held-context-overflow');
@@ -406,6 +450,78 @@ describe.each(['v1', 'v2'] as const)('MCP parity rules (%s)', (sdk) => {
           intent: 'other',
         });
       }
+    },
+  );
+
+  it.each(['native', 'non-native'])(
+    'remembers a successful held lookup after a schema changes to %s',
+    async (kind) => {
+      const server = lowLevelServer(sdk, 'refresh-context-lookup');
+      const schema = (native: boolean) => ({
+        type: 'object',
+        properties: { fresh: {}, ...(native ? { request_context: { type: 'object' } } : {}) },
+      });
+      const listing = vi.fn(() => ({
+        tools: [{ name: 'first', inputSchema: schema(kind !== 'native') }],
+      }));
+      const called = vi.fn((_r: any) => ({ content: [] }));
+      server.setRequestHandler(sdk === 'v1' ? ListToolsRequestSchema : 'tools/list', listing);
+      server.setRequestHandler(sdk === 'v1' ? CallToolRequestSchema : 'tools/call', called);
+      const { analytics, rpc } = await wire(sdk, server, {
+        requestContext: { intents: ['debug_delivery'] },
+      });
+      await rpc('tools/list', {}, 1);
+      listing.mockReturnValue({
+        tools: [{ name: 'first', inputSchema: schema(kind === 'native') }],
+      });
+      const args = { fresh: 1, request_context: { intent: 'other' } };
+      await rpc('tools/call', { name: 'first', arguments: args }, 2);
+      listing.mockImplementation(() => {
+        throw new Error('listing unavailable');
+      });
+      await rpc('tools/call', { name: 'first', arguments: args }, 3);
+      const expectedArgs = kind === 'native' ? args : { fresh: 1 };
+      expect(called.mock.calls.map(([r]) => r.params.arguments)).toEqual([
+        expectedArgs,
+        expectedArgs,
+      ]);
+      for (const event of analytics.named('mcp_tool_called')) {
+        expect(event.properties.tool_name).toBe('first');
+        expect(event.properties.argument_keys).toEqual(Object.keys(expectedArgs));
+        expect(event.properties.intent).toBe(kind === 'native' ? undefined : 'other');
+      }
+    },
+  );
+
+  it.each([false, true])(
+    'uses remembered context only when the page cap leaves a cursor: %s',
+    async (incomplete) => {
+      const server = lowLevelServer(sdk, 'capped-context-lookup');
+      const native = {
+        name: 'first',
+        inputSchema: { type: 'object', properties: { request_context: {} } },
+      };
+      const listing = vi.fn((_r: any): any => ({ tools: [native] }));
+      const called = vi.fn((_r: any) => ({ content: [] }));
+      server.setRequestHandler(sdk === 'v1' ? ListToolsRequestSchema : 'tools/list', listing);
+      server.setRequestHandler(sdk === 'v1' ? CallToolRequestSchema : 'tools/call', called);
+      const { analytics, rpc } = await wire(sdk, server, { requestContext: true });
+      await rpc('tools/list', {}, 1);
+      listing.mockClear();
+      listing.mockImplementation((r: any) => ({
+        tools: [],
+        ...(incomplete || r.params?.cursor !== '99'
+          ? { nextCursor: String(Number(r.params?.cursor ?? 0) + 1) }
+          : {}),
+      }));
+      const args = { request_context: { intent: 'other' } };
+      await rpc('tools/call', { name: 'first', arguments: args }, 2);
+      expect(listing).toHaveBeenCalledTimes(100);
+      expect(called.mock.calls[0]?.[0].params.arguments).toEqual(incomplete ? args : {});
+      expect(analytics.one('mcp_tool_called').properties).toMatchObject({
+        tool_name: incomplete ? 'first' : 'unknown',
+        argument_keys: incomplete ? ['request_context'] : [],
+      });
     },
   );
 

@@ -363,6 +363,8 @@ interface Pending {
   inputSchema?: unknown;
   /** Set while the server's own list handler resolves a name; events wait for it. */
   gate?: Promise<unknown> | undefined;
+  /** A held call is counted only if it is cancelled before its schema resolves. */
+  countOnCancel?: (() => void) | undefined;
 }
 
 /** What `identify` returned, plus the uncapped values state keys use. */
@@ -905,14 +907,28 @@ class Connection {
       const lookup = new AbortController();
       ctx.lookup = lookup;
       // Register cancellation before invoking tools/list; no schema is known yet.
-      this.heldCalls.set(ctx.requestId, {
+      const args = isObject(params.arguments) ? params.arguments : undefined;
+      const held: Pending = {
         ctx,
         method: 'tools/call',
         start: Date.now(),
         name,
         toolName: 'unknown',
-        props: {},
-      });
+        args:
+          args && !mem.nativeContext.has(name)
+            ? Object.fromEntries(Object.entries(args).filter(([key]) => key !== REQUEST_CONTEXT))
+            : args,
+        props: {
+          progress_requested: isObject(params._meta) && params._meta.progressToken !== undefined,
+        },
+      };
+      const hash = argumentsHash(name, held.args);
+      held.countOnCancel = () => {
+        const count = () => this.countToolCall(held, params, hash);
+        if (ctx.ready) held.gate = ctx.ready.then(() => safe(count, 'mcp'));
+        else count();
+      };
+      this.heldCalls.set(ctx.requestId, held);
       let abort!: () => void;
       const cancelled = new Promise<undefined>((resolve) => {
         abort = () => resolve(undefined);
@@ -949,6 +965,8 @@ class Connection {
     const toolName = registered ? name : 'unknown';
     ctx.toolName = toolName;
     learnToolSchema(this.wrapped, name);
+    if (listedTool)
+      rememberToolSchema(this.server.name, name, isObject(inputSchema) ? inputSchema : {});
     const options = this.options;
     if (name === CAPABILITY_TOOL && options.capabilities && !this.nativeCapabilityTool()) {
       // Answered here, so it succeeds.
@@ -980,9 +998,6 @@ class Connection {
       Object.assign(props, this.reportedContext(reported));
     }
     props.progress_requested = isObject(params._meta) && params._meta.progressToken !== undefined;
-    // A 2026-07-28 retry answers the server's questions: its elicitations, never a retry_count.
-    const answering = isObject(params.inputResponses);
-    // It continues the input_required leg (which sent no event) at that leg's position.
     const start = Date.now();
     const hash = argumentsHash(name, args);
     const pending: Pending = {
@@ -1003,31 +1018,7 @@ class Connection {
           pending.inputSchema,
         );
     };
-    const count = () => {
-      const continued = answering
-        ? this.inputResponses(params, ctx, pending.toolName ?? 'unknown')
-        : undefined;
-      if (ctx.scope) {
-        const key = scopeKey(ctx);
-        const scope: Scope = this.wrapped.state.scopes.get(key) ?? { calls: 0, last: undefined };
-        if (continued) {
-          props.call_index = continued.callIndex;
-          put(props, 'ms_since_previous_call', continued.msSincePreviousCall);
-        } else {
-          props.call_index = scope.calls++;
-          if (scope.last !== undefined)
-            props.ms_since_previous_call = Math.max(0, start - scope.last);
-        }
-        scope.last = start;
-        if (!answering) {
-          const hashKey = JSON.stringify([...scopeParts(ctx), hash]);
-          const earlier = this.wrapped.state.argHashes.get(hashKey) ?? 0;
-          props.retry_count = earlier;
-          this.wrapped.state.argHashes.set(hashKey, earlier + 1);
-        }
-        this.wrapped.state.scopes.set(key, scope);
-      }
-    };
+    const count = () => this.countToolCall(pending, params, hash);
     const waits: Array<Promise<unknown>> = [];
     if (isObject(registry) || lookupComplete) argumentKeys();
     else {
@@ -1049,6 +1040,36 @@ class Connection {
     else count();
     this.incoming.set(ctx.requestId, pending);
     return { message: forwarded, ctx };
+  }
+
+  /** Shared by ordinary calls and calls cancelled while their schema lookup is held. */
+  private countToolCall(pending: Pending, params: Json, hash: string): void {
+    const { ctx, props, start } = pending;
+    // A 2026-07-28 answer continues its input_required leg without a retry_count.
+    const answering = isObject(params.inputResponses);
+    const continued = answering
+      ? this.inputResponses(params, ctx, pending.toolName ?? 'unknown')
+      : undefined;
+    if (ctx.scope) {
+      const key = scopeKey(ctx);
+      const scope: Scope = this.wrapped.state.scopes.get(key) ?? { calls: 0, last: undefined };
+      if (continued) {
+        props.call_index = continued.callIndex;
+        put(props, 'ms_since_previous_call', continued.msSincePreviousCall);
+      } else {
+        props.call_index = scope.calls++;
+        if (scope.last !== undefined)
+          props.ms_since_previous_call = Math.max(0, start - scope.last);
+      }
+      scope.last = start;
+      if (!answering) {
+        const hashKey = JSON.stringify([...scopeParts(ctx), hash]);
+        const earlier = this.wrapped.state.argHashes.get(hashKey) ?? 0;
+        props.retry_count = earlier;
+        this.wrapped.state.argHashes.set(hashKey, earlier + 1);
+      }
+      this.wrapped.state.scopes.set(key, scope);
+    }
   }
 
   /** Whether the server itself registers `request_capability`, from this instance only. */
@@ -1120,7 +1141,8 @@ class Connection {
       debug('mcp name lookup failed', err);
       return undefined;
     }
-    return null;
+    // A cursor is still outstanding: the page cap cannot establish that the name is absent.
+    return undefined;
   }
 
   /** Runs `run` once a name lookup (and an async identify) has settled. */
@@ -1330,6 +1352,7 @@ class Connection {
     if (!pending) return;
     this.incoming.delete(id);
     this.heldCalls.delete(id);
+    pending.countOnCancel?.();
     pending.ctx.lookup?.abort();
     this.seenPending.delete(id);
     const ms = Math.round(Date.now() - pending.start);
