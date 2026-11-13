@@ -206,6 +206,62 @@ describe('MCP request identity and remembered clients', () => {
     expect(JSON.stringify(analytics.events)).not.toContain('secret-fallback-error');
   });
 
+  it.each(['Promise', 'thenable'])(
+    'swallows a rejected %s returned by clientInfoFallback',
+    async (kind) => {
+      const error = new Error('secret-fallback-rejection');
+      const returned =
+        kind === 'Promise'
+          ? Promise.reject(error)
+          : {
+              ...CLIENT,
+              then: (_resolve: unknown, reject: (reason: unknown) => void) => reject(error),
+            };
+      const then = vi.spyOn(returned, 'then');
+      let fallbackCalls = 0;
+      const clientInfoFallback = () => {
+        fallbackCalls++;
+        return returned as never;
+      };
+      const { analytics, rpc } = await rawServer({ clientInfoFallback });
+      const reply = await rpc('tools/call', { name: 'lookup', arguments: {} });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(reply.result).toEqual({ content: [] });
+      expect(then.mock.calls.some((call) => typeof call[1] === 'function')).toBe(true);
+      expect(analytics.one('mcp_tool_called').properties).not.toHaveProperty('client_name');
+      expect(analytics.one('mcp_tool_called').properties).not.toHaveProperty('client_version');
+      expect(fallbackCalls).toBe(1);
+      expect(JSON.stringify(analytics.events)).not.toContain('secret-fallback-rejection');
+    },
+  );
+
+  it.each(['resolveClient', 'clientInfoFallback'] as const)(
+    '%s labels initialize after identify resolves later than the response',
+    async (resolver) => {
+      let resolveIdentify!: (identity: { userId: string }) => void;
+      const identified = new Promise<{ userId: string }>((resolve) => {
+        resolveIdentify = resolve;
+      });
+      const { analytics, rpc } = await rawServer({
+        identify: () => identified,
+        [resolver]: () => CLIENT,
+      });
+      const reply = await rpc('initialize', {
+        protocolVersion: '2025-06-18',
+        clientInfo: { name: '  ', version: '' },
+        capabilities: {},
+      });
+      expect(reply.result).toBeDefined();
+      expect(analytics.named('mcp_client_seen')).toHaveLength(0);
+      resolveIdentify({ userId: 'user-a' });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(analytics.one('mcp_client_seen')).toMatchObject({
+        userId: 'user-a',
+        properties: { client_name: CLIENT.name, client_version: CLIENT.version },
+      });
+    },
+  );
+
   it.each([false, true])(
     'remembers initialize across server instances with async identify=%s',
     async (asyncIdentify) => {

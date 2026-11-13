@@ -781,6 +781,10 @@ class Connection {
         return;
       try {
         const client = this.options.clientInfoFallback(identifyCtx);
+        if (isThenable(client)) {
+          Promise.resolve(client).catch(() => undefined);
+          return;
+        }
         requestClient.name = clientLabel(client?.name);
         requestClient.version = clientLabel(client?.version);
         put(ctx.base, 'client_name', requestClient.name);
@@ -1387,17 +1391,21 @@ class Connection {
           init.until,
           init.remember,
         );
-        this.clientSeen(
-          init.ctx,
-          init.identity,
-          init.extra,
-          {
-            ...init.client,
-            name: str(init.ctx.base.client_name),
-            version: str(init.ctx.base.client_version),
-          },
-          init.capabilities,
-        );
+        const seen = () =>
+          this.clientSeen(
+            init.ctx,
+            init.identity,
+            init.extra,
+            {
+              ...init.client,
+              name: str(init.ctx.base.client_name),
+              version: str(init.ctx.base.client_version),
+            },
+            init.capabilities,
+          );
+        // Snapshot labels after identify has applied the fallback.
+        if (init.ctx.ready) void init.ctx.ready.then(() => safe(seen, 'mcp'));
+        else seen();
       }
       return undefined;
     }
