@@ -7,7 +7,7 @@ import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { createHash } from 'node:crypto';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
   wrapMcpServer,
@@ -129,6 +129,23 @@ describe.each(['v1', 'v2'] as const)('MCP event hardening (%s)', (sdk) => {
     clientInfo?: { name: string; title: string; version: string },
     modern?: boolean,
   ) => connected(sdk, options, clientInfo, modern);
+  it('passes clientInfoFallback through the SDK adapter', async () => {
+    const clientInfoFallback = vi.fn(() => ({ name: 'fallback', version: '2' }));
+    const { analytics, rpc } = await connect(
+      { clientInfoFallback },
+      { name: '', title: '', version: '' },
+    );
+    const reply = await rpc('tools/call', { name: 'lookup', arguments: { id: 'ok' } });
+    expect(reply.result).toEqual({ content: [] });
+    expect(analytics.one('mcp_tool_called').properties).toMatchObject({
+      client_name: 'fallback',
+      client_version: '2',
+    });
+    expect(clientInfoFallback).toHaveBeenCalledWith({
+      toolName: 'lookup',
+      arguments: { id: 'ok' },
+    });
+  });
   it('fires a declared tool event only for a registered tool', async () => {
     const { analytics, rpc, tool } = await connect({
       eventRules: { tools: { lookup: { event: 'looked_up' } } },
