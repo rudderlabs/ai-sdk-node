@@ -1329,6 +1329,7 @@ export class Interaction {
     const details = currentCallDetails();
     const candidate = details?.wrapperSpan;
     if (!candidate) return this.#completeCall(call);
+    if (candidate.interaction === this && candidate.recording) return false;
     const wrapperSpan =
       candidate.interaction === this && !candidate.recording ? candidate : undefined;
     if (wrapperSpan) wrapperSpan.recording = true;

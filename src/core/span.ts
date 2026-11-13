@@ -41,6 +41,8 @@ export interface WrapperSpan extends SdkSpanContext {
   messageContext: MessageContext | undefined;
   captureContent: boolean;
   recording?: boolean | undefined;
+  finishing?: boolean | undefined;
+  rawResponse?: boolean | undefined;
   error?: unknown;
   parentSpanId?: string | undefined;
 }
@@ -124,14 +126,17 @@ export function beginWrapperSpan(
       ended: false,
       parent: active,
     };
-    registerPendingWrapperSpan(ctx, () =>
+    registerPendingWrapperSpan(ctx, () => {
+      // A synchronous report can reenter flush from a credits or transport callback.
+      // Its owning completion finishes before flush resumes after its first await.
+      if (ctx.recording) return;
       finishWrapperSpan(ctx, interaction, {
         ...call,
         startedAt,
         errorType: 'cancelled',
         usageKnown: false,
-      }),
-    );
+      });
+    });
     return ctx;
   }, 'span.begin');
 }
@@ -228,49 +233,55 @@ export function finishWrapperSpan(
   content?: CallContent,
   httpStatus?: number,
 ): string | undefined {
-  if (!ctx || ctx.ended || ctx.interaction !== interaction) return undefined;
-  ctx.ended = true;
-  state.pendingWrapperSpans.delete(ctx);
-  safe(() => {
-    const attributes: Record<string, unknown> = {
-      'rudderstack.span_source': 'wrapper',
-      'http.response.status_code': httpStatus,
-      'gen_ai.operation.name': 'chat',
-      'gen_ai.provider.name': call.provider,
-      'gen_ai.request.model': call.requestedModel ?? call.model,
-      'gen_ai.response.model': call.model,
-      'gen_ai.response.id': call.responseId,
-      'gen_ai.usage.input_tokens': call.usageKnown === false ? undefined : call.inputTokens,
-      'gen_ai.usage.output_tokens': call.usageKnown === false ? undefined : call.outputTokens,
-      'gen_ai.response.finish_reasons': call.finishReason ? [call.finishReason] : undefined,
-    };
-    if (content?.inputMessages) attributes['gen_ai.input.messages'] = content.inputMessages;
-    if (content?.outputText !== undefined || content?.outputToolCalls)
-      attributes['gen_ai.output.messages'] = [
-        {
-          role: 'assistant',
-          parts: [
-            ...(content.outputText !== undefined
-              ? [{ type: 'text', content: content.outputText }]
-              : []),
-            ...(content.outputToolCalls ?? []).map((t) => ({
-              type: 'tool_call',
-              name: t.name,
-              arguments: t.arguments,
-            })),
-          ],
-        },
-      ];
-    send(
-      ctx,
-      `chat ${call.requestedModel ?? call.model ?? ''}`.trim(),
-      attributes,
-      interaction,
-      ctx.error ?? call.errorType,
-      true,
-      call.errorType !== undefined,
-    );
-  }, 'span.finish');
+  if (!ctx || ctx.ended || ctx.finishing || ctx.interaction !== interaction) return undefined;
+  ctx.finishing = true;
+  try {
+    safe(() => {
+      const attributes: Record<string, unknown> = {
+        'rudderstack.span_source': 'wrapper',
+        'http.response.status_code': httpStatus,
+        'gen_ai.operation.name': 'chat',
+        'gen_ai.provider.name': call.provider,
+        'gen_ai.request.model': call.requestedModel ?? call.model,
+        'gen_ai.response.model': call.model,
+        'gen_ai.response.id': call.responseId,
+        'gen_ai.usage.input_tokens': call.usageKnown === false ? undefined : call.inputTokens,
+        'gen_ai.usage.output_tokens': call.usageKnown === false ? undefined : call.outputTokens,
+        'gen_ai.response.finish_reasons': call.finishReason ? [call.finishReason] : undefined,
+      };
+      if (!ctx.rawResponse && content?.inputMessages)
+        attributes['gen_ai.input.messages'] = content.inputMessages;
+      if (!ctx.rawResponse && (content?.outputText !== undefined || content?.outputToolCalls))
+        attributes['gen_ai.output.messages'] = [
+          {
+            role: 'assistant',
+            parts: [
+              ...(content.outputText !== undefined
+                ? [{ type: 'text', content: content.outputText }]
+                : []),
+              ...(content.outputToolCalls ?? []).map((t) => ({
+                type: 'tool_call',
+                name: t.name,
+                arguments: t.arguments,
+              })),
+            ],
+          },
+        ];
+      send(
+        ctx,
+        `chat ${call.requestedModel ?? call.model ?? ''}`.trim(),
+        attributes,
+        interaction,
+        ctx.rawResponse ? call.errorType : (ctx.error ?? call.errorType),
+        true,
+        call.errorType !== undefined,
+      );
+    }, 'span.finish');
+  } finally {
+    ctx.ended = true;
+    ctx.finishing = false;
+    state.pendingWrapperSpans.delete(ctx);
+  }
   return ctx.spanId;
 }
 const noop: SpanHandle = Object.freeze({

@@ -138,17 +138,38 @@ export function wrapStream<S extends object>(
   cancellationSignal?: AbortSignal,
 ): S {
   let finished = false;
+  let finishing = false;
   let removeAbortListener: (() => void) | undefined;
   const finish = (end: StreamEnd, err?: unknown): void => {
-    if (finished) return;
-    finished = true;
+    if (finished || finishing) return;
+    finishing = true;
     safe(() => removeAbortListener?.(), 'stream');
     safe(() => removeEndListener(), 'stream');
     const details =
       observer instanceof BaseStreamObserver
         ? { ...observer.details, firstTokenAt: observer.firstTokenAt }
         : undefined;
-    safe(() => withCallDetails(details, () => observer.finish(end, err)), 'stream');
+    safe(() => {
+      try {
+        withCallDetails(details, () => observer.finish(end, err));
+      } catch (error) {
+        if (observer instanceof BaseStreamObserver) {
+          if (details?.wrapperSpan) details.wrapperSpan.error = error;
+          finishWrapperSpan(details?.wrapperSpan, interaction, {
+            provider: observer.provider,
+            integration: observer.integration,
+            model: observer.model,
+            startedAt: observer.startedAt,
+            errorType: errorTypeForError(error),
+            usageKnown: false,
+          });
+        }
+        throw error;
+      } finally {
+        finished = true;
+        finishing = false;
+      }
+    }, 'stream');
     safe(closed, 'stream');
   };
   // An answer that ends while this stream is still open (never read, or read later) counts
@@ -575,6 +596,9 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
           response.status,
         );
       };
+      const onRawRequest = (): void => {
+        if (scopedDetails.wrapperSpan) scopedDetails.wrapperSpan.rawResponse = true;
+      };
       // Parse failures were never product calls. Finish only the invocation span, lazily when
       // the caller consumes parsed data, so raw-response callers retain the untouched body.
       const onParseError = (err: unknown): void => {
@@ -610,6 +634,7 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
           },
           onRawResponse,
           onParseError,
+          onRawRequest,
         );
       if (isApiPromise(pending)) {
         // HTTP failures surface on responsePromise; the caller still gets the original rejection.
@@ -620,6 +645,7 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
           pending._thenUnwrap((data, props) => onSuccess(data, props?.response)) as ApiPromiseFull,
           onRawResponse,
           onParseError,
+          onRawRequest,
         );
       }
       return Promise.resolve(pending).then(onSuccess, (err: unknown) => {
@@ -640,6 +666,7 @@ function observeRawResponse(
   promise: ApiPromiseFull,
   onResponse: (response: Response) => void,
   onParseError: (err: unknown) => void,
+  onRawRequest: () => void,
 ): ApiPromiseFull {
   const rejected = (err: unknown): never => {
     safe(() => onParseError(err), 'intercept');
@@ -660,13 +687,16 @@ function observeRawResponse(
             target._thenUnwrap(transform) as ApiPromiseFull,
             onResponse,
             onParseError,
+            onRawRequest,
           );
       if (prop === 'asResponse')
-        return () =>
-          target.asResponse().then((response) => {
+        return () => {
+          onRawRequest();
+          return target.asResponse().then((response) => {
             safe(() => onResponse(response as Response), 'intercept');
             return response;
           });
+        };
       const value: unknown = Reflect.get(target, prop, target);
       return typeof value === 'function' ? (value as AnyFn).bind(target) : value;
     },
@@ -687,6 +717,7 @@ function withFallback(
   resend: (retry: NonNullable<PreparedStream['fallback']>) => unknown,
   onRawResponse: (response: Response) => void,
   onParseError: (err: unknown) => void,
+  onRawRequest: () => void,
 ): unknown {
   // Boxed: an APIPromise is thenable, and resolving with it would parse it here.
   const answered = first.responsePromise.then(
@@ -708,6 +739,7 @@ function withFallback(
       promise._thenUnwrap((data, props) => onSuccess(data, props?.response)) as ApiPromiseFull,
       onRawResponse,
       onParseError,
+      onRawRequest,
     ),
   }));
   chosen.then(undefined, () => undefined); // the caller sees the rejection when it awaits
@@ -725,13 +757,15 @@ function withFallback(
         case 'withResponse':
           return () => chosen.then(({ promise }) => promise.withResponse());
         case 'asResponse':
-          return () =>
-            chosen
+          return () => {
+            onRawRequest();
+            return chosen
               .then(({ promise }) => promise.asResponse())
               .then((response) => {
                 safe(() => onRawResponse(response as Response), 'intercept');
                 return response;
               });
+          };
         default: {
           const value: unknown = Reflect.get(obj, prop, obj);
           return typeof value === 'function' ? (value as AnyFn).bind(obj) : value;

@@ -364,6 +364,8 @@ function fromRequest(err: unknown): boolean {
  * history on later chunks, their calls counted and their usage unknown.
  */
 class GoogleStreamObserver extends BaseStreamObserver {
+  override incomplete = state.config.emitSpans;
+  automaticFunctionCalling = false;
   #done: Usage | undefined;
   #current: Usage | undefined;
   #requests = 1;
@@ -381,6 +383,7 @@ class GoogleStreamObserver extends BaseStreamObserver {
       this.#requests += 1;
       this.#requestFinished = false;
       this.terminalObserved = false;
+      this.incomplete = !!this.details?.wrapperSpan;
       this.#requestCalledTool = false;
     }
     this.model = chunk.modelVersion ?? this.model;
@@ -400,7 +403,8 @@ class GoogleStreamObserver extends BaseStreamObserver {
     if (reason) {
       this.finishReason = reason;
       this.#requestFinished = true;
-      this.terminalObserved = true;
+      this.terminalObserved = !(this.automaticFunctionCalling && this.#requestCalledTool);
+      this.incomplete = !!this.details?.wrapperSpan && !this.terminalObserved;
     }
     const turns = afcTurns(chunk);
     if (turns.length > this.#historyTurns.length) this.#historyTurns = turns;
@@ -610,13 +614,36 @@ export function wrapGoogleGenAI<T extends object>(
                 );
                 observer.startedAt = startedAt;
                 observer.details = callDetails;
+                const params = (args[0] ?? {}) as { config?: unknown };
+                const requestConfig = params.config;
+                const chatConfig = (owner as { config?: unknown }).config;
+                const config = isRecord(requestConfig)
+                  ? requestConfig
+                  : isRecord(chatConfig)
+                    ? chatConfig
+                    : {};
+                if (wrapperSpan) {
+                  const afc = isRecord(config.automaticFunctionCalling)
+                    ? config.automaticFunctionCalling
+                    : {};
+                  const maxCalls = afc.maximumRemoteCalls;
+                  observer.automaticFunctionCalling =
+                    !afc.disable &&
+                    (maxCalls === undefined ||
+                      (typeof maxCalls === 'number' &&
+                        Number.isInteger(maxCalls) &&
+                        maxCalls > 0)) &&
+                    Array.isArray(config.tools) &&
+                    config.tools.some(
+                      (tool: unknown) => isRecord(tool) && typeof tool.callTool === 'function',
+                    );
+                }
                 return wrapStream(
                   result,
                   observer,
                   interaction,
                   undefined,
-                  (args[0] as { config?: { abortSignal?: AbortSignal } } | undefined)?.config
-                    ?.abortSignal,
+                  config.abortSignal as AbortSignal | undefined,
                 );
               } catch (error) {
                 if (callDetails.wrapperSpan) callDetails.wrapperSpan.error = error;

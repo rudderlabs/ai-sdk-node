@@ -1,7 +1,7 @@
 {
   "source": {
     "ref": "origin/main",
-    "commit": "ae7550cce7cf065b1368a78bf499bb4e04f54cb0"
+    "commit": "c8782249ee677bc2782476e1c0c531e4658cc068"
   },
   "events": {
     "openai/success/content=false/interaction=false": "[{\"event\":\"ai_response_received\",\"properties\":{\"conversation_id\":\"00000000-0000-4000-8000-000000000002\",\"interaction_id\":\"00000000-0000-4000-8000-000000000001\",\"response_status\":\"success\",\"trigger\":\"system\",\"primary_model\":\"m\",\"primary_provider\":\"openai\",\"latency_ms\":0,\"llm_call_count\":1,\"tool_call_count\":0,\"total_input_tokens\":1,\"total_output_tokens\":2,\"total_tokens\":3,\"total_cached_input_tokens\":0,\"total_cache_write_tokens\":0,\"finish_reason\":\"stop\",\"usage_breakdown\":[{\"provider\":\"openai\",\"model\":\"m\",\"call_count\":1,\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3,\"cached_input_tokens\":0,\"cache_write_tokens\":0,\"error_count\":0}]},\"context\":{\"wrapperLibrary\":{\"name\":\"@rudderstack/ai\",\"version\":\"0.12.0\",\"specVersion\":\"0.4.0\",\"integration\":\"openai\"}},\"timestamp\":\"2027-01-15T08:00:00.000Z\",\"anonymousId\":\"ai_system\"}]",

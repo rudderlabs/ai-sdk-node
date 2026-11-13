@@ -49,4 +49,8 @@ const specs = Object.entries(peerDependencies).flatMap(([name, range]) => {
 });
 
 console.log(`installing ${mode} peers: ${specs.join(' ')}`);
-execFileSync('npm', ['install', '--no-save', '--ignore-scripts', ...specs], { stdio: 'inherit' });
+// Pinned development adapters can require newer peers than this library's minimums.
+// Swap peers for runtime compatibility tests without resolving those development constraints.
+execFileSync('npm', ['install', '--no-save', '--ignore-scripts', '--legacy-peer-deps', ...specs], {
+  stdio: 'inherit',
+});
