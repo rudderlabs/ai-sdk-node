@@ -221,6 +221,93 @@ describe.each(['v1', 'v2'] as const)('MCP parity rules (%s)', (sdk) => {
     if (expected === undefined) expect(props).not.toHaveProperty('intent');
   });
 
+  it('cancels a held tools/call during the request_context lookup', async () => {
+    const server = lowLevelServer(sdk, 'cancel-context-lookup');
+    let release!: (result: any) => void;
+    let signal!: AbortSignal;
+    const listing = vi.fn((_r: any, extra: any) => {
+      signal = extra.signal;
+      // Deliberately ignores abort: cancellation must not wait for this handler to settle.
+      return new Promise((resolve) => (release = resolve));
+    });
+    const called = vi.fn(() => ({ content: [] }));
+    server.setRequestHandler(sdk === 'v1' ? ListToolsRequestSchema : 'tools/list', listing);
+    server.setRequestHandler(sdk === 'v1' ? CallToolRequestSchema : 'tools/call', called);
+    const { analytics, client } = await wire(sdk, server, { requestContext: true });
+    await client.send({
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'tools/call',
+      params: { name: 'first', arguments: { request_context: { intent: 'other' } } },
+    });
+    await tick();
+    expect(listing).toHaveBeenCalledOnce();
+    expect(called).not.toHaveBeenCalled();
+    await client.send({
+      jsonrpc: '2.0',
+      method: 'notifications/cancelled',
+      params: { requestId: 7 },
+    });
+    await tick();
+    const abortedWhileHeld = signal.aborted;
+    const eventsWhileHeld = [...analytics.named('mcp_tool_called')];
+    release({ tools: [], nextCursor: 'p2' });
+    await tick();
+    expect(called).not.toHaveBeenCalled();
+    expect(listing).toHaveBeenCalledOnce();
+    expect(abortedWhileHeld).toBe(true);
+    expect(eventsWhileHeld).toHaveLength(1);
+    expect(eventsWhileHeld[0]?.properties).toMatchObject({
+      request_id: '7',
+      tool_status: 'error',
+      error_type: 'cancelled',
+      time_to_cancel_ms: expect.any(Number),
+    });
+    expect(eventsWhileHeld[0]?.properties).not.toHaveProperty('duration_ms');
+    expect(analytics.named('mcp_tool_called')).toHaveLength(1);
+  });
+
+  it('never forwards a held tools/call after transport close during lookup', async () => {
+    const server = lowLevelServer(sdk, 'close-context-lookup');
+    let release!: (result: any) => void;
+    let signal!: AbortSignal;
+    const listing = vi.fn((_r: any, extra: any) => {
+      signal = extra.signal;
+      return new Promise((resolve) => (release = resolve));
+    });
+    const called = vi.fn(() => ({ content: [] }));
+    server.setRequestHandler(sdk === 'v1' ? ListToolsRequestSchema : 'tools/list', listing);
+    server.setRequestHandler(sdk === 'v1' ? CallToolRequestSchema : 'tools/call', called);
+    const { analytics, client } = await wire(sdk, server, { requestContext: true });
+    await client.send({
+      jsonrpc: '2.0',
+      id: 7,
+      method: 'tools/call',
+      params: { name: 'first', arguments: { request_context: { intent: 'other' } } },
+    });
+    await tick();
+    expect(listing).toHaveBeenCalledOnce();
+    expect(called).not.toHaveBeenCalled();
+    await client.close();
+    await tick();
+    const abortedWhileHeld = signal.aborted;
+    const eventsWhileHeld = [...analytics.named('mcp_tool_called')];
+    release({ tools: [], nextCursor: 'p2' });
+    await tick();
+    expect(called).not.toHaveBeenCalled();
+    expect(listing).toHaveBeenCalledOnce();
+    expect(abortedWhileHeld).toBe(true);
+    expect(eventsWhileHeld).toHaveLength(1);
+    expect(
+      analytics
+        .named('mcp_tool_called')
+        .every(
+          (event) =>
+            event.properties.tool_status === 'error' && event.properties.error_type === 'cancelled',
+        ),
+    ).toBe(true);
+  });
+
   it('resolves a low-level server tool with no prior tools/list, on every page', async () => {
     const { analytics, rpc } = await wire(sdk, lowLevelServer(sdk, 'low-mcp'));
     await rpc('tools/call', { name: 'first', arguments: { z: 1, a: 1, evil: 1 } }, 1);

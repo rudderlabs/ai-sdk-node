@@ -342,6 +342,8 @@ interface RequestCtx {
   scope: string | undefined;
   /** Set while an async `identify` runs: the request's events wait for it. */
   ready?: Promise<void> | undefined;
+  /** Cancels a schema lookup while the tool call is still held at the transport. */
+  lookup?: AbortController | undefined;
   toolName?: string | undefined;
 }
 
@@ -527,6 +529,7 @@ const EVENT_OF: Record<string, [event: string, nameKey: string]> = {
 
 /** Per-connection hook: reads every message, emits events, adds the injected schema and tool. */
 class Connection {
+  isClosed = false;
   /** Client details from successful `initialize` (2025-06-18), and who sent them. */
   client: Json | undefined;
   clientOwner: string | undefined;
@@ -615,8 +618,9 @@ class Connection {
   /** Handles one message from the client; returns the message the server should see, or null to swallow it. */
   incomingMessage(message: Json, extra: unknown): Incoming {
     if (typeof message.method === 'string' && 'id' in message) return this.request(message, extra);
-    if (message.method === 'notifications/cancelled') this.cancelled(message.params);
-    else if (!('method' in message) && 'id' in message) this.elicitationResponse(message);
+    if (message.method === 'notifications/cancelled') {
+      if (this.cancelled(message.params)) return null;
+    } else if (!('method' in message) && 'id' in message) this.elicitationResponse(message);
     return { message };
   }
 
@@ -892,10 +896,35 @@ class Connection {
       this.options.requestContext &&
       isObject(params.arguments) &&
       REQUEST_CONTEXT in params.arguments
-    )
-      return this.listed('tools', name, extra, params._meta).then((found) =>
-        this.toolCall(message, params, ctx, extra, found ?? null),
-      );
+    ) {
+      const lookup = new AbortController();
+      ctx.lookup = lookup;
+      // Register cancellation before invoking tools/list; no schema is known yet.
+      this.incoming.set(ctx.requestId, {
+        ctx,
+        method: 'tools/call',
+        start: Date.now(),
+        name,
+        toolName: 'unknown',
+        props: {},
+      });
+      let abort!: () => void;
+      const cancelled = new Promise<undefined>((resolve) => {
+        abort = () => resolve(undefined);
+        lookup.signal.addEventListener('abort', abort, { once: true });
+      });
+      // A handler may ignore its signal: still release the held call immediately on abort.
+      return Promise.race([
+        cancelled,
+        this.listed('tools', name, extra, params._meta, lookup.signal),
+      ])
+        .then((found) =>
+          lookup.signal.aborted || this.isClosed
+            ? null
+            : this.toolCall(message, params, ctx, extra, found ?? null),
+        )
+        .finally(() => lookup.signal.removeEventListener('abort', abort));
+    }
     const registered = isObject(registry) ? Object.hasOwn(registry, name) : !!listedTool;
     const inputSchema: unknown = isObject(registry)
       ? registeredToolSchema(this.wrapped.high, name)
@@ -1021,6 +1050,7 @@ class Connection {
     name: string,
     extra: unknown,
     meta: unknown,
+    signal = new AbortController().signal,
   ): Promise<Json | undefined> {
     try {
       const method = `${kind}/list`;
@@ -1028,7 +1058,6 @@ class Connection {
       const handler: unknown = handlers instanceof Map ? handlers.get(method) : undefined;
       if (typeof handler !== 'function') return undefined;
       const { progressToken: _ignored, ...cleanMeta } = isObject(meta) ? meta : ({} as Json);
-      const signal = new AbortController().signal;
       const authInfo = (extra as { authInfo?: McpAuthInfo } | undefined)?.authInfo;
       const unavailable = () => Promise.reject(new Error('unavailable while resolving names'));
       const context = {
@@ -1053,6 +1082,7 @@ class Connection {
       };
       let cursor: string | undefined;
       for (let page = 0; page < MAX_LIST_PAGES; page++) {
+        signal.throwIfAborted();
         const params: Json = {};
         if (cursor) params.cursor = cursor;
         if (Object.keys(cleanMeta).length) params._meta = cleanMeta;
@@ -1060,6 +1090,7 @@ class Connection {
           { jsonrpc: '2.0', id: 0, method, params },
           context,
         );
+        signal.throwIfAborted();
         const items: unknown = isObject(result) ? result[kind] : undefined;
         const found = Array.isArray(items)
           ? items.find((item): item is Json => isObject(item) && item.name === name)
@@ -1266,14 +1297,21 @@ class Connection {
       );
   }
 
-  private cancelled(params: unknown): void {
-    if (isObject(params)) this.cancelledKey(idKey(params.requestId));
+  private cancelled(params: unknown): boolean {
+    if (!isObject(params)) return false;
+    const id = idKey(params.requestId);
+    const held = !!this.incoming.get(id)?.ctx.lookup;
+    this.cancelledKey(id);
+    // The server has seen neither this held call nor its cancellation.
+    return held;
   }
 
   private cancelledKey(id: string): void {
     const pending = this.incoming.get(id);
     if (!pending) return;
     this.incoming.delete(id);
+    pending.ctx.lookup?.abort();
+    this.seenPending.delete(id);
     const ms = Math.round(Date.now() - pending.start);
     this.afterGate(pending, () =>
       this.finish(pending, { error_type: 'cancelled', time_to_cancel_ms: ms }, undefined, 'error'),
@@ -1282,6 +1320,9 @@ class Connection {
 
   /** The transport closed: requests it never answered were cancelled, where closing cancels. */
   closed(): void {
+    this.isClosed = true;
+    // A held call has not reached the server and must never do so after any transport closes.
+    for (const [key, pending] of this.incoming) if (pending.ctx.lookup) this.cancelledKey(key);
     if (!this.wrapped.adapter.closeCancels(this.transport)) return;
     for (const key of [...this.incoming.keys()]) this.cancelledKey(key);
   }
@@ -1897,7 +1938,9 @@ function hookTransport(wrapped: Wrapped, transport: McpTransportLike, started: b
         ? safe(() => conn.incomingMessage(message, extra))
         : undefined;
       const forward = (resolved: Forwarded | undefined) => {
-        if (resolved === null) return;
+        if (resolved === null || conn.isClosed || resolved?.ctx?.lookup?.signal.aborted) return;
+        // Keep cancellation active until this synchronous handoff to the server.
+        if (resolved?.ctx) resolved.ctx.lookup = undefined;
         const forwarded = resolved?.message ?? message;
         if (resolved?.ctx) requestStore.run(resolved.ctx, () => inner(forwarded, extra));
         else inner(forwarded, extra);
