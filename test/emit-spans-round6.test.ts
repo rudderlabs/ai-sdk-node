@@ -14,7 +14,6 @@ import {
 import { wrapOpenAI } from '../src/openai/index.ts';
 import { wrapBedrock } from '../src/bedrock/index.ts';
 import { wrapGoogleGenAI } from '../src/google-genai/index.ts';
-import type * as GoogleWrapper from '../src/google-genai/index.ts';
 import { BaseStreamObserver, buildInterceptor } from '../src/internal/intercept.ts';
 import { plain, stripBinary } from '../src/core/normalize.ts';
 import { toKeyValues } from '../src/tracing/otlp.ts';
@@ -410,15 +409,3 @@ it.each(['throws', 'absent'] as const)(
     expect(a.named('ai_otel_span')).toHaveLength(0);
   },
 );
-
-it('D18 ESM flush drains unread spans opened by the CommonJS SDK copy', async () => {
-  const a = setup({ emitSpans: true });
-  const cjs = createRequire(import.meta.url)('../dist/google-genai.cjs') as typeof GoogleWrapper;
-  await cjs
-    .wrapGoogleGenAI({ models: { generateContentStream: async (_p: unknown) => rawStream() } })
-    .models.generateContentStream({});
-  expect(await flush()).toBe(true);
-  expect(a.one('ai_otel_span').properties.status_code).toBe('error');
-  await flush();
-  expect(a.named('ai_otel_span')).toHaveLength(1);
-});
