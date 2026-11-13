@@ -34,6 +34,7 @@ import { registeredToolNames, registeredToolSchema } from './schemas.js';
 import { BoundedMap, BoundedSet } from '../core/bounded.js';
 import {
   MAX_LABEL_LENGTH,
+  WHITE_SPACE_TRIM,
   META_INTERACTION_ID,
   META_CLIENT_CAPABILITIES,
   META_CLIENT_INFO,
@@ -269,7 +270,6 @@ const FEEDBACK_CATEGORY_DESCRIPTION =
   "What the feedback is about. bug_report: a tool fails or returns a wrong result. feature_request: no tool does what the user needs. documentation_issue: a tool's description, argument help or docs are unclear or wrong. access_issue: authentication or permissions stop a tool from working. performance_issue: a tool is too slow or times out. positive_feedback: what worked well. other: none of these.";
 const MAX_FEEDBACK_LENGTH = 2000;
 const REQUEST_CONTEXT = 'request_context';
-const INTENT_WHITE_SPACE = /^\p{White_Space}+|\p{White_Space}+$/gu;
 const SENTIMENTS = ['negative', 'neutral', 'positive'];
 /** Properties the integration owns; a declared tool rule cannot override them. */
 const OWNED = new Set([
@@ -1134,7 +1134,7 @@ class Connection {
     if (!isObject(value)) return out;
     const { intents, userSentiment } = this.options;
     const intent =
-      typeof value.intent === 'string' ? value.intent.replace(INTENT_WHITE_SPACE, '') : '';
+      typeof value.intent === 'string' ? value.intent.replace(WHITE_SPACE_TRIM, '') : '';
     if (intents && intent) out.intent = intents.includes(intent) ? intent : 'other';
     const sentiment = str(value.user_sentiment);
     if (userSentiment && sentiment && SENTIMENTS.includes(sentiment))

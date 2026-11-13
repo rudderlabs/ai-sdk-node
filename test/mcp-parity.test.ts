@@ -230,6 +230,39 @@ describe.each(['v1', 'v2'] as const)('MCP parity rules (%s)', (sdk) => {
     if (expected === undefined) expect(props).not.toHaveProperty('intent');
   });
 
+  it('trims configured intents before matching and advertising', async () => {
+    const { analytics, rpc } = await wire(sdk, lowLevelServer(sdk, 'configured-intents'), {
+      requestContext: { intents: [' debug_delivery ', '\u0085debug_delivery\u3000', ' \t '] },
+    });
+    await rpc(
+      'tools/call',
+      { name: 'first', arguments: { request_context: { intent: 'debug_delivery' } } },
+      1,
+    );
+    expect(analytics.one('mcp_tool_called').properties.intent).toBe('debug_delivery');
+    const { result } = await rpc('tools/list', {}, 2);
+    expect(result.tools[0].inputSchema.properties.request_context.properties.intent.enum).toEqual([
+      'debug_delivery',
+      'other',
+    ]);
+  });
+
+  it.each(['capabilityRequests', 'feedbackRequests'] as const)(
+    'trims configured capabilities before advertising %s',
+    async (option) => {
+      const { rpc } = await wire(sdk, lowLevelServer(sdk, 'configured-capabilities'), {
+        [option]: { capabilities: [' bulk_export ', '\u0085bulk_export\u3000', ' \t '] },
+      });
+      const { result } = await rpc('tools/list', { cursor: 'p2' }, 1);
+      const tool = result.tools.find(
+        (tool: any) =>
+          tool.name ===
+          (option === 'capabilityRequests' ? 'request_capability' : 'submit_feedback'),
+      );
+      expect(tool.inputSchema.properties.capability.enum).toEqual(['bulk_export', 'other']);
+    },
+  );
+
   it('cancels a held tools/call during the request_context lookup', async () => {
     const server = lowLevelServer(sdk, 'cancel-context-lookup');
     let release!: (result: any) => void;
