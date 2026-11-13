@@ -1,4 +1,4 @@
-// Run in separate processes so origin/main and the working tree never share SDK state.
+// Run in a fresh process so each matrix starts with isolated SDK state.
 import crypto from 'node:crypto';
 import { syncBuiltinESMExports } from 'node:module';
 import { pathToFileURL } from 'node:url';
