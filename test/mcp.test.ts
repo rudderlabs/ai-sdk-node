@@ -8,7 +8,6 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { McpServer, ResourceTemplate } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { WebStandardStreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
 import {
   CallToolRequestSchema,
   ElicitRequestSchema,
@@ -601,66 +600,6 @@ describe('wrapMcpServer: tool calls', () => {
 });
 
 describe('wrapMcpServer: request_context', () => {
-  it('preserves native request_context with tenant headers and auth on SDK 1.x', async () => {
-    const analytics = setup();
-    const authInfo = { token: 'tenant-token', clientId: 'app', scopes: ['workspace:read'] };
-    const native = {
-      name: 'native',
-      inputSchema: { type: 'object' as const, properties: { request_context: { type: 'object' } } },
-    };
-    const listing = vi.fn((_request: any, extra: any) => ({
-      tools:
-        extra.requestInfo?.headers['x-tenant'] === 'acme' && extra.authInfo === authInfo
-          ? [native]
-          : [],
-    }));
-    const called = vi.fn((_request: any, _extra: any) => ({ content: [] }));
-    const rpc = async (method: string, params: Record<string, unknown>, id: number) => {
-      const server = new Server(
-        { name: 'tenant-native-context', version: '1' },
-        { capabilities: { tools: {} } },
-      );
-      server.setRequestHandler(ListToolsRequestSchema, listing);
-      server.setRequestHandler(CallToolRequestSchema, called);
-      wrapMcpServer(server, { analytics, requestContext: true });
-      const transport = new WebStandardStreamableHTTPServerTransport({
-        enableJsonResponse: true,
-      });
-      await server.connect(transport);
-      closers.push(() => server.close());
-      const response = await transport.handleRequest(
-        new Request('http://localhost/mcp', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json, text/event-stream',
-            'MCP-Protocol-Version': '2025-06-18',
-            'x-tenant': 'acme',
-          },
-          body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
-        }),
-        { authInfo },
-      );
-      const body = await response.json();
-      expect(response.status, JSON.stringify(body)).toBe(200);
-      expect(body).not.toHaveProperty('error');
-      return body.result;
-    };
-    expect((await rpc('tools/list', {}, 1)).tools).toEqual([native]);
-    expect(serverMemory('tenant-native-context').nativeContext.has('native')).toBe(true);
-    const args = { request_context: { intent: 'native payload', tenant: 'acme' } };
-    await rpc('tools/call', { name: 'native', arguments: args }, 2);
-    expect(called).toHaveBeenCalledOnce();
-    expect(called.mock.calls[0]![0].params.arguments).toEqual(args);
-    expect(listing).toHaveBeenCalledTimes(2);
-    expect(listing.mock.calls[1]![1].requestInfo).toBe(called.mock.calls[0]![1].requestInfo);
-    expect(listing.mock.calls[1]![1].authInfo).toBe(called.mock.calls[0]![1].authInfo);
-    expect(serverMemory('tenant-native-context').nativeContext.has('native')).toBe(true);
-    expect(props(analytics, 'mcp_tool_called').argument_keys).toEqual(['request_context']);
-    expect(props(analytics, 'mcp_tool_called')).not.toHaveProperty('intent');
-    expect(analytics.invalid()).toEqual([]);
-  });
-
   it('adds no request_context to tools/list by default', async () => {
     const { server } = workspaceServer();
     wrap(server);

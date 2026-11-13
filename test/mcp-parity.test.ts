@@ -2,9 +2,7 @@ import {
   InMemoryTransport as V2InMemoryTransport,
   Server as V2Server,
   McpServer as V2McpServer,
-  inputRequired,
 } from '@modelcontextprotocol/server';
-import { serveStdio } from '@modelcontextprotocol/server/stdio';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -16,9 +14,8 @@ import {
 } from '@modelcontextprotocol/sdk/types.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { configure } from '../src/index.ts';
 import { wrapMcpServer, type WrapMcpServerOptions } from '../src/mcp/index.ts';
-import { resetMcpMemory, serverMemory } from '../src/mcp/memory.ts';
+import { resetMcpMemory } from '../src/mcp/memory.ts';
 import { cleanProtocolVersion, eventRequestId, idKey } from '../src/mcp/util.ts';
 import { setup, FakeAnalytics } from './helpers.ts';
 
@@ -31,7 +28,6 @@ afterEach(async () => {
   vi.useRealTimers();
   await Promise.all(closers.splice(0).map((close) => close()));
   resetMcpMemory();
-  configure({ limits: null });
   for (const analytics of captured.splice(0)) expect(analytics.invalid()).toEqual([]);
 });
 
@@ -68,7 +64,7 @@ function lowLevelServer(sdk: Sdk, name: string): any {
   return server;
 }
 
-async function wire(sdk: Sdk, server: any, options: WrapMcpServerOptions = {}, modern = false) {
+async function wire(sdk: Sdk, server: any, options: WrapMcpServerOptions = {}) {
   setup();
   const analytics = new FakeAnalytics();
   captured.push(analytics);
@@ -79,8 +75,7 @@ async function wire(sdk: Sdk, server: any, options: WrapMcpServerOptions = {}, m
   const replies = new Map<unknown, (message: any) => void>();
   client.onmessage = (message: any) => replies.get(message.id)?.(message);
   await client.start();
-  if (modern && sdk === 'v2') closers.push(serveStdio(() => server, { transport }).close);
-  else await server.connect(transport);
+  await server.connect(transport);
   closers.push(
     () => client.close(),
     () => server.close(),
@@ -165,51 +160,49 @@ describe.each(['v1', 'v2'] as const)('MCP parity rules (%s)', (sdk) => {
     },
   );
 
-  it.each(['before listing', 'after listing', 'added after wrapping', 'updated after listing'])(
-    'preserves a low-level native request_context %s',
-    async (when) => {
-      const server = lowLevelServer(sdk, 'native-context');
-      const native = {
-        name: 'native',
-        inputSchema: { type: 'object', properties: { request_context: { type: 'object' } } },
-      };
-      let tools: any[] = when === 'added after wrapping' ? [] : [native];
-      if (when === 'updated after listing')
-        tools = [{ name: 'native', inputSchema: { type: 'object', properties: {} } }];
-      const listing = vi.fn(async (r: any) => {
-        await tick();
-        return r.params?.cursor === 'p2' ? { tools } : { tools: [TOOLS[0]], nextCursor: 'p2' };
-      });
-      const called = vi.fn((_r: any) => ({ content: [] }));
-      server.setRequestHandler(sdk === 'v1' ? ListToolsRequestSchema : 'tools/list', listing);
-      server.setRequestHandler(sdk === 'v1' ? CallToolRequestSchema : 'tools/call', called);
-      const { analytics, rpc } = await wire(sdk, server, {
-        requestContext: { intents: ['debug_delivery'] },
-        captureContent: true,
-      });
-      if (when === 'after listing' || when === 'updated after listing') {
-        await rpc('tools/list', {}, 1);
-        await rpc('tools/list', { cursor: 'p2' }, 2);
-      }
-      tools = [native];
-      const args = {
-        request_context: {
-          intent: 'debug_delivery',
-          user_sentiment: 'negative',
-          call_reason: 'native payload',
-          extra: { untouched: true },
-        },
-      };
-      await rpc('tools/call', { name: 'native', arguments: args }, 3);
-      expect(called.mock.calls[0]?.[0].params.arguments).toEqual(args);
-      await expect.poll(() => analytics.named('mcp_tool_called').length).toBe(1);
-      const props = analytics.one('mcp_tool_called').properties;
-      expect(props.tool_name).toBe('native');
-      expect(props.argument_keys).toEqual(['request_context']);
-      for (const key of ['intent', 'user_sentiment', 'call_reason'])
-        expect(props).not.toHaveProperty(key);
-    },
-  );
+  it('strips low-level native request_context until tools/list goes through the wrapper', async () => {
+    const server = lowLevelServer(sdk, 'native-context');
+    const native = {
+      name: 'native',
+      inputSchema: { type: 'object', properties: { request_context: { type: 'object' } } },
+    };
+    const listing = vi.fn(async () => {
+      await tick();
+      return { tools: [native] };
+    });
+    const called = vi.fn((_r: any) => ({ content: [] }));
+    server.setRequestHandler(sdk === 'v1' ? ListToolsRequestSchema : 'tools/list', listing);
+    server.setRequestHandler(sdk === 'v1' ? CallToolRequestSchema : 'tools/call', called);
+    const { analytics, rpc } = await wire(sdk, server, {
+      requestContext: { intents: ['debug_delivery'] },
+      captureContent: true,
+    });
+    const args = {
+      request_context: {
+        intent: 'debug_delivery',
+        user_sentiment: 'negative',
+        call_reason: 'native payload',
+        extra: { untouched: true },
+      },
+    };
+    await rpc('tools/call', { name: 'native', arguments: args }, 1);
+    expect(called.mock.calls[0]?.[0].params.arguments).toEqual({});
+    expect(analytics.one('mcp_tool_called').properties).toMatchObject({
+      argument_keys: [],
+      intent: 'debug_delivery',
+      user_sentiment: 'negative',
+      call_reason: 'native payload',
+    });
+
+    const { result } = await rpc('tools/list', {}, 2);
+    expect(result.tools).toEqual([native]);
+    await rpc('tools/call', { name: 'native', arguments: args }, 3);
+    expect(called.mock.calls[1]?.[0].params.arguments).toEqual(args);
+    const props = analytics.named('mcp_tool_called')[1]!.properties;
+    expect(props.argument_keys).toEqual(['request_context']);
+    for (const key of ['intent', 'user_sentiment', 'call_reason'])
+      expect(props).not.toHaveProperty(key);
+  });
 
   it.each([
     [' debug_delivery ', 'debug_delivery'],
@@ -309,460 +302,6 @@ describe.each(['v1', 'v2'] as const)('MCP parity rules (%s)', (sdk) => {
         ).toBe(expected);
       },
     );
-  });
-
-  it.each([
-    [false, false],
-    [false, true],
-    [true, false],
-    [true, true],
-  ])(
-    'counts a cancelled held tools/call without unresolved request_context with async identify=%s, prior native context=%s',
-    async (asyncIdentify, priorNativeContext) => {
-      const server = lowLevelServer(sdk, 'cancel-context-lookup');
-      let release!: (result: any) => void;
-      let releaseIdentity: (() => void) | undefined;
-      let signal!: AbortSignal;
-      const identify = vi.fn(() =>
-        asyncIdentify ? tick().then(() => ({ userId: 'alice' })) : { userId: 'alice' },
-      );
-      const tool = priorNativeContext
-        ? {
-            ...TOOLS[0],
-            inputSchema: {
-              type: 'object',
-              properties: { a: {}, request_context: { type: 'object' } },
-            },
-          }
-        : TOOLS[0];
-      const listing = vi.fn((_r: any, _extra: any): any => ({ tools: [tool] }));
-      const called = vi.fn(() => ({ content: [] }));
-      server.setRequestHandler(sdk === 'v1' ? ListToolsRequestSchema : 'tools/list', listing);
-      server.setRequestHandler(sdk === 'v1' ? CallToolRequestSchema : 'tools/call', called);
-      const { analytics, client, rpc } = await wire(sdk, server, {
-        requestContext: { intents: ['debug_delivery'], userSentiment: true },
-        captureContent: true,
-        identify,
-      });
-      const params = {
-        name: 'first',
-        arguments: {
-          a: 1,
-          request_context: {
-            intent: 'debug_delivery',
-            user_sentiment: 'positive',
-            call_reason: 'Check delivery status',
-          },
-        },
-        _meta: SESSION_META,
-      };
-      await rpc('tools/call', params, 6);
-      if (asyncIdentify)
-        identify.mockImplementationOnce(
-          () =>
-            new Promise((resolve) => {
-              releaseIdentity = () => resolve({ userId: 'alice' });
-            }),
-        );
-      called.mockClear();
-      listing.mockClear();
-      listing.mockImplementationOnce((_r: any, extra: any) => {
-        signal = extra.signal;
-        // Deliberately ignores abort: cancellation must not wait for this handler to settle.
-        return new Promise((resolve) => (release = resolve));
-      });
-      await client.send({
-        jsonrpc: '2.0',
-        id: 7,
-        method: 'tools/call',
-        params,
-      });
-      await tick();
-      expect(listing).toHaveBeenCalledOnce();
-      expect(called).not.toHaveBeenCalled();
-      await client.send({
-        jsonrpc: '2.0',
-        method: 'notifications/cancelled',
-        params: { requestId: 7 },
-      });
-      await tick();
-      const abortedWhileHeld = signal.aborted;
-      if (releaseIdentity) {
-        expect(analytics.named('mcp_tool_called')).toHaveLength(1);
-        releaseIdentity();
-        await tick();
-      }
-      const eventsWhileHeld = [...analytics.named('mcp_tool_called')];
-      release({ tools: [], nextCursor: 'p2' });
-      await tick();
-      expect(called).not.toHaveBeenCalled();
-      expect(listing).toHaveBeenCalledOnce();
-      expect(abortedWhileHeld).toBe(true);
-      expect(eventsWhileHeld).toHaveLength(2);
-      expect(eventsWhileHeld[1]?.properties).toEqual({
-        server_name: 'cancel-context-lookup',
-        server_version: '1',
-        auth_method: 'none',
-        interaction_id: 'shared-interaction',
-        tool_name: 'unknown',
-        argument_keys: ['unknown'],
-        progress_requested: false,
-        request_id: '7',
-        tool_status: 'error',
-        error_type: 'cancelled',
-        time_to_cancel_ms: expect.any(Number),
-        call_index: 1,
-        retry_count: priorNativeContext ? 0 : 1,
-        ms_since_previous_call: expect.any(Number),
-      });
-      await rpc('tools/call', params, 8);
-      expect(
-        analytics
-          .named('mcp_tool_called')
-          .map((event) => [event.properties.call_index, event.properties.retry_count]),
-      ).toEqual([
-        [0, 0],
-        [1, priorNativeContext ? 0 : 1],
-        [2, priorNativeContext ? 1 : 2],
-      ]);
-    },
-  );
-
-  it.each(['cancel', 'close'])('aborts held lookups beyond maxMapEntries on %s', async (action) => {
-    const server = lowLevelServer(sdk, 'held-context-overflow');
-    const lookups: Array<{ signal: AbortSignal; release: (result: any) => void }> = [];
-    const listing = vi.fn(
-      (_r: any, extra: any) =>
-        new Promise((release) => lookups.push({ signal: extra.signal, release })),
-    );
-    const called = vi.fn((_r: any, _extra: any) => ({ content: [] }));
-    server.setRequestHandler(sdk === 'v1' ? ListToolsRequestSchema : 'tools/list', listing);
-    server.setRequestHandler(sdk === 'v1' ? CallToolRequestSchema : 'tools/call', called);
-    const { analytics, client } = await wire(sdk, server, { requestContext: true });
-    configure({ limits: { maxMapEntries: 2 } });
-    for (const id of [1, 2, 3]) {
-      await client.send({
-        jsonrpc: '2.0',
-        id,
-        method: 'tools/call',
-        params: { name: 'first', arguments: { a: id, request_context: { intent: 'other' } } },
-      });
-    }
-    await tick();
-    expect(lookups).toHaveLength(3);
-    if (action === 'close') await client.close();
-    else
-      await client.send({
-        jsonrpc: '2.0',
-        method: 'notifications/cancelled',
-        params: { requestId: 1 },
-      });
-    await tick();
-    const abortedWhileHeld = lookups.map(({ signal }) => signal.aborted);
-    const eventsWhileHeld = [...analytics.named('mcp_tool_called')];
-    for (const { release } of lookups) release({ tools: [TOOLS[0]] });
-    await tick();
-    expect(abortedWhileHeld).toEqual(
-      action === 'close' ? [true, true, true] : [true, false, false],
-    );
-    expect(called.mock.calls.map(([r]) => r.params.arguments.a)).toEqual(
-      action === 'close' ? [] : [2, 3],
-    );
-    expect(
-      called.mock.calls.every(
-        ([, extra]) => !(sdk === 'v1' ? extra.signal : extra.mcpReq.signal).aborted,
-      ),
-    ).toBe(true);
-    expect(eventsWhileHeld.map((event) => event.properties.request_id)).toEqual(
-      action === 'close' ? ['1', '2', '3'] : ['1'],
-    );
-    for (const event of eventsWhileHeld)
-      expect(event.properties).toMatchObject({ tool_status: 'error', error_type: 'cancelled' });
-    expect(analytics.named('mcp_tool_called')).toHaveLength(3);
-  });
-
-  it.each(['native', 'non-native', 'unknown'])(
-    'uses remembered context after a failed lookup for a %s tool',
-    async (kind) => {
-      const server = lowLevelServer(sdk, 'failed-context-lookup');
-      const tools =
-        kind === 'unknown'
-          ? []
-          : [
-              {
-                name: 'first',
-                inputSchema: {
-                  type: 'object',
-                  properties: kind === 'native' ? { request_context: { type: 'object' } } : {},
-                },
-              },
-            ];
-      const listing = vi.fn(() => ({ tools }));
-      const called = vi.fn((_r: any) => ({ content: [] }));
-      server.setRequestHandler(sdk === 'v1' ? ListToolsRequestSchema : 'tools/list', listing);
-      server.setRequestHandler(sdk === 'v1' ? CallToolRequestSchema : 'tools/call', called);
-      const { analytics, rpc } = await wire(sdk, server, {
-        requestContext: { intents: ['debug_delivery'] },
-      });
-      await rpc('tools/list', {}, 1);
-      listing.mockImplementation(() => {
-        throw new Error('listing unavailable');
-      });
-      const args = { request_context: { intent: 'other', extra: { untouched: true } } };
-      await rpc('tools/call', { name: 'first', arguments: args }, 2);
-      expect(called.mock.calls[0]?.[0].params.arguments).toEqual(kind === 'native' ? args : {});
-      const props = analytics.one('mcp_tool_called').properties;
-      expect(props.tool_name).toBe(kind === 'unknown' ? 'unknown' : 'first');
-      if (kind === 'native') expect(props).not.toHaveProperty('intent');
-      else expect(props.intent).toBe('other');
-      expect(listing).toHaveBeenCalledTimes(2);
-      if (kind === 'native') {
-        listing.mockReturnValue({ tools: [] });
-        await rpc('tools/call', { name: 'first', arguments: args }, 3);
-        expect(called.mock.calls[1]?.[0].params.arguments).toEqual({});
-        expect(analytics.named('mcp_tool_called')[1]?.properties).toMatchObject({
-          tool_name: 'unknown',
-          intent: 'other',
-        });
-      }
-    },
-  );
-
-  it.each(['native', 'non-native'])(
-    'forgets a removed %s tool before a later failed held lookup',
-    async (kind) => {
-      const server = lowLevelServer(sdk, 'removed-context-lookup');
-      const listing = vi.fn(() => ({
-        tools: [
-          {
-            name: 'first',
-            inputSchema: {
-              type: 'object',
-              properties: kind === 'native' ? { request_context: {} } : {},
-            },
-          },
-        ],
-      }));
-      const called = vi.fn((_r: any) => ({ content: [] }));
-      server.setRequestHandler(sdk === 'v1' ? ListToolsRequestSchema : 'tools/list', listing);
-      server.setRequestHandler(sdk === 'v1' ? CallToolRequestSchema : 'tools/call', called);
-      const { analytics, rpc } = await wire(sdk, server, {
-        requestContext: true,
-        eventRules: { tools: { first: 'first_done' } },
-      });
-      const params = { name: 'first', arguments: { request_context: { intent: 'other' } } };
-      await rpc('tools/call', params, 1);
-      listing.mockReturnValue({ tools: [] });
-      await rpc('tools/call', params, 2);
-      listing.mockImplementation(() => {
-        throw new Error('listing unavailable');
-      });
-      await rpc('tools/call', params, 3);
-      expect(analytics.named('mcp_tool_called').map((e) => e.properties.tool_name)).toEqual([
-        'first',
-        'unknown',
-        'unknown',
-      ]);
-      expect(analytics.named('first_done')).toHaveLength(1);
-      expect(called.mock.calls[2]?.[0].params.arguments).toEqual({});
-      expect(serverMemory('removed-context-lookup').toolSchemas.has('first')).toBe(false);
-      expect(serverMemory('removed-context-lookup').nativeContext.has('first')).toBe(false);
-    },
-  );
-
-  it('matches a cancelled held continuation without requestState to its input_required leg', async () => {
-    const server = lowLevelServer(sdk, 'cancel-held-continuation');
-    const listing = vi.fn((_r: any, _extra: any): any => ({ tools: [TOOLS[0]] }));
-    const called = vi.fn((r: any, extra: any) =>
-      (r.params.inputResponses ?? extra.mcpReq?.inputResponses)
-        ? { content: [] }
-        : sdk === 'v2'
-          ? inputRequired({
-              inputRequests: {
-                confirm: inputRequired.elicit({
-                  message: 'Sure?',
-                  requestedSchema: { type: 'object', properties: {} },
-                }),
-              },
-            })
-          : {
-              resultType: 'input_required',
-              inputRequests: {
-                confirm: {
-                  method: 'elicitation/create',
-                  params: { message: 'Sure?', requestedSchema: { type: 'object', properties: {} } },
-                },
-              },
-            },
-    );
-    server.setRequestHandler(sdk === 'v1' ? ListToolsRequestSchema : 'tools/list', listing);
-    server.setRequestHandler(sdk === 'v1' ? CallToolRequestSchema : 'tools/call', called);
-    const { analytics, rpc, client } = await wire(sdk, server, { requestContext: true }, true);
-    const params = {
-      name: 'first',
-      arguments: { request_context: { intent: 'other' } },
-      _meta: {
-        ...SESSION_META,
-        ...(sdk === 'v2' && {
-          'io.modelcontextprotocol/protocolVersion': '2026-07-28',
-          'io.modelcontextprotocol/clientInfo': { name: 'client', version: '1' },
-          'io.modelcontextprotocol/clientCapabilities': { elicitation: { form: {} } },
-        }),
-      },
-    };
-    await rpc('tools/call', params, 1);
-    expect(analytics.named('mcp_tool_called')).toHaveLength(0);
-    let release!: (result: any) => void;
-    listing.mockImplementationOnce(
-      () =>
-        new Promise((resolve) => {
-          release = resolve;
-        }),
-    );
-    await client.send({
-      jsonrpc: '2.0',
-      id: 2,
-      method: 'tools/call',
-      params: { ...params, inputResponses: { confirm: { action: 'accept' } } },
-    });
-    await tick();
-    await client.send({
-      jsonrpc: '2.0',
-      method: 'notifications/cancelled',
-      params: { requestId: 2 },
-    });
-    await tick();
-    release({ tools: [TOOLS[0]] });
-    await tick();
-    expect(called).toHaveBeenCalledOnce();
-    expect(analytics.one('mcp_tool_called').properties).toMatchObject({
-      call_index: 0,
-      error_type: 'cancelled',
-      request_id: '2',
-    });
-    expect(analytics.one('mcp_elicitation_completed').properties).toMatchObject({
-      tool_name: 'first',
-      request_id: '1',
-      duration_ms: expect.any(Number),
-      elicitation_action: 'accept',
-    });
-    // A subsequent ordinary call gets the next position, with no gap for the continuation.
-    called.mockImplementation(() => ({ content: [] }));
-    await rpc('tools/call', params, 3);
-    expect(analytics.named('mcp_tool_called').map((e) => e.properties.call_index)).toEqual([0, 1]);
-  });
-
-  it.each(['native', 'non-native'])(
-    'remembers a successful held lookup after a schema changes to %s',
-    async (kind) => {
-      const server = lowLevelServer(sdk, 'refresh-context-lookup');
-      const schema = (native: boolean) => ({
-        type: 'object',
-        properties: { fresh: {}, ...(native ? { request_context: { type: 'object' } } : {}) },
-      });
-      const listing = vi.fn(() => ({
-        tools: [{ name: 'first', inputSchema: schema(kind !== 'native') }],
-      }));
-      const called = vi.fn((_r: any) => ({ content: [] }));
-      server.setRequestHandler(sdk === 'v1' ? ListToolsRequestSchema : 'tools/list', listing);
-      server.setRequestHandler(sdk === 'v1' ? CallToolRequestSchema : 'tools/call', called);
-      const { analytics, rpc } = await wire(sdk, server, {
-        requestContext: { intents: ['debug_delivery'] },
-      });
-      await rpc('tools/list', {}, 1);
-      listing.mockReturnValue({
-        tools: [{ name: 'first', inputSchema: schema(kind === 'native') }],
-      });
-      const args = { fresh: 1, request_context: { intent: 'other' } };
-      await rpc('tools/call', { name: 'first', arguments: args }, 2);
-      listing.mockImplementation(() => {
-        throw new Error('listing unavailable');
-      });
-      await rpc('tools/call', { name: 'first', arguments: args }, 3);
-      const expectedArgs = kind === 'native' ? args : { fresh: 1 };
-      expect(called.mock.calls.map(([r]) => r.params.arguments)).toEqual([
-        expectedArgs,
-        expectedArgs,
-      ]);
-      for (const event of analytics.named('mcp_tool_called')) {
-        expect(event.properties.tool_name).toBe('first');
-        expect(event.properties.argument_keys).toEqual(Object.keys(expectedArgs));
-        expect(event.properties.intent).toBe(kind === 'native' ? undefined : 'other');
-      }
-    },
-  );
-
-  it.each([false, true])(
-    'uses remembered context only when the page cap leaves a cursor: %s',
-    async (incomplete) => {
-      const server = lowLevelServer(sdk, 'capped-context-lookup');
-      const native = {
-        name: 'first',
-        inputSchema: { type: 'object', properties: { request_context: {} } },
-      };
-      const listing = vi.fn((_r: any): any => ({ tools: [native] }));
-      const called = vi.fn((_r: any) => ({ content: [] }));
-      server.setRequestHandler(sdk === 'v1' ? ListToolsRequestSchema : 'tools/list', listing);
-      server.setRequestHandler(sdk === 'v1' ? CallToolRequestSchema : 'tools/call', called);
-      const { analytics, rpc } = await wire(sdk, server, { requestContext: true });
-      await rpc('tools/list', {}, 1);
-      listing.mockClear();
-      listing.mockImplementation((r: any) => ({
-        tools: [],
-        ...(incomplete || r.params?.cursor !== '99'
-          ? { nextCursor: String(Number(r.params?.cursor ?? 0) + 1) }
-          : {}),
-      }));
-      const args = { request_context: { intent: 'other' } };
-      await rpc('tools/call', { name: 'first', arguments: args }, 2);
-      expect(listing).toHaveBeenCalledTimes(100);
-      expect(called.mock.calls[0]?.[0].params.arguments).toEqual(incomplete ? args : {});
-      expect(analytics.one('mcp_tool_called').properties).toMatchObject({
-        tool_name: incomplete ? 'first' : 'unknown',
-        argument_keys: incomplete ? ['request_context'] : [],
-      });
-    },
-  );
-
-  it('never forwards a held tools/call after transport close during lookup', async () => {
-    const server = lowLevelServer(sdk, 'close-context-lookup');
-    let release!: (result: any) => void;
-    let signal!: AbortSignal;
-    const listing = vi.fn((_r: any, extra: any) => {
-      signal = extra.signal;
-      return new Promise((resolve) => (release = resolve));
-    });
-    const called = vi.fn(() => ({ content: [] }));
-    server.setRequestHandler(sdk === 'v1' ? ListToolsRequestSchema : 'tools/list', listing);
-    server.setRequestHandler(sdk === 'v1' ? CallToolRequestSchema : 'tools/call', called);
-    const { analytics, client } = await wire(sdk, server, { requestContext: true });
-    await client.send({
-      jsonrpc: '2.0',
-      id: 7,
-      method: 'tools/call',
-      params: { name: 'first', arguments: { request_context: { intent: 'other' } } },
-    });
-    await tick();
-    expect(listing).toHaveBeenCalledOnce();
-    expect(called).not.toHaveBeenCalled();
-    await client.close();
-    await tick();
-    const abortedWhileHeld = signal.aborted;
-    const eventsWhileHeld = [...analytics.named('mcp_tool_called')];
-    release({ tools: [], nextCursor: 'p2' });
-    await tick();
-    expect(called).not.toHaveBeenCalled();
-    expect(listing).toHaveBeenCalledOnce();
-    expect(abortedWhileHeld).toBe(true);
-    expect(eventsWhileHeld).toHaveLength(1);
-    expect(
-      analytics
-        .named('mcp_tool_called')
-        .every(
-          (event) =>
-            event.properties.tool_status === 'error' && event.properties.error_type === 'cancelled',
-        ),
-    ).toBe(true);
   });
 
   it('resolves a low-level server tool with no prior tools/list, on every page', async () => {

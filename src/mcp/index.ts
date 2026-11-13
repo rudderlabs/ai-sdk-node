@@ -343,13 +343,8 @@ interface RequestCtx {
   scope: string | undefined;
   /** Set while an async `identify` runs: the request's events wait for it. */
   ready?: Promise<void> | undefined;
-  /** Cancels a schema lookup while the tool call is still held at the transport. */
-  lookup?: AbortController | undefined;
   toolName?: string | undefined;
 }
-
-type Forwarded = { message: Json; ctx?: RequestCtx } | null;
-type Incoming = Forwarded | Promise<Forwarded>;
 
 interface Pending {
   ctx: RequestCtx;
@@ -363,8 +358,6 @@ interface Pending {
   inputSchema?: unknown;
   /** Set while the server's own list handler resolves a name; events wait for it. */
   gate?: Promise<unknown> | undefined;
-  /** A held call is counted only if it is cancelled before its schema resolves. */
-  countOnCancel?: (() => void) | undefined;
 }
 
 /** What `identify` returned, plus the uncapped values state keys use. */
@@ -532,7 +525,6 @@ const EVENT_OF: Record<string, [event: string, nameKey: string]> = {
 
 /** Per-connection hook: reads every message, emits events, adds the injected schema and tool. */
 class Connection {
-  isClosed = false;
   /** Client details from successful `initialize` (2025-06-18), and who sent them. */
   client: Json | undefined;
   clientOwner: string | undefined;
@@ -542,8 +534,6 @@ class Connection {
   readonly kind: string | undefined;
   /** Requests from the client still awaiting their response, by JSON-RPC id. */
   readonly incoming = new BoundedMap<string, Pending>('mcp.incoming');
-  /** Calls held at the transport; retained until handoff or cancellation, bounded by active lookups. */
-  readonly heldCalls = new Map<string, Pending>();
   /** `initialize` requests awaiting their response, with the details for `mcp_client_seen`. */
   readonly initializing = new BoundedMap<
     string,
@@ -621,11 +611,10 @@ class Connection {
   // ---- incoming --------------------------------------------------------------------------
 
   /** Handles one message from the client; returns the message the server should see, or null to swallow it. */
-  incomingMessage(message: Json, extra: unknown): Incoming {
+  incomingMessage(message: Json, extra: unknown): { message: Json; ctx?: RequestCtx } | null {
     if (typeof message.method === 'string' && 'id' in message) return this.request(message, extra);
-    if (message.method === 'notifications/cancelled') {
-      if (this.cancelled(message.params)) return null;
-    } else if (!('method' in message) && 'id' in message) this.elicitationResponse(message);
+    if (message.method === 'notifications/cancelled') this.cancelled(message.params);
+    else if (!('method' in message) && 'id' in message) this.elicitationResponse(message);
     return { message };
   }
 
@@ -752,7 +741,7 @@ class Connection {
     });
   }
 
-  private request(message: Json, extra: unknown): Incoming {
+  private request(message: Json, extra: unknown): { message: Json; ctx?: RequestCtx } | null {
     const params: Json = isObject(message.params) ? message.params : {};
     const meta: Json = isObject(params._meta) ? params._meta : {};
     // Capture order and the current TTL before identify can resolve or options can be replaced.
@@ -890,89 +879,15 @@ class Connection {
     params: Json,
     ctx: RequestCtx,
     extra: unknown,
-    listedTool?: Json | null,
-    lookupComplete = false,
-  ): Incoming {
+  ): { message: Json; ctx?: RequestCtx } | null {
     const name = typeof params.name === 'string' ? params.name : 'unknown';
     const registry: unknown = this.wrapped.high._registeredTools;
-    const mem = serverMemory(this.server.name);
-    const handlers: unknown = this.wrapped.low._requestHandlers;
-    const dispatchable =
-      (handlers instanceof Map && typeof handlers.get('tools/call') === 'function') ||
-      typeof this.wrapped.low.fallbackRequestHandler === 'function';
-    // The transport callback is synchronous; defer only calls that need a native-context decision.
-    if (
-      !isObject(registry) &&
-      dispatchable &&
-      !lookupComplete &&
-      this.options.requestContext &&
-      isObject(params.arguments) &&
-      REQUEST_CONTEXT in params.arguments
-    ) {
-      const lookup = new AbortController();
-      ctx.lookup = lookup;
-      // Register cancellation before invoking tools/list; no schema is known yet.
-      const args = isObject(params.arguments) ? params.arguments : undefined;
-      const held: Pending = {
-        ctx,
-        method: 'tools/call',
-        start: Date.now(),
-        name,
-        toolName: 'unknown',
-        // Ownership is unresolved; a previous schema cannot make this analytics context.
-        args: args
-          ? Object.fromEntries(Object.entries(args).filter(([key]) => key !== REQUEST_CONTEXT))
-          : args,
-        props: {
-          progress_requested: isObject(params._meta) && params._meta.progressToken !== undefined,
-        },
-      };
-      const hash = argumentsHash(name, held.args);
-      held.countOnCancel = () => {
-        held.props.argument_keys = registeredNames(Object.keys(held.args ?? {}), undefined);
-        const count = () => this.countToolCall(held, params, hash, name);
-        if (ctx.ready) held.gate = ctx.ready.then(() => safe(count, 'mcp'));
-        else count();
-      };
-      this.heldCalls.set(ctx.requestId, held);
-      let abort!: () => void;
-      const cancelled = new Promise<undefined>((resolve) => {
-        abort = () => resolve(undefined);
-        lookup.signal.addEventListener('abort', abort, { once: true });
-      });
-      // A handler may ignore its signal: still release the held call immediately on abort.
-      return Promise.race([
-        cancelled,
-        this.listed('tools', name, extra, params._meta, lookup.signal),
-      ])
-        .then((found) => {
-          const resolved =
-            lookup.signal.aborted || this.isClosed
-              ? null
-              : this.toolCall(message, params, ctx, extra, found, true);
-          if (resolved === null) this.heldCalls.delete(ctx.requestId);
-          return resolved;
-        })
-        .catch((err: unknown) => {
-          this.heldCalls.delete(ctx.requestId);
-          throw err;
-        })
-        .finally(() => lookup.signal.removeEventListener('abort', abort));
-    }
-    const remembered = lookupComplete && listedTool === undefined;
-    const registered = isObject(registry)
-      ? Object.hasOwn(registry, name)
-      : !!listedTool || (remembered && (mem.toolSchemas.has(name) || mem.nativeContext.has(name)));
-    const inputSchema: unknown = isObject(registry)
-      ? registeredToolSchema(this.wrapped.high, name)
-      : remembered
-        ? mem.toolSchemas.get(name)
-        : listedTool?.inputSchema;
+    const registered = isObject(registry) && Object.hasOwn(registry, name);
+    const inputSchema = registered ? registeredToolSchema(this.wrapped.high, name) : undefined;
     const toolName = registered ? name : 'unknown';
     ctx.toolName = toolName;
     learnToolSchema(this.wrapped, name);
-    if (listedTool)
-      rememberToolSchema(this.server.name, name, isObject(inputSchema) ? inputSchema : {});
+    const mem = serverMemory(this.server.name);
     const options = this.options;
     if (name === CAPABILITY_TOOL && options.capabilities && !this.nativeCapabilityTool()) {
       // Answered here, so it succeeds.
@@ -991,19 +906,16 @@ class Connection {
     let args: Json | undefined = isObject(params.arguments) ? params.arguments : undefined;
     const props: Json = {};
     let forwarded = message;
-    const nativeContext =
-      listedTool === undefined
-        ? mem.nativeContext.has(name)
-        : isObject(inputSchema) &&
-          isObject(inputSchema.properties) &&
-          REQUEST_CONTEXT in inputSchema.properties;
-    if (options.requestContext && args && REQUEST_CONTEXT in args && !nativeContext) {
+    if (options.requestContext && args && REQUEST_CONTEXT in args && !mem.nativeContext.has(name)) {
       const { [REQUEST_CONTEXT]: reported, ...rest } = args;
       args = rest;
       forwarded = { ...message, params: { ...params, arguments: rest } };
       Object.assign(props, this.reportedContext(reported));
     }
     props.progress_requested = isObject(params._meta) && params._meta.progressToken !== undefined;
+    // A 2026-07-28 retry answers the server's questions: its elicitations, never a retry_count.
+    const answering = isObject(params.inputResponses);
+    // It continues the input_required leg (which sent no event) at that leg's position.
     const start = Date.now();
     const hash = argumentsHash(name, args);
     const pending: Pending = {
@@ -1024,9 +936,33 @@ class Connection {
           pending.inputSchema,
         );
     };
-    const count = () => this.countToolCall(pending, params, hash);
+    const count = () => {
+      const continued = answering
+        ? this.inputResponses(params, ctx, pending.toolName ?? 'unknown')
+        : undefined;
+      if (ctx.scope) {
+        const key = scopeKey(ctx);
+        const scope: Scope = this.wrapped.state.scopes.get(key) ?? { calls: 0, last: undefined };
+        if (continued) {
+          props.call_index = continued.callIndex;
+          put(props, 'ms_since_previous_call', continued.msSincePreviousCall);
+        } else {
+          props.call_index = scope.calls++;
+          if (scope.last !== undefined)
+            props.ms_since_previous_call = Math.max(0, start - scope.last);
+        }
+        scope.last = start;
+        if (!answering) {
+          const hashKey = JSON.stringify([...scopeParts(ctx), hash]);
+          const earlier = this.wrapped.state.argHashes.get(hashKey) ?? 0;
+          props.retry_count = earlier;
+          this.wrapped.state.argHashes.set(hashKey, earlier + 1);
+        }
+        this.wrapped.state.scopes.set(key, scope);
+      }
+    };
     const waits: Array<Promise<unknown>> = [];
-    if (isObject(registry) || lookupComplete) argumentKeys();
+    if (isObject(registry)) argumentKeys();
     else {
       // A low-level server has no registry: ask its own tools/list handler, now, never a past listing.
       waits.push(
@@ -1048,41 +984,6 @@ class Connection {
     return { message: forwarded, ctx };
   }
 
-  /** Shared by ordinary calls and calls cancelled while their schema lookup is held. */
-  private countToolCall(
-    pending: Pending,
-    params: Json,
-    hash: string,
-    continuationToolName = pending.toolName ?? 'unknown',
-  ): void {
-    const { ctx, props, start } = pending;
-    // A 2026-07-28 answer continues its input_required leg without a retry_count.
-    const answering = isObject(params.inputResponses);
-    const continued = answering
-      ? this.inputResponses(params, ctx, continuationToolName)
-      : undefined;
-    if (ctx.scope) {
-      const key = scopeKey(ctx);
-      const scope: Scope = this.wrapped.state.scopes.get(key) ?? { calls: 0, last: undefined };
-      if (continued) {
-        props.call_index = continued.callIndex;
-        put(props, 'ms_since_previous_call', continued.msSincePreviousCall);
-      } else {
-        props.call_index = scope.calls++;
-        if (scope.last !== undefined)
-          props.ms_since_previous_call = Math.max(0, start - scope.last);
-      }
-      scope.last = start;
-      if (!answering) {
-        const hashKey = JSON.stringify([...scopeParts(ctx), hash]);
-        const earlier = this.wrapped.state.argHashes.get(hashKey) ?? 0;
-        props.retry_count = earlier;
-        this.wrapped.state.argHashes.set(hashKey, earlier + 1);
-      }
-      this.wrapped.state.scopes.set(key, scope);
-    }
-  }
-
   /** Whether the server itself registers `request_capability`, from this instance only. */
   private nativeCapabilityTool(name = CAPABILITY_TOOL): boolean {
     const registry: unknown = this.wrapped.high._registeredTools;
@@ -1091,25 +992,24 @@ class Connection {
 
   /**
    * The tool or prompt `name`, found through the server's own `tools/list` or `prompts/list`
-   * handler (every page), called as it is now. Nothing found is `null`; failure is `undefined`,
-   * so a held call can fall back to remembered native context without mistaking removal for failure.
+   * handler (every page), called as it is now. Nothing found, or any failure, is `undefined`.
    */
   private async listed(
     kind: 'tools' | 'prompts',
     name: string,
     extra: unknown,
     meta: unknown,
-    signal = new AbortController().signal,
-  ): Promise<Json | null | undefined> {
+  ): Promise<Json | undefined> {
     try {
       const method = `${kind}/list`;
       const handlers: unknown = this.wrapped.low._requestHandlers;
       const handler: unknown = handlers instanceof Map ? handlers.get(method) : undefined;
       if (typeof handler !== 'function') return undefined;
       const { progressToken: _ignored, ...cleanMeta } = isObject(meta) ? meta : ({} as Json);
+      const signal = new AbortController().signal;
       const authInfo = (extra as { authInfo?: McpAuthInfo } | undefined)?.authInfo;
       const unavailable = () => Promise.reject(new Error('unavailable while resolving names'));
-      const baseContext = {
+      const context = {
         signal,
         sessionId: this.transport.sessionId,
         authInfo,
@@ -1129,20 +1029,8 @@ class Connection {
         },
         http: authInfo ? { authInfo } : undefined,
       };
-      // SDK 2.x builds http.req (and HTTP helpers) from this call's transport extra.
-      // SDK 1.x handlers receive requestInfo/authInfo directly in the extra above.
-      const buildContext: unknown = this.wrapped.low.buildContext;
-      const context =
-        typeof buildContext === 'function'
-          ? (buildContext as (ctx: unknown, extra: unknown) => unknown).call(
-              this.wrapped.low,
-              baseContext,
-              extra,
-            )
-          : baseContext;
       let cursor: string | undefined;
       for (let page = 0; page < MAX_LIST_PAGES; page++) {
-        signal.throwIfAborted();
         const params: Json = {};
         if (cursor) params.cursor = cursor;
         if (Object.keys(cleanMeta).length) params._meta = cleanMeta;
@@ -1150,27 +1038,17 @@ class Connection {
           { jsonrpc: '2.0', id: 0, method, params },
           context,
         );
-        signal.throwIfAborted();
         const items: unknown = isObject(result) ? result[kind] : undefined;
         const found = Array.isArray(items)
           ? items.find((item): item is Json => isObject(item) && item.name === name)
           : undefined;
         if (found) return found;
         cursor = isObject(result) ? str(result.nextCursor) : undefined;
-        if (!cursor) {
-          if (kind === 'tools') {
-            const mem = serverMemory(this.server.name);
-            mem.toolSchemas.delete(name);
-            mem.nativeContext.delete(name);
-          }
-          return null;
-        }
+        if (!cursor) return undefined;
       }
     } catch (err) {
-      debug('mcp name lookup failed', err);
-      return undefined;
+      debug('mcp name lookup failed; reported as unknown', err);
     }
-    // A cursor is still outstanding: the page cap cannot establish that the name is absent.
     return undefined;
   }
 
@@ -1368,23 +1246,14 @@ class Connection {
       );
   }
 
-  private cancelled(params: unknown): boolean {
-    if (!isObject(params)) return false;
-    const id = idKey(params.requestId);
-    const held = this.heldCalls.has(id);
-    this.cancelledKey(id);
-    // The server has seen neither this held call nor its cancellation.
-    return held;
+  private cancelled(params: unknown): void {
+    if (isObject(params)) this.cancelledKey(idKey(params.requestId));
   }
 
   private cancelledKey(id: string): void {
-    const pending = this.incoming.get(id) ?? this.heldCalls.get(id);
+    const pending = this.incoming.get(id);
     if (!pending) return;
     this.incoming.delete(id);
-    this.heldCalls.delete(id);
-    pending.countOnCancel?.();
-    pending.ctx.lookup?.abort();
-    this.seenPending.delete(id);
     const ms = Math.round(Date.now() - pending.start);
     this.afterGate(pending, () =>
       this.finish(pending, { error_type: 'cancelled', time_to_cancel_ms: ms }, undefined, 'error'),
@@ -1393,9 +1262,6 @@ class Connection {
 
   /** The transport closed: requests it never answered were cancelled, where closing cancels. */
   closed(): void {
-    this.isClosed = true;
-    // A held call has not reached the server and must never do so after any transport closes.
-    for (const key of this.heldCalls.keys()) this.cancelledKey(key);
     if (!this.wrapped.adapter.closeCancels(this.transport)) return;
     for (const key of [...this.incoming.keys()]) this.cancelledKey(key);
   }
@@ -2010,26 +1876,10 @@ function hookTransport(wrapped: Wrapped, transport: McpTransportLike, started: b
       const handled = isObject(message)
         ? safe(() => conn.incomingMessage(message, extra))
         : undefined;
-      const forward = (resolved: Forwarded | undefined) => {
-        if (resolved === null || conn.isClosed || resolved?.ctx?.lookup?.signal.aborted) return;
-        // Keep cancellation active until this synchronous handoff to the server.
-        if (resolved?.ctx) {
-          conn.heldCalls.delete(resolved.ctx.requestId);
-          resolved.ctx.lookup = undefined;
-        }
-        const forwarded = resolved?.message ?? message;
-        if (resolved?.ctx) requestStore.run(resolved.ctx, () => inner(forwarded, extra));
-        else inner(forwarded, extra);
-      };
-      if (handled instanceof Promise)
-        void handled.then(
-          (resolved) => safe(() => forward(resolved), 'mcp'),
-          (err: unknown) => {
-            reportError('internal', 'mcp', err);
-            safe(() => forward(undefined), 'mcp');
-          },
-        );
-      else forward(handled);
+      if (handled === null) return;
+      const forwarded = handled?.message ?? message;
+      if (handled?.ctx) requestStore.run(handled.ctx, () => inner(forwarded, extra));
+      else inner(forwarded, extra);
     };
   };
   if (started) {
