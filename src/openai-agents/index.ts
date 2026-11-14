@@ -602,6 +602,8 @@ function listen(runner: Runner): void {
 }
 
 interface SpanNode {
+  sdkSpan?: Span<SpanData>;
+  detach?: (() => void) | undefined;
   traceId?: string;
   span?: IntegrationSpan | undefined;
   parentId: string | null;
@@ -620,7 +622,17 @@ interface SpanNode {
 export class RudderStackAgentsTraceProcessor implements TracingProcessor {
   readonly #spans = new BoundedMap<string, SpanNode>('openai-agents.spans');
   readonly #traces = new BoundedMap<string, Set<string>>('openai-agents.traces');
-  readonly #ids = new BoundedMap<string, string>('openai-agents.spanIds');
+  readonly #ids = new BoundedMap<
+    string,
+    { id: string; interaction: Interaction | undefined; span?: IntegrationSpan }
+  >('openai-agents.spanIds');
+  readonly #endedTraces = new BoundedSet<string>('openai-agents.endedTraces');
+  readonly #interactions = new BoundedMap<string, Interaction>('openai-agents.interactions');
+
+  /** @internal Bounded reservations retained for delayed SDK callbacks. */
+  get reservedIds(): number {
+    return this.#ids.size;
+  }
   readonly #resolve = () => {
     const current = getCurrentSpan();
     if (!current || current.spanId === 'no-op') return undefined;
@@ -697,21 +709,29 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
   #onTraceEndWithSpans(trace: { traceId: string }): Promise<void> {
     safe(() => {
       for (const id of this.#traces.get(trace.traceId) ?? []) {
-        this.#spans.get(id)?.span?.end('cancelled');
+        const node = this.#spans.get(id);
+        if (node?.sdkSpan?.endedAt) this.#recordIntegrationSpan(node.sdkSpan);
+        else node?.span?.end('cancelled');
+        node?.detach?.();
         this.#spans.delete(id);
       }
       if (!this.#spans.size) state.integrationSpanResolvers.delete(this.#resolve);
       this.#traces.delete(trace.traceId);
-      for (const key of this.#ids.keys())
-        if (key.startsWith(`${trace.traceId}:`)) this.#ids.delete(key);
+      // Late callbacks reuse the reserved IDs and destination until bounded eviction.
+      this.#endedTraces.add(trace.traceId);
     }, WHERE);
     return Promise.resolve();
   }
   #onSpanStartWithSpans(span: Span<SpanData>): Promise<void> {
     safe(() => {
       if (this.#spans.has(span.spanId)) return;
-      const interaction = currentInteraction();
+      const reserved = this.#ids.get(`${span.traceId}:${span.spanId}`);
+      if (reserved?.span?.ctx.ended) return;
+      const interaction =
+        reserved?.interaction ?? this.#interactions.get(span.traceId) ?? currentInteraction();
+      if (interaction) this.#interactions.set(span.traceId, interaction);
       this.#spans.set(span.spanId, {
+        sdkSpan: span,
         traceId: span.traceId,
         parentId: span.parentId,
         type: span.spanData.type,
@@ -746,13 +766,22 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
               : {}),
           },
           span.startedAt ? Date.parse(span.startedAt) : Date.now(),
+          true,
         );
       if (node.span) {
         // Reserve W3C IDs by SDK trace/span identity. A late parent's start uses
         // the same ID, so lazy descendants never fall back to the active span.
-        node.span.ctx.spanId = this.#spanId(span.traceId, span.spanId);
+        node.span.ctx.spanId = this.#spanId(span.traceId, span.spanId, interaction);
+        const reservation = this.#ids.get(`${span.traceId}:${span.spanId}`);
+        if (reservation) reservation.span = node.span;
+        // A delayed end callback can follow interaction end; inspect SDK completion first.
+        node.span.detachFromInteraction();
+        node.detach = interaction?.beforeEnd(() => {
+          if (span.endedAt) this.#recordIntegrationSpan(span);
+          else node.span?.end('cancelled');
+        });
         node.span.ctx.parentSpanId = span.parentId
-          ? this.#spanId(span.traceId, span.parentId)
+          ? this.#spanId(span.traceId, span.parentId, interaction)
           : undefined;
         for (const child of this.#spans.values())
           if (child.traceId === span.traceId && child.parentId === span.spanId && child.span)
@@ -764,35 +793,50 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
         this.#traces.get(span.traceId) ?? new BoundedSet<string>('openai-agents.traceSpans');
       ids.add(span.spanId);
       this.#traces.set(span.traceId, ids);
+      if (this.#endedTraces.has(span.traceId) && span.endedAt) void this.#onSpanEndWithSpans(span);
     });
     return Promise.resolve();
   }
   #onSpanEndWithSpans(span: Span<SpanData>): Promise<void> {
     safe(() => {
+      if (!this.#spans.has(span.spanId)) void this.#onSpanStartWithSpans(span);
       this.#recordIntegrationSpan(span);
       this.#record(span);
+      if (this.#endedTraces.has(span.traceId)) {
+        this.#spans.delete(span.spanId);
+        this.#traces.get(span.traceId)?.delete(span.spanId);
+        if (!this.#traces.get(span.traceId)?.size) this.#traces.delete(span.traceId);
+        if (!this.#spans.size) state.integrationSpanResolvers.delete(this.#resolve);
+      }
     });
     return Promise.resolve();
   }
   #shutdownWithSpans(): Promise<void> {
-    for (const node of this.#spans.values()) node.span?.end('cancelled');
+    for (const node of this.#spans.values()) {
+      node.span?.end('cancelled');
+      node.detach?.();
+    }
     state.integrationSpanResolvers.delete(this.#resolve);
     this.#spans.clear();
     this.#traces.clear();
     this.#ids.clear();
+    this.#endedTraces.clear();
+    this.#interactions.clear();
     return Promise.resolve();
   }
 
-  #spanId(traceId: string, spanId: string): string {
+  #spanId(traceId: string, spanId: string, interaction?: Interaction): string {
     const key = `${traceId}:${spanId}`;
-    let id = this.#ids.get(key);
-    if (!id) {
+    let reserved = this.#ids.get(key);
+    if (!reserved) {
+      let id: string;
       do {
         id = randomBytes(8).toString('hex');
       } while (/^0+$/.test(id));
-      this.#ids.set(key, id);
+      reserved = { id, interaction };
+      this.#ids.set(key, reserved);
     }
-    return id;
+    return reserved.id;
   }
 
   #recordIntegrationSpan(span: Span<SpanData>): void {
@@ -822,6 +866,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       data.type === 'function' &&
       typeof data.output === 'string' &&
       data.output.startsWith(TOOL_ERROR_PREFIX);
+    node.detach?.();
     node.span.end(
       span.error?.message ?? (toolFailed ? 'tool_error' : undefined),
       span.endedAt ? Date.parse(span.endedAt) : undefined,

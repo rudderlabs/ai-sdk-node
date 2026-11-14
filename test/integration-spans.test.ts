@@ -85,75 +85,93 @@ it('LangChain retriever, tool and chain parent IDs, content gating and errors', 
   expect(JSON.stringify(a.named('ai_otel_span'))).not.toContain('private');
 });
 
-it('real Agents SDK model execution joins its generation span even behind an async processor', async () => {
-  const { Agent, Runner, Usage, setTraceProcessors, setTracingDisabled, withGenerationSpan } =
-    await import('@openai/agents');
-  const { assistantMessage } = await import('@openai/agents/testing');
-  const { trackedRun, registerOpenAIAgentsTracing } = await import('../src/openai-agents/index.ts');
-  const a = setup({ emitSpans: true, emitLlmCalls: true });
-  setTracingDisabled(false);
-  const processor = registerOpenAIAgentsTracing();
-  setTraceProcessors([
-    {
-      async onTraceStart() {},
-      async onTraceEnd() {},
-      async onSpanStart() {
-        await Promise.resolve();
-      },
-      async onSpanEnd() {},
-      async shutdown() {},
-      async forceFlush() {},
-    },
-    processor,
-  ]);
-  const model = {
-    async getResponse() {
-      return withGenerationSpan(
-        async (sdkSpan) => {
-          await provider();
-          const usage = new Usage({ requests: 1, inputTokens: 2, outputTokens: 1 });
-          sdkSpan.spanData.usage = { input_tokens: 2, output_tokens: 1 };
-          return { usage, output: [assistantMessage('answer')], responseId: 'agents-response' };
+it.each(['microtask', 'start', 'end', 'both'])(
+  'real Agents SDK emits ancestors behind a processor delaying %s callbacks',
+  async (delay) => {
+    const { Agent, Runner, Usage, setTraceProcessors, setTracingDisabled, withGenerationSpan } =
+      await import('@openai/agents');
+    const { assistantMessage } = await import('@openai/agents/testing');
+    const { trackedRun, registerOpenAIAgentsTracing } =
+      await import('../src/openai-agents/index.ts');
+    const a = setup({ emitSpans: true, emitLlmCalls: true });
+    setTracingDisabled(false);
+    const processor = registerOpenAIAgentsTracing();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    setTraceProcessors([
+      {
+        async onTraceStart() {},
+        async onTraceEnd() {},
+        async onSpanStart(sdkSpan) {
+          if (sdkSpan.spanData.type !== 'generation' && ['start', 'both'].includes(delay))
+            await held;
+          else await Promise.resolve();
         },
-        { data: { model: 'm' } },
+        async onSpanEnd(sdkSpan) {
+          if (sdkSpan.spanData.type !== 'generation' && ['end', 'both'].includes(delay)) await held;
+        },
+        async shutdown() {},
+        async forceFlush() {},
+      },
+      processor,
+    ]);
+    const model = {
+      async getResponse() {
+        return withGenerationSpan(
+          async (sdkSpan) => {
+            await provider();
+            const usage = new Usage({ requests: 1, inputTokens: 2, outputTokens: 1 });
+            sdkSpan.spanData.usage = { input_tokens: 2, output_tokens: 1 };
+            return { usage, output: [assistantMessage('answer')], responseId: 'agents-response' };
+          },
+          { data: { model: 'm' } },
+        );
+      },
+      async *getStreamedResponse() {
+        yield* [];
+        throw new Error('not used');
+      },
+    };
+    try {
+      await aiInteraction({ userId: 'u' }, () =>
+        trackedRun(new Runner({ model }), new Agent({ name: 'agent', model }), 'hello'),
       );
-    },
-    async *getStreamedResponse() {
-      yield* [];
-      throw new Error('not used');
-    },
-  };
-  try {
-    await aiInteraction({ userId: 'u' }, () =>
-      trackedRun(new Runner({ model }), new Agent({ name: 'agent', model }), 'hello'),
-    );
-    // Agents processors dispatch asynchronously; finish the already scheduled notifications.
-    await Promise.resolve();
-    const models = props(a).filter(
-      (s) => (s.gen_ai as { operation_name?: string })?.operation_name === 'chat',
-    );
-    expect(models).toHaveLength(1);
-    const tree = props(a);
-    const task = tree.find((s) => s.span_name === 'Agent workflow')!;
-    const agent = tree.find((s) => s.span_name === 'agent')!;
-    const turn = tree.find((s) => s.span_name === 'turn')!;
-    expect(task).toBeDefined();
-    expect(task.parent_span_id).toBeNull();
-    expect(agent.parent_span_id).toBe(task.span_id);
-    expect(turn.parent_span_id).toBe(agent.span_id);
-    expect(models[0]!.parent_span_id).toBe(turn.span_id);
+      // Release only after both the run and its interaction have ended.
+      release();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      const models = props(a).filter(
+        (s) => (s.gen_ai as { operation_name?: string })?.operation_name === 'chat',
+      );
+      expect(models).toHaveLength(1);
+      const tree = props(a);
+      const task = tree.find((s) => s.span_name === 'Agent workflow')!;
+      const agent = tree.find((s) => s.span_name === 'agent')!;
+      const turn = tree.find((s) => s.span_name === 'turn')!;
+      expect(task).toBeDefined();
+      expect(task.parent_span_id).toBeNull();
+      expect(agent.parent_span_id).toBe(task.span_id);
+      expect(turn.parent_span_id).toBe(agent.span_id);
+      expect(models[0]!.parent_span_id).toBe(turn.span_id);
+      expect(tree).toHaveLength(4);
+      expect(tree.every((s) => s.status_code === 'ok')).toBe(true);
 
-    expect(models[0]!.parent_span_id).toBe(
-      props(a).find((s) => s.span_id === models[0]!.parent_span_id)?.span_id,
-    );
-    expect(
-      a.named('ai_llm_response_received').some((e) => e.properties.span_id === models[0]!.span_id),
-    ).toBe(true);
-  } finally {
-    await processor.shutdown();
-    setTraceProcessors([]);
-  }
-});
+      expect(models[0]!.parent_span_id).toBe(
+        props(a).find((s) => s.span_id === models[0]!.parent_span_id)?.span_id,
+      );
+      expect(
+        a
+          .named('ai_llm_response_received')
+          .some((e) => e.properties.span_id === models[0]!.span_id),
+      ).toBe(true);
+    } finally {
+      release();
+      await processor.shutdown();
+      setTraceProcessors([]);
+    }
+  },
+);
 
 it('integration spans contain transport failures and preserve synchronous app results', async () => {
   const { configure } = await import('../src/index.ts');
@@ -305,11 +323,15 @@ it('Claude background Task parents survive query results until task completion',
   expect(props(a).filter((s) => s.span_name === 'worker')).toHaveLength(1);
 });
 
-it.each(['owned', 'outer'])(
-  'Claude Task parent IDs persist across real %s stream turns',
-  async (mode) => {
+it.each(
+  ['owned', 'outer'].flatMap((mode) =>
+    ['completed', 'failed', 'stopped', 'missing'].map((status) => ({ mode, status })),
+  ),
+)(
+  'Claude background Task keeps its real $status status across $mode stream turns',
+  async ({ mode, status }) => {
     const { trackMessages } = await import('../src/claude-agent-sdk/index.ts');
-    const a = setup({ emitSpans: true });
+    const a = setup({ emitSpans: true, captureContent: true });
     const result = {
       type: 'result',
       subtype: 'success',
@@ -344,16 +366,20 @@ it.each(['owned', 'outer'])(
         parent_tool_use_id: 'task',
         message: { id: 'later', model: 'worker-model', content: [] },
       },
-      { type: 'system', subtype: 'task_notification', tool_use_id: 'task', status: 'completed' },
+      ...(status === 'missing'
+        ? []
+        : [{ type: 'system', subtype: 'task_notification', tool_use_id: 'task', status }]),
       result,
     ];
     const consume = async () => {
+      let results = 0;
       for await (const _ of trackMessages(
         (async function* () {
           yield* messages as unknown as SDKMessage[];
         })(),
       )) {
-        /* consume */
+        if (_.type === 'result' && ++results === 1)
+          expect(props(a).some((s) => s.span_name === 'worker')).toBe(false);
       }
     };
     if (mode === 'outer') await aiInteraction({ userId: 'u' }, consume);
@@ -363,6 +389,10 @@ it.each(['owned', 'outer'])(
     expect(later.parent_span_id).toBe(worker.span_id);
     expect(later.trace_id).toBe(worker.trace_id);
     expect(props(a).filter((s) => s.span_name === 'worker')).toHaveLength(1);
+    expect(worker.status_code).toBe(status === 'completed' ? 'ok' : 'error');
+    expect(later.status_code).toBe(status === 'completed' ? 'ok' : 'error');
+    if (status !== 'completed')
+      expect(worker.status_message).toBe(status === 'missing' ? 'cancelled' : status);
   },
 );
 
@@ -395,4 +425,142 @@ it('Agents explicit parent IDs resolve when a child completes before the parent 
   expect(parent.parent_span_id).toBeNull();
   expect(child.trace_id).toBe(parent.trace_id);
   expect(processor.sizes).toEqual({ spans: 0, traces: 0 });
+});
+
+it.each(['start-first', 'end-first', 'root-first'])(
+  'Agents late ancestors reuse reserved IDs outside any interaction with %s callbacks',
+  async (order) => {
+    const { RudderStackAgentsTraceProcessor } = await import('../src/openai-agents/index.ts');
+    const a = setup({ emitSpans: true });
+    const processor = new RudderStackAgentsTraceProcessor();
+    const sdk = (spanId: string, parentId: string | null) =>
+      ({
+        spanId,
+        parentId,
+        traceId: 'late-trace',
+        startedAt: new Date().toISOString(),
+        endedAt: new Date().toISOString(),
+        error: null,
+        spanData: { type: 'agent', name: spanId },
+      }) as unknown as Parameters<typeof processor.onSpanStart>[0];
+    await aiInteraction({ userId: 'u' }, async () => {
+      await processor.onSpanStart(sdk('child', 'parent'));
+      await processor.onSpanEnd(sdk('child', 'parent'));
+      await processor.onTraceEnd({ traceId: 'late-trace' });
+    });
+    const ancestors = [sdk('parent', 'root'), sdk('root', null)];
+    if (order === 'root-first') ancestors.reverse();
+    for (const ancestor of ancestors) {
+      if (order !== 'end-first') await processor.onSpanStart(ancestor);
+      await processor.onSpanEnd(ancestor);
+      await processor.onSpanStart(ancestor);
+      await processor.onSpanEnd(ancestor);
+    }
+    const tree = props(a);
+    expect(tree).toHaveLength(3);
+    const child = tree.find((s) => s.span_name === 'child')!;
+    const parent = tree.find((s) => s.span_name === 'parent')!;
+    const root = tree.find((s) => s.span_name === 'root')!;
+    expect(child.parent_span_id).toBe(parent.span_id);
+    expect(parent.parent_span_id).toBe(root.span_id);
+    expect(root.parent_span_id).toBeNull();
+    expect(new Set(tree.map((s) => s.trace_id)).size).toBe(1);
+    expect(new Set(tree.map((s) => s.interaction_id)).size).toBe(1);
+    expect(tree.every((s) => s.status_code === 'ok')).toBe(true);
+    expect(processor.sizes).toEqual({ spans: 0, traces: 0 });
+    await processor.shutdown();
+    expect(processor.reservedIds).toBe(0);
+  },
+);
+
+it('Agents reservations across ended traces stay within the configured map limit', async () => {
+  const { RudderStackAgentsTraceProcessor } = await import('../src/openai-agents/index.ts');
+  setup({ emitSpans: true, limits: { maxMapEntries: 4 }, onError: () => undefined });
+  const processor = new RudderStackAgentsTraceProcessor();
+  for (let i = 0; i < 8; i++) {
+    await aiInteraction({ userId: 'u' }, async () => {
+      const sdk = {
+        spanId: `child-${i}`,
+        parentId: `parent-${i}`,
+        traceId: `trace-${i}`,
+        startedAt: new Date().toISOString(),
+        endedAt: new Date().toISOString(),
+        error: null,
+        spanData: { type: 'agent', name: 'child' },
+      } as unknown as Parameters<typeof processor.onSpanStart>[0];
+      await processor.onSpanStart(sdk);
+      await processor.onSpanEnd(sdk);
+      await processor.onTraceEnd({ traceId: sdk.traceId });
+    });
+    expect(processor.reservedIds).toBeLessThanOrEqual(4);
+    expect(processor.sizes).toEqual({ spans: 0, traces: 0 });
+  }
+  await processor.shutdown();
+  expect(processor.reservedIds).toBe(0);
+});
+
+it.each([
+  { mode: 'owned', closure: 'return' },
+  { mode: 'outer', closure: 'return' },
+  { mode: 'owned', closure: 'source-error' },
+  { mode: 'outer', closure: 'source-error' },
+  { mode: 'outer', closure: 'interaction-end' },
+])('Claude cancels unfinished background work on $mode $closure', async ({ mode, closure }) => {
+  const { trackMessages } = await import('../src/claude-agent-sdk/index.ts');
+  const a = setup({ emitSpans: true, captureContent: true });
+  const failure = new Error('source failed');
+  const source = (async function* () {
+    yield {
+      type: 'assistant',
+      message: {
+        id: 'main',
+        model: 'm',
+        content: [
+          { type: 'tool_use', id: 'task', name: 'Task', input: { subagent_type: 'worker' } },
+        ],
+      },
+    };
+    yield {
+      type: 'user',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'task', content: 'background' }] },
+      tool_use_result: { detachedToolCall: true },
+    };
+    yield {
+      type: 'assistant',
+      parent_tool_use_id: 'task',
+      message: { id: 'subagent', model: 'worker-model', content: [] },
+    };
+    yield {
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      session_id: 's',
+      result: 'answer',
+      usage: {},
+      num_turns: 1,
+      modelUsage: {},
+      total_cost_usd: 0,
+      duration_ms: 0,
+    };
+    throw failure;
+  })() as AsyncGenerator<SDKMessage>;
+  const consume = async (interaction?: Parameters<Parameters<typeof aiInteraction>[1]>[0]) => {
+    const tracked = trackMessages(source);
+    for (let i = 0; i < 4; i++) await tracked.next();
+    expect(props(a).some((s) => s.span_name === 'worker')).toBe(false);
+    expect(props(a).some((s) => s.span_name === 'chat worker-model')).toBe(false);
+    if (closure === 'interaction-end') {
+      interaction!.end();
+      expect(props(a).find((s) => s.span_name === 'worker')?.status_message).toBe('cancelled');
+      await tracked.return();
+    } else if (closure === 'source-error') await expect(tracked.next()).rejects.toBe(failure);
+    else await tracked.return();
+  };
+  if (mode === 'outer') await aiInteraction({ userId: 'u' }, consume);
+  else await consume();
+  for (const name of ['worker', 'chat worker-model']) {
+    const emitted = props(a).filter((s) => s.span_name === name);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]).toMatchObject({ status_code: 'error', status_message: 'cancelled' });
+  }
 });

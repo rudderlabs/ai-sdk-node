@@ -15,13 +15,15 @@ export class ClaudeIntegrationSpans {
     'claude.spans.subagentUsage',
   );
 
+  constructor(private readonly ownsTurns: () => boolean = () => false) {}
+
   start(interaction: Interaction): IntegrationSpan | undefined {
     let root = this.#roots.get(interaction);
     if (!root) {
       root = beginIntegrationSpan(interaction, 'Claude query', 'invoke_agent');
       if (root) {
         this.#roots.set(interaction, root);
-        interaction.beforeEnd(() => this.finish(interaction, 'cancelled'));
+        interaction.beforeEnd(() => this.finish(interaction, 'cancelled', !this.ownsTurns()));
       }
     }
     return root;
@@ -53,7 +55,10 @@ export class ClaudeIntegrationSpans {
             parent,
             { 'gen_ai.provider.name': 'anthropic', 'gen_ai.request.model': data.model },
           );
-          if (model) this.#models.set(id, model);
+          if (model) {
+            if (this.#background.has(parentId)) model.detachFromInteraction();
+            this.#models.set(id, model);
+          }
         }
         const usage = data.usage as Record<string, unknown> | undefined;
         if (parentId && usage) this.#subagentUsage.set(parentId, usage);
@@ -104,6 +109,10 @@ export class ClaudeIntegrationSpans {
             (raw.tool_use_result as { detachedToolCall?: unknown } | undefined)?.detachedToolCall
           ) {
             this.#background.add(String(block.tool_use_id));
+            // Owned interactions end at each query result; detached tasks belong to the stream.
+            tool?.detachFromInteraction();
+            for (const model of this.#models.values())
+              if (model.ctx.parent === tool?.ctx) model.detachFromInteraction();
             continue;
           }
           if (interaction.captureContent)
@@ -186,13 +195,16 @@ export class ClaudeIntegrationSpans {
             )
           )
             continue;
-          model.end(error);
+          const background = [...this.#background].some(
+            (taskId) => this.#tools.get(taskId)?.ctx === model.ctx.parent,
+          );
+          model.end(background ? (error ?? 'cancelled') : error);
           this.#models.delete(id);
         }
       for (const [id, tool] of this.#tools)
         if (tool.ctx.interaction === interaction) {
           if (!final && this.#background.has(id)) continue;
-          tool.end(error);
+          tool.end(this.#background.has(id) ? (error ?? 'cancelled') : error);
           // Task IDs remain parents for later turns until the stream closes.
           if (tool.operation !== 'invoke_agent') this.#tools.delete(id);
         }

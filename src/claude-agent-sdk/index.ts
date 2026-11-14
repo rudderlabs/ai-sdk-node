@@ -1705,7 +1705,9 @@ function track(
   let snapshot: ClaudeUsageBaseline | null = null;
   let failed = false;
   let runFailed = false;
-  const integrationSpans = state.config.emitSpans ? new ClaudeIntegrationSpans() : undefined;
+  const integrationSpans = state.config.emitSpans
+    ? new ClaudeIntegrationSpans(() => owned)
+    : undefined;
   const recorder = new ResultRecorder(undefined, {
     baseline: usageBaseline,
     resumed,

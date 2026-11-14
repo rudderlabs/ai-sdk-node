@@ -418,6 +418,7 @@ export interface IntegrationSpan {
   operation: 'invoke_agent' | 'execute_tool' | 'retrieval' | 'chat';
   setAttributes(attributes: Record<string, unknown>): void;
   end(error?: unknown, endedAt?: number): void;
+  detachFromInteraction(): void;
 }
 /** @internal Resolve framework context lazily, including across bundled entry points. */
 export function integrationParent(interaction: Interaction): SdkSpanContext | undefined {
@@ -435,8 +436,14 @@ export function beginIntegrationSpan(
   parent?: IntegrationSpan | null,
   initial: Record<string, unknown> = {},
   startedAt = Date.now(),
+  allowEndedInteraction = false,
 ): IntegrationSpan | undefined {
-  if (!state.config.emitSpans || state.untracked.getStore() || interaction.ended) return undefined;
+  if (
+    !state.config.emitSpans ||
+    state.untracked.getStore() ||
+    (interaction.ended && !allowEndedInteraction)
+  )
+    return undefined;
   return safe(() => {
     const active =
       parent === null
@@ -458,6 +465,9 @@ export function beginIntegrationSpan(
     const result: IntegrationSpan = {
       ctx,
       operation,
+      detachFromInteraction() {
+        detach();
+      },
       setAttributes(more) {
         safe(() => {
           if (!ctx.ended)
