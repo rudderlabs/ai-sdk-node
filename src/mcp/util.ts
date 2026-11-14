@@ -289,3 +289,30 @@ export function dropOlderThan<K>(map: Map<K, { start: number }>, ms: number, now
     map.delete(key);
   }
 }
+
+/** User-Agent product → the client's own initialize name (spec/fixtures/mcp-client-user-agent-v0.1.json). */
+const USER_AGENT_CLIENTS: Readonly<Record<string, string>> = {
+  'claude-code': 'claude-code',
+  claude: 'Anthropic/ClaudeAI',
+  cursor: 'Cursor',
+  'openai-mcp': 'openai-mcp',
+  codex_cli_rs: 'codex-mcp-client',
+  opencode: 'opencode',
+};
+const USER_AGENT_VERSION = /^[0-9][0-9A-Za-z.+-]{0,31}$/;
+
+/** Built-in last client fallback on HTTP: a known client from the User-Agent's first product token, else `other`. */
+export function clientFromUserAgent(
+  userAgent: string | undefined,
+): { name: string; version?: string } | undefined {
+  const product = userAgent?.replace(/^[ \t]+|[ \t]+$/g, '').split(/[ \t]/, 1)[0];
+  if (!product) return undefined;
+  const slash = product.indexOf('/');
+  const key = (slash < 0 ? product : product.slice(0, slash)).replace(/[A-Z]/g, (c) =>
+    c.toLowerCase(),
+  );
+  const name = Object.hasOwn(USER_AGENT_CLIENTS, key) ? USER_AGENT_CLIENTS[key] : undefined;
+  if (!name) return { name: 'other' };
+  const version = slash < 0 ? '' : product.slice(slash + 1);
+  return USER_AGENT_VERSION.test(version) ? { name, version } : { name };
+}

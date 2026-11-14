@@ -46,6 +46,7 @@ import {
   byteSize,
   cap,
   capabilityNames,
+  clientFromUserAgent,
   clientLabel,
   eventRequestId,
   registeredNames,
@@ -774,25 +775,25 @@ class Connection {
     };
     const resolveRequestClient = (resolved: Resolved): void => {
       this.requestIdentity(ctx, resolved, message.method !== 'initialize');
-      if (
-        str(ctx.base.client_name) ||
-        str(ctx.base.client_version) ||
-        !this.options.clientInfoFallback
-      )
-        return;
-      try {
-        const client = this.options.clientInfoFallback(identifyCtx);
-        if (isThenable(client)) {
-          Promise.resolve(client).catch(() => undefined);
-          return;
+      if (str(ctx.base.client_name) || str(ctx.base.client_version)) return;
+      let client: McpClientInfo | undefined;
+      if (this.options.clientInfoFallback)
+        try {
+          const found = this.options.clientInfoFallback(identifyCtx);
+          if (isThenable(found)) {
+            Promise.resolve(found).catch(() => undefined);
+            return;
+          }
+          client = found;
+        } catch (err) {
+          reportError('user_callback', 'mcp.clientInfoFallback', err);
         }
-        requestClient.name = clientLabel(client?.name);
-        requestClient.version = clientLabel(client?.version);
-        put(ctx.base, 'client_name', requestClient.name);
-        put(ctx.base, 'client_version', requestClient.version);
-      } catch (err) {
-        reportError('user_callback', 'mcp.clientInfoFallback', err);
-      }
+      if (!clientLabel(client?.name) && !clientLabel(client?.version))
+        client = clientFromUserAgent(this.wrapped.adapter.header(extra, 'user-agent'));
+      requestClient.name = clientLabel(client?.name);
+      requestClient.version = clientLabel(client?.version);
+      put(ctx.base, 'client_name', requestClient.name);
+      put(ctx.base, 'client_version', requestClient.version);
     };
     if (!(found instanceof Promise)) resolveRequestClient(id);
     if (found instanceof Promise)
