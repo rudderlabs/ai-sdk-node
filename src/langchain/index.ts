@@ -593,7 +593,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     const entry = this.#runs.get(runId);
     this.#runs.delete(runId);
     if (!entry) return;
-    if (entry.span) {
+    if (state.config.emitSpans && entry.span) {
       if (entry.interaction.captureContent && output !== undefined)
         entry.span.setAttributes({ 'gen_ai.output.messages': output });
       entry.span.end(
@@ -615,9 +615,9 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     if (!entry) return;
     entry.startedAt = Date.now();
     entry.open = { usage: undefined };
+    const emitSpans = state.config.emitSpans;
     entry.content =
-      entry.interaction.capturesCallContent ||
-      (state.config.emitSpans && entry.interaction.captureContent)
+      entry.interaction.capturesCallContent || (emitSpans && entry.interaction.captureContent)
         ? { text: '', points: 0, toolChunks: new Map() }
         : undefined;
     const provider = str(metadata?.ls_provider);
@@ -626,7 +626,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     const invocation = extraParams?.invocation_params as Record<string, unknown> | undefined;
     entry.model =
       str(invocation?.model) ?? str(invocation?.model_name) ?? str(metadata?.ls_model_name);
-    if (state.config.emitSpans)
+    if (emitSpans)
       entry.span = beginIntegrationSpan(
         entry.interaction,
         `chat ${entry.model ?? ''}`.trim(),
@@ -649,13 +649,14 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     _runType?: string,
     runName?: string,
   ): void {
-    if (this.#prepared.delete(runId)) return;
+    const emitSpans = state.config.emitSpans;
+    if (emitSpans && this.#prepared.delete(runId)) return;
     safe(() => {
       const entry = this.#attach(runId, parentRunId, metadata, tags, {
         resume: !(parentRunId && this.#runs.has(parentRunId)) && isCommand(inputs),
         runName,
       });
-      if (entry && state.config.emitSpans)
+      if (emitSpans && entry)
         entry.span = beginIntegrationSpan(
           entry.interaction,
           runName ?? 'chain',
@@ -667,6 +668,10 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
   }
 
   override handleChainEnd(_outputs: unknown, runId: string): void {
+    if (!state.config.emitSpans) {
+      safe(() => this.#finish(runId));
+      return;
+    }
     safe(() => this.#finish(runId, undefined, _outputs));
   }
 
@@ -691,7 +696,8 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     tags?: string[],
     metadata?: Record<string, unknown>,
   ): void {
-    if (this.#prepared.delete(runId)) return;
+    const emitSpans = state.config.emitSpans;
+    if (emitSpans && this.#prepared.delete(runId)) return;
     safe(() => {
       this.#modelStart(runId, parentRunId, extraParams, tags, metadata);
       // One message list per prompt; the classifier reads the first.
@@ -700,7 +706,8 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       const content = this.#runs.get(runId)?.content;
       if (content && Array.isArray(messages)) {
         content.input = chatMessages(messages[0]);
-        this.#runs.get(runId)?.span?.setAttributes({ 'gen_ai.input.messages': content.input });
+        if (emitSpans)
+          this.#runs.get(runId)?.span?.setAttributes({ 'gen_ai.input.messages': content.input });
       }
     });
   }
@@ -714,13 +721,15 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     tags?: string[],
     metadata?: Record<string, unknown>,
   ): void {
-    if (this.#prepared.delete(runId)) return;
+    const emitSpans = state.config.emitSpans;
+    if (emitSpans && this.#prepared.delete(runId)) return;
     safe(() => {
       this.#modelStart(runId, parentRunId, extraParams, tags, metadata);
       const content = this.#runs.get(runId)?.content;
       if (content) {
         content.input = messages([message('user', textPart(prompts?.[0]))]);
-        this.#runs.get(runId)?.span?.setAttributes({ 'gen_ai.input.messages': content.input });
+        if (emitSpans)
+          this.#runs.get(runId)?.span?.setAttributes({ 'gen_ai.input.messages': content.input });
       }
     });
   }
@@ -781,13 +790,14 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       const kwargs = gen?.message?.additional_kwargs ?? {};
       entry.interaction.keepAnswer((gen as { text?: unknown } | undefined)?.text);
       const u = usageOf(output, entry.provider);
-      entry.span?.setAttributes({
-        'gen_ai.usage.input_tokens': u.known ? u.inputTokens : undefined,
-        'gen_ai.usage.output_tokens': u.known ? u.outputTokens : undefined,
-        ...(entry.interaction.captureContent
-          ? { 'gen_ai.output.messages': (gen as { text?: unknown } | undefined)?.text }
-          : {}),
-      });
+      if (state.config.emitSpans)
+        entry.span?.setAttributes({
+          'gen_ai.usage.input_tokens': u.known ? u.inputTokens : undefined,
+          'gen_ai.usage.output_tokens': u.known ? u.outputTokens : undefined,
+          ...(entry.interaction.captureContent
+            ? { 'gen_ai.output.messages': (gen as { text?: unknown } | undefined)?.text }
+            : {}),
+        });
       entry.interaction.recordCall({
         integration: INTEGRATION,
         provider: entry.provider,
@@ -868,10 +878,11 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     tags?: string[],
     metadata?: Record<string, unknown>,
   ): void {
-    if (this.#prepared.delete(runId)) return;
+    const emitSpans = state.config.emitSpans;
+    if (emitSpans && this.#prepared.delete(runId)) return;
     safe(() => {
       const entry = this.#attach(runId, parentRunId, metadata, tags);
-      if (entry && state.config.emitSpans)
+      if (emitSpans && entry)
         entry.span = beginIntegrationSpan(
           entry.interaction,
           'retrieval',
@@ -883,6 +894,10 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
   }
 
   override handleRetrieverEnd(_documents: unknown, runId: string): void {
+    if (!state.config.emitSpans) {
+      safe(() => this.#finish(runId));
+      return;
+    }
     safe(() => this.#finish(runId, undefined, _documents));
   }
 
@@ -900,7 +915,8 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     runName?: string,
     toolCallId?: string,
   ): void {
-    if (this.#prepared.delete(runId)) return;
+    const emitSpans = state.config.emitSpans;
+    if (emitSpans && this.#prepared.delete(runId)) return;
     safe(() => {
       const entry = this.#attach(runId, parentRunId, metadata, tags);
       if (!entry) return;
@@ -910,7 +926,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       const key = id ?? `langchain:${runId}`;
       const name = runName ?? str((tool as { name?: unknown } | undefined)?.name);
       entry.tool = { key, started: performance.now(), name };
-      if (state.config.emitSpans)
+      if (emitSpans)
         entry.span = beginIntegrationSpan(
           entry.interaction,
           name ?? 'tool',
@@ -958,7 +974,14 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
         message?.status === 'error',
         parseToolValue(isMessage ? message.content : output),
       );
-      this.#finish(runId, undefined, output, message?.status === 'error' ? 'api_error' : undefined);
+      if (state.config.emitSpans)
+        this.#finish(
+          runId,
+          undefined,
+          output,
+          message?.status === 'error' ? 'api_error' : undefined,
+        );
+      else this.#finish(runId);
     });
   }
 

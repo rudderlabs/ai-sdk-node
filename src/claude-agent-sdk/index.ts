@@ -1830,10 +1830,12 @@ function track(
       const [status, errorType]: [ResponseStatus, string] =
         completed && !aborted() ? ['error', 'no_result'] : ['cancelled', 'cancelled'];
       unfinished();
-      if (owned) for (const turn of turns) integrationSpans?.finish(turn, errorType);
-      else if (outer)
-        integrationSpans?.finish(outer, !sawResult || turnOpen ? errorType : undefined);
-      integrationSpans?.close(!sawResult || turnOpen ? errorType : undefined);
+      if (integrationSpans) {
+        if (owned) for (const turn of turns) integrationSpans.finish(turn, errorType);
+        else if (outer)
+          integrationSpans.finish(outer, !sawResult || turnOpen ? errorType : undefined);
+        integrationSpans.close(!sawResult || turnOpen ? errorType : undefined);
+      }
       if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
       else if (!sawResult || turnOpen) finish(outer, false, status, errorType);
       else if (outer && primary && !failed && !runFailed && !aborted()) markPrimary(outer);

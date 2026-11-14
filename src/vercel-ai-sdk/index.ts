@@ -352,6 +352,16 @@ const begin = (
   prompt: object,
   model: object,
 ): IntegrationSpan | undefined => {
+  if (!state.config.emitSpans) {
+    const waiting = pending.get(interaction);
+    if (!waiting) return;
+    for (const attempt of [...waiting]) {
+      // A retry resends the prompt to the same model; a fallback sends it to another one.
+      if (attempt.prompt === prompt && attempt.model === model) waiting.delete(attempt);
+      else attempt.record();
+    }
+    return;
+  }
   const waiting = pending.get(interaction);
   if (!waiting) return;
   let retrySpan: IntegrationSpan | undefined;
@@ -413,39 +423,41 @@ export function rudderstackMiddleware(
     const u = usageOf(r.usage, r.providerMetadata);
     const gateway = gatewayOf(r.providerMetadata);
     const requested = typeof model.modelId === 'string' ? model.modelId : undefined;
-    r.span?.setAttributes({
-      'gen_ai.provider.name': gateway.provider ?? providerOf(model),
-      'gen_ai.request.model': requested,
-      'gen_ai.response.model': r.modelId ?? requested,
-      'gen_ai.response.id': r.responseId,
-      'gen_ai.usage.input_tokens': u?.inputTokens,
-      'gen_ai.usage.output_tokens': u?.outputTokens,
-      'gen_ai.response.finish_reasons': [finishReasonOf(r.finishReason)],
-      ...(interaction.captureContent
-        ? {
-            'gen_ai.input.messages': r.inputMessages,
-            'gen_ai.output.messages': [
-              {
-                role: 'assistant',
-                parts: [
-                  { type: 'text', content: r.text },
-                  ...r.toolCalls.map((t) => ({
-                    type: 'tool_call',
-                    name: t.name,
-                    arguments: t.args,
-                  })),
-                  ...r.toolResults
-                    .filter((part) => part.type === 'tool-result')
-                    .map((part) =>
-                      toolResponsePart(part.toolCallId, part.result ?? part.output?.value),
-                    ),
-                ],
-              },
-            ],
-          }
-        : {}),
-    });
-    r.span?.end(r.cancelled ? 'cancelled' : undefined);
+    if (state.config.emitSpans) {
+      r.span?.setAttributes({
+        'gen_ai.provider.name': gateway.provider ?? providerOf(model),
+        'gen_ai.request.model': requested,
+        'gen_ai.response.model': r.modelId ?? requested,
+        'gen_ai.response.id': r.responseId,
+        'gen_ai.usage.input_tokens': u?.inputTokens,
+        'gen_ai.usage.output_tokens': u?.outputTokens,
+        'gen_ai.response.finish_reasons': [finishReasonOf(r.finishReason)],
+        ...(interaction.captureContent
+          ? {
+              'gen_ai.input.messages': r.inputMessages,
+              'gen_ai.output.messages': [
+                {
+                  role: 'assistant',
+                  parts: [
+                    { type: 'text', content: r.text },
+                    ...r.toolCalls.map((t) => ({
+                      type: 'tool_call',
+                      name: t.name,
+                      arguments: t.args,
+                    })),
+                    ...r.toolResults
+                      .filter((part) => part.type === 'tool-result')
+                      .map((part) =>
+                        toolResponsePart(part.toolCallId, part.result ?? part.output?.value),
+                      ),
+                  ],
+                },
+              ],
+            }
+          : {}),
+      });
+      r.span?.end(r.cancelled ? 'cancelled' : undefined);
+    }
     const recorded = interaction.recordCall({
       integration: INTEGRATION,
       provider: gateway.provider ?? providerOf(model),
@@ -487,8 +499,16 @@ export function rudderstackMiddleware(
     span?: IntegrationSpan,
   ): void => {
     const endedAt = Date.now();
-    const seen = { toolCalls: [], toolResults: [], inputMessages, span };
-    if (span) span.ctx.error = err;
+    const seen: NonNullable<Parameters<typeof recordError>[5]> = {
+      toolCalls: [],
+      toolResults: [],
+      inputMessages,
+    };
+    const emitSpans = state.config.emitSpans;
+    if (emitSpans) {
+      seen.span = span;
+      if (span) span.ctx.error = err;
+    }
     if (ephemeral) return recordError(interaction, ephemeral, model, err, startedAt, seen, endedAt);
     // An answer this error ends before the attempt is recorded still takes the call's error_type.
     if (!wasRecorded(err)) noteCallErrorType(err, errorTypeForError(err));
@@ -497,12 +517,12 @@ export function rudderstackMiddleware(
     const attempt: Attempt = {
       prompt,
       model,
-      span,
       record: () => {
         if (waiting.delete(attempt))
           recordError(interaction, ephemeral, model, err, startedAt, seen, endedAt);
       },
     };
+    if (emitSpans) attempt.span = span;
     waiting.add(attempt);
     interaction.beforeEnd(attempt.record);
   };
@@ -528,7 +548,7 @@ export function rudderstackMiddleware(
     endedAt = Date.now(),
   ): void => {
     safe(() => {
-      seen?.span?.end(err);
+      if (state.config.emitSpans) seen?.span?.end(err);
       const errorType = errorTypeForError(err);
       // skipped when a provider wrapper underneath already recorded this failed call
       if (!wasRecorded(err)) {
@@ -577,8 +597,9 @@ export function rudderstackMiddleware(
       );
       if (!resolved) return doGenerate();
       const [interaction, ephemeral] = resolved;
+      const emitSpans = state.config.emitSpans;
       const retrySpan = safe(() => begin(interaction, attemptKey(params), model), WHERE);
-      const span = state.config.emitSpans
+      const span = emitSpans
         ? (retrySpan ??
           beginIntegrationSpan(
             interaction,
@@ -590,7 +611,7 @@ export function rudderstackMiddleware(
       safe(() => interaction.keepMessages(params.prompt), WHERE);
       const inputMessages = safe(
         () =>
-          interaction.capturesCallContent || (state.config.emitSpans && interaction.captureContent)
+          interaction.capturesCallContent || (emitSpans && interaction.captureContent)
             ? promptMessages(params.prompt)
             : undefined,
         WHERE,
@@ -621,7 +642,7 @@ export function rudderstackMiddleware(
         const toolCalls = content.flatMap((c) =>
           c.type === 'tool-call' ? [toolCallOf(c, agentName)] : [],
         );
-        record(interaction, model, {
+        const call: Parameters<typeof record>[2] = {
           usage: result.usage,
           providerMetadata: result.providerMetadata,
           finishReason: result.finishReason,
@@ -633,9 +654,10 @@ export function rudderstackMiddleware(
           approval: content.some((c) => c.type === 'tool-approval-request'),
           inputMessages,
           cancelled: false,
-          span,
           startedAt,
-        });
+        };
+        if (emitSpans) call.span = span;
+        record(interaction, model, call);
         if (ephemeral) interaction.end();
       });
       return result;
@@ -650,8 +672,9 @@ export function rudderstackMiddleware(
       );
       if (!resolved) return doStream();
       const [interaction, ephemeral] = resolved;
+      const emitSpans = state.config.emitSpans;
       const retrySpan = safe(() => begin(interaction, attemptKey(params), model), WHERE);
-      const span = state.config.emitSpans
+      const span = emitSpans
         ? (retrySpan ??
           beginIntegrationSpan(
             interaction,
@@ -663,7 +686,7 @@ export function rudderstackMiddleware(
       safe(() => interaction.keepMessages(params.prompt), WHERE);
       const inputMessages = safe(
         () =>
-          interaction.capturesCallContent || (state.config.emitSpans && interaction.captureContent)
+          interaction.capturesCallContent || (emitSpans && interaction.captureContent)
             ? promptMessages(params.prompt)
             : undefined,
         WHERE,
@@ -705,6 +728,7 @@ export function rudderstackMiddleware(
           inputMessages?: GenAiMessage[] | undefined;
           approval?: boolean;
           firstTokenAt?: number;
+          span?: IntegrationSpan | undefined;
         } = {
           toolCalls: [],
           toolResults: [],
@@ -712,20 +736,20 @@ export function rudderstackMiddleware(
           points: 0,
           inputMessages,
         };
+        if (emitSpans) seen.span = span;
         let done = false;
         // Set when the provider's stream itself fails: the pipe then cancels the transformer too.
         let failure: { err: unknown } | undefined;
         const fail = (err: unknown): void => {
           if (done) return;
           done = true;
-          span?.end(err);
-          recordError(interaction, ephemeral, model, err, startedAt, { ...seen, span });
+          recordError(interaction, ephemeral, model, err, startedAt, seen);
         };
         const finish = (cancelled: boolean): void => {
           if (done) return;
           done = true;
           safe(() => {
-            record(interaction, model, { ...seen, cancelled, startedAt, span });
+            record(interaction, model, { ...seen, cancelled, startedAt });
             if (ephemeral) interaction.end();
           });
         };
