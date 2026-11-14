@@ -3417,7 +3417,11 @@ export function interactionForCall({
   analytics: AnalyticsClient | undefined;
   integration: Integration | undefined;
 }): [Interaction, boolean] {
-  const active = state.interactionStore.getStore();
+  const ambient = state.interactionStore.getStore();
+  const spanInteraction = state.config.emitSpans
+    ? state.spanStore.getStore()?.integrationSpan?.ctx.interaction
+    : undefined;
+  const active = ambient ?? (spanInteraction?.ended ? undefined : spanInteraction);
   if (active && !active.ended) {
     active.adoptAnalytics(analytics);
     active.callStarted(integration);

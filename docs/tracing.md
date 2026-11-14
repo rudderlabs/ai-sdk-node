@@ -46,7 +46,7 @@ Operations are `execute_tool`, `retrieval` and `invoke_agent`. Synchronous callb
 
 Manual and wrapper spans nest under the nearest active SDK span through async context. With no SDK parent, a valid active OpenTelemetry context is used if the optional API is available. Otherwise, spans share a random nonzero W3C trace within the interaction, persisted across JSON pause/resume. There is no interaction root span. These internal W3C IDs are independent of the application's `traceId` and `linkTraceId` settings.
 
-All SDK spans keep `context.wrapperLibrary.integration: "tracing"` and schema v0.1. The OTLP attribute `rudderstack.span_source` is `wrapper` or `manual`. Chat spans include GenAI provider, request/response model, tokens, finish reasons and error status. Content follows `captureContent`: input/output messages work even with `emitLlmCalls` off, are masked once and share the exporter's sensitive-key stripping and size truncation. Nested byte containers and cyclic edges are stripped; Maps use stringified primitive keys and omit object or symbol keys; Sets become arrays.
+All SDK spans keep `context.wrapperLibrary.integration: "tracing"` and schema v0.1. The OTLP attribute `rudderstack.span_source` is `wrapper`, `manual` or `integration`. Chat spans include GenAI provider, request/response model, tokens, finish reasons and error status. Content follows `captureContent`: input/output messages work even with `emitLlmCalls` off, are masked and share the exporter's sensitive-key stripping and size truncation. Nested byte containers and cyclic edges are stripped; Maps use stringified primitive keys and omit object or symbol keys; Sets become arrays.
 
 Google GenAI automatic function calling is a platform limit: one chat span covers the entire request and its AFC turns, and only the final response report has `span_id`. The Node wrapper currently combines those turns into that final product call report. Framework integrations do not emit spans through `emitSpans`.
 
@@ -297,3 +297,50 @@ Other events keep their non-content attributes. Set `captureContent: true` (or `
 - With `productEvents`, span-built events now go to the tracing setup's client (`registerTracing({ analytics })`), not only `configure()`'s.
 
 Wrapped OpenAI and Anthropic calls consumed with `.asResponse()` emit one wrapper span when the raw HTTP response settles, without reading its body. Its status follows the HTTP response and it includes `http.response.status_code`; usage and response content are unavailable. `.withResponse()` parses normally and includes available usage. Reading or parsing the same request again never emits another span. A request that settles after its interaction ends still emits its span with the original interaction, trace and parent IDs; its product call event remains dropped. Separate requests with the same provider response ID each emit a span, while the deduplicated product call event joins the first request's span.
+
+With `emitSpans: true`, framework integrations emit spans with
+`rudderstack.span_source: integration`. LangChain chains use `invoke_agent`, model
+runs use `chat`, tools use `execute_tool`, and retrievers use `retrieval`; their
+parents follow `parentRunId`. The handler uses LangChain's synchronous tracer-start
+protocol to enter the run context before provider work, including parallel runs.
+Pass the handler in the invocation configuration so it sees the whole tree.
+OpenAI Agents spans follow SDK `parentId`, including agents, handoffs, function
+tools, nested agents used as tools, and generation/response spans. Structural
+SDK task, turn and custom nodes also use `invoke_agent`. Agents SDK tracing must
+be enabled. Roots inherit an active SDK span (or OTel parent) and the interaction
+trace, just like `span()`.
+
+Integration model spans own their calls: wrapped provider clients executing inside
+these model contexts join the same span ID and add provider metadata, instead of
+emitting another model span. Wrappers called inside a chain, tool or agent get a
+child span. This is context-based deduplication; work that loses framework context
+cannot be joined through explicit IDs. `captureContent` controls all span input,
+output, tool arguments/results and retrieved documents; ordinary product events
+keep their existing behavior when spans are off.
+
+Claude queries emit a root `invoke_agent` span per query turn. Task/Agent tool calls
+emit subagent `invoke_agent` spans; model turns and tools use
+`parent_tool_use_id` to find that parent. Claude runs providers in its CLI process,
+so spans measure the message observations available in Node, rather than unseen
+provider request timing. A streamed message start begins a model span; repeated
+assistant fragments share the message ID. Model turns settle at the next turn,
+subagent completion or query result. Subagent activity whose launching tool was
+not observed attaches to the query root. A result recorded without its message
+stream cannot reconstruct this tree. A subagent answer exposed only as tool-result usage
+gets a model span under its launch span; matching input/cache usage joins the last
+streamed model turn.
+
+Vercel middleware emits a `chat` span for each model step, retaining one span
+across retries of the same prompt/model. Steps inherit an enclosing SDK agent or
+manual span when present. Language model middleware sees requested tool calls and
+results sent to a later step, but cannot observe local `tool.execute` start/end or
+its execution context. It therefore emits no tool execution spans; use `span()`
+around application tool execution when those spans are needed. Provider-hosted
+tool results remain content on the model span, rather than synthetic timed tools.
+
+Integration availability differs by language: Vercel AI SDK is Node-only. Python
+has LangChain, OpenAI Agents SDK and Claude Agent SDK integrations; Go has none of
+these four framework integrations. The Express/Connect and Node HTTP request middleware is also Node-only.
+LangGraph and Deep Agents coverage comes
+through LangChain in Node and Python. The shared fixtures describe observed
+framework lifecycles and allow the ports to add thread-pool/goroutine scenarios.

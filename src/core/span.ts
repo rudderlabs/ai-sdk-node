@@ -33,9 +33,11 @@ export interface SdkSpanContext {
   spanId: string;
   ended: boolean;
   parent?: SdkSpanContext | undefined;
+  integrationSpan?: IntegrationSpan | undefined;
 }
 export interface WrapperSpan extends SdkSpanContext {
   startedAt: number;
+  finishedAt?: number | undefined;
   analytics: AnalyticsClient | null | undefined;
   identity: SpanIdentity;
   messageContext: MessageContext | undefined;
@@ -61,7 +63,11 @@ export const newTraceId = (): string => randomId(16);
 
 function sdkParent(interaction: Interaction | undefined): SdkSpanContext | undefined {
   let active = state.spanStore.getStore();
-  while (active && (active.ended || active.interaction !== interaction)) active = active.parent;
+  while (
+    active &&
+    (active.ended || active.integrationSpan?.ctx.ended || active.interaction !== interaction)
+  )
+    active = active.parent;
   return active;
 }
 
@@ -116,7 +122,11 @@ export function beginWrapperSpan(
   return safe(() => {
     if (!state.config.emitSpans || state.untracked.getStore() || interaction.ended)
       return undefined;
-    const active = sdkParent(interaction);
+    const active = integrationParent(interaction) ?? sdkParent(interaction);
+    // Integration model runs own the call. Wrappers enrich that span without ending it.
+    if (active?.integrationSpan?.operation === 'chat') {
+      return { ...active.integrationSpan.ctx, integrationSpan: active.integrationSpan };
+    }
     const ctx: WrapperSpan = {
       ...capturedDestination(interaction),
       ...spanParent(interaction, active),
@@ -155,7 +165,7 @@ function send(
   safe(() => {
     const analytics = ctx.analytics;
     if (!analytics) return;
-    const endedAt = Date.now();
+    const endedAt = ctx.finishedAt ?? Date.now();
     const errorMessage =
       error instanceof Error ? error.message : typeof error === 'string' ? error : undefined;
     const { userId, anonymousId } = ctx.identity;
@@ -234,6 +244,42 @@ export function finishWrapperSpan(
   httpStatus?: number,
 ): string | undefined {
   if (!ctx || ctx.ended || ctx.finishing || ctx.interaction !== interaction) return undefined;
+  if (ctx.integrationSpan) {
+    safe(
+      () =>
+        ctx.integrationSpan?.setAttributes({
+          'gen_ai.provider.name': call.provider,
+          'gen_ai.request.model': call.requestedModel ?? call.model,
+          'gen_ai.response.model': call.model,
+          'gen_ai.response.id': call.responseId,
+          'gen_ai.usage.input_tokens': call.usageKnown === false ? undefined : call.inputTokens,
+          'gen_ai.usage.output_tokens': call.usageKnown === false ? undefined : call.outputTokens,
+          'http.response.status_code': httpStatus,
+          ...(ctx.captureContent && content
+            ? {
+                'gen_ai.input.messages': content.inputMessages,
+                'gen_ai.output.messages': [
+                  {
+                    role: 'assistant',
+                    parts: [
+                      { type: 'text', content: content.outputText },
+                      ...(content.outputToolCalls ?? []).map((t) => ({
+                        type: 'tool_call',
+                        name: t.name,
+                        arguments: t.arguments,
+                      })),
+                    ],
+                  },
+                ],
+              }
+            : {}),
+        }),
+      'integration.wrapper',
+    );
+    ctx.ended = true;
+    state.pendingWrapperSpans.delete(ctx);
+    return ctx.spanId;
+  }
   ctx.finishing = true;
   try {
     safe(() => {
@@ -296,7 +342,8 @@ export function span<T>(options: SpanOptions, cb: (handle: SpanHandle) => T): T 
   const prepared = safe(() => {
     const ambient = state.interactionStore.getStore();
     const interaction = ambient?.ended ? undefined : ambient;
-    const active = sdkParent(interaction);
+    const active =
+      sdkParent(interaction) ?? (interaction ? integrationParent(interaction) : undefined);
     const ctx: WrapperSpan = {
       ...capturedDestination(interaction),
       ...spanParent(interaction, active),
@@ -363,4 +410,81 @@ export function span<T>(options: SpanOptions, cb: (handle: SpanHandle) => T): T 
       throw error;
     }
   });
+}
+
+/** @internal Framework-owned spans; callbacks remain synchronous. */
+export interface IntegrationSpan {
+  ctx: WrapperSpan;
+  operation: 'invoke_agent' | 'execute_tool' | 'retrieval' | 'chat';
+  setAttributes(attributes: Record<string, unknown>): void;
+  end(error?: unknown, endedAt?: number): void;
+}
+/** @internal Resolve framework context lazily, including across bundled entry points. */
+export function integrationParent(interaction: Interaction): SdkSpanContext | undefined {
+  for (const resolve of state.integrationSpanResolvers) {
+    const ctx = safe(resolve, 'integration.context');
+    if (ctx && !ctx.ended && ctx.interaction === interaction) return ctx;
+  }
+  return undefined;
+}
+export function beginIntegrationSpan(
+  interaction: Interaction,
+  name: string,
+  operation: IntegrationSpan['operation'],
+  parent?: IntegrationSpan,
+  initial: Record<string, unknown> = {},
+  startedAt = Date.now(),
+): IntegrationSpan | undefined {
+  if (!state.config.emitSpans || state.untracked.getStore() || interaction.ended) return undefined;
+  return safe(() => {
+    const active = parent?.ctx ?? sdkParent(interaction) ?? integrationParent(interaction);
+    const ctx: WrapperSpan = {
+      ...capturedDestination(interaction),
+      ...spanParent(interaction, active),
+      interactionId: interaction.id,
+      spanId: randomId(8),
+      startedAt,
+      ended: false,
+      parent: active,
+    };
+    let attributes = initial;
+    const result: IntegrationSpan = {
+      ctx,
+      operation,
+      setAttributes(more) {
+        safe(() => {
+          if (!ctx.ended)
+            attributes = {
+              ...attributes,
+              ...Object.fromEntries(
+                Object.entries(more).filter(([, value]) => value !== undefined),
+              ),
+            };
+        }, 'integration.attributes');
+      },
+      end(error, endedAt) {
+        safe(() => {
+          if (ctx.ended) return;
+          ctx.ended = true;
+          if (endedAt !== undefined && Number.isFinite(endedAt))
+            ctx.finishedAt = Math.max(ctx.startedAt, endedAt);
+          send(
+            ctx,
+            name,
+            {
+              ...attributes,
+              'gen_ai.operation.name': operation,
+              'rudderstack.span_source': 'integration',
+            },
+            interaction,
+            error,
+          );
+          detach();
+        }, 'integration.end');
+      },
+    };
+    ctx.integrationSpan = result;
+    const detach = interaction.beforeEnd(() => result.end(ctx.error ?? 'cancelled'));
+    return result;
+  }, 'integration.begin');
 }

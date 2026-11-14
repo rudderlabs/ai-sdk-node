@@ -7,6 +7,7 @@
  *
  * @packageDocumentation
  */
+import { ClaudeIntegrationSpans } from './spans.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
 import type {
@@ -1704,6 +1705,7 @@ function track(
   let snapshot: ClaudeUsageBaseline | null = null;
   let failed = false;
   let runFailed = false;
+  const integrationSpans = state.config.emitSpans ? new ClaudeIntegrationSpans() : undefined;
   const recorder = new ResultRecorder(undefined, {
     baseline: usageBaseline,
     resumed,
@@ -1740,6 +1742,7 @@ function track(
     interaction.integration ??= INTEGRATION;
     // Later turns stay in the first turn's conversation.
     options.conversationId = interaction.conversationId;
+    integrationSpans?.start(interaction);
     turns.push(interaction);
     return interaction;
   };
@@ -1800,6 +1803,7 @@ function track(
         if (interactionOptions.promptText && outer.capturesCallContent)
           turnPrompts.set(outer, interactionOptions.promptText);
         const interaction = outer;
+        integrationSpans?.start(interaction);
         detachBeforeEnd = interaction.beforeEnd(() => {
           if (streamOpen && (!sawResult || turnOpen))
             interaction.hintOutcome('cancelled', 'cancelled');
@@ -1826,6 +1830,9 @@ function track(
       const [status, errorType]: [ResponseStatus, string] =
         completed && !aborted() ? ['error', 'no_result'] : ['cancelled', 'cancelled'];
       unfinished();
+      if (owned) for (const turn of turns) integrationSpans?.finish(turn, errorType);
+      else if (outer)
+        integrationSpans?.finish(outer, !sawResult || turnOpen ? errorType : undefined);
       if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
       else if (!sawResult || turnOpen) finish(outer, false, status, errorType);
       else if (outer && primary && !failed && !runFailed && !aborted()) markPrimary(outer);
@@ -1869,6 +1876,7 @@ function track(
           if (owned && !interaction && replying)
             interaction = start(undefined, prompt === undefined ? 'user' : 'system');
           if (!interaction) return;
+          integrationSpans?.observe(interaction, message);
           if (replying) interaction.callStarted(INTEGRATION);
           if (replying || message.type === 'user') turnOpen = true;
           if (recorder.observe(interaction, message)) {

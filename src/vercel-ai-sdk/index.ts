@@ -8,6 +8,7 @@
  */
 import type { LanguageModelMiddleware } from 'ai';
 import type { GenAiMessage, GenAiPart, GenAiToolCall } from '../core/call-content.js';
+import { beginIntegrationSpan, withWrapperSpan, type IntegrationSpan } from '../core/span.js';
 import { safe } from '../core/debug.js';
 import {
   errorTypeForError,
@@ -336,6 +337,7 @@ interface Attempt {
   prompt: object;
   model: object;
   record: () => void;
+  span?: IntegrationSpan | undefined;
 }
 const pending = new WeakMap<Interaction, Set<Attempt>>();
 
@@ -345,14 +347,23 @@ const attemptKey = (params: { prompt?: unknown }): object =>
 
 const WHERE = 'vercel-ai-sdk';
 
-const begin = (interaction: Interaction, prompt: object, model: object): void => {
+const begin = (
+  interaction: Interaction,
+  prompt: object,
+  model: object,
+): IntegrationSpan | undefined => {
   const waiting = pending.get(interaction);
   if (!waiting) return;
+  let retrySpan: IntegrationSpan | undefined;
   for (const attempt of [...waiting]) {
     // A retry resends the prompt to the same model; a fallback sends it to another one.
-    if (attempt.prompt === prompt && attempt.model === model) waiting.delete(attempt);
-    else attempt.record();
+    if (attempt.prompt === prompt && attempt.model === model) {
+      waiting.delete(attempt);
+      retrySpan = attempt.span;
+      if (retrySpan) retrySpan.ctx.error = undefined;
+    } else attempt.record();
   }
+  return retrySpan;
 };
 
 /**
@@ -395,12 +406,46 @@ export function rudderstackMiddleware(
       cancelled: boolean;
       startedAt: number;
       firstTokenAt?: number | undefined;
+      span?: IntegrationSpan | undefined;
     },
   ): void => {
     const endedAt = Date.now();
     const u = usageOf(r.usage, r.providerMetadata);
     const gateway = gatewayOf(r.providerMetadata);
     const requested = typeof model.modelId === 'string' ? model.modelId : undefined;
+    r.span?.setAttributes({
+      'gen_ai.provider.name': gateway.provider ?? providerOf(model),
+      'gen_ai.request.model': requested,
+      'gen_ai.response.model': r.modelId ?? requested,
+      'gen_ai.response.id': r.responseId,
+      'gen_ai.usage.input_tokens': u?.inputTokens,
+      'gen_ai.usage.output_tokens': u?.outputTokens,
+      'gen_ai.response.finish_reasons': [finishReasonOf(r.finishReason)],
+      ...(interaction.captureContent
+        ? {
+            'gen_ai.input.messages': r.inputMessages,
+            'gen_ai.output.messages': [
+              {
+                role: 'assistant',
+                parts: [
+                  { type: 'text', content: r.text },
+                  ...r.toolCalls.map((t) => ({
+                    type: 'tool_call',
+                    name: t.name,
+                    arguments: t.args,
+                  })),
+                  ...r.toolResults
+                    .filter((part) => part.type === 'tool-result')
+                    .map((part) =>
+                      toolResponsePart(part.toolCallId, part.result ?? part.output?.value),
+                    ),
+                ],
+              },
+            ],
+          }
+        : {}),
+    });
+    r.span?.end(r.cancelled ? 'cancelled' : undefined);
     const recorded = interaction.recordCall({
       integration: INTEGRATION,
       provider: gateway.provider ?? providerOf(model),
@@ -439,9 +484,11 @@ export function rudderstackMiddleware(
     err: unknown,
     startedAt: number,
     inputMessages?: GenAiMessage[],
+    span?: IntegrationSpan,
   ): void => {
     const endedAt = Date.now();
-    const seen = { toolCalls: [], toolResults: [], inputMessages };
+    const seen = { toolCalls: [], toolResults: [], inputMessages, span };
+    if (span) span.ctx.error = err;
     if (ephemeral) return recordError(interaction, ephemeral, model, err, startedAt, seen, endedAt);
     // An answer this error ends before the attempt is recorded still takes the call's error_type.
     if (!wasRecorded(err)) noteCallErrorType(err, errorTypeForError(err));
@@ -450,6 +497,7 @@ export function rudderstackMiddleware(
     const attempt: Attempt = {
       prompt,
       model,
+      span,
       record: () => {
         if (waiting.delete(attempt))
           recordError(interaction, ephemeral, model, err, startedAt, seen, endedAt);
@@ -475,10 +523,12 @@ export function rudderstackMiddleware(
       firstTokenAt?: number;
       text?: string;
       inputMessages?: GenAiMessage[] | undefined;
+      span?: IntegrationSpan | undefined;
     },
     endedAt = Date.now(),
   ): void => {
     safe(() => {
+      seen?.span?.end(err);
       const errorType = errorTypeForError(err);
       // skipped when a provider wrapper underneath already recorded this failed call
       if (!wasRecorded(err)) {
@@ -527,16 +577,27 @@ export function rudderstackMiddleware(
       );
       if (!resolved) return doGenerate();
       const [interaction, ephemeral] = resolved;
-      safe(() => begin(interaction, attemptKey(params), model), WHERE);
+      const retrySpan = safe(() => begin(interaction, attemptKey(params), model), WHERE);
+      const span = state.config.emitSpans
+        ? (retrySpan ??
+          beginIntegrationSpan(
+            interaction,
+            `chat ${typeof model.modelId === 'string' ? model.modelId : ''}`.trim(),
+            'chat',
+          ))
+        : undefined;
       safe(() => recordPromptToolResults(interaction, params.prompt), WHERE);
       safe(() => interaction.keepMessages(params.prompt), WHERE);
       const inputMessages = safe(
-        () => (interaction.capturesCallContent ? promptMessages(params.prompt) : undefined),
+        () =>
+          interaction.capturesCallContent || (state.config.emitSpans && interaction.captureContent)
+            ? promptMessages(params.prompt)
+            : undefined,
         WHERE,
       );
       let result: Awaited<ReturnType<typeof doGenerate>>;
       try {
-        result = await doGenerate();
+        result = await (span ? withWrapperSpan(span.ctx, doGenerate) : doGenerate());
       } catch (err) {
         // The provider's error is rethrown as is, whatever recording it does.
         safe(
@@ -549,6 +610,7 @@ export function rudderstackMiddleware(
               err,
               startedAt,
               inputMessages,
+              span,
             ),
           WHERE,
         );
@@ -571,6 +633,7 @@ export function rudderstackMiddleware(
           approval: content.some((c) => c.type === 'tool-approval-request'),
           inputMessages,
           cancelled: false,
+          span,
           startedAt,
         });
         if (ephemeral) interaction.end();
@@ -587,16 +650,27 @@ export function rudderstackMiddleware(
       );
       if (!resolved) return doStream();
       const [interaction, ephemeral] = resolved;
-      safe(() => begin(interaction, attemptKey(params), model), WHERE);
+      const retrySpan = safe(() => begin(interaction, attemptKey(params), model), WHERE);
+      const span = state.config.emitSpans
+        ? (retrySpan ??
+          beginIntegrationSpan(
+            interaction,
+            `chat ${typeof model.modelId === 'string' ? model.modelId : ''}`.trim(),
+            'chat',
+          ))
+        : undefined;
       safe(() => recordPromptToolResults(interaction, params.prompt), WHERE);
       safe(() => interaction.keepMessages(params.prompt), WHERE);
       const inputMessages = safe(
-        () => (interaction.capturesCallContent ? promptMessages(params.prompt) : undefined),
+        () =>
+          interaction.capturesCallContent || (state.config.emitSpans && interaction.captureContent)
+            ? promptMessages(params.prompt)
+            : undefined,
         WHERE,
       );
       let result: Awaited<ReturnType<typeof doStream>>;
       try {
-        result = await doStream();
+        result = await (span ? withWrapperSpan(span.ctx, doStream) : doStream());
       } catch (err) {
         safe(
           () =>
@@ -608,6 +682,7 @@ export function rudderstackMiddleware(
               err,
               startedAt,
               inputMessages,
+              span,
             ),
           WHERE,
         );
@@ -643,13 +718,14 @@ export function rudderstackMiddleware(
         const fail = (err: unknown): void => {
           if (done) return;
           done = true;
-          recordError(interaction, ephemeral, model, err, startedAt, seen);
+          span?.end(err);
+          recordError(interaction, ephemeral, model, err, startedAt, { ...seen, span });
         };
         const finish = (cancelled: boolean): void => {
           if (done) return;
           done = true;
           safe(() => {
-            record(interaction, model, { ...seen, cancelled, startedAt });
+            record(interaction, model, { ...seen, cancelled, startedAt, span });
             if (ephemeral) interaction.end();
           });
         };
@@ -673,7 +749,8 @@ export function rudderstackMiddleware(
                   // Capture alone stops at the masking cap, where `output_text` is cut.
                   if (
                     interaction.keepsText ||
-                    (interaction.capturesCallContent && seen.points < MAX_MASKED_CODE_POINTS)
+                    ((interaction.capturesCallContent || (span && interaction.captureContent)) &&
+                      seen.points < MAX_MASKED_CODE_POINTS)
                   ) {
                     seen.text += part.delta;
                     seen.points += Array.from(part.delta).length;

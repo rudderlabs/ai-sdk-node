@@ -97,6 +97,7 @@ interface State {
     sampleRates: Map<string, number>;
   };
   spanStore: AsyncLocalStorage<SdkSpanContext>;
+  integrationSpanResolvers: Set<() => SdkSpanContext | undefined>;
   /** Synchronous wrapper metadata shared across package copies. */
   callDetails: CallDetails | undefined;
   contextStore: AsyncLocalStorage<AiContextValues>;
@@ -177,6 +178,7 @@ const fresh = (): State => ({
     sampleRates: new Map(),
   },
   spanStore: new AsyncLocalStorage<SdkSpanContext>(),
+  integrationSpanResolvers: new Set(),
   callDetails: undefined,
   contextStore: new AsyncLocalStorage<AiContextValues>(),
   interactionStore: new AsyncLocalStorage<Interaction>(),

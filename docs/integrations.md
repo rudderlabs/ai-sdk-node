@@ -418,3 +418,17 @@ await aiInteraction({ userId, conversationId }, async (interaction) => {
 | `outputText`                            | The call's answer text, for a configured classifier                                                                                      |
 
 `recordToolCall(count, calls?)` counts tool calls; each `ToolCall` takes `id` (a repeated one is merged), `name` (`mcp__server__tool` names are split), `mcpServer`, `parentTool`, `agentName`, `error`, `errorType`, `durationMs` (measured, never estimated) and `args` / `result` (for [declared tool events](../README.md#declared-tool-events) only, never sent). `recordToolResult(id, { error, errorType, durationMs, result })` completes a recorded call by `id`.
+
+Framework tracing is opt-in with `emitSpans`. LangChain follows `parentRunId`
+(including retrievers), OpenAI Agents follows `parentId`, and Claude subagents
+follow `parent_tool_use_id`. Wrapped model calls join integration model spans
+instead of emitting duplicates. Vercel middleware observes model steps but cannot
+observe local tool execution start/end; use manual `span()` for those tools.
+Inputs, outputs, tool payloads and documents require `captureContent`.
+See [tracing](tracing.md) for parent context, deduplication and observation limits.
+
+Vercel AI SDK is Node-only. Python supports the other three framework integrations;
+Go has no LangChain, OpenAI Agents SDK, Claude Agent SDK or Vercel integration.
+LangGraph and Deep Agents are covered through LangChain in Node and Python.
+
+The Express/Connect and Node HTTP request middleware is also Node-only.

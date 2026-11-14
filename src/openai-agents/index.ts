@@ -30,6 +30,8 @@ import type {
   StreamRunOptions,
   TracingProcessor,
 } from '@openai/agents';
+import { beginIntegrationSpan, type IntegrationSpan } from '../core/span.js';
+import { state } from '../core/state.js';
 import { BoundedMap, BoundedSet } from '../core/bounded.js';
 import { currentInteraction } from '../core/context.js';
 import type { GenAiMessage, GenAiPart, GenAiToolCall } from '../core/call-content.js';
@@ -599,6 +601,7 @@ function listen(runner: Runner): void {
 }
 
 interface SpanNode {
+  span?: IntegrationSpan | undefined;
   parentId: string | null;
   type: string;
   agentName: string | undefined;
@@ -615,6 +618,30 @@ interface SpanNode {
 export class RudderStackAgentsTraceProcessor implements TracingProcessor {
   readonly #spans = new BoundedMap<string, SpanNode>('openai-agents.spans');
   readonly #traces = new BoundedMap<string, Set<string>>('openai-agents.traces');
+  readonly #resolve = () => {
+    const current = getCurrentSpan();
+    if (!current || current.spanId === 'no-op') return undefined;
+    // Other SDK processors may await before forwarding onSpanStart. Resolve the
+    // active SDK span synchronously so an immediately invoked wrapper can join it.
+    if (!this.#spans.has(current.spanId)) {
+      const ancestors: Span<SpanData>[] = [];
+      for (
+        let candidate: Span<SpanData> | null = current as Span<SpanData>;
+        candidate && !this.#spans.has(candidate.spanId);
+        candidate = candidate.previousSpan as Span<SpanData> | null
+      ) {
+        ancestors.push(candidate);
+        if (candidate.parentId !== candidate.previousSpan?.spanId) break;
+      }
+      for (const candidate of ancestors.reverse()) void this.onSpanStart(candidate);
+    }
+    return this.#spans.get(current.spanId)?.span?.ctx;
+  };
+
+  /** @internal Bind lazily for wrappers even when SDK processors dispatch asynchronously. */
+  enableSpanContext(): void {
+    if (state.config.emitSpans) state.integrationSpanResolvers.add(this.#resolve);
+  }
 
   /** @internal Entries held, for tests. */
   get sizes(): { spans: number; traces: number } {
@@ -626,20 +653,60 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
   }
   onTraceEnd(trace: { traceId: string }): Promise<void> {
     safe(() => {
-      for (const id of this.#traces.get(trace.traceId) ?? []) this.#spans.delete(id);
+      for (const id of this.#traces.get(trace.traceId) ?? []) {
+        this.#spans.get(id)?.span?.end('cancelled');
+        this.#spans.delete(id);
+      }
+      if (!this.#spans.size) state.integrationSpanResolvers.delete(this.#resolve);
       this.#traces.delete(trace.traceId);
     }, WHERE);
     return Promise.resolve();
   }
   onSpanStart(span: Span<SpanData>): Promise<void> {
     safe(() => {
+      if (state.config.emitSpans && this.#spans.has(span.spanId)) return;
       const interaction = currentInteraction();
       this.#spans.set(span.spanId, {
         parentId: span.parentId,
         type: span.spanData.type,
         agentName: span.spanData.type === 'agent' ? span.spanData.name : undefined,
-        interaction: interaction && runs.has(interaction) ? interaction : undefined,
+        interaction:
+          interaction && (state.config.emitSpans || runs.has(interaction))
+            ? interaction
+            : undefined,
       });
+      if (state.config.emitSpans) {
+        const data = span.spanData;
+        const operation =
+          data.type === 'generation' || data.type === 'response'
+            ? 'chat'
+            : data.type === 'function'
+              ? 'execute_tool'
+              : 'invoke_agent';
+        const attrs = data as unknown as Record<string, unknown>;
+        const node = this.#spans.get(span.spanId);
+        if (!node) return;
+        // Preserve the complete SDK tree, including task/turn/custom and guardrail nodes.
+        if (interaction)
+          node.span = beginIntegrationSpan(
+            interaction,
+            text(attrs.name) ?? text(attrs.to_agent) ?? data.type,
+            operation,
+            span.parentId ? this.#spans.get(span.parentId)?.span : undefined,
+            {
+              'gen_ai.request.model': text(attrs.model),
+              'gen_ai.provider.name':
+                operation === 'chat' ? (runs.get(interaction)?.provider ?? 'openai') : undefined,
+              'gen_ai.tool.name': data.type === 'function' ? text(attrs.name) : undefined,
+              'gen_ai.agent.name': data.type === 'agent' ? text(attrs.name) : undefined,
+              ...(interaction.captureContent && attrs.input !== undefined
+                ? { 'gen_ai.input.messages': attrs.input }
+                : {}),
+            },
+            span.startedAt ? Date.parse(span.startedAt) : Date.now(),
+          );
+        state.integrationSpanResolvers.add(this.#resolve);
+      }
       this.#modelCallStarted(span);
       const ids =
         this.#traces.get(span.traceId) ?? new BoundedSet<string>('openai-agents.traceSpans');
@@ -649,16 +716,54 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     return Promise.resolve();
   }
   onSpanEnd(span: Span<SpanData>): Promise<void> {
-    safe(() => this.#record(span));
+    safe(() => {
+      this.#recordIntegrationSpan(span);
+      this.#record(span);
+    });
     return Promise.resolve();
   }
   shutdown(): Promise<void> {
+    for (const node of this.#spans.values()) node.span?.end('cancelled');
+    state.integrationSpanResolvers.delete(this.#resolve);
     this.#spans.clear();
     this.#traces.clear();
     return Promise.resolve();
   }
   forceFlush(): Promise<void> {
     return Promise.resolve();
+  }
+
+  #recordIntegrationSpan(span: Span<SpanData>): void {
+    const node = this.#spans.get(span.spanId);
+    if (!node?.span) return;
+    const data = span.spanData as unknown as Record<string, unknown>;
+    const raw =
+      data.type === 'response' ? object(data._response) : object((data.output as unknown[])?.[0]);
+    const usage = object(raw?.usage) ?? object(data.usage);
+    node.span.setAttributes({
+      ...(usage
+        ? {
+            'gen_ai.usage.input_tokens': usageFields(usage).inputTokens,
+            'gen_ai.usage.output_tokens': usageFields(usage).outputTokens,
+          }
+        : {}),
+      'gen_ai.response.model': text(raw?.model),
+      'gen_ai.response.id': text(raw?.id) ?? text(data.response_id),
+      ...(node.interaction?.captureContent
+        ? {
+            'gen_ai.input.messages': data._input ?? data.input,
+            'gen_ai.output.messages': data._response ?? data.output,
+          }
+        : {}),
+    });
+    const toolFailed =
+      data.type === 'function' &&
+      typeof data.output === 'string' &&
+      data.output.startsWith(TOOL_ERROR_PREFIX);
+    node.span.end(
+      span.error?.message ?? (toolFailed ? 'tool_error' : undefined),
+      span.endedAt ? Date.parse(span.endedAt) : undefined,
+    );
   }
 
   /** A function span among the ancestors: a nested run's call (an agent used as a tool). */
@@ -792,6 +897,7 @@ export function registerOpenAIAgentsTracing(): RudderStackAgentsTraceProcessor {
     registered = new RudderStackAgentsTraceProcessor();
     addTraceProcessor(registered);
   }
+  registered.enableSpanContext();
   return registered;
 }
 
