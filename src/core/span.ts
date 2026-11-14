@@ -340,7 +340,7 @@ const noop: SpanHandle = Object.freeze({
 export function span<T>(options: SpanOptions, cb: (handle: SpanHandle) => T): T {
   if (!state.config.emitSpans || state.untracked.getStore()) return cb(noop);
   const prepared = safe(() => {
-    const ambient = state.interactionStore.getStore();
+    const ambient = state.interactionStore.getStore() ?? state.spanStore.getStore()?.interaction;
     const interaction = ambient?.ended ? undefined : ambient;
     const active =
       sdkParent(interaction) ?? (interaction ? integrationParent(interaction) : undefined);
@@ -431,16 +431,23 @@ export function beginIntegrationSpan(
   interaction: Interaction,
   name: string,
   operation: IntegrationSpan['operation'],
-  parent?: IntegrationSpan,
+  // null is an explicit framework root, with no ambient SDK span fallback.
+  parent?: IntegrationSpan | null,
   initial: Record<string, unknown> = {},
   startedAt = Date.now(),
 ): IntegrationSpan | undefined {
   if (!state.config.emitSpans || state.untracked.getStore() || interaction.ended) return undefined;
   return safe(() => {
-    const active = parent?.ctx ?? sdkParent(interaction) ?? integrationParent(interaction);
+    const active =
+      parent === null
+        ? undefined
+        : (parent?.ctx ?? sdkParent(interaction) ?? integrationParent(interaction));
     const ctx: WrapperSpan = {
       ...capturedDestination(interaction),
-      ...spanParent(interaction, active),
+      // Background framework work can retain a parent from an earlier interaction.
+      ...(parent
+        ? { traceId: parent.ctx.traceId, parentSpanId: parent.ctx.spanId }
+        : spanParent(interaction, active)),
       interactionId: interaction.id,
       spanId: randomId(8),
       startedAt,

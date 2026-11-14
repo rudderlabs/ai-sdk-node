@@ -40,6 +40,13 @@ it('integration parent conformance and recorded origin/main spans-off bytes at e
         if (!capture) expect(result.spans.every((s) => s.private_content === false)).toBe(true);
         else expect(result.spans.some((s) => s.private_content === true)).toBe(true);
       }
+    const swapped = run('on-swap') as typeof actual;
+    const siblings = fixture.scenarios[0]!;
+    expect(
+      swapped[`${siblings.name}/capture=false`]!.spans.map(
+        ({ private_content: _private, ...span }) => span,
+      ),
+    ).not.toEqual(siblings.expected_spans.map((span) => ({ ...span, source: 'integration' })));
     expect(Object.keys(actual)).toHaveLength(fixture.scenarios.length * 2);
   } finally {
     rmSync(root, { recursive: true, force: true });

@@ -1,11 +1,12 @@
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
-import { BoundedMap } from '../core/bounded.js';
+import { BoundedMap, BoundedSet } from '../core/bounded.js';
 import { safe } from '../core/debug.js';
 import type { Interaction } from '../core/interaction.js';
 import { beginIntegrationSpan, type IntegrationSpan } from '../core/span.js';
 
 /** Message-level observation: the CLI owns provider execution and exposes no provider context. */
 export class ClaudeIntegrationSpans {
+  readonly #background = new BoundedSet<string>('claude.spans.background');
   readonly #roots = new WeakMap<Interaction, IntegrationSpan>();
   readonly #tools = new BoundedMap<string, IntegrationSpan>('claude.spans.tools');
   readonly #models = new BoundedMap<string, IntegrationSpan>('claude.spans.models');
@@ -28,6 +29,7 @@ export class ClaudeIntegrationSpans {
 
   observe(interaction: Interaction, message: SDKMessage): void {
     safe(() => {
+      this.settleTask(message);
       const root = this.start(interaction);
       if (!root) return;
       const raw = message as unknown as Record<string, unknown>;
@@ -98,8 +100,12 @@ export class ClaudeIntegrationSpans {
         >) {
           if (block.type !== 'tool_result') continue;
           const tool = this.#tools.get(String(block.tool_use_id));
-          if ((raw.tool_use_result as { detachedToolCall?: unknown } | undefined)?.detachedToolCall)
+          if (
+            (raw.tool_use_result as { detachedToolCall?: unknown } | undefined)?.detachedToolCall
+          ) {
+            this.#background.add(String(block.tool_use_id));
             continue;
+          }
           if (interaction.captureContent)
             tool?.setAttributes({ 'gen_ai.tool.call.result': block.content });
           const detail = raw.tool_use_result as
@@ -139,23 +145,56 @@ export class ClaudeIntegrationSpans {
           for (const model of this.#models.values())
             if (model.ctx.parent === tool?.ctx) model.end();
           tool?.end(block.is_error ? 'tool_error' : undefined);
+          this.#background.delete(String(block.tool_use_id));
         }
       }
-      if (raw.type === 'result') this.finish(interaction, raw.is_error ? 'query_error' : undefined);
+      if (raw.type === 'result')
+        this.finish(interaction, raw.is_error ? 'query_error' : undefined, false);
     }, 'claude.integration.spans');
   }
 
-  finish(interaction: Interaction, error?: unknown): void {
+  settleTask(message: SDKMessage): void {
+    const raw = message as unknown as Record<string, unknown>;
+    if (raw.type !== 'system' || raw.subtype !== 'task_notification') return;
+    const id = String(raw.tool_use_id);
+    const tool = this.#tools.get(id);
+    const error = raw.status === 'completed' ? undefined : raw.status;
+    for (const model of this.#models.values()) if (model.ctx.parent === tool?.ctx) model.end(error);
+    tool?.end(error);
+    this.#background.delete(id);
+  }
+
+  close(error?: unknown): void {
+    for (const model of this.#models.values()) model.end(error ?? 'cancelled');
+    for (const tool of this.#tools.values()) tool.end(error ?? 'cancelled');
+    this.#models.clear();
+    this.#tools.clear();
+    this.#background.clear();
+    this.#threads.clear();
+    this.#subagentUsage.clear();
+  }
+
+  finish(interaction: Interaction, error?: unknown, final = true): void {
     safe(() => {
       for (const [id, model] of this.#models)
         if (model.ctx.interaction === interaction) {
+          if (
+            !final &&
+            model.ctx.parent &&
+            [...this.#background].some(
+              (taskId) => this.#tools.get(taskId)?.ctx === model.ctx.parent,
+            )
+          )
+            continue;
           model.end(error);
           this.#models.delete(id);
         }
       for (const [id, tool] of this.#tools)
         if (tool.ctx.interaction === interaction) {
+          if (!final && this.#background.has(id)) continue;
           tool.end(error);
-          this.#tools.delete(id);
+          // Task IDs remain parents for later turns until the stream closes.
+          if (tool.operation !== 'invoke_agent') this.#tools.delete(id);
         }
       this.#roots.get(interaction)?.end(error);
       this.#roots.delete(interaction);

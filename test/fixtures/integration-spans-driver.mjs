@@ -9,7 +9,7 @@ let nextId = 0;
 crypto.randomUUID = () => `00000000-0000-4000-8000-${String(++nextId).padStart(12, '0')}`;
 syncBuiltinESMExports();
 const root = process.argv[2];
-const spansOn = process.argv[3] === 'on';
+const spansOn = process.argv[3]?.startsWith('on');
 const load = (entry) => import(pathToFileURL(resolve(root, 'dist', `${entry}.mjs`)));
 const { configure, aiInteraction, flush } = await load('index');
 const { RudderStackCallbackHandler } = await load('langchain');
@@ -35,6 +35,13 @@ for (const scenario of fixture.scenarios)
   for (const capture of [false, true]) {
     nextId = 0;
     const events = [];
+    const observedRuns = new Map();
+    const observeRun = (name, runId) => {
+      if (observedRuns.has(name) && observedRuns.get(name) !== runId)
+        throw new Error(`Ambiguous framework identity: ${name}`);
+      observedRuns.set(name, runId);
+    };
+    const modelName = (id, fallback = 'm') => (spansOn ? `fixture-model-${id}` : fallback);
     configure({
       analytics: { track: (e) => events.push(e) },
       emitSpans: spansOn,
@@ -61,7 +68,27 @@ for (const scenario of fixture.scenarios)
         async function execute() {
           const claudeMessages = [];
           for (const [index, step] of scenario.steps.entries()) {
-            const { run_id: id, parent_run_id: parent, operation: op, name } = step;
+            const { run_id: id, parent_run_id: parent, operation: op } = step;
+            const name = spansOn ? `${step.name}:${id}` : step.name;
+            if (spansOn && step.kind === 'start') {
+              const spanName =
+                scenario.integration === 'langchain'
+                  ? op === 'chat'
+                    ? `chat ${modelName(id)}`
+                    : op === 'retrieval'
+                      ? 'retrieval'
+                      : name
+                  : scenario.integration === 'claude-agent-sdk'
+                    ? op === 'chat'
+                      ? `chat ${modelName(id)}`
+                      : parent
+                        ? name
+                        : 'Claude query'
+                    : scenario.integration === 'vercel-ai-sdk'
+                      ? `chat ${modelName(id)}`
+                      : name;
+              observeRun(spanName, id);
+            }
             if (scenario.integration === 'langchain') {
               if (step.kind === 'start') {
                 if (op === 'invoke_agent')
@@ -73,7 +100,7 @@ for (const scenario of fixture.scenarios)
                     [[{ role: 'user', content: 'private' }]],
                     id,
                     parent,
-                    { invocation_params: { model: 'm' } },
+                    { invocation_params: { model: modelName(id) } },
                     [],
                     { ls_provider: 'openai' },
                   );
@@ -108,7 +135,7 @@ for (const scenario of fixture.scenarios)
                     ? 'generation'
                     : op === 'execute_tool'
                       ? 'function'
-                      : name === 'handoff'
+                      : step.name === 'handoff'
                         ? 'handoff'
                         : 'agent';
                 const sdk = {
@@ -141,7 +168,7 @@ for (const scenario of fixture.scenarios)
                   parent_tool_use_id: parent === 'root' ? null : parent,
                   message: {
                     id,
-                    model: 'claude-sonnet-4-5',
+                    model: modelName(id, 'claude-sonnet-4-5'),
                     usage,
                     content: [{ type: 'text', text: 'private' }],
                   },
@@ -153,14 +180,14 @@ for (const scenario of fixture.scenarios)
                   parent_tool_use_id: parent === 'root' ? null : parent,
                   message: {
                     id: model,
-                    model: 'claude-sonnet-4-5',
+                    model: modelName(model, 'claude-sonnet-4-5'),
                     usage,
                     content: [
                       {
                         type: 'tool_use',
                         id,
-                        name,
-                        input: { subagent_type: 'worker', prompt: 'private' },
+                        name: op === 'invoke_agent' ? step.name : name,
+                        input: { subagent_type: spansOn ? name : 'worker', prompt: 'private' },
                       },
                     ],
                   },
@@ -205,7 +232,7 @@ for (const scenario of fixture.scenarios)
                 response: { id: `response-${id}`, modelId: 'm' },
               };
               const args = {
-                model: { provider: 'openai', modelId: 'm' },
+                model: { provider: 'openai', modelId: modelName(id) },
                 params: {
                   prompt: [
                     { role: 'user', content: [{ type: 'text', text: 'private' }] },
@@ -281,9 +308,25 @@ for (const scenario of fixture.scenarios)
     if (!spansOn) results[`${scenario.name}/capture=${capture}`] = checkpoints;
     else {
       const emitted = events.filter((e) => e.event === 'ai_otel_span');
+      if (process.argv[3] === 'on-swap' && scenario.integration === 'langchain') {
+        const siblings = emitted.filter(
+          (e) => e.properties.gen_ai.operation_name === 'execute_tool',
+        );
+        if (siblings.length === 2) {
+          const first = emitted.indexOf(siblings[0]);
+          const second = emitted.indexOf(siblings[1]);
+          [emitted[first], emitted[second]] = [emitted[second], emitted[first]];
+        }
+      }
       const expected = scenario.expected_spans;
-      // Neutral IDs are assigned by emission order; parents resolve through the complete tree.
-      const ids = new Map(emitted.map((e, i) => [e.properties.span_id, expected[i]?.run_id]));
+      // Framework identities observed at start are independent of expected emission order.
+      const ids = new Map(
+        emitted.map((e) => {
+          const run = observedRuns.get(e.properties.span_name);
+          if (!run) throw new Error(`Unobserved framework span: ${e.properties.span_name}`);
+          return [e.properties.span_id, run];
+        }),
+      );
       results[`${scenario.name}/capture=${capture}`] = {
         events: emitted,
         spans: emitted.map((e) => {

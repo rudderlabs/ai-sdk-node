@@ -133,6 +133,16 @@ it('real Agents SDK model execution joins its generation span even behind an asy
       (s) => (s.gen_ai as { operation_name?: string })?.operation_name === 'chat',
     );
     expect(models).toHaveLength(1);
+    const tree = props(a);
+    const task = tree.find((s) => s.span_name === 'Agent workflow')!;
+    const agent = tree.find((s) => s.span_name === 'agent')!;
+    const turn = tree.find((s) => s.span_name === 'turn')!;
+    expect(task).toBeDefined();
+    expect(task.parent_span_id).toBeNull();
+    expect(agent.parent_span_id).toBe(task.span_id);
+    expect(turn.parent_span_id).toBe(agent.span_id);
+    expect(models[0]!.parent_span_id).toBe(turn.span_id);
+
     expect(models[0]!.parent_span_id).toBe(
       props(a).find((s) => s.span_id === models[0]!.parent_span_id)?.span_id,
     );
@@ -229,4 +239,160 @@ it('Vercel retries retain one model span and failures are still rethrown unchang
   });
   expect(props(a)).toHaveLength(1);
   expect(props(a)[0]!.status_code).toBe('ok');
+});
+
+it('manual spans inherit the standalone LangChain callback interaction and parent', async () => {
+  const a = setup({ emitSpans: true });
+  const chain = RunnableLambda.from(() =>
+    span({ name: 'manual', operation: 'execute_tool' }, () => 'answer'),
+  );
+  expect(await chain.invoke('hello', { callbacks: [new RudderStackCallbackHandler()] })).toBe(
+    'answer',
+  );
+  const manual = props(a).find((s) => s.span_name === 'manual')!;
+  const root = props(a).find((s) => s.span_name === 'RunnableLambda')!;
+  expect(manual.parent_span_id).toBe(root.span_id);
+  expect(manual.trace_id).toBe(root.trace_id);
+  expect(manual.interaction_id).toBe(root.interaction_id);
+  expect(manual.interaction_id).toBeDefined();
+});
+
+it('Claude background Task parents survive query results until task completion', async () => {
+  const { ClaudeIntegrationSpans } = await import('../src/claude-agent-sdk/spans.ts');
+  const a = setup({ emitSpans: true });
+  await aiInteraction({ userId: 'u' }, (interaction) => {
+    const observer = new ClaudeIntegrationSpans();
+    const observe = (message: unknown) => observer.observe(interaction, message as SDKMessage);
+    observe({
+      type: 'assistant',
+      message: {
+        id: 'main',
+        model: 'm',
+        content: [
+          { type: 'tool_use', id: 'task', name: 'Task', input: { subagent_type: 'worker' } },
+        ],
+      },
+    });
+    observe({
+      type: 'user',
+      message: { content: [{ type: 'tool_result', tool_use_id: 'task', content: 'background' }] },
+      tool_use_result: { detachedToolCall: true },
+    });
+    observe({ type: 'result', is_error: false });
+    expect(props(a).some((s) => s.span_name === 'worker')).toBe(false);
+    observe({
+      type: 'assistant',
+      parent_tool_use_id: 'task',
+      message: {
+        id: 'later',
+        model: 'worker-model',
+        content: [],
+      },
+    });
+    observe({
+      type: 'system',
+      subtype: 'task_notification',
+      tool_use_id: 'task',
+      status: 'completed',
+    });
+    expect(props(a).some((s) => s.span_name === 'worker')).toBe(true);
+    observe({ type: 'result', is_error: false });
+  });
+  const worker = props(a).find((s) => s.span_name === 'worker')!;
+  const later = props(a).find((s) => s.span_name === 'chat worker-model')!;
+  expect(later.parent_span_id).toBe(worker.span_id);
+  expect(later.trace_id).toBe(worker.trace_id);
+  expect(props(a).filter((s) => s.span_name === 'worker')).toHaveLength(1);
+});
+
+it.each(['owned', 'outer'])(
+  'Claude Task parent IDs persist across real %s stream turns',
+  async (mode) => {
+    const { trackMessages } = await import('../src/claude-agent-sdk/index.ts');
+    const a = setup({ emitSpans: true });
+    const result = {
+      type: 'result',
+      subtype: 'success',
+      is_error: false,
+      session_id: 's',
+      result: 'answer',
+      usage: {},
+      num_turns: 1,
+      modelUsage: {},
+      total_cost_usd: 0,
+      duration_ms: 0,
+    };
+    const messages = [
+      {
+        type: 'assistant',
+        message: {
+          id: 'main',
+          model: 'm',
+          content: [
+            { type: 'tool_use', id: 'task', name: 'Task', input: { subagent_type: 'worker' } },
+          ],
+        },
+      },
+      {
+        type: 'user',
+        message: { content: [{ type: 'tool_result', tool_use_id: 'task', content: 'background' }] },
+        tool_use_result: { detachedToolCall: true },
+      },
+      result,
+      {
+        type: 'assistant',
+        parent_tool_use_id: 'task',
+        message: { id: 'later', model: 'worker-model', content: [] },
+      },
+      { type: 'system', subtype: 'task_notification', tool_use_id: 'task', status: 'completed' },
+      result,
+    ];
+    const consume = async () => {
+      for await (const _ of trackMessages(
+        (async function* () {
+          yield* messages as unknown as SDKMessage[];
+        })(),
+      )) {
+        /* consume */
+      }
+    };
+    if (mode === 'outer') await aiInteraction({ userId: 'u' }, consume);
+    else await consume();
+    const worker = props(a).find((s) => s.span_name === 'worker')!;
+    const later = props(a).find((s) => s.span_name === 'chat worker-model')!;
+    expect(later.parent_span_id).toBe(worker.span_id);
+    expect(later.trace_id).toBe(worker.trace_id);
+    expect(props(a).filter((s) => s.span_name === 'worker')).toHaveLength(1);
+  },
+);
+
+it('Agents explicit parent IDs resolve when a child completes before the parent starts', async () => {
+  const { RudderStackAgentsTraceProcessor } = await import('../src/openai-agents/index.ts');
+  const a = setup({ emitSpans: true });
+  const processor = new RudderStackAgentsTraceProcessor();
+  const sdk = (spanId: string, parentId: string | null) =>
+    ({
+      spanId,
+      parentId,
+      traceId: 'sdk-trace',
+      startedAt: new Date().toISOString(),
+      endedAt: null,
+      error: null,
+      spanData: { type: 'agent', name: spanId },
+      // The SDK's previousSpan is a restoration pointer, deliberately unrelated to parentId.
+      previousSpan: { spanId: 'child' },
+    }) as unknown as Parameters<typeof processor.onSpanStart>[0];
+  await aiInteraction({ userId: 'u' }, async () => {
+    await processor.onSpanStart(sdk('child', 'parent'));
+    await processor.onSpanEnd(sdk('child', 'parent'));
+    await processor.onSpanStart(sdk('parent', null));
+    await processor.onSpanEnd(sdk('parent', null));
+    await processor.onTraceEnd({ traceId: 'sdk-trace' });
+  });
+  const child = props(a).find((s) => s.span_name === 'child')!;
+  const parent = props(a).find((s) => s.span_name === 'parent')!;
+  expect(child.parent_span_id).toBe(parent.span_id);
+  expect(parent.parent_span_id).toBeNull();
+  expect(child.trace_id).toBe(parent.trace_id);
+  expect(processor.sizes).toEqual({ spans: 0, traces: 0 });
 });

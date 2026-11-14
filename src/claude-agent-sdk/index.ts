@@ -1833,6 +1833,7 @@ function track(
       if (owned) for (const turn of turns) integrationSpans?.finish(turn, errorType);
       else if (outer)
         integrationSpans?.finish(outer, !sawResult || turnOpen ? errorType : undefined);
+      integrationSpans?.close(!sawResult || turnOpen ? errorType : undefined);
       if (owned) for (const turn of turns.splice(0)) finish(turn, true, status, errorType);
       else if (!sawResult || turnOpen) finish(outer, false, status, errorType);
       else if (outer && primary && !failed && !runFailed && !aborted()) markPrimary(outer);
@@ -1875,7 +1876,10 @@ function track(
           // first reply; with a known prompt it is the system's, not the person's.
           if (owned && !interaction && replying)
             interaction = start(undefined, prompt === undefined ? 'user' : 'system');
-          if (!interaction) return;
+          if (!interaction) {
+            integrationSpans?.settleTask(message);
+            return;
+          }
           integrationSpans?.observe(interaction, message);
           if (replying) interaction.callStarted(INTEGRATION);
           if (replying || message.type === 'user') turnOpen = true;

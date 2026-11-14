@@ -3,6 +3,7 @@
  *
  * @packageDocumentation
  */
+import { randomBytes } from 'node:crypto';
 import { Readable } from 'node:stream';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import {
@@ -601,6 +602,7 @@ function listen(runner: Runner): void {
 }
 
 interface SpanNode {
+  traceId?: string;
   span?: IntegrationSpan | undefined;
   parentId: string | null;
   type: string;
@@ -618,23 +620,13 @@ interface SpanNode {
 export class RudderStackAgentsTraceProcessor implements TracingProcessor {
   readonly #spans = new BoundedMap<string, SpanNode>('openai-agents.spans');
   readonly #traces = new BoundedMap<string, Set<string>>('openai-agents.traces');
+  readonly #ids = new BoundedMap<string, string>('openai-agents.spanIds');
   readonly #resolve = () => {
     const current = getCurrentSpan();
     if (!current || current.spanId === 'no-op') return undefined;
     // Other SDK processors may await before forwarding onSpanStart. Resolve the
     // active SDK span synchronously so an immediately invoked wrapper can join it.
-    if (!this.#spans.has(current.spanId)) {
-      const ancestors: Span<SpanData>[] = [];
-      for (
-        let candidate: Span<SpanData> | null = current as Span<SpanData>;
-        candidate && !this.#spans.has(candidate.spanId);
-        candidate = candidate.previousSpan as Span<SpanData> | null
-      ) {
-        ancestors.push(candidate);
-        if (candidate.parentId !== candidate.previousSpan?.spanId) break;
-      }
-      for (const candidate of ancestors.reverse()) void this.onSpanStart(candidate);
-    }
+    if (!this.#spans.has(current.spanId)) void this.onSpanStart(current as Span<SpanData>);
     return this.#spans.get(current.spanId)?.span?.ctx;
   };
 
@@ -659,6 +651,8 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       }
       if (!this.#spans.size) state.integrationSpanResolvers.delete(this.#resolve);
       this.#traces.delete(trace.traceId);
+      for (const key of this.#ids.keys())
+        if (key.startsWith(`${trace.traceId}:`)) this.#ids.delete(key);
     }, WHERE);
     return Promise.resolve();
   }
@@ -667,6 +661,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       if (state.config.emitSpans && this.#spans.has(span.spanId)) return;
       const interaction = currentInteraction();
       this.#spans.set(span.spanId, {
+        traceId: span.traceId,
         parentId: span.parentId,
         type: span.spanData.type,
         agentName: span.spanData.type === 'agent' ? span.spanData.name : undefined,
@@ -692,7 +687,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
             interaction,
             text(attrs.name) ?? text(attrs.to_agent) ?? data.type,
             operation,
-            span.parentId ? this.#spans.get(span.parentId)?.span : undefined,
+            span.parentId ? (this.#spans.get(span.parentId)?.span ?? null) : null,
             {
               'gen_ai.request.model': text(attrs.model),
               'gen_ai.provider.name':
@@ -705,6 +700,17 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
             },
             span.startedAt ? Date.parse(span.startedAt) : Date.now(),
           );
+        if (node.span) {
+          // Reserve W3C IDs by SDK trace/span identity. A late parent's start uses
+          // the same ID, so lazy descendants never fall back to the active span.
+          node.span.ctx.spanId = this.#spanId(span.traceId, span.spanId);
+          node.span.ctx.parentSpanId = span.parentId
+            ? this.#spanId(span.traceId, span.parentId)
+            : undefined;
+          for (const child of this.#spans.values())
+            if (child.traceId === span.traceId && child.parentId === span.spanId && child.span)
+              child.span.ctx.parent = node.span.ctx;
+        }
         state.integrationSpanResolvers.add(this.#resolve);
       }
       this.#modelCallStarted(span);
@@ -727,10 +733,23 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     state.integrationSpanResolvers.delete(this.#resolve);
     this.#spans.clear();
     this.#traces.clear();
+    this.#ids.clear();
     return Promise.resolve();
   }
   forceFlush(): Promise<void> {
     return Promise.resolve();
+  }
+
+  #spanId(traceId: string, spanId: string): string {
+    const key = `${traceId}:${spanId}`;
+    let id = this.#ids.get(key);
+    if (!id) {
+      do {
+        id = randomBytes(8).toString('hex');
+      } while (/^0+$/.test(id));
+      this.#ids.set(key, id);
+    }
+    return id;
   }
 
   #recordIntegrationSpan(span: Span<SpanData>): void {
