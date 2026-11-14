@@ -162,3 +162,33 @@ it('leaves the client unnamed without a User-Agent', async () => {
   const analytics = await server({}, 'v1', undefined);
   expect(analytics.one('mcp_tool_called').properties).not.toHaveProperty('client_name');
 });
+
+it('reads a plain header record case-insensitively', async () => {
+  const analytics = setup();
+  const low = new McpServer({ name: 'ua-mcp', version: '1.0.0' });
+  low.registerTool('lookup', {}, () => ({ content: [] }));
+  wrapMcpServer(low, {});
+  const [client, transport] = InMemoryTransport.createLinkedPair();
+  const reply = new Promise<any>((resolve) => (client.onmessage = resolve));
+  await client.start();
+  await low.connect(transport);
+  const onmessage = transport.onmessage!;
+  transport.onmessage = (message: any, base: any) =>
+    onmessage(message, { ...base, requestInfo: { headers: { 'User-Agent': 'Cursor/1.7.4' } } });
+  closers.push(
+    () => client.close(),
+    () => low.close(),
+  );
+  await client.send({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'lookup', arguments: {} },
+  } as any);
+  await reply;
+  await new Promise((resolve) => setImmediate(resolve));
+  expect(analytics.one('mcp_tool_called').properties).toMatchObject({
+    client_name: 'Cursor',
+    client_version: '1.7.4',
+  });
+});
