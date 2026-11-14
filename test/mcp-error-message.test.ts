@@ -32,7 +32,7 @@ const fixture = JSON.parse(
 describe('errorMessage (spec/fixtures/mcp-error-message-v0.1.json)', () => {
   it.each(fixture.cases)('$name', ({ result, error, expected }) => {
     setup();
-    expect(errorMessage(result ?? { error })).toBe(expected ?? undefined);
+    expect(errorMessage({ result, error })).toBe(expected ?? undefined);
   });
 });
 
@@ -169,5 +169,25 @@ describe('error_message on failed MCP requests', () => {
     });
     await rpc('tools/call', { name: 'lookup', arguments: {} });
     expect(analytics.one('mcp_tool_called').properties).not.toHaveProperty('error_message');
+  });
+
+  it('is not sent when the classifier reports a cancellation', async () => {
+    const { analytics, rpc } = await server({
+      captureContent: true,
+      classifyToolError: () => 'cancelled',
+    });
+    await rpc('tools/call', { name: 'lookup', arguments: {} });
+    expect(analytics.one('mcp_tool_called').properties).toMatchObject({ error_type: 'cancelled' });
+    expect(analytics.one('mcp_tool_called').properties).not.toHaveProperty('error_message');
+  });
+
+  it('cannot be set by a declared tool event with capture off', async () => {
+    const { analytics, rpc } = await server({
+      eventRules: {
+        tools: { lookup: { event: 'lookup_failed', properties: () => ({ error_message: 'raw' }) } },
+      },
+    });
+    await rpc('tools/call', { name: 'lookup', arguments: {} });
+    expect(analytics.one('lookup_failed').properties).not.toHaveProperty('error_message');
   });
 });

@@ -1443,7 +1443,7 @@ class Connection {
   private complete(pending: Pending, message: Json): void {
     if (isObject(message.error)) {
       const props: Json = { error_type: errorTypeForCode(message.error.code) };
-      if (this.capture()) put(props, 'error_message', errorMessage(message));
+      if (this.capture()) put(props, 'error_message', errorMessage({ error: message.error }));
       this.finish(pending, props, undefined, 'error');
       return;
     }
@@ -1464,7 +1464,8 @@ class Connection {
       props.error_type =
         classifyToolError(this.options, pending.name, result) ??
         (invalid.length ? 'invalid_request' : 'api_error');
-      if (this.capture()) put(props, 'error_message', errorMessage(result));
+      if (this.capture() && props.error_type !== 'cancelled')
+        put(props, 'error_message', errorMessage({ result }));
     }
     this.finish(pending, props, result, failed ? 'error' : 'success');
   }

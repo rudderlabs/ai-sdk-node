@@ -12,6 +12,7 @@ const contentNames = [
   'explanation',
   'call_reason',
   'capability_detail',
+  'error_message',
 ];
 const variants = (name: string): string[] => {
   const camel = name.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());

@@ -9,6 +9,7 @@ const CONTENT_FIELDS = new Set([
   'explanation',
   'call_reason',
   'capability_detail',
+  'error_message',
 ]);
 
 /** Warehouse-style snake_case used for content and SDK-owned property guards. */

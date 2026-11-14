@@ -323,11 +323,15 @@ export function clientFromUserAgent(
  * result's text content, or a JSON-RPC `{ error }`'s message; masked, then capped. Withheld when
  * empty, when masking fails or when the masked text still looks sensitive.
  */
-export function errorMessage(source: Json): string | undefined {
-  const text = isObject(source.error)
-    ? str(source.error.message)
-    : Array.isArray(source.content)
-      ? (source.content as unknown[])
+export function errorMessage(failure: {
+  result?: Json | undefined;
+  error?: Json | undefined;
+}): string | undefined {
+  const { result, error } = failure;
+  const text = error
+    ? str(error.message)
+    : Array.isArray(result?.content)
+      ? (result.content as unknown[])
           .filter((c): c is Json => isObject(c) && c.type === 'text' && typeof c.text === 'string')
           .map((c) => c.text as string)
           .join('\n')

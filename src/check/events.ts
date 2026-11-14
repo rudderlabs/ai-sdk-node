@@ -77,7 +77,14 @@ const TRACING = ['tracing', 'tracing/vercel-ai-sdk'];
 /** The surface of a turn comes from these. */
 const TURN_EVENTS = new Set(['ai_user_prompt_created', 'ai_response_received']);
 // intent_summary is not here: the classifier's own intent_summary option sends it, whatever the capture switch
-const CONTENT = ['prompt_text', 'response_text', 'explanation', 'call_reason', 'capability_detail'];
+const CONTENT = [
+  'prompt_text',
+  'response_text',
+  'explanation',
+  'call_reason',
+  'capability_detail',
+  'error_message',
+];
 const RAW_MCP = [
   'arguments',
   'args',
