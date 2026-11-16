@@ -340,7 +340,7 @@ export function dropOlderThan<K>(map: Map<K, { start: number }>, ms: number, now
 }
 
 /** User-Agent product → the client's own initialize name (spec/fixtures/mcp-client-user-agent-v0.1.json). */
-const USER_AGENT_CLIENTS: Readonly<Record<string, string>> = {
+export const USER_AGENT_CLIENTS: Readonly<Record<string, string>> = {
   'claude-code': 'claude-code',
   claude: 'Anthropic/ClaudeAI',
   cursor: 'Cursor',
@@ -353,8 +353,8 @@ const USER_AGENT_CLIENTS: Readonly<Record<string, string>> = {
   'devin-mcp-client': 'rmcp',
 };
 /** Products whose User-Agent version is their own, not the clientInfo version of the name they map to. */
-const USER_AGENT_VERSIONLESS = new Set(['devin-mcp-client']);
-const USER_AGENT_VERSION = /^[0-9][0-9A-Za-z.+-]{0,31}$/;
+export const USER_AGENT_VERSIONLESS: ReadonlySet<string> = new Set(['devin-mcp-client']);
+export const USER_AGENT_VERSION = /^[0-9][0-9A-Za-z.+-]{0,31}$/;
 
 /** Built-in last client fallback on HTTP: a known client from the User-Agent's first product token, else `other`. */
 export function clientFromUserAgent(

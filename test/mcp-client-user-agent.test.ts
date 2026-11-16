@@ -8,7 +8,12 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { wrapMcpServer, type WrapMcpServerOptions } from '../src/mcp/index.ts';
 import { resetMcpMemory } from '../src/mcp/memory.ts';
-import { clientFromUserAgent } from '../src/mcp/util.ts';
+import {
+  clientFromUserAgent,
+  USER_AGENT_CLIENTS,
+  USER_AGENT_VERSION,
+  USER_AGENT_VERSIONLESS,
+} from '../src/mcp/util.ts';
 import { setup } from './helpers.ts';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- raw JSON-RPC over both SDK lines' transports */
@@ -23,9 +28,20 @@ const fixture = JSON.parse(
     new URL('../spec/fixtures/mcp-client-user-agent-v0.1.json', import.meta.url),
     'utf8',
   ),
-) as { cases: Case[] };
+) as {
+  products: Record<string, string>;
+  version_pattern: string;
+  versionless_products: string[];
+  cases: Case[];
+};
 
 describe('clientFromUserAgent (spec/fixtures/mcp-client-user-agent-v0.1.json)', () => {
+  it('uses the shared product table, version pattern and versionless products', () => {
+    expect(USER_AGENT_CLIENTS).toEqual(fixture.products);
+    expect(USER_AGENT_VERSION.source).toBe(fixture.version_pattern);
+    expect([...USER_AGENT_VERSIONLESS]).toEqual(fixture.versionless_products);
+  });
+
   it.each(fixture.cases)('$name', ({ user_agent, expected }) => {
     const client = clientFromUserAgent(user_agent ?? undefined);
     expect(
