@@ -13,6 +13,7 @@ Setup, options and edge cases per integration. The rules every integration share
 - [Claude Agent SDK](#claude-agent-sdk)
 - [Request middleware](#request-middleware)
 - [Tracing only](#tracing-only)
+- [Using Composio](#using-composio)
 - [Other frameworks](#other-frameworks)
 
 ## Interactions
@@ -370,6 +371,20 @@ registerTracing({ productEvents: true });
 ```
 
 Spans count only inside an open `aiInteraction`; spans outside one, or ending after it ended, produce no product events. A call seen both by a wrapper and by a span counts once. Which spans count: [docs/tracing.md](tracing.md#product-events-from-spans).
+
+## Using Composio
+
+[Composio](https://docs.composio.dev) tools are ordinary framework tools, so the OpenAI Agents SDK, Vercel AI SDK and LangChain integrations record them with no extra setup. How they appear in `tool_breakdown` (turn it on with `toolBreakdown: true`) depends on how the agent gets them:
+
+| Composio setup                                                     | `tool_breakdown` entries                                                                                                                                          |
+| ------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Session tools: `composio.create(userId)`, then `session.tools()`   | Composio's meta-tools (`COMPOSIO_SEARCH_TOOLS`, `COMPOSIO_MANAGE_CONNECTIONS`, `COMPOSIO_MULTI_EXECUTE_TOOL`). App tools run inside `COMPOSIO_MULTI_EXECUTE_TOOL` |
+| Direct tools: `composio.tools.get(userId, { toolkits })`           | Each app tool under its own slug (`GITHUB_CREATE_ISSUE`)                                                                                                          |
+| The session's MCP URL through the OpenAI Agents SDK `MCPServer...` | The meta-tools, with `mcp_server` set to the name you gave the server                                                                                             |
+
+- To see which app tools ran, and which of them failed, give the agent direct tools. Inside `COMPOSIO_MULTI_EXECUTE_TOOL`, each app tool's result, failure included, is part of the meta-tool's output, which `tool_breakdown` does not read.
+- A direct tool that fails (no connected account, an API error) is rethrown by Composio's providers, so it counts as a failed call (`api_error`).
+- Composio's MCP server sends no RudderStack MCP events, so there is nothing to join on the server side.
 
 ## Other frameworks
 
