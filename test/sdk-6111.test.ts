@@ -653,3 +653,57 @@ it('G-a enriching repeats price the larger reported call count without replacing
     total_credits: 3,
   });
 });
+
+it('restores a pending call whose unused extension field is a throwing getter', () => {
+  const a = setup({});
+  const original = startInteraction({ userId: 'original-run' });
+  const track = a.track.bind(a);
+  a.track = (m) => {
+    track(m);
+    if (m.properties?.response_status === 'paused')
+      original.recordCall({ provider: 'openai', model: 'gpt-4.1', inputTokens: 23 });
+  };
+  const snapshot = original.pause() as PausedInteraction & {
+    pending_calls: Array<Record<string, unknown>>;
+  };
+  a.track = track;
+  expect(snapshot.pending_calls).toHaveLength(1);
+  Object.defineProperty(snapshot.pending_calls[0], 'app_extension', {
+    enumerable: true,
+    get() {
+      throw new Error('not for the SDK');
+    },
+  });
+  const i = startInteraction({ resume: snapshot });
+  i.end();
+  expect(segments(a).at(-1)).toMatchObject({ total_input_tokens: 23 });
+  expect(a.named('ai_response_received').at(-1)!.userId).toBe('original-run');
+});
+
+it('prices a report whose credits hook paused with its own agent, not the detached twin', () => {
+  let paused = false;
+  const a = setup({
+    emitLlmCalls: true,
+    credits: (c) => {
+      if (!paused) {
+        paused = true;
+        i.pause();
+      }
+      return c.agentName === 'wrapper-agent' ? 7 : 2;
+    },
+  });
+  const i = startInteraction({ userId: 'u' });
+  i.recordCall({ ...span, usageKnown: false, responseId: 'r1', agentName: 'span-agent' });
+  i.recordCall({
+    ...span,
+    integration: 'openai',
+    inputTokens: 100,
+    responseId: 'r1',
+    agentName: 'wrapper-agent',
+  });
+  i.end();
+  const wrapperEvent = a
+    .named('ai_llm_response_received')
+    .find((e) => e.properties.agent_name === 'wrapper-agent');
+  expect(wrapperEvent?.properties).toMatchObject({ input_tokens: 100, credits: 7 });
+});

@@ -633,11 +633,22 @@ function restorePending(
  */
 function canonicalPendingCall(record: unknown): unknown {
   if (!record || typeof record !== 'object' || Array.isArray(record)) return record;
-  const p = { ...(record as Record<string, unknown>) };
+  const r = record as Record<string, unknown>;
+  const edges = ['started', 'ended'];
+  // Only an older encoding is copied, so fields the SDK never reads stay untouched.
+  const legacy =
+    (!('matched' in r) && 'twin_matched' in r) ||
+    (!('usage_known' in r) && typeof r.usage_unknown === 'boolean') ||
+    edges.some((edge) => {
+      const at = r[`${edge}_at`];
+      return typeof at === 'string' || (at === undefined && typeof r[`${edge}_ns`] === 'number');
+    });
+  if (!legacy) return record;
+  const p = { ...r };
   if (!('matched' in p) && 'twin_matched' in p) p.matched = p.twin_matched;
   if (!('usage_known' in p) && typeof p.usage_unknown === 'boolean')
     p.usage_known = !p.usage_unknown;
-  for (const edge of ['started', 'ended']) {
+  for (const edge of edges) {
     const [at, ns] = [p[`${edge}_at`], p[`${edge}_ns`]];
     if (typeof at === 'string') p[`${edge}_at`] = Date.parse(at);
     else if (at === undefined && typeof ns === 'number') p[`${edge}_at`] = ns / 1e6;
@@ -1593,7 +1604,15 @@ export class Interaction {
       !retained.matched;
     const hook =
       credits === undefined && (replacesTwin || !retained?.creditsExplicit) ? creditsFn : undefined;
-    const price = (b: typeof basis, calls: number): number | undefined => {
+    const merged = { agentName, callPurpose, fallbackUsed, byok };
+    // The report's own metadata, for pricing it alone once a pause detached its twin.
+    const ownMeta = {
+      agentName: call.agentName,
+      callPurpose: nonEmpty(call.callPurpose) ?? nonEmpty(currentCallDetails()?.callPurpose),
+      fallbackUsed: flag(call.fallbackUsed, currentCallDetails()?.fallbackUsed),
+      byok: flag(call.byok, currentCallDetails()?.byok),
+    };
+    const price = (b: typeof basis, calls: number, meta = merged): number | undefined => {
       if (!hook || b.errorType || !b.usageKnown) return undefined;
       try {
         const raw = withCallDetails({ ...currentCallDetails(), wrapperSpan: undefined }, () =>
@@ -1608,10 +1627,7 @@ export class Interaction {
             serviceTier: b.serviceTier,
             costUsd: b.costUsd,
             callCount: calls,
-            agentName,
-            callPurpose,
-            fallbackUsed,
-            byok,
+            ...meta,
           }),
         );
         if (raw != null && creditsOf(raw) === undefined)
@@ -1634,9 +1650,11 @@ export class Interaction {
       retained !== undefined &&
       retained.fromSpan !== fromSpan &&
       !retained.matched &&
-      (basis !== own || pricedCalls !== callCount)
+      (basis !== own ||
+        pricedCalls !== callCount ||
+        (Object.keys(merged) as Array<keyof typeof merged>).some((k) => merged[k] !== ownMeta[k]))
     )
-      credits = price(own, callCount);
+      credits = price(own, callCount, ownMeta);
     // Masked here, so an event never holds unmasked content; sent and dropped with the call event.
     const content =
       this.capturesCallContent || (currentCallDetails()?.wrapperSpan && this.capturesWrapperContent)
