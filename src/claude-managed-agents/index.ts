@@ -106,6 +106,9 @@ const SETTLE_EVENTS = new Set([
   'user.interrupt',
 ]);
 
+/** Events that start a new user turn. */
+const PROMPT_EVENTS = new Set(['user.message', 'user.define_outcome']);
+
 interface CallDraft extends LlmCall {
   startAt?: number | undefined;
   endAt?: number | undefined;
@@ -129,29 +132,36 @@ interface Turn {
   prompted: boolean;
   promptText?: string | undefined;
   /** `span.model_request_start` IDs -> server time. */
-  starts: Map<string, number | undefined>;
+  starts: BoundedMap<string, number | undefined>;
   /** A model failure reported by `session.error` since the latest request started. */
   modelError?: string | undefined;
   /** Agent text since the latest request started: that request's output. */
   requestText?: string | undefined;
+  /** Calls not recorded yet. */
   calls: CallDraft[];
-  /** Calls past the call cap, summed by model, agent, error and tier. */
-  foldedCalls: Map<string, CallDraft>;
+  /** Tools not recorded yet. */
   tools: Map<string, ToolDraft>;
-  /** Tools past the call cap, counted by name and server; their outcomes are not tracked. */
-  foldedTools: Map<string, { tool: ToolDraft; count: number }>;
+  /** Tools already recorded into the interaction (past the call cap), by ID -> server time. */
+  recorded: BoundedMap<string, number | undefined>;
   /** Blocking events (tool asks, custom tools) -> what a pause on them waits for. */
-  blocking: Map<string, PauseReason>;
+  blocking: BoundedMap<string, PauseReason>;
   answer?: string | undefined;
   interrupted: boolean;
   errorType?: string | undefined;
   /** The session is idle waiting on the app (`requires_action`). */
   waiting?: PauseReason | undefined;
   compactions: number;
+  /** The caller's interaction the turn reports into, fixed when the turn opened. */
+  borrowed?: Interaction | undefined;
   /** The paused answer this turn continues, resumed when the turn's first event arrived. */
   resumed?: Interaction | undefined;
+  /** The answer the turn reports into once it started recording. */
+  interaction?: Interaction | undefined;
   /** Opened by an ending event to settle a paused turn: nothing more happened in it. */
   abandoned?: boolean | undefined;
+  /** Model of the latest successful call that is not a grader cycle. */
+  lastModel?: string | undefined;
+  hasGrader: boolean;
 }
 
 interface TurnEnd {
@@ -160,8 +170,15 @@ interface TurnEnd {
   pauseReason?: PauseReason | undefined;
 }
 
+/** A turn paused at `requires_action`: its answer and the tools still waiting on the app. */
+interface PausedTurn {
+  interaction: Interaction;
+  tools: ToolDraft[];
+  blocking: Array<[string, PauseReason]>;
+}
+
 /** Turns paused at `requires_action`, by session ID: a later stream of the session resumes them. */
-const pausedTurns = new BoundedMap<string, Interaction>('claude-managed-agents.paused');
+const pausedTurns = new BoundedMap<string, PausedTurn>('claude-managed-agents.paused');
 
 /** What a session's streams share: event IDs already read and the subagent threads it started. */
 interface SessionState {
@@ -176,9 +193,6 @@ const newSessionState = (): SessionState => ({
 
 /** Per session ID: a reconnect that reads history again counts each event once. */
 const sessionStates = new BoundedMap<string, SessionState>('claude-managed-agents.sessions');
-
-/** Events that start a new user turn. */
-const PROMPT_EVENTS = new Set(['user.message', 'user.define_outcome']);
 
 /** @internal Exported for tests. */
 export class SessionTracker {
@@ -235,7 +249,8 @@ export class SessionTracker {
         if (thread) this.#shared.children.add(thread);
         return;
       case 'session.status_running':
-        if (!this.#turn) this.#runningAt = at;
+        if (this.#turn) this.#turn.waiting = undefined;
+        else this.#runningAt = at;
         return;
       case 'user.message':
       case 'user.define_outcome': {
@@ -253,16 +268,11 @@ export class SessionTracker {
       case 'user.tool_result':
         this.#settle(this.#open(type, at), str(event.tool_use_id), event, at);
         return;
-      case 'user.tool_confirmation': {
-        const turn = this.#open(type, at);
-        turn.blocking.delete(str(event.tool_use_id) ?? '');
-        const tool = turn.tools.get(str(event.tool_use_id) ?? '');
-        if (tool && event.result === 'deny') {
-          tool.error = true;
-          tool.errorType = 'denied';
-        }
+      case 'user.tool_confirmation':
+        if (event.result === 'deny')
+          this.#settle(this.#open(type, at), str(event.tool_use_id), event, at, 'denied');
+        else this.#open(type, at).blocking.delete(str(event.tool_use_id) ?? '');
         return;
-      }
       case 'user.interrupt':
         this.#open(type, at).interrupted = true;
         return;
@@ -275,9 +285,12 @@ export class SessionTracker {
       case 'span.model_request_end':
         this.#call(this.#open(type, at), event, at);
         return;
-      case 'span.outcome_evaluation_end':
-        this.#grader(this.#open(type, at), event, at);
+      case 'span.outcome_evaluation_end': {
+        const turn = this.#open(type, at);
+        turn.hasGrader = true;
+        this.#push(turn, { ...this.#usage(obj(event.usage) ?? {}), agentName: GRADER, endAt: at });
         return;
+      }
       case 'agent.message': {
         const turn = this.#open(type, at);
         const text = textOf(event.content);
@@ -301,11 +314,14 @@ export class SessionTracker {
       case 'agent.thread_context_compacted':
         this.#open(type, at).compactions++;
         return;
-      case 'session.error':
-        // An error while the session runs (a repository that cannot be cloned) is part of a turn.
+      case 'session.error': {
+        // An error while the session runs (a repository that cannot be cloned), or that ends a
+        // paused session, belongs to a turn.
         if (!this.#turn && this.#runningAt !== undefined) this.#open(type, at);
-        this.#error(event);
+        const turn = this.#turn ?? this.#ending(type, at);
+        this.#error(turn, event);
         return;
+      }
       case 'session.status_idle':
         this.#idle(event, at);
         return;
@@ -359,6 +375,7 @@ export class SessionTracker {
     let turn = this.#turn;
     if (!turn) {
       const runningAt = this.#runningAt;
+      const ambient = this.#options.interaction ?? currentInteraction();
       turn = this.#turn = {
         startAt: runningAt !== undefined && at !== undefined ? Math.min(runningAt, at) : at,
         // A turn that settles earlier work continues it, also when the settling event was sent
@@ -367,17 +384,19 @@ export class SessionTracker {
           SETTLE_EVENTS.has(type) ||
           (!PROMPT_EVENTS.has(type) && !!this.#sessionId && pausedTurns.has(this.#sessionId)),
         prompted: false,
-        starts: new Map(),
+        starts: new BoundedMap('claude-managed-agents.starts'),
         calls: [],
-        foldedCalls: new Map(),
         tools: new Map(),
-        foldedTools: new Map(),
-        blocking: new Map(),
+        recorded: new BoundedMap('claude-managed-agents.tools'),
+        blocking: new BoundedMap('claude-managed-agents.blocking'),
         interrupted: false,
         compactions: 0,
+        hasGrader: false,
+        // Whose answer the turn is in is fixed now, wherever its later events are read.
+        borrowed: ambient && !ambient.ended ? ambient : undefined,
       };
       this.#runningAt = undefined;
-      if (turn.continuation) turn.resumed = this.#resume();
+      if (turn.continuation && !turn.borrowed) this.#resume(turn);
     }
     // Any event after a requires_action idle means the app answered.
     turn.waiting = undefined;
@@ -385,14 +404,28 @@ export class SessionTracker {
     return turn;
   }
 
+  /** Resumes this session's paused answer now, with the tools it was waiting on. */
+  #resume(turn: Turn): void {
+    if (!this.#sessionId) return;
+    const paused = pausedTurns.get(this.#sessionId);
+    pausedTurns.delete(this.#sessionId);
+    if (!paused || paused.interaction.ended) return;
+    paused.interaction.resume();
+    turn.resumed = paused.interaction;
+    for (const tool of paused.tools) if (tool.id) turn.tools.set(tool.id, tool);
+    for (const [id, reason] of paused.blocking) turn.blocking.set(id, reason);
+  }
+
   #call(turn: Turn, event: Json, at: number | undefined): void {
     const usage = obj(event.model_usage) ?? {};
     const failed = event.is_error === true;
     const startId = str(event.model_request_start_id);
     const speed = str(usage.speed);
+    const model = this.#modelOrWarn();
+    if (!failed && model) turn.lastModel = model;
     this.#push(turn, {
       ...this.#usage(usage),
-      model: this.#modelOrWarn(),
+      model,
       serviceTier: speed === 'fast' || speed === 'standard' ? speed : undefined,
       errorType: failed ? (turn.modelError ?? 'api_error') : undefined,
       usageKnown: !failed,
@@ -404,38 +437,10 @@ export class SessionTracker {
     turn.modelError = turn.requestText = undefined;
   }
 
-  /** Keeps a call, or past the call cap sums it into one aggregate per model, agent, error and tier. */
+  /** Buffers a call; past the call cap the turn's buffered calls and tools go to its answer. */
   #push(turn: Turn, call: CallDraft): void {
-    if (turn.calls.length < maxCalls()) {
-      turn.calls.push(call);
-      return;
-    }
-    const key = JSON.stringify([call.model, call.agentName, call.errorType, call.serviceTier]);
-    const folded = turn.foldedCalls.get(key);
-    if (!folded) {
-      turn.foldedCalls.set(key, {
-        ...call,
-        outputText: undefined,
-        startAt: undefined,
-        callCount: 1,
-      });
-      return;
-    }
-    folded.callCount = (folded.callCount ?? 1) + 1;
-    folded.inputTokens = (folded.inputTokens ?? 0) + (call.inputTokens ?? 0);
-    folded.outputTokens = (folded.outputTokens ?? 0) + (call.outputTokens ?? 0);
-    folded.cachedInputTokens = (folded.cachedInputTokens ?? 0) + (call.cachedInputTokens ?? 0);
-    folded.cacheWriteTokens = (folded.cacheWriteTokens ?? 0) + (call.cacheWriteTokens ?? 0);
-    folded.endAt = call.endAt;
-  }
-
-  /** One outcome grader cycle: its model is not reported, so it stays unpriced. */
-  #grader(turn: Turn, event: Json, at: number | undefined): void {
-    this.#push(turn, {
-      ...this.#usage(obj(event.usage) ?? {}),
-      agentName: GRADER,
-      endAt: at,
-    });
+    turn.calls.push(call);
+    this.#spillIfFull(turn);
   }
 
   #usage(usage: Json): CallDraft {
@@ -462,7 +467,7 @@ export class SessionTracker {
   }
 
   #tool(turn: Turn, type: string, event: Json, id: string | undefined, at: number | undefined) {
-    const key = id ?? `local:${String(turn.tools.size)}`;
+    const key = id ?? `local:${randomUUID()}`;
     const tool: ToolDraft = {
       id: key,
       localId: !id,
@@ -475,39 +480,57 @@ export class SessionTracker {
     if (event.evaluated_permission === 'deny') {
       tool.error = true;
       tool.errorType = 'denied';
-    }
-    if (id && type === 'agent.custom_tool_use') turn.blocking.set(id, 'deferred_tool');
+      tool.settled = true;
+    } else if (id && type === 'agent.custom_tool_use') turn.blocking.set(id, 'deferred_tool');
     else if (id && event.evaluated_permission === 'ask') turn.blocking.set(id, 'approval');
-    if (turn.tools.size < maxCalls()) {
-      turn.tools.set(key, tool);
+    turn.tools.set(key, tool);
+    this.#spillIfFull(turn);
+  }
+
+  #settle(
+    turn: Turn,
+    toolId: string | undefined,
+    event: Json,
+    at: number | undefined,
+    errorType?: string,
+  ): void {
+    if (!toolId) return;
+    turn.blocking.delete(toolId);
+    const tool = turn.tools.get(toolId);
+    if (tool) {
+      if (tool.settled) return;
+      tool.settled = true;
+      if (errorType) {
+        tool.error = true;
+        tool.errorType = errorType;
+        return;
+      }
+      tool.result = event.content ?? null;
+      tool.error = event.is_error === true;
+      if (tool.at !== undefined && at !== undefined) tool.durationMs = Math.max(0, at - tool.at);
       return;
     }
-    // Past the call cap: counted by name and server, without arguments, results or outcomes.
-    const foldKey = JSON.stringify([tool.name, tool.mcpServer]);
-    const folded = turn.foldedTools.get(foldKey);
-    if (folded) folded.count++;
-    else
-      turn.foldedTools.set(foldKey, {
-        tool: { name: tool.name, mcpServer: tool.mcpServer, agentName: tool.agentName },
-        count: 1,
-      });
+    // A tool already recorded into the answer (past the call cap).
+    if (!turn.recorded.has(toolId) || !turn.interaction) return;
+    const startedAt = turn.recorded.get(toolId);
+    turn.recorded.delete(toolId);
+    turn.interaction.recordToolResult(
+      toolId,
+      errorType
+        ? { error: true, errorType }
+        : {
+            error: event.is_error === true,
+            result: event.content ?? null,
+            durationMs:
+              startedAt !== undefined && at !== undefined ? Math.max(0, at - startedAt) : undefined,
+          },
+    );
   }
 
-  #settle(turn: Turn, toolId: string | undefined, event: Json, at: number | undefined): void {
-    if (toolId) turn.blocking.delete(toolId);
-    const tool = toolId ? turn.tools.get(toolId) : undefined;
-    if (!tool || tool.settled) return;
-    tool.settled = true;
-    tool.result = event.content ?? null;
-    if (tool.errorType !== 'denied') tool.error = event.is_error === true;
-    if (tool.at !== undefined && at !== undefined) tool.durationMs = Math.max(0, at - tool.at);
-  }
-
-  #error(event: Json): void {
+  #error(turn: Turn | undefined, event: Json): void {
     const error = obj(event.error);
     const kind = str(error?.type) ?? '';
     const errorType = SESSION_ERRORS[kind] ?? 'api_error';
-    const turn = this.#turn;
     if (turn && kind.startsWith('model_') && turn.starts.size) turn.modelError = errorType;
     // A retried error is not the turn's outcome unless it recurs as exhausted or terminal.
     if (str(obj(error?.retry_status)?.type) === 'retrying') return;
@@ -559,25 +582,33 @@ export class SessionTracker {
     this.#turn = undefined;
     this.#runningAt = undefined;
     if (!turn) return;
-    safe(() => this.#record(turn, end, at ?? turn.lastAt), 'claude-managed-agents.finish');
+    safe(() => this.#end(turn, end, at ?? turn.lastAt), 'claude-managed-agents.finish');
   }
 
-  #record(turn: Turn, end: TurnEnd, endAt: number | undefined): void {
+  /** Past the call cap, records what the turn holds so far, so it never grows past the cap. */
+  #spillIfFull(turn: Turn): void {
+    if (turn.calls.length + turn.tools.size < maxCalls()) return;
+    safe(() => this.#flush(turn, turn.lastAt, false), 'claude-managed-agents.spill');
+  }
+
+  /** The answer the turn reports into: the caller's, the resumed one, else a new one. */
+  #interactionFor(turn: Turn, local: (t: number | undefined) => number | undefined): Interaction {
+    if (turn.interaction) return turn.interaction;
     const {
-      interaction: given,
+      interaction: _given,
       analytics,
       session: _session,
       model: _model,
       agentName: _agentName,
       ...interactionOptions
     } = this.#options;
-    // Server times map onto the local clock so that the turn ends now.
-    const now = Date.now();
-    const local = (t: number | undefined): number | undefined =>
-      t === undefined || endAt === undefined ? undefined : now - Math.max(0, endAt - t);
-    const ambient = given ?? currentInteraction();
-    const borrowed = ambient && !ambient.ended ? ambient : undefined;
-    let interaction = borrowed ?? (turn.resumed?.ended ? undefined : turn.resumed);
+    const own = turn.borrowed && !turn.borrowed.ended ? undefined : turn.resumed;
+    let interaction = turn.borrowed && !turn.borrowed.ended ? turn.borrowed : undefined;
+    if (!interaction && own && !own.ended) {
+      interaction = own;
+      const startedAt = local(turn.startAt);
+      if (startedAt !== undefined) interaction.backdate(startedAt);
+    }
     interaction ??= startInteraction({
       ...interactionOptions,
       conversationId: this.#conversation(),
@@ -588,41 +619,62 @@ export class SessionTracker {
     });
     interaction.adoptAnalytics(analytics);
     interaction.integration ??= INTEGRATION;
-    const calls = [...turn.calls, ...turn.foldedCalls.values()];
-    for (const { startAt, endAt: callEnd, ...call } of calls)
+    turn.interaction = interaction;
+    return interaction;
+  }
+
+  /**
+   * Records the turn's buffered calls and tools into its answer. Server times map onto the local
+   * clock so that `endAt` is now. At the turn's end (`final`) unsettled tools that wait on the app
+   * are left out, for a pause to carry them to the next segment.
+   */
+  #flush(turn: Turn, endAt: number | undefined, final: boolean, keep?: Set<string>): Interaction {
+    const now = Date.now();
+    const local = (t: number | undefined): number | undefined =>
+      t === undefined || endAt === undefined ? undefined : now - Math.max(0, endAt - t);
+    const interaction = this.#interactionFor(turn, local);
+    for (const { startAt, endAt: callEnd, ...call } of turn.calls.splice(0))
       interaction.recordCall({ ...call, startedAt: local(startAt), endedAt: local(callEnd) });
-    // The grader's model is unknown: it never becomes primary_model.
-    if (calls.at(-1)?.agentName === GRADER && this.#model)
-      interaction.primaryModel(this.#model, 'anthropic');
-    const tools: ToolCall[] = [...turn.tools.values()].map(
-      ({ at: _at, settled: _settled, ...tool }) => tool,
-    );
-    for (const { tool, count } of turn.foldedTools.values())
-      for (let n = 0; n < count; n++) tools.push(tool);
+    const tools: ToolCall[] = [];
+    for (const [key, { at, settled, ...tool }] of turn.tools) {
+      if (keep?.has(key)) continue;
+      turn.tools.delete(key);
+      tools.push(tool);
+      // Recorded before its result: the result settles it in the answer later.
+      if (!settled && !final && !tool.localId) turn.recorded.set(key, at);
+    }
     if (tools.length) interaction.recordToolCall(tools.length, tools);
+    return interaction;
+  }
+
+  #end(turn: Turn, end: TurnEnd, endAt: number | undefined): void {
+    // Tools still waiting on the app carry over to the segment that resumes the pause.
+    const carry: Array<[string, ToolDraft, PauseReason]> = [];
+    if (end.status === 'paused' && !turn.borrowed)
+      for (const [key, tool] of turn.tools) {
+        const reason = turn.blocking.get(key);
+        if (!tool.settled && reason) carry.push([key, tool, reason]);
+      }
+    const interaction = this.#flush(turn, endAt, true, new Set(carry.map(([key]) => key)));
+    // The grader's model is unknown: it never becomes primary_model.
+    if (turn.hasGrader && turn.lastModel) interaction.primaryModel(turn.lastModel, 'anthropic');
     if (turn.compactions) interaction.recordCompaction(turn.compactions);
-    if (borrowed) {
+    if (turn.borrowed && interaction === turn.borrowed) {
       interaction.keepAnswer(turn.answer);
       interaction.hintOutcome(end.status, end.errorType, end.pauseReason);
       return;
     }
     if (end.status === 'paused') {
       interaction.pause({ reason: end.pauseReason, responseText: turn.answer });
-      if (this.#sessionId) pausedTurns.set(this.#sessionId, interaction);
+      if (this.#sessionId)
+        pausedTurns.set(this.#sessionId, {
+          interaction,
+          tools: carry.map(([, tool]) => tool),
+          blocking: carry.map(([key, , reason]) => [key, reason]),
+        });
       return;
     }
     interaction.end({ status: end.status, errorType: end.errorType, responseText: turn.answer });
-  }
-
-  /** Resumes this session's paused answer now, so its paused time and latency are right. */
-  #resume(): Interaction | undefined {
-    const ambient = this.#options.interaction ?? currentInteraction();
-    if ((ambient && !ambient.ended) || !this.#sessionId) return undefined;
-    const paused = pausedTurns.get(this.#sessionId);
-    pausedTurns.delete(this.#sessionId);
-    if (!paused || paused.ended) return undefined;
-    paused.resume();
-    return paused;
   }
 
   /** One conversation for every turn of this stream. */
@@ -633,6 +685,79 @@ export class SessionTracker {
       this.#sessionId ??
       randomUUID();
     return this.#conversationId;
+  }
+}
+
+/** A tracked event stream: the source's events, unchanged. */
+class TrackedEvents<T> implements AsyncIterableIterator<T> {
+  readonly #source: AsyncIterable<T> | Iterable<T>;
+  readonly #tracker: SessionTracker | undefined;
+  #iterator: AsyncIterator<T> | Iterator<T> | undefined;
+  #done = false;
+
+  constructor(source: AsyncIterable<T> | Iterable<T>, tracker: SessionTracker | undefined) {
+    this.#source = source;
+    this.#tracker = tracker;
+  }
+
+  [Symbol.asyncIterator](): this {
+    return this;
+  }
+
+  async next(): Promise<IteratorResult<T, undefined>> {
+    if (this.#done) return { done: true, value: undefined };
+    this.#iterator ??=
+      Symbol.asyncIterator in this.#source
+        ? this.#source[Symbol.asyncIterator]()
+        : this.#source[Symbol.iterator]();
+    let result: IteratorResult<T>;
+    try {
+      result = await this.#iterator.next();
+    } catch (error) {
+      this.#finish(error);
+      throw error;
+    }
+    if (result.done) {
+      this.#finish(undefined);
+      return { done: true, value: undefined };
+    }
+    const value = obj(result.value);
+    const tracker = this.#tracker;
+    if (value && tracker) safe(() => tracker.observe(value), 'claude-managed-agents.event');
+    return { done: false, value: result.value };
+  }
+
+  /** Stops reading: ends tracking and closes the source, also before the first read. */
+  async return(): Promise<IteratorResult<T, undefined>> {
+    if (!this.#done) {
+      this.#finish(undefined);
+      await this.#closeSource();
+    }
+    return { done: true, value: undefined };
+  }
+
+  async throw(error?: unknown): Promise<IteratorResult<T, undefined>> {
+    if (!this.#done) {
+      this.#finish(error);
+      await this.#closeSource();
+    }
+    throw error;
+  }
+
+  #finish(error: unknown): void {
+    this.#done = true;
+    const tracker = this.#tracker;
+    if (tracker) safe(() => tracker.close(error), 'claude-managed-agents.close');
+  }
+
+  async #closeSource(): Promise<void> {
+    try {
+      if (this.#iterator?.return) await this.#iterator.return();
+      // An Anthropic stream that was never read: abort its request.
+      else (this.#source as { controller?: { abort?: () => void } }).controller?.abort?.();
+    } catch {
+      // Closing the source never breaks the caller.
+    }
   }
 }
 
@@ -664,22 +789,9 @@ export class SessionTracker {
 export function trackSessionEvents<T>(
   events: AsyncIterable<T> | Iterable<T>,
   options: ManagedAgentsTrackingOptions = {},
-): AsyncGenerator<T, void, undefined> {
+): AsyncIterableIterator<T> {
   checkCaptureContent(options);
-  const tracker = new SessionTracker(options);
-  return (async function* tracked() {
-    let failure: { error: unknown } | undefined;
-    try {
-      for await (const event of events) {
-        const value = obj(event);
-        if (value) safe(() => tracker.observe(value), 'claude-managed-agents.event');
-        yield event;
-      }
-    } catch (error) {
-      failure = { error };
-      throw error;
-    } finally {
-      safe(() => tracker.close(failure?.error), 'claude-managed-agents.close');
-    }
-  })();
+  // The SDK's own work (a classifier or evaluator call) is never tracked.
+  const tracker = state.untracked.getStore() === true ? undefined : new SessionTracker(options);
+  return new TrackedEvents(events, tracker);
 }

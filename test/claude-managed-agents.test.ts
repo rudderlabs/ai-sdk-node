@@ -1,8 +1,9 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import Anthropic from '@anthropic-ai/sdk';
 import { readCassette, type Cassette } from '@internal/testkit';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { aiInteraction, configure, registerPrice } from '../src/index.ts';
+import { isolated } from '../src/core/classify.ts';
 import {
   trackSessionEvents,
   type ManagedAgentsSession,
@@ -256,6 +257,114 @@ describe('trackSessionEvents', () => {
       llm_call_count: 5,
       total_input_tokens: 50,
       total_output_tokens: 5,
+    });
+  });
+
+  it("tracks nothing inside the SDK's own isolated work", async () => {
+    const analytics = setup();
+    const events = fixture.scenarios.find((s) => s.name === 'text_turn_capture')!.streams[0]!
+      .events!;
+    await isolated(async () => {
+      for await (const _ of trackSessionEvents(list(events), { session: { id: 'sesn_isolated' } }));
+    });
+    expect(analytics.events).toHaveLength(0);
+  });
+
+  it('closes an unread Anthropic stream on return', async () => {
+    setup();
+    const abort = vi.fn();
+    const source = { controller: { abort }, [Symbol.asyncIterator]: () => list([]) };
+    const tracked = trackSessionEvents(source, { session: { id: 'sesn_unread' } });
+    await tracked.return?.();
+    expect(abort).toHaveBeenCalledOnce();
+    expect(await tracked.next()).toEqual({ done: true, value: undefined });
+  });
+
+  it('keeps a turn in the answer it opened in, wherever the rest is read', async () => {
+    const analytics = setup();
+    const events = fixture.scenarios.find((s) => s.name === 'text_turn_capture')!.streams[0]!
+      .events!;
+    const tracked = trackSessionEvents(list(events), { session: { id: 'sesn_owner' } });
+    await tracked.next();
+    await tracked.next();
+    await aiInteraction({ userId: 'caller' }, async (caller) => {
+      for await (const _ of tracked);
+      caller.end({ status: 'success' });
+    });
+    const responses = analytics.named('ai_response_received');
+    expect(responses).toHaveLength(2);
+    expect(responses.map((r) => r.properties.llm_call_count)).toEqual([1, 0]);
+  });
+
+  it('prices each call past the call cap on its own', async () => {
+    const analytics = setup();
+    configure({ limits: { maxCallsPerInteraction: 2 } });
+    registerPrice('claude-long', {
+      provider: 'anthropic',
+      inputPerMtok: 1,
+      outputPerMtok: 1,
+      longContext: { thresholdTokens: 200_000, inputPerMtok: 2, outputPerMtok: 2 },
+    });
+    const at = '2026-11-16T10:00:01.000Z';
+    const calls = [0, 1, 2, 3, 4].map((n) => ({
+      id: `sevt_long_${String(n)}`,
+      type: 'span.model_request_end',
+      is_error: false,
+      model_usage: { input_tokens: 150_000, output_tokens: 0 },
+      processed_at: at,
+    }));
+    const events = [
+      { id: 'sevt_long_u', type: 'user.message', content: [], processed_at: at },
+      ...calls,
+      {
+        id: 'sevt_long_i',
+        type: 'session.status_idle',
+        stop_reason: { type: 'end_turn' },
+        processed_at: at,
+      },
+    ];
+    for await (const _ of trackSessionEvents(list(events), {
+      session: { id: 'sesn_long' },
+      model: 'claude-long',
+    }));
+    configure({ limits: null });
+    expect(analytics.response()).toMatchObject({ llm_call_count: 5, total_cost_usd: 0.75 });
+  });
+
+  it('settles tools recorded past the call cap', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    configure({ limits: { maxCallsPerInteraction: 2 } });
+    const at = (n: number) => `2026-11-16T10:00:0${String(n)}.000Z`;
+    const uses = [0, 1, 2].map((n) => ({
+      id: `sevt_spill_t${String(n)}`,
+      type: 'agent.tool_use',
+      name: 'bash',
+      input: {},
+      processed_at: at(1),
+    }));
+    const results = [0, 1, 2].map((n) => ({
+      id: `sevt_spill_r${String(n)}`,
+      type: 'agent.tool_result',
+      tool_use_id: `sevt_spill_t${String(n)}`,
+      is_error: n === 0,
+      processed_at: at(2),
+    }));
+    const events = [
+      { id: 'sevt_spill_u', type: 'user.message', content: [], processed_at: at(1) },
+      ...uses,
+      ...results,
+      {
+        id: 'sevt_spill_i',
+        type: 'session.status_idle',
+        stop_reason: { type: 'end_turn' },
+        processed_at: at(3),
+      },
+    ];
+    for await (const _ of trackSessionEvents(list(events), { session: { id: 'sesn_spill' } }));
+    configure({ limits: null });
+    expect(analytics.response()).toMatchObject({
+      tool_call_count: 3,
+      tool_breakdown: [expect.objectContaining({ call_count: 3, error_count: 1 })],
     });
   });
 });

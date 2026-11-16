@@ -2777,6 +2777,18 @@ export class Interaction {
     this.#started = performance.now();
   }
 
+  /**
+   * @internal Moves the current segment's start back to `startedAt` (epoch ms), for an adapter that
+   * reads a segment's events after they happened. Never moves it later; no-op while paused.
+   */
+  backdate(startedAt: number): void {
+    if (this.ended || this.#pausedAt !== undefined || !Number.isFinite(startedAt)) return;
+    const shift = this.#startedAt - startedAt;
+    if (shift <= 0) return;
+    this.#startedAt = startedAt;
+    this.#started -= shift;
+  }
+
   #restorePending(snapshot: PausedInteraction): void {
     if (typeof snapshot.outcome === 'string') this.outcome = snapshot.outcome;
     if (snapshot.confidence !== undefined && CONFIDENCES.has(snapshot.confidence))
