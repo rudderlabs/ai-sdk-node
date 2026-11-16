@@ -218,3 +218,16 @@ describe('a snapshot written before agent_key', () => {
     expect(toolCounts(a)).toEqual([0, 1]);
   });
 });
+
+it('resumes the paused run when the awaited tool is recorded', () => {
+  const a = setup({});
+  const i = startInteraction({ userId: 'u' });
+  i.recordCall(call());
+  i.recordToolCall(1, [{ id: 'call_1', name: 'approve_me' }]);
+  i.pause();
+  i.recordToolCall(1, [{ id: 'call_1', name: 'approve_me' }]);
+  expect(i.paused).toBe(false);
+  i.recordToolResult('call_1', { error: false });
+  i.pause();
+  expect(toolCounts(a)).toEqual([0, 1]);
+});
