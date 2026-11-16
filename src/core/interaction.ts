@@ -562,6 +562,7 @@ interface RecordedCall {
   costUsd: number | undefined;
   credits: number | undefined;
   /** `credits` came from the report itself, not the hook: enrichment never replaces it. */
+  pricingRevision?: number | undefined;
   reportSequence?: number | undefined;
   creditsExplicit?: boolean | undefined;
   callPurpose: string | undefined;
@@ -1506,9 +1507,10 @@ export class Interaction {
           (call.agentName !== undefined && earlier.agentName === undefined) ||
           ((nonEmpty(call.callPurpose) ?? nonEmpty(details?.callPurpose)) !== undefined &&
             earlier.callPurpose === undefined) ||
-          ((call.fallbackUsed ?? details?.fallbackUsed) !== undefined &&
-            earlier.fallbackUsed === undefined) ||
-          ((call.byok ?? details?.byok) !== undefined && earlier.byok === undefined);
+          (typeof (call.fallbackUsed ?? details?.fallbackUsed) === 'boolean' &&
+            (call.fallbackUsed ?? details?.fallbackUsed) !== earlier.fallbackUsed) ||
+          (typeof (call.byok ?? details?.byok) === 'boolean' &&
+            (call.byok ?? details?.byok) !== earlier.byok);
         if (!(earlier.fromSpan !== fromSpan && !earlier.matched) && !enriches) {
           if (call.agentName && !earlier.agentName) earlier.agentName = call.agentName;
           return false;
@@ -1565,8 +1567,8 @@ export class Interaction {
     const flag = (v: unknown, fallback: unknown) =>
       typeof v === 'boolean' ? v : typeof fallback === 'boolean' ? fallback : undefined;
     const fallbackUsed =
-      retained?.fallbackUsed ?? flag(call.fallbackUsed, currentCallDetails()?.fallbackUsed);
-    const byok = retained?.byok ?? flag(call.byok, currentCallDetails()?.byok);
+      flag(call.fallbackUsed, currentCallDetails()?.fallbackUsed) ?? retained?.fallbackUsed;
+    const byok = flag(call.byok, currentCallDetails()?.byok) ?? retained?.byok;
     const agentName = retained?.agentName ?? call.agentName;
     // Credits follow the cost rules: never for a cancelled call, the hook only for a successful one.
     let credits = creditsOf(call.credits);
@@ -1612,7 +1614,11 @@ export class Interaction {
     const repeat = retained !== undefined && (retained.fromSpan === fromSpan || retained.matched);
     const priorCredits = retained?.credits;
     // Publish the enrichment before invoking user code so nested repeats price all metadata.
-    if (repeat && retained) Object.assign(retained, merged);
+    if (repeat && retained) {
+      Object.assign(retained, merged);
+      retained.pricingRevision = (retained.pricingRevision ?? 0) + 1;
+    }
+    const pricingRevision = retained?.pricingRevision;
     // The report's own metadata, for pricing it alone once a pause detached its twin.
     const ownMeta = {
       agentName: call.agentName,
@@ -1753,12 +1759,16 @@ export class Interaction {
             (earlier.fallbackUsed === undefined && recorded.fallbackUsed !== undefined);
           earlier.agentName ??= recorded.agentName;
           earlier.callPurpose ??= recorded.callPurpose;
-          earlier.fallbackUsed ??= recorded.fallbackUsed;
-          earlier.byok ??= recorded.byok;
+          // A repeat published its flags before user code; do not restore stale flags after reentry.
+          if (!repeat) {
+            earlier.fallbackUsed = recorded.fallbackUsed ?? earlier.fallbackUsed;
+            earlier.byok = recorded.byok ?? earlier.byok;
+          }
           if (
             !earlier.creditsExplicit &&
             (!repeat ||
-              (earlier.credits === priorCredits &&
+              (earlier.pricingRevision === pricingRevision &&
+                earlier.credits === priorCredits &&
                 (Object.keys(merged) as Array<keyof typeof merged>).every(
                   (k) => earlier[k] === merged[k],
                 )))
@@ -1832,6 +1842,7 @@ export class Interaction {
     if (this.#spanResponseSource === later) this.#spanResponseSource = kept;
     // A twin that stands for more calls takes more places in `call_index`.
     this.#callSeq += Math.max(0, later.callCount - kept.callCount);
+    kept.pricingRevision = (kept.pricingRevision ?? 0) + 1;
     mergeTwin(kept, later);
     // A merge does not advance the call count. Drop a generic app hint when
     // the latest report supplies a specific provider or finish-reason hint.

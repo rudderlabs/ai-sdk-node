@@ -11,6 +11,80 @@ const call: LlmCall = {
   integration: 'tracing',
   inputTokens: 10,
 };
+it.each([false, true])(
+  'SDK-6942 blocked/reentrant pricing preserves authoritative usage and metadata (same credits=%s)',
+  (sameCredits) => {
+    let entered = false;
+    const a = setup({
+      emitLlmCalls: true,
+      credits: (c) => {
+        if (c.agentName === 'planner' && c.inputTokens === 10 && !entered) {
+          entered = true;
+          i.recordCall({ ...call, integration: 'openai', inputTokens: 100, callPurpose: 'answer' });
+        }
+        return sameCredits && c.inputTokens === 100 ? 10 : c.inputTokens;
+      },
+    });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall(call);
+    i.recordCall({ ...call, agentName: 'planner' });
+    i.end();
+    expect(a.one('ai_response_received').properties).toMatchObject({
+      total_input_tokens: 100,
+      total_credits: sameCredits ? 10 : 100,
+      usage_breakdown: [{ call_purpose: 'answer', agent_name: 'planner' }],
+    });
+  },
+);
+it.each(['segment', 'in-process', 'json'])(
+  'SDK-6942 repeat flags update held events across %s',
+  (mode) => {
+    for (const matched of [false, true])
+      for (const field of ['byok', 'fallbackUsed'] as const)
+        for (const initial of [false, true]) {
+          const a = setup({ emitLlmCalls: true, credits: (c) => (c[field] ? 20 : 10) });
+          let i = startInteraction({ userId: 'u' });
+          const record = (target: typeof i) => {
+            target.recordCall({
+              ...call,
+              responseId: 'barrier',
+              model: 'barrier',
+              inputTokens: 0,
+              costUsd: 0,
+              credits: 0,
+              startedAt: 50,
+              endedAt: 60,
+            });
+            const c = { ...call, [field]: initial };
+            target.recordCall(c);
+            if (matched) target.recordCall({ ...c, integration: 'openai' });
+          };
+          if (mode === 'segment') record(i);
+          else {
+            const track = a.track.bind(a);
+            a.track = (m) => {
+              track(m);
+              if (m.event === 'ai_response_received' && m.properties?.response_status === 'paused')
+                record(i);
+            };
+            const snapshot = i.pause();
+            a.track = track;
+            if (mode === 'json')
+              i = startInteraction({ resume: JSON.parse(JSON.stringify(snapshot)) });
+            else i.resume();
+          }
+          i.recordCall({ ...call, [field]: !initial });
+          i.end();
+          expect(a.named('ai_response_received').at(-1)?.properties.total_credits).toBe(
+            initial ? 10 : 20,
+          );
+          const event = a
+            .named('ai_llm_response_received')
+            .find((e) => e.properties.response_id === 'r');
+          expect(event?.properties[field === 'byok' ? 'byok' : 'fallback_used']).toBe(!initial);
+        }
+  },
+);
 it('SDK-6942 aggregate pending snapshots rank reports independently of call counts', () => {
   const fixture = JSON.parse(
     readFileSync(
@@ -94,3 +168,25 @@ it('SDK-6942 credit callback scalar changes cannot mutate retained usage or flag
   });
 });
 
+it('SDK-6942 pricing revision rejects stale hooks even when replacement credits and metadata compare equal', () => {
+  let nested = false;
+  const a = setup({
+    emitLlmCalls: true,
+    credits: (c) => {
+      if (c.inputTokens === 10 && c.agentName === 'planner' && !nested) {
+        nested = true;
+        i.recordCall({ ...call, integration: 'openai', inputTokens: 100 });
+        return 10;
+      }
+      return 5;
+    },
+  });
+  const i = startInteraction({ userId: 'u' });
+  i.recordCall(call);
+  i.recordCall({ ...call, agentName: 'planner' });
+  i.end();
+  expect(a.one('ai_response_received').properties).toMatchObject({
+    total_input_tokens: 100,
+    total_credits: 5,
+  });
+});
