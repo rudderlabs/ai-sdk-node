@@ -2590,8 +2590,6 @@ export class Interaction {
       // Forget call detail while retaining the bounded response-ID history.
       for (const key of this.#seen.keys()) this.#seen.set(key, undefined);
       const carried = this.#tools.filter((tool) => this.#carried(tool));
-      // Their rules run when they settle, so they are not frozen below.
-      const awaited = new Set(carried.filter((tool) => this.#awaited(tool)));
       this.#tools.length = 0;
       this.#tools.push(...carried);
       this.#toolOverflow.clear();
@@ -2607,8 +2605,10 @@ export class Interaction {
       if (props) this.#send('ai_response_received', () => fitResponseProperties(props, droppable));
       if (state.openInteractions.get(this.id)?.deref() === this)
         state.openInteractions.delete(this.id);
-      this.#freezeToolRules(awaited);
-      // Delivery can record calls and tools: order them as a JSON restore does.
+      // Delivery can record calls and tools: order them as a JSON restore does, before the freeze
+      // decides which tools still wait and again after its rules ran.
+      this.#restartOrder();
+      this.#freezeToolRules();
       this.#restartOrder();
       this.#orderSeen();
       return this.#snapshot();
@@ -3093,10 +3093,13 @@ export class Interaction {
     return p;
   }
 
-  /** Freezes deferred rules while raw values are still available, after pause delivery. */
-  #freezeToolRules(awaited: ReadonlySet<RecordedTool>): void {
+  /**
+   * Freezes deferred rules while raw values are still available, after pause delivery. A tool the
+   * pause waits on now, whenever it was recorded, is left out: its rules run when it settles.
+   */
+  #freezeToolRules(): void {
     for (const tool of this.#tools) {
-      if (tool.fired || tool.ruleOutcome || !tool.name || awaited.has(tool)) continue;
+      if (tool.fired || tool.ruleOutcome || !tool.name || this.#awaited(tool)) continue;
       const rule = state.config.toolRules.get(tool.rawName ?? tool.name);
       if (!rule) continue;
       tool.ruleOutcome = this.#toolRuleOutcome(tool);

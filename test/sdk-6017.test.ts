@@ -216,6 +216,65 @@ describe.each(['in-process', 'json'] as const)('a duration-only result (%s)', (m
   });
 });
 
+describe.each(['in-process', 'json'] as const)('declared rules around a pause (%s)', (mode) => {
+  // `when` passes only the real result, so an outcome frozen without it suppresses the event.
+  const rules = () => {
+    const when = vi.fn((_args: unknown, result: unknown) => result === 'raw-result');
+    const a = setup({ eventRules: { tools: { search: { event: 'Searched', when } } } });
+    return { a, when };
+  };
+  // Runs `fn` once, inside delivery of the first paused response, as a transport callback can.
+  const duringPausedDelivery = (a: FakeAnalytics, fn: () => void) => {
+    const track = a.track.bind(a);
+    let done = false;
+    a.track = (message) => {
+      track(message);
+      if (message.event !== 'ai_response_received' || done) return;
+      done = true;
+      fn();
+    };
+  };
+  // Continues from a fresh snapshot: the one taken at the pause predates what was recorded since.
+  const continued = (i: Interaction): Interaction => {
+    const snapshot = i.pause();
+    expect(JSON.stringify(snapshot)).not.toContain('raw-result');
+    if (mode === 'in-process') {
+      i.resume();
+      return i;
+    }
+    return startInteraction({ resume: portable(snapshot) });
+  };
+
+  it('run when a tool recorded unresolved during paused delivery settles after resume', () => {
+    const { a, when } = rules();
+    const first = startInteraction({ userId: 'u' });
+    first.recordCall(call());
+    duringPausedDelivery(a, () => first.recordToolCall(1, [{ id: 'late', name: 'search' }]));
+    const i = continued(first);
+    expect(when).not.toHaveBeenCalled();
+    i.recordToolResult('late', { result: 'raw-result', error: false });
+    i.end();
+    expect(toolCounts(a)).toEqual([0, 1]);
+    expect(toolEvents(a, 'Searched')).toEqual([['late', 'success']]);
+    expect(when).toHaveBeenCalledTimes(1);
+  });
+
+  it('are frozen with the result when an awaited tool settles during paused delivery', () => {
+    const { a, when } = rules();
+    const first = startInteraction({ userId: 'u' });
+    first.recordCall(call());
+    first.recordToolCall(1, [{ id: 'call_1', name: 'search' }]);
+    duringPausedDelivery(a, () =>
+      first.recordToolResult('call_1', { result: 'raw-result', error: false }),
+    );
+    const i = continued(first);
+    i.end();
+    expect(toolCounts(a)).toEqual([0, 1]);
+    expect(toolEvents(a, 'Searched')).toEqual([['call_1', 'success']]);
+    expect(when).toHaveBeenCalledTimes(1);
+  });
+});
+
 it('never counts a pending tool of a run that is not resumed', () => {
   const a = setup({ eventRules: { tools: { approve_me: 'Approved' } } });
   const i = startInteraction({ userId: 'u' });

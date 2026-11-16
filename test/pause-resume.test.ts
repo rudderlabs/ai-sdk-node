@@ -1866,8 +1866,11 @@ describe('review round 4', () => {
     const original = startInteraction({ userId: 'u', emitPrompt: false });
     deliverDuring(analytics, () => {
       original.recordToolCall(1, [{ name: 'lookup', id: 't1' }]);
+      // Its agent's next call ends the wait (SDK-6017), so its rules are frozen at pause.
+      original.recordCall(call);
     });
     const snapshot = original.pause();
+    expect(snapshot?.pending_tools?.[0]?.rule_outcome).toBeDefined();
     expect(snapshot?.pending_tools?.[0]?.rule_outcome).not.toHaveProperty('result_size_bytes');
     const i = startInteraction({ resume: snapshot });
     expect(i.id).toBe(original.id);
@@ -1880,8 +1883,11 @@ describe('review round 4', () => {
       let i = startInteraction({ userId: 'u', emitPrompt: false });
       deliverDuring(analytics, () => {
         i.recordToolCall(1, [{ name: 'lookup', id: 't1' }]);
+        // Its agent's next call ends the wait (SDK-6017), so its rules are frozen at pause.
+        i.recordCall(call);
       });
       const snapshot = i.pause();
+      expect(snapshot?.pending_tools?.[0]?.rule_outcome).toBeDefined();
       if (json) i = startInteraction({ resume: portable(snapshot) });
       i.resume();
       i.recordToolResult('t1', { result: 'abcd', error: false });
