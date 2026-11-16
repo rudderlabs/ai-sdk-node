@@ -283,6 +283,95 @@ A graph that stops at `interrupt()` ends its answer with `response_status: pause
 - `finish_reason` is the provider's as LangChain passes it (`finish_reason` or `stop_reason` in the response metadata, else the generation info's `finish_reason` / `finishReason`), and the provider is LangChain's `ls_provider` as an OpenTelemetry name. A Gemini model's (`gcp.gemini`, `gcp.vertex_ai`) reasons are mapped as for [Google Gen AI](#google-gen-ai): `STOP` `stop`, `MAX_TOKENS` `length` (an `incomplete` answer), the safety and other blocked reasons `content_filter` (an `error`).
 - Outbound MCP calls (`@langchain/mcp-adapters`) get no RudderStack `_meta` keys: the handler only sees callbacks, not the MCP client's requests.
 
+## Mastra
+
+Install the Node-only Mastra packages and register the exporter with observability:
+
+```sh
+npm install --save-exact @rudderstack/ai @mastra/core@1.82.0 @mastra/observability@1.23.1 @ai-sdk/anthropic@4.0.89
+```
+
+```ts
+import { Agent } from '@mastra/core/agent';
+import { Mastra } from '@mastra/core/mastra';
+import { Observability } from '@mastra/observability';
+import { createAnthropic } from '@ai-sdk/anthropic';
+import { RudderStackExporter } from '@rudderstack/ai/mastra';
+
+const exporter = new RudderStackExporter({ client, feature: 'support' });
+const observability = new Observability({
+  configs: { rudderstack: { serviceName: 'support', exporters: [exporter] } },
+});
+const mastra = new Mastra({
+  agents: {
+    support: new Agent({
+      id: 'support',
+      name: 'Support',
+      instructions: 'Help the user.',
+      model: createAnthropic()('claude-haiku-4-5'),
+    }),
+  },
+  observability,
+});
+await mastra.getAgent('support').generate('Hello', {
+  tracingOptions: { metadata: { userId: 'user_42', sessionId: 123, conversationId: 'chat_1' } },
+});
+await observability.flush();
+```
+
+The optional peer is `@mastra/core >=1.82.0 <2.0.0`. The tested minimum is 1.82.0,
+paired with `@mastra/observability` 1.23.1 and the AI SDK v7 Anthropic provider
+4.0.89. The exporter implements the core interface directly; it has no runtime
+dependency on `@mastra/observability`.
+
+Each root `AGENT_RUN` or `WORKFLOW_RUN` opens one interaction on span start and
+emits exactly one `ai_response_received` on span end. Each `MODEL_STEP` records
+one call, with model/provider, input/output tokens, cache reads/writes (including
+one-hour writes), reasoning tokens when reported, finish reason, and time to
+first token. Finish reasons use Mastra's AI SDK values (`stop`, `tool-calls`, `length`),
+rather than the provider's raw reason. Inference spans supply provider timing and streaming state;
+streaming flags control lifetime and TTFT, since v0.4 has no emitted streaming boolean.
+generation spans provide defaults when inference spans are absent. Neither
+inference nor generation usage is counted again. Register your rates with
+`registerPrice` / `registerPrices` to compute cost through the shared pricing core.
+
+Nested agents, including Mastra's built-in agent tools and agents inside workflows,
+contribute calls to the root answer with their own `agent_name` in `usage_breakdown`.
+They do not emit a second answer or repeat aggregated usage. Tools record measured
+duration, success/failure and agent attribution in `tool_breakdown` when enabled;
+nested tools include `parent_tool`, and MCP tools include `mcp_server`. An independent
+run started after an ended interaction links to it with `parent_interaction_id`.
+
+**Context:** real Agent tests with Mastra's event bus confirm that AsyncLocalStorage
+survives to the exporter. At root start the exporter captures the active
+`aiInteraction`, then associates subsequent events by Mastra trace ID. It reports
+into that interaction and leaves its ending to the caller. Await generation or
+consume `agent.stream(...).fullStream` inside the interaction callback; for a stream
+consumed later, return `interaction.bind(result.fullStream)`. If context is unavailable,
+pass `interaction` explicitly to the exporter (use an exporter per request).
+Without either, the exporter opens the root interaction itself. Explicit options
+win over `span.metadata` identity and `AgentRunAttributes.conversationId`;
+`sessionId` is forwarded as `context.sessionId`. `client` (or `analytics`) falls back
+behind the active interaction's client, matching the other adapters.
+
+The exporter accepts the same interaction/product options as `startInteraction`,
+plus `client`, `interaction`, `sessionId`, and an `agentName` fallback. Prompt and
+answer capture is off by default; `captureContent` and global masking/redaction
+rules apply through the shared core. Per-call text requires both `captureContent`
+and `emitLlmCalls`. Tool arguments/results are passed only to declared tool rules,
+which apply the same capture and redaction policy as the other adapters.
+
+Errors map through the core classifier; provider errors retain their category,
+and aborted runs are cancelled. Drain Mastra's observability bus (`observability.flush()`)
+before calling `exporter.flush()` or `shutdown()`. `flush()` sends what is queued and
+leaves runs in flight open, so it is safe in a server handling concurrent requests.
+`shutdown()` also ends unfinished interactions the exporter owns as cancelled and
+ignores later exports. Borrowed interactions remain caller-owned.
+
+Mastra spans do **not** emit `ai_otel_span`, including with `emitSpans` enabled.
+Mastra span export under `emitSpans` belongs to the SDK-6799 follow-up.
+See the [runnable example](../examples/mastra).
+
 ## Claude Agent SDK
 
 With `emitLlmCalls` and `captureContent`, the adapter records each model group as one call per assistant message so every call event can carry `input_messages`, `output_text` and `output_tool_calls`: the event count and per-event tokens differ from `captureContent` off (one event per group), while totals, `llm_call_count` and `ai_response_received` stay the same. The CLI's default system prompt, CLAUDE.md, tool definitions and history from before the stream are not visible, so they are not in `input_messages`. See [docs/events.md](events.md#ai_llm_response_received).

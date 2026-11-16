@@ -1,7 +1,7 @@
 {
   "name": "@rudderstack/ai",
   "version": "0.13.0",
-  "description": "Automatic RudderStack AI product events and MCP server events for Node.js AI apps: OpenAI, OpenAI Agents, Anthropic, Google Gen AI, Amazon Bedrock, Vercel AI SDK, LangChain.js and the Claude Agent SDK",
+  "description": "Automatic RudderStack AI product events and MCP server events for Node.js AI apps: OpenAI, OpenAI Agents, Anthropic, Google Gen AI, Amazon Bedrock, Vercel AI SDK, LangChain.js, the Claude Agent SDK and Mastra",
   "keywords": [
     "rudderstack",
     "analytics",
@@ -18,7 +18,8 @@
     "claude-agent-sdk",
     "mcp",
     "model-context-protocol",
-    "product-analytics"
+    "product-analytics",
+    "mastra"
   ],
   "homepage": "https://github.com/rudderlabs/ai-sdk-node#readme",
   "bugs": {
@@ -123,6 +124,16 @@
         "default": "./dist/claude-agent-sdk.cjs"
       }
     },
+    "./mastra": {
+      "import": {
+        "types": "./dist/mastra.d.mts",
+        "default": "./dist/mastra.mjs"
+      },
+      "require": {
+        "types": "./dist/mastra.d.cts",
+        "default": "./dist/mastra.cjs"
+      }
+    },
     "./mcp": {
       "import": {
         "types": "./dist/mcp.d.mts",
@@ -223,6 +234,7 @@
     "@aws-sdk/client-bedrock-runtime": ">=3.779.0 <4.0.0",
     "@google/genai": ">=2.0.0 <3.0.0",
     "@langchain/core": ">=1.2.14 <2.0.0",
+    "@mastra/core": ">=1.82.0 <2.0.0",
     "@modelcontextprotocol/sdk": ">=1.31.0 <2.0.0",
     "@modelcontextprotocol/server": ">=2.0.0 <3.0.0",
     "@openai/agents": ">=0.20.0 <0.22.0",
@@ -250,6 +262,9 @@
       "optional": true
     },
     "@langchain/core": {
+      "optional": true
+    },
+    "@mastra/core": {
       "optional": true
     },
     "@modelcontextprotocol/sdk": {
@@ -298,6 +313,8 @@
     "@langchain/core": "1.3.0",
     "@langchain/langgraph": "1.5.3",
     "@langchain/openai": "1.7.1",
+    "@mastra/core": "1.82.0",
+    "@mastra/observability": "1.23.1",
     "@modelcontextprotocol/client": "2.4.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@modelcontextprotocol/server": "2.4.0",
