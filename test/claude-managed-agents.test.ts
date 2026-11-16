@@ -367,4 +367,24 @@ describe('trackSessionEvents', () => {
       tool_breakdown: [expect.objectContaining({ call_count: 3, error_count: 1 })],
     });
   });
+
+  it('keeps a resumed segment read from history to its own latency', async () => {
+    const analytics = setup();
+    const [first, second] = fixture.scenarios.find(
+      (s) => s.name === 'custom_tool_pause_resume',
+    )!.streams;
+    const session = { id: 'sesn_history', agent: { model: 'claude-haiku-5-5' } };
+    vi.useFakeTimers({ toFake: ['Date', 'performance'] });
+    try {
+      for await (const _ of trackSessionEvents(list(first!.events!), { session }));
+      vi.advanceTimersByTime(60_000);
+      for await (const _ of trackSessionEvents(list(second!.events!), { session }));
+    } finally {
+      vi.useRealTimers();
+    }
+    const final = analytics.named('ai_response_received').at(-1)!.properties;
+    // The segment ran 610 ms on the server (01.810 -> 02.420); the rest of the minute was paused.
+    expect(final.latency_ms).toBe(610);
+    expect(final.total_paused_ms).toBe(60_000 - 610);
+  });
 });

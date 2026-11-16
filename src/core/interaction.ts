@@ -1216,6 +1216,8 @@ export class Interaction {
   #pausedResponse: Record<string, unknown> | undefined;
   #pauseCount = 0;
   #pausedMs = 0;
+  /** The latest pause's length: how far {@link backdate} may move the segment start back. */
+  #lastPauseMs = 0;
   /** Continued from a `resume` snapshot. */
   readonly #resumed: boolean;
 
@@ -2765,7 +2767,8 @@ export class Interaction {
    */
   resume(): void {
     if (this.#pausedAt === undefined || this.ended || this.#pausing) return;
-    this.#pausedMs += Math.max(0, Date.now() - this.#pausedAt);
+    this.#lastPauseMs = Math.max(0, Date.now() - this.#pausedAt);
+    this.#pausedMs += this.#lastPauseMs;
     this.#pausedAt = undefined;
     this.#restart();
     interactionOwners.register(this);
@@ -2779,14 +2782,17 @@ export class Interaction {
 
   /**
    * @internal Moves the current segment's start back to `startedAt` (epoch ms), for an adapter that
-   * reads a segment's events after they happened. Never moves it later; no-op while paused.
+   * reads a resumed segment's events after they happened. The time moves from the latest pause to
+   * the segment, so never before that pause began; no-op while paused.
    */
   backdate(startedAt: number): void {
     if (this.ended || this.#pausedAt !== undefined || !Number.isFinite(startedAt)) return;
-    const shift = this.#startedAt - startedAt;
+    const shift = Math.min(this.#startedAt - startedAt, this.#lastPauseMs);
     if (shift <= 0) return;
-    this.#startedAt = startedAt;
+    this.#startedAt -= shift;
     this.#started -= shift;
+    this.#pausedMs -= shift;
+    this.#lastPauseMs -= shift;
   }
 
   #restorePending(snapshot: PausedInteraction): void {
