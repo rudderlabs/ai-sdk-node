@@ -2973,6 +2973,11 @@ export class Interaction {
       this.#pausedMs += Math.max(0, Date.now() - this.#pausedAt);
       this.#pausedAt = undefined;
       this.#restart();
+      // Never resumed: a tool the pause still waits on never ran, so nothing counts it (SDK-6017).
+      for (const tool of this.#tools.filter((t) => this.#awaited(t))) {
+        this.#tools.splice(this.#tools.indexOf(tool), 1);
+        if (tool.id) this.#toolsById.delete(tool.id);
+      }
     }
     // Calls whose outcome never arrived are sent now, as unknown.
     for (const tool of this.#tools)

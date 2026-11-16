@@ -229,6 +229,36 @@ it('never counts a pending tool of a run that is not resumed', () => {
   ]);
 });
 
+it.each([undefined, 'cancelled', 'error'] as const)(
+  'never counts a tool the pause still waits on when the run ends while paused (status %s)',
+  (status) => {
+    const a = setup({ eventRules: { tools: { approve_me: 'Approved' } }, toolBreakdown: true });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall(call());
+    i.recordToolCall(1, [{ id: 'call_1', name: 'approve_me' }]);
+    i.pause();
+    i.end(status ? { status } : {});
+    expect(toolCounts(a)).toEqual([0, 0]);
+    expect(segments(a)[1]).not.toHaveProperty('tool_breakdown');
+    expect(a.named('Approved')).toHaveLength(0);
+  },
+);
+
+it('counts a tool settled while paused, and not one still waited on, when the run ends paused', () => {
+  const a = setup({ eventRules: { tools: { approve_me: 'Approved' } } });
+  const i = startInteraction({ userId: 'u' });
+  i.recordCall(call());
+  i.recordToolCall(1, [
+    { id: 'denied', name: 'approve_me' },
+    { id: 'waiting', name: 'approve_me' },
+  ]);
+  i.pause();
+  i.recordToolResult('denied', { error: true, errorType: 'denied' });
+  i.end({ status: 'cancelled' });
+  expect(toolCounts(a)).toEqual([0, 1]);
+  expect(toolEvents(a, 'Approved')).toEqual([['denied', 'denied']]);
+});
+
 describe('a snapshot written before agent_key', () => {
   const restoredWithoutAgentKey = (agentName?: string) => {
     const first = startInteraction({ userId: 'u' });

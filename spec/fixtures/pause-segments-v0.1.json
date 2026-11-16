@@ -6990,6 +6990,174 @@
       }
     },
     {
+      "name": "awaited tool of a run cancelled while paused",
+      "description": "The approval is denied and the app ends the run as cancelled without resuming it. The tool the pause waited on never ran: no segment counts it and no declared event is sent.",
+      "config": {
+        "event_rules": {
+          "tools": {
+            "approve": "Approved"
+          }
+        }
+      },
+      "steps": [
+        {
+          "op": "record_call",
+          "provider": "openai",
+          "model": "gpt-4.1",
+          "input_tokens": 10
+        },
+        {
+          "op": "record_tool_call",
+          "calls": [
+            {
+              "id": "t1",
+              "name": "approve"
+            }
+          ]
+        },
+        {
+          "op": "pause"
+        },
+        {
+          "op": "end",
+          "status": "cancelled"
+        }
+      ],
+      "expected": {
+        "segments": [
+          {
+            "response_status": "paused",
+            "llm_call_count": 1,
+            "tool_call_count": 0
+          },
+          {
+            "response_status": "cancelled",
+            "llm_call_count": 0,
+            "tool_call_count": 0
+          }
+        ],
+        "call_events": [],
+        "tool_events": []
+      }
+    },
+    {
+      "name": "awaited tool of a run ended while paused",
+      "description": "A plain end while paused is not a resume either: the tool the pause waited on is never counted and sends no event.",
+      "config": {
+        "event_rules": {
+          "tools": {
+            "approve": "Approved"
+          }
+        }
+      },
+      "steps": [
+        {
+          "op": "record_call",
+          "provider": "openai",
+          "model": "gpt-4.1",
+          "input_tokens": 10
+        },
+        {
+          "op": "record_tool_call",
+          "calls": [
+            {
+              "id": "t1",
+              "name": "approve"
+            }
+          ]
+        },
+        {
+          "op": "pause"
+        },
+        {
+          "op": "end"
+        }
+      ],
+      "expected": {
+        "segments": [
+          {
+            "response_status": "paused",
+            "llm_call_count": 1,
+            "tool_call_count": 0
+          },
+          {
+            "response_status": "success",
+            "llm_call_count": 0,
+            "tool_call_count": 0
+          }
+        ],
+        "call_events": [],
+        "tool_events": []
+      }
+    },
+    {
+      "name": "denial recorded while paused, then the run is cancelled",
+      "description": "Of two tools the pause waits on, one is reported denied while the run is still paused: it has an outcome, so the final segment counts it and sends its event. The other never ran and is never counted.",
+      "config": {
+        "event_rules": {
+          "tools": {
+            "approve": "Approved"
+          }
+        }
+      },
+      "steps": [
+        {
+          "op": "record_call",
+          "provider": "openai",
+          "model": "gpt-4.1",
+          "input_tokens": 10
+        },
+        {
+          "op": "record_tool_call",
+          "calls": [
+            {
+              "id": "t1",
+              "name": "approve"
+            },
+            {
+              "id": "t2",
+              "name": "approve"
+            }
+          ]
+        },
+        {
+          "op": "pause"
+        },
+        {
+          "op": "record_tool_result",
+          "id": "t1",
+          "error": true,
+          "error_type": "denied"
+        },
+        {
+          "op": "end",
+          "status": "cancelled"
+        }
+      ],
+      "expected": {
+        "segments": [
+          {
+            "response_status": "paused",
+            "llm_call_count": 1,
+            "tool_call_count": 0
+          },
+          {
+            "response_status": "cancelled",
+            "llm_call_count": 0,
+            "tool_call_count": 1
+          }
+        ],
+        "call_events": [],
+        "tool_events": [
+          {
+            "event": "Approved",
+            "tool_call_id": "t1",
+            "tool_status": "denied"
+          }
+        ]
+      }
+    },
+    {
       "name": "cancelled restored non-explicit credits json span retained 0 unchanged end late None",
       "config": {
         "emit_llm_calls": true

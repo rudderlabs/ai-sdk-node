@@ -6,6 +6,7 @@ import {
   type Interaction,
   type LlmCall,
   type PausedInteraction,
+  type ResponseStatus,
   type ToolCall,
 } from '../src/index.ts';
 import { setup } from './helpers.ts';
@@ -54,7 +55,7 @@ type Step =
       pending_call_omit?: string[];
     }
   | { op: 'resume' }
-  | { op: 'end' };
+  | { op: 'end'; status?: ResponseStatus };
 
 interface Case {
   name: string;
@@ -195,7 +196,7 @@ it.each(fixture.cases.filter((c) => !c.sdks || c.sdks.includes('node')))(
             interaction = startInteraction({ resume: stored });
           }
         } else if (step.op === 'resume') interaction.resume();
-        else interaction.end();
+        else interaction.end(step.status ? { status: step.status } : {});
       }
     };
     run(steps);
