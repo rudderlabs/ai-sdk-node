@@ -447,7 +447,7 @@ It carries the task's IDs and background fields (`parent_interaction_id` when ch
 
 ## ai_llm_response_received
 
-Only with `configure({ emitLlmCalls: true })`: one per recorded model call, sent as the call is recorded. A call reported twice (a repeated response ID, or the same call from a wrapper and a span) is sent once.
+Only with `configure({ emitLlmCalls: true })`: one per recorded model call, sent as the call is recorded. A call reported twice (a repeated response ID, or the same call from a wrapper and a span) is sent once. When the other report arrives after the call's event was sent, totals and `usage_breakdown` merge it, but the sent event is not updated.
 
 - Always: the interaction's IDs and background fields (as on every event), `provider` and `model` (`null` when unknown), `input_tokens`, `output_tokens`, `total_tokens`, `cached_input_tokens`, `cache_write_tokens`.
 - When known: `agent_name`, `requested_model`, `reasoning_tokens`, `cache_write_1h_tokens`, `service_tier`, `server_tool_call_count`, `server_tool_cost_usd`, `cost_usd`, `credits`, `response_id`, `finish_reason`, `error_type`.

@@ -208,6 +208,7 @@ await aiTask(
 - `aiInteraction` and `aiTask` leave a paused run paused when `fn` returns (a thrown error still ends it). A paused run is not open: `limits.interactionTtlMs` and `shutdown()` never end it, and an abandoned one ends with its last `paused` event.
 - `pause({ reason, responseText, extraProperties })`: `reason` defaults to `other`; `responseText` is sent as `response_text` only with content capture on. Pausing again before a resume sends nothing and returns the same snapshot; after the end it returns `undefined`. `interaction.paused` says whether it is paused.
 - `end()` while paused ends the run: the wait counts as paused time, and the final segment has no calls.
+- A call counted before a pause and reported again after the resume (a manual `recordCall`, a late span) is deduplicated only when both reports carry the same response ID; otherwise it counts again, so counting is not exactly-once across a pause.
 
 ## Cost
 
