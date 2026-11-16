@@ -1,0 +1,113 @@
+// Shared fixture: which segment counts usage recorded while pause or end delivers events.
+import { readFileSync } from 'node:fs';
+import { expect, it } from 'vitest';
+import {
+  startInteraction,
+  type Interaction,
+  type LlmCall,
+  type PausedInteraction,
+  type ToolCall,
+} from '../src/index.ts';
+import { setup } from './helpers.ts';
+
+type Step =
+  | {
+      op: 'record_call';
+      source?: 'span' | 'wrapper';
+      provider: string;
+      model: string;
+      input_tokens?: number;
+      started_ms?: number;
+      ended_ms?: number;
+    }
+  | {
+      op: 'record_tool_call';
+      calls: Array<{
+        id?: string;
+        name: string;
+        result?: unknown;
+        error?: boolean;
+        agent_name?: string;
+      }>;
+    }
+  | { op: 'on_event'; event: string; steps: Step[] }
+  | { op: 'pause'; json?: boolean }
+  | { op: 'resume' }
+  | { op: 'end' };
+
+interface Case {
+  name: string;
+  config: { emit_llm_calls?: boolean; event_rules?: { tools: Record<string, string> } };
+  steps: Step[];
+  expected: {
+    segments: Array<Record<string, unknown>>;
+    call_events: number[];
+    tool_events: Array<Record<string, unknown>>;
+  };
+}
+
+const fixture = JSON.parse(
+  readFileSync(new URL('../spec/fixtures/pause-segments-v0.1.json', import.meta.url), 'utf8'),
+) as { cases: Case[] };
+
+it.each(fixture.cases)('$name', ({ config, steps, expected }) => {
+  const analytics = setup({
+    emitLlmCalls: config.emit_llm_calls ?? false,
+    ...(config.event_rules ? { eventRules: config.event_rules } : {}),
+  });
+  let interaction: Interaction = startInteraction({ userId: 'u' });
+  const hooks: Array<{ event: string; steps: Step[] }> = [];
+  const track = analytics.track.bind(analytics);
+  analytics.track = (message) => {
+    track(message);
+    const hook = hooks.findIndex((h) => h.event === message.event);
+    if (hook >= 0) run(hooks.splice(hook, 1)[0]!.steps);
+  };
+  const run = (list: Step[]) => {
+    for (const step of list) {
+      if (step.op === 'record_call') {
+        const call: LlmCall = {
+          provider: step.provider,
+          model: step.model,
+          integration: step.source === 'span' ? 'tracing' : 'openai',
+          inputTokens: step.input_tokens,
+          startedAt: step.started_ms,
+          endedAt: step.ended_ms,
+        };
+        interaction.recordCall(call);
+      } else if (step.op === 'record_tool_call') {
+        const calls: ToolCall[] = step.calls.map((c) => ({
+          id: c.id,
+          name: c.name,
+          agentName: c.agent_name,
+          ...(c.result === undefined ? {} : { result: c.result }),
+          ...(c.error === undefined ? {} : { error: c.error }),
+        }));
+        interaction.recordToolCall(calls.length, calls);
+      } else if (step.op === 'on_event') hooks.push({ event: step.event, steps: step.steps });
+      else if (step.op === 'pause') {
+        const snapshot = interaction.pause();
+        if (step.json)
+          interaction = startInteraction({
+            resume: JSON.parse(JSON.stringify(snapshot)) as PausedInteraction,
+          });
+      } else if (step.op === 'resume') interaction.resume();
+      else interaction.end();
+    }
+  };
+  run(steps);
+  const segments = analytics.named('ai_response_received').map((e) => e.properties);
+  expect(segments).toHaveLength(expected.segments.length);
+  expected.segments.forEach((want, n) => expect(segments[n]).toMatchObject(want));
+  expect(analytics.named('ai_llm_response_received').map((e) => e.properties.input_tokens)).toEqual(
+    expected.call_events,
+  );
+  const tools = analytics.events.filter((m) => m.event !== undefined && !m.event.startsWith('ai_'));
+  expect(
+    tools.map((m) => ({
+      event: m.event,
+      tool_call_id: m.properties?.tool_call_id,
+      tool_status: m.properties?.tool_status,
+    })),
+  ).toEqual(expected.tool_events);
+});
