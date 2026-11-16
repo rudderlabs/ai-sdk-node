@@ -1607,6 +1607,10 @@ export class Interaction {
     const hook =
       credits === undefined && (replacesTwin || !retained?.creditsExplicit) ? creditsFn : undefined;
     const merged = { agentName, callPurpose, fallbackUsed, byok };
+    const repeat = retained !== undefined && (retained.fromSpan === fromSpan || retained.matched);
+    const priorCredits = retained?.credits;
+    // Publish the enrichment before invoking user code so nested repeats price all metadata.
+    if (repeat && retained) Object.assign(retained, merged);
     // The report's own metadata, for pricing it alone once a pause detached its twin.
     const ownMeta = {
       agentName: call.agentName,
@@ -1749,8 +1753,16 @@ export class Interaction {
           earlier.callPurpose ??= recorded.callPurpose;
           earlier.fallbackUsed ??= recorded.fallbackUsed;
           earlier.byok ??= recorded.byok;
-          if (!earlier.creditsExplicit) {
-            earlier.credits = repriced ? recorded.credits : (earlier.credits ?? recorded.credits);
+          if (
+            !earlier.creditsExplicit &&
+            (!repeat ||
+              (earlier.credits === priorCredits &&
+                (Object.keys(merged) as Array<keyof typeof merged>).every(
+                  (k) => earlier[k] === merged[k],
+                )))
+          ) {
+            earlier.credits =
+              repeat || repriced ? recorded.credits : (earlier.credits ?? recorded.credits);
             earlier.creditsExplicit = recorded.creditsExplicit;
           }
         }

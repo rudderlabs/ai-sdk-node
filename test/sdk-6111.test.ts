@@ -830,6 +830,50 @@ function reviewPending(
   original.resume();
   return original;
 }
+it.each(['segment', 'in-process', 'json'])(
+  'R3 repeat hooks retain newer enrichment and pricing (%s)',
+  (mode) => {
+    for (const source of ['openai', 'tracing'] as const)
+      for (const field of ['agentName', 'callPurpose', 'fallbackUsed', 'byok'] as const) {
+        const fields = ['agentName', 'callPurpose', 'fallbackUsed', 'byok'] as const;
+        const inner = fields[(fields.indexOf(field) + 1) % 4]!;
+        const value = (f: string) => (f === 'byok' || f === 'fallbackUsed' ? true : 'answer');
+        let inject = false;
+        const a = setup({
+          emitLlmCalls: true,
+          credits: (c) => {
+            if (inject) {
+              inject = false;
+              i.recordCall({ ...wrapper, integration: source, [inner]: value(inner) });
+            }
+            return c[field] !== undefined && c[inner] !== undefined ? 7 : 1;
+          },
+        });
+        const i = reviewPending(a, mode, (i) => i.recordCall({ ...wrapper, integration: source }));
+        inject = true;
+        i.recordCall({ ...wrapper, integration: source, [field]: value(field) });
+        i.end();
+        expect(segments(a).at(-1)).toMatchObject({
+          llm_call_count: 1,
+          total_input_tokens: 10,
+          total_credits: 7,
+        });
+        expect(segments(a).reduce((n, p) => n + Number(p.llm_call_count), 0)).toBe(1);
+        const last = a.named('ai_llm_response_received').at(-1)!.properties;
+        if (source === 'tracing')
+          expect(last).toMatchObject({
+            credits: 7,
+            [field === 'agentName'
+              ? 'agent_name'
+              : field === 'callPurpose'
+                ? 'call_purpose'
+                : field === 'fallbackUsed'
+                  ? 'fallback_used'
+                  : 'byok']: value(field),
+          });
+      }
+  },
+);
 
 it('R1 credits follow retained status and successful twin replacement', () => {
   for (const errorType of [undefined, 'timeout', 'cancelled'])
