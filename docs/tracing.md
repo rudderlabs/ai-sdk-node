@@ -87,7 +87,7 @@ The trade-off: RudderStack receives SDK attributes and the SDK call's timing und
 
 Matching uses active context nesting, never times or model names. Limits:
 
-- The SDK span is the one kept; if its client fails, it fails like the call's product events. A separate working processor client does not receive a fallback for that delivery failure.
+- When RudderStack processors replace an OTel model span, the SDK span is the one kept; if the SDK's own client fails to deliver, that span is lost, as the call's product events are.
 - Instrumentations that never make their span active cannot be matched.
 - An OpenAI Agents generation or response whose start callback arrives after a child reserved its ID repoints that reservation and unsent children only if no child was sent. If any child was already sent, it keeps the reserved ID, clears the replacement mark and sends normally; the OTel span also exports, preserving both trees.
 - The bare `RudderStackSpanExporter` has no start hook; use the processor.
