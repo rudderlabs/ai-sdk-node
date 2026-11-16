@@ -52,6 +52,7 @@ import {
   registeredNames,
   closedList,
   dropOlderThan,
+  errorMessage,
   errorTypeForCode,
   invalidArguments,
   isObject,
@@ -191,8 +192,8 @@ export interface WrapMcpServerOptions {
    */
   clientSeenWindowMs?: number | undefined;
   /**
-   * Send agent-written text, masked and capped: `call_reason` and `capability_detail`
-   * at 200 characters, `feedback_text` at 2,000 characters. Defaults to `configure({ captureContent })`.
+   * Send agent-written text and failure text, masked and capped: `call_reason`,
+   * `capability_detail` and `error_message` at 200 characters, `feedback_text` at 2,000 characters. Defaults to `configure({ captureContent })`.
    */
   captureContent?: boolean | undefined;
   /** @deprecated Use feedbackRequests instead. Adds `request_capability`, recorded as `mcp_capability_requested`. */
@@ -1441,12 +1442,9 @@ class Connection {
 
   private complete(pending: Pending, message: Json): void {
     if (isObject(message.error)) {
-      this.finish(
-        pending,
-        { error_type: errorTypeForCode(message.error.code) },
-        undefined,
-        'error',
-      );
+      const props: Json = { error_type: errorTypeForCode(message.error.code) };
+      if (this.capture()) put(props, 'error_message', errorMessage({ error: message.error }));
+      this.finish(pending, props, undefined, 'error');
       return;
     }
     const result: Json = isObject(message.result) ? message.result : {};
@@ -1466,6 +1464,8 @@ class Connection {
       props.error_type =
         classifyToolError(this.options, pending.name, result) ??
         (invalid.length ? 'invalid_request' : 'api_error');
+      if (this.capture() && props.error_type !== 'cancelled')
+        put(props, 'error_message', errorMessage({ result }));
     }
     this.finish(pending, props, result, failed ? 'error' : 'success');
   }

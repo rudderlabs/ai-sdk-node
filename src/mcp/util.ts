@@ -1,6 +1,7 @@
 /** Pure helpers for the MCP server integration: `_meta` reading, result sizes, schema checks. */
 
 import { createHash, randomUUID } from 'node:crypto';
+import { hasSensitive, redactText } from '../core/redact.js';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- JSON-RPC payloads are untyped wire data */
 
@@ -315,4 +316,28 @@ export function clientFromUserAgent(
   if (!name) return { name: 'other' };
   const version = slash < 0 ? '' : product.slice(slash + 1);
   return USER_AGENT_VERSION.test(version) ? { name, version } : { name };
+}
+
+/**
+ * `error_message` of a failed request (spec/fixtures/mcp-error-message-v0.1.json): an `isError`
+ * result's text content, or a JSON-RPC `{ error }`'s message; masked, then capped. Withheld when
+ * empty, when masking fails or when the masked text still looks sensitive.
+ */
+export function errorMessage(failure: {
+  result?: Json | undefined;
+  error?: Json | undefined;
+}): string | undefined {
+  const { result, error } = failure;
+  const text = error
+    ? str(error.message)
+    : Array.isArray(result?.content)
+      ? (result.content as unknown[])
+          .filter((c): c is Json => isObject(c) && c.type === 'text' && typeof c.text === 'string')
+          .map((c) => c.text as string)
+          .join('\n')
+      : undefined;
+  const trimmed = text?.trim();
+  if (!trimmed) return undefined;
+  const masked = redactText(trimmed);
+  return masked && !hasSensitive(masked) ? cap(masked, MAX_TEXT_LENGTH) || undefined : undefined;
 }
