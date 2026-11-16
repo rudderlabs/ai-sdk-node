@@ -23,5 +23,14 @@
       "@rudderstack/ai/*": ["./src/*/index.ts"]
     }
   },
-  "include": ["src", "test", "bench", "load", "testkit/src", "examples/*/src", "examples/*/test", "*.config.ts"]
+  "include": [
+    "src",
+    "test",
+    "bench",
+    "load",
+    "testkit/src",
+    "examples/*/src",
+    "examples/*/test",
+    "*.config.ts"
+  ]
 }
