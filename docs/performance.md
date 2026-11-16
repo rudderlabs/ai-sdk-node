@@ -50,14 +50,14 @@ Throughput is bounded by the RudderStack client, not this SDK: on the laptop, 3,
 
 ## Limits
 
-| Limit                                            | Default                 | Set with                                                          |
-| ------------------------------------------------ | ----------------------- | ----------------------------------------------------------------- |
-| Open interactions                                | 10,000                  | `limits.maxOpenInteractions` ([details](configuration.md#limits)) |
-| Interaction lifetime                             | 1 hour                  | `limits.interactionTtlMs`                                         |
-| Calls kept one by one per interaction            | 1,000                   | `limits.maxCallsPerInteraction`                                   |
-| Entries per in-memory map (MCP and integrations) | 10,000                  | `limits.maxMapEntries`                                            |
-| Event properties                                 | 30,000 serialized bytes | fixed ([details](events.md))                                      |
-| RudderStack client queue                         | 20,000 events           | the client's `maxInternalQueueSize`                               |
+| Limit                                                | Default                                                                                                                                          | Set with                                                          |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------------------------------------- |
+| Open interactions                                    | 10,000                                                                                                                                           | `limits.maxOpenInteractions` ([details](configuration.md#limits)) |
+| Interaction lifetime                                 | 1 hour                                                                                                                                           | `limits.interactionTtlMs`                                         |
+| Model and tool calls kept one by one per interaction | 1,000 each; tool calls still awaiting an outcome may keep up to that many more records, identity only (name, ID, agent, MCP server, parent tool) | `limits.maxCallsPerInteraction`                                   |
+| Entries per in-memory map (MCP and integrations)     | 10,000                                                                                                                                           | `limits.maxMapEntries`                                            |
+| Event properties                                     | 30,000 serialized bytes                                                                                                                          | fixed ([details](events.md))                                      |
+| RudderStack client queue                             | 20,000 events                                                                                                                                    | the client's `maxInternalQueueSize`                               |
 
 What happens at each cap is in [Limits](configuration.md#limits); an event over the size budget loses its captured text first ([events](events.md)). Nothing is thrown into your code.
 
