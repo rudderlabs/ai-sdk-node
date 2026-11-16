@@ -10,6 +10,7 @@ interface Case {
   request: Record<string, unknown>;
   response_tool: ToolCall;
   result?: unknown;
+  result_name?: string;
   pause?: boolean;
   emitted?: boolean;
   in_process?: boolean;
@@ -65,7 +66,7 @@ describe('shared structured-output fixture', () => {
     }
     if (c.empty_result) interaction.recordToolResult(c.response_tool.id, {});
     if (Object.hasOwn(c, 'result'))
-      interaction.recordToolResult(c.response_tool.id, { result: c.result });
+      interaction.recordToolResult(c.response_tool.id, { result: c.result }, c.result_name);
     interaction.end();
     interaction.end();
     const final = analytics.named('ai_response_received').at(-1)!.properties;
@@ -268,5 +269,39 @@ describe('shared structured-output spans', () => {
     ).toHaveLength(c.expected_tool_call_count || c.no_exclusion ? 0 : 1);
     expect(analytics.response().tool_call_count).toBe(c.expected_tool_call_count);
     expect(analytics.named('schema_done')).toHaveLength(c.expected_tool_call_count);
+  });
+});
+
+describe('outcomes before forced candidate recognition', () => {
+  it.each(
+    [true, false].flatMap((events) =>
+      (['result', 'empty result', 'span', 'inline result', 'emitted event'] as const)
+        .map((outcome) => ({ events, outcome }))
+        .filter(({ outcome }) => events || outcome !== 'emitted event'),
+    ),
+  )('keeps a tool with an earlier $outcome (events: $events)', ({ outcome, events }) => {
+    const analytics = setup({
+      toolBreakdown: true,
+      eventRules: events ? { tools: { Schema: 'schema_done' } } : null,
+    });
+    const interaction = startInteraction({ userId: 'u' });
+    interaction.recordToolCall(1, [{ id: 'schema', name: 'Schema' }]);
+    if (outcome === 'result') interaction.recordToolResult('schema', { result: { ok: true } });
+    if (outcome === 'empty result') interaction.recordToolResult('schema', {});
+    if (outcome === 'span')
+      interaction.recordToolCall(1, [{ id: 'schema', name: 'Schema', span: true }]);
+    if (outcome === 'inline result')
+      interaction.recordToolCall(1, [{ id: 'schema', name: 'Schema', result: { ok: true } }]);
+    if (outcome === 'emitted event')
+      interaction.recordToolCall(1, [{ id: 'schema', name: 'Schema', error: false }]);
+    const emittedBefore = analytics.named('schema_done').length;
+    withCallDetails({ forcedToolName: 'Schema' }, () =>
+      interaction.recordToolCall(1, [{ id: 'schema', name: 'Schema' }]),
+    );
+    interaction.end();
+    expect(analytics.response().tool_call_count).toBe(1);
+    expect(analytics.response().tool_breakdown).toMatchObject([{ call_count: 1 }]);
+    expect(analytics.named('schema_done')).toHaveLength(events ? 1 : 0);
+    if (outcome === 'emitted event' && events) expect(emittedBefore).toBe(1);
   });
 });

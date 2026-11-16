@@ -120,6 +120,7 @@ function recordFunctionResponses(interaction: Interaction, parts: Part[]): void 
         error,
         result: error ? response.error : 'output' in response ? response.output : response,
       }),
+      fr.name,
     );
   }
 }
@@ -380,12 +381,10 @@ export function wrapGoogleGenAI<T extends object>(
         const params = (args[0] ?? {}) as Record<string, unknown>;
         scopedDetails.forcedToolName = safe(() => {
           const chatConfig = (owner as { config?: unknown }).config;
-          const requestConfig = isRecord(params.config) ? params.config : undefined;
+          // Chat sends params.config ?? this.config; a send override replaces the whole config.
+          const config = params.config ?? chatConfig;
           return forcedToolName({
-            toolConfig:
-              params.toolConfig ??
-              requestConfig?.toolConfig ??
-              (isRecord(chatConfig) ? chatConfig.toolConfig : undefined),
+            toolConfig: params.toolConfig ?? (isRecord(config) ? config.toolConfig : undefined),
           });
         }, 'google-genai');
         const model = typeof params.model === 'string' ? params.model : chatModel;

@@ -2014,8 +2014,7 @@ export class Interaction {
       if (id && !call.localId) tool.id ??= id;
       if (call.structuredCandidate || (rawName && rawName === currentCallDetails()?.forcedToolName))
         tool.structuredCandidate = true;
-      if (tool.structuredCandidate && (call.span || call.result !== undefined))
-        tool.resultSeen = true;
+      if (call.span || call.result !== undefined) tool.resultSeen = true;
       tool.rawName ??= rawName;
       tool.name ??= normalized.name;
       tool.mcpServer ??= normalized.mcpServer;
@@ -2054,12 +2053,22 @@ export class Interaction {
   /**
    * Reports how a tool call recorded under `id` went: failed or not, and its measured
    * duration. Results for IDs this interaction never recorded (earlier turns) are ignored.
+   * @param name Internal Gemini fallback for a forced candidate whose call and result omit IDs.
    */
-  recordToolResult(id: string | null | undefined, result: ToolResult): void {
+  recordToolResult(id: string | null | undefined, result: ToolResult, name?: string): void {
     safe(() => {
-      const tool = typeof id === 'string' && id ? this.#toolsById.get(id) : undefined;
+      // Gemini permits omitted IDs. Preserve its forced candidate when a named result arrives;
+      // ordinary id-less calls retain their existing outcome accounting.
+      const tool =
+        typeof id === 'string' && id
+          ? this.#toolsById.get(id)
+          : name
+            ? this.#tools.find(
+                (t) => !t.id && t.rawName === name && t.structuredCandidate && !t.settled,
+              )
+            : undefined;
       if (!tool || !result || typeof result !== 'object') return;
-      if (tool.structuredCandidate) tool.resultSeen = true;
+      tool.resultSeen = true;
       mergeToolResult(tool, result);
       this.#toolEvent(tool);
     }, 'recordToolResult');
@@ -2525,7 +2534,11 @@ export class Interaction {
     if (tools.length)
       s.pending_tools = tools.map((t) => ({
         ...pendingRecord(
-          { ...t, eventEmitted: t.structuredCandidate ? t.eventEmitted : undefined },
+          {
+            ...t,
+            resultSeen: t.structuredCandidate ? t.resultSeen : undefined,
+            eventEmitted: t.structuredCandidate ? t.eventEmitted : undefined,
+          },
           PENDING_TOOL_FIELDS,
         ),
         ...(this.#tools.includes(t) ? {} : { overflow: true }),
