@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import Anthropic from '@anthropic-ai/sdk';
 import { readCassette, type Cassette } from '@internal/testkit';
 import { describe, expect, it } from 'vitest';
-import { aiInteraction, registerPrice } from '../src/index.ts';
+import { aiInteraction, configure, registerPrice } from '../src/index.ts';
 import {
   trackSessionEvents,
   type ManagedAgentsSession,
@@ -173,7 +173,9 @@ describe('trackSessionEvents', () => {
     const analytics = setup();
     const events = fixture.scenarios.find((s) => s.name === 'two_turns')!.streams[0]!.events!;
     await aiInteraction({ userId: 'u' }, async () => {
-      for await (const _ of trackSessionEvents(list(events), { session: fixture.session }));
+      for await (const _ of trackSessionEvents(list(events), {
+        session: { ...fixture.session, id: 'sesn_borrowed' },
+      }));
       expect(analytics.names()).toEqual(['ai_user_prompt_created']);
     });
     expect(analytics.response()).toMatchObject({ llm_call_count: 2, response_status: 'success' });
@@ -189,7 +191,9 @@ describe('trackSessionEvents', () => {
     }
     const seen: unknown[] = [];
     await expect(async () => {
-      for await (const e of trackSessionEvents(failing(), { session: fixture.session }))
+      for await (const e of trackSessionEvents(failing(), {
+        session: { ...fixture.session, id: 'sesn_failing' },
+      }))
         seen.push(e);
     }).rejects.toThrow('socket hang up');
     expect(seen).toEqual(events.slice(0, 3));
@@ -197,5 +201,31 @@ describe('trackSessionEvents', () => {
       response_status: 'error',
       error_type: 'connection_error',
     });
+  });
+
+  it('counts every tool past the call cap', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    configure({ limits: { maxCallsPerInteraction: 2 } });
+    const at = (n: number) => `2026-11-16T10:00:0${String(n)}.000Z`;
+    const tools = [0, 1, 2, 3, 4].map((n) => ({
+      id: `sevt_cap_tool_${String(n)}`,
+      type: 'agent.tool_use',
+      name: 'bash',
+      input: { command: 'x'.repeat(1000) },
+      processed_at: at(2),
+    }));
+    const events = [
+      { id: 'sevt_cap_1', type: 'user.message', content: [], processed_at: at(1) },
+      ...tools,
+      {
+        id: 'sevt_cap_2',
+        type: 'session.status_idle',
+        stop_reason: { type: 'end_turn' },
+        processed_at: at(3),
+      },
+    ];
+    for await (const _ of trackSessionEvents(list(events), { session: { id: 'sesn_cap' } }));
+    expect(analytics.response()).toMatchObject({ tool_call_count: 5 });
+    configure({ limits: null });
   });
 });

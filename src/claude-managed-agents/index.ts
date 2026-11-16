@@ -21,6 +21,7 @@ import {
   type StartInteractionOptions,
   type ToolCall,
 } from '../core/interaction.js';
+import { state } from '../core/state.js';
 import type { AnalyticsClient, PauseReason, ResponseStatus } from '../core/types.js';
 
 const INTEGRATION = 'claude-managed-agents' as const;
@@ -112,7 +113,11 @@ interface CallDraft extends LlmCall {
 
 interface ToolDraft extends ToolCall {
   at?: number | undefined;
+  settled?: boolean | undefined;
 }
+
+/** The configured `limits.maxCallsPerInteraction`. */
+const maxCalls = (): number => state.config.limits.maxCallsPerInteraction;
 
 interface Turn {
   /** Server time the turn started. */
@@ -152,9 +157,15 @@ interface TurnEnd {
 /** Turns paused at `requires_action`, by session ID: a later stream of the session resumes them. */
 const pausedTurns = new BoundedMap<string, Interaction>('claude-managed-agents.paused');
 
+/** Event IDs already read, by session ID: a reconnect that reads history again counts them once. */
+const seenBySession = new BoundedMap<string, BoundedSet<string>>('claude-managed-agents.sessions');
+
+/** Events that start a new user turn. */
+const PROMPT_EVENTS = new Set(['user.message', 'user.define_outcome']);
+
 /** @internal Exported for tests. */
 export class SessionTracker {
-  readonly #seen = new BoundedSet<string>('claude-managed-agents.events');
+  readonly #seen: BoundedSet<string>;
   readonly #options: ManagedAgentsTrackingOptions;
   readonly #sessionId: string | undefined;
   readonly #model: string | undefined;
@@ -169,6 +180,12 @@ export class SessionTracker {
     this.#options = options;
     const { session } = options;
     this.#sessionId = nonEmpty(session?.id);
+    let seen = this.#sessionId ? seenBySession.get(this.#sessionId) : undefined;
+    if (!seen) {
+      seen = new BoundedSet<string>('claude-managed-agents.events');
+      if (this.#sessionId) seenBySession.set(this.#sessionId, seen);
+    }
+    this.#seen = seen;
     const agentModel = session?.agent?.model;
     this.#model =
       nonEmpty(options.model) ??
@@ -186,8 +203,8 @@ export class SessionTracker {
       this.#seen.add(id);
     }
     const at = timeOf(event);
-    // Cross-posted from a subagent thread: not this thread's work.
-    if (str(event.session_thread_id) && type.startsWith('agent.')) {
+    // Cross-posted from, or aimed at, a subagent thread: not this thread's work.
+    if (str(event.session_thread_id) && (type.startsWith('agent.') || type.startsWith('user.'))) {
       if (id && type === 'agent.custom_tool_use') this.#turn?.blocking.set(id, 'deferred_tool');
       else if (id && event.evaluated_permission === 'ask') this.#turn?.blocking.set(id, 'approval');
       return;
@@ -270,7 +287,9 @@ export class SessionTracker {
           this.#finish(
             this.#turn.errorType
               ? { status: 'error', errorType: this.#turn.errorType }
-              : { status: 'success' },
+              : this.#turn.interrupted
+                ? { status: 'cancelled', errorType: 'cancelled' }
+                : { status: 'success' },
             at,
           );
         return;
@@ -303,7 +322,11 @@ export class SessionTracker {
       const runningAt = this.#runningAt;
       turn = this.#turn = {
         startAt: runningAt !== undefined && at !== undefined ? Math.min(runningAt, at) : at,
-        continuation: SETTLE_EVENTS.has(type),
+        // A turn that settles earlier work continues it, also when the settling event was sent
+        // before this stream opened (the paused turn is then the only trace of it).
+        continuation:
+          SETTLE_EVENTS.has(type) ||
+          (!PROMPT_EVENTS.has(type) && !!this.#sessionId && pausedTurns.has(this.#sessionId)),
         prompted: false,
         starts: new Map(),
         calls: [],
@@ -332,7 +355,8 @@ export class SessionTracker {
       serviceTier: speed === 'fast' || speed === 'standard' ? speed : undefined,
       errorType: failed ? (turn.modelError ?? 'api_error') : undefined,
       usageKnown: !failed,
-      outputText: turn.requestText,
+      // Past the call cap the core folds calls; their text is not kept.
+      outputText: turn.calls.length < maxCalls() ? turn.requestText : undefined,
       startAt: startId ? turn.starts.get(startId) : undefined,
       endAt: at,
     });
@@ -380,7 +404,8 @@ export class SessionTracker {
       name: str(event.name),
       mcpServer: type === 'agent.mcp_tool_use' ? str(event.mcp_server_name) : undefined,
       agentName: this.#options.agentName,
-      args: event.input,
+      // Arguments and results feed declared tool rules; past the call cap they are not kept.
+      args: turn.tools.size < maxCalls() ? event.input : undefined,
       at,
     };
     if (event.evaluated_permission === 'deny') {
@@ -394,8 +419,9 @@ export class SessionTracker {
 
   #settle(turn: Turn, toolId: string | undefined, event: Json, at: number | undefined): void {
     const tool = toolId ? turn.tools.get(toolId) : undefined;
-    if (!tool || tool.result !== undefined) return;
-    tool.result = event.content ?? null;
+    if (!tool || tool.settled) return;
+    tool.settled = true;
+    if (tool.args !== undefined) tool.result = event.content ?? null;
     if (tool.errorType !== 'denied') tool.error = event.is_error === true;
     if (tool.at !== undefined && at !== undefined) tool.durationMs = Math.max(0, at - tool.at);
   }
@@ -489,7 +515,10 @@ export class SessionTracker {
     const last = turn.calls.at(-1);
     if (last?.agentName === GRADER && this.#model)
       interaction.primaryModel(this.#model, 'anthropic');
-    const tools = [...turn.tools.values()].map(({ at: _at, ...tool }) => tool);
+    const tools = [...turn.tools.values()].map(({ at: _at, settled, ...tool }) =>
+      // A settled call without a kept result still counts as settled.
+      settled && tool.result === undefined ? { ...tool, result: null } : tool,
+    );
     if (tools.length) interaction.recordToolCall(tools.length, tools);
     if (turn.compactions) interaction.recordCompaction(turn.compactions);
     if (borrowed) {
