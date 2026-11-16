@@ -466,9 +466,10 @@ run, as for any failed tool. ADK runs the child in a new Runner without the pare
 plugins, so the plugin has two side effects:
 
 - The first time an AgentTool runs, the plugin appends one `beforeAgentCallback` to
-  the AgentTool's agent, after the agent's own callbacks. All plugin instances share
-  it. It registers the calling plugin on the child's Runner when the run belongs to
-  a tracked turn, and does nothing otherwise.
+  the AgentTool's agent and its sub-agents, after their own callbacks (ADK can start
+  a later AgentTool run at the sub-agent that answered last). All plugin instances
+  share it. It registers the calling plugin on the child's Runner when the run
+  belongs to a tracked turn, and does nothing otherwise.
 - ADK logs `Plugin 'rudderstack' registered.` at INFO level once per AgentTool call.
 
 This relies on two ADK internals that ADK's TypeScript types mark private:

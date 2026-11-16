@@ -65,6 +65,8 @@ interface AgentToolCall {
   name: string;
   /** Why the agent's run failed. */
   errorType?: string | undefined;
+  /** The interaction's call count after the last call this agent's run recorded. */
+  lastCall?: number | undefined;
 }
 interface Turn {
   interaction: Interaction;
@@ -149,11 +151,25 @@ export class RudderStackAdkPlugin extends BasePlugin {
   /** The AgentTool call that started this run. */
   static #callerOf(run: InvocationContext): AgentToolCall | undefined {
     const ctx = toolContextOf(run);
-    const call =
-      typeof ctx === 'object' && ctx !== null
-        ? RudderStackAdkPlugin.#agentTools.get(ctx)
-        : undefined;
-    return call?.agent === run.agent ? call : undefined;
+    return typeof ctx === 'object' && ctx !== null
+      ? RudderStackAdkPlugin.#agentTools.get(ctx)
+      : undefined;
+  }
+
+  /**
+   * Appends the shared callback to an AgentTool's agent and its sub-agents: ADK can start a later
+   * AgentTool run at the sub-agent that answered last. Appended, so a run already iterating the
+   * callbacks neither skips nor repeats one.
+   */
+  static #watch(agent: BaseAgent): void {
+    const callbacks: unknown = agent.beforeAgentCallback;
+    if (
+      Array.isArray(callbacks) &&
+      Object.isExtensible(callbacks) &&
+      !callbacks.includes(RudderStackAdkPlugin.#adopt)
+    )
+      callbacks.push(RudderStackAdkPlugin.#adopt);
+    for (const sub of agent.subAgents) RudderStackAdkPlugin.#watch(sub);
   }
 
   readonly #finishedTools = new WeakSet<Context>();
@@ -328,6 +344,8 @@ export class RudderStackAdkPlugin extends BasePlugin {
       outputText: textOf(response),
       outputToolCalls: turn.interaction.capturesCallContent ? tools : undefined,
     });
+    for (let nested = turn.parent; nested; nested = nested.turn.parent)
+      nested.lastCall = turn.interaction.callCount;
   }
 
   override onModelErrorCallback(params: Params<'onModelErrorCallback'>): Promise<undefined> {
@@ -355,9 +373,7 @@ export class RudderStackAdkPlugin extends BasePlugin {
       if (agent) {
         agentTool = { plugin: this, turn, agent, name: tool.name };
         RudderStackAdkPlugin.#agentTools.set(ctx, agentTool);
-        // Appended, so a run already iterating the callbacks neither skips nor repeats one.
-        if (!agent.beforeAgentCallback.includes(RudderStackAdkPlugin.#adopt))
-          agent.beforeAgentCallback.push(RudderStackAdkPlugin.#adopt);
+        RudderStackAdkPlugin.#watch(agent);
       }
       turn.tools.set(ctx, {
         startedAt: Date.now(),
@@ -401,8 +417,10 @@ export class RudderStackAdkPlugin extends BasePlugin {
         result,
       },
     ]);
-    // The child's failed call is not the answer's last step: the caller's run decides.
-    if (!error && agentTool?.errorType) turn.interaction.hintOutcome('success');
+    // When the agent's run made the answer's latest call, that call doesn't decide the answer:
+    // the caller's run does, also when it answers without another call (a before-model cache).
+    if (agentTool?.lastCall !== undefined && agentTool.lastCall === turn.interaction.callCount)
+      turn.interaction.hintOutcome('success');
   }
 
   override afterToolCallback(params: Params<'afterToolCallback'>): Promise<undefined> {

@@ -699,23 +699,86 @@ describe('AgentTool child runs', () => {
     expect(analytics.response()).toMatchObject({ llm_call_count: 2, tool_call_count: 1 });
   });
 
-  it('keeps the answer successful when the caller answers from a cache after a child failure', async () => {
-    const analytics = setup({ toolBreakdown: true });
-    const r = runtime();
-    withChild(r, new LlmAgent({ name: 'researcher', model: r.model }));
+  const cached = (r: ReturnType<typeof runtime>) => {
     r.agent.beforeModelCallback = ({ request }) =>
       request.contents.some((c) => c.parts?.some((p) => p.functionResponse))
         ? { content: { role: 'model', parts: [{ text: 'cached final answer' }] } }
         : undefined;
-    llm.script('google.generate', ask(), {
-      status: 400,
-      json: { error: { code: 400, status: 'INVALID_ARGUMENT', message: 'Bad request' } },
+  };
+
+  it.each([
+    [
+      'failed',
+      {
+        status: 400,
+        json: { error: { code: 400, status: 'INVALID_ARGUMENT', message: 'Bad request' } },
+      },
+      1,
+    ],
+    ['cut off', { json: response([{ text: 'cut' }], {}, 'MAX_TOKENS') }, 0],
+    ['filtered', { json: response([{ text: 'no' }], {}, 'SAFETY') }, 0],
+  ])(
+    'keeps the answer successful when the caller answers from a cache after a %s child call',
+    async (_, reply, errors) => {
+      const analytics = setup({ toolBreakdown: true });
+      const r = runtime();
+      withChild(r, new LlmAgent({ name: 'researcher', model: r.model }));
+      cached(r);
+      llm.script('google.generate', ask(), reply);
+      await run(r);
+      expect(analytics.response()).toMatchObject({ llm_call_count: 2, response_status: 'success' });
+      expect(analytics.response().tool_breakdown).toEqual([
+        expect.objectContaining({ tool_name: 'researcher', error_count: errors }),
+      ]);
+    },
+  );
+
+  it('keeps a failed call recorded after the child run as the latest call', async () => {
+    const analytics = setup();
+    const r = runtime();
+    const child = withChild(r, new LlmAgent({ name: 'researcher', model: r.model }));
+    cached(r);
+    llm.script('google.generate', ask(), say('child notes'));
+    await aiInteraction({ userId: 'outer' }, async (interaction) => {
+      // An app call outside ADK, after the child's last call and before the AgentTool returns.
+      child.afterAgentCallback.push(() => {
+        interaction.recordCall({ integration: 'openai', model: 'gpt-x', errorType: 'rate_limit' });
+        return undefined;
+      });
+      await run(r);
     });
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 3,
+      response_status: 'error',
+      error_type: 'rate_limit',
+    });
+  });
+
+  it('counts a later AgentTool run that ADK resumes at a sub-agent', async () => {
+    const analytics = setup();
+    const r = runtime();
+    const archivist = new LlmAgent({ name: 'archivist', description: 'Archives', model: r.model });
+    withChild(r, new LlmAgent({ name: 'researcher', model: r.model, subAgents: [archivist] }));
+    llm.script(
+      'google.generate',
+      ask(),
+      { json: response([toolPart('transfer_to_agent', { agent_name: 'archivist' })]) },
+      say('archive'),
+      say('final answer'),
+    );
     await run(r);
-    expect(analytics.response()).toMatchObject({ llm_call_count: 2, response_status: 'success' });
-    expect(analytics.response().tool_breakdown).toEqual([
-      expect.objectContaining({ tool_name: 'researcher', error_count: 1 }),
-    ]);
+    llm.script('google.generate', ask(), say('archive again'), say('final answer'));
+    await run(r);
+    const [first, second] = analytics.named('ai_response_received').map((e) => e.properties);
+    expect(first).toMatchObject({ llm_call_count: 4 });
+    expect(second).toMatchObject({ llm_call_count: 3 });
+    // The second AgentTool run starts at the archivist, not the researcher.
+    expect(second!.usage_breakdown).toEqual(
+      expect.arrayContaining([expect.objectContaining({ agent_name: 'archivist', call_count: 1 })]),
+    );
+    expect(second!.usage_breakdown).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ agent_name: 'researcher' })]),
+    );
   });
 
   it('joins the child run once ADK forwards plugins to the AgentTool Runner', async () => {
