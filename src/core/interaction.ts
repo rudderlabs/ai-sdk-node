@@ -387,6 +387,8 @@ export interface ToolCall {
   error?: boolean | undefined;
   /** Fixed error category; raw exception messages are never emitted. */
   errorType?: string | undefined;
+  /** Failure classified from the original tool output, retained without re-parsing. @internal */
+  outputFailure?: boolean | undefined;
   /** Measured execution time; never an estimate. Nested task durations include child tools. */
   durationMs?: number | undefined;
   /** The call's arguments, passed to declared tool rules only; never sent. */
@@ -408,15 +410,20 @@ export interface ToolCall {
 }
 
 /** The outcome of a tool call, for {@link Interaction.recordToolResult}. */
-export type ToolResult = Pick<ToolCall, 'error' | 'errorType' | 'durationMs' | 'result'>;
+export type ToolResult = Pick<
+  ToolCall,
+  'error' | 'errorType' | 'outputFailure' | 'durationMs' | 'result'
+>;
 
 interface RuleOutcome {
+  error_type?: string | undefined;
   suppressed: boolean;
   properties: Record<string, unknown>;
   result_size_bytes?: number | undefined;
 }
 
 interface RecordedTool {
+  outputFailure?: boolean;
   ruleOutcome?: RuleOutcome;
   /** Original name, retained for declared tool event rule lookup. */
   rawName: string | undefined;
@@ -626,6 +633,7 @@ function validPending(value: unknown, fields: PendingFields, flags: string[]): b
         !outcome.properties ||
         typeof outcome.properties !== 'object' ||
         Array.isArray(outcome.properties) ||
+        ('error_type' in outcome && outcome.error_type !== 'api_error') ||
         ('result_size_bytes' in outcome &&
           (typeof outcome.result_size_bytes !== 'number' ||
             !Number.isSafeInteger(outcome.result_size_bytes) ||
@@ -2582,6 +2590,8 @@ export class Interaction {
   #toolRuleOutcome(tool: RecordedTool): RuleOutcome {
     const rule = state.config.toolRules.get(tool.rawName ?? tool.name ?? '');
     const outcome: RuleOutcome = { suppressed: false, properties: {} };
+    // Freeze the vendor category with the rule before pause snapshots discard raw output.
+    if (tool.outputFailure && tool.errorType === 'api_error') outcome.error_type = 'api_error';
     try {
       if (rule?.when && !rule.when(tool.args, tool.result)) {
         outcome.suppressed = true;
@@ -2637,6 +2647,7 @@ export class Interaction {
       p.tool_name = tool.name;
       if (tool.id) p.tool_call_id = tool.id;
       p.tool_status = TOOL_STATUS(tool);
+      if (outcome.error_type) p.error_type = outcome.error_type;
       // An unknown outcome never reports a 0 duration.
       if (tool.durationMs !== undefined && !(tool.error === undefined && tool.durationMs === 0))
         p.tool_duration_ms = Math.round(tool.durationMs);
@@ -3165,6 +3176,7 @@ function normalizeTool(
 
 // A failure from any source sticks; the first measured duration and output win.
 function mergeToolResult(tool: RecordedTool, result: ToolResult): void {
+  if (result.outputFailure) tool.outputFailure = true;
   if (typeof result.error === 'boolean') {
     tool.error = tool.error === true || result.error;
     tool.settled = true;

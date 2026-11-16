@@ -3,7 +3,7 @@ import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { debug } from '../core/debug.js';
 import { errorTypeForError } from '../core/errors.js';
 import { openInteraction } from '../core/interaction.js';
-import { parseToolValue } from '../core/tool-rules.js';
+import { parseToolValue, toolResultOutcome } from '../core/tool-rules.js';
 import type { AnalyticsClient, Integration } from '../core/types.js';
 import { asCount, asString } from './attributes.js';
 import { INTERACTION_ID_ATTRIBUTE } from './constants.js';
@@ -200,19 +200,22 @@ export function recordSpan(
   if (role === 'tool') {
     // A finished tool span is one measured execution with a known outcome.
     interaction.recordToolCall(1, [
-      {
-        id: call.toolCallId,
-        name: call.toolName,
-        agentName: call.agentName,
-        mcpServer: call.mcpServer,
-        parentTool: call.parentTool,
-        error: failed,
-        errorType: failed ? (call.toolErrorType ?? spanErrorType(span)) : undefined,
-        durationMs: epochMs(span.endTime) - startedAt,
-        args: parseToolValue(call.toolArgs),
-        result: parseToolValue(call.toolResult),
-        span: true,
-      },
+      toolResultOutcome(
+        {
+          id: call.toolCallId,
+          name: call.toolName,
+          agentName: call.agentName,
+          mcpServer: call.mcpServer,
+          parentTool: call.parentTool,
+          error: failed,
+          errorType: failed ? (call.toolErrorType ?? spanErrorType(span)) : undefined,
+          durationMs: epochMs(span.endTime) - startedAt,
+          args: parseToolValue(call.toolArgs),
+          result: call.toolResult,
+          span: true,
+        },
+        { parseResult: true },
+      ),
     ]);
     return;
   }

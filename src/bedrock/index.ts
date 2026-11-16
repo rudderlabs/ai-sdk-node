@@ -36,7 +36,7 @@ import {
   uriPart,
 } from '../core/genai-messages.js';
 import { state } from '../core/state.js';
-import { parseToolValue } from '../core/tool-rules.js';
+import { toolResultOutcome, parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
 import { BaseStreamObserver, wrapStream, type Wrapped } from '../internal/intercept.js';
 import {
@@ -117,13 +117,13 @@ function tokens(usage: Usage) {
   };
 }
 
-/** A `toolResult` content list: a single `json` block is its value, a single `text` block parsed JSON or text. */
+/** A `toolResult` content list: a single `json` block is its value, a single `text` block is its original text. */
 function toolResultValue(content: unknown): unknown {
   if (Array.isArray(content) && content.length === 1) {
     const block = content[0] as { json?: unknown; text?: unknown } | null;
     if (block && typeof block === 'object') {
       if ('json' in block) return block.json;
-      if (typeof block.text === 'string') return parseToolValue(block.text);
+      if (typeof block.text === 'string') return block.text;
     }
   }
   return content;
@@ -234,11 +234,21 @@ function recordToolResults(interaction: Interaction, messages: unknown): void {
     if (!Array.isArray(content)) continue;
     for (const block of content as Array<ContentBlock | null>) {
       const result = block?.toolResult;
-      if (result?.toolUseId)
-        interaction.recordToolResult(result.toolUseId, {
-          error: result.status === 'error',
-          result: toolResultValue(result.content),
-        });
+      if (result?.toolUseId) {
+        const blocks: unknown = result.content;
+        const first: unknown = Array.isArray(blocks) && blocks.length === 1 ? blocks[0] : undefined;
+        const json = isRecord(first) && 'json' in first;
+        interaction.recordToolResult(
+          result.toolUseId,
+          toolResultOutcome(
+            {
+              error: result.status === 'error',
+              result: toolResultValue(result.content),
+            },
+            json ? { decoded: true } : { parseResult: true },
+          ),
+        );
+      }
     }
   }
 }

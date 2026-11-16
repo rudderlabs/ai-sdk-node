@@ -560,6 +560,8 @@ const analytics = new Recorder('events.jsonl');
 configure({ analytics });
 ```
 
+The recorder creates the file in the current folder, where it's easy to commit by accident: record outside the repo (for example in a temp folder) or add the capture file to `.gitignore`.
+
 Then drive the app and check the capture, or compare a capture with the AI events switched off (`before.jsonl`) with one switched on, for the PR description:
 
 ```sh

@@ -71,7 +71,7 @@ import {
   toolResponsePart,
   uriPart,
 } from '../core/genai-messages.js';
-import { parseToolValue } from '../core/tool-rules.js';
+import { toolResultOutcome, parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, ResponseStatus } from '../core/types.js';
 import { mcpMeta } from '../internal/mcp-meta.js';
 
@@ -961,11 +961,17 @@ function listen(runner: Runner): void {
       if (mcpServer) tracked.interaction.recordToolCall(1, [{ id, mcpServer }]);
       const started = tracked.run.toolStarts.get(id);
       tracked.run.toolStarts.delete(id);
-      tracked.interaction.recordToolResult(id, {
-        error: typeof result === 'string' && result.startsWith(TOOL_ERROR_PREFIX),
-        durationMs: started === undefined ? undefined : performance.now() - started,
-        result: parseToolValue(result),
-      });
+      tracked.interaction.recordToolResult(
+        id,
+        toolResultOutcome(
+          {
+            error: typeof result === 'string' && result.startsWith(TOOL_ERROR_PREFIX),
+            durationMs: started === undefined ? undefined : performance.now() - started,
+            result,
+          },
+          { parseResult: true },
+        ),
+      );
     }),
   );
 }

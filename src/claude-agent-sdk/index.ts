@@ -51,7 +51,7 @@ import {
 import { round8 } from '../core/pricing.js';
 import { state } from '../core/state.js';
 import { normalizeProvider } from '../core/provider-normalization.js';
-import { toolResultValue } from '../core/tool-rules.js';
+import { toolResultOutcome, toolResultContent } from '../core/tool-rules.js';
 import type { AnalyticsClient, PauseReason, ResponseStatus } from '../core/types.js';
 
 /**
@@ -718,11 +718,17 @@ export class ResultRecorder {
       const started = this.#toolStarts.get(block.tool_use_id);
       if (started === undefined) continue;
       this.#toolStarts.delete(block.tool_use_id);
-      interaction.recordToolResult(block.tool_use_id, {
-        error: block.is_error === true,
-        durationMs: performance.now() - started,
-        result: toolResultValue(block.content),
-      });
+      interaction.recordToolResult(
+        block.tool_use_id,
+        toolResultOutcome(
+          {
+            error: block.is_error === true,
+            durationMs: performance.now() - started,
+            result: toolResultContent(block.content),
+          },
+          { parseResult: true },
+        ),
+      );
     }
   }
 

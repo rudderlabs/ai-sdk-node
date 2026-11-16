@@ -22,7 +22,7 @@ import {
 } from '../core/genai-messages.js';
 import { state } from '../core/state.js';
 import { reportedCost } from '../core/pricing.js';
-import { parseToolValue } from '../core/tool-rules.js';
+import { toolResultOutcome, parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
 import {
   BaseStreamObserver,
@@ -301,7 +301,10 @@ function recordChatToolResults(interaction: Interaction, params: Record<string, 
     content?: unknown;
   } | null>) {
     if (m?.role === 'tool')
-      interaction.recordToolResult(m.tool_call_id, { result: parseToolValue(m.content) });
+      interaction.recordToolResult(
+        m.tool_call_id,
+        toolResultOutcome({ result: m.content }, { parseResult: true }),
+      );
   }
 }
 
@@ -316,7 +319,10 @@ function recordResponsesToolResults(
     output?: unknown;
   } | null>) {
     if (item?.type?.endsWith('_call_output'))
-      interaction.recordToolResult(item.call_id, { result: parseToolValue(item.output) });
+      interaction.recordToolResult(
+        item.call_id,
+        toolResultOutcome({ result: item.output }, { parseResult: true }),
+      );
   }
 }
 

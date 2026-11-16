@@ -58,10 +58,14 @@ export function toolRules(rules: EventRules | null | undefined): Map<string, Too
  * images) stays as sent.
  */
 export function toolResultValue(content: unknown): unknown {
-  if (typeof content === 'string') return parseToolValue(content);
+  return parseToolValue(toolResultContent(content));
+}
+
+/** Unwraps a single text block without parsing the original tool output. */
+export function toolResultContent(content: unknown): unknown {
   if (Array.isArray(content) && content.length === 1) {
     const block = content[0] as { type?: unknown; text?: unknown } | null;
-    if (block?.type === 'text' && typeof block.text === 'string') return parseToolValue(block.text);
+    if (block?.type === 'text' && typeof block.text === 'string') return block.text;
   }
   return content;
 }
@@ -74,4 +78,41 @@ export function parseToolValue(value: unknown): unknown {
   } catch {
     return value;
   }
+}
+
+// Bound output inspection even when content capture is disabled.
+const TOOL_OUTPUT_PARSE_LIMIT = 65536;
+
+/** The one vendor output convention wrappers read, without replacing framework failures. */
+export function toolResultOutcome<
+  T extends { result?: unknown; error?: boolean | undefined; errorType?: string | undefined },
+>(outcome: T, options: { parseResult?: boolean; decoded?: boolean } = {}): T {
+  // Wrappers needing a decoded result classify that same value, never a second decode.
+  const parseResult = options.parseResult === true;
+  // An already decoded value (such as a Bedrock json block) is a JSON string, not JSON text.
+  if (options.decoded === true && typeof outcome.result === 'string') return outcome;
+  // The decoded result callbacks receive keeps its unbounded shape; only the check's own parse is capped.
+  if (parseResult && typeof outcome.result === 'string')
+    outcome = { ...outcome, result: parseToolValue(outcome.result) };
+  if (outcome.error) return outcome;
+  let value = outcome.result;
+  if (typeof value === 'string') {
+    if (parseResult || value.length > TOOL_OUTPUT_PARSE_LIMIT) return outcome;
+    const trimmed = value.trimStart();
+    if (!trimmed.startsWith('{') || !trimmed.includes('successful')) return outcome;
+    try {
+      value = JSON.parse(trimmed) as unknown;
+    } catch {
+      return outcome;
+    }
+  }
+  if (value === null || typeof value !== 'object') return outcome;
+  const prototype: unknown = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return outcome;
+  if (
+    !Object.hasOwn(value, 'successful') ||
+    (value as { successful?: unknown }).successful !== false
+  )
+    return outcome;
+  return { ...outcome, error: true, errorType: 'api_error', outputFailure: true };
 }

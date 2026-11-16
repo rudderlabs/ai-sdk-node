@@ -1,3 +1,4 @@
+import { toolResultOutcome } from '../core/tool-rules.js';
 import { beginWrapperSpan, finishWrapperSpan, withWrapperSpan } from '../core/span.js';
 import {
   isWrapperMethod,
@@ -112,10 +113,13 @@ function recordFunctionResponses(interaction: Interaction, parts: Part[]): void 
     if (!fr) continue;
     const response = fr.response ?? {};
     const error = response.error != null;
-    interaction.recordToolResult(fr.id, {
-      error,
-      result: error ? response.error : 'output' in response ? response.output : response,
-    });
+    interaction.recordToolResult(
+      fr.id,
+      toolResultOutcome({
+        error,
+        result: error ? response.error : 'output' in response ? response.output : response,
+      }),
+    );
   }
 }
 

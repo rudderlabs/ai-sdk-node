@@ -15,6 +15,7 @@ Setup, options and edge cases per integration. The rules every integration share
 - [Claude Agent SDK](#claude-agent-sdk)
 - [Request middleware](#request-middleware)
 - [Tracing only](#tracing-only)
+- [Tool output failures](#tool-output-failures)
 - [Using Composio](#using-composio)
 - [Other frameworks](#other-frameworks)
 
@@ -560,6 +561,12 @@ registerTracing({ productEvents: true });
 
 Spans count only inside an open `aiInteraction`; spans outside one, or ending after it ended, produce no product events. A call seen both by a wrapper and by a span counts once. Which spans count: [docs/tracing.md](tracing.md#product-events-from-spans).
 
+## Tool output failures
+
+The one vendor output convention the wrappers read is top-level boolean `successful: false`. A function tool returning a plain object such as `{ "successful": false, "error": "backend down" }`, or a string containing that JSON object, counts as a failed call with `error_type: "api_error"` on its declared tool event and in `tool_breakdown`. This applies to OpenAI, Anthropic, Bedrock, Gemini, OpenAI Agents, Vercel AI SDK (including product events from tool spans), LangChain and Claude Agent SDK tool results.
+
+String `"false"`, arrays, missing keys, true, nested `successful: false` and non-JSON strings retain their existing outcomes. Framework failure signals keep their existing categories and a call counts once. Returned content, duration and tool identity are preserved.
+
 ## Using Composio
 
 [Composio](https://docs.composio.dev) tools are ordinary framework tools, so the OpenAI Agents SDK, Vercel AI SDK and LangChain integrations record them with no extra setup. How they appear in `tool_breakdown` (turn it on with `toolBreakdown: true`) depends on how the agent gets them:
@@ -571,7 +578,7 @@ Spans count only inside an open `aiInteraction`; spans outside one, or ending af
 | The session's MCP URL through the OpenAI Agents SDK `MCPServer...` | The meta-tools, with `mcp_server` set to the name you gave the server                                                                                             |
 
 - To see which app tools ran, and which of them failed, give the agent direct tools. Inside `COMPOSIO_MULTI_EXECUTE_TOOL`, each app tool's result, failure included, is part of the meta-tool's output, which `tool_breakdown` does not read.
-- A direct tool that fails (no connected account, an API error) is rethrown by Composio's providers, so it counts as a failed call (`api_error`).
+- A direct tool that fails (no connected account, an API error) counts as a failed call when the provider throws or returns top-level `successful: false`; see [Tool output failures](#tool-output-failures).
 - Composio's MCP server sends no RudderStack MCP events, so there is nothing to join on the server side.
 
 ## Other frameworks
