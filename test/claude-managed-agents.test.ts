@@ -830,4 +830,53 @@ describe('trackSessionEvents', () => {
     }
     expect(analytics.response().latency_ms).toBe(2000);
   });
+
+  it('closes the source on return and throw after it ended or failed', async () => {
+    setup();
+    const closed: string[] = [];
+    const source = (name: string, fail: boolean) => ({
+      [Symbol.asyncIterator]: () => ({
+        next: () =>
+          fail
+            ? Promise.reject(new Error('read failed'))
+            : Promise.resolve({ done: true as const, value: undefined }),
+        return: () => {
+          closed.push(name);
+          return Promise.resolve({ done: true as const, value: undefined });
+        },
+      }),
+    });
+    const ended = trackSessionEvents(source('ended', false), { session: { id: 'sesn_eof_r' } });
+    await ended.next();
+    await ended.return?.();
+    await ended.return?.();
+    const failed = trackSessionEvents(source('failed', true), { session: { id: 'sesn_fail_t' } });
+    await expect(failed.next()).rejects.toThrow('read failed');
+    await expect(failed.throw?.(new Error('stop'))).rejects.toThrow('stop');
+    expect(closed).toEqual(['ended', 'failed']);
+  });
+
+  it('closes an unread source when its abort() throws', async () => {
+    setup();
+    let closed = 0;
+    const source = {
+      controller: {
+        abort: () => {
+          throw new Error('abort failed');
+        },
+      },
+      [Symbol.asyncIterator]: () => ({
+        next: () => Promise.resolve({ done: true as const, value: undefined }),
+        return: () => {
+          closed++;
+          return Promise.resolve({ done: true as const, value: undefined });
+        },
+      }),
+    };
+    await trackSessionEvents(source, { session: { id: 'sesn_abort_r' } }).return?.();
+    await expect(
+      trackSessionEvents(source, { session: { id: 'sesn_abort_t' } }).throw?.(new Error('stop')),
+    ).rejects.toThrow('stop');
+    expect(closed).toBe(2);
+  });
 });

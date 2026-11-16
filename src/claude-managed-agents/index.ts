@@ -781,6 +781,8 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
   #done = false;
   /** Reads waiting on the source. */
   #pending = 0;
+  /** return() or throw() closed the source; once is enough. */
+  #sourceClosed = false;
 
   constructor(source: AsyncIterable<T> | Iterable<T>, tracker: SessionTracker | undefined) {
     this.#source = source;
@@ -821,18 +823,15 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
 
   /** Stops reading: ends tracking and closes the source, also before the first read. */
   async return(): Promise<IteratorResult<T, undefined>> {
-    if (!this.#done) {
-      this.#finish(undefined);
-      await this.#closeSource();
-    }
+    if (!this.#done) this.#finish(undefined);
+    // Also after the source ended or failed: its own return() may release resources.
+    await this.#closeSource();
     return { done: true, value: undefined };
   }
 
   async throw(error?: unknown): Promise<IteratorResult<T, undefined>> {
-    if (!this.#done) {
-      this.#finish(error);
-      await this.#closeSource();
-    }
+    if (!this.#done) this.#finish(error);
+    await this.#closeSource();
     throw error;
   }
 
@@ -843,6 +842,8 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
   }
 
   async #closeSource(): Promise<void> {
+    if (this.#sourceClosed) return;
+    this.#sourceClosed = true;
     // An Anthropic stream's controller; a getter that throws leaves the source's own return().
     let abort: (() => void) | undefined;
     try {
@@ -852,17 +853,20 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
     } catch {
       abort = undefined;
     }
-    const abortable = abort !== undefined;
+    let aborted = false;
     try {
       // Never read, or a read still waits for data: abort the request, so the waiting read
       // settles and return() below does not wait for the next event.
-      if (abort && (!this.#iterator || this.#pending > 0)) abort();
+      if (abort && (!this.#iterator || this.#pending > 0)) {
+        abort();
+        aborted = true;
+      }
     } catch {
-      // Closing the source never breaks the caller.
+      // An abort() that throws leaves the source's own return() below.
     }
     try {
       if (this.#iterator) await this.#iterator.return?.();
-      else if (!abortable)
+      else if (!aborted)
         await (
           Symbol.asyncIterator in this.#source
             ? this.#source[Symbol.asyncIterator]()
