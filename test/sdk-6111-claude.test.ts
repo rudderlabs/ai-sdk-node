@@ -9,6 +9,7 @@ import { setup } from './helpers.ts';
 
 const OLDER = 'claude-sonnet-4-5-20250929';
 const NEWER = 'claude-sonnet-4-5-20251001';
+const CANONICAL = 'claude-sonnet-4-5';
 
 const assistant = (
   session: string,
@@ -261,4 +262,94 @@ describe('a subagent result naming another dated ID of the main family', () => {
     ]);
     expect(analytics.response().finish_reason).toBe('end_turn');
   });
+});
+
+describe('only assistant messages name API model IDs', () => {
+  it("an alias subagent result takes the streamed ID, not an earlier subagent result's", async () => {
+    const frames = structuredClone(
+      sharedCase('claude subagent result on a newer dated id'),
+    ) as unknown as Array<{
+      message: { content: Array<{ id?: string; tool_use_id?: string; input: object }> };
+      tool_use_result: { usage: object };
+      modelUsage?: object;
+    }>;
+    const launch = frames[0]!.message.content[0]!;
+    const answer = structuredClone(frames[1]!);
+    frames[0]!.message.content.push({
+      ...launch,
+      id: 'toolu_writer',
+      input: { ...launch.input, subagent_type: 'writer' },
+    });
+    answer.message.content[0]!.tool_use_id = 'toolu_writer';
+    Object.assign(answer.tool_use_result, { agentType: 'writer', resolvedModel: CANONICAL });
+    Object.assign(answer.tool_use_result.usage, { input_tokens: 40, output_tokens: 4 });
+    frames.splice(2, 0, answer);
+    frames.at(-1)!.modelUsage = { [CANONICAL]: row(310, 39, 0, 'firstParty', 0.005) };
+    const credited: Array<[string, number, string | undefined]> = [];
+    const analytics = setup({
+      emitLlmCalls: true,
+      credits: (call) => {
+        credited.push([call.model!, call.callCount, call.agentName]);
+        return undefined;
+      },
+    });
+    await run(frames as unknown as SDKMessage[], false);
+    expect(credited.sort()).toEqual(
+      [
+        [NEWER, 1, 'researcher'],
+        [OLDER, 1, 'writer'],
+        [OLDER, 2, undefined],
+      ].sort(),
+    );
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 4,
+      total_input_tokens: 310,
+      total_output_tokens: 39,
+    });
+  });
+
+  it.each<[Record<string, number>, Record<string, number>, Array<[string, number]>]>([
+    // Counts are per modelUsage key: another ID's count neither renames a row nor counts for it.
+    [
+      { [CANONICAL]: 0.0002, 'claude-haiku-4-5': 0.0001 },
+      { [NEWER]: 3 },
+      [
+        ['claude-haiku-4-5', 1],
+        [CANONICAL, 1],
+      ],
+    ],
+    [
+      { [OLDER]: 0.0001, [NEWER]: 0.0002 },
+      { [CANONICAL]: 3 },
+      [
+        [OLDER, 1],
+        [NEWER, 1],
+      ],
+    ],
+    [{ [CANONICAL]: 0.0002 }, { [CANONICAL]: 3 }, [[CANONICAL, 3]]],
+  ])(
+    'standalone call counts are per usage key and never rename a row (%j, %j)',
+    (rows, callsByModel, expected) => {
+      const credited: Array<[string, number]> = [];
+      const analytics = setup({
+        emitLlmCalls: true,
+        credits: (call) => {
+          credited.push([call.model!, call.callCount]);
+          return undefined;
+        },
+      });
+      const modelUsage = Object.fromEntries(
+        Object.entries(rows).map(([alias, cost]) => [alias, row(10, 2, 0, 'firstParty', cost)]),
+      );
+      const final = result(
+        `sdk-6111-f10-${randomUUID()}`,
+        { input_tokens: 30, output_tokens: 6 },
+        modelUsage,
+        Object.values(rows).reduce((a, b) => a + b, 0),
+      );
+      recordClaudeResult(final, { userId: 'u', callsByModel });
+      expect(credited.sort()).toEqual(expected.sort());
+      expect(analytics.response().llm_call_count).toBe(expected.reduce((a, [, n]) => a + n, 0));
+    },
+  );
 });
