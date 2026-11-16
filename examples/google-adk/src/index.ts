@@ -1,5 +1,12 @@
 import { randomUUID } from 'node:crypto';
-import { FunctionTool, Gemini, InMemoryRunner, LlmAgent, StreamingMode } from '@google/adk';
+import {
+  AgentTool,
+  FunctionTool,
+  Gemini,
+  InMemoryRunner,
+  LlmAgent,
+  StreamingMode,
+} from '@google/adk';
 import type { HttpOptions } from '@google/genai';
 import Analytics from '@rudderstack/rudder-sdk-node';
 import { configure, registerPrice } from '@rudderstack/ai';
@@ -37,23 +44,43 @@ const plugin = new RudderStackAdkPlugin({
   anonymousId: '3f2b8c1e-7a4d-4e9b-b6c5-0d1e2f3a4b5c',
   feature: 'google_adk_example',
 });
-const agent = new LlmAgent({
-  name: 'support',
-  instruction:
-    'Use lookup_order exactly once to answer order questions, then answer in one sentence.',
-  model: new RoutedGemini({
-    model: process.env.GEMINI_MODEL ?? 'gemini-3.5-flash-lite',
-    vertexai: false,
-  }),
-  tools: [
-    new FunctionTool({
-      name: 'lookup_order',
-      description: 'Get order status by number',
-      parameters: z.object({ orderId: z.string() }),
-      execute: ({ orderId }) => ({ orderId, status: 'shipped', eta: 'in 2 days' }),
-    }),
-  ],
+const model = new RoutedGemini({
+  model: process.env.GEMINI_MODEL ?? 'gemini-3.5-flash-lite',
+  vertexai: false,
 });
+const lookupOrder = new FunctionTool({
+  name: 'lookup_order',
+  description: 'Get order status by number',
+  parameters: z.object({ orderId: z.string() }),
+  execute: ({ orderId }) => ({ orderId, status: 'shipped', eta: 'in 2 days' }),
+});
+// `agent-tool`: an orders agent run through AgentTool looks the order up. Its model calls and
+// tools count in the support agent's answer.
+const agent = process.argv.includes('agent-tool')
+  ? new LlmAgent({
+      name: 'support',
+      instruction:
+        'Ask the orders agent exactly once to answer order questions, then answer in one sentence.',
+      model,
+      tools: [
+        new AgentTool({
+          agent: new LlmAgent({
+            name: 'orders',
+            description: 'Looks up an order by number and reports its status and ETA',
+            instruction: 'Use lookup_order exactly once, then reply with the status and ETA.',
+            model,
+            tools: [lookupOrder],
+          }),
+        }),
+      ],
+    })
+  : new LlmAgent({
+      name: 'support',
+      instruction:
+        'Use lookup_order exactly once to answer order questions, then answer in one sentence.',
+      model,
+      tools: [lookupOrder],
+    });
 const runner = new InMemoryRunner({ agent, appName: 'google-adk-example', plugins: [plugin] });
 const session = await runner.sessionService.createSession({
   appName: runner.appName,
