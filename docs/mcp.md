@@ -9,6 +9,7 @@
 - [Events](#events)
 - [Protocol revisions](#protocol-revisions)
 - [Identity](#identity)
+- [Auth providers](#auth-providers)
 - [Joining the calling agent](#joining-the-calling-agent)
 - [Agent-reported context](#agent-reported-context)
 - [Declared tool events](#declared-tool-events)
@@ -155,6 +156,64 @@ On 2.x, a tool that returns `inputRequired(...)` serves both revisions: on 2025-
 ## Identity
 
 `identify(authInfo, ctx)` receives what the transport's auth middleware verified (for Streamable HTTP, `req.auth`; `undefined` over stdio or without auth) and returns the user and workspace. The first argument remains the original auth info, including `undefined` without auth. On `tools/call`, the second argument `ctx` contains auth fields plus `toolName` and a deep copy (`structuredClone`) of the original `arguments`, even without auth; handler mutations cannot change that snapshot. Returned `userId` and `accountId` apply only to that request. For example, `identify: (_auth, ctx) => ({ accountId: ctx?.arguments?.workspace_id as string })` picks the workspace per call. Tool argument values are never copied into MCP events. `userId` should be the OAuth subject and `accountId` the workspace. Defaults: `oauthClientId` from `authInfo.clientId`, `tokenScopes` from `authInfo.scopes`, `authMethod` `oauth` with auth info, else `none`. `oauth_client_id` and `auth_method` use these same values on every request event, including declared tool events; `token_scopes` and `country` remain exclusive to `mcp_client_seen`. The experimental MCP Events events do not carry `oauth_client_id` or `auth_method`. The token itself and the client's IP address are never sent; return a coarse `country` if you derive one. Returned strings are trimmed and capped at 256 characters, `tokenScopes` at 100 names of 64 characters. `identify` may return a promise: the request's events wait for it. If it throws or rejects, the request is sent anonymously (`anonymousId: ai_system`, no OAuth client or scopes). `trackMcpEventSubscription` and `wrapMcpEventSender` use only a synchronous result; pass `userId` and `accountId` to them otherwise.
+
+## Auth providers
+
+When an auth provider (Clerk, WorkOS, Auth0 or Stytch) protects the server, requests carry a verified user and, when granted, organisation. Verify the token in HTTP middleware, then in `identify` map its subject to `userId` and its organisation ID to `accountId`, so MCP usage joins the rest of your product data.
+
+Clerk issues OAuth access tokens to MCP clients as JWTs by default; `sub` is the Clerk user ID (`user_...`). Following [Clerk's Express guide](https://clerk.com/docs/expressjs/guides/ai/mcp/build-mcp-server), verify the signature, expiry and audience (the MCP resource URL) before reading claims. Clerk adds `aud` only after you add that URL under **Agents → MCP servers** in the Clerk Dashboard; until then, audience verification rejects every token. `verifyClerkToken` keeps the user but omits `org_id`, so decode the verified JWT to add it:
+
+```ts
+import { createClerkClient } from '@clerk/backend';
+import { decodeJwt } from '@clerk/backend/jwt';
+import { verifyClerkToken } from '@clerk/mcp-tools/server';
+import { streamableHttpHandler } from '@clerk/mcp-tools/express';
+import { wrapMcpServer } from '@rudderstack/ai/mcp';
+import express from 'express';
+
+const clerkClient = createClerkClient({
+  secretKey: CLERK_SECRET_KEY,
+  publishableKey: CLERK_PUBLISHABLE_KEY,
+});
+const app = express();
+app.use(express.json());
+app.post('/mcp', async (req, res) => {
+  const request = new Request(MCP_RESOURCE_URL, {
+    headers: { authorization: req.get('authorization') ?? '' },
+  });
+  const requestState = await clerkClient.authenticateRequest(request, {
+    acceptsToken: 'oauth_token',
+    audience: MCP_RESOURCE_URL,
+  });
+  const auth = requestState.isAuthenticated
+    ? verifyClerkToken(requestState.toAuth(), requestState.token)
+    : undefined;
+  if (!auth) {
+    res
+      .status(401)
+      .set('WWW-Authenticate', `Bearer resource_metadata="${RESOURCE_METADATA_URL}"`)
+      .end();
+    return;
+  }
+  const { org_id: orgId } = decodeJwt(auth.token).payload; // already verified
+  Object.assign(req, { auth: { ...auth, extra: { ...auth.extra, orgId } } });
+  await streamableHttpHandler(() =>
+    wrapMcpServer(buildServer(), {
+      analytics,
+      identify: (auth) => ({
+        userId: auth?.extra?.userId as string,
+        accountId: auth?.extra?.orgId as string,
+      }),
+    }),
+  )(req, res);
+});
+```
+
+Enable `user:org:read` on the Clerk OAuth application and list it in protected resource metadata `scopes_supported`. [Requesting that scope](https://clerk.com/changelog/2026-05-14-oauth-organizations) lets the user pick an organisation on the consent screen; with consent disabled, Clerk uses their last active organisation. Without it, there is no `org_id` and `accountId` stays unset. `oauth_client_id` and `token_scopes` come from `clientId` and `scopes` by default; never send the token itself. Runnable server, metadata routes and verification error handling: [mcp-server-clerk](../examples/mcp-server-clerk).
+
+- [WorkOS AuthKit](https://workos.com/docs/authkit/sessions): access token `sub` is the user; `org_id` is the selected organisation, when applicable.
+- [Auth0](https://auth0.com/docs/manage-users/organizations/using-tokens): `sub` is the user; `org_id` is present when the token was issued for an Auth0 Organization.
+- [Stytch](https://stytch.com/docs/connected-apps/guides/mcp-auth-overview): `sub` is the member/user; for B2B, read `organization_id` inside the [`https://stytch.com/organization` claim](https://github.com/stytchauth/stytch-node/blob/main/lib/b2b/idp.ts).
 
 ## Joining the calling agent
 
