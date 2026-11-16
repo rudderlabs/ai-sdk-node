@@ -1003,7 +1003,12 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
   readonly #traces = new BoundedMap<string, Set<string>>('openai-agents.traces');
   readonly #ids = new BoundedMap<
     string,
-    { id: string; interaction: Interaction | undefined; span?: IntegrationSpan }
+    {
+      id: string;
+      interaction: Interaction | undefined;
+      span?: IntegrationSpan;
+      parentId?: string | null;
+    }
   >('openai-agents.spanIds');
   readonly #endedTraces = new BoundedSet<string>('openai-agents.endedTraces');
   readonly #interactions = new BoundedMap<string, Interaction>('openai-agents.interactions');
@@ -1164,14 +1169,31 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
         if (node.span.ctx.otelOwned) {
           const reserved = this.#ids.get(key);
           if (reserved) {
-            for (const child of this.#spans.values())
-              if (child.parentId === span.spanId && child.span && !child.span.ctx.ended)
-                child.span.ctx.parentSpanId = node.span.ctx.spanId;
-            reserved.id = node.span.ctx.spanId;
+            // Reservations outlive finished nodes, so a sent child's link survives trace cleanup.
+            const sentChild = [...this.#ids.entries()].some(
+              ([childKey, child]) =>
+                childKey.startsWith(`${span.traceId}:`) &&
+                child.parentId === span.spanId &&
+                child.span?.ctx.sent,
+            );
+            if (sentChild) {
+              node.span.ctx.parentSpanId = node.span.ctx.spanId;
+              node.span.ctx.spanId = reserved.id;
+              node.span.ctx.otelOwned = false;
+              node.span.ctx.otelOwner = undefined;
+            } else {
+              for (const child of this.#spans.values())
+                if (child.traceId === span.traceId && child.parentId === span.spanId && child.span)
+                  child.span.ctx.parentSpanId = node.span.ctx.spanId;
+              reserved.id = node.span.ctx.spanId;
+            }
           } else this.#ids.set(key, { id: node.span.ctx.spanId, interaction });
         } else node.span.ctx.spanId = this.#spanId(span.traceId, span.spanId, interaction);
         const reservation = this.#ids.get(key);
-        if (reservation) reservation.span = node.span;
+        if (reservation) {
+          reservation.span = node.span;
+          reservation.parentId = span.parentId;
+        }
         // A delayed end callback can follow interaction end; inspect SDK completion first.
         node.span.detachFromInteraction();
         node.detach = interaction?.beforeEnd(() => {

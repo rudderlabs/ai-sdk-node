@@ -159,7 +159,7 @@ it.each([false, true])(
       const modelSpans = a
         .named('ai_otel_span')
         .filter((e) => (e.properties.gen_ai as any)?.operation_name === 'chat');
-      expect(modelSpans).toHaveLength(1);
+      expect(modelSpans).toHaveLength(delayed ? 2 : 1);
     } finally {
       release();
       setTracingDisabled(true);
@@ -557,6 +557,89 @@ it.each(['simple', 'batch'] as const)(
         expect(names(a)).toEqual([succeeds ? 'chat outer' : 'chat gpt-4o-mini']);
       } finally {
         release();
+        await provider.shutdown();
+      }
+    }
+  },
+);
+
+it.each(['generation', 'response'])(
+  'keeps the parent of an already exported child when Agents %s starts late',
+  async (kind) => {
+    for (const arrival of ['sent', 'unsent', 'mixed'] as const) {
+      const {
+        setTraceProcessors,
+        setTracingDisabled,
+        withTrace,
+        withGenerationSpan,
+        withResponseSpan,
+        withFunctionSpan,
+      } = await import('@openai/agents');
+      const { RudderStackAgentsTraceProcessor } = await import('../src/openai-agents/index.ts');
+      const a = setup({ emitSpans: true, limits: { maxMapEntries: 10000 } });
+      const provider = new BasicTracerProvider({
+        spanProcessors: [createSpanProcessor({ analytics: a, processor: 'simple' })],
+      });
+      let release!: () => void;
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      const processor = new RudderStackAgentsTraceProcessor();
+      setTracingDisabled(false);
+      setTraceProcessors([
+        {
+          onTraceStart: async () => {},
+          onTraceEnd: async () => {},
+          onSpanStart: async (s) => {
+            if (s.spanData.type === kind) await gate;
+          },
+          onSpanEnd: async () => {},
+          shutdown: async () => {},
+          forceFlush: async () => {},
+        },
+        processor,
+      ]);
+      try {
+        await aiInteraction({ userId: 'u' }, () =>
+          provider
+            .getTracer('app')
+            .startActiveSpan('chat outer', { attributes: model }, async (s) => {
+              await withTrace('run', () => {
+                const fn = async () => {
+                  const runChild = async (name: string, releaseInside: boolean) =>
+                    withFunctionSpan(
+                      async () => {
+                        if (releaseInside) release();
+                        await new Promise((r) => setImmediate(r));
+                      },
+                      { data: { name } },
+                    );
+                  await runChild('lookup', arrival === 'unsent');
+                  if (arrival === 'mixed') await runChild('second', true);
+                  release();
+                  await new Promise((r) => setImmediate(r));
+                };
+                return kind === 'generation'
+                  ? withGenerationSpan(fn, { data: { model: 'gpt-4o-mini' } })
+                  : withResponseSpan(fn, { data: {} });
+              });
+              await new Promise((r) => setImmediate(r));
+              s.end();
+            }),
+        );
+        await provider.forceFlush();
+        const emitted = a.named('ai_otel_span').map((e) => e.properties);
+        const models = emitted.filter((p) => (p.gen_ai as any)?.operation_name === 'chat');
+        expect(models).toHaveLength(arrival === 'unsent' ? 1 : 2);
+        expect(new Set(emitted.map((p) => p.span_id)).size).toBe(emitted.length);
+        for (const tool of emitted.filter((p) =>
+          ['lookup', 'second'].includes(String(p.span_name)),
+        ))
+          expect(emitted.some((p) => p.span_id === tool.parent_span_id)).toBe(true);
+      } finally {
+        release();
+        setTracingDisabled(true);
+        await processor.shutdown();
         await provider.shutdown();
       }
     }

@@ -42,6 +42,8 @@ export interface SdkSpanContext {
   /** The call joined an enclosing OTel model-call span: its IDs, sent only if that span is not exported. */
   otelOwned?: boolean | undefined;
   otelOwner?: OtelCallOwner | undefined;
+  /** Its event has been handed to the client: its IDs can no longer be rewritten. */
+  sent?: boolean;
 }
 export interface WrapperSpan extends SdkSpanContext {
   startedAt: number;
@@ -322,7 +324,14 @@ function send(
     if (!message) return;
     rememberClient(analytics);
     state.unflushed = true;
-    const result = analytics.track(message);
+    ctx.sent = true;
+    let result;
+    try {
+      result = analytics.track(message);
+    } catch (error) {
+      ctx.sent = false;
+      throw error;
+    }
     if (result && typeof (result as unknown as PromiseLike<unknown>).then === 'function')
       void Promise.resolve(result).catch((error: unknown) =>
         reportError('internal', 'span.track', error),

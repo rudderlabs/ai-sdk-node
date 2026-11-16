@@ -86,6 +86,7 @@ When `emitSpans` and a RudderStack span processor (`registerTracing`, `createSpa
 Matching uses context nesting only, never times or model names, and the most recently started active SDK span decides. Limits:
 
 - Instrumentations that never make their span active (OpenInference's LangChain callback tracer, for example) and spans your sampler drops cannot be matched, so the call can still produce two spans.
+- An OpenAI Agents model span whose start callback arrives after a child was already sent keeps its own span and the child’s reserved parent ID.
 - The bare `RudderStackSpanExporter` has no start hook and cannot deduplicate; use the processor.
 - A span is classified when it starts: one that gets its model-call attributes later is not matched.
 - Each processor holds at most `limits.maxMapEntries` open owning spans, and each owning span at most that many SDK spans waiting on its decision. Past either cap, `onError` gets `limit_reached`: a new span cannot own calls (they send their own spans), or a waiting SDK span is dropped.
