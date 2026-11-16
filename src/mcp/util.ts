@@ -50,6 +50,28 @@ export function clientLabel(value: unknown): string | undefined {
   return cap(cleaned, MAX_LABEL_LENGTH) || undefined;
 }
 
+/** `_meta` objects whose `model` names the calling model, in precedence order: SEP-2817, then Codex CLI. */
+const CALLER_MODEL_META = ['io.modelcontextprotocol/aiInvocation', 'x-codex-turn-metadata'];
+const CALLER_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/+-]*(@[0-9]+)?$/;
+
+/**
+ * `caller_model` and `caller_model_source` from a `tools/call` request's `_meta`, reading only
+ * `model` under the known keys (spec/fixtures/mcp-caller-model-v0.1.json). Client-asserted.
+ */
+export function callerModel(meta: unknown): Json {
+  if (!isObject(meta)) return {};
+  for (const key of CALLER_MODEL_META) {
+    const holder: unknown = meta[key];
+    const model: unknown = isObject(holder) ? holder.model : undefined;
+    if (typeof model !== 'string') continue;
+    const value = model.replace(WHITE_SPACE_TRIM, '');
+    if (!value) continue;
+    const valid = value.length <= MAX_LABEL_LENGTH && CALLER_MODEL.test(value);
+    return { caller_model: valid ? value : 'unknown', caller_model_source: 'client_metadata' };
+  }
+  return {};
+}
+
 /** Event representation of a JSON-RPC id (the protocol id is untouched); absent only when the request had none. */
 export function eventRequestId(value: unknown): string | undefined {
   if (value === undefined) return undefined;

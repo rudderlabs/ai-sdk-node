@@ -50,6 +50,7 @@ import {
   idKey,
   argumentsHash,
   byteSize,
+  callerModel,
   cap,
   capabilityNames,
   clientFromUserAgent,
@@ -930,6 +931,7 @@ class Connection {
       Object.assign(props, this.reportedContext(reported));
     }
     props.progress_requested = isObject(params._meta) && params._meta.progressToken !== undefined;
+    Object.assign(props, callerModel(params._meta));
     // A 2026-07-28 retry answers the server's questions: its elicitations, never a retry_count.
     const answering = isObject(params.inputResponses);
     // It continues the input_required leg (which sent no event) at that leg's position.
