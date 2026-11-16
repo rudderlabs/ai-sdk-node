@@ -185,7 +185,9 @@ app.post('/mcp', async (req, res) => {
     acceptsToken: 'oauth_token',
     audience: MCP_RESOURCE_URL,
   });
-  const auth = verifyClerkToken(requestState.toAuth(), requestState.token);
+  const auth = requestState.isAuthenticated
+    ? verifyClerkToken(requestState.toAuth(), requestState.token)
+    : undefined;
   if (!auth) {
     res
       .status(401)
