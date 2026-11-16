@@ -1,3 +1,5 @@
+import { BoundedMap } from './bounded.js';
+import { skippedSpanCalls, validSpanSource, type SpanSource } from './span-call-rules.js';
 import { finishWrapperSpan, newTraceId, type WrapperSpan } from './span.js';
 import { randomUUID } from 'node:crypto';
 import { guardEventProperties, normalizePropertyKey } from './content.js';
@@ -165,6 +167,8 @@ export interface StartInteractionOptions extends InteractionOptions {
 
 /** One model call (or several aggregated ones) reported into an interaction. */
 export interface LlmCall {
+  /** @internal Span counting evidence, never exported. */
+  spanSource?: SpanSource | undefined;
   /** Provider, as an OpenTelemetry `gen_ai.provider.name` value (`openai`, `anthropic`, `aws.bedrock`…). */
   provider?: string | null | undefined;
   /** Model that served the call (or the requested model when the provider reports none). */
@@ -524,6 +528,9 @@ const FINISH_ERRORS: ReadonlyMap<string, string> = new Map([
 ]);
 
 interface RecordedCall {
+  spanSource?: SpanSource | undefined;
+  callEventEmitted?: boolean | undefined;
+  answerText?: string | undefined;
   provider: string | null | undefined;
   model: string | null | undefined;
   /** Deployed ID of the authoritative usage report, before event canonicalization. */
@@ -632,6 +639,7 @@ function validPending(value: unknown, fields: PendingFields, flags: string[]): b
       )
         return false;
     }
+    if ('span_source' in p && !validSpanSource(p.span_source)) return false;
     if (flags.some((key) => key in p && typeof p[key] !== 'boolean')) return false;
     if ('rule_outcome' in p) {
       const outcome = p.rule_outcome as RuleOutcome;
@@ -657,6 +665,7 @@ function validPending(value: unknown, fields: PendingFields, flags: string[]): b
 
 const PENDING_CALL_FIELDS: PendingFields = [
   ['call_event_pending', 'callEventPending', 'b'],
+  ['call_event_emitted', 'callEventEmitted', 'b'],
   ['provider', 'provider', 's'],
   ['model', 'model', 's'],
   ['requested_model', 'requestedModel', 's'],
@@ -1034,6 +1043,7 @@ export class Interaction {
   // Wall clock of #started, to place span times (epoch based) on the same timeline.
   #startedAt: number;
   #spanResponseText: string | undefined;
+  #spanResponseSource: RecordedCall | undefined;
   #firstToken: number | undefined;
   readonly #calls: RecordedCall[] = [];
   /** Calls past `maxCallsPerInteraction`, folded per breakdown group. */
@@ -1078,11 +1088,13 @@ export class Interaction {
   #openStreams = 0;
   /** End when the last open tracked stream finishes (the handler returned a stream). */
   #endAfterStreams = false;
+  #spanParents = new BoundedMap<string, string | undefined>('interaction.spanParents');
   #beforeEnd: Array<() => void> = [];
   #pendingCap: number | undefined;
   // Classifier input, kept in memory only while a classifier is configured; never sent.
   #prompt: string | undefined;
   #answer: string | undefined;
+  #answerSource: RecordedCall | undefined;
   #messages: unknown;
   #classified: Promise<void> | undefined;
   /** When the current pause started (epoch ms); `undefined` while running. */
@@ -1271,7 +1283,10 @@ export class Interaction {
 
   /** @internal The answer text so far, for the classifier (the last one wins). */
   keepAnswer(text: unknown): void {
-    if (this.keepsText && typeof text === 'string' && text !== '') this.#answer = text;
+    if (this.keepsText && typeof text === 'string' && text !== '') {
+      this.#answer = text;
+      this.#answerSource = undefined;
+    }
   }
 
   /** @internal Settles when this interaction's classification is done (or was never queued). */
@@ -1581,16 +1596,14 @@ export class Interaction {
     // A retained key (restored from a snapshot) has no record to merge into.
     if (responseKey && this.#seen.has(responseKey) && !this.#seen.get(responseKey)) return false;
     this.resume();
-    if (this.#pausedAt === undefined && !call.errorType) {
-      if (fromSpan && this.capture.answerText) this.#spanResponseText = call.outputText;
-      this.keepAnswer(call.outputText);
-    }
     const timed =
       typeof call.startedAt === 'number' &&
       Number.isFinite(call.startedAt) &&
       Number.isFinite(endedAt - startedAt);
     const firstTokenAt = call.firstTokenAt ?? currentCallDetails()?.firstTokenAt;
     const recorded: RecordedCall = {
+      spanSource: call.spanSource,
+      answerText: this.keepsText || this.capture.answerText ? call.outputText : undefined,
       provider: call.provider,
       model: call.model ? canonicalModel(call.model) : call.model,
       rawModel: call.model,
@@ -1633,6 +1646,16 @@ export class Interaction {
       content,
       spanId: currentCallDetails()?.wrapperSpan?.spanId,
     };
+    if (this.#pausedAt === undefined && !call.errorType) {
+      if (fromSpan && this.capture.answerText) {
+        this.#spanResponseText = call.outputText;
+        this.#spanResponseSource = recorded;
+      }
+      if (this.keepsText && typeof call.outputText === 'string' && call.outputText !== '') {
+        this.#answer = call.outputText;
+        this.#answerSource = recorded;
+      }
+    }
     if (responseKey) {
       const earlier = this.#seen.get(responseKey);
       if (earlier) {
@@ -1674,6 +1697,7 @@ export class Interaction {
     else {
       // Calls past the cap only keep totals: no content.
       recorded.content = undefined;
+      recorded.answerText = undefined;
       recorded.spanId = undefined;
       this.#fold(recorded, max);
     }
@@ -1684,7 +1708,12 @@ export class Interaction {
         const key = breakdownKey(recorded);
         const pending = this.#pendingOverflowCalls.get(key);
         if (pending) foldCall(pending, recorded);
-        else this.#pendingOverflowCalls.set(key, { ...recorded });
+        else
+          this.#pendingOverflowCalls.set(key, {
+            ...recorded,
+            spanSource: undefined,
+            answerText: undefined,
+          });
       }
       // All usage and pending product events are admitted before transport can reenter.
       finish();
@@ -1698,6 +1727,8 @@ export class Interaction {
   }
 
   #mergeTwin(kept: RecordedCall, later: RecordedCall): void {
+    if (this.#answerSource === later) this.#answerSource = kept;
+    if (this.#spanResponseSource === later) this.#spanResponseSource = kept;
     // A twin that stands for more calls takes more places in `call_index`.
     this.#callSeq += Math.max(0, later.callCount - kept.callCount);
     mergeTwin(kept, later);
@@ -1751,11 +1782,97 @@ export class Interaction {
   #emitPendingCall(call: RecordedCall): void {
     if (!call.callEventPending) return;
     call.callEventPending = false;
+    call.callEventEmitted = true;
     safe(() => {
       const props = this.#callEvent(call);
       call.content = undefined;
       this.#send('ai_llm_response_received', () => props);
     });
+  }
+
+  /** @internal Keep ancestry through non-model spans, without retaining spans themselves. */
+  recordSpanAncestry(traceId: string, spanId: string, parentSpanId?: string): void {
+    if (!this.ended) this.#spanParents.set(`${traceId}:${spanId}`, parentSpanId);
+  }
+
+  /** Resolve non-model bridges before counting or serializing pending calls. */
+  #completeSpanAncestry(): void {
+    const calls = this.#calls;
+    const parents = new Map(this.#spanParents);
+    for (const call of calls) {
+      const s = call.spanSource;
+      if (s) parents.set(`${s.traceId}:${s.spanId}`, s.parentSpanId);
+    }
+    for (const call of calls) {
+      const s = call.spanSource;
+      if (!s) continue;
+      const ancestors = new Set(s.ancestors);
+      const visited = new Set<string>([s.spanId]);
+      let parent = s.parentSpanId;
+      while (parent && !visited.has(parent)) {
+        ancestors.add(parent);
+        visited.add(parent);
+        // Map.get alone cannot distinguish a known root from an evicted/unknown edge.
+        if (!parents.has(`${s.traceId}:${parent}`)) break;
+        parent = parents.get(`${s.traceId}:${parent}`);
+      }
+      s.ancestors = [...ancestors];
+      s.ancestorsComplete = s.ancestorsComplete === true || parent === undefined;
+    }
+  }
+
+  /** Idempotent segment filtering; retain answer/ancestry evidence until capture finishes. */
+  #filterSpanCalls(): void {
+    this.#completeSpanAncestry();
+    const calls = this.#calls;
+    const skipped = skippedSpanCalls(calls, Date.now());
+    if (!skipped.size) return;
+    const before = [...calls];
+    const removedBefore = (n: number): number =>
+      before.slice(0, n).filter((c) => skipped.has(c)).length;
+    if (this.#primary) this.#primary.calls -= removedBefore(this.#primary.calls);
+    if (this.#outcome) this.#outcome.calls -= removedBefore(this.#outcome.calls);
+    const removed = [...skipped].reduce((n, c) => n + c.callCount, 0);
+    this.#callSeq -= removed;
+    this.#callCount -= skipped.size;
+    calls.length = 0;
+    calls.push(...before.filter((c) => !skipped.has(c)));
+    let index = before[0]?.callIndex ?? 1;
+    for (const call of this.#calls) {
+      // Preserve published indices; unpublished calls close the gaps left by skipped calls.
+      if (!call.callEventEmitted) call.callIndex = index;
+      index = (call.callIndex ?? index) + call.callCount;
+    }
+    if (this.#last && skipped.has(this.#last)) this.#last = this.#calls.at(-1);
+    if (this.#lastOk) {
+      if (skipped.has(this.#lastOk.call)) {
+        this.#lastOk = undefined;
+        for (const [seq, call] of this.#calls.entries()) {
+          if (!call.errorType) this.#lastOk = { call, seq };
+        }
+      } else this.#lastOk.seq -= removedBefore(this.#lastOk.seq + 1);
+    }
+    for (const call of this.#pendingOverflowCalls.values()) {
+      if (!call.callEventEmitted && call.callIndex) call.callIndex -= removed;
+    }
+    // Immediate span recording may have selected a redundant parent's answer.
+    if (this.#spanResponseSource && skipped.has(this.#spanResponseSource)) {
+      const keptSpan = this.#calls.findLast((c) => c.spanSource && !c.errorType);
+      this.#spanResponseText = this.capture.answerText ? keptSpan?.answerText : undefined;
+      this.#spanResponseSource = keptSpan;
+    }
+    if (this.#answerSource && skipped.has(this.#answerSource)) {
+      const keptAnswer = this.#calls.findLast((c) => !c.errorType && c.answerText);
+      this.#answer = keptAnswer?.answerText;
+      this.#answerSource = keptAnswer;
+    }
+    for (const call of before) {
+      if (skipped.has(call)) {
+        call.answerText = undefined;
+        call.content = undefined;
+        call.callEventPending = false;
+      }
+    }
   }
 
   #emitPendingCalls(): void {
@@ -1790,7 +1907,12 @@ export class Interaction {
     const folded = this.#overflow.get(key);
     if (folded) foldCall(folded, call);
     else {
-      const first: RecordedCall = { ...call, matched: true };
+      const first: RecordedCall = {
+        ...call,
+        matched: true,
+        spanSource: undefined,
+        answerText: undefined,
+      };
       first.overflow = {
         ok: !call.errorType,
         unpricedOk: !call.errorType && call.costUsd === undefined,
@@ -2168,7 +2290,7 @@ export class Interaction {
       for (const fn of this.#beforeEnd.splice(0)) safe(fn, 'pause');
       // Calls whose outcome never arrived are sent now, as unknown: the next segment starts empty.
       for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'pause');
-      responseText ??= this.#spanResponseText;
+      this.#filterSpanCalls();
       const extras = customProperties(extraProperties, this.capture);
       const built = safe(
         () =>
@@ -2207,6 +2329,7 @@ export class Interaction {
       this.#toolsById.clear();
       this.#clientDisconnected = false;
       this.#firstToken = this.#spanResponseText = undefined;
+      this.#spanResponseSource = this.#answerSource = undefined;
       // Snapshots carry no content, so a resumed segment classifies from its own text only.
       this.#prompt = this.#answer = this.#messages = undefined;
       // Delivery can reenter and record usage. The closed segment is already detached.
@@ -2267,6 +2390,7 @@ export class Interaction {
     for (const p of Array.isArray(snapshot.pending_calls) ? snapshot.pending_calls : []) {
       if (!p || typeof p !== 'object') continue;
       const restored = restorePending(p, PENDING_CALL_FIELDS);
+      if (validSpanSource(p.span_source)) restored.spanSource = p.span_source;
       const c = {
         ...restored,
         // Older snapshots lack matching state: keep their conservative no-match behavior.
@@ -2319,6 +2443,7 @@ export class Interaction {
   }
 
   #snapshot(): PausedInteraction {
+    this.#completeSpanAncestry();
     const s: PausedInteraction = {
       interaction_id: this.id,
       conversation_id: this.conversationId,
@@ -2346,6 +2471,7 @@ export class Interaction {
     // `call_index` is only needed by call events, which `emitLlmCalls` sends.
     const callRecord = (c: RecordedCall): Record<string, unknown> => {
       const record = pendingRecord(c, PENDING_CALL_FIELDS);
+      if (c.spanSource) record.span_source = c.spanSource;
       if (!state.config.emitLlmCalls) Reflect.deleteProperty(record, 'call_index');
       return record;
     };
@@ -2494,21 +2620,13 @@ export class Interaction {
     // A pause a tool-event callback requested stands unless the caller named a final status.
     if (!endReason && status === undefined && this.#pausedAt !== undefined)
       return this.#pausedResponse;
+    this.#filterSpanCalls();
     this.#close();
     this.#settled = true;
     this.#emitPendingCalls();
     const extras = customProperties(extraProperties, this.capture);
     const built = safe(
-      () =>
-        this.#build(
-          status,
-          errorType,
-          responseText ?? this.#spanResponseText,
-          pauseReason,
-          endReason,
-          blockReason,
-          true,
-        ),
+      () => this.#build(status, errorType, responseText, pauseReason, endReason, blockReason, true),
       'end',
     );
     if (built) dropSdkAliases(extras, built);
@@ -2552,6 +2670,7 @@ export class Interaction {
         }
       });
     this.#prompt = this.#answer = this.#messages = undefined;
+    this.#spanResponseSource = this.#answerSource = undefined;
     return props;
   }
 
@@ -2772,9 +2891,20 @@ export class Interaction {
     beforeCapture?: () => void,
   ) {
     // Redaction may record buffered usage; capture the segment only after it returns.
-    const text =
-      responseText !== undefined && this.capture.answerText ? redactText(responseText) : undefined;
-    beforeCapture?.();
+    let selected = responseText ?? this.#spanResponseText;
+    let captured: string | undefined;
+    let text: string | undefined;
+    do {
+      captured = selected;
+      text = selected !== undefined && this.capture.answerText ? redactText(selected) : undefined;
+      beforeCapture?.();
+      this.#filterSpanCalls();
+      // A callback can add a span that changes the inferred response. Redact that
+      // answer too, then settle any calls recorded by its capture callbacks.
+      selected = responseText ?? this.#spanResponseText;
+    } while (selected !== captured);
+    this.#spanParents.clear();
+    for (const call of this.#calls) call.answerText = undefined;
     const calls = this.#allCalls();
     const last = this.#last;
     if (status === 'error' && errorType === 'app_error') {
@@ -3052,6 +3182,8 @@ function creditedTotal(calls: readonly RecordedCall[]): number | undefined {
 function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
   kept.matched = true;
   kept.spanId ??= later.spanId;
+  kept.spanSource ??= later.spanSource;
+  kept.answerText = later.answerText ?? kept.answerText;
   // The adapter's view of the call wins; a span fills in what it lacks.
   kept.content = later.fromSpan ? (kept.content ?? later.content) : (later.content ?? kept.content);
   if (later.callCount > kept.callCount && !kept.creditsExplicit) kept.credits = later.credits;

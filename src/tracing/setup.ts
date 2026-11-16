@@ -1,3 +1,5 @@
+import { openInteraction } from '../core/interaction.js';
+import { asString } from './attributes.js';
 import { trace, type Context } from '@opentelemetry/api';
 import {
   BatchSpanProcessor,
@@ -178,6 +180,7 @@ class RudderStackSpanProcessor implements SpanProcessor {
       )
         currentInteraction()?.resume();
       this.#tag(span, parentContext);
+      this.#recordAncestry(span, currentInteraction()?.id);
     });
     this.inner.onStart(span, parentContext);
   }
@@ -213,10 +216,26 @@ class RudderStackSpanProcessor implements SpanProcessor {
     if (Object.keys(held).length > 0) this.#heldIdentity.set(span, held);
   }
 
+  #recordAncestry(span: ReadableSpan, interactionId?: string): void {
+    if (this.analytics === false) return;
+    const id = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]) ?? interactionId;
+    const context = span.spanContext();
+    if (id)
+      openInteraction(id)?.recordSpanAncestry(
+        context.traceId,
+        context.spanId,
+        span.parentSpanContext?.spanId,
+      );
+  }
+
   onEnd(span: ReadableSpan): void {
     if (this.#untracked.has(span)) return;
-    const analytics = this.analytics;
-    if (analytics !== false) safe(() => recordSpan(span, this.preset, analytics));
+    safe(() => {
+      if (this.analytics !== false) {
+        this.#recordAncestry(span);
+        recordSpan(span, this.preset, this.analytics);
+      }
+    });
     this.inner.onEnd(span);
   }
 

@@ -103,6 +103,34 @@ export const CONTENT_ATTRIBUTE_KEYS: readonly string[] = [
   'ai.response.tool_calls',
 ];
 
+/** Supported output content, shared with the privacy content key list above. */
+export const OUTPUT_ATTRIBUTE_KEYS: readonly string[] = CONTENT_ATTRIBUTE_KEYS.filter(
+  (name) =>
+    name.startsWith('ai.response.') ||
+    [
+      'gen_ai.output.messages',
+      'gen_ai.tool.call.result',
+      'output.value',
+      'ai.toolCall.result',
+      'ai.value',
+      'ai.values',
+      'ai.embedding',
+      'ai.embeddings',
+      'ai.ranking',
+      'ai.decision.answers',
+      'traceloop.entity.output',
+      'pydantic_ai.all_messages',
+      'all_messages_events',
+      'final_result',
+      'tool_response',
+      'pydantic_ai.decision.answers',
+      'mirascope.response.messages',
+      'mirascope.response.content',
+      'mirascope.trace.output',
+      'mirascope.annotation.reasoning',
+    ].includes(name),
+);
+
 /**
  * Generic attribute keys that are content only on spans from the named instrumentation scope.
  * Identical to the Python SDK's `SCOPED_CONTENT_ATTRIBUTE_KEYS`.
@@ -133,6 +161,17 @@ export const CONTENT_ATTRIBUTE_PREFIXES: readonly string[] = [
   // Vercel AI SDK: ai.prompt, ai.prompt.messages, ai.prompt.tools, ai.prompt.toolChoice
   'ai.prompt',
 ];
+
+/** Supported output content prefixes, shared with the privacy content prefix list. */
+export const OUTPUT_ATTRIBUTE_PREFIXES: readonly string[] = CONTENT_ATTRIBUTE_PREFIXES.filter(
+  (prefix) =>
+    [
+      'gen_ai.completion',
+      'llm.output_messages',
+      'embedding.embeddings',
+      'reranker.output_documents',
+    ].includes(prefix),
+);
 
 /**
  * Attribute key prefixes that are never exported, whatever `captureContent` says: the Vercel AI SDK
