@@ -361,6 +361,46 @@ describe.each(['first segment', 'after a JSON restore'] as const)(
   },
 );
 
+it.each(['in-process', 'json'] as const)(
+  'fires a tool whose wait a call ends after the pass that skipped it (%s)',
+  (mode) => {
+    const raced = new Set<string>();
+    // Records the agent's next call once, from inside a rule of the pause's tool-event pass.
+    const during = (agent: string) => {
+      if (!raced.has(agent)) {
+        raced.add(agent);
+        i.recordCall(call(agent, 20));
+      }
+      return true;
+    };
+    const a = setup({
+      eventRules: {
+        tools: {
+          lookup: { event: 'Looked Up', when: () => during('researcher') },
+          search: { event: 'Searched', when: () => during('planner') },
+          plan: 'Planned',
+        },
+      },
+    });
+    let i = startInteraction({ userId: 'u' });
+    i.recordCall(call('researcher'));
+    i.recordToolCall(3, [
+      { id: 's1', name: 'search', agentName: 'researcher' },
+      { id: 'p1', name: 'plan', agentName: 'planner' },
+      { name: 'lookup' },
+    ]);
+    const snapshot = i.pause();
+    expect(toolCounts(a)).toEqual([3]);
+    expect(toolEvents(a, 'Searched')).toEqual([['s1', 'unknown']]);
+    expect(toolEvents(a, 'Planned')).toEqual([['p1', 'unknown']]);
+    if (mode === 'in-process') i.resume();
+    else i = startInteraction({ resume: portable(snapshot) });
+    i.end();
+    expect(toolCounts(a)).toEqual([3, 0]);
+    expect(a.named('Planned')).toHaveLength(1);
+  },
+);
+
 it('never counts a pending tool of a run that is not resumed', () => {
   const a = setup({ eventRules: { tools: { approve_me: 'Approved' } } });
   const i = startInteraction({ userId: 'u' });
