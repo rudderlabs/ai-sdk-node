@@ -38,7 +38,7 @@ export default defineConfig(
   },
   {
     // Tests and examples favour readability over strict typing of mock payloads.
-    files: ['test/**', 'testkit/**', 'examples/**'],
+    files: ['test/**', 'testkit/**', 'examples/**', 'bench/**', 'load/**'],
     rules: {
       '@typescript-eslint/no-non-null-assertion': 'off',
       '@typescript-eslint/no-unsafe-assignment': 'off',

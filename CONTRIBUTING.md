@@ -29,18 +29,20 @@ scripts/            example tiers (run-tier.mjs), peer-version installer, cookie
 
 ## Everyday commands
 
-| Command                                                 | What it does                                                                                                          |
-| ------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| `npm test`                                              | Unit tests                                                                                                            |
-| `npm run test:coverage`                                 | Unit tests with coverage thresholds                                                                                   |
-| `npm run build`                                         | Dual ESM + CJS build with type declarations into `dist/`                                                              |
-| `npm run test:examples`                                 | Runs every example as a real process against the mock LLM server and mock data plane (build first)                    |
-| `npm run test:examples:ollama` / `:litellm` / `:live`   | Runs examples through the recording proxy against Ollama, a LiteLLM proxy or the real APIs ([tiers](#example-tiers))  |
-| `npm run lint` / `npm run format` / `npm run typecheck` | ESLint, Prettier, `tsc --noEmit` (`lint:fix` and `format:check` also exist)                                           |
-| `npm run check:package`                                 | Build, publint, are-the-types-wrong and `npm pack` contents check                                                     |
-| `npm run check:types`                                   | Type-checks an app using every entry point against the built `dist/` declarations, `skipLibCheck` off (build first)   |
-| `npm run check:security`                                | `npm audit` of the production dependencies (high and above)                                                           |
-| `npm run peers:lowest` / `npm run peers:latest`         | Swap the provider packages to the lowest or latest version the peer ranges allow (then `npm test`; `npm ci` restores) |
+| Command                                                 | What it does                                                                                                                                   |
+| ------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- |
+| `npm test`                                              | Unit tests                                                                                                                                     |
+| `npm run test:coverage`                                 | Unit tests with coverage thresholds                                                                                                            |
+| `npm run build`                                         | Dual ESM + CJS build with type declarations into `dist/`                                                                                       |
+| `npm run test:examples`                                 | Runs every example as a real process against the mock LLM server and mock data plane (build first)                                             |
+| `npm run test:examples:ollama` / `:litellm` / `:live`   | Runs examples through the recording proxy against Ollama, a LiteLLM proxy or the real APIs ([tiers](#example-tiers))                           |
+| `npm run bench`                                         | Overhead benchmarks: per interaction, per stream chunk and per MCP call, with and without the SDK ([docs/performance.md](docs/performance.md)) |
+| `npm run load`                                          | Load test: sustained interactions and MCP calls through the real RudderStack client to a local data plane (`LOAD_SECONDS`, `LOAD_RATE`)        |
+| `npm run lint` / `npm run format` / `npm run typecheck` | ESLint, Prettier, `tsc --noEmit` (`lint:fix` and `format:check` also exist)                                                                    |
+| `npm run check:package`                                 | Build, publint, are-the-types-wrong and `npm pack` contents check                                                                              |
+| `npm run check:types`                                   | Type-checks an app using every entry point against the built `dist/` declarations, `skipLibCheck` off (build first)                            |
+| `npm run check:security`                                | `npm audit` of the production dependencies (high and above)                                                                                    |
+| `npm run peers:lowest` / `npm run peers:latest`         | Swap the provider packages to the lowest or latest version the peer ranges allow (then `npm test`; `npm ci` restores)                          |
 
 ## Testing rules
 
