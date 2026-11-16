@@ -962,6 +962,38 @@ it.each(['segment', 'in-process', 'json'])(
   },
 );
 
+it.each(['segment', 'in-process', 'json'])(
+  'R6 typed nested buffers stay out of telemetry (%s)',
+  (mode) => {
+    class Payload {
+      readonly body = Buffer.from('customer-binary-S3cr3t');
+      readonly nested = Object.freeze({ body: new Uint8Array([83, 51]), keep: 'ok' });
+    }
+    for (const captureContent of [false, { answerText: true }, { llmCalls: true }]) {
+      const a = setup({ emitLlmCalls: true, captureContent });
+      const value = Object.freeze(new Payload());
+      const i = reviewPending(a, mode, (i) =>
+        i.recordCall({
+          ...wrapper,
+          outputToolCalls: [{ name: 'lookup', arguments: value }],
+          inputMessages: [
+            {
+              role: 'user',
+              parts: [{ type: 'tool_call', id: 't', name: 'lookup', arguments: value }],
+            },
+          ],
+        }),
+      );
+      i.end();
+      const telemetry = JSON.stringify(a.events);
+      expect(telemetry).not.toContain('customer-binary-S3cr3t');
+      expect(telemetry).not.toContain('"body"');
+      if (typeof captureContent === 'object' && 'llmCalls' in captureContent)
+        expect(telemetry).toContain('ok');
+    }
+  },
+);
+
 it('R1 credits follow retained status and successful twin replacement', () => {
   for (const errorType of [undefined, 'timeout', 'cancelled'])
     for (const integration of ['openai', 'tracing'] as const)
