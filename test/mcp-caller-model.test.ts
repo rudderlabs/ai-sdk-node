@@ -8,7 +8,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import { wrapMcpServer } from '../src/mcp/index.ts';
 import { resetMcpMemory } from '../src/mcp/memory.ts';
-import { callerModel } from '../src/mcp/util.ts';
+import { CALLER_MODEL, CALLER_MODEL_META, callerModel, MAX_LABEL_LENGTH } from '../src/mcp/util.ts';
 import { setup } from './helpers.ts';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- raw JSON-RPC over both SDK lines' transports */
@@ -20,9 +20,16 @@ interface Case {
 }
 const fixture = JSON.parse(
   readFileSync(new URL('../spec/fixtures/mcp-caller-model-v0.1.json', import.meta.url), 'utf8'),
-) as { cases: Case[] };
+) as { meta_keys: string[]; model_pattern: string; max_length: number; cases: Case[] };
 
 describe('callerModel (spec/fixtures/mcp-caller-model-v0.1.json)', () => {
+  it('uses the shared keys, pattern and bound', () => {
+    expect(CALLER_MODEL_META).toEqual(fixture.meta_keys);
+    expect(CALLER_MODEL.source).toBe(fixture.model_pattern);
+    expect(CALLER_MODEL.flags).toBe('');
+    expect(MAX_LABEL_LENGTH).toBe(fixture.max_length);
+  });
+
   it.each(fixture.cases)('$name', ({ meta, expected }) => {
     expect(callerModel(meta)).toEqual(expected ?? {});
   });
