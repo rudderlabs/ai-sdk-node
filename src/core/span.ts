@@ -61,6 +61,9 @@ export interface WrapperSpan extends SdkSpanContext {
   rawResponse?: boolean | undefined;
   error?: unknown;
   parentSpanId?: string | undefined;
+  /** The currently known SDK message fields used before covering an OTel call. */
+  spanName?: string;
+  spanAttributes?: Record<string, unknown>;
 }
 const validTrace = (id: unknown): id is string =>
   typeof id === 'string' && /^[a-f0-9]{32}$/.test(id) && !/^0+$/.test(id);
@@ -112,7 +115,7 @@ function innermost(interaction: Interaction, extra?: SdkSpanContext): SdkSpanCon
 function otelCallContext(
   interaction: Interaction,
   active: SdkSpanContext | undefined,
-  destination: ReturnType<typeof capturedDestination>,
+  destination: WrapperSpan,
 ):
   | {
       traceId: string;
@@ -122,23 +125,37 @@ function otelCallContext(
     }
   | undefined {
   try {
-    if (interaction.ended || !canSendSpan(destination)) return undefined;
+    if (interaction.ended) return undefined;
     const api = optionalRequire('@opentelemetry/api') as typeof OtelApi;
     const otel = api.trace.getSpan(api.context.active());
     const seen = otel ? state.otelCallSpans.get(otel) : undefined;
     if (seen?.interactionId !== interaction.id || !otel?.isRecording()) return undefined;
     if ((innermost(interaction, active)?.seq ?? 0) > seen.seq) return undefined;
     const { traceId, spanId } = otel.spanContext();
+    const parent = (otel as { parentSpanContext?: { spanId?: unknown } }).parentSpanContext;
+    const parentSpanId = seen.replaced
+      ? spanId
+      : validSpan(parent?.spanId)
+        ? parent.spanId
+        : undefined;
+    if (
+      !canSendSpan({
+        ...destination,
+        traceId,
+        spanId: seen.replaced ? destination.spanId : spanId,
+        parentSpanId,
+      })
+    )
+      return undefined;
     if (seen.replaced)
       return { traceId, spanId: randomId(8), parentSpanId: spanId, otelReplacement: undefined };
     seen.replaced = true;
     // Fixes the interaction's SDK trace as a child span would, so a pause snapshot carries it.
     interaction.spanTraceId(traceId, true);
-    const parent = (otel as { parentSpanContext?: { spanId?: unknown } }).parentSpanContext;
     return {
       traceId,
       spanId,
-      parentSpanId: validSpan(parent?.spanId) ? parent.spanId : undefined,
+      parentSpanId,
       otelReplacement: seen,
     };
   } catch {
@@ -164,14 +181,19 @@ export function sdkOwnsCall(interaction: Interaction): boolean {
   }
   return false;
 }
-function canSendSpan(ctx: Pick<WrapperSpan, 'analytics' | 'identity' | 'messageContext'>): boolean {
+function canSendSpan(ctx: WrapperSpan): boolean {
   return (
     !!ctx.analytics &&
-    normalizedSpanDestinationFits({
-      identity: ctx.identity,
-      messageContext: ctx.messageContext,
-      wrapperLibrary: ctx.messageContext?.wrapperLibrary as SpanTrackWrapper | undefined,
-    })
+    normalizedSpanDestinationFits(
+      sdkNormalizedSpan(
+        ctx,
+        ctx.spanName ?? 'chat',
+        ctx.spanAttributes ?? {},
+        ctx.interaction,
+        ctx.error,
+      ),
+      sdkSpanOptions(ctx),
+    )
   );
 }
 function capturedDestination(interaction: Interaction | undefined) {
@@ -222,30 +244,21 @@ export function beginWrapperSpan(
     }
     // The first SDK call takes the enclosing model-call span’s IDs.
     const destination = capturedDestination(interaction);
-    const owner = otelCallContext(interaction, active, destination);
-    const ctx: WrapperSpan = owner
-      ? {
-          ...destination,
-          ...owner,
-          interactionId: interaction.id,
-          startedAt,
-          ended: false,
-          parent: active,
-          seq: ++state.spanSeq,
-          call: true,
-          otelReplaced: owner.otelReplacement !== undefined,
-        }
-      : {
-          ...destination,
-          ...spanParent(interaction, active),
-          interactionId: interaction.id,
-          spanId: randomId(8),
-          startedAt,
-          ended: false,
-          parent: active,
-          seq: ++state.spanSeq,
-          call: true,
-        };
+    const ctx: WrapperSpan = {
+      ...destination,
+      ...spanParent(interaction, active),
+      interactionId: interaction.id,
+      spanId: randomId(8),
+      startedAt,
+      ended: false,
+      parent: active,
+      seq: ++state.spanSeq,
+      call: true,
+      spanName: wrapperSpanName(call),
+      spanAttributes: wrapperSpanAttributes(call),
+    };
+    const owner = otelCallContext(interaction, active, ctx);
+    if (owner) Object.assign(ctx, owner, { otelReplaced: owner.otelReplacement !== undefined });
     // Flush also finishes unread streams with adopted IDs.
     registerPendingWrapperSpan(ctx, () => {
       // A synchronous report can reenter flush from a credits or transport callback.
@@ -264,6 +277,73 @@ export function beginWrapperSpan(
 function hrTime(ms: number): [number, number] {
   return [Math.floor(ms / 1000), Math.floor((ms % 1000) * 1_000_000)];
 }
+function sdkSpanOptions(ctx: WrapperSpan, contentMasked = false) {
+  return {
+    captureContent: ctx.captureContent,
+    contentMasked,
+    identity: ctx.identity,
+    messageContext: ctx.messageContext,
+    wrapperLibrary: ctx.messageContext?.wrapperLibrary as SpanTrackWrapper | undefined,
+    traceIdentityFallback: false,
+  };
+}
+function sdkNormalizedSpan(
+  ctx: WrapperSpan,
+  name: string,
+  attributes: Record<string, unknown>,
+  interaction: Interaction | undefined,
+  error?: unknown,
+  failed = error !== undefined,
+): NormalizedSpan {
+  const endedAt = ctx.finishedAt ?? Date.now();
+  const errorMessage =
+    error instanceof Error ? error.message : typeof error === 'string' ? error : undefined;
+  const { userId, anonymousId } = ctx.identity;
+  const attrs = {
+    ...attributes,
+    ...(interaction
+      ? {
+          'rudderstack.interaction_id': interaction.id,
+          'gen_ai.conversation.id': interaction.conversationId,
+        }
+      : {}),
+    ...(userId ? { 'user.id': userId } : {}),
+    ...(anonymousId ? { 'rudderstack.anonymous_id': anonymousId } : {}),
+  };
+  return {
+    name,
+    kind: attributes['gen_ai.operation.name'] === 'chat' ? 2 : 0,
+    spanContext: () => ({ traceId: ctx.traceId, spanId: ctx.spanId, traceFlags: 1 }),
+    parentSpanContext: ctx.parentSpanId
+      ? { traceId: ctx.traceId, spanId: ctx.parentSpanId, traceFlags: 1 }
+      : undefined,
+    startTime: hrTime(ctx.startedAt),
+    endTime: hrTime(Math.max(ctx.startedAt, endedAt)),
+    status: { code: failed ? 2 : 1, ...(errorMessage ? { message: errorMessage } : {}) },
+    attributes: attrs,
+    events: !failed
+      ? []
+      : [
+          {
+            name: 'exception',
+            time: hrTime(endedAt),
+            attributes: {
+              'exception.type':
+                error !== null && (typeof error === 'object' || typeof error === 'function')
+                  ? (error.constructor?.name ?? typeof error)
+                  : typeof error,
+              ...(errorMessage ? { 'exception.message': errorMessage } : {}),
+            },
+          },
+        ],
+    links: [],
+    resource: { attributes: {} },
+    instrumentationScope: { name: LIBRARY_NAME, version: VERSION },
+    droppedAttributesCount: 0,
+    droppedEventsCount: 0,
+    droppedLinksCount: 0,
+  };
+}
 function send(
   ctx: WrapperSpan,
   name: string,
@@ -276,62 +356,8 @@ function send(
   safe(() => {
     const analytics = ctx.analytics;
     if (!analytics) return;
-    const endedAt = ctx.finishedAt ?? Date.now();
-    const errorMessage =
-      error instanceof Error ? error.message : typeof error === 'string' ? error : undefined;
-    const { userId, anonymousId } = ctx.identity;
-    const attrs = {
-      ...attributes,
-      ...(interaction
-        ? {
-            'rudderstack.interaction_id': interaction.id,
-            'gen_ai.conversation.id': interaction.conversationId,
-          }
-        : {}),
-      ...(userId ? { 'user.id': userId } : {}),
-      ...(anonymousId ? { 'rudderstack.anonymous_id': anonymousId } : {}),
-    };
-    const normalized: NormalizedSpan = {
-      name,
-      kind: attributes['gen_ai.operation.name'] === 'chat' ? 2 : 0,
-      spanContext: () => ({ traceId: ctx.traceId, spanId: ctx.spanId, traceFlags: 1 }),
-      parentSpanContext: ctx.parentSpanId
-        ? { traceId: ctx.traceId, spanId: ctx.parentSpanId, traceFlags: 1 }
-        : undefined,
-      startTime: hrTime(ctx.startedAt),
-      endTime: hrTime(Math.max(ctx.startedAt, endedAt)),
-      status: { code: failed ? 2 : 1, ...(errorMessage ? { message: errorMessage } : {}) },
-      attributes: attrs,
-      events: !failed
-        ? []
-        : [
-            {
-              name: 'exception',
-              time: hrTime(endedAt),
-              attributes: {
-                'exception.type':
-                  error !== null && (typeof error === 'object' || typeof error === 'function')
-                    ? (error.constructor?.name ?? typeof error)
-                    : typeof error,
-                ...(errorMessage ? { 'exception.message': errorMessage } : {}),
-              },
-            },
-          ],
-      links: [],
-      resource: { attributes: {} },
-      instrumentationScope: { name: LIBRARY_NAME, version: VERSION },
-      droppedAttributesCount: 0,
-      droppedEventsCount: 0,
-      droppedLinksCount: 0,
-    };
-    const message = normalizedSpanToTrackMessage(normalized, {
-      captureContent: ctx.captureContent,
-      contentMasked,
-      identity: ctx.identity,
-      messageContext: ctx.messageContext,
-      wrapperLibrary: ctx.messageContext?.wrapperLibrary as SpanTrackWrapper | undefined,
-      traceIdentityFallback: false,
-    });
+    const normalized = sdkNormalizedSpan(ctx, name, attributes, interaction, error, failed);
+    const message = normalizedSpanToTrackMessage(normalized, sdkSpanOptions(ctx, contentMasked));
     if (!message) return;
     rememberClient(analytics);
     state.unflushed = true;
@@ -416,18 +442,7 @@ function sendWrapperSpan(
   httpStatus: number | undefined,
 ): void {
   safe(() => {
-    const attributes: Record<string, unknown> = {
-      'rudderstack.span_source': 'wrapper',
-      'http.response.status_code': httpStatus,
-      'gen_ai.operation.name': 'chat',
-      'gen_ai.provider.name': call.provider,
-      'gen_ai.request.model': call.requestedModel ?? call.model,
-      'gen_ai.response.model': call.model,
-      'gen_ai.response.id': call.responseId,
-      'gen_ai.usage.input_tokens': call.usageKnown === false ? undefined : call.inputTokens,
-      'gen_ai.usage.output_tokens': call.usageKnown === false ? undefined : call.outputTokens,
-      'gen_ai.response.finish_reasons': call.finishReason ? [call.finishReason] : undefined,
-    };
+    const attributes = wrapperSpanAttributes(call, httpStatus);
     if (!ctx.rawResponse && content?.inputMessages)
       attributes['gen_ai.input.messages'] = content.inputMessages;
     if (!ctx.rawResponse && (content?.outputText !== undefined || content?.outputToolCalls))
@@ -448,7 +463,7 @@ function sendWrapperSpan(
       ];
     send(
       ctx,
-      `chat ${call.requestedModel ?? call.model ?? ''}`.trim(),
+      wrapperSpanName(call),
       attributes,
       interaction,
       ctx.rawResponse ? call.errorType : (ctx.error ?? call.errorType),
@@ -456,6 +471,23 @@ function sendWrapperSpan(
       call.errorType !== undefined,
     );
   }, 'span.finish');
+}
+function wrapperSpanName(call: LlmCall): string {
+  return `chat ${call.requestedModel ?? call.model ?? ''}`.trim();
+}
+function wrapperSpanAttributes(call: LlmCall, httpStatus?: number): Record<string, unknown> {
+  return {
+    'rudderstack.span_source': 'wrapper',
+    'http.response.status_code': httpStatus,
+    'gen_ai.operation.name': 'chat',
+    'gen_ai.provider.name': call.provider,
+    'gen_ai.request.model': call.requestedModel ?? call.model,
+    'gen_ai.response.model': call.model,
+    'gen_ai.response.id': call.responseId,
+    'gen_ai.usage.input_tokens': call.usageKnown === false ? undefined : call.inputTokens,
+    'gen_ai.usage.output_tokens': call.usageKnown === false ? undefined : call.outputTokens,
+    'gen_ai.response.finish_reasons': call.finishReason ? [call.finishReason] : undefined,
+  };
 }
 const noop: SpanHandle = Object.freeze({
   traceId: '',
@@ -578,23 +610,27 @@ export function beginIntegrationSpan(
         : (parent?.ctx ?? sdkParent(interaction) ?? integrationParent(interaction));
     // A model run inside an OTel model-call span joins that span, like a wrapper.
     const destination = capturedDestination(interaction);
-    const owner =
-      operation === 'chat' ? otelCallContext(interaction, active, destination) : undefined;
     const ctx: WrapperSpan = {
       ...destination,
       // Background framework work can retain a parent from an earlier interaction.
-      ...(owner ??
-        (parent
-          ? { traceId: parent.ctx.traceId, parentSpanId: parent.ctx.spanId }
-          : spanParent(interaction, active))),
+      ...(parent
+        ? { traceId: parent.ctx.traceId, parentSpanId: parent.ctx.spanId }
+        : spanParent(interaction, active)),
       interactionId: interaction.id,
-      spanId: owner?.spanId ?? randomId(8),
+      spanId: randomId(8),
       startedAt,
       ended: false,
       parent: active,
       seq: ++state.spanSeq,
-      otelReplaced: owner?.otelReplacement !== undefined,
+      spanName: name,
+      spanAttributes: {
+        ...initial,
+        'gen_ai.operation.name': operation,
+        'rudderstack.span_source': 'integration',
+      },
     };
+    const owner = operation === 'chat' ? otelCallContext(interaction, active, ctx) : undefined;
+    if (owner) Object.assign(ctx, owner, { otelReplaced: owner.otelReplacement !== undefined });
     let attributes = initial;
     const result: IntegrationSpan = {
       ctx,
@@ -611,6 +647,11 @@ export function beginIntegrationSpan(
                 Object.entries(more).filter(([, value]) => value !== undefined),
               ),
             };
+          ctx.spanAttributes = {
+            ...attributes,
+            'gen_ai.operation.name': operation,
+            'rudderstack.span_source': 'integration',
+          };
         }, 'integration.attributes');
       },
       end(error, endedAt) {

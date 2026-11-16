@@ -33,7 +33,7 @@ const openai = wrapOpenAI(new OpenAI());
 await aiInteraction({ userId, conversationId }, () => openai.responses.create({ model, input }));
 ```
 
-Already exporting OpenTelemetry spans and adding `emitSpans`? Keep the processor: each model call is still sent once ([one span per call](#one-span-per-call-with-the-span-processor)). Examples: [`openai`](../examples/openai) (product only; `EMIT_SPANS=1` adds spans) and [`tracing-openai-instrumentation`](../examples/tracing-openai-instrumentation) (traces only; `TRACING_SETUP=both` adds the wrapper with `emitSpans`, still one span per call).
+Already exporting OpenTelemetry spans and adding `emitSpans`? Keep the processor: each model call is still sent once ([one span per call](#one-span-per-call-with-the-span-processor)). Examples: [`openai`](../examples/openai) (product only; `EMIT_SPANS=1` adds spans) and [`tracing-openai-instrumentation`](../examples/tracing-openai-instrumentation) (traces only; `TRACING_SETUP=both` adds the wrapper with `emitSpans`, still one span per call). In `both` mode the instrumentation example also registers an in-memory APM exporter and prints the original instrumentation span's name and IDs at shutdown. The SDK span keeps its own span ID and shares the instrumentation span's trace ID.
 
 Install the pinned OpenTelemetry peers (`@opentelemetry/api` `1.9.1`, `@opentelemetry/sdk-trace-base` and `-node` `2.12.0`):
 

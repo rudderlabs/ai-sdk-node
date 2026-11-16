@@ -74,10 +74,22 @@ it('TRACING_SETUP=both sends product events and still one span for the call', as
   const events = await dataPlane.waitFor((e) =>
     e.some((event) => event.event === 'ai_response_received'),
   );
+  const apmLine = run.output().match(/^APM spans: (.+)$/m);
+  expect(apmLine, run.output()).not.toBeNull();
+  const apmSpans = JSON.parse(apmLine![1]!) as Array<{
+    name: string;
+    traceId: string;
+    spanId: string;
+  }>;
+  const instrumentationSpan = apmSpans.find((span) => span.name === 'chat gpt-5-mini');
+  expect(instrumentationSpan).toBeDefined();
   const spans = events.filter((event) => event.event === 'ai_otel_span');
   assertSpanEventsConform(spans);
   // The wrapper's span owns the call: the instrumentation span inside it is not exported.
   expect(spans).toHaveLength(1);
+  // Inner instrumentation is covered; the SDK keeps its own IDs.
+  expect(spans[0]!.properties?.span_id).not.toBe(instrumentationSpan!.spanId);
+  expect(spans[0]!.properties?.trace_id).toBe(instrumentationSpan!.traceId);
   expect(JSON.stringify(spans[0]!.properties?.otlp)).toContain('"rudderstack.span_source"');
   const answer = events.find((event) => event.event === 'ai_response_received')!;
   expect(answer.properties).toMatchObject({ llm_call_count: 1 });

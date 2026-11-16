@@ -6,6 +6,7 @@ import { trace } from '@opentelemetry/api';
 import { registerInstrumentations } from '@opentelemetry/instrumentation';
 import { OpenAIInstrumentation } from '@opentelemetry/instrumentation-openai';
 import { resourceFromAttributes } from '@opentelemetry/resources';
+import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 import { aiInteraction, configure } from '@rudderstack/ai';
 import { wrapOpenAI } from '@rudderstack/ai/openai';
 import { registerTracing } from '@rudderstack/ai/tracing';
@@ -22,9 +23,12 @@ const analytics = new Analytics(RUDDERSTACK_WRITE_KEY, {
 });
 const both = process.env.TRACING_SETUP === 'both';
 if (both) configure({ analytics, emitSpans: true });
+// The app's APM receives the original instrumentation span beside RudderStack's processor.
+const apm = new InMemorySpanExporter();
 const tracing = registerTracing({
   analytics,
   resource: resourceFromAttributes({ 'service.name': 'openai-instrumentation-example' }),
+  spanProcessors: both ? [new SimpleSpanProcessor(apm)] : [],
 });
 registerInstrumentations({ instrumentations: [new OpenAIInstrumentation()] });
 
@@ -58,5 +62,13 @@ await tracer.startActiveSpan(
   },
 );
 
+// InMemorySpanExporter clears its buffer on shutdown, so retain the flushed spans first.
+await tracing.forceFlush();
+const apmSpans = apm.getFinishedSpans().map((span) => ({
+  name: span.name,
+  traceId: span.spanContext().traceId,
+  spanId: span.spanContext().spanId,
+}));
 await tracing.shutdown();
+if (both) console.log(`APM spans: ${JSON.stringify(apmSpans)}`);
 console.log('tracing shut down');
