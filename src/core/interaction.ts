@@ -2851,7 +2851,7 @@ export class Interaction {
         ...pendingRecord(
           {
             ...t,
-            resultSeen: t.structuredCandidate ? t.resultSeen : undefined,
+            // resultSeen stays: seen without an outcome (a duration-only result) still ends a wait.
             eventEmitted: t.structuredCandidate ? t.eventEmitted : undefined,
           },
           PENDING_TOOL_FIELDS,

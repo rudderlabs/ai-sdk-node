@@ -174,6 +174,48 @@ describe.each(['in-process', 'json'] as const)('a tool the pause waits on (%s)',
   });
 });
 
+describe.each(['in-process', 'json'] as const)('a duration-only result (%s)', (mode) => {
+  const continued = (i: Interaction): Interaction => {
+    // A fresh snapshot: the one taken at the pause predates the result.
+    const snapshot = i.pause();
+    if (mode === 'in-process') {
+      i.resume();
+      return i;
+    }
+    return startInteraction({ resume: portable(snapshot) });
+  };
+
+  it('recorded while paused ends the wait: the next pause counts the tool', () => {
+    const a = setup({ eventRules: { tools: { approve_me: 'Approved' } } });
+    const first = startInteraction({ userId: 'u' });
+    first.recordCall(call());
+    first.recordToolCall(1, [{ id: 'call_1', name: 'approve_me' }]);
+    first.pause();
+    first.recordToolResult('call_1', { durationMs: 5 });
+    const i = continued(first);
+    i.pause();
+    expect(toolCounts(a)).toEqual([0, 1]);
+    expect(toolEvents(a, 'Approved')).toEqual([['call_1', 'unknown']]);
+  });
+
+  it('recorded during paused delivery ends the wait: the next pause counts the tool', () => {
+    const a = setup({ eventRules: { tools: { approve_me: 'Approved' } } });
+    const first = startInteraction({ userId: 'u' });
+    first.recordCall(call());
+    first.recordToolCall(1, [{ id: 'call_1', name: 'approve_me' }]);
+    const track = a.track.bind(a);
+    a.track = (message) => {
+      track(message);
+      if (message.event === 'ai_response_received' && a.named('ai_response_received').length === 1)
+        first.recordToolResult('call_1', { durationMs: 5 });
+    };
+    const i = continued(first);
+    i.pause();
+    expect(toolCounts(a)).toEqual([0, 1]);
+    expect(toolEvents(a, 'Approved')).toEqual([['call_1', 'unknown']]);
+  });
+});
+
 it('never counts a pending tool of a run that is not resumed', () => {
   const a = setup({ eventRules: { tools: { approve_me: 'Approved' } } });
   const i = startInteraction({ userId: 'u' });
