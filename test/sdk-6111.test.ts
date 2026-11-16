@@ -297,3 +297,48 @@ it.each(['openai', 'tracing'])(
     expect(callTokens(a)).toEqual([10]);
   },
 );
+
+it.each(
+  (['same segment', 'pending in-process', 'pending json'] as const).flatMap((mode) =>
+    [undefined, 'resp_1'].map((responseId) => ({ mode, responseId })),
+  ),
+)(
+  'F8 a span twin of a wrapper with explicit credits does not run the credits hook ($mode, responseId=$responseId)',
+  ({ mode, responseId }) => {
+    const hookCalls: number[] = [];
+    const a = setup({
+      credits: (c) => {
+        hookCalls.push(c.inputTokens);
+        return 1;
+      },
+    });
+    let i = startInteraction({ userId: 'u' });
+    const wrapper = () =>
+      expect(
+        i.recordCall({ ...span, integration: 'openai', inputTokens: 10, responseId, credits: 7 }),
+      ).toBe(true);
+    if (mode === 'same segment') wrapper();
+    else {
+      const track = a.track.bind(a);
+      a.track = (m) => {
+        track(m);
+        // Accepted during paused delivery: pending for the next segment.
+        if (m.event === 'ai_response_received' && m.properties?.response_status === 'paused')
+          wrapper();
+      };
+      const snapshot = i.pause();
+      a.track = track;
+      if (mode === 'pending json') i = startInteraction({ resume: portable(snapshot) });
+      else i.resume();
+    }
+    // The span stands for the same single call: the wrapper's own credits already cover it.
+    i.recordCall({ ...span, inputTokens: 3, responseId });
+    i.end();
+    expect(segments(a).at(-1)).toMatchObject({
+      llm_call_count: 1,
+      total_input_tokens: 10,
+      total_credits: 7,
+    });
+    expect(hookCalls).toEqual([]);
+  },
+);
