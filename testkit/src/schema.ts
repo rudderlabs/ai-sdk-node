@@ -19,6 +19,7 @@ export const INTEGRATIONS = new Set([
   'anthropic',
   'bedrock',
   'google-genai',
+  'google-adk',
   'vercel-ai-sdk',
   'langchain',
   'claude-agent-sdk',

@@ -67,6 +67,7 @@ This sends `ai_user_prompt_created`, `ai_response_received` (models, tokens, lat
 | [Gateways and routers](#gateways-and-routers)        | `@rudderstack/ai/openai`           | OpenRouter, a LiteLLM proxy, the Vercel AI Gateway                    |
 | [Anthropic](#anthropic)                              | `@rudderstack/ai/anthropic`        | Messages (also Bedrock and Vertex clients), helpers, beta tool runner |
 | [Google Gen AI](#google-gen-ai-gemini-and-vertex-ai) | `@rudderstack/ai/google-genai`     | Gemini API and Vertex AI `generateContent`, chats, function calls     |
+| [Google ADK](docs/integrations.md#google-adk)        | `@rudderstack/ai/google-adk`       | Runner turns, Gemini model calls, tools and agent transfers           |
 | [Amazon Bedrock](#amazon-bedrock-converse)           | `@rudderstack/ai/bedrock`          | Converse and ConverseStream, including tools and cache usage          |
 | [Vercel AI SDK](#vercel-ai-sdk)                      | `@rudderstack/ai/vercel-ai-sdk`    | Every model call and tool-loop step of a wrapped model                |
 | [LangChain and LangGraph](#langchain-and-langgraph)  | `@rudderstack/ai/langchain`        | Every chat model call and tool run in a chain, agent or graph         |
@@ -670,7 +671,7 @@ No API was removed. Behaviour changes:
 - Google Gen AI automatic function calling without streaming reports only the last request's usage, so the call is unpriced.
 - MCP: only servers are tracked (not MCP clients; an agent's MCP calls are reported by its own integration), on `@modelcontextprotocol/sdk` 1.x and `@modelcontextprotocol/server` 2.x (2026-07-28 on 2.x only); `serveStdio` passes no auth info, so `identify` receives `undefined`; windows and counters are in memory per server name, per process ([details](docs/mcp.md#limits)).
 - Not supported: embeddings (`embedContent` and other non-chat methods pass through untracked; spec v0.4 has no embedding event); Bedrock commands other than Converse and callback-style `send()`; legacy v1.1 (`RudderEncrypt:`) cookies; outbound `_meta` for hosted MCP tools (OpenAI `hostedMcpTool`, the Anthropic MCP connector), whose calls the provider makes.
-- Node.js only: Mastra (a Node.js framework), the Vercel AI SDK integration (and with it the Vercel AI Gateway and the `@rudderstack/ai/tracing/vercel-ai-sdk` span processor), `withAiContext` for Fetch-style handlers. Python only: the LiteLLM SDK integration (Node.js covers LiteLLM through its proxy), `aflush()`, `propagate()` (Node.js carries context through `AsyncLocalStorage`), the Django and Flask middleware, MCP servers on the `mcp` package.
+- Node.js only: Mastra (a Node.js framework), the Google ADK TypeScript plugin (Python ADK uses its native OTel spans with `product_events` instead), the Vercel AI SDK integration (and with it the Vercel AI Gateway and the `@rudderstack/ai/tracing/vercel-ai-sdk` span processor), `withAiContext` for Fetch-style handlers. Python only: the LiteLLM SDK integration (Node.js covers LiteLLM through its proxy), `aflush()`, `propagate()` (Node.js carries context through `AsyncLocalStorage`), the Django and Flask middleware, MCP servers on the `mcp` package.
 
 ## Contributing
 

@@ -21,6 +21,7 @@ const entries = [
   'openai',
   'openai-agents',
   'anthropic',
+  'google-adk',
   'vercel-ai-sdk',
   'langchain',
   'claude-agent-sdk',

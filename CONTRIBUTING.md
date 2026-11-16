@@ -57,6 +57,7 @@ This repository owns `spec/`. The Python and Go SDKs copy the files they use byt
 | ---------------------------------- | ------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
 | `conformance-v0.4.json`            | `test/conformance.test.ts`                        | `UPDATE_CONFORMANCE=1 npm test -- conformance` (or `UPDATE_CONFORMANCE=<name>,<name>` for some scenarios) |
 | `mastra-v0.4.json`                 | `test/mastra.test.ts` (Node-only)                 | Edit adapter scenarios; run `npm test -- test/mastra.test.ts`                                             |
+| `google-adk-v0.4.json` (Node-only) | `test/google-adk.test.ts`                         | Update the adapter fixture and real Runner assertions together; Python/Go drivers skip it.                |
 | `tracing-conformance-v0.1.json`    | `test/tracing/conformance.test.ts`                | `UPDATE_FIXTURES=1 npx vitest run test/tracing/conformance`                                               |
 | `tracing-product-events-v0.1.json` | `test/tracing/product-events-conformance.test.ts` | `UPDATE_FIXTURES=1 npx vitest run test/tracing/product-events-conformance`                                |
 | `cookies-v3.json`                  | `test/cookies.test.ts`                            | `node scripts/generate-cookies-fixture.mjs`                                                               |

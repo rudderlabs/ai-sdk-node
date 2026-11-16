@@ -10,6 +10,8 @@ Setup, options and edge cases per integration. The rules every integration share
 - [Google Gen AI](#google-gen-ai)
 - [Vercel AI SDK](#vercel-ai-sdk)
 - [LangChain and LangGraph](#langchain-and-langgraph)
+- [Mastra](#mastra)
+- [Google ADK](#google-adk)
 - [Claude Agent SDK](#claude-agent-sdk)
 - [Request middleware](#request-middleware)
 - [Tracing only](#tracing-only)
@@ -371,6 +373,99 @@ ignores later exports. Borrowed interactions remain caller-owned.
 Mastra spans do **not** emit `ai_otel_span`, including with `emitSpans` enabled.
 Mastra span export under `emitSpans` belongs to the SDK-6799 follow-up.
 See the [runnable example](../examples/mastra).
+
+## Google ADK
+
+Install the TypeScript ADK and register the plugin on a Runner (or InMemoryRunner):
+
+```sh
+npm install --save-exact @rudderstack/ai @google/adk@2.5.0
+```
+
+```ts
+import { Gemini, InMemorySessionService, LlmAgent, Runner } from '@google/adk';
+import { RudderStackAdkPlugin } from '@rudderstack/ai/google-adk';
+
+const appName = 'support';
+const sessionService = new InMemorySessionService();
+const agent = new LlmAgent({
+  name: 'support',
+  instruction: 'Help the user.',
+  model: new Gemini({ model: 'gemini-3.5-flash-lite' }),
+});
+const runner = new Runner({
+  agent,
+  appName,
+  sessionService,
+  plugins: [new RudderStackAdkPlugin({ client, feature: 'support' })],
+});
+const session = await sessionService.createSession({ appName, userId: 'user_42' });
+for await (const event of runner.runAsync({
+  userId: session.userId,
+  sessionId: session.id,
+  newMessage: { role: 'user', parts: [{ text: 'Hello' }] },
+})) {
+  // Handle ADK's original events.
+}
+await client.flush();
+```
+
+The optional peer is `@google/adk >=2.5.0 <3.0.0`. The tested minimum is 2.5.0:
+it supplies the run/agent error notifications and final SSE response lifecycle
+used by this plugin. Development and example installations pin 2.5.0 exactly.
+ADK reads `GOOGLE_GENAI_API_KEY`, `GOOGLE_API_KEY`, then `GEMINI_API_KEY`.
+
+Each `runner.runAsync` turn opens one interaction in `beforeRunCallback` and ends
+it in `afterRunCallback` or `onRunErrorCallback`. Runner `userId` supplies identity;
+`sessionId` supplies `conversation_id`. Explicit plugin options override those
+values. The prompt comes only from that turn's user message; system instructions
+and conversation history are never used as the product prompt.
+
+**Context:** real Runner tests confirm AsyncLocalStorage survives into the plugin's
+run and SSE model callbacks. The plugin captures an active `aiInteraction` at run
+start, reports calls/tools into it and leaves ending to the caller. Consume the
+iterator inside the interaction callback. Creating an iterator inside ALS and
+consuming it later does not start the run there; pass `interaction` explicitly
+when consuming outside ALS. Without either, the plugin owns the interaction.
+An independent turn started after an ended interaction links to it with
+`parent_interaction_id`; child agents inside a turn do not create another answer.
+
+Model calls pair by invocation ID and the identity of ADK's shared request
+`eventActions`, rather than fresh callback Context objects or agent names. This
+keeps parallel sub-agents and concurrent runs on one plugin separate. With
+`StreamingMode.SSE`, partial responses only supply first-token timing; the final
+aggregated response records one request and its last usage, never a sum of running
+totals. An unfinished request at run end is recorded unpriced as cancelled.
+
+Usage and finish reasons reuse the [Google Gen AI](#google-gen-ai) normalizers:
+input is prompt plus tool-use prompt tokens (including cached input); output is
+candidate plus thought tokens, with thoughts also reported as reasoning tokens.
+Gemini's backend determines `gcp.gemini` or `gcp.vertex_ai`. `STOP` maps to `stop`
+(or `tool_calls` for function calls), `MAX_TOKENS` to `length`, and blocked reasons
+to `content_filter`. Register your rates with `registerPrice` to compute cost.
+Failed model calls are unpriced and use the core error classifier. Run and agent
+errors fail the one answer without emitting raw error messages.
+
+Tools include name, duration, success/failure and `agent_name` in `tool_breakdown`
+when enabled. ADK calls the after-tool hook after its tool-error hook too; the
+plugin deduplicates those notifications. `transfer_to_agent` and parallel
+sub-agents contribute their own model calls within the parent interaction.
+**Known limitation:** a child agent run through `AgentTool` isn't counted. ADK
+creates an internal Runner for it without forwarding plugins, so the child's model
+calls, tokens and cost are missing from the answer; its tool record stays.
+
+`captureContent` is off by default. Opting in uses the shared masking and redaction
+pipeline for prompt, answer and per-call messages. Per-call content also requires
+`emitLlmCalls`. Tool arguments/results are passed to the core's tool-rule pipeline,
+which controls content capture and masking just as for other adapters.
+All plugin callbacks return `undefined` and contain tracking failures with `safe()`;
+they do not replace ADK events or results.
+
+The plugin never emits `ai_otel_span`, even with `emitSpans` enabled. ADK span export
+under `emitSpans` belongs to SDK-6799. This integration is **Node.js only**: ADK also
+has Python and Go SDKs. In Python, ADK's native OTel spans with `product_events`
+give the same answer ([guide](https://github.com/rudderlabs/ai-sdk-python/blob/main/docs/tracing.md#google-adk));
+ADK Go's spans don't map cleanly yet. See the [runnable example](../examples/google-adk).
 
 ## Claude Agent SDK
 

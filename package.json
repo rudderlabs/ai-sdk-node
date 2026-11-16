@@ -1,7 +1,7 @@
 {
   "name": "@rudderstack/ai",
   "version": "0.13.0",
-  "description": "Automatic RudderStack AI product events and MCP server events for Node.js AI apps: OpenAI, OpenAI Agents, Anthropic, Google Gen AI, Amazon Bedrock, Vercel AI SDK, LangChain.js, the Claude Agent SDK and Mastra",
+  "description": "Automatic RudderStack AI product events and MCP server events for Node.js AI apps: OpenAI, OpenAI Agents, Anthropic, Google Gen AI, Google ADK, Amazon Bedrock, Vercel AI SDK, LangChain.js, the Claude Agent SDK and Mastra",
   "keywords": [
     "rudderstack",
     "analytics",
@@ -19,7 +19,8 @@
     "mcp",
     "model-context-protocol",
     "product-analytics",
-    "mastra"
+    "mastra",
+    "google-adk"
   ],
   "homepage": "https://github.com/rudderlabs/ai-sdk-node#readme",
   "bugs": {
@@ -82,6 +83,16 @@
       "require": {
         "types": "./dist/bedrock.d.cts",
         "default": "./dist/bedrock.cjs"
+      }
+    },
+    "./google-adk": {
+      "import": {
+        "types": "./dist/google-adk.d.mts",
+        "default": "./dist/google-adk.mjs"
+      },
+      "require": {
+        "types": "./dist/google-adk.d.cts",
+        "default": "./dist/google-adk.cjs"
       }
     },
     "./google-genai": {
@@ -232,6 +243,7 @@
     "@anthropic-ai/claude-agent-sdk": ">=0.3.142 <0.4.0",
     "@anthropic-ai/sdk": ">=0.100.0 <1.0.0 || >=1.0.0 <2.0.0",
     "@aws-sdk/client-bedrock-runtime": ">=3.779.0 <4.0.0",
+    "@google/adk": ">=2.5.0 <3.0.0",
     "@google/genai": ">=2.0.0 <3.0.0",
     "@langchain/core": ">=1.2.14 <2.0.0",
     "@mastra/core": ">=1.82.0 <2.0.0",
@@ -256,6 +268,9 @@
       "optional": true
     },
     "@aws-sdk/client-bedrock-runtime": {
+      "optional": true
+    },
+    "@google/adk": {
       "optional": true
     },
     "@google/genai": {
@@ -308,6 +323,7 @@
     "@commitlint/cli": "21.2.4",
     "@commitlint/config-conventional": "21.2.4",
     "@eslint/js": "10.0.1",
+    "@google/adk": "2.5.0",
     "@google/genai": "2.31.0",
     "@langchain/anthropic": "1.6.0",
     "@langchain/core": "1.3.0",
