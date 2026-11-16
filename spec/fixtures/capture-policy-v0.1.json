@@ -1,7 +1,7 @@
 {
   "fixture_version": 1,
   "spec_version": "0.4.0",
-  "description": "captureContent policy resolution (SDK-6888). Each case lists levels most general first (global, then interaction, mcp or exporter); every SDK resolves them with the same rules and must produce `expected`. Keys are snake_case; Node.js and Go map them to their own names. `capture_content: null` means the level sets nothing. `intent_summary: null` means not set at any level (sent as before the policy). `invalid` values must be rejected where captureContent is accepted (Go: not applicable, the type checks it). `custom_properties`: whether a custom event property with a content name is kept under the resolved policy: intent_summary follows an explicit intent_summary key at any level, else the default chain (boolean false drops it, as today); other names follow their own key. `spans`: one span's content and, per resolved span kinds, the content exported with built-in masking on. Kept kinds are masked, other content removed; content events, the status message and ai.response.toolCalls are the messages kind; `tool_call_keys` (equal to span-content-keys toolCallAttributeKeys) are the tool_calls kind; with http, url.path and full URLs are kept without query or fragment and masked; url.query, user agents, client addresses and headers never.",
+  "description": "captureContent policy resolution (SDK-6888). Each case lists levels most general first (global, then interaction, mcp or exporter); every SDK resolves them with the same rules and must produce `expected`. Keys are snake_case; Node.js and Go map them to their own names. `capture_content: null` means the level sets nothing. `intent_summary: null` means not set at any level (sent as before the policy). `invalid` values must be rejected where captureContent is accepted (Go: not applicable, the type checks it). `custom_properties`: whether a custom event property with a content name is kept under the resolved policy: intent_summary follows an explicit intent_summary key at any level, else the default chain (boolean false drops it, as today); other names follow their own key. `spans`: one span's content and, per resolved span kinds, the content exported with built-in masking on. Kept kinds are masked, other content removed; content events, the status message and ai.response.toolCalls are the messages kind; `tool_call_keys` (equal to span-content-keys toolCallAttributeKeys) are the tool_calls kind; with http, url.path and full URLs are kept without query or fragment and masked; url.query, user agents, client addresses and headers never. A span-kind case with its own `input` uses it instead of `spans.input`. On a tool-execution span (attribute gen_ai.operation.name execute_tool, or openinference.span.kind TOOL), content attributes other than exception.message, exception.stacktrace and scoped error.message are the tool_calls kind. URL attributes with array values are sanitised per element (non-strings dropped, an empty result removed).",
   "resolution": [
     {
       "name": "nothing_set",
@@ -1221,6 +1221,207 @@
           "status": {
             "code": 2,
             "message": "failed for [email]"
+          }
+        }
+      },
+      {
+        "name": "tool_span_messages_only",
+        "description": "On a tool-execution span (gen_ai.operation.name execute_tool), message-content attributes are the tool_calls kind; exception text, content events and the status message stay messages.",
+        "input": {
+          "attributes": {
+            "gen_ai.operation.name": "execute_tool",
+            "gen_ai.tool.name": "refund",
+            "gen_ai.input.messages": "{\"order\":\"A-1\",\"email\":\"jane@example.com\"}",
+            "gen_ai.output.messages": "{\"status\":\"refunded\"}",
+            "exception.message": "failed for jane@example.com"
+          },
+          "events": [
+            {
+              "name": "gen_ai.choice",
+              "attributes": {
+                "message": "done"
+              }
+            }
+          ],
+          "status": {
+            "code": 2,
+            "message": "failed for jane@example.com"
+          }
+        },
+        "spans": {
+          "messages": true,
+          "tool_calls": false,
+          "http": false
+        },
+        "expected": {
+          "attributes": {
+            "gen_ai.operation.name": "execute_tool",
+            "gen_ai.tool.name": "refund",
+            "exception.message": "failed for [email]"
+          },
+          "events": [
+            {
+              "name": "gen_ai.choice",
+              "attributes": {
+                "message": "done"
+              }
+            }
+          ],
+          "status": {
+            "code": 2,
+            "message": "failed for [email]"
+          }
+        }
+      },
+      {
+        "name": "tool_span_tool_calls_only",
+        "description": "The same tool span with only tool_calls: its message attributes are kept and masked.",
+        "input": {
+          "attributes": {
+            "gen_ai.operation.name": "execute_tool",
+            "gen_ai.tool.name": "refund",
+            "gen_ai.input.messages": "{\"order\":\"A-1\",\"email\":\"jane@example.com\"}",
+            "gen_ai.output.messages": "{\"status\":\"refunded\"}",
+            "exception.message": "failed for jane@example.com"
+          },
+          "events": [
+            {
+              "name": "gen_ai.choice",
+              "attributes": {
+                "message": "done"
+              }
+            }
+          ],
+          "status": {
+            "code": 2,
+            "message": "failed for jane@example.com"
+          }
+        },
+        "spans": {
+          "messages": false,
+          "tool_calls": true,
+          "http": false
+        },
+        "expected": {
+          "attributes": {
+            "gen_ai.operation.name": "execute_tool",
+            "gen_ai.tool.name": "refund",
+            "gen_ai.input.messages": "{\"order\":\"A-1\",\"email\":\"[email]\"}",
+            "gen_ai.output.messages": "{\"status\":\"refunded\"}"
+          },
+          "events": [],
+          "status": {
+            "code": 2
+          }
+        }
+      },
+      {
+        "name": "openinference_tool_span_messages_only",
+        "description": "An OpenInference TOOL span (openinference.span.kind TOOL) is a tool-execution span too.",
+        "input": {
+          "attributes": {
+            "openinference.span.kind": "TOOL",
+            "tool.name": "refund",
+            "input.value": "order A-1 for jane@example.com",
+            "output.value": "refunded"
+          },
+          "events": [],
+          "status": {
+            "code": 0
+          }
+        },
+        "spans": {
+          "messages": true,
+          "tool_calls": false,
+          "http": false
+        },
+        "expected": {
+          "attributes": {
+            "openinference.span.kind": "TOOL",
+            "tool.name": "refund"
+          },
+          "events": [],
+          "status": {
+            "code": 0
+          }
+        }
+      },
+      {
+        "name": "openinference_tool_span_tool_calls_only",
+        "description": "Its input.value and output.value follow tool_calls.",
+        "input": {
+          "attributes": {
+            "openinference.span.kind": "TOOL",
+            "tool.name": "refund",
+            "input.value": "order A-1 for jane@example.com",
+            "output.value": "refunded"
+          },
+          "events": [],
+          "status": {
+            "code": 0
+          }
+        },
+        "spans": {
+          "messages": false,
+          "tool_calls": true,
+          "http": false
+        },
+        "expected": {
+          "attributes": {
+            "openinference.span.kind": "TOOL",
+            "tool.name": "refund",
+            "input.value": "order A-1 for [email]",
+            "output.value": "refunded"
+          },
+          "events": [],
+          "status": {
+            "code": 0
+          }
+        }
+      },
+      {
+        "name": "http_array_values",
+        "description": "An array-valued URL attribute is sanitised per element: query and fragment cut, masked, non-string elements dropped; an array left empty is removed.",
+        "input": {
+          "attributes": {
+            "http.route": "/x",
+            "url.full": [
+              "https://a.example.com/x?y=1#f",
+              "https://b.example.com/jane@example.com?q",
+              7
+            ],
+            "http.url": [
+              1,
+              2
+            ],
+            "url.path": [
+              "/x"
+            ]
+          },
+          "events": [],
+          "status": {
+            "code": 0
+          }
+        },
+        "spans": {
+          "messages": false,
+          "tool_calls": false,
+          "http": true
+        },
+        "expected": {
+          "attributes": {
+            "http.route": "/x",
+            "url.full": [
+              "https://a.example.com/x",
+              "https://b.example.com/[email]"
+            ],
+            "url.path": [
+              "/x"
+            ]
+          },
+          "events": [],
+          "status": {
+            "code": 0
           }
         }
       }

@@ -141,12 +141,29 @@ export function maskContent(content: SpanContent, masked = false): SpanContent {
 const toolCallKeys = new Set(TOOL_CALL_CONTENT_ATTRIBUTE_KEYS);
 const httpKeys = new Set(HTTP_URL_ATTRIBUTE_KEYS);
 
-/** A URL attribute without its query string and fragment. */
-function withoutQuery(key: string, value: unknown): unknown {
-  if (typeof value !== 'string' || key === 'url.path') return value;
-  const cut = value.search(/[?#]/);
-  return cut === -1 ? value : value.slice(0, cut);
+/** One URL string without its query string and fragment (`url.path` as is), masked. */
+function safeUrl(key: string, value: string): string | undefined {
+  const cut = key === 'url.path' ? -1 : value.search(/[?#]/);
+  return redactText(cut === -1 ? value : value.slice(0, cut));
 }
+
+/** A kept URL attribute: a string, or each string of an array (others dropped); else removed. */
+function urlAttribute(key: string, value: unknown): unknown {
+  if (typeof value === 'string') return safeUrl(key, value);
+  if (!Array.isArray(value)) return undefined;
+  const kept = value
+    .map((v: unknown) => (typeof v === 'string' ? safeUrl(key, v) : undefined))
+    .filter((v): v is string => v !== undefined);
+  return kept.length ? kept : undefined;
+}
+
+/** Error text keeps the messages kind even on a tool span. */
+const ERROR_KEYS = new Set(['exception.message', 'exception.stacktrace', 'error.message']);
+
+/** A tool-execution span: its message content is the tool's arguments and result. */
+const isToolSpan = (attributes: Attributes): boolean =>
+  attributes['gen_ai.operation.name'] === 'execute_tool' ||
+  attributes['openinference.span.kind'] === 'TOOL';
 
 function keepByKind(
   attributes: Attributes,
@@ -154,13 +171,13 @@ function keepByKind(
   all: boolean,
   masked: boolean,
   scope?: string,
+  toolSpan = false,
 ): Attributes {
   const result: Attributes = {};
   for (const [key, value] of Object.entries(attributes)) {
     if (alwaysStripped(key)) {
       if (kinds.http && httpKeys.has(key)) {
-        const url = withoutQuery(key, value);
-        const kept = typeof url === 'string' ? redactText(url) : url;
+        const kept = urlAttribute(key, value);
         if (kept !== undefined) result[key] = kept;
       }
       continue;
@@ -170,7 +187,8 @@ function keepByKind(
       result[key] = value;
       continue;
     }
-    if (!(toolCallKeys.has(key) && !all ? kinds.toolCalls : kinds.messages)) continue;
+    const toolCall = !all && (toolCallKeys.has(key) || (toolSpan && !ERROR_KEYS.has(key)));
+    if (!(toolCall ? kinds.toolCalls : kinds.messages)) continue;
     const kept =
       !masked ||
       key === 'exception.message' ||
@@ -201,6 +219,14 @@ export function captureSpanContent(
   return {
     ...mapAttributeLocations(content, (attributes) =>
       keepByKind(attributes, kinds, false, masked, content.scopeName),
+    ),
+    attributes: keepByKind(
+      content.attributes,
+      kinds,
+      false,
+      masked,
+      content.scopeName,
+      isToolSpan(content.attributes),
     ),
     status: content.status && { code: content.status.code, ...(message ? { message } : {}) },
     events: content.events

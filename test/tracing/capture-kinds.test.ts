@@ -12,6 +12,7 @@ const { spans } = JSON.parse(
     input: SpanContent;
     cases: Array<{
       name: string;
+      input?: SpanContent;
       spans: { messages: boolean; tool_calls: boolean; http: boolean };
       expected: Pick<SpanContent, 'attributes' | 'events' | 'status'>;
     }>;
@@ -20,7 +21,7 @@ const { spans } = JSON.parse(
 
 describe('capture-policy-v0.1 span kinds', () => {
   it.each(spans.cases.map((c) => [c.name, c] as const))('%s', (_, c) => {
-    const out = captureSpanContent(spans.input, {
+    const out = captureSpanContent(c.input ?? spans.input, {
       messages: c.spans.messages,
       toolCalls: c.spans.tool_calls,
       http: c.spans.http,
