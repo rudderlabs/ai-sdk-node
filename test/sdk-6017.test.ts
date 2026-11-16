@@ -667,3 +667,29 @@ it('holds the declared event of a tool settled while the run is paused', () => {
   expect(toolEvents(a, 'Approved')).toEqual([['call_1', 'success']]);
   expect(toolCounts(a)).toEqual([0, 1]);
 });
+
+it.each([1, 3].flatMap((cap) => [false, true].map((json) => ({ cap, json }))))(
+  'bounds an approval-tool flood at twice the cap ($cap, JSON=$json)',
+  ({ cap, json }) => {
+    const a = setup({ limits: { maxCallsPerInteraction: cap }, toolBreakdown: true });
+    let i = startInteraction({ userId: 'u' });
+    i.recordCall(call());
+    const flood = 20 * cap;
+    for (let n = 0; n < flood; n++) i.recordToolCall(1, [{ id: `wait${n}`, name: 'approve_me' }]);
+    const snapshot = i.pause();
+    expect(snapshot?.pending_tools).toHaveLength(2 * cap);
+    expect(i.pause()?.pending_tools).toHaveLength(2 * cap);
+    expect(toolCounts(a)).toEqual([flood - 2 * cap]);
+    if (json) i = startInteraction({ resume: portable(snapshot) });
+    else i.resume();
+    for (let n = 0; n < 2 * cap; n++)
+      i.recordToolResult(`wait${n}`, { result: 'ok', error: false });
+    i.end();
+    expect(toolCounts(a)).toEqual([flood - 2 * cap, 2 * cap]);
+    expect(
+      toolCounts(a)
+        .map(Number)
+        .reduce((sum, count) => sum + count, 0),
+    ).toBe(flood);
+  },
+);

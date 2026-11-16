@@ -7413,6 +7413,168 @@
       }
     },
     {
+      "name": "approval-tool-past-cap-counted-once-in-process",
+      "config": {
+        "max_calls_per_interaction": 1,
+        "event_rules": {
+          "tools": {
+            "lookup": "Looked Up",
+            "approve_me": "Approved"
+          }
+        }
+      },
+      "steps": [
+        {
+          "op": "record_call",
+          "provider": "openai",
+          "model": "m",
+          "input_tokens": 10
+        },
+        {
+          "op": "record_tool_call",
+          "calls": [
+            {
+              "id": "done",
+              "name": "lookup",
+              "result": "ok",
+              "error": false
+            }
+          ]
+        },
+        {
+          "op": "record_tool_call",
+          "calls": [
+            {
+              "id": "wait",
+              "name": "approve_me"
+            }
+          ]
+        },
+        {
+          "op": "pause"
+        },
+        {
+          "op": "resume"
+        },
+        {
+          "op": "record_tool_result",
+          "id": "wait",
+          "result": "ok",
+          "error": false
+        },
+        {
+          "op": "end"
+        }
+      ],
+      "expected": {
+        "segments": [
+          {
+            "response_status": "paused",
+            "llm_call_count": 1,
+            "tool_call_count": 1
+          },
+          {
+            "response_status": "success",
+            "llm_call_count": 0,
+            "tool_call_count": 1
+          }
+        ],
+        "call_events": [],
+        "tool_events": [
+          {
+            "event": "Looked Up",
+            "tool_call_id": "done",
+            "tool_status": "success"
+          },
+          {
+            "event": "Approved",
+            "tool_call_id": "wait",
+            "tool_status": "success"
+          }
+        ]
+      }
+    },
+    {
+      "name": "approval-tool-past-cap-counted-once-json",
+      "config": {
+        "max_calls_per_interaction": 1,
+        "event_rules": {
+          "tools": {
+            "lookup": "Looked Up",
+            "approve_me": "Approved"
+          }
+        }
+      },
+      "steps": [
+        {
+          "op": "record_call",
+          "provider": "openai",
+          "model": "m",
+          "input_tokens": 10
+        },
+        {
+          "op": "record_tool_call",
+          "calls": [
+            {
+              "id": "done",
+              "name": "lookup",
+              "result": "ok",
+              "error": false
+            }
+          ]
+        },
+        {
+          "op": "record_tool_call",
+          "calls": [
+            {
+              "id": "wait",
+              "name": "approve_me"
+            }
+          ]
+        },
+        {
+          "op": "pause",
+          "json": true
+        },
+        {
+          "op": "record_tool_result",
+          "id": "wait",
+          "result": "ok",
+          "error": false
+        },
+        {
+          "op": "end"
+        }
+      ],
+      "expected": {
+        "segments": [
+          {
+            "response_status": "paused",
+            "llm_call_count": 1,
+            "tool_call_count": 1
+          },
+          {
+            "response_status": "success",
+            "llm_call_count": 0,
+            "tool_call_count": 1
+          }
+        ],
+        "call_events": [],
+        "tool_events": [
+          {
+            "event": "Looked Up",
+            "tool_call_id": "done",
+            "tool_status": "success"
+          },
+          {
+            "event": "Approved",
+            "tool_call_id": "wait",
+            "tool_status": "success"
+          }
+        ]
+      }
+    },
+    {
       "name": "cancelled restored non-explicit credits json span retained 0 unchanged end late None",
       "config": {
         "emit_llm_calls": true
