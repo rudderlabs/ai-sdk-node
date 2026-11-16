@@ -407,7 +407,7 @@ export class RudderStackAdkPlugin extends BasePlugin {
         id: ctx.functionCallId,
         name,
         agentName: call?.agentName ?? ctx.agentName,
-        parentTool: call?.parentTool,
+        parentTool: call?.parentTool ?? turn.parent?.name,
         durationMs: call ? Math.max(0, Date.now() - call.startedAt) : undefined,
         error: failed,
         errorType: error

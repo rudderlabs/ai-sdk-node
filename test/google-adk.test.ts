@@ -560,6 +560,31 @@ describe('AgentTool child runs', () => {
     ]);
   });
 
+  it('names the AgentTool as parent_tool for a child tool ADK cannot find', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const r = runtime();
+    withChild(r, new LlmAgent({ name: 'researcher', model: r.model }));
+    llm.script(
+      'google.generate',
+      ask(),
+      { json: response([toolPart('missing_tool', {})]) },
+      say('child notes'),
+      say('final answer'),
+    );
+    // ADK reports an unknown tool through the tool-error hook only.
+    await run(r).catch(() => undefined);
+    expect(analytics.response().tool_breakdown).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          tool_name: 'missing_tool',
+          agent_name: 'researcher',
+          parent_tool: 'researcher',
+          error_count: 1,
+        }),
+      ]),
+    );
+  });
+
   it('counts a nested AgentTool run in the same answer', async () => {
     const analytics = setup({ toolBreakdown: true });
     const r = runtime();
