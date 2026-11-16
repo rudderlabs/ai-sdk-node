@@ -21,7 +21,7 @@ import {
   type StartInteractionOptions,
   type ToolCall,
 } from '../core/interaction.js';
-import { state } from '../core/state.js';
+import { state, type AiContextValues } from '../core/state.js';
 import type { AnalyticsClient, PauseReason, ResponseStatus } from '../core/types.js';
 
 const INTEGRATION = 'claude-managed-agents' as const;
@@ -153,6 +153,8 @@ interface Turn {
   compactions: number;
   /** The caller's interaction the turn reports into, fixed when the turn opened. */
   borrowed?: Interaction | undefined;
+  /** The AI context the turn opened in: its answer and conversation resolve inside it. */
+  context?: AiContextValues | undefined;
   /** The paused answer this turn continues, resumed when the turn's first event arrived. */
   resumed?: Interaction | undefined;
   /** The answer the turn reports into once it started recording. */
@@ -385,9 +387,12 @@ export class SessionTracker {
   /** The turn an ending event ends: the open one, else this session's paused one (resumed). */
   #ending(type: string, at: number | undefined): Turn | undefined {
     if (this.#turn) return this.#turn;
-    if (!this.#sessionId || !pausedTurns.has(this.#sessionId)) return undefined;
+    const paused = !!this.#sessionId && pausedTurns.has(this.#sessionId);
+    // A running session that ends before any other event (an agent stopped before its first
+    // request) still has a turn.
+    if (!paused && this.#runningAt === undefined) return undefined;
     const turn = this.#open(type, at);
-    turn.abandoned = true;
+    if (paused) turn.abandoned = true;
     return turn;
   }
 
@@ -414,6 +419,7 @@ export class SessionTracker {
         hasGrader: false,
         // Whose answer the turn is in is fixed now, wherever its later events are read.
         borrowed: ambient && !ambient.ended ? ambient : undefined,
+        context: state.contextStore.getStore(),
       };
       this.#runningAt = undefined;
       if (turn.continuation && !turn.borrowed) this.#resume(turn);
@@ -460,7 +466,21 @@ export class SessionTracker {
   /** Buffers a call; past the call cap the turn's buffered calls and tools go to its answer. */
   #push(turn: Turn, call: CallDraft): void {
     turn.calls.push(call);
+    if (this.#report(turn, call.endAt)) return;
     this.#spillIfFull(turn);
+  }
+
+  /**
+   * In the caller's interaction, records what the turn holds as it arrives, so the caller's pause
+   * snapshot or end holds it. Returns whether it did.
+   */
+  #report(turn: Turn, at: number | undefined): boolean {
+    if (!turn.borrowed || turn.borrowed.ended) return false;
+    safe(
+      () => this.#flush(turn, this.#clock(at), false, new Set()),
+      'claude-managed-agents.report',
+    );
+    return true;
   }
 
   #usage(usage: Json): CallDraft {
@@ -504,6 +524,7 @@ export class SessionTracker {
     } else if (id && type === 'agent.custom_tool_use') turn.blocking.set(id, 'deferred_tool');
     else if (id && event.evaluated_permission === 'ask') turn.blocking.set(id, 'approval');
     turn.tools.set(key, tool);
+    if (this.#report(turn, at)) return;
     this.#spillIfFull(turn);
   }
 
@@ -520,6 +541,7 @@ export class SessionTracker {
     if (tool) {
       if (tool.settled) return;
       tool.settled = true;
+      if (tool.at !== undefined && at !== undefined) tool.durationMs = Math.max(0, at - tool.at);
       if (errorType) {
         tool.error = true;
         tool.errorType = errorType;
@@ -527,23 +549,19 @@ export class SessionTracker {
       }
       tool.result = event.content ?? null;
       tool.error = event.is_error === true;
-      if (tool.at !== undefined && at !== undefined) tool.durationMs = Math.max(0, at - tool.at);
       return;
     }
     // A tool already recorded into the answer (past the call cap).
     if (!turn.recorded.has(toolId) || !turn.interaction) return;
     const startedAt = turn.recorded.get(toolId);
     turn.recorded.delete(toolId);
+    const durationMs =
+      startedAt !== undefined && at !== undefined ? Math.max(0, at - startedAt) : undefined;
     turn.interaction.recordToolResult(
       toolId,
       errorType
-        ? { error: true, errorType }
-        : {
-            error: event.is_error === true,
-            result: event.content ?? null,
-            durationMs:
-              startedAt !== undefined && at !== undefined ? Math.max(0, at - startedAt) : undefined,
-          },
+        ? { error: true, errorType, durationMs }
+        : { error: event.is_error === true, result: event.content ?? null, durationMs },
     );
   }
 
@@ -645,14 +663,20 @@ export class SessionTracker {
       const startedAt = local(turn.startAt);
       if (startedAt !== undefined) interaction.backdate(startedAt);
     }
-    interaction ??= startInteraction({
-      ...interactionOptions,
-      conversationId: this.#conversation(),
-      promptText: interactionOptions.promptText ?? turn.promptText,
-      emitPrompt: turn.continuation ? false : interactionOptions.emitPrompt,
-      adapterAnalytics: analytics,
-      startedAt: local(turn.startAt),
-    });
+    // Wherever the turn is read on, it belongs to the context it opened in: a later one (another
+    // request's identity and client) never receives it.
+    const run = <T>(fn: () => T): T =>
+      turn.context ? state.contextStore.run(turn.context, fn) : state.contextStore.exit(fn);
+    interaction ??= run(() =>
+      startInteraction({
+        ...interactionOptions,
+        conversationId: this.#conversation(),
+        promptText: interactionOptions.promptText ?? turn.promptText,
+        emitPrompt: turn.continuation ? false : interactionOptions.emitPrompt,
+        adapterAnalytics: analytics,
+        startedAt: local(turn.startAt),
+      }),
+    );
     interaction.adoptAnalytics(analytics);
     interaction.integration ??= INTEGRATION;
     turn.interaction = interaction;

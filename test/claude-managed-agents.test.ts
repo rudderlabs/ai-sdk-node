@@ -2,14 +2,15 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import Anthropic from '@anthropic-ai/sdk';
 import { readCassette, type Cassette } from '@internal/testkit';
 import { describe, expect, it, vi } from 'vitest';
-import { aiInteraction, configure, registerPrice } from '../src/index.ts';
+import { aiContext, aiInteraction, configure, registerPrice } from '../src/index.ts';
+import type { PausedInteraction } from '../src/core/interaction.ts';
 import { isolated } from '../src/core/classify.ts';
 import {
   trackSessionEvents,
   type ManagedAgentsSession,
   type ManagedAgentsTrackingOptions,
 } from '../src/claude-managed-agents/index.ts';
-import { setup, type Emitted } from './helpers.ts';
+import { checkedClient, setup, type Emitted } from './helpers.ts';
 
 type Json = Record<string, unknown>;
 
@@ -541,5 +542,100 @@ describe('trackSessionEvents', () => {
       response_status: 'error',
       error_type: 'app_error',
     });
+  });
+
+  it('keeps a turn in the AI context it opened in, wherever the rest is read', async () => {
+    setup();
+    const clientA = checkedClient();
+    const clientB = checkedClient();
+    const events = fixture.scenarios.find((s) => s.name === 'text_turn_capture')!.streams[0]!
+      .events!;
+    const tracked = trackSessionEvents(list(events), { session: { id: 'sesn_context' } });
+    await aiContext({ userId: 'a', analytics: clientA }, async () => {
+      await tracked.next();
+      await tracked.next();
+    });
+    await aiContext({ userId: 'b', analytics: clientB }, async () => {
+      for await (const _ of tracked);
+    });
+    expect(clientA.names()).toEqual(['ai_user_prompt_created', 'ai_response_received']);
+    expect(clientA.events.map((e) => e.userId)).toEqual(['a', 'a']);
+    expect(clientB.events).toEqual([]);
+  });
+
+  it("records a borrowed answer's work as it arrives, so the caller's pause holds it", async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const source = fixture.scenarios.find((s) => s.name === 'custom_tool_pause_resume')!.streams[0]!
+      .events!;
+    // running, user, request start, request end, tool use: the idle is never read.
+    const tracked = trackSessionEvents(list(source.slice(0, 5)), {
+      session: { ...fixture.session, id: 'sesn_borrowed_pause' },
+    });
+    let snapshot: PausedInteraction | undefined;
+    await aiInteraction({ userId: 'u' }, async (interaction) => {
+      for (let i = 0; i < 5; i++) await tracked.next();
+      snapshot = interaction.pause();
+      await tracked.return?.();
+    });
+    const paused = analytics.named('ai_response_received').map((r) => r.properties);
+    expect(paused).toHaveLength(1);
+    expect(paused[0]).toMatchObject({
+      response_status: 'paused',
+      llm_call_count: 1,
+      tool_call_count: 1,
+      total_input_tokens: 30,
+      total_output_tokens: 8,
+    });
+    // The paused segment holds the work; restoring the snapshot counts nothing twice.
+    expect(snapshot).toMatchObject({ pause_count: 1 });
+    await aiInteraction({ resume: snapshot! }, async (resumed) => {
+      resumed.end({ status: 'success' });
+    });
+    expect(analytics.named('ai_response_received').at(-1)!.properties).toMatchObject({
+      llm_call_count: 0,
+      tool_call_count: 0,
+      total_input_tokens: 0,
+    });
+  });
+
+  it('gives a tool the permission policy refused no duration, and a spilled denial its wait', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const [first, second] = fixture.scenarios.find((s) => s.name === 'denied_after_wait')!.streams;
+    configure({ limits: { maxCallsPerInteraction: 1 } });
+    const session = { id: 'sesn_denied_spill', agent: { model: 'claude-haiku-5-5' } };
+    for await (const _ of trackSessionEvents(list(first!.events!), { session }));
+    for await (const _ of trackSessionEvents(list(second!.events!), { session }));
+    configure({ limits: null });
+    const [, last] = analytics.named('ai_response_received').map((r) => r.properties);
+    expect(last!.tool_breakdown).toEqual([
+      expect.objectContaining({ error_types: { denied: 1 }, duration_ms: 10_000 }),
+    ]);
+  });
+
+  it('gives a tool the permission policy refused up front no duration', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const base = Date.parse('2026-11-16T10:00:00Z');
+    const at = (ms: number) => new Date(base + ms).toISOString();
+    const events = [
+      { id: 'e1', type: 'session.status_running', processed_at: at(0) },
+      { id: 'e2', type: 'user.message', processed_at: at(100), content: [] },
+      {
+        id: 'e3',
+        type: 'agent.tool_use',
+        processed_at: at(200),
+        name: 'bash',
+        evaluated_permission: 'deny',
+      },
+      {
+        id: 'e4',
+        type: 'session.status_idle',
+        processed_at: at(900),
+        stop_reason: { type: 'end_turn' },
+      },
+    ];
+    for await (const _ of trackSessionEvents(list(events), { session: { id: 'sesn_refused' } }));
+    expect(analytics.response().tool_breakdown).toEqual([
+      { tool_name: 'bash', call_count: 1, error_count: 1, error_types: { denied: 1 } },
+    ]);
   });
 });
