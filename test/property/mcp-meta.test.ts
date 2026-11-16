@@ -85,6 +85,33 @@ describe('_meta join', () => {
     );
   });
 
+  it('reads the trace ID exactly when a traceparent is valid W3C', () => {
+    // Each field is valid, uppercase or all zeros; later W3C versions may add fields after the flags.
+    const field = (length: number): fc.Arbitrary<string> =>
+      fc.oneof(
+        hex(length),
+        hex(length).map((s) => s.toUpperCase()),
+        fc.constant('0'.repeat(length)),
+      );
+    fc.assert(
+      fc.property(
+        fc.oneof(fc.constantFrom('00', '01', 'ff', 'FF'), field(2)),
+        field(32),
+        field(16),
+        field(2),
+        fc.constantFrom('', '-', '-extra'),
+        (version, trace, parent, flags, rest) => {
+          const lower = [version, trace, parent, flags].every((f) => f === f.toLowerCase());
+          const valid = lower && version !== 'ff' && !/^0+$/.test(trace) && !/^0+$/.test(parent);
+          expect(traceIdFromTraceparent(`${version}-${trace}-${parent}-${flags}${rest}`)).toBe(
+            valid ? trace : undefined,
+          );
+        },
+      ),
+      runs(500),
+    );
+  });
+
   it('prefers a valid traceparent over com.rudderstack/trace_id', () => {
     fc.assert(
       fc.property(traceparent, fc.jsonValue(), (tp, other) => {
