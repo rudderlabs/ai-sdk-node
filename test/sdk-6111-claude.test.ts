@@ -1,5 +1,6 @@
 // SDK-6111 (Claude Agent SDK adapter): turn extras across deployed-ID rows, provider hints, dated rows.
 import { randomUUID } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import type { SDKMessage, SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
 import { describe, expect, it } from 'vitest';
 import { aiInteraction } from '../src/index.ts';
@@ -219,4 +220,45 @@ it('keeps the primary provider of a standalone result whose other row has call c
   );
   recordClaudeResult(final, { userId: 'u', callsByModel: { [NEWER]: 2 } });
   expect(analytics.response().primary_provider).toBe('anthropic');
+});
+
+const sharedCase = (name: string): SDKMessage[] =>
+  (
+    JSON.parse(
+      readFileSync(
+        new URL('../spec/fixtures/audit-normalisation-v0.1.json', import.meta.url),
+        'utf8',
+      ),
+    ) as { calls: Array<{ name: string; input: { messages: SDKMessage[] } }> }
+  ).calls.find((test) => test.name === name)!.input.messages;
+
+describe('a subagent result naming another dated ID of the main family', () => {
+  it.each([
+    ['claude subagent result on an older dated id', NEWER, OLDER, false],
+    ['claude subagent result on a newer dated id', OLDER, NEWER, false],
+    ['claude subagent result on another dated id under one alias row', NEWER, OLDER, false],
+    ['claude resumed subagent result on an older dated id', NEWER, OLDER, true],
+  ])('%s: each ID keeps its own calls, tokens and agent', async (name, main, sub, resumed) => {
+    const credited: Array<[string, number, string | undefined]> = [];
+    const analytics = setup({
+      emitLlmCalls: true,
+      credits: (call) => {
+        credited.push([call.model!, call.callCount, call.agentName]);
+        return undefined;
+      },
+    });
+    await run(sharedCase(name), resumed);
+    expect(credited).toEqual([
+      [sub, 1, 'researcher'],
+      [main, 2, undefined],
+    ]);
+    const breakdown = analytics.response().usage_breakdown as Array<Record<string, unknown>>;
+    expect(
+      breakdown.map((r) => [r.agent_name, r.call_count, r.input_tokens, r.output_tokens]),
+    ).toEqual([
+      ['researcher', 1, 50, 5],
+      [undefined, 2, 220, 30],
+    ]);
+    expect(analytics.response().finish_reason).toBe('end_turn');
+  });
 });

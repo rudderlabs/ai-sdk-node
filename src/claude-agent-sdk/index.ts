@@ -178,6 +178,14 @@ function modelIdsMatch(a: string, b: string): boolean {
   return canonicalModelBase(a) === canonicalModelBase(b);
 }
 
+/** An alias stands for any deployed ID of its family; a dated ID only for its own snapshot. */
+function covers(alias: string, model: string): boolean {
+  const snapshot = snapshotDate(canonicalModelId(alias));
+  return (
+    modelIdsMatch(alias, model) && (!snapshot || snapshot === snapshotDate(canonicalModelId(model)))
+  );
+}
+
 /**
  * Relative token prices shared by every Claude model (input 1, cache read 0.1, cache write 1.25,
  * output 5): the SDK prices each model, not each agent, so a model's cost is split by these.
@@ -527,13 +535,23 @@ export class ResultRecorder {
   #matchingApiModel(alias: string): string | undefined {
     if (this.#apiModels.has(alias)) return alias;
     return [...this.#apiModels]
-      .filter((model) => modelIdsMatch(alias, model))
+      .filter((model) => covers(alias, model))
       .sort(byRecency)
       .at(-1);
   }
 
   #apiModelFor(alias: string): string {
     return this.#matchingApiModel(alias) ?? alias;
+  }
+
+  /** The main model's `modelUsage` key: the row reported as it, else its family's costliest. */
+  #mainRow(result: SDKResultMessage): string | undefined {
+    const main = this.#mainModel;
+    if (!main) return undefined;
+    return (
+      Object.keys(result.modelUsage ?? {}).find((a) => this.#apiModelFor(a) === main) ??
+      topModel(result, (a) => modelIdsMatch(a, main))
+    );
   }
 
   /**
@@ -544,8 +562,7 @@ export class ResultRecorder {
   #isInternalRow(alias: string): boolean {
     if (this.#standalone || !this.#callsByModel.size) return false;
     if ([...this.#subagentLaunches].some((id) => !this.#subagentsResolved.has(id))) return false;
-    if (this.#matchingApiModel(alias)) return false;
-    return ![...this.#subagentModels].some((m) => modelIdsMatch(alias, m));
+    return ![...this.#apiModels, ...this.#subagentModels].some((m) => modelIdsMatch(alias, m));
   }
 
   /** Observes a streamed message; returns true for a result message. */
@@ -816,9 +833,7 @@ export class ResultRecorder {
     const calls = [...this.#turnMessages.values()].filter((c) => c.model === this.#mainModel);
     const first = calls.find((c) => c.main);
     if (!first || calls.some((c) => c.usageKnown === false)) return false;
-    const row = Object.entries(result.modelUsage ?? {}).find(
-      ([alias]) => this.#apiModelFor(alias) === this.#mainModel,
-    )?.[1];
+    const row = result.modelUsage?.[this.#mainRow(result) ?? ''];
     if (!row) return false;
     const input = (c: Pick<UsageTotals, 'input' | 'cacheRead' | 'cacheWrite'>): number =>
       c.input + c.cacheRead + c.cacheWrite;
@@ -828,10 +843,7 @@ export class ResultRecorder {
 
   #recordDifferences(interaction: Interaction, result: SDKResultMessage): void {
     const top = topModel(result);
-    const primaryAlias =
-      [...Object.keys(result.modelUsage ?? {})].find(
-        (a) => this.#apiModelFor(a) === this.#mainModel,
-      ) ?? top;
+    const primaryAlias = this.#mainRow(result) ?? top;
     if (this.#baselinePending) {
       this.#baselinePending = false;
       if (primaryAlias && !this.#includesBaseline(result, primaryAlias)) {
@@ -1425,10 +1437,13 @@ function allocateMainLoopExtras(
   );
 }
 
-function topModel(result: SDKResultMessage): string | undefined {
+function topModel(
+  result: SDKResultMessage,
+  among: (alias: string) => boolean = () => true,
+): string | undefined {
   let best: [string, number] | undefined;
   for (const [model, u] of Object.entries(result.modelUsage ?? {})) {
-    if (!best || num(u.costUSD) > best[1]) best = [model, num(u.costUSD)];
+    if (among(model) && (!best || num(u.costUSD) > best[1])) best = [model, num(u.costUSD)];
   }
   return best?.[0];
 }
