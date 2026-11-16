@@ -2,6 +2,7 @@ import { fileURLToPath } from 'node:url';
 import {
   assertCassetteEvents,
   assertEventsConform,
+  assertSpanEventsConform,
   mockEnv,
   readCassette,
   replayCassette,
@@ -80,4 +81,26 @@ it('matches the provider traffic recorded in the node-openai cassette', async ()
   const events = await dataPlane.waitFor((e) => e.some((x) => x.event === 'ai_response_received'));
   assertCassetteEvents(events, cassette, 'openai');
   expect(llm.pending()).toBe(0);
+});
+
+it('EMIT_SPANS=1 adds one schema-valid span for the call, joined to the answer', async () => {
+  dataPlane.events.length = 0;
+  const run = runExample('src/index.ts', {
+    cwd,
+    env: { ...mockEnv(llm, dataPlane), EMIT_SPANS: '1' },
+  });
+  expect(await run.exited, run.output()).toBe(0);
+  const events = await dataPlane.waitFor((e) => e.length >= 4);
+  const spans = events.filter((e) => e.event === 'ai_otel_span');
+  assertSpanEventsConform(spans);
+  expect(spans).toHaveLength(1);
+  const answer = events.find((e) => e.event === 'ai_response_received')!.properties!;
+  expect(spans[0]!.properties).toMatchObject({
+    interaction_id: answer.interaction_id,
+    gen_ai: { operation_name: 'chat', provider_name: 'openai' },
+  });
+  assertEventsConform(
+    events.filter((e) => e.event !== 'ai_otel_span'),
+    packageJson.version,
+  );
 });

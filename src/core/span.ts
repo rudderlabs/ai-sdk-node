@@ -35,6 +35,12 @@ export interface SdkSpanContext {
   ended: boolean;
   parent?: SdkSpanContext | undefined;
   integrationSpan?: IntegrationSpan | undefined;
+  /** Start order, compared with OTel model-call spans to tell which one is nested. */
+  seq?: number | undefined;
+  /** A provider wrapper's model call. */
+  call?: boolean | undefined;
+  /** The call joined an enclosing OTel model-call span: its IDs, and nothing is sent. */
+  otelOwned?: boolean | undefined;
 }
 export interface WrapperSpan extends SdkSpanContext {
   startedAt: number;
@@ -73,16 +79,43 @@ function sdkParent(interaction: Interaction | undefined): SdkSpanContext | undef
   return active;
 }
 
+const optionalRequire = createRequire(import.meta.url);
+
 // Optional API bridge: no import of the OTel SDK or mandatory dependency on its API.
 function otelParent(): { traceId: string; spanId: string } | undefined {
   try {
-    const api = createRequire(import.meta.url)('@opentelemetry/api') as typeof OtelApi;
+    const api = optionalRequire('@opentelemetry/api') as typeof OtelApi;
     const ctx = api.trace.getSpanContext(api.context.active());
     if (validTrace(ctx?.traceId) && validSpan(ctx?.spanId)) return ctx;
   } catch {
     /* API absent: SDK spans still work. */
   }
   return undefined;
+}
+/**
+ * The active OTel model-call span a span processor saw start in this interaction, when it is
+ * nested inside `active` (or there is no SDK span): it already owns the call.
+ */
+function otelCallOwner(
+  interaction: Interaction,
+  active: SdkSpanContext | undefined,
+): { traceId: string; spanId: string } | undefined {
+  try {
+    const api = optionalRequire('@opentelemetry/api') as typeof OtelApi;
+    const otel = api.trace.getSpan(api.context.active());
+    const seen = otel ? state.otelCallSpans.get(otel) : undefined;
+    if (seen?.interactionId !== interaction.id || !otel?.isRecording()) return undefined;
+    if (active && (active.seq ?? 0) > seen.seq) return undefined;
+    const { traceId, spanId } = otel.spanContext();
+    return { traceId, spanId };
+  } catch {
+    return undefined;
+  }
+}
+/** @internal Whether a model-call span starting now belongs to a call an SDK span already owns. */
+export function sdkOwnsCall(interaction: Interaction): boolean {
+  const active = integrationParent(interaction) ?? sdkParent(interaction);
+  return active?.call === true || active?.integrationSpan?.operation === 'chat';
 }
 function capturedDestination(interaction: Interaction | undefined) {
   const context = state.contextStore.getStore();
@@ -130,6 +163,19 @@ export function beginWrapperSpan(
     if (active?.integrationSpan?.operation === 'chat') {
       return { ...active.integrationSpan.ctx, integrationSpan: active.integrationSpan };
     }
+    // An enclosing OTel model-call span owns the call too: join its ID, never touch the app's span.
+    const owner = otelCallOwner(interaction, active);
+    if (owner)
+      return {
+        ...capturedDestination(interaction),
+        ...owner,
+        interactionId: interaction.id,
+        startedAt,
+        ended: false,
+        parent: active,
+        call: true,
+        otelOwned: true,
+      };
     const ctx: WrapperSpan = {
       ...capturedDestination(interaction),
       ...spanParent(interaction, active),
@@ -138,6 +184,8 @@ export function beginWrapperSpan(
       startedAt,
       ended: false,
       parent: active,
+      seq: ++state.spanSeq,
+      call: true,
     };
     registerPendingWrapperSpan(ctx, () => {
       // A synchronous report can reenter flush from a credits or transport callback.
@@ -283,6 +331,11 @@ export function finishWrapperSpan(
     state.pendingWrapperSpans.delete(ctx);
     return ctx.spanId;
   }
+  if (ctx.otelOwned) {
+    ctx.ended = true;
+    state.pendingWrapperSpans.delete(ctx);
+    return ctx.spanId;
+  }
   ctx.finishing = true;
   try {
     safe(() => {
@@ -355,6 +408,7 @@ export function span<T>(options: SpanOptions, cb: (handle: SpanHandle) => T): T 
       startedAt: Date.now(),
       ended: false,
       parent: active,
+      seq: ++state.spanSeq,
     };
     const attributes: Record<string, unknown> = {
       ...options.attributes,
@@ -452,17 +506,22 @@ export function beginIntegrationSpan(
       parent === null
         ? undefined
         : (parent?.ctx ?? sdkParent(interaction) ?? integrationParent(interaction));
+    // A model run inside an OTel model-call span joins that span, like a wrapper.
+    const owner = operation === 'chat' ? otelCallOwner(interaction, active) : undefined;
     const ctx: WrapperSpan = {
       ...capturedDestination(interaction),
       // Background framework work can retain a parent from an earlier interaction.
-      ...(parent
-        ? { traceId: parent.ctx.traceId, parentSpanId: parent.ctx.spanId }
-        : spanParent(interaction, active)),
+      ...(owner ??
+        (parent
+          ? { traceId: parent.ctx.traceId, parentSpanId: parent.ctx.spanId }
+          : spanParent(interaction, active))),
       interactionId: interaction.id,
-      spanId: randomId(8),
+      spanId: owner?.spanId ?? randomId(8),
       startedAt,
       ended: false,
       parent: active,
+      seq: ++state.spanSeq,
+      otelOwned: owner !== undefined,
     };
     let attributes = initial;
     const result: IntegrationSpan = {
@@ -488,17 +547,18 @@ export function beginIntegrationSpan(
           ctx.ended = true;
           if (endedAt !== undefined && Number.isFinite(endedAt))
             ctx.finishedAt = Math.max(ctx.startedAt, endedAt);
-          send(
-            ctx,
-            name,
-            {
-              ...attributes,
-              'gen_ai.operation.name': operation,
-              'rudderstack.span_source': 'integration',
-            },
-            interaction,
-            error,
-          );
+          if (!ctx.otelOwned)
+            send(
+              ctx,
+              name,
+              {
+                ...attributes,
+                'gen_ai.operation.name': operation,
+                'rudderstack.span_source': 'integration',
+              },
+              interaction,
+              error,
+            );
           detach();
         }, 'integration.end');
       },

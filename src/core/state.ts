@@ -122,6 +122,10 @@ interface State {
   trackedStreams: WeakMap<object, Array<() => void>>;
   /** Pending wrapper completions shared across ESM, CommonJS and other loaded SDK copies. */
   pendingWrapperSpans: Map<object, () => void>;
+  /** Start order of SDK spans and the OTel model-call spans a span processor saw, to tell nesting. */
+  spanSeq: number;
+  /** OTel model-call spans a span processor saw start outside any SDK call span: their interaction and start order. */
+  otelCallSpans: WeakMap<object, { interactionId: string; seq: number }>;
   /** Interactions a span processor with `linkTraceId` linked to their spans' trace. */
   traceLinked: WeakSet<object>;
   /** Events were sent since the last flush: the exit hook has something to do. */
@@ -194,6 +198,8 @@ const fresh = (): State => ({
   clientSeen: new WeakSet<object>(),
   trackedStreams: new WeakMap<object, Array<() => void>>(),
   pendingWrapperSpans: new Map<object, () => void>(),
+  spanSeq: 0,
+  otelCallSpans: new WeakMap<object, { interactionId: string; seq: number }>(),
   traceLinked: new WeakSet<object>(),
   unflushed: false,
   shuttingDown: false,

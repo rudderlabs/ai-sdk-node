@@ -14,6 +14,7 @@ import { pendingClassifications } from '../core/classify.js';
 import { currentContext, currentInteraction } from '../core/context.js';
 import { resolveIdentity, type CookieIdentity } from '../core/cookies.js';
 import { reportError, safe } from '../core/debug.js';
+import { sdkOwnsCall } from '../core/span.js';
 import { state, type AiContextValues } from '../core/state.js';
 import type { AnalyticsClient } from '../core/types.js';
 import { ANONYMOUS_ID_ATTRIBUTE, INTERACTION_ID_ATTRIBUTE } from './constants.js';
@@ -163,6 +164,8 @@ class RudderStackSpanProcessor implements SpanProcessor {
 
   // Spans of the SDK's own calls (the classifier): neither exported nor recorded.
   readonly #untracked = new WeakSet<object>();
+  // Model-call spans inside a call an SDK span already sends: recorded, never exported.
+  readonly #covered = new WeakSet<object>();
   // Identity a non-AI span would carry, kept off the span (it reaches other exporters) so AI
   // descendants can still inherit it.
   readonly #heldIdentity = new WeakMap<object, Identity>();
@@ -181,8 +184,17 @@ class RudderStackSpanProcessor implements SpanProcessor {
         currentInteraction()?.resume();
       this.#tag(span, parentContext);
       this.#recordAncestry(span, currentInteraction()?.id);
+      if (state.config.emitSpans) this.#dedup(span);
     });
     this.inner.onStart(span, parentContext);
+  }
+
+  /** One span per call: the outer of an SDK call span and an OTel model-call span owns it. */
+  #dedup(span: Span): void {
+    const interaction = currentInteraction() ?? state.spanStore.getStore()?.interaction;
+    if (!interaction || interaction.ended || spanRole(span, this.preset) !== 'llm') return;
+    if (sdkOwnsCall(interaction)) this.#covered.add(span);
+    else state.otelCallSpans.set(span, { interactionId: interaction.id, seq: ++state.spanSeq });
   }
 
   /**
@@ -236,7 +248,7 @@ class RudderStackSpanProcessor implements SpanProcessor {
         recordSpan(span, this.preset, this.analytics);
       }
     });
-    this.inner.onEnd(span);
+    if (!this.#covered.has(span)) this.inner.onEnd(span);
   }
 
   async forceFlush(): Promise<void> {

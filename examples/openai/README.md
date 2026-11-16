@@ -14,6 +14,7 @@ npm start
 
 - `OPENAI_MODEL`: another model (default `gpt-4.1-mini`).
 - `OPENAI_BASE_URL`: an OpenAI-compatible endpoint.
+- `EMIT_SPANS=1`: also send one `ai_otel_span` for the model call (`emitSpans`), the product-and-traces setup ([choose a setup](../../docs/tracing.md#choose-a-setup)).
 
 ## Test without keys
 
@@ -33,6 +34,7 @@ Runs the example against the mock LLM server and mock data plane (scripted answe
 | `ai_response_received`   | Stream finished                           | `response_status` = `success`, `llm_call_count` = 1, `outcome` = `answered`, `response_text`, `total_tokens`, `primary_model` |
 | `ai_response_received`   | Provider error (429 `insufficient_quota`) | `response_status` = `error`, `error_type` = `rate_limit`                                                                      |
 | `ai_user_action`         | Thumbs-up after the answer                | `interaction_id` (same as the response), `action_type` = `feedback_given`, `action_details.feedback_value` = 1                |
+| `ai_otel_span`           | With `EMIT_SPANS=1`, the call finished    | `span_name` = `chat <model>`, `gen_ai.operation_name` = `chat`, `interaction_id` (same as the response), token counts         |
 
 All three carry `userId` = `user_42` and the placeholder `anonymousId`; `context.wrapperLibrary.integration` is `openai` on the AI events and `manual` on `ai_user_action`.
 
