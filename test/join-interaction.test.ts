@@ -1,5 +1,6 @@
-import { expect, it } from 'vitest';
-import { aiInteraction, joinInteraction, span } from '../src/index.ts';
+import { expect, it, vi } from 'vitest';
+import { aiInteraction, configure, joinInteraction, span } from '../src/index.ts';
+import { rearmWarning } from '../src/core/debug.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
 import { state } from '../src/core/state.ts';
 import { setup } from './helpers.ts';
@@ -29,6 +30,15 @@ it('keeps a synchronous fn synchronous and passes its result and errors through'
       }),
     ).toThrow(failure);
     expect(joinInteraction({ interactionId: 'missing' }, () => 'unchanged')).toBe('unchanged');
+    const onError = vi.fn();
+    configure({ onError });
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    rearmWarning('join:unknown');
+    expect(joinInteraction(null as never, () => 'bad input')).toBe('bad input');
+    expect(joinInteraction({ interactionId: 42 } as never, () => 'bad id')).toBe('bad id');
+    expect(onError).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('joinInteraction'));
+    warn.mockRestore();
   });
 });
 

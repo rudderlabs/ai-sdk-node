@@ -26,7 +26,10 @@ const WARN_EVERY_MS = 60_000;
  */
 export function joinInteraction<T>(options: JoinInteractionOptions, fn: () => T): T {
   const joined = safe(() => {
-    const interaction = openInteraction(options.interactionId);
+    // JavaScript callers can pass anything: a bad input warns like an unknown ID.
+    const id: unknown = (options as Partial<JoinInteractionOptions> | null | undefined)
+      ?.interactionId;
+    const interaction = typeof id === 'string' ? openInteraction(id) : undefined;
     if (!interaction) {
       warnOnce(
         'join:unknown',
@@ -35,11 +38,12 @@ export function joinInteraction<T>(options: JoinInteractionOptions, fn: () => T)
       );
       return undefined;
     }
+    const parentSpanId = options.parentSpanId;
     const parent =
-      state.config.emitSpans && options.parentSpanId !== undefined
-        ? joinedParent(interaction, options.parentSpanId)
+      state.config.emitSpans && parentSpanId !== undefined
+        ? joinedParent(interaction, parentSpanId)
         : undefined;
-    if (state.config.emitSpans && options.parentSpanId !== undefined && !parent)
+    if (state.config.emitSpans && parentSpanId !== undefined && !parent)
       warnOnce(
         'join:parent',
         'joinInteraction: parentSpanId must be 16 lowercase hex characters, not all zero; ignored',
