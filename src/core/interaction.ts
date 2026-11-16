@@ -2468,24 +2468,56 @@ export class Interaction {
     if (typeof snapshot.outcome === 'string') this.outcome = snapshot.outcome;
     if (snapshot.confidence !== undefined && CONFIDENCES.has(snapshot.confidence))
       this.confidence = snapshot.confidence;
+    // Python's older snapshots stored provider/model and status metadata as positional lists.
+    const primaryList = snapshot.primary as unknown;
+    const primary: Record<string, unknown> | undefined = Array.isArray(primaryList)
+      ? {
+          provider: (primaryList as unknown[])[0],
+          model: (primaryList as unknown[])[1],
+          calls: (primaryList as unknown[])[2],
+          persistent: (primaryList as unknown[])[3],
+        }
+      : snapshot.primary;
     if (
-      snapshot.primary &&
-      typeof snapshot.primary.model === 'string' &&
-      Number.isSafeInteger(snapshot.primary.calls) &&
-      snapshot.primary.calls >= 0
-    )
-      this.#primary = { ...snapshot.primary };
-    if (
-      snapshot.outcome_hint &&
-      RESPONSE_STATUSES.has(snapshot.outcome_hint.status) &&
-      Number.isSafeInteger(snapshot.outcome_hint.calls) &&
-      snapshot.outcome_hint.calls >= 0
-    )
-      this.#outcome = {
-        ...snapshot.outcome_hint,
-        errorType: snapshot.outcome_hint.errorType,
-        pauseReason: snapshot.outcome_hint.pauseReason,
+      primary &&
+      typeof primary.model === 'string' &&
+      typeof primary.calls === 'number' &&
+      Number.isSafeInteger(primary.calls) &&
+      primary.calls >= 0
+    ) {
+      this.#primary = {
+        model: primary.model,
+        calls: primary.calls,
+        ...(typeof primary.provider === 'string' ? { provider: primary.provider } : {}),
+        ...(primary.persistent === true ? { persistent: true } : {}),
       };
+    }
+    const hintList = snapshot.outcome_hint as unknown;
+    const hint: Record<string, unknown> | undefined = Array.isArray(hintList)
+      ? {
+          status: (hintList as unknown[])[0],
+          errorType: (hintList as unknown[])[1],
+          calls: (hintList as unknown[])[2],
+          pauseReason: (hintList as unknown[])[3],
+        }
+      : snapshot.outcome_hint;
+    if (
+      hint &&
+      typeof hint.status === 'string' &&
+      RESPONSE_STATUSES.has(hint.status as ResponseStatus) &&
+      typeof hint.calls === 'number' &&
+      Number.isSafeInteger(hint.calls) &&
+      hint.calls >= 0
+    ) {
+      const error = hint.errorType ?? hint.error_type;
+      const reason = hint.pauseReason ?? hint.pause_reason;
+      this.#outcome = {
+        status: hint.status as ResponseStatus,
+        calls: hint.calls,
+        errorType: typeof error === 'string' ? error : undefined,
+        pauseReason: typeof reason === 'string' ? (reason as PauseReason) : undefined,
+      };
+    }
     if (typeof snapshot.integration === 'string') this.integration = snapshot.integration;
     for (const raw of Array.isArray(snapshot.pending_calls) ? snapshot.pending_calls : []) {
       if (!raw || typeof raw !== 'object') continue;

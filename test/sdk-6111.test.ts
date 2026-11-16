@@ -405,12 +405,14 @@ const crossSdk = (
   ) as { cross_sdk: CrossSdk }
 ).cross_sdk;
 
-it.each(crossSdk.snapshots)(
-  'F11 restores the pending calls $written_by wrote and merges their twins',
-  ({ snapshot }) => {
+it.each(
+  crossSdk.snapshots.flatMap((entry) => [false, true].map((reverse) => ({ ...entry, reverse }))),
+)(
+  'F11 restores the pending calls $written_by wrote and merges their twins (reverse=$reverse)',
+  ({ snapshot, reverse }) => {
     const a = setup({ emitLlmCalls: true });
     const i = startInteraction({ resume: portable(snapshot) });
-    for (const report of crossSdk.reports)
+    for (const report of reverse ? [...crossSdk.reports].reverse() : crossSdk.reports)
       i.recordCall({
         provider: report.provider,
         model: report.model,
@@ -445,8 +447,14 @@ it('F11 writes the shared pending-call keys, which Python and Go write too', () 
       startedAt: 200,
       endedAt: 210,
     });
+    i.primaryModel('selected-model', 'aws.bedrock', true);
+    i.hintOutcome('cancelled', 'cancelled');
   };
-  const written = portable(i.pause()).pending_calls;
+  const writtenSnapshot = portable(i.pause());
+  const nodeSnapshot = crossSdk.snapshots.find((s) => s.written_by === 'node')!.snapshot;
+  expect(writtenSnapshot.primary).toEqual(nodeSnapshot.primary);
+  expect(writtenSnapshot.outcome_hint).toEqual(nodeSnapshot.outcome_hint);
+  const written = writtenSnapshot.pending_calls;
   const fixture = (by: string) =>
     crossSdk.snapshots.find((s) => s.written_by === by)?.snapshot.pending_calls ?? [];
   expect(written).toEqual(fixture('node'));
@@ -553,6 +561,75 @@ it.each(
     primary_model: 'claude-sonnet-4-5',
   });
 });
+
+it.each(
+  (['in-process', 'json'] as const).flatMap((mode) =>
+    [false, true].map((hintFirst) => ({ mode, hintFirst })),
+  ),
+)(
+  'G-c primary and outcome hints preserve call ordering ($mode, hintFirst=$hintFirst)',
+  ({ mode, hintFirst }) => {
+    const a = setup();
+    let i = startInteraction({ userId: 'u' });
+    const track = a.track.bind(a);
+    a.track = (m) => {
+      track(m);
+      if (m.event !== 'ai_response_received' || m.properties?.response_status !== 'paused') return;
+      i.primaryModel('selected-model', 'aws.bedrock', true);
+      if (hintFirst) i.hintOutcome('blocked', 'content_filter');
+      i.recordCall(wrapper);
+      if (!hintFirst) i.hintOutcome('blocked', 'content_filter');
+    };
+    const snapshot = portable(i.pause());
+    a.track = track;
+    expect(snapshot.primary).toEqual({
+      model: 'selected-model',
+      provider: 'aws.bedrock',
+      calls: 0,
+      persistent: true,
+    });
+    if (mode === 'json') i = startInteraction({ resume: snapshot });
+    else i.resume();
+    i.end();
+    expect(segments(a).at(-1)).toMatchObject({
+      primary_model: 'selected-model',
+      primary_provider: 'aws.bedrock',
+      response_status: hintFirst ? 'success' : 'blocked',
+    });
+  },
+);
+
+it.each(['object', 'snake_case', 'list'])(
+  'G-c restores pause reason from %s selection metadata',
+  (form) => {
+    const a = setup();
+    const s = {
+      interaction_id: 'selection-run',
+      conversation_id: 'selection-thread',
+      trigger: 'user',
+      user_id: 'u',
+      pause_count: 1,
+      total_paused_ms: 0,
+      paused_at: 1,
+      primary: { model: 'selected-model', provider: 'aws.bedrock', calls: 0 },
+      outcome_hint:
+        form === 'list'
+          ? ['paused', null, 0, 'approval']
+          : form === 'snake_case'
+            ? { status: 'paused', calls: 0, pause_reason: 'approval' }
+            : { status: 'paused', calls: 0, pauseReason: 'approval' },
+    };
+    if (form === 'list') Object.assign(s, { primary: ['aws.bedrock', 'selected-model', 0] });
+    const i = startInteraction({ resume: s as unknown as PausedInteraction });
+    i.end();
+    expect(segments(a).at(-1)).toMatchObject({
+      response_status: 'paused',
+      pause_reason: 'approval',
+      primary_model: 'selected-model',
+      primary_provider: 'aws.bedrock',
+    });
+  },
+);
 
 it('G-a enriching repeats price the larger reported call count without replacing retained usage', () => {
   const priced: Array<[number, number]> = [];
