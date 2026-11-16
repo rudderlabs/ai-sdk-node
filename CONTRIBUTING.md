@@ -38,6 +38,7 @@ scripts/            example tiers (run-tier.mjs), peer-version installer, cookie
 | `npm run test:examples:ollama` / `:litellm` / `:live`   | Runs examples through the recording proxy against Ollama, a LiteLLM proxy or the real APIs ([tiers](#example-tiers))  |
 | `npm run lint` / `npm run format` / `npm run typecheck` | ESLint, Prettier, `tsc --noEmit` (`lint:fix` and `format:check` also exist)                                           |
 | `npm run check:package`                                 | Build, publint, are-the-types-wrong and `npm pack` contents check                                                     |
+| `npm run check:types`                                   | Type-checks an app using every entry point against the built `dist/` declarations, `skipLibCheck` off (build first)   |
 | `npm run check:security`                                | `npm audit` of the production dependencies (high and above)                                                           |
 | `npm run peers:lowest` / `npm run peers:latest`         | Swap the provider packages to the lowest or latest version the peer ranges allow (then `npm test`; `npm ci` restores) |
 
