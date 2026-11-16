@@ -24,7 +24,11 @@ const camel: Record<string, string> = {
   account_id: 'accountId',
   oauth_client_id: 'oauthClientId',
   token_scopes: 'tokenScopes',
+  auth_method: 'authMethod',
 };
+// auth_method has a default ('oauth' or 'none'); the fixture checks it, and country, where it sets them.
+const labels = (expected: Record<string, unknown>, keys: string[]) =>
+  keys.filter((k) => k in expected);
 const toIdentity = (identity: Record<string, unknown>): McpIdentity =>
   Object.fromEntries(Object.entries(identity).map(([k, v]) => [camel[k] ?? k, v]));
 
@@ -64,8 +68,13 @@ describe('identity normalisation (spec/fixtures/mcp-identity-v0.1.json)', () => 
         'account_id',
         'oauth_client_id',
         'token_scopes',
+        ...labels(expected, ['auth_method', 'country']),
       ]);
-      check(analytics.one('mcp_tool_called'), expected, ['account_id', 'oauth_client_id']);
+      check(analytics.one('mcp_tool_called'), expected, [
+        'account_id',
+        'oauth_client_id',
+        ...labels(expected, ['auth_method']),
+      ]);
     });
   });
 

@@ -424,7 +424,9 @@ function withDefaults(found: unknown, authInfo: McpAuthInfo | undefined): Resolv
     for (const key of ID_FIELDS)
       if (found[key] !== undefined && found[key] !== null) {
         const text = String(found[key]);
-        id[key] = opaque(text);
+        // auth_method and country are short labels, as in Python and Go.
+        id[key] =
+          key === 'authMethod' || key === 'country' ? opaque(text, MAX_LABEL_LENGTH) : opaque(text);
         if (
           key === 'userId' ||
           key === 'anonymousId' ||
