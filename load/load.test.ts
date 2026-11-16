@@ -122,18 +122,15 @@ it('keeps memory bounded and delivers every event under sustained load', async (
       sessions.map(async ({ client }) => {
         for (;;) {
           if (failure) break;
-          // Each worker takes the next slot of a shared schedule of RATE starts per second. A late
-          // worker starts from now instead of catching up, so a busy machine lowers the rate rather
-          // than sending a burst bigger than the client's queue.
+          // Claim a shared slot only when starting; sleepers recheck failure, the deadline and
+          // the next start time so scheduler stalls cannot cause catch-up bursts.
           const now = performance.now();
-          const slot = Math.max(next, now);
-          next = slot + 1000 / RATE;
-          if (slot >= until) break;
-          const wait = slot - now;
-          await new Promise((resolve) =>
-            wait > 0 ? setTimeout(resolve, wait) : setImmediate(resolve),
-          );
-          if (failure) break; // another worker failed while this one waited
+          if (now >= until) break;
+          if (now < next) {
+            await new Promise((resolve) => setTimeout(resolve, next - now));
+            continue;
+          }
+          next = now + 1000 / RATE;
           const n = seq++;
           const interactionId = await turn(n);
           done.interactions += 1;
