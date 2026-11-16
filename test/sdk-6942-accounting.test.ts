@@ -10,6 +10,25 @@ const call: LlmCall = {
   integration: 'tracing',
   inputTokens: 10,
 };
+it.each(['', 'r'])(
+  'SDK-6942 authoritative twins reprice shared-ID and window matches (%s)',
+  (responseId) => {
+    const priced: number[] = [];
+    const a = setup({
+      credits: (c) => {
+        priced.push(c.inputTokens);
+        return c.inputTokens;
+      },
+    });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall({ ...call, responseId, inputTokens: 3, credits: 7 });
+    i.recordCall({ ...call, responseId, integration: 'openai', inputTokens: 10 });
+    i.end();
+    expect(a.one('ai_response_received').properties.total_credits).toBe(10);
+    expect(priced).toEqual([10]);
+  },
+);
+
 it('SDK-6942 credit callback scalar changes cannot mutate retained usage or flags', () => {
   const a = setup({
     emitLlmCalls: true,
