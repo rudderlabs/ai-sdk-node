@@ -160,10 +160,17 @@ function urlAttribute(key: string, value: unknown): unknown {
 /** Error text keeps the messages kind even on a tool span. */
 const ERROR_KEYS = new Set(['exception.message', 'exception.stacktrace', 'error.message']);
 
-/** A tool-execution span: its message content is the tool's arguments and result. */
+/**
+ * A tool-execution span: its message content is the tool's arguments and result. Markers: GenAI
+ * semconv (also Pydantic AI v3+ and Eve), OpenInference, Traceloop (`TraceloopSpanKindValues.TOOL`),
+ * the Vercel AI SDK (`ai.toolCall` spans) and LangSmith's OTel exporter.
+ */
 const isToolSpan = (attributes: Attributes): boolean =>
   attributes['gen_ai.operation.name'] === 'execute_tool' ||
-  attributes['openinference.span.kind'] === 'TOOL';
+  attributes['openinference.span.kind'] === 'TOOL' ||
+  attributes['traceloop.span.kind'] === 'tool' ||
+  attributes['ai.operationId'] === 'ai.toolCall' ||
+  attributes['langsmith.span.kind'] === 'tool';
 
 function keepByKind(
   attributes: Attributes,
