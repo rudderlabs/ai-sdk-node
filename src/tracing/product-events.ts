@@ -1,3 +1,4 @@
+import { spanSource } from './span-source.js';
 import { SpanStatusCode, type Attributes, type HrTime } from '@opentelemetry/api';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { debug } from '../core/debug.js';
@@ -222,6 +223,7 @@ export function recordSpan(
   // Built only when the event will carry content; core masks and caps it.
   const content = interaction.capturesCallContent ? spanCallContent(span) : undefined;
   interaction.recordCall({
+    spanSource: spanSource(span, call),
     integration: preset.integration as Integration,
     provider: call.provider,
     model: call.model,
