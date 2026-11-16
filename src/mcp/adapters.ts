@@ -41,7 +41,9 @@ export const sdkV1: SdkAdapter = {
     const value: unknown =
       typeof (headers as Json).get === 'function'
         ? (headers as { get(n: string): unknown }).get(name)
-        : (headers as Json)[name];
+        : ((headers as Json)[name] ??
+          // A plain record from a custom transport may keep the sender's header case.
+          Object.entries(headers as Json).find(([key]) => key.toLowerCase() === name)?.[1]);
     const first: unknown = Array.isArray(value) ? value[0] : value;
     return typeof first === 'string' ? first : undefined;
   },

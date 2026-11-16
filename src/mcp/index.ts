@@ -46,6 +46,7 @@ import {
   byteSize,
   cap,
   capabilityNames,
+  clientFromUserAgent,
   clientLabel,
   eventRequestId,
   registeredNames,
@@ -774,25 +775,33 @@ class Connection {
     };
     const resolveRequestClient = (resolved: Resolved): void => {
       this.requestIdentity(ctx, resolved, message.method !== 'initialize');
-      if (
-        str(ctx.base.client_name) ||
-        str(ctx.base.client_version) ||
-        !this.options.clientInfoFallback
-      )
-        return;
-      try {
-        const client = this.options.clientInfoFallback(identifyCtx);
-        if (isThenable(client)) {
-          Promise.resolve(client).catch(() => undefined);
-          return;
+      if (str(ctx.base.client_name) || str(ctx.base.client_version)) return;
+      let name: string | undefined;
+      let version: string | undefined;
+      if (this.options.clientInfoFallback)
+        try {
+          const found = this.options.clientInfoFallback(identifyCtx);
+          if (isThenable(found)) {
+            Promise.resolve(found).catch(() => undefined);
+            return;
+          }
+          // Read both before assigning: any throwing getter falls through to the User-Agent.
+          const foundName = clientLabel(found?.name);
+          const foundVersion = clientLabel(found?.version);
+          name = foundName;
+          version = foundVersion;
+        } catch (err) {
+          reportError('user_callback', 'mcp.clientInfoFallback', err);
         }
-        requestClient.name = clientLabel(client?.name);
-        requestClient.version = clientLabel(client?.version);
-        put(ctx.base, 'client_name', requestClient.name);
-        put(ctx.base, 'client_version', requestClient.version);
-      } catch (err) {
-        reportError('user_callback', 'mcp.clientInfoFallback', err);
+      if (!name && !version) {
+        const client = clientFromUserAgent(this.wrapped.adapter.header(extra, 'user-agent'));
+        name = clientLabel(client?.name);
+        version = clientLabel(client?.version);
       }
+      requestClient.name = name;
+      requestClient.version = version;
+      put(ctx.base, 'client_name', requestClient.name);
+      put(ctx.base, 'client_version', requestClient.version);
     };
     if (!(found instanceof Promise)) resolveRequestClient(id);
     if (found instanceof Promise)
