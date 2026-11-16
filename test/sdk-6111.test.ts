@@ -266,3 +266,34 @@ it.each(['span first', 'wrapper first'] as const)(
     expect(hookCalls).toEqual(order === 'span first' ? [3, 1] : [1, 3]);
   },
 );
+
+it.each(['openai', 'tracing'])(
+  'F7 a same-source repeat whose credits hook pauses stays a repeat (%s)',
+  (integration) => {
+    let hookCalls = 0;
+    const a = setup({
+      emitLlmCalls: true,
+      credits: () => {
+        if (++hookCalls === 2) i.pause();
+        return undefined;
+      },
+    });
+    const i = startInteraction({ userId: 'u' });
+    const call: LlmCall = {
+      provider: 'openai',
+      model: 'gpt-4.1',
+      integration,
+      responseId: 'resp_1',
+      inputTokens: 10,
+    };
+    expect(i.recordCall(call)).toBe(true);
+    // The repeat adds an agent, so it is priced again: the hook runs, and pauses.
+    expect(i.recordCall({ ...call, agentName: 'planner' })).toBe(false);
+    expect(hookCalls).toBe(2);
+    i.end();
+    const sent = segments(a);
+    expect(sent.reduce((n, p) => n + Number(p.llm_call_count), 0)).toBe(1);
+    expect(sent.reduce((n, p) => n + Number(p.total_input_tokens), 0)).toBe(10);
+    expect(callTokens(a)).toEqual([10]);
+  },
+);
