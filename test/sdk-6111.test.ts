@@ -994,6 +994,45 @@ it.each(['segment', 'in-process', 'json'])(
   },
 );
 
+it('R8 restored fractional timing rounds half up for every snapshot writer', () => {
+  const fixture = JSON.parse(
+    readFileSync(
+      new URL('../spec/fixtures/pause-pending-usage-v0.1.json', import.meta.url),
+      'utf8',
+    ),
+  ).fractional_timing;
+  for (const entry of fixture.snapshots) {
+    const a = setup({ emitLlmCalls: true });
+    const i = startInteraction({ resume: entry.snapshot });
+    i.end();
+    expect(a.response()).toMatchObject(fixture.expected.response);
+    const calls = a.named('ai_llm_response_received');
+    expect(calls).toHaveLength(3);
+    calls.forEach((e, n) => expect(e.properties).toMatchObject(fixture.expected.call_events[n]));
+  }
+});
+it.each(['segment', 'in-process', 'json'])(
+  'R8 fractional call windows preserve timing across resume (%s)',
+  (mode) => {
+    const a = setup({ emitLlmCalls: true });
+    const i = reviewPending(a, mode, (i) =>
+      i.recordCall({
+        ...wrapper,
+        integration: 'tracing',
+        startedAt: 100.25,
+        endedAt: 110.75,
+        firstTokenAt: 110.75,
+      }),
+    );
+    i.end();
+    expect(a.named('ai_llm_response_received')).toHaveLength(1);
+    expect(a.named('ai_llm_response_received')[0]!.properties).toMatchObject({
+      latency_ms: 11,
+      time_to_first_token_ms: 11,
+    });
+  },
+);
+
 it('R1 credits follow retained status and successful twin replacement', () => {
   for (const errorType of [undefined, 'timeout', 'cancelled'])
     for (const integration of ['openai', 'tracing'] as const)
