@@ -16,6 +16,7 @@ import { resolveIdentity, type CookieIdentity } from '../core/cookies.js';
 import { RudderStackAiError, reportError, safe } from '../core/debug.js';
 import { sdkOwnsCall } from '../core/span.js';
 import { state, type AiContextValues } from '../core/state.js';
+import { CLIENT_FLUSH_TIMEOUT_MS, deadline } from '../core/task.js';
 import type { AnalyticsClient } from '../core/types.js';
 import { ANONYMOUS_ID_ATTRIBUTE, INTERACTION_ID_ATTRIBUTE } from './constants.js';
 import { RudderStackSpanExporter } from './exporter.js';
@@ -100,6 +101,12 @@ export function createSpanProcessor(
     preset,
     productEvents ? analytics : false,
     linkTraceId,
+    processor === 'batch'
+      ? Math.min(
+          batchConfig?.exportTimeoutMillis ?? CLIENT_FLUSH_TIMEOUT_MS,
+          CLIENT_FLUSH_TIMEOUT_MS,
+        )
+      : CLIENT_FLUSH_TIMEOUT_MS,
   );
 }
 
@@ -160,6 +167,7 @@ class RudderStackSpanProcessor implements SpanProcessor {
     /** `productEvents` off: `false`; on: the setup's client (if any) for span-built events. */
     private readonly analytics: AnalyticsClient | undefined | false,
     private readonly linkTraceId: boolean,
+    private readonly ownerExportTimeoutMs: number,
   ) {}
 
   // Spans of the SDK's own calls (the classifier): neither exported nor recorded.
@@ -329,23 +337,46 @@ class RudderStackSpanProcessor implements SpanProcessor {
       this.#settleOwner(span, false);
       return;
     }
-    // Register before calling user code: track() can reenter flush or shutdown.
+    // Register before scheduling: flush/shutdown must see even exports not started yet.
     let complete!: () => void;
     const pending = new Promise<void>((resolve) => {
       complete = resolve;
     });
     this.#exporting.set(span, pending);
-    this.exporter.exportSpan(span, (sent) => {
-      this.#settleOwner(span, sent);
-      this.#exporting.delete(span);
-      complete();
+    // Mapping and track() may block or throw. Keep them off the application's span.end() call.
+    setImmediate(() => {
+      this.exporter.exportSpan(span, (sent) => {
+        this.#settleOwner(span, sent);
+        this.#exporting.delete(span);
+        complete();
+      });
     });
+  }
+
+  async #pendingExports(): Promise<void> {
+    if (!this.#exporting.size) return;
+    const until = deadline(this.ownerExportTimeoutMs);
+    try {
+      const finished = await Promise.race([
+        Promise.all(this.#exporting.values()).then(() => true),
+        until.wait,
+      ]);
+      if (!finished)
+        reportError(
+          'flush_timeout',
+          'tracing.flush',
+          new RudderStackAiError('owner span exports did not finish before the flush deadline'),
+        );
+      // A timeout bounds the wait only: each export still settles on its own delivery result.
+    } finally {
+      until.clear();
+    }
   }
 
   async forceFlush(): Promise<void> {
     // Labels still being computed go out with this flush.
     await pendingClassifications();
-    await Promise.all(this.#exporting.values());
+    await this.#pendingExports();
     // BatchSpanProcessor never calls the exporter's forceFlush, so the client queue needs a nudge.
     await this.inner.forceFlush();
     await this.exporter.forceFlush();
@@ -357,7 +388,7 @@ class RudderStackSpanProcessor implements SpanProcessor {
     for (const span of [...this.#owned])
       if (!this.#exporting.has(span)) this.#settleOwner(span as ReadableSpan, false);
     await pendingClassifications();
-    await Promise.all(this.#exporting.values());
+    await this.#pendingExports();
     await this.inner.shutdown();
   }
 }

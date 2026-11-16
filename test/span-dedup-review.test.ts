@@ -390,7 +390,7 @@ it.each(['simple', 'batch'] as const)(
   },
 );
 
-it('exports a batch owner as it ends before forceFlush', async () => {
+it('exports a batch owner just after it ends before forceFlush', async () => {
   const a = setup({ emitSpans: true });
   const provider = new BasicTracerProvider({
     spanProcessors: [
@@ -402,6 +402,8 @@ it('exports a batch owner as it ends before forceFlush', async () => {
       provider.getTracer('app').startActiveSpan('chat outer', { attributes: model }, async (s) => {
         await plain().chat.completions.create(request);
         s.end();
+        expect(names(a)).toEqual([]);
+        await new Promise((resolve) => setImmediate(resolve));
         expect(names(a)).toEqual(['chat outer']);
       }),
     );
@@ -506,6 +508,7 @@ it('does not release a duplicate fallback during a client shutdown callback', as
         s.end();
       }),
     );
+    await new Promise((resolve) => setImmediate(resolve));
     await shutdown;
     expect(
       new Set(
@@ -551,6 +554,7 @@ it.each(['simple', 'batch'] as const)(
               s.end();
             }),
         );
+        await new Promise((resolve) => setImmediate(resolve));
         expect(names(a)).toEqual([]);
         release();
         await closing;

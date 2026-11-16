@@ -432,6 +432,7 @@ describe('class fixes: ownership, flush and settlement', () => {
           }),
       );
       expect(await (method === 'flush' ? flush() : shutdown())).toBe(true);
+      await provider.forceFlush();
       const [only, ...rest] = spans(a);
       expect(rest).toHaveLength(0);
       expect(only).toMatchObject({ span_id: outer!.spanContext().spanId, status_code: 'error' });
