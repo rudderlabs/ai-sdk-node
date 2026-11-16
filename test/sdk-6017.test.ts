@@ -174,6 +174,28 @@ describe.each(['in-process', 'json'] as const)('a tool the pause waits on (%s)',
   });
 });
 
+it.each(['in-process', 'json'] as const)(
+  'leaves the rules of an unsettled tool for its result when a paused run is snapshotted again (%s)',
+  (mode) => {
+    const when = vi.fn((_args: unknown, result: unknown) => result === 'raw-result');
+    const a = setup({ eventRules: { tools: { search: { event: 'Searched', when } } } });
+    let i = startInteraction({ userId: 'u' });
+    i.recordCall(call());
+    i.recordToolCall(1, [{ id: 'call_1', name: 'search' }]);
+    i.pause();
+    // Seen, so no longer waited on, but without an outcome yet.
+    i.recordToolResult('call_1', { durationMs: 5 });
+    const snapshot = i.pause();
+    expect(when).not.toHaveBeenCalled();
+    if (mode === 'in-process') i.resume();
+    else i = startInteraction({ resume: portable(snapshot) });
+    i.recordToolResult('call_1', { result: 'raw-result', error: false });
+    i.end();
+    expect(toolCounts(a)).toEqual([0, 1]);
+    expect(toolEvents(a, 'Searched')).toEqual([['call_1', 'success']]);
+  },
+);
+
 describe.each(['in-process', 'json'] as const)('a duration-only result (%s)', (mode) => {
   const continued = (i: Interaction): Interaction => {
     // A fresh snapshot: the one taken at the pause predates the result.

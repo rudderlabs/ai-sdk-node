@@ -2594,9 +2594,10 @@ export class Interaction {
     if (this.ended || this.#untracked || this.#pausing) return undefined;
     if (this.#pausedAt !== undefined) {
       // A tool settled since the pause has its result only here: its rules freeze into the snapshot.
+      // One still without an outcome keeps them for its result.
       this.#pausing = true;
       try {
-        this.#freezeToolRules();
+        this.#freezeToolRules(true);
       } finally {
         this.#pausing = false;
       }
@@ -3181,9 +3182,10 @@ export class Interaction {
    * Freezes deferred rules while raw values are still available, after pause delivery. A tool the
    * pause waits on now, whenever it was recorded, is left out: its rules run when it settles.
    */
-  #freezeToolRules(): void {
+  #freezeToolRules(settledOnly = false): void {
     for (const tool of this.#tools) {
       if (tool.fired || tool.ruleOutcome || !tool.name || this.#awaited(tool)) continue;
+      if (settledOnly && !tool.settled) continue;
       const rule = state.config.toolRules.get(tool.rawName ?? tool.name);
       if (!rule) continue;
       tool.ruleOutcome = this.#toolRuleOutcome(tool);
