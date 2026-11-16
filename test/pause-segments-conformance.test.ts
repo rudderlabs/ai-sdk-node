@@ -20,6 +20,8 @@ type Step =
       started_ms?: number;
       ended_ms?: number;
       output_text?: string;
+      span_id?: string;
+      parent_span_id?: string;
     }
   | {
       op: 'record_tool_call';
@@ -81,6 +83,20 @@ it.each(fixture.cases)('$name', ({ config, steps, expected }) => {
           endedAt: step.ended_ms,
           outputText: step.output_text,
         };
+        if (step.span_id)
+          call.spanSource = {
+            traceId: 'trace',
+            spanId: step.span_id,
+            parentSpanId: step.parent_span_id,
+            requestModel: step.model,
+            start: step.started_ms ?? 0,
+            end: step.ended_ms ?? 0,
+            usage: step.input_tokens !== undefined,
+            output: step.output_text !== undefined,
+            error: false,
+            llm: true,
+            ancestors: [],
+          };
         interaction.recordCall(call);
       } else if (step.op === 'record_tool_call') {
         const calls: ToolCall[] = step.calls.map((c) => ({

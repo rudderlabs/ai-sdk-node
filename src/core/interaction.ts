@@ -1069,6 +1069,8 @@ export class Interaction {
   readonly #pendingOverflowCalls = new Map<string, RecordedCall>();
   /** Every call recorded, stored or folded; the last one and the last successful one. */
   #callCount = 0;
+  /** Calls and tools admitted so far. Never decreases, unlike `#callCount` after span filtering. */
+  #writes = 0;
   /** Calls reported so far in the interaction, across pauses: the base of `call_index`. */
   #callSeq = 0;
   #last: RecordedCall | undefined;
@@ -1713,6 +1715,7 @@ export class Interaction {
       return !fromSpan;
     }
     this.#callCount++;
+    this.#writes++;
     recorded.callIndex = this.#callSeq + 1;
     this.#callSeq += callCount;
     this.#noteCallOutcome(recorded);
@@ -2055,6 +2058,7 @@ export class Interaction {
     const max = state.config.limits.maxCallsPerInteraction;
     if (this.#tools.length < max) {
       this.#tools.push(tool);
+      this.#writes++;
       return true;
     }
     if (!this.#overflow.size && !this.#toolOverflow.size) this.#capReached(max);
@@ -2360,8 +2364,8 @@ export class Interaction {
             () => {
               // Redactors can add tools, and delivering events can record more calls and tools. They
               // belong to this segment: settle their events, until none is added, before its totals.
-              for (let size = -1; size !== this.#callCount + this.#tools.length;) {
-                size = this.#callCount + this.#tools.length;
+              for (let writes = -1; writes !== this.#writes;) {
+                writes = this.#writes;
                 for (const tool of this.#tools)
                   if (!this.#structuredPending(tool))
                     safe(() => this.#toolEvent(tool, true), 'pause');
