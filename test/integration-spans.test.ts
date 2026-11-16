@@ -136,7 +136,9 @@ it.each(['microtask', 'start', 'end', 'both'])(
     };
     try {
       await aiInteraction({ userId: 'u' }, () =>
-        trackedRun(new Runner({ model }), new Agent({ name: 'agent', model }), 'hello'),
+        span({ name: 'outer', operation: 'invoke_agent' }, () =>
+          trackedRun(new Runner({ model }), new Agent({ name: 'agent', model }), 'hello'),
+        ),
       );
       // Release only after both the run and its interaction have ended.
       release();
@@ -149,12 +151,15 @@ it.each(['microtask', 'start', 'end', 'both'])(
       const task = tree.find((s) => s.span_name === 'Agent workflow')!;
       const agent = tree.find((s) => s.span_name === 'agent')!;
       const turn = tree.find((s) => s.span_name === 'turn')!;
+      const outer = tree.find((s) => s.span_name === 'outer')!;
       expect(task).toBeDefined();
-      expect(task.parent_span_id).toBeNull();
+      expect(task.trace_id).toBe(outer.trace_id);
+      // Start-only delays still resolve lazily while the outer span is active.
+      expect(task.parent_span_id).toBe(delay === 'both' ? null : outer.span_id);
       expect(agent.parent_span_id).toBe(task.span_id);
       expect(turn.parent_span_id).toBe(agent.span_id);
       expect(models[0]!.parent_span_id).toBe(turn.span_id);
-      expect(tree).toHaveLength(4);
+      expect(tree).toHaveLength(5);
       expect(tree.every((s) => s.status_code === 'ok')).toBe(true);
 
       expect(models[0]!.parent_span_id).toBe(
@@ -325,11 +330,13 @@ it('Claude background Task parents survive query results until task completion',
 
 it.each(
   ['owned', 'outer'].flatMap((mode) =>
-    ['completed', 'failed', 'stopped', 'missing'].map((status) => ({ mode, status })),
+    ['notification', 'update', 'update-notification', 'notification-update'].flatMap((source) =>
+      ['completed', 'failed', 'stopped', 'missing'].map((status) => ({ mode, source, status })),
+    ),
   ),
 )(
-  'Claude background Task keeps its real $status status across $mode stream turns',
-  async ({ mode, status }) => {
+  'Claude background Task keeps its real $status status via $source across $mode stream turns',
+  async ({ mode, source, status }) => {
     const { trackMessages } = await import('../src/claude-agent-sdk/index.ts');
     const a = setup({ emitSpans: true, captureContent: true });
     const result = {
@@ -360,15 +367,38 @@ it.each(
         message: { content: [{ type: 'tool_result', tool_use_id: 'task', content: 'background' }] },
         tool_use_result: { detachedToolCall: true },
       },
+      { type: 'system', subtype: 'task_started', task_id: 'background-task', tool_use_id: 'task' },
       result,
       {
         type: 'assistant',
         parent_tool_use_id: 'task',
         message: { id: 'later', model: 'worker-model', content: [] },
       },
+      ...['pending', 'running', 'paused'].map((status) => ({
+        type: 'system',
+        subtype: 'task_updated',
+        task_id: 'background-task',
+        patch: { status },
+      })),
       ...(status === 'missing'
         ? []
-        : [{ type: 'system', subtype: 'task_notification', tool_use_id: 'task', status }]),
+        : source.split('-').flatMap((source) => {
+            const terminal =
+              source === 'update'
+                ? {
+                    type: 'system',
+                    subtype: 'task_updated',
+                    task_id: 'background-task',
+                    patch: { status: status === 'stopped' ? 'killed' : status },
+                  }
+                : {
+                    type: 'system',
+                    subtype: 'task_notification',
+                    task_id: 'background-task',
+                    status,
+                  };
+            return [terminal, terminal];
+          })),
       result,
     ];
     const consume = async () => {
@@ -380,6 +410,19 @@ it.each(
       )) {
         if (_.type === 'result' && ++results === 1)
           expect(props(a).some((s) => s.span_name === 'worker')).toBe(false);
+        if (
+          _.type === 'system' &&
+          _.subtype === 'task_updated' &&
+          ['pending', 'running', 'paused'].includes(_.patch.status ?? '')
+        )
+          expect(props(a).some((s) => s.span_name === 'worker')).toBe(false);
+        if (
+          _.type === 'system' &&
+          (_.subtype === 'task_notification' ||
+            (_.subtype === 'task_updated' &&
+              ['completed', 'failed', 'killed'].includes(_.patch.status ?? '')))
+        )
+          expect(props(a).filter((s) => s.span_name === 'worker')).toHaveLength(1);
       }
     };
     if (mode === 'outer') await aiInteraction({ userId: 'u' }, consume);
@@ -392,7 +435,72 @@ it.each(
     expect(worker.status_code).toBe(status === 'completed' ? 'ok' : 'error');
     expect(later.status_code).toBe(status === 'completed' ? 'ok' : 'error');
     if (status !== 'completed')
-      expect(worker.status_message).toBe(status === 'missing' ? 'cancelled' : status);
+      expect(worker.status_message).toBe(
+        ['missing', 'stopped'].includes(status) ? 'cancelled' : status,
+      );
+  },
+);
+
+it.each(['manual', 'wrapper', 'integration'])(
+  'Agents roots capture the active %s parent at start, while framework children reserve theirs',
+  async (kind) => {
+    const { RudderStackAgentsTraceProcessor } = await import('../src/openai-agents/index.ts');
+    const { beginIntegrationSpan, beginWrapperSpan, finishWrapperSpan, withWrapperSpan } =
+      await import('../src/core/span.ts');
+    const { state } = await import('../src/core/state.ts');
+    const a = setup({ emitSpans: true });
+    const processor = new RudderStackAgentsTraceProcessor();
+    const sdk = (spanId: string, parentId: string | null) =>
+      ({
+        spanId,
+        parentId,
+        traceId: 'capture-trace',
+        startedAt: new Date().toISOString(),
+        endedAt: null,
+        error: null,
+        spanData: { type: 'agent', name: spanId },
+      }) as unknown as Parameters<typeof processor.onSpanStart>[0];
+    try {
+      await aiInteraction({ userId: 'u' }, async (interaction) => {
+        const start = async () => {
+          await processor.onSpanStart(sdk('root', null));
+          await processor.onSpanStart(sdk('child', 'late-parent'));
+        };
+        if (kind === 'manual') await span({ name: 'outer', operation: 'invoke_agent' }, start);
+        else if (kind === 'wrapper') {
+          const parent = beginWrapperSpan(interaction, Date.now())!;
+          await withWrapperSpan(parent, start);
+          finishWrapperSpan(parent, interaction, {});
+        } else {
+          const parent = beginIntegrationSpan(interaction, 'outer', 'invoke_agent')!;
+          await state.spanStore.run(parent.ctx, start);
+          parent.end();
+        }
+        // Completion under a different active span cannot change the captured parent.
+        await span({ name: 'other', operation: 'invoke_agent' }, async () => {
+          await processor.onSpanEnd(sdk('root', null));
+          await processor.onSpanEnd(sdk('child', 'late-parent'));
+          await processor.onSpanStart(sdk('late-parent', 'root'));
+          await processor.onSpanEnd(sdk('late-parent', 'root'));
+          await processor.onTraceEnd({ traceId: 'capture-trace' });
+        });
+      });
+      const tree = props(a);
+      const root = tree.find((s) => s.span_name === 'root')!;
+      const child = tree.find((s) => s.span_name === 'child')!;
+      const late = tree.find((s) => s.span_name === 'late-parent')!;
+      const outer = tree.find(
+        (s) => !['root', 'child', 'late-parent', 'other'].includes(String(s.span_name)),
+      )!;
+      expect(root.parent_span_id).toBe(outer.span_id);
+      expect(root.trace_id).toBe(outer.trace_id);
+      expect(root.interaction_id).toBe(outer.interaction_id);
+      expect(child.parent_span_id).toBe(late.span_id);
+      expect(late.parent_span_id).toBe(root.span_id);
+      expect(tree).toHaveLength(5);
+    } finally {
+      await processor.shutdown();
+    }
   },
 );
 

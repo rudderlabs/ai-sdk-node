@@ -9,6 +9,7 @@ export class ClaudeIntegrationSpans {
   readonly #background = new BoundedSet<string>('claude.spans.background');
   readonly #roots = new WeakMap<Interaction, IntegrationSpan>();
   readonly #tools = new BoundedMap<string, IntegrationSpan>('claude.spans.tools');
+  readonly #taskTools = new BoundedMap<string, string>('claude.spans.taskTools');
   readonly #models = new BoundedMap<string, IntegrationSpan>('claude.spans.models');
   readonly #threads = new BoundedMap<string, string>('claude.spans.threads');
   readonly #subagentUsage = new BoundedMap<string, Record<string, unknown>>(
@@ -163,11 +164,21 @@ export class ClaudeIntegrationSpans {
   }
 
   settleTask(message: SDKMessage): void {
-    const raw = message as unknown as Record<string, unknown>;
-    if (raw.type !== 'system' || raw.subtype !== 'task_notification') return;
-    const id = String(raw.tool_use_id);
+    if (message.type !== 'system') return;
+    if (message.subtype === 'task_started') {
+      if (message.tool_use_id) this.#taskTools.set(message.task_id, message.tool_use_id);
+      return;
+    }
+    if (message.subtype !== 'task_notification' && message.subtype !== 'task_updated') return;
+    const status = message.subtype === 'task_updated' ? message.patch.status : message.status;
+    if (!status || !['completed', 'failed', 'killed', 'stopped'].includes(status)) return;
+    const id =
+      (message.subtype === 'task_notification' ? message.tool_use_id : undefined) ??
+      this.#taskTools.get(message.task_id);
+    if (!id) return;
     const tool = this.#tools.get(id);
-    const error = raw.status === 'completed' ? undefined : raw.status;
+    if (!tool || tool.ctx.ended) return;
+    const error = status === 'completed' ? undefined : status === 'failed' ? 'failed' : 'cancelled';
     for (const model of this.#models.values()) if (model.ctx.parent === tool?.ctx) model.end(error);
     tool?.end(error);
     this.#background.delete(id);
@@ -178,6 +189,7 @@ export class ClaudeIntegrationSpans {
     for (const tool of this.#tools.values()) tool.end(error ?? 'cancelled');
     this.#models.clear();
     this.#tools.clear();
+    this.#taskTools.clear();
     this.#background.clear();
     this.#threads.clear();
     this.#subagentUsage.clear();

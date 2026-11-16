@@ -754,7 +754,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
           interaction,
           text(attrs.name) ?? text(attrs.to_agent) ?? data.type,
           operation,
-          span.parentId ? (this.#spans.get(span.parentId)?.span ?? null) : null,
+          span.parentId ? (this.#spans.get(span.parentId)?.span ?? null) : undefined,
           {
             'gen_ai.request.model': text(attrs.model),
             'gen_ai.provider.name':
@@ -780,9 +780,9 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
           if (span.endedAt) this.#recordIntegrationSpan(span);
           else node.span?.end('cancelled');
         });
-        node.span.ctx.parentSpanId = span.parentId
-          ? this.#spanId(span.traceId, span.parentId, interaction)
-          : undefined;
+        // Framework roots retain the active SDK parent captured at start.
+        if (span.parentId)
+          node.span.ctx.parentSpanId = this.#spanId(span.traceId, span.parentId, interaction);
         for (const child of this.#spans.values())
           if (child.traceId === span.traceId && child.parentId === span.spanId && child.span)
             child.span.ctx.parent = node.span.ctx;
