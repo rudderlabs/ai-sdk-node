@@ -214,20 +214,14 @@ export function captureSpanContent(
     if (!kinds.messages && !kinds.toolCalls) return stripContent(content);
     if (kinds.messages && kinds.toolCalls) return maskContent(content, masked);
   }
+  const toolSpan = isToolSpan(content.attributes);
   const message =
     kinds.messages && content.status?.message ? redactText(content.status.message) : undefined;
   return {
     ...mapAttributeLocations(content, (attributes) =>
       keepByKind(attributes, kinds, false, masked, content.scopeName),
     ),
-    attributes: keepByKind(
-      content.attributes,
-      kinds,
-      false,
-      masked,
-      content.scopeName,
-      isToolSpan(content.attributes),
-    ),
+    attributes: keepByKind(content.attributes, kinds, false, masked, content.scopeName, toolSpan),
     status: content.status && { code: content.status.code, ...(message ? { message } : {}) },
     events: content.events
       .filter((event) => kinds.messages || !isContentEvent(event.name))
@@ -241,6 +235,7 @@ export function captureSpanContent(
                 isContentEvent(event.name),
                 masked,
                 content.scopeName,
+                toolSpan,
               ),
             }
           : event,
