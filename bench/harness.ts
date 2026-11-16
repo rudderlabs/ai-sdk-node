@@ -4,6 +4,7 @@
 // reported as extra GC runs per 10k ops and heap still in use per op after a full GC (--expose-gc).
 
 import { appendFileSync, mkdirSync, writeFileSync } from 'node:fs';
+import { cpus } from 'node:os';
 import { dirname } from 'node:path';
 import { performance, PerformanceObserver } from 'node:perf_hooks';
 
@@ -144,10 +145,12 @@ const round = (n: number, digits = 1): number => Number(n.toFixed(digits));
 /** Writes the results as JSON (BENCH_OUT) and a Markdown table to stdout and the job summary. */
 export function report(results: Result[]): string {
   const out = process.env.BENCH_OUT ?? 'bench/results/node.json';
+  const platform = `${process.platform}-${process.arch}`;
+  const cpu = `${cpus()[0]?.model.trim() ?? 'unknown CPU'} × ${String(cpus().length)}`;
   mkdirSync(dirname(out), { recursive: true });
   writeFileSync(
     out,
-    `${JSON.stringify({ runtime: `node ${process.version}`, platform: `${process.platform}-${process.arch}`, results }, null, 2)}\n`,
+    `${JSON.stringify({ runtime: `node ${process.version}`, platform, cpu, results }, null, 2)}\n`,
   );
   const rows = results.map((r) =>
     [
@@ -163,7 +166,7 @@ export function report(results: Result[]): string {
     ].join(' | '),
   );
   const table = [
-    `### Node.js SDK overhead (${process.version}, ${process.platform}-${process.arch})`,
+    `### Node.js SDK overhead (${process.version}, ${platform}, ${cpu})`,
     '',
     '| Scenario | Baseline p50 µs | With SDK p50 µs | With SDK p99 µs | Overhead p50 µs | Overhead CPU µs | Per unit µs | Extra GC per 10k ops | Retained B/op |',
     '| --- | --- | --- | --- | --- | --- | --- | --- | --- |',
