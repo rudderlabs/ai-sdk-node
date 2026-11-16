@@ -785,9 +785,11 @@ class Connection {
             Promise.resolve(found).catch(() => undefined);
             return;
           }
-          // Read inside the try: a throwing getter falls through to the User-Agent.
-          name = clientLabel(found?.name);
-          version = clientLabel(found?.version);
+          // Read both before assigning: any throwing getter falls through to the User-Agent.
+          const foundName = clientLabel(found?.name);
+          const foundVersion = clientLabel(found?.version);
+          name = foundName;
+          version = foundVersion;
         } catch (err) {
           reportError('user_callback', 'mcp.clientInfoFallback', err);
         }

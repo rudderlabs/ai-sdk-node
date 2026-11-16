@@ -159,6 +159,25 @@ describe.each(['v1', 'v2'] as const)('built-in User-Agent client fallback (%s)',
     expect(analytics.one('mcp_tool_called').properties.client_name).toBe('Cursor');
   });
 
+  it('ignores a partial clientInfoFallback result when a later getter throws', async () => {
+    const analytics = await server(
+      {
+        clientInfoFallback: () => ({
+          name: 'app-client',
+          get version(): string {
+            throw new Error('boom');
+          },
+        }),
+      },
+      sdk,
+      'Cursor/1.7.4',
+    );
+    expect(analytics.one('mcp_tool_called').properties).toMatchObject({
+      client_name: 'Cursor',
+      client_version: '1.7.4',
+    });
+  });
+
   it('applies when clientInfoFallback throws', async () => {
     const analytics = await server(
       {
