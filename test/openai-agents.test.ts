@@ -9,6 +9,7 @@ import {
   RunState,
   Usage,
   getCurrentSpan,
+  addTraceProcessor,
   setTraceProcessors,
   setTracingDisabled,
   tool,
@@ -17,6 +18,7 @@ import {
   type Model,
   type ModelProvider,
   type ModelResponse,
+  type ModelRequest,
   type StreamEvent,
 } from '@openai/agents';
 import {
@@ -28,6 +30,8 @@ import {
   modelStreamResponder,
 } from '@openai/agents/testing';
 import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
+import { aisdk, AiSdkModel as BaseAiSdkModel } from '@openai/agents-extensions/ai-sdk';
+import { convertArrayToReadableStream, MockLanguageModelV4 } from 'ai/test';
 import OpenAI from 'openai';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -38,6 +42,7 @@ import {
   RudderStackAgentsTraceProcessor,
   rudderStackMcpToolMeta,
   trackedRun,
+  registerOpenAIAgentsTracing,
   trackedRunStreamed,
 } from '../src/openai-agents/index.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
@@ -96,6 +101,937 @@ beforeAll(async () => {
 afterAll(() => llm.close());
 
 describe('OpenAI Agents SDK', () => {
+  const adapterUsage = {
+    inputTokens: { total: 10, noCache: 7, cacheRead: 3, cacheWrite: 0 },
+    outputTokens: { total: 4, text: 4, reasoning: 0 },
+  };
+  const adapterTurn = (
+    content: Awaited<ReturnType<MockLanguageModelV4['doGenerate']>>['content'],
+  ) => ({
+    content,
+    finishReason: { unified: 'stop' as const, raw: 'end_turn' },
+    usage: adapterUsage,
+    warnings: [],
+  });
+  const lookup = () =>
+    tool({
+      name: 'lookup',
+      description: 'Look up',
+      parameters: z.object({}),
+      execute: () => 'found',
+    });
+  const twoTurnAdapter = () =>
+    aisdk(
+      new MockLanguageModelV4({
+        provider: 'messages',
+        modelId: 'claude-haiku-4-5',
+        doGenerate: [
+          adapterTurn([
+            { type: 'tool-call', toolCallId: 'lookup-1', toolName: 'lookup', input: '{}' },
+          ]),
+          adapterTurn([{ type: 'text', text: 'done' }]),
+        ],
+      }),
+    ) as Model;
+  const nativeToolResponse = (id: string, name: string, inputTokens = 10) => ({
+    id,
+    object: 'response',
+    created_at: 1,
+    status: 'completed',
+    model: 'gpt-4o-mini',
+    output: [
+      {
+        type: 'function_call',
+        id: `fc_${id}`,
+        call_id: `call_${id}`,
+        name,
+        arguments: '{}',
+        status: 'completed',
+      },
+    ],
+    usage: {
+      input_tokens: inputTokens,
+      output_tokens: inputTokens * 0.4,
+      total_tokens: inputTokens * 1.4,
+      input_tokens_details: { cached_tokens: 3 },
+    },
+  });
+  const expectAdapterCalls = (analytics: ReturnType<typeof setup>, count = 2) => {
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: count,
+      primary_model: 'claude-haiku-4-5',
+      total_input_tokens: count * 10,
+      total_output_tokens: count * 4,
+      usage_breakdown: [{ model: 'claude-haiku-4-5', call_count: count }],
+    });
+    expect(analytics.response().usage_breakdown).toHaveLength(1);
+    const calls = analytics.named('ai_llm_response_received');
+    expect(calls).toHaveLength(count);
+    expect(calls.map((call) => call.properties.response_id)).not.toContain('FAKE_ID');
+  };
+
+  it.each([false, true])(
+    'observes frozen=%s provider and model without own mutations',
+    async (frozen) => {
+      const analytics = setup({ emitLlmCalls: true });
+      const model = twoTurnAdapter();
+      const provider = new NamedModelProvider(model, 'alias');
+      if (frozen) {
+        Object.freeze(model);
+        Object.freeze(provider);
+      }
+      const before = [model, provider].map((value) => Reflect.ownKeys(value));
+      await trackedRun(
+        new Runner({ modelProvider: provider, tracingDisabled: true }),
+        new Agent({ name: 'triage', model: 'alias', tools: [lookup()] }),
+        'hello',
+        {},
+        tracking,
+      );
+      expectAdapterCalls(analytics);
+      for (const [index, value] of [model, provider].entries()) {
+        expect(Reflect.ownKeys(value)).toEqual(before[index]);
+        expect(Object.isFrozen(value)).toBe(frozen);
+      }
+    },
+  );
+
+  it('passes patched models through outside trackedRun and in a concurrent untracked Runner', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    let started = 0;
+    let release!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const model = aisdk(
+      new MockLanguageModelV4({
+        provider: 'messages',
+        modelId: 'claude-haiku-4-5',
+        doGenerate: async () => {
+          if (++started === 2) release();
+          await barrier;
+          return adapterTurn([{ type: 'text', text: 'done' }]);
+        },
+      }),
+    ) as Model;
+    const agent = new Agent({ name: 'triage', model });
+    const results = await Promise.all([
+      trackedRun(new Runner({ tracingDisabled: true }), agent, 'hello', {}, tracking),
+      new Runner({ tracingDisabled: true }).run(agent, 'hello'),
+    ]);
+    expect(results.map((result) => result.finalOutput)).toEqual(['done', 'done']);
+    expectAdapterCalls(analytics, 1);
+    const before = analytics.events.length;
+    expect((await new Runner({ tracingDisabled: true }).run(agent, 'hello')).finalOutput).toBe(
+      'done',
+    );
+    expect(analytics.events).toHaveLength(before);
+  });
+
+  it('preserves the original promise, iterator, receiver and request outside a tracked run', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const promise = Promise.resolve(response('passthrough', [assistantMessage('done')]));
+    const iterable = (async function* (): AsyncGenerator<StreamEvent> {
+      yield* [];
+    })();
+    const requests: ModelRequest[] = [];
+    class PassThroughModel implements Model {
+      getResponse(request: ModelRequest) {
+        expect(this).toBe(model);
+        requests.push(request);
+        return promise;
+      }
+      getStreamedResponse(request: ModelRequest) {
+        expect(this).toBe(model);
+        requests.push(request);
+        return iterable;
+      }
+    }
+    class InheritedModel extends PassThroughModel {}
+    const model = new InheritedModel();
+    const original = PassThroughModel.prototype.getResponse;
+    const provider = new NamedModelProvider(model, 'alias');
+    await trackedRun(
+      new Runner({ modelProvider: provider, tracingDisabled: true }),
+      new Agent({ name: 'triage', model: 'alias' }),
+      'hello',
+      {},
+      tracking,
+    );
+    const patched = PassThroughModel.prototype.getResponse;
+    expect(patched).not.toBe(original);
+    expect(Object.hasOwn(InheritedModel.prototype, 'getResponse')).toBe(false);
+    const before = analytics.events.length;
+    const request = requests[0]!;
+    expect(model.getResponse(request)).toBe(promise);
+    expect(model.getStreamedResponse(request)).toBe(iterable);
+    expect(provider.getModel('alias')).toBe(model);
+    expect(requests.slice(1)).toEqual([request, request]);
+    expect(analytics.events).toHaveLength(before);
+    await trackedRun(
+      new Runner({ modelProvider: provider, tracingDisabled: true }),
+      new Agent({ name: 'triage', model: 'alias' }),
+      'hello',
+      {},
+      tracking,
+    );
+    expect(PassThroughModel.prototype.getResponse).toBe(patched);
+  });
+
+  it.each([false, true])(
+    'counts delegating prototype overrides once, streamed=%s',
+    async (streamed) => {
+      const analytics = setup({ emitLlmCalls: true });
+      class AiSdkModel extends BaseAiSdkModel {
+        override getResponse(request: ModelRequest) {
+          return super.getResponse(request);
+        }
+        override getStreamedResponse(request: ModelRequest) {
+          return super.getStreamedResponse(request);
+        }
+      }
+      const model = new AiSdkModel(
+        new MockLanguageModelV4({
+          provider: 'messages',
+          modelId: 'claude-haiku-4-5',
+          doGenerate: adapterTurn([{ type: 'text', text: 'done' }]),
+          doStream: async () => ({
+            stream: convertArrayToReadableStream([
+              { type: 'text-start', id: '0' },
+              { type: 'text-delta', id: '0', delta: 'done' },
+              { type: 'text-end', id: '0' },
+              {
+                type: 'finish',
+                finishReason: { unified: 'stop', raw: 'end_turn' },
+                usage: adapterUsage,
+              },
+            ]),
+          }),
+        }),
+      );
+      const agent = new Agent({ name: 'triage', model: model as Model });
+      const runner = new Runner({ tracingDisabled: true });
+      if (streamed)
+        await (
+          await trackedRunStreamed(runner, agent, 'hello', {}, tracking)
+        ).completed;
+      else await trackedRun(runner, agent, 'hello', {}, tracking);
+      expectAdapterCalls(analytics, 1);
+    },
+  );
+
+  it.each([false, true])(
+    'matches observed adapter calls after an own-method fallback, streamed=%s',
+    async (streamed) => {
+      const analytics = setup({ emitLlmCalls: true });
+      const adapter = aisdk(
+        new MockLanguageModelV4({
+          provider: 'messages',
+          modelId: 'claude-haiku-4-5',
+          doGenerate: adapterTurn([{ type: 'text', text: 'done' }]),
+          doStream: async () => ({
+            stream: convertArrayToReadableStream([
+              { type: 'text-start', id: '0' },
+              { type: 'text-delta', id: '0', delta: 'done' },
+              { type: 'text-end', id: '0' },
+              {
+                type: 'finish',
+                finishReason: { unified: 'stop', raw: 'end_turn' },
+                usage: adapterUsage,
+              },
+            ]),
+          }),
+        }),
+      ) as Model;
+      const specialist = new Agent({ name: 'orders', model: adapter });
+      const handoffItem = functionCall('transfer_to_orders', '{}', { callId: 'handoff-1' });
+      const handoff = response('native-fallback', [handoffItem]);
+      const native: Model = {
+        getResponse: async () => handoff,
+        getStreamedResponse: async function* () {
+          yield {
+            type: 'response_done',
+            response: {
+              id: handoff.responseId!,
+              output: [handoffItem],
+              usage: {
+                requests: 1,
+                inputTokens: 10,
+                outputTokens: 4,
+                totalTokens: 14,
+                inputTokensDetails: [{ cached_tokens: 3 }],
+                outputTokensDetails: [],
+              },
+            },
+          };
+        },
+      };
+      const agent = new Agent({ name: 'triage', model: native, handoffs: [specialist] });
+      const run = new Runner({ tracingDisabled: true });
+      if (streamed) await (await trackedRunStreamed(run, agent, 'hello', {}, tracking)).completed;
+      else await trackedRun(run, agent, 'hello', {}, tracking);
+      expect(analytics.response()).toMatchObject({
+        llm_call_count: 2,
+        total_input_tokens: 20,
+        total_output_tokens: 8,
+      });
+      expect(analytics.named('ai_llm_response_received').map((event) => event.properties)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            agent_name: 'triage',
+            model: streamed ? null : 'gpt-test-2026-01-01',
+          }),
+          expect.objectContaining({ agent_name: 'orders', model: 'claude-haiku-4-5' }),
+        ]),
+      );
+    },
+  );
+
+  it.each(['immutable', 'observation throws'] as const)(
+    'falls back without throwing when %s',
+    async (reason) => {
+      const analytics = setup({ emitLlmCalls: true });
+      class FallbackModel implements Model {
+        async getResponse() {
+          return response('fallback-' + reason, [assistantMessage('done')]);
+        }
+        async *getStreamedResponse(): AsyncIterable<StreamEvent> {
+          yield* [];
+        }
+      }
+      const model = new FallbackModel();
+      if (reason === 'immutable') Object.freeze(FallbackModel.prototype);
+      else
+        Object.defineProperty(model, 'constructor', {
+          get() {
+            throw new Error('observation failed');
+          },
+        });
+      const before = Reflect.ownKeys(model);
+      vi.stubEnv('RUDDERSTACK_AI_DEBUG', '1');
+      const log = vi.spyOn(console, 'debug').mockImplementation(() => {});
+      try {
+        const run = new Runner({ tracingDisabled: true });
+        const agent = new Agent({ name: 'triage', model });
+        await trackedRun(run, agent, 'hello', {}, tracking);
+        await trackedRun(run, agent, 'hello', {}, tracking);
+        expect(analytics.named('ai_response_received').map((event) => event.properties)).toEqual([
+          expect.objectContaining({ llm_call_count: 1, primary_model: 'gpt-test-2026-01-01' }),
+          expect.objectContaining({ llm_call_count: 1, primary_model: 'gpt-test-2026-01-01' }),
+        ]);
+        // Immutable getResponse and getStreamedResponse each log their reason once.
+        expect(log).toHaveBeenCalledTimes(reason === 'immutable' ? 2 : 1);
+        expect(Reflect.ownKeys(model)).toEqual(before);
+      } finally {
+        log.mockRestore();
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it('uses main counting and one debug log for an own-property provider', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    vi.stubEnv('RUDDERSTACK_AI_DEBUG', '1');
+    const log = vi.spyOn(console, 'debug').mockImplementation(() => {});
+    const model = aisdk(
+      new MockLanguageModelV4({
+        provider: 'messages',
+        modelId: 'claude-haiku-4-5',
+        doGenerate: adapterTurn([{ type: 'text', text: 'done' }]),
+      }),
+    ) as Model;
+    const provider = { getModel: () => model };
+    const before = Reflect.ownKeys(provider);
+    try {
+      for (const tracingDisabled of [false, true]) {
+        await trackedRun(
+          new Runner({ modelProvider: provider, tracingDisabled }),
+          new Agent({ name: 'triage', model: 'alias' }),
+          'hello',
+          {},
+          tracking,
+        );
+      }
+      expect(analytics.named('ai_response_received').map((event) => event.properties)).toEqual([
+        expect.objectContaining({ llm_call_count: 2, total_input_tokens: 20 }),
+        expect.objectContaining({ llm_call_count: 1, primary_model: 'alias' }),
+      ]);
+      expect(Reflect.ownKeys(provider)).toEqual(before);
+      expect(log).toHaveBeenCalledTimes(1);
+    } finally {
+      log.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it.each([false, true])(
+    'counts empty aisdk responses without metadata, tracingDisabled=%s',
+    async (tracingDisabled) => {
+      const analytics = setup({ emitLlmCalls: true });
+      const model = aisdk(
+        new MockLanguageModelV4({
+          provider: 'messages',
+          modelId: 'claude-haiku-4-5',
+          doGenerate: [adapterTurn([]), adapterTurn([{ type: 'text', text: 'done' }])],
+        }),
+      ) as Model;
+      await trackedRun(
+        new Runner({ tracingDisabled }),
+        new Agent({ name: 'triage', model, tools: [lookup()] }),
+        'hello',
+        {},
+        tracking,
+      );
+      expectAdapterCalls(analytics);
+    },
+  );
+
+  it.each([false, true])(
+    'counts an aisdk turn once when a tripped output guardrail empties its output, tracingDisabled=%s',
+    async (tracingDisabled) => {
+      const analytics = setup({ emitLlmCalls: true });
+      const model = aisdk(
+        new MockLanguageModelV4({
+          provider: 'messages',
+          modelId: 'claude-haiku-4-5',
+          doGenerate: adapterTurn([
+            { type: 'text', text: 'thinking' },
+            { type: 'tool-call', toolCallId: 'lookup-1', toolName: 'lookup', input: '{}' },
+          ]),
+        }),
+      ) as Model;
+      const agent = new Agent({
+        name: 'triage',
+        model,
+        tools: [lookup()],
+        toolUseBehavior: 'stop_on_first_tool',
+        outputGuardrails: [
+          {
+            name: 'reject',
+            execute: () => Promise.resolve({ outputInfo: 'rejected', tripwireTriggered: true }),
+          },
+        ],
+      });
+      await expect(
+        trackedRun(new Runner({ tracingDisabled }), agent, 'hello', {}, tracking),
+      ).rejects.toThrow();
+      expectAdapterCalls(analytics, 1);
+    },
+  );
+
+  it.each([false, true])(
+    'counts streamed aisdk handoffs with reused text item IDs, tracingDisabled=%s',
+    async (tracingDisabled) => {
+      const analytics = setup({ emitLlmCalls: true });
+      const streamModel = (handoff = false) =>
+        aisdk(
+          new MockLanguageModelV4({
+            provider: 'messages',
+            modelId: 'claude-haiku-4-5',
+            doStream: async () => ({
+              stream: convertArrayToReadableStream([
+                { type: 'text-start' as const, id: '0' },
+                { type: 'text-delta' as const, id: '0', delta: 'done' },
+                { type: 'text-end' as const, id: '0' },
+                ...(handoff
+                  ? [
+                      {
+                        type: 'tool-call' as const,
+                        toolCallId: 'handoff-1',
+                        toolName: 'transfer_to_orders',
+                        input: '{}',
+                      },
+                    ]
+                  : []),
+                {
+                  type: 'finish' as const,
+                  finishReason: { unified: 'stop' as const, raw: 'end_turn' },
+                  usage: adapterUsage,
+                },
+              ]),
+            }),
+          }),
+        ) as Model;
+      const specialist = new Agent({ name: 'orders', model: streamModel() });
+      const triage = new Agent({
+        name: 'triage',
+        model: streamModel(true),
+        handoffs: [specialist],
+      });
+      const result = await trackedRunStreamed(
+        new Runner({ tracingDisabled }),
+        triage,
+        'hello',
+        {},
+        tracking,
+      );
+      await result.completed;
+      expect(analytics.response()).toMatchObject({
+        llm_call_count: 2,
+        total_input_tokens: 20,
+        total_output_tokens: 8,
+        usage_breakdown: expect.arrayContaining([
+          expect.objectContaining({ agent_name: 'triage', call_count: 1 }),
+          expect.objectContaining({ agent_name: 'orders', call_count: 1 }),
+        ]),
+      });
+      expect(analytics.named('ai_llm_response_received')).toHaveLength(2);
+    },
+  );
+
+  it('isolates concurrent tracked aisdk runs in one interaction', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    let release!: () => void;
+    const barrier = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let started = 0;
+    const model = aisdk(
+      new MockLanguageModelV4({
+        provider: 'messages',
+        modelId: 'claude-haiku-4-5',
+        doGenerate: async () => {
+          if (++started === 2) release();
+          await barrier;
+          return adapterTurn([{ type: 'text', text: 'done' }]);
+        },
+      }),
+    ) as Model;
+    const run = new Runner({ tracingDisabled: false });
+    await aiInteraction(tracking, () =>
+      Promise.all([
+        trackedRun(run, new Agent({ name: 'triage', model }), 'hello'),
+        trackedRun(run, new Agent({ name: 'triage', model }), 'hello'),
+      ]),
+    );
+    expect(started).toBe(2);
+    expectAdapterCalls(analytics);
+  });
+
+  it.each([false, true])(
+    'uses the executed aisdk model ahead of the runner default, tracingDisabled=%s',
+    async (tracingDisabled) => {
+      const analytics = setup({ emitLlmCalls: true });
+      await trackedRun(
+        new Runner({ model: 'gpt-4o-mini', tracingDisabled }),
+        new Agent({ name: 'triage', model: twoTurnAdapter(), tools: [lookup()] }),
+        'hello',
+        {},
+        tracking,
+      );
+      expectAdapterCalls(analytics);
+    },
+  );
+
+  it.each([false, true])(
+    'detects a provider-resolved aisdk model, tracingDisabled=%s',
+    async (tracingDisabled) => {
+      const analytics = setup({ emitLlmCalls: true });
+      const provider = new NamedModelProvider(twoTurnAdapter(), 'provider-alias');
+      await trackedRun(
+        new Runner({ modelProvider: provider, tracingDisabled }),
+        new Agent({ name: 'triage', model: 'provider-alias', tools: [lookup()] }),
+        'hello',
+        {},
+        tracking,
+      );
+      expectAdapterCalls(analytics);
+    },
+  );
+
+  it.each([false, true])(
+    'counts empty streamed provider-resolved aisdk turns, tracingDisabled=%s',
+    async (tracingDisabled) => {
+      const analytics = setup({ emitLlmCalls: true });
+      const spans: string[] = [];
+      const processor = new RudderStackAgentsTraceProcessor();
+      const onStart = vi.spyOn(processor, 'onSpanStart').mockImplementation((span) => {
+        spans.push(span.spanData.type);
+        return Promise.resolve();
+      });
+      addTraceProcessor(processor);
+      let calls = 0;
+      const model = aisdk(
+        new MockLanguageModelV4({
+          provider: 'messages',
+          modelId: 'claude-haiku-4-5',
+          doStream: async () => ({
+            stream: convertArrayToReadableStream([
+              ...(calls++
+                ? [
+                    { type: 'text-start' as const, id: '0' },
+                    { type: 'text-delta' as const, id: '0', delta: 'done' },
+                    { type: 'text-end' as const, id: '0' },
+                  ]
+                : []),
+              {
+                type: 'finish' as const,
+                finishReason: { unified: 'stop' as const, raw: 'end_turn' },
+                usage: adapterUsage,
+              },
+            ]),
+          }),
+        }),
+      ) as Model;
+      try {
+        const result = await trackedRunStreamed(
+          new Runner({ modelProvider: new NamedModelProvider(model, 'alias'), tracingDisabled }),
+          new Agent({ name: 'triage', model: 'alias' }),
+          'hello',
+          {},
+          tracking,
+        );
+        await result.completed;
+        expectAdapterCalls(analytics);
+        expect(calls).toBe(2);
+        if (tracingDisabled) expect(spans).toEqual([]);
+        else expect(spans).toContain('generation');
+      } finally {
+        onStart.mockRestore();
+        setTraceProcessors([registerOpenAIAgentsTracing()]);
+      }
+    },
+  );
+
+  it.each([false, true])(
+    'keeps completed adapter calls before a provider failure, tracingDisabled=%s',
+    async (tracingDisabled) => {
+      const analytics = setup({ emitLlmCalls: true, toolBreakdown: true });
+      const error = new Error('provider failed');
+      let calls = 0;
+      const model = aisdk(
+        new MockLanguageModelV4({
+          provider: 'messages',
+          modelId: 'claude-haiku-4-5',
+          doGenerate: async () => {
+            if (calls++) throw error;
+            return adapterTurn([
+              { type: 'tool-call', toolCallId: 'lookup-1', toolName: 'lookup', input: '{}' },
+            ]);
+          },
+        }),
+      ) as Model;
+      await expect(
+        trackedRun(
+          new Runner({ tracingDisabled }),
+          new Agent({ name: 'triage', model, tools: [lookup()] }),
+          'hello',
+          {},
+          tracking,
+        ),
+      ).rejects.toBe(error);
+      expect(analytics.response()).toMatchObject({
+        llm_call_count: 2,
+        primary_model: 'claude-haiku-4-5',
+        total_input_tokens: 10,
+        total_output_tokens: 4,
+        tool_call_count: 1,
+        usage_breakdown: [{ model: 'claude-haiku-4-5', call_count: 2, error_count: 1 }],
+      });
+      expect(analytics.named('ai_llm_response_received')).toHaveLength(2);
+    },
+  );
+
+  it.each([false, true])(
+    'keeps native fine-tuned model names in mixed adapter handoffs, tracingDisabled=%s',
+    async (tracingDisabled) => {
+      const analytics = setup({ emitLlmCalls: true });
+      const adapter = aisdk(
+        new MockLanguageModelV4({
+          provider: 'messages',
+          modelId: 'claude-haiku-4-5',
+          doGenerate: adapterTurn([{ type: 'text', text: 'done' }]),
+        }),
+      ) as Model;
+      const specialist = new Agent({ name: 'orders', model: adapter });
+      const nativeName = 'ft:gpt-4o-mini:org:custom:123';
+      const native = new ScriptedModel([
+        response('native-1', [functionCall('transfer_to_orders', '{}', { callId: 'handoff-1' })]),
+      ]);
+      const triage = new Agent({ name: 'triage', model: nativeName, handoffs: [specialist] });
+      await trackedRun(
+        new Runner({ modelProvider: new NamedModelProvider(native, nativeName), tracingDisabled }),
+        triage,
+        'hello',
+        {},
+        tracking,
+      );
+      expect(analytics.response()).toMatchObject({
+        llm_call_count: 2,
+        total_input_tokens: 20,
+        total_output_tokens: 8,
+        usage_breakdown: expect.arrayContaining([
+          expect.objectContaining({ agent_name: 'triage', model: nativeName, call_count: 1 }),
+          expect.objectContaining({
+            agent_name: 'orders',
+            model: 'claude-haiku-4-5',
+            call_count: 1,
+          }),
+        ]),
+      });
+      expect(analytics.named('ai_llm_response_received')).toHaveLength(2);
+    },
+  );
+
+  it.each([
+    { tracingDisabled: false, streamed: false },
+    { tracingDisabled: true, streamed: false },
+    { tracingDisabled: false, streamed: true },
+    { tracingDisabled: true, streamed: true },
+  ])(
+    'counts only current responses after approval and a native to adapter handoff, tracingDisabled=$tracingDisabled streamed=$streamed',
+    async ({ tracingDisabled, streamed }) => {
+      const analytics = setup({ emitLlmCalls: true });
+      const specialist = new Agent({
+        name: 'orders',
+        model: aisdk(
+          new MockLanguageModelV4({
+            provider: 'messages',
+            modelId: 'claude-haiku-4-5',
+            doGenerate: adapterTurn([{ type: 'text', text: 'done' }]),
+            doStream: async () => ({
+              stream: convertArrayToReadableStream([
+                { type: 'text-start', id: '0' },
+                { type: 'text-delta', id: '0', delta: 'done' },
+                { type: 'text-end', id: '0' },
+                {
+                  type: 'finish',
+                  finishReason: { unified: 'stop', raw: 'end_turn' },
+                  usage: adapterUsage,
+                },
+              ]),
+            }),
+          }),
+        ) as Model,
+      });
+      const approval = tool({
+        name: 'approve_order',
+        description: 'Approve order',
+        parameters: z.object({}),
+        needsApproval: true,
+        execute: () => 'approved',
+      });
+      const nativeName = 'gpt-4o-mini';
+      llm.reset();
+      const handoffResponse = nativeToolResponse('handoff-native', 'transfer_to_orders', 20);
+      llm.script(
+        'openai.responses',
+        { json: nativeToolResponse('approval-native', 'approve_order') },
+        streamed
+          ? {
+              sse: [
+                {
+                  event: 'response.completed',
+                  data: {
+                    type: 'response.completed',
+                    sequence_number: 0,
+                    response: handoffResponse,
+                  },
+                },
+              ],
+            }
+          : { json: handoffResponse },
+      );
+      const agent = new Agent({
+        name: 'triage',
+        model: nativeName,
+        tools: [approval],
+        handoffs: [specialist],
+      });
+      const runner = new Runner({
+        modelProvider: new OpenAIProvider({ apiKey: 'test', baseURL: llm.openaiBaseUrl }),
+        tracingDisabled,
+      });
+      await aiInteraction(tracking, async () => {
+        const paused = await trackedRun(runner, agent, 'hello');
+        expect(paused.interruptions).toHaveLength(1);
+        paused.state.approve(paused.interruptions[0]!);
+        if (streamed) {
+          const resumed = await trackedRunStreamed(runner, agent, paused.state);
+          await resumed.completed;
+        } else await trackedRun(runner, agent, paused.state);
+      });
+      expect(analytics.response()).toMatchObject({
+        llm_call_count: 3,
+        total_input_tokens: 40,
+        total_output_tokens: 16,
+      });
+      const calls = analytics.named('ai_llm_response_received');
+      expect(calls).toHaveLength(3);
+      expect(calls.map((call) => call.properties.response_id)).not.toContain('FAKE_ID');
+      expect(calls.map((call) => call.properties.model).sort()).toEqual(
+        [nativeName, nativeName, 'claude-haiku-4-5'].sort(),
+      );
+    },
+  );
+
+  it.each([false, true])(
+    'keeps native context usage before adapter tool success and provider failure, tracingDisabled=%s',
+    async (tracingDisabled) => {
+      const analytics = setup({ emitLlmCalls: true, toolBreakdown: true });
+      const error = new Error('provider failed');
+      let calls = 0;
+      const adapter = aisdk(
+        new MockLanguageModelV4({
+          provider: 'messages',
+          modelId: 'claude-haiku-4-5',
+          doGenerate: async () => {
+            if (calls++) throw error;
+            return adapterTurn([
+              { type: 'tool-call', toolCallId: 'lookup-1', toolName: 'lookup', input: '{}' },
+            ]);
+          },
+        }),
+      ) as Model;
+      const specialist = new Agent({ name: 'orders', model: adapter, tools: [lookup()] });
+      const nativeName = 'gpt-4o-mini';
+      llm.reset();
+      llm.script('openai.responses', {
+        json: nativeToolResponse('native-before-error', 'transfer_to_orders'),
+      });
+      const agent = new Agent({ name: 'triage', model: nativeName, handoffs: [specialist] });
+      await expect(
+        trackedRun(
+          new Runner({
+            modelProvider: new OpenAIProvider({ apiKey: 'test', baseURL: llm.openaiBaseUrl }),
+            tracingDisabled,
+          }),
+          agent,
+          'hello',
+          {},
+          tracking,
+        ),
+      ).rejects.toBe(error);
+      expect(analytics.response()).toMatchObject({
+        llm_call_count: 3,
+        total_input_tokens: 20,
+        total_output_tokens: 8,
+        total_cached_input_tokens: 6,
+      });
+      const events = analytics.named('ai_llm_response_received');
+      expect(events).toHaveLength(3);
+      expect(events.filter((call) => call.properties.model === 'claude-haiku-4-5')).toHaveLength(2);
+      expect(events.map((call) => call.properties.response_id)).not.toContain('FAKE_ID');
+    },
+  );
+
+  it.each([
+    { tracingDisabled: false, responseIds: false, traceIncludeSensitiveData: true },
+    { tracingDisabled: true, responseIds: false, traceIncludeSensitiveData: true },
+    { tracingDisabled: false, responseIds: true, traceIncludeSensitiveData: true },
+    { tracingDisabled: true, responseIds: true, traceIncludeSensitiveData: true },
+    { tracingDisabled: false, responseIds: true, traceIncludeSensitiveData: false },
+  ])(
+    'counts aisdk tool turns once with $tracingDisabled tracingDisabled and $responseIds responseIds',
+    async ({ tracingDisabled, responseIds, traceIncludeSensitiveData }) => {
+      const analytics = setup();
+      const usage = {
+        inputTokens: { total: 10, noCache: 7, cacheRead: 3, cacheWrite: 0 },
+        outputTokens: { total: 4, text: 4, reasoning: 0 },
+      };
+      const mock = new MockLanguageModelV4({
+        provider: 'messages',
+        modelId: 'claude-haiku-4-5',
+        doGenerate: [
+          {
+            content: [
+              { type: 'tool-call', toolCallId: 'lookup-1', toolName: 'lookup', input: '{}' },
+            ],
+            finishReason: { unified: 'tool-calls', raw: 'tool_use' },
+            usage,
+            warnings: [],
+            ...(responseIds ? { response: { id: 'anthropic-1' } } : {}),
+          },
+          {
+            content: [{ type: 'text', text: 'done' }],
+            finishReason: { unified: 'stop', raw: 'end_turn' },
+            usage,
+            warnings: [],
+            ...(responseIds ? { response: { id: 'anthropic-2' } } : {}),
+          },
+        ],
+      });
+      const agent = new Agent({
+        name: 'triage',
+        // The extension's rawUsage declaration is incompatible with exactOptionalPropertyTypes.
+        model: aisdk(mock) as Model,
+        tools: [
+          tool({
+            name: 'lookup',
+            description: 'Look up',
+            parameters: z.object({}),
+            execute: () => 'found',
+          }),
+        ],
+      });
+      const result = await trackedRun(
+        new Runner({ tracingDisabled, traceIncludeSensitiveData }),
+        agent,
+        'hello',
+        {},
+        tracking,
+      );
+      expect(result.finalOutput).toBe('done');
+      expect(mock.doGenerateCalls).toHaveLength(2);
+      expect(analytics.response()).toMatchObject({
+        llm_call_count: 2,
+        primary_model: 'claude-haiku-4-5',
+        total_input_tokens: 20,
+        total_output_tokens: 8,
+        total_cached_input_tokens: 6,
+        tool_call_count: 1,
+        usage_breakdown: [
+          { model: 'claude-haiku-4-5', call_count: 2, input_tokens: 20, output_tokens: 8 },
+        ],
+      });
+      expect(analytics.response().usage_breakdown).toHaveLength(1);
+    },
+  );
+
+  it.each([false, true])(
+    'names a streamed aisdk response with tracingDisabled=%s',
+    async (tracingDisabled) => {
+      const analytics = setup();
+      const model = aisdk(
+        new MockLanguageModelV4({
+          provider: 'messages',
+          modelId: 'claude-haiku-4-5',
+          doStream: async () => ({
+            stream: convertArrayToReadableStream([
+              { type: 'text-start', id: 'text-1' },
+              { type: 'text-delta', id: 'text-1', delta: 'done' },
+              { type: 'text-end', id: 'text-1' },
+              {
+                type: 'finish',
+                finishReason: { unified: 'stop', raw: 'end_turn' },
+                usage: {
+                  inputTokens: { total: 10, noCache: 10, cacheRead: 0, cacheWrite: 0 },
+                  outputTokens: { total: 4, text: 4, reasoning: 0 },
+                },
+              },
+            ]),
+          }),
+        }),
+      ) as Model;
+      const result = await trackedRunStreamed(
+        new Runner({ model, tracingDisabled }),
+        new Agent({ name: 'triage' }),
+        'hello',
+        {},
+        tracking,
+      );
+      await result.completed;
+      expect(analytics.response()).toMatchObject({
+        llm_call_count: 1,
+        primary_model: 'claude-haiku-4-5',
+        total_input_tokens: 10,
+        total_output_tokens: 4,
+        usage_breakdown: [{ model: 'claude-haiku-4-5', call_count: 1 }],
+      });
+      expect(analytics.response().usage_breakdown).toHaveLength(1);
+    },
+  );
+
   it('tracks a single agent run with usage and agent attribution', async () => {
     const analytics = setup({ captureContent: true, toolBreakdown: true });
     const agent = new Agent({ name: 'triage', instructions: 'Help' });
@@ -206,16 +1142,18 @@ describe('OpenAI Agents SDK', () => {
   });
 
   it.each([
-    ['Chat Completions', false],
-    ['Responses', true],
-  ] as const)('tracks the real %s model adapter', async (_name, useResponses) => {
+    ['Chat Completions', false, 'gpt-test-cache'],
+    ['Responses', true, 'gpt-test-cache'],
+    ['Chat Completions fine-tuned', false, 'ft:gpt-4o-mini:org:test'],
+    ['Responses fine-tuned', true, 'ft:gpt-4o-mini:org:test'],
+  ] as const)('tracks the real %s model adapter', async (_name, useResponses, modelName) => {
     const analytics = setup();
     const provider = new OpenAIProvider({
       apiKey: 'test',
       baseURL: llm.openaiBaseUrl,
       useResponses,
     });
-    const agent = new Agent({ name: 'support', instructions: 'Help', model: 'gpt-test-cache' });
+    const agent = new Agent({ name: 'support', instructions: 'Help', model: modelName });
 
     try {
       await trackedRun(
@@ -232,7 +1170,7 @@ describe('OpenAI Agents SDK', () => {
     expect(analytics.response()).toMatchObject({
       response_status: 'success',
       // The agent's configured model name, in both SDKs.
-      primary_model: 'gpt-test-cache',
+      primary_model: modelName,
       primary_provider: 'openai',
       llm_call_count: 1,
       usage_breakdown: [expect.objectContaining({ agent_name: 'support', call_count: 1 })],
