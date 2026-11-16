@@ -7,6 +7,7 @@ import type { Score, TrackScoreOptions } from './score.js';
 import { estimateCost } from './pricing.js';
 import { hasSensitive, redactText } from './redact.js';
 import { state } from './state.js';
+import { currentCapture } from './capture.js';
 
 /**
  * Intent classification: after an answer, label the interaction with the customer's own model
@@ -604,7 +605,7 @@ function untraced<T>(fn: () => T): T {
  * it is done.
  */
 export function scheduleClassification(
-  interaction: Pick<Interaction, 'id' | 'conversationId'>,
+  interaction: Pick<Interaction, 'id' | 'conversationId' | 'capture'>,
   snapshot: TurnSnapshot,
   send: (properties: Record<string, unknown>) => void,
 ): Promise<void> | undefined {
@@ -623,7 +624,7 @@ export function scheduleClassification(
 }
 
 async function classify(
-  interaction: Pick<Interaction, 'id'>,
+  interaction: Pick<Interaction, 'id' | 'capture'>,
   turn: ClassifyTurn,
   config: ClassifierConfig,
   send: (properties: Record<string, unknown>) => void,
@@ -644,7 +645,8 @@ async function classify(
     return;
   }
   const p = classificationLabels(parsed, config.intents, config.outcomes);
-  if (custom || config.intentSummary) {
+  // Only an explicit captureContent.intentSummary gates it (unset: sent as before the policy).
+  if ((custom || config.intentSummary) && interaction.capture.intentSummary !== false) {
     const summary = summaryOf(parsed.intentSummary);
     if (summary) p.intent_summary = summary;
   }
@@ -725,7 +727,8 @@ export function trackClassification(options: TrackClassificationOptions): void {
     }
     const config = state.config.classifier;
     const labels = classificationLabels(o, config?.intents, config?.outcomes ?? DEFAULT_OUTCOMES);
-    const summary = summaryOf(o.intentSummary);
+    const summary =
+      currentCapture().intentSummary === false ? undefined : summaryOf(o.intentSummary);
     if (summary) labels.intent_summary = summary;
     labels.classifier = o.classifier === 'custom' ? 'custom' : 'model';
     if (o.classifier !== undefined && o.classifier !== 'model' && o.classifier !== 'custom')

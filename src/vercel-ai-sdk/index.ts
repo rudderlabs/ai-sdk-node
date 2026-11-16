@@ -438,7 +438,7 @@ export function rudderstackMiddleware(
         'gen_ai.usage.input_tokens': u?.inputTokens,
         'gen_ai.usage.output_tokens': u?.outputTokens,
         'gen_ai.response.finish_reasons': [finishReasonOf(r.finishReason)],
-        ...(interaction.captureContent
+        ...(interaction.capturesSpanContent
           ? {
               'gen_ai.input.messages': r.inputMessages,
               'gen_ai.output.messages': [
@@ -617,7 +617,7 @@ export function rudderstackMiddleware(
       safe(() => interaction.keepMessages(params.prompt), WHERE);
       const inputMessages = safe(
         () =>
-          interaction.capturesCallContent || (emitSpans && interaction.captureContent)
+          interaction.capturesCallContent || (emitSpans && interaction.capturesSpanContent)
             ? promptMessages(params.prompt)
             : undefined,
         WHERE,
@@ -692,7 +692,7 @@ export function rudderstackMiddleware(
       safe(() => interaction.keepMessages(params.prompt), WHERE);
       const inputMessages = safe(
         () =>
-          interaction.capturesCallContent || (emitSpans && interaction.captureContent)
+          interaction.capturesCallContent || (emitSpans && interaction.capturesSpanContent)
             ? promptMessages(params.prompt)
             : undefined,
         WHERE,
@@ -779,7 +779,8 @@ export function rudderstackMiddleware(
                   // Capture alone stops at the masking cap, where `output_text` is cut.
                   if (
                     interaction.keepsText ||
-                    ((interaction.capturesCallContent || (span && interaction.captureContent)) &&
+                    ((interaction.capturesCallContent ||
+                      (span && interaction.capturesSpanContent)) &&
                       seen.points < MAX_MASKED_CODE_POINTS)
                   ) {
                     seen.text += part.delta;

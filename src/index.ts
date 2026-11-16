@@ -20,6 +20,7 @@ export {
   type ConfigureOptions,
   type Limits,
 } from './core/config.js';
+export type { CaptureContent, CaptureContentPolicy, SpanCapturePolicy } from './core/capture.js';
 export { LIBRARY_NAME, SPEC_VERSION, SYSTEM_ANONYMOUS_ID } from './core/constants.js';
 export {
   aiContext,

@@ -1,4 +1,5 @@
 import { warnOnce } from './debug.js';
+import { capturesField, type ResolvedCapture } from './capture.js';
 
 /** Content names reserved across the SDKs; custom properties cannot bypass capture rules. */
 const CONTENT_FIELDS = new Set([
@@ -21,9 +22,11 @@ export const normalizePropertyKey = (key: string): string =>
     .replace(/[^a-z0-9]+/g, '_')
     .replace(/^_+|_+$/g, '');
 
-/** Drops a custom content property when capture is off, warning once per name. */
-export function dropContentProperty(key: string, capture: boolean): boolean {
-  if (capture || !CONTENT_FIELDS.has(normalizePropertyKey(key))) return false;
+/** Drops a custom content property when its kind of capture is off, warning once per name. */
+export function dropContentProperty(key: string, capture: boolean | ResolvedCapture): boolean {
+  const field = normalizePropertyKey(key);
+  if (!CONTENT_FIELDS.has(field)) return false;
+  if (typeof capture === 'boolean' ? capture : capturesField(capture, field)) return false;
   warnOnce(
     `content-property:${key}`,
     `custom property ${key} was dropped because content capture is off; use a non-content property name`,
@@ -34,7 +37,7 @@ export function dropContentProperty(key: string, capture: boolean): boolean {
 /** Filters custom event properties while preserving the original names of allowed keys. */
 export function guardEventProperties(
   extra: Record<string, unknown> | undefined,
-  capture: boolean,
+  capture: boolean | ResolvedCapture,
   reserved: ReadonlySet<string>,
 ): Record<string, unknown> {
   return Object.fromEntries(

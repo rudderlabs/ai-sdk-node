@@ -7,6 +7,7 @@
  *
  * @packageDocumentation
  */
+import { resolveCapture } from '../core/capture.js';
 import { ClaudeIntegrationSpans } from './spans.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
@@ -1516,7 +1517,11 @@ export class PromptWatch {
   #listener: ((prompt: SentPrompt) => void) | undefined;
   #closed = false;
 
-  constructor(private readonly keepText: () => boolean = () => state.config.captureContent) {}
+  // Kept in memory for any text feature; each event field is still gated by its own flag.
+  constructor(
+    private readonly keepText: () => boolean = () =>
+      resolveCapture([state.config.captureContent]).any,
+  ) {}
 
   /** The app's prompt stream, unchanged, reporting each message as the SDK reads it. */
   wrap(prompt: AsyncIterable<SDKUserMessage>): AsyncIterable<SDKUserMessage> {
@@ -1601,7 +1606,7 @@ export function trackedQuery(
       ? undefined
       : new PromptWatch(
           () =>
-            (tracking.captureContent ?? state.config.captureContent) ||
+            resolveCapture([state.config.captureContent, tracking.captureContent]).any ||
             (tracking.classify === true && state.config.classifier !== null) ||
             state.config.evaluator !== null,
         );

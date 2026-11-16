@@ -1147,7 +1147,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
               operation === 'chat' ? (runs.getStore()?.provider ?? 'openai') : undefined,
             'gen_ai.tool.name': data.type === 'function' ? text(attrs.name) : undefined,
             'gen_ai.agent.name': data.type === 'agent' ? text(attrs.name) : undefined,
-            ...(interaction.captureContent && attrs.input !== undefined
+            ...(interaction.capturesSpanContent && attrs.input !== undefined
               ? { 'gen_ai.input.messages': attrs.input }
               : {}),
           },
@@ -1241,7 +1241,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
         : {}),
       'gen_ai.response.model': text(raw?.model),
       'gen_ai.response.id': text(raw?.id) ?? text(data.response_id),
-      ...(node.interaction?.captureContent
+      ...(node.interaction?.capturesSpanContent
         ? {
             'gen_ai.input.messages': data._input ?? data.input,
             'gen_ai.output.messages': data._response ?? data.output,

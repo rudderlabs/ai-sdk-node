@@ -2,6 +2,7 @@
 // The Python SDK runs the same scenarios with its own driver; see spec/fixtures/FIXTURE-FORMAT.md.
 // UPDATE_CONFORMANCE=1 rewrites the expected events from this SDK's output, for review;
 // UPDATE_CONFORMANCE=<name>,<name> rewrites only those scenarios.
+import type { CaptureContent } from '../src/core/capture.js';
 import { randomUUID } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 import Anthropic from '@anthropic-ai/sdk';
@@ -89,7 +90,7 @@ interface Scenario {
   name: string;
   description: string;
   config: {
-    capture_content?: boolean;
+    capture_content?: boolean | Json;
     emit_llm_calls?: boolean;
     emit_spans?: boolean;
     emit_task_started?: boolean;
@@ -215,6 +216,13 @@ afterAll(async () => {
 const camel = (s: string) => s.replace(/_([a-z0-9])/g, (_, c: string) => c.toUpperCase());
 const camelKeys = (o: Json | undefined): Json =>
   Object.fromEntries(Object.entries(o ?? {}).map(([k, v]) => [camel(k), v]));
+/** A snake_case capture_content policy (nested spans too) as the Node.js option. */
+const policyOf = (v: unknown): CaptureContent | undefined =>
+  v === null || v === undefined || typeof v !== 'object'
+    ? (v as boolean | undefined)
+    : Object.fromEntries(
+        Object.entries(v).map(([k, x]) => [camel(k), k === 'spans' ? policyOf(x) : x]),
+      );
 // Nested keys: long_context rates are camelCased; tier and tool kind names are kept.
 const priceOf = (p: Json): ModelPrice => {
   const price = camelKeys(p);
@@ -266,6 +274,7 @@ interface RunState {
 /** Interaction or task options, with `resume` naming a saved pause snapshot. */
 function runOptions(options: Json, state: RunState): Json {
   const out = camelKeys(options);
+  if ('captureContent' in out) out.captureContent = policyOf(out.captureContent);
   if (typeof out.resume === 'string') out.resume = JSON.parse(state.saved!.get(out.resume)!);
   return out;
 }
@@ -992,7 +1001,7 @@ function differences(expected: unknown, actual: unknown, exact: boolean, path = 
 describe('cross-SDK conformance fixture', () => {
   it.each(fixture.scenarios.map((s) => [s.name, s] as const))('%s', async (_name, scenario) => {
     const analytics = setup({
-      captureContent: scenario.config.capture_content ?? false,
+      captureContent: policyOf(scenario.config.capture_content) ?? false,
       emitLlmCalls: scenario.config.emit_llm_calls ?? false,
       emitSpans: scenario.config.emit_spans ?? false,
       emitTaskStarted: scenario.config.emit_task_started ?? false,

@@ -5,6 +5,7 @@ import { TRACING_INTEGRATION } from './constants.js';
 import { summarizeGenAi } from './genai.js';
 import { defaultIdentity } from './identity.js';
 import { normalizedSpanToTrackMessage } from './normalized.js';
+import { resolveCapture } from '../core/capture.js';
 import type {
   IntegrationPreset,
   RudderStackTracingOptions,
@@ -63,7 +64,7 @@ export function spanToTrackMessage(
   let genAi = summarizeGenAi(normalized);
   if (preset.summarizeGenAi) genAi = preset.summarizeGenAi(normalized, genAi);
   return normalizedSpanToTrackMessage(span, {
-    captureContent: options.captureContent,
+    captureContent: resolveCapture([options.captureContent]).spans,
     eventName: options.eventName,
     maxEventBytes: options.maxEventBytes,
     identity: resolveIdentity(span, options, preset),

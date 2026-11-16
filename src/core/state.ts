@@ -7,6 +7,7 @@ import type { CookieInput, RequestLike } from './cookies.js';
 import type { OnErrorFn } from './debug.js';
 import type { CallDetails, Interaction } from './interaction.js';
 import type { RedactFn } from './redact.js';
+import type { CaptureContent } from './capture.js';
 import type { ToolEventRule } from './tool-rules.js';
 import type { AnalyticsClient, MessageContext, Surface } from './types.js';
 
@@ -67,7 +68,8 @@ export interface Price extends TokenRates {
 interface State {
   config: {
     analytics: AnalyticsClient | null;
-    captureContent: boolean;
+    /** As configured; resolve with `resolveCapture`. */
+    captureContent: CaptureContent;
     emitLlmCalls: boolean;
     emitSpans: boolean;
     emitTaskStarted: boolean;

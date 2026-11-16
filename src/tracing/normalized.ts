@@ -11,7 +11,8 @@ import {
   SCHEMA_VERSION,
   TRACING_INTEGRATION,
 } from './constants.js';
-import { maskContent, stripContent } from './content.js';
+import { captureSpanContent } from './content.js';
+import type { SpanCapture } from '../core/capture.js';
 import { summarizeGenAi } from './genai.js';
 import { defaultIdentity } from './identity.js';
 import { getScopeAttributes, hrTimeToNanos, spanToOtlp } from './otlp.js';
@@ -33,7 +34,8 @@ const STATUS_NAMES: Record<number, string> = {
 };
 
 export interface NormalizedSpanOptions {
-  captureContent?: boolean | undefined;
+  /** A boolean keeps (masked) or removes message and tool-call content; URLs need `http`. */
+  captureContent?: boolean | SpanCapture | undefined;
   contentMasked?: boolean | undefined;
   eventName?: string | undefined;
   maxEventBytes?: number | undefined;
@@ -86,9 +88,12 @@ export function normalizedSpanToTrackMessage(
     links: span.links,
     status: span.status,
   };
-  const content = options.captureContent
-    ? maskContent(rawContent, options.contentMasked)
-    : stripContent(rawContent);
+  const kinds = options.captureContent ?? false;
+  const content = captureSpanContent(
+    rawContent,
+    typeof kinds === 'boolean' ? { messages: kinds, toolCalls: kinds, http: false } : kinds,
+    options.contentMasked,
+  );
   const otlp = spanToOtlp(span, content);
 
   const properties: Record<string, unknown> = {

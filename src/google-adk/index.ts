@@ -334,7 +334,7 @@ export class RudderStackAdkPlugin extends BasePlugin {
       if (
         !turn ||
         event.partial ||
-        !(turn.interaction.captureContent || turn.interaction.keepsText)
+        !(turn.interaction.capture.answerText || turn.interaction.keepsText)
       )
         return;
       const text = textOf(event);

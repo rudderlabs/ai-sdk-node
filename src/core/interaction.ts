@@ -2,6 +2,12 @@ import { finishWrapperSpan, newTraceId, type WrapperSpan } from './span.js';
 import { randomUUID } from 'node:crypto';
 import { guardEventProperties, normalizePropertyKey } from './content.js';
 import {
+  captureContentOf,
+  resolveCapture,
+  type CaptureContent,
+  type ResolvedCapture,
+} from './capture.js';
+import {
   captureCallContent,
   type CallContent,
   type GenAiMessage,
@@ -98,8 +104,11 @@ export interface InteractionOptions {
   variant?: string | undefined;
   /** RudderStack client for this interaction. Wins over context, adapter and global clients. */
   analytics?: AnalyticsClient | undefined;
-  /** Overrides the global `captureContent` setting for this interaction. */
-  captureContent?: boolean | undefined;
+  /**
+   * Overrides the global `captureContent` setting for this interaction: per key, unset keys fall
+   * back to the global setting.
+   */
+  captureContent?: CaptureContent | undefined;
   /** Overrides the global `toolBreakdown` setting for this interaction. */
   toolBreakdown?: boolean | undefined;
   /**
@@ -771,7 +780,7 @@ const TOOL_EVENT_RESERVED = new Set([
  */
 function customProperties(
   extra: Record<string, unknown> | undefined,
-  capture: boolean,
+  capture: ResolvedCapture,
 ): Record<string, unknown> {
   return safe(() => guardEventProperties(extra, capture, RESERVED_PROPERTIES), 'end') ?? {};
 }
@@ -944,7 +953,10 @@ function resolveOptions(options: InteractionOptions) {
     parentInteractionId: nonEmpty(options.parentInteractionId),
     agentVersion: nonEmpty(options.agentVersion) ?? nonEmpty(ctx.agentVersion),
     variant: nonEmpty(options.variant) ?? nonEmpty(ctx.variant),
-    captureContent: options.captureContent ?? state.config.captureContent,
+    capture: resolveCapture([
+      state.config.captureContent,
+      captureContentOf(options.captureContent),
+    ]),
     toolBreakdown: options.toolBreakdown ?? state.config.toolBreakdown,
     // No person typed a prompt in a system run.
     classify: options.classify ?? trigger === 'user',
@@ -981,7 +993,10 @@ export class Interaction {
   readonly parentInteractionId: string | undefined;
   readonly agentVersion: string | undefined;
   readonly variant: string | undefined;
+  /** Whether any kind of content is captured (the boolean `captureContent` meaning). */
   readonly captureContent: boolean;
+  /** @internal The content capture policy in force, resolved when the interaction started. */
+  readonly capture: ResolvedCapture;
   /** Whether `ai_response_received` carries `tool_breakdown`. */
   readonly toolBreakdown: boolean;
   /** Whether a configured classifier labels this interaction. */
@@ -1132,7 +1147,8 @@ export class Interaction {
     this.parentInteractionId = o.parentInteractionId;
     this.agentVersion = o.agentVersion;
     this.variant = o.variant;
-    this.captureContent = o.captureContent;
+    this.capture = o.capture;
+    this.captureContent = o.capture.any;
     this.toolBreakdown = o.toolBreakdown;
     this.classify = o.classify;
     this.#explicitAnalytics = o.explicitAnalytics;
@@ -1214,17 +1230,21 @@ export class Interaction {
 
   /** @internal Whether integrations should acquire content for product call events. */
   get capturesCallContent(): boolean {
-    return !this.ended && !this.#untracked && state.config.emitLlmCalls && this.captureContent;
+    return !this.ended && !this.#untracked && state.config.emitLlmCalls && this.capture.llmCalls;
   }
 
   /** @internal Provider wrapper content acquisition is independent of product publication. */
   get capturesWrapperContent(): boolean {
     return (
-      (!this.ended || state.config.emitSpans) &&
       !this.#untracked &&
-      (state.config.emitLlmCalls || state.config.emitSpans) &&
-      this.captureContent
+      ((!this.ended && state.config.emitLlmCalls && this.capture.llmCalls) ||
+        (state.config.emitSpans && this.capturesSpanContent))
     );
+  }
+
+  /** @internal Whether SDK spans of this interaction carry message or tool-call content. */
+  get capturesSpanContent(): boolean {
+    return this.capture.spans.messages || this.capture.spans.toolCalls;
   }
 
   /** @internal Whether integrations should hand over prompt, history and answer text (classifier, evaluator). */
@@ -1322,7 +1342,7 @@ export class Interaction {
       if (kinds) p.attachment_types = kinds;
       if (this.intent) p.intent = this.intent;
       const text =
-        promptText !== undefined && this.captureContent ? redactText(promptText) : undefined;
+        promptText !== undefined && this.capture.answerText ? redactText(promptText) : undefined;
       if (text !== undefined) p.prompt_text = text;
       return p;
     });
@@ -1561,7 +1581,7 @@ export class Interaction {
     if (responseKey && this.#seen.has(responseKey) && !this.#seen.get(responseKey)) return false;
     this.resume();
     if (this.#pausedAt === undefined && !call.errorType) {
-      if (fromSpan && this.captureContent) this.#spanResponseText = call.outputText;
+      if (fromSpan && this.capture.answerText) this.#spanResponseText = call.outputText;
       this.keepAnswer(call.outputText);
     }
     const timed =
@@ -2148,7 +2168,7 @@ export class Interaction {
       // Calls whose outcome never arrived are sent now, as unknown: the next segment starts empty.
       for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'pause');
       responseText ??= this.#spanResponseText;
-      const extras = customProperties(extraProperties, this.captureContent);
+      const extras = customProperties(extraProperties, this.capture);
       const built = safe(
         () =>
           this.#build(
@@ -2476,7 +2496,7 @@ export class Interaction {
     this.#close();
     this.#settled = true;
     this.#emitPendingCalls();
-    const extras = customProperties(extraProperties, this.captureContent);
+    const extras = customProperties(extraProperties, this.capture);
     const built = safe(
       () =>
         this.#build(
@@ -2606,11 +2626,7 @@ export class Interaction {
       try {
         const extra = rule.properties(tool.args, tool.result);
         if (extra && typeof extra === 'object' && !Array.isArray(extra))
-          outcome.properties = guardEventProperties(
-            extra,
-            this.captureContent,
-            TOOL_EVENT_RESERVED,
-          );
+          outcome.properties = guardEventProperties(extra, this.capture, TOOL_EVENT_RESERVED);
       } catch (err) {
         reportError('user_callback', 'eventRules.properties', err);
       }
@@ -2637,7 +2653,7 @@ export class Interaction {
       const outcome = tool.ruleOutcome ?? this.#toolRuleOutcome(tool);
       if (outcome.suppressed) return;
       const custom = outcome.properties;
-      const p = guardEventProperties(custom, this.captureContent, TOOL_EVENT_RESERVED);
+      const p = guardEventProperties(custom, this.capture, TOOL_EVENT_RESERVED);
       const base = this.#base();
       // SDK overrides are no longer custom properties and must survive size trimming.
       let customKeys = Object.keys(p).filter((key) => !Object.hasOwn(base, key));
@@ -2733,7 +2749,8 @@ export class Interaction {
     if (c.errorType) p.error_type = c.errorType;
     if (c.callIndex !== undefined) p.call_index = c.callIndex;
     if (c.spanId) p.span_id = c.spanId;
-    const content = c.content;
+    // Built for an SDK span too; the call event carries it only with llmCalls.
+    const content = this.capture.llmCalls ? c.content : undefined;
     if (content?.inputMessages) {
       p.input_messages = content.inputMessages;
       if (content.inputTruncated) p.input_truncated = true;
@@ -2755,7 +2772,7 @@ export class Interaction {
   ) {
     // Redaction may record buffered usage; capture the segment only after it returns.
     const text =
-      responseText !== undefined && this.captureContent ? redactText(responseText) : undefined;
+      responseText !== undefined && this.capture.answerText ? redactText(responseText) : undefined;
     beforeCapture?.();
     const calls = this.#allCalls();
     const last = this.#last;

@@ -16,6 +16,12 @@
  *
  * @packageDocumentation
  */
+import {
+  captureContentOf,
+  resolveCapture,
+  type CaptureContent,
+  type ResolvedCapture,
+} from '../core/capture.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { guardEventProperties } from '../core/content.js';
 import { debug, reportError, safe, warnOnce } from '../core/debug.js';
@@ -194,8 +200,9 @@ export interface WrapMcpServerOptions {
   /**
    * Send agent-written text and failure text, masked and capped: `call_reason`,
    * `capability_detail` and `error_message` at 200 characters, `feedback_text` at 2,000 characters. Defaults to `configure({ captureContent })`.
+   * Per kind with `{ callReason, feedbackText, errorMessage }`; unset keys follow `configure()`.
    */
-  captureContent?: boolean | undefined;
+  captureContent?: CaptureContent | undefined;
   /** @deprecated Use feedbackRequests instead. Adds `request_capability`, recorded as `mcp_capability_requested`. */
   // eslint-disable-next-line @typescript-eslint/no-deprecated -- retained legacy option type
   capabilityRequests?: McpCapabilityRequestOptions | false | null | undefined;
@@ -302,7 +309,7 @@ interface Options {
   userSentiment: boolean;
   requestContext: boolean;
   windowMs: number;
-  captureContent: boolean | undefined;
+  captureContent: CaptureContent | undefined;
   capabilities: string[] | undefined;
   feedbackCapabilities: string[] | undefined;
   mcpEvents: boolean;
@@ -1078,15 +1085,16 @@ class Connection {
     const sentiment = str(value.user_sentiment);
     if (userSentiment && sentiment && SENTIMENTS.includes(sentiment))
       out.user_sentiment = sentiment;
-    if (this.capture() && typeof value.call_reason === 'string') {
+    if (this.capture().callReason && typeof value.call_reason === 'string') {
       const masked = redactText(value.call_reason.trim());
       if (masked) out.call_reason = cap(masked, MAX_TEXT_LENGTH);
     }
     return out;
   }
 
-  private capture(): boolean {
-    return this.options.captureContent ?? state.config.captureContent;
+  /** Read on every request, so a later `configure()` applies. */
+  private capture(): ResolvedCapture {
+    return resolveCapture([state.config.captureContent, this.options.captureContent]);
   }
 
   private capabilityRequested(message: Json, params: Json, ctx: RequestCtx): void {
@@ -1096,7 +1104,7 @@ class Connection {
       typeof args.capability === 'string' ? args.capability.replace(WHITE_SPACE_TRIM, '') : '';
     const capability = known.includes(submitted) ? submitted : 'other';
     const props: Json = { ...ctx.base, capability };
-    if (capability === 'other' && this.capture() && typeof args.detail === 'string') {
+    if (capability === 'other' && this.capture().feedbackText && typeof args.detail === 'string') {
       const masked = redactText(args.detail.trim());
       // Withheld, not sent, when it still looks sensitive after masking.
       if (masked && !hasSensitive(masked)) props.capability_detail = cap(masked, MAX_TEXT_LENGTH);
@@ -1118,7 +1126,7 @@ class Connection {
     ctx: RequestCtx,
     extra: unknown,
   ): Promise<void> {
-    const capture = this.capture();
+    const capture = this.capture().feedbackText;
     const args: Json = isObject(params.arguments) ? params.arguments : {};
     let error: string | undefined;
     const allowed = ['category', 'tool_name', 'capability', ...(capture ? ['feedback'] : [])];
@@ -1443,7 +1451,8 @@ class Connection {
   private complete(pending: Pending, message: Json): void {
     if (isObject(message.error)) {
       const props: Json = { error_type: errorTypeForCode(message.error.code) };
-      if (this.capture()) put(props, 'error_message', errorMessage({ error: message.error }));
+      if (this.capture().errorMessage)
+        put(props, 'error_message', errorMessage({ error: message.error }));
       this.finish(pending, props, undefined, 'error');
       return;
     }
@@ -1464,7 +1473,7 @@ class Connection {
       props.error_type =
         classifyToolError(this.options, pending.name, result) ??
         (invalid.length ? 'invalid_request' : 'api_error');
-      if (this.capture() && props.error_type !== 'cancelled')
+      if (this.capture().errorMessage && props.error_type !== 'cancelled')
         put(props, 'error_message', errorMessage({ result }));
     }
     this.finish(pending, props, result, failed ? 'error' : 'success');
@@ -1607,7 +1616,7 @@ class Connection {
     const result = message.result as Json;
     const options = this.options;
     const contextSchema = options.requestContext
-      ? requestContextSchema(options, this.capture())
+      ? requestContextSchema(options, this.capture().callReason)
       : undefined;
     let changed = false;
     const tools = (result.tools as unknown[]).map((tool) => {
@@ -1633,7 +1642,7 @@ class Connection {
     });
     if (options.capabilities && !this.nativeCapabilityTool() && !str(result.nextCursor)) {
       // eslint-disable-next-line @typescript-eslint/no-deprecated -- retained legacy behavior
-      tools.push(capabilityTool(options.capabilities, this.capture()));
+      tools.push(capabilityTool(options.capabilities, this.capture().feedbackText));
       changed = true;
     }
     if (
@@ -1641,7 +1650,7 @@ class Connection {
       !this.nativeCapabilityTool(FEEDBACK_TOOL) &&
       !str(result.nextCursor)
     ) {
-      tools.push(feedbackTool(options.feedbackCapabilities, this.capture()));
+      tools.push(feedbackTool(options.feedbackCapabilities, this.capture().feedbackText));
       changed = true;
     }
     return changed ? { ...message, result: { ...result, tools } } : undefined;
@@ -1932,7 +1941,7 @@ function normalizeOptions(options: WrapMcpServerOptions): Options {
     userSentiment: rcOptions.userSentiment ?? true,
     requestContext: rc !== false,
     windowMs,
-    captureContent: options.captureContent,
+    captureContent: captureContentOf(options.captureContent),
     capabilities: caps ? closedList(caps.capabilities) : undefined,
     feedbackCapabilities: feedback ? closedList(feedback.capabilities ?? []) : undefined,
     mcpEvents: Boolean(options.mcpEvents),

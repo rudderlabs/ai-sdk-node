@@ -6,6 +6,7 @@
  * `spec/fixtures/migration-check-v0.1.json`.
  */
 import { SPEC_VERSION } from '../core/constants.js';
+import { capturesField, resolveCapture, type CaptureContent } from '../core/capture.js';
 import { tracks } from './capture.js';
 import { obj, truthy, type Json, type JsonObject } from './json.js';
 import { repr, reprTuple, sorted } from './python.js';
@@ -76,7 +77,7 @@ const ANSWER_BOUND = [
 const TRACING = ['tracing', 'tracing/vercel-ai-sdk'];
 /** The surface of a turn comes from these. */
 const TURN_EVENTS = new Set(['ai_user_prompt_created', 'ai_response_received']);
-// intent_summary is not here: the classifier's own intent_summary option sends it, whatever the capture switch
+// intent_summary is not here: the classifier's own option sends it unless the policy sets intent_summary: false
 const CONTENT = [
   'prompt_text',
   'response_text',
@@ -121,6 +122,8 @@ const MCP_CALL_FIELDS = [
 /** The `check` flags. */
 export interface Options {
   captureContent: boolean;
+  /** The plan's capture_content object, resolved below `captureContent`. */
+  capturePolicy?: CaptureContent | null;
   expectLegacy: string[];
   noAiEvents: boolean;
   absent: string[];
@@ -347,9 +350,13 @@ export function check(
     ) {
       problems.push(`${where}: surface ${repr(surface)} not in ${list(opts.surface)}`);
     }
-    if (!opts.captureContent) {
-      const leaked = CONTENT.filter((k) => props.has(k));
-      if (obj(props.get('action_details')).has('feedback_text')) leaked.push('feedback_text');
+    const capture = resolveCapture([opts.captureContent, opts.capturePolicy ?? undefined]);
+    {
+      const leaked = CONTENT.filter((k) => props.has(k) && !capturesField(capture, k));
+      if (!capture.feedbackText && obj(props.get('action_details')).has('feedback_text'))
+        leaked.push('feedback_text');
+      if (capture.intentSummary === false && props.has('intent_summary'))
+        leaked.push('intent_summary');
       if (leaked.length) {
         problems.push(`${where}: content sent with capture off: ${list(sorted(leaked))}`);
       }

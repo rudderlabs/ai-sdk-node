@@ -10,9 +10,12 @@ import {
   CONTENT_ATTRIBUTE_PREFIXES,
   CONTENT_EVENT_NAME_PATTERN,
   CONTENT_EVENT_NAMES,
+  HTTP_URL_ATTRIBUTE_KEYS,
   SCOPED_CONTENT_ATTRIBUTE_KEYS,
+  TOOL_CALL_CONTENT_ATTRIBUTE_KEYS,
 } from './constants.js';
 import type { SpanContent } from './otlp.js';
+import type { SpanCapture } from '../core/capture.js';
 
 const contentKeys = new Set(CONTENT_ATTRIBUTE_KEYS);
 
@@ -132,5 +135,89 @@ export function maskContent(content: SpanContent, masked = false): SpanContent {
           }
         : event,
     ),
+  };
+}
+
+const toolCallKeys = new Set(TOOL_CALL_CONTENT_ATTRIBUTE_KEYS);
+const httpKeys = new Set(HTTP_URL_ATTRIBUTE_KEYS);
+
+/** A URL attribute without its query string and fragment. */
+function withoutQuery(key: string, value: unknown): unknown {
+  if (typeof value !== 'string' || key === 'url.path') return value;
+  const cut = value.search(/[?#]/);
+  return cut === -1 ? value : value.slice(0, cut);
+}
+
+function keepByKind(
+  attributes: Attributes,
+  kinds: SpanCapture,
+  all: boolean,
+  masked: boolean,
+  scope?: string,
+): Attributes {
+  const result: Attributes = {};
+  for (const [key, value] of Object.entries(attributes)) {
+    if (alwaysStripped(key)) {
+      if (kinds.http && httpKeys.has(key)) {
+        const url = withoutQuery(key, value);
+        const kept = typeof url === 'string' ? redactText(url) : url;
+        if (kept !== undefined) result[key] = kept;
+      }
+      continue;
+    }
+    const content = all || isContentAttribute(key, scope);
+    if (!content) {
+      result[key] = value;
+      continue;
+    }
+    if (!(toolCallKeys.has(key) && !all ? kinds.toolCalls : kinds.messages)) continue;
+    const kept =
+      !masked ||
+      key === 'exception.message' ||
+      key === 'exception.stacktrace' ||
+      (key === 'error.message' && isContentAttribute(key, scope))
+        ? maskValue(value)
+        : value;
+    if (kept !== undefined) result[key] = kept;
+  }
+  return result;
+}
+
+/**
+ * Span content as `captureContent.spans` resolves: kept kinds are masked like `maskContent`, the
+ * rest removed like `stripContent`. Content events and the status message are the `messages` kind.
+ */
+export function captureSpanContent(
+  content: SpanContent,
+  kinds: SpanCapture,
+  masked = false,
+): SpanContent {
+  if (!kinds.http) {
+    if (!kinds.messages && !kinds.toolCalls) return stripContent(content);
+    if (kinds.messages && kinds.toolCalls) return maskContent(content, masked);
+  }
+  const message =
+    kinds.messages && content.status?.message ? redactText(content.status.message) : undefined;
+  return {
+    ...mapAttributeLocations(content, (attributes) =>
+      keepByKind(attributes, kinds, false, masked, content.scopeName),
+    ),
+    status: content.status && { code: content.status.code, ...(message ? { message } : {}) },
+    events: content.events
+      .filter((event) => kinds.messages || !isContentEvent(event.name))
+      .map((event): TimedEvent =>
+        event.attributes
+          ? {
+              ...event,
+              attributes: keepByKind(
+                event.attributes,
+                kinds,
+                isContentEvent(event.name),
+                masked,
+                content.scopeName,
+              ),
+            }
+          : event,
+      ),
   };
 }

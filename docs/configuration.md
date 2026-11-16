@@ -6,7 +6,7 @@ import { configure, registerPrice } from '@rudderstack/ai';
 configure({
   analytics, // default RudderStack client
   prices: { 'gpt-4.1-mini': { inputPerMtok: 0.4, outputPerMtok: 1.6, cachedInputPerMtok: 0.1 } },
-  captureContent: false, // true: send prompt_text, response_text and feedback_text
+  captureContent: false, // true: send all agent and user text; or per kind, see Content capture
   emitSpans: false, // true: wrapper chat spans and the manual span() helper
   emitLlmCalls: false, // true: also send one ai_llm_response_received per model call
   emitTaskStarted: false, // true: also send ai_task_started when an aiTask run starts
@@ -26,7 +26,7 @@ configure({
 | `prices`                | none                  | Model prices in USD per million tokens, keyed by model name (see [Cost](#cost)). Merged into the registered prices; `clearPrices()` empties the table.                                                                                                                                                                                                                                                            |
 | `azureDeploymentModels` | none                  | Azure OpenAI deployment name to base model, used only to price calls with provider `azure.ai.openai` (see [Cloud model IDs](#cloud-model-ids)); events keep the deployment name. Replaces the previous mapping; `{}` or `undefined` clears it. Names and models are matched case-insensitively. A non-string or empty name or model throws a `TypeError` and changes nothing. `clearPrices()` leaves it in place. |
 | `credits`               | none                  | Prices each successful call in your own credits (see [Credits](#credits)).                                                                                                                                                                                                                                                                                                                                        |
-| `captureContent`        | `false`               | Send prompt, answer and feedback text. Per interaction: `aiInteraction({ captureContent })`.                                                                                                                                                                                                                                                                                                                      |
+| `captureContent`        | `false`               | Send agent and user text: `true` for every kind, or an object per kind (see [Content capture](#content-capture)). Per interaction: `aiInteraction({ captureContent })`.                                                                                                                                                                                                                                           |
 | `emitLlmCalls`          | `false`               | Also emit `ai_llm_response_received` for every model call.                                                                                                                                                                                                                                                                                                                                                        |
 | `emitSpans`             | `false`               | Emit one `ai_otel_span` per provider wrapper request and manual `span()` operation, independently of `emitLlmCalls`. Span content follows `captureContent`, including when product call events are off. Spans bypass product-event sampling. See [Tracing](tracing.md#sdk-wrapper-and-manual-spans).                                                                                                              |
 | `emitTaskStarted`       | `false`               | Also emit [`ai_task_started`](events.md#ai_task_started) when an `aiTask` run starts (not when it resumes).                                                                                                                                                                                                                                                                                                       |
@@ -49,6 +49,31 @@ configure({
 **Serverless and scripts:** call `await flush()` from `@rudderstack/ai` before the process or handler exits. It waits for pending classifications and evaluations, then sends everything queued in every RudderStack client the SDK has used (the configured one and those given to interactions, contexts, integrations and tracing) until their queues are empty, calling the client's `flush()` again while events remain (older clients send one batch per call). All of it shares one deadline, `flush({ timeoutMs })`, default 10 seconds. It resolves to `false` when time ran out (reported as `flush_timeout`; the client keeps sending in the background), and never throws. Because it drains your client's queue, your own `client.flush()` afterwards has nothing left to fail on: when your client's flush fails, the SDK passes your client's error, unchanged, to `onError` as `flush_failed` (from `flush()`, `shutdown()`, `aiTask` and tracing `forceFlush()`, including an error that arrives after the deadline), so handle flush errors there. `flush()` and `shutdown()` then resolve `false`; `aiTask` keeps its own result and `forceFlush()` resolves `undefined`. `shutdown({ timeoutMs })` first ends every open interaction as `incomplete` with `end_reason: shutdown`; it never closes your client. A top-level `aiTask` flushes for you, waiting at most 2 seconds for its classification and flush together (`flush: { timeoutMs }` changes it; running out is reported as `flush_timeout`); a task that chains to the interaction it runs in (a sub-agent) does not, so it never waits on the network before returning (pass `flush: true` to change that).
 
 **No client:** events with no RudderStack client anywhere are dropped, with one warning per process; so is a failing client's first `track()` error. Both warnings come back after `configure({ analytics })`.
+
+## Content capture
+
+`captureContent` is off by default: no prompt, answer, feedback or failure text is sent. `true` turns every kind on. An object turns kinds on one at a time; unset kinds take `default`, then the level above:
+
+```ts
+configure({ captureContent: { default: false, callReason: true, errorMessage: true } });
+aiInteraction({ captureContent: { llmCalls: false } }, run); // the rest follows configure()
+```
+
+| Key                | Sends                                                                                                     |
+| ------------------ | --------------------------------------------------------------------------------------------------------- |
+| `default`          | Every key not set at this level (not `intentSummary` or `spans.http`).                                    |
+| `answerText`       | `prompt_text` and `response_text`.                                                                        |
+| `llmCalls`         | `input_messages`, `input_truncated`, `output_text` and `output_tool_calls` (with `emitLlmCalls`).         |
+| `spans`            | Span content: a boolean for all kinds but `http`, or `{ default, messages, toolCalls, http }`, see below. |
+| `feedbackText`     | `feedback_text` (`trackAction`, MCP `submit_feedback`) and `capability_detail`.                           |
+| `scoreExplanation` | Score `explanation`.                                                                                      |
+| `intentSummary`    | `intent_summary`, only when set: `false` drops it; unset keeps the classifier's own `intentSummary`.      |
+| `callReason`       | MCP `call_reason`, and its field in `request_context`.                                                    |
+| `errorMessage`     | MCP `error_message`.                                                                                      |
+
+`spans` covers the [tracing exporter](tracing.md) and SDK spans: `messages` is prompt, completion, instruction, retrieval and error text, `gen_ai.*.message` and `gen_ai.choice` events and the status message; `toolCalls` is tool arguments and results; unset kinds take `spans.default`, then `default`. `http: true` (off unless set) keeps `url.path` and `url.full` / `http.url` / `http.target` without the query string. `url.query`, the user agent, client addresses and headers are never sent.
+
+Levels, most general first: `configure()`, then the interaction or task (it resolves when it starts), the MCP wrapper, or the tracing exporter (both read `configure()` on each request or export). A boolean at any level sets every kind at that level, as before; `true` and `false` behave exactly as in earlier versions. Custom properties named like a content field follow that field's key. Masking and length caps always apply. Invalid keys or values throw a `TypeError`.
 
 ## Privacy and masking
 
