@@ -238,6 +238,35 @@ The first convention a span carries decides. Provider, model (response, else req
 
 **Wrapper and spans together count each call once.** A call with the same provider response id is recorded once. A call without a shared response id matches the closest overlapping call (in time, within a millisecond) from the same provider and model (the response model may extend the requested one) reported by the other source, each call matched at most once, keeping the wrapper's token counts; calls that do not overlap, or name different models, stay separate. A tool span without a call id completes the same tool's call a wrapper counted, rather than adding one.
 
+## Frameworks through OpenTelemetry
+
+### Convex
+
+Verified with `convex` `1.50.0` and `@convex-dev/agent` `0.7.9`, using Vercel AI SDK v7 GenAI-semconv spans in a Node action:
+
+```sh
+npm install --save-exact convex@1.50.0 ai@7.0.154 @ai-sdk/anthropic@4.0.89 @ai-sdk/otel@1.0.154
+npm install --save-exact @convex-dev/agent@0.7.9 convex-helpers@0.1.127 react@19.3.1 # optional agent component
+```
+
+Install the [OpenTelemetry peers](#tracing) too. Inside a `"use node"` action, import `BasicTracerProvider` from `@opentelemetry/sdk-trace-base`, `OpenTelemetry` from `@ai-sdk/otel`, `createSpanProcessor` from `@rudderstack/ai/tracing`, and `configure` / `aiInteraction` from `@rudderstack/ai`:
+
+```ts
+configure({ analytics, captureContent: false });
+const provider = new BasicTracerProvider({
+  spanProcessors: [createSpanProcessor({ analytics, productEvents: true, processor: 'simple' })],
+});
+const telemetry = {
+  integrations: [new OpenTelemetry({ tracer: provider.getTracer('convex-action') })],
+};
+await aiInteraction({ analytics, userId, conversationId }, () =>
+  generateText({ model, prompt, telemetry }),
+);
+await provider.forceFlush(); // after the interaction ends, before the action returns
+```
+
+The default Convex runtime cannot load the SDK's Node APIs; `aiInteraction` async context works in Node actions. An anonymous local backend needs no Convex account (`CONVEX_AGENT_MODE=anonymous npx convex dev` with this version). Fully consume streams inside the interaction, and flush after it ends. Pass one telemetry integration per call; registering integrations again on successive actions can duplicate calls or retain an earlier client. The same setup works around the agent component's `generateText` / `streamText`; register the component and supply a thread. The guide's legacy `ai.*` spans need the [Vercel preset](#vercel-ai-sdk-v7); the generic processor exports them but does not build their model/tool product events.
+
 ## Span events
 
 | Field                                   | Description                                                                                                                                                                  |
