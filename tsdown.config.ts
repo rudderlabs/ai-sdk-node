@@ -13,6 +13,7 @@ export default defineConfig([
       'vercel-ai-sdk': 'src/vercel-ai-sdk/index.ts',
       langchain: 'src/langchain/index.ts',
       'claude-agent-sdk': 'src/claude-agent-sdk/index.ts',
+      'claude-managed-agents': 'src/claude-managed-agents/index.ts',
       mastra: 'src/mastra/index.ts',
       mcp: 'src/mcp/index.ts',
       middleware: 'src/middleware/index.ts',

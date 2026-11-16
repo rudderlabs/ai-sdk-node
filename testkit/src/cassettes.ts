@@ -447,6 +447,32 @@ export function replayCassette(llm: MockLlmServer, cassette: Cassette): void {
   }
 }
 
+/** Claude Managed Agents API paths: environments, agents, sessions and their events. */
+export const MANAGED_AGENTS_PATH = /^\/v1\/(environments|agents|sessions)(\/|$)/;
+
+/**
+ * Queues every Claude Managed Agents interaction of `cassette` as an exact reply of the mock LLM
+ * server, in recorded order: the app must make the same requests in the same order.
+ */
+export function replayManagedAgents(llm: MockLlmServer, cassette: Cassette): void {
+  for (const { request, response } of cassette.interactions) {
+    if (!MANAGED_AGENTS_PATH.test(request.path)) continue;
+    const headers = { 'content-type': 'application/json', ...response.headers };
+    llm.script(
+      'anthropic.managed_agents',
+      response.events
+        ? {
+            status: response.status,
+            headers,
+            sse: response.events.map(({ event, payload }) =>
+              event ? { event, data: payload } : { data: payload },
+            ),
+          }
+        : { status: response.status, headers, json: response.body },
+    );
+  }
+}
+
 // ---------------------------------------------------------------- recording
 
 /** Parses a server-sent event stream into `{ event?, payload }` entries. */

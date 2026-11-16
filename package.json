@@ -135,6 +135,16 @@
         "default": "./dist/claude-agent-sdk.cjs"
       }
     },
+    "./claude-managed-agents": {
+      "import": {
+        "types": "./dist/claude-managed-agents.d.mts",
+        "default": "./dist/claude-managed-agents.mjs"
+      },
+      "require": {
+        "types": "./dist/claude-managed-agents.d.cts",
+        "default": "./dist/claude-managed-agents.cjs"
+      }
+    },
     "./mastra": {
       "import": {
         "types": "./dist/mastra.d.mts",

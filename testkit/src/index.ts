@@ -7,6 +7,7 @@ export {
   providerFacts,
   readCassette,
   replayCassette,
+  replayManagedAgents,
   routeOf,
   scrub,
   startRecordingProxy,

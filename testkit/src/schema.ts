@@ -23,6 +23,7 @@ export const INTEGRATIONS = new Set([
   'vercel-ai-sdk',
   'langchain',
   'claude-agent-sdk',
+  'claude-managed-agents',
   'mastra',
   'mcp',
   'manual',

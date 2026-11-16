@@ -1,0 +1,201 @@
+import { readFileSync, writeFileSync } from 'node:fs';
+import Anthropic from '@anthropic-ai/sdk';
+import { readCassette, type Cassette } from '@internal/testkit';
+import { describe, expect, it } from 'vitest';
+import { aiInteraction, registerPrice } from '../src/index.ts';
+import {
+  trackSessionEvents,
+  type ManagedAgentsSession,
+  type ManagedAgentsTrackingOptions,
+} from '../src/claude-managed-agents/index.ts';
+import { setup, type Emitted } from './helpers.ts';
+
+type Json = Record<string, unknown>;
+
+interface Stream {
+  events?: Json[];
+  cassette?: string;
+  stop_after?: number;
+}
+interface Expected {
+  event: string;
+  interaction?: string;
+  properties: Json;
+}
+interface Scenario {
+  name: string;
+  options?: { tool_breakdown?: boolean; capture_content?: boolean; session?: null };
+  streams: Stream[];
+  expected: Expected[];
+}
+interface Fixture {
+  session: ManagedAgentsSession;
+  price: {
+    model: string;
+    provider: string;
+    input_per_mtok: number;
+    output_per_mtok: number;
+    cached_input_per_mtok: number;
+    cache_write_per_mtok: number;
+  };
+  scenarios: Scenario[];
+}
+
+const FIXTURE = new URL('../spec/fixtures/claude-managed-agents-v0.1.json', import.meta.url);
+const fixture = JSON.parse(readFileSync(FIXTURE, 'utf8')) as Fixture;
+// Values that differ between runs.
+const VOLATILE = new Set(['interaction_id', 'latency_ms', 'total_paused_ms']);
+
+/** Serves a cassette's interactions by method and path, in order: only the network is replaced. */
+function cassetteFetch(cassette: Cassette): typeof fetch {
+  const queue = [...cassette.interactions];
+  return (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    const method = init?.method ?? (input instanceof Request ? input.method : 'GET');
+    const index = queue.findIndex(
+      (i) => i.request.method === method && i.request.path === url.pathname,
+    );
+    if (index < 0) return Promise.resolve(new Response('not recorded', { status: 404 }));
+    const [{ response }] = queue.splice(index, 1) as [Cassette['interactions'][number]];
+    const body = response.events
+      ? response.events
+          .map(
+            (e) => `${e.event ? `event: ${e.event}\n` : ''}data: ${JSON.stringify(e.payload)}\n\n`,
+          )
+          .join('')
+      : JSON.stringify(response.body);
+    return Promise.resolve(
+      new Response(body, { status: response.status, headers: response.headers }),
+    );
+  };
+}
+
+async function* list(events: Json[]): AsyncGenerator<Json> {
+  for (const event of events) yield event;
+}
+
+/** Feeds one stream to the adapter, the way an app reads it. */
+async function consume(stream: Stream, options: ManagedAgentsTrackingOptions): Promise<void> {
+  let source: AsyncIterable<unknown>;
+  let tracking = options;
+  if (stream.cassette) {
+    const client = new Anthropic({
+      apiKey: 'test',
+      fetch: cassetteFetch(readCassette(stream.cassette)),
+    });
+    const session = await client.beta.sessions.create({
+      agent: 'agent_x',
+      environment_id: 'env_x',
+    });
+    tracking = { ...options, session };
+    source = await client.beta.sessions.events.stream(session.id);
+  } else source = list(stream.events ?? []);
+  let read = 0;
+  for await (const _ of trackSessionEvents(source, tracking)) {
+    read++;
+    if (stream.stop_after !== undefined && read >= stream.stop_after) break;
+  }
+}
+
+async function run(scenario: Scenario): Promise<Emitted[]> {
+  const analytics = setup({
+    toolBreakdown: scenario.options?.tool_breakdown === true,
+    captureContent: scenario.options?.capture_content === true,
+  });
+  const { price } = fixture;
+  registerPrice(price.model, {
+    provider: price.provider,
+    inputPerMtok: price.input_per_mtok,
+    outputPerMtok: price.output_per_mtok,
+    cachedInputPerMtok: price.cached_input_per_mtok,
+    cacheWritePerMtok: price.cache_write_per_mtok,
+  });
+  const options: ManagedAgentsTrackingOptions = { userId: 'user_1' };
+  if (scenario.options?.session !== null) options.session = fixture.session;
+  for (const stream of scenario.streams) await consume(stream, options);
+  return analytics.events;
+}
+
+/** Event properties without the values that differ between runs. */
+const stable = (scenario: Scenario, properties: Json): Json =>
+  Object.fromEntries(
+    Object.entries(properties).filter(
+      ([k]) => !VOLATILE.has(k) && !(k === 'conversation_id' && scenario.options?.session === null),
+    ),
+  );
+
+function expectedOf(scenario: Scenario, events: Emitted[]): Expected[] {
+  const labels = new Map<string, string>();
+  return events.map((e) => {
+    const id = String(e.properties.interaction_id);
+    if (!labels.has(id)) labels.set(id, String.fromCharCode(65 + labels.size));
+    return {
+      event: e.event,
+      interaction: labels.get(id)!,
+      properties: stable(scenario, e.properties),
+    };
+  });
+}
+
+describe('claude-managed-agents fixture', () => {
+  it.each(fixture.scenarios.map((s) => [s.name, s] as const))('%s', async (_, scenario) => {
+    const events = await run(scenario);
+    for (const e of events)
+      expect((e.context.wrapperLibrary as Json).integration).toBe('claude-managed-agents');
+    if (process.env.UPDATE_FIXTURES) {
+      scenario.expected = expectedOf(scenario, events);
+      return;
+    }
+    expect(events.map((e) => e.event)).toEqual(scenario.expected.map((e) => e.event));
+    const ids = new Map<string, string>();
+    scenario.expected.forEach((want, i) => {
+      const got = events[i]!.properties;
+      expect(stable(scenario, got), want.event).toEqual(want.properties);
+      if (want.interaction) {
+        const id = String(got.interaction_id);
+        const seen = ids.get(want.interaction);
+        if (seen) expect(id).toBe(seen);
+        else {
+          expect([...ids.values()]).not.toContain(id);
+          ids.set(want.interaction, id);
+        }
+      }
+    });
+  });
+
+  it.runIf(process.env.UPDATE_FIXTURES)('writes the fixture', () => {
+    writeFileSync(FIXTURE, JSON.stringify(fixture, null, 2) + '\n');
+  });
+});
+
+describe('trackSessionEvents', () => {
+  it('reports into the active aiInteraction without ending it', async () => {
+    const analytics = setup();
+    const events = fixture.scenarios.find((s) => s.name === 'two_turns')!.streams[0]!.events!;
+    await aiInteraction({ userId: 'u' }, async () => {
+      for await (const _ of trackSessionEvents(list(events), { session: fixture.session }));
+      expect(analytics.names()).toEqual(['ai_user_prompt_created']);
+    });
+    expect(analytics.response()).toMatchObject({ llm_call_count: 2, response_status: 'success' });
+  });
+
+  it('passes events through unchanged, and a failing stream ends the turn as an error', async () => {
+    const analytics = setup();
+    const events = fixture.scenarios.find((s) => s.name === 'text_turn_capture')!.streams[0]!
+      .events!;
+    async function* failing() {
+      yield* events.slice(0, 3);
+      throw Object.assign(new Error('socket hang up'), { name: 'APIConnectionError' });
+    }
+    const seen: unknown[] = [];
+    await expect(async () => {
+      for await (const e of trackSessionEvents(failing(), { session: fixture.session }))
+        seen.push(e);
+    }).rejects.toThrow('socket hang up');
+    expect(seen).toEqual(events.slice(0, 3));
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'connection_error',
+    });
+  });
+});

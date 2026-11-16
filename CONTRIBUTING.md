@@ -15,7 +15,7 @@ npm run prepare    # installs the git hooks; .npmrc disables lifecycle scripts, 
 ```
 src/core/           accumulator (Interaction), context, pricing, trackAction, event emission
 src/internal/       client proxy and stream wrapper shared by the provider wrappers
-src/<integration>/  one entry point per integration (openai, openai-agents, anthropic, bedrock, google-genai, vercel-ai-sdk, langchain, claude-agent-sdk, mcp, middleware)
+src/<integration>/  one entry point per integration (openai, openai-agents, anthropic, bedrock, google-genai, vercel-ai-sdk, langchain, claude-agent-sdk, claude-managed-agents, mcp, middleware)
 src/tracing/        OpenTelemetry span exporter (@rudderstack/ai/tracing); vercel-ai-sdk/ is the /tracing/vercel-ai-sdk preset
 src/testing/        recording client (@rudderstack/ai/testing) for the migration check
 src/check/, cli.ts  migration check, the rudderstack-ai bin (npx @rudderstack/ai check); no package entry imports it
@@ -61,6 +61,7 @@ This repository owns `spec/`. The Python and Go SDKs copy the files they use byt
 | `conformance-v0.4.json`            | `test/conformance.test.ts`                        | `UPDATE_CONFORMANCE=1 npm test -- conformance` (or `UPDATE_CONFORMANCE=<name>,<name>` for some scenarios) |
 | `mastra-v0.4.json`                 | `test/mastra.test.ts` (Node-only)                 | Edit adapter scenarios; run `npm test -- test/mastra.test.ts`                                             |
 | `google-adk-v0.4.json` (Node-only) | `test/google-adk.test.ts`                         | Update the adapter fixture and real Runner assertions together; Python/Go drivers skip it.                |
+| `claude-managed-agents-v0.1.json`  | `test/claude-managed-agents.test.ts`              | `UPDATE_FIXTURES=1 npx vitest run test/claude-managed-agents.test.ts`                                     |
 | `tracing-conformance-v0.1.json`    | `test/tracing/conformance.test.ts`                | `UPDATE_FIXTURES=1 npx vitest run test/tracing/conformance`                                               |
 | `tracing-product-events-v0.1.json` | `test/tracing/product-events-conformance.test.ts` | `UPDATE_FIXTURES=1 npx vitest run test/tracing/product-events-conformance`                                |
 | `cookies-v3.json`                  | `test/cookies.test.ts`                            | `node scripts/generate-cookies-fixture.mjs`                                                               |

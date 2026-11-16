@@ -28,7 +28,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from 'node:ht
 import { createServer as createHttp2Server, type Http2Session } from 'node:http2';
 import type { AddressInfo } from 'node:net';
 import { crc32 } from 'node:zlib';
-import { routeOf } from './cassettes.ts';
+import { MANAGED_AGENTS_PATH, routeOf } from './cassettes.ts';
 
 export interface RecordedRequest {
   method: string;
@@ -59,7 +59,12 @@ export interface MockLlmServer {
 }
 
 export type ScriptRoute =
-  'openai.chat' | 'openai.responses' | 'anthropic.messages' | 'google.generate' | 'google.stream';
+  | 'openai.chat'
+  | 'openai.responses'
+  | 'anthropic.messages'
+  | 'google.generate'
+  | 'google.stream'
+  | 'anthropic.managed_agents';
 
 /**
  * An exact reply: a JSON body, a server-sent event stream, or `hang` (accept the
@@ -843,7 +848,12 @@ export async function startMockLlmServer(
       requests.push({ method: req.method ?? 'GET', path, headers: req.headers, body });
       const auth = authFailure(body?.model, /\/messages(\/count_tokens)?$/.test(path));
       if (auth) return sendJson(res, ...auth);
-      const route = req.method === 'POST' ? routeOf(path) : undefined;
+      // Claude Managed Agents (any method): scripted replies only, served in order.
+      const route = MANAGED_AGENTS_PATH.test(path)
+        ? 'anthropic.managed_agents'
+        : req.method === 'POST'
+          ? routeOf(path)
+          : undefined;
       const scripted = route ? scripts.get(route)?.shift() : undefined;
       if (scripted) {
         if ('hang' in scripted) return; // never answer

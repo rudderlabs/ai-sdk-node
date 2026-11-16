@@ -40,6 +40,7 @@ export type Integration =
   | 'vercel-ai-sdk'
   | 'langchain'
   | 'claude-agent-sdk'
+  | 'claude-managed-agents'
   | 'mastra'
   | 'mcp'
   | 'manual'
