@@ -1,7 +1,7 @@
 {
   "fixture_version": 1,
   "spec_version": "0.4.0",
-  "description": "captureContent policy resolution (SDK-6888). Each case lists levels most general first (global, then interaction, mcp or exporter); every SDK resolves them with the same rules and must produce `expected`. Keys are snake_case; Node.js and Go map them to their own names. `capture_content: null` means the level sets nothing. `intent_summary: null` means not set at any level (sent as before the policy). `invalid` values must be rejected where captureContent is accepted (Go: not applicable, the type checks it). `spans` gives one span's content (attributes, events, status) and, per resolved span kinds, the content exported with built-in masking on: kept kinds masked, other content removed; content events and the status message are the messages kind; url.path and full URLs without query or fragment only with http; url.query, user agent, client addresses and headers never.",
+  "description": "captureContent policy resolution (SDK-6888). Each case lists levels most general first (global, then interaction, mcp or exporter); every SDK resolves them with the same rules and must produce `expected`. Keys are snake_case; Node.js and Go map them to their own names. `capture_content: null` means the level sets nothing. `intent_summary: null` means not set at any level (sent as before the policy). `invalid` values must be rejected where captureContent is accepted (Go: not applicable, the type checks it). `custom_properties`: whether a custom event property with a content name is kept under the resolved policy: intent_summary follows an explicit intent_summary key at any level, else the default chain (boolean false drops it, as today); other names follow their own key. `spans`: one span's content and, per resolved span kinds, the content exported with built-in masking on. Kept kinds are masked, other content removed; content events, the status message and ai.response.toolCalls are the messages kind; `tool_call_keys` (equal to span-content-keys toolCallAttributeKeys) are the tool_calls kind; with http, url.path and full URLs are kept without query or fragment and masked; url.query, user agents, client addresses and headers never.",
   "resolution": [
     {
       "name": "nothing_set",
@@ -563,6 +563,162 @@
       }
     },
     {
+      "name": "spans_default_leaves_http_off",
+      "description": "spans.default does not turn http on.",
+      "levels": [
+        {
+          "level": "global",
+          "capture_content": {
+            "spans": {
+              "default": true
+            }
+          }
+        }
+      ],
+      "expected": {
+        "answer_text": false,
+        "llm_calls": false,
+        "feedback_text": false,
+        "score_explanation": false,
+        "call_reason": false,
+        "error_message": false,
+        "intent_summary": null,
+        "spans": {
+          "messages": true,
+          "tool_calls": true,
+          "http": false
+        }
+      }
+    },
+    {
+      "name": "object_default_leaves_http_off",
+      "description": "An object's default does not turn http on.",
+      "levels": [
+        {
+          "level": "global",
+          "capture_content": {
+            "default": true
+          }
+        }
+      ],
+      "expected": {
+        "answer_text": true,
+        "llm_calls": true,
+        "feedback_text": true,
+        "score_explanation": true,
+        "call_reason": true,
+        "error_message": true,
+        "intent_summary": null,
+        "spans": {
+          "messages": true,
+          "tool_calls": true,
+          "http": false
+        }
+      }
+    },
+    {
+      "name": "coerced_string_false",
+      "description": "A non-object value is read with Boolean(), as before the object form: the string 'false' is on.",
+      "levels": [
+        {
+          "level": "global",
+          "capture_content": "false"
+        }
+      ],
+      "expected": {
+        "answer_text": true,
+        "llm_calls": true,
+        "feedback_text": true,
+        "score_explanation": true,
+        "call_reason": true,
+        "error_message": true,
+        "intent_summary": null,
+        "spans": {
+          "messages": true,
+          "tool_calls": true,
+          "http": false
+        }
+      }
+    },
+    {
+      "name": "coerced_empty_string",
+      "description": "Boolean('') is off.",
+      "levels": [
+        {
+          "level": "global",
+          "capture_content": ""
+        }
+      ],
+      "expected": {
+        "answer_text": false,
+        "llm_calls": false,
+        "feedback_text": false,
+        "score_explanation": false,
+        "call_reason": false,
+        "error_message": false,
+        "intent_summary": null,
+        "spans": {
+          "messages": false,
+          "tool_calls": false,
+          "http": false
+        }
+      }
+    },
+    {
+      "name": "coerced_zero",
+      "description": "Boolean(0) is off, even below an object.",
+      "levels": [
+        {
+          "level": "global",
+          "capture_content": {
+            "answer_text": true
+          }
+        },
+        {
+          "level": "interaction",
+          "capture_content": 0
+        }
+      ],
+      "expected": {
+        "answer_text": false,
+        "llm_calls": false,
+        "feedback_text": false,
+        "score_explanation": false,
+        "call_reason": false,
+        "error_message": false,
+        "intent_summary": null,
+        "spans": {
+          "messages": false,
+          "tool_calls": false,
+          "http": false
+        }
+      }
+    },
+    {
+      "name": "coerced_one",
+      "description": "Boolean(1) is on.",
+      "levels": [
+        {
+          "level": "global",
+          "capture_content": 1
+        }
+      ],
+      "expected": {
+        "answer_text": true,
+        "llm_calls": true,
+        "feedback_text": true,
+        "score_explanation": true,
+        "call_reason": true,
+        "error_message": true,
+        "intent_summary": null,
+        "spans": {
+          "messages": true,
+          "tool_calls": true,
+          "http": false
+        }
+      }
+    },
+    {
       "name": "spans_lower_object_falls_through",
       "description": "A lower spans object without the kind inherits it from above.",
       "levels": [
@@ -633,25 +789,192 @@
       "capture_content": {
         "spans": "all"
       }
+    }
+  ],
+  "custom_properties": [
+    {
+      "name": "explicit_on_over_default_off",
+      "description": "An explicit intent_summary key decides.",
+      "levels": [
+        {
+          "level": "global",
+          "capture_content": {
+            "default": false,
+            "intent_summary": true
+          }
+        }
+      ],
+      "property": "intent_summary",
+      "sent": true
     },
     {
-      "name": "array",
-      "capture_content": [
-        true
-      ]
+      "name": "explicit_off_over_default_on",
+      "description": "An explicit intent_summary key decides.",
+      "levels": [
+        {
+          "level": "global",
+          "capture_content": {
+            "default": true,
+            "intent_summary": false
+          }
+        }
+      ],
+      "property": "intent_summary",
+      "sent": false
     },
     {
-      "name": "number",
-      "capture_content": 1
+      "name": "explicit_upper_over_lower_default",
+      "description": "An explicit key at any level beats every default for intent_summary.",
+      "levels": [
+        {
+          "level": "global",
+          "capture_content": {
+            "intent_summary": true
+          }
+        },
+        {
+          "level": "interaction",
+          "capture_content": {
+            "default": false
+          }
+        }
+      ],
+      "property": "intent_summary",
+      "sent": true
+    },
+    {
+      "name": "default_chain_on",
+      "description": "No explicit key: the default chain decides.",
+      "levels": [
+        {
+          "level": "global",
+          "capture_content": {
+            "default": true
+          }
+        }
+      ],
+      "property": "intent_summary",
+      "sent": true
+    },
+    {
+      "name": "boolean_true",
+      "description": "No explicit key: a boolean is the default.",
+      "levels": [
+        {
+          "level": "global",
+          "capture_content": true
+        }
+      ],
+      "property": "intent_summary",
+      "sent": true
+    },
+    {
+      "name": "boolean_false",
+      "description": "No explicit key: boolean false drops it, as today.",
+      "levels": [
+        {
+          "level": "global",
+          "capture_content": false
+        }
+      ],
+      "property": "intent_summary",
+      "sent": false
+    },
+    {
+      "name": "nothing_set",
+      "description": "Nothing set: dropped, as today.",
+      "levels": [
+        {
+          "level": "global",
+          "capture_content": null
+        }
+      ],
+      "property": "intent_summary",
+      "sent": false
+    },
+    {
+      "name": "lower_boolean_over_upper_default",
+      "description": "The default chain walks levels like any key.",
+      "levels": [
+        {
+          "level": "global",
+          "capture_content": {
+            "default": true
+          }
+        },
+        {
+          "level": "interaction",
+          "capture_content": false
+        }
+      ],
+      "property": "intent_summary",
+      "sent": false
+    },
+    {
+      "name": "call_reason_follows_its_key",
+      "description": "Other content fields follow their own key.",
+      "levels": [
+        {
+          "level": "global",
+          "capture_content": {
+            "default": false,
+            "call_reason": true
+          }
+        }
+      ],
+      "property": "call_reason",
+      "sent": true
+    },
+    {
+      "name": "capability_detail_follows_feedback_text",
+      "description": "capability_detail follows feedback_text.",
+      "levels": [
+        {
+          "level": "global",
+          "capture_content": {
+            "default": true,
+            "feedback_text": false
+          }
+        }
+      ],
+      "property": "capability_detail",
+      "sent": false
+    },
+    {
+      "name": "response_text_follows_answer_text",
+      "description": "prompt_text and response_text follow answer_text.",
+      "levels": [
+        {
+          "level": "global",
+          "capture_content": {
+            "answer_text": true
+          }
+        }
+      ],
+      "property": "response_text",
+      "sent": true
     }
   ],
   "spans": {
+    "tool_call_keys": [
+      "gen_ai.tool.call.arguments",
+      "gen_ai.tool.call.result",
+      "ai.toolCall.args",
+      "ai.toolCall.result",
+      "tool_arguments",
+      "tool_response"
+    ],
     "input": {
       "attributes": {
         "gen_ai.request.model": "gpt-4.1-mini",
         "gen_ai.input.messages": "[{\"role\":\"user\",\"content\":\"refund for jane@example.com\"}]",
         "gen_ai.tool.call.arguments": "{\"order\":\"A-1\",\"email\":\"jane@example.com\"}",
         "gen_ai.tool.call.result": "{\"status\":\"refunded\"}",
+        "ai.toolCall.args": "{\"order\":\"A-2\"}",
+        "ai.toolCall.result": "{\"status\":\"pending\"}",
+        "tool_arguments": "{\"order\":\"A-3\"}",
+        "tool_response": "{\"status\":\"shipped\"}",
+        "ai.response.toolCalls": "[{\"toolName\":\"refund\",\"args\":{\"order\":\"A-1\"}}]",
         "exception.message": "lookup failed for jane@example.com",
         "http.route": "/v1/chat",
         "http.response.status_code": 200,
@@ -722,6 +1045,7 @@
           "attributes": {
             "gen_ai.request.model": "gpt-4.1-mini",
             "gen_ai.input.messages": "[{\"role\":\"user\",\"content\":\"refund for [email]\"}]",
+            "ai.response.toolCalls": "[{\"toolName\":\"refund\",\"args\":{\"order\":\"A-1\"}}]",
             "exception.message": "lookup failed for [email]",
             "http.route": "/v1/chat",
             "http.response.status_code": 200
@@ -760,6 +1084,10 @@
             "gen_ai.request.model": "gpt-4.1-mini",
             "gen_ai.tool.call.arguments": "{\"order\":\"A-1\",\"email\":\"[email]\"}",
             "gen_ai.tool.call.result": "{\"status\":\"refunded\"}",
+            "ai.toolCall.args": "{\"order\":\"A-2\"}",
+            "ai.toolCall.result": "{\"status\":\"pending\"}",
+            "tool_arguments": "{\"order\":\"A-3\"}",
+            "tool_response": "{\"status\":\"shipped\"}",
             "http.route": "/v1/chat",
             "http.response.status_code": 200
           },
@@ -789,6 +1117,11 @@
             "gen_ai.input.messages": "[{\"role\":\"user\",\"content\":\"refund for [email]\"}]",
             "gen_ai.tool.call.arguments": "{\"order\":\"A-1\",\"email\":\"[email]\"}",
             "gen_ai.tool.call.result": "{\"status\":\"refunded\"}",
+            "ai.toolCall.args": "{\"order\":\"A-2\"}",
+            "ai.toolCall.result": "{\"status\":\"pending\"}",
+            "tool_arguments": "{\"order\":\"A-3\"}",
+            "tool_response": "{\"status\":\"shipped\"}",
+            "ai.response.toolCalls": "[{\"toolName\":\"refund\",\"args\":{\"order\":\"A-1\"}}]",
             "exception.message": "lookup failed for [email]",
             "http.route": "/v1/chat",
             "http.response.status_code": 200
@@ -857,6 +1190,11 @@
             "gen_ai.input.messages": "[{\"role\":\"user\",\"content\":\"refund for [email]\"}]",
             "gen_ai.tool.call.arguments": "{\"order\":\"A-1\",\"email\":\"[email]\"}",
             "gen_ai.tool.call.result": "{\"status\":\"refunded\"}",
+            "ai.toolCall.args": "{\"order\":\"A-2\"}",
+            "ai.toolCall.result": "{\"status\":\"pending\"}",
+            "tool_arguments": "{\"order\":\"A-3\"}",
+            "tool_response": "{\"status\":\"shipped\"}",
+            "ai.response.toolCalls": "[{\"toolName\":\"refund\",\"args\":{\"order\":\"A-1\"}}]",
             "exception.message": "lookup failed for [email]",
             "http.route": "/v1/chat",
             "http.response.status_code": 200,

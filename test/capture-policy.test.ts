@@ -1,6 +1,11 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { captureContentOf, resolveCapture, type CaptureContent } from '../src/core/capture.js';
+import {
+  captureContentOf,
+  capturesField,
+  resolveCapture,
+  type CaptureContent,
+} from '../src/core/capture.js';
 
 type Json = Record<string, unknown>;
 const fixture = JSON.parse(
@@ -8,6 +13,12 @@ const fixture = JSON.parse(
 ) as {
   resolution: Array<{ name: string; levels: Array<{ capture_content: unknown }>; expected: Json }>;
   invalid: Array<{ name: string; capture_content: unknown }>;
+  custom_properties: Array<{
+    name: string;
+    levels: Array<{ capture_content: unknown }>;
+    property: string;
+    sent: boolean;
+  }>;
 };
 
 const camel = (s: string) => s.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
@@ -41,4 +52,12 @@ describe('capture-policy-v0.1 resolution', () => {
   it.each(fixture.invalid.map((c) => [c.name, c] as const))('rejects %s', (_, c) => {
     expect(() => captureContentOf(policyOf(c.capture_content))).toThrow(TypeError);
   });
+
+  it.each(fixture.custom_properties.map((c) => [c.name, c] as const))(
+    'custom property %s',
+    (_, c) => {
+      const r = resolveCapture(c.levels.map((l) => captureContentOf(policyOf(l.capture_content))));
+      expect(capturesField(r, c.property)).toBe(c.sent);
+    },
+  );
 });

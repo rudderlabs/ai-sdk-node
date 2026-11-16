@@ -1,4 +1,5 @@
 /** Content capture policy: `captureContent` as a boolean or a per-feature object. */
+import { warnOnce } from './debug.js';
 import { state } from './state.js';
 
 /** Which kinds of span content the tracing exporter and SDK spans keep (masked). */
@@ -89,11 +90,21 @@ function checkKeys(value: Record<string, unknown>, keys: Set<string>, where: str
   }
 }
 
-/** `captureContent` validated (`undefined` = not set at this level), or a `TypeError`. */
+/**
+ * `captureContent` as one level (`undefined` = not set). An object is validated (a `TypeError` for
+ * an unknown key or a non-boolean value); anything else is coerced with `Boolean()`, as before the
+ * object form, with a warning when it was not a boolean.
+ */
 export function captureContentOf(value: unknown): CaptureContent | undefined {
-  if (value === undefined || value === null || typeof value === 'boolean')
-    return value ?? undefined;
-  if (!isObject(value)) throw new TypeError('captureContent must be a boolean or an object');
+  if (value === undefined || value === null) return undefined;
+  if (!isObject(value)) {
+    if (typeof value !== 'boolean')
+      warnOnce(
+        'capture-content-coerced',
+        `captureContent ${typeof value} read as ${String(Boolean(value))}; pass a boolean or an object`,
+      );
+    return Boolean(value);
+  }
   checkKeys(value, POLICY_KEYS, 'captureContent');
   const spans = value.spans;
   if (spans !== undefined && typeof spans !== 'boolean') {
@@ -140,7 +151,15 @@ const httpKind = (level: CaptureContent): boolean | undefined =>
  * `[global, mcpWrapper]`, `[global, exporter]`): per key, the level's key, else its `default`, else
  * the level above; nothing set means off. `intentSummary` and `spans.http` count only where set.
  */
-export function resolveCapture(levels: readonly Level[]): ResolvedCapture {
+export function resolveCapture(raw: readonly unknown[]): ResolvedCapture {
+  // Any non-object value is read with Boolean(), as before the object form.
+  const levels: Level[] = raw.map((l) =>
+    l === undefined || l === null
+      ? undefined
+      : isObject(l)
+        ? (l as CaptureContentPolicy)
+        : Boolean(l),
+  );
   const get = (f: Feature) => walk(levels, feature(f)) ?? false;
   const answerText = get('answerText');
   const llmCalls = get('llmCalls');

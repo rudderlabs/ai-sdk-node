@@ -73,7 +73,7 @@ aiInteraction({ captureContent: { llmCalls: false } }, run); // the rest follows
 
 `spans` covers the [tracing exporter](tracing.md) and SDK spans: `messages` is prompt, completion, instruction, retrieval and error text, `gen_ai.*.message` and `gen_ai.choice` events and the status message; `toolCalls` is tool arguments and results; unset kinds take `spans.default`, then `default`. `http: true` (off unless set) keeps `url.path` and `url.full` / `http.url` / `http.target` without the query string. `url.query`, the user agent, client addresses and headers are never sent.
 
-Levels, most general first: `configure()`, then the interaction or task (it resolves when it starts), the MCP wrapper, or the tracing exporter (both read `configure()` on each request or export). A boolean at any level sets every kind at that level, as before; `true` and `false` behave exactly as in earlier versions. Custom properties named like a content field follow that field's key. Masking and length caps always apply. Invalid keys or values throw a `TypeError`.
+Levels, most general first: `configure()`, then the interaction or task (it resolves when it starts), the MCP wrapper, or the tracing exporter (both read `configure()` on each request or export). A boolean at any level sets every kind at that level, as before; `true` and `false` behave exactly as in earlier versions. Custom properties named like a content field follow that field's key. Masking and length caps always apply. In the object form, an unknown key or a non-boolean value throws a `TypeError`; any other value is read with `Boolean()` as before, with a warning when it is not a boolean.
 
 ## Privacy and masking
 

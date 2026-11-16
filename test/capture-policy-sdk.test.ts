@@ -14,13 +14,14 @@ import {
 } from '../src/index.ts';
 import { wrapMcpServer, type WrapMcpServerOptions } from '../src/mcp/index.ts';
 import { resetMcpMemory } from '../src/mcp/memory.ts';
-import { setup } from './helpers.ts';
+import { rearmWarning } from '../src/core/debug.ts';
+import { captureWarnings, setup } from './helpers.ts';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- raw JSON-RPC requests and results */
 /* eslint-disable @typescript-eslint/no-deprecated -- the low-level Server and isCaptureContentEnabled */
 
 describe('captureContent option validation', () => {
-  it.each([{ answer: true }, { spans: { urls: true } }, { callReason: 'yes' }, [true], 1])(
+  it.each([{ answer: true }, { spans: { urls: true } }, { callReason: 'yes' }, { spans: 'all' }])(
     'configure rejects %j and changes nothing',
     (value) => {
       setup({ captureContent: true });
@@ -29,11 +30,33 @@ describe('captureContent option validation', () => {
     },
   );
 
-  it('rejects an invalid interaction or MCP option', () => {
+  it('rejects an invalid MCP policy object', () => {
     setup();
     expect(() =>
-      wrapMcpServer(new Server({ name: 's', version: '1' }), { captureContent: { x: 1 } as never }),
+      wrapMcpServer(new Server({ name: 's', version: '1' }), {
+        captureContent: { x: 1 } as never,
+      }),
     ).toThrow(TypeError);
+  });
+
+  it.each([
+    ['false', true],
+    ['', false],
+    [0, false],
+    [1, true],
+    [[], true],
+  ] as const)('a non-object %j is read with Boolean() as before: on %s', async (value, on) => {
+    rearmWarning('capture-content-coerced');
+    const warnings = await captureWarnings(() => {
+      const analytics = setup({ captureContent: value as never });
+      expect(isCaptureContentEnabled()).toBe(on);
+      const i = startInteraction({ userId: 'u', promptText: 'hi' });
+      i.end();
+      expect(analytics.one('ai_user_prompt_created').properties.prompt_text === 'hi').toBe(on);
+      const inner = startInteraction({ userId: 'u', captureContent: value as never });
+      expect(inner.captureContent).toBe(on);
+    });
+    expect(warnings.some((w) => w.includes('captureContent'))).toBe(true);
   });
 });
 
