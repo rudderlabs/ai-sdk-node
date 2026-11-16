@@ -167,6 +167,7 @@ class RudderStackSpanProcessor implements SpanProcessor {
   // Model-call spans inside a call an SDK span already sends: recorded, never exported.
   readonly #covered = new WeakSet<object>();
   #coveredAny = false;
+  #ownedAny = false;
   // Identity a non-AI span would carry, kept off the span (it reaches other exporters) so AI
   // descendants can still inherit it.
   readonly #heldIdentity = new WeakMap<object, Identity>();
@@ -201,8 +202,20 @@ class RudderStackSpanProcessor implements SpanProcessor {
       // Only a span this processor will export can own a call; otherwise the SDK sends its own.
       span.spanContext().traceFlags & TraceFlags.SAMPLED &&
       this.exporter.shouldExport(span)
-    )
+    ) {
       state.otelCallSpans.set(span, { interactionId: interaction.id, seq: ++state.spanSeq });
+      this.#ownedAny = true;
+    }
+  }
+
+  /** A span that owned SDK calls but is not exported after all (its final status or attributes fail the filter): they send their own. */
+  #settleOwner(span: ReadableSpan): void {
+    const owner = state.otelCallSpans.get(span);
+    if (!owner) return;
+    owner.exported = safe(() => this.exporter.shouldExport(span), 'span.owner') ?? false;
+    const fallbacks = owner.fallbacks;
+    owner.fallbacks = undefined;
+    if (!owner.exported) for (const send of fallbacks ?? []) safe(send, 'span.fallback');
   }
 
   /**
@@ -256,6 +269,7 @@ class RudderStackSpanProcessor implements SpanProcessor {
         recordSpan(span, this.preset, this.analytics);
       }
     });
+    if (this.#ownedAny) this.#settleOwner(span);
     if (!this.#coveredAny || !this.#covered.has(span)) this.inner.onEnd(span);
   }
 

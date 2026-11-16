@@ -56,3 +56,30 @@ it('sends the OpenAI instrumentation span as a schema-valid event with identity'
   expect(otlpErrors(event!.properties?.otlp)).toEqual([]);
   if (hasCollector) expect((await postToCollector(event!.properties?.otlp)).status).toBe(200);
 });
+
+it('TRACING_SETUP=both sends product events and still one span for the call', async () => {
+  dataPlane.events.length = 0;
+  const run = runExample('src/index.ts', {
+    cwd,
+    env: {
+      TRACING_SETUP: 'both',
+      OPENAI_API_KEY: 'test-key',
+      OPENAI_BASE_URL: llm.openaiBaseUrl,
+      RUDDERSTACK_WRITE_KEY: 'test-write-key',
+      RUDDERSTACK_DATA_PLANE_URL: dataPlane.url,
+    },
+  });
+  expect(await run.exited, run.output()).toBe(0);
+
+  const events = await dataPlane.waitFor((e) =>
+    e.some((event) => event.event === 'ai_response_received'),
+  );
+  const spans = events.filter((event) => event.event === 'ai_otel_span');
+  assertSpanEventsConform(spans);
+  // The wrapper's span owns the call: the instrumentation span inside it is not exported.
+  expect(spans).toHaveLength(1);
+  expect(JSON.stringify(spans[0]!.properties?.otlp)).toContain('"rudderstack.span_source"');
+  const answer = events.find((event) => event.event === 'ai_response_received')!;
+  expect(answer.properties).toMatchObject({ llm_call_count: 1 });
+  expect(spans[0]!.properties?.interaction_id).toBe(answer.properties?.interaction_id);
+});

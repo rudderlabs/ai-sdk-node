@@ -13,7 +13,7 @@ import { rememberClient } from './emit.js';
 import { reportError, safe } from './debug.js';
 import type { CallContent } from './call-content.js';
 import type { Interaction, LlmCall } from './interaction.js';
-import { state } from './state.js';
+import { state, type OtelCallOwner } from './state.js';
 import { VERSION } from '../version.js';
 
 export interface SpanOptions {
@@ -39,8 +39,9 @@ export interface SdkSpanContext {
   seq?: number | undefined;
   /** A provider wrapper's model call. */
   call?: boolean | undefined;
-  /** The call joined an enclosing OTel model-call span: its IDs, and nothing is sent. */
+  /** The call joined an enclosing OTel model-call span: its IDs, sent only if that span is not exported. */
   otelOwned?: boolean | undefined;
+  otelOwner?: OtelCallOwner | undefined;
 }
 export interface WrapperSpan extends SdkSpanContext {
   startedAt: number;
@@ -106,7 +107,9 @@ function innermost(interaction: Interaction, extra?: SdkSpanContext): SdkSpanCon
 function otelCallOwner(
   interaction: Interaction,
   active: SdkSpanContext | undefined,
-): { traceId: string; spanId: string } | undefined {
+):
+  | { traceId: string; spanId: string; parentSpanId: string | undefined; otelOwner: OtelCallOwner }
+  | undefined {
   try {
     if (interaction.ended) return undefined;
     const api = optionalRequire('@opentelemetry/api') as typeof OtelApi;
@@ -115,10 +118,23 @@ function otelCallOwner(
     if (seen?.interactionId !== interaction.id || !otel?.isRecording()) return undefined;
     if ((innermost(interaction, active)?.seq ?? 0) > seen.seq) return undefined;
     const { traceId, spanId } = otel.spanContext();
-    return { traceId, spanId };
+    const parent = (otel as { parentSpanContext?: { spanId?: unknown } }).parentSpanContext;
+    return {
+      traceId,
+      spanId,
+      parentSpanId: validSpan(parent?.spanId) ? parent.spanId : undefined,
+      otelOwner: seen,
+    };
   } catch {
     return undefined;
   }
+}
+/** Sends a joined SDK span in its OTel owner's place, but only if the processor does not export the owner. */
+function deferToOwner(ctx: SdkSpanContext, send: () => void): void {
+  const owner = ctx.otelOwner;
+  if (!owner || owner.exported === true) return;
+  if (owner.exported === false) safe(send, 'span.fallback');
+  else (owner.fallbacks ??= []).push(send);
 }
 /** @internal Whether a model-call span starting now belongs to a call an SDK span already owns. */
 export function sdkOwnsCall(interaction: Interaction): boolean {
@@ -342,58 +358,69 @@ export function finishWrapperSpan(
   }
   if (ctx.otelOwned) {
     ctx.ended = true;
+    ctx.finishedAt ??= Date.now();
     state.pendingWrapperSpans.delete(ctx);
+    deferToOwner(ctx, () => sendWrapperSpan(ctx, interaction, call, content, httpStatus));
     return ctx.spanId;
   }
   ctx.finishing = true;
   try {
-    safe(() => {
-      const attributes: Record<string, unknown> = {
-        'rudderstack.span_source': 'wrapper',
-        'http.response.status_code': httpStatus,
-        'gen_ai.operation.name': 'chat',
-        'gen_ai.provider.name': call.provider,
-        'gen_ai.request.model': call.requestedModel ?? call.model,
-        'gen_ai.response.model': call.model,
-        'gen_ai.response.id': call.responseId,
-        'gen_ai.usage.input_tokens': call.usageKnown === false ? undefined : call.inputTokens,
-        'gen_ai.usage.output_tokens': call.usageKnown === false ? undefined : call.outputTokens,
-        'gen_ai.response.finish_reasons': call.finishReason ? [call.finishReason] : undefined,
-      };
-      if (!ctx.rawResponse && content?.inputMessages)
-        attributes['gen_ai.input.messages'] = content.inputMessages;
-      if (!ctx.rawResponse && (content?.outputText !== undefined || content?.outputToolCalls))
-        attributes['gen_ai.output.messages'] = [
-          {
-            role: 'assistant',
-            parts: [
-              ...(content.outputText !== undefined
-                ? [{ type: 'text', content: content.outputText }]
-                : []),
-              ...(content.outputToolCalls ?? []).map((t) => ({
-                type: 'tool_call',
-                name: t.name,
-                arguments: t.arguments,
-              })),
-            ],
-          },
-        ];
-      send(
-        ctx,
-        `chat ${call.requestedModel ?? call.model ?? ''}`.trim(),
-        attributes,
-        interaction,
-        ctx.rawResponse ? call.errorType : (ctx.error ?? call.errorType),
-        true,
-        call.errorType !== undefined,
-      );
-    }, 'span.finish');
+    sendWrapperSpan(ctx, interaction, call, content, httpStatus);
   } finally {
     ctx.ended = true;
     ctx.finishing = false;
     state.pendingWrapperSpans.delete(ctx);
   }
   return ctx.spanId;
+}
+function sendWrapperSpan(
+  ctx: WrapperSpan,
+  interaction: Interaction,
+  call: LlmCall,
+  content: CallContent | undefined,
+  httpStatus: number | undefined,
+): void {
+  safe(() => {
+    const attributes: Record<string, unknown> = {
+      'rudderstack.span_source': 'wrapper',
+      'http.response.status_code': httpStatus,
+      'gen_ai.operation.name': 'chat',
+      'gen_ai.provider.name': call.provider,
+      'gen_ai.request.model': call.requestedModel ?? call.model,
+      'gen_ai.response.model': call.model,
+      'gen_ai.response.id': call.responseId,
+      'gen_ai.usage.input_tokens': call.usageKnown === false ? undefined : call.inputTokens,
+      'gen_ai.usage.output_tokens': call.usageKnown === false ? undefined : call.outputTokens,
+      'gen_ai.response.finish_reasons': call.finishReason ? [call.finishReason] : undefined,
+    };
+    if (!ctx.rawResponse && content?.inputMessages)
+      attributes['gen_ai.input.messages'] = content.inputMessages;
+    if (!ctx.rawResponse && (content?.outputText !== undefined || content?.outputToolCalls))
+      attributes['gen_ai.output.messages'] = [
+        {
+          role: 'assistant',
+          parts: [
+            ...(content.outputText !== undefined
+              ? [{ type: 'text', content: content.outputText }]
+              : []),
+            ...(content.outputToolCalls ?? []).map((t) => ({
+              type: 'tool_call',
+              name: t.name,
+              arguments: t.arguments,
+            })),
+          ],
+        },
+      ];
+    send(
+      ctx,
+      `chat ${call.requestedModel ?? call.model ?? ''}`.trim(),
+      attributes,
+      interaction,
+      ctx.rawResponse ? call.errorType : (ctx.error ?? call.errorType),
+      true,
+      call.errorType !== undefined,
+    );
+  }, 'span.finish');
 }
 const noop: SpanHandle = Object.freeze({
   traceId: '',
@@ -556,7 +583,7 @@ export function beginIntegrationSpan(
           ctx.ended = true;
           if (endedAt !== undefined && Number.isFinite(endedAt))
             ctx.finishedAt = Math.max(ctx.startedAt, endedAt);
-          if (!ctx.otelOwned)
+          const sendSpan = () =>
             send(
               ctx,
               name,
@@ -568,6 +595,11 @@ export function beginIntegrationSpan(
               interaction,
               error,
             );
+          if (!ctx.otelOwned) sendSpan();
+          else {
+            ctx.finishedAt ??= Date.now();
+            deferToOwner(ctx, sendSpan);
+          }
           detach();
         }, 'integration.end');
       },

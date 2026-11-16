@@ -14,6 +14,8 @@ npm start
 
 `OPENAI_MODEL` (default `gpt-5-mini`) and `OPENAI_BASE_URL` are optional.
 
+`TRACING_SETUP=both` also wraps the client with `wrapOpenAI` and `configure({ emitSpans: true })`, inside `aiInteraction`: product events plus still one `ai_otel_span` for the call, the wrapper's, because the span processor drops the instrumentation span inside it ([one span per call](../../docs/tracing.md#one-span-per-call-with-the-span-processor)).
+
 ## Test without keys
 
 From the repository root:

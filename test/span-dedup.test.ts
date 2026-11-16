@@ -1,4 +1,4 @@
-import { context, trace, type Span } from '@opentelemetry/api';
+import { context, SpanStatusCode, trace, type Span } from '@opentelemetry/api';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import {
   BasicTracerProvider,
@@ -259,6 +259,57 @@ describe('ownership edge cases', () => {
       await provider.shutdown();
     }
   });
+
+  it.each(['after', 'before'])(
+    'sends the joined span in its place when the filter rejects the owner at end (owner ends %s the call)',
+    async (order) => {
+      const a = setup({ emitSpans: true, emitLlmCalls: true });
+      // Accepts the span at start, rejects it once it ends with ERROR.
+      const provider = new BasicTracerProvider({
+        spanProcessors: [
+          createSpanProcessor({
+            analytics: a,
+            processor: 'simple',
+            filter: (s) => s.status.code !== SpanStatusCode.ERROR,
+          }),
+        ],
+      });
+      let outer: Span | undefined;
+      const client = wrapOpenAI({
+        chat: {
+          completions: {
+            create: async (_request: unknown) => {
+              if (order === 'before') {
+                outer!.setStatus({ code: SpanStatusCode.ERROR });
+                outer!.end();
+              }
+              return response;
+            },
+          },
+        },
+      });
+      await aiInteraction({ userId: 'u' }, () =>
+        provider
+          .getTracer('app')
+          .startActiveSpan('chat outer', { attributes: model }, async (s) => {
+            outer = s;
+            await client.chat.completions.create(request);
+            if (order === 'after') {
+              s.setStatus({ code: SpanStatusCode.ERROR });
+              s.end();
+            }
+          }),
+      );
+      await provider.forceFlush();
+      const [only, ...rest] = spans(a);
+      expect(rest).toHaveLength(0);
+      expect(source(only!)).toBeDefined();
+      const ids = outer!.spanContext();
+      expect(only).toMatchObject({ trace_id: ids.traceId, span_id: ids.spanId });
+      expect(a.one('ai_llm_response_received').properties.span_id).toBe(ids.spanId);
+      await provider.shutdown();
+    },
+  );
 
   it('never joins a model span that starts after its interaction ended', async () => {
     const { beginIntegrationSpan } = await import('../src/core/span.ts');

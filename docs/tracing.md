@@ -33,7 +33,7 @@ const openai = wrapOpenAI(new OpenAI());
 await aiInteraction({ userId, conversationId }, () => openai.responses.create({ model, input }));
 ```
 
-Already exporting OpenTelemetry spans and adding `emitSpans`? Keep the processor: each model call is still sent once ([one span per call](#one-span-per-call-with-the-span-processor)). Examples: [`openai`](../examples/openai) (product only; `EMIT_SPANS=1` for both) and [`tracing-openai-instrumentation`](../examples/tracing-openai-instrumentation) (traces only).
+Already exporting OpenTelemetry spans and adding `emitSpans`? Keep the processor: each model call is still sent once ([one span per call](#one-span-per-call-with-the-span-processor)). Examples: [`openai`](../examples/openai) (product only; `EMIT_SPANS=1` adds spans) and [`tracing-openai-instrumentation`](../examples/tracing-openai-instrumentation) (traces only; `TRACING_SETUP=both` adds the wrapper with `emitSpans`, still one span per call).
 
 Install the pinned OpenTelemetry peers (`@opentelemetry/api` `1.9.1`, `@opentelemetry/sdk-trace-base` and `-node` `2.12.0`):
 
@@ -80,7 +80,7 @@ Google GenAI automatic function calling is a platform limit: one chat span cover
 When `emitSpans` and a RudderStack span processor (`registerTracing`, `createSpanProcessor` or the Vercel AI SDK variants) both see a model call, one `ai_otel_span` is sent. The outer span owns the call, as an integration model span owns the wrapped calls inside it:
 
 - An OpenTelemetry model-call span (the conventions [below](#product-events-from-spans): GenAI `chat` / `text_completion` / `generate_content`, OpenInference `LLM`, older OpenLLMetry `llm.request.type`, the Vercel preset's `doGenerate` / `doStream`) that starts inside a wrapper call or an integration model span is not exported by RudderStack's processor. Your other processors and exporters still receive it, and `productEvents` still counts the call once.
-- A wrapper call or integration model span that starts inside such an OpenTelemetry span of the same interaction sends no span of its own, provided the processor will export that span (sampled, and passing the export filter when it starts). A wrapper call's `ai_llm_response_received.span_id` is the OpenTelemetry span's ID. No wrapper usage or content is copied onto your span; the processor's usual identity attributes still apply.
+- A wrapper call or integration model span that starts inside such an OpenTelemetry span of the same interaction sends no span of its own, provided the processor exports that span: it must be sampled and pass the export filter when it starts. If it fails the filter when it ends, the SDK span is sent in its place, with its IDs. A wrapper call's `ai_llm_response_received.span_id` is the OpenTelemetry span's ID. No wrapper usage or content is copied onto your span; the processor's usual identity attributes still apply.
 - Any other span in between keeps both: a wrapper call inside a `span()` that is itself inside an OpenTelemetry model-call span gets its own span, a child of the manual one.
 
 Matching uses context nesting only, never times or model names, and the most recently started active SDK span decides. Limits:
@@ -88,6 +88,7 @@ Matching uses context nesting only, never times or model names, and the most rec
 - Instrumentations that never make their span active (OpenInference's LangChain callback tracer, for example) and spans your sampler drops cannot be matched, so the call can still produce two spans.
 - The bare `RudderStackSpanExporter` has no start hook and cannot deduplicate; use the processor.
 - A span is classified when it starts: one that gets its model-call attributes later is not matched.
+- An owning span the exporter drops because it cannot fit `maxEventBytes` leaves the call without a span.
 - A span that already ended, or that started in another interaction, is never joined.
 - An exported child of a dropped OpenTelemetry span (an HTTP span with `exportAllSpans`) keeps that span as its `parent_span_id`, although RudderStack never received it.
 

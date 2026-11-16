@@ -125,7 +125,7 @@ interface State {
   /** Start order of SDK spans and the OTel model-call spans a span processor saw, to tell nesting. */
   spanSeq: number;
   /** OTel model-call spans a span processor saw start outside any SDK call span: their interaction and start order. */
-  otelCallSpans: WeakMap<object, { interactionId: string; seq: number }>;
+  otelCallSpans: WeakMap<object, OtelCallOwner>;
   /** Interactions a span processor with `linkTraceId` linked to their spans' trace. */
   traceLinked: WeakSet<object>;
   /** Events were sent since the last flush: the exit hook has something to do. */
@@ -156,6 +156,15 @@ export const DEFAULT_LIMITS: Readonly<Limits> = Object.freeze({
   maxCallsPerInteraction: 1_000,
   maxMapEntries: 10_000,
 });
+
+/** An OTel model-call span that can own SDK calls, and the SDK spans to send if it is not exported. */
+export interface OtelCallOwner {
+  interactionId: string;
+  seq: number;
+  /** Set when the span ends: whether the processor exports it. */
+  exported?: boolean | undefined;
+  fallbacks?: Array<() => void> | undefined;
+}
 
 // Shared through globalThis so an app that loads both the ESM and the CJS build
 // (dual package hazard) still has one config, one price table and one context.
@@ -199,7 +208,7 @@ const fresh = (): State => ({
   trackedStreams: new WeakMap<object, Array<() => void>>(),
   pendingWrapperSpans: new Map<object, () => void>(),
   spanSeq: 0,
-  otelCallSpans: new WeakMap<object, { interactionId: string; seq: number }>(),
+  otelCallSpans: new WeakMap<object, OtelCallOwner>(),
   traceLinked: new WeakSet<object>(),
   unflushed: false,
   shuttingDown: false,
