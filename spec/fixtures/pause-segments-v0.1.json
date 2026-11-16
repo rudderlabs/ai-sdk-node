@@ -6824,6 +6824,172 @@
       }
     },
     {
+      "name": "awaited tool given an agent later, then JSON restore",
+      "description": "A tool recorded without an agent after an agentless call takes the empty agent key and keeps it when a later record names its agent. The snapshot writes that key as an empty agent_key, so the restored run, like the in-process one, counts the tool at the next pause, after another agentless call.",
+      "config": {
+        "event_rules": {
+          "tools": {
+            "approve": "Approved"
+          }
+        }
+      },
+      "steps": [
+        {
+          "op": "record_call",
+          "provider": "openai",
+          "model": "gpt-4.1",
+          "input_tokens": 10
+        },
+        {
+          "op": "record_tool_call",
+          "calls": [
+            {
+              "id": "t1",
+              "name": "approve"
+            }
+          ]
+        },
+        {
+          "op": "record_tool_call",
+          "calls": [
+            {
+              "id": "t1",
+              "name": "approve",
+              "agent_name": "researcher"
+            }
+          ]
+        },
+        {
+          "op": "pause",
+          "json": true
+        },
+        {
+          "op": "record_call",
+          "provider": "openai",
+          "model": "gpt-4.1",
+          "input_tokens": 20
+        },
+        {
+          "op": "pause",
+          "json": true
+        },
+        {
+          "op": "end"
+        }
+      ],
+      "expected": {
+        "segments": [
+          {
+            "response_status": "paused",
+            "llm_call_count": 1,
+            "tool_call_count": 0
+          },
+          {
+            "response_status": "paused",
+            "llm_call_count": 1,
+            "tool_call_count": 1
+          },
+          {
+            "llm_call_count": 0,
+            "tool_call_count": 0
+          }
+        ],
+        "call_events": [],
+        "tool_events": [
+          {
+            "event": "Approved",
+            "tool_call_id": "t1",
+            "tool_status": "unknown"
+          }
+        ]
+      }
+    },
+    {
+      "name": "awaited tool given an agent later, resumed in process",
+      "description": "The in-process twin of the case above: the tool keeps the empty agent key, so the agentless call after the resume ends its wait.",
+      "config": {
+        "event_rules": {
+          "tools": {
+            "approve": "Approved"
+          }
+        }
+      },
+      "steps": [
+        {
+          "op": "record_call",
+          "provider": "openai",
+          "model": "gpt-4.1",
+          "input_tokens": 10
+        },
+        {
+          "op": "record_tool_call",
+          "calls": [
+            {
+              "id": "t1",
+              "name": "approve"
+            }
+          ]
+        },
+        {
+          "op": "record_tool_call",
+          "calls": [
+            {
+              "id": "t1",
+              "name": "approve",
+              "agent_name": "researcher"
+            }
+          ]
+        },
+        {
+          "op": "pause"
+        },
+        {
+          "op": "resume"
+        },
+        {
+          "op": "record_call",
+          "provider": "openai",
+          "model": "gpt-4.1",
+          "input_tokens": 20
+        },
+        {
+          "op": "pause"
+        },
+        {
+          "op": "resume"
+        },
+        {
+          "op": "end"
+        }
+      ],
+      "expected": {
+        "segments": [
+          {
+            "response_status": "paused",
+            "llm_call_count": 1,
+            "tool_call_count": 0
+          },
+          {
+            "response_status": "paused",
+            "llm_call_count": 1,
+            "tool_call_count": 1
+          },
+          {
+            "llm_call_count": 0,
+            "tool_call_count": 0
+          }
+        ],
+        "call_events": [],
+        "tool_events": [
+          {
+            "event": "Approved",
+            "tool_call_id": "t1",
+            "tool_status": "unknown"
+          }
+        ]
+      }
+    },
+    {
       "name": "cancelled restored non-explicit credits json span retained 0 unchanged end late None",
       "config": {
         "emit_llm_calls": true

@@ -219,6 +219,23 @@ describe('a snapshot written before agent_key', () => {
   });
 });
 
+it('writes an empty agent_key for an agentless tool that was given an agent later', () => {
+  setup({});
+  const i = startInteraction({ userId: 'u' });
+  i.recordCall(call());
+  i.recordToolCall(1, [{ id: 'keyless', name: 'approve_me' }]);
+  i.recordToolCall(1, [{ id: 'keyless', name: 'approve_me', agentName: 'researcher' }]);
+  i.recordToolCall(1, [{ id: 'plain', name: 'approve_me' }]);
+  i.recordToolCall(1, [{ id: 'own', name: 'approve_me', agentName: 'planner' }]);
+  const tools = portable(i.pause()).pending_tools!;
+  expect(tools.map((t) => [t.tool_call_id, t.agent_name, t.agent_key])).toEqual([
+    ['keyless', 'researcher', ''],
+    // The key equals what restore falls back to: left out.
+    ['plain', undefined, undefined],
+    ['own', 'planner', 'planner'],
+  ]);
+});
+
 it('resumes the paused run when the awaited tool is recorded', () => {
   const a = setup({});
   const i = startInteraction({ userId: 'u' });

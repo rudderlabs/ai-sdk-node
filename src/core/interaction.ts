@@ -2856,6 +2856,8 @@ export class Interaction {
           },
           PENDING_TOOL_FIELDS,
         ),
+        // An empty key differs from an agent named later: restore must not fall back to that name.
+        ...(t.agentKey === '' && t.agentName ? { agent_key: '' } : {}),
         ...(this.#tools.includes(t) ? {} : { overflow: true }),
         ...(t.ruleOutcome ? { rule_outcome: t.ruleOutcome } : {}),
       }));
