@@ -454,3 +454,83 @@ it('F11 writes the shared pending-call keys, which Python and Go write too', () 
   for (const by of ['python', 'go'])
     fixture('node').forEach((record, n) => expect(fixture(by)[n]).toMatchObject(record));
 });
+
+it.each(
+  (['in-process', 'json'] as const).flatMap((mode) =>
+    [false, true].flatMap((enrichedFirst) =>
+      [false, true].map((explicit) => ({ mode, enrichedFirst, explicit })),
+    ),
+  ),
+)(
+  'G-a enriching same-source repeats reprice retained usage ($mode, enrichedFirst=$enrichedFirst, explicit=$explicit)',
+  ({ mode, enrichedFirst, explicit }) => {
+    const priced: Array<[number, string | undefined]> = [];
+    const a = setup({
+      credits: (c) => {
+        priced.push([c.inputTokens, c.callPurpose]);
+        return c.callPurpose === 'answer' ? 7 : 1;
+      },
+    });
+    let i = startInteraction({ userId: 'u' });
+    const track = a.track.bind(a);
+    a.track = (m) => {
+      track(m);
+      if (m.event === 'ai_response_received' && m.properties?.response_status === 'paused')
+        i.recordCall({
+          ...wrapper,
+          ...(enrichedFirst ? { callPurpose: 'answer' } : {}),
+          ...(explicit ? { credits: 9 } : {}),
+        });
+    };
+    const snapshot = i.pause();
+    a.track = track;
+    if (mode === 'json') i = startInteraction({ resume: portable(snapshot) });
+    else i.resume();
+    expect(
+      i.recordCall({
+        ...wrapper,
+        inputTokens: 999,
+        ...(enrichedFirst ? {} : { callPurpose: 'answer' }),
+      }),
+    ).toBe(false);
+    i.end();
+    expect(segments(a).at(-1)).toMatchObject({
+      llm_call_count: 1,
+      total_input_tokens: 10,
+      total_credits: explicit ? 9 : 7,
+    });
+    expect(priced).toEqual(
+      explicit
+        ? []
+        : enrichedFirst
+          ? [[10, 'answer']]
+          : [
+              [10, undefined],
+              [10, 'answer'],
+            ],
+    );
+  },
+);
+
+it('G-a enriching repeats price the larger reported call count without replacing retained usage', () => {
+  const priced: Array<[number, number]> = [];
+  const a = setup({
+    credits: (call) => {
+      priced.push([call.inputTokens, call.callCount]);
+      return call.callCount;
+    },
+  });
+  const i = startInteraction({ userId: 'u' });
+  i.recordCall(wrapper);
+  i.recordCall({ ...wrapper, inputTokens: 999, callCount: 3, byok: false });
+  i.end();
+  expect(priced).toEqual([
+    [10, 1],
+    [10, 3],
+  ]);
+  expect(a.response()).toMatchObject({
+    llm_call_count: 1,
+    total_input_tokens: 10,
+    total_credits: 3,
+  });
+});
