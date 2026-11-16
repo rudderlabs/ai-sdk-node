@@ -161,6 +161,12 @@ describe('captureContent per feature, interaction events', () => {
     expect(analytics.one('ai_response_received').properties.response_text === 'hello').toBe(answer);
   });
 
+  it('an http-only span policy still counts as capturing content', () => {
+    setup({ captureContent: { spans: { http: true } } });
+    expect(isCaptureContentEnabled()).toBe(true);
+    expect(startInteraction({ userId: 'u' }).captureContent).toBe(true);
+  });
+
   it('an interaction resolves its policy when it starts', () => {
     setup({ captureContent: { answerText: true } });
     const i = startInteraction({ userId: 'u', captureContent: { default: false } });

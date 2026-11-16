@@ -192,7 +192,8 @@ export function resolveCapture(raw: readonly unknown[]): ResolvedCapture {
       errorMessage ||
       intentSummary === true ||
       spans.messages ||
-      spans.toolCalls,
+      spans.toolCalls ||
+      spans.http,
   };
 }
 
