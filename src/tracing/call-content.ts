@@ -204,3 +204,11 @@ export function spanCallContent(span: ReadableSpan): {
   );
   return { inputMessages: [...lead, ...input], outputToolCalls };
 }
+
+/** Tool identities and outcomes for accounting; does not depend on content capture. */
+export function spanToolMessages(span: ReadableSpan): {
+  input: GenAiMessage[];
+  output: GenAiMessage[];
+} {
+  return { input: inputOf(span.attributes), output: outputOf(span.attributes) };
+}

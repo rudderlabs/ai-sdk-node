@@ -1,3 +1,4 @@
+import { forcedToolName } from '../core/structured-output.js';
 import { spanSource } from './span-source.js';
 import { SpanStatusCode, type Attributes, type HrTime } from '@opentelemetry/api';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
@@ -8,7 +9,7 @@ import { parseToolValue, toolResultOutcome } from '../core/tool-rules.js';
 import type { AnalyticsClient, Integration } from '../core/types.js';
 import { asCount, asString } from './attributes.js';
 import { INTERACTION_ID_ATTRIBUTE } from './constants.js';
-import { spanCallContent } from './call-content.js';
+import { spanCallContent, spanToolMessages } from './call-content.js';
 import { summarizeGenAi } from './genai.js';
 import type { IntegrationPreset, SpanCall, SpanRole } from './types.js';
 
@@ -245,6 +246,41 @@ export function recordSpan(
     inputMessages: content?.inputMessages,
     outputToolCalls: content?.outputToolCalls,
   });
+  // Inspect the original request attributes, before tracing's content privacy filtering.
+  // Without a named forced choice, retain the existing span accounting byte for byte.
+  const a = span.attributes;
+  const invocation = mirascopeUsage(a['llm.invocation_parameters']);
+  const choice =
+    a['gen_ai.request.tool_choice'] ?? a['gen_ai.request.toolChoice'] ?? a['ai.prompt.toolChoice'];
+  const decodedChoice = mirascopeUsage(choice) ?? choice;
+  const forced = forcedToolName(invocation) ?? forcedToolName({ tool_choice: decodedChoice });
+  if (forced || interaction.hasStructuredTools) {
+    const messages = spanToolMessages(span);
+    for (const message of messages.input) {
+      for (const part of message.parts) {
+        if (part.type === 'tool_call_response' && typeof part.id === 'string')
+          interaction.recordToolResult(
+            part.id,
+            toolResultOutcome({ result: part.response, error: false }),
+          );
+      }
+    }
+    const tools = messages.output.flatMap((message) =>
+      message.parts.flatMap((part) =>
+        forced && part.type === 'tool_call' && part.name === forced
+          ? [
+              {
+                id: typeof part.id === 'string' ? part.id : undefined,
+                name: forced,
+                args: part.arguments,
+                structuredCandidate: true,
+              },
+            ]
+          : [],
+      ),
+    );
+    if (tools.length) interaction.recordToolCall(tools.length, tools);
+  }
   if (call.timeToFirstTokenMs !== undefined)
     interaction.firstTokenAt(startedAt + call.timeToFirstTokenMs);
 }

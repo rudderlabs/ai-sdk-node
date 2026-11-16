@@ -416,6 +416,8 @@ export interface ToolCall {
    * @internal
    */
   localId?: boolean | undefined;
+  /** Matching response call to the request's forced single tool. @internal */
+  structuredCandidate?: boolean | undefined;
   /**
    * Reported by a tool span: without an `id` it completes the same tool's call an adapter recorded.
    * @internal
@@ -437,6 +439,9 @@ interface RuleOutcome {
 }
 
 interface RecordedTool {
+  structuredCandidate?: boolean;
+  resultSeen?: boolean;
+  eventEmitted?: boolean;
   outputFailure?: boolean;
   ruleOutcome?: RuleOutcome;
   /** Original name, retained for declared tool event rule lookup. */
@@ -493,7 +498,10 @@ export const callOptions = (options: CallOptions): CallOptions => ({
 
 /** Call fields an integration knows when it records the call (see {@link withCallDetails}). */
 export type CallDetails = CallOptions &
-  Pick<LlmCall, 'firstTokenAt' | 'inputMessages'> & { wrapperSpan?: WrapperSpan | undefined };
+  Pick<LlmCall, 'firstTokenAt' | 'inputMessages'> & {
+    wrapperSpan?: WrapperSpan | undefined;
+    forcedToolName?: string | undefined;
+  };
 
 let ambientDetails: CallDetails | undefined;
 
@@ -713,6 +721,9 @@ const PENDING_TOOL_FIELDS: PendingFields = [
   ['duration_ms', 'durationMs', 'pf'],
   ['settled', 'settled', 'b'],
   ['fired', 'fired', 'b'],
+  ['structured_candidate', 'structuredCandidate', 'pb'],
+  ['result_seen', 'resultSeen', 'pb'],
+  ['tool_event_emitted', 'eventEmitted', 'pb'],
 ];
 
 /** Response and request model names of one call: equal, or one extends the other (`gpt-4o-2024-08-06`). */
@@ -2001,6 +2012,10 @@ export class Interaction {
         if (id) this.#toolsById.set(id, tool);
       }
       if (id && !call.localId) tool.id ??= id;
+      if (call.structuredCandidate || (rawName && rawName === currentCallDetails()?.forcedToolName))
+        tool.structuredCandidate = true;
+      if (tool.structuredCandidate && (call.span || call.result !== undefined))
+        tool.resultSeen = true;
       tool.rawName ??= rawName;
       tool.name ??= normalized.name;
       tool.mcpServer ??= normalized.mcpServer;
@@ -2031,6 +2046,11 @@ export class Interaction {
     else this.#toolOverflow.set(key, { ...tool, fired: true, settled: true });
   }
 
+  /** @internal Whether model spans may complete a pending structured-output candidate. */
+  get hasStructuredTools(): boolean {
+    return this.#tools.some((tool) => tool.structuredCandidate);
+  }
+
   /**
    * Reports how a tool call recorded under `id` went: failed or not, and its measured
    * duration. Results for IDs this interaction never recorded (earlier turns) are ignored.
@@ -2039,6 +2059,7 @@ export class Interaction {
     safe(() => {
       const tool = typeof id === 'string' && id ? this.#toolsById.get(id) : undefined;
       if (!tool || !result || typeof result !== 'object') return;
+      if (tool.structuredCandidate) tool.resultSeen = true;
       mergeToolResult(tool, result);
       this.#toolEvent(tool);
     }, 'recordToolResult');
@@ -2289,7 +2310,8 @@ export class Interaction {
         this.#clientDisconnected = true;
       for (const fn of this.#beforeEnd.splice(0)) safe(fn, 'pause');
       // Calls whose outcome never arrived are sent now, as unknown: the next segment starts empty.
-      for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'pause');
+      for (const tool of this.#tools)
+        if (!this.#structuredPending(tool)) safe(() => this.#toolEvent(tool, true), 'pause');
       this.#filterSpanCalls();
       const extras = customProperties(extraProperties, this.capture);
       const built = safe(
@@ -2305,7 +2327,9 @@ export class Interaction {
             () => {
               // Redactors can add tools. Their events and any reentrant writes belong
               // to this segment, so flush them before capturing its totals.
-              for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'pause');
+              for (const tool of this.#tools)
+                if (!this.#structuredPending(tool))
+                  safe(() => this.#toolEvent(tool, true), 'pause');
             },
           ),
         'pause',
@@ -2324,9 +2348,12 @@ export class Interaction {
       this.#last = this.#lastOk = this.#outcome = this.#primary = undefined;
       // Forget call detail while retaining the bounded response-ID history.
       for (const key of this.#seen.keys()) this.#seen.set(key, undefined);
+      const structured = this.#tools.filter((tool) => this.#structuredPending(tool));
       this.#tools.length = 0;
+      this.#tools.push(...structured);
       this.#toolOverflow.clear();
       this.#toolsById.clear();
+      for (const tool of structured) if (tool.id) this.#toolsById.set(tool.id, tool);
       this.#clientDisconnected = false;
       this.#firstToken = this.#spanResponseText = undefined;
       this.#spanResponseSource = this.#answerSource = undefined;
@@ -2497,7 +2524,10 @@ export class Interaction {
     const tools = [...this.#tools, ...this.#toolOverflow.values()];
     if (tools.length)
       s.pending_tools = tools.map((t) => ({
-        ...pendingRecord(t, PENDING_TOOL_FIELDS),
+        ...pendingRecord(
+          { ...t, eventEmitted: t.structuredCandidate ? t.eventEmitted : undefined },
+          PENDING_TOOL_FIELDS,
+        ),
         ...(this.#tools.includes(t) ? {} : { overflow: true }),
         ...(t.ruleOutcome ? { rule_outcome: t.ruleOutcome } : {}),
       }));
@@ -2615,12 +2645,22 @@ export class Interaction {
       this.#restart();
     }
     // Calls whose outcome never arrived are sent now, as unknown.
-    for (const tool of this.#tools) safe(() => this.#toolEvent(tool, true), 'end');
+    for (const tool of this.#tools)
+      if (!this.#structuredPending(tool)) safe(() => this.#toolEvent(tool, true), 'end');
     if (this.ended) return undefined;
     // A pause a tool-event callback requested stands unless the caller named a final status.
     if (!endReason && status === undefined && this.#pausedAt !== undefined)
       return this.#pausedResponse;
     this.#filterSpanCalls();
+    // Only a final End decides: pause must preserve candidates for a later result.
+    const retainedTools = this.#tools.filter((tool) => {
+      if (!this.#structuredPending(tool)) return true;
+      debug('structured output: forced tool with no result', tool.rawName ?? tool.name, tool.id);
+      if (tool.id) this.#toolsById.delete(tool.id);
+      return false;
+    });
+    this.#tools.length = 0;
+    this.#tools.push(...retainedTools);
     this.#close();
     this.#settled = true;
     this.#emitPendingCalls();
@@ -2756,6 +2796,10 @@ export class Interaction {
     return outcome;
   }
 
+  #structuredPending(tool: RecordedTool): boolean {
+    return tool.structuredCandidate === true && !tool.resultSeen && !tool.eventEmitted;
+  }
+
   /** Sends the declared tool event of a settled call (any call when `final`), once. */
   #toolEvent(tool: RecordedTool, final = false): void {
     if (
@@ -2807,6 +2851,7 @@ export class Interaction {
         )
           Reflect.deleteProperty(p, key);
       }
+      tool.eventEmitted = true;
       this.#send(rule.event, () => fitToolEventProperties(rule.event, p, customKeys));
     });
   }

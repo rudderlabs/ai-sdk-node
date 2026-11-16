@@ -1,3 +1,4 @@
+import { forcedToolName } from '../core/structured-output.js';
 import { toolResultOutcome } from '../core/tool-rules.js';
 import { beginWrapperSpan, finishWrapperSpan, withWrapperSpan } from '../core/span.js';
 import {
@@ -366,7 +367,7 @@ export function wrapGoogleGenAI<T extends object>(
     wrapperMethod((...args: unknown[]) => {
       const invocation = takeWrapperInvocation();
       const inherited = currentCallDetails();
-      const scopedDetails = {
+      const scopedDetails: CallDetails = {
         ...details,
         ...Object.fromEntries(
           Object.entries(inherited ?? {}).filter(([, value]) => value !== undefined),
@@ -377,6 +378,16 @@ export function wrapGoogleGenAI<T extends object>(
       // Anything the SDK cannot do here sends the call untracked.
       const resolved = safe(() => {
         const params = (args[0] ?? {}) as Record<string, unknown>;
+        scopedDetails.forcedToolName = safe(() => {
+          const chatConfig = (owner as { config?: unknown }).config;
+          const requestConfig = isRecord(params.config) ? params.config : undefined;
+          return forcedToolName({
+            toolConfig:
+              params.toolConfig ??
+              requestConfig?.toolConfig ??
+              (isRecord(chatConfig) ? chatConfig.toolConfig : undefined),
+          });
+        }, 'google-genai');
         const model = typeof params.model === 'string' ? params.model : chatModel;
         const request = params.contents ?? params.message;
         const [interaction, ephemeral] = invocation

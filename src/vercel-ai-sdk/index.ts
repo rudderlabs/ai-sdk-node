@@ -1,3 +1,4 @@
+import { forcedToolName } from '../core/structured-output.js';
 /**
  * Vercel AI SDK language model middleware: `@rudderstack/ai/vercel-ai-sdk`.
  *
@@ -646,7 +647,14 @@ export function rudderstackMiddleware(
       safe(() => {
         const content = result.content ?? [];
         const toolCalls = content.flatMap((c) =>
-          c.type === 'tool-call' ? [toolCallOf(c, agentName)] : [],
+          c.type === 'tool-call'
+            ? [
+                {
+                  ...toolCallOf(c, agentName),
+                  structuredCandidate: c.toolName === forcedToolName(params),
+                },
+              ]
+            : [],
         );
         const call: Parameters<typeof record>[2] = {
           usage: result.usage,
@@ -792,7 +800,10 @@ export function rudderstackMiddleware(
                   interaction.firstTokenAt((seen.firstTokenAt ??= Date.now()));
                   break;
                 case 'tool-call':
-                  seen.toolCalls.push(toolCallOf(part, agentName));
+                  seen.toolCalls.push({
+                    ...toolCallOf(part, agentName),
+                    structuredCandidate: part.toolName === forcedToolName(params),
+                  });
                   break;
                 case 'tool-result':
                   seen.toolResults.push(part);
