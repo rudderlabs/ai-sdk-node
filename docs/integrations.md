@@ -102,6 +102,8 @@ for await (const event of stream) render(event);
 
 `trackedRun(runner, agent, input, runOptions?, tracking?)` runs `runner.run` and reports the whole run, across handoffs, as one interaction; inside `aiInteraction` (or with `tracking.interaction`) it reports into that one instead. `trackedRunStreamed` does the same for `runner.run(..., { stream: true })`. If tracking cannot start, the run goes untracked with a warning. Peer: `@openai/agents` `>=0.20.0 <0.21.0`.
 
+Models resolved by a custom provider whose class cannot be observed (for example, a plain-object provider) are first seen when called, so their calls are counted as before this fix. An `aisdk()` model behind such a provider may be counted from both its response and its span.
+
 | `tracking` option | Default            | Meaning                                                                      |
 | ----------------- | ------------------ | ---------------------------------------------------------------------------- |
 | `analytics`       | none               | Client for runs when no interaction or context names one                     |

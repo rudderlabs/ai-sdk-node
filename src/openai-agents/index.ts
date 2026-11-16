@@ -3,6 +3,7 @@
  *
  * @packageDocumentation
  */
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import { Readable } from 'node:stream';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
@@ -12,6 +13,10 @@ import {
   ModelBehaviorError,
   ModelTimeoutError,
   OutputGuardrailTripwireTriggered,
+  NoopSpan,
+  OpenAIResponsesModel,
+  OpenAIChatCompletionsModel,
+  OpenAIProvider,
   ToolInputGuardrailTripwireTriggered,
   ToolOutputGuardrailTripwireTriggered,
   addTraceProcessor,
@@ -21,6 +26,9 @@ import type {
   Agent,
   AgentInputItem,
   MCPToolMetaResolver,
+  Model,
+  ModelRequest,
+  ModelProvider,
   NonStreamRunOptions,
   RunResult,
   Runner,
@@ -101,6 +109,15 @@ export interface OpenAIAgentsTrackingOptions extends Omit<
 
 /** Per-run state shared by the run helpers, the runner listeners and the trace processor. */
 interface RunTracking {
+  interaction: Interaction;
+  finished?: boolean;
+  /** Successful observed top-level model invocations in this segment. */
+  calls: ModelCall[];
+  /** Models resolved by an observable provider or supplied directly by the running agent. */
+  models: WeakSet<Model>;
+  /** A resumed RunState's responses before this segment began. */
+  responsesAtStart: number;
+  failedModel?: string | undefined;
   provider: string;
   runner: Runner;
   startingAgent: AnyAgent;
@@ -143,11 +160,316 @@ interface RunTracking {
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any -- Agent's callback types are invariant.
 type AnyAgent = Agent<any, any>;
-const runs = new WeakMap<Interaction, RunTracking>();
+const runs = new AsyncLocalStorage<RunTracking>();
+const modelCalls = new AsyncLocalStorage<ModelCall>();
+interface ModelCall {
+  run: RunTracking;
+  model: Model;
+  agent: AnyAgent;
+  adapter: boolean;
+  nested: boolean;
+  /** Usage already recorded by a successful adapter invocation. */
+  usage?: Record<string, unknown> | undefined;
+  span?: Span<SpanData>;
+  responseKey?: string;
+  recorded?: boolean;
+}
 
-/** The model name the agent asked for: its own model, else the runner's (model objects expose none). */
+/** The configured name is retained for native OpenAI calls, including fine-tuned names. */
 function configuredModel(agent: AnyAgent, runner: Runner): string | undefined {
   return text(agent.model) ?? text(runner.config.model);
+}
+
+function aiSdkModelName(identifier: string | undefined): string | undefined {
+  return identifier?.slice(identifier.indexOf(':') + 1);
+}
+
+function adapterModel(call: ModelCall, response?: Record<string, unknown>): string | undefined {
+  const data = call.span?.spanData;
+  const identifier = data?.type === 'generation' ? text(data.model) : undefined;
+  const output = Array.isArray(response?.output) ? response.output : [];
+  return (
+    aiSdkModelName(
+      identifier ??
+        output.map((item) => text(object(object(item)?.providerData)?.model)).find(Boolean),
+    ) ?? text(object(object(response?.providerData)?.response)?.modelId)
+  );
+}
+
+const patchedMethods = new WeakSet<object>();
+const observationFailures = new WeakMap<object, Set<string>>();
+
+/** Log once per class/reason; even hostile objects and debug hooks must not break the run. */
+function observationFailure(instance: object, reason: string, error: unknown): void {
+  try {
+    const owner = Object.getPrototypeOf(instance) as object | null;
+    const key = owner ?? instance;
+    let reasons = observationFailures.get(key);
+    if (!reasons) observationFailures.set(key, (reasons = new Set()));
+    if (reasons.has(reason)) return;
+    reasons.add(reason);
+    debugError(`Agents class observation skipped: ${reason}`, error);
+  } catch {
+    // Observation and its logging never escape into the caller.
+  }
+}
+
+function observeSafely<T>(instance: object, reason: string, fn: () => T): T | undefined {
+  try {
+    return fn();
+  } catch (error) {
+    observationFailure(instance, reason, error);
+    return undefined;
+  }
+}
+
+type ObservedMethods = Pick<Model, 'getResponse' | 'getStreamedResponse'> &
+  Pick<ModelProvider, 'getModel'>;
+
+/** Patch only the prototype that owns a method, preserving its descriptor and receiver. */
+function patchMethod<K extends keyof ObservedMethods>(
+  instance: object,
+  name: K,
+  wrap: (original: ObservedMethods[K]) => ObservedMethods[K],
+): boolean {
+  return (
+    observeSafely(instance, `${name} cannot be patched`, () => {
+      if (Object.hasOwn(instance, name)) {
+        observationFailure(instance, `${name} is an own property`, undefined);
+        return false;
+      }
+      let prototype = Object.getPrototypeOf(instance) as object | null;
+      while (prototype && !Object.hasOwn(prototype, name))
+        prototype = Object.getPrototypeOf(prototype) as object | null;
+      const descriptor = prototype && Object.getOwnPropertyDescriptor(prototype, name);
+      if (
+        !prototype ||
+        !descriptor ||
+        typeof descriptor.value !== 'function' ||
+        !descriptor.writable ||
+        !descriptor.configurable
+      ) {
+        observationFailure(instance, `${name} prototype method is immutable or missing`, undefined);
+        return false;
+      }
+      const original = descriptor.value as ObservedMethods[K];
+      if (patchedMethods.has(original)) return true;
+      const patched = wrap(original);
+      Object.defineProperty(prototype, name, { ...descriptor, value: patched });
+      patchedMethods.add(patched);
+      return true;
+    }) ?? false
+  );
+}
+let observingSpans = false;
+
+/**
+ * Observe the adapter's own generation span, including a NoopSpan when tracing is disabled.
+ * AiSdkModel exposes no model-name getter, and empty responses have no model metadata. Keeping
+ * the span object lets us read its identifier without enabling tracing or changing trace data.
+ */
+function observeModelSpans(): void {
+  if (observingSpans) return;
+  const prototype = Object.create(NoopSpan.prototype) as Span<SpanData>;
+  observeSafely(prototype, 'NoopSpan.start cannot be patched', () => {
+    // eslint-disable-next-line @typescript-eslint/unbound-method -- Forwarded with the original span as receiver.
+    const start = NoopSpan.prototype.start;
+    NoopSpan.prototype.start = function (this: Span<SpanData>) {
+      const call = modelCalls.getStore();
+      if (call?.adapter)
+        observeSafely(this, 'NoopSpan.start observation', () => {
+          if (this.spanData.type === 'generation') call.span = this;
+        });
+      return start.call(this);
+    };
+    observingSpans = true;
+  });
+}
+
+function newModelCall(model: Model, run: RunTracking): ModelCall | undefined {
+  if (!run.models.has(model)) return undefined;
+  // An override may delegate to an already patched superclass method on this same instance.
+  const parent = modelCalls.getStore();
+  if (parent?.run === run && parent.model === model) return undefined;
+  let nested = false;
+  for (let span: Span<SpanData> | null = getCurrentSpan(); span; span = span.previousSpan ?? null) {
+    if (span.spanData.type === 'function') nested = true;
+  }
+  if (!nested) run.failedModel = undefined;
+  return {
+    run,
+    model,
+    agent: run.currentAgent,
+    adapter: model.constructor.name === 'AiSdkModel',
+    nested,
+  };
+}
+
+function completeModelCall(call: ModelCall, response: Record<string, unknown>): void {
+  if (call.nested) return;
+  call.responseKey = responseKey(response);
+  if (!call.adapter) {
+    call.run.calls.push(call);
+    return;
+  }
+  const interaction = call.run.interaction;
+  const usage = object(response.usage);
+  call.usage = usage;
+  const provider = object(response.providerData);
+  const data = call.span?.spanData;
+  const input =
+    interaction.capturesCallContent && data?.type === 'generation' ? chatInput(data.input) : [];
+  interaction.recordCall({
+    integration: INTEGRATION,
+    provider: call.run.provider,
+    model: adapterModel(call, response),
+    ...usageFields(usage),
+    ...billing(provider),
+    responseId:
+      text(response.responseId ?? response.id) === 'FAKE_ID'
+        ? undefined
+        : text(response.responseId ?? response.id),
+    finishReason: finishReason(provider),
+    usageKnown: usage !== undefined,
+    agentName: call.agent.name,
+    startedAt: call.span?.startedAt ? Date.parse(call.span.startedAt) : undefined,
+    endedAt: call.span?.endedAt ? Date.parse(call.span.endedAt) : undefined,
+    ...(interaction.capturesCallContent
+      ? {
+          inputMessages: input.length ? input : undefined,
+          ...callOutput(response),
+        }
+      : {}),
+  });
+  call.recorded = true;
+  call.run.calls.push(call);
+  recordRawToolCalls(interaction, response, call.agent.name);
+}
+
+/** Observe the class of the model the runner executes, without writing to that model. */
+function observeModel(model: Model, run?: RunTracking): Model {
+  const response = patchMethod(
+    model,
+    'getResponse',
+    (original) =>
+      function (this: Model, request) {
+        const active = runs.getStore();
+        if (!active || active.finished || active.interaction.ended)
+          return original.call(this, request);
+        const call = observeSafely(this, 'getResponse observation', () =>
+          newModelCall(this, active),
+        );
+        if (!call) return original.call(this, request);
+        return modelCalls.run(call, async () => {
+          try {
+            const response = await original.call(this, request);
+            observeSafely(this, 'getResponse completion', () =>
+              completeModelCall(call, response as unknown as Record<string, unknown>),
+            );
+            return response;
+          } catch (error) {
+            observeSafely(this, 'getResponse failure', () => {
+              if (call.adapter && !call.nested) call.run.failedModel = adapterModel(call);
+            });
+            throw error;
+          }
+        });
+      },
+  );
+  const stream = patchMethod(
+    model,
+    'getStreamedResponse',
+    (original) =>
+      function (this: Model, request) {
+        const active = runs.getStore();
+        if (!active || active.finished || active.interaction.ended)
+          return original.call(this, request);
+        const call = observeSafely(this, 'getStreamedResponse observation', () =>
+          newModelCall(this, active),
+        );
+        if (!call) return original.call(this, request);
+        // A disabled adapter stream needs a NoopSpan to retain its model name without exporting data.
+        const observedRequest = observeSafely(
+          this,
+          'getStreamedResponse request',
+          (): ModelRequest =>
+            call.adapter && request.tracing === false
+              ? { ...request, tracing: 'enabled_without_data' }
+              : request,
+        );
+        if (!observedRequest) return original.call(this, request);
+        const iterable = modelCalls.run(call, () => original.call(this, observedRequest));
+        return async function* (this: Model) {
+          const iterator = iterable[Symbol.asyncIterator]();
+          // Like for await: return() only when the consumer closes early, never after the
+          // model's iterator finished or threw.
+          let settled = false;
+          try {
+            while (true) {
+              let next: Awaited<ReturnType<typeof iterator.next>>;
+              try {
+                next = await modelCalls.run(call, () => iterator.next());
+              } catch (error) {
+                settled = true;
+                throw error;
+              }
+              if (next.done) {
+                settled = true;
+                return;
+              }
+              const event = next.value;
+              observeSafely(this, 'getStreamedResponse completion', () => {
+                if (event.type === 'response_done') completeModelCall(call, event.response);
+              });
+              yield next.value;
+            }
+          } catch (error) {
+            observeSafely(this, 'getStreamedResponse failure', () => {
+              if (call.adapter && !call.nested) call.run.failedModel = adapterModel(call);
+            });
+            throw error;
+          } finally {
+            if (!settled) await modelCalls.run(call, () => iterator.return?.());
+          }
+        }.call(this);
+      },
+  );
+  if (response || stream) run?.models.add(model);
+  return model;
+}
+
+function observeProvider(provider: ModelProvider): void {
+  patchMethod(
+    provider,
+    'getModel',
+    (original) =>
+      function (this: ModelProvider, name) {
+        const run = runs.getStore();
+        if (!run || run.finished || run.interaction.ended) return original.call(this, name);
+        const model = original.call(this, name);
+        const observe = (resolved: Model) =>
+          observeSafely(this, 'getModel observation', () => observeModel(resolved, run)) ??
+          resolved;
+        return model instanceof Promise ? model.then(observe) : observe(model);
+      },
+  );
+}
+
+let eagerModels: Promise<void> | undefined;
+async function observeKnownClasses(): Promise<void> {
+  for (const modelClass of [OpenAIResponsesModel, OpenAIChatCompletionsModel])
+    observeModel(Object.create(modelClass.prototype) as Model);
+  observeProvider(Object.create(OpenAIProvider.prototype) as ModelProvider);
+  eagerModels ??= (async () => {
+    try {
+      // Optional peer: loading this integration must work without the AI SDK extension installed.
+      const { AiSdkModel } = await import('@openai/agents-extensions/ai-sdk');
+      observeModel(Object.create(AiSdkModel.prototype) as Model);
+    } catch {
+      // The extension is optional; directly supplied classes are still discovered at agent_start.
+    }
+  })();
+  await eagerModels;
 }
 
 function usageFields(usage: Record<string, unknown> | undefined): {
@@ -388,6 +710,23 @@ function responseAgent(
   return undefined;
 }
 
+/** A stream's ModelResponse is rebuilt by the SDK; use only fields retained by its parser. */
+function responseKey(response: Record<string, unknown>): string {
+  const id = text(response.responseId ?? response.id);
+  const output = (Array.isArray(response.output) ? response.output : []).map((value) => {
+    const item = object(value);
+    return [text(item?.id), text(item?.callId), text(item?.type), text(item?.role)];
+  });
+  // Usage and normalized content disambiguate reused item IDs and FAKE_ID/empty adapter turns.
+  // Ignore provider metadata and unknown content fields that the SDK's stream parser can strip.
+  return JSON.stringify([
+    id === 'FAKE_ID' ? undefined : id,
+    output,
+    callOutput(response),
+    usageFields(object(response.usage)),
+  ]);
+}
+
 /** Records each top-level model response once (repeated response IDs are dropped by the core). */
 function recordResponses(
   interaction: Interaction,
@@ -397,25 +736,44 @@ function recordResponses(
 ): void {
   // A response with no run items of its own (an empty turn) belongs to the agent before it.
   let agent = run.startingAgent;
-  for (const value of responses) {
+  const segment = responses.slice(run.responsesAtStart);
+  // Every response observed: response order is call order, even when the SDK rewrote an output
+  // (a tripped output guardrail empties it). Keys only align a run with unobserved calls.
+  const positional = segment.length === run.calls.length;
+  const remaining = [...run.calls];
+  for (const [position, value] of segment.entries()) {
     const response = object(value) ?? {};
     const provider = object(response.providerData);
-    agent = responseAgent(response, items) ?? agent;
+    let call: ModelCall | undefined;
+    if (positional) call = run.calls[position];
+    else {
+      const key = observeSafely(run.runner, 'response matching', () => responseKey(response));
+      const index =
+        key === undefined ? -1 : remaining.findIndex((candidate) => candidate.responseKey === key);
+      call = index < 0 ? undefined : remaining.splice(index, 1)[0];
+    }
+    agent = call?.agent ?? responseAgent(response, items) ?? agent;
     const agentName = agent.name;
     const usage = object(response.usage);
-    interaction.recordCall({
-      integration: INTEGRATION,
-      provider: run.provider,
-      model: configuredModel(agent, run.runner) ?? text(provider?.model),
-      ...usageFields(usage),
-      ...billing(provider),
-      responseId: text(response.responseId),
-      finishReason: finishReason(provider),
-      usageKnown: usage !== undefined,
-      agentName,
-      // The request is not kept on a ModelResponse: only what came back.
-      ...(interaction.capturesCallContent ? callOutput(response) : {}),
-    });
+    const adapter = call?.recorded ?? false;
+    const model =
+      adapter && call
+        ? adapterModel(call, response)
+        : (configuredModel(agent, run.runner) ?? text(provider?.model));
+    // Adapter invocations already recorded their responses, independent of tracing and IDs.
+    if (!adapter)
+      interaction.recordCall({
+        integration: INTEGRATION,
+        provider: run.provider,
+        model,
+        ...usageFields(usage),
+        ...billing(provider),
+        responseId: text(response.responseId),
+        finishReason: finishReason(provider),
+        usageKnown: usage !== undefined,
+        agentName,
+        ...(interaction.capturesCallContent ? callOutput(response) : {}),
+      });
     const tools = (Array.isArray(response.output) ? response.output : [])
       .map(object)
       .filter((item): item is Record<string, unknown> => isToolCall(text(item?.type)));
@@ -480,7 +838,7 @@ function recordFailedCall(interaction: Interaction, run: RunTracking, error: unk
   interaction.recordCall({
     integration: INTEGRATION,
     provider: run.provider,
-    model: configuredModel(run.currentAgent, run.runner),
+    model: run.failedModel ?? configuredModel(run.currentAgent, run.runner),
     // usage the call reported before it failed, kept unpriced
     ...usageFields(run.failedCall?.usage ?? run.streamUsage),
     // the same response a wrapped client already recorded is dropped by its ID
@@ -496,30 +854,37 @@ function recordFailedCall(interaction: Interaction, run: RunTracking, error: unk
 
 /**
  * A non-streamed run that failed with an error carrying no RunState (a provider error): its
- * finished calls, from the run context's usage, when nothing else (the trace processor, a wrapped
- * client) recorded any call during the run. After a handoff the total spans agents and models
+ * finished native calls, from the run context's usage, when no native calls were recorded by
+ * the trace processor or a wrapped client. Adapter calls are already recorded and subtracted.
+ * After a handoff the total spans agents and models
  * that cannot be told apart: it is left without model or agent, so unpriced. Several requests
  * are left unpriced too.
  */
 function recordContextUsage(interaction: Interaction, run: RunTracking): void {
   const usage = object(run.context?.usage);
   const start = run.contextStart;
-  if (!usage || !start || interaction.callCount > run.callsAtStart) return;
+  const adapters = run.calls.filter((call) => call.adapter);
+  if (!usage || !start || interaction.callCount > run.callsAtStart + adapters.length) return;
   const now = usageFields(usage);
-  const requests = num(usage.requests) - start.requests;
+  const requests = num(usage.requests) - start.requests - adapters.length;
   if (requests <= 0) return;
+  const recorded = adapters.map((call) => usageFields(call.usage));
+  const adapterInput = recorded.reduce((sum, value) => sum + value.inputTokens, 0);
+  const adapterOutput = recorded.reduce((sum, value) => sum + value.outputTokens, 0);
+  const adapterCached = recorded.reduce((sum, value) => sum + value.cachedInputTokens, 0);
+  const adapterReasoning = recorded.reduce((sum, value) => sum + (value.reasoningTokens ?? 0), 0);
   const reasoning =
     now.reasoningTokens === undefined
       ? {}
-      : { reasoningTokens: now.reasoningTokens - (start.reasoningTokens ?? 0) };
+      : { reasoningTokens: now.reasoningTokens - (start.reasoningTokens ?? 0) - adapterReasoning };
   interaction.recordCall({
     integration: INTEGRATION,
     provider: run.provider,
     model: run.handedOff ? undefined : configuredModel(run.currentAgent, run.runner),
-    inputTokens: now.inputTokens - start.inputTokens,
-    outputTokens: now.outputTokens - start.outputTokens,
+    inputTokens: now.inputTokens - start.inputTokens - adapterInput,
+    outputTokens: now.outputTokens - start.outputTokens - adapterOutput,
     ...reasoning,
-    cachedInputTokens: now.cachedInputTokens - start.cachedInputTokens,
+    cachedInputTokens: now.cachedInputTokens - start.cachedInputTokens - adapterCached,
     callCount: requests,
     // Several requests summed are not one request's size: priced as one, they could cross a
     // long-context threshold none of them did. Their tokens and count stay; the cost is unknown.
@@ -548,8 +913,10 @@ function listen(runner: Runner): void {
   trackedRunners.add(runner);
   const active = () => {
     const interaction = currentInteraction();
-    const run = interaction ? runs.get(interaction) : undefined;
-    return interaction && run && !interaction.ended ? { interaction, run } : undefined;
+    const run = runs.getStore();
+    return interaction && run?.runner === runner && !run.finished && !interaction.ended
+      ? { interaction, run }
+      : undefined;
   };
   runner.on('agent_start', (context, agent) =>
     safe(() => {
@@ -557,6 +924,8 @@ function listen(runner: Runner): void {
       if (!tracked) return;
       if (tracked.run.currentAgent !== agent) tracked.run.handedOff = true;
       tracked.run.currentAgent = agent as AnyAgent;
+      if (typeof agent.model === 'object') observeModel(agent.model, tracked.run);
+      if (typeof runner.config.model === 'object') observeModel(runner.config.model, tracked.run);
       if (tracked.run.context) return;
       // A resumed run's context already holds earlier runs' usage: only what this run adds counts.
       tracked.run.context = context as { usage?: unknown };
@@ -610,13 +979,16 @@ interface SpanNode {
   type: string;
   agentName: string | undefined;
   interaction: Interaction | undefined;
+  run?: RunTracking | undefined;
+  call?: ModelCall | undefined;
 }
 
 /**
  * Records each model call as its span ends, so calls made before a failure and calls of nested runs
  * (agents used as tools, which never reach the parent's RunResult) are counted. The RunResult then
  * fills in calls whose spans carried no usage; the core drops a response ID it already has.
- * A failed top-level call is recorded from the error the run raises instead, for its error type.
+ * AI SDK adapter calls use the resolved model invocation as their source; their spans supply
+ * metadata only. A failed top-level call is recorded from the run error, for its error type.
  * Registered process-wide by the run helpers; needs Agents SDK tracing enabled (the default).
  */
 export class RudderStackAgentsTraceProcessor implements TracingProcessor {
@@ -671,11 +1043,15 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     if (!state.config.emitSpans) {
       safe(() => {
         const interaction = currentInteraction();
+        const call = modelCalls.getStore();
+        if (call?.adapter && span.spanData.type === 'generation') call.span = span;
         this.#spans.set(span.spanId, {
           parentId: span.parentId,
           type: span.spanData.type,
           agentName: span.spanData.type === 'agent' ? span.spanData.name : undefined,
-          interaction: interaction && runs.has(interaction) ? interaction : undefined,
+          interaction: interaction && runs.getStore() ? interaction : undefined,
+          run: runs.getStore(),
+          call,
         });
         this.#modelCallStarted(span);
         const ids =
@@ -730,6 +1106,8 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       const interaction =
         reserved?.interaction ?? this.#interactions.get(span.traceId) ?? currentInteraction();
       if (interaction) this.#interactions.set(span.traceId, interaction);
+      const call = modelCalls.getStore();
+      if (call?.adapter && span.spanData.type === 'generation') call.span = span;
       this.#spans.set(span.spanId, {
         sdkSpan: span,
         traceId: span.traceId,
@@ -737,6 +1115,8 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
         type: span.spanData.type,
         agentName: span.spanData.type === 'agent' ? span.spanData.name : undefined,
         interaction,
+        run: runs.getStore(),
+        call,
       });
       const data = span.spanData;
       const operation =
@@ -758,7 +1138,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
           {
             'gen_ai.request.model': text(attrs.model),
             'gen_ai.provider.name':
-              operation === 'chat' ? (runs.get(interaction)?.provider ?? 'openai') : undefined,
+              operation === 'chat' ? (runs.getStore()?.provider ?? 'openai') : undefined,
             'gen_ai.tool.name': data.type === 'function' ? text(attrs.name) : undefined,
             'gen_ai.agent.name': data.type === 'agent' ? text(attrs.name) : undefined,
             ...(interaction.captureContent && attrs.input !== undefined
@@ -883,8 +1263,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
   /** A top-level model call starts: the run's earlier failed call, if any, was not its last. */
   #modelCallStarted(span: Span<SpanData>): void {
     const type = span.spanData.type;
-    const interaction = this.#spans.get(span.spanId)?.interaction;
-    const run = interaction ? runs.get(interaction) : undefined;
+    const run = this.#spans.get(span.spanId)?.run;
     if ((type !== 'generation' && type !== 'response') || !run || this.#nested(span.parentId))
       return;
     run.modelSpans = true;
@@ -895,7 +1274,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     const data = span.spanData;
     const node = this.#spans.get(span.spanId);
     const interaction = node?.interaction;
-    const run = interaction ? runs.get(interaction) : undefined;
+    const run = node?.run;
     if ((data.type !== 'generation' && data.type !== 'response') || !interaction || !run) return;
     if (interaction.ended) return;
     let nested = false;
@@ -935,15 +1314,28 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       return;
     }
     if (!failed && !usage) return;
+    // The resolved adapter invocation is the sole source for top-level successful calls.
+    const adapter =
+      data.type === 'generation' && object(data.model_config)?.model_impl === 'ai-sdk';
+    if (adapter && !nested && node.call?.adapter) return;
     const spanModel = data.type === 'generation' ? text(data.model) : text(raw?.model);
+    const model =
+      (adapter ? aiSdkModelName(spanModel) : undefined) ??
+      (nested ? undefined : configuredModel(run.currentAgent, run.runner)) ??
+      spanModel;
     interaction.recordCall({
       integration: INTEGRATION,
       provider: run.provider,
       // The configured name for the run's own agents, as the RunResult reports them.
-      model: (nested ? undefined : configuredModel(run.currentAgent, run.runner)) ?? spanModel,
+      model,
       ...usageFields(usage),
       ...billing(raw),
-      responseId: data.type === 'response' ? (data.response_id ?? text(raw?.id)) : text(raw?.id),
+      responseId:
+        data.type === 'response'
+          ? (data.response_id ?? text(raw?.id))
+          : adapter
+            ? text(object(raw?.providerData)?.responseId)
+            : text(raw?.id),
       finishReason: failed ? undefined : finishReason(raw),
       errorType:
         failed && span.error ? errorTypeForError(span.error.data ?? span.error) : undefined,
@@ -1058,8 +1450,16 @@ async function begin(
 ): Promise<{ interaction: Interaction; owned: boolean; run: RunTracking }> {
   registerOpenAIAgentsTracing();
   listen(runner);
+  observeModelSpans();
+  await observeKnownClasses();
+  observeProvider(runner.config.modelProvider);
   const { interaction, owned } = await resolveInteraction(tracking, runOptions, input);
+  const previousResponses = object(input)?._modelResponses;
   const run: RunTracking = {
+    interaction,
+    calls: [],
+    models: new WeakSet(),
+    responsesAtStart: Array.isArray(previousResponses) ? previousResponses.length : 0,
     provider: text(tracking.provider) ?? 'openai',
     runner,
     startingAgent: agent,
@@ -1070,7 +1470,6 @@ async function begin(
       runner.config.callModelInputFilter !== undefined ||
       object(runOptions)?.callModelInputFilter !== undefined,
   };
-  runs.set(interaction, run);
   interaction.callStarted(INTEGRATION);
   return { interaction, owned, run };
 }
@@ -1079,8 +1478,9 @@ function finishOk(
   interaction: Interaction,
   owned: boolean,
   result: { finalOutput?: unknown; interruptions?: unknown[] },
+  run: RunTracking,
 ): void {
-  runs.delete(interaction);
+  run.finished = true;
   // A run stopped for human approval of a tool call resumes later from its RunState.
   if (result.interruptions?.length) {
     interaction.hintOutcome('paused', undefined, 'approval');
@@ -1103,7 +1503,7 @@ function finishError(
   recordResponses(interaction, run, responses, items);
   if (!streamed && !(error instanceof AgentsError)) recordContextUsage(interaction, run);
   recordFailedCall(interaction, run, error);
-  runs.delete(interaction);
+  run.finished = true;
   // A run that raised because its last response hit the token limit is incomplete, not an error.
   const { status, errorType } =
     run.truncated && error instanceof ModelBehaviorError
@@ -1243,14 +1643,14 @@ export async function trackedRun<TAgent extends AnyAgent, TContext = undefined>(
   const { interaction, owned, run } = begun;
   let result: RunResult<TContext, TAgent>;
   try {
-    result = await interaction.run(() => runner.run(agent, input, runOptions));
+    result = await interaction.run(() => runs.run(run, () => runner.run(agent, input, runOptions)));
   } catch (error) {
     safe(() => finishError(interaction, owned, run, error));
     throw error;
   }
   safe(() => {
     recordResponses(interaction, run, result.rawResponses, result.newItems);
-    finishOk(interaction, owned, result);
+    finishOk(interaction, owned, result, run);
   });
   return result;
 }
@@ -1272,7 +1672,7 @@ export async function trackedRunStreamed<TAgent extends AnyAgent, TContext = und
   const { interaction, owned, run } = begun;
   let result: StreamedRunResult<TContext, TAgent>;
   try {
-    result = await interaction.run(() => runner.run(agent, input, options));
+    result = await interaction.run(() => runs.run(run, () => runner.run(agent, input, options)));
   } catch (error) {
     safe(() => finishError(interaction, owned, run, error));
     throw error;
@@ -1304,10 +1704,10 @@ function observeStreamedRun<TAgent extends AnyAgent, TContext>(
         }
         recordResponses(interaction, run, result.rawResponses, result.newItems);
         if (status === 'cancelled' || result.cancelled) {
-          runs.delete(interaction);
+          run.finished = true;
           interaction.hintOutcome('cancelled', 'cancelled');
           if (owned) interaction.end({ status: 'cancelled', errorType: 'cancelled' });
-        } else finishOk(interaction, owned, result);
+        } else finishOk(interaction, owned, result, run);
       } finally {
         closeStream();
       }
@@ -1344,7 +1744,7 @@ export function rudderStackMcpToolMeta<TContext = unknown>(
   return async (context) => {
     const existing = resolver ? await resolver(context) : undefined;
     const interaction = currentInteraction();
-    const tracked = interaction && runs.has(interaction) && !interaction.ended;
+    const tracked = interaction && runs.getStore() && !interaction.ended;
     return safe(() => mcpMeta(tracked ? interaction : undefined, existing)) ?? existing;
   };
 }
