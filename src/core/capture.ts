@@ -234,3 +234,17 @@ export function currentCapture(): ResolvedCapture {
     state.interactionStore.getStore()?.capture ?? resolveCapture([state.config.captureContent])
   );
 }
+
+/**
+ * Throws the `TypeError` of an invalid `captureContent` object in caller options, at the call site
+ * and before any tracking starts (later resolution runs inside the SDK's guards).
+ */
+export function checkCaptureContent(options: { captureContent?: unknown } | undefined): void {
+  let value: unknown;
+  try {
+    value = options?.captureContent;
+  } catch {
+    return; // Unreadable options stay contained, as everywhere else.
+  }
+  captureContentOf(value);
+}

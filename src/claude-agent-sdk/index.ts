@@ -7,6 +7,7 @@
  *
  * @packageDocumentation
  */
+import { checkCaptureContent } from '../core/capture.js';
 import { resolveCapture } from '../core/capture.js';
 import { ClaudeIntegrationSpans } from './spans.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -1467,6 +1468,7 @@ export function recordClaudeResult(
   result: SDKResultMessage,
   options: RecordClaudeResultOptions = {},
 ): Record<string, unknown> | undefined {
+  checkCaptureContent(options);
   return safe(() => {
     const {
       interaction: given,
@@ -1600,6 +1602,7 @@ export function trackedQuery(
   params: { prompt: string | AsyncIterable<SDKUserMessage>; options?: Options },
   tracking: ClaudeTrackingOptions = {},
 ): Query {
+  checkCaptureContent(tracking);
   const { prompt, options } = params;
   const watch =
     typeof prompt === 'string'
@@ -1661,6 +1664,7 @@ export function trackMessages(
   messages: AsyncIterable<SDKMessage>,
   tracking: ClaudeTrackingOptions & { resumed?: boolean | undefined } = {},
 ): AsyncGenerator<SDKMessage, void, undefined> {
+  checkCaptureContent(tracking);
   const { resumed, ...rest } = tracking;
   return track(messages, rest, { resumed: resumed === true, prompt: undefined });
 }

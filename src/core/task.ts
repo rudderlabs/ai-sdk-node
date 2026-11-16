@@ -1,3 +1,4 @@
+import { checkCaptureContent } from './capture.js';
 import { pendingClassifications } from './classify.js';
 import { debugError, reportError, RudderStackAiError, safe } from './debug.js';
 import { rememberClient } from './emit.js';
@@ -49,6 +50,7 @@ export async function aiTask<T>(
   options: TaskOptions,
   fn: (interaction: Interaction) => T | Promise<T>,
 ): Promise<T> {
+  checkCaptureContent(options);
   // A task never reads cookies, even when the caller passes them anyway.
   const current = state.interactionStore.getStore();
   const {

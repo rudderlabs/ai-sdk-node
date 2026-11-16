@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { guardEventProperties, normalizePropertyKey } from './content.js';
 import {
   captureContentOf,
+  checkCaptureContent,
   resolveCapture,
   type CaptureContent,
   type ResolvedCapture,
@@ -3313,6 +3314,7 @@ interface UsageTotals {
  * (held until the first model call). Pair with `interaction.run(fn)` and `interaction.end()`.
  */
 export function startInteraction(options: StartInteractionOptions = {}): Interaction {
+  checkCaptureContent(options);
   const {
     inputMethod,
     promptText,
@@ -3345,6 +3347,7 @@ export async function aiInteraction<T>(
   options: StartInteractionOptions,
   fn: (interaction: Interaction) => T | Promise<T>,
 ): Promise<T> {
+  checkCaptureContent(options);
   const {
     userId,
     anonymousId,

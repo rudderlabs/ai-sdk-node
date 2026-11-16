@@ -1,4 +1,5 @@
 /** Mastra observability exporter: `@rudderstack/ai/mastra`. @packageDocumentation */
+import { checkCaptureContent } from '../core/capture.js';
 import { EntityType, SpanType, TracingEventType } from '@mastra/core/observability';
 import type {
   AnyExportedSpan,
@@ -191,6 +192,7 @@ export class RudderStackExporter implements ObservabilityExporter {
   #stopped = false;
 
   constructor(options: RudderStackExporterOptions = {}) {
+    checkCaptureContent(options);
     this.#options = options;
   }
 

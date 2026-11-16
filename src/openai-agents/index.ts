@@ -3,6 +3,7 @@
  *
  * @packageDocumentation
  */
+import { checkCaptureContent } from '../core/capture.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomBytes } from 'node:crypto';
 import { Readable } from 'node:stream';
@@ -1644,6 +1645,7 @@ export async function trackedRun<TAgent extends AnyAgent, TContext = undefined>(
   runOptions: NonStreamRunOptions<TContext, TAgent> = {},
   tracking: OpenAIAgentsTrackingOptions = {},
 ): Promise<RunResult<TContext, TAgent>> {
+  checkCaptureContent(tracking);
   const begun = await beginOrSkip(runner, agent, input, runOptions, tracking);
   if (!begun) return runner.run(agent, input, runOptions);
   const { interaction, owned, run } = begun;
@@ -1672,6 +1674,7 @@ export async function trackedRunStreamed<TAgent extends AnyAgent, TContext = und
   runOptions: Omit<StreamRunOptions<TContext, TAgent>, 'stream'> = {},
   tracking: OpenAIAgentsTrackingOptions = {},
 ): Promise<StreamedRunResult<TContext, TAgent>> {
+  checkCaptureContent(tracking);
   const options: StreamRunOptions<TContext, TAgent> = { ...runOptions, stream: true };
   const begun = await beginOrSkip(runner, agent, input, options, tracking);
   if (!begun) return runner.run(agent, input, options);
