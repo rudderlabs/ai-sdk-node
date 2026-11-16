@@ -12,7 +12,7 @@ import { appendFileSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
 import Analytics from '@rudderstack/rudder-sdk-node';
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { expect, it } from 'vitest';
+import { expect, it, onTestFinished } from 'vitest';
 import { aiInteraction, configure, flush } from '../src/index.ts';
 import { state } from '../src/core/state.ts';
 import { wrapMcpServer } from '../src/mcp/index.ts';
@@ -57,6 +57,13 @@ it('keeps memory bounded and delivers every event under sustained load', async (
     logLevel: 'none',
     errorHandler: () => {},
   });
+  // Registered first, so a failed assertion or worker still releases everything.
+  const sessions: Array<{ box: AuthBox; client: Client }> = [];
+  onTestFinished(async () => {
+    await Promise.allSettled(sessions.map(({ client }) => client.close()));
+    await dataPlane.close();
+    configure({ analytics: null, limits: null, onError: null });
+  });
   const errors = new Map<string, number>();
   configure({
     analytics,
@@ -67,7 +74,6 @@ it('keeps memory bounded and delivers every event under sustained load', async (
   const openai = wrapOpenAI(fakeOpenAI({ streamChunks: 20, failEvery: 50 }));
   // One MCP server per connection, all with one name: their state is shared, as when a server is
   // rebuilt per request.
-  const sessions: Array<{ box: AuthBox; client: Client }> = [];
   for (let w = 0; w < WORKERS; w++) {
     const server = mcpServer(SERVER);
     wrapMcpServer(server, {
@@ -154,6 +160,7 @@ it('keeps memory bounded and delivers every event under sustained load', async (
   const sent1 = { ...done };
   expect(await flush({ timeoutMs: 30_000 })).toBe(true);
   const delivered1 = {
+    prompts: dataPlane.counts.get('ai_user_prompt_created') ?? 0,
     responses: dataPlane.counts.get('ai_response_received') ?? 0,
     mcpCalls: dataPlane.counts.get('mcp_tool_called') ?? 0,
   };
@@ -178,7 +185,7 @@ it('keeps memory bounded and delivers every event under sustained load', async (
     '',
     '| Phase | Seconds | Interactions | MCP calls | Interactions/s | Data plane |',
     '| --- | --- | --- | --- | --- | --- |',
-    `| 1 healthy | ${phase1.toFixed(0)} | ${String(sent1.interactions)} | ${String(sent1.mcpCalls)} | ${(sent1.interactions / phase1).toFixed(0)} | ${String(delivered1.responses)} answers, ${String(delivered1.mcpCalls)} tool calls delivered |`,
+    `| 1 healthy | ${phase1.toFixed(0)} | ${String(sent1.interactions)} | ${String(sent1.mcpCalls)} | ${(sent1.interactions / phase1).toFixed(0)} | ${String(delivered1.prompts)} prompts, ${String(delivered1.responses)} answers, ${String(delivered1.mcpCalls)} tool calls delivered |`,
     `| 2 HTTP 500 | ${phase2.toFixed(0)} | ${String(done.interactions - sent1.interactions)} | ${String(done.mcpCalls - sent1.mcpCalls)} | ${((done.interactions - sent1.interactions) / phase2).toFixed(0)} | ${String(dataPlane.rejectedBatches)} batches rejected |`,
     '',
     `Heap after GC: ${mb(warmHeap)} MB after warm-up, ${mb(endHeap)} MB at the end. Open interactions at the end: ${String(state.openInteractions.size)}. MCP map sizes (cap ${String(MAX_MAP_ENTRIES)}): ${JSON.stringify(maps)}. Contained errors: ${JSON.stringify(Object.fromEntries(errors))}.`,
@@ -187,9 +194,12 @@ it('keeps memory bounded and delivers every event under sustained load', async (
   process.stdout.write(`\n${summary}\n`);
   if (process.env.GITHUB_STEP_SUMMARY)
     appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${summary}\n`);
-  await dataPlane.close();
 
-  expect(delivered1).toEqual({ responses: sent1.interactions, mcpCalls: sent1.mcpCalls });
+  expect(delivered1).toEqual({
+    prompts: sent1.interactions,
+    responses: sent1.interactions,
+    mcpCalls: sent1.mcpCalls,
+  });
   expect(state.openInteractions.size).toBe(0);
   expect(state.pausedInteractions.size).toBe(0);
   for (const size of Object.values(maps)) expect(size).toBeLessThanOrEqual(MAX_MAP_ENTRIES);

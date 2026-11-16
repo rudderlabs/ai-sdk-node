@@ -17,13 +17,23 @@ interface StreamCase {
   name: string;
   body: Uint8Array;
   /** Streams one request on a raw (`wrapped` false) or wrapped client and returns the chunks. */
-  consume(fetch: Fetch, wrapped: boolean): Promise<unknown[]>;
+  consume(fetch: Fetch, wrapped: boolean): Promise<unknown>;
 }
 
-async function collect(stream: AsyncIterable<unknown>): Promise<unknown[]> {
+/** Every chunk the app got, and the error that ended the stream early, if any. */
+async function collect(
+  stream: AsyncIterable<unknown>,
+): Promise<{ chunks: unknown[]; error?: string }> {
   const chunks: unknown[] = [];
-  for await (const chunk of stream) chunks.push(JSON.parse(JSON.stringify(chunk)));
-  return chunks;
+  try {
+    for await (const chunk of stream) chunks.push(JSON.parse(JSON.stringify(chunk)));
+  } catch (error) {
+    return {
+      chunks,
+      error: error instanceof Error ? `${error.name}: ${error.message}` : String(error),
+    };
+  }
+  return { chunks };
 }
 
 const openai = (fetch: Fetch, wrapped: boolean): OpenAI => {

@@ -1,6 +1,6 @@
 # Performance and limits
 
-What `@rudderstack/ai` costs your app, and the limits that keep it bounded. The SDK does its work in your process, next to each model call and MCP request. A model call takes hundreds of milliseconds to seconds, while the SDK adds tens to hundreds of microseconds: well under 0.1% of the call.
+What `@rudderstack/ai` costs your app, and the limits that keep it bounded. The SDK does its work in your process, next to each model call and MCP request. A model call takes hundreds of milliseconds to seconds, while the SDK adds tens to hundreds of microseconds: well under 1% of the call.
 
 - [Overhead](#overhead)
 - [How it is measured](#how-it-is-measured)
@@ -22,7 +22,7 @@ The overhead is the median (p50) of the same call with and without the SDK. "CI"
 | `emitSpans`, added per streamed chunk                           | ≤ +4 µs     | +2.7 µs | +0.6 µs |
 | `captureContent` with `emitLlmCalls`, 8 KB of prompt and answer | ≤ 1 ms      | 413 µs  | 188 µs  |
 
-The SDK keeps no memory per interaction: after a full garbage collection, the heap is the same after 1,000 or 10,000 interactions. The budget is a published target, not a CI gate: every pull request reports the numbers in its `Performance` workflow summary.
+An interaction leaves nothing behind once it ends: after a full garbage collection, the heap is the same after 1,000 or 40,000 interactions. MCP keeps a few entries per session or interaction (call positions and argument hashes for `retry_count`), up to `limits.maxMapEntries` per map. The budget is a published target, not a CI gate: every pull request reports the numbers in its `Performance` workflow summary.
 
 ## How it is measured
 

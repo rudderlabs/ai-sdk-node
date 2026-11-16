@@ -101,6 +101,9 @@ describe('_meta join', () => {
         field(2),
         fc.constantFrom('', '-', '-extra'),
         (version, trace, parent, flags, rest) => {
+          // Version 00 is exactly 55 characters; only later versions may add fields. Node.js and Go
+          // read 00 with extra fields today (SDK-6930), so that case is left out.
+          fc.pre(version !== '00' || rest === '');
           const lower = [version, trace, parent, flags].every((f) => f === f.toLowerCase());
           const valid = lower && version !== 'ff' && !/^0+$/.test(trace) && !/^0+$/.test(parent);
           expect(traceIdFromTraceparent(`${version}-${trace}-${parent}-${flags}${rest}`)).toBe(

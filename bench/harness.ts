@@ -54,6 +54,9 @@ function quantile(xs: number[], q: number): number {
 const settle = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 20));
 
 async function batch(fn: () => Promise<unknown>, ops: number, samples: number[]): Promise<Window> {
+  // Start each batch with an empty young generation, so one side's garbage is not collected in
+  // the other side's batch.
+  gc?.();
   const cpu0 = process.cpuUsage();
   const from = performance.now();
   for (let i = 0; i < ops; i++) {
