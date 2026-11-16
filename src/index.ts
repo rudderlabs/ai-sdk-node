@@ -102,3 +102,4 @@ export type {
 export { VERSION } from './version.js';
 
 export { span, type SpanOptions, type SpanHandle } from './core/span.js';
+export { joinInteraction, type JoinInteractionOptions } from './core/join.js';

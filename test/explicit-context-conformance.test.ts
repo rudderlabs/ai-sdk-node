@@ -1,0 +1,116 @@
+import { readFileSync } from 'node:fs';
+import { afterEach, expect, it, vi } from 'vitest';
+import { aiInteraction, joinInteraction, span } from '../src/index.ts';
+import { wrapOpenAI } from '../src/openai/index.ts';
+import { rearmWarning } from '../src/core/debug.ts';
+import { state } from '../src/core/state.ts';
+import { setup } from './helpers.ts';
+
+interface Step {
+  kind: 'interaction' | 'lost' | 'join' | 'manual' | 'wrapper';
+  label?: string;
+  interaction?: string;
+  parent?: string;
+  children?: Step[];
+}
+interface Scenario {
+  name: string;
+  emit_spans: boolean;
+  steps: Step[];
+  expected: {
+    answers: Record<string, number>;
+    other_answers: number;
+    warnings: number;
+    spans: { label: string; parent: string | null }[];
+  };
+}
+const fixture = JSON.parse(
+  readFileSync(new URL('../spec/fixtures/explicit-context-v0.1.json', import.meta.url), 'utf8'),
+) as { scenarios: Scenario[] };
+
+afterEach(() => vi.restoreAllMocks());
+
+it.each(fixture.scenarios.map((s) => [s.name, s] as const))('%s', async (_, scenario) => {
+  const a = setup({ emitSpans: scenario.emit_spans });
+  rearmWarning('join:unknown');
+  rearmWarning('join:parent');
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  const interactions = new Map<string, string>();
+  const spans = new Map<string, string>();
+  const all = async (steps: Step[] = []) => {
+    for (const step of steps) await run(step);
+  };
+  const run = async (step: Step): Promise<unknown> => {
+    switch (step.kind) {
+      case 'interaction':
+        return aiInteraction({ userId: step.label }, (i) => {
+          interactions.set(step.label!, i.id);
+          return all(step.children);
+        });
+      // A bare worker or callback library: no interaction, context or span.
+      case 'lost':
+        return state.interactionStore.exit(() =>
+          state.spanStore.exit(() => state.contextStore.exit(() => all(step.children))),
+        );
+      case 'join':
+        return joinInteraction(
+          {
+            interactionId: interactions.get(step.interaction!) ?? 'unknown-id',
+            ...(step.parent
+              ? { parentSpanId: step.parent === 'invalid' ? 'xyz' : spans.get(step.parent) }
+              : {}),
+          },
+          () => all(step.children),
+        );
+      case 'manual':
+        return span({ name: step.label!, operation: 'execute_tool' }, (h) => {
+          spans.set(step.label!, h.spanId);
+          return all(step.children);
+        });
+      case 'wrapper':
+        return wrapOpenAI({
+          chat: {
+            completions: {
+              create: async (_request: unknown) => ({
+                id: `r-${step.label}`,
+                model: step.label,
+                choices: [{ finish_reason: 'stop', message: { content: 'hi' } }],
+                usage: { prompt_tokens: 1, completion_tokens: 1 },
+              }),
+            },
+          },
+        }).chat.completions.create({ model: step.label, messages: [] });
+    }
+  };
+  await all(scenario.steps);
+
+  const answers = a.named('ai_response_received');
+  const labels = new Map([...interactions].map(([label, id]) => [id, label]));
+  const counts = Object.fromEntries(
+    Object.keys(scenario.expected.answers).map((label) => [
+      label,
+      answers
+        .filter((e) => labels.get(e.properties.interaction_id as string) === label)
+        .reduce((n, e) => n + (e.properties.llm_call_count as number), 0),
+    ]),
+  );
+  expect(counts).toEqual(scenario.expected.answers);
+  expect(answers.filter((e) => !labels.has(e.properties.interaction_id as string))).toHaveLength(
+    scenario.expected.other_answers,
+  );
+  expect(warn.mock.calls.filter(([m]) => String(m).includes('joinInteraction'))).toHaveLength(
+    scenario.expected.warnings,
+  );
+  const exported = a.named('ai_otel_span').map((e) => e.properties);
+  const label = (name: unknown) => String(name).replace(/^chat /, '');
+  const byId = new Map(exported.map((p) => [p.span_id as string, label(p.span_name)]));
+  expect(
+    exported.map((p) => ({
+      label: label(p.span_name),
+      parent: p.parent_span_id === null ? null : (byId.get(p.parent_span_id as string) ?? '?'),
+    })),
+  ).toEqual(expect.arrayContaining(scenario.expected.spans));
+  expect(exported).toHaveLength(scenario.expected.spans.length);
+  for (const p of exported)
+    expect(labels.get(p.interaction_id as string)).toBe(Object.keys(scenario.expected.answers)[0]);
+});

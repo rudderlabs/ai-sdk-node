@@ -1,0 +1,53 @@
+import { safe, warnOnce } from './debug.js';
+import { openInteraction } from './interaction.js';
+import { joinedParent } from './span.js';
+import { state } from './state.js';
+
+/** Options for {@link joinInteraction}. */
+export interface JoinInteractionOptions {
+  /** ID of an interaction open in this process (`interaction.id`). */
+  interactionId: string;
+  /**
+   * With `emitSpans`: the `spanId` of an SDK span of that interaction (a `span()` handle). New SDK
+   * spans started directly in `fn` nest under it instead of the current context's parent.
+   */
+  parentSpanId?: string | undefined;
+}
+
+/** Shortest gap between two warnings of the same kind, so a hot worker cannot flood the log. */
+const WARN_EVERY_MS = 60_000;
+
+/**
+ * Runs `fn` in an open interaction found by its ID, for code that lost the SDK's async context
+ * (callback libraries, worker pools). Wrapper calls, `span()` and integrations in `fn` report into
+ * it as they would with ambient context; the joined interaction wins over the current one. An
+ * unknown or ended ID warns and runs `fn` unchanged. Never throws; `fn`'s result and errors pass
+ * through as is.
+ */
+export function joinInteraction<T>(options: JoinInteractionOptions, fn: () => T): T {
+  const joined = safe(() => {
+    const interaction = openInteraction(options.interactionId);
+    if (!interaction) {
+      warnOnce(
+        'join:unknown',
+        'joinInteraction: no open interaction has this ID in this process; fn runs in the current context',
+        WARN_EVERY_MS,
+      );
+      return undefined;
+    }
+    const parent =
+      state.config.emitSpans && options.parentSpanId !== undefined
+        ? joinedParent(interaction, options.parentSpanId)
+        : undefined;
+    if (state.config.emitSpans && options.parentSpanId !== undefined && !parent)
+      warnOnce(
+        'join:parent',
+        'joinInteraction: parentSpanId must be 16 lowercase hex characters, not all zero; ignored',
+        WARN_EVERY_MS,
+      );
+    return { interaction, parent };
+  }, 'join');
+  if (!joined) return fn();
+  const { interaction, parent } = joined;
+  return interaction.run(() => (parent ? state.spanStore.run(parent, fn) : fn()));
+}

@@ -174,6 +174,21 @@ function otelCallContext(
     return undefined;
   }
 }
+/** @internal joinInteraction's parent: new SDK spans nest under `spanId` in the interaction's trace. */
+export function joinedParent(
+  interaction: Interaction,
+  spanId: unknown,
+): SdkSpanContext | undefined {
+  if (!validSpan(spanId)) return undefined;
+  return {
+    interaction,
+    interactionId: interaction.id,
+    traceId: interaction.sdkTraceId,
+    spanId,
+    ended: false,
+    seq: ++state.spanSeq,
+  };
+}
 /** @internal Whether a model-call span starting now belongs to a call an SDK span already owns. */
 export function sdkOwnsCall(interaction: Interaction): WrapperSpan | undefined {
   let active = innermost(interaction);
