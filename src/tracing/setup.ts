@@ -169,6 +169,8 @@ class RudderStackSpanProcessor implements SpanProcessor {
   #coveredAny = false;
   // Owner spans this processor registered and has not decided on yet.
   readonly #owned = new Set<object>();
+  // Registration survives settlement: a span ending during shutdown must never enter the batch.
+  readonly #registered = new WeakSet<object>();
   readonly #exporting = new Map<object, Promise<void>>();
   // Shut down: exports nothing, so it never claims or covers a call.
   #closed = false;
@@ -238,6 +240,7 @@ class RudderStackSpanProcessor implements SpanProcessor {
     owner.registered++;
     owner.eligible ||= accepts;
     this.#owned.add(span);
+    this.#registered.add(span);
   }
 
   /** The export filter's answer; a throwing user filter means no. */
@@ -318,6 +321,7 @@ class RudderStackSpanProcessor implements SpanProcessor {
       }
     });
     if (!this.#owned.has(span)) {
+      if (this.#registered.has(span)) return;
       if (!this.#coveredAny || !this.#covered.has(span)) this.inner.onEnd(span);
       return;
     }

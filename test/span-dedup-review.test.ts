@@ -645,3 +645,27 @@ it.each(['generation', 'response'])(
     }
   },
 );
+
+it.each(['simple', 'batch'] as const)(
+  'never forwards a settled %s owner during shutdown',
+  async (mode) => {
+    const a = setup({ emitSpans: true });
+    const processor = createSpanProcessor({ analytics: a, processor: mode });
+    const provider = new BasicTracerProvider({ spanProcessors: [processor] });
+    try {
+      await aiInteraction({ userId: 'u' }, () =>
+        provider
+          .getTracer('app')
+          .startActiveSpan('chat outer', { attributes: model }, async (s) => {
+            await plain().chat.completions.create(request);
+            const closing = processor.shutdown();
+            s.end();
+            await closing;
+          }),
+      );
+      expect(names(a)).toEqual(['chat gpt-4o-mini']);
+    } finally {
+      await provider.shutdown();
+    }
+  },
+);
