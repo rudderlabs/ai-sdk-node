@@ -19,7 +19,9 @@ const forNode = <T extends NotApplicable>(cases: T[]): T[] =>
 const fixture = JSON.parse(
   readFileSync(new URL('../spec/fixtures/capture-policy-v0.1.json', import.meta.url), 'utf8'),
 ) as {
-  resolution: Array<{ name: string; levels: Array<{ capture_content: unknown }>; expected: Json }>;
+  resolution: Array<
+    { name: string; levels: Array<{ capture_content: unknown }>; expected: Json } & NotApplicable
+  >;
   invalid: Array<{ name: string; capture_content: unknown } & NotApplicable>;
   invalid_at_call_site: Array<
     { name: string; level: 'interaction' | 'task'; capture_content: unknown } & NotApplicable
@@ -46,7 +48,7 @@ export function policyOf(value: unknown): CaptureContent | undefined {
 }
 
 describe('capture-policy-v0.1 resolution', () => {
-  it.each(fixture.resolution.map((c) => [c.name, c] as const))('%s', (_, c) => {
+  it.each(forNode(fixture.resolution).map((c) => [c.name, c] as const))('%s', (_, c) => {
     const r = resolveCapture(c.levels.map((l) => captureContentOf(policyOf(l.capture_content))));
     expect({
       answer_text: r.answerText,
