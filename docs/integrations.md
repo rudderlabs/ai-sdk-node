@@ -457,9 +457,27 @@ Tools include name, duration, success/failure and `agent_name` in `tool_breakdow
 when enabled. ADK calls the after-tool hook after its tool-error hook too; the
 plugin deduplicates those notifications. `transfer_to_agent` and parallel
 sub-agents contribute their own model calls within the parent interaction.
-**Known limitation:** a child agent run through `AgentTool` isn't counted. ADK
-creates an internal Runner for it without forwarding plugins, so the child's model
-calls, tokens and cost are missing from the answer; its tool record stays.
+
+An agent run through `AgentTool` counts in the same answer too: its model calls,
+tokens and cost, and its tools under its own `agent_name` with the AgentTool as
+`parent_tool`. Nested AgentTools work the same way. A failed child run marks its
+AgentTool call failed in `tool_breakdown`; the answer's status follows the parent
+run, as for any failed tool. ADK runs the child in a new Runner without the parent's
+plugins, so the plugin has two side effects:
+
+- The first time an AgentTool runs, the plugin appends one `beforeAgentCallback` to
+  the AgentTool's agent and its sub-agents, after their own callbacks (ADK can start
+  a later AgentTool run at the sub-agent that answered last). All plugin instances
+  share it. It registers the calling plugin on the child's Runner when the run
+  belongs to a tracked turn, and does nothing otherwise.
+- ADK logs `Plugin 'rudderstack' registered.` at INFO level once per AgentTool call.
+
+This relies on two ADK internals that ADK's TypeScript types mark private:
+AgentTool's `agent` field, and the tool context that AgentTool's Runner holds in its
+`ForwardingArtifactService`, which matches a child run to the exact AgentTool call.
+If a later ADK hides either, child runs go uncounted again; the AgentTool call itself
+is still recorded. They also go uncounted when the agent's `beforeAgentCallback`
+array is frozen.
 
 `captureContent` is off by default. Opting in uses the shared masking and redaction
 pipeline for prompt, answer and per-call messages. Per-call content also requires

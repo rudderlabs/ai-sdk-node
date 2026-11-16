@@ -1,16 +1,23 @@
 import {
   AgentTool,
+  BaseLlm,
+  type BaseLlmConnection,
   type BasePlugin,
+  type Context,
+  ForwardingArtifactService,
   FunctionTool,
   Gemini,
   InMemoryRunner,
   InMemorySessionService,
   LlmAgent,
+  type LlmRequest,
+  type LlmResponse,
   ParallelAgent,
+  PluginManager,
   Runner,
   StreamingMode,
 } from '@google/adk';
-import { GoogleGenAI, type HttpOptions, type Part } from '@google/genai';
+import { FinishReason, GoogleGenAI, type HttpOptions, type Part } from '@google/genai';
 import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -444,28 +451,415 @@ it('tracking failures never short-circuit or throw from plugin hooks', async () 
   ).toBeUndefined();
 });
 
-it('omits AgentTool child calls (known limitation) while keeping one parent answer', async () => {
-  const analytics = setup({ toolBreakdown: true });
-  const r = runtime();
-  const child = new LlmAgent({ name: 'researcher', description: 'Research', model: r.model });
-  r.agent.tools = [new AgentTool({ agent: child })];
-  llm.script(
-    'google.generate',
-    {
-      json: response([toolPart('researcher', { request: 'Hello' })]),
+describe('AgentTool child runs', () => {
+  const ask = (name = 'researcher') => ({ json: response([toolPart(name, { request: 'Hi' })]) });
+  const say = (text: string) => ({ json: response([{ text }]) });
+  function withChild(r: ReturnType<typeof runtime>, child: LlmAgent) {
+    r.agent.tools = [new AgentTool({ agent: child })];
+    return child;
+  }
+
+  it("reads AgentTool's agent on the pinned ADK", () => {
+    const child = new LlmAgent({ name: 'researcher' });
+    // Child runs are found through AgentTool's `agent` field, private in ADK's types. If an ADK
+    // bump breaks this, child runs go uncounted again: find another route before bumping.
+    expect((new AgentTool({ agent: child }) as unknown as { agent: unknown }).agent).toBe(child);
+    expect(child.beforeAgentCallback).toEqual([]);
+    // A child run is matched to its AgentTool call through the tool context AgentTool wraps in
+    // its Runner's artifact service, another field ADK's types mark private.
+    const toolContext = {} as Context;
+    const service = new ForwardingArtifactService(toolContext);
+    expect((service as unknown as { toolContext: unknown }).toolContext).toBe(toolContext);
+  });
+
+  it('records a tool normally when an AgentTool-shaped tool hides its agent', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const r = runtime();
+    Object.defineProperties(r.agent.tools[0]!, {
+      [Symbol.for('google.adk.agentTool')]: { value: true },
+      agent: {
+        get: () => {
+          throw new Error('hidden');
+        },
+      },
+    });
+    script('tool');
+    await run(r);
+    expect(analytics.response()).toMatchObject({ llm_call_count: 2, tool_call_count: 1 });
+    expect(analytics.response().tool_breakdown).toEqual([
+      expect.objectContaining({ tool_name: 'lookup_order', error_count: 0 }),
+    ]);
+  });
+
+  it('counts the child run in the parent answer', async () => {
+    const analytics = setup({ toolBreakdown: true, emitLlmCalls: true, captureContent: true });
+    const r = runtime();
+    const own = vi.fn(() => undefined);
+    const child = withChild(
+      r,
+      new LlmAgent({ name: 'researcher', model: r.model, beforeAgentCallback: own }),
+    );
+    llm.script('google.generate', ask(), say('child notes'), say('final answer'));
+    await run(r);
+    expect(llm.requests).toHaveLength(3);
+    expect(own).toHaveBeenCalledTimes(1);
+    expect(analytics.named('ai_response_received')).toHaveLength(1);
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 3,
+      tool_call_count: 1,
+      total_tokens: 195,
+      response_status: 'success',
+      response_text: 'final answer',
+    });
+    expect(analytics.response().usage_breakdown).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ agent_name: 'support', call_count: 2 }),
+        expect.objectContaining({ agent_name: 'researcher', call_count: 1 }),
+      ]),
+    );
+    expect(analytics.response().tool_breakdown).toEqual([
+      expect.objectContaining({ tool_name: 'researcher', agent_name: 'support', error_count: 0 }),
+    ]);
+    expect(analytics.named('ai_llm_response_received').map((e) => e.properties.agent_name)).toEqual(
+      ['support', 'researcher', 'support'],
+    );
+    // Another turn, through another plugin's Runner, reuses the one callback added after the
+    // agent's own.
+    const other = runtime();
+    other.agent.tools = r.agent.tools;
+    llm.script('google.generate', ask(), say('child notes'), say('final answer'));
+    await run(other);
+    expect(analytics.named('ai_response_received')[1]!.properties.llm_call_count).toBe(3);
+    expect(own).toHaveBeenCalledTimes(2);
+    expect(child.beforeAgentCallback).toHaveLength(2);
+    expect(child.beforeAgentCallback[0]).toBe(own);
+  });
+
+  it("counts the child's tools under the child agent and the AgentTool", async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const r = runtime();
+    const lookup = r.agent.tools[0]!;
+    withChild(r, new LlmAgent({ name: 'researcher', model: r.model, tools: [lookup] }));
+    llm.script(
+      'google.generate',
+      ask(),
+      { json: response([toolPart()]) },
+      say('child notes'),
+      say('final answer'),
+    );
+    await run(r);
+    expect(analytics.response()).toMatchObject({ llm_call_count: 4, tool_call_count: 2 });
+    expect(analytics.response().tool_breakdown).toEqual([
+      expect.objectContaining({
+        tool_name: 'lookup_order',
+        agent_name: 'researcher',
+        parent_tool: 'researcher',
+        call_count: 1,
+      }),
+      expect.objectContaining({ tool_name: 'researcher', agent_name: 'support', call_count: 1 }),
+    ]);
+  });
+
+  it('names the AgentTool as parent_tool for a child tool ADK cannot find', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const r = runtime();
+    withChild(r, new LlmAgent({ name: 'researcher', model: r.model }));
+    llm.script(
+      'google.generate',
+      ask(),
+      { json: response([toolPart('missing_tool', {})]) },
+      say('child notes'),
+      say('final answer'),
+    );
+    // ADK reports an unknown tool through the tool-error hook only.
+    await run(r).catch(() => undefined);
+    expect(analytics.response().tool_breakdown).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          tool_name: 'missing_tool',
+          agent_name: 'researcher',
+          parent_tool: 'researcher',
+          error_count: 1,
+        }),
+      ]),
+    );
+  });
+
+  it('counts a nested AgentTool run in the same answer', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const r = runtime();
+    const grandchild = new LlmAgent({ name: 'archivist', model: r.model });
+    withChild(
+      r,
+      new LlmAgent({
+        name: 'researcher',
+        model: r.model,
+        tools: [new AgentTool({ agent: grandchild })],
+      }),
+    );
+    llm.script(
+      'google.generate',
+      ask(),
+      ask('archivist'),
+      say('archive'),
+      say('child notes'),
+      say('final answer'),
+    );
+    await run(r);
+    expect(analytics.named('ai_response_received')).toHaveLength(1);
+    expect(analytics.response()).toMatchObject({ llm_call_count: 5, tool_call_count: 2 });
+    expect(analytics.response().tool_breakdown).toEqual([
+      expect.objectContaining({
+        tool_name: 'archivist',
+        agent_name: 'researcher',
+        parent_tool: 'researcher',
+      }),
+      expect.objectContaining({ tool_name: 'researcher', agent_name: 'support' }),
+    ]);
+  });
+
+  it('marks the AgentTool call failed when a child model call fails; the answer follows the parent', async () => {
+    const analytics = setup({ toolBreakdown: true, emitLlmCalls: true });
+    const r = runtime();
+    withChild(r, new LlmAgent({ name: 'researcher', model: r.model }));
+    llm.script(
+      'google.generate',
+      ask(),
+      {
+        status: 400,
+        json: { error: { code: 400, status: 'INVALID_ARGUMENT', message: 'Bad request' } },
+      },
+      say('final answer'),
+    );
+    await run(r);
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 3,
+      response_status: 'success',
+    });
+    expect(analytics.response()).not.toHaveProperty('error_type');
+    expect(analytics.response().tool_breakdown).toEqual([
+      expect.objectContaining({
+        tool_name: 'researcher',
+        error_count: 1,
+        error_types: { invalid_request: 1 },
+      }),
+    ]);
+    const failed = analytics
+      .named('ai_llm_response_received')
+      .filter((e) => e.properties.agent_name === 'researcher');
+    expect(failed).toHaveLength(1);
+    expect(failed[0]!.properties.error_type).toBe('invalid_request');
+  });
+
+  it('counts the child run when the parent streams and when the caller owns the interaction', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const r = runtime();
+    withChild(r, new LlmAgent({ name: 'researcher', model: r.model }));
+    llm.script(
+      'google.stream',
+      { sse: [{ data: response([toolPart('researcher', { request: 'Hi' })]) }] },
+      { sse: [{ data: response([{ text: 'final answer' }]) }] },
+    );
+    llm.script('google.generate', say('child notes'));
+    await aiInteraction({ userId: 'outer' }, async () => {
+      await run(r, 'Hello', true);
+    });
+    expect(analytics.named('ai_response_received')).toHaveLength(1);
+    expect(analytics.response()).toMatchObject({ llm_call_count: 3, tool_call_count: 1 });
+  });
+
+  it('keeps overlapping turns of two plugins on one user, session and child agent apart', async () => {
+    const analytics = setup();
+    // Answers from the request, so the two turns can interleave freely.
+    class ScriptedLlm extends BaseLlm {
+      async *generateContentAsync(req: LlmRequest): AsyncGenerator<LlmResponse, void> {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+        const answered = req.contents.some((c) => c.parts?.some((p) => p.functionResponse));
+        const delegate = req.config?.labels?.adk_agent_name === 'support' && !answered;
+        const tokens = req.contents.some((c) => c.parts?.some((p) => p.text === 'B')) ? 20 : 10;
+        yield {
+          content: {
+            role: 'model',
+            parts: delegate ? [toolPart('researcher', { request: 'Hi' })] : [{ text: 'ok' }],
+          },
+          finishReason: FinishReason.STOP,
+          usageMetadata: { promptTokenCount: tokens, totalTokenCount: tokens },
+        };
+      }
+      connect(): Promise<BaseLlmConnection> {
+        return Promise.reject(new Error('unused'));
+      }
+    }
+    const model = new ScriptedLlm({ model: MODEL });
+    const child = new LlmAgent({ name: 'researcher', model });
+    const [r, other] = [runtime(), runtime()];
+    for (const each of [r, other]) {
+      each.agent.model = model;
+      withChild(each, child);
+    }
+    await Promise.all([run(r, 'A'), run(other, 'B')]);
+    const answers = analytics.named('ai_response_received');
+    expect(answers).toHaveLength(2);
+    expect(answers.every((e) => e.properties.llm_call_count === 3)).toBe(true);
+    // The child request carries the AgentTool argument, not the user's text, so it counts 10.
+    expect(answers.map((e) => e.properties.total_input_tokens).sort()).toEqual([30, 50]);
+  });
+
+  it("leaves the child uncounted when its callbacks can't take one more", async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const r = runtime();
+    const own = vi.fn(() => undefined);
+    const child = withChild(
+      r,
+      new LlmAgent({
+        name: 'researcher',
+        model: r.model,
+        beforeAgentCallback: Object.freeze([own]) as unknown as typeof own,
+      }),
+    );
+    llm.script('google.generate', ask(), say('child notes'), say('final answer'));
+    await run(r);
+    expect(own).toHaveBeenCalledTimes(1);
+    expect(child.beforeAgentCallback).toEqual([own]);
+    expect(analytics.response()).toMatchObject({ llm_call_count: 2, tool_call_count: 1 });
+  });
+
+  const cached = (r: ReturnType<typeof runtime>) => {
+    r.agent.beforeModelCallback = ({ request }) =>
+      request.contents.some((c) => c.parts?.some((p) => p.functionResponse))
+        ? { content: { role: 'model', parts: [{ text: 'cached final answer' }] } }
+        : undefined;
+  };
+
+  it.each([
+    [
+      'failed',
+      {
+        status: 400,
+        json: { error: { code: 400, status: 'INVALID_ARGUMENT', message: 'Bad request' } },
+      },
+      1,
+    ],
+    ['cut off', { json: response([{ text: 'cut' }], {}, 'MAX_TOKENS') }, 0],
+    ['filtered', { json: response([{ text: 'no' }], {}, 'SAFETY') }, 0],
+  ])(
+    'keeps the answer successful when the caller answers from a cache after a %s child call',
+    async (_, reply, errors) => {
+      const analytics = setup({ toolBreakdown: true });
+      const r = runtime();
+      withChild(r, new LlmAgent({ name: 'researcher', model: r.model }));
+      cached(r);
+      llm.script('google.generate', ask(), reply);
+      await run(r);
+      expect(analytics.response()).toMatchObject({ llm_call_count: 2, response_status: 'success' });
+      expect(analytics.response().tool_breakdown).toEqual([
+        expect.objectContaining({ tool_name: 'researcher', error_count: errors }),
+      ]);
     },
-    { json: response() },
-    { json: response() },
   );
-  await run(r);
-  expect(llm.requests).toHaveLength(3);
-  // ADK doesn't forward plugins to AgentTool's internal Runner, so the child's call is not
-  // counted. Update this when ADK forwards them.
-  expect(analytics.response()).toMatchObject({ llm_call_count: 2, tool_call_count: 1 });
-  expect(analytics.named('ai_response_received')).toHaveLength(1);
-  expect(analytics.response().tool_breakdown).toEqual([
-    expect.objectContaining({ tool_name: 'researcher', agent_name: 'support' }),
-  ]);
+
+  it('keeps a failed call recorded after the child run as the latest call', async () => {
+    const analytics = setup();
+    const r = runtime();
+    const child = withChild(r, new LlmAgent({ name: 'researcher', model: r.model }));
+    cached(r);
+    llm.script('google.generate', ask(), say('child notes'));
+    await aiInteraction({ userId: 'outer' }, async (interaction) => {
+      // An app call outside ADK, after the child's last call and before the AgentTool returns.
+      child.afterAgentCallback.push(() => {
+        interaction.recordCall({ integration: 'openai', model: 'gpt-x', errorType: 'rate_limit' });
+        return undefined;
+      });
+      await run(r);
+    });
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 3,
+      response_status: 'error',
+      error_type: 'rate_limit',
+    });
+  });
+
+  it('counts a later AgentTool run that ADK resumes at a sub-agent', async () => {
+    const analytics = setup();
+    const r = runtime();
+    const archivist = new LlmAgent({ name: 'archivist', description: 'Archives', model: r.model });
+    withChild(r, new LlmAgent({ name: 'researcher', model: r.model, subAgents: [archivist] }));
+    llm.script(
+      'google.generate',
+      ask(),
+      { json: response([toolPart('transfer_to_agent', { agent_name: 'archivist' })]) },
+      say('archive'),
+      say('final answer'),
+    );
+    await run(r);
+    llm.script('google.generate', ask(), say('archive again'), say('final answer'));
+    await run(r);
+    const [first, second] = analytics.named('ai_response_received').map((e) => e.properties);
+    expect(first).toMatchObject({ llm_call_count: 4 });
+    expect(second).toMatchObject({ llm_call_count: 3 });
+    // The second AgentTool run starts at the archivist, not the researcher.
+    expect(second!.usage_breakdown).toEqual(
+      expect.arrayContaining([expect.objectContaining({ agent_name: 'archivist', call_count: 1 })]),
+    );
+    expect(second!.usage_breakdown).not.toEqual(
+      expect.arrayContaining([expect.objectContaining({ agent_name: 'researcher' })]),
+    );
+  });
+
+  it('joins the child run once ADK forwards plugins to the AgentTool Runner', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const r = runtime();
+    withChild(r, new LlmAgent({ name: 'researcher', model: r.model }));
+    // Simulates ADK passing the caller's plugins to AgentTool's Runner, as Python ADK does.
+    const original = PluginManager.prototype.runBeforeRunCallback;
+    const forward = vi
+      .spyOn(PluginManager.prototype, 'runBeforeRunCallback')
+      .mockImplementation(function (this: PluginManager, params) {
+        if (!this.getPlugin('rudderstack')) this.registerPlugin(r.plugin);
+        return original.call(this, params);
+      });
+    try {
+      llm.script('google.generate', ask(), say('child notes'), say('final answer'));
+      await run(r);
+    } finally {
+      forward.mockRestore();
+    }
+    expect(analytics.named('ai_response_received')).toHaveLength(1);
+    expect(analytics.response()).toMatchObject({ llm_call_count: 3, tool_call_count: 1 });
+    expect(analytics.named('ai_llm_response_received')).toHaveLength(3);
+  });
+
+  it('leaves the child agent alone outside an AgentTool call', async () => {
+    const analytics = setup();
+    const r = runtime();
+    const child = withChild(r, new LlmAgent({ name: 'researcher', model: r.model }));
+    llm.script('google.generate', ask(), say('child notes'), say('final answer'));
+    await run(r);
+    // The same agent as the root of another Runner: no plugin is added there and nothing is sent.
+    const other = new InMemoryRunner({ agent: child, appName: 'other' });
+    llm.script('google.generate', say('alone'));
+    const session = await other.sessionService.createSession({ appName: 'other', userId: 'u' });
+    const events = [];
+    for await (const event of other.runAsync({
+      userId: 'u',
+      sessionId: session.id,
+      newMessage: { role: 'user', parts: [{ text: 'Hi' }] },
+    }))
+      events.push(event);
+    expect(events.some((e) => e.content?.parts?.some((p) => p.text === 'alone'))).toBe(true);
+    expect(analytics.named('ai_response_received')).toHaveLength(1);
+    // As the root of a Runner that has the plugin, the child is counted once.
+    const own = new Runner({
+      agent: child,
+      appName: 'own',
+      sessionService: r.sessionService,
+      plugins: [r.plugin],
+    });
+    llm.script('google.generate', say('alone'));
+    await run({ runner: own, sessionService: r.sessionService }, 'Hi', false, 'own');
+    expect(analytics.named('ai_response_received')).toHaveLength(2);
+    expect(analytics.named('ai_response_received')[1]!.properties.llm_call_count).toBe(1);
+  });
 });
 
 it('records one call per SSE model request across a real tool loop', async () => {

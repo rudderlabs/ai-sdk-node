@@ -1,7 +1,15 @@
 /** Google ADK Runner plugin: `@rudderstack/ai/google-adk`. @packageDocumentation */
 import { checkCaptureContent } from '../core/capture.js';
-import { BasePlugin, Gemini, GoogleLLMVariant, isLlmAgent, StreamingMode } from '@google/adk';
-import type { Context, InvocationContext, LlmResponse } from '@google/adk';
+import {
+  BasePlugin,
+  Gemini,
+  GoogleLLMVariant,
+  isAgentTool,
+  isBaseAgent,
+  isLlmAgent,
+  StreamingMode,
+} from '@google/adk';
+import type { BaseAgent, Context, InvocationContext, LlmResponse } from '@google/adk';
 import { BoundedMap } from '../core/bounded.js';
 import type { GenAiMessage } from '../core/call-content.js';
 import { currentInteraction } from '../core/context.js';
@@ -46,6 +54,19 @@ interface ToolCall {
   name: string;
   agentName: string;
   args?: unknown;
+  parentTool?: string | undefined;
+  agentTool?: AgentToolCall | undefined;
+}
+/** An AgentTool call. ADK runs its agent in a new Runner, which joins the turn. */
+interface AgentToolCall {
+  plugin: RudderStackAdkPlugin;
+  turn: Turn;
+  agent: BaseAgent;
+  name: string;
+  /** Why the agent's run failed. */
+  errorType?: string | undefined;
+  /** The interaction's call count after the last call this agent's run recorded. */
+  lastCall?: number | undefined;
 }
 interface Turn {
   interaction: Interaction;
@@ -56,12 +77,32 @@ interface Turn {
   tools: BoundedMap<Context, ToolCall>;
   errorType?: string | undefined;
   answer?: string | undefined;
+  /** For an AgentTool child run: the AgentTool call in the caller's turn. */
+  parent?: AgentToolCall | undefined;
 }
 
 type Params<K extends keyof BasePlugin> = BasePlugin[K] extends (params: infer P) => unknown
   ? P
   : never;
 const UNKNOWN_ERROR = 'UNKNOWN_ERROR';
+const NAME = 'rudderstack';
+/**
+ * AgentTool's agent, when its callbacks can take one more. ADK's types mark the field private
+ * and expose no getter; if it stops being readable, AgentTool runs go uncounted as before.
+ */
+const childOf = (tool: unknown): BaseAgent | undefined =>
+  safe(() => {
+    const agent = isAgentTool(tool) ? (tool as unknown as { agent?: unknown }).agent : undefined;
+    if (!isBaseAgent(agent)) return undefined;
+    const callbacks: unknown = agent.beforeAgentCallback;
+    return Array.isArray(callbacks) && Object.isExtensible(callbacks) ? agent : undefined;
+  }, 'google-adk.agentTool');
+/**
+ * The tool context of the AgentTool call that started a run: AgentTool gives its Runner a
+ * ForwardingArtifactService over it, in a field ADK's types mark private.
+ */
+const toolContextOf = (run: InvocationContext): unknown =>
+  safe(() => (run.artifactService as { toolContext?: unknown } | undefined)?.toolContext);
 
 /** Merges a request's non-partial responses: parts in order, the latest usage and finish. */
 function mergeResponse(prev: LlmResponse | undefined, next: LlmResponse): LlmResponse {
@@ -89,6 +130,48 @@ const textOf = (response: { content?: LlmResponse['content'] }): string | undefi
  * Consume runAsync inside aiInteraction to borrow its interaction, or pass interaction explicitly.
  */
 export class RudderStackAdkPlugin extends BasePlugin {
+  /** AgentTool calls in flight across plugins, by their tool context. */
+  static readonly #agentTools = new WeakMap<object, AgentToolCall>();
+  /**
+   * Added once to each AgentTool's agent, shared by all plugins. ADK gives AgentTool's Runner no
+   * plugins, so this registers the calling plugin on it.
+   */
+  static readonly #adopt = (ctx: Context): undefined => {
+    safe(() => {
+      const run = ctx.invocationContext;
+      if (run.pluginManager.getPlugin(NAME)) return;
+      const call = RudderStackAdkPlugin.#callerOf(run);
+      if (!call) return;
+      call.plugin.#nest(run, call);
+      run.pluginManager.registerPlugin(call.plugin);
+    }, 'google-adk.adopt');
+    return undefined;
+  };
+
+  /** The AgentTool call that started this run. */
+  static #callerOf(run: InvocationContext): AgentToolCall | undefined {
+    const ctx = toolContextOf(run);
+    return typeof ctx === 'object' && ctx !== null
+      ? RudderStackAdkPlugin.#agentTools.get(ctx)
+      : undefined;
+  }
+
+  /**
+   * Appends the shared callback to an AgentTool's agent and its sub-agents: ADK can start a later
+   * AgentTool run at the sub-agent that answered last. Appended, so a run already iterating the
+   * callbacks neither skips nor repeats one.
+   */
+  static #watch(agent: BaseAgent): void {
+    const callbacks: unknown = agent.beforeAgentCallback;
+    if (
+      Array.isArray(callbacks) &&
+      Object.isExtensible(callbacks) &&
+      !callbacks.includes(RudderStackAdkPlugin.#adopt)
+    )
+      callbacks.push(RudderStackAdkPlugin.#adopt);
+    for (const sub of agent.subAgents) RudderStackAdkPlugin.#watch(sub);
+  }
+
   readonly #finishedTools = new WeakSet<Context>();
   readonly #options: RudderStackAdkPluginOptions;
   readonly #turns = new BoundedMap<string, Turn>('google-adk.turns', undefined, (turn) => {
@@ -96,7 +179,7 @@ export class RudderStackAdkPlugin extends BasePlugin {
   });
 
   constructor(options: RudderStackAdkPluginOptions = {}) {
-    super('rudderstack');
+    super(NAME);
     checkCaptureContent(options);
     this.#options = options;
   }
@@ -105,6 +188,9 @@ export class RudderStackAdkPlugin extends BasePlugin {
     safe(() => {
       const { invocationContext: ctx } = params;
       if (this.#turns.has(ctx.invocationId)) return;
+      // An AgentTool run, if ADK forwards this plugin to its Runner.
+      const caller = RudderStackAdkPlugin.#callerOf(ctx);
+      if (caller?.plugin === this) return this.#nest(ctx, caller);
       const options = this.#options;
       const ambient = currentInteraction();
       const active = ambient && !ambient.ended ? ambient : options.interaction;
@@ -133,6 +219,18 @@ export class RudderStackAdkPlugin extends BasePlugin {
       });
     }, 'google-adk.beforeRun');
     return Promise.resolve(undefined);
+  }
+
+  /** Tracks an AgentTool's run as part of the turn that called it. */
+  #nest(run: InvocationContext, caller: AgentToolCall): void {
+    this.#turns.set(run.invocationId, {
+      interaction: caller.turn.interaction,
+      owned: false,
+      calls: new BoundedMap('google-adk.calls'),
+      recorded: new WeakSet(),
+      tools: new BoundedMap('google-adk.tools'),
+      parent: caller,
+    });
   }
 
   override beforeModelCallback(params: Params<'beforeModelCallback'>): Promise<undefined> {
@@ -246,6 +344,8 @@ export class RudderStackAdkPlugin extends BasePlugin {
       outputText: textOf(response),
       outputToolCalls: turn.interaction.capturesCallContent ? tools : undefined,
     });
+    for (let nested = turn.parent; nested; nested = nested.turn.parent)
+      nested.lastCall = turn.interaction.callCount;
   }
 
   override onModelErrorCallback(params: Params<'onModelErrorCallback'>): Promise<undefined> {
@@ -268,11 +368,20 @@ export class RudderStackAdkPlugin extends BasePlugin {
       const turn = this.#turns.get(ctx.invocationId);
       if (!turn) return;
       this.#settle(turn, ctx.agentName);
+      const agent = childOf(tool);
+      let agentTool: AgentToolCall | undefined;
+      if (agent) {
+        agentTool = { plugin: this, turn, agent, name: tool.name };
+        RudderStackAdkPlugin.#agentTools.set(ctx, agentTool);
+        RudderStackAdkPlugin.#watch(agent);
+      }
       turn.tools.set(ctx, {
         startedAt: Date.now(),
         name: tool.name,
         agentName: ctx.agentName,
         args: toolArgs,
+        parentTool: turn.parent?.name,
+        agentTool,
       });
     }, 'google-adk.beforeTool');
     return Promise.resolve(undefined);
@@ -285,8 +394,11 @@ export class RudderStackAdkPlugin extends BasePlugin {
     const key = ctx;
     const call = turn.tools.get(key);
     turn.tools.delete(key);
+    const agentTool = call?.agentTool;
+    RudderStackAdkPlugin.#agentTools.delete(ctx);
     const failed =
       error !== undefined ||
+      agentTool?.errorType !== undefined ||
       (result !== null &&
         typeof result === 'object' &&
         (result as Record<string, unknown>).error != null);
@@ -295,13 +407,20 @@ export class RudderStackAdkPlugin extends BasePlugin {
         id: ctx.functionCallId,
         name,
         agentName: call?.agentName ?? ctx.agentName,
+        parentTool: call?.parentTool ?? turn.parent?.name,
         durationMs: call ? Math.max(0, Date.now() - call.startedAt) : undefined,
         error: failed,
-        errorType: error ? classifyError(error) : failed ? 'app_error' : undefined,
+        errorType: error
+          ? classifyError(error)
+          : (agentTool?.errorType ?? (failed ? 'app_error' : undefined)),
         args: call?.args,
         result,
       },
     ]);
+    // When the agent's run made the answer's latest call, that call doesn't decide the answer:
+    // the caller's run does, also when it answers without another call (a before-model cache).
+    if (agentTool?.lastCall !== undefined && agentTool.lastCall === turn.interaction.callCount)
+      turn.interaction.hintOutcome('success');
   }
 
   override afterToolCallback(params: Params<'afterToolCallback'>): Promise<undefined> {
@@ -333,8 +452,10 @@ export class RudderStackAdkPlugin extends BasePlugin {
     safe(() => {
       const { invocationContext, event } = params;
       const turn = this.#turns.get(invocationContext.invocationId);
+      // A child run's text is the AgentTool result, not the answer.
       if (
         !turn ||
+        turn.parent ||
         event.partial ||
         !(turn.interaction.capture.answerText || turn.interaction.keepsText)
       )
@@ -371,6 +492,8 @@ export class RudderStackAdkPlugin extends BasePlugin {
         responseText: turn.answer,
         ...(errorType ? { errorType, status: statusForErrorType(errorType) } : {}),
       });
+    // A child run's failure fails its AgentTool call; the caller's run decides the answer.
+    else if (turn.parent) turn.parent.errorType ??= errorType;
     else if (errorType) turn.interaction.hintOutcome(statusForErrorType(errorType), errorType);
   }
 

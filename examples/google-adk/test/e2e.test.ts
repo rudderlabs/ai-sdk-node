@@ -64,3 +64,37 @@ it('reports model failure, exits 1 and flushes the error event', async () => {
     llm_call_count: 1,
   });
 });
+
+it('replays an AgentTool child run inside the one support answer', async () => {
+  dataPlane.events.length = 0;
+  llm.reset();
+  const cassette = readCassette('examples/node-google-adk-agent-tool.json');
+  replayCassette(llm, cassette);
+  const run = runExample('src/index.ts', {
+    cwd,
+    args: ['agent-tool'],
+    env: mockEnv(llm, dataPlane),
+  });
+  expect(await run.exited, run.output()).toBe(0);
+  const events = await dataPlane.waitFor((e) => e.some((x) => x.event === 'ai_response_received'));
+  assertEventsConform(events, packageJson.version);
+  assertCassetteEvents(events, cassette, 'gcp.gemini');
+  expect(events.map((e) => e.event)).toEqual(['ai_user_prompt_created', 'ai_response_received']);
+  const answer = events[1]!.properties!;
+  expect(answer).toMatchObject({ llm_call_count: 4, tool_call_count: 2 });
+  expect(answer.usage_breakdown).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ agent_name: 'support', call_count: 2 }),
+      expect.objectContaining({ agent_name: 'orders', call_count: 2 }),
+    ]),
+  );
+  expect(answer.tool_breakdown).toEqual([
+    expect.objectContaining({
+      tool_name: 'lookup_order',
+      agent_name: 'orders',
+      parent_tool: 'orders',
+    }),
+    expect.objectContaining({ tool_name: 'orders', agent_name: 'support' }),
+  ]);
+  expect(llm.pending()).toBe(0);
+});

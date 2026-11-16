@@ -21,6 +21,11 @@ The Runner user ID becomes `userId`, and the session ID becomes `conversation_id
 See [integration details](../../docs/integrations.md#google-adk) for caller-owned
 interactions, streaming and sub-agents.
 
+`npm start -- agent-tool` moves the lookup into an `orders` agent that the support
+agent runs through `AgentTool`. The orders agent's model calls and tool count in the
+support agent's one answer.
+
 Replay: `npm run test:examples -- examples/google-adk/test/e2e.test.ts` at the root.
-Record through the proxy: `node scripts/run-tier.mjs live google-adk` using the
-environment's `GEMINI_API_KEY` and a local mock RudderStack data plane.
+Record through the proxy: `node scripts/run-tier.mjs live google-adk` (or
+`google-adk-agent-tool`) using the environment's `GEMINI_API_KEY` and a local mock
+RudderStack data plane.

@@ -30,6 +30,12 @@ const EXAMPLES = {
   // Gemini API through wrapGoogleGenAI (the mock tier replays spec/fixtures/cassettes/google-genai.json).
   'google-genai': { cassette: 'node-google-genai', provider: 'gcp.gemini' },
   'google-adk': { cassette: 'node-google-adk', provider: 'gcp.gemini' },
+  'google-adk-agent-tool': {
+    dir: 'google-adk',
+    cassette: 'node-google-adk-agent-tool',
+    provider: 'gcp.gemini',
+    args: ['agent-tool'],
+  },
   // `dir`: the example directory, when one example records several cassettes.
   'anthropic-cloud-bedrock': {
     dir: 'anthropic-cloud',
