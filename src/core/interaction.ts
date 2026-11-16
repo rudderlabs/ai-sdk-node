@@ -3030,7 +3030,10 @@ export class Interaction {
       k: 'callCount' | 'inputTokens' | 'outputTokens' | 'cachedInputTokens' | 'cacheWriteTokens',
     ) => calls.reduce((a, c) => a + c[k], 0);
     p.llm_call_count = sum('callCount');
-    const tools = [...this.#tools, ...this.#toolOverflow.values()];
+    // Pending forced tools stay in the snapshot; count them only once their outcome is known.
+    const tools = [...this.#tools, ...this.#toolOverflow.values()].filter(
+      (tool) => status !== 'paused' || !this.#structuredPending(tool),
+    );
     p.tool_call_count = tools.reduce((a, t) => a + t.calls, 0);
     // A cancelled turn with no recorded call has unknown usage: omit it rather than report a free turn.
     if (status !== 'cancelled' || this.#callCount > 0) {

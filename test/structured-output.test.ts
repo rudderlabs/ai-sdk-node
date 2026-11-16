@@ -11,20 +11,33 @@ interface Case {
   response_tool: ToolCall;
   result?: unknown;
   result_name?: string;
+  result_before_pause?: boolean;
   pause?: boolean;
   emitted?: boolean;
   in_process?: boolean;
   empty_result?: boolean;
   suppressed_event?: boolean;
   no_tool?: boolean;
-  expected: { forced_tool: string | null; tool_call_count: number; tool_events: number };
+  expected: {
+    forced_tool: string | null;
+    tool_call_count: number;
+    tool_events: number;
+    segment_tool_call_counts?: number[];
+    total_tool_call_count?: number;
+  };
 }
 const fixture = JSON.parse(
   readFileSync(new URL('../spec/fixtures/structured-output-v0.1.json', import.meta.url), 'utf8'),
-) as { cases: Case[] };
+) as { cases: Case[]; lifecycle_cases: Case[] };
 
 describe('shared structured-output fixture', () => {
-  it.each(fixture.cases)('$name', (c) => {
+  it.each([
+    ...fixture.cases,
+    ...fixture.lifecycle_cases.flatMap((c) => [
+      c,
+      { ...c, name: `${c.name} on same instance`, in_process: true },
+    ]),
+  ])('$name', (c) => {
     const name = forcedToolName(c.request);
     expect(name ?? null).toBe(c.expected.forced_tool);
     const analytics = setup({
@@ -52,9 +65,19 @@ describe('shared structured-output fixture', () => {
         interaction.recordToolCall(1, [c.response_tool]),
       );
     }
+    if (c.result_before_pause)
+      interaction.recordToolResult(c.response_tool.id, { result: c.result }, c.result_name);
     if (c.pause) {
       const snapshot = interaction.pause({ reason: 'approval' });
-      expect(analytics.named('schema_done')).toHaveLength(0);
+      expect(analytics.named('schema_done')).toHaveLength(c.result_before_pause ? 1 : 0);
+      if (c.expected.segment_tool_call_counts) {
+        expect(snapshot!.pending_tools ?? []).toHaveLength(c.result_before_pause ? 0 : 1);
+        if (!c.result_before_pause)
+          expect(snapshot!.pending_tools![0]).toMatchObject({
+            tool_call_id: c.response_tool.id,
+            structured_candidate: true,
+          });
+      }
       expect(
         log.mock.calls.filter((a) => a.includes('structured output: forced tool with no result')),
       ).toHaveLength(0);
@@ -65,7 +88,7 @@ describe('shared structured-output fixture', () => {
         });
     }
     if (c.empty_result) interaction.recordToolResult(c.response_tool.id, {});
-    if (Object.hasOwn(c, 'result'))
+    if (Object.hasOwn(c, 'result') && !c.result_before_pause)
       interaction.recordToolResult(c.response_tool.id, { result: c.result }, c.result_name);
     interaction.end();
     interaction.end();
@@ -77,6 +100,23 @@ describe('shared structured-output fixture', () => {
         0,
       ) ?? 0,
     ).toBe(c.expected.tool_call_count);
+    if (c.expected.segment_tool_call_counts) {
+      const segments = analytics.named('ai_response_received').map((event) => event.properties);
+      const counts = segments.map((segment) => segment.tool_call_count as number);
+      const breakdowns = segments.map(
+        (segment) =>
+          (segment.tool_breakdown as Array<{ call_count: number }> | undefined)?.reduce(
+            (n, tool) => n + tool.call_count,
+            0,
+          ) ?? 0,
+      );
+      expect.soft(counts.reduce((n, count) => n + count, 0)).toBe(c.expected.total_tool_call_count);
+      expect
+        .soft(breakdowns.reduce((n, count) => n + count, 0))
+        .toBe(c.expected.total_tool_call_count);
+      expect.soft(counts).toEqual(c.expected.segment_tool_call_counts);
+      expect.soft(breakdowns).toEqual(c.expected.segment_tool_call_counts);
+    }
     expect(analytics.named('schema_done').length + analytics.named('lookup_done').length).toBe(
       c.expected.tool_events,
     );
