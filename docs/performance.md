@@ -30,7 +30,7 @@ An interaction leaves nothing behind once it ends: after a full garbage collecti
 
 | Scenario                          | What runs                                                                           |
 | --------------------------------- | ----------------------------------------------------------------------------------- |
-| `interaction/manual`              | `aiInteraction` with one `recordCall`                                               |
+| `interaction/manual`              | `aiInteraction` with one `recordCall`: all of it is SDK work, so it has no baseline |
 | `interaction/openai`              | `aiInteraction` with one wrapped chat completion                                    |
 | `interaction/openai-stream`       | The same, streamed: 100 content chunks                                              |
 | `interaction/openai+content`      | A 4 KB prompt and a 4 KB answer, `captureContent` and `emitLlmCalls` on, all masked |
@@ -42,9 +42,9 @@ Each run reports p50 and p99 per call, CPU time (`process.cpuUsage()`, which inc
 
 ## Load
 
-`npm run load` runs 200 concurrent workers at 500 interactions per second. Each interaction makes two wrapped calls with a tool call between them (every tenth one streams, and every fiftieth provider request fails with HTTP 429), followed by an MCP `tools/call` from a new user. Events go through `@rudderstack/rudder-sdk-node` to a local data plane. A second phase repeats the workload while the data plane answers HTTP 500.
+`npm run load` runs 200 concurrent workers at 500 interactions per second. Nine in ten interactions make two wrapped calls with a tool call between them, and every tenth makes one streamed call instead; every fiftieth provider request fails with HTTP 429. Each interaction is followed by an MCP `tools/call` from a new user. Events go through `@rudderstack/rudder-sdk-node` to a local data plane. A second phase repeats the workload while the data plane answers HTTP 500.
 
-The run fails if any event goes missing while the data plane is healthy, an interaction stays open, an MCP map grows past its cap (lowered to 2,000 so a short run evicts), the SDK reports an `internal` error, or the heap after garbage collection grows more than 25% (plus 8 MB) from the end of warm-up. On CI, 30 seconds at 500 interactions per second delivered all 15,000 answers and 15,000 tool calls; the heap went from 52 MB after warm-up to 45 MB at the end. Pull requests run 30 seconds; `main` and a nightly job run 5 minutes. `LOAD_SECONDS`, `LOAD_RATE` and `LOAD_WORKERS` change the run.
+The run fails if any prompt, answer or tool-call event goes missing while the data plane is healthy, an interaction stays open, an MCP map grows past its cap (lowered to 2,000 so a short run evicts), the SDK reports an `internal` error, the heap after garbage collection grows more than 25% (plus 8 MB) from the end of warm-up, the data plane rejected nothing in the second phase, or the flush after it recovers does not finish. On CI, 30 seconds at 500 interactions per second delivered all 15,000 answers and 15,000 tool calls; the heap went from 52 MB after warm-up to 45 MB at the end. Pull requests run 30 seconds; `main` and a nightly job run 5 minutes. `LOAD_SECONDS`, `LOAD_RATE` and `LOAD_WORKERS` change the run.
 
 Throughput is bounded by the RudderStack client, not this SDK: on the laptop, 3,000 interactions per second (about 9,000 events per second) went through without loss. A burst faster than the client sends fills its queue of 20,000 events (`maxInternalQueueSize`), and the client drops what does not fit. While the data plane is down, the client retries and then drops batches; the SDK's memory stays flat.
 
@@ -59,7 +59,7 @@ Throughput is bounded by the RudderStack client, not this SDK: on the laptop, 3,
 | Event properties                                 | 30,000 serialized bytes | fixed ([details](events.md))                                      |
 | RudderStack client queue                         | 20,000 events           | the client's `maxInternalQueueSize`                               |
 
-Reaching a limit is reported to `onError` as `limit_reached`; nothing is thrown into your code.
+What happens at each cap is in [Limits](configuration.md#limits); an event over the size budget loses its captured text first ([events](events.md)). Nothing is thrown into your code.
 
 ## Property tests
 
