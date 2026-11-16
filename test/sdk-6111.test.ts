@@ -1,8 +1,10 @@
 // SDK-6111 / SDK-6017: call merging and pending usage across pause edge cases.
 import { readFileSync } from 'node:fs';
-import { expect, it } from 'vitest';
-import { startInteraction, type LlmCall, type PausedInteraction } from '../src/index.ts';
+import { afterEach, expect, it } from 'vitest';
+import { configure, startInteraction, type LlmCall, type PausedInteraction } from '../src/index.ts';
 import { setup, type FakeAnalytics } from './helpers.ts';
+
+afterEach(() => configure({ limits: null }));
 
 const span: LlmCall = {
   provider: 'openai',
@@ -379,4 +381,76 @@ it('F6 a folded call event restored from JSON equals the one sent in process', (
   expect(restored.calls).toEqual(inProcess.calls);
   expect(restored.last).toMatchObject({ llm_call_count: 4, total_input_tokens: 100 });
   expect(inProcess.last).toMatchObject({ llm_call_count: 4, total_input_tokens: 100 });
+});
+
+interface CrossSdk {
+  snapshots: Array<{ written_by: string; snapshot: PausedInteraction }>;
+  reports: Array<{
+    source: 'wrapper' | 'span';
+    provider: string;
+    model: string;
+    input_tokens: number;
+    output_tokens: number;
+    started_ms: number;
+    ended_ms: number;
+  }>;
+  expected: { response: Record<string, unknown>; call_events: Array<Record<string, unknown>> };
+}
+const crossSdk = (
+  JSON.parse(
+    readFileSync(
+      new URL('../spec/fixtures/pause-pending-usage-v0.1.json', import.meta.url),
+      'utf8',
+    ),
+  ) as { cross_sdk: CrossSdk }
+).cross_sdk;
+
+it.each(crossSdk.snapshots)(
+  'F11 restores the pending calls $written_by wrote and merges their twins',
+  ({ snapshot }) => {
+    const a = setup({ emitLlmCalls: true });
+    const i = startInteraction({ resume: portable(snapshot) });
+    for (const report of crossSdk.reports)
+      i.recordCall({
+        provider: report.provider,
+        model: report.model,
+        integration: report.source === 'span' ? 'tracing' : 'openai',
+        inputTokens: report.input_tokens,
+        outputTokens: report.output_tokens,
+        startedAt: report.started_ms,
+        endedAt: report.ended_ms,
+      });
+    i.end();
+    expect(segments(a).at(-1)).toMatchObject(crossSdk.expected.response);
+    const calls = a.named('ai_llm_response_received').map((e) => e.properties);
+    expect(calls).toHaveLength(crossSdk.expected.call_events.length);
+    crossSdk.expected.call_events.forEach((want, n) => expect(calls[n]).toMatchObject(want));
+  },
+);
+
+it('F11 writes the shared pending-call keys, which Python and Go write too', () => {
+  const a = setup({ emitLlmCalls: true });
+  const i = startInteraction({ userId: 'u' });
+  const track = a.track.bind(a);
+  a.track = (m) => {
+    track(m);
+    if (m.event !== 'ai_response_received') return;
+    // Accepted during paused delivery: a timed span, and a timed wrapper call with unknown usage.
+    i.recordCall({ ...span, model: 'example-model', inputTokens: 3 });
+    i.recordCall({
+      provider: 'openai',
+      model: 'example-model',
+      integration: 'openai',
+      usageKnown: false,
+      startedAt: 200,
+      endedAt: 210,
+    });
+  };
+  const written = portable(i.pause()).pending_calls;
+  const fixture = (by: string) =>
+    crossSdk.snapshots.find((s) => s.written_by === by)?.snapshot.pending_calls ?? [];
+  expect(written).toEqual(fixture('node'));
+  // Every key Node.js writes has the same value in the other two; they may add keys of their own.
+  for (const by of ['python', 'go'])
+    fixture('node').forEach((record, n) => expect(fixture(by)[n]).toMatchObject(record));
 });

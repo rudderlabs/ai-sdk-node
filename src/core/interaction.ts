@@ -347,13 +347,11 @@ function resumeOptions(resume: unknown): InteractionOptions | undefined {
     ['report_count', 'successful_call_sequence', 'pending_compactions', 'call_sequence'].some(
       (key) => key in r && !integer(r[key as keyof PausedInteraction], 0),
     ) ||
-    !validPending(r.pending_calls, PENDING_CALL_FIELDS, [
-      'last',
-      'last_ok',
-      'history_only',
-      'unpriced',
-      'fees_unknown',
-    ]) ||
+    !validPending(
+      Array.isArray(r.pending_calls) ? r.pending_calls.map(canonicalPendingCall) : r.pending_calls,
+      PENDING_CALL_FIELDS,
+      ['last', 'last_ok', 'history_only', 'unpriced', 'fees_unknown'],
+    ) ||
     !validPending(r.pending_tools, PENDING_TOOL_FIELDS, ['overflow'])
   ) {
     warnOnce(
@@ -627,6 +625,24 @@ function restorePending(
       return [field, valid ? v : fallback];
     }),
   );
+}
+
+/**
+ * A `pending_calls` record under the shared keys. Snapshots written before SDK-6111 by Go
+ * (`twin_matched`, `usage_unknown`, RFC 3339 times) and Python (`started_ns`, `ended_ns`) still restore.
+ */
+function canonicalPendingCall(record: unknown): unknown {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return record;
+  const p = { ...(record as Record<string, unknown>) };
+  if (!('matched' in p) && 'twin_matched' in p) p.matched = p.twin_matched;
+  if (!('usage_known' in p) && typeof p.usage_unknown === 'boolean')
+    p.usage_known = !p.usage_unknown;
+  for (const edge of ['started', 'ended']) {
+    const [at, ns] = [p[`${edge}_at`], p[`${edge}_ns`]];
+    if (typeof at === 'string') p[`${edge}_at`] = Date.parse(at);
+    else if (at === undefined && typeof ns === 'number') p[`${edge}_at`] = ns / 1e6;
+  }
+  return p;
 }
 
 /** Rejects malformed portable fields through the normal unusable-snapshot path. */
@@ -2470,8 +2486,9 @@ export class Interaction {
         pauseReason: snapshot.outcome_hint.pauseReason,
       };
     if (typeof snapshot.integration === 'string') this.integration = snapshot.integration;
-    for (const p of Array.isArray(snapshot.pending_calls) ? snapshot.pending_calls : []) {
-      if (!p || typeof p !== 'object') continue;
+    for (const raw of Array.isArray(snapshot.pending_calls) ? snapshot.pending_calls : []) {
+      if (!raw || typeof raw !== 'object') continue;
+      const p = canonicalPendingCall(raw) as Record<string, unknown>;
       const restored = restorePending(p, PENDING_CALL_FIELDS);
       if (validSpanSource(p.span_source)) restored.spanSource = p.span_source;
       const c = {
@@ -2488,6 +2505,8 @@ export class Interaction {
         c.errorType = undefined;
       }
       if (p.fees_unknown === true) c.serverToolCostUsd = undefined;
+      // Go wrote a folded group's partial credits with this flag before SDK-6111.
+      if (p.uncredited === true) c.credits = undefined;
       // Neither marker: a folded group's unsent call event, not the last call's outcome.
       if (p.history_only === true && c.callEventPending && p.last !== true && p.last_ok !== true) {
         c.overflow = {
