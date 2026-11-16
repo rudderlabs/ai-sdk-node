@@ -218,7 +218,7 @@ export class RudderStackAdkPlugin extends BasePlugin {
     );
     const failure =
       errorType ??
-      (response.errorCode && !blocked && response.errorCode !== response.finishReason
+      (response.errorCode && !blocked && response.errorCode !== String(response.finishReason)
         ? errorTypeForError({ code: response.errorCode, message: response.errorMessage })
         : undefined);
     if (failure) turn.errorType = failure;
