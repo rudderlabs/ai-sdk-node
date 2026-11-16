@@ -150,6 +150,9 @@ function otelCallContext(
       parentSpanId,
     };
     if (!canSendSpan(candidate)) return undefined;
+    // Eligibility invokes capture/redaction hooks, which can end the span or interaction.
+    // Never adopt IDs whose OTel representation may already have been delivered.
+    if (interaction.ended || !otel.isRecording()) return undefined;
     if (seen.replaced)
       return { traceId, spanId: randomId(8), parentSpanId: spanId, otelReplacement: undefined };
     seen.replaced = true;
@@ -179,7 +182,7 @@ export function sdkOwnsCall(interaction: Interaction): boolean {
           : active.call
             ? (active as WrapperSpan)
             : undefined;
-      if (call && canSendSpan(call)) {
+      if (call && canSendSpan(call) && !call.ended && !interaction.ended) {
         call.otelCovered = true;
         return true;
       }
