@@ -116,9 +116,12 @@ it('keeps memory bounded and delivers every event under sustained load', async (
     const until = started + seconds * 1000;
     let next = started;
     let warm: Promise<void> | undefined;
+    // The first failure stops every worker at its next slot; it is rethrown once all have stopped.
+    let failure: { error: unknown } | undefined;
     await Promise.all(
       sessions.map(async ({ client }) => {
         for (;;) {
+          if (failure) break;
           // Each worker takes the next slot of a shared schedule of RATE starts per second. A late
           // worker starts from now instead of catching up, so a busy machine lowers the rate rather
           // than sending a burst bigger than the client's queue.
@@ -133,19 +136,25 @@ it('keeps memory bounded and delivers every event under sustained load', async (
           const n = seq++;
           const interactionId = await turn(n);
           done.interactions += 1;
-          await client.callTool({
-            name: 'lookup_order',
-            arguments: { order: `A-${String(n % 100)}` },
-            ...(interactionId
-              ? { _meta: { 'com.rudderstack/interaction_id': interactionId } }
-              : {}),
-          });
+          try {
+            await client.callTool({
+              name: 'lookup_order',
+              arguments: { order: `A-${String(n % 100)}` },
+              ...(interactionId
+                ? { _meta: { 'com.rudderstack/interaction_id': interactionId } }
+                : {}),
+            });
+          } catch (error) {
+            failure ??= { error };
+            break;
+          }
           done.mcpCalls += 1;
           if (warmup && !warm && performance.now() - started > seconds * 250) warm = warmup();
         }
       }),
     );
     await warm;
+    if (failure) throw failure.error;
     return (performance.now() - started) / 1000;
   }
 
