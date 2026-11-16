@@ -15,9 +15,10 @@ import { createSpanProcessor } from '../src/tracing/setup.ts';
 import { setup } from './helpers.ts';
 
 interface Node {
-  kind: 'interaction' | 'wrapper' | 'otel' | 'manual' | 'integration';
+  kind: 'interaction' | 'wrapper' | 'otel' | 'manual' | 'integration' | 'agents_delayed_model';
   label: string;
   operation?: string;
+  child_state?: string;
   end_before_children?: boolean;
   legacy?: boolean;
   framework_parent?: string;
@@ -28,8 +29,8 @@ interface Scenario {
   emit_spans: boolean;
   requires?: 'integration';
   tree: Node;
-  expected_spans: { label: string; parent: string | null }[];
-  call_span: string | null;
+  expected_spans: { label: string; parent: string | null; replaces?: string }[];
+  call_span: string | string[] | null;
   other_processors_see: string[];
 }
 const fixture = JSON.parse(
@@ -73,6 +74,63 @@ it.each(fixture.scenarios.map((s) => [s.name, s] as const))('%s', async (_, scen
         integrations.set(node.label, s);
         await withWrapperSpan(s.ctx, () => all(node.children));
         s.end();
+        return;
+      }
+      case 'agents_delayed_model': {
+        const {
+          setTracingDisabled,
+          setTraceProcessors,
+          withTrace,
+          withGenerationSpan,
+          withResponseSpan,
+          withFunctionSpan,
+        } = await import('@openai/agents');
+        const { RudderStackAgentsTraceProcessor } = await import('../src/openai-agents/index.ts');
+        let release!: () => void;
+        const gate = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        const processor = new RudderStackAgentsTraceProcessor();
+        setTracingDisabled(false);
+        setTraceProcessors([
+          {
+            onTraceStart: async () => {},
+            onTraceEnd: async () => {},
+            onSpanStart: async (s) => {
+              if (s.spanData.type === node.label) await gate;
+            },
+            onSpanEnd: async () => {},
+            forceFlush: async () => {},
+            shutdown: async () => {},
+          },
+          processor,
+        ]);
+        try {
+          await withTrace('run', () => {
+            const fn = async () => {
+              const child = (name: string, unlock: boolean) =>
+                withFunctionSpan(
+                  async () => {
+                    if (unlock) release();
+                    await new Promise((resolve) => setImmediate(resolve));
+                  },
+                  { data: { name } },
+                );
+              await child('lookup', node.child_state === 'unsent');
+              if (node.child_state === 'mixed') await child('second', true);
+              release();
+              await new Promise((resolve) => setImmediate(resolve));
+            };
+            return node.label === 'generation'
+              ? withGenerationSpan(fn, { data: { model: 'm' } })
+              : withResponseSpan(fn, { data: {} });
+          });
+          await new Promise((resolve) => setImmediate(resolve));
+        } finally {
+          release();
+          setTracingDisabled(true);
+          await processor.shutdown();
+        }
         return;
       }
       case 'otel':
@@ -120,7 +178,19 @@ it.each(fixture.scenarios.map((s) => [s.name, s] as const))('%s', async (_, scen
       label: label(p.span_name),
       parent: p.parent_span_id === null ? null : (ids.get(p.parent_span_id as string) ?? '?'),
     })),
-  ).toEqual(expect.arrayContaining(scenario.expected_spans));
+  ).toEqual(
+    expect.arrayContaining(scenario.expected_spans.map(({ label, parent }) => ({ label, parent }))),
+  );
+  for (const expected of scenario.expected_spans) {
+    if (!expected.replaces) continue;
+    const original = apm.getFinishedSpans().find((span) => span.name === expected.replaces)!;
+    const replacement = exported.find((span) => label(span.span_name) === expected.label)!;
+    expect(replacement).toMatchObject({
+      trace_id: original.spanContext().traceId,
+      span_id: original.spanContext().spanId,
+      parent_span_id: original.parentSpanContext?.spanId ?? null,
+    });
+  }
   expect(exported).toHaveLength(scenario.expected_spans.length);
   expect(
     apm
@@ -128,9 +198,12 @@ it.each(fixture.scenarios.map((s) => [s.name, s] as const))('%s', async (_, scen
       .map((s) => s.name)
       .sort(),
   ).toEqual([...scenario.other_processors_see].sort());
-  for (const call of a.named('ai_llm_response_received')) {
+  const calls = a.named('ai_llm_response_received');
+  for (const [index, call] of calls.entries()) {
     const id = call.properties.span_id as string | undefined;
-    expect(id === undefined ? null : ids.get(id)).toBe(scenario.call_span);
+    expect(id === undefined ? null : ids.get(id)).toBe(
+      Array.isArray(scenario.call_span) ? scenario.call_span[index] : scenario.call_span,
+    );
   }
   await provider.shutdown();
 });

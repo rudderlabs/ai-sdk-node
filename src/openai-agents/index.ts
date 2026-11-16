@@ -1166,7 +1166,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
         const key = `${span.traceId}:${span.spanId}`;
         // A model span joined to an OTel span keeps that span's ID. A child that started first
         // reserved another one: point the reservation, and children not yet sent, at the OTel ID.
-        if (node.span.ctx.otelOwned) {
+        if (node.span.ctx.otelReplaced) {
           const reserved = this.#ids.get(key);
           if (reserved) {
             // Reservations outlive finished nodes, so a sent child's link survives trace cleanup.
@@ -1179,8 +1179,9 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
             if (sentChild) {
               node.span.ctx.parentSpanId = node.span.ctx.spanId;
               node.span.ctx.spanId = reserved.id;
-              node.span.ctx.otelOwned = false;
-              node.span.ctx.otelOwner = undefined;
+              if (node.span.ctx.otelReplacement) node.span.ctx.otelReplacement.replaced = false;
+              node.span.ctx.otelReplaced = false;
+              node.span.ctx.otelReplacement = undefined;
             } else {
               for (const child of this.#spans.values())
                 if (child.traceId === span.traceId && child.parentId === span.spanId && child.span)
@@ -1202,7 +1203,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
         });
         // Framework roots retain the active SDK parent captured at start. A model span joined to
         // an OTel span keeps that span's parent, used if it is sent in the OTel span's place.
-        if (span.parentId && !node.span.ctx.otelOwned)
+        if (span.parentId && !node.span.ctx.otelReplaced)
           node.span.ctx.parentSpanId = this.#spanId(span.traceId, span.parentId, interaction);
         for (const child of this.#spans.values())
           if (child.traceId === span.traceId && child.parentId === span.spanId && child.span)

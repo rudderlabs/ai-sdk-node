@@ -77,36 +77,6 @@ export class RudderStackSpanExporter implements SpanExporter {
       resultCallback({ code: FAILED, error: new Error('RudderStackSpanExporter is shut down') });
       return;
     }
-    let failure: Error | undefined;
-    let remaining = spans.length;
-    const complete = (): void => {
-      resultCallback(failure ? { code: FAILED, error: failure } : { code: SUCCESS });
-    };
-    if (!remaining) complete();
-    // One failing track() must not cost the rest of the batch.
-    for (const span of spans)
-      this.exportSpan(span, (_sent, error) => {
-        failure ??= error;
-        if (--remaining === 0) complete();
-      });
-  }
-
-  /** @internal Settles a single span on actual delivery, including filter and size drops. */
-  exportSpan(span: ReadableSpan, done: (sent: boolean, error?: Error) => void): void {
-    if (this.isShutdown) {
-      done(false, new Error('RudderStackSpanExporter is shut down'));
-      return;
-    }
-    try {
-      if (!this.shouldExport(span)) {
-        done(false);
-        return;
-      }
-    } catch (error) {
-      reportError('user_callback', 'tracing.filter', error);
-      done(false);
-      return;
-    }
     // An explicit option wins; otherwise follow configure(), read now so a later configure() applies.
     const options = {
       ...this.options,
@@ -114,31 +84,43 @@ export class RudderStackSpanExporter implements SpanExporter {
         spans: resolveCapture([state.config.captureContent, this.options.captureContent]).spans,
       },
     };
+    // One failing track() must not cost the rest of the batch.
+    let failure: Error | undefined;
     const failed = (error: unknown): void => {
       const kind = errorKind(error);
       diag.error(`[rudderstack-ai] RudderStack track call failed (${kind})`);
-      done(false, new Error(`RudderStack track call failed (${kind})`));
+      failure ??= new Error(`RudderStack track call failed (${kind})`);
     };
-    let message;
-    try {
-      message = spanToTrackMessage(span, options, this.preset);
-    } catch (error) {
-      diag.error(`[rudderstack-ai] failed to map span "${span.name}"; skipped`, error);
-      done(false);
-      return;
+    const pending: Promise<void>[] = [];
+    for (const span of spans) {
+      try {
+        if (!this.shouldExport(span)) continue;
+      } catch (error) {
+        reportError('user_callback', 'tracing.filter', error);
+        continue;
+      }
+      let message;
+      try {
+        message = spanToTrackMessage(span, options, this.preset);
+      } catch (error) {
+        diag.error(`[rudderstack-ai] failed to map span "${span.name}"; skipped`, error);
+        continue;
+      }
+      if (!message) continue;
+      try {
+        const result = this.analytics.track(message);
+        if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
+          pending.push(Promise.resolve(result).then(() => undefined, failed));
+        }
+      } catch (error) {
+        failed(error);
+      }
     }
-    if (!message) {
-      done(false);
-      return;
-    }
-    try {
-      const result = this.analytics.track(message);
-      if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
-        void Promise.resolve(result).then(() => done(true), failed);
-      } else done(true);
-    } catch (error) {
-      failed(error);
-    }
+    const done = (): void => {
+      resultCallback(failure ? { code: FAILED, error: failure } : { code: SUCCESS });
+    };
+    if (pending.length) void Promise.all(pending).then(done);
+    else done();
   }
 
   /** Flushes the RudderStack client's queue. */

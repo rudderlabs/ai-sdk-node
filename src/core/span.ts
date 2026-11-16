@@ -10,7 +10,7 @@ import { stripBinary } from './normalize.js';
 import type { AnalyticsClient, MessageContext } from './types.js';
 import type { WrapperLibrary as SpanTrackWrapper, SpanIdentity } from '../tracing/types.js';
 import { rememberClient } from './emit.js';
-import { RudderStackAiError, reportError, safe } from './debug.js';
+import { reportError, safe } from './debug.js';
 import type { CallContent } from './call-content.js';
 import type { Interaction, LlmCall } from './interaction.js';
 import { state, type OtelCallOwner } from './state.js';
@@ -39,9 +39,9 @@ export interface SdkSpanContext {
   seq?: number | undefined;
   /** A provider wrapper's model call. */
   call?: boolean | undefined;
-  /** The call joined an enclosing OTel model-call span: its IDs, sent only if that span is not exported. */
-  otelOwned?: boolean | undefined;
-  otelOwner?: OtelCallOwner | undefined;
+  /** This call adopted an enclosing OTel model-call span’s IDs. */
+  otelReplaced?: boolean | undefined;
+  otelReplacement?: OtelCallOwner | undefined;
   /** Its event has been handed to the client: its IDs can no longer be rewritten. */
   sent?: boolean;
 }
@@ -104,60 +104,42 @@ function innermost(interaction: Interaction, extra?: SdkSpanContext): SdkSpanCon
 }
 /**
  * The active OTel model-call span a span processor saw start in this interaction, when it is
- * nested inside every active SDK span (or there is none): it already owns the call.
+ * nested inside every active SDK span (or there is none).
  */
-function otelCallOwner(
+function otelCallContext(
   interaction: Interaction,
   active: SdkSpanContext | undefined,
 ):
-  | { traceId: string; spanId: string; parentSpanId: string | undefined; otelOwner: OtelCallOwner }
+  | {
+      traceId: string;
+      spanId: string;
+      parentSpanId: string | undefined;
+      otelReplacement: OtelCallOwner | undefined;
+    }
   | undefined {
   try {
     if (interaction.ended) return undefined;
     const api = optionalRequire('@opentelemetry/api') as typeof OtelApi;
     const otel = api.trace.getSpan(api.context.active());
     const seen = otel ? state.otelCallSpans.get(otel) : undefined;
-    if (
-      seen?.interactionId !== interaction.id ||
-      !seen.eligible ||
-      seen.blocked ||
-      seen.done ||
-      !otel?.isRecording()
-    )
-      return undefined;
+    if (seen?.interactionId !== interaction.id || !otel?.isRecording()) return undefined;
     if ((innermost(interaction, active)?.seq ?? 0) > seen.seq) return undefined;
     const { traceId, spanId } = otel.spanContext();
+    if (seen.replaced)
+      return { traceId, spanId: randomId(8), parentSpanId: spanId, otelReplacement: undefined };
+    seen.replaced = true;
     // Fixes the interaction's SDK trace as a child span would, so a pause snapshot carries it.
-    interaction.spanTraceId(traceId);
+    interaction.spanTraceId(traceId, true);
     const parent = (otel as { parentSpanContext?: { spanId?: unknown } }).parentSpanContext;
     return {
       traceId,
       spanId,
       parentSpanId: validSpan(parent?.spanId) ? parent.spanId : undefined,
-      otelOwner: seen,
+      otelReplacement: seen,
     };
   } catch {
     return undefined;
   }
-}
-/** Sends a joined SDK span in its OTel owner's place, but only if the processor does not export the owner. */
-function deferToOwner(ctx: SdkSpanContext, send: () => void): void {
-  const owner = ctx.otelOwner;
-  if (!owner) return;
-  if (owner.done) {
-    if (!owner.exported) safe(send, 'span.fallback');
-    return;
-  }
-  owner.fallbacks ??= [];
-  if (owner.fallbacks.length < state.config.limits.maxMapEntries) owner.fallbacks.push(send);
-  else
-    reportError(
-      'limit_reached',
-      'span.fallback',
-      new RudderStackAiError(
-        'SDK spans held for one model-call span exceed maxMapEntries; dropped',
-      ),
-    );
 }
 /** @internal Whether a model-call span starting now belongs to a call an SDK span already owns. */
 export function sdkOwnsCall(interaction: Interaction): boolean {
@@ -210,8 +192,8 @@ export function beginWrapperSpan(
     if (active?.integrationSpan?.operation === 'chat') {
       return { ...active.integrationSpan.ctx, integrationSpan: active.integrationSpan };
     }
-    // An enclosing OTel model-call span owns the call too: join its ID, never touch the app's span.
-    const owner = otelCallOwner(interaction, active);
+    // The first SDK call takes the enclosing model-call span’s IDs.
+    const owner = otelCallContext(interaction, active);
     const ctx: WrapperSpan = owner
       ? {
           ...capturedDestination(interaction),
@@ -222,7 +204,7 @@ export function beginWrapperSpan(
           parent: active,
           seq: ++state.spanSeq,
           call: true,
-          otelOwned: true,
+          otelReplaced: owner.otelReplacement !== undefined,
         }
       : {
           ...capturedDestination(interaction),
@@ -235,7 +217,7 @@ export function beginWrapperSpan(
           seq: ++state.spanSeq,
           call: true,
         };
-    // Joined calls too: flush finishes an unread stream and settles its fallback.
+    // Flush also finishes unread streams with adopted IDs.
     registerPendingWrapperSpan(ctx, () => {
       // A synchronous report can reenter flush from a credits or transport callback.
       // Its owning completion finishes before flush resumes after its first await.
@@ -385,13 +367,6 @@ export function finishWrapperSpan(
     );
     ctx.ended = true;
     state.pendingWrapperSpans.delete(ctx);
-    return ctx.spanId;
-  }
-  if (ctx.otelOwned) {
-    ctx.ended = true;
-    ctx.finishedAt ??= Date.now();
-    state.pendingWrapperSpans.delete(ctx);
-    deferToOwner(ctx, () => sendWrapperSpan(ctx, interaction, call, content, httpStatus));
     return ctx.spanId;
   }
   ctx.finishing = true;
@@ -573,7 +548,7 @@ export function beginIntegrationSpan(
         ? undefined // A framework root takes the ambient SDK parent; the framework's own current span may be a sibling.
         : (parent?.ctx ?? sdkParent(interaction) ?? integrationParent(interaction));
     // A model run inside an OTel model-call span joins that span, like a wrapper.
-    const owner = operation === 'chat' ? otelCallOwner(interaction, active) : undefined;
+    const owner = operation === 'chat' ? otelCallContext(interaction, active) : undefined;
     const ctx: WrapperSpan = {
       ...capturedDestination(interaction),
       // Background framework work can retain a parent from an earlier interaction.
@@ -587,7 +562,7 @@ export function beginIntegrationSpan(
       ended: false,
       parent: active,
       seq: ++state.spanSeq,
-      otelOwned: owner !== undefined,
+      otelReplaced: owner?.otelReplacement !== undefined,
     };
     let attributes = initial;
     const result: IntegrationSpan = {
@@ -625,11 +600,7 @@ export function beginIntegrationSpan(
               interaction,
               error,
             );
-          if (!ctx.otelOwned) sendSpan();
-          else {
-            ctx.finishedAt ??= Date.now();
-            deferToOwner(ctx, sendSpan);
-          }
+          sendSpan();
           detach();
         }, 'integration.end');
       },

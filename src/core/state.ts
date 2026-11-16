@@ -157,22 +157,11 @@ export const DEFAULT_LIMITS: Readonly<Limits> = Object.freeze({
   maxMapEntries: 10_000,
 });
 
-/** An OTel model-call span that can own SDK calls, and the SDK spans to send if it is not exported. */
+/** A model-call span observed at start, shared across processors and package copies. */
 export interface OtelCallOwner {
   interactionId: string;
   seq: number;
-  /** Span processors that registered the span, and how many have decided at its end. */
-  registered: number;
-  settled: number;
-  /** Whether any of them exports it. */
-  exported: boolean;
-  /** Every registered processor has decided. */
-  done: boolean;
-  /** At least one processor would export it when it started: only then can it own calls. */
-  eligible: boolean;
-  /** A processor could not register this span: calls must keep their own spans. */
-  blocked?: boolean;
-  fallbacks?: Array<() => void> | undefined;
+  replaced: boolean;
 }
 
 // Shared through globalThis so an app that loads both the ESM and the CJS build

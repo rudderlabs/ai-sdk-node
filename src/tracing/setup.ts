@@ -1,6 +1,6 @@
 import { openInteraction } from '../core/interaction.js';
 import { asString } from './attributes.js';
-import { trace, TraceFlags, type Context } from '@opentelemetry/api';
+import { trace, type Context } from '@opentelemetry/api';
 import {
   BatchSpanProcessor,
   SimpleSpanProcessor,
@@ -13,10 +13,9 @@ import { NodeTracerProvider, type NodeTracerConfig } from '@opentelemetry/sdk-tr
 import { pendingClassifications } from '../core/classify.js';
 import { currentContext, currentInteraction } from '../core/context.js';
 import { resolveIdentity, type CookieIdentity } from '../core/cookies.js';
-import { RudderStackAiError, reportError, safe } from '../core/debug.js';
+import { reportError, safe } from '../core/debug.js';
 import { sdkOwnsCall } from '../core/span.js';
 import { state, type AiContextValues } from '../core/state.js';
-import { CLIENT_FLUSH_TIMEOUT_MS, deadline } from '../core/task.js';
 import type { AnalyticsClient } from '../core/types.js';
 import { ANONYMOUS_ID_ATTRIBUTE, INTERACTION_ID_ATTRIBUTE } from './constants.js';
 import { RudderStackSpanExporter } from './exporter.js';
@@ -101,12 +100,6 @@ export function createSpanProcessor(
     preset,
     productEvents ? analytics : false,
     linkTraceId,
-    processor === 'batch'
-      ? Math.min(
-          batchConfig?.exportTimeoutMillis ?? CLIENT_FLUSH_TIMEOUT_MS,
-          CLIENT_FLUSH_TIMEOUT_MS,
-        )
-      : CLIENT_FLUSH_TIMEOUT_MS,
   );
 }
 
@@ -167,19 +160,12 @@ class RudderStackSpanProcessor implements SpanProcessor {
     /** `productEvents` off: `false`; on: the setup's client (if any) for span-built events. */
     private readonly analytics: AnalyticsClient | undefined | false,
     private readonly linkTraceId: boolean,
-    private readonly ownerExportTimeoutMs: number,
   ) {}
 
   // Spans of the SDK's own calls (the classifier): neither exported nor recorded.
   readonly #untracked = new WeakSet<object>();
   // Model-call spans inside a call an SDK span already sends: recorded, never exported.
   readonly #covered = new WeakSet<object>();
-  #coveredAny = false;
-  // Owner spans this processor registered and has not decided on yet.
-  readonly #owned = new Set<object>();
-  // Registration survives settlement: a span ending during shutdown must never enter the batch.
-  readonly #registered = new WeakSet<object>();
-  readonly #exporting = new Map<object, Promise<void>>();
   // Shut down: exports nothing, so it never claims or covers a call.
   #closed = false;
   // Identity a non-AI span would carry, kept off the span (it reaches other exporters) so AI
@@ -205,76 +191,21 @@ class RudderStackSpanProcessor implements SpanProcessor {
     this.inner.onStart(span, parentContext);
   }
 
-  /** One span per call: the outer of an SDK call span and an OTel model-call span owns it. */
+  /** Observe nesting once; SDK calls replace outer spans independently of export decisions. */
   #dedup(span: Span): void {
     if (this.#closed) return;
     const interaction = currentInteraction() ?? state.spanStore.getStore()?.interaction;
     if (!interaction || interaction.ended || spanRole(span, this.preset) !== 'llm') return;
     if (sdkOwnsCall(interaction)) {
       this.#covered.add(span);
-      this.#coveredAny = true;
       return;
     }
-    if (!(span.spanContext().traceFlags & TraceFlags.SAMPLED)) return;
-    let owner = state.otelCallSpans.get(span);
-    if (!owner) {
-      owner = {
+    if (!state.otelCallSpans.has(span))
+      state.otelCallSpans.set(span, {
         interactionId: interaction.id,
         seq: ++state.spanSeq,
-        registered: 0,
-        settled: 0,
-        exported: false,
-        done: false,
-        eligible: false,
-      };
-      state.otelCallSpans.set(span, owner);
-    }
-    if (this.#owned.size >= state.config.limits.maxMapEntries) {
-      if (!owner.blocked)
-        reportError(
-          'limit_reached',
-          'span.owner',
-          new RudderStackAiError(
-            'open model-call spans exceed maxMapEntries; calls inside send their own span',
-          ),
-        );
-      owner.blocked = true;
-      return;
-    }
-    // Every processor that sees it decides at its end; it can own a call only if one would export it now.
-    const accepts = this.#exports(span);
-    // User filters may synchronously shut this processor down.
-    if (this.#closed) return;
-    owner.registered++;
-    owner.eligible ||= accepts;
-    this.#owned.add(span);
-    this.#registered.add(span);
-  }
-
-  /** The export filter's answer; a throwing user filter means no. */
-  #exports(span: ReadableSpan): boolean {
-    try {
-      return this.exporter.shouldExport(span);
-    } catch (error) {
-      reportError('user_callback', 'tracing.filter', error);
-      return false;
-    }
-  }
-
-  /**
-   * Settles once on whether this processor actually sent an owner span. Once every processor
-   * that registered it has settled and none sent it, the SDK spans that joined it are sent in its place.
-   */
-  #settleOwner(span: ReadableSpan, exported: boolean): void {
-    if (!this.#owned.delete(span)) return;
-    const owner = state.otelCallSpans.get(span);
-    if (!owner) return;
-    owner.exported ||= exported;
-    if (++owner.settled < owner.registered) return;
-    owner.done = true;
-    const fallbacks = owner.fallbacks;
-    owner.fallbacks = undefined;
-    if (!owner.exported) for (const send of fallbacks ?? []) safe(send, 'span.fallback');
+        replaced: false,
+      });
   }
 
   /**
@@ -328,55 +259,13 @@ class RudderStackSpanProcessor implements SpanProcessor {
         recordSpan(span, this.preset, this.analytics);
       }
     });
-    if (!this.#owned.has(span)) {
-      if (this.#registered.has(span)) return;
-      if (!this.#coveredAny || !this.#covered.has(span)) this.inner.onEnd(span);
-      return;
-    }
-    if (this.#closed) {
-      this.#settleOwner(span, false);
-      return;
-    }
-    // Register before scheduling: flush/shutdown must see even exports not started yet.
-    let complete!: () => void;
-    const pending = new Promise<void>((resolve) => {
-      complete = resolve;
-    });
-    this.#exporting.set(span, pending);
-    // Mapping and track() may block or throw. Keep them off the application's span.end() call.
-    setImmediate(() => {
-      this.exporter.exportSpan(span, (sent) => {
-        this.#settleOwner(span, sent);
-        this.#exporting.delete(span);
-        complete();
-      });
-    });
-  }
-
-  async #pendingExports(): Promise<void> {
-    if (!this.#exporting.size) return;
-    const until = deadline(this.ownerExportTimeoutMs);
-    try {
-      const finished = await Promise.race([
-        Promise.all(this.#exporting.values()).then(() => true),
-        until.wait,
-      ]);
-      if (!finished)
-        reportError(
-          'flush_timeout',
-          'tracing.flush',
-          new RudderStackAiError('owner span exports did not finish before the flush deadline'),
-        );
-      // A timeout bounds the wait only: each export still settles on its own delivery result.
-    } finally {
-      until.clear();
-    }
+    if (state.otelCallSpans.get(span)?.replaced || this.#covered.has(span)) return;
+    if (!this.#closed) this.inner.onEnd(span);
   }
 
   async forceFlush(): Promise<void> {
     // Labels still being computed go out with this flush.
     await pendingClassifications();
-    await this.#pendingExports();
     // BatchSpanProcessor never calls the exporter's forceFlush, so the client queue needs a nudge.
     await this.inner.forceFlush();
     await this.exporter.forceFlush();
@@ -384,11 +273,7 @@ class RudderStackSpanProcessor implements SpanProcessor {
 
   async shutdown(): Promise<void> {
     this.#closed = true;
-    // Owners still open never reach this exporter: their joined SDK spans go out instead.
-    for (const span of [...this.#owned])
-      if (!this.#exporting.has(span)) this.#settleOwner(span as ReadableSpan, false);
     await pendingClassifications();
-    await this.#pendingExports();
     await this.inner.shutdown();
   }
 }
