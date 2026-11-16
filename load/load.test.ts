@@ -168,7 +168,7 @@ it('keeps memory bounded and delivers every event under sustained load', async (
   dataPlane.failing = true;
   const phase2 = await phase(SECONDS / 2);
   dataPlane.failing = false;
-  await flush({ timeoutMs: 30_000 });
+  const recovered = await flush({ timeoutMs: 30_000 });
   await Promise.all(sessions.map(({ client }) => client.close()));
   const endHeap = await heapAfterGc();
   const calls = callState(SERVER);
@@ -200,6 +200,10 @@ it('keeps memory bounded and delivers every event under sustained load', async (
     responses: sent1.interactions,
     mcpCalls: sent1.mcpCalls,
   });
+  expect(dataPlane.rejectedBatches, 'phase 2 never reached a failing data plane').toBeGreaterThan(
+    0,
+  );
+  expect(recovered, 'flush after the data plane recovered').toBe(true);
   expect(state.openInteractions.size).toBe(0);
   expect(state.pausedInteractions.size).toBe(0);
   for (const size of Object.values(maps)) expect(size).toBeLessThanOrEqual(MAX_MAP_ENTRIES);

@@ -36,7 +36,12 @@ function settings({ captureContent = false, emitSpans = false, emitLlmCalls = fa
 }
 
 async function consume(client: OpenAI): Promise<void> {
-  const stream = await client.chat.completions.create({ ...chatParams, stream: true });
+  // Ask for usage on both sides: the fake always sends it, and the wrapper would otherwise hide it.
+  const stream = await client.chat.completions.create({
+    ...chatParams,
+    stream: true,
+    stream_options: { include_usage: true },
+  });
   for await (const _ of stream);
 }
 
