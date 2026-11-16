@@ -483,18 +483,12 @@ export class SessionTracker {
       return;
     }
     // Past the call cap: counted by name and server, without arguments, results or outcomes.
-    const foldKey = JSON.stringify([tool.name, tool.mcpServer, tool.errorType]);
+    const foldKey = JSON.stringify([tool.name, tool.mcpServer]);
     const folded = turn.foldedTools.get(foldKey);
     if (folded) folded.count++;
     else
       turn.foldedTools.set(foldKey, {
-        tool: {
-          name: tool.name,
-          mcpServer: tool.mcpServer,
-          agentName: tool.agentName,
-          error: tool.error,
-          errorType: tool.errorType,
-        },
+        tool: { name: tool.name, mcpServer: tool.mcpServer, agentName: tool.agentName },
         count: 1,
       });
   }
