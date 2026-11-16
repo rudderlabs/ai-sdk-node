@@ -480,6 +480,8 @@ interface RecordedTool {
   agentKey?: string;
   /** Order in its segment; a carried tool starts the next segment at 0, before every new call. */
   order?: number;
+  /** Stamp of the model call whose agent it took, so a merge that names that agent re-keys it. */
+  keyCall?: number | undefined;
 }
 
 const TOOL_STATUS = (tool: RecordedTool) =>
@@ -601,6 +603,8 @@ interface RecordedCall {
   callEventPending?: boolean;
   /** 1-based order of the call in its interaction (the first call a folded or aggregate report stands for). */
   callIndex?: number;
+  /** Its stamp in the segment's order of model and tool calls (SDK-6017). */
+  order?: number | undefined;
   spanId?: string | undefined;
   /** Masked input and output text, until the call event is sent. */
   content?: CallContent | undefined;
@@ -1848,7 +1852,10 @@ export class Interaction {
             (earlier.callPurpose === undefined && recorded.callPurpose !== undefined) ||
             (earlier.byok === undefined && recorded.byok !== undefined) ||
             (earlier.fallbackUsed === undefined && recorded.fallbackUsed !== undefined);
-          earlier.agentName ??= recorded.agentName;
+          if (!nonEmpty(earlier.agentName) && nonEmpty(recorded.agentName)) {
+            earlier.agentName = recorded.agentName;
+            this.#restampCall(earlier);
+          }
           earlier.callPurpose ??= recorded.callPurpose;
           // A repeat published its flags before user code; do not restore stale flags after reentry.
           if (!repeat && !(earlier === retained && earlier.matched)) {
@@ -1877,7 +1884,7 @@ export class Interaction {
     this.#callCount++;
     recorded.reportSequence = this.#callCount;
     this.#writes++;
-    this.#stampCall(recorded.agentName);
+    this.#stampCall(recorded);
     recorded.callIndex = this.#callSeq + 1;
     this.#callSeq += callCount;
     this.#noteCallOutcome(recorded);
@@ -1931,7 +1938,9 @@ export class Interaction {
     // A twin that stands for more calls takes more places in `call_index`.
     this.#callSeq += Math.max(0, later.callCount - kept.callCount);
     kept.pricingRevision = (kept.pricingRevision ?? 0) + 1;
+    const named = !nonEmpty(kept.agentName);
     mergeTwin(kept, later);
+    if (named && nonEmpty(kept.agentName)) this.#restampCall(kept);
     // A merge does not advance the call count. Drop a generic app hint when
     // the latest report supplies a specific provider or finish-reason hint.
     if (
@@ -1972,9 +1981,30 @@ export class Interaction {
   }
 
   /** A model call by an agent settles the wait on that agent's earlier tool calls (SDK-6017). */
-  #stampCall(agentName: string | undefined): void {
-    this.#lastAgent = nonEmpty(agentName) ?? '';
-    this.#agentCalls.set(this.#lastAgent, ++this.#order);
+  #stampCall(call: RecordedCall): void {
+    this.#lastAgent = nonEmpty(call.agentName) ?? '';
+    call.order = ++this.#order;
+    this.#agentCalls.set(this.#lastAgent, call.order);
+  }
+
+  /**
+   * A merge named the agent of a call stamped without one: its stamp moves to that agent, with
+   * the tools that took its empty key, as if the call had been recorded with the agent (SDK-6017).
+   */
+  #restampCall(call: RecordedCall): void {
+    const agent = nonEmpty(call.agentName);
+    // A folded call keeps only totals, under the agent it was folded with.
+    if (agent === undefined || call.order === undefined || !this.#calls.includes(call)) return;
+    if (this.#agentCalls.get(this.#lastAgent) === call.order) this.#lastAgent = agent;
+    const agentless = this.#allCalls().filter((c) => !nonEmpty(c.agentName));
+    const latest = Math.max(0, ...agentless.map((c) => c.order ?? 0));
+    if (latest) this.#agentCalls.set('', latest);
+    else this.#agentCalls.delete('');
+    this.#agentCalls.set(agent, Math.max(this.#agentCalls.get(agent) ?? 0, call.order));
+    for (const tool of this.#tools) if (tool.keyCall === call.order) tool.agentKey = agent;
+    // A tick of its own: a pause in progress settles its tool events again.
+    this.#order++;
+    this.#writes++;
   }
 
   #admitSeen(key: string, call: RecordedCall): void {
@@ -2120,8 +2150,10 @@ export class Interaction {
     if (!this.#overflow.size && !this.#toolOverflow.size) this.#capReached(max);
     const key = breakdownKey(call);
     const folded = this.#overflow.get(key);
-    if (folded) foldCall(folded, call);
-    else {
+    if (folded) {
+      foldCall(folded, call);
+      folded.order = call.order;
+    } else {
       const first: RecordedCall = {
         ...call,
         matched: true,
@@ -2238,6 +2270,7 @@ export class Interaction {
     if (this.#tools.length < max) {
       // Wrappers record a call's tools right after it, so those take that call's agent.
       tool.agentKey = nonEmpty(agentName) ?? this.#lastAgent;
+      if (!nonEmpty(agentName)) tool.keyCall = this.#agentCalls.get(this.#lastAgent);
       tool.order = ++this.#order;
       this.#tools.push(tool);
       this.#writes++;
@@ -2573,6 +2606,7 @@ export class Interaction {
             () => {
               // Redactors can add tools, and delivering events can record more calls and tools. They
               // belong to this segment: settle their events, until none is added, before its totals.
+              // The monotonic counter includes calls, tools and agent changes that can end a wait.
               for (let writes = -1; writes !== this.#writes;) {
                 writes = this.#writes;
                 for (const tool of this.#tools)
@@ -2778,8 +2812,11 @@ export class Interaction {
     this.#order = 0;
     this.#agentCalls.clear();
     this.#lastAgent = '';
-    for (const tool of this.#tools) tool.order = 0;
-    for (const call of this.#allCalls()) this.#stampCall(call.agentName);
+    for (const tool of this.#tools) {
+      tool.order = 0;
+      tool.keyCall = undefined;
+    }
+    for (const call of this.#allCalls()) this.#stampCall(call);
   }
 
   /** Canonical snapshot order also determines in-process history eviction. */

@@ -291,6 +291,76 @@ describe.each(['in-process', 'json'] as const)('declared rules around a pause (%
   });
 });
 
+describe.each(['first segment', 'after a JSON restore'] as const)(
+  'a merge that names the agent of a call (%s)',
+  (where) => {
+    const started = (): Interaction => {
+      const first = startInteraction({ userId: 'u' });
+      if (where === 'first segment') return first;
+      return startInteraction({ resume: portable(first.pause()) });
+    };
+    const counts = (a: FakeAnalytics) => toolCounts(a).slice(where === 'first segment' ? 0 : 1);
+    const timed = (from: number, extra: Partial<LlmCall> = {}): LlmCall => ({
+      ...call(),
+      startedAt: from,
+      endedAt: from + 100,
+      ...extra,
+    });
+    const tool = { id: 's1', name: 'search' };
+
+    it.each(['tool after', 'tool before'] as const)(
+      'by response ID moves its stamp and its tools to that agent (%s)',
+      (order) => {
+        const a = setup({ eventRules: { tools: { search: 'Searched' } } });
+        const i = started();
+        i.recordCall({ ...call(), responseId: 'resp_1' });
+        if (order === 'tool before') i.recordToolCall(1, [tool]);
+        // A framework reports the same response again and knows the agent.
+        i.recordCall({ ...call('researcher'), responseId: 'resp_1' });
+        if (order === 'tool after') i.recordToolCall(1, [tool]);
+        i.recordCall(call('researcher'));
+        i.pause();
+        // The researcher moved on: the pause does not wait on its tool.
+        expect(counts(a)).toEqual([1]);
+        expect(toolEvents(a, 'Searched')).toEqual([['s1', 'unknown']]);
+      },
+    );
+
+    it('leaves a tool of an earlier agentless call waiting on that call', () => {
+      const a = setup({});
+      const i = started();
+      i.recordCall(timed(1000));
+      i.recordToolCall(1, [tool]);
+      i.recordCall(timed(3000));
+      // The second call turns out to be the planner's: no agentless call follows the tool.
+      i.recordCall(timed(3000, { integration: 'tracing', agentName: 'planner' }));
+      i.pause();
+      expect(counts(a)).toEqual([0]);
+      i.recordToolResult('s1', { error: false });
+      i.end();
+      expect(counts(a)).toEqual([0, 1]);
+    });
+
+    it('recorded while a pause settles its tool events ends the wait before the totals', () => {
+      const a = setup({ eventRules: { tools: { search: 'Searched', lookup: 'Looked Up' } } });
+      const i = started();
+      i.recordToolCall(1, [{ ...tool, agentName: 'researcher' }]);
+      i.recordCall(timed(1000));
+      i.recordToolCall(1, [{ name: 'lookup' }]);
+      const track = a.track.bind(a);
+      a.track = (message) => {
+        track(message);
+        // The span twin names the researcher for the call after its tool, in the last callback.
+        if (message.event === 'Looked Up')
+          i.recordCall(timed(1000, { integration: 'tracing', agentName: 'researcher' }));
+      };
+      i.pause();
+      expect(counts(a)).toEqual([2]);
+      expect(toolEvents(a, 'Searched')).toEqual([['s1', 'unknown']]);
+    });
+  },
+);
+
 it('never counts a pending tool of a run that is not resumed', () => {
   const a = setup({ eventRules: { tools: { approve_me: 'Approved' } } });
   const i = startInteraction({ userId: 'u' });

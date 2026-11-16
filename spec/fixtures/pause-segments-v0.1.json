@@ -7158,6 +7158,261 @@
       }
     },
     {
+      "name": "agentless call named by its span twin before its tool",
+      "description": "A wrapper reports a call without an agent and the span twin of that call names the researcher. The tool recorded next has no agent of its own and takes the researcher's, not the stale empty key, so the researcher's later call ends its wait and the paused segment counts it.",
+      "config": {
+        "event_rules": {
+          "tools": {
+            "search": "Searched"
+          }
+        }
+      },
+      "steps": [
+        {
+          "op": "record_call",
+          "provider": "openai",
+          "model": "gpt-4.1",
+          "input_tokens": 10,
+          "started_ms": 1000,
+          "ended_ms": 2000
+        },
+        {
+          "op": "record_call",
+          "source": "span",
+          "provider": "openai",
+          "model": "gpt-4.1",
+          "input_tokens": 10,
+          "started_ms": 1000,
+          "ended_ms": 2000,
+          "agent_name": "researcher"
+        },
+        {
+          "op": "record_tool_call",
+          "calls": [
+            {
+              "id": "s1",
+              "name": "search"
+            }
+          ]
+        },
+        {
+          "op": "record_call",
+          "provider": "openai",
+          "model": "gpt-4.1",
+          "input_tokens": 20,
+          "started_ms": 3000,
+          "ended_ms": 4000,
+          "agent_name": "researcher"
+        },
+        {
+          "op": "pause"
+        },
+        {
+          "op": "resume"
+        },
+        {
+          "op": "end"
+        }
+      ],
+      "expected": {
+        "segments": [
+          {
+            "response_status": "paused",
+            "llm_call_count": 2,
+            "tool_call_count": 1
+          },
+          {
+            "llm_call_count": 0,
+            "tool_call_count": 0
+          }
+        ],
+        "call_events": [],
+        "tool_events": [
+          {
+            "event": "Searched",
+            "tool_call_id": "s1",
+            "tool_status": "unknown"
+          }
+        ]
+      }
+    },
+    {
+      "name": "agentless call named by its span twin after its tool",
+      "description": "The other arrival order: the tool is recorded right after the agentless wrapper call and the span twin names the researcher afterwards. The tool took that call's agent, so it follows the call to the researcher, whose later call ends its wait.",
+      "config": {
+        "event_rules": {
+          "tools": {
+            "search": "Searched"
+          }
+        }
+      },
+      "steps": [
+        {
+          "op": "record_call",
+          "provider": "openai",
+          "model": "gpt-4.1",
+          "input_tokens": 10,
+          "started_ms": 1000,
+          "ended_ms": 2000
+        },
+        {
+          "op": "record_tool_call",
+          "calls": [
+            {
+              "id": "s1",
+              "name": "search"
+            }
+          ]
+        },
+        {
+          "op": "record_call",
+          "source": "span",
+          "provider": "openai",
+          "model": "gpt-4.1",
+          "input_tokens": 10,
+          "started_ms": 1000,
+          "ended_ms": 2000,
+          "agent_name": "researcher"
+        },
+        {
+          "op": "record_call",
+          "provider": "openai",
+          "model": "gpt-4.1",
+          "input_tokens": 20,
+          "started_ms": 3000,
+          "ended_ms": 4000,
+          "agent_name": "researcher"
+        },
+        {
+          "op": "pause"
+        },
+        {
+          "op": "resume"
+        },
+        {
+          "op": "end"
+        }
+      ],
+      "expected": {
+        "segments": [
+          {
+            "response_status": "paused",
+            "llm_call_count": 2,
+            "tool_call_count": 1
+          },
+          {
+            "llm_call_count": 0,
+            "tool_call_count": 0
+          }
+        ],
+        "call_events": [],
+        "tool_events": [
+          {
+            "event": "Searched",
+            "tool_call_id": "s1",
+            "tool_status": "unknown"
+          }
+        ]
+      }
+    },
+    {
+      "name": "span twin names another agent than the tool's later caller, then JSON restore",
+      "description": "After a JSON restore, the span twin names the planner for an agentless wrapper call. The tool recorded after it takes the planner's key, so a later agentless call no longer ends its wait: it is carried through the next restore and counted when it runs.",
+      "config": {
+        "event_rules": {
+          "tools": {
+            "search": "Searched"
+          }
+        }
+      },
+      "steps": [
+        {
+          "op": "record_call",
+          "provider": "openai",
+          "model": "gpt-4.1",
+          "input_tokens": 5
+        },
+        {
+          "op": "pause",
+          "json": true
+        },
+        {
+          "op": "record_call",
+          "provider": "openai",
+          "model": "gpt-4.1",
+          "input_tokens": 10,
+          "started_ms": 1000,
+          "ended_ms": 2000
+        },
+        {
+          "op": "record_call",
+          "source": "span",
+          "provider": "openai",
+          "model": "gpt-4.1",
+          "input_tokens": 10,
+          "started_ms": 1000,
+          "ended_ms": 2000,
+          "agent_name": "planner"
+        },
+        {
+          "op": "record_tool_call",
+          "calls": [
+            {
+              "id": "s1",
+              "name": "search"
+            }
+          ]
+        },
+        {
+          "op": "record_call",
+          "provider": "openai",
+          "model": "gpt-4.1",
+          "input_tokens": 20,
+          "started_ms": 3000,
+          "ended_ms": 4000
+        },
+        {
+          "op": "pause",
+          "json": true
+        },
+        {
+          "op": "record_tool_result",
+          "id": "s1",
+          "result": "ok",
+          "error": false
+        },
+        {
+          "op": "end"
+        }
+      ],
+      "expected": {
+        "segments": [
+          {
+            "response_status": "paused",
+            "llm_call_count": 1,
+            "tool_call_count": 0
+          },
+          {
+            "response_status": "paused",
+            "llm_call_count": 2,
+            "tool_call_count": 0
+          },
+          {
+            "llm_call_count": 0,
+            "tool_call_count": 1
+          }
+        ],
+        "call_events": [],
+        "tool_events": [
+          {
+            "event": "Searched",
+            "tool_call_id": "s1",
+            "tool_status": "success"
+          }
+        ]
+      }
+    },
+    {
       "name": "cancelled restored non-explicit credits json span retained 0 unchanged end late None",
       "config": {
         "emit_llm_calls": true
