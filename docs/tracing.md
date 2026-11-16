@@ -257,15 +257,20 @@ const provider = new BasicTracerProvider({
   spanProcessors: [createSpanProcessor({ analytics, productEvents: true, processor: 'simple' })],
 });
 const telemetry = {
+  recordInputs: false, // also keeps tool descriptions and schemas off the spans
+  recordOutputs: false,
   integrations: [new OpenTelemetry({ tracer: provider.getTracer('convex-action') })],
 };
-await aiInteraction({ analytics, userId, conversationId }, () =>
-  generateText({ model, prompt, telemetry }),
-);
-await provider.forceFlush(); // after the interaction ends, before the action returns
+try {
+  await aiInteraction({ analytics, userId, conversationId }, () =>
+    generateText({ model, prompt, telemetry }),
+  );
+} finally {
+  await provider.forceFlush(); // after the interaction ends, before the action returns
+}
 ```
 
-The default Convex runtime cannot load the SDK's Node APIs; `aiInteraction` async context works in Node actions. An anonymous local backend needs no Convex account (`CONVEX_AGENT_MODE=anonymous npx convex dev` with this version). Fully consume streams inside the interaction, and flush after it ends. Pass one telemetry integration per call; registering integrations again on successive actions can duplicate calls or retain an earlier client. The same setup works around the agent component's `generateText` / `streamText`; register the component and supply a thread. The guide's legacy `ai.*` spans need the [Vercel preset](#vercel-ai-sdk-v7); the generic processor exports them but does not build their model/tool product events.
+The default Convex runtime cannot load the SDK's Node APIs; `aiInteraction` async context works in Node actions. An anonymous local backend needs no Convex account (`CONVEX_AGENT_MODE=anonymous npx convex dev` with this version). Fully consume streams inside the interaction, and flush after it ends. Pass one telemetry integration per call; registering integrations again on successive actions can duplicate calls or retain an earlier client. Keep `recordInputs: false` while `captureContent` is off: with inputs recorded, the AI SDK puts tool descriptions and schemas in `gen_ai.tool.definitions`, which the processor exports as is. The same setup works around the agent component's `generateText` / `streamText`; register the component and supply a thread. The component stores the thread's prompts and outputs in Convex by default, whatever `captureContent` says; pass `storageOptions: { saveMessages: 'none' }` where that is unwanted. If you use `LegacyOpenTelemetry`, replace `createSpanProcessor` with `createVercelAISDKSpanProcessor` ([Vercel preset](#vercel-ai-sdk-v7)); the generic processor exports its `ai.*` spans but does not build model or tool product events from them.
 
 ## Span events
 
