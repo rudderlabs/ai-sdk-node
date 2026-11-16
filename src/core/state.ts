@@ -168,6 +168,8 @@ export interface OtelCallOwner {
   exported: boolean;
   /** Every registered processor has decided. */
   done: boolean;
+  /** At least one processor would export it when it started: only then can it own calls. */
+  eligible: boolean;
   fallbacks?: Array<() => void> | undefined;
 }
 

@@ -10,7 +10,7 @@ import { stripBinary } from './normalize.js';
 import type { AnalyticsClient, MessageContext } from './types.js';
 import type { WrapperLibrary as SpanTrackWrapper, SpanIdentity } from '../tracing/types.js';
 import { rememberClient } from './emit.js';
-import { reportError, safe } from './debug.js';
+import { RudderStackAiError, reportError, safe } from './debug.js';
 import type { CallContent } from './call-content.js';
 import type { Interaction, LlmCall } from './interaction.js';
 import { state, type OtelCallOwner } from './state.js';
@@ -115,9 +115,17 @@ function otelCallOwner(
     const api = optionalRequire('@opentelemetry/api') as typeof OtelApi;
     const otel = api.trace.getSpan(api.context.active());
     const seen = otel ? state.otelCallSpans.get(otel) : undefined;
-    if (seen?.interactionId !== interaction.id || !otel?.isRecording()) return undefined;
+    if (
+      seen?.interactionId !== interaction.id ||
+      !seen.eligible ||
+      seen.done ||
+      !otel?.isRecording()
+    )
+      return undefined;
     if ((innermost(interaction, active)?.seq ?? 0) > seen.seq) return undefined;
     const { traceId, spanId } = otel.spanContext();
+    // Fixes the interaction's SDK trace as a child span would, so a pause snapshot carries it.
+    interaction.spanTraceId(traceId);
     const parent = (otel as { parentSpanContext?: { spanId?: unknown } }).parentSpanContext;
     return {
       traceId,
@@ -133,8 +141,20 @@ function otelCallOwner(
 function deferToOwner(ctx: SdkSpanContext, send: () => void): void {
   const owner = ctx.otelOwner;
   if (!owner) return;
-  if (!owner.done) (owner.fallbacks ??= []).push(send);
-  else if (!owner.exported) safe(send, 'span.fallback');
+  if (owner.done) {
+    if (!owner.exported) safe(send, 'span.fallback');
+    return;
+  }
+  owner.fallbacks ??= [];
+  if (owner.fallbacks.length < state.config.limits.maxMapEntries) owner.fallbacks.push(send);
+  else
+    reportError(
+      'limit_reached',
+      'span.fallback',
+      new RudderStackAiError(
+        'SDK spans held for one model-call span exceed maxMapEntries; dropped',
+      ),
+    );
 }
 /** @internal Whether a model-call span starting now belongs to a call an SDK span already owns. */
 export function sdkOwnsCall(interaction: Interaction): boolean {

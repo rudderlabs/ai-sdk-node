@@ -13,7 +13,7 @@ import { NodeTracerProvider, type NodeTracerConfig } from '@opentelemetry/sdk-tr
 import { pendingClassifications } from '../core/classify.js';
 import { currentContext, currentInteraction } from '../core/context.js';
 import { resolveIdentity, type CookieIdentity } from '../core/cookies.js';
-import { reportError, safe } from '../core/debug.js';
+import { RudderStackAiError, reportError, safe } from '../core/debug.js';
 import { sdkOwnsCall } from '../core/span.js';
 import { state, type AiContextValues } from '../core/state.js';
 import type { AnalyticsClient } from '../core/types.js';
@@ -169,6 +169,8 @@ class RudderStackSpanProcessor implements SpanProcessor {
   #coveredAny = false;
   // Owner spans this processor registered and has not decided on yet.
   readonly #owned = new Set<object>();
+  // Shut down: exports nothing, so it never claims or covers a call.
+  #closed = false;
   // Identity a non-AI span would carry, kept off the span (it reaches other exporters) so AI
   // descendants can still inherit it.
   readonly #heldIdentity = new WeakMap<object, Identity>();
@@ -194,28 +196,51 @@ class RudderStackSpanProcessor implements SpanProcessor {
 
   /** One span per call: the outer of an SDK call span and an OTel model-call span owns it. */
   #dedup(span: Span): void {
+    if (this.#closed) return;
     const interaction = currentInteraction() ?? state.spanStore.getStore()?.interaction;
     if (!interaction || interaction.ended || spanRole(span, this.preset) !== 'llm') return;
     if (sdkOwnsCall(interaction)) {
       this.#covered.add(span);
       this.#coveredAny = true;
-    } else if (
-      // Only a span this processor will export can own a call; otherwise the SDK sends its own.
-      span.spanContext().traceFlags & TraceFlags.SAMPLED &&
-      this.exporter.shouldExport(span)
-    ) {
-      const owner = state.otelCallSpans.get(span);
-      if (owner) owner.registered++;
-      else
-        state.otelCallSpans.set(span, {
-          interactionId: interaction.id,
-          seq: ++state.spanSeq,
-          registered: 1,
-          settled: 0,
-          exported: false,
-          done: false,
-        });
-      this.#owned.add(span);
+      return;
+    }
+    if (!(span.spanContext().traceFlags & TraceFlags.SAMPLED)) return;
+    if (this.#owned.size >= state.config.limits.maxMapEntries) {
+      reportError(
+        'limit_reached',
+        'span.owner',
+        new RudderStackAiError(
+          'open model-call spans exceed maxMapEntries; calls inside send their own span',
+        ),
+      );
+      return;
+    }
+    // Every processor that sees it decides at its end; it can own a call only if one would export it now.
+    const accepts = this.#exports(span);
+    const owner = state.otelCallSpans.get(span);
+    if (owner) {
+      owner.registered++;
+      owner.eligible ||= accepts;
+    } else
+      state.otelCallSpans.set(span, {
+        interactionId: interaction.id,
+        seq: ++state.spanSeq,
+        registered: 1,
+        settled: 0,
+        exported: false,
+        done: false,
+        eligible: accepts,
+      });
+    this.#owned.add(span);
+  }
+
+  /** The export filter's answer; a throwing user filter means no. */
+  #exports(span: ReadableSpan): boolean {
+    try {
+      return this.exporter.shouldExport(span);
+    } catch (error) {
+      reportError('user_callback', 'tracing.filter', error);
+      return false;
     }
   }
 
@@ -224,14 +249,11 @@ class RudderStackSpanProcessor implements SpanProcessor {
    * shares that with its exporter. Once every processor that registered it has decided and none
    * exports it, the SDK spans that joined it are sent in its place.
    */
-  #settleOwner(span: ReadableSpan, exported?: boolean): void {
+  #settleOwner(span: ReadableSpan, exported: boolean): void {
     if (!this.#owned.delete(span)) return;
     const owner = state.otelCallSpans.get(span);
     if (!owner) return;
-    const decision =
-      exported ?? safe(() => this.exporter.shouldExport(span), 'span.owner') ?? false;
-    settleExport(this.exporter, span, decision);
-    owner.exported ||= decision;
+    owner.exported ||= exported;
     if (++owner.settled < owner.registered) return;
     owner.done = true;
     const fallbacks = owner.fallbacks;
@@ -290,8 +312,17 @@ class RudderStackSpanProcessor implements SpanProcessor {
         recordSpan(span, this.preset, this.analytics);
       }
     });
-    if (this.#owned.size) this.#settleOwner(span);
-    if (!this.#coveredAny || !this.#covered.has(span)) this.inner.onEnd(span);
+    if (!this.#owned.has(span)) {
+      if (!this.#coveredAny || !this.#covered.has(span)) this.inner.onEnd(span);
+      return;
+    }
+    let exported = !this.#closed && this.#exports(span);
+    settleExport(this.exporter, span, exported);
+    const dropped = droppedSpans(this.inner);
+    this.inner.onEnd(span);
+    // A full batch queue drops it: the SDK spans it owned go out instead.
+    if (exported && dropped !== undefined && droppedSpans(this.inner) !== dropped) exported = false;
+    this.#settleOwner(span, exported);
   }
 
   async forceFlush(): Promise<void> {
@@ -303,11 +334,18 @@ class RudderStackSpanProcessor implements SpanProcessor {
   }
 
   async shutdown(): Promise<void> {
+    this.#closed = true;
     // Owners still open never reach this exporter: their joined SDK spans go out instead.
     for (const span of [...this.#owned]) this.#settleOwner(span as ReadableSpan, false);
     await pendingClassifications();
     await this.inner.shutdown();
   }
+}
+
+/** Spans an OTel batch processor dropped because its queue was full, when it exposes the count. */
+function droppedSpans(processor: SpanProcessor): number | undefined {
+  const count = (processor as { _droppedSpansCount?: unknown })._droppedSpansCount;
+  return typeof count === 'number' ? count : undefined;
 }
 
 /** Options for {@link registerTracing}. */
