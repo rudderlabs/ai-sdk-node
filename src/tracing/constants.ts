@@ -99,6 +99,8 @@ export const CONTENT_ATTRIBUTE_KEYS: readonly string[] = [
   'mirascope.trace.arg_values',
   'mirascope.trace.output',
   'mirascope.annotation.reasoning',
+  // Vercel AI SDK snake_case tool calls (Eve)
+  'ai.response.tool_calls',
 ];
 
 /**
@@ -111,6 +113,8 @@ export const SCOPED_CONTENT_ATTRIBUTE_KEYS: Readonly<Record<string, readonly str
   // Mirascope's native error text (its default tracer names); handled like exception.message
   'mirascope.llm': ['error.message'],
   'mirascope.ops': ['error.message'],
+  // Eve agent spans: the session title and a channel's delivered input come from the user's message
+  'eve.agent': ['agent.session.title', 'agent.channel.delivery.input'],
 };
 
 /** Attribute key prefixes (plain `startsWith`) that hold content. Identical to the Python SDK. */

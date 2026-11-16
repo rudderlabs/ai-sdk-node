@@ -311,6 +311,35 @@ const CASES: Case[] = [
     }),
   },
   {
+    // Eve agent spans carry the user's message as the session title and the channel input.
+    name: 'Eve content keys stripped by default',
+    options: {},
+    compare: 'exact',
+    span: span({
+      scope: { name: 'eve.agent', version: '1.0.0' },
+      attributes: {
+        'gen_ai.operation.name': 'chat',
+        'gen_ai.request.model': 'claude-haiku-4-5',
+        'agent.session.title': 'Refund order 123 for jane@example.com',
+        'agent.channel.delivery.input': '{"text":"Refund order 123"}',
+        'ai.response.tool_calls': '[{"toolName":"refund","input":{"order":"123"}}]',
+        'agent.channel.name': 'slack',
+      },
+    }),
+  },
+  {
+    name: 'agent.session.title kept on spans from other instrumentation scopes',
+    options: {},
+    compare: 'exact',
+    span: span({
+      attributes: {
+        'gen_ai.operation.name': 'chat',
+        'gen_ai.request.model': 'gpt-5',
+        'agent.session.title': 'nightly-batch',
+      },
+    }),
+  },
+  {
     name: 'extra properties and a custom event name',
     options: { eventName: 'llm_span', extraProperties: { env: 'prod', span_id: 'ignored' } },
     compare: 'exact',
