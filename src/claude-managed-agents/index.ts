@@ -192,23 +192,19 @@ interface OpenBorrowedTurn {
 /** By session ID: a later stream in the same caller's interaction settles those tools. */
 const borrowedTurns = new BoundedMap<string, OpenBorrowedTurn>('claude-managed-agents.borrowed');
 
-/** What a session's streams share: event IDs already read and the subagent threads it started. */
-interface SessionState {
-  seen: BoundedSet<string>;
-  children: BoundedSet<string>;
-}
+/**
+ * Event IDs already read, by session: a reconnect that reads history again counts each event once.
+ * One set for every session, so the whole process keeps at most `limits.maxMapEntries` of them.
+ */
+const seenEvents = new BoundedSet<string>('claude-managed-agents.events');
 
-const newSessionState = (): SessionState => ({
-  seen: new BoundedSet<string>('claude-managed-agents.events'),
-  children: new BoundedSet<string>('claude-managed-agents.threads'),
-});
-
-/** Per session ID: a reconnect that reads history again counts each event once. */
-const sessionStates = new BoundedMap<string, SessionState>('claude-managed-agents.sessions');
+/** Subagent threads each session started, keyed like {@link seenEvents}. */
+const childThreads = new BoundedSet<string>('claude-managed-agents.threads');
 
 /** @internal Exported for tests. */
 export class SessionTracker {
-  readonly #shared: SessionState;
+  /** Key prefix in {@link seenEvents} and {@link childThreads}: the session, else this stream. */
+  readonly #scope: string;
   readonly #options: ManagedAgentsTrackingOptions;
   readonly #sessionId: string | undefined;
   readonly #model: string | undefined;
@@ -226,12 +222,7 @@ export class SessionTracker {
     this.#options = options;
     const { session } = options;
     this.#sessionId = nonEmpty(session?.id);
-    let shared = this.#sessionId ? sessionStates.get(this.#sessionId) : undefined;
-    if (!shared) {
-      shared = newSessionState();
-      if (this.#sessionId) sessionStates.set(this.#sessionId, shared);
-    }
-    this.#shared = shared;
+    this.#scope = `${this.#sessionId ?? `stream:${randomUUID()}`}\u0000`;
     const agentModel = session?.agent?.model;
     this.#model =
       nonEmpty(options.model) ??
@@ -257,15 +248,16 @@ export class SessionTracker {
     const id = str(event.id);
     if (id) {
       // The consolidation pattern (stream + history) repeats events.
-      if (this.#shared.seen.has(id)) return;
-      this.#shared.seen.add(id);
+      if (seenEvents.has(this.#scope + id)) return;
+      seenEvents.add(this.#scope + id);
     }
     const at = timeOf(event);
     const thread = str(event.session_thread_id);
     // Cross-posted from a subagent thread (agent events), or aimed at one: not this thread's work.
     if (
       thread &&
-      (type.startsWith('agent.') || (type.startsWith('user.') && this.#shared.children.has(thread)))
+      (type.startsWith('agent.') ||
+        (type.startsWith('user.') && childThreads.has(this.#scope + thread)))
     ) {
       if (id && type === 'agent.custom_tool_use') this.#turn?.blocking.set(id, 'deferred_tool');
       else if (id && event.evaluated_permission === 'ask') this.#turn?.blocking.set(id, 'approval');
@@ -273,7 +265,7 @@ export class SessionTracker {
     }
     switch (type) {
       case 'session.thread_created':
-        if (thread) this.#shared.children.add(thread);
+        if (thread) childThreads.add(this.#scope + thread);
         return;
       case 'session.status_running':
         if (this.#turn) this.#turn.waiting = undefined;

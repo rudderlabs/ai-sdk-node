@@ -744,4 +744,18 @@ describe('trackSessionEvents', () => {
     const final = analytics.named('ai_response_received').at(-1)!.properties;
     expect([final.latency_ms, final.total_paused_ms]).toEqual([10_000, 50_000]);
   });
+
+  it('keeps at most limits.maxMapEntries event IDs for the whole process', async () => {
+    const events = fixture.scenarios.find((s) => s.name === 'text_turn_capture')!.streams[0]!
+      .events!;
+    // One session's events fit; a second session's push the first one's oldest out.
+    const analytics = setup({ limits: { maxMapEntries: events.length + 2 } });
+    const read = async (id: string) => {
+      for await (const _ of trackSessionEvents(list(events), { session: { id } }));
+    };
+    await read('sesn_ids_a');
+    await read('sesn_ids_b');
+    await read('sesn_ids_a');
+    expect(analytics.named('ai_response_received')).toHaveLength(3);
+  });
 });
