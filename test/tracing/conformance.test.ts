@@ -340,6 +340,23 @@ const CASES: Case[] = [
     }),
   },
   {
+    // AI SDK v7 GenAI spans record tool descriptions and JSON schemas when inputs are recorded.
+    name: 'AI SDK v7 gen_ai.tool.definitions stripped by default',
+    options: {},
+    compare: 'exact',
+    span: span({
+      scope: { name: 'ai', version: '7.0.154' },
+      attributes: {
+        'gen_ai.operation.name': 'chat',
+        'gen_ai.request.model': 'claude-haiku-4-5',
+        'gen_ai.provider.name': 'anthropic',
+        'gen_ai.tool.definitions': [
+          '{"type":"function","name":"refund","description":"Refund an order for the signed-in customer","parameters":{"type":"object","properties":{"orderId":{"type":"string"}}}}',
+        ],
+      },
+    }),
+  },
+  {
     name: 'extra properties and a custom event name',
     options: { eventName: 'llm_span', extraProperties: { env: 'prod', span_id: 'ignored' } },
     compare: 'exact',
