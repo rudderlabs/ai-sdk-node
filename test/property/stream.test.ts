@@ -105,6 +105,7 @@ describe.each(CASES)('$name stream', (c) => {
   it('gives the same chunks and events however the bytes are split', async () => {
     analytics.events.length = 0;
     const whole = await tracked(c, c.body, []);
+    expect(whole).toHaveProperty('value');
     const events = seen();
     expect(events.length).toBeGreaterThan(0);
     await fc.assert(

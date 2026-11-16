@@ -40,12 +40,13 @@ const json = (body: unknown): Response =>
 
 /**
  * Runs `call` on the raw and the wrapped client: the app sees the same result or the same error
- * (some provider SDKs throw on odd usage themselves), and the SDK sends one conforming answer.
+ * (a provider SDK that `rejects` odd usage throws itself), and the SDK sends one conforming answer.
  */
 async function check<C extends object>(
   make: () => C,
   wrap: (client: C) => C,
   call: (client: C) => Promise<unknown>,
+  rejects = false,
 ): Promise<void> {
   analytics.events.length = 0;
   const raw = await outcome(() => call(make()));
@@ -54,6 +55,7 @@ async function check<C extends object>(
     aiInteraction({ userId: 'u', conversationId: 'c' }, () => call(wrapped)),
   );
   expect(tracked).toEqual(raw);
+  if (!rejects) expect(raw).toHaveProperty('value');
   expect(specErrors(analytics.events)).toEqual([]);
   const answers = analytics.named('ai_response_received');
   expect(answers).toHaveLength(1);
@@ -209,6 +211,7 @@ describe('usage parsing', () => {
               });
               return JSON.parse(JSON.stringify(r)) as unknown;
             },
+            true,
           );
         }),
         runs(),
