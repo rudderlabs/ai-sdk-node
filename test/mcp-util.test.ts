@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { sdkV1, sdkV2 } from '../src/mcp/adapters.ts';
 import { describe, expect, it } from 'vitest';
 import {
@@ -26,6 +27,19 @@ describe('mcp util', () => {
       42,
     ])
       expect(traceIdFromTraceparent(bad)).toBeUndefined();
+  });
+
+  it.each(
+    (
+      JSON.parse(
+        readFileSync(
+          new URL('../spec/fixtures/mcp-traceparent-v0.1.json', import.meta.url),
+          'utf8',
+        ),
+      ) as { cases: Array<{ name: string; traceparent: unknown; expected: string | null }> }
+    ).cases,
+  )('traceparent fixture: $name', ({ traceparent, expected }) => {
+    expect(traceIdFromTraceparent(traceparent)).toBe(expected ?? undefined);
   });
 
   it('copies only the RudderStack join keys from _meta', () => {
