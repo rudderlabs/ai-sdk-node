@@ -144,6 +144,21 @@ describe.each(['v1', 'v2'] as const)('built-in User-Agent client fallback (%s)',
     },
   );
 
+  it('applies when a clientInfoFallback result getter throws', async () => {
+    const analytics = await server(
+      {
+        clientInfoFallback: () => ({
+          get name(): string {
+            throw new Error('boom');
+          },
+        }),
+      },
+      sdk,
+      'Cursor/1.7.4',
+    );
+    expect(analytics.one('mcp_tool_called').properties.client_name).toBe('Cursor');
+  });
+
   it('applies when clientInfoFallback throws', async () => {
     const analytics = await server(
       {
