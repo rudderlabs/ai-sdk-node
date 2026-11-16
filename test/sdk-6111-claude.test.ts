@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { SDKMessage, SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
 import { describe, expect, it } from 'vitest';
-import { aiInteraction } from '../src/index.ts';
+import { aiInteraction, startInteraction, type PausedInteraction } from '../src/index.ts';
 import { recordClaudeResult, trackMessages } from '../src/claude-agent-sdk/index.ts';
 import { setup } from './helpers.ts';
 
@@ -352,4 +352,70 @@ describe('only assistant messages name API model IDs', () => {
       expect(analytics.response().llm_call_count).toBe(expected.reduce((a, [, n]) => a + n, 0));
     },
   );
+});
+
+const turnEdges = (
+  JSON.parse(
+    readFileSync(
+      new URL('../spec/fixtures/audit-normalisation-v0.1.json', import.meta.url),
+      'utf8',
+    ),
+  ) as {
+    claude_turn_edges: Array<{
+      name: string;
+      input: { messages: SDKMessage[]; reverse_range: [number, number] };
+      expected: {
+        credit_calls: Array<[string, string | null, number]>;
+        reverse_credit_calls?: Array<[string, string | null, number]>;
+        response: Record<string, unknown>;
+      };
+    }>;
+  }
+).claude_turn_edges;
+
+it.each(
+  turnEdges.flatMap((entry) =>
+    ['in-process', 'json'].flatMap((mode) =>
+      [false, true].map((reverse) => ({ ...entry, mode, reverse })),
+    ),
+  ),
+)('G-d $name ($mode, reverse=$reverse)', async ({ input, expected, mode, reverse }) => {
+  const credited: Array<[string, string | null, number]> = [];
+  const analytics = setup({
+    emitLlmCalls: true,
+    credits: (call) => {
+      credited.push([call.model!, call.agentName ?? null, call.inputTokens]);
+      return 1;
+    },
+  });
+  let i = startInteraction({ userId: 'u' });
+  const snapshot = i.pause();
+  if (mode === 'json')
+    i = startInteraction({ resume: JSON.parse(JSON.stringify(snapshot)) as PausedInteraction });
+  else i.resume();
+  const frames = structuredClone(input.messages);
+  const session = randomUUID();
+  for (const frame of frames) Object.assign(frame, { session_id: session });
+  if (reverse) {
+    const [start, end] = input.reverse_range;
+    frames.splice(start, end - start, ...frames.slice(start, end).reverse());
+  }
+  await i.run(async () => {
+    async function* messages() {
+      yield* frames;
+    }
+    for await (const _ of trackMessages(messages(), {
+      usageBaseline: { modelUsage: {}, total_cost_usd: 0 },
+    }));
+  });
+  i.end();
+  expect(credited).toEqual(
+    reverse ? (expected.reverse_credit_calls ?? expected.credit_calls) : expected.credit_calls,
+  );
+  expect(analytics.named('ai_response_received').at(-1)!.properties).toMatchObject(
+    expected.response,
+  );
+  expect(
+    analytics.named('ai_llm_response_received').map((event) => event.properties.input_tokens),
+  ).toEqual(credited.map((call) => call[2]));
 });
