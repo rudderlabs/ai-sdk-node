@@ -1174,8 +1174,9 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
           if (span.endedAt) this.#recordIntegrationSpan(span);
           else node.span?.end('cancelled');
         });
-        // Framework roots retain the active SDK parent captured at start.
-        if (span.parentId)
+        // Framework roots retain the active SDK parent captured at start. A model span joined to
+        // an OTel span keeps that span's parent, used if it is sent in the OTel span's place.
+        if (span.parentId && !node.span.ctx.otelOwned)
           node.span.ctx.parentSpanId = this.#spanId(span.traceId, span.parentId, interaction);
         for (const child of this.#spans.values())
           if (child.traceId === span.traceId && child.parentId === span.spanId && child.span)

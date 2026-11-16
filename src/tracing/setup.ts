@@ -18,7 +18,7 @@ import { sdkOwnsCall } from '../core/span.js';
 import { state, type AiContextValues } from '../core/state.js';
 import type { AnalyticsClient } from '../core/types.js';
 import { ANONYMOUS_ID_ATTRIBUTE, INTERACTION_ID_ATTRIBUTE } from './constants.js';
-import { RudderStackSpanExporter } from './exporter.js';
+import { RudderStackSpanExporter, settleExport } from './exporter.js';
 import { isAiSpan } from './filter.js';
 import { OTEL_PRESET } from './mapper.js';
 import { recordSpan, spanRole } from './product-events.js';
@@ -167,7 +167,8 @@ class RudderStackSpanProcessor implements SpanProcessor {
   // Model-call spans inside a call an SDK span already sends: recorded, never exported.
   readonly #covered = new WeakSet<object>();
   #coveredAny = false;
-  #ownedAny = false;
+  // Owner spans this processor registered and has not decided on yet.
+  readonly #owned = new Set<object>();
   // Identity a non-AI span would carry, kept off the span (it reaches other exporters) so AI
   // descendants can still inherit it.
   readonly #heldIdentity = new WeakMap<object, Identity>();
@@ -203,16 +204,36 @@ class RudderStackSpanProcessor implements SpanProcessor {
       span.spanContext().traceFlags & TraceFlags.SAMPLED &&
       this.exporter.shouldExport(span)
     ) {
-      state.otelCallSpans.set(span, { interactionId: interaction.id, seq: ++state.spanSeq });
-      this.#ownedAny = true;
+      const owner = state.otelCallSpans.get(span);
+      if (owner) owner.registered++;
+      else
+        state.otelCallSpans.set(span, {
+          interactionId: interaction.id,
+          seq: ++state.spanSeq,
+          registered: 1,
+          settled: 0,
+          exported: false,
+          done: false,
+        });
+      this.#owned.add(span);
     }
   }
 
-  /** A span that owned SDK calls but is not exported after all (its final status or attributes fail the filter): they send their own. */
-  #settleOwner(span: ReadableSpan): void {
+  /**
+   * Decides once whether this processor exports an owner span (a throwing filter means no) and
+   * shares that with its exporter. Once every processor that registered it has decided and none
+   * exports it, the SDK spans that joined it are sent in its place.
+   */
+  #settleOwner(span: ReadableSpan, exported?: boolean): void {
+    if (!this.#owned.delete(span)) return;
     const owner = state.otelCallSpans.get(span);
     if (!owner) return;
-    owner.exported = safe(() => this.exporter.shouldExport(span), 'span.owner') ?? false;
+    const decision =
+      exported ?? safe(() => this.exporter.shouldExport(span), 'span.owner') ?? false;
+    settleExport(this.exporter, span, decision);
+    owner.exported ||= decision;
+    if (++owner.settled < owner.registered) return;
+    owner.done = true;
     const fallbacks = owner.fallbacks;
     owner.fallbacks = undefined;
     if (!owner.exported) for (const send of fallbacks ?? []) safe(send, 'span.fallback');
@@ -269,7 +290,7 @@ class RudderStackSpanProcessor implements SpanProcessor {
         recordSpan(span, this.preset, this.analytics);
       }
     });
-    if (this.#ownedAny) this.#settleOwner(span);
+    if (this.#owned.size) this.#settleOwner(span);
     if (!this.#coveredAny || !this.#covered.has(span)) this.inner.onEnd(span);
   }
 
@@ -282,6 +303,8 @@ class RudderStackSpanProcessor implements SpanProcessor {
   }
 
   async shutdown(): Promise<void> {
+    // Owners still open never reach this exporter: their joined SDK spans go out instead.
+    for (const span of [...this.#owned]) this.#settleOwner(span as ReadableSpan, false);
     await pendingClassifications();
     await this.inner.shutdown();
   }

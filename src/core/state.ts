@@ -161,8 +161,13 @@ export const DEFAULT_LIMITS: Readonly<Limits> = Object.freeze({
 export interface OtelCallOwner {
   interactionId: string;
   seq: number;
-  /** Set when the span ends: whether the processor exports it. */
-  exported?: boolean | undefined;
+  /** Span processors that registered the span, and how many have decided at its end. */
+  registered: number;
+  settled: number;
+  /** Whether any of them exports it. */
+  exported: boolean;
+  /** Every registered processor has decided. */
+  done: boolean;
   fallbacks?: Array<() => void> | undefined;
 }
 

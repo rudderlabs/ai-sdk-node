@@ -22,6 +22,17 @@ const reportFlushError = (error: unknown): void => {
   reportError('flush_failed', 'tracing.flush', error);
 };
 
+// A span processor's end-of-span export decision for an owner span, reused at export so it is
+// made once (by exporter, then span).
+const settled = new WeakMap<object, WeakMap<object, boolean>>();
+
+/** @internal Records the processor's decision for `span`; the exporter reuses it. */
+export function settleExport(exporter: object, span: object, exported: boolean): void {
+  let decisions = settled.get(exporter);
+  if (!decisions) settled.set(exporter, (decisions = new WeakMap()));
+  decisions.set(span, exported);
+}
+
 /**
  * OpenTelemetry `SpanExporter` that sends each finished AI span to RudderStack as one
  * `ai_otel_span` track event through your existing RudderStack client.
@@ -67,6 +78,8 @@ export class RudderStackSpanExporter implements SpanExporter {
 
   /** True when the span passes `filter`, `exportAllSpans` or the default AI-span filter. */
   shouldExport(span: ReadableSpan): boolean {
+    const decided = settled.get(this)?.get(span);
+    if (decided !== undefined) return decided;
     if (this.options.filter) return this.options.filter(span);
     if (this.options.exportAllSpans) return true;
     return (this.preset.isAiSpan ?? isAiSpan)(span);

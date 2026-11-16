@@ -392,3 +392,237 @@ describe('ownership edge cases', () => {
     await provider.shutdown();
   });
 });
+
+describe('class fixes: ownership, flush and settlement', () => {
+  const rejectErrors = (a: FakeAnalytics) =>
+    createSpanProcessor({
+      analytics: a,
+      processor: 'simple',
+      filter: (s) => s.status.code !== SpanStatusCode.ERROR,
+    });
+  const failAndEnd = (s: Span) => {
+    s.setStatus({ code: SpanStatusCode.ERROR });
+    s.end();
+  };
+
+  it.each(['flush', 'shutdown'] as const)(
+    'D1 %s finishes an unread joined stream and sends it in a rejected owner’s place',
+    async (method) => {
+      const { flush, shutdown } = await import('../src/index.ts');
+      const a = setup({ emitSpans: true });
+      const provider = new BasicTracerProvider({ spanProcessors: [rejectErrors(a)] });
+      const streaming = wrapOpenAI({
+        chat: {
+          completions: {
+            create: async (_p: unknown) =>
+              (async function* () {
+                yield response;
+              })(),
+          },
+        },
+      });
+      let outer: Span | undefined;
+      await aiInteraction({ userId: 'u' }, () =>
+        provider
+          .getTracer('app')
+          .startActiveSpan('chat outer', { attributes: model }, async (s) => {
+            outer = s;
+            await streaming.chat.completions.create({ ...request, stream: true });
+            failAndEnd(s);
+          }),
+      );
+      expect(await (method === 'flush' ? flush() : shutdown())).toBe(true);
+      const [only, ...rest] = spans(a);
+      expect(rest).toHaveLength(0);
+      expect(only).toMatchObject({ span_id: outer!.spanContext().spanId, status_code: 'error' });
+      await provider.shutdown();
+    },
+  );
+
+  it('D2 a manual span inside an integration model span gives the wrapper its own span', async () => {
+    const { beginIntegrationSpan, withWrapperSpan } = await import('../src/core/span.ts');
+    const { currentInteraction } = await import('../src/core/context.ts');
+    const a = setup({ emitSpans: true, emitLlmCalls: true });
+    await aiInteraction({ userId: 'u' }, async () => {
+      const chat = beginIntegrationSpan(currentInteraction()!, 'model', 'chat')!;
+      await withWrapperSpan(chat.ctx, () =>
+        span({ name: 'tool', operation: 'execute_tool' }, () =>
+          plain().chat.completions.create(request),
+        ),
+      );
+      chat.end();
+    });
+    const byName = Object.fromEntries(spans(a).map((p) => [p.span_name, p]));
+    expect(byName['chat gpt-4o-mini']!.parent_span_id).toBe(byName.tool!.span_id);
+    expect(a.one('ai_llm_response_received').properties.span_id).toBe(
+      byName['chat gpt-4o-mini']!.span_id,
+    );
+  });
+
+  it('D2 a manual span inside an OpenAI Agents function tool parents the wrapper', async () => {
+    const { setTraceProcessors, setTracingDisabled, withFunctionSpan, withTrace } =
+      await import('@openai/agents');
+    const { registerOpenAIAgentsTracing } = await import('../src/openai-agents/index.ts');
+    const a = setup({ emitSpans: true });
+    setTracingDisabled(false);
+    setTraceProcessors([registerOpenAIAgentsTracing()]);
+    try {
+      await aiInteraction({ userId: 'u' }, () =>
+        withTrace('run', () =>
+          withFunctionSpan(
+            () =>
+              span({ name: 'manual', operation: 'retrieval' }, () =>
+                plain().chat.completions.create(request),
+              ),
+            { data: { name: 'lookup' } },
+          ),
+        ),
+      );
+    } finally {
+      setTracingDisabled(true);
+    }
+    const byName = Object.fromEntries(spans(a).map((p) => [p.span_name, p]));
+    expect(byName.manual!.parent_span_id).toBe(byName.lookup!.span_id);
+    expect(byName['chat gpt-4o-mini']!.parent_span_id).toBe(byName.manual!.span_id);
+  });
+
+  it('D3 a joined Agents model span keeps the OTel owner’s parent for its fallback', async () => {
+    const { RudderStackAgentsTraceProcessor } = await import('../src/openai-agents/index.ts');
+    const a = setup({ emitSpans: true });
+    const provider = new BasicTracerProvider({ spanProcessors: [rejectErrors(a)] });
+    const tracer = provider.getTracer('app');
+    const processor = new RudderStackAgentsTraceProcessor();
+    const sdk = (spanId: string, parentId: string | null, type: string) =>
+      ({
+        spanId,
+        parentId,
+        traceId: 'sdk-trace',
+        startedAt: new Date().toISOString(),
+        endedAt: null,
+        error: null,
+        spanData: { type, name: spanId, model: 'gpt-4o-mini' },
+      }) as unknown as Parameters<typeof processor.onSpanStart>[0];
+    let root: Span | undefined;
+    let outer: Span | undefined;
+    await aiInteraction({ userId: 'u' }, () =>
+      tracer.startActiveSpan('root', async (r) => {
+        root = r;
+        await processor.onSpanStart(sdk('agent', null, 'agent'));
+        await tracer.startActiveSpan('chat outer', { attributes: model }, async (s) => {
+          outer = s;
+          await processor.onSpanStart(sdk('gen', 'agent', 'generation'));
+          await processor.onSpanEnd(sdk('gen', 'agent', 'generation'));
+          failAndEnd(s);
+        });
+        await processor.onSpanEnd(sdk('agent', null, 'agent'));
+        await processor.onTraceEnd({ traceId: 'sdk-trace' });
+        r.end();
+      }),
+    );
+    await provider.forceFlush();
+    const gen = spans(a).find((p) => p.span_name === 'gen')!;
+    expect(gen.span_id).toBe(outer!.spanContext().spanId);
+    expect(gen.parent_span_id).toBe(root!.spanContext().spanId);
+    await provider.shutdown();
+  });
+
+  it.each([
+    [
+      'one exports, one rejects',
+      [() => true, (s: { status: { code: number } }) => s.status.code !== 2],
+      1,
+      'otel',
+    ],
+    [
+      'both reject',
+      [
+        (s: { status: { code: number } }) => s.status.code !== 2,
+        (s: { status: { code: number } }) => s.status.code !== 2,
+      ],
+      1,
+      'fallback',
+    ],
+    ['both export', [() => true, () => true], 2, 'otel'],
+    [
+      'one throws, one rejects',
+      [
+        () => {
+          throw new Error('filter');
+        },
+        (s: { status: { code: number } }) => s.status.code !== 2,
+      ],
+      1,
+      'fallback',
+    ],
+  ] as const)('D4/D5 two processors: %s', async (_, filters, count, kind) => {
+    const a = setup({ emitSpans: true });
+    let calls = 0;
+    const provider = new BasicTracerProvider({
+      spanProcessors: filters.map((filter) =>
+        createSpanProcessor({
+          analytics: a,
+          processor: 'simple',
+          // Accept at start; decide only on the finished span (calls beyond the start check).
+          filter: (s) =>
+            ++calls <= filters.length ? true : (filter as (x: typeof s) => boolean)(s),
+        }),
+      ),
+    });
+    let outer: Span | undefined;
+    await aiInteraction({ userId: 'u' }, () =>
+      provider.getTracer('app').startActiveSpan('chat outer', { attributes: model }, async (s) => {
+        outer = s;
+        await plain().chat.completions.create(request);
+        failAndEnd(s);
+      }),
+    );
+    await provider.forceFlush();
+    const sent = spans(a);
+    expect(sent).toHaveLength(count);
+    for (const p of sent) expect(p.span_id).toBe(outer!.spanContext().spanId);
+    expect(sent.some((p) => source(p) !== undefined)).toBe(kind === 'fallback');
+    await provider.shutdown();
+  });
+
+  it('D4 the exporter reuses the end-of-span decision instead of asking the filter again', async () => {
+    const a = setup({ emitSpans: true });
+    const answers = [true, false, true]; // start, settlement, export
+    const provider = new BasicTracerProvider({
+      spanProcessors: [
+        createSpanProcessor({
+          analytics: a,
+          processor: 'simple',
+          filter: () => answers.shift() ?? true,
+        }),
+      ],
+    });
+    await aiInteraction({ userId: 'u' }, () =>
+      provider.getTracer('app').startActiveSpan('chat outer', { attributes: model }, async (s) => {
+        await plain().chat.completions.create(request);
+        s.end();
+      }),
+    );
+    await provider.forceFlush();
+    // Rejected at settlement: only the SDK span goes out, never both.
+    expect(spans(a)).toHaveLength(1);
+    expect(source(spans(a)[0]!)).toBeDefined();
+    await provider.shutdown();
+  });
+
+  it('D5 processor shutdown sends the joined span of an owner that never ended', async () => {
+    const a = setup({ emitSpans: true });
+    const { provider } = tracing(a);
+    let outer: Span | undefined;
+    await aiInteraction({ userId: 'u' }, () =>
+      provider.getTracer('app').startActiveSpan('chat outer', { attributes: model }, async (s) => {
+        outer = s;
+        await plain().chat.completions.create(request);
+      }),
+    );
+    await provider.shutdown();
+    const [only, ...rest] = spans(a);
+    expect(rest).toHaveLength(0);
+    expect(only!.span_id).toBe(outer!.spanContext().spanId);
+    expect(source(only!)).toBeDefined();
+  });
+});

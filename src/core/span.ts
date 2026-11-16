@@ -132,9 +132,9 @@ function otelCallOwner(
 /** Sends a joined SDK span in its OTel owner's place, but only if the processor does not export the owner. */
 function deferToOwner(ctx: SdkSpanContext, send: () => void): void {
   const owner = ctx.otelOwner;
-  if (!owner || owner.exported === true) return;
-  if (owner.exported === false) safe(send, 'span.fallback');
-  else (owner.fallbacks ??= []).push(send);
+  if (!owner) return;
+  if (!owner.done) (owner.fallbacks ??= []).push(send);
+  else if (!owner.exported) safe(send, 'span.fallback');
 }
 /** @internal Whether a model-call span starting now belongs to a call an SDK span already owns. */
 export function sdkOwnsCall(interaction: Interaction): boolean {
@@ -182,36 +182,37 @@ export function beginWrapperSpan(
   return safe(() => {
     if (!state.config.emitSpans || state.untracked.getStore() || interaction.ended)
       return undefined;
-    const active = integrationParent(interaction) ?? sdkParent(interaction);
+    const active = innermost(interaction);
     // Integration model runs own the call. Wrappers enrich that span without ending it.
     if (active?.integrationSpan?.operation === 'chat') {
       return { ...active.integrationSpan.ctx, integrationSpan: active.integrationSpan };
     }
     // An enclosing OTel model-call span owns the call too: join its ID, never touch the app's span.
     const owner = otelCallOwner(interaction, active);
-    if (owner)
-      return {
-        ...capturedDestination(interaction),
-        ...owner,
-        interactionId: interaction.id,
-        startedAt,
-        ended: false,
-        parent: active,
-        seq: ++state.spanSeq,
-        call: true,
-        otelOwned: true,
-      };
-    const ctx: WrapperSpan = {
-      ...capturedDestination(interaction),
-      ...spanParent(interaction, active),
-      interactionId: interaction.id,
-      spanId: randomId(8),
-      startedAt,
-      ended: false,
-      parent: active,
-      seq: ++state.spanSeq,
-      call: true,
-    };
+    const ctx: WrapperSpan = owner
+      ? {
+          ...capturedDestination(interaction),
+          ...owner,
+          interactionId: interaction.id,
+          startedAt,
+          ended: false,
+          parent: active,
+          seq: ++state.spanSeq,
+          call: true,
+          otelOwned: true,
+        }
+      : {
+          ...capturedDestination(interaction),
+          ...spanParent(interaction, active),
+          interactionId: interaction.id,
+          spanId: randomId(8),
+          startedAt,
+          ended: false,
+          parent: active,
+          seq: ++state.spanSeq,
+          call: true,
+        };
+    // Joined calls too: flush finishes an unread stream and settles its fallback.
     registerPendingWrapperSpan(ctx, () => {
       // A synchronous report can reenter flush from a credits or transport callback.
       // Its owning completion finishes before flush resumes after its first await.
@@ -434,8 +435,7 @@ export function span<T>(options: SpanOptions, cb: (handle: SpanHandle) => T): T 
   const prepared = safe(() => {
     const ambient = state.interactionStore.getStore() ?? state.spanStore.getStore()?.interaction;
     const interaction = ambient?.ended ? undefined : ambient;
-    const active =
-      sdkParent(interaction) ?? (interaction ? integrationParent(interaction) : undefined);
+    const active = interaction ? innermost(interaction) : sdkParent(undefined);
     const ctx: WrapperSpan = {
       ...capturedDestination(interaction),
       ...spanParent(interaction, active),
@@ -540,7 +540,7 @@ export function beginIntegrationSpan(
   return safe(() => {
     const active =
       parent === null
-        ? undefined
+        ? undefined // A framework root takes the ambient SDK parent; the framework's own current span may be a sibling.
         : (parent?.ctx ?? sdkParent(interaction) ?? integrationParent(interaction));
     // A model run inside an OTel model-call span joins that span, like a wrapper.
     const owner = operation === 'chat' ? otelCallOwner(interaction, active) : undefined;
