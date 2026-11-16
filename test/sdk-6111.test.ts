@@ -924,6 +924,44 @@ it.each(['segment', 'in-process', 'json'])(
   },
 );
 
+it.each(['segment', 'in-process', 'json'])(
+  'R5 aggregate twin pricing retains metadata with usage (%s)',
+  (mode) => {
+    const fixture = JSON.parse(
+      readFileSync(
+        new URL('../spec/fixtures/pause-pending-usage-v0.1.json', import.meta.url),
+        'utf8',
+      ),
+    ).aggregate_twin_metadata;
+    for (const spanFirst of [false, true])
+      for (const field of ['agentName', 'callPurpose', 'fallbackUsed', 'byok'] as const) {
+        const value = field === 'byok' || field === 'fallbackUsed' ? true : 'answer';
+        const a = setup({
+          emitLlmCalls: true,
+          credits: (c) => c.callCount * (c[field] === value ? fixture.credits_per_call : 1),
+        });
+        const w = {
+          ...wrapper,
+          inputTokens: fixture.input_tokens,
+          costUsd: fixture.cost_usd,
+          [field]: value,
+        };
+        const s: LlmCall = {
+          ...wrapper,
+          integration: 'tracing',
+          usageKnown: false,
+          inputTokens: 0,
+          callCount: fixture.call_count,
+        };
+        const i = reviewPending(a, mode, (i) => i.recordCall(spanFirst ? s : w));
+        i.recordCall(spanFirst ? w : s);
+        i.end();
+        expect(segments(a).at(-1)).toMatchObject(fixture.expected);
+        expect(segments(a).reduce((n, p) => n + Number(p.total_credits ?? 0), 0)).toBe(21);
+      }
+  },
+);
+
 it('R1 credits follow retained status and successful twin replacement', () => {
   for (const errorType of [undefined, 'timeout', 'cancelled'])
     for (const integration of ['openai', 'tracing'] as const)
