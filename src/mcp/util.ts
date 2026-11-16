@@ -61,8 +61,13 @@ export const CALLER_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/+-]*(@[0-9]+)?$/;
 export function callerModel(meta: unknown): Json {
   if (!isObject(meta)) return {};
   for (const key of CALLER_MODEL_META) {
-    const holder: unknown = meta[key];
-    const model: unknown = isObject(holder) ? holder.model : undefined;
+    let model: unknown;
+    try {
+      const holder: unknown = meta[key];
+      model = isObject(holder) ? holder.model : undefined;
+    } catch {
+      continue; // a throwing getter is no model
+    }
     if (typeof model !== 'string') continue;
     const value = model.replace(WHITE_SPACE_TRIM, '');
     if (!value) continue;

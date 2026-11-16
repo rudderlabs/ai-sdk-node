@@ -6,7 +6,7 @@ import {
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { afterEach, describe, expect, it } from 'vitest';
-import { wrapMcpServer } from '../src/mcp/index.ts';
+import { wrapMcpServer, type WrapMcpServerOptions } from '../src/mcp/index.ts';
 import { resetMcpMemory } from '../src/mcp/memory.ts';
 import { CALLER_MODEL, CALLER_MODEL_META, callerModel, MAX_LABEL_LENGTH } from '../src/mcp/util.ts';
 import { setup } from './helpers.ts';
@@ -41,7 +41,11 @@ afterEach(async () => {
   resetMcpMemory();
 });
 
-async function toolCall(sdk: 'v1' | 'v2', meta?: Record<string, unknown>) {
+async function toolCall(
+  sdk: 'v1' | 'v2',
+  meta?: Record<string, unknown>,
+  options: Partial<WrapMcpServerOptions> = {},
+) {
   const analytics = setup();
   const info = { name: 'model-mcp', version: '1.0.0' };
   const result = () => ({ content: [] });
@@ -51,6 +55,7 @@ async function toolCall(sdk: 'v1' | 'v2', meta?: Record<string, unknown>) {
   wrapMcpServer(high as any, {
     identify: () => ({ userId: 'user-a' }),
     eventRules: { tools: { lookup: 'order_looked_up' } },
+    ...options,
   });
   const [client, transport] = (
     sdk === 'v1' ? InMemoryTransport : V2InMemoryTransport
@@ -106,5 +111,35 @@ describe.each(['v1', 'v2'] as const)('caller_model on mcp_tool_called (%s)', (sd
     const props = analytics.one('mcp_tool_called').properties;
     expect(props).not.toHaveProperty('caller_model');
     expect(props).not.toHaveProperty('caller_model_source');
+  });
+});
+
+describe.each(['v1', 'v2'] as const)('caller_model reads (%s)', (sdk) => {
+  it('treats a throwing model getter as no model and still sends the event', async () => {
+    const throwing = {
+      get model(): string {
+        throw new Error('boom');
+      },
+    };
+    const analytics = await toolCall(sdk, {
+      'io.modelcontextprotocol/aiInvocation': throwing,
+      'x-codex-turn-metadata': { model: 'gpt-5.2-codex' },
+    });
+    expect(analytics.one('mcp_tool_called').properties.caller_model).toBe('gpt-5.2-codex');
+    expect(analytics.one('order_looked_up').properties.tool_name).toBe('lookup');
+  });
+
+  const mutating = (meta: Record<string, any>) => () => {
+    meta['x-codex-turn-metadata'].model = 'callback-mutated';
+  };
+  it.each([
+    ['identify', (m: () => void) => ({ identify: () => (m(), { userId: 'u' }) })],
+    ['async identify', (m: () => void) => ({ identify: async () => (m(), { userId: 'u' }) })],
+    ['resolveClient', (m: () => void) => ({ resolveClient: () => (m(), undefined) })],
+    ['clientInfoFallback', (m: () => void) => ({ clientInfoFallback: () => (m(), undefined) })],
+  ] as const)('reads the model before %s can change _meta', async (_name, options) => {
+    const meta = { 'x-codex-turn-metadata': { model: 'gpt-5.2-codex' } };
+    const analytics = await toolCall(sdk, meta, options(mutating(meta)));
+    expect(analytics.one('mcp_tool_called').properties.caller_model).toBe('gpt-5.2-codex');
   });
 });
