@@ -11,6 +11,10 @@ const CONTENT_FIELDS = new Set([
   'call_reason',
   'capability_detail',
   'error_message',
+  // Per-call content; input_truncated is a boolean marker, not text, so it is not guarded.
+  'input_messages',
+  'output_text',
+  'output_tool_calls',
 ]);
 
 /** Warehouse-style snake_case used for content and SDK-owned property guards. */

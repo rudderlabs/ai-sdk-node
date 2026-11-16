@@ -219,6 +219,10 @@ export function capturesField(capture: ResolvedCapture, field: string): boolean 
       return capture.callReason;
     case 'error_message':
       return capture.errorMessage;
+    case 'input_messages':
+    case 'output_text':
+    case 'output_tool_calls':
+      return capture.llmCalls;
     default:
       return capture.any;
   }

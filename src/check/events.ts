@@ -85,6 +85,10 @@ const CONTENT = [
   'call_reason',
   'capability_detail',
   'error_message',
+  // Per-call content (llm_calls); input_truncated is a boolean marker and is not checked.
+  'input_messages',
+  'output_text',
+  'output_tool_calls',
 ];
 const RAW_MCP = [
   'arguments',
