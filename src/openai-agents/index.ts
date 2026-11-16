@@ -1158,8 +1158,15 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       if (node.span) {
         // Reserve W3C IDs by SDK trace/span identity. A late parent's start uses
         // the same ID, so lazy descendants never fall back to the active span.
-        node.span.ctx.spanId = this.#spanId(span.traceId, span.spanId, interaction);
-        const reservation = this.#ids.get(`${span.traceId}:${span.spanId}`);
+        const key = `${span.traceId}:${span.spanId}`;
+        // A model span joined to an OTel span keeps its ID; one already reserved sends its own.
+        if (node.span.ctx.otelOwned && !this.#ids.has(key))
+          this.#ids.set(key, { id: node.span.ctx.spanId, interaction });
+        else {
+          node.span.ctx.otelOwned = false;
+          node.span.ctx.spanId = this.#spanId(span.traceId, span.spanId, interaction);
+        }
+        const reservation = this.#ids.get(key);
         if (reservation) reservation.span = node.span;
         // A delayed end callback can follow interaction end; inspect SDK completion first.
         node.span.detachFromInteraction();

@@ -1,6 +1,6 @@
 import { openInteraction } from '../core/interaction.js';
 import { asString } from './attributes.js';
-import { trace, type Context } from '@opentelemetry/api';
+import { trace, TraceFlags, type Context } from '@opentelemetry/api';
 import {
   BatchSpanProcessor,
   SimpleSpanProcessor,
@@ -166,6 +166,7 @@ class RudderStackSpanProcessor implements SpanProcessor {
   readonly #untracked = new WeakSet<object>();
   // Model-call spans inside a call an SDK span already sends: recorded, never exported.
   readonly #covered = new WeakSet<object>();
+  #coveredAny = false;
   // Identity a non-AI span would carry, kept off the span (it reaches other exporters) so AI
   // descendants can still inherit it.
   readonly #heldIdentity = new WeakMap<object, Identity>();
@@ -193,8 +194,15 @@ class RudderStackSpanProcessor implements SpanProcessor {
   #dedup(span: Span): void {
     const interaction = currentInteraction() ?? state.spanStore.getStore()?.interaction;
     if (!interaction || interaction.ended || spanRole(span, this.preset) !== 'llm') return;
-    if (sdkOwnsCall(interaction)) this.#covered.add(span);
-    else state.otelCallSpans.set(span, { interactionId: interaction.id, seq: ++state.spanSeq });
+    if (sdkOwnsCall(interaction)) {
+      this.#covered.add(span);
+      this.#coveredAny = true;
+    } else if (
+      // Only a span this processor will export can own a call; otherwise the SDK sends its own.
+      span.spanContext().traceFlags & TraceFlags.SAMPLED &&
+      this.exporter.shouldExport(span)
+    )
+      state.otelCallSpans.set(span, { interactionId: interaction.id, seq: ++state.spanSeq });
   }
 
   /**
@@ -248,7 +256,7 @@ class RudderStackSpanProcessor implements SpanProcessor {
         recordSpan(span, this.preset, this.analytics);
       }
     });
-    if (!this.#covered.has(span)) this.inner.onEnd(span);
+    if (!this.#coveredAny || !this.#covered.has(span)) this.inner.onEnd(span);
   }
 
   async forceFlush(): Promise<void> {

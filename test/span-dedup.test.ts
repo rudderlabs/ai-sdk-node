@@ -224,3 +224,120 @@ describe('one span per call with emitSpans and the span processor', () => {
     await provider.shutdown();
   });
 });
+
+describe('ownership edge cases', () => {
+  it('never lets a span this processor will not export own a call', async () => {
+    const { SamplingDecision } = await import('@opentelemetry/sdk-trace-base');
+    for (const options of [
+      { filter: () => false },
+      { sampler: { shouldSample: () => ({ decision: SamplingDecision.RECORD }) } },
+    ]) {
+      const a = setup({ emitSpans: true, emitLlmCalls: true });
+      const provider = new BasicTracerProvider({
+        ...('sampler' in options ? { sampler: options.sampler } : {}),
+        spanProcessors: [
+          createSpanProcessor({
+            analytics: a,
+            processor: 'simple',
+            ...('filter' in options ? { filter: options.filter } : {}),
+          }),
+        ],
+      });
+      await aiInteraction({ userId: 'u' }, () =>
+        provider
+          .getTracer('app')
+          .startActiveSpan('chat outer', { attributes: model }, async (s) => {
+            await plain().chat.completions.create(request);
+            s.end();
+          }),
+      );
+      await provider.forceFlush();
+      const [wrapper] = spans(a);
+      expect(spans(a)).toHaveLength(1);
+      expect(source(wrapper!)).toBeDefined();
+      expect(a.one('ai_llm_response_received').properties.span_id).toBe(wrapper!.span_id);
+      await provider.shutdown();
+    }
+  });
+
+  it('never joins a model span that starts after its interaction ended', async () => {
+    const { beginIntegrationSpan } = await import('../src/core/span.ts');
+    const a = setup({ emitSpans: true });
+    const { provider, active } = tracing(a);
+    await aiInteraction({ userId: 'u' }, (i) =>
+      active('chat outer', model, async () => {
+        i.end();
+        beginIntegrationSpan(i, 'late', 'chat', undefined, {}, Date.now(), true)!.end();
+      }),
+    );
+    await provider.forceFlush();
+    expect(
+      spans(a)
+        .map((p) => p.span_name)
+        .sort(),
+    ).toEqual(['chat outer', 'late']);
+    await provider.shutdown();
+  });
+
+  it('a wrapper call inside an OpenAI Agents function tool owns the instrumentation span', async () => {
+    const { setTraceProcessors, setTracingDisabled, withFunctionSpan, withTrace } =
+      await import('@openai/agents');
+    const { registerOpenAIAgentsTracing } = await import('../src/openai-agents/index.ts');
+    const a = setup({ emitSpans: true, emitLlmCalls: true });
+    const { provider, active } = tracing(a);
+    setTracingDisabled(false);
+    setTraceProcessors([registerOpenAIAgentsTracing()]);
+    try {
+      await aiInteraction({ userId: 'u' }, () =>
+        withTrace('run', () =>
+          withFunctionSpan(() => instrumented(active).chat.completions.create(request), {
+            data: { name: 'lookup' },
+          }),
+        ),
+      );
+    } finally {
+      setTracingDisabled(true);
+    }
+    await provider.forceFlush();
+    const tool = spans(a).find((p) => p.span_name === 'lookup')!;
+    const chat = spans(a).filter(
+      (p) => (p.gen_ai as { operation_name?: string } | undefined)?.operation_name === 'chat',
+    );
+    expect(chat.map((p) => p.span_name)).toEqual(['chat gpt-4o-mini']);
+    expect(chat[0]!.parent_span_id).toBe(tool.span_id);
+    expect(a.one('ai_llm_response_received').properties.span_id).toBe(chat[0]!.span_id);
+    await provider.shutdown();
+  });
+
+  it('an OpenAI Agents model span joined to an OTel span reserves that span ID', async () => {
+    const { RudderStackAgentsTraceProcessor } = await import('../src/openai-agents/index.ts');
+    const a = setup({ emitSpans: true });
+    const { provider, active } = tracing(a);
+    const processor = new RudderStackAgentsTraceProcessor();
+    const sdk = (spanId: string, parentId: string | null, type: string) =>
+      ({
+        spanId,
+        parentId,
+        traceId: 'sdk-trace',
+        startedAt: new Date().toISOString(),
+        endedAt: null,
+        error: null,
+        spanData: { type, name: spanId, model: 'gpt-4o-mini' },
+      }) as unknown as Parameters<typeof processor.onSpanStart>[0];
+    await aiInteraction({ userId: 'u' }, () =>
+      active('chat outer', model, async () => {
+        await processor.onSpanStart(sdk('gen', null, 'generation'));
+        await processor.onSpanStart(sdk('tool', 'gen', 'function'));
+        await processor.onSpanEnd(sdk('tool', 'gen', 'function'));
+        await processor.onSpanEnd(sdk('gen', null, 'generation'));
+        await processor.onTraceEnd({ traceId: 'sdk-trace' });
+      }),
+    );
+    await provider.forceFlush();
+    const names = spans(a).map((p) => p.span_name);
+    expect(names.sort()).toEqual(['chat outer', 'tool']);
+    const outer = spans(a).find((p) => p.span_name === 'chat outer')!;
+    expect(spans(a).find((p) => p.span_name === 'tool')!.parent_span_id).toBe(outer.span_id);
+    await provider.shutdown();
+  });
+});

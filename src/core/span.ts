@@ -92,20 +92,28 @@ function otelParent(): { traceId: string; spanId: string } | undefined {
   }
   return undefined;
 }
+/** The most recently started of the active SDK spans (ambient, framework or `extra`). */
+function innermost(interaction: Interaction, extra?: SdkSpanContext): SdkSpanContext | undefined {
+  let newest: SdkSpanContext | undefined;
+  for (const candidate of [sdkParent(interaction), integrationParent(interaction), extra])
+    if (candidate && (!newest || (candidate.seq ?? 0) > (newest.seq ?? 0))) newest = candidate;
+  return newest;
+}
 /**
  * The active OTel model-call span a span processor saw start in this interaction, when it is
- * nested inside `active` (or there is no SDK span): it already owns the call.
+ * nested inside every active SDK span (or there is none): it already owns the call.
  */
 function otelCallOwner(
   interaction: Interaction,
   active: SdkSpanContext | undefined,
 ): { traceId: string; spanId: string } | undefined {
   try {
+    if (interaction.ended) return undefined;
     const api = optionalRequire('@opentelemetry/api') as typeof OtelApi;
     const otel = api.trace.getSpan(api.context.active());
     const seen = otel ? state.otelCallSpans.get(otel) : undefined;
     if (seen?.interactionId !== interaction.id || !otel?.isRecording()) return undefined;
-    if (active && (active.seq ?? 0) > seen.seq) return undefined;
+    if ((innermost(interaction, active)?.seq ?? 0) > seen.seq) return undefined;
     const { traceId, spanId } = otel.spanContext();
     return { traceId, spanId };
   } catch {
@@ -114,7 +122,7 @@ function otelCallOwner(
 }
 /** @internal Whether a model-call span starting now belongs to a call an SDK span already owns. */
 export function sdkOwnsCall(interaction: Interaction): boolean {
-  const active = integrationParent(interaction) ?? sdkParent(interaction);
+  const active = innermost(interaction);
   return active?.call === true || active?.integrationSpan?.operation === 'chat';
 }
 function capturedDestination(interaction: Interaction | undefined) {
@@ -173,6 +181,7 @@ export function beginWrapperSpan(
         startedAt,
         ended: false,
         parent: active,
+        seq: ++state.spanSeq,
         call: true,
         otelOwned: true,
       };

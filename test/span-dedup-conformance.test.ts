@@ -9,7 +9,7 @@ import {
 import { afterAll, expect, it } from 'vitest';
 import { aiInteraction, span } from '../src/index.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
-import { beginIntegrationSpan, withWrapperSpan } from '../src/core/span.ts';
+import { beginIntegrationSpan, withWrapperSpan, type IntegrationSpan } from '../src/core/span.ts';
 import { currentInteraction } from '../src/core/context.ts';
 import { createSpanProcessor } from '../src/tracing/setup.ts';
 import { setup } from './helpers.ts';
@@ -19,6 +19,8 @@ interface Node {
   label: string;
   operation?: string;
   end_before_children?: boolean;
+  legacy?: boolean;
+  framework_parent?: string;
   children?: Node[];
 }
 interface Scenario {
@@ -49,6 +51,7 @@ it.each(fixture.scenarios.map((s) => [s.name, s] as const))('%s', async (_, scen
     ],
   });
   const tracer = provider.getTracer('app');
+  const integrations = new Map<string, IntegrationSpan>();
   const all = async (nodes: Node[] = []) => {
     for (const node of nodes) await run(node);
   };
@@ -61,7 +64,13 @@ it.each(fixture.scenarios.map((s) => [s.name, s] as const))('%s', async (_, scen
           all(node.children),
         );
       case 'integration': {
-        const s = beginIntegrationSpan(currentInteraction()!, node.label, 'chat')!;
+        const s = beginIntegrationSpan(
+          currentInteraction()!,
+          node.label,
+          node.operation as IntegrationSpan['operation'],
+          node.framework_parent ? integrations.get(node.framework_parent) : undefined,
+        )!;
+        integrations.set(node.label, s);
         await withWrapperSpan(s.ctx, () => all(node.children));
         s.end();
         return;
@@ -69,7 +78,11 @@ it.each(fixture.scenarios.map((s) => [s.name, s] as const))('%s', async (_, scen
       case 'otel':
         return tracer.startActiveSpan(
           node.label,
-          { attributes: { 'gen_ai.operation.name': node.operation!, 'gen_ai.system': 'openai' } },
+          {
+            attributes: node.legacy
+              ? { 'llm.request.type': node.operation! }
+              : { 'gen_ai.operation.name': node.operation!, 'gen_ai.system': 'openai' },
+          },
           async (s) => {
             if (node.end_before_children) s.end();
             await all(node.children);
