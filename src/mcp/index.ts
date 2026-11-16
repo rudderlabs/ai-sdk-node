@@ -442,7 +442,12 @@ function withDefaults(found: unknown, authInfo: McpAuthInfo | undefined): Resolv
     raw,
     oauthClientId: (id.oauthClientId as string | undefined) ?? opaque(authInfo?.clientId),
     tokenScopes: Array.isArray(scopes)
-      ? names(scopes.filter((s): s is string => typeof s === 'string'))
+      ? names(
+          scopes
+            .filter((s): s is string => typeof s === 'string')
+            .map((s) => s.replace(WHITE_SPACE_TRIM, ''))
+            .filter(Boolean),
+        )
       : undefined,
     authMethod: (id.authMethod as string | undefined) ?? (authInfo ? 'oauth' : 'none'),
   };
@@ -501,7 +506,7 @@ const ownerKey = (id: Resolved | undefined): string => JSON.stringify(rawIdentit
 /** The identity used to remember a client; never use the emitted ai_system fallback. */
 function clientKey(id: Resolved): string | undefined {
   const [account, user, anon, oauth] = rawIdentity(id);
-  return opaque(id.oauthClientId) || opaque(id.userId) || opaque(id.anonymousId)
+  return id.oauthClientId || id.userId || id.anonymousId
     ? JSON.stringify([account, oauth, user || anon])
     : undefined;
 }
@@ -669,7 +674,7 @@ class Connection {
     put(base, 'mcp_session_id', sessionId);
     put(base, 'server_name', this.server.name);
     put(base, 'server_version', this.server.version);
-    put(base, 'account_id', opaque(id.accountId));
+    put(base, 'account_id', id.accountId);
     put(base, 'client_name', clientLabel(client?.name));
     put(base, 'client_version', clientLabel(client?.version));
     put(
@@ -684,8 +689,8 @@ class Connection {
     return {
       wrapped: this.wrapped,
       base,
-      userId: opaque(id.userId),
-      anonymousId: opaque(id.anonymousId),
+      userId: id.userId,
+      anonymousId: id.anonymousId,
       accountKey: id.raw?.accountId ?? '',
       userKey: id.raw?.userId ?? '',
       anonKey: id.raw?.userId ? '' : (id.raw?.anonymousId ?? ''),
@@ -700,7 +705,7 @@ class Connection {
   /** Apply the resolved request identity, then the last initialize's client. */
   private requestIdentity(ctx: RequestCtx, id: Resolved, useRemembered: boolean): void {
     put(ctx.base, 'oauth_client_id', id.oauthClientId);
-    put(ctx.base, 'auth_method', opaque(id.authMethod));
+    put(ctx.base, 'auth_method', id.authMethod);
     if (
       !str(ctx.base.client_name) &&
       !str(ctx.base.client_version) &&
@@ -824,12 +829,12 @@ class Connection {
       ctx.ready = found
         .then((resolved) => {
           Object.assign(id, resolved);
-          ctx.userId = opaque(resolved.userId);
+          ctx.userId = resolved.userId;
           ctx.accountKey = resolved.raw?.accountId ?? '';
           ctx.userKey = resolved.raw?.userId ?? '';
           ctx.anonKey = resolved.raw?.userId ? '' : (resolved.raw?.anonymousId ?? '');
-          ctx.anonymousId = opaque(resolved.anonymousId);
-          put(ctx.base, 'account_id', opaque(resolved.accountId));
+          ctx.anonymousId = resolved.anonymousId;
+          put(ctx.base, 'account_id', resolved.accountId);
           resolveRequestClient(resolved);
         })
         .catch((err: unknown) => {
@@ -1249,11 +1254,11 @@ class Connection {
     if (capabilities) p.client_capabilities = capabilities;
     put(p, 'protocol_version', ctx.base.protocol_version);
     put(p, 'transport', this.kind);
-    put(p, 'auth_method', opaque(id.authMethod));
+    put(p, 'auth_method', id.authMethod);
     put(p, 'oauth_client_id', id.oauthClientId);
     if (id.tokenScopes) p.token_scopes = id.tokenScopes;
-    put(p, 'country', opaque(id.country));
-    put(p, 'account_id', opaque(id.accountId));
+    put(p, 'country', id.country);
+    put(p, 'account_id', id.accountId);
     send(ctx, 'mcp_client_seen', p);
   }
 
@@ -2110,12 +2115,12 @@ function eventsCtx(
   const server = serverInfo(wrapped.low, wrapped.serverVersion);
   const base: Json = { server_name: server.name };
   put(base, 'server_version', server.version);
-  put(base, 'account_id', opaque(who.accountId) ?? opaque(id.accountId));
+  put(base, 'account_id', opaque(who.accountId) ?? id.accountId);
   return {
     ctx: {
       wrapped,
-      userId: opaque(who.userId) ?? opaque(id.userId),
-      anonymousId: opaque(id.anonymousId),
+      userId: opaque(who.userId) ?? id.userId,
+      anonymousId: id.anonymousId,
       accountKey: who.accountId ?? id.raw?.accountId ?? '',
       userKey: who.userId ?? id.raw?.userId ?? '',
       anonKey: (who.userId ?? id.raw?.userId) ? '' : (id.raw?.anonymousId ?? ''),
@@ -2136,12 +2141,14 @@ export function trackMcpEventSubscription(
 ): void {
   safe(() => {
     const wrapped = eventsTarget(server);
-    if (!wrapped || !str(change.subscriptionId) || !str(change.eventName)) return;
+    const subscriptionId = opaque(change.subscriptionId);
+    const eventName = opaque(change.eventName);
+    if (!wrapped || !subscriptionId || !eventName) return;
     const { ctx, base } = eventsCtx(wrapped, change);
     const p: Json = {
       subscription_action: change.action,
-      subscription_id: opaque(change.subscriptionId),
-      event_name: opaque(change.eventName),
+      subscription_id: subscriptionId,
+      event_name: eventName,
     };
     if (isObject(change.arguments))
       p.argument_keys = registeredNames(Object.keys(change.arguments), undefined);
