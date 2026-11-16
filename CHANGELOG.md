@@ -10,6 +10,37 @@
 - SDK-5992: per-event sampling with stable interaction draws and `sample_rate` on kept events; answers remain unsampled by default.
 - SDK-5991: repeated pause/resume segments, JSON snapshot restoration and optional `ai_task_started` for new background runs.
 
+## [0.14.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.13.0...v0.14.0) (2026-11-16)
+
+
+### Features
+
+* accept a per-feature captureContent policy ([#126](https://github.com/rudderlabs/ai-sdk-node/issues/126)) ([f0711dd](https://github.com/rudderlabs/ai-sdk-node/commit/f0711dd9ed3d03d18cfc03ee24f0cd9ca44019bc))
+* **google-adk:** add a Google ADK plugin ([#122](https://github.com/rudderlabs/ai-sdk-node/issues/122)) ([9fef83e](https://github.com/rudderlabs/ai-sdk-node/commit/9fef83e50b821b598a948554aa94042240b609d2))
+* **mastra:** add a Mastra observability exporter ([#118](https://github.com/rudderlabs/ai-sdk-node/issues/118)) ([edd2f19](https://github.com/rudderlabs/ai-sdk-node/commit/edd2f198cbe50ecae216f64cfcc6cfd0b3f0dc1e))
+* **mcp:** name HTTP clients from the User-Agent when no clientInfo is found ([#112](https://github.com/rudderlabs/ai-sdk-node/issues/112)) ([402b85e](https://github.com/rudderlabs/ai-sdk-node/commit/402b85eef27918f2c7aaedb2ab5ea31558f68b88))
+* **mcp:** send an opt-in redacted error_message on failed requests ([#114](https://github.com/rudderlabs/ai-sdk-node/issues/114)) ([52a90aa](https://github.com/rudderlabs/ai-sdk-node/commit/52a90aa88e249aa9ffa635b3c2e7cb8ce3b2e8a7))
+* record framework integration spans under emitSpans ([#113](https://github.com/rudderlabs/ai-sdk-node/issues/113)) ([f701db7](https://github.com/rudderlabs/ai-sdk-node/commit/f701db748db35a55bf2242dcef516ca5618ce7d4))
+
+
+### Bug Fixes
+
+* count a forced schema tool with no result as structured output ([#128](https://github.com/rudderlabs/ai-sdk-node/issues/128)) ([b6305c8](https://github.com/rudderlabs/ai-sdk-node/commit/b6305c8b489d9eb625f15dceff76c5e53639e495))
+* count a model request once when spans nest or LlamaIndex adds a prep span ([#127](https://github.com/rudderlabs/ai-sdk-node/issues/127)) ([4c45ce4](https://github.com/rudderlabs/ai-sdk-node/commit/4c45ce4049f993c6afcf0d40a1df99f16cc583ce))
+* count aisdk() agent model calls once with the model name ([#120](https://github.com/rudderlabs/ai-sdk-node/issues/120)) ([b4d3b95](https://github.com/rudderlabs/ai-sdk-node/commit/b4d3b9588a61eb0712ca98a87d8d9a669e720b11))
+* count tool outputs with successful false as failed calls ([#121](https://github.com/rudderlabs/ai-sdk-node/issues/121)) ([dbfe9d6](https://github.com/rudderlabs/ai-sdk-node/commit/dbfe9d6713244d70f58fd28f4e0b77ee897e3d56))
+* map cache writes, provider IDs, finish reasons, Traceloop tools and Mirascope usage ([#125](https://github.com/rudderlabs/ai-sdk-node/issues/125)) ([a163a1d](https://github.com/rudderlabs/ai-sdk-node/commit/a163a1daf5a2e20af7710fc2353346d16fcdac85))
+* treat Pydantic AI, Mirascope and Eve message keys as span content ([#123](https://github.com/rudderlabs/ai-sdk-node/issues/123)) ([8032470](https://github.com/rudderlabs/ai-sdk-node/commit/80324706455d2f727b0f77a8b0f27e75c4a0d0fb))
+* treat Pydantic AI, Mirascope and Eve message keys as span content ([#123](https://github.com/rudderlabs/ai-sdk-node/issues/123)) ([9eaaf64](https://github.com/rudderlabs/ai-sdk-node/commit/9eaaf64af8a865351140424c018905a23fdd3e7e))
+
+
+### Documentation
+
+* add a Using Composio note to the integrations guide ([#115](https://github.com/rudderlabs/ai-sdk-node/issues/115)) ([56ae36b](https://github.com/rudderlabs/ai-sdk-node/commit/56ae36b8f07cea6ea21dc004acbaaf56e10cf1a1))
+* **mcp:** add auth provider recipe for identifying users ([#116](https://github.com/rudderlabs/ai-sdk-node/issues/116)) ([7d57e82](https://github.com/rudderlabs/ai-sdk-node/commit/7d57e8240255b69e6868f8c00703fe34df899138))
+* **tracing:** add a verified Convex guide for span product events ([#124](https://github.com/rudderlabs/ai-sdk-node/issues/124)) ([4780dc8](https://github.com/rudderlabs/ai-sdk-node/commit/4780dc816e18141c22ccb4913f78542e76c64db2))
+* **tracing:** add a verified Convex guide for span product events ([#124](https://github.com/rudderlabs/ai-sdk-node/issues/124)) ([01edb07](https://github.com/rudderlabs/ai-sdk-node/commit/01edb0755a7f6d67e409fa171dc0b7473435e008))
+
 ## [0.13.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.12.0...v0.13.0) (2026-11-13)
 
 
