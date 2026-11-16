@@ -11,13 +11,13 @@
     "node": ">=24"
   },
   "dependencies": {
-    "@langchain/anthropic": "1.6.0",
-    "@langchain/core": "1.3.0",
-    "@langchain/google-genai": "2.3.4",
+    "@langchain/anthropic": "1.6.1",
+    "@langchain/core": "1.3.5",
+    "@langchain/google-genai": "2.3.5",
     "@rudderstack/ai": "file:../..",
     "@rudderstack/rudder-sdk-node": "3.1.1",
-    "deepagents": "1.16.0",
-    "langchain": "1.5.20",
+    "deepagents": "1.16.3",
+    "langchain": "1.6.3",
     "zod": "4.6.7"
   },
   "devDependencies": {
