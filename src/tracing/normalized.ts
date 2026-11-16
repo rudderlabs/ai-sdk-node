@@ -82,6 +82,7 @@ export function normalizedSpanToTrackMessage(
     events: span.events,
     resourceAttributes: span.resource.attributes,
     scopeAttributes: getScopeAttributes(span),
+    scopeName: span.instrumentationScope.name,
     links: span.links,
     status: span.status,
   };

@@ -193,6 +193,79 @@ const CASES: Case[] = [
     }),
   },
   {
+    // Pydantic AI's default include_content=True writes prompts and answers under its own keys.
+    name: 'Pydantic AI content keys stripped by default',
+    options: {},
+    compare: 'exact',
+    span: span({
+      name: 'invoke_agent support',
+      attributes: {
+        'gen_ai.operation.name': 'invoke_agent',
+        'gen_ai.agent.name': 'support',
+        'pydantic_ai.all_messages':
+          '[{"role":"user","parts":[{"type":"text","content":"Where is my order?"}]}]',
+        final_result: 'On its way',
+        all_messages_events: '[{"content":"Where is my order?","role":"user"}]',
+        tool_arguments: '{"orderId":"123"}',
+        tool_response: 'shipped',
+        'pydantic_ai.tool.deferral.metadata': '{"reason":"needs approval for order 123"}',
+        'pydantic_ai.decision.questions':
+          '{"refund":{"type":"boolean","text":"Refund order 123?"}}',
+        'pydantic_ai.decision.answers': '{"refund":{"value":true}}',
+        'pydantic_ai.decision.state': 'Customer asked about order 123',
+        'pydantic_ai.decision.route_questions': '{"route":"Which team handles order 123?"}',
+        'pydantic_ai.new_message_index': 1,
+      },
+    }),
+  },
+  {
+    name: 'Pydantic AI content keys kept with captureContent',
+    options: { captureContent: true },
+    compare: 'exact',
+    span: span({
+      name: 'invoke_agent support',
+      attributes: {
+        'gen_ai.operation.name': 'invoke_agent',
+        'pydantic_ai.all_messages':
+          '[{"role":"user","parts":[{"type":"text","content":"Mail me at jane@example.com"}]}]',
+        final_result: 'Sent to jane@example.com',
+      },
+    }),
+  },
+  {
+    // Request parameters, settings and tool definitions carry instructions; prompt and inputs are
+    // generic names, content only on Pydantic AI's own spans (image prompts, embedding inputs).
+    name: 'Pydantic AI request keys and scoped prompt and inputs stripped by default',
+    options: {},
+    compare: 'exact',
+    span: span({
+      scope: { name: 'pydantic-ai', version: '2.68.0' },
+      attributes: {
+        'gen_ai.operation.name': 'chat',
+        'gen_ai.request.model': 'gpt-5',
+        model_request_parameters: '{"instructions":"Only discuss order 123"}',
+        model_settings: '{"instructions":"Greet Jane first"}',
+        embedding_settings: '{"google_title":"Order 123 receipt"}',
+        'gen_ai.tool.definitions': '[{"name":"lookup","description":"Find order 123"}]',
+        prompt: 'A receipt for order 123',
+        inputs: '["Where is order 123?"]',
+      },
+    }),
+  },
+  {
+    name: 'prompt and inputs kept on spans from other instrumentation scopes',
+    options: {},
+    compare: 'exact',
+    span: span({
+      attributes: {
+        'gen_ai.operation.name': 'chat',
+        'gen_ai.request.model': 'gpt-5',
+        prompt: 'template-v2',
+        inputs: 'form-a',
+      },
+    }),
+  },
+  {
     name: 'extra properties and a custom event name',
     options: { eventName: 'llm_span', extraProperties: { env: 'prod', span_id: 'ignored' } },
     compare: 'exact',

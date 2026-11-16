@@ -156,6 +156,8 @@ export interface SpanContent {
   events: readonly TimedEvent[];
   resourceAttributes?: Attributes | undefined;
   scopeAttributes?: Attributes | undefined;
+  /** Instrumentation scope name: some generic keys are content only for a given scope. */
+  scopeName?: string | undefined;
   links?: readonly Link[] | undefined;
   status?: NormalizedSpan['status'] | undefined;
 }

@@ -265,7 +265,11 @@ Content capture is off by default. Before export, the exporter removes the attri
 - GenAI semantic conventions: `gen_ai.input.messages`, `gen_ai.output.messages`, `gen_ai.system_instructions`, `gen_ai.tool.call.arguments` / `.result`, `gen_ai.retrieval.*`, legacy `gen_ai.prompt*` / `gen_ai.completion*`, and the `gen_ai.<role>.message`, `gen_ai.choice` and `gen_ai.client.inference.operation.details` events;
 - OpenInference: `input.value`, `output.value`, `llm.input_messages*`, `llm.output_messages*`, `llm.prompts*`, `llm.prompt_template.*`, retrieval, embedding and reranker documents;
 - Vercel AI SDK: `ai.prompt*`, `ai.response.text` / `.object` / `.reasoning` / `.toolCalls` / `.files`, `ai.toolCall.args` / `.result`, `ai.value(s)`, `ai.embedding(s)` and similar;
-- OpenLLMetry: `traceloop.entity.input`, `traceloop.entity.output`.
+- OpenLLMetry: `traceloop.entity.input`, `traceloop.entity.output`;
+- Pydantic AI (its default `include_content=True`): `pydantic_ai.all_messages`, `all_messages_events`, `final_result`, `tool_arguments` / `tool_response`, `pydantic_ai.tool.deferral.metadata`, `pydantic_ai.decision.state` / `.questions` / `.route_questions` / `.answers`, `model_request_parameters`, `model_settings` and `embedding_settings`, plus `prompt` and `inputs` on spans from its `pydantic-ai` instrumentation scope only (`SCOPED_CONTENT_ATTRIBUTE_KEYS`);
+- tool definitions: `gen_ai.tool.definitions`.
+
+Pydantic AI's `metadata` (run metadata your app passes) and `gen_ai.agent.description` (written by your app) are exported as they are; keep personal data out of them.
 
 With capture off, status descriptions and `exception.message` / `exception.stacktrace` on exception events are also removed; status codes, `exception.type` and other exception attributes are kept, and captured error text is masked with capture on. The known content-key stripping/masking and always-stripped attribute rules apply to span, event, resource, instrumentation scope and link attributes; app-defined custom attributes are outside this policy.
 

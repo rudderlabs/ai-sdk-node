@@ -77,7 +77,32 @@ export const CONTENT_ATTRIBUTE_KEYS: readonly string[] = [
   // OpenLLMetry (Traceloop) workflow and task spans
   'traceloop.entity.input',
   'traceloop.entity.output',
+  // Pydantic AI (instrumentation v1–v5; tool keys before v3, gen_ai.tool.call.* after)
+  'pydantic_ai.all_messages',
+  'all_messages_events',
+  'final_result',
+  'tool_arguments',
+  'tool_response',
+  'pydantic_ai.tool.deferral.metadata',
+  'pydantic_ai.decision.state',
+  'pydantic_ai.decision.questions',
+  'pydantic_ai.decision.route_questions',
+  'pydantic_ai.decision.answers',
+  'model_request_parameters',
+  'model_settings',
+  'embedding_settings',
+  // Tool descriptions and schemas (GenAI semconv: opt-in, may be sensitive)
+  'gen_ai.tool.definitions',
 ];
+
+/**
+ * Generic attribute keys that are content only on spans from the named instrumentation scope.
+ * Identical to the Python SDK's `SCOPED_CONTENT_ATTRIBUTE_KEYS`.
+ */
+export const SCOPED_CONTENT_ATTRIBUTE_KEYS: Readonly<Record<string, readonly string[]>> = {
+  // Pydantic AI image generation prompts and embedding inputs
+  'pydantic-ai': ['prompt', 'inputs'],
+};
 
 /** Attribute key prefixes (plain `startsWith`) that hold content. Identical to the Python SDK. */
 export const CONTENT_ATTRIBUTE_PREFIXES: readonly string[] = [

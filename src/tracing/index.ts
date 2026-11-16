@@ -29,6 +29,7 @@ export {
   DEFAULT_EVENT_NAME,
   DEFAULT_MAX_EVENT_BYTES,
   SCHEMA_VERSION,
+  SCOPED_CONTENT_ATTRIBUTE_KEYS,
 } from './constants.js';
 /* eslint-disable @typescript-eslint/no-deprecated -- 0.2.0 exports, removed in 1.0 */
 export {

@@ -10,15 +10,23 @@ import {
   CONTENT_ATTRIBUTE_PREFIXES,
   CONTENT_EVENT_NAME_PATTERN,
   CONTENT_EVENT_NAMES,
+  SCOPED_CONTENT_ATTRIBUTE_KEYS,
 } from './constants.js';
 import type { SpanContent } from './otlp.js';
 
 const contentKeys = new Set(CONTENT_ATTRIBUTE_KEYS);
 
-/** True when an attribute key holds prompt/completion or error text (see `CONTENT_ATTRIBUTE_KEYS`). */
-export function isContentAttribute(key: string): boolean {
+/**
+ * True when an attribute key holds prompt/completion or error text (see `CONTENT_ATTRIBUTE_KEYS`),
+ * or is a generic key that holds content on spans from `scope` (`SCOPED_CONTENT_ATTRIBUTE_KEYS`).
+ */
+export function isContentAttribute(key: string, scope?: string): boolean {
   return (
-    contentKeys.has(key) || CONTENT_ATTRIBUTE_PREFIXES.some((prefix) => key.startsWith(prefix))
+    contentKeys.has(key) ||
+    CONTENT_ATTRIBUTE_PREFIXES.some((prefix) => key.startsWith(prefix)) ||
+    (scope !== undefined &&
+      Object.hasOwn(SCOPED_CONTENT_ATTRIBUTE_KEYS, scope) &&
+      SCOPED_CONTENT_ATTRIBUTE_KEYS[scope]?.includes(key) === true)
   );
 }
 
@@ -33,10 +41,10 @@ const alwaysStripped = (key: string): boolean =>
   strippedKeys.has(key) ||
   ALWAYS_STRIPPED_ATTRIBUTE_PREFIXES.some((prefix) => key.startsWith(prefix));
 
-function stripAttributes(attributes: Attributes): Attributes {
+function stripAttributes(attributes: Attributes, scope?: string): Attributes {
   const result: Attributes = {};
   for (const [key, value] of Object.entries(attributes)) {
-    if (!isContentAttribute(key) && !alwaysStripped(key)) result[key] = value;
+    if (!isContentAttribute(key, scope) && !alwaysStripped(key)) result[key] = value;
   }
   return result;
 }
@@ -61,22 +69,31 @@ function mapAttributeLocations(
 /** Removes known content, status descriptions and exception text; keeps codes and other fields. */
 export function stripContent(content: SpanContent): SpanContent {
   return {
-    ...mapAttributeLocations(content, stripAttributes),
+    ...mapAttributeLocations(content, (attributes) =>
+      stripAttributes(attributes, content.scopeName),
+    ),
     status: content.status && { code: content.status.code },
     events: content.events
       .filter((event) => !isContentEvent(event.name))
       .map((event): TimedEvent =>
-        event.attributes ? { ...event, attributes: stripAttributes(event.attributes) } : event,
+        event.attributes
+          ? { ...event, attributes: stripAttributes(event.attributes, content.scopeName) }
+          : event,
       ),
   };
 }
 
-function maskAttributes(attributes: Attributes, all: boolean, masked = false): Attributes {
+function maskAttributes(
+  attributes: Attributes,
+  all: boolean,
+  masked = false,
+  scope?: string,
+): Attributes {
   const result: Attributes = {};
   for (const [key, value] of Object.entries(attributes)) {
     if (alwaysStripped(key)) continue;
     const kept =
-      (!masked && (all || isContentAttribute(key))) ||
+      (!masked && (all || isContentAttribute(key, scope))) ||
       key === 'exception.message' ||
       key === 'exception.stacktrace'
         ? maskValue(value)
@@ -93,7 +110,9 @@ function maskAttributes(attributes: Attributes, all: boolean, masked = false): A
 export function maskContent(content: SpanContent, masked = false): SpanContent {
   const message = content.status?.message ? redactText(content.status.message) : undefined;
   return {
-    ...mapAttributeLocations(content, (attributes) => maskAttributes(attributes, false, masked)),
+    ...mapAttributeLocations(content, (attributes) =>
+      maskAttributes(attributes, false, masked, content.scopeName),
+    ),
     status: content.status && {
       code: content.status.code,
       ...(message ? { message } : {}),
@@ -102,7 +121,12 @@ export function maskContent(content: SpanContent, masked = false): SpanContent {
       event.attributes
         ? {
             ...event,
-            attributes: maskAttributes(event.attributes, isContentEvent(event.name), masked),
+            attributes: maskAttributes(
+              event.attributes,
+              isContentEvent(event.name),
+              masked,
+              content.scopeName,
+            ),
           }
         : event,
     ),
