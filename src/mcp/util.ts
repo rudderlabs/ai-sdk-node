@@ -52,7 +52,23 @@ export function clientLabel(value: unknown): string | undefined {
 
 /** `_meta` objects whose `model` names the calling model, in precedence order: SEP-2817, then Codex CLI. */
 export const CALLER_MODEL_META = ['io.modelcontextprotocol/aiInvocation', 'x-codex-turn-metadata'];
-export const CALLER_MODEL = /^[A-Za-z0-9][A-Za-z0-9._:/+-]*(@[0-9]+)?$/;
+export const CALLER_MODEL_PATTERN =
+  '^([A-Za-z0-9][A-Za-z0-9_-]*/)?[A-Za-z0-9][A-Za-z0-9._:+-]*(@[0-9]+)?$';
+export const CALLER_MODEL = new RegExp(CALLER_MODEL_PATTERN);
+export const CALLER_MODEL_UNKNOWN_PREFIXES = ['arn:'];
+export const CALLER_MODEL_UNKNOWN_EXTENSIONS = [
+  '.gguf',
+  '.ggml',
+  '.bin',
+  '.safetensors',
+  '.onnx',
+  '.pt',
+  '.pth',
+  '.ckpt',
+  '.tflite',
+  '.mlmodel',
+  '.mlpackage',
+];
 
 /**
  * `caller_model` and `caller_model_source` from a `tools/call` request's `_meta`, reading only
@@ -71,7 +87,12 @@ export function callerModel(meta: unknown): Json {
     if (typeof model !== 'string') continue;
     const value = model.replace(WHITE_SPACE_TRIM, '');
     if (!value) continue;
-    const valid = value.length <= MAX_LABEL_LENGTH && CALLER_MODEL.test(value);
+    const lower = value.toLowerCase();
+    const valid =
+      value.length <= MAX_LABEL_LENGTH &&
+      CALLER_MODEL.test(value) &&
+      !CALLER_MODEL_UNKNOWN_PREFIXES.some((prefix) => lower.startsWith(prefix)) &&
+      !CALLER_MODEL_UNKNOWN_EXTENSIONS.some((extension) => lower.endsWith(extension));
     return { caller_model: valid ? value : 'unknown', caller_model_source: 'client_metadata' };
   }
   return {};
