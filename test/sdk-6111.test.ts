@@ -729,3 +729,100 @@ it('sends whole-millisecond latencies for a pending call restored with fractiona
     latency_ms: 11,
   });
 });
+
+it.each(['agentName', 'callPurpose', 'fallbackUsed', 'byok'] as const)(
+  'R1 cancelled calls never gain credits through %s enrichment',
+  (field) => {
+    for (const mode of ['segment', 'in-process', 'json'])
+      for (const integration of ['openai', 'tracing'] as const) {
+        const a = setup({
+          emitLlmCalls: true,
+          credits: () => {
+            throw new Error('cancelled call priced');
+          },
+        });
+        const original = startInteraction({ userId: 'u' });
+        const first = { ...wrapper, integration, errorType: 'cancelled' };
+        let i = original;
+        if (mode === 'segment') i.recordCall(first);
+        else {
+          const track = a.track.bind(a);
+          a.track = (m) => {
+            track(m);
+            if (m.properties?.response_status === 'paused') original.recordCall(first);
+          };
+          const snapshot = original.pause();
+          a.track = track;
+          if (mode === 'json') i = startInteraction({ resume: portable(snapshot) });
+          else i.resume();
+        }
+        i.recordCall({
+          ...wrapper,
+          integration,
+          credits: 7,
+          [field]: field.endsWith('Used') || field === 'byok' ? true : 'answer',
+        });
+        i.end();
+        const sent = segments(a);
+        expect(sent.reduce((n, p) => n + Number(p.llm_call_count), 0)).toBe(1);
+        expect(sent.reduce((n, p) => n + Number(p.total_input_tokens), 0)).toBe(10);
+        expect(sent.at(-1)).toMatchObject({ response_status: 'cancelled' });
+        for (const p of sent) expect(p).not.toHaveProperty('total_credits');
+        for (const e of a.named('ai_llm_response_received'))
+          expect(e.properties).not.toHaveProperty('credits');
+      }
+  },
+);
+
+function reviewPending(
+  a: FakeAnalytics,
+  mode: string,
+  record: (i: ReturnType<typeof startInteraction>) => void,
+) {
+  const original = startInteraction({ userId: 'u' });
+  if (mode === 'segment') {
+    record(original);
+    return original;
+  }
+  const track = a.track.bind(a);
+  a.track = (m) => {
+    track(m);
+    if (m.properties?.response_status === 'paused') record(original);
+  };
+  const snapshot = original.pause();
+  a.track = track;
+  if (mode === 'json') return startInteraction({ resume: portable(snapshot) });
+  original.resume();
+  return original;
+}
+
+it('R1 credits follow retained status and successful twin replacement', () => {
+  for (const errorType of [undefined, 'timeout', 'cancelled'])
+    for (const integration of ['openai', 'tracing'] as const)
+      for (const mode of ['segment', 'in-process', 'json']) {
+        const a = setup({ credits: () => 1 });
+        const i = reviewPending(a, mode, (i) =>
+          i.recordCall({ ...wrapper, integration, errorType }),
+        );
+        i.recordCall({
+          ...wrapper,
+          integration,
+          errorType: 'cancelled',
+          agentName: 'agent',
+          credits: 7,
+        });
+        i.end();
+        if (errorType === 'cancelled')
+          expect(segments(a).at(-1)).not.toHaveProperty('total_credits');
+        else expect(segments(a).at(-1)).toMatchObject({ total_credits: 7 });
+      }
+  for (const mode of ['segment', 'in-process', 'json']) {
+    const a = setup({ credits: () => 1 });
+    const i = reviewPending(a, mode, (i) =>
+      i.recordCall({ ...wrapper, integration: 'tracing', errorType: 'cancelled' }),
+    );
+    i.recordCall({ ...wrapper, agentName: 'agent', credits: 7 });
+    i.end();
+    expect(segments(a).at(-1)).toMatchObject({ response_status: 'success', total_credits: 7 });
+  }
+});

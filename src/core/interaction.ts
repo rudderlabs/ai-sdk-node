@@ -1567,8 +1567,7 @@ export class Interaction {
     const byok = retained?.byok ?? flag(call.byok, currentCallDetails()?.byok);
     const agentName = retained?.agentName ?? call.agentName;
     // Credits follow the cost rules: never for a cancelled call, the hook only for a successful one.
-    let credits = call.errorType === 'cancelled' ? undefined : creditsOf(call.credits);
-    const creditsExplicit = credits !== undefined;
+    let credits = creditsOf(call.credits);
     const creditsFn = state.config.credits;
     // A repeat enriching a retained report is priced from the retained usage, cost and status.
     // A wrapper (or known usage over unknown) replacing a span twin is priced from itself.
@@ -1595,6 +1594,8 @@ export class Interaction {
       usageKnown: call.usageKnown !== false,
     };
     const basis = (replacesTwin ? undefined : retained) ?? own;
+    if (basis.errorType === 'cancelled') credits = undefined;
+    const creditsExplicit = credits !== undefined;
     // A hook that pauses detaches a live twin into the closed segment; this report is then a new call.
     const liveTwin =
       responseKey !== undefined &&
