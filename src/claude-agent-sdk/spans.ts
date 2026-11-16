@@ -66,7 +66,7 @@ export class ClaudeIntegrationSpans {
         model?.setAttributes({
           'gen_ai.usage.input_tokens': usage?.input_tokens,
           'gen_ai.usage.output_tokens': usage?.output_tokens,
-          ...(interaction.captureContent ? { 'gen_ai.output.messages': data.content } : {}),
+          ...(interaction.capturesSpanContent ? { 'gen_ai.output.messages': data.content } : {}),
         });
         for (const block of (Array.isArray(data.content) ? data.content : []) as Array<
           Record<string, unknown>
@@ -85,7 +85,9 @@ export class ClaudeIntegrationSpans {
             {
               'gen_ai.tool.name': block.name,
               ...(agent ? { 'gen_ai.agent.name': input?.subagent_type } : {}),
-              ...(interaction.captureContent ? { 'gen_ai.tool.call.arguments': block.input } : {}),
+              ...(interaction.capturesSpanContent
+                ? { 'gen_ai.tool.call.arguments': block.input }
+                : {}),
             },
           );
           if (tool) this.#tools.set(toolId, tool);
@@ -116,7 +118,7 @@ export class ClaudeIntegrationSpans {
               if (model.ctx.parent === tool?.ctx) model.detachFromInteraction();
             continue;
           }
-          if (interaction.captureContent)
+          if (interaction.capturesSpanContent)
             tool?.setAttributes({ 'gen_ai.tool.call.result': block.content });
           const detail = raw.tool_use_result as
             { resolvedModel?: unknown; usage?: Record<string, unknown> } | undefined;
@@ -143,7 +145,7 @@ export class ClaudeIntegrationSpans {
                   'gen_ai.request.model': detail.resolvedModel,
                   'gen_ai.usage.input_tokens': usage.input_tokens,
                   'gen_ai.usage.output_tokens': usage.output_tokens,
-                  ...(interaction.captureContent
+                  ...(interaction.capturesSpanContent
                     ? { 'gen_ai.output.messages': block.content }
                     : {}),
                 },

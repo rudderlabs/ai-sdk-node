@@ -5,7 +5,9 @@ import {
   CONTENT_ATTRIBUTE_PREFIXES,
   CONTENT_EVENT_NAMES,
   CONTENT_EVENT_NAME_PATTERN,
+  HTTP_URL_ATTRIBUTE_KEYS,
   SCOPED_CONTENT_ATTRIBUTE_KEYS,
+  TOOL_CALL_CONTENT_ATTRIBUTE_KEYS,
 } from '../../src/tracing/constants.ts';
 import { isContentAttribute } from '../../src/tracing/content.ts';
 
@@ -17,6 +19,8 @@ const FIXTURE = JSON.parse(
   scopedAttributeKeys: Record<string, string[]>;
   eventNames: string[];
   eventNamePattern: string;
+  toolCallAttributeKeys: string[];
+  httpAttributeKeys: string[];
 };
 
 describe('span content keys', () => {
@@ -26,6 +30,8 @@ describe('span content keys', () => {
     expect(SCOPED_CONTENT_ATTRIBUTE_KEYS).toEqual(FIXTURE.scopedAttributeKeys);
     expect(CONTENT_EVENT_NAMES).toEqual(FIXTURE.eventNames);
     expect(CONTENT_EVENT_NAME_PATTERN.source).toBe(FIXTURE.eventNamePattern);
+    expect(TOOL_CALL_CONTENT_ATTRIBUTE_KEYS).toEqual(FIXTURE.toolCallAttributeKeys);
+    expect(HTTP_URL_ATTRIBUTE_KEYS).toEqual(FIXTURE.httpAttributeKeys);
   });
 
   it('treats scoped keys as content only on their scope', () => {

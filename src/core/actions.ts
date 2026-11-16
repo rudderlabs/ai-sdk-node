@@ -1,3 +1,4 @@
+import { currentCapture } from './capture.js';
 import { dropContentProperty } from './content.js';
 import { ACTION_TYPES } from './constants.js';
 import { resolveIdentity, withSessionId } from './cookies.js';
@@ -85,9 +86,8 @@ export function trackAction(options: TrackActionOptions): void {
     if (surface) p.surface = surface;
     Object.assign(p, versions(options, ctx));
     if (actionDetails) {
-      // feedback_text is content: sent only when capture is on (the interaction's setting wins).
-      const capture =
-        state.interactionStore.getStore()?.captureContent ?? state.config.captureContent;
+      // feedback_text is content: sent only with feedbackText (the interaction's setting wins).
+      const capture = currentCapture();
       const details = Object.fromEntries(
         Object.entries(actionDetails).filter(([key]) => !dropContentProperty(key, capture)),
       );

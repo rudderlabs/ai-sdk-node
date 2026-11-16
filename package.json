@@ -216,8 +216,8 @@
   "scripts": {
     "build": "tsdown",
     "typecheck": "tsc --noEmit",
-    "lint": "eslint .",
-    "lint:fix": "eslint . --fix",
+    "lint": "eslint . --concurrency 2",
+    "lint:fix": "eslint . --fix --concurrency 2",
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "test": "vitest run",

@@ -10,9 +10,12 @@ import {
   CONTENT_ATTRIBUTE_PREFIXES,
   CONTENT_EVENT_NAME_PATTERN,
   CONTENT_EVENT_NAMES,
+  HTTP_URL_ATTRIBUTE_KEYS,
   SCOPED_CONTENT_ATTRIBUTE_KEYS,
+  TOOL_CALL_CONTENT_ATTRIBUTE_KEYS,
 } from './constants.js';
 import type { SpanContent } from './otlp.js';
+import type { SpanCapture } from '../core/capture.js';
 
 const contentKeys = new Set(CONTENT_ATTRIBUTE_KEYS);
 
@@ -132,5 +135,117 @@ export function maskContent(content: SpanContent, masked = false): SpanContent {
           }
         : event,
     ),
+  };
+}
+
+const toolCallKeys = new Set(TOOL_CALL_CONTENT_ATTRIBUTE_KEYS);
+const httpKeys = new Set(HTTP_URL_ATTRIBUTE_KEYS);
+
+/** One URL string without its query string and fragment (`url.path` as is), masked. */
+function safeUrl(key: string, value: string): string | undefined {
+  const cut = key === 'url.path' ? -1 : value.search(/[?#]/);
+  return redactText(cut === -1 ? value : value.slice(0, cut));
+}
+
+/** A kept URL attribute: a string, or each string of an array (others dropped); else removed. */
+function urlAttribute(key: string, value: unknown): unknown {
+  if (typeof value === 'string') return safeUrl(key, value);
+  if (!Array.isArray(value)) return undefined;
+  const kept = value
+    .map((v: unknown) => (typeof v === 'string' ? safeUrl(key, v) : undefined))
+    .filter((v): v is string => v !== undefined);
+  return kept.length ? kept : undefined;
+}
+
+/** Error text keeps the messages kind even on a tool span. */
+const ERROR_KEYS = new Set(['exception.message', 'exception.stacktrace', 'error.message']);
+
+/**
+ * A tool-execution span: its message content is the tool's arguments and result. Markers: GenAI
+ * semconv (also Pydantic AI v3+ and Eve), OpenInference, Traceloop (`TraceloopSpanKindValues.TOOL`),
+ * the Vercel AI SDK (`ai.toolCall` spans) and LangSmith's OTel exporter.
+ */
+const isToolSpan = (attributes: Attributes): boolean =>
+  attributes['gen_ai.operation.name'] === 'execute_tool' ||
+  attributes['openinference.span.kind'] === 'TOOL' ||
+  attributes['traceloop.span.kind'] === 'tool' ||
+  attributes['ai.operationId'] === 'ai.toolCall' ||
+  attributes['langsmith.span.kind'] === 'tool';
+
+function keepByKind(
+  attributes: Attributes,
+  kinds: SpanCapture,
+  all: boolean,
+  masked: boolean,
+  scope?: string,
+  toolSpan = false,
+): Attributes {
+  const result: Attributes = {};
+  for (const [key, value] of Object.entries(attributes)) {
+    if (alwaysStripped(key)) {
+      if (kinds.http && httpKeys.has(key)) {
+        const kept = urlAttribute(key, value);
+        if (kept !== undefined) result[key] = kept;
+      }
+      continue;
+    }
+    const content = all || isContentAttribute(key, scope);
+    if (!content) {
+      result[key] = value;
+      continue;
+    }
+    const toolCall = !all && (toolCallKeys.has(key) || (toolSpan && !ERROR_KEYS.has(key)));
+    if (!(toolCall ? kinds.toolCalls : kinds.messages)) continue;
+    const kept =
+      !masked ||
+      key === 'exception.message' ||
+      key === 'exception.stacktrace' ||
+      (key === 'error.message' && isContentAttribute(key, scope))
+        ? maskValue(value)
+        : value;
+    if (kept !== undefined) result[key] = kept;
+  }
+  return result;
+}
+
+/**
+ * Span content as `captureContent.spans` resolves: kept kinds are masked like `maskContent`, the
+ * rest removed like `stripContent`. Content events and the status message are the `messages` kind.
+ */
+export function captureSpanContent(
+  content: SpanContent,
+  kinds: SpanCapture,
+  masked = false,
+): SpanContent {
+  if (!kinds.http) {
+    if (!kinds.messages && !kinds.toolCalls) return stripContent(content);
+    if (kinds.messages && kinds.toolCalls) return maskContent(content, masked);
+  }
+  const toolSpan = isToolSpan(content.attributes);
+  const message =
+    kinds.messages && content.status?.message ? redactText(content.status.message) : undefined;
+  return {
+    ...mapAttributeLocations(content, (attributes) =>
+      keepByKind(attributes, kinds, false, masked, content.scopeName),
+    ),
+    attributes: keepByKind(content.attributes, kinds, false, masked, content.scopeName, toolSpan),
+    status: content.status && { code: content.status.code, ...(message ? { message } : {}) },
+    events: content.events
+      .filter((event) => kinds.messages || !isContentEvent(event.name))
+      .map((event): TimedEvent =>
+        event.attributes
+          ? {
+              ...event,
+              attributes: keepByKind(
+                event.attributes,
+                kinds,
+                isContentEvent(event.name),
+                masked,
+                content.scopeName,
+                toolSpan,
+              ),
+            }
+          : event,
+      ),
   };
 }

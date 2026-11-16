@@ -1,4 +1,5 @@
 /** Google ADK Runner plugin: `@rudderstack/ai/google-adk`. @packageDocumentation */
+import { checkCaptureContent } from '../core/capture.js';
 import { BasePlugin, Gemini, GoogleLLMVariant, isLlmAgent, StreamingMode } from '@google/adk';
 import type { Context, InvocationContext, LlmResponse } from '@google/adk';
 import { BoundedMap } from '../core/bounded.js';
@@ -96,6 +97,7 @@ export class RudderStackAdkPlugin extends BasePlugin {
 
   constructor(options: RudderStackAdkPluginOptions = {}) {
     super('rudderstack');
+    checkCaptureContent(options);
     this.#options = options;
   }
 
@@ -334,7 +336,7 @@ export class RudderStackAdkPlugin extends BasePlugin {
       if (
         !turn ||
         event.partial ||
-        !(turn.interaction.captureContent || turn.interaction.keepsText)
+        !(turn.interaction.capture.answerText || turn.interaction.keepsText)
       )
         return;
       const text = textOf(event);

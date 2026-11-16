@@ -6,6 +6,7 @@ import { emit } from './emit.js';
 import { nonEmpty, surfaceOf, versions } from './interaction.js';
 import { redactText } from './redact.js';
 import { state } from './state.js';
+import { currentCapture, type ResolvedCapture } from './capture.js';
 import type { AnalyticsClient, MessageContext, Surface, Trigger } from './types.js';
 
 /**
@@ -107,7 +108,7 @@ function scoreProperties(score: Score, captureContent: boolean): Record<string, 
  * score's properties; invalid scores are dropped with a warning. The promise settles when done.
  */
 export function scheduleEvaluation(
-  interaction: { id: string; conversationId: string; captureContent: boolean },
+  interaction: { id: string; conversationId: string; capture: ResolvedCapture },
   snapshot: TurnSnapshot,
   send: (properties: Record<string, unknown>) => void,
 ): Promise<void> | undefined {
@@ -140,7 +141,7 @@ export function scheduleEvaluation(
         ? [result as Score]
         : [];
     for (const score of scores) {
-      const p = scoreProperties(score, interaction.captureContent);
+      const p = scoreProperties(score, interaction.capture.scoreExplanation);
       if (typeof p === 'string') warn(`ai_interaction_scored dropped: ${p}`);
       else send(p);
     }
@@ -197,9 +198,7 @@ export function trackScore(options: TrackScoreOptions): void {
       warn('ai_interaction_scored dropped: interactionId and conversationId are required');
       return;
     }
-    const capture =
-      state.interactionStore.getStore()?.captureContent ?? state.config.captureContent;
-    const score = scoreProperties(o, capture);
+    const score = scoreProperties(o, currentCapture().scoreExplanation);
     if (typeof score === 'string') {
       warn(`ai_interaction_scored dropped: ${score}`);
       return;

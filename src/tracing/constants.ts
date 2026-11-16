@@ -172,3 +172,28 @@ export const CONTENT_EVENT_NAMES: readonly string[] = [
 
 /** Span events named `gen_ai.<role>.message` (user, system, assistant, tool) carry content too. */
 export const CONTENT_EVENT_NAME_PATTERN = /^gen_ai\..+\.message$/;
+
+/**
+ * Content attribute keys of the `toolCalls` span kind (`captureContent.spans.toolCalls`): tool
+ * arguments and results. Every other content key and content event is the `messages` kind.
+ * Identical in every SDK (`span-content-keys-v0.1.json` `toolCallAttributeKeys`).
+ */
+export const TOOL_CALL_CONTENT_ATTRIBUTE_KEYS: readonly string[] = [
+  'gen_ai.tool.call.arguments',
+  'gen_ai.tool.call.result',
+  'ai.toolCall.args',
+  'ai.toolCall.result',
+  'tool_arguments',
+  'tool_response',
+];
+
+/**
+ * Always-stripped keys kept with `captureContent.spans.http`: `url.path` as is, and the full URLs
+ * with the query string (and fragment) cut. Identical in every SDK (`httpAttributeKeys`).
+ */
+export const HTTP_URL_ATTRIBUTE_KEYS: readonly string[] = [
+  'url.path',
+  'url.full',
+  'http.url',
+  'http.target',
+];

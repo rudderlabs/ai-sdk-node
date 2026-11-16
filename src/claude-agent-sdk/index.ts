@@ -7,6 +7,8 @@
  *
  * @packageDocumentation
  */
+import { checkCaptureContent } from '../core/capture.js';
+import { resolveCapture } from '../core/capture.js';
 import { ClaudeIntegrationSpans } from './spans.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { query as sdkQuery } from '@anthropic-ai/claude-agent-sdk';
@@ -1466,6 +1468,7 @@ export function recordClaudeResult(
   result: SDKResultMessage,
   options: RecordClaudeResultOptions = {},
 ): Record<string, unknown> | undefined {
+  checkCaptureContent(options);
   return safe(() => {
     const {
       interaction: given,
@@ -1516,7 +1519,11 @@ export class PromptWatch {
   #listener: ((prompt: SentPrompt) => void) | undefined;
   #closed = false;
 
-  constructor(private readonly keepText: () => boolean = () => state.config.captureContent) {}
+  // Kept in memory for any text feature; each event field is still gated by its own flag.
+  constructor(
+    private readonly keepText: () => boolean = () =>
+      resolveCapture([state.config.captureContent]).any,
+  ) {}
 
   /** The app's prompt stream, unchanged, reporting each message as the SDK reads it. */
   wrap(prompt: AsyncIterable<SDKUserMessage>): AsyncIterable<SDKUserMessage> {
@@ -1595,13 +1602,14 @@ export function trackedQuery(
   params: { prompt: string | AsyncIterable<SDKUserMessage>; options?: Options },
   tracking: ClaudeTrackingOptions = {},
 ): Query {
+  checkCaptureContent(tracking);
   const { prompt, options } = params;
   const watch =
     typeof prompt === 'string'
       ? undefined
       : new PromptWatch(
           () =>
-            (tracking.captureContent ?? state.config.captureContent) ||
+            resolveCapture([state.config.captureContent, tracking.captureContent]).any ||
             (tracking.classify === true && state.config.classifier !== null) ||
             state.config.evaluator !== null,
         );
@@ -1656,6 +1664,7 @@ export function trackMessages(
   messages: AsyncIterable<SDKMessage>,
   tracking: ClaudeTrackingOptions & { resumed?: boolean | undefined } = {},
 ): AsyncGenerator<SDKMessage, void, undefined> {
+  checkCaptureContent(tracking);
   const { resumed, ...rest } = tracking;
   return track(messages, rest, { resumed: resumed === true, prompt: undefined });
 }

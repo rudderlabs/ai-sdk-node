@@ -594,7 +594,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     this.#runs.delete(runId);
     if (!entry) return;
     if (state.config.emitSpans && entry.span) {
-      if (entry.interaction.captureContent && output !== undefined)
+      if (entry.interaction.capturesSpanContent && output !== undefined)
         entry.span.setAttributes({ 'gen_ai.output.messages': output });
       entry.span.end(
         spanError ?? end?.errorType ?? (end?.status === 'cancelled' ? 'cancelled' : undefined),
@@ -617,7 +617,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     entry.open = { usage: undefined };
     const emitSpans = state.config.emitSpans;
     entry.content =
-      entry.interaction.capturesCallContent || (emitSpans && entry.interaction.captureContent)
+      entry.interaction.capturesCallContent || (emitSpans && entry.interaction.capturesSpanContent)
         ? { text: '', points: 0, toolChunks: new Map() }
         : undefined;
     const provider = str(metadata?.ls_provider);
@@ -662,7 +662,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
           runName ?? 'chain',
           'invoke_agent',
           parentRunId ? this.#runs.get(parentRunId)?.span : undefined,
-          entry.interaction.captureContent ? { 'gen_ai.input.messages': inputs } : {},
+          entry.interaction.capturesSpanContent ? { 'gen_ai.input.messages': inputs } : {},
         );
     });
   }
@@ -794,7 +794,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
         entry.span?.setAttributes({
           'gen_ai.usage.input_tokens': u.known ? u.inputTokens : undefined,
           'gen_ai.usage.output_tokens': u.known ? u.outputTokens : undefined,
-          ...(entry.interaction.captureContent
+          ...(entry.interaction.capturesSpanContent
             ? { 'gen_ai.output.messages': (gen as { text?: unknown } | undefined)?.text }
             : {}),
         });
@@ -888,7 +888,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
           'retrieval',
           'retrieval',
           parentRunId ? this.#runs.get(parentRunId)?.span : undefined,
-          entry.interaction.captureContent ? { 'gen_ai.input.messages': _query } : {},
+          entry.interaction.capturesSpanContent ? { 'gen_ai.input.messages': _query } : {},
         );
     });
   }
@@ -934,7 +934,9 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
           parentRunId ? this.#runs.get(parentRunId)?.span : undefined,
           {
             'gen_ai.tool.name': name,
-            ...(entry.interaction.captureContent ? { 'gen_ai.tool.call.arguments': input } : {}),
+            ...(entry.interaction.capturesSpanContent
+              ? { 'gen_ai.tool.call.arguments': input }
+              : {}),
           },
         );
       entry.interaction.recordToolCall(1, [

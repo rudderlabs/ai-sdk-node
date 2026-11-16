@@ -3,6 +3,7 @@ import type { ReadableSpan, SpanExporter } from '@opentelemetry/sdk-trace-base';
 import { errorKind, reportError } from '../core/debug.js';
 import { rememberClient } from '../core/emit.js';
 import { state } from '../core/state.js';
+import { captureContentOf, resolveCapture } from '../core/capture.js';
 import { flushClient } from '../core/task.js';
 import { isAiSpan } from './filter.js';
 import { OTEL_PRESET, spanToTrackMessage } from './mapper.js';
@@ -45,6 +46,7 @@ export class RudderStackSpanExporter implements SpanExporter {
    * @param preset Deprecated: internal (framework integrations), removed in 1.0.
    */
   constructor(options: RudderStackTracingOptions = {}, preset: IntegrationPreset = OTEL_PRESET) {
+    captureContentOf(options.captureContent);
     const analytics = options.analytics ?? state.config.analytics;
     if (!analytics) {
       throw new TypeError(
@@ -78,7 +80,9 @@ export class RudderStackSpanExporter implements SpanExporter {
     // An explicit option wins; otherwise follow configure(), read now so a later configure() applies.
     const options = {
       ...this.options,
-      captureContent: this.options.captureContent ?? state.config.captureContent,
+      captureContent: {
+        spans: resolveCapture([state.config.captureContent, this.options.captureContent]).spans,
+      },
     };
     // One failing track() must not cost the rest of the batch.
     let failure: Error | undefined;

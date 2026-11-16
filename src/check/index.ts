@@ -15,6 +15,7 @@ import { CaptureError, load } from './capture.js';
 import { check, type Options } from './events.js';
 import { bundled, CLIENT_FILE, loadSchema, SchemaError, Schemas, SPEC_FILE } from './schema.js';
 import { whatChanges } from './what-changes.js';
+import { captureContentOf, type CaptureContent } from '../core/capture.js';
 
 /** Where the checker prints. */
 export interface Output {
@@ -28,6 +29,8 @@ check flags (repeat the list flags once per value):
   --spec <file>                 AI events spec schema (default: the one this SDK emits)
   --client-schema <file>        browser AI events schema (default: the one shipped with this SDK)
   --capture-content             the plan sets capture_content: true
+  --capture-policy <json>       the plan's capture_content object, snake_case keys
+                                ({"default": false, "call_reason": true}); over --capture-content
   --expect-legacy <event>       legacy event that must still be sent
   --absent <event>              legacy event that must not appear (its switch is off)
   --no-ai-events                captured with the AI events switch off: no AI event may appear
@@ -64,6 +67,7 @@ const CHECK_FLAGS: Record<string, Kind> = {
   '--user-id': 'value',
   '--mcp-user-id': 'value',
   '--capture-content': 'flag',
+  '--capture-policy': 'value',
   '--no-ai-events': 'flag',
   '--expect-session': 'flag',
   '--expect-joins': 'flag',
@@ -191,10 +195,39 @@ function parse(args: string[], flags: Record<string, Kind>, positionalCount: num
   return parsed;
 }
 
+const camel = (key: string) => key.replace(/_([a-z])/g, (_, c: string) => c.toUpperCase());
+
+/** `--capture-policy` JSON (snake_case keys, as in the AI events plan) as a capture policy. */
+function capturePolicyOf(json: string | undefined): CaptureContent | null {
+  if (json === undefined) return null;
+  try {
+    const parsed: unknown = JSON.parse(json);
+    const policy =
+      typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
+        ? Object.fromEntries(
+            Object.entries(parsed).map(([k, v]) => [
+              camel(k),
+              k === 'spans' && typeof v === 'object' && v !== null
+                ? Object.fromEntries(
+                    Object.entries(v as Record<string, unknown>).map(([s, b]) => [camel(s), b]),
+                  )
+                : (v as unknown),
+            ]),
+          )
+        : parsed;
+    return captureContentOf(policy) ?? null;
+  } catch (error) {
+    throw new UsageError(
+      `argument --capture-policy: ${error instanceof Error ? error.message : 'invalid JSON'}`,
+    );
+  }
+}
+
 function options({ flags, values, lists }: Parsed): Options {
   const list = (flag: string) => lists.get(flag) ?? [];
   return {
     captureContent: flags.has('--capture-content'),
+    capturePolicy: capturePolicyOf(values.get('--capture-policy')),
     expectLegacy: list('--expect-legacy'),
     noAiEvents: flags.has('--no-ai-events'),
     absent: list('--absent'),

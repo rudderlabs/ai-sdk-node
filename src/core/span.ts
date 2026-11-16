@@ -1,3 +1,4 @@
+import { resolveCapture, type SpanCapture } from './capture.js';
 import type * as OtelApi from '@opentelemetry/api';
 import { randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -41,7 +42,8 @@ export interface WrapperSpan extends SdkSpanContext {
   analytics: AnalyticsClient | null | undefined;
   identity: SpanIdentity;
   messageContext: MessageContext | undefined;
-  captureContent: boolean;
+  /** Span content kinds kept (masked) when this span is sent. */
+  captureContent: SpanCapture;
   recording?: boolean | undefined;
   finishing?: boolean | undefined;
   rawResponse?: boolean | undefined;
@@ -96,7 +98,8 @@ function capturedDestination(interaction: Interaction | undefined) {
     },
     messageContext: stripBinary(interaction ? interaction.spanMessageContext : context?.context) as
       MessageContext | undefined,
-    captureContent: interaction?.captureContent ?? state.config.captureContent,
+    captureContent:
+      interaction?.capture.spans ?? resolveCapture([state.config.captureContent]).spans,
   };
 }
 function spanParent(interaction: Interaction | undefined, active: SdkSpanContext | undefined) {
@@ -255,7 +258,7 @@ export function finishWrapperSpan(
           'gen_ai.usage.input_tokens': call.usageKnown === false ? undefined : call.inputTokens,
           'gen_ai.usage.output_tokens': call.usageKnown === false ? undefined : call.outputTokens,
           'http.response.status_code': httpStatus,
-          ...(ctx.captureContent && content
+          ...((ctx.captureContent.messages || ctx.captureContent.toolCalls) && content
             ? {
                 'gen_ai.input.messages': content.inputMessages,
                 'gen_ai.output.messages': [

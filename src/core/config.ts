@@ -4,6 +4,7 @@ import { registerPrices, type CreditsFn, type ModelPrice } from './pricing.js';
 import { sampleRatesOf } from './sample.js';
 import { evaluatorConfig, type EvaluateFn } from './score.js';
 import type { RedactFn } from './redact.js';
+import { captureContentOf, resolveCapture, type CaptureContent } from './capture.js';
 import { toolRules, type EventRules } from './tool-rules.js';
 import { DEFAULT_LIMITS, state, type Limits } from './state.js';
 
@@ -38,8 +39,12 @@ export interface ConfigureOptions {
    * Replaces the previous mapping; `{}` or `undefined` clears it. `clearPrices()` leaves it.
    */
   azureDeploymentModels?: Record<string, string> | undefined;
-  /** Send `prompt_text`, `response_text` and `feedback_text`. Off by default: treat these as personal data. */
-  captureContent?: boolean;
+  /**
+   * Send agent and user text: `true` for every kind, or per kind (`{ default: false, callReason:
+   * true }`); see {@link CaptureContentPolicy}. Off by default: treat these as personal data. Masking
+   * and length caps always apply.
+   */
+  captureContent?: CaptureContent;
   /**
    * Also emit one `ai_llm_response_received` per model call. Off by default.
    * Retained, timed tracing or unknown-usage reports wait for a twin or End/Pause,
@@ -159,6 +164,8 @@ export function configure(options: ConfigureOptions = {}): void {
   const evaluator = 'evaluator' in options ? evaluatorConfig(options.evaluator) : undefined;
   const limits = 'limits' in options ? limitsOf(options.limits) : undefined;
   const sampleRates = 'sampleRates' in options ? sampleRatesOf(options.sampleRates) : undefined;
+  const captureContent =
+    'captureContent' in options ? (captureContentOf(options.captureContent) ?? false) : undefined;
   let azureDeploymentModels: Map<string, string> | undefined;
   if ('azureDeploymentModels' in options) {
     azureDeploymentModels = new Map();
@@ -193,7 +200,7 @@ export function configure(options: ConfigureOptions = {}): void {
     rearmWarning('no-client');
     rearmWarning('track-failed');
   }
-  if ('captureContent' in options) state.config.captureContent = Boolean(options.captureContent);
+  if (captureContent !== undefined) state.config.captureContent = captureContent;
   if ('emitSpans' in options) state.config.emitSpans = Boolean(options.emitSpans);
   if ('emitLlmCalls' in options) state.config.emitLlmCalls = Boolean(options.emitLlmCalls);
   if ('emitTaskStarted' in options) state.config.emitTaskStarted = Boolean(options.emitTaskStarted);
@@ -226,5 +233,5 @@ export function configure(options: ConfigureOptions = {}): void {
  * @deprecated Internal, removed in 1.0.
  */
 export function isCaptureContentEnabled(): boolean {
-  return state.config.captureContent;
+  return resolveCapture([state.config.captureContent]).any;
 }
