@@ -2,7 +2,8 @@ import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 import { startInteraction } from '../src/index.ts';
 import { stripBinary } from '../src/core/normalize.ts';
-import { toKeyValues } from '../src/tracing/otlp.ts';
+import { spanToOtlp } from '../src/tracing/otlp.ts';
+import type { NormalizedSpan } from '../src/tracing/normalized-types.ts';
 import { setup } from './helpers.ts';
 
 type NativeInput =
@@ -26,6 +27,7 @@ function build(v: NativeInput): unknown {
   if (Array.isArray(v.set)) return new Set(v.set.map(build));
   if (v.construct_as) {
     class Payload {
+      [key: string]: unknown;
       readonly marker = undefined;
       constructor(fields: object) {
         Object.assign(this, fields);
@@ -61,12 +63,24 @@ it.each(cases)(
         expected,
       );
       expect(p).not.toHaveProperty('output_text');
-      const span = {
-        attributes: toKeyValues({ 'gen_ai.input.messages': value }),
-        events: [{ name: 'gen_ai.content', attributes: toKeyValues({ content: value }) }],
+      const encode = (v: unknown) => {
+        const span: NormalizedSpan = {
+          name: 'chat',
+          kind: 0,
+          spanContext: () => ({ traceId: '1'.repeat(32), spanId: '2'.repeat(16), traceFlags: 1 }),
+          startTime: [0, 1],
+          endTime: [0, 2],
+          status: { code: 0 },
+          links: [],
+          attributes: { 'gen_ai.input.messages': v },
+          events: [{ name: 'gen_ai.content', time: [0, 1], attributes: { content: v } }],
+          resource: { attributes: {} },
+          instrumentationScope: { name: 'test' },
+        };
+        return spanToOtlp(span, { attributes: span.attributes, events: span.events });
       };
-      expect(span.attributes).toEqual(toKeyValues({ 'gen_ai.input.messages': expected }));
-      expect(span.events[0]!.attributes).toEqual(toKeyValues({ content: expected }));
+      const span = encode(value);
+      expect(span).toEqual(encode(expected));
       expect(JSON.stringify([a.events, span])).not.toContain('PRIVATE_BINARY_CANARY');
     }
   },
