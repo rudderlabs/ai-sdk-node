@@ -471,9 +471,12 @@ plugins, so the plugin has two side effects:
   a tracked turn, and does nothing otherwise.
 - ADK logs `Plugin 'rudderstack' registered.` at INFO level once per AgentTool call.
 
-Finding the child agent relies on an ADK internal: AgentTool's `agent` field, which
-ADK's TypeScript types mark private. If a later ADK hides it, child runs go uncounted
-again; the AgentTool call itself is still recorded.
+This relies on two ADK internals that ADK's TypeScript types mark private:
+AgentTool's `agent` field, and the tool context that AgentTool's Runner holds in its
+`ForwardingArtifactService`, which matches a child run to the exact AgentTool call.
+If a later ADK hides either, child runs go uncounted again; the AgentTool call itself
+is still recorded. They also go uncounted when the agent's `beforeAgentCallback`
+array is frozen.
 
 `captureContent` is off by default. Opting in uses the shared masking and redaction
 pipeline for prompt, answer and per-call messages. Per-call content also requires
