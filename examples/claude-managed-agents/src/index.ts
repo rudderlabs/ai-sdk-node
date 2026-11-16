@@ -107,7 +107,10 @@ try {
       if (event.stop_reason.type !== 'end_turn') process.exitCode = 1;
       break;
     }
-    if (event.type === 'session.status_terminated') break;
+    if (event.type === 'session.status_terminated') {
+      process.exitCode = 1;
+      break;
+    }
   }
   const done = await anthropic.beta.sessions.retrieve(session.id);
   console.log(`Session list cost: ${done.usage.list_cost?.amount ?? '0'} cents`);

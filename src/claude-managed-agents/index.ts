@@ -135,7 +135,11 @@ interface Turn {
   /** Agent text since the latest request started: that request's output. */
   requestText?: string | undefined;
   calls: CallDraft[];
+  /** Calls past the call cap, summed by model, agent, error and tier. */
+  foldedCalls: Map<string, CallDraft>;
   tools: Map<string, ToolDraft>;
+  /** Tools past the call cap, counted by name and server; their outcomes are not tracked. */
+  foldedTools: Map<string, { tool: ToolDraft; count: number }>;
   /** Blocking events (tool asks, custom tools) -> what a pause on them waits for. */
   blocking: Map<string, PauseReason>;
   answer?: string | undefined;
@@ -146,6 +150,8 @@ interface Turn {
   compactions: number;
   /** The paused answer this turn continues, resumed when the turn's first event arrived. */
   resumed?: Interaction | undefined;
+  /** Opened by an ending event to settle a paused turn: nothing more happened in it. */
+  abandoned?: boolean | undefined;
 }
 
 interface TurnEnd {
@@ -157,15 +163,26 @@ interface TurnEnd {
 /** Turns paused at `requires_action`, by session ID: a later stream of the session resumes them. */
 const pausedTurns = new BoundedMap<string, Interaction>('claude-managed-agents.paused');
 
-/** Event IDs already read, by session ID: a reconnect that reads history again counts them once. */
-const seenBySession = new BoundedMap<string, BoundedSet<string>>('claude-managed-agents.sessions');
+/** What a session's streams share: event IDs already read and the subagent threads it started. */
+interface SessionState {
+  seen: BoundedSet<string>;
+  children: BoundedSet<string>;
+}
+
+const newSessionState = (): SessionState => ({
+  seen: new BoundedSet<string>('claude-managed-agents.events'),
+  children: new BoundedSet<string>('claude-managed-agents.threads'),
+});
+
+/** Per session ID: a reconnect that reads history again counts each event once. */
+const sessionStates = new BoundedMap<string, SessionState>('claude-managed-agents.sessions');
 
 /** Events that start a new user turn. */
 const PROMPT_EVENTS = new Set(['user.message', 'user.define_outcome']);
 
 /** @internal Exported for tests. */
 export class SessionTracker {
-  readonly #seen: BoundedSet<string>;
+  readonly #shared: SessionState;
   readonly #options: ManagedAgentsTrackingOptions;
   readonly #sessionId: string | undefined;
   readonly #model: string | undefined;
@@ -180,12 +197,12 @@ export class SessionTracker {
     this.#options = options;
     const { session } = options;
     this.#sessionId = nonEmpty(session?.id);
-    let seen = this.#sessionId ? seenBySession.get(this.#sessionId) : undefined;
-    if (!seen) {
-      seen = new BoundedSet<string>('claude-managed-agents.events');
-      if (this.#sessionId) seenBySession.set(this.#sessionId, seen);
+    let shared = this.#sessionId ? sessionStates.get(this.#sessionId) : undefined;
+    if (!shared) {
+      shared = newSessionState();
+      if (this.#sessionId) sessionStates.set(this.#sessionId, shared);
     }
-    this.#seen = seen;
+    this.#shared = shared;
     const agentModel = session?.agent?.model;
     this.#model =
       nonEmpty(options.model) ??
@@ -199,17 +216,24 @@ export class SessionTracker {
     const id = str(event.id);
     if (id) {
       // The consolidation pattern (stream + history) repeats events.
-      if (this.#seen.has(id)) return;
-      this.#seen.add(id);
+      if (this.#shared.seen.has(id)) return;
+      this.#shared.seen.add(id);
     }
     const at = timeOf(event);
-    // Cross-posted from, or aimed at, a subagent thread: not this thread's work.
-    if (str(event.session_thread_id) && (type.startsWith('agent.') || type.startsWith('user.'))) {
+    const thread = str(event.session_thread_id);
+    // Cross-posted from a subagent thread (agent events), or aimed at one: not this thread's work.
+    if (
+      thread &&
+      (type.startsWith('agent.') || (type.startsWith('user.') && this.#shared.children.has(thread)))
+    ) {
       if (id && type === 'agent.custom_tool_use') this.#turn?.blocking.set(id, 'deferred_tool');
       else if (id && event.evaluated_permission === 'ask') this.#turn?.blocking.set(id, 'approval');
       return;
     }
     switch (type) {
+      case 'session.thread_created':
+        if (thread) this.#shared.children.add(thread);
+        return;
       case 'session.status_running':
         if (!this.#turn) this.#runningAt = at;
         return;
@@ -231,6 +255,7 @@ export class SessionTracker {
         return;
       case 'user.tool_confirmation': {
         const turn = this.#open(type, at);
+        turn.blocking.delete(str(event.tool_use_id) ?? '');
         const tool = turn.tools.get(str(event.tool_use_id) ?? '');
         if (tool && event.result === 'deny') {
           tool.error = true;
@@ -277,24 +302,29 @@ export class SessionTracker {
         this.#open(type, at).compactions++;
         return;
       case 'session.error':
+        // An error while the session runs (a repository that cannot be cloned) is part of a turn.
+        if (!this.#turn && this.#runningAt !== undefined) this.#open(type, at);
         this.#error(event);
         return;
       case 'session.status_idle':
         this.#idle(event, at);
         return;
-      case 'session.status_terminated':
-        if (this.#turn)
+      case 'session.status_terminated': {
+        const turn = this.#ending(type, at);
+        if (turn)
           this.#finish(
-            this.#turn.errorType
-              ? { status: 'error', errorType: this.#turn.errorType }
-              : this.#turn.interrupted
+            turn.errorType
+              ? { status: 'error', errorType: turn.errorType }
+              : turn.interrupted || turn.abandoned
                 ? { status: 'cancelled', errorType: 'cancelled' }
                 : { status: 'success' },
             at,
           );
         return;
+      }
       case 'session.deleted':
-        if (this.#turn) this.#finish({ status: 'cancelled', errorType: 'cancelled' }, at);
+        if (this.#ending(type, at))
+          this.#finish({ status: 'cancelled', errorType: 'cancelled' }, at);
         return;
       default:
         return;
@@ -316,6 +346,15 @@ export class SessionTracker {
     else this.#finish({ status: 'cancelled', errorType: 'cancelled' }, undefined);
   }
 
+  /** The turn an ending event ends: the open one, else this session's paused one (resumed). */
+  #ending(type: string, at: number | undefined): Turn | undefined {
+    if (this.#turn) return this.#turn;
+    if (!this.#sessionId || !pausedTurns.has(this.#sessionId)) return undefined;
+    const turn = this.#open(type, at);
+    turn.abandoned = true;
+    return turn;
+  }
+
   #open(type: string, at: number | undefined): Turn {
     let turn = this.#turn;
     if (!turn) {
@@ -330,7 +369,9 @@ export class SessionTracker {
         prompted: false,
         starts: new Map(),
         calls: [],
+        foldedCalls: new Map(),
         tools: new Map(),
+        foldedTools: new Map(),
         blocking: new Map(),
         interrupted: false,
         compactions: 0,
@@ -349,14 +390,13 @@ export class SessionTracker {
     const failed = event.is_error === true;
     const startId = str(event.model_request_start_id);
     const speed = str(usage.speed);
-    turn.calls.push({
+    this.#push(turn, {
       ...this.#usage(usage),
       model: this.#modelOrWarn(),
       serviceTier: speed === 'fast' || speed === 'standard' ? speed : undefined,
       errorType: failed ? (turn.modelError ?? 'api_error') : undefined,
       usageKnown: !failed,
-      // Past the call cap the core folds calls; their text is not kept.
-      outputText: turn.calls.length < maxCalls() ? turn.requestText : undefined,
+      outputText: turn.requestText,
       startAt: startId ? turn.starts.get(startId) : undefined,
       endAt: at,
     });
@@ -364,9 +404,34 @@ export class SessionTracker {
     turn.modelError = turn.requestText = undefined;
   }
 
+  /** Keeps a call, or past the call cap sums it into one aggregate per model, agent, error and tier. */
+  #push(turn: Turn, call: CallDraft): void {
+    if (turn.calls.length < maxCalls()) {
+      turn.calls.push(call);
+      return;
+    }
+    const key = JSON.stringify([call.model, call.agentName, call.errorType, call.serviceTier]);
+    const folded = turn.foldedCalls.get(key);
+    if (!folded) {
+      turn.foldedCalls.set(key, {
+        ...call,
+        outputText: undefined,
+        startAt: undefined,
+        callCount: 1,
+      });
+      return;
+    }
+    folded.callCount = (folded.callCount ?? 1) + 1;
+    folded.inputTokens = (folded.inputTokens ?? 0) + (call.inputTokens ?? 0);
+    folded.outputTokens = (folded.outputTokens ?? 0) + (call.outputTokens ?? 0);
+    folded.cachedInputTokens = (folded.cachedInputTokens ?? 0) + (call.cachedInputTokens ?? 0);
+    folded.cacheWriteTokens = (folded.cacheWriteTokens ?? 0) + (call.cacheWriteTokens ?? 0);
+    folded.endAt = call.endAt;
+  }
+
   /** One outcome grader cycle: its model is not reported, so it stays unpriced. */
   #grader(turn: Turn, event: Json, at: number | undefined): void {
-    turn.calls.push({
+    this.#push(turn, {
       ...this.#usage(obj(event.usage) ?? {}),
       agentName: GRADER,
       endAt: at,
@@ -404,24 +469,42 @@ export class SessionTracker {
       name: str(event.name),
       mcpServer: type === 'agent.mcp_tool_use' ? str(event.mcp_server_name) : undefined,
       agentName: this.#options.agentName,
-      // Arguments and results feed declared tool rules; past the call cap they are not kept.
-      args: turn.tools.size < maxCalls() ? event.input : undefined,
+      args: event.input,
       at,
     };
     if (event.evaluated_permission === 'deny') {
       tool.error = true;
       tool.errorType = 'denied';
     }
-    turn.tools.set(key, tool);
-    if (type === 'agent.custom_tool_use') turn.blocking.set(key, 'deferred_tool');
-    else if (event.evaluated_permission === 'ask') turn.blocking.set(key, 'approval');
+    if (id && type === 'agent.custom_tool_use') turn.blocking.set(id, 'deferred_tool');
+    else if (id && event.evaluated_permission === 'ask') turn.blocking.set(id, 'approval');
+    if (turn.tools.size < maxCalls()) {
+      turn.tools.set(key, tool);
+      return;
+    }
+    // Past the call cap: counted by name and server, without arguments, results or outcomes.
+    const foldKey = JSON.stringify([tool.name, tool.mcpServer, tool.errorType]);
+    const folded = turn.foldedTools.get(foldKey);
+    if (folded) folded.count++;
+    else
+      turn.foldedTools.set(foldKey, {
+        tool: {
+          name: tool.name,
+          mcpServer: tool.mcpServer,
+          agentName: tool.agentName,
+          error: tool.error,
+          errorType: tool.errorType,
+        },
+        count: 1,
+      });
   }
 
   #settle(turn: Turn, toolId: string | undefined, event: Json, at: number | undefined): void {
+    if (toolId) turn.blocking.delete(toolId);
     const tool = toolId ? turn.tools.get(toolId) : undefined;
     if (!tool || tool.settled) return;
     tool.settled = true;
-    if (tool.args !== undefined) tool.result = event.content ?? null;
+    tool.result = event.content ?? null;
     if (tool.errorType !== 'denied') tool.error = event.is_error === true;
     if (tool.at !== undefined && at !== undefined) tool.durationMs = Math.max(0, at - tool.at);
   }
@@ -439,9 +522,11 @@ export class SessionTracker {
   }
 
   #idle(event: Json, at: number | undefined): void {
-    const turn = this.#turn;
-    if (!turn) return;
     const stop = obj(event.stop_reason);
+    // Still waiting on the app: nothing to resume yet.
+    const turn =
+      str(stop?.type) === 'requires_action' ? this.#turn : this.#ending('session.status_idle', at);
+    if (!turn) return;
     switch (str(stop?.type)) {
       case 'requires_action': {
         const ids = Array.isArray(stop?.event_ids) ? stop.event_ids : [];
@@ -509,16 +594,17 @@ export class SessionTracker {
     });
     interaction.adoptAnalytics(analytics);
     interaction.integration ??= INTEGRATION;
-    for (const { startAt, endAt: callEnd, ...call } of turn.calls)
+    const calls = [...turn.calls, ...turn.foldedCalls.values()];
+    for (const { startAt, endAt: callEnd, ...call } of calls)
       interaction.recordCall({ ...call, startedAt: local(startAt), endedAt: local(callEnd) });
     // The grader's model is unknown: it never becomes primary_model.
-    const last = turn.calls.at(-1);
-    if (last?.agentName === GRADER && this.#model)
+    if (calls.at(-1)?.agentName === GRADER && this.#model)
       interaction.primaryModel(this.#model, 'anthropic');
-    const tools = [...turn.tools.values()].map(({ at: _at, settled, ...tool }) =>
-      // A settled call without a kept result still counts as settled.
-      settled && tool.result === undefined ? { ...tool, result: null } : tool,
+    const tools: ToolCall[] = [...turn.tools.values()].map(
+      ({ at: _at, settled: _settled, ...tool }) => tool,
     );
+    for (const { tool, count } of turn.foldedTools.values())
+      for (let n = 0; n < count; n++) tools.push(tool);
     if (tools.length) interaction.recordToolCall(tools.length, tools);
     if (turn.compactions) interaction.recordCompaction(turn.compactions);
     if (borrowed) {

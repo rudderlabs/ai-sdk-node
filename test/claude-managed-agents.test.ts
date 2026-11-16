@@ -228,4 +228,34 @@ describe('trackSessionEvents', () => {
     expect(analytics.response()).toMatchObject({ tool_call_count: 5 });
     configure({ limits: null });
   });
+
+  it('sums calls past the call cap', async () => {
+    const analytics = setup();
+    configure({ limits: { maxCallsPerInteraction: 2 } });
+    const at = '2026-11-16T10:00:01.000Z';
+    const calls = [0, 1, 2, 3, 4].map((n) => ({
+      id: `sevt_fold_${String(n)}`,
+      type: 'span.model_request_end',
+      is_error: false,
+      model_usage: { input_tokens: 10, output_tokens: 1 },
+      processed_at: at,
+    }));
+    const events = [
+      { id: 'sevt_fold_u', type: 'user.message', content: [], processed_at: at },
+      ...calls,
+      {
+        id: 'sevt_fold_i',
+        type: 'session.status_idle',
+        stop_reason: { type: 'end_turn' },
+        processed_at: at,
+      },
+    ];
+    for await (const _ of trackSessionEvents(list(events), { session: { id: 'sesn_fold' } }));
+    configure({ limits: null });
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 5,
+      total_input_tokens: 50,
+      total_output_tokens: 5,
+    });
+  });
 });
