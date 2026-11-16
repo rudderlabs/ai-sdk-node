@@ -188,6 +188,7 @@ it('keeps memory bounded and delivers every event under sustained load', async (
     'mcp.toolSchemas': server.toolSchemas.size,
     'mcp.nativeContext': server.nativeContext.size,
     'mcp.resources': server.resources.size,
+    'mcp.templates': server.templates.length,
   };
 
   const summary = [
