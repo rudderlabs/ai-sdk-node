@@ -106,12 +106,13 @@ it.each(
           withWrapperSpan(span, () => {
             if (inner) tracer.startSpan('inner', { attributes: model }).end();
           });
+          span.finishedAt = span.startedAt + 5000;
           finishWrapperSpan(
             span,
             interaction,
             {
               ...call,
-              requestedModel: 'm',
+              requestedModel: 'request'.repeat(10_000),
               model: 'response'.repeat(10_000),
               responseId: 'id'.repeat(20_000),
               inputTokens: 2,
@@ -139,6 +140,7 @@ it.each(
         truncated: true,
         status_code: failed ? 'error' : 'ok',
       });
+      expect(new Date(message.timestamp!).toISOString()).toBe(message.properties.end_time);
       expect(message.properties.gen_ai).toMatchObject({
         operation_name: 'chat',
         provider_name: call.provider,
@@ -283,6 +285,50 @@ it.each(cases)(
           provider_name: 'openai',
           request_model: 'm',
         });
+    }
+  },
+);
+
+it.each([false, true])(
+  'completion timestamp after mandatory enrichment inner=%s',
+  async (inner) => {
+    const a = setup({ emitSpans: true });
+    const provider = new BasicTracerProvider({
+      spanProcessors: [createSpanProcessor({ analytics: a, processor: 'simple' })],
+    });
+    const tracer = provider.getTracer('timestamp');
+    try {
+      await aiInteraction({ userId: 'u' }, async (i) => {
+        const call = () => {
+          const start = Date.now();
+          const s = beginIntegrationSpan(
+            i,
+            'integration',
+            'chat',
+            undefined,
+            { ...model, 'gen_ai.request.model': 'm' },
+            start,
+          )!;
+          withWrapperSpan(s.ctx, () => {
+            if (inner) tracer.startSpan('inner', { attributes: model }).end();
+          });
+          s.setAttributes({ 'gen_ai.request.model': 'm'.repeat(40000) });
+          s.end(undefined, start + 5000);
+        };
+        if (inner) call();
+        else
+          tracer.startActiveSpan('outer', { attributes: model }, (s) => {
+            call();
+            s.end();
+          });
+      });
+      await provider.forceFlush();
+      const events = a.named('ai_otel_span');
+      expect(events).toHaveLength(1);
+      for (const e of events)
+        expect(new Date(e.timestamp!).toISOString()).toBe(e.properties.end_time);
+    } finally {
+      await provider.shutdown();
     }
   },
 );
