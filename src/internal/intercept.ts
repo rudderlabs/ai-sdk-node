@@ -1,3 +1,4 @@
+import { forcedToolName } from '../core/structured-output.js';
 import {
   beginWrapperSpan,
   finishWrapperSpan,
@@ -413,6 +414,7 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         const request = params;
         if (untracked && request && safe(() => untracked(request), 'intercept'))
           return original(...args);
+        scopedDetails.forcedToolName = forcedToolName(params);
         isStream = params?.stream === true;
         const prepareStream = spec.prepareStream;
         if (!delegate && isStream && params && prepareStream) {

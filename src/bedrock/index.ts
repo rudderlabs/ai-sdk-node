@@ -1,3 +1,4 @@
+import { forcedToolName } from '../core/structured-output.js';
 import { beginWrapperSpan, finishWrapperSpan, withWrapperSpan } from '../core/span.js';
 /** Native Amazon Bedrock Runtime Converse wrapper: `@rudderstack/ai/bedrock`. */
 import { ConverseCommand, ConverseStreamCommand } from '@aws-sdk/client-bedrock-runtime';
@@ -374,6 +375,7 @@ export function wrapBedrock<T extends Sender>(
     const callDetails: CallDetails = inputMessages
       ? { ...scopedDetails, inputMessages }
       : scopedDetails;
+    callDetails.forcedToolName = forcedToolName(input);
     callDetails.wrapperSpan = wrapperSpan;
     if (state.config.emitSpans && isWrapperMethod(send))
       return withWrapperSpan(callDetails.wrapperSpan, () =>

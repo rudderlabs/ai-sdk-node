@@ -1,6 +1,7 @@
 // The real @google/genai client against the mock server's scripted replies.
 import {
   ApiError,
+  FunctionCallingConfigMode,
   GoogleGenAI,
   type CallableTool,
   type GenerateContentResponse,
@@ -704,5 +705,87 @@ it.each(['models', 'chat'] as const)(
     }
     expect(analytics.named('ai_otel_span')).toHaveLength(1);
     expect(analytics.named('ai_llm_response_received')).toHaveLength(1);
+  },
+);
+
+it.each([false, true])(
+  'keeps an id-less forced Gemini call with a named result (stream: %s)',
+  async (stream) => {
+    const analytics = setup({
+      toolBreakdown: true,
+      eventRules: { tools: { Schema: 'schema_done' } },
+    });
+    const call = reply([{ functionCall: { name: 'Schema', args: { answer: 'yes' } } }], {
+      promptTokenCount: 10,
+      candidatesTokenCount: 5,
+    });
+    const answer = reply([{ text: 'Done.' }], { promptTokenCount: 10, candidatesTokenCount: 5 });
+    llm.script(
+      stream ? 'google.stream' : 'google.generate',
+      stream ? sse(call) : json(call),
+      stream ? sse(answer) : json(answer),
+    );
+    await aiInteraction({ userId: 'u' }, async () => {
+      const chat = wrapGoogleGenAI(client()).chats.create({
+        model: MODEL,
+        config: {
+          tools: [{ functionDeclarations: [{ name: 'Schema' }] }],
+          toolConfig: {
+            functionCallingConfig: {
+              mode: FunctionCallingConfigMode.ANY,
+              allowedFunctionNames: ['Schema'],
+            },
+          },
+        },
+      });
+      const send = async (message: string | Part[]) => {
+        if (stream) for await (const _ of await chat.sendMessageStream({ message }));
+        else await chat.sendMessage({ message });
+      };
+      await send('Answer?');
+      await send([
+        { functionResponse: { name: 'Schema', response: { output: { answer: 'yes' } } } },
+      ]);
+    });
+    expect(analytics.response().tool_call_count).toBe(1);
+    expect(analytics.response().tool_breakdown).toMatchObject([{ call_count: 1 }]);
+    expect(analytics.named('schema_done')).toHaveLength(1);
+  },
+);
+
+it.each([false, true])(
+  'uses the actual Gemini chat override config (stream: %s)',
+  async (stream) => {
+    const analytics = setup({ eventRules: { tools: { Schema: 'schema_done' } } });
+    const response = reply([{ functionCall: { id: 'schema', name: 'Schema', args: {} } }], {
+      promptTokenCount: 10,
+      candidatesTokenCount: 5,
+    });
+    llm.script(
+      stream ? 'google.stream' : 'google.generate',
+      stream ? sse(response) : json(response),
+    );
+    const tools = [{ functionDeclarations: [{ name: 'Schema' }] }];
+    await aiInteraction({ userId: 'u' }, async () => {
+      const chat = wrapGoogleGenAI(client()).chats.create({
+        model: MODEL,
+        config: {
+          tools,
+          toolConfig: {
+            functionCallingConfig: {
+              mode: FunctionCallingConfigMode.ANY,
+              allowedFunctionNames: ['Schema'],
+            },
+          },
+        },
+      });
+      const params = { message: 'Answer?', config: { tools, temperature: 0.2 } };
+      if (stream) for await (const _ of await chat.sendMessageStream(params));
+      else await chat.sendMessage(params);
+    });
+    expect(llm.requests[0]!.body).toMatchObject({ tools, generationConfig: { temperature: 0.2 } });
+    expect(llm.requests[0]!.body).not.toHaveProperty('toolConfig');
+    expect(analytics.response().tool_call_count).toBe(1);
+    expect(analytics.named('schema_done')).toHaveLength(1);
   },
 );

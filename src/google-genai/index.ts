@@ -1,3 +1,4 @@
+import { forcedToolName } from '../core/structured-output.js';
 import { toolResultOutcome } from '../core/tool-rules.js';
 import { beginWrapperSpan, finishWrapperSpan, withWrapperSpan } from '../core/span.js';
 import {
@@ -119,6 +120,7 @@ function recordFunctionResponses(interaction: Interaction, parts: Part[]): void 
         error,
         result: error ? response.error : 'output' in response ? response.output : response,
       }),
+      fr.name,
     );
   }
 }
@@ -366,7 +368,7 @@ export function wrapGoogleGenAI<T extends object>(
     wrapperMethod((...args: unknown[]) => {
       const invocation = takeWrapperInvocation();
       const inherited = currentCallDetails();
-      const scopedDetails = {
+      const scopedDetails: CallDetails = {
         ...details,
         ...Object.fromEntries(
           Object.entries(inherited ?? {}).filter(([, value]) => value !== undefined),
@@ -377,6 +379,14 @@ export function wrapGoogleGenAI<T extends object>(
       // Anything the SDK cannot do here sends the call untracked.
       const resolved = safe(() => {
         const params = (args[0] ?? {}) as Record<string, unknown>;
+        scopedDetails.forcedToolName = safe(() => {
+          const chatConfig = (owner as { config?: unknown }).config;
+          // Chat sends params.config ?? this.config; a send override replaces the whole config.
+          const config = params.config ?? chatConfig;
+          return forcedToolName({
+            toolConfig: params.toolConfig ?? (isRecord(config) ? config.toolConfig : undefined),
+          });
+        }, 'google-genai');
         const model = typeof params.model === 'string' ? params.model : chatModel;
         const request = params.contents ?? params.message;
         const [interaction, ephemeral] = invocation
