@@ -118,6 +118,7 @@ function otelCallOwner(
     if (
       seen?.interactionId !== interaction.id ||
       !seen.eligible ||
+      seen.blocked ||
       seen.done ||
       !otel?.isRecording()
     )

@@ -206,32 +206,35 @@ class RudderStackSpanProcessor implements SpanProcessor {
       return;
     }
     if (!(span.spanContext().traceFlags & TraceFlags.SAMPLED)) return;
+    let owner = state.otelCallSpans.get(span);
+    if (!owner) {
+      owner = {
+        interactionId: interaction.id,
+        seq: ++state.spanSeq,
+        registered: 0,
+        settled: 0,
+        exported: false,
+        done: false,
+        eligible: false,
+      };
+      state.otelCallSpans.set(span, owner);
+    }
     if (this.#owned.size >= state.config.limits.maxMapEntries) {
-      reportError(
-        'limit_reached',
-        'span.owner',
-        new RudderStackAiError(
-          'open model-call spans exceed maxMapEntries; calls inside send their own span',
-        ),
-      );
+      if (!owner.blocked)
+        reportError(
+          'limit_reached',
+          'span.owner',
+          new RudderStackAiError(
+            'open model-call spans exceed maxMapEntries; calls inside send their own span',
+          ),
+        );
+      owner.blocked = true;
       return;
     }
     // Every processor that sees it decides at its end; it can own a call only if one would export it now.
     const accepts = this.#exports(span);
-    const owner = state.otelCallSpans.get(span);
-    if (owner) {
-      owner.registered++;
-      owner.eligible ||= accepts;
-    } else
-      state.otelCallSpans.set(span, {
-        interactionId: interaction.id,
-        seq: ++state.spanSeq,
-        registered: 1,
-        settled: 0,
-        exported: false,
-        done: false,
-        eligible: accepts,
-      });
+    owner.registered++;
+    owner.eligible ||= accepts;
     this.#owned.add(span);
   }
 

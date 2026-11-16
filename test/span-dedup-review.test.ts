@@ -281,7 +281,7 @@ it('bounds owner retention by maxMapEntries', async () => {
       });
   });
   const registered = owners.map((s) => (state as any).otelCallSpans?.get(s));
-  expect(registered.filter(Boolean).length).toBeLessThanOrEqual(1);
+  expect(registered.filter((owner) => owner && !owner.blocked).length).toBeLessThanOrEqual(1);
   for (const s of owners) {
     s.setStatus({ code: SpanStatusCode.ERROR });
     s.end();
@@ -409,3 +409,51 @@ it('exports a batch owner as it ends before forceFlush', async () => {
     await provider.shutdown();
   }
 });
+
+it.each([false, true])(
+  'settles a processor whose owner registry was full (reverse=%s)',
+  async (reverse) => {
+    const errors: unknown[] = [];
+    state.clients.clear();
+    const a = setup({
+      emitSpans: true,
+      limits: { maxMapEntries: 1 },
+      onError: (_e, info) => errors.push(info),
+    });
+    const first = createSpanProcessor({
+      analytics: a,
+      processor: 'simple',
+      filter: (s) => s.status.code !== SpanStatusCode.ERROR,
+    });
+    const full = createSpanProcessor({ analytics: a, processor: 'simple' });
+    const fillerProvider = new BasicTracerProvider({ spanProcessors: [full] });
+    const processors = reverse ? [full, first] : [first, full];
+    const provider = new BasicTracerProvider({ spanProcessors: processors });
+    let filler: any;
+    try {
+      await aiInteraction({ userId: 'u' }, async () => {
+        filler = fillerProvider.getTracer('filler').startSpan('chat filler', { attributes: model });
+        await provider
+          .getTracer('app')
+          .startActiveSpan('chat outer', { attributes: model }, async (s) => {
+            await plain().chat.completions.create(request);
+            s.setStatus({ code: SpanStatusCode.ERROR });
+            s.end();
+          });
+      });
+      await provider.forceFlush();
+      const calls = a
+        .named('ai_otel_span')
+        .map((e) => e.properties)
+        .filter((p) => String(p.span_name).startsWith('chat '));
+      expect(new Set(calls.map((p) => p.span_id)).size).toBe(calls.length);
+      expect(calls.map((p) => p.span_name)).toEqual(['chat gpt-4o-mini', 'chat outer']);
+      expect(
+        errors.filter((e: any) => e.kind === 'limit_reached' && e.where === 'span.owner'),
+      ).toHaveLength(1);
+    } finally {
+      filler?.end();
+      await provider.shutdown();
+    }
+  },
+);

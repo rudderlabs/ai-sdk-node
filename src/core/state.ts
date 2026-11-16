@@ -170,6 +170,8 @@ export interface OtelCallOwner {
   done: boolean;
   /** At least one processor would export it when it started: only then can it own calls. */
   eligible: boolean;
+  /** A processor could not register this span: calls must keep their own spans. */
+  blocked?: boolean;
   fallbacks?: Array<() => void> | undefined;
 }
 
