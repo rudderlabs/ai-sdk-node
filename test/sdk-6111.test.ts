@@ -342,3 +342,41 @@ it.each(
     expect(hookCalls).toEqual([]);
   },
 );
+
+it('F6 a folded call event restored from JSON equals the one sent in process', () => {
+  const run = (json: boolean) => {
+    const a = setup({ emitLlmCalls: true, limits: { maxCallsPerInteraction: 1 } });
+    let i = startInteraction({ userId: 'u', interactionId: 'run', conversationId: 'thread' });
+    const model = 'unpriced-model';
+    const wrapper: LlmCall = { provider: 'openai', model, integration: 'openai' };
+    const track = a.track.bind(a);
+    a.track = (m) => {
+      track(m);
+      if (m.event !== 'ai_response_received' || m.properties?.response_status !== 'paused') return;
+      // A held span, then two calls past the cap in one group: only the first is priced and credited.
+      i.recordCall({ ...span, model, inputTokens: 10 });
+      i.recordCall({ ...wrapper, inputTokens: 20, costUsd: 0.002, credits: 2 });
+      i.recordCall({ ...wrapper, inputTokens: 30 });
+    };
+    const snapshot = i.pause();
+    a.track = track;
+    if (json) i = startInteraction({ resume: portable(snapshot) });
+    // Folded after the restore into the same unsent event.
+    i.recordCall({ ...wrapper, inputTokens: 40, costUsd: 0.001, credits: 1 });
+    i.end();
+    return {
+      calls: a.named('ai_llm_response_received').map((e) => e.properties),
+      last: segments(a).at(-1),
+    };
+  };
+  const [inProcess, restored] = [run(false), run(true)];
+  expect(inProcess.calls.map((p) => [p.input_tokens, p.call_index, p.cost_usd, p.credits])).toEqual(
+    [
+      [10, 1, undefined, undefined],
+      [90, 2, undefined, undefined],
+    ],
+  );
+  expect(restored.calls).toEqual(inProcess.calls);
+  expect(restored.last).toMatchObject({ llm_call_count: 4, total_input_tokens: 100 });
+  expect(inProcess.last).toMatchObject({ llm_call_count: 4, total_input_tokens: 100 });
+});

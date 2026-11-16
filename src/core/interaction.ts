@@ -2488,6 +2488,17 @@ export class Interaction {
         c.errorType = undefined;
       }
       if (p.fees_unknown === true) c.serverToolCostUsd = undefined;
+      // Neither marker: a folded group's unsent call event, not the last call's outcome.
+      if (p.history_only === true && c.callEventPending && p.last !== true && p.last_ok !== true) {
+        c.overflow = {
+          ok: !c.errorType,
+          unpricedOk: !c.errorType && c.costUsd === undefined,
+          unpricedServerTools: p.fees_unknown === true,
+          uncreditedOk: !c.errorType && c.credits === undefined,
+        };
+        this.#pendingOverflowCalls.set(breakdownKey(c), c);
+        continue;
+      }
       if (p.history_only !== true) {
         this.#calls.push(c);
         this.#callCount += c.callCount;
@@ -2576,6 +2587,14 @@ export class Interaction {
           ...(c === lastOk ? { last_ok: true } : {}),
         });
     }
+    // A folded group's unsent call event: it restores as that event and adds no totals.
+    for (const c of this.#pendingOverflowCalls.values())
+      pending.push({
+        ...callRecord(c),
+        history_only: true,
+        ...(c.overflow?.unpricedOk ? { unpriced: true } : {}),
+        ...(c.overflow?.unpricedServerTools ? { fees_unknown: true } : {}),
+      });
     if (pending.length) s.pending_calls = pending;
     const tools = [...this.#tools, ...this.#toolOverflow.values()];
     if (tools.length)
