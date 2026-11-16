@@ -704,6 +704,26 @@ describe('helpers built on create()', () => {
     expect(analytics.integrations()).toEqual(['openai', 'openai']);
   });
 
+  it('keeps the request ID on the new object chat.completions.parse() returns', async () => {
+    setup();
+    llm.script('openai.chat', {
+      headers: { 'x-request-id': 'req_parse' },
+      json: {
+        id: 'c-1',
+        model: 'gpt-4o-mini',
+        choices: [
+          { index: 0, finish_reason: 'stop', message: { role: 'assistant', content: 'ok' } },
+        ],
+        usage: { prompt_tokens: 1, completion_tokens: 1 },
+      },
+    });
+    const parsed = await client().chat.completions.parse({
+      model: 'gpt-4o-mini',
+      messages: ask('hi'),
+    });
+    expect(parsed._request_id).toBe('req_parse');
+  });
+
   it('tracks chat.completions.stream()', async () => {
     const analytics = setup();
     const openai = client({ streamUsage: true });

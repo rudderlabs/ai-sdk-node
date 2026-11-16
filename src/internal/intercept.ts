@@ -305,6 +305,22 @@ const isApiPromise = (p: unknown): p is ApiPromiseLike =>
   typeof (p as ApiPromiseLike | undefined)?._thenUnwrap === 'function' &&
   typeof (p as ApiPromiseLike | undefined)?.responsePromise?.then === 'function';
 
+/** The response IDs the SDKs' own `_thenUnwrap` sets on its result (`_workspace_id`: Anthropic). */
+const RESPONSE_IDS = ['_request_id', '_workspace_id'] as const;
+
+/** A new object from a transform (`chat.completions.parse()` builds one) takes the parsed data's IDs. */
+function withResponseIds(result: unknown, data: unknown): unknown {
+  if (!result || typeof result !== 'object' || Array.isArray(result) || result === data)
+    return result;
+  if (!data || typeof data !== 'object') return result;
+  for (const key of RESPONSE_IDS) {
+    if (!(key in data) || Object.hasOwn(result, key)) continue;
+    const value: unknown = (data as Record<string, unknown>)[key];
+    safe(() => Object.defineProperty(result, key, { value, enumerable: false }), 'intercept');
+  }
+  return result;
+}
+
 /**
  * `source._thenUnwrap(transform)` without a second read of the response body. The SDK's own
  * `_thenUnwrap` parses the body again, which fails when something else also awaits `source` (an
@@ -316,7 +332,7 @@ function thenUnwrap(source: ApiPromiseLike, transform: Unwrap): ApiPromiseFull {
   let parsed: Promise<unknown> | undefined;
   const parse = () =>
     (parsed ??= Promise.all([target, target.responsePromise]).then(([data, props]) =>
-      transform(data, props as { response?: Response }),
+      withResponseIds(transform(data, props as { response?: Response }), data),
     ));
   const view: ApiPromiseFull = new Proxy(target, {
     get(obj, prop) {
