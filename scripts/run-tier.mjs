@@ -21,6 +21,7 @@ import {
 const EXAMPLES = {
   openai: { cassette: 'node-openai', provider: 'openai' },
   anthropic: { cassette: 'node-anthropic', provider: 'anthropic' },
+  mastra: { cassette: 'node-mastra', provider: 'anthropic', check: 'mastra' },
   'openai-responses': { cassette: 'node-openai-responses', provider: 'openai' },
   'anthropic-thinking-cache': { cassette: 'node-anthropic-thinking-cache', provider: 'anthropic' },
   // Live, the provider rarely throttles: the recording is then the one successful call.

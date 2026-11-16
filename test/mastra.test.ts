@@ -1,0 +1,503 @@
+import { createAnthropic } from '@ai-sdk/anthropic';
+import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
+import { Agent } from '@mastra/core/agent';
+import { Mastra } from '@mastra/core/mastra';
+import {
+  EntityType,
+  SpanType,
+  TracingEventType,
+  type TracingEvent,
+} from '@mastra/core/observability';
+import { createTool } from '@mastra/core/tools';
+import { createStep, createWorkflow } from '@mastra/core/workflows';
+import { Observability } from '@mastra/observability';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { z } from 'zod';
+import {
+  aiInteraction,
+  currentInteraction,
+  registerPrice,
+  startInteraction,
+} from '../src/index.ts';
+import { RudderStackExporter, type RudderStackExporterOptions } from '../src/mastra/index.ts';
+import fixture from '../spec/fixtures/mastra-v0.4.json' with { type: 'json' };
+import { setup } from './helpers.ts';
+
+let llm: MockLlmServer;
+beforeAll(async () => {
+  llm = await startMockLlmServer();
+});
+afterAll(() => llm.close());
+
+function scriptDelegation() {
+  llm.script('anthropic.messages', {
+    json: {
+      id: 'msg_delegate',
+      type: 'message',
+      role: 'assistant',
+      model: 'claude-haiku-4-5',
+      content: [
+        {
+          type: 'tool_use',
+          id: 'tool_delegate',
+          name: 'agent-researcher',
+          input: { prompt: 'Hello' },
+        },
+      ],
+      stop_reason: 'tool_use',
+      usage: { input_tokens: 10, output_tokens: 5 },
+    },
+  });
+}
+
+function runtime(
+  options: RudderStackExporterOptions = {},
+  model = 'claude-haiku-4-5',
+  failTool = false,
+) {
+  registerPrice(model, {
+    provider: 'anthropic',
+    inputPerMtok: 1,
+    outputPerMtok: 5,
+    cachedInputPerMtok: 0.1,
+    cacheWritePerMtok: 1.25,
+    cacheWrite1hPerMtok: 2,
+  });
+  const exporter = new RudderStackExporter(options);
+  const observed: Array<{ event: TracingEvent; interactionId: string | undefined }> = [];
+  const original = exporter.exportTracingEvent.bind(exporter);
+  vi.spyOn(exporter, 'exportTracingEvent').mockImplementation(async (event) => {
+    observed.push({ event, interactionId: currentInteraction()?.id });
+    await original(event);
+  });
+  const lookupOrder = createTool({
+    id: 'lookup_order',
+    description: 'Look up the status of an order',
+    inputSchema: z.object({ orderId: z.string() }),
+    execute: async ({ orderId }) => {
+      if (failTool) throw new Error('Tool failed for private@example.com');
+      return { orderId, status: 'shipped', eta: 'in 2 days' };
+    },
+  });
+  const provider = createAnthropic({ apiKey: 'test', baseURL: `${llm.anthropicBaseUrl}/v1` });
+  const child = new Agent({
+    id: 'researcher',
+    name: 'Researcher',
+    instructions: 'Answer briefly.',
+    model: provider(model),
+  });
+  const agent = new Agent({
+    id: 'support',
+    name: 'Support',
+    instructions: 'Use lookup_order for order questions.',
+    model: provider(model),
+    tools: { lookup_order: lookupOrder },
+  });
+  const parent = new Agent({
+    id: 'parent',
+    name: 'Parent',
+    instructions: 'Delegate to Researcher.',
+    model: provider(model),
+    agents: { researcher: child },
+  });
+  const workflow = createWorkflow({
+    id: 'support-workflow',
+    inputSchema: z.object({ question: z.string() }),
+    outputSchema: z.object({ text: z.string() }),
+  })
+    .then(
+      createStep({
+        id: 'ask',
+        inputSchema: z.object({ question: z.string() }),
+        outputSchema: z.object({ text: z.string() }),
+        execute: async ({ inputData, tracingContext, mastra }) => {
+          const result = await mastra.getAgent('agent').generate(inputData.question, {
+            ...(tracingContext ? { tracingContext } : {}),
+            tracingOptions: { nestUnderParent: true },
+          });
+          return { text: result.text };
+        },
+      }),
+    )
+    .commit();
+  const observability = new Observability({
+    sensitiveDataFilter: false,
+    configs: { rudderstack: { serviceName: 'test', exporters: [exporter] } },
+  });
+  const mastra = new Mastra({
+    agents: { agent, parent, child },
+    workflows: { workflow },
+    observability,
+    logger: false,
+  });
+  return {
+    exporter,
+    observed,
+    observability,
+    agent: mastra.getAgent('agent'),
+    parent: mastra.getAgent('parent'),
+    workflow: mastra.getWorkflow('workflow'),
+  };
+}
+
+describe('Mastra real Agent conformance (Node-only fixture)', () => {
+  for (const scenario of fixture.scenarios) {
+    it(scenario.name, async () => {
+      const analytics = setup({
+        captureContent: scenario.capture_content,
+        toolBreakdown: true,
+        emitLlmCalls: true,
+      });
+      const r = runtime(
+        { client: analytics, userId: 'user_42', conversationId: 'mastra-chat' },
+        scenario.model,
+        scenario.mode === 'tool_failure',
+      );
+      try {
+        if (scenario.mode === 'workflow') {
+          const run = await r.workflow.createRun();
+          await run.start({ inputData: { question: scenario.prompt } });
+        } else if (scenario.mode === 'nested_agent') {
+          scriptDelegation();
+          await r.parent.generate(scenario.prompt, { maxSteps: 3 });
+        } else if (scenario.mode === 'stream') {
+          const result = await r.agent.stream(scenario.prompt);
+          for await (const _ of result.fullStream) {
+            /* consume the real stream */
+          }
+        } else {
+          await r.agent.generate(scenario.prompt, { maxSteps: 3 });
+        }
+      } catch (error) {
+        if (scenario.expected.response_status !== 'error') throw error;
+      }
+      await r.observability.flush();
+      expect(analytics.response()).toMatchObject(scenario.expected);
+      expect(analytics.named('ai_response_received')).toHaveLength(1);
+      expect(analytics.named('ai_otel_span')).toHaveLength(0);
+      expect(analytics.integrations().every((i) => i === 'mastra')).toBe(true);
+      const steps = r.observed.filter(
+        ({ event }) =>
+          event.type === TracingEventType.SPAN_ENDED &&
+          event.exportedSpan.type === SpanType.MODEL_STEP,
+      );
+      expect(analytics.response().llm_call_count).toBe(steps.length);
+      if (scenario.capture_content) {
+        expect(analytics.one('ai_user_prompt_created').properties.prompt_text).toBe(
+          scenario.prompt.replace('private@example.com', '[email]'),
+        );
+        expect(analytics.response().response_text).toEqual(expect.any(String));
+      } else {
+        expect(JSON.stringify(analytics.events)).not.toContain('private@example.com');
+        expect(analytics.response()).not.toHaveProperty('response_text');
+        for (const e of analytics.named('ai_llm_response_received'))
+          expect(e.properties).not.toHaveProperty('input_messages');
+      }
+      if (scenario.expected.response_status === 'success')
+        expect(analytics.response().total_cost_usd).toBeGreaterThan(0);
+      await r.exporter.shutdown();
+    });
+  }
+});
+
+it('captures ALS at root start and routes one streamed answer into the existing interaction', async () => {
+  const analytics = setup({ emitLlmCalls: true });
+  const r = runtime({ client: analytics });
+  let id: string | undefined;
+  await aiInteraction({ userId: 'outer', conversationId: 'outer-chat' }, async (interaction) => {
+    id = interaction.id;
+    const result = await r.agent.stream('Hello');
+    for await (const _ of result.fullStream) {
+      /* consume before returning */
+    }
+  });
+  const roots = r.observed.filter(({ event }) => event.exportedSpan.isRootSpan);
+  expect(roots.length).toBeGreaterThanOrEqual(2);
+  expect(roots.every((e) => e.interactionId === id)).toBe(true);
+  expect(analytics.response()).toMatchObject({
+    interaction_id: id,
+    conversation_id: 'outer-chat',
+    llm_call_count: 1,
+  });
+  expect(analytics.one('ai_response_received').userId).toBe('outer');
+  expect(analytics.response().time_to_first_token_ms).toBeGreaterThanOrEqual(0);
+  await r.exporter.shutdown();
+});
+
+it('links an explicit interaction outside ALS without ending it', async () => {
+  const analytics = setup();
+  const interaction = startInteraction({ userId: 'explicit' });
+  const r = runtime({ interaction, client: analytics });
+  await r.agent.generate('Hello');
+  expect(interaction.ended).toBe(false);
+  expect(analytics.named('ai_response_received')).toHaveLength(0);
+  interaction.end();
+  expect(analytics.response()).toMatchObject({ interaction_id: interaction.id, llm_call_count: 1 });
+  await r.exporter.shutdown();
+});
+
+it('uses metadata identity and session, with explicit options taking precedence', async () => {
+  const analytics = setup();
+  const r = runtime({ userId: 'explicit', context: { sessionId: 456 } });
+  await r.agent.generate('Hello', {
+    tracingOptions: {
+      metadata: { userId: 'metadata', sessionId: 123, conversationId: 'metadata-chat' },
+    },
+  });
+  expect(analytics.one('ai_response_received')).toMatchObject({
+    userId: 'explicit',
+    context: { sessionId: 456 },
+    properties: { conversation_id: 'metadata-chat' },
+  });
+  await r.exporter.shutdown();
+  const other = runtime();
+  await other.agent.generate('Hello', {
+    tracingOptions: {
+      metadata: { userId: 'metadata', sessionId: 123, conversationId: 'metadata-chat' },
+    },
+  });
+  expect(analytics.named('ai_response_received').at(-1)).toMatchObject({
+    userId: 'metadata',
+    context: { sessionId: 123 },
+  });
+  await other.exporter.shutdown();
+});
+
+it('does not double-count when events are replayed, including without MODEL_INFERENCE', async () => {
+  const first = setup();
+  const r = runtime();
+  await r.agent.generate('Where is order 1234?');
+  const expected = first.response();
+  const analytics = setup({ emitSpans: true });
+  const exporter = new RudderStackExporter();
+  for (const { event } of r.observed) {
+    if (event.exportedSpan.type === SpanType.MODEL_INFERENCE) continue;
+    await exporter.exportTracingEvent(event);
+    await exporter.exportTracingEvent(event);
+  }
+  expect(analytics.response()).toMatchObject({
+    llm_call_count: expected.llm_call_count,
+    total_input_tokens: expected.total_input_tokens,
+    total_output_tokens: expected.total_output_tokens,
+    tool_call_count: 1,
+  });
+  expect(analytics.named('ai_otel_span')).toHaveLength(0);
+  await exporter.shutdown();
+  await r.exporter.shutdown();
+});
+
+it('attributes nested agent calls to the child within one parent answer', async () => {
+  const analytics = setup({ toolBreakdown: true });
+  const r = runtime();
+  scriptDelegation();
+  await r.parent.generate('Ask Researcher to say hello.', { maxSteps: 3 });
+  expect(analytics.response()).toMatchObject({ llm_call_count: 3, tool_call_count: 1 });
+  expect(analytics.response().usage_breakdown).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ agent_name: 'Parent', call_count: 2 }),
+      expect.objectContaining({ agent_name: 'Researcher', call_count: 1 }),
+    ]),
+  );
+  await r.exporter.shutdown();
+});
+
+it('captures and redacts per-call text using the shared content pipeline', async () => {
+  const analytics = setup({
+    captureContent: true,
+    emitLlmCalls: true,
+    redact: (text) => text.replaceAll('shipped', 'sent'),
+  });
+  const r = runtime();
+  await r.agent.generate('Where is order 1234? Email private@example.com');
+  const calls = analytics.named('ai_llm_response_received');
+  expect(calls).toHaveLength(2);
+  expect(JSON.stringify(analytics.events)).not.toContain('private@example.com');
+  expect(JSON.stringify(analytics.events)).not.toContain('shipped');
+  expect(calls[0]!.properties.input_messages).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        role: 'user',
+        parts: [{ type: 'text', content: 'Where is order 1234? Email [email]' }],
+      }),
+    ]),
+  );
+  expect(calls[0]!.properties.output_tool_calls).toEqual([
+    { name: 'lookup_order', arguments: { orderId: '1234' } },
+  ]);
+  await r.exporter.shutdown();
+});
+
+it.each([
+  ['mock-rate-limit', 'rate_limit', 3],
+  ['mock-bad-request', 'invalid_request', 1],
+] as const)('classifies real provider failures (%s)', async (model, errorType, callCount) => {
+  const analytics = setup();
+  const r = runtime({}, model);
+  const requests = llm.requests.length;
+  try {
+    await r.agent.generate('Hello');
+  } catch {
+    /* reported through Mastra spans */
+  }
+  expect(analytics.response()).toMatchObject({
+    response_status: 'error',
+    error_type: errorType,
+    llm_call_count: callCount,
+  });
+  expect(llm.requests.length - requests).toBe(callCount);
+  await r.exporter.shutdown();
+});
+
+it('records cache and reasoning usage and MCP/provider tools from real observability spans', async () => {
+  const analytics = setup({ toolBreakdown: true, emitLlmCalls: true });
+  const r = runtime();
+  const instance = r.observability.getDefaultInstance()!;
+  const root = instance.startSpan({
+    type: SpanType.AGENT_RUN,
+    name: 'custom-agent',
+    entityType: EntityType.AGENT,
+    entityName: 'Custom',
+    metadata: { userId: 'u' },
+  });
+  const generation = root.createChildSpan({
+    type: SpanType.MODEL_GENERATION,
+    name: 'generation',
+    attributes: { model: 'claude-haiku-4-5', provider: 'anthropic.messages', streaming: false },
+  });
+  const step = generation.createChildSpan({ type: SpanType.MODEL_STEP, name: 'step' });
+  step.end({
+    attributes: {
+      usage: {
+        inputTokens: 100,
+        outputTokens: 20,
+        inputDetails: { cacheRead: 30, cacheWrite5m: 10, cacheWrite1h: 5 },
+        outputDetails: { reasoning: 7 },
+      },
+      finishReason: 'stop',
+    },
+  });
+  const mcp = root.createChildSpan({
+    type: SpanType.MCP_TOOL_CALL,
+    name: 'mcp-tool',
+    entityName: 'lookup',
+    attributes: { mcpServer: 'orders', success: true },
+  });
+  mcp.end();
+  const provider = mcp.createChildSpan({
+    type: SpanType.PROVIDER_TOOL_CALL,
+    name: 'provider-tool',
+    entityName: 'search',
+    attributes: { success: false },
+  });
+  provider.end();
+  generation.end();
+  root.end({ output: { text: 'Hello' } });
+  expect(analytics.response()).toMatchObject({
+    llm_call_count: 1,
+    total_input_tokens: 100,
+    total_output_tokens: 20,
+    total_cached_input_tokens: 30,
+    total_cache_write_tokens: 15,
+    total_reasoning_tokens: 7,
+    total_cost_usd: 0.0001805,
+    tool_call_count: 2,
+    tool_breakdown: [
+      expect.objectContaining({ tool_name: 'lookup', mcp_server: 'orders', error_count: 0 }),
+      expect.objectContaining({ tool_name: 'search', parent_tool: 'lookup', error_count: 1 }),
+    ],
+  });
+  expect(analytics.named('ai_llm_response_received')[0]!.properties).not.toHaveProperty(
+    'time_to_first_token_ms',
+  );
+  await r.exporter.shutdown();
+});
+
+it('cancels a real streaming run when the caller aborts', async () => {
+  const analytics = setup();
+  const r = runtime({}, 'mock-hang');
+  const controller = new AbortController();
+  const abort = setTimeout(() => controller.abort(), 50);
+  const result = await r.agent.stream('Hello', { abortSignal: controller.signal });
+  try {
+    for await (const chunk of result.fullStream) {
+      if (chunk.type === 'text-delta') controller.abort();
+    }
+  } catch {
+    /* cancellation may reject the consumer */
+  }
+  clearTimeout(abort);
+  await r.observability.flush();
+  expect(analytics.response()).toMatchObject({
+    response_status: 'cancelled',
+    error_type: 'cancelled',
+  });
+  await r.exporter.shutdown();
+});
+
+it('tags zero-call root errors and masks content when a redaction hook fails', async () => {
+  const analytics = setup({
+    captureContent: true,
+    redact: () => {
+      throw new Error('mask failed');
+    },
+  });
+  const r = runtime();
+  const root = r.observability
+    .getDefaultInstance()!
+    .startSpan({ type: SpanType.AGENT_RUN, name: 'run', input: 'private@example.com' });
+  root.error({ error: new Error('private@example.com'), endSpan: true });
+  expect(analytics.response()).toMatchObject({
+    response_status: 'error',
+    error_type: 'app_error',
+    llm_call_count: 0,
+  });
+  expect(analytics.integrations().every((i) => i === 'mastra')).toBe(true);
+  expect(JSON.stringify(analytics.events)).not.toContain('private@example.com');
+  await r.exporter.shutdown();
+});
+
+it('shutdown cancels unfinished owned runs, flushes the client and ignores late ends', async () => {
+  const analytics = setup();
+  const flush = vi.fn(async () => {});
+  Object.assign(analytics, { flush });
+  const r = runtime({ client: analytics });
+  await r.agent.generate('Hello');
+  analytics.events.length = 0;
+  const exporter = new RudderStackExporter({ client: analytics });
+  const started = r.observed.filter(({ event }) => event.type === TracingEventType.SPAN_STARTED);
+  const root = started.find(({ event }) => event.exportedSpan.type === SpanType.AGENT_RUN)!.event;
+  const step = started.find(({ event }) => event.exportedSpan.type === SpanType.MODEL_STEP)!.event;
+  await exporter.exportTracingEvent(root);
+  await exporter.exportTracingEvent(step);
+  await exporter.shutdown();
+  expect(flush).toHaveBeenCalledOnce();
+  expect(analytics.response()).toMatchObject({
+    response_status: 'cancelled',
+    error_type: 'cancelled',
+    llm_call_count: 1,
+  });
+  for (const { event } of r.observed) await exporter.exportTracingEvent(event);
+  expect(analytics.named('ai_response_received')).toHaveLength(1);
+  await r.exporter.shutdown();
+});
+
+it('flush leaves runs in flight open, so a concurrent run still completes', async () => {
+  const analytics = setup();
+  const flush = vi.fn(async () => {});
+  Object.assign(analytics, { flush });
+  const r = runtime({ client: analytics });
+  await r.agent.generate('Hello');
+  analytics.events.length = 0;
+  const exporter = new RudderStackExporter({ client: analytics });
+  const started = r.observed.filter(({ event }) => event.type === TracingEventType.SPAN_STARTED);
+  const root = started.find(({ event }) => event.exportedSpan.type === SpanType.AGENT_RUN)!.event;
+  await exporter.exportTracingEvent(root);
+  await exporter.flush();
+  expect(flush).toHaveBeenCalledOnce();
+  expect(analytics.named('ai_response_received')).toHaveLength(0);
+  for (const { event } of r.observed) if (event !== root) await exporter.exportTracingEvent(event);
+  expect(analytics.named('ai_response_received')).toHaveLength(1);
+  expect(analytics.response()).toMatchObject({ response_status: 'success', llm_call_count: 1 });
+  await exporter.shutdown();
+  await r.exporter.shutdown();
+});

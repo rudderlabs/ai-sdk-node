@@ -24,6 +24,7 @@ const entries = [
   'vercel-ai-sdk',
   'langchain',
   'claude-agent-sdk',
+  'mastra',
   'mcp',
   'middleware',
   'testing',
