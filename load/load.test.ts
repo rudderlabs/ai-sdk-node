@@ -133,6 +133,7 @@ it('keeps memory bounded and delivers every event under sustained load', async (
           await new Promise((resolve) =>
             wait > 0 ? setTimeout(resolve, wait) : setImmediate(resolve),
           );
+          if (failure) break; // another worker failed while this one waited
           const n = seq++;
           const interactionId = await turn(n);
           done.interactions += 1;
