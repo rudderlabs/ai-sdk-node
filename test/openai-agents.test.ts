@@ -387,6 +387,60 @@ describe('OpenAI Agents SDK', () => {
     },
   );
 
+  it('calls a stream iterator return() only when the consumer closes early', async () => {
+    setup({ emitLlmCalls: true });
+    let returns = 0;
+    class FinishedStreamModel implements Model {
+      async getResponse() {
+        return response('finished', [assistantMessage('done')]);
+      }
+      getStreamedResponse(): AsyncIterable<StreamEvent> {
+        let sent = false;
+        return {
+          [Symbol.asyncIterator]: () => ({
+            next: () => {
+              if (sent) return Promise.resolve({ done: true as const, value: undefined });
+              sent = true;
+              return Promise.resolve({
+                done: false as const,
+                value: {
+                  type: 'response_done' as const,
+                  response: {
+                    id: 'finished',
+                    output: [assistantMessage('done')],
+                    usage: {
+                      requests: 1,
+                      inputTokens: 10,
+                      outputTokens: 4,
+                      totalTokens: 14,
+                      inputTokensDetails: [],
+                      outputTokensDetails: [],
+                    },
+                  },
+                },
+              });
+            },
+            // Cancelling a request that already completed fails, like some custom models.
+            return: () => {
+              returns += 1;
+              return Promise.reject(new Error('request already completed'));
+            },
+          }),
+        };
+      }
+    }
+    const agent = new Agent({ name: 'triage', model: new FinishedStreamModel() });
+    const result = await trackedRunStreamed(
+      new Runner({ tracingDisabled: true }),
+      agent,
+      'hello',
+      {},
+      tracking,
+    );
+    await expect(result.completed).resolves.toBeUndefined();
+    expect(returns).toBe(0);
+  });
+
   it.each(['immutable', 'observation throws'] as const)(
     'falls back without throwing when %s',
     async (reason) => {

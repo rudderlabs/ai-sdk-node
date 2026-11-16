@@ -401,10 +401,22 @@ function observeModel(model: Model, run?: RunTracking): Model {
         const iterable = modelCalls.run(call, () => original.call(this, observedRequest));
         return async function* (this: Model) {
           const iterator = iterable[Symbol.asyncIterator]();
+          // Like for await: return() only when the consumer closes early, never after the
+          // model's iterator finished or threw.
+          let settled = false;
           try {
             while (true) {
-              const next = await modelCalls.run(call, () => iterator.next());
-              if (next.done) return;
+              let next: Awaited<ReturnType<typeof iterator.next>>;
+              try {
+                next = await modelCalls.run(call, () => iterator.next());
+              } catch (error) {
+                settled = true;
+                throw error;
+              }
+              if (next.done) {
+                settled = true;
+                return;
+              }
               const event = next.value;
               observeSafely(this, 'getStreamedResponse completion', () => {
                 if (event.type === 'response_done') completeModelCall(call, event.response);
@@ -417,7 +429,7 @@ function observeModel(model: Model, run?: RunTracking): Model {
             });
             throw error;
           } finally {
-            await modelCalls.run(call, () => iterator.return?.());
+            if (!settled) await modelCalls.run(call, () => iterator.return?.());
           }
         }.call(this);
       },
