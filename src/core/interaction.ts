@@ -562,6 +562,7 @@ interface RecordedCall {
   costUsd: number | undefined;
   credits: number | undefined;
   /** `credits` came from the report itself, not the hook: enrichment never replaces it. */
+  reportSequence?: number | undefined;
   creditsExplicit?: boolean | undefined;
   callPurpose: string | undefined;
   fallbackUsed: boolean | undefined;
@@ -712,6 +713,7 @@ const PENDING_CALL_FIELDS: PendingFields = [
   ['agent_name', 'agentName', 's'],
   ['call_count', 'callCount', 'i'],
   ['call_index', 'callIndex', 'pi'],
+  ['report_sequence', 'reportSequence', 'pi'],
   ['span_id', 'spanId', 's'],
   ['error_count', 'errorCount', 'i'],
   ['input_tokens', 'inputTokens', 'i'],
@@ -1776,6 +1778,7 @@ export class Interaction {
       return !fromSpan;
     }
     this.#callCount++;
+    recorded.reportSequence = this.#callCount;
     this.#writes++;
     recorded.callIndex = this.#callSeq + 1;
     this.#callSeq += callCount;
@@ -1838,7 +1841,10 @@ export class Interaction {
       (kept.errorType || this.#finishError(kept))
     )
       this.#outcome = undefined;
-    this.#noteCallOutcome(kept, this.#calls.indexOf(kept));
+    this.#noteCallOutcome(
+      kept,
+      kept.reportSequence !== undefined ? kept.reportSequence - 1 : this.#calls.indexOf(kept),
+    );
     if (kept.responseId)
       this.#admitSeen(JSON.stringify([kept.provider ?? '', kept.responseId]), kept);
     this.#emitReadyCalls();
@@ -2560,6 +2566,7 @@ export class Interaction {
       const c = {
         ...restored,
         // Older snapshots lack matching state: keep their conservative no-match behavior.
+        reportSequence: restored.reportSequence ?? this.#callCount + 1,
         creditsExplicit: restored.creditsExplicit ?? restored.credits !== undefined,
         usageKnown: restored.usageKnown ?? true,
         fromSpan: restored.fromSpan ?? false,
@@ -2587,7 +2594,7 @@ export class Interaction {
       }
       if (p.history_only !== true) {
         this.#calls.push(c);
-        this.#callCount += c.callCount;
+        this.#callCount++;
       }
       if (p.last === true) this.#last = c;
       // A restored successful call precedes any override applied after restoration.

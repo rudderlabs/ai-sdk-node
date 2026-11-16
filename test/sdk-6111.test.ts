@@ -875,6 +875,55 @@ it.each(['segment', 'in-process', 'json'])(
   },
 );
 
+it.each(['segment', 'in-process', 'json'])(
+  'R4 late twins after aggregate reports preserve primary order (%s)',
+  (mode) => {
+    for (const count of [3, 10])
+      for (const late of [false, true]) {
+        const a = setup({ emitLlmCalls: true });
+        const older = {
+          ...wrapper,
+          model: 'older-model',
+          responseId: 'older',
+          startedAt: 200,
+          endedAt: 210,
+          costUsd: 0.01,
+        };
+        const i = reviewPending(a, mode, (i) => {
+          i.recordCall({
+            ...wrapper,
+            model: 'aggregate-model',
+            responseId: 'aggregate',
+            callCount: count,
+            inputTokens: 30,
+            costUsd: 0.03,
+          });
+          i.recordCall({ ...older, integration: 'tracing', errorType: 'timeout' });
+        });
+        const latest = {
+          ...wrapper,
+          model: 'latest-model',
+          responseId: 'latest',
+          startedAt: 300,
+          endedAt: 310,
+          inputTokens: 20,
+          costUsd: 0.02,
+        };
+        if (!late) i.recordCall(older);
+        i.recordCall(latest);
+        if (late) i.recordCall(older);
+        i.end();
+        expect(segments(a).at(-1)).toMatchObject({
+          primary_model: 'latest-model',
+          llm_call_count: count + 2,
+          total_input_tokens: 60,
+          total_cost_usd: 0.06,
+        });
+        expect(segments(a).reduce((n, p) => n + Number(p.llm_call_count), 0)).toBe(count + 2);
+      }
+  },
+);
+
 it('R1 credits follow retained status and successful twin replacement', () => {
   for (const errorType of [undefined, 'timeout', 'cancelled'])
     for (const integration of ['openai', 'tracing'] as const)
