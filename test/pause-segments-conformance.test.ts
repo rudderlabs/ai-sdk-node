@@ -63,9 +63,10 @@ it.each(fixture.cases)('$name', ({ config, steps, expected }) => {
     emitLlmCalls: config.emit_llm_calls ?? false,
     captureContent: config.capture_content ?? false,
     ...(config.event_rules ? { eventRules: config.event_rules } : {}),
-    ...(config.max_calls_per_interaction
-      ? { limits: { maxCallsPerInteraction: config.max_calls_per_interaction } }
-      : {}),
+    // Limits outlive setup(): reset them for the cases that set none.
+    limits: config.max_calls_per_interaction
+      ? { maxCallsPerInteraction: config.max_calls_per_interaction }
+      : null,
   });
   let interaction: Interaction = startInteraction({ userId: 'u' });
   const hooks: Array<{ event: string; steps: Step[] }> = [];
