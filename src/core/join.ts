@@ -21,7 +21,7 @@ const WARN_EVERY_MS = 60_000;
  * Runs `fn` in an open interaction found by its ID, for code that lost the SDK's async context
  * (callback libraries, worker pools). Wrapper calls, `span()` and integrations in `fn` report into
  * it as they would with ambient context; the joined interaction wins over the current one. An
- * unknown or ended ID warns and runs `fn` unchanged. Never throws; `fn`'s result and errors pass
+ * unknown, paused or ended ID warns and runs `fn` unchanged. Never throws; `fn`'s result and errors pass
  * through as is.
  */
 export function joinInteraction<T>(options: JoinInteractionOptions, fn: () => T): T {
@@ -29,11 +29,13 @@ export function joinInteraction<T>(options: JoinInteractionOptions, fn: () => T)
     // JavaScript callers can pass anything: a bad input warns like an unknown ID.
     const id: unknown = (options as Partial<JoinInteractionOptions> | null | undefined)
       ?.interactionId;
-    const interaction = typeof id === 'string' ? openInteraction(id) : undefined;
+    const found = typeof id === 'string' ? openInteraction(id) : undefined;
+    // A paused run continues through its own resume, as in Python and Go.
+    const interaction = found?.paused ? undefined : found;
     if (!interaction) {
       warnOnce(
         'join:unknown',
-        'joinInteraction: no open interaction has this ID in this process; fn runs in the current context',
+        'joinInteraction: no open, unpaused interaction has this ID in this process; fn runs in the current context',
         WARN_EVERY_MS,
       );
       return undefined;

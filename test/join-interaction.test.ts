@@ -1,5 +1,5 @@
 import { expect, it, vi } from 'vitest';
-import { aiInteraction, configure, joinInteraction, span } from '../src/index.ts';
+import { aiInteraction, configure, joinInteraction, span, startInteraction } from '../src/index.ts';
 import { rearmWarning } from '../src/core/debug.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
 import { state } from '../src/core/state.ts';
@@ -71,4 +71,25 @@ it('joins work that an in-process worker runs outside the interaction, with its 
   );
   expect(chat!.parent_span_id).toBe(tool!.span_id);
   expect(chat!.trace_id).toBe(tool!.trace_id);
+});
+
+it('never joins a paused interaction: it continues through its own resume', async () => {
+  const a = setup();
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  rearmWarning('join:unknown');
+  const i = startInteraction({ userId: 'u' });
+  i.pause();
+  await state.interactionStore.exit(() =>
+    joinInteraction({ interactionId: i.id }, () =>
+      client().chat.completions.create({ model: 'm', messages: [] }),
+    ),
+  );
+  expect(warn).toHaveBeenCalledWith(expect.stringContaining('joinInteraction'));
+  // The call opened its own interaction instead of resuming the paused one.
+  expect(
+    a.named('ai_response_received').filter((e) => e.properties.interaction_id !== i.id),
+  ).toHaveLength(1);
+  warn.mockRestore();
+  i.resume();
+  i.end();
 });
