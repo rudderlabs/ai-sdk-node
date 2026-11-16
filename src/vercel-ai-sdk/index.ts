@@ -35,7 +35,7 @@ import { reportedCost } from '../core/pricing.js';
 import { MAX_MASKED_CODE_POINTS } from '../core/redact.js';
 import { normalizeProvider } from '../core/provider-normalization.js';
 import { state } from '../core/state.js';
-import { parseToolValue } from '../core/tool-rules.js';
+import { toolResultOutcome, parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
 import { aiSdkProviderName } from '../internal/ai-sdk-provider.js';
 
@@ -215,11 +215,14 @@ function recordPromptToolResults(interaction: Interaction, prompt: unknown): voi
     for (const part of message.content as Array<ToolResultPart | null>) {
       const type = part?.output?.type;
       if (part?.type !== 'tool-result' || !type) continue;
-      interaction.recordToolResult(part.toolCallId, {
-        error: ERROR_OUTPUTS.has(type),
-        errorType: type === 'execution-denied' ? 'denied' : undefined,
-        result: type === 'execution-denied' ? undefined : part.output?.value,
-      });
+      interaction.recordToolResult(
+        part.toolCallId,
+        toolResultOutcome({
+          error: ERROR_OUTPUTS.has(type),
+          errorType: type === 'execution-denied' ? 'denied' : undefined,
+          result: type === 'execution-denied' ? undefined : part.output?.value,
+        }),
+      );
     }
   }
 }
@@ -228,11 +231,14 @@ function recordPromptToolResults(interaction: Interaction, prompt: unknown): voi
 function recordResponseToolResult(interaction: Interaction, part: ToolResultPart): void {
   if (part.type === 'tool-result' && !part.preliminary) {
     const type = part.output?.type;
-    interaction.recordToolResult(part.toolCallId, {
-      error: part.isError === true || type === 'execution-denied',
-      errorType: type === 'execution-denied' ? 'denied' : undefined,
-      result: type === 'execution-denied' ? undefined : (part.result ?? part.output?.value),
-    });
+    interaction.recordToolResult(
+      part.toolCallId,
+      toolResultOutcome({
+        error: part.isError === true || type === 'execution-denied',
+        errorType: type === 'execution-denied' ? 'denied' : undefined,
+        result: type === 'execution-denied' ? undefined : (part.result ?? part.output?.value),
+      }),
+    );
   }
 }
 

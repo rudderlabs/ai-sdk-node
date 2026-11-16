@@ -36,7 +36,7 @@ import {
 } from '../core/genai-messages.js';
 import { startInteraction, type EndOptions, type Interaction } from '../core/interaction.js';
 import { geminiFinishReason, normalizeProvider } from '../core/provider-normalization.js';
-import { parseToolValue } from '../core/tool-rules.js';
+import { toolResultOutcome, parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, Trigger } from '../core/types.js';
 
 /** Options for {@link RudderStackCallbackHandler}. */
@@ -954,12 +954,18 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
   #toolResult(runId: string, error: boolean, result?: unknown, errorType?: string): void {
     const entry = this.#runs.get(runId);
     if (!entry?.tool) return;
-    entry.interaction.recordToolResult(entry.tool.key, {
-      error,
-      errorType,
-      durationMs: performance.now() - entry.tool.started,
-      result,
-    });
+    entry.interaction.recordToolResult(
+      entry.tool.key,
+      toolResultOutcome(
+        {
+          error,
+          errorType,
+          durationMs: performance.now() - entry.tool.started,
+          result,
+        },
+        { parseResult: true },
+      ),
+    );
   }
 
   override handleToolEnd(output: unknown, runId: string): void {
@@ -969,11 +975,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       // A ToolMessage wraps the tool's own output in `content`.
       const isMessage =
         message !== null && typeof message === 'object' && 'tool_call_id' in message;
-      this.#toolResult(
-        runId,
-        message?.status === 'error',
-        parseToolValue(isMessage ? message.content : output),
-      );
+      this.#toolResult(runId, message?.status === 'error', isMessage ? message.content : output);
       if (state.config.emitSpans)
         this.#finish(
           runId,

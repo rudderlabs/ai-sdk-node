@@ -24,7 +24,7 @@ import {
   uriPart,
 } from '../core/genai-messages.js';
 import { callOptions, type CallOptions, type Interaction } from '../core/interaction.js';
-import { toolResultValue } from '../core/tool-rules.js';
+import { toolResultOutcome, toolResultContent } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
 import {
   BaseStreamObserver,
@@ -338,10 +338,16 @@ function recordToolResults(interaction: Interaction, params: Record<string, unkn
       content?: unknown;
     } | null>) {
       if (block?.type === 'tool_result')
-        interaction.recordToolResult(block.tool_use_id, {
-          error: block.is_error === true,
-          result: toolResultValue(block.content),
-        });
+        interaction.recordToolResult(
+          block.tool_use_id,
+          toolResultOutcome(
+            {
+              error: block.is_error === true,
+              result: toolResultContent(block.content),
+            },
+            { parseResult: true },
+          ),
+        );
     }
   }
 }

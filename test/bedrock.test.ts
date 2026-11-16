@@ -225,43 +225,83 @@ describe('wrapBedrock: Converse', () => {
     });
   });
 
-  it('records tool results: json block, text block (JSON or not), error status', async () => {
-    const analytics = setup({ toolBreakdown: true });
-    const toolUse = (id: string, name: string) => ({ toolUse: { toolUseId: id, name, input: {} } });
-    const raw = new FakeBedrock(
-      {
-        output: {
-          message: {
-            content: [toolUse('t1', 'json_tool'), toolUse('t2', 'text_tool'), toolUse('t3', 'bad')],
+  it.each([false, true])(
+    'records tool results: json block, text block (JSON or not), error status',
+    async (failed) => {
+      const analytics = setup({ toolBreakdown: true });
+      const toolUse = (id: string, name: string) => ({
+        toolUse: { toolUseId: id, name, input: {} },
+      });
+      const raw = new FakeBedrock(
+        {
+          output: {
+            message: {
+              content: [
+                toolUse('t1', 'json_tool'),
+                toolUse('t2', 'text_tool'),
+                toolUse('t3', 'bad'),
+                toolUse('t4', 'json_string_tool'),
+              ],
+            },
+          },
+          usage,
+          stopReason: 'tool_use',
+        },
+        answer('end_turn'),
+      );
+      const bedrock = wrapBedrock(raw);
+      const results = [
+        {
+          toolResult: {
+            toolUseId: 't1',
+            status: 'success',
+            content: [{ json: failed ? { successful: false } : { ok: 1 } }],
           },
         },
-        usage,
-        stopReason: 'tool_use',
-      },
-      answer('end_turn'),
-    );
-    const bedrock = wrapBedrock(raw);
-    const results = [
-      { toolResult: { toolUseId: 't1', status: 'success', content: [{ json: { ok: 1 } }] } },
-      { toolResult: { toolUseId: 't2', content: [{ text: 'plain text' }] } },
-      { toolResult: { toolUseId: 't3', status: 'error', content: [{ text: '{"e":1}' }] } },
-      { toolResult: { content: [{ text: 'no id: ignored' }] } },
-    ];
-    await aiInteraction({ userId: 'u' }, async () => {
-      await bedrock.send(new ConverseCommand({ modelId, messages }));
-      await bedrock.send(
-        new ConverseCommand({
-          modelId,
-          messages: [...messages, { role: 'user', content: results }] as never,
-        }),
-      );
-    });
-    expect(analytics.response().tool_breakdown).toEqual([
-      { tool_name: 'bad', call_count: 1, error_count: 1, error_types: { api_error: 1 } },
-      { tool_name: 'json_tool', call_count: 1, error_count: 0 },
-      { tool_name: 'text_tool', call_count: 1, error_count: 0 },
-    ]);
-  });
+        {
+          toolResult: {
+            toolUseId: 't2',
+            content: [{ text: failed ? '{"successful":false}' : 'plain text' }],
+          },
+        },
+        { toolResult: { toolUseId: 't3', status: 'error', content: [{ text: '{"e":1}' }] } },
+        // A json block is already decoded: a JSON string value is never parsed again.
+        {
+          toolResult: {
+            toolUseId: 't4',
+            status: 'success',
+            content: [{ json: '{"successful":false}' }],
+          },
+        },
+        { toolResult: { content: [{ text: 'no id: ignored' }] } },
+      ];
+      await aiInteraction({ userId: 'u' }, async () => {
+        await bedrock.send(new ConverseCommand({ modelId, messages }));
+        await bedrock.send(
+          new ConverseCommand({
+            modelId,
+            messages: [...messages, { role: 'user', content: results }] as never,
+          }),
+        );
+      });
+      expect(analytics.response().tool_breakdown).toEqual([
+        { tool_name: 'bad', call_count: 1, error_count: 1, error_types: { api_error: 1 } },
+        { tool_name: 'json_string_tool', call_count: 1, error_count: 0 },
+        {
+          tool_name: 'json_tool',
+          call_count: 1,
+          error_count: failed ? 1 : 0,
+          ...(failed ? { error_types: { api_error: 1 } } : {}),
+        },
+        {
+          tool_name: 'text_tool',
+          call_count: 1,
+          error_count: failed ? 1 : 0,
+          ...(failed ? { error_types: { api_error: 1 } } : {}),
+        },
+      ]);
+    },
+  );
 
   it('passes the parsed json / text result to declared tool events', async () => {
     const seen: unknown[] = [];

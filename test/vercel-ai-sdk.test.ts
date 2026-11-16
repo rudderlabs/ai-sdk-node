@@ -466,6 +466,48 @@ describe('with mock language models', () => {
     });
   });
 
+  it.each([false, true])('counts provider tool vendor failures (stream: %s)', async (stream) => {
+    const analytics = setup({
+      toolBreakdown: true,
+      eventRules: { tools: { lookup: 'lookup_done' } },
+    });
+    const content = [
+      {
+        type: 'tool-call' as const,
+        toolCallId: 'vendor-1',
+        toolName: 'lookup',
+        input: '{}',
+        providerExecuted: true,
+      },
+      {
+        type: 'tool-result' as const,
+        toolCallId: 'vendor-1',
+        toolName: 'lookup',
+        result: { successful: false },
+        providerExecuted: true,
+      },
+    ];
+    const mock = new MockLanguageModelV4({
+      doGenerate: async () => ({ content, finishReason: stop, usage: usage(10, 2), warnings: [] }),
+      doStream: async () => ({
+        stream: convertArrayToReadableStream([
+          { type: 'stream-start', warnings: [] },
+          ...content,
+          { type: 'finish', finishReason: stop, usage: usage(10, 2) },
+        ]),
+      }),
+    });
+    if (stream) await streamText({ model: tracked(mock), prompt: 'x' }).consumeStream();
+    else await generateText({ model: tracked(mock), prompt: 'x' });
+    expect(analytics.one('lookup_done').properties).toMatchObject({
+      tool_status: 'error',
+      error_type: 'api_error',
+    });
+    expect(analytics.response().tool_breakdown).toEqual([
+      { tool_name: 'lookup', call_count: 1, error_count: 1, error_types: { api_error: 1 } },
+    ]);
+  });
+
   it('counts execution-denied tool results as denied failures', async () => {
     const analytics = setup({ toolBreakdown: true });
     const mock = new MockLanguageModelV4({

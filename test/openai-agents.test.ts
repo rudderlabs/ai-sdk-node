@@ -1801,6 +1801,35 @@ describe('OpenAI Agents SDK', () => {
     expect(analytics.response()).not.toHaveProperty('total_cost_usd');
   });
 
+  it.each([{ successful: false }, '{"successful":false}'])(
+    'marks vendor failure output %j as failed',
+    async (output) => {
+      const analytics = setup({
+        toolBreakdown: true,
+        eventRules: { tools: { lookup_order: 'order_looked_up' } },
+      });
+      const lookup = tool({
+        name: 'lookup_order',
+        description: 'Look up',
+        parameters: z.object({}),
+        execute: () => output,
+      });
+      const agent = new Agent({ name: 'orders', tools: [lookup] });
+      const model = new ScriptedModel([
+        response('vendor-1', [functionCall('lookup_order', '{}', { callId: 'vendor-call' })]),
+        response('vendor-2', [assistantMessage('done')]),
+      ]);
+      await trackedRun(runner(model), agent, 'help', {}, tracking);
+      expect(analytics.one('order_looked_up').properties).toMatchObject({
+        tool_status: 'error',
+        error_type: 'api_error',
+      });
+      expect(analytics.response().tool_breakdown).toEqual([
+        expect.objectContaining({ call_count: 1, error_count: 1, error_types: { api_error: 1 } }),
+      ]);
+    },
+  );
+
   it('marks a function tool that threw as failed', async () => {
     const analytics = setup({ toolBreakdown: true });
     const failing = tool({

@@ -340,7 +340,12 @@ describe('wrapGoogleGenAI', () => {
     });
   });
 
-  it("reads a function response's error key as a failed tool call", async () => {
+  it.each([
+    { error: 'down' },
+    { successful: false },
+    { output: { successful: false } },
+    { error: 'down', successful: false },
+  ])('reads function response failure %j', async (output) => {
     const analytics = setup({ toolBreakdown: true });
     llm.script(
       'google.generate',
@@ -352,9 +357,7 @@ describe('wrapGoogleGenAI', () => {
       const chat = google.chats.create({ model: MODEL });
       await chat.sendMessage({ message: 'Weather in Paris?' });
       await chat.sendMessage({
-        message: [
-          { functionResponse: { id: 'w1', name: 'get_weather', response: { error: 'down' } } },
-        ],
+        message: [{ functionResponse: { id: 'w1', name: 'get_weather', response: output } }],
       });
     });
     expect(analytics.response()).toMatchObject({
