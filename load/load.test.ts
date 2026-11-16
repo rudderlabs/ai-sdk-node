@@ -16,7 +16,7 @@ import { expect, it, onTestFinished } from 'vitest';
 import { aiInteraction, configure, flush } from '../src/index.ts';
 import { state } from '../src/core/state.ts';
 import { wrapMcpServer } from '../src/mcp/index.ts';
-import { callState, memory } from '../src/mcp/memory.ts';
+import { callState, memory, serverMemory } from '../src/mcp/memory.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
 import { chatParams, connectMcp, fakeOpenAI, mcpServer } from '../bench/support.ts';
 import { startCountingDataPlane } from './data-plane.ts';
@@ -175,12 +175,19 @@ it('keeps memory bounded and delivers every event under sustained load', async (
   await Promise.all(sessions.map(({ client }) => client.close()));
   const endHeap = await heapAfterGc();
   const calls = callState(SERVER);
+  const server = serverMemory(SERVER);
   const maps = {
     'mcp.scopes': calls.scopes.size,
     'mcp.argHashes': calls.argHashes.size,
     'mcp.clients': calls.clients.size,
     'mcp.clientSeen': calls.clientSeen.size,
     'mcp.servers': memory.servers.size,
+    'mcp.calls': memory.calls.size,
+    'mcp.inputRequired': memory.inputRequired.size,
+    'mcp.expiries': memory.expiries.size,
+    'mcp.toolSchemas': server.toolSchemas.size,
+    'mcp.nativeContext': server.nativeContext.size,
+    'mcp.resources': server.resources.size,
   };
 
   const summary = [
@@ -210,6 +217,10 @@ it('keeps memory bounded and delivers every event under sustained load', async (
   expect(state.openInteractions.size).toBe(0);
   expect(state.pausedInteractions.size).toBe(0);
   for (const size of Object.values(maps)) expect(size).toBeLessThanOrEqual(MAX_MAP_ENTRIES);
+  if (done.mcpCalls > MAX_MAP_ENTRIES) {
+    expect(calls.scopes.size).toBe(MAX_MAP_ENTRIES);
+    expect(calls.argHashes.size).toBe(MAX_MAP_ENTRIES);
+  }
   expect(errors.get('internal') ?? 0, 'no SDK step may fail').toBe(0);
   expect(endHeap).toBeLessThanOrEqual(warmHeap * HEAP_GROWTH + HEAP_SLACK);
 });
