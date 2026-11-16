@@ -482,6 +482,11 @@ interface RecordedTool {
   order?: number;
   /** Stamp of the model call whose agent it took, so a merge that names that agent re-keys it. */
   keyCall?: number | undefined;
+  /**
+   * Recorded past the cap but possibly waiting on an approval: kept so a pause can carry it.
+   * Until then it counts by identity only, with no outcome or event, as folded tools do.
+   */
+  capped?: boolean | undefined;
 }
 
 const TOOL_STATUS = (tool: RecordedTool) =>
@@ -1321,7 +1326,7 @@ export class Interaction {
     return this.#calls.length;
   }
 
-  /** @internal Tool calls stored with their details (at most `maxCallsPerInteraction`). */
+  /** @internal Tool calls stored with their details (at most twice `maxCallsPerInteraction`). */
   get storedTools(): number {
     return this.#tools.length;
   }
@@ -2147,7 +2152,7 @@ export class Interaction {
 
   /** A call past `maxCallsPerInteraction`: only its totals are kept, in its breakdown group. */
   #fold(call: RecordedCall, max: number): void {
-    if (!this.#overflow.size && !this.#toolOverflow.size) this.#capReached(max);
+    if (this.#underCap()) this.#capReached(max);
     const key = breakdownKey(call);
     const folded = this.#overflow.get(key);
     if (folded) {
@@ -2236,9 +2241,20 @@ export class Interaction {
         );
       }
       if (call.span && tool) tool.spanMatched = true;
+      const ran =
+        call.span === true || typeof call.error === 'boolean' || call.result !== undefined;
+      const candidate =
+        call.structuredCandidate === true ||
+        (rawName !== undefined && rawName === currentCallDetails()?.forcedToolName);
+      if (tool?.capped) {
+        // Counted when it was recorded; past the cap its outcome and event are dropped.
+        if (ran) tool.settled = true;
+        continue;
+      }
       if (!tool) {
         tool = emptyTool();
-        if (!this.#addTool(tool, call.agentName)) {
+        const mayWait = id !== undefined && !call.localId && !ran && !candidate;
+        if (!this.#addTool(tool, call.agentName, mayWait)) {
           // Past the cap: its identity is counted, its outcome and event dropped (as Python and Go).
           tool.name = normalized.name;
           tool.mcpServer = normalized.mcpServer;
@@ -2250,8 +2266,7 @@ export class Interaction {
         if (id) this.#toolsById.set(id, tool);
       }
       if (id && !call.localId) tool.id ??= id;
-      if (call.structuredCandidate || (rawName && rawName === currentCallDetails()?.forcedToolName))
-        tool.structuredCandidate = true;
+      if (candidate) tool.structuredCandidate = true;
       if (call.span || call.result !== undefined) tool.resultSeen = true;
       tool.rawName ??= rawName;
       tool.name ??= normalized.name;
@@ -2264,20 +2279,29 @@ export class Interaction {
     }
   }
 
-  /** Stores a new tool call; `false` past `maxCallsPerInteraction`, where it is folded instead. */
-  #addTool(tool: RecordedTool, agentName?: string): boolean {
+  /**
+   * Stores a new tool call; `false` past `maxCallsPerInteraction`, where it is folded instead.
+   * One that may wait on an approval (`mayWait`) is still stored past the cap, as many again at
+   * most, so that a pause can carry it instead of counting it twice (SDK-6017).
+   */
+  #addTool(tool: RecordedTool, agentName?: string, mayWait = false): boolean {
     const max = state.config.limits.maxCallsPerInteraction;
-    if (this.#tools.length < max) {
-      // Wrappers record a call's tools right after it, so those take that call's agent.
-      tool.agentKey = nonEmpty(agentName) ?? this.#lastAgent;
-      if (!nonEmpty(agentName)) tool.keyCall = this.#agentCalls.get(this.#lastAgent);
-      tool.order = ++this.#order;
-      this.#tools.push(tool);
-      this.#writes++;
-      return true;
-    }
-    if (!this.#overflow.size && !this.#toolOverflow.size) this.#capReached(max);
-    return false;
+    const capped = this.#tools.length >= max;
+    if (capped && this.#underCap()) this.#capReached(max);
+    if (capped && !(mayWait && this.#tools.length < 2 * max)) return false;
+    // Wrappers record a call's tools right after it, so those take that call's agent.
+    tool.agentKey = nonEmpty(agentName) ?? this.#lastAgent;
+    if (!nonEmpty(agentName)) tool.keyCall = this.#agentCalls.get(this.#lastAgent);
+    tool.order = ++this.#order;
+    if (capped) tool.capped = true;
+    this.#tools.push(tool);
+    this.#writes++;
+    return true;
+  }
+
+  /** Nothing went past the cap in this segment yet: the first time is reported. */
+  #underCap(): boolean {
+    return !this.#overflow.size && !this.#toolOverflow.size && !this.#tools.at(-1)?.capped;
   }
 
   /** A tool call past the cap: counted in its `tool_breakdown` identity only. */
@@ -2312,6 +2336,11 @@ export class Interaction {
                 )
               : undefined;
         if (!tool || !result || typeof result !== 'object') return;
+        if (tool.capped) {
+          // It ran: counted when recorded, its outcome and event dropped past the cap.
+          tool.settled = true;
+          return;
+        }
         tool.resultSeen = true;
         mergeToolResult(tool, result);
         this.#toolEvent(tool);
@@ -2637,7 +2666,11 @@ export class Interaction {
       this.#tools.push(...carried);
       this.#toolOverflow.clear();
       this.#toolsById.clear();
-      for (const tool of carried) if (tool.id) this.#toolsById.set(tool.id, tool);
+      for (const tool of carried) {
+        // Carried into a new segment, it is an ordinary tool there, as after a JSON restore.
+        tool.capped = undefined;
+        if (tool.id) this.#toolsById.set(tool.id, tool);
+      }
       this.#restartOrder();
       this.#clientDisconnected = false;
       this.#firstToken = this.#spanResponseText = undefined;
@@ -2797,9 +2830,14 @@ export class Interaction {
       if (!p || typeof p !== 'object') continue;
       const t = restorePending(p, PENDING_TOOL_FIELDS) as unknown as RecordedTool;
       if (p.rule_outcome !== undefined) t.ruleOutcome = p.rule_outcome as RuleOutcome;
-      if (p.overflow === true) this.#foldTool(t);
-      else this.#tools.push(t);
-      if (t.id && p.overflow !== true) this.#toolsById.set(t.id, t);
+      // An overflow record with an ID that never ran was kept past the cap, in case a pause waits on it.
+      const capped = p.overflow === true && t.id !== undefined && !t.settled;
+      if (capped) t.capped = true;
+      if (p.overflow === true && !capped) this.#foldTool(t);
+      else {
+        this.#tools.push(t);
+        if (t.id) this.#toolsById.set(t.id, t);
+      }
     }
     this.#restartOrder();
   }
@@ -2904,7 +2942,7 @@ export class Interaction {
         ),
         // An empty key differs from an agent named later: restore must not fall back to that name.
         ...(t.agentKey === '' && t.agentName ? { agent_key: '' } : {}),
-        ...(this.#tools.includes(t) ? {} : { overflow: true }),
+        ...(this.#tools.includes(t) && !t.capped ? {} : { overflow: true }),
         ...(t.ruleOutcome ? { rule_outcome: t.ruleOutcome } : {}),
       }));
     const optional: Array<[keyof PausedInteraction, string | undefined]> = [
@@ -3216,6 +3254,7 @@ export class Interaction {
         this.ended ||
         this.#pausedAt !== undefined ||
         tool.fired ||
+        tool.capped ||
         !tool.name ||
         (!tool.settled && !final)
       )

@@ -1,5 +1,5 @@
 // SDK-6017 (D2): a tool call the pause waits on is counted once, in the segment that runs it.
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   startInteraction,
   type Interaction,
@@ -398,6 +398,132 @@ it.each(['in-process', 'json'] as const)(
     i.end();
     expect(toolCounts(a)).toEqual([3, 0]);
     expect(a.named('Planned')).toHaveLength(1);
+  },
+);
+
+describe.each(['in-process', 'json'] as const)(
+  'a tool recorded past maxCallsPerInteraction (%s)',
+  (mode) => {
+    afterEach(() => {
+      setup({ limits: { maxCallsPerInteraction: 1000 } });
+    });
+    const capped = () =>
+      setup({
+        limits: { maxCallsPerInteraction: 1 },
+        eventRules: { tools: { approve_me: 'Approved', lookup: 'Looked Up' } },
+        toolBreakdown: true,
+        onError: () => undefined,
+      });
+    const continued = (i: Interaction): Interaction => {
+      const snapshot = i.pause();
+      if (mode === 'in-process') {
+        i.resume();
+        return i;
+      }
+      return startInteraction({ resume: portable(snapshot) });
+    };
+    // One settled tool fills the cap; the next one is recorded past it.
+    const started = (): Interaction => {
+      const i = startInteraction({ userId: 'u' });
+      i.recordCall(call());
+      i.recordToolCall(1, [{ id: 'done', name: 'lookup', result: 'ok', error: false }]);
+      return i;
+    };
+
+    it('is carried when the pause waits on it, and counted once when it runs', () => {
+      const a = capped();
+      const first = started();
+      first.recordToolCall(1, [{ id: 'wait', name: 'approve_me' }]);
+      const i = continued(first);
+      i.recordToolCall(1, [{ id: 'wait', name: 'approve_me', result: 'ok', error: false }]);
+      i.end();
+      expect(toolCounts(a)).toEqual([1, 1]);
+      // Carried into a segment with room: an ordinary tool there, with its event.
+      expect(toolEvents(a, 'Approved')).toEqual([['wait', 'success']]);
+    });
+
+    it('is counted at pause, without an event, when its agent made a later call', () => {
+      const a = capped();
+      const first = started();
+      first.recordToolCall(1, [{ id: 'wait', name: 'approve_me' }]);
+      first.recordCall(call());
+      const i = continued(first);
+      i.end();
+      expect(toolCounts(a)).toEqual([2, 0]);
+      expect(a.named('Approved')).toHaveLength(0);
+    });
+
+    it('is counted once when it runs in the segment that recorded it', () => {
+      const a = capped();
+      const first = started();
+      first.recordToolCall(1, [{ id: 'wait', name: 'approve_me' }]);
+      first.recordToolCall(1, [{ id: 'wait', name: 'approve_me', result: 'ok', error: false }]);
+      const i = continued(first);
+      i.end();
+      expect(toolCounts(a)).toEqual([2, 0]);
+      // Past the cap only its identity is counted: no outcome, no event.
+      expect(segments(a)[0]!.tool_breakdown).toHaveLength(2);
+      expect(segments(a)[0]!.tool_breakdown).toContainEqual({
+        tool_name: 'approve_me',
+        call_count: 1,
+      });
+      expect(a.named('Approved')).toHaveLength(0);
+    });
+
+    it('is counted once when its result arrives in the segment that recorded it', () => {
+      const a = capped();
+      const first = started();
+      first.recordToolCall(1, [{ id: 'wait', name: 'approve_me' }]);
+      first.recordToolResult('wait', { durationMs: 5 });
+      const i = continued(first);
+      i.end();
+      expect(toolCounts(a)).toEqual([2, 0]);
+      expect(a.named('Approved')).toHaveLength(0);
+    });
+
+    it('recorded during paused delivery stays past the cap: no event, carried by the next pause', () => {
+      const a = capped();
+      const first = startInteraction({ userId: 'u' });
+      first.recordCall(call());
+      const track = a.track.bind(a);
+      let done = false;
+      a.track = (message) => {
+        track(message);
+        if (message.event !== 'ai_response_received' || done) return;
+        done = true;
+        first.recordToolCall(2, [
+          { id: 'kept', name: 'lookup' },
+          { id: 'wait', name: 'approve_me' },
+        ]);
+      };
+      const second = continued(first);
+      second.recordToolResult('kept', { error: false });
+      const third = continued(second);
+      expect(toolCounts(a)).toEqual([0, 1]);
+      third.recordToolResult('wait', { error: false });
+      third.end();
+      expect(toolCounts(a)).toEqual([0, 1, 1]);
+      expect(toolEvents(a, 'Looked Up')).toEqual([['kept', 'success']]);
+      expect(toolEvents(a, 'Approved')).toEqual([['wait', 'success']]);
+    });
+
+    it('is never counted when the run ends while paused', () => {
+      const a = capped();
+      const first = started();
+      first.recordToolCall(1, [{ id: 'wait', name: 'approve_me' }]);
+      first.pause();
+      first.end();
+      expect(toolCounts(a)).toEqual([1, 0]);
+    });
+
+    it('counts as unknown at the end of the segment that recorded it', () => {
+      const a = capped();
+      const first = started();
+      first.recordToolCall(1, [{ id: 'wait', name: 'approve_me' }]);
+      first.end();
+      expect(toolCounts(a)).toEqual([2]);
+      expect(a.named('Approved')).toHaveLength(0);
+    });
   },
 );
 

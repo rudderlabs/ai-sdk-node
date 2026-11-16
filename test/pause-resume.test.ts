@@ -1007,7 +1007,7 @@ it.each(['call', 'tool'])('publishes the capped %s before onError can pause', (k
   } else {
     // Ran already: the pause does not wait on it (SDK-6017).
     i.recordToolCall(1, [{ id: 'a', name: 'a', error: false }]);
-    i.recordToolCall(1, [{ id: 'b', name: 'b' }]);
+    i.recordToolCall(1, [{ id: 'b', name: 'b', error: false }]);
   }
   expect(snapshot).toBeDefined();
   expect(last(analytics)[kind === 'call' ? 'llm_call_count' : 'tool_call_count']).toBe(2);
