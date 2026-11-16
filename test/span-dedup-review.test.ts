@@ -288,3 +288,124 @@ it('bounds owner retention by maxMapEntries', async () => {
   }
   await provider.shutdown();
 });
+
+it.each(['simple', 'batch'] as const)('%s delivery failures', async (mode) => {
+  for (const failure of ['throw', 'reject'] as const) {
+    const a = setup({ emitSpans: true, limits: { maxMapEntries: 10000 } });
+    const analytics = {
+      track: () => {
+        if (failure === 'throw') throw new Error('transport unavailable');
+        return Promise.reject(new Error('transport unavailable'));
+      },
+      flush: () => {},
+    };
+    const provider = new BasicTracerProvider({
+      spanProcessors: [createSpanProcessor({ analytics, processor: mode })],
+    });
+    try {
+      await aiInteraction({ userId: 'u' }, () =>
+        provider
+          .getTracer('app')
+          .startActiveSpan('chat outer', { attributes: model }, async (s) => {
+            await plain().chat.completions.create(request);
+            s.end();
+          }),
+      );
+      await provider.forceFlush().catch(() => undefined);
+      expect(a.named('ai_otel_span').map((e) => e.properties)).toHaveLength(1);
+    } finally {
+      await provider.shutdown();
+    }
+  }
+});
+
+it('does not mistake a reset batch drop counter for dropping an admitted owner', async () => {
+  const a = setup({ emitSpans: true, limits: { maxMapEntries: 10000 } });
+  let release!: () => void;
+  const blocked = new Promise<void>((r) => {
+    release = r;
+  });
+  const track = a.track.bind(a);
+  // eslint-disable-next-line @typescript-eslint/no-misused-promises -- delayed delivery client
+  a.track = (e) => {
+    track(e);
+    if (e.event === 'ai_otel_span' && e.properties?.span_name === 'busy') return blocked;
+  };
+  const provider = new BasicTracerProvider({
+    spanProcessors: [
+      createSpanProcessor({
+        analytics: a,
+        exportAllSpans: true,
+        batchConfig: { maxQueueSize: 1, maxExportBatchSize: 1, scheduledDelayMillis: 60000 },
+      }),
+    ],
+  });
+  const tracer = provider.getTracer('app');
+  try {
+    tracer.startSpan('busy').end();
+    tracer.startSpan('queued').end();
+    tracer.startSpan('dropped').end();
+    release();
+    await provider.forceFlush();
+    await new Promise((r) => setImmediate(r));
+    await aiInteraction({ userId: 'u' }, () =>
+      tracer.startActiveSpan('chat outer', { attributes: model }, async (s) => {
+        await plain().chat.completions.create(request);
+        s.end();
+      }),
+    );
+    await provider.forceFlush();
+    const calls = a
+      .named('ai_otel_span')
+      .map((e) => e.properties)
+      .filter((p) => String(p.span_name).startsWith('chat '));
+    expect(new Set(calls.map((p) => p.span_id)).size).toBe(calls.length);
+  } finally {
+    release();
+    await provider.shutdown();
+  }
+});
+
+it.each(['simple', 'batch'] as const)(
+  'settles size-dropped %s owners as not sent',
+  async (mode) => {
+    const a = setup({ emitSpans: true });
+    const provider = new BasicTracerProvider({
+      spanProcessors: [createSpanProcessor({ analytics: a, processor: mode, maxEventBytes: 1 })],
+    });
+    try {
+      await aiInteraction({ userId: 'u' }, () =>
+        provider
+          .getTracer('app')
+          .startActiveSpan('chat outer', { attributes: model }, async (s) => {
+            await plain().chat.completions.create(request);
+            s.end();
+          }),
+      );
+      await provider.forceFlush();
+      expect(names(a)).toEqual(['chat gpt-4o-mini']);
+    } finally {
+      await provider.shutdown();
+    }
+  },
+);
+
+it('exports a batch owner as it ends before forceFlush', async () => {
+  const a = setup({ emitSpans: true });
+  const provider = new BasicTracerProvider({
+    spanProcessors: [
+      createSpanProcessor({ analytics: a, batchConfig: { scheduledDelayMillis: 60000 } }),
+    ],
+  });
+  try {
+    await aiInteraction({ userId: 'u' }, () =>
+      provider.getTracer('app').startActiveSpan('chat outer', { attributes: model }, async (s) => {
+        await plain().chat.completions.create(request);
+        s.end();
+        expect(names(a)).toEqual(['chat outer']);
+      }),
+    );
+  } finally {
+    await provider.shutdown();
+  }
+});

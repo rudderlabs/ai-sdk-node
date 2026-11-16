@@ -18,7 +18,7 @@ import { sdkOwnsCall } from '../core/span.js';
 import { state, type AiContextValues } from '../core/state.js';
 import type { AnalyticsClient } from '../core/types.js';
 import { ANONYMOUS_ID_ATTRIBUTE, INTERACTION_ID_ATTRIBUTE } from './constants.js';
-import { RudderStackSpanExporter, settleExport } from './exporter.js';
+import { RudderStackSpanExporter } from './exporter.js';
 import { isAiSpan } from './filter.js';
 import { OTEL_PRESET } from './mapper.js';
 import { recordSpan, spanRole } from './product-events.js';
@@ -169,6 +169,7 @@ class RudderStackSpanProcessor implements SpanProcessor {
   #coveredAny = false;
   // Owner spans this processor registered and has not decided on yet.
   readonly #owned = new Set<object>();
+  readonly #exporting = new Map<object, Promise<void>>();
   // Shut down: exports nothing, so it never claims or covers a call.
   #closed = false;
   // Identity a non-AI span would carry, kept off the span (it reaches other exporters) so AI
@@ -245,9 +246,8 @@ class RudderStackSpanProcessor implements SpanProcessor {
   }
 
   /**
-   * Decides once whether this processor exports an owner span (a throwing filter means no) and
-   * shares that with its exporter. Once every processor that registered it has decided and none
-   * exports it, the SDK spans that joined it are sent in its place.
+   * Settles once on whether this processor actually sent an owner span. Once every processor
+   * that registered it has settled and none sent it, the SDK spans that joined it are sent in its place.
    */
   #settleOwner(span: ReadableSpan, exported: boolean): void {
     if (!this.#owned.delete(span)) return;
@@ -316,18 +316,27 @@ class RudderStackSpanProcessor implements SpanProcessor {
       if (!this.#coveredAny || !this.#covered.has(span)) this.inner.onEnd(span);
       return;
     }
-    let exported = !this.#closed && this.#exports(span);
-    settleExport(this.exporter, span, exported);
-    const dropped = droppedSpans(this.inner);
-    this.inner.onEnd(span);
-    // A full batch queue drops it: the SDK spans it owned go out instead.
-    if (exported && dropped !== undefined && droppedSpans(this.inner) !== dropped) exported = false;
-    this.#settleOwner(span, exported);
+    if (this.#closed) {
+      this.#settleOwner(span, false);
+      return;
+    }
+    // Register before calling user code: track() can reenter flush or shutdown.
+    let complete!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      complete = resolve;
+    });
+    this.#exporting.set(span, pending);
+    this.exporter.exportSpan(span, (sent) => {
+      this.#settleOwner(span, sent);
+      this.#exporting.delete(span);
+      complete();
+    });
   }
 
   async forceFlush(): Promise<void> {
     // Labels still being computed go out with this flush.
     await pendingClassifications();
+    await Promise.all(this.#exporting.values());
     // BatchSpanProcessor never calls the exporter's forceFlush, so the client queue needs a nudge.
     await this.inner.forceFlush();
     await this.exporter.forceFlush();
@@ -338,14 +347,9 @@ class RudderStackSpanProcessor implements SpanProcessor {
     // Owners still open never reach this exporter: their joined SDK spans go out instead.
     for (const span of [...this.#owned]) this.#settleOwner(span as ReadableSpan, false);
     await pendingClassifications();
+    await Promise.all(this.#exporting.values());
     await this.inner.shutdown();
   }
-}
-
-/** Spans an OTel batch processor dropped because its queue was full, when it exposes the count. */
-function droppedSpans(processor: SpanProcessor): number | undefined {
-  const count = (processor as { _droppedSpansCount?: unknown })._droppedSpansCount;
-  return typeof count === 'number' ? count : undefined;
 }
 
 /** Options for {@link registerTracing}. */
