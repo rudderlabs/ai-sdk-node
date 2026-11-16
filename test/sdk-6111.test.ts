@@ -512,6 +512,48 @@ it.each(
   },
 );
 
+it.each(
+  (['in-process', 'json'] as const).flatMap((mode) =>
+    [false, true].map((rawFirst) => ({ mode, rawFirst })),
+  ),
+)('G-b pending raw model survives restore ($mode, rawFirst=$rawFirst)', ({ mode, rawFirst }) => {
+  const models: Array<string | null | undefined> = [];
+  const a = setup({
+    credits: (c) => {
+      models.push(c.model);
+      return c.model === 'claude-sonnet-4-5-20250929' ? 7 : 1;
+    },
+  });
+  let i = startInteraction({ userId: 'u' });
+  const first = rawFirst ? 'claude-sonnet-4-5-20250929' : 'claude-sonnet-4-5';
+  const track = a.track.bind(a);
+  a.track = (m) => {
+    track(m);
+    if (m.event === 'ai_response_received' && m.properties?.response_status === 'paused')
+      i.recordCall({ ...wrapper, provider: 'anthropic', model: first });
+  };
+  const snapshot = portable(i.pause());
+  a.track = track;
+  if (mode === 'json') i = startInteraction({ resume: snapshot });
+  else i.resume();
+  i.recordCall({
+    ...wrapper,
+    provider: 'anthropic',
+    model: rawFirst ? 'claude-sonnet-4-5' : 'claude-sonnet-4-5-20250929',
+    callPurpose: 'answer',
+  });
+  i.end();
+  expect(models).toEqual([first, first]);
+  expect(snapshot.pending_calls?.[0]).toMatchObject({
+    model: 'claude-sonnet-4-5',
+    raw_model: first,
+  });
+  expect(segments(a).at(-1)).toMatchObject({
+    total_credits: rawFirst ? 7 : 1,
+    primary_model: 'claude-sonnet-4-5',
+  });
+});
+
 it('G-a enriching repeats price the larger reported call count without replacing retained usage', () => {
   const priced: Array<[number, number]> = [];
   const a = setup({

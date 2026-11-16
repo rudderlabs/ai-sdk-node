@@ -696,6 +696,7 @@ const PENDING_CALL_FIELDS: PendingFields = [
   ['call_event_emitted', 'callEventEmitted', 'b'],
   ['provider', 'provider', 's'],
   ['model', 'model', 's'],
+  ['raw_model', 'rawModel', 's'],
   ['requested_model', 'requestedModel', 's'],
   ['agent_name', 'agentName', 's'],
   ['call_count', 'callCount', 'i'],
