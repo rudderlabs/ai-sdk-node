@@ -36,9 +36,9 @@ export function cap(text: string, max: number): string {
   return Array.from(text).slice(0, max).join('');
 }
 
-/** An opaque wire string, trimmed and length-capped; anything else, or a blank, is ignored. */
+/** An opaque wire string, trimmed of Unicode White_Space and length-capped; anything else, or a blank, is ignored. */
 export const opaque = (v: unknown, max = MAX_ID_LENGTH): string | undefined =>
-  typeof v === 'string' ? cap(v.trim(), max) || undefined : undefined;
+  typeof v === 'string' ? cap(v.replace(WHITE_SPACE_TRIM, ''), max) || undefined : undefined;
 
 /** Client labels: remove Unicode Cc, normalize Unicode White_Space, then cap code points. */
 export function clientLabel(value: unknown): string | undefined {

@@ -36,10 +36,20 @@ describe('mcp util', () => {
           new URL('../spec/fixtures/mcp-traceparent-v0.1.json', import.meta.url),
           'utf8',
         ),
-      ) as { cases: Array<{ name: string; traceparent: unknown; expected: string | null }> }
+      ) as {
+        cases: Array<{
+          name: string;
+          meta: unknown;
+          expected: { interaction_id?: string; trace_id?: string };
+        }>;
+      }
     ).cases,
-  )('traceparent fixture: $name', ({ traceparent, expected }) => {
-    expect(traceIdFromTraceparent(traceparent)).toBe(expected ?? undefined);
+  )('_meta join keys fixture: $name', ({ meta, expected }) => {
+    const { interactionId, traceId } = joinIds(meta);
+    expect({
+      ...(interactionId !== undefined && { interaction_id: interactionId }),
+      ...(traceId !== undefined && { trace_id: traceId }),
+    }).toEqual(expected);
   });
 
   it('copies only the RudderStack join keys from _meta', () => {
