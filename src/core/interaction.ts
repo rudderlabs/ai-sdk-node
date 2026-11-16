@@ -34,6 +34,7 @@ import { stripBinary } from './normalize.js';
 import { creditsOf, priceCall, round8 } from './pricing.js';
 import {
   canonicalModel,
+  isVersionOf,
   normalizeServiceTier,
   routedModel,
   routedProvider,
@@ -736,7 +737,8 @@ const sameModel = (a: string | null | undefined, b: string | null | undefined): 
   const x = canonicalModel(a).toLowerCase();
   const y = canonicalModel(b).toLowerCase();
   if (x.includes('claude') || y.includes('claude')) return x === y;
-  return x.startsWith(y) || y.startsWith(x);
+  // A version suffix only: gpt-4o-mini is another model, not a dated gpt-4o.
+  return isVersionOf(x, y) || isVersionOf(y, x);
 };
 
 // New optional server fields are merged over app extras only when the SDK sets them.
@@ -1908,7 +1910,8 @@ export class Interaction {
   }
 
   #emitPendingCalls(): void {
-    for (const call of this.#calls) this.#emitPendingCall(call);
+    // Calls recorded during delivery wait for the next span filter.
+    for (const call of [...this.#calls]) this.#emitPendingCall(call);
     this.#emitOverflowCalls();
   }
 
@@ -2355,21 +2358,19 @@ export class Interaction {
             undefined,
             false,
             () => {
-              // Redactors can add tools. Their events and any reentrant writes belong
-              // to this segment, so flush them before capturing its totals.
-              for (const tool of this.#tools)
-                if (!this.#structuredPending(tool))
-                  safe(() => this.#toolEvent(tool, true), 'pause');
-              // As at end, before totals: call delivery can record calls, which the live loop emits too.
-              this.#filterSpanCalls();
-              // As in Python and Go, a span answer recorded during delivery keeps the captured answer.
-              const [answer, source] = [this.#spanResponseText, this.#spanResponseSource];
-              this.#emitPendingCalls();
-              [this.#spanResponseText, this.#spanResponseSource] = [answer, source];
-              // Call delivery can record tools too.
-              for (const tool of this.#tools)
-                if (!this.#structuredPending(tool))
-                  safe(() => this.#toolEvent(tool, true), 'pause');
+              // Redactors can add tools, and delivering events can record more calls and tools. They
+              // belong to this segment: settle their events, until none is added, before its totals.
+              for (let size = -1; size !== this.#callCount + this.#tools.length;) {
+                size = this.#callCount + this.#tools.length;
+                for (const tool of this.#tools)
+                  if (!this.#structuredPending(tool))
+                    safe(() => this.#toolEvent(tool, true), 'pause');
+                this.#filterSpanCalls();
+                // As in Python and Go, a span answer recorded during delivery keeps the captured answer.
+                const [answer, source] = [this.#spanResponseText, this.#spanResponseSource];
+                this.#emitPendingCalls();
+                [this.#spanResponseText, this.#spanResponseSource] = [answer, source];
+              }
             },
           ),
         'pause',

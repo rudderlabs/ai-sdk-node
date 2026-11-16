@@ -204,3 +204,19 @@ describe('SDK-6111 Claude Agent SDK adapter', () => {
     ]);
   });
 });
+
+it('keeps the primary provider of a standalone result whose other row has call counts', () => {
+  const analytics = setup({ emitLlmCalls: true });
+  const modelUsage = {
+    [OLDER]: row(10, 2, 0, 'firstParty', 0.002),
+    [NEWER]: row(20, 4, 0, 'bedrock', 0.001),
+  };
+  const final = result(
+    `sdk-6111-primary-${randomUUID()}`,
+    { input_tokens: 30, output_tokens: 6 },
+    modelUsage,
+    0.003,
+  );
+  recordClaudeResult(final, { userId: 'u', callsByModel: { [NEWER]: 2 } });
+  expect(analytics.response().primary_provider).toBe('anthropic');
+});

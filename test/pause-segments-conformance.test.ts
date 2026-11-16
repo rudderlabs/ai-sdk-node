@@ -113,8 +113,8 @@ it.each(fixture.cases)('$name', ({ config, steps, expected }) => {
   expect(
     tools.map((m) => ({
       event: m.event,
-      tool_call_id: m.properties?.tool_call_id,
-      tool_status: m.properties?.tool_status,
+      tool_call_id: m.properties?.tool_call_id ?? null,
+      tool_status: m.properties?.tool_status ?? null,
     })),
   ).toEqual(expected.tool_events);
 });
