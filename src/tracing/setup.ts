@@ -233,6 +233,8 @@ class RudderStackSpanProcessor implements SpanProcessor {
     }
     // Every processor that sees it decides at its end; it can own a call only if one would export it now.
     const accepts = this.#exports(span);
+    // User filters may synchronously shut this processor down.
+    if (this.#closed) return;
     owner.registered++;
     owner.eligible ||= accepts;
     this.#owned.add(span);
@@ -348,7 +350,8 @@ class RudderStackSpanProcessor implements SpanProcessor {
   async shutdown(): Promise<void> {
     this.#closed = true;
     // Owners still open never reach this exporter: their joined SDK spans go out instead.
-    for (const span of [...this.#owned]) this.#settleOwner(span as ReadableSpan, false);
+    for (const span of [...this.#owned])
+      if (!this.#exporting.has(span)) this.#settleOwner(span as ReadableSpan, false);
     await pendingClassifications();
     await Promise.all(this.#exporting.values());
     await this.inner.shutdown();

@@ -457,3 +457,108 @@ it.each([false, true])(
     }
   },
 );
+
+it.each(['simple', 'batch'] as const)(
+  'does not register an owner after its start filter shuts down the %s processor',
+  async (mode) => {
+    const a = setup({ emitSpans: true, limits: { maxMapEntries: 10000 } });
+    let shutdown: Promise<void> | undefined;
+    const processor = createSpanProcessor({
+      analytics: a,
+      processor: mode,
+      filter: (s) => {
+        if (!(s as any).ended && !shutdown) shutdown = processor.shutdown();
+        return true;
+      },
+    });
+    const provider = new BasicTracerProvider({ spanProcessors: [processor] });
+    try {
+      await aiInteraction({ userId: 'u' }, () =>
+        provider
+          .getTracer('app')
+          .startActiveSpan('chat outer', { attributes: model }, async (_s) => {
+            await plain().chat.completions.create(request); // Owner deliberately stays open; shutdown must settle it.
+          }),
+      );
+      await shutdown;
+      expect(a.named('ai_otel_span').map((e) => e.properties)).toHaveLength(1);
+    } finally {
+      await provider.shutdown();
+    }
+  },
+);
+
+it('does not release a duplicate fallback during a client shutdown callback', async () => {
+  const a = setup({ emitSpans: true, limits: { maxMapEntries: 10000 } });
+  let shutdown: Promise<void> | undefined;
+  const processor = createSpanProcessor({ analytics: a, processor: 'simple' });
+  const track = a.track.bind(a);
+  a.track = (e) => {
+    track(e);
+    if (e.event === 'ai_otel_span' && e.properties?.span_name === 'chat outer')
+      shutdown = processor.shutdown();
+  };
+  const provider = new BasicTracerProvider({ spanProcessors: [processor] });
+  try {
+    await aiInteraction({ userId: 'u' }, () =>
+      provider.getTracer('app').startActiveSpan('chat outer', { attributes: model }, async (s) => {
+        await plain().chat.completions.create(request);
+        s.end();
+      }),
+    );
+    await shutdown;
+    expect(
+      new Set(
+        a
+          .named('ai_otel_span')
+          .map((e) => e.properties)
+          .map((p) => p.span_id),
+      ).size,
+    ).toBe(a.named('ai_otel_span').map((e) => e.properties).length);
+  } finally {
+    await provider.shutdown();
+  }
+});
+
+it.each(['simple', 'batch'] as const)(
+  'waits for in-flight %s delivery during shutdown',
+  async (mode) => {
+    for (const succeeds of [true, false]) {
+      const a = setup({ emitSpans: true });
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let closing: Promise<void> | undefined;
+      const analytics = {
+        track: (message: Parameters<typeof a.track>[0]) => {
+          closing = processor.shutdown();
+          return gate.then(() => {
+            if (!succeeds) throw new Error('delivery failed');
+            a.track(message);
+          });
+        },
+        flush: () => {},
+      };
+      const processor = createSpanProcessor({ analytics, processor: mode });
+      const provider = new BasicTracerProvider({ spanProcessors: [processor] });
+      try {
+        await aiInteraction({ userId: 'u' }, () =>
+          provider
+            .getTracer('app')
+            .startActiveSpan('chat outer', { attributes: model }, async (s) => {
+              await plain().chat.completions.create(request);
+              s.end();
+            }),
+        );
+        expect(names(a)).toEqual([]);
+        release();
+        await closing;
+        expect(names(a)).toEqual([succeeds ? 'chat outer' : 'chat gpt-4o-mini']);
+      } finally {
+        release();
+        await provider.shutdown();
+      }
+    }
+  },
+);
