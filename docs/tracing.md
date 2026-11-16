@@ -77,21 +77,21 @@ Google GenAI automatic function calling is a platform limit: one chat span cover
 
 ### One span per call with the span processor
 
-When `emitSpans` and a RudderStack span processor (`registerTracing`, `createSpanProcessor` or the Vercel AI SDK variants) both see a model call, one `ai_otel_span` is sent. The outer span owns the call, as an integration model span owns the wrapped calls inside it:
+When `emitSpans` and a RudderStack span processor (`registerTracing`, `createSpanProcessor` or the Vercel AI SDK variants) both see a model call, the SDK span is always the one sent.
 
-- An OpenTelemetry model-call span (the conventions [below](#product-events-from-spans): GenAI `chat` / `text_completion` / `generate_content`, OpenInference `LLM`, older OpenLLMetry `llm.request.type`, the Vercel preset's `doGenerate` / `doStream`) that starts inside a wrapper call or an integration model span is not exported by RudderStack's processor. Your other processors and exporters still receive it, and `productEvents` still counts the call once.
-- A wrapper call or integration model span that starts inside such an OpenTelemetry span of the same interaction sends no span of its own, provided the processor exports that span: it must be sampled and pass the export filter when it starts. If its end filter rejects it, mapping drops it (including `maxEventBytes`), or `track()` throws or rejects, the SDK span is sent in its place, with its IDs; with several RudderStack processors, only when none of them exports it. Owner spans are exported just after they end, off the app's `end()` call, not batched, and each processor settles on whether its `track()` succeeded; flush and shutdown wait for pending owner delivery before flushing the client, bounded by the flush timeout (or a shorter batch export timeout), and in-flight exports settle on their own result even after shutdown. A shut-down processor counts as not exporting an owner whose export was never scheduled. A wrapper call's `ai_llm_response_received.span_id` is the OpenTelemetry span's ID. No wrapper usage or content is copied onto your span; the processor's usual identity attributes still apply.
-- Any other span in between keeps both: a wrapper call inside a `span()` that is itself inside an OpenTelemetry model-call span gets its own span, a child of the manual one.
+- An OpenTelemetry model-call span (the conventions [below](#product-events-from-spans): GenAI `chat` / `text_completion` / `generate_content`, OpenInference `LLM`, older OpenLLMetry `llm.request.type`, the Vercel preset's `doGenerate` / `doStream`) that starts inside a wrapper call or integration chat span is dropped by every RudderStack processor. Other processors receive it unchanged. Span-built product events still count the call once.
+- For an active, still-recording model-call span observed by a processor outside an SDK call in the same open interaction, the first SDK call that starts directly inside it takes its place. The SDK span adopts its trace ID, span ID and parent span ID, and fixes the interaction's SDK trace, including pause snapshots. It sends normally through the SDK's own path; `ai_llm_response_received.span_id` carries the adopted ID. Later direct SDK calls inside that OTel span are ordinary children of that ID. Every RudderStack processor synchronously drops the replaced OTel span at end using a mark shared across processors and package copies. Filters, sampling, batching, tracing-client failures and processor shutdown do not decide SDK call delivery. Streaming completion can send the adopted SDK span after the OTel span ended.
+- An outer model-call span with no SDK call inside is exported normally. A newer SDK span in between prevents adoption; the innermost active SDK span decides by start order.
 
-Matching uses context nesting only, never times or model names, and the most recently started active SDK span decides. Limits:
+The trade-off: RudderStack receives SDK attributes and the SDK call's timing under the OTel span's IDs, rather than the application's span attributes and timing. Non-RudderStack processors (APM) receive the original OTel span unchanged. No SDK attributes are copied onto it; usual processor identity tagging still applies.
 
-- Instrumentations that never make their span active (OpenInference's LangChain callback tracer, for example) and spans your sampler drops cannot be matched, so the call can still produce two spans.
-- An OpenAI Agents model span whose start callback arrives after a child was already sent keeps its own span and the child’s reserved parent ID.
-- The bare `RudderStackSpanExporter` has no start hook and cannot deduplicate; use the processor.
-- A span is classified when it starts: one that gets its model-call attributes later is not matched.
-- Each processor holds at most `limits.maxMapEntries` open owning spans, and each owning span at most that many SDK spans waiting on its decision. Past either cap, `onError` gets `limit_reached`: a new span cannot own calls (they send their own spans), or a waiting SDK span is dropped.
-- A span that already ended, or that started in another interaction, is never joined.
-- An exported child of a dropped OpenTelemetry span (an HTTP span with `exportAllSpans`) keeps that span as its `parent_span_id`, although RudderStack never received it.
+Matching uses active context nesting, never times or model names. Limits:
+
+- Instrumentations that never make their span active cannot be matched.
+- An OpenAI Agents generation or response whose start callback arrives after a child reserved its ID repoints that reservation and unsent children only if no child was sent. If any child was already sent, it keeps the reserved ID, clears the replacement mark and sends normally; the OTel span also exports, preserving both trees.
+- The bare `RudderStackSpanExporter` has no start hook; use the processor.
+- A span is classified when it starts: model-call attributes added later cannot enable adoption. A recording unsampled span observed at start is eligible.
+- Ended spans, ended interactions and spans observed in another interaction never adopt.
 
 ## Entry points
 
