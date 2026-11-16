@@ -100,8 +100,8 @@ interface State {
     sampleRates: Map<string, number>;
   };
   spanStore: AsyncLocalStorage<SdkSpanContext>;
-  /** The interaction of the innermost `joinInteraction` scope. */
-  joinStore: AsyncLocalStorage<Interaction>;
+  /** The innermost `joinInteraction` scope: the joined interaction, and the one it was entered from. */
+  joinStore: AsyncLocalStorage<{ interaction: Interaction; outer: Interaction | undefined }>;
   integrationSpanResolvers: Set<() => SdkSpanContext | undefined>;
   /** Synchronous wrapper metadata shared across package copies. */
   callDetails: CallDetails | undefined;
@@ -208,7 +208,7 @@ const fresh = (): State => ({
     sampleRates: new Map(),
   },
   spanStore: new AsyncLocalStorage<SdkSpanContext>(),
-  joinStore: new AsyncLocalStorage<Interaction>(),
+  joinStore: new AsyncLocalStorage<{ interaction: Interaction; outer: Interaction | undefined }>(),
   integrationSpanResolvers: new Set(),
   callDetails: undefined,
   errorHandlerDepth: 0,

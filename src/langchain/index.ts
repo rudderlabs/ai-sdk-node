@@ -519,17 +519,25 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
   ): RunEntry | undefined {
     this.#sweep();
     const parent = parentRunId ? this.#runs.get(parentRunId) : undefined;
-    if ((parentRunId && this.#closedRuns.has(parentRunId)) || parent?.interaction.ended) {
+    // A run started inside joinInteraction counts there, though its span keeps its real parent.
+    const joined = state.joinStore.getStore()?.interaction;
+    const joins = joined !== undefined && !joined.ended && parentRunId !== undefined;
+    if (
+      !joins &&
+      ((parentRunId && this.#closedRuns.has(parentRunId)) || parent?.interaction.ended)
+    ) {
       // Its own children are late too.
       this.#rememberClosed(runId);
       return;
     }
     let entry: RunEntry;
-    // A run started inside joinInteraction counts there, though its span keeps its real parent.
-    const joined = state.joinStore.getStore();
-    if (joined && !joined.ended && parent && parent.interaction !== joined)
+    if (joins && parent?.interaction !== joined) {
       entry = { interaction: joined, owner: false, seen: Date.now() };
-    else if (parent) entry = { interaction: parent.interaction, owner: false, seen: Date.now() };
+      // As for a root run: the handler's client, and cancellation when the interaction ends.
+      joined.adoptAnalytics(this.#analytics);
+      joined.integration ??= INTEGRATION;
+      this.#hook(joined);
+    } else if (parent) entry = { interaction: parent.interaction, owner: false, seen: Date.now() };
     else {
       const active = currentInteraction();
       if (active && !active.ended) entry = { interaction: active, owner: false, seen: Date.now() };

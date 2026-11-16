@@ -983,6 +983,8 @@ interface SpanNode {
   interaction: Interaction | undefined;
   run?: RunTracking | undefined;
   call?: ModelCall | undefined;
+  /** Started inside joinInteraction, outside any tracked run. */
+  joined?: boolean | undefined;
 }
 
 /**
@@ -1047,7 +1049,9 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
   onSpanStart(span: Span<SpanData>): Promise<void> {
     if (!state.config.emitSpans) {
       safe(() => {
-        const interaction = currentInteraction();
+        // Work of a tracked run counts for that run, even inside joinInteraction.
+        const run = runs.getStore();
+        const interaction = run && !run.finished ? run.interaction : currentInteraction();
         const call = modelCalls.getStore();
         if (call?.adapter && span.spanData.type === 'generation') call.span = span;
         this.#spans.set(span.spanId, {
@@ -1108,14 +1112,21 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       if (this.#spans.has(span.spanId)) return;
       const reserved = this.#ids.get(`${span.traceId}:${span.spanId}`);
       if (reserved?.span?.ctx.ended) return;
-      // A span started inside joinInteraction counts there, without moving its trace's owner.
-      const joined = state.joinStore.getStore();
-      const joins = !reserved?.interaction && joined !== undefined && !joined.ended;
+      // Work of a tracked run counts for that run. Other spans started inside joinInteraction
+      // count there, without moving their trace's owner.
+      const run = runs.getStore();
+      const runInteraction = run && !run.finished ? run.interaction : undefined;
+      const scope = state.joinStore.getStore();
+      const joined = scope?.interaction;
+      const joins =
+        !reserved?.interaction && !runInteraction && joined !== undefined && !joined.ended;
+      // The trace keeps its owner: a joined span seen first takes the interaction it was entered from.
+      const traceOwner = this.#interactions.get(span.traceId) ?? (joins ? scope?.outer : undefined);
       const interaction = joins
         ? joined
-        : (reserved?.interaction ?? this.#interactions.get(span.traceId) ?? currentInteraction());
-      if (interaction && (!joins || !this.#interactions.has(span.traceId)))
-        this.#interactions.set(span.traceId, interaction);
+        : (reserved?.interaction ?? runInteraction ?? traceOwner ?? currentInteraction());
+      const owner = joins ? traceOwner : interaction;
+      if (owner) this.#interactions.set(span.traceId, owner);
       const call = modelCalls.getStore();
       if (call?.adapter && span.spanData.type === 'generation') call.span = span;
       this.#spans.set(span.spanId, {
@@ -1127,6 +1138,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
         interaction,
         run: runs.getStore(),
         call,
+        joined: joins,
       });
       const data = span.spanData;
       const operation =
@@ -1193,6 +1205,9 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
           reservation.span = node.span;
           reservation.parentId = span.parentId;
         }
+        // A joined span whose framework parent is not seen yet stays in its trace owner's trace.
+        if (joins && traceOwner && span.parentId && !this.#spans.get(span.parentId)?.span)
+          node.span.ctx.traceId = traceOwner.sdkTraceId;
         // A delayed end callback can follow interaction end; inspect SDK completion first.
         node.span.detachFromInteraction();
         node.detach = interaction?.beforeEnd(() => {
@@ -1200,9 +1215,14 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
           else node.span?.end('cancelled');
         });
         // Framework roots retain the active SDK parent captured at start. A model span joined to
-        // an OTel span keeps that span's parent, used if it is sent in the OTel span's place.
+        // an OTel span keeps the adopted parent. A
+        // joined span never decides its not-yet-seen parent's interaction.
         if (span.parentId && !node.span.ctx.otelReplaced)
-          node.span.ctx.parentSpanId = this.#spanId(span.traceId, span.parentId, interaction);
+          node.span.ctx.parentSpanId = this.#spanId(
+            span.traceId,
+            span.parentId,
+            node.joined ? undefined : interaction,
+          );
         for (const child of this.#spans.values())
           if (child.traceId === span.traceId && child.parentId === span.spanId && child.span)
             child.span.ctx.parent = node.span.ctx;

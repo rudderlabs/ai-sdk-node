@@ -46,6 +46,8 @@ export interface SdkSpanContext {
   integrationSpan?: IntegrationSpan | undefined;
   /** Start order, compared with OTel model-call spans to tell which one is nested. */
   seq?: number | undefined;
+  /** Epoch ms the span really started; a framework span can be resolved lazily, after later ones. */
+  startedAt?: number | undefined;
   /** A provider wrapper's model call. */
   call?: boolean | undefined;
   /** This call adopted an enclosing OTel model-call span’s IDs. */
@@ -112,9 +114,15 @@ function otelParent(): { traceId: string; spanId: string } | undefined {
 }
 /** The most recently started of the active SDK spans (ambient, framework or `extra`). */
 function innermost(interaction: Interaction, extra?: SdkSpanContext): SdkSpanContext | undefined {
+  // Nested spans start later. Start time first, as a framework span can be resolved lazily;
+  // start order breaks ties.
+  const later = (a: SdkSpanContext, b: SdkSpanContext) =>
+    (a.startedAt ?? 0) !== (b.startedAt ?? 0)
+      ? (a.startedAt ?? 0) > (b.startedAt ?? 0)
+      : (a.seq ?? 0) > (b.seq ?? 0);
   let newest: SdkSpanContext | undefined;
   for (const candidate of [sdkParent(interaction), integrationParent(interaction), extra])
-    if (candidate && (!newest || (candidate.seq ?? 0) > (newest.seq ?? 0))) newest = candidate;
+    if (candidate && (!newest || later(candidate, newest))) newest = candidate;
   return newest;
 }
 /**
@@ -180,12 +188,15 @@ export function joinedParent(
   spanId: unknown,
 ): SdkSpanContext | undefined {
   if (!validSpan(spanId)) return undefined;
+  // Resolve framework spans active now first: one begun lazily must order before the join.
+  integrationParent(interaction);
   return {
     interaction,
     interactionId: interaction.id,
     traceId: interaction.sdkTraceId,
     spanId,
     ended: false,
+    startedAt: Date.now(),
     seq: ++state.spanSeq,
   };
 }
