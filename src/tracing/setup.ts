@@ -164,8 +164,6 @@ class RudderStackSpanProcessor implements SpanProcessor {
 
   // Spans of the SDK's own calls (the classifier): neither exported nor recorded.
   readonly #untracked = new WeakSet<object>();
-  // Model-call spans inside a call an SDK span already sends: recorded, never exported.
-  readonly #covered = new WeakSet<object>();
   // Shut down: exports nothing, so it never claims or covers a call.
   #closed = false;
   // Identity a non-AI span would carry, kept off the span (it reaches other exporters) so AI
@@ -197,7 +195,7 @@ class RudderStackSpanProcessor implements SpanProcessor {
     const interaction = currentInteraction() ?? state.spanStore.getStore()?.interaction;
     if (!interaction || interaction.ended || spanRole(span, this.preset) !== 'llm') return;
     if (sdkOwnsCall(interaction)) {
-      this.#covered.add(span);
+      state.coveredOtelCallSpans.add(span);
       return;
     }
     if (!state.otelCallSpans.has(span))
@@ -259,7 +257,7 @@ class RudderStackSpanProcessor implements SpanProcessor {
         recordSpan(span, this.preset, this.analytics);
       }
     });
-    if (state.otelCallSpans.get(span)?.replaced || this.#covered.has(span)) return;
+    if (state.otelCallSpans.get(span)?.replaced || state.coveredOtelCallSpans.has(span)) return;
     if (!this.#closed) this.inner.onEnd(span);
   }
 

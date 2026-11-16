@@ -126,6 +126,8 @@ interface State {
   spanSeq: number;
   /** OTel model-call spans a span processor saw start outside any SDK call span: their interaction and start order. */
   otelCallSpans: WeakMap<object, OtelCallOwner>;
+  /** Inner model-call spans covered by a sendable SDK call, shared across processors/copies. */
+  coveredOtelCallSpans: WeakSet<object>;
   /** Interactions a span processor with `linkTraceId` linked to their spans' trace. */
   traceLinked: WeakSet<object>;
   /** Events were sent since the last flush: the exit hook has something to do. */
@@ -207,6 +209,7 @@ const fresh = (): State => ({
   pendingWrapperSpans: new Map<object, () => void>(),
   spanSeq: 0,
   otelCallSpans: new WeakMap<object, OtelCallOwner>(),
+  coveredOtelCallSpans: new WeakSet<object>(),
   traceLinked: new WeakSet<object>(),
   unflushed: false,
   shuttingDown: false,

@@ -4,11 +4,14 @@
 import { context, SpanStatusCode } from '@opentelemetry/api';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import { BasicTracerProvider } from '@opentelemetry/sdk-trace-base';
-import { afterAll, expect, it } from 'vitest';
-import { aiInteraction, startInteraction } from '../src/index.ts';
+import { afterAll, expect, it, vi } from 'vitest';
+import { aiInteraction, currentInteraction, span, startInteraction } from '../src/index.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
 import { createSpanProcessor } from '../src/tracing/setup.ts';
 import { setup } from './helpers.ts';
+import { beginIntegrationSpan, withWrapperSpan } from '../src/core/span.ts';
+import { createVercelAISDKSpanProcessor } from '../src/tracing/vercel-ai-sdk/index.ts';
+import { InMemorySpanExporter, SimpleSpanProcessor } from '@opentelemetry/sdk-trace-base';
 context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
 afterAll(() => context.disable());
 const model = { 'gen_ai.operation.name': 'chat', 'gen_ai.provider.name': 'openai' };
@@ -592,3 +595,236 @@ it.each([
     expect(names(a)).toEqual(['chat gpt-4o-mini']);
   },
 );
+
+// SDK-6799 executing review at 27cd608: mixed presets, intervening manual work and destinations.
+async function reviewCall(kind: 'wrapper' | 'integration', work: () => void, streaming = false) {
+  if (kind === 'integration') {
+    const chat = beginIntegrationSpan(currentInteraction()!, 'integration model', 'chat')!;
+    withWrapperSpan(chat.ctx, work);
+    chat.end();
+    return;
+  }
+  const client = wrapOpenAI({
+    chat: {
+      completions: {
+        create: async (_request: unknown) => {
+          work();
+          if (!streaming) return response;
+          return (async function* () {
+            yield { id: 'r1', model: 'gpt-4o-mini', choices: [{ delta: { content: 'hi' } }] };
+            yield {
+              id: 'r1',
+              model: 'gpt-4o-mini',
+              choices: [{ delta: {}, finish_reason: 'stop' }],
+              usage: response.usage,
+            };
+          })();
+        },
+      },
+    },
+  });
+  const result = await client.chat.completions.create({ ...request, stream: streaming });
+  if (streaming)
+    for await (const _chunk of result as AsyncIterable<unknown>) {
+      /* consume */
+    }
+}
+const legacyCases = [
+  'ai.generateText.doGenerate',
+  'ai.streamText.doStream',
+  'ai.generateObject.doGenerate',
+  'ai.streamObject.doStream',
+].flatMap((operation) =>
+  [false, true].flatMap((reverse) =>
+    [false, true].map((separateCopy) => ({ operation, reverse, separateCopy })),
+  ),
+);
+it.each(legacyCases)(
+  'shares inner coverage for $operation (reverse=$reverse, separateCopy=$separateCopy)',
+  async ({ operation, reverse, separateCopy }) => {
+    const a = setup({ emitSpans: true });
+    const generic = createSpanProcessor({ analytics: a, processor: 'simple' });
+    let vercel = createVercelAISDKSpanProcessor;
+    if (separateCopy) {
+      vi.resetModules();
+      vercel = (await import('../src/tracing/vercel-ai-sdk/index.ts'))
+        .createVercelAISDKSpanProcessor;
+    }
+    const processors = [generic, vercel({ analytics: a, processor: 'simple' })];
+    if (reverse) processors.reverse();
+    const apm = new InMemorySpanExporter();
+    const provider = new BasicTracerProvider({
+      spanProcessors: [...processors, new SimpleSpanProcessor(apm)],
+    });
+    await aiInteraction({ userId: 'u' }, () =>
+      reviewCall(
+        'wrapper',
+        () => {
+          provider
+            .getTracer('review')
+            .startSpan(operation, {
+              attributes: { 'ai.operationId': operation, 'ai.model.id': 'gpt-4o-mini' },
+            })
+            .end();
+        },
+        operation.endsWith('doStream'),
+      ),
+    );
+    await provider.forceFlush();
+    expect(apm.getFinishedSpans()).toHaveLength(1);
+    await provider.shutdown();
+    expect(names(a)).toEqual(['chat gpt-4o-mini']);
+  },
+);
+
+const middlewareCases = (['wrapper', 'integration'] as const).flatMap((kind) =>
+  (['execute_tool', 'retrieval', 'invoke_agent'] as const).flatMap((operation) =>
+    [false, true].map((adopt) => ({ kind, operation, adopt })),
+  ),
+);
+it.each(middlewareCases)(
+  'finds $kind call ancestors through $operation (adopt=$adopt)',
+  async ({ kind, operation, adopt }) => {
+    const a = setup({ emitSpans: true });
+    const apm = new InMemorySpanExporter();
+    const provider = new BasicTracerProvider({
+      spanProcessors: [
+        createSpanProcessor({ analytics: a, processor: 'simple' }),
+        new SimpleSpanProcessor(apm),
+      ],
+    });
+    const tracer = provider.getTracer('review');
+    const call = () =>
+      reviewCall(kind, () =>
+        span({ name: 'middleware', operation }, () => {
+          tracer.startSpan('provider', { attributes: model }).end();
+        }),
+      );
+    await aiInteraction({ userId: 'u' }, () =>
+      adopt
+        ? tracer.startActiveSpan('outer', { attributes: model }, async (outer) => {
+            await call();
+            outer.end();
+          })
+        : call(),
+    );
+    await provider.forceFlush();
+    expect(apm.getFinishedSpans()).toHaveLength(adopt ? 2 : 1);
+    await provider.shutdown();
+    expect(names(a)).toEqual([
+      'middleware',
+      kind === 'wrapper' ? 'chat gpt-4o-mini' : 'integration model',
+    ]);
+  },
+);
+
+const destinationCases = (['wrapper', 'integration'] as const).flatMap((kind) =>
+  (['no SDK client', 'oversized context'] as const).flatMap((failure) =>
+    [false, true].map((inner) => ({ kind, failure, inner })),
+  ),
+);
+it.each(destinationCases)(
+  'keeps OTel for $kind with $failure (inner=$inner)',
+  async ({ kind, failure, inner }) => {
+    const a = setup({ emitSpans: true, global: failure !== 'no SDK client' });
+    const provider = new BasicTracerProvider({
+      spanProcessors: [createSpanProcessor({ analytics: a, processor: 'simple' })],
+    });
+    const tracer = provider.getTracer('review');
+    let called = 0;
+    let originalId = '';
+    const work = () => {
+      called++;
+      if (inner) {
+        const otel = tracer.startSpan('provider', { attributes: model });
+        originalId = otel.spanContext().spanId;
+        otel.end();
+      }
+    };
+    await aiInteraction(
+      {
+        userId: 'u',
+        context:
+          failure === 'oversized context' ? { traits: { blob: 'a'.repeat(40_000) } } : undefined,
+      },
+      () =>
+        inner
+          ? reviewCall(kind, work)
+          : tracer.startActiveSpan('outer', { attributes: model }, async (otel) => {
+              originalId = otel.spanContext().spanId;
+              await reviewCall(kind, work);
+              otel.end();
+            }),
+    );
+    await provider.forceFlush();
+    await provider.shutdown();
+    expect(called).toBe(1);
+    expect(names(a)).toEqual([inner ? 'provider' : 'outer']);
+    expect(a.one('ai_otel_span').properties.span_id).toBe(originalId);
+  },
+);
+
+it.each(
+  (['wrapper', 'integration'] as const).flatMap((kind) =>
+    (['throw', 'reject'] as const).flatMap((failure) =>
+      [false, true].map((inner) => ({ kind, failure, inner })),
+    ),
+  ),
+)(
+  'keeps the SDK representation when its $kind client fails by $failure (inner=$inner)',
+  async ({ kind, failure, inner }) => {
+    const errors: unknown[] = [];
+    const a = setup({ emitSpans: true, onError: (error) => errors.push(error) });
+    let attempts = 0;
+    const analytics = {
+      track(message: Parameters<typeof a.track>[0]) {
+        if (message.event !== 'ai_otel_span') return a.track(message);
+        attempts++;
+        if (failure === 'throw') throw new Error('SDK delivery failed');
+        return Promise.reject(new Error('SDK delivery failed'));
+      },
+    };
+    const provider = new BasicTracerProvider({
+      spanProcessors: [createSpanProcessor({ analytics: a, processor: 'simple' })],
+    });
+    const tracer = provider.getTracer('review');
+    const call = () =>
+      reviewCall(kind, () => {
+        if (inner) tracer.startSpan('provider', { attributes: model }).end();
+      });
+    await aiInteraction({ userId: 'u', analytics }, () =>
+      inner
+        ? call()
+        : tracer.startActiveSpan('outer', { attributes: model }, async (otel) => {
+            await call();
+            otel.end();
+          }),
+    );
+    await provider.forceFlush();
+    await provider.shutdown();
+    expect(attempts).toBe(1);
+    expect(names(a)).toEqual([]);
+    expect(errors).not.toHaveLength(0);
+  },
+);
+
+it('stops call ancestry at the current interaction boundary', async () => {
+  const a = setup({ emitSpans: true });
+  const provider = new BasicTracerProvider({
+    spanProcessors: [createSpanProcessor({ analytics: a, processor: 'simple' })],
+  });
+  await aiInteraction({ userId: 'outer' }, () =>
+    reviewCall('wrapper', () => {
+      const other = startInteraction({ userId: 'other' });
+      other.run(() =>
+        span({ name: 'middleware', operation: 'retrieval' }, () => {
+          provider.getTracer('review').startSpan('foreign provider', { attributes: model }).end();
+        }),
+      );
+      other.end();
+    }),
+  );
+  await provider.forceFlush();
+  await provider.shutdown();
+  expect(names(a)).toEqual(['foreign provider', 'middleware', 'chat gpt-4o-mini']);
+});

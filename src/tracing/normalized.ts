@@ -66,6 +66,20 @@ function wrapperLibrary(options: NormalizedSpanOptions): WrapperLibrary {
   return library;
 }
 
+/** The untrimmable destination fields must fit the same UTF-8 budget as span delivery. */
+export function normalizedSpanDestinationFits(options: NormalizedSpanOptions): boolean {
+  return (
+    jsonByteLength({
+      ...(options.identity?.userId ? { userId: options.identity.userId } : {}),
+      ...(options.identity?.anonymousId ? { anonymousId: options.identity.anonymousId } : {}),
+      context: spanMessageContext(options),
+    }) <= (options.maxEventBytes ?? DEFAULT_MAX_EVENT_BYTES)
+  );
+}
+function spanMessageContext(options: NormalizedSpanOptions) {
+  return { ...options.messageContext, wrapperLibrary: wrapperLibrary(options) };
+}
+
 /**
  * Maps one finished span to a RudderStack `ai_otel_span` track message, or `undefined` when it
  * cannot fit `maxEventBytes` even after truncation.
@@ -137,10 +151,7 @@ export function normalizedSpanToTrackMessage(
     messageId: `${ctx.traceId}-${ctx.spanId}`,
     timestamp,
     properties,
-    context: {
-      ...options.messageContext,
-      wrapperLibrary: wrapperLibrary(options),
-    },
+    context: spanMessageContext(options),
   };
 
   const maxBytes = options.maxEventBytes ?? DEFAULT_MAX_EVENT_BYTES;

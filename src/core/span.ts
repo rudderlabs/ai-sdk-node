@@ -3,7 +3,10 @@ import type * as OtelApi from '@opentelemetry/api';
 import { randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 import type { NormalizedSpan } from '../tracing/normalized-types.js';
-import { normalizedSpanToTrackMessage } from '../tracing/normalized.js';
+import {
+  normalizedSpanDestinationFits,
+  normalizedSpanToTrackMessage,
+} from '../tracing/normalized.js';
 import { LIBRARY_NAME, SYSTEM_ANONYMOUS_ID } from './constants.js';
 import { resolveIdentity } from './cookies.js';
 import { stripBinary } from './normalize.js';
@@ -109,6 +112,7 @@ function innermost(interaction: Interaction, extra?: SdkSpanContext): SdkSpanCon
 function otelCallContext(
   interaction: Interaction,
   active: SdkSpanContext | undefined,
+  destination: ReturnType<typeof capturedDestination>,
 ):
   | {
       traceId: string;
@@ -118,7 +122,7 @@ function otelCallContext(
     }
   | undefined {
   try {
-    if (interaction.ended) return undefined;
+    if (interaction.ended || !canSendSpan(destination)) return undefined;
     const api = optionalRequire('@opentelemetry/api') as typeof OtelApi;
     const otel = api.trace.getSpan(api.context.active());
     const seen = otel ? state.otelCallSpans.get(otel) : undefined;
@@ -143,8 +147,32 @@ function otelCallContext(
 }
 /** @internal Whether a model-call span starting now belongs to a call an SDK span already owns. */
 export function sdkOwnsCall(interaction: Interaction): boolean {
-  const active = innermost(interaction);
-  return active?.call === true || active?.integrationSpan?.operation === 'chat';
+  let active = innermost(interaction);
+  // A manual middleware span does not hide the enclosing call. Never cross interactions,
+  // including framework parents retained from earlier work.
+  while (active?.interaction === interaction) {
+    if (!active.ended && !active.integrationSpan?.ctx.ended) {
+      const call =
+        active.integrationSpan?.operation === 'chat'
+          ? active.integrationSpan.ctx
+          : active.call
+            ? (active as WrapperSpan)
+            : undefined;
+      if (call && canSendSpan(call)) return true;
+    }
+    active = active.parent;
+  }
+  return false;
+}
+function canSendSpan(ctx: Pick<WrapperSpan, 'analytics' | 'identity' | 'messageContext'>): boolean {
+  return (
+    !!ctx.analytics &&
+    normalizedSpanDestinationFits({
+      identity: ctx.identity,
+      messageContext: ctx.messageContext,
+      wrapperLibrary: ctx.messageContext?.wrapperLibrary as SpanTrackWrapper | undefined,
+    })
+  );
 }
 function capturedDestination(interaction: Interaction | undefined) {
   const context = state.contextStore.getStore();
@@ -193,10 +221,11 @@ export function beginWrapperSpan(
       return { ...active.integrationSpan.ctx, integrationSpan: active.integrationSpan };
     }
     // The first SDK call takes the enclosing model-call span’s IDs.
-    const owner = otelCallContext(interaction, active);
+    const destination = capturedDestination(interaction);
+    const owner = otelCallContext(interaction, active, destination);
     const ctx: WrapperSpan = owner
       ? {
-          ...capturedDestination(interaction),
+          ...destination,
           ...owner,
           interactionId: interaction.id,
           startedAt,
@@ -207,7 +236,7 @@ export function beginWrapperSpan(
           otelReplaced: owner.otelReplacement !== undefined,
         }
       : {
-          ...capturedDestination(interaction),
+          ...destination,
           ...spanParent(interaction, active),
           interactionId: interaction.id,
           spanId: randomId(8),
@@ -548,9 +577,11 @@ export function beginIntegrationSpan(
         ? undefined // A framework root takes the ambient SDK parent; the framework's own current span may be a sibling.
         : (parent?.ctx ?? sdkParent(interaction) ?? integrationParent(interaction));
     // A model run inside an OTel model-call span joins that span, like a wrapper.
-    const owner = operation === 'chat' ? otelCallContext(interaction, active) : undefined;
+    const destination = capturedDestination(interaction);
+    const owner =
+      operation === 'chat' ? otelCallContext(interaction, active, destination) : undefined;
     const ctx: WrapperSpan = {
-      ...capturedDestination(interaction),
+      ...destination,
       // Background framework work can retain a parent from an earlier interaction.
       ...(owner ??
         (parent
