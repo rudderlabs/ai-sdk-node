@@ -195,3 +195,60 @@ it('J7 an OpenAI Agents span started inside a join counts there and keeps its tr
   expect(byName['run-a']!.interaction_id).not.toBe(bId);
   expect(byName.child!.parent_span_id).toBe(byName['run-a']!.span_id);
 });
+
+it.each(['direct', 'newer SDK span', 'no SDK call'] as const)(
+  'OTel model span inside a joined synthetic parent: %s',
+  async (caseName) => {
+    const { context } = await import('@opentelemetry/api');
+    const { AsyncLocalStorageContextManager } = await import('@opentelemetry/context-async-hooks');
+    const { BasicTracerProvider } = await import('@opentelemetry/sdk-trace-base');
+    const { createSpanProcessor } = await import('../src/tracing/setup.ts');
+    context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+    const a = setup({ emitSpans: true });
+    const provider = new BasicTracerProvider({
+      spanProcessors: [createSpanProcessor({ analytics: a })],
+    });
+    try {
+      await aiInteraction({ userId: 'u' }, (i) =>
+        joinInteraction({ interactionId: i.id, parentSpanId: '1234567890abcdef' }, () =>
+          provider.getTracer('app').startActiveSpan(
+            'outer',
+            {
+              attributes: { 'gen_ai.operation.name': 'chat', 'gen_ai.provider.name': 'openai' },
+            },
+            async (outer) => {
+              const call = () => client().chat.completions.create({ model: 'm', messages: [] });
+              if (caseName === 'direct') {
+                await call();
+                await call();
+              } else if (caseName === 'newer SDK span') {
+                await span({ name: 'tool', operation: 'execute_tool' }, call);
+              }
+              outer.end();
+              await provider.forceFlush();
+              const emitted = a.named('ai_otel_span').map((e) => e.properties);
+              if (caseName === 'direct') {
+                expect(emitted).toHaveLength(2);
+                expect(emitted[0]!.span_id).toBe(outer.spanContext().spanId);
+                expect(emitted[1]!.parent_span_id).toBe(outer.spanContext().spanId);
+                expect(emitted[1]!.span_id).not.toBe(outer.spanContext().spanId);
+                expect(emitted.some((s) => s.span_name === 'outer')).toBe(false);
+              } else {
+                expect(emitted.filter((s) => s.span_name === 'outer')).toHaveLength(1);
+                if (caseName === 'newer SDK span') {
+                  const tool = emitted.find((s) => s.span_name === 'tool')!;
+                  expect(emitted.find((s) => s.span_name === 'chat m')!.parent_span_id).toBe(
+                    tool.span_id,
+                  );
+                } else expect(emitted).toHaveLength(1);
+              }
+            },
+          ),
+        ),
+      );
+    } finally {
+      await provider.shutdown();
+      context.disable();
+    }
+  },
+);
