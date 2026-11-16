@@ -426,10 +426,13 @@ export interface ToolCall {
 }
 
 /** The outcome of a tool call, for {@link Interaction.recordToolResult}. */
-export type ToolResult = Pick<
+export interface ToolResult extends Pick<
   ToolCall,
-  'error' | 'errorType' | 'outputFailure' | 'durationMs' | 'result'
->;
+  'error' | 'errorType' | 'durationMs' | 'result'
+> {
+  /** Failure classified from the original tool output. @internal */
+  outputFailure?: boolean | undefined;
+}
 
 interface RuleOutcome {
   error_type?: string | undefined;

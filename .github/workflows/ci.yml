@@ -160,6 +160,10 @@ jobs:
       - name: Build, publint, are-the-types-wrong and npm pack contents
         run: npm run check:package
 
+      # stripInternal drops @internal members from dist only, so check the declarations apps get.
+      - name: Type-check a consumer against the built declarations
+        run: npm run check:types
+
       # The published package only: example workspaces pull deepagents' transitive braces, which has no fix.
       - name: Audit production dependencies
         run: npm run check:security
