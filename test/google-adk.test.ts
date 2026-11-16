@@ -665,3 +665,28 @@ describe('review fixes', () => {
     ]);
   });
 });
+
+it('records a stream closed after its first partial event as a cancelled request', async () => {
+  const analytics = setup({ emitLlmCalls: true });
+  const r = runtime();
+  llm.script('google.stream', {
+    sse: [
+      { data: response([{ text: 'Hello ' }], { candidatesTokenCount: 2 }, '') },
+      { data: response([{ text: 'there' }]) },
+    ],
+  });
+  await r.sessionService.getOrCreateSession({ appName: 'test', userId: 'user_42', sessionId: 'c' });
+  for await (const event of r.runner.runAsync({
+    userId: 'user_42',
+    sessionId: 'c',
+    newMessage: { role: 'user', parts: [{ text: 'Hello' }] },
+    runConfig: { streamingMode: StreamingMode.SSE },
+  }))
+    if (event.partial) break;
+  expect(analytics.response()).toMatchObject({
+    response_status: 'cancelled',
+    error_type: 'cancelled',
+    llm_call_count: 1,
+  });
+  expect(analytics.one('ai_llm_response_received').properties.error_type).toBe('cancelled');
+});

@@ -36,6 +36,8 @@ interface ModelCall {
   inputMessages?: GenAiMessage[] | undefined;
   /** Non-partial responses of this request, merged; SSE sends several (flushes, then usage). */
   response?: LlmResponse;
+  /** The latest partial SSE response: the request started streaming. */
+  partial?: LlmResponse;
   endedAt?: number;
 }
 interface ToolCall {
@@ -180,7 +182,10 @@ export class RudderStackAdkPlugin extends BasePlugin {
       // Partial SSE responses carry running totals and are never recorded. ADK then sends one or
       // more non-partial responses (text and tool flushes, then usage); they are merged and the
       // request is recorded when the agent moves on (next request, a tool, or the run's end).
-      if (llmResponse.partial) return;
+      if (llmResponse.partial) {
+        call.partial = llmResponse;
+        return;
+      }
       call.response = mergeResponse(call.response, llmResponse);
       call.endedAt = Date.now();
       if (!call.streaming) this.#record(turn, ctx.eventActions, call, call.response);
@@ -345,15 +350,19 @@ export class RudderStackAdkPlugin extends BasePlugin {
     const turn = this.#turns.get(ctx.invocationId);
     if (!turn) return;
     this.#turns.delete(ctx.invocationId);
+    const calls = [...turn.calls];
+    // A request that started streaming but never finished: the consumer closed runAsync early.
+    const unfinished = calls.some(([, call]) => !call.response && call.partial);
     const errorType = ctx.abortSignal?.aborted
       ? 'cancelled'
-      : (turn.errorType ?? (error ? classifyError(error) : undefined));
-    for (const [key, call] of turn.calls) {
-      // A before-model callback that returned a cached response skips the model: no request.
-      if (!call.response && !errorType) turn.calls.delete(key);
-      else if (call.response && (!errorType || call.streaming))
-        this.#record(turn, key, call, call.response, errorType);
-      else this.#record(turn, key, call, call.response, errorType ?? 'cancelled');
+      : (turn.errorType ?? (error ? classifyError(error) : unfinished ? 'cancelled' : undefined));
+    for (const [key, call] of calls) {
+      if (call.response) this.#record(turn, key, call, call.response);
+      else if (call.partial) this.#record(turn, key, call, call.partial, 'cancelled');
+      // No response at all: in flight when the run failed, or a before-model callback answered
+      // from a cache and the model was never called.
+      else if (errorType) this.#record(turn, key, call, undefined, errorType);
+      else turn.calls.delete(key);
     }
     if (turn.owned)
       turn.interaction.end({

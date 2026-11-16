@@ -435,7 +435,9 @@ Model calls pair by invocation ID and the identity of ADK's shared request
 keeps parallel sub-agents and concurrent runs on one plugin separate. With
 `StreamingMode.SSE`, partial responses only supply first-token timing; the final
 aggregated response records one request and its last usage, never a sum of running
-totals. An unfinished request at run end is recorded unpriced as cancelled.
+totals. A request still streaming when `runAsync` is closed early is recorded
+unpriced as cancelled, and so is the answer. A before-model callback that answers
+from a cache makes no request and records no call.
 
 Usage and finish reasons reuse the [Google Gen AI](#google-gen-ai) normalizers:
 input is prompt plus tool-use prompt tokens (including cached input); output is
