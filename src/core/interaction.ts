@@ -2530,7 +2530,16 @@ export class Interaction {
   #pause({ reason, responseText, extraProperties }: PauseOptions): PausedInteraction | undefined {
     // A synchronous callback cannot wait for its own pause to finish.
     if (this.ended || this.#untracked || this.#pausing) return undefined;
-    if (this.#pausedAt !== undefined) return this.#snapshot();
+    if (this.#pausedAt !== undefined) {
+      // A tool settled since the pause has its result only here: its rules freeze into the snapshot.
+      this.#pausing = true;
+      try {
+        this.#freezeToolRules();
+      } finally {
+        this.#pausing = false;
+      }
+      return this.#snapshot();
+    }
     this.#pausing = true;
     this.#pauseCount++;
     this.#endAfterStreams = false;

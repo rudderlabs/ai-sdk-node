@@ -273,6 +273,22 @@ describe.each(['in-process', 'json'] as const)('declared rules around a pause (%
     expect(toolEvents(a, 'Searched')).toEqual([['call_1', 'success']]);
     expect(when).toHaveBeenCalledTimes(1);
   });
+
+  it('are frozen with the result of a tool settled while paused, for a later snapshot', () => {
+    const { a, when } = rules();
+    const first = startInteraction({ userId: 'u' });
+    first.recordCall(call());
+    first.recordToolCall(1, [{ id: 'call_1', name: 'search' }]);
+    first.pause();
+    // Held: the run is still paused.
+    first.recordToolResult('call_1', { result: 'raw-result', error: false });
+    expect(when).not.toHaveBeenCalled();
+    const i = continued(first);
+    i.end();
+    expect(toolCounts(a)).toEqual([0, 1]);
+    expect(toolEvents(a, 'Searched')).toEqual([['call_1', 'success']]);
+    expect(when).toHaveBeenCalledTimes(1);
+  });
 });
 
 it('never counts a pending tool of a run that is not resumed', () => {
