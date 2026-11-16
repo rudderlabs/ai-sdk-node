@@ -17,6 +17,17 @@ export interface JoinInteractionOptions {
 /** Shortest gap between two warnings of the same kind, so a hot worker cannot flood the log. */
 const WARN_EVERY_MS = 60_000;
 
+const UNREADABLE = Symbol('unreadable');
+
+/** A caller's field; a getter that throws gives a malformed value, a usage problem. */
+function field(options: unknown, key: keyof JoinInteractionOptions): unknown {
+  try {
+    return (options as Partial<JoinInteractionOptions> | null | undefined)?.[key];
+  } catch {
+    return UNREADABLE;
+  }
+}
+
 /**
  * Runs `fn` in an open interaction found by its ID, for code that lost the SDK's async context
  * (callback libraries, worker pools). Wrapper calls, `span()` and integrations in `fn` report into
@@ -27,8 +38,7 @@ const WARN_EVERY_MS = 60_000;
 export function joinInteraction<T>(options: JoinInteractionOptions, fn: () => T): T {
   const joined = safe(() => {
     // JavaScript callers can pass anything: a bad input warns like an unknown ID.
-    const id: unknown = (options as Partial<JoinInteractionOptions> | null | undefined)
-      ?.interactionId;
+    const id = field(options, 'interactionId');
     const found = typeof id === 'string' ? openInteraction(id) : undefined;
     // A paused run continues through its own resume, as in Python and Go.
     const interaction = found?.paused ? undefined : found;
@@ -40,12 +50,10 @@ export function joinInteraction<T>(options: JoinInteractionOptions, fn: () => T)
       );
       return undefined;
     }
-    const parentSpanId = options.parentSpanId;
-    const parent =
-      state.config.emitSpans && parentSpanId !== undefined
-        ? joinedParent(interaction, parentSpanId)
-        : undefined;
-    if (state.config.emitSpans && parentSpanId !== undefined && !parent)
+    // The parent matters only with spans on; an unreadable one is malformed, not fatal.
+    const parentSpanId = state.config.emitSpans ? field(options, 'parentSpanId') : undefined;
+    const parent = parentSpanId !== undefined ? joinedParent(interaction, parentSpanId) : undefined;
+    if (parentSpanId !== undefined && !parent)
       warnOnce(
         'join:parent',
         'joinInteraction: parentSpanId must be 16 lowercase hex characters, not all zero; ignored',
@@ -55,5 +63,8 @@ export function joinInteraction<T>(options: JoinInteractionOptions, fn: () => T)
   }, 'join');
   if (!joined) return fn();
   const { interaction, parent } = joined;
-  return interaction.run(() => (parent ? state.spanStore.run(parent, fn) : fn()));
+  // Marks the scope, so framework runs started in it count for the joined interaction too.
+  return interaction.run(() =>
+    state.joinStore.run(interaction, () => (parent ? state.spanStore.run(parent, fn) : fn())),
+  );
 }

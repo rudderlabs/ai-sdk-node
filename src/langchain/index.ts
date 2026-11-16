@@ -525,7 +525,11 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       return;
     }
     let entry: RunEntry;
-    if (parent) entry = { interaction: parent.interaction, owner: false, seen: Date.now() };
+    // A run started inside joinInteraction counts there, though its span keeps its real parent.
+    const joined = state.joinStore.getStore();
+    if (joined && !joined.ended && parent && parent.interaction !== joined)
+      entry = { interaction: joined, owner: false, seen: Date.now() };
+    else if (parent) entry = { interaction: parent.interaction, owner: false, seen: Date.now() };
     else {
       const active = currentInteraction();
       if (active && !active.ended) entry = { interaction: active, owner: false, seen: Date.now() };

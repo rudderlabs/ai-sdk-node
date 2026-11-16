@@ -1108,9 +1108,14 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       if (this.#spans.has(span.spanId)) return;
       const reserved = this.#ids.get(`${span.traceId}:${span.spanId}`);
       if (reserved?.span?.ctx.ended) return;
-      const interaction =
-        reserved?.interaction ?? this.#interactions.get(span.traceId) ?? currentInteraction();
-      if (interaction) this.#interactions.set(span.traceId, interaction);
+      // A span started inside joinInteraction counts there, without moving its trace's owner.
+      const joined = state.joinStore.getStore();
+      const joins = !reserved?.interaction && joined !== undefined && !joined.ended;
+      const interaction = joins
+        ? joined
+        : (reserved?.interaction ?? this.#interactions.get(span.traceId) ?? currentInteraction());
+      if (interaction && (!joins || !this.#interactions.has(span.traceId)))
+        this.#interactions.set(span.traceId, interaction);
       const call = modelCalls.getStore();
       if (call?.adapter && span.spanData.type === 'generation') call.span = span;
       this.#spans.set(span.spanId, {

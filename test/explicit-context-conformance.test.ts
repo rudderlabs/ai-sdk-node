@@ -4,13 +4,16 @@ import { aiInteraction, joinInteraction, span } from '../src/index.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
 import { rearmWarning } from '../src/core/debug.ts';
 import { state } from '../src/core/state.ts';
+import { AIMessage } from '@langchain/core/messages';
+import { RudderStackCallbackHandler } from '../src/langchain/index.ts';
 import { setup } from './helpers.ts';
 
 interface Step {
-  kind: 'interaction' | 'lost' | 'join' | 'manual' | 'wrapper';
+  kind: 'interaction' | 'lost' | 'join' | 'manual' | 'wrapper' | 'framework_run';
   label?: string;
   interaction?: string;
   parent?: string;
+  model?: boolean;
   children?: Step[];
 }
 interface Scenario {
@@ -21,7 +24,7 @@ interface Scenario {
     answers: Record<string, number>;
     other_answers: number;
     warnings: number;
-    spans: { label: string; parent: string | null }[];
+    spans: { label: string; parent: string | null; interaction?: string }[];
   };
 }
 const fixture = JSON.parse(
@@ -35,6 +38,8 @@ it.each(fixture.scenarios.map((s) => [s.name, s] as const))('%s', async (_, scen
   rearmWarning('join:unknown');
   rearmWarning('join:parent');
   const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  // LangChain stands in for every framework integration: runs linked by their parent run IDs.
+  const handler = new RudderStackCallbackHandler();
   const interactions = new Map<string, string>();
   const spans = new Map<string, string>();
   const all = async (steps: Step[] = []) => {
@@ -67,6 +72,34 @@ it.each(fixture.scenarios.map((s) => [s.name, s] as const))('%s', async (_, scen
           spans.set(step.label!, h.spanId);
           return all(step.children);
         });
+      case 'framework_run':
+        if (step.model) {
+          handler.handleChatModelStart({} as never, [], step.label!, step.parent, {}, [], {
+            ls_provider: 'openai',
+            ls_model_name: step.label,
+          });
+          handler.handleLLMEnd(
+            {
+              generations: [[{ text: 'ok', message: new AIMessage('ok') } as never]],
+              llmOutput: { tokenUsage: { promptTokens: 1, completionTokens: 1 } },
+            },
+            step.label!,
+          );
+          return;
+        }
+        handler.handleChainStart(
+          {} as never,
+          {},
+          step.label!,
+          step.parent,
+          [],
+          {},
+          'chain',
+          step.label,
+        );
+        await all(step.children);
+        handler.handleChainEnd({}, step.label!);
+        return;
       case 'wrapper':
         return wrapOpenAI({
           chat: {
@@ -109,8 +142,13 @@ it.each(fixture.scenarios.map((s) => [s.name, s] as const))('%s', async (_, scen
       label: label(p.span_name),
       parent: p.parent_span_id === null ? null : (byId.get(p.parent_span_id as string) ?? '?'),
     })),
-  ).toEqual(expect.arrayContaining(scenario.expected.spans));
+  ).toEqual(
+    expect.arrayContaining(scenario.expected.spans.map(({ label, parent }) => ({ label, parent }))),
+  );
   expect(exported).toHaveLength(scenario.expected.spans.length);
   for (const p of exported)
-    expect(labels.get(p.interaction_id as string)).toBe(Object.keys(scenario.expected.answers)[0]);
+    expect(labels.get(p.interaction_id as string)).toBe(
+      scenario.expected.spans.find((s) => s.label === label(p.span_name))?.interaction ??
+        Object.keys(scenario.expected.answers)[0],
+    );
 });

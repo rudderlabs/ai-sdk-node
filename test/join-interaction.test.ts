@@ -93,3 +93,105 @@ it('never joins a paused interaction: it continues through its own resume', asyn
   i.resume();
   i.end();
 });
+
+it('J1 an explicit parent wins over an older active OpenAI Agents function tool span', async () => {
+  const { setTraceProcessors, setTracingDisabled, withFunctionSpan, withTrace } =
+    await import('@openai/agents');
+  const { registerOpenAIAgentsTracing } = await import('../src/openai-agents/index.ts');
+  const a = setup({ emitSpans: true });
+  setTracingDisabled(false);
+  setTraceProcessors([registerOpenAIAgentsTracing()]);
+  try {
+    await aiInteraction({ userId: 'u' }, async (i) => {
+      let parentSpanId = '';
+      span({ name: 'p', operation: 'retrieval' }, (h) => {
+        parentSpanId = h.spanId;
+      });
+      await withTrace('run', () =>
+        withFunctionSpan(
+          () =>
+            joinInteraction({ interactionId: i.id, parentSpanId }, () =>
+              client().chat.completions.create({ model: 'm', messages: [] }),
+            ),
+          { data: { name: 'lookup' } },
+        ),
+      );
+    });
+  } finally {
+    setTracingDisabled(true);
+  }
+  const byName = Object.fromEntries(
+    a.named('ai_otel_span').map((e) => [e.properties.span_name, e.properties]),
+  );
+  expect(byName['chat m']!.parent_span_id).toBe(byName.p!.span_id);
+});
+
+it.each(['interactionId', 'parentSpanId'] as const)(
+  'J2 a throwing %s getter warns without onError and never loses a resolved interaction',
+  async (key) => {
+    const a = setup({ emitSpans: true });
+    const onError = vi.fn();
+    configure({ onError });
+    rearmWarning('join:unknown');
+    rearmWarning('join:parent');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    await aiInteraction({ userId: 'a' }, async (joined) => {
+      const options = {
+        get interactionId(): string {
+          if (key === 'interactionId') throw new Error('getter');
+          return joined.id;
+        },
+        get parentSpanId(): string {
+          throw new Error('getter');
+        },
+      };
+      await aiInteraction({ userId: 'b' }, () =>
+        joinInteraction(options, () =>
+          client().chat.completions.create({ model: 'm', messages: [] }),
+        ),
+      );
+    });
+    const [b, joinedAnswer] = a.named('ai_response_received');
+    // A bad ID falls back to the current interaction (b); a bad parent keeps the joined one.
+    expect(joinedAnswer!.properties.llm_call_count).toBe(key === 'parentSpanId' ? 1 : 0);
+    expect(b!.properties.llm_call_count).toBe(key === 'parentSpanId' ? 0 : 1);
+    expect(onError).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('joinInteraction'));
+    warn.mockRestore();
+  },
+);
+
+it('J7 an OpenAI Agents span started inside a join counts there and keeps its trace parent', async () => {
+  const { RudderStackAgentsTraceProcessor } = await import('../src/openai-agents/index.ts');
+  const a = setup({ emitSpans: true });
+  const processor = new RudderStackAgentsTraceProcessor();
+  const sdk = (spanId: string, parentId: string | null, type: string) =>
+    ({
+      spanId,
+      parentId,
+      traceId: 'sdk-trace',
+      startedAt: new Date().toISOString(),
+      endedAt: null,
+      error: null,
+      spanData: { type, name: spanId },
+    }) as unknown as Parameters<typeof processor.onSpanStart>[0];
+  let bId = '';
+  await aiInteraction({ userId: 'b' }, async (b) => {
+    bId = b.id;
+    await aiInteraction({ userId: 'a' }, async () => {
+      await processor.onSpanStart(sdk('run-a', null, 'agent'));
+      await joinInteraction({ interactionId: b.id }, () =>
+        processor.onSpanStart(sdk('child', 'run-a', 'function')),
+      );
+      await processor.onSpanEnd(sdk('child', 'run-a', 'function'));
+      await processor.onSpanEnd(sdk('run-a', null, 'agent'));
+      await processor.onTraceEnd({ traceId: 'sdk-trace' });
+    });
+  });
+  const byName = Object.fromEntries(
+    a.named('ai_otel_span').map((e) => [e.properties.span_name, e.properties]),
+  );
+  expect(byName.child!.interaction_id).toBe(bId);
+  expect(byName['run-a']!.interaction_id).not.toBe(bId);
+  expect(byName.child!.parent_span_id).toBe(byName['run-a']!.span_id);
+});
