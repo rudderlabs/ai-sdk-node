@@ -419,3 +419,58 @@ it.each(
     analytics.named('ai_llm_response_received').map((event) => event.properties.input_tokens),
   ).toEqual(credited.map((call) => call[2]));
 });
+
+it.each([false, true])(
+  'R7 consumer-injected exceptions stay app errors (outer=%s)',
+  async (outer) => {
+    for (const name of ['Error', 'TypeError', 'TimeoutError'])
+      for (const afterResult of [false, true]) {
+        const a = setup({ emitLlmCalls: true });
+        const session = randomUUID();
+        const error = new Error('application failed');
+        error.name = name;
+        const consume = async () => {
+          async function* messages() {
+            if (afterResult) {
+              yield assistant(session, 'first', OLDER, 10, 2);
+              yield result(
+                session,
+                { input_tokens: 10, output_tokens: 2 },
+                { [OLDER]: row(10, 2, 0, 'firstParty', 0.01) },
+                0.01,
+              );
+            }
+            yield assistant(session, 'next', OLDER, 20, 4);
+          }
+          const tracked = trackMessages(messages(), { userId: 'u' });
+          await tracked.next();
+          if (afterResult) {
+            await tracked.next();
+            await tracked.next();
+          }
+          await expect(tracked.throw(error)).rejects.toBe(error);
+        };
+        if (outer) await aiInteraction({ userId: 'u' }, consume);
+        else await consume();
+        expect(a.named('ai_response_received').at(-1)!.properties).toMatchObject({
+          response_status: 'error',
+          error_type: 'app_error',
+        });
+      }
+  },
+);
+it('R7 provider iteration errors keep provider classification', async () => {
+  const a = setup();
+  const error = new Error('provider failed');
+  async function* messages() {
+    yield assistant(randomUUID(), 'first', OLDER, 10, 2);
+    throw error;
+  }
+  const tracked = trackMessages(messages(), { userId: 'u' });
+  await tracked.next();
+  await expect(tracked.next()).rejects.toBe(error);
+  expect(a.named('ai_response_received').at(-1)!.properties).toMatchObject({
+    response_status: 'error',
+    error_type: 'api_error',
+  });
+});

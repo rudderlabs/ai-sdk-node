@@ -1799,6 +1799,7 @@ function track(
   };
   let completed = false;
   let suspendedAtYield = false;
+  let consumerError = false;
   let sawResult = false;
   // Input or output after the last result: a turn that has not finished.
   let turnOpen = false;
@@ -1954,6 +1955,7 @@ function track(
         try {
           yield message;
         } catch (err) {
+          consumerError = true;
           suspendedAtYield = false;
           throw err;
         }
@@ -1968,10 +1970,12 @@ function track(
       // The stream's error is rethrown as is, whatever recording it does.
       safe(() => {
         if (untracked) return;
-        // The SDK's own stream failed (the CLI process, the API): the classifier, not the app_error rule.
+        // Exceptions injected at yield belong to the consumer; iteration failures belong to the SDK.
         const [status, errorType]: [ResponseStatus, string] = aborted()
           ? ['cancelled', 'cancelled']
-          : [statusForError(err), errorTypeForError(err)];
+          : consumerError
+            ? ['error', 'app_error']
+            : [statusForError(err), errorTypeForError(err)];
         // The integration's own failure: an enclosing interaction keeps this error_type.
         if (!wasRecorded(err)) markRecorded(err, errorType);
         unfinished();
