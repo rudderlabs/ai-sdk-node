@@ -267,7 +267,7 @@ it.each(['span first', 'wrapper first'] as const)(
   },
 );
 
-it.each(['openai', 'tracing'])(
+it.each(['openai', 'tracing'] as const)(
   'F7 a same-source repeat whose credits hook pauses stays a repeat (%s)',
   (integration) => {
     let hookCalls = 0;
