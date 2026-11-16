@@ -1551,7 +1551,7 @@ export class Interaction {
       call.usageKnown !== false &&
       !call.errorType &&
       (!fromSpan || !retained.usageKnown);
-    const basis = (replacesTwin ? undefined : retained) ?? {
+    const own = {
       provider: call.provider,
       model: call.model,
       rawModel: call.model,
@@ -1566,6 +1566,7 @@ export class Interaction {
       errorType: call.errorType,
       usageKnown: call.usageKnown !== false,
     };
+    const basis = (replacesTwin ? undefined : retained) ?? own;
     // A hook that pauses detaches a live twin into the closed segment; this report is then a new call.
     const liveTwin =
       responseKey !== undefined &&
@@ -1573,26 +1574,23 @@ export class Interaction {
       this.#seen.get(responseKey) === retained &&
       retained.fromSpan !== fromSpan &&
       !retained.matched;
-    if (
-      credits === undefined &&
-      (replacesTwin || !retained?.creditsExplicit) &&
-      creditsFn &&
-      !basis.errorType &&
-      basis.usageKnown
-    ) {
+    const hook =
+      credits === undefined && (replacesTwin || !retained?.creditsExplicit) ? creditsFn : undefined;
+    const price = (b: typeof basis, calls: number): number | undefined => {
+      if (!hook || b.errorType || !b.usageKnown) return undefined;
       try {
         const raw = withCallDetails({ ...currentCallDetails(), wrapperSpan: undefined }, () =>
-          creditsFn({
-            provider: basis.provider,
-            model: basis.rawModel ?? basis.model,
-            inputTokens: basis.inputTokens,
-            outputTokens: basis.outputTokens,
-            reasoningTokens: basis.reasoningTokens,
-            cachedInputTokens: basis.cachedInputTokens,
-            cacheWriteTokens: basis.cacheWriteTokens,
-            serviceTier: basis.serviceTier,
-            costUsd: basis.costUsd,
-            callCount: Math.max(basis.callCount, callCount, retained?.callCount ?? 1),
+          hook({
+            provider: b.provider,
+            model: b.rawModel ?? b.model,
+            inputTokens: b.inputTokens,
+            outputTokens: b.outputTokens,
+            reasoningTokens: b.reasoningTokens,
+            cachedInputTokens: b.cachedInputTokens,
+            cacheWriteTokens: b.cacheWriteTokens,
+            serviceTier: b.serviceTier,
+            costUsd: b.costUsd,
+            callCount: calls,
             agentName,
             callPurpose,
             fallbackUsed,
@@ -1603,11 +1601,25 @@ export class Interaction {
           throw new TypeError(
             'credits must return a finite non-negative number, null or undefined',
           );
-        credits = creditsOf(raw);
+        return creditsOf(raw);
       } catch (err) {
         reportError('user_callback', 'credits', err);
+        return undefined;
       }
-    }
+    };
+    const pauses = this.#pauseCount;
+    const pricedCalls = Math.max(basis.callCount, callCount, retained?.callCount ?? 1);
+    if (hook) credits = price(basis, pricedCalls);
+    // A hook that paused closed the twin's segment: this report is priced as the new call it now is.
+    if (
+      hook &&
+      this.#pauseCount !== pauses &&
+      retained !== undefined &&
+      retained.fromSpan !== fromSpan &&
+      !retained.matched &&
+      (basis !== own || pricedCalls !== callCount)
+    )
+      credits = price(own, callCount);
     // Masked here, so an event never holds unmasked content; sent and dropped with the call event.
     const content =
       this.capturesCallContent || (currentCallDetails()?.wrapperSpan && this.capturesWrapperContent)

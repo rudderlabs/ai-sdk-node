@@ -213,3 +213,56 @@ it('D3 restores the shared explicit-credits pending call and keeps its credits t
   i.end();
   expect(a.response()).toMatchObject(fixture.expected);
 });
+
+it.each(['span first', 'wrapper first'] as const)(
+  'F3 a credits hook that pauses prices the report it leaves as a new call by itself (%s)',
+  (order) => {
+    const hookCalls: number[] = [];
+    const a = setup({
+      emitLlmCalls: true,
+      credits: (c) => {
+        hookCalls.push(c.callCount);
+        // Only the report that follows its twin pauses.
+        if (hookCalls.length === (order === 'span first' ? 1 : 2)) i.pause();
+        return c.callCount;
+      },
+    });
+    const i = startInteraction({ userId: 'u' });
+    // One aggregate of three calls with unknown usage, and its twin for one call with usage.
+    const aggregate: LlmCall = {
+      ...span,
+      model: 'gpt-4o-2024-08-06',
+      usageKnown: false,
+      callCount: 3,
+    };
+    const wrapper: LlmCall = { ...span, model: 'gpt-4o', integration: 'openai', inputTokens: 10 };
+    for (const call of order === 'span first' ? [aggregate, wrapper] : [wrapper, aggregate])
+      expect(i.recordCall(call)).toBe(true);
+    i.end();
+    const sent = segments(a);
+    expect(sent.map((p) => p.response_status)).toEqual(['paused', 'success']);
+    // The pause closed the twin's segment, so the later report is a call of its own count.
+    const [first, second] = order === 'span first' ? [3, 1] : [1, 3];
+    expect(sent.map((p) => p.llm_call_count)).toEqual([first, second]);
+    // Only the wrapper's one call has usage to price: never the aggregate's count.
+    expect(sent.map((p) => p.total_credits)).toEqual(
+      order === 'span first' ? [undefined, 1] : [1, undefined],
+    );
+    expect(
+      a
+        .named('ai_llm_response_received')
+        .map((e) => [e.properties.input_tokens, e.properties.credits]),
+    ).toEqual(
+      order === 'span first'
+        ? [
+            [0, undefined],
+            [10, 1],
+          ]
+        : [
+            [10, 1],
+            [0, undefined],
+          ],
+    );
+    expect(hookCalls).toEqual(order === 'span first' ? [3, 1] : [1, 3]);
+  },
+);
