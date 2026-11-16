@@ -294,14 +294,55 @@ function toReadableStream(
   });
 }
 
+type Unwrap = (data: unknown, props?: { response?: Response }) => unknown;
+
 interface ApiPromiseLike {
-  _thenUnwrap(transform: (data: unknown, props?: { response?: Response }) => unknown): unknown;
+  _thenUnwrap(transform: Unwrap): unknown;
   responsePromise: PromiseLike<unknown>;
 }
 
 const isApiPromise = (p: unknown): p is ApiPromiseLike =>
   typeof (p as ApiPromiseLike | undefined)?._thenUnwrap === 'function' &&
   typeof (p as ApiPromiseLike | undefined)?.responsePromise?.then === 'function';
+
+/**
+ * `source._thenUnwrap(transform)` without a second read of the response body. The SDK's own
+ * `_thenUnwrap` parses the body again, which fails when something else also awaits `source` (an
+ * OpenTelemetry instrumentation does); awaiting `source` shares its cached parse. Lazy, like the
+ * SDK's, so `.asResponse()` callers still get an unread body.
+ */
+function thenUnwrap(source: ApiPromiseLike, transform: Unwrap): ApiPromiseFull {
+  const target = source as ApiPromiseFull;
+  let parsed: Promise<unknown> | undefined;
+  const parse = () =>
+    (parsed ??= Promise.all([target, target.responsePromise]).then(([data, props]) =>
+      transform(data, props as { response?: Response }),
+    ));
+  const view: ApiPromiseFull = new Proxy(target, {
+    get(obj, prop) {
+      switch (prop) {
+        case 'then':
+          return (ok?: (v: unknown) => unknown, ko?: (e: unknown) => unknown) =>
+            parse().then(ok, ko);
+        case 'catch':
+          return (ko?: (e: unknown) => unknown) => parse().catch(ko);
+        case 'finally':
+          return (done?: () => void) => parse().finally(done);
+        case 'parse':
+          return parse;
+        case 'withResponse':
+          return async () => ({ ...((await obj.withResponse()) as object), data: await parse() });
+        case '_thenUnwrap':
+          return (next: Unwrap) => thenUnwrap(view, next);
+        default: {
+          const value: unknown = Reflect.get(obj, prop, obj);
+          return typeof value === 'function' ? (value as AnyFn).bind(obj) : value;
+        }
+      }
+    },
+  });
+  return view;
+}
 
 export interface InterceptorSpec {
   provider: string;
@@ -644,7 +685,7 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
         // No eager parse here: it would consume the body that `.asResponse()` callers read. The
         // transform also gets the raw response, for gateway headers.
         return observeRawResponse(
-          pending._thenUnwrap((data, props) => onSuccess(data, props?.response)) as ApiPromiseFull,
+          thenUnwrap(pending, (data, props) => onSuccess(data, props?.response)),
           onRawResponse,
           onParseError,
           onRawRequest,
@@ -684,13 +725,8 @@ function observeRawResponse(
       if (prop === 'finally') return (done?: () => void) => parsed().finally(done);
       if (prop === 'withResponse') return () => target.withResponse().catch(rejected);
       if (prop === '_thenUnwrap')
-        return (transform: (data: unknown, props?: { response?: Response }) => unknown) =>
-          observeRawResponse(
-            target._thenUnwrap(transform) as ApiPromiseFull,
-            onResponse,
-            onParseError,
-            onRawRequest,
-          );
+        return (transform: Unwrap) =>
+          observeRawResponse(thenUnwrap(target, transform), onResponse, onParseError, onRawRequest);
       if (prop === 'asResponse')
         return () => {
           onRawRequest();
@@ -738,7 +774,7 @@ function withFallback(
   answered.then(undefined, onError);
   const chosen = answered.then(({ promise }) => ({
     promise: observeRawResponse(
-      promise._thenUnwrap((data, props) => onSuccess(data, props?.response)) as ApiPromiseFull,
+      thenUnwrap(promise, (data, props) => onSuccess(data, props?.response)),
       onRawResponse,
       onParseError,
       onRawRequest,
@@ -746,7 +782,8 @@ function withFallback(
   }));
   chosen.then(undefined, () => undefined); // the caller sees the rejection when it awaits
   const settled = () => chosen.then(({ promise }) => promise as PromiseLike<unknown>);
-  return new Proxy(first._thenUnwrap((data) => data) as ApiPromiseFull, {
+  const base = thenUnwrap(first, (data) => data);
+  return new Proxy(base, {
     get(obj, prop) {
       switch (prop) {
         case 'then':
