@@ -29,6 +29,7 @@ type Step =
       error_type?: string;
       call_purpose?: LlmCall['callPurpose'];
       credits?: number;
+      agent_name?: string;
     }
   | {
       op: 'record_tool_call';
@@ -37,9 +38,11 @@ type Step =
         name: string;
         result?: unknown;
         error?: boolean;
+        error_type?: string;
         agent_name?: string;
       }>;
     }
+  | { op: 'record_tool_result'; id: string; result?: unknown; error?: boolean; error_type?: string }
   | { op: 'on_event'; event: string; steps: Step[] }
   | { op: 'on_redact'; text: string; steps: Step[] }
   | {
@@ -140,6 +143,7 @@ it.each(fixture.cases.filter((c) => !c.sdks || c.sdks.includes('node')))(
             errorType: step.error_type,
             callPurpose: step.call_purpose,
             credits: step.credits,
+            agentName: step.agent_name,
           };
           if (step.span_id)
             call.spanSource = {
@@ -163,9 +167,16 @@ it.each(fixture.cases.filter((c) => !c.sdks || c.sdks.includes('node')))(
             agentName: c.agent_name,
             ...(c.result === undefined ? {} : { result: c.result }),
             ...(c.error === undefined ? {} : { error: c.error }),
+            ...(c.error_type === undefined ? {} : { errorType: c.error_type }),
           }));
           interaction.recordToolCall(calls.length, calls);
-        } else if (step.op === 'on_event') hooks.push({ event: step.event, steps: step.steps });
+        } else if (step.op === 'record_tool_result')
+          interaction.recordToolResult(step.id, {
+            ...(step.result === undefined ? {} : { result: step.result }),
+            ...(step.error === undefined ? {} : { error: step.error }),
+            ...(step.error_type === undefined ? {} : { errorType: step.error_type }),
+          });
+        else if (step.op === 'on_event') hooks.push({ event: step.event, steps: step.steps });
         else if (step.op === 'on_redact') redactors.push({ text: step.text, steps: step.steps });
         else if (step.op === 'pause') {
           const snapshot = interaction.pause();

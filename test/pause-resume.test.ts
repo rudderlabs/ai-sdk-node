@@ -408,7 +408,8 @@ it('emits declared events for tools added by a pause redactor before clearing th
     captureContent: true,
     toolBreakdown: true,
     redact: (text) => {
-      i.recordToolCall(1, [{ name: 'lookup', id: 'redactor-tool' }]);
+      // With an ID the pause would wait on it (SDK-6017); without one it is counted now.
+      i.recordToolCall(1, [{ name: 'lookup' }]);
       return text;
     },
     eventRules: {
@@ -426,10 +427,7 @@ it('emits declared events for tools added by a pause redactor before clearing th
   const i = startInteraction({ userId: 'u', emitPrompt: false });
   i.pause({ responseText: 'approval' });
   expect(analytics.names()).toEqual(['lookup_done', 'ai_response_received']);
-  expect(analytics.one('lookup_done').properties).toMatchObject({
-    tool_call_id: 'redactor-tool',
-    tool_status: 'unknown',
-  });
+  expect(analytics.one('lookup_done').properties).toMatchObject({ tool_status: 'unknown' });
   expect(last(analytics).tool_call_count).toBe(1);
   expect(last(analytics).total_tokens).toBe(12);
   i.resume();
@@ -898,7 +896,8 @@ it.each([
   });
   const i = startInteraction({ userId: 'u', emitPrompt: false });
   i.recordCall({ ...call, responseId: 'initial' });
-  i.recordToolCall(1, [{ id: 'tool', name: 'lookup' }]);
+  // No ID: the pause does not wait on it (SDK-6017), so its rules run at pause.
+  i.recordToolCall(1, [{ name: 'lookup' }]);
   i.beforeEnd(() => {
     if (source === 'finalizer') reenter();
     if (source === 'onError-call') i.recordCall({ ...call, responseId: 'overflow' });
@@ -1006,7 +1005,8 @@ it.each(['call', 'tool'])('publishes the capped %s before onError can pause', (k
     i.recordCall(call);
     i.recordCall(call);
   } else {
-    i.recordToolCall(1, [{ id: 'a', name: 'a' }]);
+    // Ran already: the pause does not wait on it (SDK-6017).
+    i.recordToolCall(1, [{ id: 'a', name: 'a', error: false }]);
     i.recordToolCall(1, [{ id: 'b', name: 'b' }]);
   }
   expect(snapshot).toBeDefined();

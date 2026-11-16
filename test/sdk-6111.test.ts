@@ -92,7 +92,8 @@ it('P2 a tool recorded by a synchronous track callback during paused call delive
     track(m);
     if (m.event !== 'ai_llm_response_received' || entered) return;
     entered = true;
-    i.recordToolCall(1, [{ id: 'call_1', name: 'lookup' }]);
+    // No ID: the pause does not wait on it (SDK-6017), so it is counted now.
+    i.recordToolCall(1, [{ name: 'lookup' }]);
   };
   i.pause();
   expect(entered).toBe(true);

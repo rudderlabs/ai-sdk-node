@@ -1,0 +1,220 @@
+// SDK-6017 (D2): a tool call the pause waits on is counted once, in the segment that runs it.
+import { describe, expect, it, vi } from 'vitest';
+import {
+  startInteraction,
+  type Interaction,
+  type LlmCall,
+  type PausedInteraction,
+} from '../src/index.ts';
+import { setup, type FakeAnalytics } from './helpers.ts';
+
+const call = (agentName?: string, inputTokens = 10): LlmCall => ({
+  provider: 'openai',
+  model: 'gpt-4o',
+  inputTokens,
+  ...(agentName ? { agentName } : {}),
+});
+const portable = (s: PausedInteraction | undefined) =>
+  JSON.parse(JSON.stringify(s)) as PausedInteraction;
+const segments = (a: FakeAnalytics) => a.named('ai_response_received').map((e) => e.properties);
+const toolCounts = (a: FakeAnalytics) => segments(a).map((p) => p.tool_call_count);
+const toolEvents = (a: FakeAnalytics, event: string) =>
+  a.named(event).map((e) => [e.properties.tool_call_id, e.properties.tool_status]);
+
+describe.each(['in-process', 'json'] as const)('a tool the pause waits on (%s)', (mode) => {
+  // Pauses, then continues in process or in an interaction restored from the JSON snapshot.
+  const continued = (i: Interaction): Interaction => {
+    const snapshot = i.pause();
+    if (mode === 'in-process') {
+      i.resume();
+      return i;
+    }
+    return startInteraction({ resume: portable(snapshot) });
+  };
+
+  it('is counted once, after resume, with its declared event fired once', () => {
+    const a = setup({ eventRules: { tools: { approve_me: 'Approved' } }, toolBreakdown: true });
+    const first = startInteraction({ userId: 'u' });
+    first.recordCall(call());
+    first.recordToolCall(1, [{ id: 'call_1', name: 'approve_me' }]);
+    const i = continued(first);
+    i.recordToolCall(1, [{ id: 'call_1', name: 'approve_me', result: 'ok', error: false }]);
+    i.recordCall(call(undefined, 20));
+    i.end();
+    expect(toolCounts(a)).toEqual([0, 1]);
+    expect(segments(a)[0]).not.toHaveProperty('tool_breakdown');
+    expect(segments(a)[1]!.tool_breakdown).toEqual([
+      { tool_name: 'approve_me', call_count: 1, error_count: 0 },
+    ]);
+    expect(toolEvents(a, 'Approved')).toEqual([['call_1', 'success']]);
+  });
+
+  it('counts a denied execution once, with its error, after resume', () => {
+    const a = setup({ eventRules: { tools: { approve_me: 'Approved' } }, toolBreakdown: true });
+    const first = startInteraction({ userId: 'u' });
+    first.recordCall(call());
+    first.recordToolCall(1, [{ id: 'call_1', name: 'approve_me' }]);
+    const i = continued(first);
+    i.recordToolCall(1, [{ id: 'call_1', name: 'approve_me', error: true, errorType: 'denied' }]);
+    i.end();
+    expect(toolCounts(a)).toEqual([0, 1]);
+    expect(segments(a)[1]!.tool_breakdown).toEqual([
+      { tool_name: 'approve_me', call_count: 1, error_count: 1, error_types: { denied: 1 } },
+    ]);
+    expect(toolEvents(a, 'Approved')).toEqual([['call_1', 'denied']]);
+  });
+
+  it('merges a recordToolResult after resume into the carried tool', () => {
+    const a = setup({ eventRules: { tools: { approve_me: 'Approved' } } });
+    const first = startInteraction({ userId: 'u' });
+    first.recordCall(call());
+    first.recordToolCall(1, [{ id: 'call_1', name: 'approve_me' }]);
+    const i = continued(first);
+    i.recordToolResult('call_1', { result: 'ok', error: false, durationMs: 5 });
+    i.end();
+    expect(toolCounts(a)).toEqual([0, 1]);
+    expect(toolEvents(a, 'Approved')).toEqual([['call_1', 'success']]);
+  });
+
+  it('counts a tool still unresolved at the resumed End there, as unknown', () => {
+    const a = setup({ eventRules: { tools: { approve_me: 'Approved' } } });
+    const first = startInteraction({ userId: 'u' });
+    first.recordCall(call());
+    first.recordToolCall(1, [{ id: 'call_1', name: 'approve_me' }]);
+    const i = continued(first);
+    i.end();
+    expect(toolCounts(a)).toEqual([0, 1]);
+    expect(toolEvents(a, 'Approved')).toEqual([['call_1', 'unknown']]);
+  });
+
+  it("counts a tool from an agent's earlier call at pause and carries one from its latest call", () => {
+    const a = setup({ eventRules: { tools: { lookup: 'Looked Up' } } });
+    const first = startInteraction({ userId: 'u' });
+    first.recordCall(call('researcher'));
+    first.recordToolCall(1, [{ id: 'early', name: 'lookup' }]);
+    first.recordCall(call('researcher'));
+    first.recordToolCall(1, [{ id: 'late', name: 'lookup' }]);
+    const i = continued(first);
+    expect(toolEvents(a, 'Looked Up')).toEqual([['early', 'unknown']]);
+    i.recordToolCall(1, [{ id: 'late', name: 'lookup', result: 'ok', error: false }]);
+    i.end();
+    expect(toolCounts(a)).toEqual([1, 1]);
+    expect(toolEvents(a, 'Looked Up')).toEqual([
+      ['early', 'unknown'],
+      ['late', 'success'],
+    ]);
+  });
+
+  it("inherits the previous call's agent and is re-evaluated at a second pause", () => {
+    const a = setup({ eventRules: { tools: { search: 'Searched' } } });
+    const first = startInteraction({ userId: 'u' });
+    first.recordCall(call('researcher'));
+    // No agent of its own: the researcher's, so the planner's later call leaves it pending.
+    first.recordToolCall(1, [{ id: 'r1', name: 'search' }]);
+    first.recordCall(call('planner'));
+    const second = continued(first);
+    expect(toolCounts(a)).toEqual([0]);
+    second.recordCall(call('planner'));
+    const third = continued(second);
+    // Still no later researcher call: carried again.
+    expect(toolCounts(a)).toEqual([0, 0]);
+    third.recordCall(call('researcher'));
+    third.pause();
+    // The researcher moved on without running it: counted at this pause, as unknown.
+    expect(toolCounts(a)).toEqual([0, 0, 1]);
+    expect(toolEvents(a, 'Searched')).toEqual([['r1', 'unknown']]);
+  });
+
+  it('runs its declared rules when it settles after resume, not at pause', () => {
+    const when = vi.fn(() => true);
+    const properties = vi.fn((args: unknown, result: unknown) => ({
+      query: (args as { q?: string } | undefined)?.q ?? 'none',
+      kind: typeof result,
+    }));
+    const a = setup({ eventRules: { tools: { search: { event: 'Searched', when, properties } } } });
+    const first = startInteraction({ userId: 'u' });
+    first.recordCall(call());
+    first.recordToolCall(1, [{ id: 'call_1', name: 'search', args: { q: 'raw-query' } }]);
+    const snapshot = first.pause();
+    expect(when).not.toHaveBeenCalled();
+    expect(properties).not.toHaveBeenCalled();
+    expect(snapshot?.pending_tools).toEqual([
+      expect.not.objectContaining({ rule_outcome: expect.anything() }),
+    ]);
+    expect(JSON.stringify(snapshot)).not.toContain('raw-query');
+    let i = first;
+    if (mode === 'in-process') first.resume();
+    else i = startInteraction({ resume: portable(snapshot) });
+    i.recordToolCall(1, [{ id: 'call_1', name: 'search', result: 'ok', error: false }]);
+    i.end();
+    expect(when).toHaveBeenCalledTimes(1);
+    // Snapshots carry no arguments: after a JSON restore only the execution record's are seen.
+    expect(a.one('Searched').properties).toMatchObject({
+      query: mode === 'in-process' ? 'raw-query' : 'none',
+      kind: 'string',
+      tool_status: 'success',
+    });
+  });
+
+  it('counts tools without an ID or with an outcome at pause, as before', () => {
+    const a = setup({ eventRules: { tools: { lookup: 'Looked Up' } } });
+    const first = startInteraction({ userId: 'u' });
+    first.recordCall(call());
+    first.recordToolCall(1, [
+      { name: 'lookup' },
+      { id: 'done', name: 'lookup', result: 'ok', error: false },
+    ]);
+    const i = continued(first);
+    i.end();
+    expect(toolCounts(a)).toEqual([2, 0]);
+    expect(toolEvents(a, 'Looked Up')).toEqual([
+      ['done', 'success'],
+      [undefined, 'unknown'],
+    ]);
+  });
+});
+
+it('never counts a pending tool of a run that is not resumed', () => {
+  const a = setup({ eventRules: { tools: { approve_me: 'Approved' } } });
+  const i = startInteraction({ userId: 'u' });
+  i.recordCall(call());
+  i.recordToolCall(1, [{ id: 'call_1', name: 'approve_me' }]);
+  const snapshot = i.pause();
+  expect(toolCounts(a)).toEqual([0]);
+  expect(a.named('Approved')).toHaveLength(0);
+  expect(snapshot?.pending_tools).toEqual([
+    expect.objectContaining({ tool_call_id: 'call_1', tool_name: 'approve_me', settled: false }),
+  ]);
+});
+
+describe('a snapshot written before agent_key', () => {
+  const restoredWithoutAgentKey = (agentName?: string) => {
+    const first = startInteraction({ userId: 'u' });
+    first.recordCall(call('planner'));
+    first.recordToolCall(1, [{ id: 'call_1', name: 'approve_me', agentName }]);
+    const snapshot = portable(first.pause()) as PausedInteraction & {
+      pending_tools?: Array<Record<string, unknown>>;
+    };
+    expect(snapshot.pending_tools).toHaveLength(1);
+    delete snapshot.pending_tools![0]!.agent_key;
+    return startInteraction({ resume: snapshot });
+  };
+
+  it('restores its pending tool and counts it once with its outcome', () => {
+    const a = setup({ eventRules: { tools: { approve_me: 'Approved' } } });
+    const i = restoredWithoutAgentKey();
+    i.recordToolResult('call_1', { error: false });
+    i.end();
+    expect(toolCounts(a)).toEqual([0, 1]);
+    expect(toolEvents(a, 'Approved')).toEqual([['call_1', 'success']]);
+  });
+
+  it('keys a pending tool by its own agent_name', () => {
+    const a = setup({});
+    const i = restoredWithoutAgentKey('planner');
+    // The planner's next call settles its wait, so a later pause counts the tool.
+    i.recordCall(call('planner'));
+    i.pause();
+    expect(toolCounts(a)).toEqual([0, 1]);
+  });
+});
