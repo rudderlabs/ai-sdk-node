@@ -1595,6 +1595,7 @@ export class Interaction {
     };
     const basis = (replacesTwin ? undefined : retained) ?? own;
     if (basis.errorType === 'cancelled') credits = undefined;
+    else if (credits === undefined && basis.errorType && retained) credits = retained.credits;
     const creditsExplicit = credits !== undefined;
     // A hook that pauses detaches a live twin into the closed segment; this report is then a new call.
     const liveTwin =
@@ -2547,6 +2548,7 @@ export class Interaction {
       const c = {
         ...restored,
         // Older snapshots lack matching state: keep their conservative no-match behavior.
+        creditsExplicit: restored.creditsExplicit ?? restored.credits !== undefined,
         usageKnown: restored.usageKnown ?? true,
         fromSpan: restored.fromSpan ?? false,
         matched: restored.matched ?? true,
