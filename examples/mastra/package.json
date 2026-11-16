@@ -12,8 +12,8 @@
   },
   "dependencies": {
     "@ai-sdk/anthropic": "4.0.89",
-    "@mastra/core": "1.83.0",
-    "@mastra/observability": "1.24.0",
+    "@mastra/core": "1.82.0",
+    "@mastra/observability": "1.23.1",
     "@rudderstack/ai": "file:../..",
     "@rudderstack/rudder-sdk-node": "3.1.1",
     "zod": "4.6.7"

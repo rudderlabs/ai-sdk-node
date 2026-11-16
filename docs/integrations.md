@@ -288,7 +288,7 @@ A graph that stops at `interrupt()` ends its answer with `response_status: pause
 Install the Node-only Mastra packages and register the exporter with observability:
 
 ```sh
-npm install --save-exact @rudderstack/ai @mastra/core@1.83.0 @mastra/observability@1.24.0 @ai-sdk/anthropic@4.0.89
+npm install --save-exact @rudderstack/ai @mastra/core@1.82.0 @mastra/observability@1.23.1 @ai-sdk/anthropic@4.0.89
 ```
 
 ```ts
@@ -319,8 +319,8 @@ await mastra.getAgent('support').generate('Hello', {
 await observability.flush();
 ```
 
-The optional peer is `@mastra/core >=1.83.0 <2.0.0`. The tested minimum is 1.83.0,
-paired with `@mastra/observability` 1.24.0 and the AI SDK v7 Anthropic provider
+The optional peer is `@mastra/core >=1.82.0 <2.0.0`. The tested minimum is 1.82.0,
+paired with `@mastra/observability` 1.23.1 and the AI SDK v7 Anthropic provider
 4.0.89. The exporter implements the core interface directly; it has no runtime
 dependency on `@mastra/observability`.
 
