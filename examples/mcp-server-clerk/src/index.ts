@@ -101,6 +101,7 @@ function buildServer(): McpServer {
 
 const app = express();
 app.use(express.json());
+// In production, put rate limiting in front of this route.
 app.post('/mcp', async (req, res) => {
   const auth = await verifyMcpToken(
     new Request(MCP_RESOURCE_URL, {
