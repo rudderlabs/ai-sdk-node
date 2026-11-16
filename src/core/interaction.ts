@@ -1227,7 +1227,9 @@ export class Interaction {
     this.#resumed = resume !== undefined;
     if (resume && r) {
       this.#pauseCount = Math.round(ms(r.pause_count));
-      this.#pausedMs = ms(r.total_paused_ms) + Math.max(0, Date.now() - ms(r.paused_at));
+      // The wait since the snapshot is this restore's pause: backdate() may move time out of it.
+      this.#lastPauseMs = Math.max(0, Date.now() - ms(r.paused_at));
+      this.#pausedMs = ms(r.total_paused_ms) + this.#lastPauseMs;
       if (Array.isArray(r.seen_response_ids)) {
         for (const pair of r.seen_response_ids) {
           if (this.#seen.size >= state.config.limits.maxCallsPerInteraction) break;

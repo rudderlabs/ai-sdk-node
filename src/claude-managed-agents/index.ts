@@ -12,7 +12,7 @@ import { BoundedMap, BoundedSet } from '../core/bounded.js';
 import { checkCaptureContent } from '../core/capture.js';
 import { currentContext, currentInteraction } from '../core/context.js';
 import { safe, warnOnce } from '../core/debug.js';
-import { answerErrorType } from '../core/errors.js';
+import { answerEnd } from '../core/errors.js';
 import {
   nonEmpty,
   startInteraction,
@@ -181,6 +181,16 @@ interface PausedTurn {
 
 /** Turns paused at `requires_action`, by session ID: a later stream of the session resumes them. */
 const pausedTurns = new BoundedMap<string, PausedTurn>('claude-managed-agents.paused');
+
+/** A turn in the caller's interaction whose stream ended before its tools settled. */
+interface OpenBorrowedTurn {
+  interaction: Interaction;
+  recorded: Array<[string, number | undefined]>;
+  blocking: Array<[string, PauseReason]>;
+}
+
+/** By session ID: a later stream in the same caller's interaction settles those tools. */
+const borrowedTurns = new BoundedMap<string, OpenBorrowedTurn>('claude-managed-agents.borrowed');
 
 /** What a session's streams share: event IDs already read and the subagent threads it started. */
 interface SessionState {
@@ -372,15 +382,9 @@ export class SessionTracker {
     }
     const turn = this.#turn;
     if (!turn) return;
-    if (error !== undefined) {
-      // The app's own exception is app_error, as when it ends an answer.
-      const errorType = answerErrorType(error);
-      this.#finish(
-        { status: errorType === 'cancelled' ? 'cancelled' : 'error', errorType },
-        undefined,
-      );
-    } else if (turn.waiting)
-      this.#finish({ status: 'paused', pauseReason: turn.waiting }, undefined);
+    // Ends as an exception ends an answer: the app's own is app_error, a timeout is timeout.
+    if (error !== undefined) this.#finish(answerEnd(error), undefined);
+    else if (turn.waiting) this.#finish({ status: 'paused', pauseReason: turn.waiting }, undefined);
     else this.#finish({ status: 'cancelled', errorType: 'cancelled' }, undefined);
   }
 
@@ -422,12 +426,23 @@ export class SessionTracker {
         context: state.contextStore.getStore(),
       };
       this.#runningAt = undefined;
-      if (turn.continuation && !turn.borrowed) this.#resume(turn);
+      if (turn.borrowed) this.#adoptBorrowed(turn);
+      else if (turn.continuation) this.#resume(turn);
     }
     // Any event after a requires_action idle means the app answered.
     turn.waiting = undefined;
     if (at !== undefined) turn.lastAt = at;
     return turn;
+  }
+
+  /** Takes over the tools an earlier stream of this session left open in the same interaction. */
+  #adoptBorrowed(turn: Turn): void {
+    if (!this.#sessionId) return;
+    const open = borrowedTurns.get(this.#sessionId);
+    if (!open || open.interaction !== turn.borrowed) return;
+    borrowedTurns.delete(this.#sessionId);
+    for (const [id, at] of open.recorded) turn.recorded.set(id, at);
+    for (const [id, reason] of open.blocking) turn.blocking.set(id, reason);
   }
 
   /** Resumes this session's paused answer now, with the tools it was waiting on. */
@@ -551,13 +566,14 @@ export class SessionTracker {
       tool.error = event.is_error === true;
       return;
     }
-    // A tool already recorded into the answer (past the call cap).
-    if (!turn.recorded.has(toolId) || !turn.interaction) return;
+    // A tool already recorded into the answer (past the call cap, or in the caller's interaction).
+    const interaction = turn.interaction ?? turn.borrowed;
+    if (!turn.recorded.has(toolId) || !interaction) return;
     const startedAt = turn.recorded.get(toolId);
     turn.recorded.delete(toolId);
     const durationMs =
       startedAt !== undefined && at !== undefined ? Math.max(0, at - startedAt) : undefined;
-    turn.interaction.recordToolResult(
+    interaction.recordToolResult(
       toolId,
       errorType
         ? { error: true, errorType, durationMs }
@@ -729,6 +745,13 @@ export class SessionTracker {
     if (turn.borrowed && interaction === turn.borrowed) {
       interaction.keepAnswer(turn.answer);
       interaction.hintOutcome(end.status, end.errorType, end.pauseReason);
+      // A reconnect in the same interaction settles the tools still open.
+      if (this.#sessionId && turn.recorded.size)
+        borrowedTurns.set(this.#sessionId, {
+          interaction,
+          recorded: [...turn.recorded.entries()],
+          blocking: [...turn.blocking.entries()],
+        });
       return;
     }
     if (end.status === 'paused') {
@@ -761,6 +784,8 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
   readonly #tracker: SessionTracker | undefined;
   #iterator: AsyncIterator<T> | Iterator<T> | undefined;
   #done = false;
+  /** Reads waiting on the source. */
+  #pending = 0;
 
   constructor(source: AsyncIterable<T> | Iterable<T>, tracker: SessionTracker | undefined) {
     this.#source = source;
@@ -778,12 +803,17 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
         ? this.#source[Symbol.asyncIterator]()
         : this.#source[Symbol.iterator]();
     let result: IteratorResult<T>;
+    this.#pending++;
     try {
       result = await this.#iterator.next();
     } catch (error) {
-      this.#finish(error);
+      if (!this.#done) this.#finish(error);
       throw error;
+    } finally {
+      this.#pending--;
     }
+    // Closed while the read waited: pass the event on, but its turn has ended.
+    if (this.#done) return result.done ? { done: true, value: undefined } : result;
     if (result.done) {
       this.#finish(undefined);
       return { done: true, value: undefined };
@@ -819,14 +849,13 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
 
   async #closeSource(): Promise<void> {
     try {
-      if (this.#iterator) {
-        await this.#iterator.return?.();
-        return;
-      }
-      // Never read: abort an Anthropic stream's request, else close the source's own iterator.
       const controller = (this.#source as { controller?: { abort?: () => void } }).controller;
-      if (typeof controller?.abort === 'function') controller.abort();
-      else
+      const abortable = typeof controller?.abort === 'function';
+      // Never read, or a read still waits for data: abort an Anthropic stream's request, so the
+      // waiting read settles and return() below does not wait for the next event.
+      if (abortable && (!this.#iterator || this.#pending > 0)) controller?.abort?.();
+      if (this.#iterator) await this.#iterator.return?.();
+      else if (!abortable)
         await (
           Symbol.asyncIterator in this.#source
             ? this.#source[Symbol.asyncIterator]()

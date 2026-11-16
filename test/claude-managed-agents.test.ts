@@ -2,7 +2,13 @@ import { readFileSync, writeFileSync } from 'node:fs';
 import Anthropic from '@anthropic-ai/sdk';
 import { readCassette, type Cassette } from '@internal/testkit';
 import { describe, expect, it, vi } from 'vitest';
-import { aiContext, aiInteraction, configure, registerPrice } from '../src/index.ts';
+import {
+  aiContext,
+  aiInteraction,
+  configure,
+  registerPrice,
+  startInteraction,
+} from '../src/index.ts';
 import type { PausedInteraction } from '../src/core/interaction.ts';
 import { isolated } from '../src/core/classify.ts';
 import {
@@ -637,5 +643,105 @@ describe('trackSessionEvents', () => {
     expect(analytics.response().tool_breakdown).toEqual([
       { tool_name: 'bash', call_count: 1, error_count: 1, error_types: { denied: 1 } },
     ]);
+  });
+
+  it('aborts a pending Anthropic read on return and throw', async () => {
+    setup();
+    for (const stop of ['return', 'throw'] as const) {
+      const controller = new AbortController();
+      // An SDK stream's generator, waiting for its next SSE event.
+      async function* waiting(): AsyncGenerator {
+        yield await new Promise((_, reject) => {
+          controller.signal.addEventListener('abort', () => reject(new Error('aborted')));
+        });
+      }
+      const iterator = waiting();
+      const source = { controller, [Symbol.asyncIterator]: () => iterator };
+      const tracked = trackSessionEvents(source, { session: { id: `sesn_pending_${stop}` } });
+      const read = tracked.next().catch(() => 'rejected');
+      if (stop === 'return') await tracked.return?.();
+      else await expect(tracked.throw?.(new Error('stop'))).rejects.toThrow('stop');
+      expect(controller.signal.aborted).toBe(true);
+      expect(await read).toBe('rejected');
+    }
+  });
+
+  it('settles tools across a reconnect in the same caller interaction', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const [first, second] = fixture.scenarios.find(
+      (s) => s.name === 'custom_tool_error_after_resume',
+    )!.streams;
+    const session = { id: 'sesn_borrowed_reconnect', agent: { model: 'claude-haiku-5-5' } };
+    await aiInteraction({ userId: 'u' }, async (caller) => {
+      for await (const _ of trackSessionEvents(list(first!.events!), { session }));
+      for await (const _ of trackSessionEvents(list(second!.events!), { session }));
+      caller.end({ status: 'success' });
+    });
+    expect(analytics.response().tool_breakdown).toEqual([
+      expect.objectContaining({ call_count: 1, error_count: 1, duration_ms: 1600 }),
+    ]);
+  });
+
+  it('opens no answer for a read that resolves after close', async () => {
+    const analytics = setup();
+    configure({ limits: { maxCallsPerInteraction: 1 } });
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => (release = resolve));
+    async function* source() {
+      yield { id: 'sevt_late_u', type: 'user.message', content: [] };
+      await gate;
+      yield {
+        id: 'sevt_late_c',
+        type: 'span.model_request_end',
+        is_error: false,
+        model_usage: { input_tokens: 1, output_tokens: 1 },
+      };
+    }
+    const tracked = trackSessionEvents(source(), { session: { id: 'sesn_late_read' } });
+    await tracked.next();
+    const pending = tracked.next();
+    const closing = tracked.return?.();
+    release();
+    await pending;
+    await closing;
+    configure({ limits: null });
+    expect(analytics.events.map((e) => e.event)).toEqual([
+      'ai_user_prompt_created',
+      'ai_response_received',
+    ]);
+  });
+
+  it('ends a turn a stream timeout stopped with the timeout status', async () => {
+    const analytics = setup();
+    const events = fixture.scenarios.find((s) => s.name === 'text_turn_capture')!.streams[0]!
+      .events!;
+    async function* timingOut() {
+      yield* events.slice(0, 3);
+      throw new Anthropic.APIConnectionTimeoutError();
+    }
+    await expect(async () => {
+      for await (const _ of trackSessionEvents(timingOut(), { session: { id: 'sesn_timeout' } }));
+    }).rejects.toThrow();
+    expect(analytics.response()).toMatchObject({
+      response_status: 'timeout',
+      error_type: 'timeout',
+    });
+  });
+
+  it('backdates a segment restored from a snapshot like one resumed in process', async () => {
+    const analytics = setup();
+    vi.useFakeTimers({ toFake: ['Date', 'performance'] });
+    try {
+      const first = startInteraction({ userId: 'u' });
+      const snapshot = JSON.parse(JSON.stringify(first.pause()));
+      vi.advanceTimersByTime(60_000);
+      const restored = startInteraction({ userId: 'u', resume: snapshot });
+      restored.backdate(Date.now() - 10_000);
+      restored.end({ status: 'success' });
+    } finally {
+      vi.useRealTimers();
+    }
+    const final = analytics.named('ai_response_received').at(-1)!.properties;
+    expect([final.latency_ms, final.total_paused_ms]).toEqual([10_000, 50_000]);
   });
 });
