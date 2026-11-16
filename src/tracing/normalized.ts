@@ -16,7 +16,12 @@ import type { SpanCapture } from '../core/capture.js';
 import { summarizeGenAi } from './genai.js';
 import { defaultIdentity } from './identity.js';
 import { getScopeAttributes, hrTimeToNanos, spanToOtlp, type OtlpTraceRequest } from './otlp.js';
-import { jsonByteLength, truncateToFit, truncateToMinimum } from './truncate.js';
+import { jsonByteLength, truncateToFit } from './truncate.js';
+import {
+  mandatorySpanCore,
+  shedSpanAttributes,
+  SPAN_COMPLETION_RESERVE_BYTES,
+} from './span-budget.js';
 import type { GenAiSummary, SpanIdentity, SpanTrackMessage, WrapperLibrary } from './types.js';
 
 const SPAN_KIND_NAMES: Record<number, string> = {
@@ -49,6 +54,8 @@ export interface NormalizedSpanOptions {
   genAi?: GenAiSummary | undefined;
   integration?: string | undefined;
   wrapperLibrary?: WrapperLibrary | undefined;
+  /** Core captured only when this SDK span committed suppression of an OTel span. */
+  deliveryCore?: SpanTrackMessage | undefined;
 }
 
 /** UTC ISO 8601 with millisecond precision, truncating (not rounding) sub-millisecond digits. */
@@ -67,15 +74,15 @@ function wrapperLibrary(options: NormalizedSpanOptions): WrapperLibrary {
 }
 
 /** The untrimmable destination fields must fit the same UTF-8 budget as span delivery. */
-export function normalizedSpanDestinationFits(
+export function normalizedSpanDeliveryCore(
   span: NormalizedSpan,
   options: NormalizedSpanOptions,
-): boolean {
-  const message = buildSpanTrackMessage(span, options);
-  const otlp = message.properties.otlp as OtlpTraceRequest;
-  // Delivery measures with truncated=false until the message fits, then sets the flag.
-  truncateToMinimum(otlp);
-  return jsonByteLength(message) <= (options.maxEventBytes ?? DEFAULT_MAX_EVENT_BYTES);
+): SpanTrackMessage | undefined {
+  const core = mandatorySpanCore(buildSpanTrackMessage(span, options));
+  return jsonByteLength(core) + SPAN_COMPLETION_RESERVE_BYTES <=
+    (options.maxEventBytes ?? DEFAULT_MAX_EVENT_BYTES)
+    ? core
+    : undefined;
 }
 function spanMessageContext(options: NormalizedSpanOptions) {
   return { ...options.messageContext, wrapperLibrary: wrapperLibrary(options) };
@@ -99,6 +106,10 @@ export function normalizedSpanToTrackMessage(
   );
   properties.truncated = truncated;
   if (!fits) {
+    if (options.deliveryCore) {
+      shedSpanAttributes(message, options.deliveryCore, maxBytes);
+      return message;
+    }
     debug(
       `[rudderstack-ai] span ${span.spanContext().spanId} (${span.name}) exceeds maxEventBytes=${maxBytes} after truncation; dropped`,
     );

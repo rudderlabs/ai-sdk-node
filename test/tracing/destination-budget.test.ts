@@ -1,8 +1,9 @@
 import { expect, it } from 'vitest';
 import {
-  normalizedSpanDestinationFits,
+  normalizedSpanDeliveryCore,
   normalizedSpanToTrackMessage,
 } from '../../src/tracing/normalized.ts';
+import { SPAN_COMPLETION_RESERVE_BYTES } from '../../src/tracing/span-budget.ts';
 import { jsonByteLength } from '../../src/tracing/truncate.ts';
 import { MIN_TRUNCATED_VALUE_BYTES, TRUNCATION_SUFFIX } from '../../src/tracing/constants.ts';
 import { fixtureToSpan } from './helpers.ts';
@@ -34,16 +35,14 @@ const options = {
   contentMasked: true,
 };
 
-it('includes the full SDK envelope and accepts context exactly at the byte limit', () => {
+it('measures the admitted core including identity, context and completion reserve', () => {
   const span = fixtureToSpan(base);
-  const empty = normalizedSpanToTrackMessage(span, { ...options, messageContext: { blob: '' } })!;
-  const remaining = 32_000 - jsonByteLength(empty);
+  const core = normalizedSpanDeliveryCore(span, { ...options, messageContext: { blob: '' } })!;
+  const remaining = 32_000 - jsonByteLength(core) - SPAN_COMPLETION_RESERVE_BYTES;
   const atLimit = { ...options, messageContext: { blob: 'a'.repeat(remaining) } };
-  const message = normalizedSpanToTrackMessage(span, atLimit)!;
-  expect(jsonByteLength(message)).toBe(32_000);
-  expect(normalizedSpanDestinationFits(span, atLimit)).toBe(true);
+  expect(normalizedSpanDeliveryCore(span, atLimit)).toBeDefined();
   const tooLarge = { ...options, messageContext: { blob: 'a'.repeat(remaining + 1) } };
-  expect(normalizedSpanDestinationFits(span, tooLarge)).toBe(false);
+  expect(normalizedSpanDeliveryCore(span, tooLarge)).toBeUndefined();
   expect(normalizedSpanToTrackMessage(span, tooLarge)).toBeUndefined();
 });
 
@@ -57,10 +56,7 @@ it('retains the truncation floor in nested attribute values rather than removing
   });
   const minMessage = normalizedSpanToTrackMessage(floor, options)!;
   const budget = jsonByteLength(minMessage);
-  expect(normalizedSpanDestinationFits(span, { ...options, maxEventBytes: budget })).toBe(true);
-  expect(normalizedSpanDestinationFits(span, { ...options, maxEventBytes: budget - 1 })).toBe(
-    false,
-  );
+  // Non-suppressing delivery still retains the value floor and every optional key.
   const delivered = normalizedSpanToTrackMessage(span, { ...options, maxEventBytes: budget })!;
   expect(delivered.properties.truncated).toBe(true);
   expect(JSON.stringify(delivered.properties.otlp)).toContain(minimum);
@@ -72,6 +68,70 @@ it('cannot shorten the GenAI summary even when its source OTLP attribute can be 
     ...base,
     attributes: { ...base.attributes, 'gen_ai.request.model': 'm'.repeat(33_000) },
   });
-  expect(normalizedSpanDestinationFits(span, options)).toBe(false);
+  expect(normalizedSpanDeliveryCore(span, options)).toBeUndefined();
   expect(normalizedSpanToTrackMessage(span, options)).toBeUndefined();
+});
+
+it('sheds content before other optional attributes, largest first, retaining the admitted core', () => {
+  const initial = fixtureToSpan(base);
+  const deliveryCore = normalizedSpanDeliveryCore(initial, options)!;
+  const enriched = fixtureToSpan({
+    ...base,
+    attributes: {
+      ...base.attributes,
+      'gen_ai.input.messages': Array(100).fill('input'),
+      'gen_ai.output.messages': Array(100).fill('output'),
+      'gen_ai.tool.call.arguments': Array(100).fill('argument'),
+      largest: Array(100).fill(123),
+      smaller: Array(10).fill(123),
+      tiny: 1,
+    },
+  });
+  const withoutLarge = fixtureToSpan({
+    ...base,
+    attributes: { ...base.attributes, smaller: Array(10).fill(123), tiny: 1 },
+  });
+  const maxEventBytes = jsonByteLength(normalizedSpanToTrackMessage(withoutLarge, options)!);
+  const message = normalizedSpanToTrackMessage(enriched, {
+    ...options,
+    deliveryCore,
+    maxEventBytes,
+  })!;
+  expect(jsonByteLength(message)).toBeLessThanOrEqual(maxEventBytes);
+  expect(message.properties.truncated).toBe(true);
+  expect(message.properties.gen_ai).toMatchObject({
+    operation_name: 'chat',
+    provider_name: 'openai',
+    request_model: 'model',
+  });
+  const encoded = JSON.stringify(message.properties.otlp);
+  expect(encoded).not.toContain('gen_ai.input.messages');
+  expect(encoded).not.toContain('gen_ai.output.messages');
+  expect(encoded).not.toContain('gen_ai.tool.call.arguments');
+  expect(encoded).not.toContain('largest');
+  expect(encoded).toContain('smaller');
+  expect(encoded).toContain('tiny');
+  expect(enriched.attributes.largest).toHaveLength(100);
+});
+
+it('falls back to admitted request values when integration enrichment grows the mandatory fields', () => {
+  const initial = fixtureToSpan(base);
+  const deliveryCore = normalizedSpanDeliveryCore(initial, options)!;
+  const enriched = fixtureToSpan({
+    ...base,
+    name: 'enriched'.repeat(10_000),
+    attributes: { ...base.attributes, 'gen_ai.request.model': 'm'.repeat(40_000) },
+  });
+  const message = normalizedSpanToTrackMessage(enriched, { ...options, deliveryCore })!;
+  expect(jsonByteLength(message)).toBeLessThanOrEqual(32_000);
+  expect(message.properties).toMatchObject({ truncated: true, span_name: base.name });
+  expect(message.properties.gen_ai).toMatchObject({ request_model: 'model' });
+});
+
+it('still drops an oversized non-suppressing span after ordinary truncation', () => {
+  const enriched = fixtureToSpan({
+    ...base,
+    attributes: { ...base.attributes, 'gen_ai.response.model': 'm'.repeat(40_000) },
+  });
+  expect(normalizedSpanToTrackMessage(enriched, options)).toBeUndefined();
 });

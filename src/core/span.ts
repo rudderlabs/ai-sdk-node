@@ -3,15 +3,16 @@ import type * as OtelApi from '@opentelemetry/api';
 import { randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 import type { NormalizedSpan } from '../tracing/normalized-types.js';
-import {
-  normalizedSpanDestinationFits,
-  normalizedSpanToTrackMessage,
-} from '../tracing/normalized.js';
+import { normalizedSpanDeliveryCore, normalizedSpanToTrackMessage } from '../tracing/normalized.js';
 import { LIBRARY_NAME, SYSTEM_ANONYMOUS_ID } from './constants.js';
 import { resolveIdentity } from './cookies.js';
 import { stripBinary } from './normalize.js';
 import type { AnalyticsClient, MessageContext } from './types.js';
-import type { WrapperLibrary as SpanTrackWrapper, SpanIdentity } from '../tracing/types.js';
+import type {
+  WrapperLibrary as SpanTrackWrapper,
+  SpanIdentity,
+  SpanTrackMessage,
+} from '../tracing/types.js';
 import { rememberClient } from './emit.js';
 import { reportError, safe } from './debug.js';
 import type { CallContent } from './call-content.js';
@@ -64,6 +65,9 @@ export interface WrapperSpan extends SdkSpanContext {
   /** The currently known SDK message fields used before covering an OTel call. */
   spanName?: string;
   spanAttributes?: Record<string, unknown>;
+  /** Admitted core when OTel suppression was committed; completion may shed optional fields. */
+  deliveryCore?: SpanTrackMessage | undefined;
+  otelCovered?: boolean | undefined;
 }
 const validTrace = (id: unknown): id is string =>
   typeof id === 'string' && /^[a-f0-9]{32}$/.test(id) && !/^0+$/.test(id);
@@ -122,6 +126,7 @@ function otelCallContext(
       spanId: string;
       parentSpanId: string | undefined;
       otelReplacement: OtelCallOwner | undefined;
+      deliveryCore?: SpanTrackMessage | undefined;
     }
   | undefined {
   try {
@@ -138,15 +143,13 @@ function otelCallContext(
       : validSpan(parent?.spanId)
         ? parent.spanId
         : undefined;
-    if (
-      !canSendSpan({
-        ...destination,
-        traceId,
-        spanId: seen.replaced ? destination.spanId : spanId,
-        parentSpanId,
-      })
-    )
-      return undefined;
+    const candidate = {
+      ...destination,
+      traceId,
+      spanId: seen.replaced ? destination.spanId : spanId,
+      parentSpanId,
+    };
+    if (!canSendSpan(candidate)) return undefined;
     if (seen.replaced)
       return { traceId, spanId: randomId(8), parentSpanId: spanId, otelReplacement: undefined };
     seen.replaced = true;
@@ -157,6 +160,7 @@ function otelCallContext(
       spanId,
       parentSpanId,
       otelReplacement: seen,
+      deliveryCore: candidate.deliveryCore,
     };
   } catch {
     return undefined;
@@ -175,26 +179,29 @@ export function sdkOwnsCall(interaction: Interaction): boolean {
           : active.call
             ? (active as WrapperSpan)
             : undefined;
-      if (call && canSendSpan(call)) return true;
+      if (call && canSendSpan(call)) {
+        call.otelCovered = true;
+        return true;
+      }
     }
     active = active.parent;
   }
   return false;
 }
 function canSendSpan(ctx: WrapperSpan): boolean {
-  return (
-    !!ctx.analytics &&
-    normalizedSpanDestinationFits(
-      sdkNormalizedSpan(
-        ctx,
-        ctx.spanName ?? 'chat',
-        ctx.spanAttributes ?? {},
-        ctx.interaction,
-        ctx.error,
-      ),
-      sdkSpanOptions(ctx),
-    )
+  if (!ctx.analytics) return false;
+  if (ctx.deliveryCore) return true;
+  ctx.deliveryCore = normalizedSpanDeliveryCore(
+    sdkNormalizedSpan(
+      ctx,
+      ctx.spanName ?? 'chat',
+      ctx.spanAttributes ?? {},
+      ctx.interaction,
+      ctx.error,
+    ),
+    sdkSpanOptions(ctx),
   );
+  return ctx.deliveryCore !== undefined;
 }
 function capturedDestination(interaction: Interaction | undefined) {
   const context = state.contextStore.getStore();
@@ -285,6 +292,7 @@ function sdkSpanOptions(ctx: WrapperSpan, contentMasked = false) {
     messageContext: ctx.messageContext,
     wrapperLibrary: ctx.messageContext?.wrapperLibrary as SpanTrackWrapper | undefined,
     traceIdentityFallback: false,
+    deliveryCore: ctx.otelReplaced || ctx.otelCovered ? ctx.deliveryCore : undefined,
   };
 }
 function sdkNormalizedSpan(
