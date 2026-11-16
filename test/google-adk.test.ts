@@ -513,3 +513,155 @@ it.each([
     expect(analytics.response()).toMatchObject({ finish_reason: finish, response_status: status });
   },
 );
+
+describe('review fixes', () => {
+  it('records an SSE request once with the usage of its last non-partial response', async () => {
+    const analytics = setup({ emitLlmCalls: true, toolBreakdown: true });
+    const r = runtime();
+    llm.script(
+      'google.stream',
+      {
+        sse: [
+          {
+            data: response(
+              [{ text: 'Checking ' }],
+              { promptTokenCount: 30, candidatesTokenCount: 1, thoughtsTokenCount: 0 },
+              '',
+            ),
+          },
+          { data: response([toolPart()]) },
+        ],
+      },
+      { sse: [{ data: response([{ text: 'Shipped' }]) }] },
+    );
+    await run(r, 'Order 1234', true);
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 2,
+      tool_call_count: 1,
+      total_input_tokens: 90,
+      total_output_tokens: 40,
+    });
+    const calls = analytics.named('ai_llm_response_received');
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.properties.finish_reason).toBe('tool_calls');
+  });
+
+  it('hints a run failure to a borrowed interaction', async () => {
+    const analytics = setup();
+    const r = runtime();
+    const before = vi.fn(async () => {
+      throw new Error('application failure');
+    });
+    r.runner = new Runner({
+      agent: new LlmAgent({ name: 'broken', model: r.model, beforeAgentCallback: [before] }),
+      appName: 'test',
+      sessionService: r.sessionService,
+      plugins: [r.plugin],
+    });
+    await aiInteraction({ userId: 'outer' }, async () => {
+      await run(r).catch(() => undefined);
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'app_error',
+    });
+  });
+
+  it("fails the answer when the agent's afterModelCallback throws after a recorded response", async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const r = runtime();
+    const after = vi.fn(async () => {
+      throw new Error('after model failure');
+    });
+    r.runner = new Runner({
+      agent: new LlmAgent({ name: 'support', model: r.model, afterModelCallback: [after] }),
+      appName: 'test',
+      sessionService: r.sessionService,
+      plugins: [r.plugin],
+    });
+    script('answer');
+    await run(r).catch(() => undefined);
+    expect(after).toHaveBeenCalled();
+    expect(analytics.response()).toMatchObject({ response_status: 'error', llm_call_count: 1 });
+    expect(analytics.one('ai_llm_response_received').properties.error_type).toBeUndefined();
+  });
+
+  it('keeps a streamed MAX_TOKENS response billed and the answer incomplete', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const r = runtime();
+    llm.script('google.stream', {
+      sse: [
+        { data: response([{ text: 'Cut ' }], { candidatesTokenCount: 2 }, '') },
+        { data: response([{ text: 'off' }], {}, 'MAX_TOKENS') },
+      ],
+    });
+    await run(r, 'Hello', true);
+    const call = analytics.one('ai_llm_response_received').properties;
+    expect(call.finish_reason).toBe('length');
+    expect(call.error_type).toBeUndefined();
+    expect(typeof call.cost_usd).toBe('number');
+    expect(analytics.response()).toMatchObject({
+      response_status: 'incomplete',
+      llm_call_count: 1,
+    });
+  });
+
+  it('records no call when a before-model callback answers from a cache', async () => {
+    const analytics = setup();
+    const r = runtime();
+    const cached = vi.fn(async () => ({
+      content: { role: 'model', parts: [{ text: 'cached answer' }] },
+    }));
+    r.runner = new Runner({
+      agent: new LlmAgent({ name: 'support', model: r.model, beforeModelCallback: [cached] }),
+      appName: 'test',
+      sessionService: r.sessionService,
+      plugins: [r.plugin],
+    });
+    await run(r);
+    expect(llm.requests).toHaveLength(0);
+    expect(analytics.response()).toMatchObject({ response_status: 'success', llm_call_count: 0 });
+  });
+
+  it('treats an UNKNOWN_ERROR response as a failure and a prompt block as content_filter', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const r = runtime();
+    llm.script('google.generate', {
+      json: { modelVersion: MODEL, usageMetadata: { promptTokenCount: 5 } },
+    });
+    await run(r);
+    const failed = analytics.one('ai_llm_response_received').properties;
+    expect(failed.finish_reason).not.toBe('content_filter');
+    expect(failed.error_type).toBe('api_error');
+    expect(analytics.response()).toMatchObject({ response_status: 'error' });
+
+    const blocked = setup({ emitLlmCalls: true });
+    llm.script('google.generate', {
+      json: {
+        modelVersion: MODEL,
+        promptFeedback: { blockReason: 'SAFETY' },
+        usageMetadata: { promptTokenCount: 5 },
+      },
+    });
+    await run(runtime(), 'Hello', false, 'chat-2');
+    expect(blocked.one('ai_llm_response_received').properties.finish_reason).toBe('content_filter');
+  });
+
+  it('does not count a tool result with a null error field as a failure', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const r = runtime();
+    r.agent.tools = [
+      new FunctionTool({
+        name: 'lookup_order',
+        description: 'Look up an order',
+        parameters: z.object({ orderId: z.string() }),
+        execute: async () => ({ data: 'ok', error: null }),
+      }),
+    ];
+    script('tool');
+    await run(r, 'Order 1234');
+    expect(analytics.response().tool_breakdown).toEqual([
+      expect.objectContaining({ tool_name: 'lookup_order', error_count: 0 }),
+    ]);
+  });
+});

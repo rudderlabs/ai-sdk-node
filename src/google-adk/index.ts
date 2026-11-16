@@ -34,7 +34,9 @@ interface ModelCall {
   streaming: boolean;
   firstTokenAt?: number;
   inputMessages?: GenAiMessage[] | undefined;
+  /** Non-partial responses of this request, merged; SSE sends several (flushes, then usage). */
   response?: LlmResponse;
+  endedAt?: number;
 }
 interface ToolCall {
   startedAt: number;
@@ -46,6 +48,8 @@ interface Turn {
   interaction: Interaction;
   owned: boolean;
   calls: BoundedMap<object, ModelCall>;
+  /** Requests already recorded, so a later model error still fails the answer. */
+  recorded: WeakSet<object>;
   tools: BoundedMap<Context, ToolCall>;
   errorType?: string | undefined;
   answer?: string | undefined;
@@ -54,6 +58,21 @@ interface Turn {
 type Params<K extends keyof BasePlugin> = BasePlugin[K] extends (params: infer P) => unknown
   ? P
   : never;
+const UNKNOWN_ERROR = 'UNKNOWN_ERROR';
+
+/** Merges a request's non-partial responses: parts in order, the latest usage and finish. */
+function mergeResponse(prev: LlmResponse | undefined, next: LlmResponse): LlmResponse {
+  if (!prev) return next;
+  const parts = [...(prev.content?.parts ?? []), ...(next.content?.parts ?? [])];
+  const merged: LlmResponse = {
+    ...prev,
+    ...Object.fromEntries(Object.entries(next).filter(([, v]) => v !== undefined)),
+  };
+  if (parts.length)
+    merged.content = { role: next.content?.role ?? prev.content?.role ?? 'model', parts };
+  return merged;
+}
+
 const textOf = (response: { content?: LlmResponse['content'] }): string | undefined => {
   const text = response.content?.parts
     ?.filter((p) => !p.thought)
@@ -105,6 +124,7 @@ export class RudderStackAdkPlugin extends BasePlugin {
         interaction,
         owned: !borrowed,
         calls: new BoundedMap('google-adk.calls'),
+        recorded: new WeakSet(),
         tools: new BoundedMap('google-adk.tools'),
       });
     }, 'google-adk.beforeRun');
@@ -116,6 +136,7 @@ export class RudderStackAdkPlugin extends BasePlugin {
       const { callbackContext: ctx, llmRequest } = params;
       const turn = this.#turns.get(ctx.invocationId);
       if (!turn || turn.interaction.ended) return;
+      this.#settle(turn, ctx.agentName);
       // ADK constructs fresh Context objects for each hook, but shares the request event's
       // eventActions. Identity pairs a request even across parallel agents and reused names.
       const agent = ctx.invocationContext.agent;
@@ -156,11 +177,13 @@ export class RudderStackAdkPlugin extends BasePlugin {
         call.firstTokenAt = Date.now();
         turn.interaction.firstTokenAt(call.firstTokenAt);
       }
-      // Usage on partial SSE responses is a running total. ADK supplies an aggregated final
-      // response; only that response records the request, with its final usage (never a sum).
-      call.response = llmResponse;
+      // Partial SSE responses carry running totals and are never recorded. ADK then sends one or
+      // more non-partial responses (text and tool flushes, then usage); they are merged and the
+      // request is recorded when the agent moves on (next request, a tool, or the run's end).
       if (llmResponse.partial) return;
-      this.#record(turn, ctx.eventActions, call, llmResponse);
+      call.response = mergeResponse(call.response, llmResponse);
+      call.endedAt = Date.now();
+      if (!call.streaming) this.#record(turn, ctx.eventActions, call, call.response);
     }, 'google-adk.afterModel');
     return Promise.resolve(undefined);
   }
@@ -173,14 +196,21 @@ export class RudderStackAdkPlugin extends BasePlugin {
     errorType?: string,
   ): void {
     turn.calls.delete(key);
+    turn.recorded.add(key);
     const usage = usageOf(response.usageMetadata);
     const tools = response.content?.parts?.flatMap((p) =>
       p.functionCall?.name ? [{ name: p.functionCall.name, arguments: p.functionCall.args }] : [],
     );
+    // ADK copies a non-STOP finish reason into errorCode (MAX_TOKENS, SAFETY): that is a finish,
+    // not a failure. Without a finish reason, errorCode is a prompt block reason or UNKNOWN_ERROR.
+    const blocked =
+      !response.finishReason &&
+      response.errorCode !== undefined &&
+      response.errorCode !== UNKNOWN_ERROR;
     const finishReason = finishReasonOf(
       {
         candidates: response.finishReason ? [{ finishReason: response.finishReason }] : [],
-        ...(response.errorCode && !response.finishReason
+        ...(blocked && response.errorCode
           ? { promptFeedback: { blockReason: response.errorCode } }
           : {}),
       },
@@ -188,7 +218,7 @@ export class RudderStackAdkPlugin extends BasePlugin {
     );
     const failure =
       errorType ??
-      (response.errorCode && finishReason !== 'content_filter'
+      (response.errorCode && !blocked && response.errorCode !== response.finishReason
         ? errorTypeForError({ code: response.errorCode, message: response.errorMessage })
         : undefined);
     if (failure) turn.errorType = failure;
@@ -203,6 +233,7 @@ export class RudderStackAdkPlugin extends BasePlugin {
       errorType: failure,
       finishReason,
       startedAt: call.startedAt,
+      endedAt: call.endedAt,
       firstTokenAt: call.firstTokenAt,
       inputMessages: call.inputMessages,
       outputText: textOf(response),
@@ -214,9 +245,12 @@ export class RudderStackAdkPlugin extends BasePlugin {
     safe(() => {
       const { callbackContext: ctx, error } = params;
       const turn = this.#turns.get(ctx.invocationId);
-      const call = turn?.calls.get(ctx.eventActions);
-      if (turn && call)
-        this.#record(turn, ctx.eventActions, call, call.response, errorTypeForError(error));
+      if (!turn) return;
+      const call = turn.calls.get(ctx.eventActions);
+      if (call) this.#record(turn, ctx.eventActions, call, call.response, errorTypeForError(error));
+      // An agent's own afterModelCallback threw after the response was recorded: ADK turns it
+      // into an error event, not a run error, so the answer fails here.
+      else if (turn.recorded.has(ctx.eventActions)) turn.errorType ??= classifyError(error);
     }, 'google-adk.modelError');
     return Promise.resolve(undefined);
   }
@@ -226,6 +260,7 @@ export class RudderStackAdkPlugin extends BasePlugin {
       const { tool, toolArgs, toolContext: ctx } = params;
       const turn = this.#turns.get(ctx.invocationId);
       if (!turn) return;
+      this.#settle(turn, ctx.agentName);
       turn.tools.set(ctx, {
         startedAt: Date.now(),
         name: tool.name,
@@ -244,7 +279,10 @@ export class RudderStackAdkPlugin extends BasePlugin {
     const call = turn.tools.get(key);
     turn.tools.delete(key);
     const failed =
-      error !== undefined || (result !== null && typeof result === 'object' && 'error' in result);
+      error !== undefined ||
+      (result !== null &&
+        typeof result === 'object' &&
+        (result as Record<string, unknown>).error != null);
     turn.interaction.recordToolCall(1, [
       {
         id: ctx.functionCallId,
@@ -310,13 +348,26 @@ export class RudderStackAdkPlugin extends BasePlugin {
     const errorType = ctx.abortSignal?.aborted
       ? 'cancelled'
       : (turn.errorType ?? (error ? classifyError(error) : undefined));
-    for (const [key, call] of turn.calls)
-      this.#record(turn, key, call, call.response, errorType ?? 'cancelled');
+    for (const [key, call] of turn.calls) {
+      // A before-model callback that returned a cached response skips the model: no request.
+      if (!call.response && !errorType) turn.calls.delete(key);
+      else if (call.response && (!errorType || call.streaming))
+        this.#record(turn, key, call, call.response, errorType);
+      else this.#record(turn, key, call, call.response, errorType ?? 'cancelled');
+    }
     if (turn.owned)
       turn.interaction.end({
         responseText: turn.answer,
         ...(errorType ? { errorType, status: statusForErrorType(errorType) } : {}),
       });
+    else if (errorType) turn.interaction.hintOutcome(statusForErrorType(errorType), errorType);
+  }
+
+  /** Records the agent's streamed requests that already got their responses. */
+  #settle(turn: Turn, agentName: string): void {
+    for (const [key, call] of turn.calls)
+      if (call.streaming && call.response && call.agentName === agentName)
+        this.#record(turn, key, call, call.response);
   }
 
   override afterRunCallback(params: Params<'afterRunCallback'>): Promise<void> {
