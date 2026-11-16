@@ -347,7 +347,13 @@ const USER_AGENT_CLIENTS: Readonly<Record<string, string>> = {
   'openai-mcp': 'openai-mcp',
   codex_cli_rs: 'codex-mcp-client',
   opencode: 'opencode',
+  'claude-user': 'Anthropic/ClaudeAI',
+  'codex-mcp-client': 'codex-mcp-client',
+  'copilot-cli': 'copilot-cli',
+  'devin-mcp-client': 'rmcp',
 };
+/** Products whose User-Agent version is their own, not the clientInfo version of the name they map to. */
+const USER_AGENT_VERSIONLESS = new Set(['devin-mcp-client']);
 const USER_AGENT_VERSION = /^[0-9][0-9A-Za-z.+-]{0,31}$/;
 
 /** Built-in last client fallback on HTTP: a known client from the User-Agent's first product token, else `other`. */
@@ -362,7 +368,7 @@ export function clientFromUserAgent(
   );
   const name = Object.hasOwn(USER_AGENT_CLIENTS, key) ? USER_AGENT_CLIENTS[key] : undefined;
   if (!name) return { name: 'other' };
-  const version = slash < 0 ? '' : product.slice(slash + 1);
+  const version = slash < 0 || USER_AGENT_VERSIONLESS.has(key) ? '' : product.slice(slash + 1);
   return USER_AGENT_VERSION.test(version) ? { name, version } : { name };
 }
 
