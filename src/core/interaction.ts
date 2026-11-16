@@ -2411,17 +2411,18 @@ export class Interaction {
             () => {
               // Redactors can add tools, and delivering events can record more calls and tools. They
               // belong to this segment: settle their events, until none is added, before its totals.
+              let frozen: [string | undefined, RecordedCall | undefined] | undefined;
               for (let writes = -1; writes !== this.#writes;) {
                 writes = this.#writes;
                 for (const tool of this.#tools)
                   if (!this.#structuredPending(tool))
                     safe(() => this.#toolEvent(tool, true), 'pause');
                 this.#filterSpanCalls();
-                // As in Python and Go, a span answer recorded during delivery keeps the captured answer.
-                const [answer, source] = [this.#spanResponseText, this.#spanResponseSource];
+                frozen ??= [this.#spanResponseText, this.#spanResponseSource];
                 this.#emitPendingCalls();
-                [this.#spanResponseText, this.#spanResponseSource] = [answer, source];
               }
+              // As in Python and Go, nothing recorded during delivery replaces the captured answer.
+              if (frozen) [this.#spanResponseText, this.#spanResponseSource] = frozen;
             },
           ),
         'pause',
@@ -3053,8 +3054,10 @@ export class Interaction {
     if (c.serverToolCostUsd !== undefined) p.server_tool_cost_usd = c.serverToolCostUsd;
     if (c.costUsd !== undefined) p.cost_usd = c.costUsd;
     if (c.credits !== undefined) p.credits = c.credits;
-    if (c.latencyMs !== undefined) p.latency_ms = c.latencyMs;
-    if (c.timeToFirstTokenMs !== undefined) p.time_to_first_token_ms = c.timeToFirstTokenMs;
+    // Whole milliseconds, also for a call restored from a snapshot that kept fractional ones.
+    if (c.latencyMs !== undefined) p.latency_ms = Math.round(c.latencyMs);
+    if (c.timeToFirstTokenMs !== undefined)
+      p.time_to_first_token_ms = Math.round(c.timeToFirstTokenMs);
     if (c.callPurpose) p.call_purpose = c.callPurpose;
     if (c.fallbackUsed !== undefined) p.fallback_used = c.fallbackUsed;
     if (c.byok !== undefined) p.byok = c.byok;

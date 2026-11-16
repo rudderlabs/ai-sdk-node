@@ -707,3 +707,25 @@ it('prices a report whose credits hook paused with its own agent, not the detach
     .find((e) => e.properties.agent_name === 'wrapper-agent');
   expect(wrapperEvent?.properties).toMatchObject({ input_tokens: 100, credits: 7 });
 });
+
+it('sends whole-millisecond latencies for a pending call restored with fractional ones', () => {
+  const a = setup({ emitLlmCalls: true });
+  const original = startInteraction({ userId: 'u' });
+  const track = a.track.bind(a);
+  a.track = (m) => {
+    track(m);
+    if (m.properties?.response_status === 'paused')
+      original.recordCall({ ...span, inputTokens: 10 });
+  };
+  const snapshot = portable(original.pause()) as PausedInteraction & {
+    pending_calls: Array<Record<string, unknown>>;
+  };
+  a.track = track;
+  expect(a.named('ai_llm_response_received')).toHaveLength(0);
+  // As a Go-written snapshot carries them.
+  Object.assign(snapshot.pending_calls[0]!, { ended_at: 110.5, latency_ms: 10.5 });
+  startInteraction({ resume: snapshot }).end();
+  expect(a.named('ai_llm_response_received').at(-1)!.properties).toMatchObject({
+    latency_ms: 11,
+  });
+});
