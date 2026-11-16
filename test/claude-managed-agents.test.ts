@@ -387,4 +387,159 @@ describe('trackSessionEvents', () => {
     expect(final.latency_ms).toBe(610);
     expect(final.total_paused_ms).toBe(60_000 - 610);
   });
+
+  it('waits for the event being read when a hook closes the stream', async () => {
+    const analytics = setup();
+    configure({ limits: { maxCallsPerInteraction: 2 } });
+    const at = (n: number) => `2026-11-16T10:00:0${String(n)}.000Z`;
+    const events = [
+      { id: 'sevt_hook_u', type: 'user.message', content: [], processed_at: at(0) },
+      ...[1, 2, 3].map((n) => ({
+        id: `sevt_hook_${String(n)}`,
+        type: 'span.model_request_end',
+        is_error: false,
+        model_usage: { input_tokens: 1, output_tokens: 1 },
+        processed_at: at(n),
+      })),
+    ];
+    const tracked = trackSessionEvents(list(events), { session: { id: 'sesn_hook_close' } });
+    const track = analytics.track.bind(analytics);
+    // The spill at the second call opens the answer: its prompt event's hook stops reading.
+    analytics.track = (message) => {
+      track(message);
+      if (message.event === 'ai_user_prompt_created') void tracked.return?.();
+    };
+    for await (const _ of tracked);
+    configure({ limits: null });
+    expect(analytics.named('ai_response_received').map((r) => r.properties)).toEqual([
+      expect.objectContaining({ response_status: 'cancelled', llm_call_count: 2 }),
+    ]);
+  });
+
+  it('leaves the events untracked when an option getter throws', async () => {
+    const analytics = setup();
+    const events = fixture.scenarios.find((s) => s.name === 'text_turn_capture')!.streams[0]!
+      .events!;
+    const options = {
+      get session(): never {
+        throw new Error('getter failed');
+      },
+    };
+    const seen: unknown[] = [];
+    for await (const event of trackSessionEvents(list(events), options)) seen.push(event);
+    expect(seen).toEqual(events);
+    expect(analytics.events).toHaveLength(0);
+  });
+
+  it('closes an unread iterable on return and throw', async () => {
+    setup();
+    const closed: string[] = [];
+    const source = (name: string) => ({
+      [Symbol.asyncIterator]: () => ({
+        next: () => Promise.resolve({ done: true as const, value: undefined }),
+        return: () => {
+          closed.push(name);
+          return Promise.resolve({ done: true as const, value: undefined });
+        },
+      }),
+    });
+    const syncSource = {
+      [Symbol.iterator]: () => ({
+        next: () => ({ done: true as const, value: undefined }),
+        return: () => {
+          closed.push('sync');
+          return { done: true as const, value: undefined };
+        },
+      }),
+    };
+    await trackSessionEvents(source('return'), { session: { id: 'sesn_unread_r' } }).return?.();
+    await expect(
+      trackSessionEvents(source('throw'), { session: { id: 'sesn_unread_t' } }).throw?.(
+        new Error('stop'),
+      ),
+    ).rejects.toThrow('stop');
+    await trackSessionEvents(syncSource, { session: { id: 'sesn_unread_s' } }).return?.();
+    expect(closed).toEqual(['return', 'throw', 'sync']);
+  });
+
+  it('keeps a waiting tool out of a spill so the resumed segment counts it', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    configure({ limits: { maxCallsPerInteraction: 1 } });
+    const [first, second] = fixture.scenarios.find(
+      (s) => s.name === 'custom_tool_error_after_resume',
+    )!.streams;
+    const session = { id: 'sesn_spill_pause', agent: { model: 'claude-haiku-5-5' } };
+    for await (const _ of trackSessionEvents(list(first!.events!), { session }));
+    for await (const _ of trackSessionEvents(list(second!.events!), { session }));
+    configure({ limits: null });
+    const responses = analytics.named('ai_response_received').map((r) => r.properties);
+    expect(responses.map((r) => r.tool_call_count)).toEqual([0, 1]);
+    expect(responses[1]!.tool_breakdown).toEqual([
+      expect.objectContaining({ call_count: 1, error_count: 1, duration_ms: 1600 }),
+    ]);
+  });
+
+  it("keeps a history turn's latency after a spill", async () => {
+    const analytics = setup();
+    configure({ limits: { maxCallsPerInteraction: 2 } });
+    const at = (n: number) => `2026-11-16T10:00:0${String(n)}.000Z`;
+    const events = [
+      { id: 'sevt_hist_u', type: 'user.message', content: [], processed_at: at(0) },
+      ...[1, 2, 3, 4, 5].map((n) => ({
+        id: `sevt_hist_${String(n)}`,
+        type: 'span.model_request_end',
+        is_error: false,
+        model_usage: { input_tokens: 1, output_tokens: 1 },
+        processed_at: at(n),
+      })),
+      {
+        id: 'sevt_hist_i',
+        type: 'session.status_idle',
+        stop_reason: { type: 'end_turn' },
+        processed_at: at(6),
+      },
+    ];
+    for await (const _ of trackSessionEvents(list(events), { session: { id: 'sesn_hist_spill' } }));
+    configure({ limits: null });
+    const latency = analytics.response().latency_ms as number;
+    expect(latency).toBeGreaterThanOrEqual(5990);
+    expect(latency).toBeLessThan(6500);
+  });
+
+  it("keeps a resumed history segment's latency after a spill", async () => {
+    const analytics = setup();
+    configure({ limits: { maxCallsPerInteraction: 1 } });
+    const [first, second] = fixture.scenarios.find(
+      (s) => s.name === 'custom_tool_pause_resume',
+    )!.streams;
+    const session = { id: 'sesn_hist_resume_spill', agent: { model: 'claude-haiku-5-5' } };
+    vi.useFakeTimers({ toFake: ['Date', 'performance'] });
+    try {
+      for await (const _ of trackSessionEvents(list(first!.events!), { session }));
+      vi.advanceTimersByTime(60_000);
+      for await (const _ of trackSessionEvents(list(second!.events!), { session }));
+    } finally {
+      vi.useRealTimers();
+      configure({ limits: null });
+    }
+    const final = analytics.named('ai_response_received').at(-1)!.properties;
+    expect([final.latency_ms, final.total_paused_ms]).toEqual([610, 60_000 - 610]);
+  });
+
+  it("ends a turn the app's own exception stopped as app_error", async () => {
+    const analytics = setup();
+    const events = fixture.scenarios.find((s) => s.name === 'text_turn_capture')!.streams[0]!
+      .events!;
+    async function* failing() {
+      yield* events.slice(0, 3);
+      throw new Error('boom');
+    }
+    await expect(async () => {
+      for await (const _ of trackSessionEvents(failing(), { session: { id: 'sesn_app_error' } }));
+    }).rejects.toThrow('boom');
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'app_error',
+    });
+  });
 });

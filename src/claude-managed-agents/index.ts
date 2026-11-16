@@ -12,7 +12,7 @@ import { BoundedMap, BoundedSet } from '../core/bounded.js';
 import { checkCaptureContent } from '../core/capture.js';
 import { currentContext, currentInteraction } from '../core/context.js';
 import { safe, warnOnce } from '../core/debug.js';
-import { errorTypeForError } from '../core/errors.js';
+import { answerErrorType } from '../core/errors.js';
 import {
   nonEmpty,
   startInteraction,
@@ -206,6 +206,9 @@ export class SessionTracker {
   #runningAt: number | undefined;
   /** The latest `session.error`, for a turn that ends at `retries_exhausted` after it. */
   #lastError: string | undefined;
+  /** An event is being read: a close asked for meanwhile (from a user hook) waits for it. */
+  #observing = false;
+  #closeAfter: { error: unknown } | undefined;
 
   constructor(options: ManagedAgentsTrackingOptions) {
     this.#options = options;
@@ -225,6 +228,18 @@ export class SessionTracker {
 
   /** Reads one session event. */
   observe(event: Json): void {
+    this.#observing = true;
+    try {
+      this.#observe(event);
+    } finally {
+      this.#observing = false;
+      const after = this.#closeAfter;
+      this.#closeAfter = undefined;
+      if (after) this.close(after.error);
+    }
+  }
+
+  #observe(event: Json): void {
     const type = str(event.type);
     if (!type) return;
     const id = str(event.id);
@@ -349,10 +364,15 @@ export class SessionTracker {
 
   /** The stream ended or failed: a turn still open is paused, failed or cancelled. */
   close(error?: unknown): void {
+    if (this.#observing) {
+      this.#closeAfter ??= { error };
+      return;
+    }
     const turn = this.#turn;
     if (!turn) return;
     if (error !== undefined) {
-      const errorType = errorTypeForError(error);
+      // The app's own exception is app_error, as when it ends an answer.
+      const errorType = answerErrorType(error);
       this.#finish(
         { status: errorType === 'cancelled' ? 'cancelled' : 'error', errorType },
         undefined,
@@ -585,10 +605,26 @@ export class SessionTracker {
     safe(() => this.#end(turn, end, at ?? turn.lastAt), 'claude-managed-agents.finish');
   }
 
-  /** Past the call cap, records what the turn holds so far, so it never grows past the cap. */
+  /**
+   * Past the call cap, records what the turn holds so far, so it never grows past the cap. Tools
+   * that wait on the app stay with the turn: a pause carries them to the next segment.
+   */
   #spillIfFull(turn: Turn): void {
-    if (turn.calls.length + turn.tools.size < maxCalls()) return;
-    safe(() => this.#flush(turn, turn.lastAt, false), 'claude-managed-agents.spill');
+    const waiting = new Set<string>();
+    for (const [key, tool] of turn.tools)
+      if (!tool.settled && turn.blocking.has(key)) waiting.add(key);
+    if (turn.calls.length + turn.tools.size - waiting.size < maxCalls()) return;
+    safe(
+      () => this.#flush(turn, this.#clock(turn.lastAt), false, waiting),
+      'claude-managed-agents.spill',
+    );
+  }
+
+  /** Maps server times onto the local clock so that `endAt` is now. */
+  #clock(endAt: number | undefined): (t: number | undefined) => number | undefined {
+    const now = Date.now();
+    return (t) =>
+      t === undefined || endAt === undefined ? undefined : now - Math.max(0, endAt - t);
   }
 
   /** The answer the turn reports into: the caller's, the resumed one, else a new one. */
@@ -624,20 +660,22 @@ export class SessionTracker {
   }
 
   /**
-   * Records the turn's buffered calls and tools into its answer. Server times map onto the local
-   * clock so that `endAt` is now. At the turn's end (`final`) unsettled tools that wait on the app
-   * are left out, for a pause to carry them to the next segment.
+   * Records the turn's buffered calls and tools into its answer, but for the tools in `keep`
+   * (waiting on the app). Before the turn's end (`final`), an unsettled tool's result settles it
+   * in the answer later.
    */
-  #flush(turn: Turn, endAt: number | undefined, final: boolean, keep?: Set<string>): Interaction {
-    const now = Date.now();
-    const local = (t: number | undefined): number | undefined =>
-      t === undefined || endAt === undefined ? undefined : now - Math.max(0, endAt - t);
+  #flush(
+    turn: Turn,
+    local: (t: number | undefined) => number | undefined,
+    final: boolean,
+    keep: Set<string>,
+  ): Interaction {
     const interaction = this.#interactionFor(turn, local);
     for (const { startAt, endAt: callEnd, ...call } of turn.calls.splice(0))
       interaction.recordCall({ ...call, startedAt: local(startAt), endedAt: local(callEnd) });
     const tools: ToolCall[] = [];
     for (const [key, { at, settled, ...tool }] of turn.tools) {
-      if (keep?.has(key)) continue;
+      if (keep.has(key)) continue;
       turn.tools.delete(key);
       tools.push(tool);
       // Recorded before its result: the result settles it in the answer later.
@@ -655,7 +693,12 @@ export class SessionTracker {
         const reason = turn.blocking.get(key);
         if (!tool.settled && reason) carry.push([key, tool, reason]);
       }
-    const interaction = this.#flush(turn, endAt, true, new Set(carry.map(([key]) => key)));
+    const local = this.#clock(endAt);
+    const interaction = this.#flush(turn, local, true, new Set(carry.map(([key]) => key)));
+    // Read after the fact (history), the answer started at the turn's first event, also when a
+    // spill opened it earlier in the read.
+    const startedAt = local(turn.startAt);
+    if (startedAt !== undefined && interaction !== turn.borrowed) interaction.backdate(startedAt);
     // The grader's model is unknown: it never becomes primary_model.
     if (turn.hasGrader && turn.lastModel) interaction.primaryModel(turn.lastModel, 'anthropic');
     if (turn.compactions) interaction.recordCompaction(turn.compactions);
@@ -752,9 +795,19 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
 
   async #closeSource(): Promise<void> {
     try {
-      if (this.#iterator?.return) await this.#iterator.return();
-      // An Anthropic stream that was never read: abort its request.
-      else (this.#source as { controller?: { abort?: () => void } }).controller?.abort?.();
+      if (this.#iterator) {
+        await this.#iterator.return?.();
+        return;
+      }
+      // Never read: abort an Anthropic stream's request, else close the source's own iterator.
+      const controller = (this.#source as { controller?: { abort?: () => void } }).controller;
+      if (typeof controller?.abort === 'function') controller.abort();
+      else
+        await (
+          Symbol.asyncIterator in this.#source
+            ? this.#source[Symbol.asyncIterator]()
+            : this.#source[Symbol.iterator]()
+        ).return?.();
     } catch {
       // Closing the source never breaks the caller.
     }
@@ -792,6 +845,10 @@ export function trackSessionEvents<T>(
 ): AsyncIterableIterator<T> {
   checkCaptureContent(options);
   // The SDK's own work (a classifier or evaluator call) is never tracked.
-  const tracker = state.untracked.getStore() === true ? undefined : new SessionTracker(options);
+  // Options that fail to read (a throwing getter) leave the events untracked.
+  const tracker =
+    state.untracked.getStore() === true
+      ? undefined
+      : safe(() => new SessionTracker(options), 'claude-managed-agents.options');
   return new TrackedEvents(events, tracker);
 }
