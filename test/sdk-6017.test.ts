@@ -231,3 +231,17 @@ it('resumes the paused run when the awaited tool is recorded', () => {
   i.pause();
   expect(toolCounts(a)).toEqual([0, 1]);
 });
+
+it('holds the declared event of a tool settled while the run is paused', () => {
+  const a = setup({ eventRules: { tools: { approve_me: 'Approved' } } });
+  const i = startInteraction({ userId: 'u' });
+  i.recordCall(call());
+  i.recordToolCall(1, [{ id: 'call_1', name: 'approve_me' }]);
+  i.pause();
+  i.recordToolResult('call_1', { error: false });
+  // A run that is never resumed sends nothing for the tool.
+  expect(a.named('Approved')).toHaveLength(0);
+  i.end();
+  expect(toolEvents(a, 'Approved')).toEqual([['call_1', 'success']]);
+  expect(toolCounts(a)).toEqual([0, 1]);
+});
