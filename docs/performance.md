@@ -42,7 +42,7 @@ Each run reports p50 and p99 per call, CPU time (`process.cpuUsage()`, which inc
 
 ## Load
 
-`npm run load` runs 200 concurrent workers at 500 interactions per second. Nine in ten interactions make two wrapped calls with a tool call between them, and every tenth makes one streamed call instead; every fiftieth provider request fails with HTTP 429. Each interaction is followed by an MCP `tools/call` from a new user. Events go through `@rudderstack/rudder-sdk-node` to a local data plane. A second phase repeats the workload while the data plane answers HTTP 500.
+`npm run load` runs 200 concurrent workers at 500 interactions per second. Nine in ten interactions make two wrapped calls with a tool call between them, and every tenth makes one streamed call instead; every fiftieth provider request fails with HTTP 429. Each interaction is followed by an MCP `tools/call` carrying the interaction's ID. Events go through `@rudderstack/rudder-sdk-node` to a local data plane. A second phase repeats the workload while the data plane answers HTTP 500.
 
 The run fails if any prompt, answer or tool-call event goes missing while the data plane is healthy, an interaction stays open, an MCP map grows past its cap (lowered to 2,000 so a short run evicts), the SDK reports an `internal` error, the heap after garbage collection grows more than 25% (plus 8 MB) from the end of warm-up, the data plane rejected nothing in the second phase, or the flush after it recovers does not finish. On CI, 30 seconds at 500 interactions per second delivered all 15,000 answers and 15,000 tool calls; the heap went from 52 MB after warm-up to 45 MB at the end. Pull requests run 30 seconds; `main` and a nightly job run 5 minutes. `LOAD_SECONDS`, `LOAD_RATE` and `LOAD_WORKERS` change the run.
 
@@ -65,7 +65,7 @@ What happens at each cap is in [Limits](configuration.md#limits); an event over 
 
 `test/property/` runs [fast-check](https://fast-check.dev) properties with the unit tests:
 
-- **MCP `_meta`:** any `_meta` leaves the tool result unchanged and yields one conforming `mcp_tool_called`; a `traceparent` gives a trace ID exactly when it is valid W3C.
+- **MCP `_meta`:** any `_meta` leaves the tool result unchanged and yields one conforming `mcp_tool_called`; a `traceparent` gives a trace ID exactly when it is valid W3C, except that a version-00 header with fields after the flags is still read (SDK-6930).
 - **Usage:** whatever an OpenAI, Anthropic or Gemini response carries as usage, the app gets the provider SDK's result unchanged, and every event validates with non-negative integer token totals.
 - **Streams:** recorded OpenAI Chat, OpenAI Responses and Anthropic streams give the same chunks and events however their bytes are split; a cut or corrupted stream reaches the app exactly as the provider SDK alone delivers it, and still ends in one conforming answer.
 

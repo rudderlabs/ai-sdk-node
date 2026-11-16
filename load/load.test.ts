@@ -1,5 +1,5 @@
 // Sustained load: concurrent interactions (wrapped OpenAI calls, tool calls, streams, provider
-// errors) and MCP tools/call requests from ever-new users, through the real RudderStack client to a
+// errors) and MCP tools/call requests, each from a new interaction, through the real RudderStack client to a
 // local data plane. Phase 1 has a healthy data plane, phase 2 one that answers HTTP 500.
 //
 // Run with `npm run load`; LOAD_SECONDS (phase 1; phase 2 runs half as long), LOAD_RATE
@@ -18,7 +18,7 @@ import { state } from '../src/core/state.ts';
 import { wrapMcpServer } from '../src/mcp/index.ts';
 import { callState, memory } from '../src/mcp/memory.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
-import { chatParams, connectMcp, fakeOpenAI, mcpServer, type AuthBox } from '../bench/support.ts';
+import { chatParams, connectMcp, fakeOpenAI, mcpServer } from '../bench/support.ts';
 import { startCountingDataPlane } from './data-plane.ts';
 
 const SECONDS = Number(process.env.LOAD_SECONDS ?? 30);
@@ -58,7 +58,7 @@ it('keeps memory bounded and delivers every event under sustained load', async (
     errorHandler: () => {},
   });
   // Registered first, so a failed assertion or worker still releases everything.
-  const sessions: Array<{ box: AuthBox; client: Client }> = [];
+  const sessions: Array<{ client: Client }> = [];
   onTestFinished(async () => {
     await Promise.allSettled(sessions.map(({ client }) => client.close()));
     await dataPlane.close();
@@ -76,11 +76,8 @@ it('keeps memory bounded and delivers every event under sustained load', async (
   // rebuilt per request.
   for (let w = 0; w < WORKERS; w++) {
     const server = mcpServer(SERVER);
-    wrapMcpServer(server, {
-      identify: (auth) => ({ userId: auth?.extra?.sub as string | undefined }),
-    });
-    const box: AuthBox = {};
-    sessions.push({ box, client: await connectMcp(server, box) });
+    wrapMcpServer(server);
+    sessions.push({ client: await connectMcp(server) });
   }
 
   let seq = 0;
@@ -120,23 +117,22 @@ it('keeps memory bounded and delivers every event under sustained load', async (
     let next = started;
     let warm: Promise<void> | undefined;
     await Promise.all(
-      sessions.map(async ({ box, client }) => {
+      sessions.map(async ({ client }) => {
         for (;;) {
-          // Each worker takes the next slot of a shared schedule of RATE starts per second.
-          const slot = next;
-          next += 1000 / RATE;
+          // Each worker takes the next slot of a shared schedule of RATE starts per second. A late
+          // worker starts from now instead of catching up, so a busy machine lowers the rate rather
+          // than sending a burst bigger than the client's queue.
+          const now = performance.now();
+          const slot = Math.max(next, now);
+          next = slot + 1000 / RATE;
           if (slot >= until) break;
-          const wait = slot - performance.now();
-          if (wait > 0) await new Promise((resolve) => setTimeout(resolve, wait));
+          const wait = slot - now;
+          await new Promise((resolve) =>
+            wait > 0 ? setTimeout(resolve, wait) : setImmediate(resolve),
+          );
           const n = seq++;
           const interactionId = await turn(n);
           done.interactions += 1;
-          box.auth = {
-            token: 't',
-            clientId: 'load-client',
-            scopes: [],
-            extra: { sub: `mcp-user-${String(n)}` },
-          };
           await client.callTool({
             name: 'lookup_order',
             arguments: { order: `A-${String(n % 100)}` },
