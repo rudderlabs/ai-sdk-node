@@ -10,12 +10,14 @@ import {
 } from '@mastra/core/observability';
 import { createTool } from '@mastra/core/tools';
 import { createStep, createWorkflow } from '@mastra/core/workflows';
+import type { InputProcessor } from '@mastra/core/processors';
 import { Observability } from '@mastra/observability';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
   aiInteraction,
   currentInteraction,
+  clearPrices,
   registerPrice,
   startInteraction,
 } from '../src/index.ts';
@@ -54,6 +56,13 @@ function runtime(
   options: RudderStackExporterOptions = {},
   model = 'claude-haiku-4-5',
   failTool = false,
+  behavior: {
+    inputProcessors?: InputProcessor[];
+    toolDelayMs?: number;
+    toolGate?: () => Promise<void>;
+    afterAnswer?: () => void;
+    gatewayCost?: string;
+  } = {},
 ) {
   registerPrice(model, {
     provider: 'anthropic',
@@ -75,11 +84,49 @@ function runtime(
     description: 'Look up the status of an order',
     inputSchema: z.object({ orderId: z.string() }),
     execute: async ({ orderId }) => {
+      await behavior.toolGate?.();
+      if (behavior.toolDelayMs)
+        await new Promise((resolve) => setTimeout(resolve, behavior.toolDelayMs));
       if (failTool) throw new Error('Tool failed for private@example.com');
       return { orderId, status: 'shipped', eta: 'in 2 days' };
     },
   });
   const provider = createAnthropic({ apiKey: 'test', baseURL: `${llm.anthropicBaseUrl}/v1` });
+  const languageModel = provider(model);
+  if (behavior.gatewayCost !== undefined) {
+    const doGenerate = languageModel.doGenerate.bind(languageModel);
+    languageModel.doGenerate = async (options) => {
+      const result = await doGenerate(options);
+      return {
+        ...result,
+        providerMetadata: { ...result.providerMetadata, gateway: { cost: behavior.gatewayCost! } },
+      };
+    };
+    const doStream = languageModel.doStream.bind(languageModel);
+    languageModel.doStream = async (options) => {
+      const result = await doStream(options);
+      return {
+        ...result,
+        stream: result.stream.pipeThrough(
+          new TransformStream({
+            transform(part, controller) {
+              controller.enqueue(
+                part.type === 'finish'
+                  ? {
+                      ...part,
+                      providerMetadata: {
+                        ...part.providerMetadata,
+                        gateway: { cost: behavior.gatewayCost! },
+                      },
+                    }
+                  : part,
+              );
+            },
+          }),
+        ),
+      };
+    };
+  }
   const child = new Agent({
     id: 'researcher',
     name: 'Researcher',
@@ -90,8 +137,9 @@ function runtime(
     id: 'support',
     name: 'Support',
     instructions: 'Use lookup_order for order questions.',
-    model: provider(model),
     tools: { lookup_order: lookupOrder },
+    model: languageModel,
+    ...(behavior.inputProcessors ? { inputProcessors: behavior.inputProcessors } : {}),
   });
   const parent = new Agent({
     id: 'parent',
@@ -115,6 +163,7 @@ function runtime(
             ...(tracingContext ? { tracingContext } : {}),
             tracingOptions: { nestUnderParent: true },
           });
+          behavior.afterAnswer?.();
           return { text: result.text };
         },
       }),
@@ -499,5 +548,245 @@ it('flush leaves runs in flight open, so a concurrent run still completes', asyn
   expect(analytics.named('ai_response_received')).toHaveLength(1);
   expect(analytics.response()).toMatchObject({ response_status: 'success', llm_call_count: 1 });
   await exporter.shutdown();
+  await r.exporter.shutdown();
+});
+
+function scriptAnswer(stopReason = 'end_turn', id = 'msg_review') {
+  llm.script('anthropic.messages', {
+    json: {
+      id,
+      type: 'message',
+      role: 'assistant',
+      model: 'claude-haiku-4-5',
+      content: [{ type: 'text', text: 'Partial answer' }],
+      stop_reason: stopReason,
+      usage: { input_tokens: 100, output_tokens: 20 },
+    },
+  });
+}
+
+it('keeps token-limited Agent responses billed without a failed call', async () => {
+  const analytics = setup({ emitLlmCalls: true });
+  const r = runtime();
+  scriptAnswer('max_tokens');
+  await r.agent.generate('Hello');
+  expect(analytics.response()).toMatchObject({
+    response_status: 'incomplete',
+    error_type: 'length',
+    finish_reason: 'length',
+    total_cost_usd: 0.0002,
+  });
+  expect(analytics.response().usage_breakdown).toEqual([
+    expect.objectContaining({ error_count: 0 }),
+  ]);
+  expect(analytics.one('ai_llm_response_received').properties).not.toHaveProperty('error_type');
+  await r.exporter.shutdown();
+});
+
+it.each([
+  ['single call with rates', 'Hello', true, false, 1, 0.0075],
+  ['single call without rates', 'Hello', false, false, 1, 0.0075],
+  ['tool loop', 'Where is order 1234?', true, false, 2, 0.015],
+  ['stream without rates', 'Hello', false, true, 1, 0.0075],
+] as const)(
+  'uses the gateway-reported cost from a real Agent generation (%s)',
+  async (_name, prompt, rates, streaming, calls, cost) => {
+    const analytics = setup({ emitLlmCalls: true });
+    const r = runtime({}, undefined, false, { gatewayCost: '0.0075' });
+    if (!rates) clearPrices();
+    if (streaming) {
+      const result = await r.agent.stream(prompt);
+      for await (const _ of result.fullStream) {
+        /* consume */
+      }
+    } else {
+      await r.agent.generate(prompt);
+    }
+    expect(analytics.response()).toMatchObject({ total_cost_usd: cost, llm_call_count: calls });
+    expect(
+      analytics
+        .named('ai_llm_response_received')
+        .reduce((total, call) => total + Number(call.properties.cost_usd), 0),
+    ).toBe(cost);
+    await r.exporter.shutdown();
+  },
+);
+
+it('forwards the provider response ID from a real Agent generation', async () => {
+  const analytics = setup({ emitLlmCalls: true });
+  const r = runtime();
+  scriptAnswer('end_turn', 'msg_provider_correlation');
+  await r.agent.generate('Hello');
+  expect(analytics.one('ai_llm_response_received').properties.response_id).toBe(
+    'msg_provider_correlation',
+  );
+
+  await r.exporter.shutdown();
+});
+
+it('maps an Agent input tripwire without errorInfo to guardrail_trip', async () => {
+  const analytics = setup();
+  const r = runtime({}, undefined, false, {
+    inputProcessors: [{ id: 'block', processInput: ({ abort }) => abort('Blocked') }],
+  });
+  const requests = llm.requests.length;
+  await r.agent.generate('Hello');
+  expect(llm.requests.length).toBe(requests);
+  const root = r.observed.find(
+    ({ event }) =>
+      event.type === TracingEventType.SPAN_ENDED && event.exportedSpan.type === SpanType.AGENT_RUN,
+  )!.event.exportedSpan;
+  expect(root.outcome).toBe('blocked');
+  expect(root.errorInfo).toBeUndefined();
+  expect(analytics.response()).toMatchObject({
+    response_status: 'error',
+    error_type: 'guardrail_trip',
+    llm_call_count: 0,
+  });
+  await r.exporter.shutdown();
+});
+
+it('normalizes Mastra content-filter while keeping the completed call billed', async () => {
+  const analytics = setup({ emitLlmCalls: true });
+  const r = runtime();
+  scriptAnswer('refusal');
+  await r.agent.generate('Hello');
+  expect(analytics.response()).toMatchObject({
+    response_status: 'error',
+    error_type: 'content_filter',
+    finish_reason: 'content_filter',
+    total_cost_usd: 0.0002,
+  });
+  expect(analytics.response().usage_breakdown).toEqual([
+    expect.objectContaining({ error_count: 0 }),
+  ]);
+  await r.exporter.shutdown();
+});
+
+it('hints a borrowed workflow cancellation after a successful model call', async () => {
+  const analytics = setup();
+  const interaction = startInteraction({ userId: 'borrowed' });
+  const r = runtime({ interaction }, undefined, false, {
+    afterAnswer: () => {
+      throw new DOMException('Cancelled', 'AbortError');
+    },
+  });
+  const run = await r.workflow.createRun();
+  await run.start({ inputData: { question: 'Hello' } });
+  expect(interaction.ended).toBe(false);
+  interaction.end();
+  expect(analytics.response()).toMatchObject({
+    response_status: 'cancelled',
+    error_type: 'cancelled',
+    llm_call_count: 1,
+  });
+  await r.exporter.shutdown();
+});
+
+it('hints a borrowed zero-call workflow application failure', async () => {
+  const analytics = setup();
+  const interaction = startInteraction({ userId: 'borrowed' });
+  const r = runtime({ interaction }, undefined, false, {
+    inputProcessors: [
+      {
+        id: 'fail',
+        processInput: () => {
+          throw new Error('Application failed');
+        },
+      },
+    ],
+  });
+  const run = await r.workflow.createRun();
+  await run.start({ inputData: { question: 'Hello' } });
+  expect(interaction.ended).toBe(false);
+  interaction.end();
+  expect(analytics.response()).toMatchObject({
+    response_status: 'error',
+    error_type: 'app_error',
+    llm_call_count: 0,
+  });
+  await r.exporter.shutdown();
+});
+
+it.each(['flush', 'shutdown'] as const)(
+  're-registers the request client after mid-run flush for %s',
+  async (finish) => {
+    const analytics = setup({ global: false });
+    const flush = vi.fn(async () => {});
+    Object.assign(analytics, { flush });
+    const interaction = startInteraction({ userId: 'request', analytics });
+    const r = runtime({ interaction });
+    const exportEvent = RudderStackExporter.prototype.exportTracingEvent.bind(r.exporter);
+    let flushed = false;
+    vi.spyOn(r.exporter, 'exportTracingEvent').mockImplementation(async (event) => {
+      await exportEvent(event);
+      if (
+        !flushed &&
+        event.type === TracingEventType.SPAN_STARTED &&
+        event.exportedSpan.type === SpanType.AGENT_RUN
+      ) {
+        flushed = true;
+        await r.exporter.flush();
+      }
+    });
+    await r.agent.generate('Hello');
+    interaction.end();
+    expect(flush).toHaveBeenCalledOnce();
+    await r.exporter[finish]();
+    expect(flush).toHaveBeenCalledTimes(2);
+    expect(analytics.response()).toMatchObject({ response_status: 'success', llm_call_count: 1 });
+  },
+);
+
+it('shutdown records unfinished real tools as cancelled and ignores late ends', async () => {
+  const analytics = setup({ toolBreakdown: true });
+  let release!: () => void;
+  let entered!: () => void;
+  const started = new Promise<void>((resolve) => {
+    entered = resolve;
+  });
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const r = runtime({}, undefined, false, {
+    toolGate: () => {
+      entered();
+      return gate;
+    },
+  });
+  const running = r.agent.generate('Where is order 1234?');
+  await started;
+  await r.exporter.flush();
+  await r.exporter.shutdown();
+  expect(analytics.response()).toMatchObject({
+    response_status: 'cancelled',
+    tool_call_count: 1,
+    tool_breakdown: [
+      expect.objectContaining({ tool_name: 'lookup_order', agent_name: 'Support', error_count: 1 }),
+    ],
+  });
+  release();
+  await running;
+  expect(analytics.named('ai_response_received')).toHaveLength(1);
+});
+
+it('measures Agent call latency at inference end before slow tools complete', async () => {
+  const analytics = setup({ emitLlmCalls: true });
+  const r = runtime({}, undefined, false, { toolDelayMs: 100 });
+  await r.agent.generate('Where is order 1234?');
+  const inference = r.observed.find(
+    ({ event }) =>
+      event.type === TracingEventType.SPAN_ENDED &&
+      event.exportedSpan.type === SpanType.MODEL_INFERENCE,
+  )!.event.exportedSpan;
+  const step = r.observed.find(
+    ({ event }) =>
+      event.type === TracingEventType.SPAN_ENDED &&
+      event.exportedSpan.id === inference.parentSpanId,
+  )!.event.exportedSpan;
+  expect(step.endTime!.getTime() - inference.endTime!.getTime()).toBeGreaterThanOrEqual(90);
+  expect(analytics.named('ai_llm_response_received')[0]!.properties.latency_ms).toBe(
+    inference.endTime!.getTime() - inference.startTime.getTime(),
+  );
   await r.exporter.shutdown();
 });

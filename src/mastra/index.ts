@@ -12,9 +12,11 @@ import { reportError, safe } from '../core/debug.js';
 import { classifyError, errorTypeForError, statusForErrorType } from '../core/errors.js';
 import { message, messages, textPart } from '../core/genai-messages.js';
 import { normalizeProvider } from '../core/provider-normalization.js';
+import { reportedCost } from '../core/pricing.js';
 import {
   startInteraction,
   type Interaction,
+  type LlmCall,
   type StartInteractionOptions,
 } from '../core/interaction.js';
 import type { AnalyticsClient } from '../core/types.js';
@@ -60,15 +62,20 @@ interface Node {
   name: string;
   agent: string | undefined;
   startedAt: number | undefined;
+  endedAt: number | undefined;
   model: string | undefined;
   provider: string | undefined;
   responseModel: string | undefined;
+  responseId: string | undefined;
+  costUsd: number | undefined;
   streaming: boolean;
   firstTokenMs: number | undefined;
   usage: Record<string, unknown> | undefined;
   finishReason: string | undefined;
   errorType: string | undefined;
   recorded: boolean;
+  toolId?: string | undefined;
+  pendingCall?: LlmCall | undefined;
   inference?: Node | undefined;
 }
 interface Trace {
@@ -86,8 +93,14 @@ function failure(span: AnyExportedSpan, modelCall = false): string | undefined {
   if (span.stopReason === 'authentication' || span.stopReason === 'authorization')
     return 'auth_error';
   if (span.stopReason === 'context_window_exceeded') return 'context_limit';
-  if (span.stopReason === 'max_tokens') return 'length';
+  if (span.stopReason === 'max_tokens') return modelCall ? undefined : 'length';
   if (span.stopReason === 'max_steps') return 'max_turns';
+  if (
+    span.stopReason === 'content_filter' ||
+    obj(span.attributes)?.finishReason === 'content-filter'
+  )
+    return modelCall ? undefined : 'content_filter';
+  if (span.outcome === 'blocked' || span.stopReason === 'guardrail') return 'guardrail_trip';
   if (!span.errorInfo && span.outcome !== 'error') return undefined;
   const info = span.errorInfo;
   // Serialized Mastra errors keep the provider status/cause in details. Never emit the message.
@@ -103,24 +116,39 @@ function failure(span: AnyExportedSpan, modelCall = false): string | undefined {
 
 function nodeOf(span: AnyExportedSpan, previous?: Node): Node {
   const a = obj(span.attributes) ?? {};
+  const cost = obj(a.costContext);
+  const finishReason = str(a.finishReason) ?? previous?.finishReason;
   return {
     type: span.type,
     parent: span.parentSpanId,
     name: TOOLS.has(span.type) ? (span.entityName ?? span.entityId ?? span.name) : span.name,
     agent: span.entityType === EntityType.AGENT ? (span.entityName ?? span.entityId) : undefined,
     startedAt: time(span.startTime),
+    endedAt: time(span.endTime) ?? previous?.endedAt,
     model: str(a.model) ?? span.model ?? previous?.model,
     provider: str(a.provider) ?? span.provider ?? previous?.provider,
     responseModel: str(a.responseModel) ?? previous?.responseModel,
+    responseId: str(a.responseId) ?? previous?.responseId,
+    costUsd:
+      (obj(cost?.costMetadata)?.source === 'provider_reported' && cost?.costUnit === 'USD'
+        ? reportedCost(cost.estimatedCost)
+        : undefined) ?? previous?.costUsd,
     streaming: a.streaming === true || previous?.streaming === true,
     firstTokenMs:
       num(a.timeToFirstTokenMs) ?? num(span.timeToFirstTokenMs) ?? previous?.firstTokenMs,
     usage: obj(a.usage) ?? previous?.usage,
-    finishReason: str(a.finishReason) ?? previous?.finishReason,
+    finishReason:
+      span.stopReason === 'max_tokens'
+        ? 'length'
+        : finishReason === 'content-filter'
+          ? 'content_filter'
+          : finishReason,
     errorType:
       failure(span, span.type === SpanType.MODEL_STEP || span.type === SpanType.MODEL_INFERENCE) ??
       previous?.errorType,
     recorded: previous?.recorded ?? false,
+    toolId: str(a.toolCallId) ?? previous?.toolId,
+    pendingCall: previous?.pendingCall,
     inference: previous?.inference,
   };
 }
@@ -220,9 +248,9 @@ export class RudderStackExporter implements ObservabilityExporter {
         nodes: new BoundedMap('mastra.nodes'),
       };
       this.#traces.set(span.traceId, trace);
-      if (interaction.analytics) this.#clients.add(interaction.analytics);
     }
     if (!trace) return;
+    if (trace.interaction.analytics) this.#clients.add(trace.interaction.analytics);
     if (trace.interaction.ended) {
       this.#close(span.traceId, trace);
       return;
@@ -238,6 +266,20 @@ export class RudderStackExporter implements ObservabilityExporter {
       trace.retireStream = interaction.streamOpened();
     if (span.type === SpanType.MODEL_STEP && event.type === TracingEventType.SPAN_STARTED)
       interaction.callStarted('mastra');
+    if (TOOLS.has(span.type) && event.type === TracingEventType.SPAN_STARTED) {
+      const ancestry = this.#ancestry(trace, node);
+      interaction.recordToolCall(1, [
+        {
+          id: node.toolId ?? span.id,
+          localId: !node.toolId,
+          name: node.name,
+          agentName: ancestry.agent,
+          parentTool: ancestry.tool,
+          mcpServer: str(obj(span.attributes)?.mcpServer),
+          args: span.input,
+        },
+      ]);
+    }
     // Inference decorates the step; it is never a second recordCall.
     if (span.type === SpanType.MODEL_INFERENCE && node.parent) {
       const step = trace.nodes.get(node.parent);
@@ -247,6 +289,7 @@ export class RudderStackExporter implements ObservabilityExporter {
     const ended = event.type === TracingEventType.SPAN_ENDED || String(event.type) === 'span_error';
     if (!ended) return;
     if (span.type === SpanType.MODEL_STEP) this.#call(trace, node, span);
+    if (span.type === SpanType.MODEL_GENERATION) this.#recordGeneration(trace, span.id, node);
     if (TOOLS.has(span.type) && !node.recorded) {
       node.recorded = true;
       const a = obj(span.attributes);
@@ -271,9 +314,11 @@ export class RudderStackExporter implements ObservabilityExporter {
       ]);
     }
     if (span.id === trace.root) {
+      this.#recordPending(trace);
       const errorType =
         node.errorType === 'app_error' ? (trace.lastCallError ?? node.errorType) : node.errorType;
       interaction.keepAnswer(obj(span.output)?.text);
+      if (errorType) interaction.hintOutcome(statusForErrorType(errorType), errorType);
       if (trace.owned)
         interaction.end({
           responseText: str(obj(span.output)?.text),
@@ -310,7 +355,6 @@ export class RudderStackExporter implements ObservabilityExporter {
     const firstTokenMs = inference?.firstTokenMs ?? node.firstTokenMs;
     const startedAt = inference?.startedAt ?? node.startedAt;
     const errorType = cancelled ? 'cancelled' : (inference?.errorType ?? node.errorType);
-    trace.lastCallError = errorType;
     const streaming = inference?.streaming ?? generation?.streaming ?? false;
     const firstTokenAt =
       streaming && firstTokenMs !== undefined && startedAt !== undefined
@@ -326,11 +370,13 @@ export class RudderStackExporter implements ObservabilityExporter {
             }),
           )
         : undefined;
-    trace.interaction.recordCall({
+    const call: LlmCall = {
       integration: 'mastra',
       model: inference?.responseModel ?? node.model ?? inference?.model ?? generation?.model,
       requestedModel: node.model ?? generation?.model,
       provider: providerOf(node.provider ?? inference?.provider ?? generation?.provider),
+      responseId: inference?.responseId ?? node.responseId ?? generation?.responseId,
+      costUsd: node.costUsd ?? inference?.costUsd,
       inputTokens: num(u?.inputTokens),
       outputTokens: num(u?.outputTokens),
       cachedInputTokens: num(input?.cacheRead),
@@ -347,14 +393,45 @@ export class RudderStackExporter implements ObservabilityExporter {
       errorType,
       agentName: this.#ancestry(trace, node).agent,
       startedAt,
-      endedAt: time(span?.endTime),
+      endedAt: inference?.endedAt ?? time(span?.endTime),
       firstTokenAt,
       inputMessages: content,
       outputText: str(obj(span?.output)?.text),
       outputToolCalls: trace.interaction.capturesCallContent
         ? toolCallsOf(obj(span?.output)?.toolCalls)
         : undefined,
-    });
+    };
+    // Generation metadata (reported total cost and final response ID) arrives after its steps.
+    if (generation && !cancelled) node.pendingCall = call;
+    else {
+      trace.interaction.recordCall(call);
+      trace.lastCallError = call.errorType;
+    }
+  }
+
+  #recordGeneration(trace: Trace, id: string, generation: Node): void {
+    const steps = [...trace.nodes.values()].filter((n) => n.parent === id && n.pendingCall);
+    const totalOnly = steps.every((n) => n.pendingCall?.costUsd === undefined);
+    for (const [index, step] of steps.entries()) {
+      const call = step.pendingCall;
+      if (!call) continue;
+      // A query-total charge covers all steps. Split it equally when per-step charges are absent.
+      if (generation.costUsd !== undefined && totalOnly)
+        call.costUsd = generation.costUsd / steps.length;
+      if (index === steps.length - 1) call.responseId ??= generation.responseId;
+      trace.interaction.recordCall(call);
+      trace.lastCallError = call.errorType;
+      step.pendingCall = undefined;
+    }
+  }
+
+  #recordPending(trace: Trace): void {
+    for (const node of trace.nodes.values()) {
+      if (!node.pendingCall) continue;
+      trace.interaction.recordCall(node.pendingCall);
+      trace.lastCallError = node.pendingCall.errorType;
+      node.pendingCall = undefined;
+    }
   }
 
   #close(id: string, trace: Trace): void {
@@ -380,8 +457,20 @@ export class RudderStackExporter implements ObservabilityExporter {
   async shutdown(): Promise<void> {
     this.#stopped = true;
     for (const [id, trace] of this.#traces) {
-      for (const node of trace.nodes.values())
+      if (trace.interaction.analytics) this.#clients.add(trace.interaction.analytics);
+      this.#recordPending(trace);
+      for (const [nodeId, node] of trace.nodes)
         if (node.type === SpanType.MODEL_STEP) this.#call(trace, node, undefined, true);
+        else if (TOOLS.has(node.type) && !node.recorded) {
+          node.recorded = true;
+          trace.interaction.recordToolResult(node.toolId ?? nodeId, {
+            error: true,
+            errorType: 'cancelled',
+            durationMs:
+              node.startedAt === undefined ? undefined : Math.max(0, Date.now() - node.startedAt),
+          });
+        }
+      trace.interaction.hintOutcome('cancelled', 'cancelled');
       if (trace.owned) trace.interaction.end({ status: 'cancelled', errorType: 'cancelled' });
       this.#close(id, trace);
     }
