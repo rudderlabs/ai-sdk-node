@@ -879,6 +879,247 @@ const CASES: Case[] = [
       end,
     ],
   },
+  ...[
+    { name: 'cache_write_new_key', attrs: { 'gen_ai.usage.cache_write.input_tokens': 300 } },
+    {
+      name: 'cache_write_prefers_new_key',
+      attrs: {
+        'gen_ai.usage.cache_write.input_tokens': 300,
+        'gen_ai.usage.cache_creation.input_tokens': 900,
+        'gen_ai.usage.cache_creation_input_tokens': 700,
+      },
+    },
+    {
+      name: 'cache_write_zero_wins',
+      attrs: {
+        'gen_ai.usage.cache_write.input_tokens': 0,
+        'gen_ai.usage.cache_creation.input_tokens': 300,
+      },
+    },
+    {
+      name: 'cache_write_legacy_flat_key',
+      attrs: { 'gen_ai.usage.cache_creation_input_tokens': 300 },
+    },
+  ].map(({ name, attrs }): Case => ({
+    name,
+    description:
+      'SDK-6898: cache_write.input_tokens wins over both cache_creation keys, including zero; cache writes are priced once.',
+    config: { emitLlmCalls: true, prices: PRICES },
+    interaction: INTERACTION,
+    steps: [
+      span('chat claude-sonnet-5', 100, 900, {
+        'gen_ai.operation.name': 'chat',
+        'gen_ai.provider.name': 'anthropic',
+        'gen_ai.request.model': 'claude-sonnet-5',
+        'gen_ai.usage.input_tokens': 2000,
+        'gen_ai.usage.output_tokens': 80,
+        'gen_ai.usage.cache_read.input_tokens': 1500,
+        ...attrs,
+      }),
+      end,
+    ],
+  })),
+  ...[
+    [
+      'anthropic.messages',
+      'anthropic',
+      'claude-sonnet-5',
+      '@ai-sdk/anthropic 4.0.89 src/anthropic-provider.ts: providerName defaults to anthropic.messages',
+    ],
+    [
+      'openai.chat',
+      'openai',
+      'gpt-5',
+      '@ai-sdk/openai 4.0.103 src/openai-provider.ts: createChatModel uses providerName.chat',
+    ],
+    [
+      'openai.responses',
+      'openai',
+      'gpt-5',
+      '@ai-sdk/openai 4.0.103 src/openai-provider.ts: createResponsesModel uses providerName.responses',
+    ],
+    [
+      'google.generative-ai',
+      'gcp.gemini',
+      'gpt-5',
+      'spec/fixtures/providers-v0.1.json aliases.google.generative-ai',
+    ],
+    ...[
+      'aws.bedrock',
+      'gcp.vertex_ai',
+      'gcp.gemini',
+      'azure.ai.openai',
+      'azure.ai.inference',
+      'custom.messages',
+      'anthropic.unknown',
+    ].map((p) => [
+      p,
+      p,
+      'gpt-5',
+      'Preserve semconv and unknown dotted names exactly; never split at a dot.',
+    ]),
+  ].map(([provider, canonical, model, source]): Case => ({
+    name: `provider_${provider}`,
+    description: `SDK-6898: ${provider} -> ${canonical}. Source: ${source}.`,
+    config: {
+      emitLlmCalls: true,
+      prices: { [model!]: { inputPerMtok: 3, outputPerMtok: 15, provider: canonical! } },
+    },
+    interaction: INTERACTION,
+    steps: [
+      span('chat', 100, 900, {
+        'gen_ai.operation.name': 'chat',
+        'gen_ai.provider.name': provider!,
+        'gen_ai.request.model': model!,
+        'gen_ai.usage.input_tokens': 2000,
+        'gen_ai.usage.output_tokens': 80,
+      }),
+      end,
+    ],
+  })),
+  ...['STOP', 'length', 'ToOl_CaLlS', 'CONTENT_FILTER', 'CUSTOM']
+    .flatMap((reason) => [reason, `fInIsHrEaSoN.${reason}`])
+    .map((reason): Case => ({
+      name: `singular_finish_${reason}`,
+      description:
+        'SDK-6898: singular finish_reason is used only when finish_reasons is absent; remove the enum prefix and lowercase the suffix, including unknown values.',
+      config: { emitLlmCalls: true, prices: PRICES },
+      interaction: INTERACTION,
+      steps: [
+        span('chat gpt-5', 100, 900, {
+          ...openaiChat(),
+          'gen_ai.response.finish_reasons': undefined,
+          'gen_ai.response.finish_reason': reason,
+        }),
+        end,
+      ],
+    })),
+  {
+    name: 'finish_array_wins',
+    description: 'SDK-6898: existing plural finish_reasons takes precedence and is unchanged.',
+    config: { emitLlmCalls: true, prices: PRICES },
+    interaction: INTERACTION,
+    steps: [
+      span(
+        'chat',
+        100,
+        900,
+        openaiChat({ 'gen_ai.response.finish_reason': 'FinishReason.LENGTH' }),
+      ),
+      end,
+    ],
+  },
+  ...[false, true].map((captureContent): Case => ({
+    name: `traceloop_tools_capture_${captureContent}`,
+    description:
+      'SDK-6898: traceloop.span.kind tool counts successful/failed executions with entity.name; entity.input/output follow captureContent.',
+    config: { captureContent, toolBreakdown: true, prices: PRICES },
+    interaction: INTERACTION,
+    steps: [
+      span('chat', 100, 900, openaiChat()),
+      span(
+        'lookup_order.tool',
+        910,
+        950,
+        {
+          'traceloop.span.kind': 'tool',
+          'traceloop.entity.name': 'lookup_order',
+          'traceloop.entity.input': '{"id":"1234"}',
+          'traceloop.entity.output': '{"email":"ann@example.com","status":"shipped"}',
+        },
+        { kind: 'internal' },
+      ),
+      span(
+        'refund.tool',
+        960,
+        980,
+        { 'traceloop.span.kind': 'tool', 'traceloop.entity.name': 'refund' },
+        { kind: 'internal', status: { code: 'error', message: 'backend down' } },
+      ),
+      end,
+    ],
+  })),
+  ...[
+    {
+      name: 'mirascope_usage_json',
+      attrs: {},
+      usage:
+        '{"input_tokens":2000,"output_tokens":80,"cache_read_tokens":1500,"cache_write_tokens":300,"reasoning_tokens":null,"total_tokens":2080}',
+    },
+    {
+      name: 'mirascope_partial_genai',
+      attrs: { 'gen_ai.usage.input_tokens': 1000, 'gen_ai.usage.cache_read.input_tokens': 500 },
+      usage:
+        '{"input_tokens":2000,"output_tokens":80,"cache_read_tokens":1500,"cache_write_tokens":300}',
+    },
+    {
+      name: 'mirascope_genai_zero_wins',
+      attrs: {
+        'gen_ai.usage.input_tokens': 0,
+        'gen_ai.usage.output_tokens': 0,
+        'gen_ai.usage.cache_read.input_tokens': 0,
+        'gen_ai.usage.cache_write.input_tokens': 0,
+      },
+      usage:
+        '{"input_tokens":2000,"output_tokens":80,"cache_read_tokens":1500,"cache_write_tokens":300}',
+    },
+    {
+      name: 'mirascope_legacy_genai_wins',
+      attrs: {
+        'gen_ai.usage.prompt_tokens': 2000,
+        'gen_ai.usage.completion_tokens': 80,
+        'gen_ai.usage.cache_read_input_tokens': 1500,
+        'gen_ai.usage.cache_creation_input_tokens': 300,
+      },
+      usage:
+        '{"input_tokens":9000,"output_tokens":9000,"cache_read_tokens":9000,"cache_write_tokens":9000}',
+    },
+    { name: 'mirascope_invalid_json', attrs: {}, usage: '{broken' },
+    { name: 'mirascope_null_json', attrs: {}, usage: 'null' },
+    { name: 'mirascope_array_json', attrs: {}, usage: '[2000,80]' },
+    {
+      name: 'mirascope_invalid_counts',
+      attrs: {},
+      usage:
+        '{"input_tokens":-1,"output_tokens":1.5,"cache_read_tokens":"1500","cache_write_tokens":null}',
+    },
+    {
+      name: 'mirascope_zero_counts',
+      attrs: {},
+      usage: '{"input_tokens":0,"output_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0}',
+    },
+    {
+      name: 'mirascope_64kib_boundary',
+      attrs: {},
+      usage: '{"input_tokens":2000,"output_tokens":80}'.padEnd(65536, ' '),
+    },
+    {
+      name: 'mirascope_over_64kib',
+      attrs: {},
+      usage: '{"input_tokens":2000,"output_tokens":80}'.padEnd(65537, ' '),
+    },
+    {
+      name: 'mirascope_multibyte_over_64kib',
+      attrs: {},
+      usage: JSON.stringify({ input_tokens: 2000, output_tokens: 80, padding: 'é'.repeat(32768) }),
+    },
+  ].map(({ name, attrs, usage }): Case => ({
+    name,
+    description:
+      'SDK-6898 source: mirascope==2.8.2 mirascope/ops/_internal/instrumentation/llm/serialize.py serialize_mirascope_usage (lines 156-169): input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, total_tokens. Input includes cache (llm/providers/anthropic/_utils/decode.py:98-109). Map four counts independently only as fallback; ignore reasoning/total; accept nonnegative integers only, skip non-object/malformed JSON and UTF-8 strings over 65536 bytes.',
+    config: { emitLlmCalls: true, prices: PRICES },
+    interaction: INTERACTION,
+    steps: [
+      span('chat claude-sonnet-5', 100, 900, {
+        'gen_ai.operation.name': 'chat',
+        'gen_ai.provider.name': 'anthropic',
+        'gen_ai.request.model': 'claude-sonnet-5',
+        'mirascope.response.usage': usage,
+        ...attrs,
+      }),
+      end,
+    ],
+  })),
 ];
 
 /** Shifts fixture times (T0-based) onto the wall clock at which the interaction starts. */

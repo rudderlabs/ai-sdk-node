@@ -16,6 +16,30 @@ const LLM_OPERATIONS = new Set(['chat', 'text_completion', 'generate_content']);
 /** Older OpenLLMetry `llm.request.type` values of one model request. */
 const OPENLLMETRY_LLM_REQUEST_TYPES = new Set(['chat', 'completion']);
 
+// Explicit API-suffixed IDs only; dotted semconv and unknown provider names stay intact.
+// Sources: AI SDK v7 @ai-sdk/anthropic 4.0.89 and @ai-sdk/openai 4.0.103
+// src/*-provider.ts; google.generative-ai is in spec/fixtures/providers-v0.1.json.
+const API_PROVIDERS: ReadonlyMap<string, string> = new Map([
+  ['anthropic.messages', 'anthropic'],
+  ['openai.chat', 'openai'],
+  ['openai.responses', 'openai'],
+  ['google.generative-ai', 'gcp.gemini'],
+]);
+
+/** Mirascope 2.8.2 serialize_mirascope_usage: bounded UTF-8 JSON, never inferred totals. */
+function mirascopeUsage(value: unknown): Record<string, unknown> | undefined {
+  if (typeof value !== 'string' || value.length > 65536 || Buffer.byteLength(value, 'utf8') > 65536)
+    return undefined;
+  try {
+    const usage: unknown = JSON.parse(value);
+    return usage !== null && typeof usage === 'object' && !Array.isArray(usage)
+      ? (usage as Record<string, unknown>)
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Whether a span is one model call (`llm`), one tool call (`tool`) or neither. The first convention
  * the span carries decides: GenAI semconv, then OpenInference, then OpenLLMetry, then the preset.
@@ -29,6 +53,7 @@ export function spanRole(span: ReadableSpan, preset: IntegrationPreset): SpanRol
   }
   const kind = asString(a['openinference.span.kind'])?.toUpperCase();
   if (kind !== undefined) return kind === 'LLM' ? 'llm' : kind === 'TOOL' ? 'tool' : undefined;
+  if (a['traceloop.span.kind'] === 'tool') return 'tool';
   const requestType = asString(a['llm.request.type']);
   if (requestType !== undefined)
     return OPENLLMETRY_LLM_REQUEST_TYPES.has(requestType) ? 'llm' : undefined;
@@ -82,8 +107,10 @@ export function spanCall(span: ReadableSpan, preset: IntegrationPreset): SpanCal
   const genAi = summarizeGenAi(span);
   const str = (key: string) => asString(a[key]);
   const num = (key: string) => asCount(a[key]);
+  const usage = mirascopeUsage(a['mirascope.response.usage']);
+  const provider = (genAi.provider_name ?? str('llm.provider') ?? str('llm.system'))?.toLowerCase();
   const call: SpanCall = {
-    provider: (genAi.provider_name ?? str('llm.provider') ?? str('llm.system'))?.toLowerCase(),
+    provider: provider === undefined ? undefined : (API_PROVIDERS.get(provider) ?? provider),
     model:
       genAi.response_model ??
       str('llm.response.model_name') ??
@@ -91,16 +118,22 @@ export function spanCall(span: ReadableSpan, preset: IntegrationPreset): SpanCal
       genAi.request_model ??
       str('llm.request.model_name'),
     requestedModel: genAi.request_model ?? str('llm.request.model_name'),
-    inputTokens: genAi.input_tokens ?? num('llm.token_count.prompt'),
-    outputTokens: genAi.output_tokens ?? num('llm.token_count.completion'),
+    inputTokens:
+      genAi.input_tokens ?? num('llm.token_count.prompt') ?? asCount(usage?.input_tokens),
+    outputTokens:
+      genAi.output_tokens ?? num('llm.token_count.completion') ?? asCount(usage?.output_tokens),
     cachedInputTokens:
       num('gen_ai.usage.cache_read.input_tokens') ??
       num('gen_ai.usage.cache_read_input_tokens') ??
-      num('llm.token_count.prompt_details.cache_read'),
+      num('llm.token_count.prompt_details.cache_read') ??
+      asCount(usage?.cache_read_tokens),
     cacheWriteTokens:
+      // New semconv cache_write wins, including zero; never add it to cache_creation.
+      num('gen_ai.usage.cache_write.input_tokens') ??
       num('gen_ai.usage.cache_creation.input_tokens') ??
       num('gen_ai.usage.cache_creation_input_tokens') ??
-      num('llm.token_count.prompt_details.cache_write'),
+      num('llm.token_count.prompt_details.cache_write') ??
+      asCount(usage?.cache_write_tokens),
     finishReason:
       genAi.finish_reasons?.[0] ??
       str('llm.finish_reason') ??
@@ -115,11 +148,11 @@ export function spanCall(span: ReadableSpan, preset: IntegrationPreset): SpanCal
       str('gen_ai.completion.0.content') ??
       openInferenceOutputText(a),
     toolCallId: str('gen_ai.tool.call.id') ?? str('tool_call.id') ?? str('tool.id'),
-    toolName: str('gen_ai.tool.name') ?? str('tool.name'),
+    toolName: str('gen_ai.tool.name') ?? str('tool.name') ?? str('traceloop.entity.name'),
     mcpServer: str('gen_ai.tool.mcp.server') ?? str('mcp.server.name'),
     parentTool: str('gen_ai.tool.parent.name') ?? str('tool.parent.name'),
-    toolArgs: a['gen_ai.tool.call.arguments'] ?? a['input.value'],
-    toolResult: a['gen_ai.tool.call.result'] ?? a['output.value'],
+    toolArgs: a['gen_ai.tool.call.arguments'] ?? a['input.value'] ?? a['traceloop.entity.input'],
+    toolResult: a['gen_ai.tool.call.result'] ?? a['output.value'] ?? a['traceloop.entity.output'],
   };
   return preset.spanCall ? preset.spanCall(span, call) : call;
 }

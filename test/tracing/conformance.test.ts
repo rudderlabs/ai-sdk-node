@@ -835,6 +835,33 @@ const CASES: Case[] = [
       ],
     }),
   },
+  ...[false, true].map((captureContent): Case => ({
+    name: `traceloop_tool_capture_${captureContent}`,
+    options: { captureContent },
+    compare: 'exact',
+    expectedExportedByDefault: true,
+    span: span({
+      name: 'lookup_order.tool',
+      kind: 'internal',
+      attributes: {
+        'traceloop.span.kind': 'tool',
+        'traceloop.entity.name': 'lookup_order',
+        'traceloop.entity.input': '{"email":"ann@example.com"}',
+        'traceloop.entity.output': '{"email":"ann@example.com","status":"shipped"}',
+      },
+    }),
+  })),
+  {
+    name: 'semantic_kernel_singular_finish_summary',
+    options: {},
+    compare: 'exact',
+    span: span({
+      attributes: {
+        'gen_ai.operation.name': 'chat',
+        'gen_ai.response.finish_reason': 'FinishReason.STOP',
+      },
+    }),
+  },
 ];
 
 /** The fixture span after the span processor's `onStart` ran under the case's AI context. */

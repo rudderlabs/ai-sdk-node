@@ -29,7 +29,15 @@ export function summarizeGenAi(span: NormalizedSpan): GenAiSummary {
     'output_tokens',
     asCount(a['gen_ai.usage.output_tokens']) ?? asCount(a['gen_ai.usage.completion_tokens']),
   );
-  set('finish_reasons', asStringArray(a['gen_ai.response.finish_reasons']));
+  const singularFinishReason = asString(a['gen_ai.response.finish_reason']);
+  set(
+    'finish_reasons',
+    a['gen_ai.response.finish_reasons'] !== undefined
+      ? asStringArray(a['gen_ai.response.finish_reasons'])
+      : singularFinishReason === undefined
+        ? undefined
+        : [singularFinishReason.slice(singularFinishReason.lastIndexOf('.') + 1).toLowerCase()],
+  );
   set('conversation_id', asString(a['gen_ai.conversation.id']));
   return summary;
 }
