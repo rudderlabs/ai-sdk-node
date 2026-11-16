@@ -39,6 +39,7 @@ describe('clientFromUserAgent (spec/fixtures/mcp-client-user-agent-v0.1.json)', 
   it('uses the shared product table, version pattern and versionless products', () => {
     expect(USER_AGENT_CLIENTS).toEqual(fixture.products);
     expect(USER_AGENT_VERSION.source).toBe(fixture.version_pattern);
+    expect(USER_AGENT_VERSION.flags).toBe('');
     expect([...USER_AGENT_VERSIONLESS]).toEqual(fixture.versionless_products);
   });
 
