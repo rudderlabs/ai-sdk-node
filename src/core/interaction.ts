@@ -2362,7 +2362,10 @@ export class Interaction {
                   safe(() => this.#toolEvent(tool, true), 'pause');
               // As at end, before totals: call delivery can record calls, which the live loop emits too.
               this.#filterSpanCalls();
+              // As in Python and Go, a span answer recorded during delivery keeps the captured answer.
+              const [answer, source] = [this.#spanResponseText, this.#spanResponseSource];
               this.#emitPendingCalls();
+              [this.#spanResponseText, this.#spanResponseSource] = [answer, source];
               // Call delivery can record tools too.
               for (const tool of this.#tools)
                 if (!this.#structuredPending(tool))

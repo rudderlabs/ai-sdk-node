@@ -19,6 +19,7 @@ type Step =
       input_tokens?: number;
       started_ms?: number;
       ended_ms?: number;
+      output_text?: string;
     }
   | {
       op: 'record_tool_call';
@@ -37,7 +38,11 @@ type Step =
 
 interface Case {
   name: string;
-  config: { emit_llm_calls?: boolean; event_rules?: { tools: Record<string, string> } };
+  config: {
+    emit_llm_calls?: boolean;
+    capture_content?: boolean;
+    event_rules?: { tools: Record<string, string> };
+  };
   steps: Step[];
   expected: {
     segments: Array<Record<string, unknown>>;
@@ -53,6 +58,7 @@ const fixture = JSON.parse(
 it.each(fixture.cases)('$name', ({ config, steps, expected }) => {
   const analytics = setup({
     emitLlmCalls: config.emit_llm_calls ?? false,
+    captureContent: config.capture_content ?? false,
     ...(config.event_rules ? { eventRules: config.event_rules } : {}),
   });
   let interaction: Interaction = startInteraction({ userId: 'u' });
@@ -73,6 +79,7 @@ it.each(fixture.cases)('$name', ({ config, steps, expected }) => {
           inputTokens: step.input_tokens,
           startedAt: step.started_ms,
           endedAt: step.ended_ms,
+          outputText: step.output_text,
         };
         interaction.recordCall(call);
       } else if (step.op === 'record_tool_call') {
