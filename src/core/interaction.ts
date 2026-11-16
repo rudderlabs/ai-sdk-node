@@ -693,6 +693,7 @@ const PENDING_CALL_FIELDS: PendingFields = [
   ['cache_write_1h_tokens', 'cacheWrite1hTokens', 'i'],
   ['cost_usd', 'costUsd', 'pf'],
   ['credits', 'credits', 'pf'],
+  ['credits_explicit', 'creditsExplicit', 'pb'],
   ['call_purpose', 'callPurpose', 's'],
   ['fallback_used', 'fallbackUsed', 'pb'],
   ['byok', 'byok', 'pb'],
@@ -1561,6 +1562,13 @@ export class Interaction {
       errorType: call.errorType,
       usageKnown: call.usageKnown !== false,
     };
+    // A hook that pauses detaches a live twin into the closed segment; this report is then a new call.
+    const liveTwin =
+      responseKey !== undefined &&
+      retained !== undefined &&
+      this.#seen.get(responseKey) === retained &&
+      retained.fromSpan !== fromSpan &&
+      !retained.matched;
     if (
       credits === undefined &&
       (replacesTwin || !retained?.creditsExplicit) &&
@@ -1609,7 +1617,8 @@ export class Interaction {
     completion.captured = true;
     if (this.ended) return false;
     // A retained key (restored from a snapshot) has no record to merge into.
-    if (responseKey && this.#seen.has(responseKey) && !this.#seen.get(responseKey)) return false;
+    if (responseKey && this.#seen.has(responseKey) && !this.#seen.get(responseKey) && !liveTwin)
+      return false;
     this.resume();
     const timed =
       typeof call.startedAt === 'number' &&
@@ -1728,6 +1737,14 @@ export class Interaction {
             ...recorded,
             spanSource: undefined,
             answerText: undefined,
+            // Seeded as in #fold: a later priced report must not hide this one's unknown cost.
+            overflow: {
+              ok: !recorded.errorType,
+              unpricedOk: !recorded.errorType && recorded.costUsd === undefined,
+              unpricedServerTools:
+                recorded.serverToolCallCount > 0 && recorded.serverToolCostUsd === undefined,
+              uncreditedOk: !recorded.errorType && recorded.credits === undefined,
+            },
           });
       }
       // All usage and pending product events are admitted before transport can reenter.
@@ -2343,6 +2360,13 @@ export class Interaction {
               for (const tool of this.#tools)
                 if (!this.#structuredPending(tool))
                   safe(() => this.#toolEvent(tool, true), 'pause');
+              // As at end, before totals: call delivery can record calls, which the live loop emits too.
+              this.#filterSpanCalls();
+              this.#emitPendingCalls();
+              // Call delivery can record tools too.
+              for (const tool of this.#tools)
+                if (!this.#structuredPending(tool))
+                  safe(() => this.#toolEvent(tool, true), 'pause');
             },
           ),
         'pause',
@@ -2352,7 +2376,6 @@ export class Interaction {
       const droppable = built ? Object.keys(extras).filter((key) => !(key in built)) : [];
       // Finalization belongs to segment latency, not to the wait before resume.
       this.#pausedAt = Date.now();
-      this.#emitPendingCalls();
       this.#pausedResponse = props;
       this.#calls.length = 0;
       this.#overflow.clear();

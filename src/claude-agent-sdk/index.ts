@@ -855,6 +855,13 @@ export class ResultRecorder {
       if (alias) observedByAlias.set(alias, [...(observedByAlias.get(alias) ?? []), ...groups]);
     }
     const providers = new Map<string, string | undefined>();
+    const rows: Array<{
+      alias: string;
+      model: string;
+      d: UsageTotals;
+      sorted?: ObservedGroup[] | undefined;
+      group?: ObservedGroup;
+    }> = [];
     for (const [alias, u] of models) {
       // The primary row is never dropped, whatever its alias looks like.
       if (alias !== primaryAlias && this.#isInternalRow(alias)) continue;
@@ -889,14 +896,26 @@ export class ResultRecorder {
       if (!d.input && !d.output && !d.cacheRead && !d.cacheWrite && !d.cost) continue;
 
       const observed = observedByAlias.get(alias);
-      if (observed) {
-        const sorted = splitModelTotals(observed, d).sort(
-          (a, b) => Number(a.main) - Number(b.main),
-        );
-        const extras = allocateMainLoopExtras(
-          alias === primaryAlias ? sorted.filter((g) => g.main) : [],
-          result,
-        );
+      rows.push({
+        alias,
+        model,
+        d,
+        sorted:
+          observed && splitModelTotals(observed, d).sort((a, b) => Number(a.main) - Number(b.main)),
+      });
+    }
+    // Turn extras cover the whole main loop, whichever deployed-ID rows its calls landed in.
+    const mainGroups = rows.flatMap((r) => r.sorted?.filter((g) => g.main) ?? []);
+    // No main-loop call observed (a standalone result): the main model's family rows share them.
+    if (!mainGroups.length && primaryAlias)
+      for (const r of rows)
+        if (!r.sorted && modelIdsMatch(r.alias, primaryAlias)) {
+          r.group = { ...r.d, model: r.model, main: true, calls: 1, msgs: [] };
+          mainGroups.push(r.group);
+        }
+    const extras = allocateMainLoopExtras(mainGroups, result);
+    for (const { alias, model, d, sorted, group } of rows) {
+      if (sorted) {
         const weights = sorted.map(priceWeight);
         const totalWeight = weights.reduce((a, w) => a + w, 0);
         // The model's thinking tokens follow each group's output tokens.
@@ -957,7 +976,7 @@ export class ResultRecorder {
         callCount: this.#callsByModel.get(model) ?? 1,
         agentName: this.#agentName,
         finishReason: alias === primaryAlias ? (result.stop_reason ?? undefined) : undefined,
-        ...(alias === primaryAlias ? mainLoopExtras(result) : {}),
+        ...(group && extras.get(group)),
       });
     }
     if (models.length === 0) this.#recordMainLoop(interaction, result);

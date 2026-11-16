@@ -1,11 +1,11 @@
 /* eslint-disable @typescript-eslint/no-deprecated -- fixtures exercise supported legacy markers */
 import { readFileSync } from 'node:fs';
-import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
+import type { SDKMessage, SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
 import { describe, expect, it, vi } from 'vitest';
 import { aiInteraction, trackAction, type ResponseStatus } from '../src/index.ts';
 import { normalizePropertyKey } from '../src/core/content.ts';
 import { canonicalModel } from '../src/core/provider-normalization.ts';
-import { trackMessages } from '../src/claude-agent-sdk/index.ts';
+import { recordClaudeResult, trackMessages } from '../src/claude-agent-sdk/index.ts';
 import { setup } from './helpers.ts';
 
 interface PropertyCase {
@@ -45,7 +45,11 @@ interface CallCase {
 interface ClaudeCallCase {
   name: string;
   adapter: 'claude-agent-sdk';
-  input: Omit<CallCase['input'], 'reports'> & { messages: SDKMessage[]; resumed: boolean };
+  input: Omit<CallCase['input'], 'reports'> & {
+    messages: SDKMessage[];
+    resumed: boolean;
+    standalone?: boolean;
+  };
   expected: CallCase['expected'];
 }
 interface StatusCase {
@@ -194,7 +198,11 @@ describe('shared audit Claude Agent SDK accounting', () => {
         return perCall === undefined ? undefined : perCall * call.callCount;
       },
     });
-    await aiInteraction({ userId: 'u' }, async () => {
+    await aiInteraction({ userId: 'u' }, async (interaction) => {
+      if (input.standalone) {
+        recordClaudeResult(input.messages.at(-1) as SDKResultMessage, { interaction, end: false });
+        return;
+      }
       async function* messages() {
         yield* input.messages;
       }

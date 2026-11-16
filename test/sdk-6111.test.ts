@@ -1,0 +1,215 @@
+// SDK-6111 / SDK-6017: call merging and pending usage across pause edge cases.
+import { readFileSync } from 'node:fs';
+import { expect, it } from 'vitest';
+import { startInteraction, type LlmCall, type PausedInteraction } from '../src/index.ts';
+import { setup, type FakeAnalytics } from './helpers.ts';
+
+const span: LlmCall = {
+  provider: 'openai',
+  model: 'gpt-4.1',
+  integration: 'tracing',
+  startedAt: 100,
+  endedAt: 110,
+};
+const portable = (s: PausedInteraction | undefined) =>
+  JSON.parse(JSON.stringify(s)) as PausedInteraction;
+const callTokens = (a: FakeAnalytics) =>
+  a
+    .named('ai_llm_response_received')
+    .map((e) => Number(e.properties.input_tokens))
+    .sort((x, y) => x - y);
+const segments = (a: FakeAnalytics) => a.named('ai_response_received').map((e) => e.properties);
+
+it.each(['wrapper', 'span'])(
+  'P2 a call recorded by a synchronous track callback during paused call delivery keeps its usage and event (%s)',
+  (kind) => {
+    const a = setup({ emitLlmCalls: true });
+    const i = startInteraction({ userId: 'u' });
+    // A timed span's call event waits until pause delivers it.
+    i.recordCall({ ...span, inputTokens: 10 });
+    expect(a.named('ai_llm_response_received')).toHaveLength(0);
+    let entered = false;
+    const track = a.track.bind(a);
+    a.track = (m) => {
+      track(m);
+      if (m.event !== 'ai_llm_response_received' || entered) return;
+      entered = true;
+      expect(
+        i.recordCall(
+          kind === 'span'
+            ? { ...span, startedAt: 300, endedAt: 310, inputTokens: 20 }
+            : {
+                provider: 'openai',
+                model: 'gpt-4.1',
+                startedAt: 300,
+                endedAt: 310,
+                inputTokens: 20,
+              },
+        ),
+      ).toBe(true);
+    };
+    i.pause();
+    expect(entered).toBe(true);
+    i.resume();
+    i.end();
+    const sent = segments(a);
+    expect(sent.reduce((n, p) => n + Number(p.llm_call_count), 0)).toBe(2);
+    expect(sent.reduce((n, p) => n + Number(p.total_input_tokens), 0)).toBe(30);
+    expect(callTokens(a)).toEqual([10, 20]);
+  },
+);
+
+it('P2 a tool recorded by a synchronous track callback during paused call delivery fires its declared event', () => {
+  const a = setup({ emitLlmCalls: true, eventRules: { tools: { lookup: 'Looked Up' } } });
+  const i = startInteraction({ userId: 'u' });
+  i.recordCall({ ...span, inputTokens: 10 });
+  let entered = false;
+  const track = a.track.bind(a);
+  a.track = (m) => {
+    track(m);
+    if (m.event !== 'ai_llm_response_received' || entered) return;
+    entered = true;
+    i.recordToolCall(1, [{ id: 'call_1', name: 'lookup' }]);
+  };
+  i.pause();
+  expect(entered).toBe(true);
+  expect(segments(a)[0]).toMatchObject({ tool_call_count: 1 });
+  expect(a.named('Looked Up')).toHaveLength(1);
+});
+
+it.each([undefined, 'same-response'])(
+  'P3 a credits hook that pauses while a timed twin merges keeps the wrapper usage (responseId=%s)',
+  (responseId) => {
+    const hookCalls: number[] = [];
+    const pauses: Array<PausedInteraction | undefined> = [];
+    const a = setup({
+      emitLlmCalls: true,
+      credits: (c) => {
+        hookCalls.push(c.inputTokens);
+        pauses.push(i.pause());
+        return 7;
+      },
+    });
+    const i = startInteraction({ userId: 'u' });
+    expect(i.recordCall({ ...span, usageKnown: false, responseId })).toBe(true);
+    const accepted = i.recordCall({ ...span, integration: 'openai', inputTokens: 100, responseId });
+    expect(pauses).toHaveLength(1);
+    expect(pauses[0]).toBeDefined();
+    expect(accepted).toBe(true);
+    expect(i.paused).toBe(false);
+    i.end();
+    const sent = segments(a);
+    expect(sent.map((p) => p.response_status)).toEqual(['paused', 'success']);
+    expect(sent.map((p) => p.total_input_tokens)).toEqual([0, 100]);
+    expect(sent.reduce((n, p) => n + Number(p.total_credits ?? 0), 0)).toBe(7);
+    const calls = a.named('ai_llm_response_received').map((e) => e.properties);
+    expect(calls.reduce((n, p) => n + Number(p.input_tokens), 0)).toBe(100);
+    expect(calls.reduce((n, p) => n + Number(p.credits ?? 0), 0)).toBe(7);
+    expect(hookCalls).toEqual([100]);
+  },
+);
+
+it.each(['cost_usd', 'credits'] as const)(
+  'P4 overflow reports behind a provisional call keep the first report flags (%s)',
+  (field) => {
+    const a = setup({ emitLlmCalls: true, limits: { maxCallsPerInteraction: 1 } });
+    const i = startInteraction({ userId: 'u' });
+    const model = 'unpriced-model';
+    // Priced and credited, so the interaction totals depend on the overflow group alone.
+    i.recordCall({ ...span, model, inputTokens: 10, costUsd: 0.001, credits: 1 });
+    const wrapper: LlmCall = { provider: 'openai', model, integration: 'openai' };
+    // Unpriced and uncredited, then priced or credited, in one breakdown group past the cap.
+    i.recordCall({ ...wrapper, startedAt: 200, endedAt: 210, inputTokens: 20 });
+    i.recordCall({
+      ...wrapper,
+      startedAt: 300,
+      endedAt: 310,
+      inputTokens: 30,
+      ...(field === 'cost_usd' ? { costUsd: 0.004 } : { credits: 7 }),
+    });
+    expect(a.named('ai_llm_response_received')).toHaveLength(0);
+    i.end();
+    expect(a.response()).not.toHaveProperty(
+      field === 'cost_usd' ? 'total_cost_usd' : 'total_credits',
+    );
+    const overflow = a
+      .named('ai_llm_response_received')
+      .map((e) => e.properties)
+      .find((p) => p.input_tokens === 50);
+    expect(overflow).toBeDefined();
+    expect(overflow).not.toHaveProperty(field);
+  },
+);
+
+const wrapper: LlmCall = {
+  provider: 'openai',
+  model: 'gpt-4o',
+  integration: 'openai',
+  responseId: 'resp_1',
+  inputTokens: 10,
+  outputTokens: 2,
+  startedAt: 100,
+  endedAt: 110,
+};
+
+it.each([
+  ['enriching repeat', 'in-process'],
+  ['enriching repeat', 'json'],
+  ['span twin for 2 calls', 'in-process'],
+  ['span twin for 2 calls', 'json'],
+])('D3 keeps explicit credits of a pending call through a %s (%s)', (later, mode) => {
+  const a = setup({ credits: () => 1 });
+  const original = startInteraction({ userId: 'u' });
+  const track = a.track.bind(a);
+  a.track = (message) => {
+    track(message);
+    // Accepted during paused delivery: pending for the next segment.
+    if (message.properties?.response_status === 'paused')
+      original.recordCall({ ...wrapper, credits: 7 });
+  };
+  const snapshot = original.pause();
+  a.track = track;
+  let i = original;
+  if (mode === 'in-process') original.resume();
+  else i = startInteraction({ resume: portable(snapshot) });
+  i.recordCall(
+    later === 'enriching repeat'
+      ? { ...wrapper, callPurpose: 'answer' }
+      : { ...wrapper, integration: 'tracing', responseId: undefined, callCount: 2 },
+  );
+  i.end();
+  expect(a.named('ai_response_received').at(-1)!.properties).toMatchObject({
+    llm_call_count: later === 'enriching repeat' ? 1 : 2,
+    total_credits: 7,
+  });
+});
+
+it('D3 restores the shared explicit-credits pending call and keeps its credits through a span twin', () => {
+  const { explicit_credits: fixture } = JSON.parse(
+    readFileSync(
+      new URL('../spec/fixtures/pause-pending-usage-v0.1.json', import.meta.url),
+      'utf8',
+    ),
+  ) as {
+    explicit_credits: {
+      hook_credits: number;
+      snapshot: PausedInteraction;
+      span: Record<string, string | number>;
+      expected: Record<string, unknown>;
+    };
+  };
+  const a = setup({ credits: () => fixture.hook_credits });
+  const i = startInteraction({ resume: fixture.snapshot });
+  const s = fixture.span;
+  i.recordCall({
+    integration: 'tracing',
+    provider: s.provider as string,
+    model: s.model as string,
+    responseId: s.response_id as string,
+    callCount: s.call_count as number,
+    inputTokens: s.input_tokens as number,
+    outputTokens: s.output_tokens as number,
+  });
+  i.end();
+  expect(a.response()).toMatchObject(fixture.expected);
+});
