@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 import { startInteraction, type LlmCall } from '../src/index.ts';
 import { setup } from './helpers.ts';
@@ -10,6 +11,38 @@ const call: LlmCall = {
   integration: 'tracing',
   inputTokens: 10,
 };
+it('SDK-6942 aggregate pending snapshots rank reports independently of call counts', () => {
+  const fixture = JSON.parse(
+    readFileSync(
+      new URL('../spec/fixtures/pause-pending-usage-v0.1.json', import.meta.url),
+      'utf8',
+    ),
+  ).cross_sdk.aggregate_report_order;
+  for (const entry of fixture.snapshots) {
+    const a = setup({ emitLlmCalls: true });
+    const i = startInteraction({ resume: entry.snapshot });
+    i.recordCall({
+      ...call,
+      integration: 'openai',
+      model: 'gpt-4.1',
+      responseId: 'second',
+      inputTokens: 10,
+      startedAt: 200,
+      endedAt: 210,
+    });
+    i.recordCall({
+      ...call,
+      integration: 'openai',
+      model: 'gpt-4o-mini',
+      responseId: 'third',
+      inputTokens: 20,
+      startedAt: 300,
+      endedAt: 310,
+    });
+    i.end();
+    expect(a.one('ai_response_received').properties).toMatchObject(fixture.expected);
+  }
+});
 it.each(['', 'r'])(
   'SDK-6942 authoritative twins reprice shared-ID and window matches (%s)',
   (responseId) => {
