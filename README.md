@@ -494,6 +494,7 @@ const done = await flush(); // false if it ran out of time (flush_timeout) or yo
 - **Process exit.** With `flushOnExit` (on by default), a process whose event loop empties (`beforeExit`) with events sent since the last flush flushes for at most 2 s first. `configure({ flushOnExit: false })` turns it off.
 - **Serverless.** AWS Lambda: `await flush()` before returning. Vercel: `waitUntil(flush())`. Cloud Run and containers: `shutdown()` on SIGTERM.
 - **Client.** Use `@rudderstack/rudder-sdk-node` 3.0.16 or later. Older versions slow down bursts of events (the SDK warns once, as `client_outdated`). For bursty servers, set `flushAt` to 100–200 so each request carries more events.
+- **Overhead.** The SDK adds about 45 µs to an interaction with one wrapped model call on a 2-vCPU CI runner (17 µs on a laptop), against hundreds of milliseconds for the model call itself, and about 25 µs to an MCP `tools/call`. [Budget, measurements, load test and limits](docs/performance.md).
 - **Memory and errors.** [Limits](docs/configuration.md#limits) keep memory bounded. [Errors](docs/configuration.md#errors) explains `onError`: nothing the SDK does throws into your code.
 
 ## Events
