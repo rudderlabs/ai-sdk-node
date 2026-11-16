@@ -758,4 +758,76 @@ describe('trackSessionEvents', () => {
     await read('sesn_ids_a');
     expect(analytics.named('ai_response_received')).toHaveLength(3);
   });
+
+  it('ends a turn whose stream ended after a terminal session.error as that error', async () => {
+    const analytics = setup();
+    const [first, second] = fixture.scenarios.find((s) => s.name === 'paused_then_error')!.streams;
+    const terminal = second!.events!.filter((e) => e.type === 'session.error');
+    // Fresh: the error ends the stream mid-turn. Resumed: a paused session's later stream.
+    const fresh = [...first!.events!.slice(0, 2), ...terminal];
+    for await (const _ of trackSessionEvents(list(fresh), { session: { id: 'sesn_eof_fresh' } }));
+    const session = { id: 'sesn_eof_resumed' };
+    for await (const _ of trackSessionEvents(list(first!.events!), { session }));
+    for await (const _ of trackSessionEvents(list(terminal), { session }));
+    const ends = analytics
+      .named('ai_response_received')
+      .map((r) => [r.properties.response_status, r.properties.error_type]);
+    expect(ends).toEqual([
+      ['error', 'connection_error'],
+      ['paused', undefined],
+      ['error', 'connection_error'],
+    ]);
+  });
+
+  it('closes the source when its controller getter throws', async () => {
+    setup();
+    let closed = 0;
+    const source = {
+      get controller(): never {
+        throw new Error('getter failed');
+      },
+      [Symbol.asyncIterator]: () => ({
+        next: () => Promise.resolve({ done: true as const, value: undefined }),
+        return: () => {
+          closed++;
+          return Promise.resolve({ done: true as const, value: undefined });
+        },
+      }),
+    };
+    await trackSessionEvents(source, { session: { id: 'sesn_getter_r' } }).return?.();
+    const read = trackSessionEvents(source, { session: { id: 'sesn_getter_t' } });
+    await expect(read.throw?.(new Error('stop'))).rejects.toThrow('stop');
+    expect(closed).toBe(2);
+  });
+
+  it("keeps a history turn's latency when the reader falls behind after a spill", async () => {
+    const analytics = setup();
+    configure({ limits: { maxCallsPerInteraction: 1 } });
+    const at = (n: number) => `2026-11-16T10:00:0${String(n)}.000Z`;
+    vi.useFakeTimers({ toFake: ['Date', 'performance'] });
+    async function* stalled() {
+      yield { id: 'sevt_stall_u', type: 'user.message', content: [], processed_at: at(0) };
+      yield {
+        id: 'sevt_stall_c',
+        type: 'span.model_request_end',
+        is_error: false,
+        model_usage: { input_tokens: 1, output_tokens: 1 },
+        processed_at: at(1),
+      };
+      vi.advanceTimersByTime(60_000); // the app reads the rest a minute later
+      yield {
+        id: 'sevt_stall_i',
+        type: 'session.status_idle',
+        stop_reason: { type: 'end_turn' },
+        processed_at: at(2),
+      };
+    }
+    try {
+      for await (const _ of trackSessionEvents(stalled(), { session: { id: 'sesn_stall' } }));
+    } finally {
+      vi.useRealTimers();
+      configure({ limits: null });
+    }
+    expect(analytics.response().latency_ms).toBe(2000);
+  });
 });

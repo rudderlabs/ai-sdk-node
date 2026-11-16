@@ -113,3 +113,30 @@ it('reports a rate-limited session, exits 1 and flushes the error event', async 
     llm_call_count: 1,
   });
 });
+
+it('exits 1 when the stream ends before the session goes idle', async () => {
+  dataPlane.events.length = 0;
+  llm.reset();
+  const json = (path: string) =>
+    cassette.interactions.find((i) => i.request.path.endsWith(path) && i.response.body)!.response
+      .body;
+  const at = '2026-11-16T10:00:00.000000Z';
+  llm.script(
+    'anthropic.managed_agents',
+    { json: json('/v1/environments') },
+    { json: json('/v1/agents') },
+    { json: json('/v1/sessions') },
+    {
+      sse: [
+        { id: 'sevt_1', type: 'user.message', content: [{ type: 'text', text: 'Hi' }] },
+        { id: 'sevt_2', type: 'span.model_request_start' },
+      ].map((data) => ({ event: 'message', data: { ...data, processed_at: at } })),
+    },
+    { json: { data: [] } },
+    { json: json('/v1/sessions/sesn_016wWdgSK9ouXnMMGFJvH58e') },
+  );
+  const run = runExample('src/index.ts', { cwd, env: mockEnv(llm, dataPlane) });
+  expect(await run.exited, run.output()).toBe(1);
+  const events = await dataPlane.waitFor((e) => e.some((x) => x.event === 'ai_response_received'));
+  expect(events.at(-1)!.properties).toMatchObject({ response_status: 'cancelled' });
+});

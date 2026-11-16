@@ -2783,15 +2783,20 @@ export class Interaction {
   }
 
   /**
-   * @internal Moves the current segment's start back to `startedAt` (epoch ms), for an adapter that
-   * reads a segment's events after they happened. A resumed segment's time moves from the latest
-   * pause, so never before that pause began; no-op while paused.
+   * @internal Moves the current segment's start to `startedAt` (epoch ms, never past now), for an
+   * adapter that reads a segment's events after they happened. A first segment moves freely; a
+   * resumed segment's time moves between it and the latest pause, never before that pause began.
+   * No-op while paused.
    */
   backdate(startedAt: number): void {
     if (this.ended || this.#pausedAt !== undefined || !Number.isFinite(startedAt)) return;
     const first = !this.#resumed && this.#pauseCount === 0;
-    const shift = Math.min(this.#startedAt - startedAt, first ? Infinity : this.#lastPauseMs);
-    if (shift <= 0) return;
+    // Positive moves the start back, negative forward (a reader that fell behind the events).
+    let shift = this.#startedAt - Math.min(startedAt, Date.now());
+    if (!first) shift = Math.min(shift, this.#lastPauseMs);
+    // Forward never past now on the clock latency reads (it can drift from Date.now()).
+    shift = Math.max(shift, this.#started - performance.now());
+    if (shift === 0) return;
     this.#startedAt -= shift;
     this.#started -= shift;
     if (first) return;

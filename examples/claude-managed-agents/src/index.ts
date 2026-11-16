@@ -85,6 +85,7 @@ await anthropic.beta.sessions.events.send(session.id, {
   ],
 });
 try {
+  let settled = false;
   for await (const event of trackSessionEvents(stream, {
     session,
     analytics,
@@ -104,13 +105,19 @@ try {
         ],
       });
     if (event.type === 'session.status_idle' && event.stop_reason.type !== 'requires_action') {
+      settled = true;
       if (event.stop_reason.type !== 'end_turn') process.exitCode = 1;
       break;
     }
     if (event.type === 'session.status_terminated') {
+      settled = true;
       process.exitCode = 1;
       break;
     }
+  }
+  if (!settled) {
+    console.error('The stream ended before the session went idle');
+    process.exitCode = 1;
   }
   const done = await anthropic.beta.sessions.retrieve(session.id);
   console.log(`Session list cost: ${done.usage.list_cost?.amount ?? '0'} cents`);

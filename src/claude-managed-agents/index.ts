@@ -376,6 +376,9 @@ export class SessionTracker {
     if (!turn) return;
     // Ends as an exception ends an answer: the app's own is app_error, a timeout is timeout.
     if (error !== undefined) this.#finish(answerEnd(error), undefined);
+    // A terminal session.error read before the stream ended: the session will not go on.
+    else if (turn.errorType)
+      this.#finish({ status: 'error', errorType: turn.errorType }, undefined);
     else if (turn.waiting) this.#finish({ status: 'paused', pauseReason: turn.waiting }, undefined);
     else this.#finish({ status: 'cancelled', errorType: 'cancelled' }, undefined);
   }
@@ -840,12 +843,24 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
   }
 
   async #closeSource(): Promise<void> {
+    // An Anthropic stream's controller; a getter that throws leaves the source's own return().
+    let abort: (() => void) | undefined;
     try {
-      const controller = (this.#source as { controller?: { abort?: () => void } }).controller;
-      const abortable = typeof controller?.abort === 'function';
-      // Never read, or a read still waits for data: abort an Anthropic stream's request, so the
-      // waiting read settles and return() below does not wait for the next event.
-      if (abortable && (!this.#iterator || this.#pending > 0)) controller?.abort?.();
+      const controller = (this.#source as { controller?: { abort?: unknown } }).controller;
+      const fn = controller?.abort;
+      if (typeof fn === 'function') abort = () => void Reflect.apply(fn, controller, []);
+    } catch {
+      abort = undefined;
+    }
+    const abortable = abort !== undefined;
+    try {
+      // Never read, or a read still waits for data: abort the request, so the waiting read
+      // settles and return() below does not wait for the next event.
+      if (abort && (!this.#iterator || this.#pending > 0)) abort();
+    } catch {
+      // Closing the source never breaks the caller.
+    }
+    try {
       if (this.#iterator) await this.#iterator.return?.();
       else if (!abortable)
         await (
