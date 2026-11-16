@@ -95,7 +95,9 @@ function maskAttributes(
     const kept =
       (!masked && (all || isContentAttribute(key, scope))) ||
       key === 'exception.message' ||
-      key === 'exception.stacktrace'
+      key === 'exception.stacktrace' ||
+      // Mirascope's native error text, like exception.message, is masked even in masked content.
+      (key === 'error.message' && isContentAttribute(key, scope))
         ? maskValue(value)
         : value;
     if (kept !== undefined) result[key] = kept;

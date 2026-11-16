@@ -93,6 +93,12 @@ export const CONTENT_ATTRIBUTE_KEYS: readonly string[] = [
   'embedding_settings',
   // Tool descriptions and schemas (GenAI semconv: opt-in, may be sensitive)
   'gen_ai.tool.definitions',
+  // Mirascope ops: request and response messages, traced call arguments and outputs, annotations
+  'mirascope.response.messages',
+  'mirascope.response.content',
+  'mirascope.trace.arg_values',
+  'mirascope.trace.output',
+  'mirascope.annotation.reasoning',
 ];
 
 /**
@@ -102,6 +108,9 @@ export const CONTENT_ATTRIBUTE_KEYS: readonly string[] = [
 export const SCOPED_CONTENT_ATTRIBUTE_KEYS: Readonly<Record<string, readonly string[]>> = {
   // Pydantic AI image generation prompts and embedding inputs
   'pydantic-ai': ['prompt', 'inputs'],
+  // Mirascope's native error text (its default tracer names); handled like exception.message
+  'mirascope.llm': ['error.message'],
+  'mirascope.ops': ['error.message'],
 };
 
 /** Attribute key prefixes (plain `startsWith`) that hold content. Identical to the Python SDK. */

@@ -267,7 +267,8 @@ Content capture is off by default. Before export, the exporter removes the attri
 - Vercel AI SDK: `ai.prompt*`, `ai.response.text` / `.object` / `.reasoning` / `.toolCalls` / `.files`, `ai.toolCall.args` / `.result`, `ai.value(s)`, `ai.embedding(s)` and similar;
 - OpenLLMetry: `traceloop.entity.input`, `traceloop.entity.output`;
 - Pydantic AI (its default `include_content=True`): `pydantic_ai.all_messages`, `all_messages_events`, `final_result`, `tool_arguments` / `tool_response`, `pydantic_ai.tool.deferral.metadata`, `pydantic_ai.decision.state` / `.questions` / `.route_questions` / `.answers`, `model_request_parameters`, `model_settings` and `embedding_settings`, plus `prompt` and `inputs` on spans from its `pydantic-ai` instrumentation scope only (`SCOPED_CONTENT_ATTRIBUTE_KEYS`);
-- tool definitions: `gen_ai.tool.definitions`.
+- tool definitions: `gen_ai.tool.definitions`;
+- Mirascope: `mirascope.response.messages`, `mirascope.response.content`, `mirascope.trace.arg_values`, `mirascope.trace.output` and `mirascope.annotation.reasoning`, plus its native `error.message` on spans from its `mirascope.llm` and `mirascope.ops` scopes, handled like `exception.message`. A custom Mirascope tracer name doesn't match, so its `error.message` is exported as is.
 
 Pydantic AI's `metadata` (run metadata your app passes) and `gen_ai.agent.description` (written by your app) are exported as they are; keep personal data out of them.
 

@@ -266,6 +266,51 @@ const CASES: Case[] = [
     }),
   },
   {
+    // Mirascope ops spans carry messages, outputs and call arguments, plus native error text.
+    name: 'Mirascope content keys and scoped error.message stripped by default',
+    options: {},
+    compare: 'exact',
+    span: span({
+      scope: { name: 'mirascope.llm', version: '2.8.2' },
+      status: { code: 'error', message: 'Order 123 lookup failed for jane@example.com' },
+      attributes: {
+        'gen_ai.operation.name': 'chat',
+        'gen_ai.request.model': 'gpt-5',
+        'mirascope.response.messages': '[{"role":"user","content":"Where is order 123?"}]',
+        'mirascope.response.content': '[{"type":"text","text":"On its way"}]',
+        'mirascope.trace.arg_values': '{"order":"123"}',
+        'mirascope.trace.output': 'On its way',
+        'mirascope.annotation.reasoning': 'Customer sounded upset about order 123',
+        'mirascope.response.model_id': 'gpt-5',
+        'error.message': 'Order 123 lookup failed for jane@example.com',
+      },
+    }),
+  },
+  {
+    name: 'Mirascope error.message masked with captureContent',
+    options: { captureContent: true },
+    compare: 'exact',
+    span: span({
+      scope: { name: 'mirascope.llm', version: '2.8.2' },
+      attributes: {
+        'gen_ai.operation.name': 'chat',
+        'error.message': 'Lookup failed for jane@example.com',
+      },
+    }),
+  },
+  {
+    name: 'error.message kept on spans from other instrumentation scopes',
+    options: {},
+    compare: 'exact',
+    span: span({
+      attributes: {
+        'gen_ai.operation.name': 'chat',
+        'gen_ai.request.model': 'gpt-5',
+        'error.message': 'rate limited',
+      },
+    }),
+  },
+  {
     name: 'extra properties and a custom event name',
     options: { eventName: 'llm_span', extraProperties: { env: 'prod', span_id: 'ignored' } },
     compare: 'exact',
