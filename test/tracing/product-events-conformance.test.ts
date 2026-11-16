@@ -1918,6 +1918,45 @@ CASES.push({
   ],
 });
 
+CASES.push({
+  name: 'sdk6898_nested_distinct_response_ids_keeps_both',
+  description:
+    'Successful nested calls to the same provider and model with overlapping windows, distinct response IDs and usage are separate requests. Keep both calls and their usage.',
+  config: { advanceClock: true, emitLlmCalls: true, perCallContent: true },
+  interaction: INTERACTION,
+  steps: [
+    span(
+      'child',
+      200,
+      800,
+      {
+        'gen_ai.operation.name': 'chat',
+        'gen_ai.provider.name': 'openai',
+        'gen_ai.request.model': 'gpt-5',
+        'gen_ai.response.id': 'resp-child',
+        'gen_ai.usage.input_tokens': 100,
+        'gen_ai.usage.output_tokens': 20,
+      },
+      { parentSpanId: '0000000000006913' },
+    ),
+    span(
+      'parent',
+      100,
+      900,
+      {
+        'gen_ai.operation.name': 'chat',
+        'gen_ai.provider.name': 'openai',
+        'gen_ai.request.model': 'gpt-5',
+        'gen_ai.response.id': 'resp-parent',
+        'gen_ai.usage.input_tokens': 200,
+        'gen_ai.usage.output_tokens': 40,
+      },
+      { spanId: '0000000000006913', parentSpanId: undefined },
+    ),
+    end,
+  ],
+});
+
 /** Shifts fixture times (T0-based) onto the wall clock at which the interaction starts. */
 function shift(nanos: string, base: bigint): string {
   return String(BigInt(nanos) - T0 + base);

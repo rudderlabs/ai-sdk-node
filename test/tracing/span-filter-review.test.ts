@@ -7,6 +7,41 @@ import { fixtureToSpan } from './helpers.ts';
 afterEach(() => configure({ limits: null }));
 
 it.each([
+  ['parent-response', 'child-response', 2],
+  ['shared-response', 'shared-response', 1],
+  [undefined, 'child-response', 1],
+  ['parent-response', undefined, 2],
+] as const)(
+  'parent response %s and child response %s count %i nested calls',
+  (parentResponseId, childResponseId, count) => {
+    const analytics = setup({ emitLlmCalls: true });
+    const i = startInteraction({ userId: 'u', emitPrompt: false });
+    i.recordSpanAncestry('trace', 'parent');
+    i.recordSpanAncestry('trace', 'child', 'parent');
+    for (const [id, responseId] of [
+      ['child', childResponseId],
+      ['parent', parentResponseId],
+    ] as const) {
+      const recorded = call(id, undefined, id === 'child' ? 'parent' : undefined);
+      i.recordCall({
+        ...recorded,
+        responseId,
+        inputTokens: 10,
+        outputTokens: 2,
+        spanSource: { ...recorded.spanSource!, responseId, usage: true },
+      });
+    }
+    i.end();
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: count,
+      total_input_tokens: count * 10,
+      total_output_tokens: count * 2,
+    });
+    expect(analytics.named('ai_llm_response_received')).toHaveLength(count);
+  },
+);
+
+it.each([
   ['evicted', 'prep'],
   ['unknown', 'prep'],
   ['evicted', 'nested'],

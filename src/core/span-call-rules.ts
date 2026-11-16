@@ -91,6 +91,7 @@ export function skippedSpanCalls<T extends Call>(calls: T[], endedAt: number): S
       const overlaps = evidence.start <= node.end && node.start <= evidence.end;
       const nested =
         descendant(evidence, node) === true &&
+        (!node.responseId || node.responseId === evidence.responseId) &&
         (Boolean(evidence.responseId) || evidence.usage) &&
         (node.error
           ? evidence.error && sameModel && overlaps
