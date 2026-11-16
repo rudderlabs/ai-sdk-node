@@ -161,7 +161,7 @@ On 2.x, a tool that returns `inputRequired(...)` serves both revisions: on 2025-
 
 When an auth provider (Clerk, WorkOS, Auth0 or Stytch) protects the server, requests carry a verified user and, when granted, organisation. Verify the token in HTTP middleware, then in `identify` map its subject to `userId` and its organisation ID to `accountId`, so MCP usage joins the rest of your product data.
 
-Clerk issues OAuth access tokens to MCP clients as JWTs by default; `sub` is the Clerk user ID (`user_...`). Following [Clerk's Express guide](https://clerk.com/docs/expressjs/guides/ai/mcp/build-mcp-server), verify the signature, expiry and audience (the MCP resource URL) before reading claims. `verifyClerkToken` keeps the user but omits `org_id`, so decode the verified JWT to add it:
+Clerk issues OAuth access tokens to MCP clients as JWTs by default; `sub` is the Clerk user ID (`user_...`). Following [Clerk's Express guide](https://clerk.com/docs/expressjs/guides/ai/mcp/build-mcp-server), verify the signature, expiry and audience (the MCP resource URL) before reading claims. Clerk adds `aud` only after you add that URL under **Agents → MCP servers** in the Clerk Dashboard; until then, audience verification rejects every token. `verifyClerkToken` keeps the user but omits `org_id`, so decode the verified JWT to add it:
 
 ```ts
 import { createClerkClient } from '@clerk/backend';

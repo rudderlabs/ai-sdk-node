@@ -128,7 +128,8 @@ app.get(
   }),
 );
 app.get('/.well-known/oauth-authorization-server', authServerMetadataHandlerClerk);
-const http = app.listen(Number(process.env.PORT ?? 3006), () => {
+const http = app.listen(Number(process.env.PORT ?? 3006), (err) => {
+  if (err) throw err;
   const { port } = http.address() as { port: number };
   console.error(`MCP server listening on http://localhost:${port}/mcp`);
 });
