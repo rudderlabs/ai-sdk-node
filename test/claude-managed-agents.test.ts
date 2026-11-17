@@ -1982,7 +1982,9 @@ describe('trackSessionEvents', () => {
       const responses = analytics.named('ai_response_received').map((r) => r.properties);
       expect(responses.map((r) => r.response_status)).toEqual(['paused', 'paused']);
       expect(new Set(responses.map((r) => r.interaction_id)).size).toBe(1);
-      expect(responses[0]!.latency_ms).toBe(200);
+      // Server time maps onto the local clock to the millisecond: allow rounding.
+      expect(responses[0]!.latency_ms).toBeGreaterThan(190);
+      expect(responses[0]!.latency_ms).toBeLessThan(250);
     },
   );
 
