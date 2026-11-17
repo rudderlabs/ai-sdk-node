@@ -980,6 +980,36 @@ describe('wrapMcpServer: declared tool events and capability requests', () => {
 });
 
 describe('wrapMcpServer: resources and prompts', () => {
+  it.each([true, false])('normalizes resource names once (list first: %s)', async (listFirst) => {
+    const template = 'memo://' + 'a'.repeat(309) + '/{id}';
+    const staticName = 'x'.repeat(255) + '\u0085tail';
+    const build = () => {
+      const server = new McpServer({ name: 'resource-normalization', version: '1' });
+      server.registerResource(staticName, 'config://opaque', {}, async (uri) => ({
+        contents: [{ uri: uri.href, text: 'static' }],
+      }));
+      server.registerResource(
+        'long-template',
+        new ResourceTemplate(template, { list: undefined }),
+        {},
+        async (uri) => ({ contents: [{ uri: uri.href, text: 'template' }] }),
+      );
+      return server;
+    };
+    const server = build();
+    const analytics = wrap(server);
+    const client = await connect(server);
+    // A separate client warms the shared cache for the read-only client.
+    const listing = listFirst ? client : await connect(wrapMcpServer(build()));
+    await listing.listResources();
+    await listing.listResourceTemplates();
+    await client.readResource({ uri: 'config://opaque' });
+    await client.readResource({ uri: template.replace('{id}', '42') });
+    const names = analytics.named('mcp_resource_read').map((e) => e.properties.resource_name);
+    expect(Array.from(template)).toHaveLength(321);
+    expect(names).toEqual(['x'.repeat(255) + '\u0085', template.slice(0, 256)]);
+    expect(names.map((name) => Array.from(name as string).length)).toEqual([256, 256]);
+  });
   it('names resources by template or registered name, never by URI', async () => {
     const server = new McpServer({ name: 'res-mcp', version: '1.0.0' });
     server.registerResource('workspace-config', 'config://workspace', {}, async (uri) => ({

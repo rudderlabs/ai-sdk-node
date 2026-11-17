@@ -498,6 +498,40 @@ describe.each([LEGACY, MODERN] as const)('wrapMcpServer on SDK 2.x, in memory, %
     expect(analytics.named('mcp_tool_called')).toHaveLength(0);
   });
 
+  it.each([true, false])('normalizes resource names once (list first: %s)', async (listFirst) => {
+    const template = 'memo://' + 'a'.repeat(309) + '/{id}';
+    const staticName = 'x'.repeat(255) + '\u0085tail';
+    const build = () => {
+      const server = new McpServer({ name: 'resource-normalization', version: '1' });
+      server.registerResource(staticName, 'config://opaque', {}, async (uri) => ({
+        contents: [{ uri: uri.href, text: 'static' }],
+      }));
+      server.registerResource(
+        'long-template',
+        new ResourceTemplate(template, { list: undefined }),
+        {},
+        async (uri) => ({ contents: [{ uri: uri.href, text: 'template' }] }),
+      );
+      return server;
+    };
+    const { client, analytics } = await connect({}, {}, build);
+    // A separate client warms the shared cache for the read-only client.
+    const listing = listFirst
+      ? client
+      : await inMemory(
+          revision === MODERN ? () => wrapMcpServer(build()) : wrapMcpServer(build()),
+          { revision },
+        );
+    await listing.listResources();
+    await listing.listResourceTemplates();
+    await client.readResource({ uri: 'config://opaque' });
+    await client.readResource({ uri: template.replace('{id}', '42') });
+    const names = analytics.named('mcp_resource_read').map((e) => e.properties.resource_name);
+    expect(Array.from(template)).toHaveLength(321);
+    expect(names).toEqual(['x'.repeat(255) + '\u0085', template.slice(0, 256)]);
+    expect(names.map((name) => Array.from(name as string).length)).toEqual([256, 256]);
+  });
+
   it('names resources by template or registered name and prompts by name, never by URI', async () => {
     const { client, analytics } = await connect();
     await client.listResources();

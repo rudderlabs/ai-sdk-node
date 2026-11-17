@@ -36,9 +36,9 @@ export function cap(text: string, max: number): string {
   return Array.from(text).slice(0, max).join('');
 }
 
-/** An opaque wire string, trimmed and length-capped; anything else, or a blank, is ignored. */
+/** An opaque wire string, trimmed of Unicode White_Space and length-capped; anything else, or a blank, is ignored. */
 export const opaque = (v: unknown, max = MAX_ID_LENGTH): string | undefined =>
-  typeof v === 'string' ? cap(v.trim(), max) || undefined : undefined;
+  typeof v === 'string' ? cap(v.replace(WHITE_SPACE_TRIM, ''), max) || undefined : undefined;
 
 /** Client labels: remove Unicode Cc, normalize Unicode White_Space, then cap code points. */
 export function clientLabel(value: unknown): string | undefined {
@@ -152,13 +152,18 @@ function byCodePoint(a: string, b: string): number {
   return a.length - b.length;
 }
 
-/** The trace-id of a W3C `traceparent` (`00-<32 hex>-<16 hex>-<2 hex>`), never the all-zero one. */
+const TRACEPARENT = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}(-.*)?$/s;
+
+/**
+ * The trace-id of a W3C `traceparent` (spec/fixtures/mcp-traceparent-v0.1.json): never version
+ * `ff` or an all-zero ID; only a version after `00` may add fields after the flags.
+ */
 export function traceIdFromTraceparent(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
-  const m = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})(?:-|$)/.exec(value.trim());
-  const [, version, traceId = '', parentId = ''] = m ?? [];
-  if (!m || version === 'ff' || /^0+$/.test(traceId) || /^0+$/.test(parentId)) return undefined;
-  return traceId;
+  const m = TRACEPARENT.exec(value.replace(WHITE_SPACE_TRIM, ''));
+  const [, version, traceId = '', parentId = '', rest] = m ?? [];
+  if (!m || version === 'ff' || (version === '00' && rest !== undefined)) return undefined;
+  return /^0+$/.test(traceId) || /^0+$/.test(parentId) ? undefined : traceId;
 }
 
 /** `interaction_id` and `trace_id` from a request's `_meta`; nothing else is read. */
