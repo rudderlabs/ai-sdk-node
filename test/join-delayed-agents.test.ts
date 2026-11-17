@@ -988,3 +988,416 @@ it.each(
     }
   },
 );
+
+it.each(
+  Object.entries(restoreSpanEnclosers).flatMap(([type, enclose]) =>
+    [false, true].flatMap((delayed) =>
+      [false, true].flatMap((oldCapture) =>
+        ['queued', 'fresh'].flatMap((scope) =>
+          [1, 3].map((restores) => ({ type, enclose, delayed, oldCapture, scope, restores })),
+        ),
+      ),
+    ),
+  ),
+)(
+  'external restore keeps physical input $type delayed=$delayed oldCapture=$oldCapture scope=$scope restores=$restores',
+  async ({ type, enclose, delayed, oldCapture, scope, restores }) => {
+    const a = setup({ emitSpans: true, emitLlmCalls: true });
+    const original = sdk.startInteraction({
+      userId: 'physical',
+      captureContent: oldCapture,
+      context: { sessionId: 'physical-session', app: 'physical-app' },
+    });
+    let target = original;
+    const processor = new RudderStackAgentsTraceProcessor();
+    const gate = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<void>();
+    const continued = Promise.withResolvers<void>();
+    let forwarded = 0;
+    setTracingDisabled(false);
+    setTraceProcessors([
+      {
+        async onTraceStart() {},
+        async onTraceEnd() {},
+        async onSpanStart() {
+          if (delayed) await gate.promise;
+          forwarded++;
+        },
+        async onSpanEnd() {},
+        async shutdown() {},
+        async forceFlush() {},
+      },
+      processor,
+    ]);
+    let work: Promise<unknown> | undefined;
+    try {
+      work = original.run(() =>
+        withTrace('external-restore', () =>
+          enclose(async () => {
+            await tick();
+            ready.resolve();
+            await continued.promise;
+            if (scope === 'fresh') await target.run(restoredWrapperCall);
+            else await restoredWrapperCall();
+            gate.resolve();
+            await tick();
+          }),
+        ),
+      );
+      await ready.promise;
+      // This is the caller's async context, outside the trace's own scope.
+      for (let n = 0; n < restores; n++)
+        target = sdk.startInteraction({
+          resume: JSON.parse(JSON.stringify(target.pause())),
+          captureContent: !oldCapture,
+          context: { sessionId: 'restored-session', app: 'restored-app' },
+        });
+      continued.resolve();
+      await work;
+      await tick();
+      gate.resolve();
+      await tick();
+      target.end();
+      const parent = a
+        .named('ai_otel_span')
+        .find(
+          (e) =>
+            e.properties.span_name ===
+            (type === 'generation' || type === 'response' ? type : 'physical-parent'),
+        )!;
+      expect(forwarded).toBe(1);
+      expect(parent).toBeDefined();
+      if (!oldCapture) expect.soft(JSON.stringify(parent)).not.toContain(oldPrivate);
+      else if (['function', 'generation'].includes(type) || (type === 'response' && delayed))
+        expect.soft(JSON.stringify(parent)).toContain(oldPrivate);
+      expect.soft(parent.context.sessionId).toBe('physical-session');
+      expect.soft(parent.context.app).toBe('physical-app');
+      expect(processor.pendingEndCount).toBe(0);
+      expect(a.named('ai_response_received').at(-1)!.properties.llm_call_count).toBe(1);
+      expect(processor.sizes).toEqual({ spans: 0, traces: 0 });
+    } finally {
+      gate.resolve();
+      continued.resolve();
+      await work;
+      await tick();
+      setTracingDisabled(true);
+      setTraceProcessors([]);
+      target.end();
+      await processor.shutdown();
+    }
+  },
+);
+
+it.each(
+  Object.entries(restoreSpanCreators).flatMap(([type, create]) =>
+    [false, true].flatMap((createJoined) =>
+      [false, true].map((startJoined) => ({ type, create, createJoined, startJoined })),
+    ),
+  ),
+)(
+  'Agents ownership follows start rather than creation: $type createJoined=$createJoined startJoined=$startJoined',
+  async ({ create, createJoined, startJoined }) => {
+    const a = setup({ emitSpans: true });
+    const caller = sdk.startInteraction({ userId: 'caller', captureContent: true });
+    const target = sdk.startInteraction({ userId: 'target', captureContent: false });
+    const processor = new RudderStackAgentsTraceProcessor();
+    const gate = Promise.withResolvers<void>();
+    setTracingDisabled(false);
+    setTraceProcessors([
+      {
+        async onTraceStart() {},
+        async onTraceEnd() {},
+        async onSpanStart() {
+          await gate.promise;
+        },
+        async onSpanEnd() {},
+        async shutdown() {},
+        async forceFlush() {},
+      },
+      processor,
+    ]);
+    try {
+      await caller.run(() =>
+        withTrace('start-scope', async () => {
+          const span = createJoined
+            ? sdk.joinInteraction({ interactionId: target.id }, () => create())
+            : create();
+          if (startJoined) sdk.joinInteraction({ interactionId: target.id }, () => span.start());
+          else span.start();
+          await tick();
+          span.end();
+          await tick();
+          gate.resolve();
+          await tick();
+        }),
+      );
+      await tick();
+      const message = a.one('ai_otel_span');
+      expect(message.userId).toBe(startJoined ? 'target' : 'caller');
+      expect(message.properties.interaction_id).toBe(startJoined ? target.id : caller.id);
+      if (startJoined) expect(JSON.stringify(message)).not.toContain(oldPrivate);
+      expect(processor.pendingEndCount).toBe(0);
+    } finally {
+      gate.resolve();
+      setTracingDisabled(true);
+      setTraceProcessors([]);
+      caller.end();
+      target.end();
+      await processor.shutdown();
+    }
+  },
+);
+
+it.each(
+  Object.entries(restoreSpanEnclosers).flatMap(([type, enclose]) =>
+    [false, true].flatMap((delayed) =>
+      [false, true].flatMap((oldCapture) =>
+        ['before', 'after'].flatMap((start) =>
+          [false, true].flatMap((nested) =>
+            ['external', 'foreign'].flatMap((restoreContext) =>
+              ['boolean', 'messages'].map((policy) => ({
+                type,
+                enclose,
+                delayed,
+                oldCapture,
+                start,
+                nested,
+                restoreContext,
+                policy,
+              })),
+            ),
+          ),
+        ),
+      ),
+    ),
+  ),
+)(
+  'restore provenance sibling $type delayed=$delayed oldCapture=$oldCapture start=$start nested=$nested context=$restoreContext policy=$policy',
+  async ({ type, enclose, delayed, oldCapture, start, nested, restoreContext, policy }) => {
+    const a = setup({ emitSpans: true, emitLlmCalls: true });
+    const capture = (on: boolean) =>
+      policy === 'boolean' ? on : { default: true, spans: { messages: on, toolCalls: false } };
+    const original = sdk.startInteraction({
+      userId: 'physical',
+      captureContent: capture(oldCapture),
+      context: { sessionId: 'physical-session', app: 'physical-app' },
+    });
+    const foreign = sdk.startInteraction({
+      userId: 'foreign',
+      captureContent: true,
+      context: { sessionId: 'foreign-session', app: 'foreign-app' },
+    });
+    let target = original;
+    const processor = new RudderStackAgentsTraceProcessor();
+    const gate = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<void>();
+    const continued = Promise.withResolvers<void>();
+    let forwarded = 0;
+    setTracingDisabled(false);
+    setTraceProcessors([
+      {
+        async onTraceStart() {},
+        async onTraceEnd() {},
+        async onSpanStart() {
+          if (delayed) await gate.promise;
+          forwarded++;
+        },
+        async onSpanEnd() {},
+        async shutdown() {},
+        async forceFlush() {},
+      },
+      processor,
+    ]);
+    const restore = () => {
+      target = sdk.startInteraction({
+        resume: JSON.parse(JSON.stringify(target.pause())),
+        captureContent: capture(!oldCapture),
+        context: { sessionId: 'restored-session', app: 'restored-app' },
+      });
+    };
+    const body = async () => {
+      await tick();
+      ready.resolve();
+      await continued.promise;
+      await restoredWrapperCall();
+      gate.resolve();
+      await tick();
+    };
+    const invocation = () =>
+      nested
+        ? withAgentSpan(() => enclose(body), { data: { name: 'outer-agent' } })
+        : enclose(body);
+    let work: Promise<unknown> | undefined;
+    try {
+      if (start === 'before') work = original.run(() => withTrace('external-restore', invocation));
+      else ready.resolve();
+      await ready.promise;
+      if (restoreContext === 'foreign')
+        await foreign.run(() => withTrace('foreign-restore', async () => restore()));
+      else restore();
+      continued.resolve();
+      if (start === 'after') work = target.run(() => withTrace('after-restore', invocation));
+      await work;
+      await tick();
+      gate.resolve();
+      await tick();
+      target.end();
+      foreign.end();
+      const parent = a
+        .named('ai_otel_span')
+        .find(
+          (e) =>
+            e.properties.span_name ===
+            (type === 'generation' || type === 'response' ? type : 'physical-parent'),
+        )!;
+      expect(forwarded).toBe(nested ? 2 : 1);
+      expect(parent).toBeDefined();
+      const expectedCapture =
+        type === 'function' && policy === 'messages'
+          ? false
+          : start === 'before'
+            ? oldCapture
+            : !oldCapture;
+      if (!expectedCapture) expect.soft(JSON.stringify(parent)).not.toContain(oldPrivate);
+      else if (
+        ['function', 'generation'].includes(type) ||
+        (type === 'response' && (delayed || start === 'after'))
+      )
+        expect.soft(JSON.stringify(parent)).toContain(oldPrivate);
+      expect
+        .soft(parent.context.sessionId)
+        .toBe(start === 'before' ? 'physical-session' : target.spanMessageContext?.sessionId);
+      expect
+        .soft(parent.context.app)
+        .toBe(start === 'before' ? 'physical-app' : target.spanMessageContext?.app);
+      expect(processor.pendingEndCount).toBe(0);
+      expect(
+        a
+          .named('ai_response_received')
+          .filter((e) => e.userId === 'physical')
+          .at(-1)!.properties.llm_call_count,
+      ).toBe(1);
+      expect(processor.sizes).toEqual({ spans: 0, traces: 0 });
+    } finally {
+      gate.resolve();
+      continued.resolve();
+      await work;
+      await tick();
+      setTracingDisabled(true);
+      setTraceProcessors([]);
+      target.end();
+      foreign.end();
+      await processor.shutdown();
+    }
+  },
+);
+
+it.each(
+  Object.entries(restoreSpanEnclosers).flatMap(([type, enclose]) =>
+    [false, true].flatMap((delayed) =>
+      [false, true].flatMap((oldCapture) =>
+        ['queued', 'fresh'].flatMap((scope) =>
+          [false, true].map((evict) => ({ type, enclose, delayed, oldCapture, scope, evict })),
+        ),
+      ),
+    ),
+  ),
+)(
+  'reservation eviction preserves physical input $type delayed=$delayed oldCapture=$oldCapture scope=$scope evict=$evict',
+  async ({ type, enclose, delayed, oldCapture, scope, evict }) => {
+    const a = setup({ emitSpans: true, emitLlmCalls: true, limits: { maxMapEntries: 8 } });
+    const original = sdk.startInteraction({
+      userId: 'physical',
+      captureContent: oldCapture,
+      context: { sessionId: 'physical-session', app: 'physical-app' },
+    });
+    let target = original;
+    const foreign = sdk.startInteraction({ userId: 'foreign' });
+    const processor = new RudderStackAgentsTraceProcessor();
+    const gate = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<void>();
+    const continued = Promise.withResolvers<void>();
+    let forwarded = 0;
+    setTracingDisabled(false);
+    setTraceProcessors([
+      {
+        async onTraceStart() {},
+        async onTraceEnd() {},
+        async onSpanStart(s) {
+          if (!('name' in s.spanData) || s.spanData.name !== 'filler') {
+            if (delayed) await gate.promise;
+            forwarded++;
+          }
+        },
+        async onSpanEnd() {},
+        async shutdown() {},
+        async forceFlush() {},
+      },
+      processor,
+    ]);
+    let work: Promise<unknown> | undefined;
+    try {
+      work = original.run(() =>
+        withTrace('external-restore', () =>
+          enclose(async () => {
+            await tick();
+            target = sdk.startInteraction({
+              resume: JSON.parse(JSON.stringify(original.pause())),
+              captureContent: !oldCapture,
+            });
+            ready.resolve();
+            await continued.promise;
+            if (scope === 'fresh') await target.run(restoredWrapperCall);
+            else await restoredWrapperCall();
+            gate.resolve();
+            await tick();
+          }),
+        ),
+      );
+      await ready.promise;
+      if (evict)
+        await foreign.run(() =>
+          withTrace('filler-trace', async () => {
+            for (let n = 0; n < 9; n++) {
+              await withFunctionSpan(async () => {}, { data: { name: 'filler' } });
+              await tick();
+            }
+          }),
+        );
+      continued.resolve();
+      await work;
+      await tick();
+      gate.resolve();
+      await tick();
+      target.end();
+      const parent = a
+        .named('ai_otel_span')
+        .find(
+          (e) =>
+            e.properties.span_name ===
+            (type === 'generation' || type === 'response' ? type : 'physical-parent'),
+        )!;
+      expect(forwarded).toBe(1);
+      expect(parent).toBeDefined();
+      if (!oldCapture) expect.soft(JSON.stringify(parent)).not.toContain(oldPrivate);
+      else if (['function', 'generation'].includes(type) || (type === 'response' && delayed))
+        expect.soft(JSON.stringify(parent)).toContain(oldPrivate);
+      expect.soft(parent.context.sessionId).toBe('physical-session');
+      expect.soft(parent.context.app).toBe('physical-app');
+      expect(processor.pendingEndCount).toBe(0);
+      expect(processor.reservedIds).toBeLessThanOrEqual(8);
+      expect(processor.sizes).toEqual({ spans: 0, traces: 0 });
+    } finally {
+      gate.resolve();
+      continued.resolve();
+      await work;
+      await tick();
+      setTracingDisabled(true);
+      setTraceProcessors([]);
+      target.end();
+      foreign.end();
+      await processor.shutdown();
+      sdk.configure({ limits: null });
+    }
+  },
+);

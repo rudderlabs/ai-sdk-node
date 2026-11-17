@@ -1305,9 +1305,6 @@ export class Interaction {
     if (previous) {
       const original = previous.ref.deref();
       if (original) {
-        // Preserve framework start provenance before queued scopes follow the new segment.
-        for (const resolve of [...state.integrationSpanResolvers])
-          safe(() => resolve(true), 'resume.framework');
         const binding = state.interactionContinuations.get(original) ?? { current: this };
         binding.current = this;
         state.interactionContinuations.set(original, binding);

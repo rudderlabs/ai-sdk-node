@@ -19,6 +19,7 @@ import {
   ModelTimeoutError,
   OutputGuardrailTripwireTriggered,
   NoopSpan,
+  Span,
   OpenAIResponsesModel,
   OpenAIChatCompletionsModel,
   OpenAIProvider,
@@ -38,7 +39,6 @@ import type {
   RunResult,
   Runner,
   RunState,
-  Span,
   SpanData,
   StreamedRunResult,
   StreamRunOptions,
@@ -987,6 +987,60 @@ interface SpanNode {
   joined?: boolean | undefined;
 }
 
+// Processors are awaited sequentially by Agents, so their callbacks cannot capture
+// start provenance themselves. Observe the public synchronous start boundary. Weak
+// keys retain no span/content, and reference counting restores the method on shutdown.
+const SPAN_START_CAPTURE = Symbol.for('@rudderstack/ai.agents.span-start-capture');
+interface StartOwner {
+  interaction: Interaction | undefined;
+}
+interface StartCapture {
+  owners: WeakMap<Span<SpanData>, StartOwner>;
+  original: typeof Span.prototype.start;
+  wrapped: typeof Span.prototype.start;
+  users: number;
+}
+function observeSpanStarts(): { capture: StartCapture; release: () => void } {
+  const prototype = Span.prototype as typeof Span.prototype & {
+    [SPAN_START_CAPTURE]?: StartCapture;
+  };
+  let capture = prototype[SPAN_START_CAPTURE];
+  if (!capture) {
+    const owners = new WeakMap<Span<SpanData>, StartOwner>();
+    // Preserve the receiver when forwarding to the library method below.
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    const original = prototype.start;
+    const wrapped: typeof original = function (this: Span<SpanData>) {
+      safe(() => {
+        if (!this.startedAt && !owners.has(this)) {
+          const run = runs.getStore();
+          owners.set(this, {
+            interaction: run && !run.finished ? run.interaction : currentInteraction(),
+          });
+        }
+      }, WHERE);
+      return original.call(this);
+    };
+    capture = { owners, original, wrapped, users: 0 };
+    Object.defineProperty(prototype, SPAN_START_CAPTURE, { value: capture, configurable: true });
+    prototype.start = wrapped;
+  }
+  capture.users++;
+  const shared = capture;
+  let released = false;
+  return {
+    capture,
+    release() {
+      if (released) return;
+      released = true;
+      if (--shared.users === 0) {
+        if (prototype.start === shared.wrapped) prototype.start = shared.original;
+        Reflect.deleteProperty(prototype, SPAN_START_CAPTURE);
+      }
+    },
+  };
+}
+
 /**
  * Records each model call as its span ends, so calls made before a failure and calls of nested runs
  * (agents used as tools, which never reach the parent's RunResult) are counted. The RunResult then
@@ -996,6 +1050,8 @@ interface SpanNode {
  * Registered process-wide by the run helpers; needs Agents SDK tracing enabled (the default).
  */
 export class RudderStackAgentsTraceProcessor implements TracingProcessor {
+  readonly #startCapture = observeSpanStarts();
+
   readonly #spans = new BoundedMap<string, SpanNode>('openai-agents.spans');
   readonly #traces = new BoundedMap<string, Set<string>>('openai-agents.traces');
   readonly #ids = new BoundedMap<
@@ -1024,24 +1080,9 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
   get reservedIds(): number {
     return this.#ids.size;
   }
-  readonly #resolve = (reserveOnly = false) => {
+  readonly #resolve = () => {
     const current = getCurrentSpan();
     if (!current || current.spanId === 'no-op') return undefined;
-    if (reserveOnly) {
-      // Snapshot only identity, never content or a live span/cancellation hook.
-      // The current SDK stack was started before this logical owner is replaced.
-      const owner = currentInteraction();
-      const seen = new Set<string>();
-      for (
-        let span: typeof current | undefined = current;
-        span && !seen.has(span.spanId);
-        span = span.previousSpan
-      ) {
-        seen.add(span.spanId);
-        this.#spanId(span.traceId, span.spanId, owner);
-      }
-      return undefined;
-    }
     // Other SDK processors may await before forwarding onSpanStart. Resolve the
     // active SDK span synchronously so an immediately invoked wrapper can join it.
     if (!this.#spans.has(current.spanId)) {
@@ -1100,7 +1141,8 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
         // Work of a tracked run counts for that run, even inside joinInteraction.
         const run = runs.getStore();
         const interaction =
-          run && !run.finished ? run.interaction : state.interactionStore.getStore();
+          this.#startCapture.capture.owners.get(span)?.interaction ??
+          (run && !run.finished ? run.interaction : state.interactionStore.getStore());
         const call = modelCalls.getStore();
         if (call?.adapter && span.spanData.type === 'generation') call.span = span;
         this.#spans.set(span.spanId, {
@@ -1131,6 +1173,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     return this.#onSpanEndWithSpans(span);
   }
   shutdown(): Promise<void> {
+    this.#startCapture.release();
     if (
       !state.config.emitSpans &&
       !this.#pendingEnds.size &&
@@ -1174,6 +1217,8 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
   ): Promise<void> {
     safe(() => {
       if (this.#spans.has(span.spanId)) return;
+      const origin = this.#startCapture.capture.owners.get(span);
+      if (origin) startedInteraction = origin.interaction;
       const reserved = this.#ids.get(`${span.traceId}:${span.spanId}`);
       if (reserved?.span?.ctx.ended) return;
       // Work of a tracked run counts for that run. Other spans started inside joinInteraction

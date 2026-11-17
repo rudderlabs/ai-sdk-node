@@ -102,7 +102,7 @@ interface State {
   spanStore: AsyncLocalStorage<SdkSpanContext>;
   /** The innermost `joinInteraction` scope: the joined interaction, and the one it was entered from. */
   joinStore: AsyncLocalStorage<{ interaction: Interaction; outer: Interaction | undefined }>;
-  integrationSpanResolvers: Set<(reserveOnly?: boolean) => SdkSpanContext | undefined>;
+  integrationSpanResolvers: Set<() => SdkSpanContext | undefined>;
   /** Shared cells let old async bindings follow JSON continuations without retaining a chain of segments. */
   interactionContinuations: WeakMap<Interaction, { current: Interaction }>;
   /** Synchronous wrapper metadata shared across package copies. */
