@@ -201,7 +201,11 @@ class RudderStackSpanProcessor implements SpanProcessor {
   /** Observe nesting once; SDK calls replace outer spans independently of export decisions. */
   #dedup(span: Span): void {
     if (this.#closed) return;
-    const interaction = currentInteraction() ?? state.spanStore.getStore()?.interaction;
+    const id = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]);
+    const interaction =
+      (id ? openInteraction(id) : undefined) ??
+      currentInteraction() ??
+      state.spanStore.getStore()?.interaction;
     if (!interaction || interaction.ended || spanRole(span, this.preset) !== 'llm') return;
     const owner = sdkOwnsCall(interaction);
     if (owner) {
