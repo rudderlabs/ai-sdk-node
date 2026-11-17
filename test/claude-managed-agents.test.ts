@@ -1574,4 +1574,257 @@ describe('trackSessionEvents', () => {
       ]);
     },
   );
+
+  it('sends the same events, in the same order and with the same fields, as an aiInteraction run', async () => {
+    const at = (n: number) => `2026-11-16T10:00:0${String(n)}.000Z`;
+    const usage = { input_tokens: 10, output_tokens: 2 };
+    const events = [
+      { id: 'sevt_par_r', type: 'session.status_running', processed_at: at(0) },
+      {
+        id: 'sevt_par_u',
+        type: 'user.message',
+        content: [{ type: 'text', text: 'Hi' }],
+        processed_at: at(1),
+      },
+      { id: 'sevt_par_s', type: 'span.model_request_start', processed_at: at(2) },
+      {
+        id: 'sevt_par_a',
+        type: 'agent.message',
+        content: [{ type: 'text', text: 'Hello' }],
+        processed_at: at(3),
+      },
+      {
+        id: 'sevt_par_e',
+        type: 'span.model_request_end',
+        is_error: false,
+        model_request_start_id: 'sevt_par_s',
+        model_usage: usage,
+        processed_at: at(4),
+      },
+      {
+        id: 'sevt_par_i',
+        type: 'session.status_idle',
+        stop_reason: { type: 'end_turn' },
+        processed_at: at(5),
+      },
+    ];
+    const shape = (emitted: Emitted[]) =>
+      emitted.map((e) => [e.event, Object.keys(e.properties).sort()] as const);
+    const adapter = setup({ captureContent: true });
+    for await (const _ of trackSessionEvents(list(events), {
+      session: { id: 'sesn_parity', agent: { model: 'claude-haiku-5-5' } },
+      userId: 'u',
+    }));
+    const viaAdapter = shape(adapter.events);
+    const wrapper = setup({ captureContent: true });
+    await aiInteraction({ userId: 'u', conversationId: 'sesn_parity', promptText: 'Hi' }, (i) => {
+      i.recordCall({
+        provider: 'anthropic',
+        model: 'claude-haiku-5-5',
+        inputTokens: 10,
+        outputTokens: 2,
+        cachedInputTokens: 0,
+        cacheWriteTokens: 0,
+        outputText: 'Hello',
+        serviceTier: undefined,
+      });
+      i.end({ status: 'success', responseText: 'Hello' });
+    });
+    expect(viaAdapter).toEqual(shape(wrapper.events));
+  });
+
+  it('resolves every setting when the turn starts at its running event', async () => {
+    const analytics = setup({ identityFromCookies: false });
+    const at = (n: number) => `2026-11-16T10:00:0${String(n)}.000Z`;
+    const turn = (prefix: string, first: string) => [
+      { id: `${prefix}_f`, type: first, processed_at: at(0) },
+      {
+        id: `${prefix}_u`,
+        type: 'user.message',
+        content: [{ type: 'text', text: 'customer-secret' }],
+        processed_at: at(1),
+      },
+      {
+        id: `${prefix}_a`,
+        type: 'agent.message',
+        content: [{ type: 'text', text: 'answer-secret' }],
+        processed_at: at(2),
+      },
+      {
+        id: `${prefix}_i`,
+        type: 'session.status_idle',
+        stop_reason: { type: 'end_turn' },
+        processed_at: at(3),
+      },
+    ];
+    // Capture and cookie identity turned on after the turn's first event: neither applies to it.
+    for (const first of ['session.status_running', 'agent.thinking']) {
+      const tracked = trackSessionEvents(list(turn(`sevt_start_${first}`, first)), {
+        session: { id: `sesn_start_${first}` },
+        cookies: 'rl_anonymous_id=%22cookie-secret%22',
+      });
+      await tracked.next();
+      configure({ captureContent: true, identityFromCookies: true });
+      for await (const _ of tracked);
+      configure({ captureContent: false, identityFromCookies: false });
+    }
+    // The emitPrompt option as given: the caller's object changing later has no effect.
+    const options = { session: { id: 'sesn_start_emit' }, emitPrompt: false };
+    const tracked = trackSessionEvents(
+      list(turn('sevt_start_emit', 'session.status_running')),
+      options,
+    );
+    options.emitPrompt = true;
+    for await (const _ of tracked);
+    const json = JSON.stringify(analytics.events);
+    expect(analytics.named('ai_response_received')).toHaveLength(3);
+    expect(analytics.named('ai_user_prompt_created')).toHaveLength(2);
+    expect(json).not.toContain('customer-secret');
+    expect(json).not.toContain('answer-secret');
+    expect(json).not.toContain('cookie-secret');
+  });
+
+  it("keeps a request's state across a reconnect in the caller's interaction", async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const at = (ms: number) => new Date(Date.parse('2026-11-16T10:00:00.000Z') + ms).toISOString();
+    const first = [
+      { id: 'sevt_rq_u', type: 'user.message', content: [], processed_at: at(0) },
+      { id: 'sevt_rq_s', type: 'span.model_request_start', processed_at: at(100) },
+      {
+        id: 'sevt_rq_x',
+        type: 'session.error',
+        error: {
+          type: 'model_rate_limited_error',
+          message: 'slow down',
+          retry_status: { type: 'retrying' },
+        },
+        processed_at: at(200),
+      },
+    ];
+    const second = [
+      {
+        id: 'sevt_rq_e',
+        type: 'span.model_request_end',
+        is_error: true,
+        model_request_start_id: 'sevt_rq_s',
+        model_usage: { input_tokens: 0, output_tokens: 0 },
+        processed_at: at(2100),
+      },
+      {
+        id: 'sevt_rq_i',
+        type: 'session.status_idle',
+        stop_reason: { type: 'end_turn' },
+        processed_at: at(2200),
+      },
+    ];
+    const session = { id: 'sesn_request_state', agent: { model: 'claude-haiku-5-5' } };
+    await aiInteraction({ userId: 'u' }, async (caller) => {
+      for await (const _ of trackSessionEvents(list(first), { session }));
+      for await (const _ of trackSessionEvents(list(second), { session }));
+      caller.end({ status: 'success' });
+    });
+    expect(analytics.named('ai_llm_response_received').map((e) => e.properties)).toEqual([
+      expect.objectContaining({ error_type: 'rate_limit', latency_ms: 2000 }),
+    ]);
+  });
+
+  it('times an outcome grader cycle from its start event', async () => {
+    const analytics = setup({ emitLlmCalls: true });
+    const at = (ms: number) => new Date(Date.parse('2026-11-16T10:00:00.000Z') + ms).toISOString();
+    const events = [
+      { id: 'sevt_gr_u', type: 'user.message', content: [], processed_at: at(0) },
+      {
+        id: 'sevt_gr_s',
+        type: 'span.outcome_evaluation_start',
+        outcome_id: 'o1',
+        iteration: 0,
+        processed_at: at(100),
+      },
+      {
+        id: 'sevt_gr_e',
+        type: 'span.outcome_evaluation_end',
+        outcome_evaluation_start_id: 'sevt_gr_s',
+        outcome_id: 'o1',
+        iteration: 0,
+        result: 'satisfied',
+        usage: { input_tokens: 5, output_tokens: 1 },
+        processed_at: at(2100),
+      },
+      {
+        id: 'sevt_gr_i',
+        type: 'session.status_idle',
+        stop_reason: { type: 'end_turn' },
+        processed_at: at(2200),
+      },
+    ];
+    for await (const _ of trackSessionEvents(list(events), {
+      session: { id: 'sesn_grader_time' },
+    }));
+    expect(analytics.named('ai_llm_response_received').map((e) => e.properties.latency_ms)).toEqual(
+      [2000],
+    );
+  });
+
+  // The tool is in the core before the pause: its outcome after the pause needs the edge-cases D2
+  // core change (pending tools across a pause), and this marker goes when it lands.
+  it.fails(
+    'carries a tool already recorded at the call cap when a pause names it (D2)',
+    async () => {
+      const analytics = setup({
+        toolBreakdown: true,
+        limits: { maxCallsPerInteraction: 2, maxMapEntries: 1 },
+      });
+      const at = (ms: number) =>
+        new Date(Date.parse('2026-11-16T10:00:00.000Z') + ms).toISOString();
+      const first = [
+        { id: 'sevt_rec_u', type: 'user.message', content: [], processed_at: at(0) },
+        { id: 'sevt_rec_h', type: 'agent.tool_use', name: 'held', input: {}, processed_at: at(50) },
+        {
+          id: 'sevt_rec_t',
+          type: 'agent.tool_use',
+          name: 'bash',
+          input: {},
+          processed_at: at(100),
+        },
+        {
+          id: 'sevt_rec_c',
+          type: 'span.model_request_end',
+          is_error: false,
+          model_usage: { input_tokens: 1, output_tokens: 1 },
+          processed_at: at(150),
+        },
+        {
+          id: 'sevt_rec_i',
+          type: 'session.status_idle',
+          stop_reason: { type: 'requires_action', event_ids: ['sevt_rec_t'] },
+          processed_at: at(200),
+        },
+      ];
+      const second = [
+        {
+          id: 'sevt_rec_r',
+          type: 'user.tool_result',
+          tool_use_id: 'sevt_rec_t',
+          is_error: true,
+          processed_at: at(2000),
+        },
+        {
+          id: 'sevt_rec_e',
+          type: 'session.status_idle',
+          stop_reason: { type: 'end_turn' },
+          processed_at: at(2100),
+        },
+      ];
+      const session = { id: 'sesn_recorded_pause' };
+      for await (const _ of trackSessionEvents(list(first), { session }));
+      for await (const _ of trackSessionEvents(list(second), { session }));
+      const bash = analytics
+        .named('ai_response_received')
+        .flatMap((r) => (r.properties.tool_breakdown as Json[] | undefined) ?? [])
+        .filter((t) => t.tool_name === 'bash');
+      // Counted once across the segments, with its outcome.
+      expect(bash.reduce((n, t) => n + (t.call_count as number), 0)).toBe(1);
+      expect(bash.reduce((n, t) => n + ((t.error_count as number | undefined) ?? 0), 0)).toBe(1);
+    },
+  );
 });

@@ -9,12 +9,7 @@
  */
 import { randomUUID } from 'node:crypto';
 import { BoundedMap, BoundedSet } from '../core/bounded.js';
-import {
-  captureContentOf,
-  checkCaptureContent,
-  resolveCapture,
-  type CaptureContent,
-} from '../core/capture.js';
+import { checkCaptureContent } from '../core/capture.js';
 import { currentContext, currentInteraction } from '../core/context.js';
 import { safe, warnOnce } from '../core/debug.js';
 import { answerEnd } from '../core/errors.js';
@@ -137,25 +132,6 @@ const resultOutcome = (
     { parseResult: true },
   );
 
-/**
- * The capture policy in force now (the global setting under the stream's own), with every key
- * explicit: neither the caller's policy object nor the global setting changing later has effect.
- */
-function frozenCapture(policy: unknown): CaptureContent {
-  const resolved = resolveCapture([state.config.captureContent, captureContentOf(policy)]);
-  return {
-    default: resolved.fallback,
-    answerText: resolved.answerText,
-    llmCalls: resolved.llmCalls,
-    feedbackText: resolved.feedbackText,
-    scoreExplanation: resolved.scoreExplanation,
-    callReason: resolved.callReason,
-    errorMessage: resolved.errorMessage,
-    ...(resolved.intentSummary !== undefined && { intentSummary: resolved.intentSummary }),
-    spans: { ...resolved.spans },
-  };
-}
-
 /** The configured `limits.maxMapEntries`. */
 const maxEntries = (): number => state.config.limits.maxMapEntries;
 
@@ -193,8 +169,10 @@ interface Turn {
   compactions: number;
   /** The caller's interaction the turn reports into, fixed when the turn opened. */
   borrowed?: Interaction | undefined;
-  /** The capture policy when the turn opened: a later change to the caller's object is not this turn's. */
-  captureContent: StartInteractionOptions['captureContent'];
+  /** The prompt event was sent (or is not this turn's to send). */
+  promptSent: boolean;
+  /** A resumed answer's segment start was moved to the turn's first event. */
+  backdated?: boolean | undefined;
   /** The AI context the turn opened in: its answer and conversation resolve inside it. */
   context?: AiContextValues | undefined;
   /** The paused answer this turn continues, resumed when the turn's first event arrived. */
@@ -212,7 +190,14 @@ interface Turn {
 interface TurnOwner {
   borrowed: Interaction | undefined;
   context: ReturnType<typeof state.contextStore.getStore>;
-  captureContent: CaptureContent;
+}
+
+/** Work in flight a later stream of the session finishes: open requests, tools already recorded. */
+interface Pending {
+  starts: Array<[string, number | undefined]>;
+  modelError?: string | undefined;
+  requestText?: string | undefined;
+  recorded: Array<[string, number | undefined]>;
 }
 
 interface TurnEnd {
@@ -226,6 +211,7 @@ interface PausedTurn {
   interaction: Interaction;
   tools: ToolDraft[];
   blocking: Array<[string, PauseReason]>;
+  pending: Pending;
 }
 
 /** Turns paused at `requires_action`, by session ID: a later stream of the session resumes them. */
@@ -234,8 +220,8 @@ const pausedTurns = new BoundedMap<string, PausedTurn>('claude-managed-agents.pa
 /** A turn in the caller's interaction whose stream ended before its tools settled. */
 interface OpenBorrowedTurn {
   interaction: Interaction;
-  recorded: Array<[string, number | undefined]>;
   blocking: Array<[string, PauseReason]>;
+  pending: Pending;
 }
 
 /** By session ID: a later stream in the same caller's interaction settles those tools. */
@@ -272,6 +258,8 @@ export class SessionTracker {
   #runningAt: number | undefined;
   /** Who owns the turn that running event starts, fixed when it is read (see {@link #owner}). */
   #runningOwner: TurnOwner | undefined;
+  /** The answer that running event started, created then so every setting resolves at the start. */
+  #runningAnswer: Interaction | undefined;
   /** The latest `session.error`, for a turn that ends at `retries_exhausted` after it. */
   #lastError: string | undefined;
   /** An event is being read: a close asked for meanwhile (from a user hook) waits for it. */
@@ -279,7 +267,8 @@ export class SessionTracker {
   #closeAfter: { failure: { error: unknown } | undefined } | undefined;
 
   constructor(options: ManagedAgentsTrackingOptions) {
-    this.#options = options;
+    // The options as given now: the caller changing its object later does not change a turn.
+    this.#options = { ...options };
     const { session } = options;
     this.#sessionId = nonEmpty(session?.id);
     this.#scope = `${this.#sessionId ?? `stream:${randomUUID()}`}\u0000`;
@@ -343,13 +332,23 @@ export class SessionTracker {
         if (thread) childThreads.add(this.#scope + thread);
         return;
       case 'session.status_running':
+      case 'session.status_rescheduled':
         if (this.#turn) this.#turn.waiting = undefined;
-        else {
-          this.#runningAt = at;
-          // The turn starts here: it belongs to where this event is read, not a later event.
-          this.#runningOwner = this.#owner();
-        }
+        else if (this.#runningAt === undefined) this.#running(at);
         return;
+      // Only a turn in progress sends these: they start it.
+      case 'agent.thinking':
+      case 'agent.thread_message_received':
+      case 'agent.thread_message_sent':
+      case 'span.outcome_evaluation_ongoing':
+      case 'system.message':
+        this.#open(type, at);
+        return;
+      case 'span.outcome_evaluation_start': {
+        const turn = this.#open(type, at);
+        if (id) turn.starts.set(id, at);
+        return;
+      }
       case 'user.message':
       case 'user.define_outcome': {
         const turn = this.#open(type, at);
@@ -357,6 +356,7 @@ export class SessionTracker {
           turn.prompted = true;
           turn.promptText =
             type === 'user.message' ? textOf(event.content) : str(event.description);
+          this.#sendPrompt(turn);
         }
         return;
       }
@@ -386,7 +386,15 @@ export class SessionTracker {
       case 'span.outcome_evaluation_end': {
         const turn = this.#open(type, at);
         turn.hasGrader = true;
-        this.#push(turn, { ...this.#usage(obj(event.usage) ?? {}), agentName: GRADER, endAt: at });
+        const startId = str(event.outcome_evaluation_start_id);
+        const startAt = startId ? turn.starts.get(startId) : undefined;
+        if (startId) turn.starts.delete(startId);
+        this.#push(turn, {
+          ...this.#usage(obj(event.usage) ?? {}),
+          agentName: GRADER,
+          startAt,
+          endAt: at,
+        });
         return;
       }
       case 'agent.message': {
@@ -510,16 +518,94 @@ export class SessionTracker {
         // Whose answer the turn is in is fixed when it starts, wherever its later events are read.
         borrowed: owner.borrowed,
         context: owner.context,
-        captureContent: owner.captureContent,
+        promptSent: false,
       };
-      this.#runningAt = this.#runningOwner = undefined;
+      const started = this.#runningAnswer;
+      this.#runningAt = this.#runningOwner = this.#runningAnswer = undefined;
       if (turn.borrowed) this.#adoptBorrowed(turn);
       else if (turn.continuation) this.#resume(turn);
+      // A new answer starts with the turn, so every setting (identity, capture) resolves now.
+      if (!turn.borrowed && !turn.resumed) turn.interaction = started ?? this.#create(owner, at);
+      else started?.end({ status: 'cancelled', errorType: 'cancelled' });
+      // A turn whose prompt was sent before this stream (initial_events) still has its prompt event.
+      if (!PROMPT_EVENTS.has(type)) this.#sendPrompt(turn);
     }
     // Any event after a requires_action idle means the app answered.
     turn.waiting = undefined;
     if (at !== undefined) turn.lastAt = at;
     return turn;
+  }
+
+  /** A running event outside a turn: the next turn starts here, and so does its answer. */
+  #running(at: number | undefined): void {
+    this.#runningAt = at;
+    const owner = (this.#runningOwner = this.#owner());
+    // A paused answer may continue with the next event instead: that event decides.
+    const paused = !!this.#sessionId && pausedTurns.has(this.#sessionId);
+    if (!owner.borrowed && !paused)
+      this.#runningAnswer = safe(() => this.#create(owner, at), 'claude-managed-agents.start');
+  }
+
+  /** A new answer for a turn, in the context the turn started in; its prompt event comes later. */
+  #create(owner: TurnOwner, at: number | undefined): Interaction {
+    const {
+      interaction: _given,
+      analytics,
+      session: _session,
+      model: _model,
+      agentName: _agentName,
+      ...interactionOptions
+    } = this.#options;
+    // Wherever the turn is read on, it belongs to the context it started in: a later one (another
+    // request's identity and client) never receives it.
+    const run = <T>(fn: () => T): T =>
+      owner.context ? state.contextStore.run(owner.context, fn) : state.contextStore.exit(fn);
+    const interaction = run(() =>
+      startInteraction({
+        ...interactionOptions,
+        conversationId: this.#conversation(),
+        emitPrompt: false,
+        adapterAnalytics: analytics,
+        startedAt: this.#clock(at)(at),
+      }),
+    );
+    interaction.adoptAnalytics(analytics);
+    interaction.integration ??= INTEGRATION;
+    return interaction;
+  }
+
+  /**
+   * Sends the turn's prompt event once, as `startInteraction` would have: with the prompt's text
+   * when the turn has one, never for a continuation or the caller's own answer.
+   */
+  #sendPrompt(turn: Turn): void {
+    const interaction = turn.interaction;
+    if (turn.promptSent || !interaction || interaction === turn.borrowed || turn.resumed) return;
+    turn.promptSent = true;
+    const { emitPrompt, promptText, inputMethod, attachmentCount, attachmentTypes } = this.#options;
+    const text = promptText ?? turn.promptText;
+    safe(() => {
+      interaction.keepPrompt(text);
+      if (emitPrompt !== false && !turn.continuation && interaction.trigger === 'user')
+        interaction.emitPrompt({ inputMethod, promptText: text, attachmentCount, attachmentTypes });
+    }, 'claude-managed-agents.prompt');
+  }
+
+  /** Work in flight a later stream of this session finishes. */
+  #pendingOf(turn: Turn): Pending {
+    return {
+      starts: [...turn.starts.entries()],
+      modelError: turn.modelError,
+      requestText: turn.requestText,
+      recorded: [...turn.recorded.entries()],
+    };
+  }
+
+  #restorePending(turn: Turn, pending: Pending): void {
+    for (const [id, at] of pending.starts) turn.starts.set(id, at);
+    turn.modelError ??= pending.modelError;
+    turn.requestText ??= pending.requestText;
+    for (const [id, at] of pending.recorded) turn.recorded.set(id, at);
   }
 
   /** Takes over the tools an earlier stream of this session left open in the same interaction. */
@@ -528,7 +614,7 @@ export class SessionTracker {
     const open = borrowedTurns.get(this.#sessionId);
     if (!open || open.interaction !== turn.borrowed) return;
     borrowedTurns.delete(this.#sessionId);
-    for (const [id, at] of open.recorded) turn.recorded.set(id, at);
+    this.#restorePending(turn, open.pending);
     for (const [id, reason] of open.blocking) turn.blocking.set(id, reason);
   }
 
@@ -556,7 +642,6 @@ export class SessionTracker {
     return {
       borrowed: ambient && !ambient.ended ? ambient : undefined,
       context: state.contextStore.getStore(),
-      captureContent: frozenCapture(this.#options.captureContent),
     };
   }
 
@@ -568,8 +653,10 @@ export class SessionTracker {
     if (!paused || paused.interaction.ended) return;
     paused.interaction.resume();
     turn.resumed = paused.interaction;
+    turn.interaction = paused.interaction;
     for (const tool of paused.tools) if (tool.id) turn.tools.set(tool.id, tool);
     for (const [id, reason] of paused.blocking) turn.blocking.set(id, reason);
+    this.#restorePending(turn, paused.pending);
   }
 
   #call(turn: Turn, event: Json, at: number | undefined): void {
@@ -726,9 +813,11 @@ export class SessionTracker {
         const ids = Array.isArray(stop?.event_ids) ? stop.event_ids : [];
         // A tool the session waits on is the app's to run or answer (a sandbox tool on a
         // self-hosted sandbox too): its result settles it after the pause.
-        for (const id of ids)
-          if (turn.tools.has(String(id)) && !turn.blocking.has(String(id)))
-            turn.blocking.set(String(id), 'deferred_tool');
+        for (const id of ids) {
+          const key = String(id);
+          if ((turn.tools.has(key) || turn.recorded.has(key)) && !turn.blocking.has(key))
+            turn.blocking.set(key, 'deferred_tool');
+        }
         const reasons = ids.map((e) => turn.blocking.get(String(e)));
         turn.waiting = reasons.includes('approval')
           ? 'approval'
@@ -762,7 +851,7 @@ export class SessionTracker {
   #finish(end: TurnEnd, at: number | undefined): void {
     const turn = this.#turn;
     this.#turn = undefined;
-    this.#runningAt = this.#runningOwner = undefined;
+    this.#runningAt = this.#runningOwner = this.#runningAnswer = undefined;
     if (!turn) return;
     safe(() => this.#end(turn, end, at ?? turn.lastAt), 'claude-managed-agents.finish');
   }
@@ -791,43 +880,16 @@ export class SessionTracker {
       t === undefined || endAt === undefined ? undefined : now - Math.max(0, endAt - t);
   }
 
-  /** The answer the turn reports into: the caller's, the resumed one, else a new one. */
+  /** The answer the turn reports into: the caller's, the resumed one, else its own. */
   #interactionFor(turn: Turn, local: (t: number | undefined) => number | undefined): Interaction {
-    if (turn.interaction) return turn.interaction;
-    const {
-      interaction: _given,
-      analytics,
-      session: _session,
-      model: _model,
-      agentName: _agentName,
-      ...interactionOptions
-    } = this.#options;
-    // The caller's answer stays the turn's, also once the caller ended it.
-    let interaction = turn.borrowed;
-    if (!interaction && turn.resumed && !turn.resumed.ended) {
-      interaction = turn.resumed;
+    if (turn.borrowed) return (turn.interaction = turn.borrowed);
+    if (turn.resumed && !turn.backdated) {
+      turn.backdated = true;
       const startedAt = local(turn.startAt);
-      if (startedAt !== undefined) interaction.backdate(startedAt);
+      if (startedAt !== undefined) turn.resumed.backdate(startedAt);
     }
-    // Wherever the turn is read on, it belongs to the context it opened in: a later one (another
-    // request's identity and client) never receives it.
-    const run = <T>(fn: () => T): T =>
-      turn.context ? state.contextStore.run(turn.context, fn) : state.contextStore.exit(fn);
-    interaction ??= run(() =>
-      startInteraction({
-        ...interactionOptions,
-        captureContent: turn.captureContent,
-        conversationId: this.#conversation(),
-        promptText: interactionOptions.promptText ?? turn.promptText,
-        emitPrompt: turn.continuation ? false : interactionOptions.emitPrompt,
-        adapterAnalytics: analytics,
-        startedAt: local(turn.startAt),
-      }),
-    );
-    interaction.adoptAnalytics(analytics);
-    interaction.integration ??= INTEGRATION;
-    turn.interaction = interaction;
-    return interaction;
+    turn.interaction ??= this.#create({ borrowed: undefined, context: turn.context }, turn.lastAt);
+    return turn.interaction;
   }
 
   /**
@@ -877,11 +939,11 @@ export class SessionTracker {
       interaction.keepAnswer(turn.answer);
       interaction.hintOutcome(end.status, end.errorType, end.pauseReason);
       // A reconnect in the same interaction settles the tools still open.
-      if (this.#sessionId && turn.recorded.size)
+      if (this.#sessionId && (turn.recorded.size || turn.starts.size))
         borrowedTurns.set(this.#sessionId, {
           interaction,
-          recorded: [...turn.recorded.entries()],
           blocking: [...turn.blocking.entries()],
+          pending: this.#pendingOf(turn),
         });
       return;
     }
@@ -891,7 +953,14 @@ export class SessionTracker {
         pausedTurns.set(this.#sessionId, {
           interaction,
           tools: carry.map(([, tool]) => tool),
-          blocking: carry.map(([key, , reason]) => [key, reason]),
+          blocking: [
+            ...carry.map(([key, , reason]): [string, PauseReason] => [key, reason]),
+            ...[...turn.recorded.keys()].flatMap((key): Array<[string, PauseReason]> => {
+              const reason = turn.blocking.get(key);
+              return reason ? [[key, reason]] : [];
+            }),
+          ],
+          pending: this.#pendingOf(turn),
         });
       return;
     }
