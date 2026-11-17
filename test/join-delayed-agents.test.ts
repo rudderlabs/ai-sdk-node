@@ -698,3 +698,68 @@ it.each(['trace end', 'shutdown'] as const)(
     }
   },
 );
+
+it.each(Object.entries(manualSpans))(
+  'delayed Agents start retains its original scope across JSON restore: %s',
+  async (_type, create) => {
+    const a = setup({ emitSpans: true });
+    const original = sdk.startInteraction({
+      userId: 'joined',
+      captureContent: false,
+      context: { sessionId: 'started-session', app: 'started-app' },
+    });
+    let target = original;
+    const processor = new RudderStackAgentsTraceProcessor();
+    let release!: () => void;
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    setTracingDisabled(false);
+    setTraceProcessors([
+      {
+        async onTraceStart() {},
+        async onTraceEnd() {},
+        async onSpanStart() {
+          await held;
+        },
+        async onSpanEnd() {},
+        async shutdown() {},
+        async forceFlush() {},
+      },
+      processor,
+    ]);
+    try {
+      await original.run(() =>
+        withTrace('restore-delayed-start', async () => {
+          const s = sdk.joinInteraction({ interactionId: original.id }, () => {
+            const s = create();
+            s.start();
+            return s;
+          });
+          await tick();
+          const snapshot = original.pause();
+          target = sdk.startInteraction({
+            resume: JSON.parse(JSON.stringify(snapshot)),
+            captureContent: true,
+          });
+          release();
+          await tick();
+          s.end();
+          await tick();
+        }),
+      );
+      await tick();
+      target.end();
+      const message = a.one('ai_otel_span');
+      expect(message.context.sessionId).toBe('started-session');
+      expect(message.context.app).toBe('started-app');
+      expect(JSON.stringify(a.named('ai_otel_span'))).not.toContain('joined-private-content');
+    } finally {
+      release();
+      setTracingDisabled(true);
+      setTraceProcessors([]);
+      target.end();
+      await processor.shutdown();
+    }
+  },
+);

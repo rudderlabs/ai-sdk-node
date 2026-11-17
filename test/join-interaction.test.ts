@@ -418,3 +418,96 @@ it.each(['open', 'resumed', 'restored'] as const)(
     }
   },
 );
+
+it.each(['restored', 'multi-restored', 'ended'] as const)(
+  'queued scope follows JSON continuations and their terminal state: %s',
+  async (phase) => {
+    const a = setup();
+    const caller = checkedClient();
+    let target = sdk.aiContext(
+      {
+        userId: 'joined',
+        conversationId: 'joined-conv',
+        feature: 'joined-feature',
+        analytics: a,
+        context: { sessionId: 'old-session', app: 'old-app' },
+      },
+      () => sdk.startInteraction({ emitPrompt: false }),
+    );
+    const gate = Promise.withResolvers<void>();
+    const queued = sdk.aiContext(
+      {
+        userId: 'caller',
+        analytics: caller,
+        context: { sessionId: 'caller-session', app: 'caller-app' },
+      },
+      () =>
+        target.run(async () => {
+          await gate.promise;
+          expect(sdk.currentInteraction()).toBe(target);
+          expect(sdk.currentContext()).toMatchObject({
+            userId: 'joined',
+            conversationId: 'joined-conv',
+            feature: 'joined-feature',
+          });
+          expect(sdk.currentContext()?.context).toBeUndefined();
+          sdk.trackAction({ interactionId: target.id, actionType: 'feedback_given' });
+          sdk.trackScore({
+            interactionId: target.id,
+            evaluationName: 'quality',
+            scoreValue: 1,
+            evaluator: 'human',
+          });
+          sdk.trackClassification({
+            interactionId: target.id,
+            intent: 'help',
+            outcome: 'resolved',
+          });
+          sdk.aiContext({ feature: 'fresh' }, () => {
+            expect(sdk.currentInteraction()).toBe(target);
+            expect(sdk.currentContext()?.feature).toBe('fresh');
+            const child = sdk.startInteraction({ emitPrompt: false });
+            expect(child.userId).toBe('joined');
+            expect(child.spanMessageContext).toBeUndefined();
+            expect(child.feature).toBe('fresh');
+            child.end();
+          });
+          expect(sdk.currentContext()?.feature).toBe('joined-feature');
+          if (phase === 'ended') {
+            const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+            try {
+              await client().chat.completions.create({ model: 'm', messages: [] });
+            } finally {
+              warn.mockRestore();
+            }
+            expect(sdk.currentInteraction()).toBe(target);
+            expect(target.ended).toBe(true);
+            const answers = a.named('ai_response_received');
+            expect(answers.reduce((n, e) => n + Number(e.properties.llm_call_count), 0)).toBe(1);
+            expect(
+              answers.filter((e) => e.properties.interaction_id === target.id).at(-1)!.properties
+                .llm_call_count,
+            ).toBe(0);
+          }
+        }),
+    );
+    for (let n = 0; n < (phase === 'multi-restored' ? 3 : 1); n++) {
+      const snapshot = target.pause();
+      target = sdk.startInteraction({
+        resume: JSON.parse(JSON.stringify(snapshot)),
+        emitPrompt: false,
+      });
+    }
+    if (phase === 'ended') target.end();
+    gate.resolve();
+    await queued;
+    target.end();
+    expect(caller.events).toHaveLength(0);
+    for (const event of ['ai_user_action', 'ai_interaction_scored', 'ai_interaction_classified']) {
+      const message = a.one(event);
+      expect(message.userId).toBe('joined');
+      expect(message.context.sessionId).toBeUndefined();
+      expect(message.context.app).toBeUndefined();
+    }
+  },
+);

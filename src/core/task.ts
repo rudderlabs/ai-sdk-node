@@ -1,3 +1,4 @@
+import { currentContext } from './context.js';
 import { checkCaptureContent } from './capture.js';
 import { pendingClassifications } from './classify.js';
 import { debugError, reportError, RudderStackAiError, safe } from './debug.js';
@@ -9,7 +10,7 @@ import {
   type Interaction,
   type InteractionOptions,
 } from './interaction.js';
-import { interactionOwners, state } from './state.js';
+import { activeInteraction, interactionOwners, state } from './state.js';
 
 /** Options for {@link aiTask}. */
 export interface TaskOptions extends Omit<
@@ -52,7 +53,7 @@ export async function aiTask<T>(
 ): Promise<T> {
   checkCaptureContent(options);
   // A task never reads cookies, even when the caller passes them anyway.
-  const current = state.interactionStore.getStore();
+  const current = activeInteraction();
   const {
     flush = options?.parentInteractionId !== undefined || !current || current.ended,
     parentInteractionId,
@@ -67,7 +68,7 @@ export async function aiTask<T>(
     parentInteractionId === null ? undefined : (nonEmpty(parentInteractionId) ?? chained?.id);
   // A task acts as the system: identity and conversation come only from its own options or its parent.
   const ctx = {
-    ...(state.contextStore.getStore() ?? {}),
+    ...(currentContext() ?? {}),
     userId: undefined,
     anonymousId: undefined,
     conversationId: undefined,

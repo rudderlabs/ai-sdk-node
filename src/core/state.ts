@@ -103,6 +103,8 @@ interface State {
   /** The innermost `joinInteraction` scope: the joined interaction, and the one it was entered from. */
   joinStore: AsyncLocalStorage<{ interaction: Interaction; outer: Interaction | undefined }>;
   integrationSpanResolvers: Set<() => SdkSpanContext | undefined>;
+  /** Shared cells let old async bindings follow JSON continuations without retaining a chain of segments. */
+  interactionContinuations: WeakMap<Interaction, { current: Interaction }>;
   /** Synchronous wrapper metadata shared across package copies. */
   callDetails: CallDetails | undefined;
   /** onError is application code, including across package copies. */
@@ -210,6 +212,7 @@ const fresh = (): State => ({
   spanStore: new AsyncLocalStorage<SdkSpanContext>(),
   joinStore: new AsyncLocalStorage<{ interaction: Interaction; outer: Interaction | undefined }>(),
   integrationSpanResolvers: new Set(),
+  interactionContinuations: new WeakMap(),
   callDetails: undefined,
   errorHandlerDepth: 0,
   callbackSequence: 0,
@@ -265,3 +268,19 @@ export const interactionOwners = (state.interactionRegistry ??= new InteractionR
   state.openInteractions,
   state.pausedInteractions,
 ));
+
+state.interactionContinuations ??= new WeakMap();
+
+/** @internal The logical owner of an interaction binding across in-process JSON restoration. */
+export function continuedInteraction(
+  interaction: Interaction | undefined,
+): Interaction | undefined {
+  return interaction
+    ? (state.interactionContinuations.get(interaction)?.current ?? interaction)
+    : undefined;
+}
+
+/** @internal A queued scope follows the current segment, including its terminal state. */
+export function activeInteraction(): Interaction | undefined {
+  return continuedInteraction(state.interactionStore.getStore());
+}

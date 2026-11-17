@@ -1,6 +1,6 @@
 /** Content capture policy: `captureContent` as a boolean or a per-feature object. */
 import { warnOnce } from './debug.js';
-import { state } from './state.js';
+import { activeInteraction, state } from './state.js';
 
 /** Which kinds of span content the tracing exporter and SDK spans keep (masked). */
 export interface SpanCapturePolicy {
@@ -228,9 +228,7 @@ export function capturesField(capture: ResolvedCapture, field: string): boolean 
 
 /** The policy for code running now: the current interaction's, else the global setting. */
 export function currentCapture(): ResolvedCapture {
-  return (
-    state.interactionStore.getStore()?.capture ?? resolveCapture([state.config.captureContent])
-  );
+  return activeInteraction()?.capture ?? resolveCapture([state.config.captureContent]);
 }
 
 /**

@@ -26,7 +26,7 @@ import {
   RESPONSE_STATUSES,
   SURFACES,
 } from './constants.js';
-import { aiContext } from './context.js';
+import { aiContext, currentContext } from './context.js';
 import { resolveIdentity, withSessionId, type CookieInput, type RequestLike } from './cookies.js';
 import {
   debug,
@@ -51,7 +51,7 @@ import {
 } from './provider-normalization.js';
 import { redactText } from './redact.js';
 import { scheduleEvaluation } from './score.js';
-import { interactionOwners, state, type AiContextValues } from './state.js';
+import { activeInteraction, interactionOwners, state, type AiContextValues } from './state.js';
 import type {
   AnalyticsClient,
   AttachmentType,
@@ -1019,7 +1019,7 @@ export function openInteraction(id: string): Interaction | undefined {
 function resolveOptions(options: InteractionOptions) {
   const now = Date.now();
   const startedAt = typeof options.startedAt === 'number' ? options.startedAt : now;
-  const ctx = state.contextStore.getStore() ?? {};
+  const ctx = currentContext() ?? {};
   const identity = resolveIdentity(options, ctx);
   const trigger: Trigger = options.trigger ?? 'user';
   const context = options.context ?? ctx.context;
@@ -1302,6 +1302,15 @@ export class Interaction {
     const previous = resume ? interactionOwners.restoredSlot(this) : undefined;
     this.#untracked = !(safe(() => admit(previous !== undefined), 'Interaction') ?? true);
     if (this.#untracked) return;
+    if (previous) {
+      const original = previous.ref.deref();
+      if (original) {
+        const binding = state.interactionContinuations.get(original) ?? { current: this };
+        binding.current = this;
+        state.interactionContinuations.set(original, binding);
+        state.interactionContinuations.set(this, binding);
+      }
+    }
     if (previous) interactionOwners.restore(this, previous);
     else interactionOwners.register(this);
     if (resume && r) {
@@ -2539,6 +2548,11 @@ export class Interaction {
   /** A continuation, restored or in process, acts as the run's own saved identity and scope. */
   #savedScope(): ReturnType<typeof state.contextStore.getStore> | undefined {
     if (!this.#resumed && this.#pauseCount === 0) return undefined;
+    return { ...this.#scope, analytics: this.analytics ?? undefined };
+  }
+
+  /** @internal Resolved defaults for a continuation whose async binding predates JSON restore. */
+  get savedContext(): NonNullable<ReturnType<typeof state.contextStore.getStore>> {
     return { ...this.#scope, analytics: this.analytics ?? undefined };
   }
 
@@ -4238,7 +4252,7 @@ export function interactionForCall({
   analytics: AnalyticsClient | undefined;
   integration: Integration | undefined;
 }): [Interaction, boolean] {
-  const ambient = state.interactionStore.getStore();
+  const ambient = activeInteraction();
   const spanInteraction = state.config.emitSpans
     ? state.spanStore.getStore()?.integrationSpan?.ctx.interaction
     : undefined;
@@ -4254,7 +4268,7 @@ export function interactionForCall({
       'a model call ran after its aiInteraction ended, so it is reported as a separate answer: return the stream or Response from the handler, or use interaction.bind(stream)',
     );
   }
-  const { userId, anonymousId } = resolveIdentity({}, state.contextStore.getStore());
+  const { userId, anonymousId } = resolveIdentity({}, currentContext());
   const trigger: Trigger = userId || anonymousId ? 'user' : 'system';
   return [
     new Interaction({

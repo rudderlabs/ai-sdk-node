@@ -1030,7 +1030,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     // Other SDK processors may await before forwarding onSpanStart. Resolve the
     // active SDK span synchronously so an immediately invoked wrapper can join it.
     if (!this.#spans.has(current.spanId)) {
-      void this.onSpanStart(current as Span<SpanData>);
+      void this.#onSpanStartWithSpans(current as Span<SpanData>, currentInteraction());
     }
     return this.#spans.get(current.spanId)?.span?.ctx;
   };
@@ -1084,7 +1084,8 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       safe(() => {
         // Work of a tracked run counts for that run, even inside joinInteraction.
         const run = runs.getStore();
-        const interaction = run && !run.finished ? run.interaction : currentInteraction();
+        const interaction =
+          run && !run.finished ? run.interaction : state.interactionStore.getStore();
         const call = modelCalls.getStore();
         if (call?.adapter && span.spanData.type === 'generation') call.span = span;
         this.#spans.set(span.spanId, {
@@ -1103,7 +1104,9 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       });
       return Promise.resolve();
     }
-    return this.#onSpanStartWithSpans(span);
+    // Genuine start callbacks retain their physical start scope, even when a JSON
+    // continuation has replaced that scope while another processor awaited.
+    return this.#onSpanStartWithSpans(span, state.interactionStore.getStore());
   }
   onSpanEnd(span: Span<SpanData>): Promise<void> {
     if (!state.config.emitSpans) {
@@ -1150,7 +1153,10 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     }, WHERE);
     return Promise.resolve();
   }
-  #onSpanStartWithSpans(span: Span<SpanData>): Promise<void> {
+  #onSpanStartWithSpans(
+    span: Span<SpanData>,
+    startedInteraction: Interaction | undefined,
+  ): Promise<void> {
     safe(() => {
       if (this.#spans.has(span.spanId)) return;
       const reserved = this.#ids.get(`${span.traceId}:${span.spanId}`);
@@ -1165,13 +1171,13 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
         !reserved?.interaction &&
         !runInteraction &&
         joined !== undefined &&
-        currentInteraction() === joined &&
+        startedInteraction === joined &&
         !joined.ended;
       // The trace keeps its owner: a joined span seen first takes the interaction it was entered from.
       const traceOwner = this.#interactions.get(span.traceId) ?? (joins ? scope?.outer : undefined);
       const interaction = joins
         ? joined
-        : (reserved?.interaction ?? runInteraction ?? currentInteraction() ?? traceOwner);
+        : (reserved?.interaction ?? runInteraction ?? startedInteraction ?? traceOwner);
       const owner = joins ? traceOwner : interaction;
       if (owner) this.#interactions.set(span.traceId, owner);
       const call = modelCalls.getStore();

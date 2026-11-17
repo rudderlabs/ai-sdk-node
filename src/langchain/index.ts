@@ -8,7 +8,7 @@ import { readField } from '../core/defensive.js';
  * @packageDocumentation
  */
 import { beginIntegrationSpan, type IntegrationSpan } from '../core/span.js';
-import { state } from '../core/state.js';
+import { continuedInteraction, state } from '../core/state.js';
 import { MAX_MASKED_CODE_POINTS } from '../core/redact.js';
 import { BaseCallbackHandler } from '@langchain/core/callbacks/base';
 import type { Serialized } from '@langchain/core/load/serializable';
@@ -547,7 +547,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
   ): RunEntry | undefined {
     this.#sweep();
     const finished = parentRunId ? this.#finished.get(parentRunId) : undefined;
-    const previous = finished?.interaction.deref();
+    const previous = continuedInteraction(finished?.interaction.deref());
     // A JSON continuation replaces the in-process object while preserving its ID.
     const continuation = finished ? openInteraction(finished.interactionId) : undefined;
     const restored = continuation?.resumed ? continuation : previous;

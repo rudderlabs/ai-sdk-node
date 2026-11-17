@@ -1,4 +1,5 @@
 import { captureValue, hasSerializer, serializedBag } from './capture-value.js';
+import { currentContext } from './context.js';
 import { resolveCapture, type SpanCapture } from './capture.js';
 import type * as OtelApi from '@opentelemetry/api';
 import { randomBytes } from 'node:crypto';
@@ -19,7 +20,7 @@ import { queueFull, rememberClient, reportQueueFull } from './emit.js';
 import { reportError, safe } from './debug.js';
 import type { CallContent } from './call-content.js';
 import type { Interaction, LlmCall } from './interaction.js';
-import { state, type OtelCallOwner } from './state.js';
+import { activeInteraction, state, type OtelCallOwner } from './state.js';
 import { VERSION } from '../version.js';
 import { readField } from './defensive.js';
 import type { OtlpAnyValue, OtlpTraceRequest } from '../tracing/otlp.js';
@@ -243,7 +244,7 @@ function captureContext(value: unknown): MessageContext | undefined {
   });
 }
 function capturedDestination(interaction: Interaction | undefined) {
-  const context = state.contextStore.getStore();
+  const context = currentContext();
   const identity = interaction
     ? { userId: interaction.userId, anonymousId: interaction.anonymousId }
     : resolveIdentity({}, context);
@@ -663,7 +664,7 @@ const noop: SpanHandle = Object.freeze({
 export function span<T>(options: SpanOptions, cb: (handle: SpanHandle) => T): T {
   if (!state.config.emitSpans || state.untracked.getStore()) return cb(noop);
   const prepared = safe(() => {
-    const ambient = state.interactionStore.getStore() ?? state.spanStore.getStore()?.interaction;
+    const ambient = activeInteraction() ?? state.spanStore.getStore()?.interaction;
     const interaction = ambient?.ended ? undefined : ambient;
     const active = interaction ? innermost(interaction) : sdkParent(undefined);
     const ctx: WrapperSpan = {

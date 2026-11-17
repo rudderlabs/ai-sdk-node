@@ -1290,7 +1290,7 @@ class SavedConfigWrappedModel extends BaseChatModel {
 it.each(
   [false, true].flatMap((emitSpans) =>
     ['resumed', 'restored'].flatMap((phase) =>
-      ['ambient', 'join'].flatMap((scope) =>
+      ['ambient', 'join', 'queued-original'].flatMap((scope) =>
         [
           'invoke',
           'wrapped-chat',
@@ -1320,6 +1320,15 @@ it.each(
           return 'saved';
         }).invoke('hi', { callbacks: [handler], runName: 'saved-parent' }),
       );
+      const gate = Promise.withResolvers<void>();
+      let queuedWork!: () => Promise<unknown>;
+      const queued =
+        scope === 'queued-original'
+          ? original.run(async () => {
+              await gate.promise;
+              return queuedWork();
+            })
+          : undefined;
       const snapshot = original.pause();
       if (phase === 'restored')
         target = startInteraction({ resume: JSON.parse(JSON.stringify(snapshot)) });
@@ -1354,7 +1363,11 @@ it.each(
           for await (const _ of await model.stream('hi', config)) if (++n === 2) break;
         }
       };
-      if (scope === 'join') await joinInteraction({ interactionId: target.id }, work);
+      if (queued) {
+        queuedWork = work;
+        gate.resolve();
+        await queued;
+      } else if (scope === 'join') await joinInteraction({ interactionId: target.id }, work);
       else await target.run(work);
       if (exit === 'end') target.end();
       else target.pause();

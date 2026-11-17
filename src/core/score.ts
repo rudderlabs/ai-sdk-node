@@ -1,3 +1,4 @@
+import { currentContext } from './context.js';
 import { buildTurn, DEFAULT_OUTCOMES, enqueue, isolated, withTimeout } from './classify.js';
 import type { TurnMessage, TurnSnapshot } from './classify.js';
 import { resolveIdentity, withSessionId } from './cookies.js';
@@ -187,7 +188,7 @@ export interface TrackScoreOptions extends Score {
 export function trackScore(options: TrackScoreOptions): void {
   safe(() => {
     const o = options ?? ({} as TrackScoreOptions);
-    const ctx = state.contextStore.getStore() ?? {};
+    const ctx = currentContext() ?? {};
     const conversationId = nonEmpty(o.conversationId) ?? nonEmpty(ctx.conversationId);
     if (!nonEmpty(o.interactionId) || !conversationId) {
       warn('ai_interaction_scored dropped: interactionId and conversationId are required');
