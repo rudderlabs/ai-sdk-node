@@ -12,6 +12,7 @@ export class InteractionRegistry {
   readonly #slots = new Map<string, Set<Slot>>();
   readonly #objects = new WeakMap<Interaction, Slot>();
   readonly #forgotten = new FinalizationRegistry<string>((id) => this.#refresh(id));
+  #unsafeLookup = new WeakSet<Interaction>();
   #order = 0;
   #count = 0;
 
@@ -19,13 +20,36 @@ export class InteractionRegistry {
     readonly open: Index,
     readonly paused: Index,
   ) {
-    // Observe writes on the existing Map objects, including references held by older
-    // loaded SDK copies. Their keyed-only registrations must join the same order.
+    // Older copies have no shared registration sequence. Map membership says only
+    // open/paused, not which owner was created last. Equal or absent times cannot
+    // establish ownership, so those objects require an explicit object context.
+    const existing = new Set<Interaction>();
     for (const index of [open, paused]) {
       for (const ref of index.values()) {
         const owner = ref.deref();
-        if (owner && !owner.ended) this.#slot(owner);
+        if (owner && !owner.ended) existing.add(owner);
       }
+    }
+    const owners = [...existing].sort((a, b) => a.startedAt - b.startedAt);
+    const groups = new Map<string, Interaction[]>();
+    for (const owner of owners) {
+      const group = groups.get(owner.id) ?? [];
+      group.push(owner);
+      groups.set(owner.id, group);
+    }
+    for (const group of groups.values()) {
+      const missing = group.some((owner) => !Number.isFinite(owner.startedAt));
+      const times = new Map<number, number>();
+      for (const owner of group) times.set(owner.startedAt, (times.get(owner.startedAt) ?? 0) + 1);
+      for (const owner of group) {
+        if (group.length > 1 && (missing || (times.get(owner.startedAt) ?? 0) > 1))
+          this.#unsafeLookup.add(owner);
+      }
+    }
+    for (const owner of owners) this.#slot(owner);
+    // Observe writes on the existing Map objects, including references held by older
+    // loaded SDK copies. Their keyed-only registrations must join the same order.
+    for (const index of [open, paused]) {
       index.set = (id, ref) => {
         const owner = ref.deref();
         if (owner && !owner.ended) this.register(owner);
@@ -68,9 +92,9 @@ export class InteractionRegistry {
     this.#refresh(owner.id);
   }
 
-  /** Transfer only the paused run represented by this snapshot, retaining its order. */
+  /** Transfer a unique paused identity match; snapshots cannot prove object ownership. */
   restoredSlot(owner: Interaction): Slot | undefined {
-    let match: Slot | undefined;
+    const matches: Slot[] = [];
     for (const slot of this.#slots.get(owner.id) ?? []) {
       const candidate = slot.ref.deref();
       if (
@@ -79,12 +103,21 @@ export class InteractionRegistry {
         candidate.paused &&
         candidate.conversationId === owner.conversationId &&
         candidate.userId === owner.userId &&
-        candidate.anonymousId === owner.anonymousId &&
-        (!match || slot.order > match.order)
+        candidate.anonymousId === owner.anonymousId
       )
-        match = slot;
+        matches.push(slot);
     }
-    return match;
+    if (matches.length > 1) {
+      // Retain every original slot and order. An ID-only follow-up cannot tell
+      // these originals (or the restored object) apart, even after one ends.
+      this.#unsafeLookup.add(owner);
+      for (const slot of matches) {
+        const candidate = slot.ref.deref();
+        if (candidate) this.#unsafeLookup.add(candidate);
+      }
+      return undefined;
+    }
+    return matches[0];
   }
 
   restore(owner: Interaction, previous: Slot): void {
@@ -148,13 +181,15 @@ export class InteractionRegistry {
       if (slot) Map.prototype.set.call(index, id, slot.ref);
       else Map.prototype.delete.call(index, id);
     }
-    return latest?.ref.deref();
+    const owner = latest?.ref.deref();
+    return owner && !this.#unsafeLookup.has(owner) ? owner : undefined;
   }
 
   /** @internal Test isolation, without changing the observed shared Map objects. */
   reset(): void {
     this.#slots.clear();
     this.#count = 0;
+    this.#unsafeLookup = new WeakSet();
     this.open.clear();
     this.paused.clear();
   }

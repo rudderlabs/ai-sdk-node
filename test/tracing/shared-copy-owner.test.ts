@@ -6,7 +6,7 @@ import { keyedCopyInteraction as OlderInteraction } from './keyed-copy.ts';
 import { createSpanProcessor } from '../../src/tracing/setup.ts';
 import { setup, checkedClient } from '../helpers.ts';
 
-describe.each(['simple', 'batch'])('%s shared SDK versions', (processor) => {
+describe.each(['simple', 'batch'] as const)('%s shared SDK versions', (processor) => {
   describe.each([false, true])('emitSpans=%s', (emitSpans) => {
     it.each([false, true])(
       'alternating registrations (older copy creates third=%s)',
@@ -126,7 +126,7 @@ describe.each(['simple', 'batch'])('%s shared SDK versions', (processor) => {
               b.end();
               await provider.forceFlush();
               expect(JSON.stringify(ca.events)).not.toContain('B_PRIVATE_FROM_OTHER_SDK_COPY');
-              const final = cb.named('ai_response_received').at(-1).properties;
+              const final = cb.named('ai_response_received').at(-1)!.properties;
               if (kind === 'model') {
                 expect(cb.named('ai_llm_response_received')).toHaveLength(1);
                 expect(final).toMatchObject({
