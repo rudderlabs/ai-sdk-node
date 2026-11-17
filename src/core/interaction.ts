@@ -1742,6 +1742,13 @@ export class Interaction {
       Number.isFinite(call.startedAt) &&
       Number.isFinite(endedAt - startedAt);
     const firstTokenAt = call.firstTokenAt ?? currentCallDetails()?.firstTokenAt;
+    const detached =
+      retained !== undefined &&
+      this.#pauseCount !== pauses &&
+      retained.fromSpan !== fromSpan &&
+      !retained.matched &&
+      !this.#calls.includes(retained);
+    const publishedMeta = detached ? ownMeta : { callPurpose, fallbackUsed, byok };
     const recorded: RecordedCall = {
       spanSource: call.spanSource,
       answerText: this.keepsText || this.capture.answerText ? call.outputText : undefined,
@@ -1764,9 +1771,7 @@ export class Interaction {
       costUsd,
       credits,
       creditsExplicit,
-      callPurpose,
-      fallbackUsed,
-      byok,
+      ...publishedMeta,
       latencyMs: timed ? Math.round(endedAt - startedAt) : undefined,
       timeToFirstTokenMs:
         timed &&

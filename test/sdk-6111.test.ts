@@ -1429,3 +1429,53 @@ it.each(['segment', 'in-process', 'json'])(
         }
   },
 );
+
+it.each(['segment', 'in-process', 'json'])(
+  'calls detached by pause publish their own pricing metadata (%s)',
+  (mode) => {
+    for (const responseId of ['detached', undefined])
+      for (const ownFlags of [undefined, false]) {
+        let armed = false;
+        const a = setup({
+          emitLlmCalls: true,
+          credits(c) {
+            if (armed) {
+              armed = false;
+              i.pause();
+            }
+            return c.callPurpose === 'new-purpose' &&
+              c.byok === ownFlags &&
+              c.fallbackUsed === ownFlags
+              ? 7
+              : 2;
+          },
+        });
+        const i = reviewPending(a, mode, (i) =>
+          i.recordCall({
+            ...span,
+            responseId,
+            usageKnown: false,
+            callPurpose: 'old-purpose',
+            byok: true,
+            fallbackUsed: true,
+          }),
+        );
+        armed = true;
+        i.recordCall({
+          ...span,
+          integration: 'openai',
+          responseId,
+          inputTokens: 100,
+          callPurpose: 'new-purpose',
+          byok: ownFlags,
+          fallbackUsed: ownFlags,
+        });
+        i.end();
+        const event = a.named('ai_llm_response_received').at(-1)!.properties;
+        expect(event).toMatchObject({ input_tokens: 100, credits: 7, call_purpose: 'new-purpose' });
+        expect(event.byok).toBe(ownFlags);
+        expect(event.fallback_used).toBe(ownFlags);
+        expect(segments(a).reduce((n, p) => n + Number(p.total_input_tokens), 0)).toBe(100);
+      }
+  },
+);
