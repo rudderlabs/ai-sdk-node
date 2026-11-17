@@ -6,7 +6,7 @@ import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { captureCallContent } from '../src/core/call-content.ts';
 import { cookieHeader } from '../src/core/cookies.ts';
-import { debugError, errorKind, reportError, RudderStackAiError, safe } from '../src/core/debug.ts';
+import { reportError, RudderStackAiError, safe } from '../src/core/debug.ts';
 import { emit, ignoreRejection } from '../src/core/emit.ts';
 import { flushClient } from '../src/core/task.ts';
 import { Agent, Runner, Usage } from '@openai/agents';
@@ -210,7 +210,18 @@ describe('type-only error logs', () => {
   it.each(['CUSTOMER_STRING', { message: 'CUSTOMER_OBJECT' }, null, undefined])(
     'does not stringify non-Error thrown values: %j',
     (error) => {
-      debugError('thrown value', error);
+      cookieHeader({
+        headers: {
+          get() {
+            // eslint-disable-next-line @typescript-eslint/only-throw-error -- exercise arbitrary thrown values at the cookie call site
+            throw error;
+          },
+        },
+      });
+      expect(console.debug).toHaveBeenCalledWith(
+        '[rudderstack-ai]',
+        `could not read the cookie header (ignored) (${typeof error})`,
+      );
       expect(
         methods
           .flatMap((method) => vi.mocked(console[method]).mock.calls)
@@ -220,15 +231,72 @@ describe('type-only error logs', () => {
       ).not.toContain('CUSTOMER_');
     },
   );
-  it('does not throw while inspecting a hostile error', () => {
-    const error = new Proxy(new Error('CUSTOMER_PROXY'), {
-      getPrototypeOf() {
-        throw failure();
-      },
-    });
-    expect(errorKind(error)).toBe('object');
-    expect(() => debugError('hostile error', error)).not.toThrow();
-  });
+  it.each(['constructor getter', 'name getter', 'Proxy', 'revoked Proxy'] as const)(
+    'does not execute application code for a %s',
+    (variant) => {
+      const read = vi.fn(() => {
+        original.message = 'CUSTOMER_ALTERED';
+        return { name: 'CUSTOMER_TYPE' };
+      });
+      const original = new Error('CUSTOMER_ORIGINAL');
+      let error: unknown = original;
+      if (variant === 'constructor getter') {
+        Object.setPrototypeOf(
+          original,
+          Object.create(Error.prototype, { constructor: { get: read } }),
+        );
+      } else if (variant === 'name getter') {
+        const constructor = function CustomerType() {};
+        Object.defineProperty(constructor, 'name', { get: read });
+        Object.setPrototypeOf(
+          original,
+          Object.create(Error.prototype, { constructor: { value: constructor } }),
+        );
+        Object.defineProperty(original, 'name', { get: read });
+      } else {
+        const proxy = Proxy.revocable(original, {
+          get: read,
+          getPrototypeOf() {
+            read();
+            throw new Error('CUSTOMER_PROXY');
+          },
+          getOwnPropertyDescriptor() {
+            read();
+            throw new Error('CUSTOMER_PROXY');
+          },
+        });
+        error = proxy.proxy;
+        if (variant === 'revoked Proxy') proxy.revoke();
+      }
+      for (const debug of ['', '1']) {
+        vi.stubEnv('RUDDERSTACK_AI_DEBUG', debug);
+        const onError = vi.fn();
+        setup({ onError });
+        expect(() =>
+          cookieHeader({
+            headers: {
+              get() {
+                throw error;
+              },
+            },
+          }),
+        ).not.toThrow();
+        safe(() => {
+          throw error;
+        });
+        expect(read).not.toHaveBeenCalled();
+        expect(original.message).toBe('CUSTOMER_ORIGINAL');
+        expect(onError).toHaveBeenCalledTimes(1);
+        // Compare by identity: even assertion formatting must not inspect the hostile value.
+        expect(onError.mock.calls[0]?.[0] === error).toBe(true);
+        const calls = methods.flatMap((method) => vi.mocked(console[method]).mock.calls).flat();
+        expect(calls.every((arg) => typeof arg === 'string')).toBe(true);
+        expect(calls.join(' ')).not.toContain('CUSTOMER_');
+        if (debug) expect(calls.join(' ')).toContain('could not read the cookie header');
+        else expect(calls).toEqual([]);
+      }
+    },
+  );
 
   it.each(['resolveIdentity', 'extraProperties'] as const)('tracing mapper %s callback', (key) => {
     spanToTrackMessage(span(), {
