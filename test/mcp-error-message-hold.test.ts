@@ -1418,18 +1418,24 @@ it.each(
   expect(analytics.named('mcp_tool_called')).toHaveLength(0);
 });
 
-it.each([false, true].flatMap((v2) => ['resource', 'prompt'].map((kind) => ({ v2, kind }))))(
-  'held result size snapshot $v2 $kind',
-  async ({ v2, kind }) => {
+it.each(
+  [false, true].flatMap((v2) =>
+    ['resource', 'prompt'].flatMap((kind) =>
+      [false, true].map((lookupPending) => ({ v2, kind, lookupPending })),
+    ),
+  ),
+)(
+  'held non-tool isError matches main $v2 $kind lookup pending $lookupPending',
+  async ({ v2, kind, lookupPending }) => {
     const analytics = setup();
     const low: any = v2
       ? new Server2(
           { name: 'size-fields', version: '1' },
-          { capabilities: { resources: {}, prompts: {} } },
+          { capabilities: { tools: {}, resources: {}, prompts: {} } },
         )
       : new Server1(
           { name: 'size-fields', version: '1' },
-          { capabilities: { resources: {}, prompts: {} } },
+          { capabilities: { tools: {}, resources: {}, prompts: {} } },
         );
     const method = kind === 'resource' ? 'resources/read' : 'prompts/get';
     low.setRequestHandler(
@@ -1439,6 +1445,14 @@ it.each([false, true].flatMap((v2) => ['resource', 'prompt'].map((kind) => ({ v2
     low.setRequestHandler(v2 ? 'prompts/list' : ListPromptsRequestSchema, () => ({
       prompts: [{ name: 'lookup' }],
     }));
+    let releaseLookup!: () => void;
+    const lookupGate = new Promise<void>((done) => (releaseLookup = done));
+    const lookup = vi.fn(async () => {
+      if (lookupPending) await lookupGate;
+      return { tools: [{ name: 'lookup', inputSchema: { type: 'object' } }] };
+    });
+    low.setRequestHandler(v2 ? 'tools/list' : ListToolsRequestSchema, lookup);
+    low.setRequestHandler(v2 ? 'tools/call' : CallToolRequestSchema, () => new Promise(() => {}));
     wrapMcpServer(low, { captureContent: true });
     let release!: () => void;
     const t: any = {
@@ -1451,9 +1465,18 @@ it.each([false, true].flatMap((v2) => ['resource', 'prompt'].map((kind) => ({ v2
     };
     await low.connect(t);
     cleanups.push(async () => {
+      releaseLookup();
       release?.();
       await low.close();
     });
+    t.onmessage({
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/call',
+      params: { name: 'lookup', arguments: {} },
+    });
+    await tick();
+    expect(lookup).toHaveBeenCalledOnce();
     t.onmessage({
       jsonrpc: '2.0',
       id: 1,
@@ -1465,6 +1488,9 @@ it.each([false, true].flatMap((v2) => ['resource', 'prompt'].map((kind) => ({ v2
     const size = Buffer.byteLength(JSON.stringify(result));
     const sent = t.send({ jsonrpc: '2.0', id: 1, result });
     await tick();
+    expect(
+      analytics.named(kind === 'resource' ? 'mcp_resource_read' : 'mcp_prompt_used'),
+    ).toHaveLength(0);
     result.content[0]!.text = 'second'.repeat(100);
     release();
     await sent;
@@ -1473,5 +1499,10 @@ it.each([false, true].flatMap((v2) => ['resource', 'prompt'].map((kind) => ({ v2
       analytics.one(kind === 'resource' ? 'mcp_resource_read' : 'mcp_prompt_used').properties
         .result_size_bytes,
     ).toBe(size);
+    const props = analytics.one(
+      kind === 'resource' ? 'mcp_resource_read' : 'mcp_prompt_used',
+    ).properties;
+    expect(props.tool_status).toBe('success');
+    expect(props).not.toHaveProperty('error_message');
   },
 );

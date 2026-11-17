@@ -115,6 +115,8 @@ With `captureContent`, a failed `mcp_tool_called`, `mcp_resource_read` or `mcp_p
 
 **SDK-6938:** the failed event and later events of the same request, including a declared tool event, wait until the final response's `transport.send()` resolves successfully. Transport acceptance does not guarantee that bytes reached the client. Rejection, a synchronous throw, transport close without a successful send outcome or no resolution within 10 seconds releases the events without `error_message`. A late resolution cannot add it. Responses pass through unchanged and send errors still propagate to the caller.
 
+While an event waits for its write, it records the response as JSON would serialize it at send time; values JSON can't represent (Dates, class instances, getters that throw) may be recorded differently from an unheld event, and a result that can't be copied is classified from the live object.
+
 ## Events
 
 Every event is a track call with `context.wrapperLibrary.integration: "mcp"`, the `userId` / `anonymousId` from `identify` (`anonymousId: ai_system` when it returns neither) and `server_name`. The events of a request also carry, when known, `account_id`, `mcp_session_id`, `client_name`, `client_version`, `oauth_client_id`, `auth_method`, `protocol_version`, `interaction_id` and `trace_id`; `mcp_client_seen` carries no `interaction_id` or `trace_id`, and the MCP Events events only `account_id` and what you pass. Schemas: [`spec/ai-events-v0.4.schema.json`](../spec/ai-events-v0.4.schema.json).

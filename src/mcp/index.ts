@@ -1663,7 +1663,12 @@ class Connection {
         ? this.finish(pending, props, result, status, declared ?? (() => undefined), true)
         : undefined;
       const emit = (written: boolean) => {
-        if (written && this.capture().errorMessage && props.error_type !== 'cancelled')
+        if (
+          written &&
+          this.capture().errorMessage &&
+          (error || (pending.method === 'tools/call' && props.is_error_result === true)) &&
+          props.error_type !== 'cancelled'
+        )
           put(
             props,
             'error_message',
