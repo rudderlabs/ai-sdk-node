@@ -1463,4 +1463,115 @@ describe('trackSessionEvents', () => {
       }),
     ]);
   });
+
+  it('keeps the capture policy in force when the turn started, also global defaults', async () => {
+    const analytics = setup();
+    const at = (n: number) => `2026-11-16T10:00:0${String(n)}.000Z`;
+    const turn = (prefix: string) => [
+      { id: `${prefix}_r`, type: 'session.status_running', processed_at: at(0) },
+      {
+        id: `${prefix}_u`,
+        type: 'user.message',
+        content: [{ type: 'text', text: 'customer-secret' }],
+        processed_at: at(1),
+      },
+      {
+        id: `${prefix}_a`,
+        type: 'agent.message',
+        content: [{ type: 'text', text: 'answer-secret' }],
+        processed_at: at(2),
+      },
+      {
+        id: `${prefix}_i`,
+        type: 'session.status_idle',
+        stop_reason: { type: 'end_turn' },
+        processed_at: at(3),
+      },
+    ];
+    // The caller's policy object changes after the running event started the turn.
+    const policy: { default: boolean } = { default: false };
+    const byOption = trackSessionEvents(list(turn('sevt_pol')), {
+      session: { id: 'sesn_policy_running' },
+      captureContent: policy,
+    });
+    await byOption.next();
+    policy.default = true;
+    for await (const _ of byOption);
+    // The global setting changes after the prompt opened the turn.
+    const byConfig = trackSessionEvents(list(turn('sevt_cfg')), {
+      session: { id: 'sesn_policy_global' },
+    });
+    await byConfig.next();
+    await byConfig.next();
+    configure({ captureContent: true });
+    for await (const _ of byConfig);
+    configure({ captureContent: false });
+    const json = JSON.stringify(analytics.events);
+    expect(analytics.named('ai_response_received')).toHaveLength(2);
+    expect(json).not.toContain('customer-secret');
+    expect(json).not.toContain('answer-secret');
+  });
+
+  it.each([1, 2])(
+    'carries a built-in tool a pause names after the call cap (cap %i)',
+    async (cap) => {
+      const analytics = setup({ toolBreakdown: true });
+      configure({ limits: { maxCallsPerInteraction: cap } });
+      const at = (ms: number) =>
+        new Date(Date.parse('2026-11-16T10:00:00.000Z') + ms).toISOString();
+      const first = [
+        { id: 'sevt_cap_u', type: 'user.message', content: [], processed_at: at(0) },
+        {
+          id: 'sevt_cap_c',
+          type: 'span.model_request_end',
+          is_error: false,
+          model_usage: { input_tokens: 1, output_tokens: 1 },
+          processed_at: at(50),
+        },
+        {
+          id: 'sevt_cap_t',
+          type: 'agent.tool_use',
+          name: 'bash',
+          input: {},
+          evaluated_permission: 'allow',
+          processed_at: at(100),
+        },
+        {
+          id: 'sevt_cap_i',
+          type: 'session.status_idle',
+          stop_reason: { type: 'requires_action', event_ids: ['sevt_cap_t'] },
+          processed_at: at(200),
+        },
+      ];
+      const second = [
+        {
+          id: 'sevt_cap_r',
+          type: 'user.tool_result',
+          tool_use_id: 'sevt_cap_t',
+          is_error: true,
+          processed_at: at(2100),
+        },
+        {
+          id: 'sevt_cap_e',
+          type: 'session.status_idle',
+          stop_reason: { type: 'end_turn' },
+          processed_at: at(2200),
+        },
+      ];
+      const session = { id: `sesn_cap_builtin_${String(cap)}` };
+      for await (const _ of trackSessionEvents(list(first), { session }));
+      for await (const _ of trackSessionEvents(list(second), { session }));
+      configure({ limits: null });
+      const responses = analytics.named('ai_response_received').map((r) => r.properties);
+      expect(responses.map((r) => r.tool_call_count)).toEqual([0, 1]);
+      expect(responses[1]!.tool_breakdown).toEqual([
+        expect.objectContaining({
+          tool_name: 'bash',
+          call_count: 1,
+          error_count: 1,
+          duration_ms: 2000,
+        }),
+      ]);
+    },
+  );
 });

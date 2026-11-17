@@ -9,7 +9,12 @@
  */
 import { randomUUID } from 'node:crypto';
 import { BoundedMap, BoundedSet } from '../core/bounded.js';
-import { checkCaptureContent } from '../core/capture.js';
+import {
+  captureContentOf,
+  checkCaptureContent,
+  resolveCapture,
+  type CaptureContent,
+} from '../core/capture.js';
 import { currentContext, currentInteraction } from '../core/context.js';
 import { safe, warnOnce } from '../core/debug.js';
 import { answerEnd } from '../core/errors.js';
@@ -132,17 +137,27 @@ const resultOutcome = (
     { parseResult: true },
   );
 
-/** A copy of a capture policy object (two levels deep), so the caller changing it later has no effect. */
-function frozenPolicy(
-  policy: StartInteractionOptions['captureContent'],
-): StartInteractionOptions['captureContent'] {
-  if (policy === null || typeof policy !== 'object') return policy;
-  const { spans } = policy as { spans?: unknown };
+/**
+ * The capture policy in force now (the global setting under the stream's own), with every key
+ * explicit: neither the caller's policy object nor the global setting changing later has effect.
+ */
+function frozenCapture(policy: unknown): CaptureContent {
+  const resolved = resolveCapture([state.config.captureContent, captureContentOf(policy)]);
   return {
-    ...policy,
-    ...(spans !== null && typeof spans === 'object' ? { spans: { ...spans } } : {}),
+    default: resolved.fallback,
+    answerText: resolved.answerText,
+    llmCalls: resolved.llmCalls,
+    feedbackText: resolved.feedbackText,
+    scoreExplanation: resolved.scoreExplanation,
+    callReason: resolved.callReason,
+    errorMessage: resolved.errorMessage,
+    ...(resolved.intentSummary !== undefined && { intentSummary: resolved.intentSummary }),
+    spans: { ...resolved.spans },
   };
 }
+
+/** The configured `limits.maxMapEntries`. */
+const maxEntries = (): number => state.config.limits.maxMapEntries;
 
 /** The configured `limits.maxCallsPerInteraction`. */
 const maxCalls = (): number => state.config.limits.maxCallsPerInteraction;
@@ -197,6 +212,7 @@ interface Turn {
 interface TurnOwner {
   borrowed: Interaction | undefined;
   context: ReturnType<typeof state.contextStore.getStore>;
+  captureContent: CaptureContent;
 }
 
 interface TurnEnd {
@@ -494,7 +510,7 @@ export class SessionTracker {
         // Whose answer the turn is in is fixed when it starts, wherever its later events are read.
         borrowed: owner.borrowed,
         context: owner.context,
-        captureContent: frozenPolicy(this.#options.captureContent),
+        captureContent: owner.captureContent,
       };
       this.#runningAt = this.#runningOwner = undefined;
       if (turn.borrowed) this.#adoptBorrowed(turn);
@@ -540,6 +556,7 @@ export class SessionTracker {
     return {
       borrowed: ambient && !ambient.ended ? ambient : undefined,
       context: state.contextStore.getStore(),
+      captureContent: frozenCapture(this.#options.captureContent),
     };
   }
 
@@ -755,9 +772,11 @@ export class SessionTracker {
    * that wait on the app stay with the turn: a pause carries them to the next segment.
    */
   #spillIfFull(turn: Turn): void {
+    // Tools still waiting on their result stay with the turn, so a pause that names one (the app
+    // runs it) still carries it; up to limits.maxMapEntries of them.
     const waiting = new Set<string>();
     for (const [key, tool] of turn.tools)
-      if (!tool.settled && turn.blocking.has(key)) waiting.add(key);
+      if (!tool.settled && !tool.localId && waiting.size < maxEntries()) waiting.add(key);
     if (turn.calls.length + turn.tools.size - waiting.size < maxCalls()) return;
     safe(
       () => this.#flush(turn, this.#clock(turn.lastAt), false, waiting),
