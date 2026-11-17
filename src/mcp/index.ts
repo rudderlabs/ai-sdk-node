@@ -1521,6 +1521,8 @@ class Connection {
       this.capture().errorMessage &&
       (isObject(message.error) || (isObject(message.result) && message.result.isError === true))
     ) {
+      // Keep raw text and completion metadata per write; redact only after success.
+      const snapshot: Json = structuredClone(message);
       let release!: () => void;
       const released = new Promise<void>((done) => (release = done));
       const earlier = this.held.get(pending.ctx);
@@ -1536,7 +1538,7 @@ class Connection {
         // Release on the write alone: a blocked name lookup must not strand later events. The
         // gate's own continuation was queued first, so with the gate open this event goes first.
         try {
-          this.afterGate(pending, () => this.complete(pending, message, written));
+          this.afterGate(pending, () => this.complete(pending, snapshot, written));
         } finally {
           release();
         }

@@ -321,6 +321,88 @@ it.each(
   },
 );
 
+it.each([false, true].flatMap((v2) => ['rpc', 'result'].map((source) => ({ v2, source }))))(
+  'held writes snapshot each reused response error text $v2 $source',
+  async ({ v2, source }) => {
+    const redactions: Array<string | undefined> = [];
+    const analytics = setup({
+      redact: (text) => {
+        redactions.push(currentContext()?.accountId);
+        return text;
+      },
+    });
+    const low: any = v2
+      ? new Server2({ name: 'reuse-text', version: '1' }, { capabilities: { tools: {} } })
+      : new Server1({ name: 'reuse-text', version: '1' }, { capabilities: { tools: {} } });
+    low.setRequestHandler(v2 ? 'tools/call' : CallToolRequestSchema, () => new Promise(() => {}));
+    wrapMcpServer(low, { captureContent: true });
+    const writes: Array<{ data: string; resolve: () => void }> = [];
+    const t: any = {
+      start: async () => {},
+      close: async () => {},
+      send: (message: unknown) => {
+        const data = JSON.stringify(message);
+        return new Promise<void>((resolve) => writes.push({ data, resolve }));
+      },
+    };
+    await low.connect(t);
+    cleanups.push(async () => {
+      writes.forEach((w) => w.resolve());
+      await low.close();
+    });
+    for (const id of [1, 2])
+      aiContext({ accountId: `request-${id}` }, () =>
+        t.onmessage({
+          jsonrpc: '2.0',
+          id,
+          method: 'tools/call',
+          params: { name: 'lookup', arguments: {} },
+        }),
+      );
+    await tick();
+    const response: any = {
+      jsonrpc: '2.0',
+      id: 1,
+      ...(source === 'rpc'
+        ? { error: { code: -32602, message: 'first failure' } }
+        : {
+            result: {
+              ...(v2 ? { resultType: 'complete' } : {}),
+              isError: true,
+              content: [{ type: 'text', text: 'first failure' }],
+            },
+          }),
+    };
+    const first = t.send(response);
+    response.id = 2;
+    if (source === 'rpc') response.error.message = 'second failure';
+    else response.result.content[0].text = 'second failure';
+    const second = t.send(response);
+    expect(writes).toHaveLength(2);
+    expect(writes[0]?.data).toContain('first failure');
+    expect(writes[1]?.data).toContain('second failure');
+    expect(analytics.named('mcp_tool_called')).toHaveLength(0);
+    expect(redactions).toEqual([]);
+    writes[1]?.resolve();
+    await second;
+    await tick();
+    expect(analytics.named('mcp_tool_called')).toHaveLength(1);
+    expect(redactions).toEqual(['request-2']);
+    writes[0]?.resolve();
+    await first;
+    await tick();
+    const events = analytics.named('mcp_tool_called');
+    expect(events).toHaveLength(2);
+    expect(redactions).toEqual(['request-2', 'request-1']);
+    expect(events.find((e) => e.properties.request_id === '1')?.properties.error_message).toBe(
+      'first failure',
+    );
+    expect(events.find((e) => e.properties.request_id === '2')?.properties.error_message).toBe(
+      'second failure',
+    );
+  },
+);
+
 it.each(
   [false, true].flatMap((v2) =>
     ['both pending', 'second succeeds', 'first succeeds'].map((order) => ({ v2, order })),
