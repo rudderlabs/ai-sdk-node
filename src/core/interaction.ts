@@ -1714,7 +1714,9 @@ export class Interaction {
 
     // Publish the enrichment before invoking user code so nested repeats price all metadata.
     if (repeat && retained) {
+      const named = !nonEmpty(retained.agentName);
       Object.assign(retained, merged);
+      if (named && nonEmpty(retained.agentName)) this.#restampCall(retained);
       retained.pricingRevision = (retained.pricingRevision ?? 0) + 1;
     }
 
