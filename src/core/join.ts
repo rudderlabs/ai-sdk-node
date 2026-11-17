@@ -59,6 +59,19 @@ export function joinInteraction<T>(options: JoinInteractionOptions, fn: () => T)
         'joinInteraction: parentSpanId must be 16 lowercase hex characters, not all zero; ignored',
         WARN_EVERY_MS,
       );
+    // Getters, parent resolvers and warning callbacks can synchronously pause/end the target.
+    if (
+      interaction.paused ||
+      interaction.ended ||
+      openInteraction(interaction.id) !== interaction
+    ) {
+      warnOnce(
+        'join:unknown',
+        'joinInteraction: no open, unpaused interaction has this ID in this process; fn runs in the current context',
+        WARN_EVERY_MS,
+      );
+      return undefined;
+    }
     return { interaction, parent };
   }, 'join');
   if (!joined) return fn();

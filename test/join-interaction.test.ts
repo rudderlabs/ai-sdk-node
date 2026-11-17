@@ -252,3 +252,64 @@ it.each(['direct', 'newer SDK span', 'no SDK call'] as const)(
     }
   },
 );
+
+it.each(
+  (['pause', 'end'] as const).flatMap((action) =>
+    (['getter', 'throwing getter', 'warning', 'resolver'] as const).map((source) => ({
+      action,
+      source,
+    })),
+  ),
+)('rechecks the joined interaction after $source can $action it', async ({ action, source }) => {
+  const a = setup({ emitSpans: true });
+  const target = startInteraction({ userId: 'target' });
+  let callbacks = 0;
+  const invalidate = () => {
+    if (callbacks++ === 0) target[action]();
+  };
+  const resolver = () => {
+    invalidate();
+    return undefined;
+  };
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {
+    if (source === 'warning') invalidate();
+  });
+  rearmWarning('join:unknown');
+  rearmWarning('join:parent');
+  const options = Object.freeze({
+    interactionId: target.id,
+    get parentSpanId() {
+      if (source === 'getter' || source === 'throwing getter') invalidate();
+      if (source === 'throwing getter') throw new Error('private-getter-message');
+      return source === 'warning' ? 'bad' : '1234567890abcdef';
+    },
+  });
+  try {
+    if (source === 'resolver') state.integrationSpanResolvers.add(resolver);
+    await aiInteraction({ userId: 'outer' }, () =>
+      joinInteraction(options, () =>
+        client().chat.completions.create({ model: 'm', messages: [] }),
+      ),
+    );
+    expect(
+      a
+        .named('ai_response_received')
+        .filter((e) => e.userId === 'outer')
+        .map((e) => e.properties.llm_call_count),
+    ).toEqual([1]);
+    expect(
+      a
+        .named('ai_response_received')
+        .filter((e) => e.userId === 'target')
+        .reduce((n, e) => n + Number(e.properties.llm_call_count), 0),
+    ).toBe(0);
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('no open, unpaused interaction'));
+    expect(warn.mock.calls.flat().join(' ')).not.toContain('private-getter-message');
+    if (action === 'pause') expect(target.paused).toBe(true);
+  } finally {
+    state.integrationSpanResolvers.delete(resolver);
+    warn.mockRestore();
+    target.resume();
+    target.end();
+  }
+});
