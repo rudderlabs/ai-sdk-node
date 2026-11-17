@@ -1479,3 +1479,45 @@ it.each(['segment', 'in-process', 'json'])(
       }
   },
 );
+
+it.each(['started_ns', 'ended_ns', 'twin_matched', 'usage_unknown'])(
+  'restore never reads a superseded alias %s',
+  (key) => {
+    const a = setup({ emitLlmCalls: true });
+    const original = startInteraction({ userId: 'original' });
+    const track = a.track.bind(a);
+    a.track = (m) => {
+      track(m);
+      if (m.properties?.response_status === 'paused')
+        original.recordCall({ ...span, responseId: 'aliases', inputTokens: 10 });
+    };
+    const snapshot = original.pause() as PausedInteraction & {
+      pending_calls: Record<string, unknown>[];
+    };
+    a.track = track;
+    const p = snapshot.pending_calls[0]!;
+    // Force normalization through an independent legacy field, keeping this alias canonical.
+    if (key === 'twin_matched') {
+      p.usage_unknown = false;
+      delete p.usage_known;
+    } else {
+      p.twin_matched = false;
+      delete p.matched;
+    }
+    // RFC3339 forces timing normalization too, alongside the supported numeric form.
+    p.started_at = new Date(Number(p.started_at)).toISOString();
+    let reads = 0;
+    Object.defineProperty(p, key, {
+      enumerable: true,
+      get() {
+        reads++;
+        throw new Error('superseded alias');
+      },
+    });
+    const restored = startInteraction({ resume: snapshot });
+    restored.end();
+    expect(reads).toBe(0);
+    expect(restored.id).toBe(original.id);
+    expect(segments(a).at(-1)).toMatchObject({ total_input_tokens: 10 });
+  },
+);

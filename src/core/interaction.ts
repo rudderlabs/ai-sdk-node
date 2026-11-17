@@ -645,7 +645,9 @@ function canonicalPendingCall(record: unknown): unknown {
     (!('usage_known' in r) && typeof r.usage_unknown === 'boolean') ||
     edges.some((edge) => {
       const at = r[`${edge}_at`];
-      return typeof at === 'string' || (at === undefined && typeof r[`${edge}_ns`] === 'number');
+      return (
+        typeof at === 'string' || (!(`${edge}_at` in r) && typeof r[`${edge}_ns`] === 'number')
+      );
     });
   if (!legacy) return record;
   const keys = [
@@ -658,21 +660,23 @@ function canonicalPendingCall(record: unknown): unknown {
     'span_source',
     'rule_outcome',
     'uncredited',
-    'twin_matched',
-    'usage_unknown',
-    'started_ns',
-    'ended_ns',
   ];
   const p: Record<string, unknown> = Object.fromEntries(
     keys.filter((key) => key in r).map((key) => [key, r[key]]),
   );
-  if (!('matched' in p) && 'twin_matched' in p) p.matched = p.twin_matched;
-  if (!('usage_known' in p) && typeof p.usage_unknown === 'boolean')
-    p.usage_known = !p.usage_unknown;
+  if (!('matched' in r) && 'twin_matched' in r) p.matched = r.twin_matched;
+  if (!('usage_known' in r)) {
+    const unknown = r.usage_unknown;
+    if (typeof unknown === 'boolean') p.usage_known = !unknown;
+  }
   for (const edge of edges) {
-    const [at, ns] = [p[`${edge}_at`], p[`${edge}_ns`]];
-    if (typeof at === 'string') p[`${edge}_at`] = Date.parse(at);
-    else if (at === undefined && typeof ns === 'number') p[`${edge}_at`] = ns / 1e6;
+    if (`${edge}_at` in r) {
+      const at = p[`${edge}_at`];
+      if (typeof at === 'string') p[`${edge}_at`] = Date.parse(at);
+    } else {
+      const ns = r[`${edge}_ns`];
+      if (typeof ns === 'number') p[`${edge}_at`] = ns / 1e6;
+    }
   }
   return p;
 }
