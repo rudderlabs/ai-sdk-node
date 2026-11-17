@@ -1215,7 +1215,8 @@ class Connection {
   private resourceName(uri: unknown): string {
     const mem = serverMemory(this.server.name);
     if (typeof uri !== 'string') return 'unknown';
-    for (const { template, matcher } of mem.templates) if (matcher.test(uri)) return template;
+    for (const { template, matcher } of mem.templates)
+      if (matcher.test(uri)) return opaque(template) ?? 'unknown';
     return mem.resources.get(uri) ?? 'unknown';
   }
 
