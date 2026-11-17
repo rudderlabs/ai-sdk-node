@@ -64,6 +64,7 @@ interface Case {
     emit_llm_calls?: boolean;
     emit_spans?: boolean;
     capture_content?: boolean;
+    tool_breakdown?: boolean;
     max_calls_per_interaction?: number;
     event_rules?: { tools: Record<string, string> };
   };
@@ -113,6 +114,7 @@ it.each(fixture.cases.filter((c) => !c.sdks || c.sdks.includes('node')))(
       emitLlmCalls: config.emit_llm_calls ?? false,
       emitSpans: config.emit_spans ?? false,
       captureContent: config.capture_content ?? false,
+      toolBreakdown: config.tool_breakdown ?? false,
       ...(config.event_rules ? { eventRules: config.event_rules } : {}),
       // Limits outlive setup(): reset them for the cases that set none.
       limits: config.max_calls_per_interaction
