@@ -1704,7 +1704,7 @@ export class Interaction {
         }
       }
       reportError(
-        'user_callback',
+        'credits_unstable',
         'credits',
         new Error('pricing basis changed during three credits attempts'),
       );

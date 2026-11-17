@@ -321,7 +321,9 @@ export interface CreditCall {
   byok: boolean | undefined;
 }
 
-/** Prices one successful call in the app's own credits; `undefined` when it has no credit price. */
+/** Prices a successful call; must be side-effect free and idempotent.
+ * Re-entrant or concurrent usage/pricing enrichment can retry it for the same call.
+ * After 3 attempts credits are omitted and onError receives kind `credits_unstable`. */
 export type CreditsFn = (call: CreditCall) => number | null | undefined;
 
 /** A credit amount as sent: a finite number >= 0, else `undefined`. */

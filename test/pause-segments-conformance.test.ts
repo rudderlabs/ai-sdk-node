@@ -22,6 +22,8 @@ type Step =
       output_text?: string;
       span_id?: string;
       parent_span_id?: string;
+      response_id?: string;
+      byok?: boolean;
     }
   | {
       op: 'record_tool_call';
@@ -42,6 +44,7 @@ type Step =
 interface Case {
   name: string;
   config: {
+    credits?: { per_input_token: number; byok_multiplier: number; on_hook: Step[][] };
     emit_llm_calls?: boolean;
     capture_content?: boolean;
     max_calls_per_interaction?: number;
@@ -51,6 +54,8 @@ interface Case {
   expected: {
     segments: Array<Record<string, unknown>>;
     call_events: number[];
+    call_credits?: Array<number | null>;
+    errors?: string[];
     tool_events: Array<Record<string, unknown>>;
   };
 }
@@ -60,8 +65,22 @@ const fixture = JSON.parse(
 ) as { cases: Case[] };
 
 it.each(fixture.cases)('$name', ({ config, steps, expected }) => {
+  const errors: string[] = [];
+  let attempts = 0;
   const redactors: Array<{ text: string; steps: Step[] }> = [];
   const analytics = setup({
+    onError: (_error, info) => errors.push(info.kind),
+    credits: config.credits
+      ? (call) => {
+          const steps = config.credits!.on_hook[attempts++];
+          if (steps) run(steps);
+          return (
+            call.inputTokens *
+            config.credits!.per_input_token *
+            (call.byok ? config.credits!.byok_multiplier : 1)
+          );
+        }
+      : null,
     redact: (text) => {
       const hook = redactors.findIndex((h) => h.text === text);
       if (hook >= 0) run(redactors.splice(hook, 1)[0]!.steps);
@@ -94,6 +113,8 @@ it.each(fixture.cases)('$name', ({ config, steps, expected }) => {
           startedAt: step.started_ms,
           endedAt: step.ended_ms,
           outputText: step.output_text,
+          responseId: step.response_id,
+          byok: step.byok,
         };
         if (step.span_id)
           call.spanSource = {
@@ -138,6 +159,13 @@ it.each(fixture.cases)('$name', ({ config, steps, expected }) => {
   expect(analytics.named('ai_llm_response_received').map((e) => e.properties.input_tokens)).toEqual(
     expected.call_events,
   );
+  expect(errors).toEqual(expected.errors ?? []);
+  if (expected.call_credits) {
+    expect(
+      analytics.named('ai_llm_response_received').map((e) => e.properties.credits ?? null),
+    ).toEqual(expected.call_credits);
+    if (expected.call_credits.includes(null)) expect(segments[0]!.total_credits).toBeUndefined();
+  }
   const tools = analytics.events.filter((m) => m.event !== undefined && !m.event.startsWith('ai_'));
   expect(
     tools.map((m) => ({

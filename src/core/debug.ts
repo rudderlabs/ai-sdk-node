@@ -64,6 +64,7 @@ export function warnOnce(key: string, message: string, everyMs = Infinity): void
 
 /**
  * What failed, for `onError`: `internal` (an SDK bug or a value it could not handle),
+ * `credits_unstable` (pricing changed during all three credits attempts),
  * `user_callback` (your redact, classifier, evaluator or event-rule function threw),
  * `limit_reached` (a memory cap refused or dropped data), `redaction_timeout`, `flush_timeout`
  * (a flush or shutdown gave up waiting), `flush_failed` (your RudderStack client's own flush()
@@ -73,6 +74,7 @@ export function warnOnce(key: string, message: string, everyMs = Infinity): void
 export type ErrorKind =
   | 'internal'
   | 'user_callback'
+  | 'credits_unstable'
   | 'limit_reached'
   | 'redaction_timeout'
   | 'flush_timeout'
@@ -82,6 +84,7 @@ export type ErrorKind =
 export const ERROR_KINDS: readonly ErrorKind[] = [
   'internal',
   'user_callback',
+  'credits_unstable',
   'limit_reached',
   'redaction_timeout',
   'flush_timeout',
