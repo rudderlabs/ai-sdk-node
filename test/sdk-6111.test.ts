@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { afterEach, expect, it } from 'vitest';
 import { configure, startInteraction, type LlmCall, type PausedInteraction } from '../src/index.ts';
 import { setup, type FakeAnalytics } from './helpers.ts';
+import { withCallDetails } from '../src/core/interaction.ts';
 
 afterEach(() => configure({ limits: null }));
 
@@ -1389,5 +1390,42 @@ it.each(['agentName', 'callPurpose', 'fallbackUsed', 'byok'] as const)(
       llm_call_count: 2,
       total_credits: 400,
     });
+  },
+);
+
+it.each(['segment', 'in-process', 'json'])(
+  'aggregate twin pricing retains wrapper flags (%s)',
+  (mode) => {
+    for (const field of ['byok', 'fallbackUsed'] as const)
+      for (const responseId of ['flags', undefined])
+        for (const context of [false, true]) {
+          const a = setup({
+            emitLlmCalls: true,
+            credits: (c) => c.inputTokens * c.callCount * (c[field] ? 2 : 1),
+          });
+          const i = reviewPending(a, mode, (i) =>
+            i.recordCall({
+              ...span,
+              integration: 'openai',
+              responseId,
+              inputTokens: 100,
+              [field]: true,
+            }),
+          );
+          const report = { ...span, responseId, inputTokens: 10, callCount: 2 };
+          if (context) withCallDetails({ [field]: false }, () => i.recordCall(report));
+          else i.recordCall({ ...report, [field]: false });
+          i.end();
+          expect(segments(a).at(-1)).toMatchObject({
+            total_input_tokens: 100,
+            llm_call_count: 2,
+            total_credits: 400,
+          });
+          expect(
+            a.named('ai_llm_response_received').at(-1)?.properties[
+              field === 'byok' ? 'byok' : 'fallback_used'
+            ],
+          ).toBe(true);
+        }
   },
 );

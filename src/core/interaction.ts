@@ -1585,9 +1585,13 @@ export class Interaction {
       nonEmpty(currentCallDetails()?.callPurpose);
     const flag = (v: unknown, fallback: unknown) =>
       typeof v === 'boolean' ? v : typeof fallback === 'boolean' ? fallback : undefined;
-    const fallbackUsed =
-      flag(call.fallbackUsed, currentCallDetails()?.fallbackUsed) ?? retained?.fallbackUsed;
-    const byok = flag(call.byok, currentCallDetails()?.byok) ?? retained?.byok;
+    const twinFlags = retained !== undefined && retained.fromSpan !== fromSpan && !retained.matched;
+    const incomingFallback = flag(call.fallbackUsed, currentCallDetails()?.fallbackUsed);
+    const incomingByok = flag(call.byok, currentCallDetails()?.byok);
+    const fallbackUsed = twinFlags
+      ? (retained?.fallbackUsed ?? incomingFallback)
+      : (incomingFallback ?? retained?.fallbackUsed);
+    const byok = twinFlags ? (retained?.byok ?? incomingByok) : (incomingByok ?? retained?.byok);
     const agentName = retained?.agentName ?? call.agentName;
     // Credits follow the cost rules: never for a cancelled call, the hook only for a successful one.
     let credits = creditsOf(call.credits);
