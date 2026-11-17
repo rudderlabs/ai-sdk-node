@@ -132,6 +132,27 @@ const resultOutcome = (
     { parseResult: true },
   );
 
+/** Options kept as given: the caller's own objects, not settings. */
+const LIVE = new Set(['interaction', 'analytics', 'session']);
+
+/** A copy of plain data (objects and arrays); anything else is kept as given. */
+function plainCopy(value: unknown, seen = new Map<object, unknown>()): unknown {
+  if (!value || typeof value !== 'object') return value;
+  if (seen.has(value)) return seen.get(value);
+  if (Array.isArray(value)) {
+    const copy: unknown[] = [];
+    seen.set(value, copy);
+    for (const item of value) copy.push(plainCopy(item, seen));
+    return copy;
+  }
+  const proto: unknown = Object.getPrototypeOf(value);
+  if (proto !== Object.prototype && proto !== null) return value;
+  const copy: Record<string, unknown> = {};
+  seen.set(value, copy);
+  for (const [key, item] of Object.entries(value)) copy[key] = plainCopy(item, seen);
+  return copy;
+}
+
 /** The configured `limits.maxMapEntries`. */
 const maxEntries = (): number => state.config.limits.maxMapEntries;
 
@@ -267,8 +288,13 @@ export class SessionTracker {
   #closeAfter: { failure: { error: unknown } | undefined } | undefined;
 
   constructor(options: ManagedAgentsTrackingOptions) {
-    // The options as given now: the caller changing its object later does not change a turn.
-    this.#options = { ...options };
+    // The options as given now: the caller changing its objects later does not change a turn.
+    this.#options = Object.fromEntries(
+      Object.entries(options).map(([key, value]) => [
+        key,
+        LIVE.has(key) ? value : plainCopy(value),
+      ]),
+    );
     const { session } = options;
     this.#sessionId = nonEmpty(session?.id);
     this.#scope = `${this.#sessionId ?? `stream:${randomUUID()}`}\u0000`;
@@ -522,6 +548,10 @@ export class SessionTracker {
       };
       const started = this.#runningAnswer;
       this.#runningAt = this.#runningOwner = this.#runningAnswer = undefined;
+      // A paused answer continues as itself wherever the rest is read: another request's
+      // interaction never takes over its tools, identity or client.
+      if (turn.continuation && this.#sessionId && pausedTurns.has(this.#sessionId))
+        turn.borrowed = undefined;
       if (turn.borrowed) this.#adoptBorrowed(turn);
       else if (turn.continuation) this.#resume(turn);
       // A new answer starts with the turn, so every setting (identity, capture) resolves now.

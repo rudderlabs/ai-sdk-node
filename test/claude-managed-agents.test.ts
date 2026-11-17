@@ -1857,4 +1857,57 @@ describe('trackSessionEvents', () => {
       'claude-managed-agents',
     );
   });
+
+  it.each([
+    ['ambient', false],
+    ['explicit', true],
+  ] as const)(
+    "resumes a paused answer read inside another caller's %s interaction as itself",
+    async (_, explicit) => {
+      const analytics = setup({ toolBreakdown: true });
+      const streams = fixture.scenarios.find((s) => s.name === 'custom_tool_pause_resume')!.streams;
+      const session = { ...fixture.session, id: `sesn_resume_owner_${String(explicit)}` };
+      await aiContext({ userId: 'owner' }, async () => {
+        for await (const _ of trackSessionEvents(list(streams[0]!.events!), { session }));
+      });
+      await aiInteraction({ userId: 'other', emitPrompt: false }, async (caller) => {
+        const options = explicit ? { session, interaction: caller } : { session };
+        for await (const _ of trackSessionEvents(list(streams[1]!.events!), options));
+      });
+      const responses = analytics.named('ai_response_received');
+      const own = responses.filter((r) => r.userId === 'owner');
+      expect(own.map((r) => r.properties.response_status)).toEqual(['paused', 'success']);
+      expect(new Set(own.map((r) => r.properties.interaction_id)).size).toBe(1);
+      expect(own.map((r) => r.properties.tool_call_count)).toEqual([0, 1]);
+      expect(
+        responses.filter((r) => r.userId === 'other').map((r) => r.properties.tool_call_count),
+      ).toEqual([0]);
+    },
+  );
+
+  it("keeps the options' nested objects as they were when the stream was wrapped", async () => {
+    const analytics = setup({ identityFromCookies: true });
+    const events = fixture.scenarios.find((s) => s.name === 'text_turn_capture')!.streams[0]!
+      .events!;
+    const captureContent: { default: boolean } = { default: false };
+    const cookies: Record<string, string> = { rl_anonymous_id: '%22original%22' };
+    const attachmentTypes = ['image'];
+    const tracked = trackSessionEvents(list(events), {
+      session: { id: 'sesn_nested_options' },
+      captureContent,
+      cookies,
+      attachmentCount: 1,
+      attachmentTypes,
+    });
+    captureContent.default = true;
+    cookies.rl_anonymous_id = '%22later%22';
+    attachmentTypes[0] = 'audio';
+    for await (const _ of tracked);
+    expect(analytics.events.map((e) => e.anonymousId)).toEqual(['original', 'original']);
+    expect(analytics.named('ai_user_prompt_created')[0]!.properties.attachment_types).toEqual([
+      'image',
+    ]);
+    expect(analytics.response().prompt_text).toBeUndefined();
+    expect(analytics.response().response_text).toBeUndefined();
+  });
 });
