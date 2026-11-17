@@ -129,6 +129,8 @@ Each contained failure is reported once per kind as a `console.warn` naming the 
 
 Set the environment variable `RUDDERSTACK_AI_DEBUG` to any non-empty value (`RUDDERSTACK_AI_DEBUG=1`) to log what tracking drops, skips or ignores with `console.debug`, prefixed `[rudderstack-ai]`. It is read on every log call, so it can be turned on in a running process. Errors are logged by type only (`TypeError`), never their message, event payloads or captured text, since they can hold credentials or personal data.
 
+Debug output can name spans and tools and repeat messages the SDK itself wrote, so text your code puts into a span name, or into an SDK error it changes and rethrows, can appear there.
+
 Warnings (a dropped event, an invalid option, a flush timeout) go to `console.warn` with the same prefix whether or not the variable is set; contained failures go to `onError` instead when you configure one ([Errors](#errors)). Process-wide ones (no client, a failing client, a flush timeout, a classifier failure, an invalid value) are logged once per process, with repeats at debug level; a full classification queue warns at most once a minute; per-call ones, such as a dropped `trackAction`, each time.
 
 ## Interaction options
