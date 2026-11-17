@@ -565,6 +565,7 @@ interface RecordedCall {
   /** `credits` came from the report itself, not the hook: enrichment never replaces it. */
   pricingRevision?: number | undefined;
   pricingActive?: boolean | undefined;
+  pricingPending?: boolean | undefined;
   reportSequence?: number | undefined;
   creditsExplicit?: boolean | undefined;
   callPurpose: string | undefined;
@@ -606,6 +607,7 @@ function pendingRecord(value: object, fields: PendingFields): Record<string, unk
   return Object.fromEntries(
     fields.flatMap(([key, field, kind]) => {
       const v = kind === 'b' ? record[field] === true : record[field];
+      if (key === 'pricing_pending' && v !== true) return [];
       return v === undefined || v === null || v === '' ? [] : [[key, v]];
     }),
   );
@@ -728,6 +730,7 @@ function validPending(value: unknown, fields: PendingFields, flags: string[]): b
 }
 
 const PENDING_CALL_FIELDS: PendingFields = [
+  ['pricing_pending', 'pricingPending', 'b'],
   ['call_event_pending', 'callEventPending', 'b'],
   ['call_event_emitted', 'callEventEmitted', 'b'],
   ['provider', 'provider', 's'],
@@ -1118,6 +1121,7 @@ export class Interaction {
   #spanResponseSource: RecordedCall | undefined;
   #firstToken: number | undefined;
   readonly #calls: RecordedCall[] = [];
+  readonly #heldPricing: RecordedCall[] = [];
   /** Calls past `maxCallsPerInteraction`, folded per breakdown group. */
   readonly #overflow = new Map<string, RecordedCall>();
   readonly #pendingOverflowCalls = new Map<string, RecordedCall>();
@@ -1246,7 +1250,10 @@ export class Interaction {
     if (resume) state.pausedInteractions.delete(this.id);
     state.openInteractions.set(this.id, new WeakRef(this));
     forgotten.register(this, this.id);
-    if (resume && r) safe(() => this.#restorePending(r), 'Interaction.restore');
+    if (resume && r) {
+      safe(() => this.#restorePending(r), 'Interaction.restore');
+      this.#priceRestoredCalls();
+    }
   }
 
   /** @internal When it started (epoch ms): the run, or its latest resume. */
@@ -1679,7 +1686,11 @@ export class Interaction {
         if (retained?.creditsExplicit && !replacesTwin) return retained.credits;
         const version = retained?.pricingRevision;
         priced = { b, calls, meta, revision: version };
-        if (retained) retained.pricingActive = true;
+        if (retained) {
+          retained.pricingActive = true;
+          if (repeat) retained.pricingPending = true;
+          if (repeat) retained.credits = undefined;
+        }
         try {
           const raw = withCallDetails({ ...currentCallDetails(), wrapperSpan: undefined }, () =>
             hook({
@@ -1755,7 +1766,7 @@ export class Interaction {
       priced &&
       !this.ended &&
       this.#pauseCount === pauses &&
-      this.#calls.includes(retained) &&
+      (this.#calls.includes(retained) || this.#heldPricing.includes(retained)) &&
       priced.revision !== retained.pricingRevision &&
       priceAttempts < 3
     ) {
@@ -1778,7 +1789,7 @@ export class Interaction {
     // A retained key (restored from a snapshot) has no record to merge into.
     if (responseKey && this.#seen.has(responseKey) && !this.#seen.get(responseKey) && !liveTwin)
       return false;
-    this.resume();
+    if (!repeat || !retained?.pricingPending) this.resume();
     const timed =
       typeof call.startedAt === 'number' &&
       Number.isFinite(call.startedAt) &&
@@ -1789,7 +1800,7 @@ export class Interaction {
       this.#pauseCount !== pauses &&
       retained.fromSpan !== fromSpan &&
       !retained.matched &&
-      !this.#calls.includes(retained);
+      !(this.#calls.includes(retained) || this.#heldPricing.includes(retained));
     const publishedMeta = detached ? ownMeta : (priced?.meta ?? merged);
     const recorded: RecordedCall = {
       spanSource: call.spanSource,
@@ -1870,6 +1881,8 @@ export class Interaction {
             earlier.creditsExplicit = recorded.creditsExplicit;
           }
         }
+        if (!earlier.pricingActive || earlier.creditsExplicit) earlier.pricingPending = false;
+        if (this.paused) return false;
         this.#emitReadyCalls();
         return false;
       }
@@ -1988,7 +2001,7 @@ export class Interaction {
   }
 
   #emitPendingCall(call: RecordedCall): void {
-    if (!call.callEventPending) return;
+    if (!call.callEventPending || (call.pricingPending && (this.paused || this.#pausing))) return;
     call.callEventPending = false;
     call.callEventEmitted = true;
     safe(() => {
@@ -2551,6 +2564,7 @@ export class Interaction {
                   if (!this.#structuredPending(tool))
                     safe(() => this.#toolEvent(tool, true), 'pause');
                 this.#filterSpanCalls();
+                this.#holdPricingCalls();
                 this.#emitPendingCalls();
               }
             },
@@ -2570,7 +2584,16 @@ export class Interaction {
       this.#compactions = 0;
       this.#last = this.#lastOk = this.#outcome = this.#primary = undefined;
       // Forget call detail while retaining the bounded response-ID history.
-      for (const key of this.#seen.keys()) this.#seen.set(key, undefined);
+      for (const key of this.#seen.keys()) {
+        const kept = this.#seen.get(key);
+        if (!kept || !this.#heldPricing.includes(kept)) this.#seen.set(key, undefined);
+      }
+      for (const call of this.#heldPricing.splice(0)) {
+        this.#calls.push(call);
+        this.#callCount++;
+        call.reportSequence = this.#callCount;
+        this.#noteCallOutcome(call);
+      }
       const structured = this.#tools.filter((tool) => this.#structuredPending(tool));
       this.#tools.length = 0;
       this.#tools.push(...structured);
@@ -2591,6 +2614,73 @@ export class Interaction {
       return this.#snapshot();
     } finally {
       this.#pausing = false;
+    }
+  }
+
+  #holdPricingCalls(): void {
+    for (const call of [...this.#calls]) {
+      if (!call.pricingActive || !call.pricingPending) continue;
+      call.pricingPending = true;
+      call.credits = undefined;
+      this.#heldPricing.push(call);
+      this.#calls.splice(this.#calls.indexOf(call), 1);
+      this.#callCount--;
+      if (this.#last === call) this.#last = this.#calls.at(-1);
+      if (this.#lastOk?.call === call) this.#lastOk = undefined;
+    }
+  }
+
+  #priceRestoredCalls(): void {
+    const hook = state.config.credits;
+    for (const call of [...this.#calls]) {
+      if (!call.pricingPending) continue;
+      call.credits = undefined;
+      if (hook && !call.errorType && call.usageKnown) {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (this.ended || call.creditsExplicit) break;
+          if (call.errorType || !call.usageKnown) break;
+          const version = call.pricingRevision;
+          call.pricingActive = true;
+          try {
+            const raw = hook({
+              provider: call.provider,
+              model: call.rawModel ?? call.model,
+              inputTokens: call.inputTokens,
+              outputTokens: call.outputTokens,
+              reasoningTokens: call.reasoningTokens,
+              cachedInputTokens: call.cachedInputTokens,
+              cacheWriteTokens: call.cacheWriteTokens,
+              serviceTier: call.serviceTier,
+              costUsd: call.costUsd,
+              callCount: call.callCount,
+              agentName: call.agentName,
+              callPurpose: call.callPurpose,
+              fallbackUsed: call.fallbackUsed,
+              byok: call.byok,
+            });
+            if (raw != null && creditsOf(raw) === undefined)
+              throw new TypeError(
+                'credits must return a finite non-negative number, null or undefined',
+              );
+            if (version === call.pricingRevision) {
+              if (!this.ended) call.credits = creditsOf(raw);
+              break;
+            }
+            if (attempt === 2)
+              reportError(
+                'credits_unstable',
+                'credits',
+                new Error('pricing basis changed during three credits attempts'),
+              );
+          } catch (err) {
+            reportError('user_callback', 'credits', err);
+            break;
+          } finally {
+            call.pricingActive = false;
+          }
+        }
+      }
+      call.pricingPending = false;
     }
   }
 
