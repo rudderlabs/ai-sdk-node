@@ -30,7 +30,6 @@ type Step =
       error_type?: string;
       call_purpose?: LlmCall['callPurpose'];
       credits?: number;
-      agent_name?: string;
     }
   | {
       op: 'record_tool_call';
@@ -146,7 +145,6 @@ it.each(fixture.cases.filter((c) => !c.sdks || c.sdks.includes('node')))(
             errorType: step.error_type,
             callPurpose: step.call_purpose,
             credits: step.credits,
-            agentName: step.agent_name,
           };
           if (step.span_id)
             call.spanSource = {
