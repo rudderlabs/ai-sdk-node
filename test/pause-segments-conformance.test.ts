@@ -34,6 +34,7 @@ type Step =
       }>;
     }
   | { op: 'on_event'; event: string; steps: Step[] }
+  | { op: 'on_redact'; text: string; steps: Step[] }
   | { op: 'pause'; json?: boolean }
   | { op: 'resume' }
   | { op: 'end' };
@@ -59,7 +60,13 @@ const fixture = JSON.parse(
 ) as { cases: Case[] };
 
 it.each(fixture.cases)('$name', ({ config, steps, expected }) => {
+  const redactors: Array<{ text: string; steps: Step[] }> = [];
   const analytics = setup({
+    redact: (text) => {
+      const hook = redactors.findIndex((h) => h.text === text);
+      if (hook >= 0) run(redactors.splice(hook, 1)[0]!.steps);
+      return text;
+    },
     emitLlmCalls: config.emit_llm_calls ?? false,
     captureContent: config.capture_content ?? false,
     ...(config.event_rules ? { eventRules: config.event_rules } : {}),
@@ -113,6 +120,7 @@ it.each(fixture.cases)('$name', ({ config, steps, expected }) => {
         }));
         interaction.recordToolCall(calls.length, calls);
       } else if (step.op === 'on_event') hooks.push({ event: step.event, steps: step.steps });
+      else if (step.op === 'on_redact') redactors.push({ text: step.text, steps: step.steps });
       else if (step.op === 'pause') {
         const snapshot = interaction.pause();
         if (step.json)
