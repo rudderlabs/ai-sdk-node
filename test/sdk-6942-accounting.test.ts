@@ -11,9 +11,13 @@ const call: LlmCall = {
   integration: 'tracing',
   inputTokens: 10,
 };
-it.each([false, true])(
-  'SDK-6942 blocked/reentrant pricing preserves authoritative usage and metadata (same credits=%s)',
-  (sameCredits) => {
+it.each(
+  ['segment', 'in-process', 'json'].flatMap((mode) =>
+    [false, true].map((sameCredits) => ({ mode, sameCredits })),
+  ),
+)(
+  'SDK-6942 blocked/reentrant pricing preserves authoritative usage and metadata ($mode, same credits=$sameCredits)',
+  ({ mode, sameCredits }) => {
     let entered = false;
     const a = setup({
       emitLlmCalls: true,
@@ -25,11 +29,23 @@ it.each([false, true])(
         return sameCredits && c.inputTokens === 100 ? 10 : c.inputTokens;
       },
     });
-    const i = startInteraction({ userId: 'u' });
-    i.recordCall(call);
+    let i = startInteraction({ userId: 'u' });
+    if (mode === 'segment') i.recordCall(call);
+    else {
+      const track = a.track.bind(a);
+      a.track = (m) => {
+        track(m);
+        if (m.event === 'ai_response_received' && m.properties?.response_status === 'paused')
+          i.recordCall(call);
+      };
+      const snapshot = i.pause();
+      a.track = track;
+      if (mode === 'json') i = startInteraction({ resume: JSON.parse(JSON.stringify(snapshot)) });
+      else i.resume();
+    }
     i.recordCall({ ...call, agentName: 'planner' });
     i.end();
-    expect(a.one('ai_response_received').properties).toMatchObject({
+    expect(a.named('ai_response_received').at(-1)?.properties).toMatchObject({
       total_input_tokens: 100,
       total_credits: sameCredits ? 10 : 100,
       usage_breakdown: [{ call_purpose: 'answer', agent_name: 'planner' }],
@@ -168,25 +184,40 @@ it('SDK-6942 credit callback scalar changes cannot mutate retained usage or flag
   });
 });
 
-it('SDK-6942 pricing revision rejects stale hooks even when replacement credits and metadata compare equal', () => {
-  let nested = false;
-  const a = setup({
-    emitLlmCalls: true,
-    credits: (c) => {
-      if (c.inputTokens === 10 && c.agentName === 'planner' && !nested) {
-        nested = true;
-        i.recordCall({ ...call, integration: 'openai', inputTokens: 100 });
-        return 10;
-      }
-      return 5;
-    },
-  });
-  const i = startInteraction({ userId: 'u' });
-  i.recordCall(call);
-  i.recordCall({ ...call, agentName: 'planner' });
-  i.end();
-  expect(a.one('ai_response_received').properties).toMatchObject({
-    total_input_tokens: 100,
-    total_credits: 5,
-  });
-});
+it.each(['segment', 'in-process', 'json'])(
+  'SDK-6942 pricing revision rejects stale equal-credit hooks across %s',
+  (mode) => {
+    let nested = false;
+    const a = setup({
+      emitLlmCalls: true,
+      credits: (c) => {
+        if (c.inputTokens === 10 && c.agentName === 'planner' && !nested) {
+          nested = true;
+          i.recordCall({ ...call, integration: 'openai', inputTokens: 100 });
+          return 10;
+        }
+        return 5;
+      },
+    });
+    let i = startInteraction({ userId: 'u' });
+    if (mode === 'segment') i.recordCall(call);
+    else {
+      const track = a.track.bind(a);
+      a.track = (m) => {
+        track(m);
+        if (m.event === 'ai_response_received' && m.properties?.response_status === 'paused')
+          i.recordCall(call);
+      };
+      const snapshot = i.pause();
+      a.track = track;
+      if (mode === 'json') i = startInteraction({ resume: JSON.parse(JSON.stringify(snapshot)) });
+      else i.resume();
+    }
+    i.recordCall({ ...call, agentName: 'planner' });
+    i.end();
+    expect(a.named('ai_response_received').at(-1)?.properties).toMatchObject({
+      total_input_tokens: 100,
+      total_credits: 5,
+    });
+  },
+);
