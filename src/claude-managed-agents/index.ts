@@ -882,7 +882,13 @@ export class SessionTracker {
 
   /** The answer the turn reports into: the caller's, the resumed one, else its own. */
   #interactionFor(turn: Turn, local: (t: number | undefined) => number | undefined): Interaction {
-    if (turn.borrowed) return (turn.interaction = turn.borrowed);
+    if (turn.borrowed) {
+      // The caller's answer reports through the stream's client unless it has its own.
+      turn.interaction = turn.borrowed;
+      turn.borrowed.adoptAnalytics(this.#options.analytics);
+      turn.borrowed.integration ??= INTEGRATION;
+      return turn.borrowed;
+    }
     if (turn.resumed && !turn.backdated) {
       turn.backdated = true;
       const startedAt = local(turn.startAt);

@@ -1839,4 +1839,22 @@ describe('trackSessionEvents', () => {
       analytics.named('ai_response_received').map((r) => r.properties.response_status),
     ).toEqual(['cancelled']);
   });
+
+  it("reports the caller's answer through the stream's client and tags it", async () => {
+    const global = setup();
+    const client = checkedClient();
+    const events = fixture.scenarios.find((s) => s.name === 'text_turn_capture')!.streams[0]!
+      .events!;
+    await aiInteraction({ userId: 'u', emitPrompt: false }, async () => {
+      for await (const _ of trackSessionEvents(list(events), {
+        session: { id: 'sesn_borrowed_client' },
+        analytics: client,
+      }));
+    });
+    expect(global.events).toEqual([]);
+    expect(client.names()).toEqual(['ai_response_received']);
+    expect((client.events[0]!.context.wrapperLibrary as Json).integration).toBe(
+      'claude-managed-agents',
+    );
+  });
 });
