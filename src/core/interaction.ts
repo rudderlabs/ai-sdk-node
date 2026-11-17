@@ -1665,9 +1665,16 @@ export class Interaction {
       q?.b === own &&
       q.calls === callCount &&
       (Object.keys(ownMeta) as Array<keyof typeof ownMeta>).every((k) => q.meta[k] === ownMeta[k]);
-    const price = (b: typeof basis, calls: number, meta = merged): number | undefined => {
+    let priceAttempts = 0;
+    const price = (
+      b: typeof basis,
+      calls: number,
+      meta = merged,
+      budget = 3,
+    ): number | undefined => {
       if (!hook || b.errorType || !b.usageKnown) return undefined;
-      for (let attempt = 0; attempt < 3; attempt++) {
+      for (let attempt = 0; attempt < budget; attempt++) {
+        priceAttempts++;
         if (b.errorType || !b.usageKnown) return undefined;
         if (retained?.creditsExplicit && !replacesTwin) return retained.credits;
         const version = retained?.pricingRevision;
@@ -1749,15 +1756,21 @@ export class Interaction {
       !this.ended &&
       this.#pauseCount === pauses &&
       this.#calls.includes(retained) &&
-      priced.revision !== retained.pricingRevision
+      priced.revision !== retained.pricingRevision &&
+      priceAttempts < 3
     ) {
       const current = replacesTwin && !retained.matched ? own : retained;
-      credits = price(current, Math.max(current.callCount, callCount, retained.callCount), {
-        agentName: retained.agentName ?? merged.agentName,
-        callPurpose: retained.callPurpose ?? merged.callPurpose,
-        fallbackUsed: retained.fallbackUsed ?? merged.fallbackUsed,
-        byok: retained.byok ?? merged.byok,
-      });
+      credits = price(
+        current,
+        Math.max(current.callCount, callCount, retained.callCount),
+        {
+          agentName: retained.agentName ?? merged.agentName,
+          callPurpose: retained.callPurpose ?? merged.callPurpose,
+          fallbackUsed: retained.fallbackUsed ?? merged.fallbackUsed,
+          byok: retained.byok ?? merged.byok,
+        },
+        3 - priceAttempts,
+      );
     }
     completion.content = content;
     completion.captured = true;
