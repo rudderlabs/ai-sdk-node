@@ -168,3 +168,29 @@ it.each(['segment', 'in-process', 'json'])(
     expect(a.named('ai_response_received').at(-1)!.properties.total_credits).toBe(2000);
   },
 );
+
+it.each(['error_type', 'pause_reason'])(
+  'a bad used alias preserves restored identity (%s)',
+  (alias) => {
+    const a = setup({ emitLlmCalls: true });
+    const original = pending(a, 'in-process', span);
+    const track = a.track.bind(a);
+    a.track = (message) => {
+      track(message);
+      if (message.event === 'ai_response_received')
+        original.recordCall({ ...span, responseId: 'pending', inputTokens: 31 });
+    };
+    const snapshot = original.pause()!;
+    a.track = track;
+    snapshot.outcome_hint = { status: 'success', calls: 1 };
+    Object.defineProperty(snapshot.outcome_hint, alias, {
+      get() {
+        throw new Error('BAD_ALIAS');
+      },
+    });
+    const restored = startInteraction({ resume: snapshot });
+    restored.end();
+    expect(restored.id).toBe(original.id);
+    expect(a.named('ai_response_received').at(-1)!.properties.total_input_tokens).toBe(31);
+  },
+);
