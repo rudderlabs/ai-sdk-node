@@ -189,7 +189,8 @@ class RudderStackSpanProcessor implements SpanProcessor {
       this.#tag(span, parentContext);
       if (this.analytics !== false) {
         const id = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]) ?? currentInteraction()?.id;
-        const owner = id ? openInteraction(id) : undefined;
+        const ambient = currentInteraction();
+        const owner = ambient?.id === id ? ambient : id ? openInteraction(id) : undefined;
         if (owner) this.#productOwners.set(span, owner);
         this.#recordAncestry(span, owner);
       }

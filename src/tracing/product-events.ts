@@ -193,7 +193,7 @@ export function recordSpan(
   const id = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]);
   if (!id) return;
   const interaction = owner ?? openInteraction(id);
-  if (!interaction || interaction.ended) {
+  if (!interaction || interaction.ended || interaction.id !== id) {
     debug('span of an unknown or ended interaction ignored', span.name, id);
     return;
   }

@@ -9,7 +9,7 @@ import {
   type Interaction,
   type InteractionOptions,
 } from './interaction.js';
-import { state } from './state.js';
+import { interactionOwners, state } from './state.js';
 
 /** Options for {@link aiTask}. */
 export interface TaskOptions extends Omit<
@@ -320,9 +320,8 @@ export async function flush({ timeoutMs }: FlushOptions = {}): Promise<boolean> 
  */
 export async function shutdown({ timeoutMs }: FlushOptions = {}): Promise<boolean> {
   state.shuttingDown = true;
-  for (const ref of [...state.openInteractions.values()]) {
-    const interaction = ref.deref();
-    if (interaction && !interaction.ended && !interaction.paused)
+  for (const interaction of [...interactionOwners.values()]) {
+    if (!interaction.paused)
       safe(() => interaction.end({ status: 'incomplete', endReason: 'shutdown' }), 'shutdown');
   }
   return flush({ timeoutMs });
