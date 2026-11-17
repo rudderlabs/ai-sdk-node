@@ -108,6 +108,19 @@ const SETTLE_EVENTS = new Set([
   'user.interrupt',
 ]);
 
+/** Blocking answers in the SDK session event union, keyed by the call they answer. */
+function answeredCall(event: Json, type: string): string | undefined {
+  switch (type) {
+    case 'user.custom_tool_result':
+      return str(event.custom_tool_use_id);
+    case 'user.tool_confirmation':
+    case 'user.tool_result':
+      return str(event.tool_use_id);
+    default:
+      return undefined;
+  }
+}
+
 /** Events that start a new user turn. */
 const PROMPT_EVENTS = new Set(['user.message', 'user.define_outcome']);
 
@@ -186,8 +199,8 @@ interface TurnState {
   recorded: BoundedMap<string, number | undefined>;
   /** The session is idle waiting on the app (`requires_action`). */
   waiting?: PauseReason | undefined;
-  /** Every requires_action event ID still awaiting the app's confirmation or custom result. */
-  outstanding: Set<string>;
+  /** Blocking call ID -> pause reason, retained until its answer or resumption evidence. */
+  outstanding: BoundedMap<string, PauseReason>;
   /** Blocking events (tool asks, custom tools) -> what a pause on them waits for. */
   blocking: BoundedMap<string, PauseReason>;
   answer?: string | undefined;
@@ -380,7 +393,7 @@ export class SessionTracker {
       childThreads.add(this.#scope + thread);
     // The app's answer to a subagent's tool, by the tool's ID: the docs say to "answer with the
     // tool_use_id or custom_tool_use_id alone", so answers need not name the thread.
-    const answered = str(event.custom_tool_use_id) ?? str(event.tool_use_id);
+    const answered = answeredCall(event, type);
     const child = !!thread && childThreads.has(this.#scope + thread);
     // Cross-posted from a subagent thread (agent events, a known child's requests), or aimed at
     // one: not this thread's work. An unknown thread's request counts here, once.
@@ -391,12 +404,14 @@ export class SessionTracker {
       (type.startsWith('user.') && answered && childTools.has(this.#scope + answered))
     ) {
       // Cross-posted child tools do not count here, but the primary session can wait on them.
-      if (type === 'user.tool_confirmation' || type === 'user.custom_tool_result') {
-        if (!this.#turn && this.#hasCarriedState()) this.#open(type, at);
-        if (this.#turn) {
-          this.#answered(this.#turn, answered);
-          this.#turn.state.blocking.delete(answered ?? '');
-        }
+      // Child work advances the session and its clock, without recording that work here.
+      const turn =
+        this.#turn || this.#hasCarriedState() || this.#runningOwner !== undefined
+          ? this.#open(type, at)
+          : undefined;
+      if (answered && turn) {
+        this.#answered(turn, answered);
+        turn.state.blocking.delete(answered);
       }
       if (id && type.startsWith('agent.') && type.endsWith('tool_use'))
         childTools.add(this.#scope + id);
@@ -454,9 +469,13 @@ export class SessionTracker {
         this.#settle(turn, toolId, event, at);
         return;
       }
-      case 'user.tool_result':
-        this.#settle(this.#open(type, at), str(event.tool_use_id), event, at);
+      case 'user.tool_result': {
+        const turn = this.#open(type, at);
+        const toolId = str(event.tool_use_id);
+        this.#answered(turn, toolId);
+        this.#settle(turn, toolId, event, at);
         return;
+      }
       case 'user.tool_confirmation': {
         const turn = this.#open(type, at);
         const toolId = str(event.tool_use_id);
@@ -562,6 +581,8 @@ export class SessionTracker {
       const thread = str(start?.session_thread_id);
       if (thread) {
         childThreads.add(this.#scope + thread);
+        if (this.#turn || this.#hasCarriedState() || this.#runningOwner !== undefined)
+          this.#open(kind, timeOf(start ?? event));
         return;
       }
       this.#open(kind, timeOf(start ?? event));
@@ -648,7 +669,7 @@ export class SessionTracker {
           recorded: new BoundedMap('claude-managed-agents.tools'),
           blocking: new BoundedMap('claude-managed-agents.blocking'),
           waiting: undefined,
-          outstanding: new Set(),
+          outstanding: new BoundedMap('claude-managed-agents.outstanding'),
           interrupted: false,
           compactions: 0,
           hasGrader: false,
@@ -679,10 +700,7 @@ export class SessionTracker {
       type === 'session.status_running' ||
       type === 'session.status_rescheduled' ||
       type.startsWith('agent.') ||
-      type.startsWith('span.') ||
-      type === 'system.message' ||
-      type === 'user.tool_result' ||
-      PROMPT_EVENTS.has(type)
+      type === 'span.model_request_start'
     )
       this.#resuming(turn);
     if (at !== undefined) turn.lastAt = at;
@@ -691,8 +709,17 @@ export class SessionTracker {
 
   /** The app's reply releases only a call named by requires_action. */
   #answered(turn: Turn, id: string | undefined): void {
-    if (id && turn.state.outstanding.delete(id) && turn.state.outstanding.size === 0)
-      turn.state.waiting = undefined;
+    if (id && turn.state.outstanding.delete(id)) this.#waitingReason(turn);
+  }
+
+  /** Approval takes precedence only while an approval call is still outstanding. */
+  #waitingReason(turn: Turn): void {
+    const reasons = [...turn.state.outstanding.values()];
+    turn.state.waiting = reasons.includes('approval')
+      ? 'approval'
+      : reasons.includes('deferred_tool')
+        ? 'deferred_tool'
+        : reasons[0];
   }
 
   /** Evidence of resumed agent work supersedes the session's outstanding app requests. */
@@ -775,6 +802,8 @@ export class SessionTracker {
     const paused = pausedTurns.get(this.#sessionId);
     if (!paused) return;
     pausedTurns.delete(this.#sessionId);
+    paused.state.waiting = undefined;
+    paused.state.outstanding.clear();
     const { interaction } = paused;
     if (interaction.ended) return;
     safe(() => {
@@ -980,17 +1009,16 @@ export class SessionTracker {
         // self-hosted sandbox too): its result settles it after the pause.
         for (const id of ids) {
           const key = String(id);
-          turn.state.outstanding.add(key);
           if (
             (turn.state.tools.has(key) || turn.state.recorded.has(key)) &&
             !turn.state.blocking.has(key)
           )
             turn.state.blocking.set(key, 'deferred_tool');
+          turn.state.outstanding.set(key, turn.state.blocking.get(key) ?? 'other');
         }
-        const reasons = [...turn.state.outstanding].map((id) => turn.state.blocking.get(id));
-        turn.state.waiting = reasons.includes('approval')
-          ? 'approval'
-          : (reasons.find((r) => r !== undefined) ?? turn.state.waiting ?? 'other');
+        this.#waitingReason(turn);
+        // Even an idle without listed calls waits on the app until resumption evidence.
+        turn.state.waiting ??= 'other';
         if (at !== undefined) turn.lastAt = at;
         return;
       }
@@ -1098,6 +1126,7 @@ export class SessionTracker {
   }
 
   #end(turn: Turn, end: TurnEnd, endAt: number | undefined, unfinished = false): void {
+    if (end.status !== 'paused') this.#resuming(turn);
     // Tools still waiting on the app carry over to the segment that resumes the pause.
     const carry = new Set<string>();
     if (end.status === 'paused' && !turn.borrowed)

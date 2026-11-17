@@ -2288,9 +2288,9 @@ describe('blocking call pause regressions', () => {
     kind === 'confirmation'
       ? { type: 'user.tool_confirmation', id: eventId, tool_use_id: id, result: 'allow' }
       : {
-          type: 'user.custom_tool_result',
+          type: kind === 'tool' ? 'user.tool_result' : 'user.custom_tool_result',
           id: eventId,
-          custom_tool_use_id: id,
+          [kind === 'tool' ? 'tool_use_id' : 'custom_tool_use_id']: id,
           content: [{ type: 'text', text: 'done' }],
         };
   const opening = (kinds: string[]): Json[] => [
@@ -2301,10 +2301,10 @@ describe('blocking call pause regressions', () => {
       model_usage: { input_tokens: 10, output_tokens: 2 },
     },
     ...kinds.map((kind, i) => ({
-      type: kind === 'confirmation' ? 'agent.tool_use' : 'agent.custom_tool_use',
+      type: kind === 'custom' ? 'agent.custom_tool_use' : 'agent.tool_use',
       id: `tool-${i}`,
       name: `tool_${i}`,
-      evaluated_permission: 'ask',
+      evaluated_permission: kind === 'confirmation' ? 'ask' : 'allow',
     })),
     idle(kinds.map((_, i) => `tool-${i}`)),
   ];
@@ -2354,18 +2354,26 @@ describe('blocking call pause regressions', () => {
     expect(analytics.named('ai_user_prompt_created')).toHaveLength(1);
   }
 
+  const replyKinds = ['confirmation', 'custom', 'tool'];
+  const pairs = replyKinds.flatMap((first) =>
+    replyKinds.map((second) => ({
+      kind: `${first}+${second}`,
+      kinds: [first, second],
+    })),
+  );
+  const reason = (kind: string) => (kind === 'confirmation' ? 'approval' : 'deferred_tool');
+
   const cases = (['adapter', 'interaction'] as const).flatMap((owner) =>
-    (['confirmation', 'custom', 'mixed'] as const).flatMap((kind) =>
+    pairs.flatMap(({ kind, kinds }) =>
       (['forward', 'reverse'] as const).flatMap((order) =>
-        (['clean', 'closed', 'failed'] as const).map((end) => ({ owner, kind, order, end })),
+        (['clean', 'closed', 'failed'] as const).map((end) => ({ owner, kind, kinds, order, end })),
       ),
     ),
   );
   it.each(cases)(
     'split replies: $owner / $kind / $order / $end',
-    async ({ owner, kind, order, end }) => {
+    async ({ owner, kinds, order, end }) => {
       const analytics = setup({ toolBreakdown: true, limits: null });
-      const kinds = kind === 'mixed' ? ['confirmation', 'custom'] : [kind, kind];
       const [first, second] = order === 'forward' ? [0, 1] : [1, 0];
       await runOwned(owner, async () => {
         const initial = [...opening(kinds), reply(kinds[first]!, `tool-${first}`)];
@@ -2377,9 +2385,9 @@ describe('blocking call pause regressions', () => {
         if (owner === 'adapter') expect(analytics.response().response_status).toBe('paused');
         expect(carried).toBeDefined();
         expect(carried!.state).toMatchObject({
-          outstanding: new Set([`tool-${second}`]),
-          waiting: kind === 'custom' ? 'deferred_tool' : 'approval',
+          waiting: reason(kinds[second]!),
         });
+        expect([...carried!.state.outstanding.keys()]).toEqual([`tool-${second}`]);
         // Replayed history must not record tools, replies or model usage a second time.
         await stream([
           ...initial,
@@ -2394,35 +2402,39 @@ describe('blocking call pause regressions', () => {
 
   it.each(
     (['adapter', 'interaction'] as const).flatMap((owner) =>
-      (['duplicate', 'unrelated', 'second idle', 'empty reconnect'] as const).map((extra) => ({
-        owner,
-        extra,
-      })),
+      pairs.flatMap(({ kind, kinds }) =>
+        (['duplicate', 'unrelated', 'second idle', 'empty reconnect'] as const).map((extra) => ({
+          owner,
+          kind,
+          kinds,
+          extra,
+        })),
+      ),
     ),
-  )('outstanding replies: $owner / $extra', async ({ owner, extra }) => {
+  )('outstanding replies: $owner / $kind / $extra', async ({ owner, kinds, extra }) => {
     const analytics = setup({ toolBreakdown: true, limits: null });
     await runOwned(owner, async () => {
-      const initial = [...opening(['custom', 'custom']), reply('custom', 'tool-0')];
-      if (extra === 'duplicate') initial.push(reply('custom', 'tool-0', 'duplicate'));
-      if (extra === 'unrelated') initial.push(reply('custom', 'unknown'));
+      const initial = [...opening(kinds), reply(kinds[0]!, 'tool-0')];
+      if (extra === 'duplicate') initial.push(reply(kinds[0]!, 'tool-0', 'duplicate'));
+      if (extra === 'unrelated') initial.push(reply(kinds[0]!, 'unknown'));
       // A later idle naming only the new call must retain the older outstanding call.
       if (extra === 'second idle') initial.push(idle(['tool-2']));
       await stream(initial);
-      if (extra === 'empty reconnect') await stream([reply('custom', 'unknown')]);
+      if (extra === 'empty reconnect') await stream([reply(kinds[0]!, 'unknown')]);
       const carried = (
         owner === 'adapter' ? inspectSessions().pausedTurns : inspectSessions().borrowedTurns
       ).get(options.session.id);
       expect(carried).toBeDefined();
-      expect(carried!.state).toMatchObject({ waiting: 'deferred_tool' });
+      expect(carried!.state).toMatchObject({ waiting: reason(kinds[1]!) });
       if (extra === 'second idle') {
-        await stream([reply('custom', 'tool-1')]);
+        await stream([reply(kinds[1]!, 'tool-1')]);
         const stillWaiting = (
           owner === 'adapter' ? inspectSessions().pausedTurns : inspectSessions().borrowedTurns
         ).get(options.session.id);
-        expect(stillWaiting!.state).toMatchObject({ waiting: 'deferred_tool' });
+        expect(stillWaiting!.state).toMatchObject({ waiting: 'other' });
       }
       await stream([
-        reply('custom', extra === 'second idle' ? 'tool-2' : 'tool-1'),
+        reply(kinds[1]!, extra === 'second idle' ? 'tool-2' : 'tool-1'),
         { type: 'session.status_idle', stop_reason: { type: 'end_turn' } },
       ]);
     });
@@ -2431,47 +2443,43 @@ describe('blocking call pause regressions', () => {
 
   it.each(
     (['adapter', 'interaction'] as const).flatMap((owner) =>
-      (['confirmation', 'custom'] as const).map((kind) => ({ owner, kind })),
+      pairs.map(({ kind, kinds }) => ({ owner, kind, kinds })),
     ),
-  )('child blocking replies: $owner / $kind', async ({ owner, kind }) => {
+  )('child blocking replies: $owner / $kind', async ({ owner, kinds }) => {
     const analytics = setup({ toolBreakdown: true, limits: null });
     await runOwned(owner, async () => {
-      const initial = opening([kind, 'custom']);
+      const initial = opening(kinds);
       initial[2]!.session_thread_id = 'child';
-      await stream([...initial, reply(kind, 'tool-0')]);
+      await stream([...initial, reply(kinds[0]!, 'tool-0')]);
       const carried = (
         owner === 'adapter' ? inspectSessions().pausedTurns : inspectSessions().borrowedTurns
       ).get(options.session.id);
-      expect(carried!.state).toMatchObject({ outstanding: new Set(['tool-1']) });
+      expect([...carried!.state.outstanding.keys()]).toEqual(['tool-1']);
       await stream([
-        reply('custom', 'tool-1'),
+        reply(kinds[1]!, 'tool-1'),
         { type: 'session.status_idle', stop_reason: { type: 'end_turn' } },
       ]);
     });
     countedOnce(analytics, 1);
   });
 
-  it.each(['confirmation', 'custom', 'mixed'])(
-    'all $0 replies clear waiting without running',
-    async (kind) => {
-      const analytics = setup({ limits: null });
-      const kinds = kind === 'mixed' ? ['confirmation', 'custom'] : [kind, kind];
-      const tracker = new SessionTracker(options);
-      for (const event of opening(kinds)) tracker.observe(event);
-      tracker.observe(reply(kinds[1]!, 'tool-1'));
-      expect(tracker.inspectTurn()!.state).toMatchObject({
-        waiting: kind === 'custom' ? 'deferred_tool' : 'approval',
-      });
-      tracker.observe(reply(kinds[0]!, 'tool-0'));
-      expect(tracker.inspectTurn()!.state).toMatchObject({
-        waiting: undefined,
-        outstanding: new Set(),
-      });
-      tracker.close();
-      expect(analytics.response().response_status).toBe('cancelled');
-      expect(inspectSessions().pausedTurns.size).toBe(0);
-    },
-  );
+  it.each(pairs)('all $kind replies clear waiting without running', async ({ kinds }) => {
+    const analytics = setup({ limits: null });
+    const tracker = new SessionTracker(options);
+    for (const event of opening(kinds)) tracker.observe(event);
+    tracker.observe(reply(kinds[1]!, 'tool-1'));
+    expect(tracker.inspectTurn()!.state).toMatchObject({
+      waiting: reason(kinds[0]!),
+    });
+    tracker.observe(reply(kinds[0]!, 'tool-0'));
+    expect(tracker.inspectTurn()!.state).toMatchObject({
+      waiting: undefined,
+    });
+    expect(tracker.inspectTurn()!.state.outstanding.size).toBe(0);
+    tracker.close();
+    expect(analytics.response().response_status).toBe('cancelled');
+    expect(inspectSessions().pausedTurns.size).toBe(0);
+  });
 
   it.each([
     'session.status_running',
@@ -2491,8 +2499,8 @@ describe('blocking call pause regressions', () => {
     if (!tracker.inspectTurn()) tracker.observe(reply('custom', 'unknown'));
     expect(tracker.inspectTurn()!.state).toMatchObject({
       waiting: undefined,
-      outstanding: new Set(),
     });
+    expect(tracker.inspectTurn()!.state.outstanding.size).toBe(0);
     tracker.close();
     expect(
       analytics.named('ai_response_received').map((e) => e.properties.response_status),
@@ -2501,6 +2509,112 @@ describe('blocking call pause regressions', () => {
       new Set(analytics.named('ai_response_received').map((e) => e.properties.interaction_id)).size,
     ).toBe(1);
   });
+
+  it.each(replyKinds)('child %s replies advance an open turn clock', (kind) => {
+    const analytics = setup({ limits: null });
+    const tracker = new SessionTracker(options);
+    const initial = opening([kind]);
+    initial[2]!.session_thread_id = 'child';
+    const at = (ms: number) => new Date(Date.parse('2026-11-16T10:00:00Z') + ms).toISOString();
+    for (const event of initial) tracker.observe({ ...event, processed_at: at(0) });
+    tracker.observe({ ...reply('custom', 'unknown'), processed_at: at(500) });
+    tracker.observe({ ...reply(kind, 'tool-0'), processed_at: at(2500) });
+    expect(tracker.inspectTurn()!.lastAt).toBe(Date.parse(at(2500)));
+    tracker.close();
+    expect(analytics.response().latency_ms).toBeCloseTo(2500, -1);
+    expect(analytics.response().tool_call_count).toBe(0);
+  });
+
+  it.each([
+    'user.interrupt',
+    'system.message',
+    'span.model_request_end',
+    'span.outcome_evaluation_start',
+    'span.outcome_evaluation_end',
+    'span.outcome_evaluation_ongoing',
+  ])('%s preserves outstanding calls without resumption evidence', (type) => {
+    setup({ limits: null });
+    const tracker = new SessionTracker(options);
+    for (const event of opening(['custom', 'custom'])) tracker.observe(event);
+    tracker.observe({ type });
+    expect([...tracker.inspectTurn()!.state.outstanding.keys()]).toEqual(['tool-0', 'tool-1']);
+    expect(tracker.inspectTurn()!.state.waiting).toBe('deferred_tool');
+    tracker.close();
+  });
+
+  it.each(
+    replyKinds.flatMap((kind) =>
+      ['agent.tool_use', 'agent.thinking', 'span.model_request_start', 'event_start'].map(
+        (evidence) => ({ kind, evidence }),
+      ),
+    ),
+  )('child resumption: $kind / $evidence', async ({ kind, evidence }) => {
+    const analytics = setup({ limits: null });
+    await stream(opening(['custom', 'custom']));
+    const tracker = new SessionTracker(options);
+    tracker.observe(reply('custom', 'tool-0'));
+    const childCall = {
+      type: kind === 'custom' ? 'agent.custom_tool_use' : 'agent.tool_use',
+      id: 'child-call',
+      session_thread_id: 'child',
+      name: 'child_tool',
+      evaluated_permission: kind === 'confirmation' ? 'ask' : 'allow',
+    };
+    tracker.observe({ type: 'session.thread_created', session_thread_id: 'child' });
+    if (evidence === 'event_start')
+      tracker.observe({
+        type: evidence,
+        event: { type: 'agent.message', id: 'preview-child', session_thread_id: 'child' },
+      });
+    else
+      tracker.observe({
+        type: evidence,
+        id: 'child-evidence',
+        session_thread_id: 'child',
+        name: 'evidence_tool',
+      });
+    expect(tracker.inspectTurn()!.state.outstanding.size).toBe(0);
+    tracker.observe(childCall);
+    tracker.observe(idle(['child-call']));
+    tracker.observe(reply(kind, 'child-call'));
+    expect(tracker.inspectTurn()!.state.waiting).toBeUndefined();
+    expect(tracker.inspectTurn()!.state.outstanding.size).toBe(0);
+    tracker.close();
+    expect(
+      analytics.named('ai_response_received').map((e) => e.properties.response_status),
+    ).toEqual(['paused', 'cancelled']);
+    expect(
+      analytics
+        .named('ai_response_received')
+        .reduce((n, e) => n + Number(e.properties.tool_call_count ?? 0), 0),
+    ).toBe(2);
+  });
+
+  it('bounds ordinary outstanding blocking calls at maxMapEntries', () => {
+    setup({ limits: { maxMapEntries: 2 } });
+    const tracker = new SessionTracker(options);
+    for (const event of opening(['custom', 'custom', 'custom'])) tracker.observe(event);
+    expect([...tracker.inspectTurn()!.state.outstanding.keys()]).toEqual(['tool-1', 'tool-2']);
+    tracker.observe(reply('custom', 'tool-0'));
+    expect(tracker.inspectTurn()!.state.outstanding.size).toBe(2);
+    tracker.observe(reply('custom', 'tool-1'));
+    tracker.observe(reply('custom', 'tool-2'));
+    expect(tracker.inspectTurn()!.state.waiting).toBeUndefined();
+    tracker.close();
+  });
+
+  it.each(['session.deleted', 'session.status_terminated', 'session.status_idle'])(
+    '%s clears outstanding calls at final end',
+    (type) => {
+      setup({ limits: null });
+      const tracker = new SessionTracker(options);
+      for (const event of opening(['custom'])) tracker.observe(event);
+      const turn = tracker.inspectTurn()!;
+      tracker.observe({ type, stop_reason: { type: 'end_turn' } });
+      expect(turn.state.waiting).toBeUndefined();
+      expect(turn.state.outstanding.size).toBe(0);
+    },
+  );
 });
 
 describe('whole turn state', () => {
@@ -2837,6 +2951,7 @@ describe('whole turn state', () => {
       turn.state.starts,
       turn.state.recorded,
       turn.state.blocking,
+      turn.state.outstanding,
       turn.state.tools,
     ]) {
       // The maps' value types differ; only key order and retention matter here.
