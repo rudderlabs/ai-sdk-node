@@ -46,7 +46,7 @@ import type {
   TracingProcessor,
 } from '@openai/agents';
 import { beginIntegrationSpan, type IntegrationSpan } from '../core/span.js';
-import { state } from '../core/state.js';
+import { continuedInteraction, state } from '../core/state.js';
 import { BoundedMap, BoundedSet } from '../core/bounded.js';
 import { currentInteraction } from '../core/context.js';
 import type { GenAiMessage, GenAiPart, GenAiToolCall } from '../core/call-content.js';
@@ -114,6 +114,8 @@ export interface OpenAIAgentsTrackingOptions extends Omit<
 interface RunTracking {
   interaction: Interaction;
   finished?: boolean;
+  /** The activation token the run started under; work under a newer one is not the run's own. */
+  activation?: object | undefined;
   /** Successful observed top-level model invocations in this segment. */
   calls: ModelCall[];
   /** Models resolved by an observable provider or supplied directly by the running agent. */
@@ -165,6 +167,30 @@ interface RunTracking {
 type AnyAgent = Agent<any, any>;
 const runs = new AsyncLocalStorage<RunTracking>();
 const modelCalls = new AsyncLocalStorage<ModelCall>();
+
+/**
+ * Whether work started now is the run's own. An interaction the app activates inside the run
+ * (`aiInteraction`, `aiTask`, `interaction.run`; a join alone does not count) owns the work started
+ * in it, with its capture policy. Re-activating the run's own interaction keeps it the run's.
+ */
+function ownedByRun(run: RunTracking): boolean {
+  return (
+    state.activationStore.getStore() === run.activation ||
+    currentInteraction() === continuedInteraction(run.interaction)
+  );
+}
+
+/** The unfinished tracked run whose own work this is, if any. */
+function owningRun(): RunTracking | undefined {
+  const run = runs.getStore();
+  return run && !run.finished && ownedByRun(run) ? run : undefined;
+}
+
+/** Inside a tracked run, under an interaction the app activated there: recorded like a nested run. */
+function explicitlyScoped(): boolean {
+  const run = runs.getStore();
+  return run !== undefined && !ownedByRun(run);
+}
 interface ModelCall {
   run: RunTracking;
   model: Model;
@@ -277,7 +303,8 @@ function observeModelSpans(): void {
       const call = modelCalls.getStore();
       if (call?.adapter)
         observeSafely(this, 'NoopSpan.start observation', () => {
-          if (this.spanData.type === 'generation') call.span = this;
+          // A model run under an interaction activated inside this call is not this call.
+          if (this.spanData.type === 'generation' && !explicitlyScoped()) call.span = this;
         });
       return start.call(this);
     };
@@ -360,9 +387,9 @@ function observeModel(model: Model, run?: RunTracking): Model {
     'getResponse',
     (original) =>
       function (this: Model, request) {
-        const active = runs.getStore();
-        if (!active || active.finished || active.interaction.ended)
-          return original.call(this, request);
+        // Not a call of the run when an interaction the app activated inside it owns it.
+        const active = owningRun();
+        if (!active || active.interaction.ended) return original.call(this, request);
         const call = observeSafely(this, 'getResponse observation', () =>
           newModelCall(this, active),
         );
@@ -388,9 +415,8 @@ function observeModel(model: Model, run?: RunTracking): Model {
     'getStreamedResponse',
     (original) =>
       function (this: Model, request) {
-        const active = runs.getStore();
-        if (!active || active.finished || active.interaction.ended)
-          return original.call(this, request);
+        const active = owningRun();
+        if (!active || active.interaction.ended) return original.call(this, request);
         const call = observeSafely(this, 'getStreamedResponse observation', () =>
           newModelCall(this, active),
         );
@@ -451,8 +477,8 @@ function observeProvider(provider: ModelProvider): void {
     'getModel',
     (original) =>
       function (this: ModelProvider, name) {
-        const run = runs.getStore();
-        if (!run || run.finished || run.interaction.ended) return original.call(this, name);
+        const run = owningRun();
+        if (!run || run.interaction.ended) return original.call(this, name);
         const model = original.call(this, name);
         const observe = (resolved: Model) =>
           observeSafely(this, 'getModel observation', () => observeModel(resolved, run)) ??
@@ -986,6 +1012,8 @@ interface SpanNode {
   call?: ModelCall | undefined;
   /** Started inside joinInteraction, outside any tracked run. */
   joined?: boolean | undefined;
+  /** Started inside a tracked run under an interaction the app activated there: not the run's own. */
+  scoped?: boolean | undefined;
 }
 
 // Processors are awaited sequentially by Agents, so their callbacks cannot capture
@@ -994,6 +1022,8 @@ interface SpanNode {
 const SPAN_START_CAPTURE = Symbol.for('@rudderstack/ai.agents.span-start-capture');
 interface StartOwner {
   interaction: Interaction | undefined;
+  /** See {@link SpanNode.scoped}. */
+  scoped?: boolean | undefined;
 }
 interface StartCapture {
   owners: WeakMap<Span<SpanData>, StartOwner>;
@@ -1038,9 +1068,10 @@ function observeSpanStarts(): { capture: StartCapture; release: () => void } {
       const wrapped: typeof original = function (this: Span<SpanData>) {
         safe(() => {
           if (!this.startedAt && !owners.has(this)) {
-            const run = runs.getStore();
+            const run = owningRun();
             owners.set(this, {
-              interaction: run && !run.finished ? run.interaction : currentInteraction(),
+              interaction: run ? run.interaction : currentInteraction(),
+              scoped: explicitlyScoped(),
             });
           }
         }, WHERE);
@@ -1240,12 +1271,14 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     if (!state.config.emitSpans) {
       safe(() => {
         if (span.type === 'trace.span' && !this.#startCapture.capture.owners.has(span)) return;
-        // Work of a tracked run counts for that run, even inside joinInteraction.
-        const run = runs.getStore();
+        // Work of a tracked run counts for that run, even inside joinInteraction; an
+        // interaction the app activated inside the run owns the work started there.
+        const origin = this.#startCapture.capture.owners.get(span);
+        const run = owningRun();
         const interaction =
-          this.#startCapture.capture.owners.get(span)?.interaction ??
-          (run && !run.finished ? run.interaction : state.interactionStore.getStore());
-        const call = modelCalls.getStore();
+          origin?.interaction ?? (run ? run.interaction : state.interactionStore.getStore());
+        const scoped = origin?.scoped ?? explicitlyScoped();
+        const call = scoped ? undefined : modelCalls.getStore();
         if (call?.adapter && span.spanData.type === 'generation') call.span = span;
         this.#spans.set(span.spanId, {
           parentId: span.parentId,
@@ -1254,6 +1287,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
           interaction: interaction && runs.getStore() ? interaction : undefined,
           run: runs.getStore(),
           call,
+          scoped,
         });
         this.#modelCallStarted(span);
         const ids =
@@ -1332,10 +1366,11 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       if (origin) startedInteraction = origin.interaction;
       const reserved = this.#ids.get(`${span.traceId}:${span.spanId}`);
       if (reserved?.span?.ctx.ended) return;
-      // Work of a tracked run counts for that run. Other spans started inside joinInteraction
-      // count there, without moving their trace's owner.
-      const run = runs.getStore();
-      const runInteraction = run && !run.finished ? run.interaction : undefined;
+      // Work of a tracked run counts for that run, unless the app activated an interaction inside
+      // it (that one owns its work). Other spans started inside joinInteraction count there,
+      // without moving their trace's owner.
+      const runInteraction = owningRun()?.interaction;
+      const scoped = origin?.scoped ?? explicitlyScoped();
       const scope = state.joinStore.getStore();
       const joined = scope?.interaction;
       const joins =
@@ -1353,7 +1388,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
           : (reserved?.interaction ?? runInteraction ?? startedInteraction ?? traceOwner);
       const owner = joins ? traceOwner : interaction;
       if (owner) this.#interactions.set(span.traceId, owner);
-      const call = modelCalls.getStore();
+      const call = scoped ? undefined : modelCalls.getStore();
       if (call?.adapter && span.spanData.type === 'generation') call.span = span;
       this.#spans.set(span.spanId, {
         sdkSpan: span,
@@ -1365,6 +1400,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
         run: runs.getStore(),
         call,
         joined: joins,
+        scoped,
       });
       const data = span.spanData;
       const operation =
@@ -1580,8 +1616,14 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
   /** A top-level model call starts: the run's earlier failed call, if any, was not its last. */
   #modelCallStarted(span: Span<SpanData>): void {
     const type = span.spanData.type;
-    const run = this.#spans.get(span.spanId)?.run;
-    if ((type !== 'generation' && type !== 'response') || !run || this.#nested(span.parentId))
+    const node = this.#spans.get(span.spanId);
+    const run = node?.run;
+    if (
+      (type !== 'generation' && type !== 'response') ||
+      !run ||
+      node.scoped ||
+      this.#nested(span.parentId)
+    )
       return;
     run.modelSpans = true;
     run.failedCall = undefined;
@@ -1594,7 +1636,8 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     const run = node?.run;
     if ((data.type !== 'generation' && data.type !== 'response') || !interaction || !run) return;
     if (interaction.ended) return;
-    let nested = false;
+    // Work of an interaction the app activated inside the run is recorded like a nested run's.
+    let nested = node.scoped === true;
     let agentName: string | undefined;
     for (let id = node.parentId; id; id = this.#spans.get(id)?.parentId ?? null) {
       const parent = this.#spans.get(id);
@@ -1845,6 +1888,14 @@ async function begin(
   return { interaction, owned, run };
 }
 
+/** Runs `fn` as the run's own work: an interaction activated later inside it owns its work. */
+function runIn<T>(interaction: Interaction, run: RunTracking, fn: () => T): T {
+  return interaction.run(() => {
+    run.activation = state.activationStore.getStore();
+    return runs.run(run, fn);
+  });
+}
+
 function finishOk(
   interaction: Interaction,
   owned: boolean,
@@ -2015,7 +2066,7 @@ export async function trackedRun<TAgent extends AnyAgent, TContext = undefined>(
   const { interaction, owned, run } = begun;
   let result: RunResult<TContext, TAgent>;
   try {
-    result = await interaction.run(() => runs.run(run, () => runner.run(agent, input, runOptions)));
+    result = await runIn(interaction, run, () => runner.run(agent, input, runOptions));
   } catch (error) {
     safe(() => finishError(interaction, owned, run, error));
     throw error;
@@ -2045,7 +2096,7 @@ export async function trackedRunStreamed<TAgent extends AnyAgent, TContext = und
   const { interaction, owned, run } = begun;
   let result: StreamedRunResult<TContext, TAgent>;
   try {
-    result = await interaction.run(() => runs.run(run, () => runner.run(agent, input, options)));
+    result = await runIn(interaction, run, () => runner.run(agent, input, options));
   } catch (error) {
     safe(() => finishError(interaction, owned, run, error));
     throw error;

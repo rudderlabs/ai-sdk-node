@@ -2570,10 +2570,11 @@ export class Interaction {
     if (state.interactionStore.getStore() !== this)
       for (const resolve of [...state.integrationSpanResolvers]) safe(resolve, 'run.framework');
     const scope = this.#savedScope();
-    if (scope) return state.contextStore.run(scope, () => state.interactionStore.run(this, fn));
-    return aiContext({ agentVersion: this.agentVersion, variant: this.variant }, () =>
-      state.interactionStore.run(this, fn),
-    );
+    // A new activation token marks this as explicit (a join is not), even for the same interaction.
+    const activate = () =>
+      state.activationStore.run({}, () => state.interactionStore.run(this, fn));
+    if (scope) return state.contextStore.run(scope, activate);
+    return aiContext({ agentVersion: this.agentVersion, variant: this.variant }, activate);
   }
 
   /**

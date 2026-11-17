@@ -102,6 +102,12 @@ interface State {
   spanStore: AsyncLocalStorage<SdkSpanContext>;
   /** The innermost `joinInteraction` scope: the joined interaction, and the one it was entered from. */
   joinStore: AsyncLocalStorage<{ interaction: Interaction; outer: Interaction | undefined }>;
+  /**
+   * A fresh token per explicit activation (`interaction.run`, so `aiInteraction` and `aiTask` too);
+   * joins and restored bindings keep the enclosing one. Integrations compare it with the token a
+   * framework run started under, to tell an interaction the app activated inside that run.
+   */
+  activationStore: AsyncLocalStorage<object>;
   integrationSpanResolvers: Set<() => SdkSpanContext | undefined>;
   /** Shared cells let old async bindings follow JSON continuations without retaining a chain of segments. */
   interactionContinuations: WeakMap<Interaction, { current: Interaction }>;
@@ -211,6 +217,7 @@ const fresh = (): State => ({
   },
   spanStore: new AsyncLocalStorage<SdkSpanContext>(),
   joinStore: new AsyncLocalStorage<{ interaction: Interaction; outer: Interaction | undefined }>(),
+  activationStore: new AsyncLocalStorage<object>(),
   integrationSpanResolvers: new Set(),
   interactionContinuations: new WeakMap(),
   callDetails: undefined,
