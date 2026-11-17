@@ -5,6 +5,8 @@ interface Slot {
   ref: WeakRef<Interaction>;
   order: number;
   sequence: number;
+  id: string;
+  pauseToken?: string;
 }
 
 /** One weak slot per object; application IDs are routing keys, never ownership tokens. */
@@ -12,6 +14,7 @@ export class InteractionRegistry {
   readonly #slots = new Map<string, Set<Slot>>();
   // A snapshot may take over a routing slot while its original object is still live.
   readonly #live = new Map<string, Set<Slot>>();
+  readonly #pauses = new Map<string, Slot>();
   readonly #objects = new WeakMap<Interaction, Slot>();
   readonly #forgotten = new FinalizationRegistry<string>((id) => this.#refresh(id));
   #unsafeLookup = new WeakSet<Interaction>();
@@ -66,7 +69,7 @@ export class InteractionRegistry {
   #slot(owner: Interaction): Slot {
     let slot = this.#objects.get(owner);
     if (!slot) {
-      slot = { ref: new WeakRef(owner), order: ++this.#order, sequence: this.#order };
+      slot = { ref: new WeakRef(owner), order: ++this.#order, sequence: this.#order, id: owner.id };
       this.#objects.set(owner, slot);
       this.#forgotten.register(owner, owner.id);
     }
@@ -84,7 +87,11 @@ export class InteractionRegistry {
 
   /** Reopening a pinned object preserves its original lookup position. */
   register(owner: Interaction): void {
-    this.#slot(owner);
+    const slot = this.#slot(owner);
+    if (!owner.paused && slot.pauseToken) {
+      this.#pauses.delete(slot.pauseToken);
+      delete slot.pauseToken;
+    }
     this.#refresh(owner.id);
   }
 
@@ -97,8 +104,24 @@ export class InteractionRegistry {
     this.#refresh(owner.id);
   }
 
+  /** Each pause has its own restore token, independent of public routing IDs. */
+  pause(owner: Interaction, token: string): void {
+    const slot = this.#slot(owner);
+    if (slot.pauseToken) this.#pauses.delete(slot.pauseToken);
+    slot.pauseToken = token;
+    this.#pauses.set(token, slot);
+    this.#refresh(owner.id);
+  }
+
   /** Transfer a paused identity match only when no other live object shares its identity. */
-  restoredSlot(owner: Interaction): Slot | undefined {
+  restoredSlot(owner: Interaction, token?: string): Slot | undefined {
+    if (token !== undefined) {
+      const slot = this.#pauses.get(token);
+      const candidate = slot?.ref.deref();
+      return slot?.id === owner.id && (!candidate || (candidate.paused && !candidate.ended))
+        ? slot
+        : undefined;
+    }
     const matches: Slot[] = [];
     for (const slot of this.#live.get(owner.id) ?? []) {
       const candidate = slot.ref.deref();
@@ -160,7 +183,7 @@ export class InteractionRegistry {
       for (const slot of slots) {
         const owner = slot.ref.deref();
         if (owner && !owner.ended) yield owner;
-        else this.#remove(id, slot);
+        else if (!slot.pauseToken || owner?.ended) this.#remove(id, slot);
       }
       if (!slots.size) this.#slots.delete(id);
     }
@@ -172,6 +195,10 @@ export class InteractionRegistry {
 
   #remove(id: string, slot: Slot): void {
     if (this.#slots.get(id)?.delete(slot)) this.#count--;
+    if (slot.pauseToken) {
+      this.#pauses.delete(slot.pauseToken);
+      delete slot.pauseToken;
+    }
   }
 
   #newer(slot: Slot, previous: Slot): boolean {
@@ -194,7 +221,7 @@ export class InteractionRegistry {
     for (const slot of slots ?? []) {
       const owner = slot.ref.deref();
       if (!owner || owner.ended) {
-        this.#remove(id, slot);
+        if (!slot.pauseToken || owner?.ended) this.#remove(id, slot);
         continue;
       }
       if (!latest || this.#newer(slot, latest)) latest = slot;
@@ -217,6 +244,7 @@ export class InteractionRegistry {
   /** @internal Test isolation, without changing the observed shared Map objects. */
   reset(): void {
     this.#slots.clear();
+    this.#pauses.clear();
     this.#live.clear();
     this.#count = 0;
     this.#unsafeLookup = new WeakSet();

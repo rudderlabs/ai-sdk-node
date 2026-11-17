@@ -61,6 +61,7 @@ import {
 } from '../core/errors.js';
 import {
   startInteraction,
+  recordInteractionCall,
   type Interaction,
   type StartInteractionOptions,
 } from '../core/interaction.js';
@@ -209,7 +210,14 @@ function noteScopedOwner(run: RunTracking, owner: Interaction): void {
 /** Whether an interaction activated inside the run already recorded the call with this response ID. */
 function scopedResponse(run: RunTracking, responseId: string | undefined): boolean {
   if (!responseId || responseId === 'FAKE_ID' || !run.scopedOwners) return false;
-  for (const owner of run.scopedOwners) if (owner.hasResponse(responseId)) return true;
+  for (const owner of run.scopedOwners) {
+    if (
+      typeof owner.hasResponse === 'function'
+        ? owner.hasResponse(responseId)
+        : state.recordedResponseIds.get(owner)?.has(responseId)
+    )
+      return true;
+  }
   return false;
 }
 
@@ -388,7 +396,7 @@ function completeModelCall(call: ModelCall, response: Record<string, unknown>): 
     interaction.capturesCallContent && data?.type === 'generation'
       ? contentProjection(data.input, chatInput)
       : [];
-  interaction.recordCall({
+  recordInteractionCall(interaction, {
     integration: INTEGRATION,
     provider: call.run.provider,
     model: adapterModel(call, response),
@@ -833,7 +841,7 @@ function recordResponses(
     // Adapter invocations already recorded their responses, independent of tracing and IDs. A call
     // made under an interaction the app activated inside the run was recorded there.
     if (!adapter && !scopedResponse(run, text(response.responseId)))
-      interaction.recordCall({
+      recordInteractionCall(interaction, {
         integration: INTEGRATION,
         provider: run.provider,
         model,
@@ -906,7 +914,7 @@ function recordFailedCall(interaction: Interaction, run: RunTracking, error: unk
   if (wasRecorded(error) || !inFlight(run, error)) return;
   const errorType = errorTypeForError(error);
   markRecorded(error, errorType);
-  interaction.recordCall({
+  recordInteractionCall(interaction, {
     integration: INTEGRATION,
     provider: run.provider,
     model: run.failedModel ?? configuredModel(run.currentAgent, run.runner),
@@ -942,7 +950,7 @@ function recordContextUsage(interaction: Interaction, run: RunTracking): void {
     now.reasoningTokens === undefined
       ? {}
       : { reasoningTokens: now.reasoningTokens - (start.reasoningTokens ?? 0) - adapterReasoning };
-  interaction.recordCall({
+  recordInteractionCall(interaction, {
     integration: INTEGRATION,
     provider: run.provider,
     model: run.handedOff ? undefined : configuredModel(run.currentAgent, run.runner),
@@ -1778,7 +1786,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       spanModel;
     // The run's RunResult may hold this response too (a scope inside the run's own model).
     if (node.scoped) noteScopedOwner(run, interaction);
-    interaction.recordCall({
+    recordInteractionCall(interaction, {
       integration: INTEGRATION,
       provider: run.provider,
       // The configured name for the run's own agents, as the RunResult reports them.

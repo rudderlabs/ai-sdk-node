@@ -525,9 +525,11 @@ describe('an interaction of another SDK copy, reached through the shared registr
   const olderCopy = (i: sdk.Interaction, missing: string[]) => {
     for (const key of missing) Object.defineProperty(i, key, { value: undefined });
     // Reached through the registry both copies share, as joinInteraction looks it up.
-    expect((state.openInteractions.get(i.id) ?? state.pausedInteractions.get(i.id))?.deref()).toBe(
-      i,
-    );
+    expect(
+      [state.openInteractions.get(i.id), ...state.pausedInteractions.values()].some(
+        (ref) => ref?.deref() === i,
+      ),
+    ).toBe(true);
     return i;
   };
   let responses = 0;
@@ -670,7 +672,9 @@ describe('an interaction of another SDK copy, reached through the shared registr
     target.pause();
     olderCopy(target, ['paused', 'runJoined']);
     try {
-      expect(state.pausedInteractions.get(target.id)?.deref()).toBe(target);
+      expect([...state.pausedInteractions.values()].some((ref) => ref.deref() === target)).toBe(
+        true,
+      );
       joinInteraction({ interactionId: target.id }, () =>
         expect(sdk.currentInteraction()).toBeUndefined(),
       );
@@ -705,3 +709,68 @@ describe('an interaction of another SDK copy, reached through the shared registr
     }
   });
 });
+
+it.each([false, true])(
+  'keeps the first manual span trace lazy without an explicit parent (spans=%s)',
+  async (emitSpans) => {
+    const { context, trace, TraceFlags } = await import('@opentelemetry/api');
+    const { AsyncLocalStorageContextManager } = await import('@opentelemetry/context-async-hooks');
+    context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+    const a = setup({ emitSpans });
+    const i = startInteraction({ userId: 'u' });
+    const parent = {
+      traceId: '1234567890abcdef1234567890abcdef',
+      spanId: '1234567890abcdef',
+      traceFlags: TraceFlags.SAMPLED,
+    };
+    try {
+      context.with(trace.setSpanContext(context.active(), parent), () => {
+        joinInteraction({ interactionId: i.id }, () => {
+          expect(i.pause()?.sdk_trace_id).toBeUndefined();
+          i.resume();
+          span({ name: 'first', operation: 'retrieval' }, () => {});
+        });
+      });
+      i.end();
+      if (emitSpans) {
+        const emitted = a.one('ai_otel_span').properties;
+        expect(emitted.trace_id).toBe(parent.traceId);
+        expect(emitted.parent_span_id).toBe(parent.spanId);
+      }
+    } finally {
+      i.end();
+      context.disable();
+    }
+  },
+);
+
+it.each(['', 'bad-parent', '0000000000000000', 'ABCDEF0123456789'])(
+  'an ignored malformed parent preserves the first manual span OTel parent: %s',
+  async (parentSpanId) => {
+    const { context, trace, TraceFlags } = await import('@opentelemetry/api');
+    const { AsyncLocalStorageContextManager } = await import('@opentelemetry/context-async-hooks');
+    context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
+    const a = setup({ emitSpans: true });
+    const i = startInteraction({ userId: 'u' });
+    const parent = {
+      traceId: '1234567890abcdef1234567890abcdef',
+      spanId: '1234567890abcdef',
+      traceFlags: TraceFlags.SAMPLED,
+    };
+    try {
+      context.with(trace.setSpanContext(context.active(), parent), () => {
+        joinInteraction({ interactionId: i.id, parentSpanId }, () => {
+          span({ name: 'first', operation: 'retrieval' }, () => {});
+        });
+      });
+      i.end();
+      expect(a.one('ai_otel_span').properties).toMatchObject({
+        trace_id: parent.traceId,
+        parent_span_id: parent.spanId,
+      });
+    } finally {
+      i.end();
+      context.disable();
+    }
+  },
+);

@@ -5,7 +5,13 @@ import { contentProjection } from '../core/capture-value.js';
  * @packageDocumentation
  */
 import { errorTypeForError, statusForErrorType } from '../core/errors.js';
-import { callOptions, nonEmpty, type CallOptions, type Interaction } from '../core/interaction.js';
+import {
+  callOptions,
+  nonEmpty,
+  recordInteractionCall,
+  type CallOptions,
+  type Interaction,
+} from '../core/interaction.js';
 import type { GenAiMessage, GenAiPart } from '../core/call-content.js';
 import {
   audioMime,
@@ -420,7 +426,7 @@ function chatInterceptor(
             args: chatToolArgs(t),
           })),
       );
-      const recorded = interaction.recordCall({
+      const recorded = recordInteractionCall(interaction, {
         integration: INTEGRATION,
         provider,
         model: gateway.model ?? response.model ?? requestedModel,
@@ -539,7 +545,7 @@ function recordResponse(
     const reason = response.incomplete_details?.reason;
     finishReason = (reason && INCOMPLETE[reason]) ?? reason ?? response.status;
   }
-  const recorded = interaction.recordCall({
+  const recorded = recordInteractionCall(interaction, {
     integration: INTEGRATION,
     provider,
     model: gateway.model ?? response.model ?? requestedModel,

@@ -1,5 +1,5 @@
 import { captureValue, serializerRunning } from './capture-value.js';
-import { BoundedMap } from './bounded.js';
+import { BoundedMap, BoundedSet } from './bounded.js';
 import { skippedSpanCalls, validSpanSource, type SpanSource } from './span-call-rules.js';
 import { finishWrapperSpan, newTraceId, type WrapperSpan } from './span.js';
 import { randomUUID } from 'node:crypto';
@@ -299,6 +299,8 @@ export interface PauseOptions {
  */
 export interface PausedInteraction {
   interaction_id: string;
+  /** Opaque identity of this pause; only its saved contexts may follow an in-process restore. */
+  pause_token?: string;
   conversation_id: string;
   trigger: Trigger;
   /** Pauses so far, this one included. */
@@ -1103,6 +1105,7 @@ export class Interaction {
   traceId: string | undefined;
   /** @internal W3C trace shared by SDK spans, persisted in pause snapshots. */
   #sdkTraceId: string | undefined;
+  #pauseToken: string | undefined;
   /** @internal The lazily allocated SDK span trace; independent of application traceId. */
   get sdkTraceId(): string {
     return this.spanTraceId();
@@ -1298,12 +1301,13 @@ export class Interaction {
       disconnected: o.disconnected,
       identityFromCookies: false,
     };
-    const previous = resume ? interactionOwners.restoredSlot(this) : undefined;
+    const token = resume && typeof r?.pause_token === 'string' ? r.pause_token : undefined;
+    const previous = resume ? interactionOwners.restoredSlot(this, token) : undefined;
     this.#untracked = !(safe(() => admit(previous !== undefined), 'Interaction') ?? true);
     if (this.#untracked) return;
     if (previous) {
       const original = previous.ref.deref();
-      if (original) {
+      if (original && token) {
         const binding = state.interactionContinuations.get(original) ?? { current: this };
         binding.current = this;
         state.interactionContinuations.set(original, binding);
@@ -2719,7 +2723,8 @@ export class Interaction {
     this.#pausing = true;
     this.#pauseCount++;
     this.#endAfterStreams = false;
-    interactionOwners.register(this);
+    this.#pauseToken = randomUUID();
+    interactionOwners.pause(this, this.#pauseToken);
     try {
       if (!this.#clientDisconnected && this.#disconnected && safe(this.#disconnected) === true)
         this.#clientDisconnected = true;
@@ -2993,6 +2998,7 @@ export class Interaction {
       successful_call_sequence: this.#lastOk ? this.#lastOk.seq + 1 : 0,
       pending_compactions: this.#compactions,
     };
+    if (this.#pauseToken) s.pause_token = this.#pauseToken;
     if (this.#sdkTraceId) s.sdk_trace_id = this.#sdkTraceId;
     // Only `call_index` needs it, which is sent with `emitLlmCalls`.
     if (this.#callSeq && state.config.emitLlmCalls) s.call_sequence = this.#callSeq;
@@ -4302,4 +4308,22 @@ export function interactionForCall({
     }),
     true,
   ];
+}
+
+/** @internal Record through an SDK copy that may predate the response-history query. */
+export function recordInteractionCall(interaction: Interaction, call: LlmCall): boolean {
+  const responseId = call.responseId;
+  const recorded = interaction.recordCall(call);
+  if (recorded && responseId && typeof interaction.hasResponse !== 'function') {
+    let seen = state.recordedResponseIds.get(interaction);
+    if (!seen) {
+      seen = new BoundedSet<string>(
+        'interaction.responseIds',
+        () => state.config.limits.maxCallsPerInteraction,
+      );
+      state.recordedResponseIds.set(interaction, seen);
+    }
+    seen.add(responseId);
+  }
+  return recorded;
 }

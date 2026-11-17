@@ -60,6 +60,7 @@ interface Case {
   /** Another trace processor ahead of RudderStack's holds every span start until the run ends. */
   delayed?: boolean;
   outerCapture?: CaptureContent;
+  olderCopy?: boolean;
 }
 
 interface Outcome {
@@ -110,6 +111,7 @@ async function scenario(c: Case): Promise<Outcome> {
     captureContent: false,
     analytics: childClient,
   });
+  if (c.olderCopy) Object.defineProperty(child, 'hasResponse', { value: undefined });
   const scoped = <T>(fn: () => T): T =>
     [...c.scopes]
       .reverse()
@@ -374,5 +376,13 @@ it.each(matrix)(
   async (c) => {
     const failed = { ...c, failure: true, placement: 'nested-run' as const };
     expectOneOwner(failed, await scenario(failed));
+  },
+);
+
+it.each(matrix.filter((c) => c.scopes.at(-1) === 'child'))(
+  'an older SDK child without hasResponse retains its call and the run finalizes: $api, streamed=$streamed, spans=$emitSpans, scopes=$scopes',
+  async (c) => {
+    const older = { ...c, olderCopy: true };
+    expectOneOwner(older, await scenario(older));
   },
 );

@@ -133,7 +133,10 @@ interface State {
   recordedErrorTypes: WeakMap<object, string>;
   /** Interactions not yet ended, by id, so finished spans can report into them. */
   openInteractions: Map<string, WeakRef<Interaction>>;
-  /** Paused interactions, by id, shared by the ESM and CommonJS copies so spans resolve them. */
+  /** All tracked objects, including simultaneous runs that reuse a public ID. */
+  /** Response IDs recorded through newer observers into an older interaction without hasResponse. */
+  recordedResponseIds: WeakMap<Interaction, Set<string>>;
+  /** Paused interactions, by per-pause token, shared by the ESM and CommonJS copies so spans resolve them. */
   pausedInteractions: Map<string, WeakRef<Interaction>>;
   /** Per-object ownership shared with current and keyed-only older SDK copies. */
   interactionRegistry?: InteractionRegistry;
@@ -238,6 +241,7 @@ const fresh = (): State => ({
   recordedErrors: new WeakSet<object>(),
   recordedErrorTypes: new WeakMap<object, string>(),
   openInteractions: new Map<string, WeakRef<Interaction>>(),
+  recordedResponseIds: new WeakMap<Interaction, Set<string>>(),
   pausedInteractions: new Map<string, WeakRef<Interaction>>(),
   untracked: new AsyncLocalStorage<boolean>(),
   clients: new Set<WeakRef<object>>(),

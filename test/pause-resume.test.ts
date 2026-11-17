@@ -503,6 +503,7 @@ describe('pause', () => {
     interaction.recordCall(call);
     const paused = interaction.pause({ reason: 'approval' });
     expect(paused).toEqual({
+      pause_token: expect.any(String),
       interaction_id: interaction.id,
       conversation_id: 'c',
       user_id: 'u',
@@ -1917,10 +1918,10 @@ describe('review round 4', () => {
   it('shares paused runs across module copies through the SDK state', () => {
     setup();
     const i = startInteraction({ userId: 'u' });
-    i.pause();
-    expect(state.pausedInteractions.get(i.id)?.deref()).toBe(i);
+    const snapshot = i.pause()!;
+    expect(state.pausedInteractions.get(snapshot.pause_token!)?.deref()).toBe(i);
     i.resume();
-    expect(state.pausedInteractions.has(i.id)).toBe(false);
+    expect(state.pausedInteractions.has(snapshot.pause_token!)).toBe(false);
     i.end();
   });
 

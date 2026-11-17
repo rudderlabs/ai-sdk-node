@@ -33,7 +33,7 @@ const FOREIGN =
 function isPaused(interaction: Interaction): boolean {
   const paused = readField(() => interaction.paused);
   if (typeof paused === 'boolean') return paused;
-  return state.pausedInteractions.get(interaction.id)?.deref() === interaction;
+  return [...state.pausedInteractions.values()].some((ref) => ref.deref() === interaction);
 }
 
 const unavailable = (interaction: Interaction): boolean =>
@@ -105,13 +105,17 @@ export function joinInteraction<T>(options: JoinInteractionOptions, fn: () => T)
     // The parent matters only with spans on; an unreadable one is malformed, not fatal.
     const parentSpanId = state.config.emitSpans ? field(options, 'parentSpanId') : undefined;
     // Another SDK copy without an SDK trace for the interaction cannot take a parent.
-    const traceable = typeof readField(() => interaction.sdkTraceId) === 'string';
+    const validParent =
+      typeof parentSpanId === 'string' &&
+      /^[a-f0-9]{16}$/.test(parentSpanId) &&
+      !/^0+$/.test(parentSpanId);
+    const traceable = validParent && typeof readField(() => interaction.sdkTraceId) === 'string';
     const parent =
       parentSpanId !== undefined && traceable ? joinedParent(interaction, parentSpanId) : undefined;
     if (parentSpanId !== undefined && !parent)
       warnOnce(
         'join:parent',
-        traceable
+        !validParent || traceable
           ? 'joinInteraction: parentSpanId must be 16 lowercase hex characters, not all zero; ignored'
           : 'joinInteraction: the interaction belongs to another copy of @rudderstack/ai that cannot parent spans; parentSpanId ignored',
         WARN_EVERY_MS,
