@@ -334,7 +334,7 @@ export class SessionTracker {
       case 'session.status_running':
       case 'session.status_rescheduled':
         if (this.#turn) this.#turn.waiting = undefined;
-        else if (this.#runningAt === undefined) this.#running(at);
+        else if (this.#runningOwner === undefined) this.#running(at);
         return;
       // Only a turn in progress sends these: they start it.
       case 'agent.thinking':
@@ -423,7 +423,7 @@ export class SessionTracker {
       case 'session.error': {
         // An error while the session runs (a repository that cannot be cloned), or that ends a
         // paused session, belongs to a turn.
-        if (!this.#turn && this.#runningAt !== undefined) this.#open(type, at);
+        if (!this.#turn && this.#runningOwner !== undefined) this.#open(type, at);
         const turn = this.#turn ?? this.#ending(type, at);
         this.#error(turn, event);
         return;
@@ -465,7 +465,7 @@ export class SessionTracker {
     // A running session whose stream stopped before any other event still had a turn.
     const turn =
       this.#turn ??
-      (this.#runningAt !== undefined
+      (this.#runningOwner !== undefined
         ? this.#open('session.status_running', this.#runningAt)
         : undefined);
     if (!turn) return;
@@ -484,7 +484,7 @@ export class SessionTracker {
     const paused = !!this.#sessionId && pausedTurns.has(this.#sessionId);
     // A running session that ends before any other event (an agent stopped before its first
     // request) still has a turn.
-    if (!paused && this.#runningAt === undefined) return undefined;
+    if (!paused && this.#runningOwner === undefined) return undefined;
     const turn = this.#open(type, at);
     if (paused) turn.abandoned = true;
     return turn;

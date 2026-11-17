@@ -1827,4 +1827,16 @@ describe('trackSessionEvents', () => {
       expect(bash.reduce((n, t) => n + ((t.error_count as number | undefined) ?? 0), 0)).toBe(1);
     },
   );
+
+  it('ends the answer of a running event without a time, once', async () => {
+    const analytics = setup();
+    const events = [
+      { id: 'sevt_notime_r1', type: 'session.status_running' },
+      { id: 'sevt_notime_r2', type: 'session.status_running' },
+    ];
+    for await (const _ of trackSessionEvents(list(events), { session: { id: 'sesn_no_time' } }));
+    expect(
+      analytics.named('ai_response_received').map((r) => r.properties.response_status),
+    ).toEqual(['cancelled']);
+  });
 });
