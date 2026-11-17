@@ -8,7 +8,12 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { wrapMcpServer, type WrapMcpServerOptions } from '../src/mcp/index.ts';
 import { resetMcpMemory } from '../src/mcp/memory.ts';
-import { clientFromUserAgent } from '../src/mcp/util.ts';
+import {
+  clientFromUserAgent,
+  USER_AGENT_CLIENTS,
+  USER_AGENT_VERSION,
+  USER_AGENT_VERSIONLESS,
+} from '../src/mcp/util.ts';
 import { setup } from './helpers.ts';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- raw JSON-RPC over both SDK lines' transports */
@@ -23,9 +28,21 @@ const fixture = JSON.parse(
     new URL('../spec/fixtures/mcp-client-user-agent-v0.1.json', import.meta.url),
     'utf8',
   ),
-) as { cases: Case[] };
+) as {
+  products: Record<string, string>;
+  version_pattern: string;
+  versionless_products: string[];
+  cases: Case[];
+};
 
 describe('clientFromUserAgent (spec/fixtures/mcp-client-user-agent-v0.1.json)', () => {
+  it('uses the shared product table, version pattern and versionless products', () => {
+    expect(USER_AGENT_CLIENTS).toEqual(fixture.products);
+    expect(USER_AGENT_VERSION.source).toBe(fixture.version_pattern);
+    expect(USER_AGENT_VERSION.flags).toBe('');
+    expect([...USER_AGENT_VERSIONLESS]).toEqual(fixture.versionless_products);
+  });
+
   it.each(fixture.cases)('$name', ({ user_agent, expected }) => {
     const client = clientFromUserAgent(user_agent ?? undefined);
     expect(
@@ -177,6 +194,23 @@ describe.each(['v1', 'v2'] as const)('built-in User-Agent client fallback (%s)',
       client_version: '1.7.4',
     });
   });
+
+  it.each(['name', 'version'] as const)(
+    'falls through when a resolveClient result %s getter throws',
+    async (key) => {
+      const result: Record<string, string> = { name: 'app-client' };
+      Object.defineProperty(result, key, {
+        get(): string {
+          throw new Error('boom');
+        },
+      });
+      const analytics = await server({ resolveClient: () => result }, sdk, 'Cursor/1.7.4');
+      expect(analytics.one('mcp_tool_called').properties).toMatchObject({
+        client_name: 'Cursor',
+        client_version: '1.7.4',
+      });
+    },
+  );
 
   it('applies when clientInfoFallback throws', async () => {
     const analytics = await server(

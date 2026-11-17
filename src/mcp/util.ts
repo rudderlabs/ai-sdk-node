@@ -340,15 +340,21 @@ export function dropOlderThan<K>(map: Map<K, { start: number }>, ms: number, now
 }
 
 /** User-Agent product → the client's own initialize name (spec/fixtures/mcp-client-user-agent-v0.1.json). */
-const USER_AGENT_CLIENTS: Readonly<Record<string, string>> = {
+export const USER_AGENT_CLIENTS: Readonly<Record<string, string>> = {
   'claude-code': 'claude-code',
   claude: 'Anthropic/ClaudeAI',
   cursor: 'Cursor',
   'openai-mcp': 'openai-mcp',
   codex_cli_rs: 'codex-mcp-client',
   opencode: 'opencode',
+  'claude-user': 'Anthropic/ClaudeAI',
+  'codex-mcp-client': 'codex-mcp-client',
+  'copilot-cli': 'copilot-cli',
+  'devin-mcp-client': 'rmcp',
 };
-const USER_AGENT_VERSION = /^[0-9][0-9A-Za-z.+-]{0,31}$/;
+/** Products whose User-Agent version is their own, not the clientInfo version of the name they map to. */
+export const USER_AGENT_VERSIONLESS: ReadonlySet<string> = new Set(['devin-mcp-client']);
+export const USER_AGENT_VERSION = /^[0-9][0-9A-Za-z.+-]{0,31}$/;
 
 /** Built-in last client fallback on HTTP: a known client from the User-Agent's first product token, else `other`. */
 export function clientFromUserAgent(
@@ -362,7 +368,7 @@ export function clientFromUserAgent(
   );
   const name = Object.hasOwn(USER_AGENT_CLIENTS, key) ? USER_AGENT_CLIENTS[key] : undefined;
   if (!name) return { name: 'other' };
-  const version = slash < 0 ? '' : product.slice(slash + 1);
+  const version = slash < 0 || USER_AGENT_VERSIONLESS.has(key) ? '' : product.slice(slash + 1);
   return USER_AGENT_VERSION.test(version) ? { name, version } : { name };
 }
 

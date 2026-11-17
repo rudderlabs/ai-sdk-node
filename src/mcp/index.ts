@@ -654,7 +654,9 @@ class Connection {
     );
     if (!clientLabel(client?.name) && !clientLabel(client?.version) && this.options.resolveClient) {
       try {
-        client = this.options.resolveClient(identifyCtx);
+        const found = this.options.resolveClient(identifyCtx);
+        // Read both inside the guard: a throwing getter falls through to the later sources.
+        client = { name: found?.name, version: found?.version };
       } catch (err) {
         reportError('user_callback', 'mcp.resolveClient', err);
       }
