@@ -545,7 +545,7 @@ Per-interaction overrides, client precedence, cost rules, warehouse column types
 
 ## Advanced: OpenTelemetry export
 
-To send each AI span from your OpenTelemetry instrumentation to RudderStack as well, or to build product events from spans instead of wrapping clients, see [docs/tracing.md](docs/tracing.md). The span events join `ai_response_received` on `interaction_id`; `trace_id` is set from the spans only when you register the processor with `linkTraceId: true` ([the join](docs/tracing.md#the-join)).
+Three setups: product only (the default), traces only (your OpenTelemetry instrumentation and `registerTracing()`), or both (`configure({ emitSpans: true })`); see [choose a setup](docs/tracing.md#choose-a-setup). To send each AI span from your OpenTelemetry instrumentation to RudderStack as well, or to build product events from spans instead of wrapping clients, see [docs/tracing.md](docs/tracing.md). With `emitSpans` and the span processor together, each model call is still sent as one span. The span events join `ai_response_received` on `interaction_id`; `trace_id` is set from the spans only when you register the processor with `linkTraceId: true` ([the join](docs/tracing.md#the-join)).
 
 ## Checking a migration
 

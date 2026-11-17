@@ -14,6 +14,7 @@ import { pendingClassifications } from '../core/classify.js';
 import { currentContext, currentInteraction } from '../core/context.js';
 import { resolveIdentity, type CookieIdentity } from '../core/cookies.js';
 import { reportError, safe } from '../core/debug.js';
+import { sdkOwnsCall } from '../core/span.js';
 import { state, type AiContextValues } from '../core/state.js';
 import type { AnalyticsClient } from '../core/types.js';
 import { ANONYMOUS_ID_ATTRIBUTE, INTERACTION_ID_ATTRIBUTE } from './constants.js';
@@ -163,6 +164,8 @@ class RudderStackSpanProcessor implements SpanProcessor {
 
   // Spans of the SDK's own calls (the classifier): neither exported nor recorded.
   readonly #untracked = new WeakSet<object>();
+  // Shut down: exports nothing, so it never claims or covers a call.
+  #closed = false;
   // Identity a non-AI span would carry, kept off the span (it reaches other exporters) so AI
   // descendants can still inherit it.
   readonly #heldIdentity = new WeakMap<object, Identity>();
@@ -173,6 +176,8 @@ class RudderStackSpanProcessor implements SpanProcessor {
       return;
     }
     safe(() => {
+      // Read application/instrumentation routing before identity tagging adds an ambient ID.
+      const explicitId = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]);
       if (
         this.analytics !== false &&
         (this.preset.isAiSpan ?? isAiSpan)(span) &&
@@ -181,8 +186,55 @@ class RudderStackSpanProcessor implements SpanProcessor {
         currentInteraction()?.resume();
       this.#tag(span, parentContext);
       this.#recordAncestry(span, currentInteraction()?.id);
+      const parent = trace.getSpan(parentContext);
+      if (
+        parent &&
+        span.parentSpanContext?.spanId === parent.spanContext().spanId &&
+        span.parentSpanContext.traceId === parent.spanContext().traceId
+      ) {
+        state.otelSpanParents.set(span, parent);
+        if (state.rawOtelSpansSent.has(span)) state.publishedOtelParents.add(parent);
+      }
+      if (state.config.emitSpans) this.#dedup(span, explicitId);
     });
     this.inner.onStart(span, parentContext);
+  }
+
+  /** Observe nesting once; SDK calls replace outer spans independently of export decisions. */
+  #dedup(span: Span, explicitId: string | undefined): void {
+    if (this.#closed) return;
+    const ambient = currentInteraction() ?? state.spanStore.getStore()?.interaction;
+    const foreign = explicitId !== undefined && explicitId !== ambient?.id;
+    // A foreign route never falls back to the ambient SDK call, even when it is unavailable.
+    const interaction = foreign ? openInteraction(explicitId) : ambient;
+    if (
+      !interaction ||
+      interaction.ended ||
+      (foreign && interaction.paused) ||
+      spanRole(span, this.preset) !== 'llm'
+    )
+      return;
+    const owner = sdkOwnsCall(interaction);
+    if (owner) {
+      const original = span.spanContext();
+      // A preceding processor can synchronously export a child before this onStart.
+      // Keep that published tree; buffering can still project unsent children at export.
+      if (
+        state.publishedOtelParents.has(span) &&
+        (original.traceId !== owner.traceId || original.spanId !== owner.spanId)
+      )
+        return;
+      owner.otelCovered = true;
+      state.coveredOtelCallSpans.add(span);
+      state.otelSpanDelivery.set(span, { owner });
+      return;
+    }
+    if (!state.otelCallSpans.has(span))
+      state.otelCallSpans.set(span, {
+        interactionId: interaction.id,
+        seq: ++state.spanSeq,
+        replaced: false,
+      });
   }
 
   /**
@@ -236,7 +288,42 @@ class RudderStackSpanProcessor implements SpanProcessor {
         recordSpan(span, this.preset, this.analytics);
       }
     });
-    this.inner.onEnd(span);
+    if (state.otelCallSpans.get(span)?.replaced || state.coveredOtelCallSpans.has(span)) return;
+    if (!this.#closed) {
+      this.exporter.setDeliverySpan(span, () => this.#deliverySpan(span));
+      this.inner.onEnd(span);
+    }
+  }
+
+  /** Resolve after user callbacks and batching, so an earlier processor's child sees its owner. */
+  #deliverySpan(span: ReadableSpan): ReadableSpan {
+    let current: object | undefined = span;
+    const seen = new Set<object>();
+    let delivery = state.otelSpanDelivery.get(current);
+    while (!delivery && current && !seen.has(current)) {
+      seen.add(current);
+      current = state.otelSpanParents.get(current);
+      if (current) delivery = state.otelSpanDelivery.get(current);
+    }
+    if (!delivery) return span;
+    const { owner } = delivery;
+    const parent = state.otelSpanParents.get(span);
+    const parentSpanId =
+      parent && state.coveredOtelCallSpans.has(parent)
+        ? owner.spanId
+        : span.parentSpanContext?.spanId;
+    return Object.create(span, {
+      spanContext: { value: () => ({ ...span.spanContext(), traceId: owner.traceId }) },
+      parentSpanContext: {
+        value: parentSpanId
+          ? {
+              ...span.parentSpanContext,
+              traceId: owner.traceId,
+              spanId: parentSpanId,
+            }
+          : undefined,
+      },
+    }) as ReadableSpan;
   }
 
   async forceFlush(): Promise<void> {
@@ -248,6 +335,7 @@ class RudderStackSpanProcessor implements SpanProcessor {
   }
 
   async shutdown(): Promise<void> {
+    this.#closed = true;
     await pendingClassifications();
     await this.inner.shutdown();
   }

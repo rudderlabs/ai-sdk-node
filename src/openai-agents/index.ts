@@ -1,3 +1,4 @@
+import { readField } from '../core/defensive.js';
 /**
  * OpenAI Agents SDK integration: `@rudderstack/ai/openai-agents`.
  *
@@ -1003,7 +1004,12 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
   readonly #traces = new BoundedMap<string, Set<string>>('openai-agents.traces');
   readonly #ids = new BoundedMap<
     string,
-    { id: string; interaction: Interaction | undefined; span?: IntegrationSpan }
+    {
+      id: string;
+      interaction: Interaction | undefined;
+      span?: IntegrationSpan;
+      parentId?: string | null;
+    }
   >('openai-agents.spanIds');
   readonly #endedTraces = new BoundedSet<string>('openai-agents.endedTraces');
   readonly #interactions = new BoundedMap<string, Interaction>('openai-agents.interactions');
@@ -1158,17 +1164,47 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       if (node.span) {
         // Reserve W3C IDs by SDK trace/span identity. A late parent's start uses
         // the same ID, so lazy descendants never fall back to the active span.
-        node.span.ctx.spanId = this.#spanId(span.traceId, span.spanId, interaction);
-        const reservation = this.#ids.get(`${span.traceId}:${span.spanId}`);
-        if (reservation) reservation.span = node.span;
+        const key = `${span.traceId}:${span.spanId}`;
+        // A model span joined to an OTel span keeps that span's ID. A child that started first
+        // reserved another one: point the reservation, and children not yet sent, at the OTel ID.
+        if (node.span.ctx.otelReplaced) {
+          const reserved = this.#ids.get(key);
+          if (reserved) {
+            // Reservations outlive finished nodes, so a sent child's link survives trace cleanup.
+            const sentChild = [...this.#ids.entries()].some(
+              ([childKey, child]) =>
+                childKey.startsWith(`${span.traceId}:`) &&
+                child.parentId === span.spanId &&
+                child.span?.ctx.sent,
+            );
+            if (sentChild) {
+              node.span.ctx.parentSpanId = node.span.ctx.spanId;
+              node.span.ctx.spanId = reserved.id;
+              if (node.span.ctx.otelReplacement) node.span.ctx.otelReplacement.replaced = false;
+              node.span.ctx.otelReplaced = false;
+              node.span.ctx.otelReplacement = undefined;
+            } else {
+              for (const child of this.#spans.values())
+                if (child.traceId === span.traceId && child.parentId === span.spanId && child.span)
+                  child.span.ctx.parentSpanId = node.span.ctx.spanId;
+              reserved.id = node.span.ctx.spanId;
+            }
+          } else this.#ids.set(key, { id: node.span.ctx.spanId, interaction });
+        } else node.span.ctx.spanId = this.#spanId(span.traceId, span.spanId, interaction);
+        const reservation = this.#ids.get(key);
+        if (reservation) {
+          reservation.span = node.span;
+          reservation.parentId = span.parentId;
+        }
         // A delayed end callback can follow interaction end; inspect SDK completion first.
         node.span.detachFromInteraction();
         node.detach = interaction?.beforeEnd(() => {
           if (span.endedAt) this.#recordIntegrationSpan(span);
           else node.span?.end('cancelled');
         });
-        // Framework roots retain the active SDK parent captured at start.
-        if (span.parentId)
+        // Framework roots retain the active SDK parent captured at start. A model span joined to
+        // an OTel span keeps that span's parent, used if it is sent in the OTel span's place.
+        if (span.parentId && !node.span.ctx.otelReplaced)
           node.span.ctx.parentSpanId = this.#spanId(span.traceId, span.parentId, interaction);
         for (const child of this.#spans.values())
           if (child.traceId === span.traceId && child.parentId === span.spanId && child.span)
@@ -1255,7 +1291,8 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       data.output.startsWith(TOOL_ERROR_PREFIX);
     node.detach?.();
     node.span.end(
-      span.error?.message ?? (toolFailed ? 'tool_error' : undefined),
+      readField(() => span.error?.message) ??
+        (span.error ? 'error' : toolFailed ? 'tool_error' : undefined),
       span.endedAt ? Date.parse(span.endedAt) : undefined,
     );
   }

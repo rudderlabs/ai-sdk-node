@@ -45,6 +45,17 @@ function collectStrings(otlp: OtlpTraceRequest): StringHolder[] {
   return out;
 }
 
+/** Apply the same attribute-value floor as delivery, retaining every key and envelope field. */
+export function truncateToMinimum(otlp: OtlpTraceRequest): void {
+  for (const candidate of collectStrings(otlp)) {
+    const shortened =
+      truncateUtf8(candidate.stringValue, MIN_TRUNCATED_VALUE_BYTES) + TRUNCATION_SUFFIX;
+    if (Buffer.byteLength(shortened) < Buffer.byteLength(candidate.stringValue)) {
+      candidate.stringValue = shortened;
+    }
+  }
+}
+
 /**
  * Shortens the longest attribute string values inside `otlp` (in place) until `measure()` fits
  * `maxBytes`. Returns whether anything was truncated and whether the result fits.

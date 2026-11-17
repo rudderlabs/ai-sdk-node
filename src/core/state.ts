@@ -1,4 +1,4 @@
-import type { SdkSpanContext } from './span.js';
+import type { SdkSpanContext, WrapperSpan } from './span.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ClassifierConfig } from './classify.js';
 import type { CreditsFn } from './pricing.js';
@@ -122,6 +122,19 @@ interface State {
   trackedStreams: WeakMap<object, Array<() => void>>;
   /** Pending wrapper completions shared across ESM, CommonJS and other loaded SDK copies. */
   pendingWrapperSpans: Map<object, () => void>;
+  /** Start order of SDK spans and the OTel model-call spans a span processor saw, to tell nesting. */
+  spanSeq: number;
+  /** OTel model-call spans a span processor saw start outside any SDK call span: their interaction and start order. */
+  otelCallSpans: WeakMap<object, OtelCallOwner>;
+  /** Inner model-call spans covered by a sendable SDK call, shared across processors/copies. */
+  coveredOtelCallSpans: WeakSet<object>;
+  /** Covered OTel subtrees export under the SDK owner without changing the app's spans. */
+  otelSpanDelivery: WeakMap<object, { owner: WrapperSpan }>;
+  /** Effective app parents, including children started by an earlier processor's onStart. */
+  otelSpanParents: WeakMap<object, object>;
+  /** Original OTel IDs already handed to a client; their parent cannot subsequently disappear. */
+  rawOtelSpansSent: WeakSet<object>;
+  publishedOtelParents: WeakSet<object>;
   /** Interactions a span processor with `linkTraceId` linked to their spans' trace. */
   traceLinked: WeakSet<object>;
   /** Events were sent since the last flush: the exit hook has something to do. */
@@ -152,6 +165,13 @@ export const DEFAULT_LIMITS: Readonly<Limits> = Object.freeze({
   maxCallsPerInteraction: 1_000,
   maxMapEntries: 10_000,
 });
+
+/** A model-call span observed at start, shared across processors and package copies. */
+export interface OtelCallOwner {
+  interactionId: string;
+  seq: number;
+  replaced: boolean;
+}
 
 // Shared through globalThis so an app that loads both the ESM and the CJS build
 // (dual package hazard) still has one config, one price table and one context.
@@ -194,6 +214,13 @@ const fresh = (): State => ({
   clientSeen: new WeakSet<object>(),
   trackedStreams: new WeakMap<object, Array<() => void>>(),
   pendingWrapperSpans: new Map<object, () => void>(),
+  spanSeq: 0,
+  otelCallSpans: new WeakMap<object, OtelCallOwner>(),
+  coveredOtelCallSpans: new WeakSet<object>(),
+  otelSpanDelivery: new WeakMap(),
+  otelSpanParents: new WeakMap(),
+  rawOtelSpansSent: new WeakSet(),
+  publishedOtelParents: new WeakSet(),
   traceLinked: new WeakSet<object>(),
   unflushed: false,
   shuttingDown: false,

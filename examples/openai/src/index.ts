@@ -20,7 +20,8 @@ const analytics = new Analytics(requireEnv('RUDDERSTACK_WRITE_KEY'), {
   dataPlaneUrl: requireEnv('RUDDERSTACK_DATA_PLANE_URL'),
 });
 // Content capture is opt-in (off by default in the library): review prompts and answers for PII before enabling it in production.
-configure({ analytics, captureContent: true });
+// EMIT_SPANS=1 adds one ai_otel_span per model call: product events and traces, no OpenTelemetry SDK.
+configure({ analytics, captureContent: true, emitSpans: process.env.EMIT_SPANS === '1' });
 
 requireEnv('OPENAI_API_KEY');
 // The OpenAI client reads OPENAI_API_KEY (and OPENAI_BASE_URL, if set) itself.

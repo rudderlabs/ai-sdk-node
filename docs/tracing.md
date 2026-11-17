@@ -10,6 +10,31 @@
 
 Use both and they join on `interaction_id`, and on `trace_id` with `linkTraceId` ([the join](#the-join)).
 
+## Choose a setup
+
+| Setup                  | Turn on                                                          | You get                                                                                                            |
+| ---------------------- | ---------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
+| Product only (default) | Wrappers or framework integrations inside `aiInteraction`        | `ai_response_received` and the other product events; no spans                                                      |
+| Traces only            | Your OpenTelemetry instrumentation and `registerTracing()`       | One `ai_otel_span` per AI span; no product events unless you pass `productEvents: true`                            |
+| Both                   | `configure({ emitSpans: true })` with your wrappers/integrations | Product events plus one `ai_otel_span` per model call, tool, retrieval and agent step; no OpenTelemetry SDK needed |
+
+```ts
+// Product only
+configure({ analytics });
+const openai = wrapOpenAI(new OpenAI());
+await aiInteraction({ userId, conversationId }, () => openai.responses.create({ model, input }));
+
+// Traces only: keep your instrumentation (OpenLLMetry, OpenInference, @opentelemetry/instrumentation-openai, ...)
+const tracing = registerTracing({ analytics });
+
+// Both: one flag on the product setup
+configure({ analytics, emitSpans: true });
+const openai = wrapOpenAI(new OpenAI());
+await aiInteraction({ userId, conversationId }, () => openai.responses.create({ model, input }));
+```
+
+Already exporting OpenTelemetry spans and adding `emitSpans`? Keep the processor: each model call is still sent once ([one span per call](#one-span-per-call-with-the-span-processor)). Examples: [`openai`](../examples/openai) (product only; `EMIT_SPANS=1` adds spans) and [`tracing-openai-instrumentation`](../examples/tracing-openai-instrumentation) (traces only; `TRACING_SETUP=both` adds the wrapper with `emitSpans`, still one span per call). In `both` mode the instrumentation example also registers an in-memory APM exporter and prints the original instrumentation span's name and IDs at shutdown. The SDK span keeps its own span ID and shares the instrumentation span's trace ID.
+
 Install the pinned OpenTelemetry peers (`@opentelemetry/api` `1.9.1`, `@opentelemetry/sdk-trace-base` and `-node` `2.12.0`):
 
 ```sh
@@ -48,9 +73,28 @@ Manual and wrapper spans nest under the nearest active SDK span through async co
 
 All SDK spans keep `context.wrapperLibrary.integration: "tracing"` and schema v0.1. The OTLP attribute `rudderstack.span_source` is `wrapper`, `manual` or `integration`. Chat spans include GenAI provider, request/response model, tokens, finish reasons and error status. Content follows `captureContent`: input/output messages work even with `emitLlmCalls` off, are masked and share the exporter's sensitive-key stripping and size truncation. Nested byte containers and cyclic edges are stripped; Maps use stringified primitive keys and omit object or symbol keys; Sets become arrays.
 
-Google GenAI automatic function calling is a platform limit: one chat span covers the entire request and its AFC turns, and only the final response report has `span_id`. The Node wrapper currently combines those turns into that final product call report. Framework integrations do not emit spans through `emitSpans`.
+Google GenAI automatic function calling is a platform limit: one chat span covers the entire request and its AFC turns, and only the final response report has `span_id`. The Node wrapper currently combines those turns into that final product call report.
 
-Interim behavior: enabling both `emitSpans` and the OpenTelemetry processor can produce two spans for the same call until processor deduplication is implemented.
+### One span per call with the span processor
+
+When `emitSpans` and a RudderStack span processor (`registerTracing`, `createSpanProcessor` or the Vercel AI SDK variants) both see a model call, the SDK span is the one sent when it has an analytics client and its mandatory core fits the span size budget with room for completion timing and status. Otherwise the OTel span exports normally, and the SDK span follows its ordinary delivery path.
+
+- An OpenTelemetry model-call span (the conventions [below](#product-events-from-spans): GenAI `chat` / `text_completion` / `generate_content`, OpenInference `LLM`, older OpenLLMetry `llm.request.type`, the Vercel preset's `doGenerate` / `doStream`) that starts inside any active wrapper call or integration chat ancestor in the current interaction is dropped by every RudderStack processor using a shared coverage mark, including across package copies and mixed presets. Manual tool, retrieval and agent middleware do not hide the call ancestor; ancestry stops at the interaction boundary. Other processors receive it unchanged. Exported descendants of a covered OTel model span keep their span IDs in the SDK owner’s trace; direct children use the SDK owner as parent, and deeper parent links stay intact. APM spans and user callbacks keep the original OTel data. Span-built product events still count the call once.
+- For an active, still-recording model-call span observed by a processor outside an SDK call in the same open interaction, the first SDK call that starts directly inside it takes its place. The SDK span adopts its trace ID, span ID and parent span ID, and fixes the interaction's SDK trace, including pause snapshots. It sends normally through the SDK's own path; `ai_llm_response_received.span_id` carries the adopted ID. Later direct SDK calls inside that OTel span are ordinary children of that ID. Every RudderStack processor synchronously drops the replaced OTel span at end using a mark shared across processors and package copies. Filters, sampling, batching, tracing-client failures and processor shutdown do not decide SDK call delivery. Streaming completion can send the adopted SDK span after the OTel span ended.
+- An outer model-call span with no SDK call inside is exported normally. A newer SDK span in between prevents adoption; the innermost active SDK span decides by start order.
+
+The trade-off: RudderStack receives SDK attributes and the SDK call's timing under the OTel span's IDs, rather than the application's span attributes and timing. Non-RudderStack processors (APM) receive the original OTel span unchanged. No SDK attributes are copied onto it; usual processor identity tagging still applies.
+
+Matching uses active context nesting, never times or model names. Limits:
+
+- An SDK span that replaced or covered an OTel span sheds optional fields in this order after ordinary string truncation: (1) content span/resource/scope attributes and events identified by [`span-content-keys-v0.1.json`](../spec/fixtures/span-content-keys-v0.1.json), OTLP `status.message` and property `status_message`; (2) all other optional span attributes, resource/scope attributes, events, links, optional `gen_ai` entries and properties, and span `droppedAttributesCount`, `droppedEventsCount`, `droppedLinksCount`. Each group sheds largest compact-JSON UTF-8 value first; ties follow the [shared delivery rule](../spec/fixtures/FIXTURE-FORMAT.md#sdk-span-delivery-budget). The message identity/context, span IDs/name/kind/timing/status, session/interaction/conversation IDs, OTLP envelope/scope and core GenAI summary are never shed. Core span attribute keys, when present at admission, are `gen_ai.operation.name`, `gen_ai.provider.name`, `gen_ai.system`, `gen_ai.request.model`, `gen_ai.conversation.id`, `rudderstack.interaction_id`, `rudderstack.span_source`, `user.id`, `rudderstack.anonymous_id`. String shortening or shedding sets `truncated: true`; an ordinary oversized non-dedup span still drops.
+- When RudderStack processors replace an OTel model span, the SDK span is the one kept; if the SDK's own client fails to deliver, that span is lost, as the call's product events are.
+- If an earlier processor or admission hook already sent a child under an OTel model’s original IDs before RudderStack observed that parent, keep the original OTel parent as well as the SDK span. Buffered children still resolve to the SDK owner at export.
+- Instrumentations that never make their span active cannot be matched.
+- An OpenAI Agents generation or response whose start callback arrives after a child reserved its ID repoints that reservation and unsent children only if no child was sent. If any child was already sent, it keeps the reserved ID, clears the replacement mark and sends normally; the OTel span also exports, preserving both trees.
+- The bare `RudderStackSpanExporter` has no start hook; use the processor.
+- A span is classified when it starts: model-call attributes added later cannot enable adoption. A recording unsampled span observed at start is eligible.
+- An explicit `rudderstack.interaction_id` present before processor identity tagging and different from the ambient interaction's ID prevents coverage or adoption by that ambient interaction. Only the open, unpaused interaction it names can cover or adopt it through its own SDK calls; ended, paused or unknown routes export normally. Spans with no explicit ID or the ambient interaction's own ID deduplicate as above. Ended spans never adopt.
 
 ## Entry points
 

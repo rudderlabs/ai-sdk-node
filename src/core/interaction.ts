@@ -1037,7 +1037,8 @@ export class Interaction {
     return this.spanTraceId();
   }
   /** @internal The first SDK span fixes the trace, including an inherited OTel trace. */
-  spanTraceId(parentTraceId?: string): string {
+  spanTraceId(parentTraceId?: string, adopt = false): string {
+    if (adopt && parentTraceId) this.#sdkTraceId = parentTraceId;
     return (this.#sdkTraceId ??= parentTraceId ?? newTraceId());
   }
   /** @internal Start context copied into SDK span messages. */
