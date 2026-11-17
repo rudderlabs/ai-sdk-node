@@ -2772,6 +2772,7 @@ export class Interaction {
   resume(): void {
     if (this.#pausedAt === undefined || this.ended || this.#pausing) return;
     this.#lastPauseMs = Math.max(0, Date.now() - this.#pausedAt);
+    this.#beyondPauseMs = 0; // a new segment: nothing moved beyond this pause yet
     this.#pausedMs += this.#lastPauseMs;
     this.#pausedAt = undefined;
     this.#restart();
