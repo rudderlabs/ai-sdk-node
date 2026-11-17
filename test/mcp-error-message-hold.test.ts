@@ -628,3 +628,87 @@ it.each(
     expect(new Set(requestIds).size).toBe(1);
   },
 );
+
+it.each(
+  [false, true].flatMap((v2) =>
+    [false, true].flatMap((capture) =>
+      ['rule', 'classifier', 'analytics'].map((hook) => ({ v2, capture, hook })),
+    ),
+  ),
+)(
+  'real callback reentry preserves original identity $v2 $capture $hook',
+  async ({ v2, capture, hook }) => {
+    const analytics = setup();
+    const high: any = v2
+      ? new McpServer2({ name: 'real-reentry', version: '1' })
+      : new McpServer1({ name: 'real-reentry', version: '1' });
+    const low = high.server;
+    high.registerTool('lookup', {}, () => ({
+      ...(v2 ? { resultType: 'complete' } : {}),
+      isError: true,
+      content: [{ type: 'text', text: 'failure' }],
+    }));
+    let answer: Promise<unknown> | undefined;
+    const elicit = () => {
+      answer = low.elicitInput({
+        mode: 'form',
+        message: 'Confirm',
+        requestedSchema: { type: 'object', properties: {} },
+      });
+      void answer!.catch(() => {});
+    };
+    const track = analytics.track.bind(analytics);
+    analytics.track = (message) => {
+      track(message);
+      if (hook === 'analytics' && message.event === 'mcp_tool_called') elicit();
+    };
+    wrapMcpServer(high, {
+      captureContent: capture,
+      identify: () => ({ userId: 'request-user', accountId: 'request-account' }),
+      classifyToolError: () => {
+        if (hook === 'classifier') elicit();
+        return 'api_error';
+      },
+      eventRules: {
+        tools: {
+          lookup: {
+            event: 'lookup_failed',
+            properties: () => {
+              if (hook === 'rule') elicit();
+              return {};
+            },
+          },
+        },
+      },
+    });
+    const [ct, st] = (v2 ? Memory2 : Memory1).createLinkedPair();
+    await high.connect(st);
+    const Client: any = v2 ? Client2 : Client1;
+    const client = new Client(
+      { name: 'review', version: '1' },
+      {
+        capabilities: { elicitation: { form: {} } },
+        ...(v2 ? { supportedProtocolVersions: ['2025-11-25'] } : {}),
+      },
+    );
+    client.setRequestHandler(v2 ? 'elicitation/create' : ElicitRequestSchema, () => ({
+      action: 'decline',
+    }));
+    await client.connect(ct);
+    cleanups.push(async () => {
+      await client.close();
+      await high.close();
+    });
+    await client.callTool({ name: 'lookup', arguments: {} });
+    await tick();
+    await answer;
+    await tick();
+    const tool = analytics.one('mcp_tool_called'),
+      elicitation = analytics.one('mcp_elicitation_completed');
+    expect(elicitation.userId).toBe('request-user');
+    expect(elicitation.properties.account_id).toBe('request-account');
+    expect(elicitation.properties.request_id).toBe(tool.properties.request_id);
+    expect(elicitation.properties.interaction_id).toBe(tool.properties.interaction_id);
+    expect(elicitation.properties.tool_name).toBe('lookup');
+  },
+);

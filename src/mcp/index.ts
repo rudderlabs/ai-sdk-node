@@ -1115,7 +1115,8 @@ class Connection {
 
   /** Runs `run` once a name lookup (and an async identify) has settled. */
   private afterGate(pending: Pending, run: () => void): void {
-    const complete = () => pending.ctx.runInContext(run);
+    // The snapshot predates requestStore.run(): reinstall the request so callbacks keep its identity.
+    const complete = () => pending.ctx.runInContext(() => requestStore.run(pending.ctx, run));
     if (pending.gate) void pending.gate.then(() => safe(complete, 'mcp'));
     else complete();
   }
