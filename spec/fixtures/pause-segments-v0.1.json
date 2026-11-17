@@ -7491,6 +7491,9 @@
             "tool_call_id": "wait",
             "tool_status": "success"
           }
+        ],
+        "errors": [
+          "limit_reached"
         ]
       }
     },
@@ -7571,6 +7574,9 @@
             "tool_call_id": "wait",
             "tool_status": "success"
           }
+        ],
+        "errors": [
+          "limit_reached"
         ]
       }
     },
