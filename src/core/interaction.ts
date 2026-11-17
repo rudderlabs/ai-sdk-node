@@ -564,6 +564,7 @@ interface RecordedCall {
   credits: number | undefined;
   /** `credits` came from the report itself, not the hook: enrichment never replaces it. */
   pricingRevision?: number | undefined;
+  pricingActive?: boolean | undefined;
   reportSequence?: number | undefined;
   creditsExplicit?: boolean | undefined;
   callPurpose: string | undefined;
@@ -1627,16 +1628,20 @@ export class Interaction {
       retained.fromSpan !== fromSpan &&
       !retained.matched;
     const hook =
-      credits === undefined && (replacesTwin || !retained?.creditsExplicit) ? creditsFn : undefined;
+      credits === undefined &&
+      !retained?.pricingActive &&
+      (replacesTwin || !retained?.creditsExplicit)
+        ? creditsFn
+        : undefined;
     const merged = { agentName, callPurpose, fallbackUsed, byok };
     const repeat = retained !== undefined && (retained.fromSpan === fromSpan || retained.matched);
-    const priorCredits = retained?.credits;
+
     // Publish the enrichment before invoking user code so nested repeats price all metadata.
     if (repeat && retained) {
       Object.assign(retained, merged);
       retained.pricingRevision = (retained.pricingRevision ?? 0) + 1;
     }
-    const pricingRevision = retained?.pricingRevision;
+
     // The report's own metadata, for pricing it alone once a pause detached its twin.
     const ownMeta = {
       agentName: call.agentName,
@@ -1646,31 +1651,56 @@ export class Interaction {
     };
     const price = (b: typeof basis, calls: number, meta = merged): number | undefined => {
       if (!hook || b.errorType || !b.usageKnown) return undefined;
-      try {
-        const raw = withCallDetails({ ...currentCallDetails(), wrapperSpan: undefined }, () =>
-          hook({
-            provider: b.provider,
-            model: b.rawModel ?? b.model,
-            inputTokens: b.inputTokens,
-            outputTokens: b.outputTokens,
-            reasoningTokens: b.reasoningTokens,
-            cachedInputTokens: b.cachedInputTokens,
-            cacheWriteTokens: b.cacheWriteTokens,
-            serviceTier: b.serviceTier,
-            costUsd: b.costUsd,
-            callCount: calls,
-            ...meta,
-          }),
-        );
-        if (raw != null && creditsOf(raw) === undefined)
-          throw new TypeError(
-            'credits must return a finite non-negative number, null or undefined',
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (b.errorType || !b.usageKnown) return undefined;
+        if (retained?.creditsExplicit && !replacesTwin) return retained.credits;
+        const version = retained?.pricingRevision;
+        if (retained) retained.pricingActive = true;
+        try {
+          const raw = withCallDetails({ ...currentCallDetails(), wrapperSpan: undefined }, () =>
+            hook({
+              provider: b.provider,
+              model: b.rawModel ?? b.model,
+              inputTokens: b.inputTokens,
+              outputTokens: b.outputTokens,
+              reasoningTokens: b.reasoningTokens,
+              cachedInputTokens: b.cachedInputTokens,
+              cacheWriteTokens: b.cacheWriteTokens,
+              serviceTier: b.serviceTier,
+              costUsd: b.costUsd,
+              callCount: calls,
+              ...meta,
+            }),
           );
-        return creditsOf(raw);
-      } catch (err) {
-        reportError('user_callback', 'credits', err);
-        return undefined;
+          if (raw != null && creditsOf(raw) === undefined)
+            throw new TypeError(
+              'credits must return a finite non-negative number, null or undefined',
+            );
+          if (version === retained?.pricingRevision) return creditsOf(raw);
+          // Rebuild the prospective final basis; a nested result may use discarded usage.
+          if (retained) {
+            b = replacesTwin && !retained.matched ? own : retained;
+            calls = Math.max(b.callCount, callCount, retained.callCount);
+            meta = {
+              agentName: retained.agentName ?? merged.agentName,
+              callPurpose: retained.callPurpose ?? merged.callPurpose,
+              fallbackUsed: retained.fallbackUsed ?? merged.fallbackUsed,
+              byok: retained.byok ?? merged.byok,
+            };
+          }
+        } catch (err) {
+          reportError('user_callback', 'credits', err);
+          return undefined;
+        } finally {
+          if (retained) retained.pricingActive = false;
+        }
       }
+      reportError(
+        'user_callback',
+        'credits',
+        new Error('pricing basis changed during three credits attempts'),
+      );
+      return undefined;
     };
     const pauses = this.#pauseCount;
     const pricedCalls = Math.max(basis.callCount, callCount, retained?.callCount ?? 1);
@@ -1767,14 +1797,6 @@ export class Interaction {
       const earlier = this.#seen.get(responseKey);
       if (earlier) {
         if (earlier.fromSpan !== fromSpan && !earlier.matched) {
-          if (
-            earlier === retained &&
-            earlier.pricingRevision !== pricingRevision &&
-            !recorded.creditsExplicit
-          ) {
-            recorded.credits = earlier.credits;
-            recorded.creditsExplicit = earlier.creditsExplicit;
-          }
           this.#mergeTwin(earlier, recorded);
           return !fromSpan;
         } else {
@@ -1790,34 +1812,19 @@ export class Interaction {
             earlier.fallbackUsed = recorded.fallbackUsed ?? earlier.fallbackUsed;
             earlier.byok = recorded.byok ?? earlier.byok;
           }
-          if (
-            !earlier.creditsExplicit &&
-            (!repeat ||
-              (earlier.pricingRevision === pricingRevision &&
-                earlier.credits === priorCredits &&
-                (Object.keys(merged) as Array<keyof typeof merged>).every(
-                  (k) => earlier[k] === merged[k],
-                )))
-          ) {
+          if (!earlier.creditsExplicit) {
             earlier.credits =
               repeat || repriced ? recorded.credits : (earlier.credits ?? recorded.credits);
             earlier.creditsExplicit = recorded.creditsExplicit;
           }
         }
+        this.#emitReadyCalls();
         return false;
       }
     }
     // The credit hook may have recorded (or matched) a twin, so select it after re-entry.
     const twin = this.#twin(call, fromSpan, startedAt, endedAt);
     if (twin) {
-      if (
-        twin === retained &&
-        twin.pricingRevision !== pricingRevision &&
-        !recorded.creditsExplicit
-      ) {
-        recorded.credits = twin.credits;
-        recorded.creditsExplicit = twin.creditsExplicit;
-      }
       this.#mergeTwin(twin, recorded);
       return !fromSpan;
     }
@@ -2042,6 +2049,7 @@ export class Interaction {
 
   #emitReadyCalls(): void {
     for (const call of this.#calls) {
+      if (call.pricingActive) return;
       if (
         call.callEventPending &&
         !call.matched &&

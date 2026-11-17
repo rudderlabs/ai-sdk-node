@@ -22,6 +22,26 @@ const callTokens = (a: FakeAnalytics) =>
     .sort((x, y) => x - y);
 const segments = (a: FakeAnalytics) => a.named('ai_response_received').map((e) => e.properties);
 
+it('credits reentry shares the per-call retry budget', () => {
+  let armed = false;
+  let attempts = 0;
+  const a = setup({
+    emitLlmCalls: true,
+    credits(c) {
+      if (armed && ++attempts < 6)
+        i.recordCall({ ...span, responseId: 'budget', inputTokens: 10, byok: !c.byok });
+      return c.inputTokens * (c.byok ? 2 : 1);
+    },
+  });
+  const i = startInteraction({ userId: 'u' });
+  i.recordCall({ ...span, responseId: 'budget', inputTokens: 10 });
+  armed = true;
+  i.recordCall({ ...span, integration: 'openai', responseId: 'budget', inputTokens: 100 });
+  i.end();
+  expect(attempts).toBe(3);
+  expect(segments(a).at(-1)).not.toHaveProperty('total_credits');
+});
+
 it.each(['wrapper', 'span'])(
   'P2 a call recorded by a synchronous track callback during paused call delivery keeps its usage and event (%s)',
   (kind) => {
@@ -1245,5 +1265,129 @@ it.each(['segment', 'in-process', 'json'])(
           });
         expect(segments(a).reduce((n, p) => n + Number(p.total_credits ?? 0), 0)).toBe(20);
       }
+  },
+);
+
+it.each(['segment', 'in-process', 'json'])(
+  'pricing usage and metadata remain coherent across %s',
+  (mode) => {
+    for (const spanFirst of [true, false])
+      for (const responseId of ['r', undefined])
+        for (const field of ['agentName', 'callPurpose', 'fallbackUsed', 'byok'] as const) {
+          let inject = false;
+          const enriched = field === 'agentName' || field === 'callPurpose' ? 'planner' : true;
+          const first: LlmCall = {
+            provider: 'openai',
+            model: 'gpt-4o',
+            responseId: 'r',
+            integration: spanFirst ? 'tracing' : 'openai',
+            inputTokens: spanFirst ? 10 : 100,
+            startedAt: 100,
+            endedAt: 110,
+          };
+          const a = setup({
+            emitLlmCalls: true,
+            credits(c) {
+              if (inject) {
+                inject = false;
+                i.recordCall({ ...first, [field]: enriched });
+              }
+              return c.inputTokens * c.callCount * (c[field] === enriched ? 2 : 1);
+            },
+          });
+          let i = startInteraction({ userId: 'u' });
+          if (mode === 'segment') i.recordCall(first);
+          else {
+            const track = a.track.bind(a);
+            a.track = (m) => {
+              track(m);
+              if (m.properties?.response_status === 'paused') i.recordCall(first);
+            };
+            const snapshot = i.pause();
+            a.track = track;
+            if (mode === 'json')
+              i = startInteraction({ resume: JSON.parse(JSON.stringify(snapshot)) });
+            else i.resume();
+          }
+          inject = true;
+          i.recordCall({
+            ...first,
+            responseId,
+            integration: spanFirst ? 'openai' : 'tracing',
+            inputTokens: spanFirst ? 100 : 10,
+            callCount: 2,
+          });
+          i.end();
+          const p = a.named('ai_response_received').at(-1)!.properties;
+          expect(p, `${spanFirst}/${responseId ?? 'window'}/${field}`).toMatchObject({
+            total_input_tokens: 100,
+            llm_call_count: 2,
+            total_credits: 400,
+          });
+        }
+  },
+);
+
+it('final pricing retries are bounded and omit unstable credits', () => {
+  let armed = false;
+  let attempts = 0;
+  const a = setup({
+    emitLlmCalls: true,
+    credits(c) {
+      if (armed && c.inputTokens === 100) {
+        attempts++;
+        i.recordCall({ ...span, responseId: 'unstable', inputTokens: 10, byok: !c.byok });
+      }
+      return c.inputTokens * (c.byok ? 2 : 1);
+    },
+  });
+  const i = startInteraction({ userId: 'u' });
+  i.recordCall({ ...span, responseId: 'unstable', inputTokens: 10 });
+  armed = true;
+  i.recordCall({ ...span, integration: 'openai', responseId: 'unstable', inputTokens: 100 });
+  i.end();
+  expect(attempts).toBe(3);
+  expect(segments(a).at(-1)).not.toHaveProperty('total_credits');
+  expect(a.named('ai_llm_response_received').at(-1)?.properties).not.toHaveProperty('credits');
+});
+
+it.each(['agentName', 'callPurpose', 'fallbackUsed', 'byok'] as const)(
+  'repeat pricing retries after authoritative usage replaces its basis (%s)',
+  (field) => {
+    let armed = false;
+    const enriched = field === 'agentName' || field === 'callPurpose' ? 'planner' : true;
+    const a = setup({
+      emitLlmCalls: true,
+      credits(c) {
+        if (armed && c.inputTokens === 10) {
+          armed = false;
+          i.recordCall({
+            ...span,
+            integration: 'openai',
+            responseId: 'replacement',
+            model: 'gpt-4o-2024-08-06',
+            inputTokens: 100,
+            callCount: 2,
+          });
+        }
+        return c.inputTokens * c.callCount * (c[field] === enriched ? 2 : 1);
+      },
+    });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall({ ...span, model: 'gpt-4o', responseId: 'replacement', inputTokens: 10 });
+    armed = true;
+    i.recordCall({
+      ...span,
+      model: 'gpt-4o',
+      responseId: 'replacement',
+      inputTokens: 10,
+      [field]: enriched,
+    });
+    i.end();
+    expect(segments(a).at(-1)).toMatchObject({
+      total_input_tokens: 100,
+      llm_call_count: 2,
+      total_credits: 400,
+    });
   },
 );
