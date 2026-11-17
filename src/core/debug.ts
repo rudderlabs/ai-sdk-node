@@ -2,9 +2,18 @@ import { state } from './state.js';
 
 const PREFIX = '[rudderstack-ai]';
 
-/** A non-secret description for failures that may contain request credentials or headers. */
+/** Exception type only: never inspect message, stack, cause, or an instance's mutable name. */
 export function errorKind(error: unknown): string {
-  return error instanceof Error ? error.name : typeof error;
+  try {
+    if (error instanceof Error) {
+      const prototype = Object.getPrototypeOf(error) as { constructor?: { name?: unknown } } | null;
+      const name = prototype?.constructor?.name;
+      return typeof name === 'string' && name ? name : 'Error';
+    }
+  } catch {
+    // Hostile proxies must not turn logging into a failure.
+  }
+  return typeof error;
 }
 
 /** Logs only when `RUDDERSTACK_AI_DEBUG` is set. */

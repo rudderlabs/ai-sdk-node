@@ -24,7 +24,7 @@ import {
 } from '../core/capture.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { guardEventProperties } from '../core/content.js';
-import { debug, reportError, safe, warnOnce } from '../core/debug.js';
+import { debug, debugError, reportError, safe, warnOnce } from '../core/debug.js';
 import { emit, fitToolEventProperties } from '../core/emit.js';
 import { hasSensitive, redactText } from '../core/redact.js';
 import { state } from '../core/state.js';
@@ -1088,7 +1088,7 @@ class Connection {
         if (!cursor) return undefined;
       }
     } catch (err) {
-      debug('mcp name lookup failed; reported as unknown', err);
+      debugError('mcp name lookup failed; reported as unknown', err);
     }
     return undefined;
   }
@@ -1140,7 +1140,7 @@ class Connection {
     if (isObject(params._meta) && META_PROTOCOL_VERSION in params._meta)
       result.resultType = 'complete';
     void this.send({ jsonrpc: '2.0', id: message.id as unknown, result }).catch((err: unknown) =>
-      debug('mcp request_capability response failed', err),
+      debugError('mcp request_capability response failed', err),
     );
   }
 
@@ -1217,7 +1217,7 @@ class Connection {
     try {
       await this.send({ jsonrpc: '2.0', id: message.id as unknown, result });
     } catch (err) {
-      debug('mcp submit_feedback response failed', err);
+      debugError('mcp submit_feedback response failed', err);
     }
   }
 
@@ -1579,7 +1579,7 @@ class Connection {
     try {
       if (rule.when && !rule.when(pending.args, value)) return;
     } catch (err) {
-      debug('mcp tool rule when() threw; event not sent', pending.name, err);
+      debugError(`mcp tool rule when() threw; event not sent (${pending.name})`, err);
       return;
     }
     let custom: Json = {};
@@ -1591,7 +1591,7 @@ class Connection {
           custom = this.cleanDeclared(custom, extra, pending);
         }
       } catch (err) {
-        debug('mcp tool rule properties() threw; sending without them', pending.name, err);
+        debugError(`mcp tool rule properties() threw; sending without them (${pending.name})`, err);
       }
     }
     const p = custom;

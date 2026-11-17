@@ -2,7 +2,7 @@ import { plain, stripBinary } from './normalize.js';
 export { plain, stripBinary } from './normalize.js';
 // Per-call content of `ai_llm_response_received` (SDK-6798): input messages, output text and
 // requested tool calls, in the OpenTelemetry GenAI shapes. Opt-in: `captureContent` and either `emitLlmCalls` or `emitSpans`.
-import { debug } from './debug.js';
+import { debugError } from './debug.js';
 import { maskValue, MAX_MASKED_CODE_POINTS, redactText } from './redact.js';
 import { dataUriMime } from './genai-messages.js';
 import { parseToolValue } from './tool-rules.js';
@@ -107,7 +107,7 @@ export function captureCallContent(call: {
     try {
       build();
     } catch (err) {
-      debug('call content field dropped', err);
+      debugError('call content field dropped', err);
     }
   };
   attempt(() => {

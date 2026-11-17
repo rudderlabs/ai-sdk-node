@@ -1,5 +1,5 @@
 import { createRequire } from 'node:module';
-import { debug, safe } from './debug.js';
+import { debug, debugError, safe } from './debug.js';
 import { state, type AiContextValues } from './state.js';
 import type { MessageContext } from './types.js';
 
@@ -52,7 +52,7 @@ export function cookieHeader(request: RequestLike | null | undefined): string | 
       return value.filter((v) => typeof v === 'string').join('; ') || undefined;
     return typeof value === 'string' && value !== '' ? value : undefined;
   } catch (err) {
-    debug('could not read the cookie header (ignored)', err);
+    debugError('could not read the cookie header (ignored)', err);
     return undefined;
   }
 }

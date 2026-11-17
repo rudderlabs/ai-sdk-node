@@ -109,7 +109,7 @@ export class RudderStackSpanExporter implements SpanExporter {
       try {
         message = spanToTrackMessage(span, options, this.preset, this.deliverySpans.get(span));
       } catch (error) {
-        diag.error(`[rudderstack-ai] failed to map span "${span.name}"; skipped`, error);
+        diag.error(`[rudderstack-ai] failed to map span "${span.name}"; skipped`, errorKind(error));
         continue;
       }
       if (!message) continue;
