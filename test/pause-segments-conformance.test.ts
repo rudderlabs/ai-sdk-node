@@ -24,6 +24,9 @@ type Step =
       parent_span_id?: string;
       response_id?: string;
       byok?: boolean;
+      error_type?: string;
+      call_purpose?: LlmCall['callPurpose'];
+      credits?: number;
     }
   | {
       op: 'record_tool_call';
@@ -123,6 +126,9 @@ it.each(fixture.cases.filter((c) => !c.sdks || c.sdks.includes('node')))(
             outputText: step.output_text,
             responseId: step.response_id,
             byok: step.byok,
+            errorType: step.error_type,
+            callPurpose: step.call_purpose,
+            credits: step.credits,
           };
           if (step.span_id)
             call.spanSource = {
@@ -177,7 +183,8 @@ it.each(fixture.cases.filter((c) => !c.sdks || c.sdks.includes('node')))(
       expect(
         analytics.named('ai_llm_response_received').map((e) => e.properties.credits ?? null),
       ).toEqual(expected.call_credits);
-      if (expected.call_credits.includes(null)) expect(segments[0]!.total_credits).toBeUndefined();
+      if (expected.call_credits.includes(null))
+        for (const segment of segments) expect(segment.total_credits).toBeUndefined();
     }
     const tools = analytics.events.filter(
       (m) => m.event !== undefined && !m.event.startsWith('ai_'),
