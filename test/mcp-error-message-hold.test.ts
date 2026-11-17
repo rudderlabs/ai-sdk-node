@@ -1,12 +1,21 @@
 import { Client as Client1 } from '@modelcontextprotocol/sdk/client/index.js';
 import { Client as Client2 } from '@modelcontextprotocol/client';
 import { Server as Server1 } from '@modelcontextprotocol/sdk/server/index.js';
+import { McpServer as McpServer1 } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { InMemoryTransport as Memory1 } from '@modelcontextprotocol/sdk/inMemory.js';
-import { Server as Server2, InMemoryTransport as Memory2 } from '@modelcontextprotocol/server';
+import {
+  Server as Server2,
+  McpServer as McpServer2,
+  ProtocolError,
+  InMemoryTransport as Memory2,
+} from '@modelcontextprotocol/server';
 import {
   CallToolRequestSchema,
   ElicitRequestSchema,
+  GetPromptRequestSchema,
+  ListPromptsRequestSchema,
   ListToolsRequestSchema,
+  McpError,
 } from '@modelcontextprotocol/sdk/types.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { wrapMcpServer } from '../src/mcp/index.ts';
@@ -256,5 +265,262 @@ it.each(
     expect(beforeTimeout).toHaveLength(2);
     expect(afterTimeout).toEqual(beforeTimeout);
     expect(timers).toBe(0);
+  },
+);
+
+it.each(
+  [false, true].flatMap((v2) =>
+    ['tools/call', 'prompts/get'].flatMap((method) =>
+      ['success', 'reject', 'throw', 'close', 'timeout'].flatMap((outcome) =>
+        ['accept', 'decline', 'cancel'].map((action) => ({ v2, method, outcome, action })),
+      ),
+    ),
+  ),
+)(
+  'blocked list releases later event after write settles $v2 $method $outcome $action',
+  async ({ v2, method, outcome, action }) => {
+    const analytics = setup();
+    const low: any = v2
+      ? new Server2(
+          { name: 'blocked-list', version: '1' },
+          { capabilities: { tools: {}, prompts: {} } },
+        )
+      : new Server1(
+          { name: 'blocked-list', version: '1' },
+          { capabilities: { tools: {}, prompts: {} } },
+        );
+    let releaseList!: () => void;
+    const listGate = new Promise<void>((r) => {
+      releaseList = r;
+    });
+    const isTool = method === 'tools/call';
+    low.setRequestHandler(
+      v2
+        ? isTool
+          ? 'tools/list'
+          : 'prompts/list'
+        : isTool
+          ? ListToolsRequestSchema
+          : ListPromptsRequestSchema,
+      async () => {
+        await listGate;
+        return isTool
+          ? { tools: [{ name: 'lookup', inputSchema: { type: 'object' } }] }
+          : { prompts: [{ name: 'lookup' }] };
+      },
+    );
+    let elicited!: Promise<unknown>;
+    low.setRequestHandler(
+      v2 ? method : isTool ? CallToolRequestSchema : GetPromptRequestSchema,
+      () => {
+        elicited = low.elicitInput({
+          mode: 'form',
+          message: 'Confirm',
+          requestedSchema: { type: 'object', properties: {} },
+        });
+        void elicited.catch(() => {});
+        if (!isTool)
+          throw v2
+            ? new ProtocolError(-32603, 'client failure')
+            : new McpError(-32603, 'client failure');
+        return {
+          ...(v2 ? { resultType: 'complete' } : {}),
+          isError: true,
+          content: [{ type: 'text', text: 'client failure' }],
+        };
+      },
+    );
+    wrapMcpServer(low, { captureContent: true });
+    const [ct, st] = (v2 ? Memory2 : Memory1).createLinkedPair();
+    const send = st.send.bind(st);
+    let releaseWrite!: () => void;
+    let rejectWrite!: () => void;
+    const writeGate = new Promise<void>((yes, no) => {
+      releaseWrite = yes;
+      rejectWrite = () => no(new Error('failed write'));
+    });
+    st.send = (message: any, options: any) => {
+      if (!message.result?.isError && !message.error) return send(message, options);
+      if (outcome === 'throw') throw new Error('failed write');
+      return writeGate.then(() => send(message, options));
+    };
+    await low.connect(st);
+    const Client: any = v2 ? Client2 : Client1;
+    const client = new Client(
+      { name: 'review', version: '1' },
+      {
+        capabilities: { elicitation: { form: {} } },
+        ...(v2 ? { supportedProtocolVersions: ['2025-11-25'] } : {}),
+      },
+    );
+    let releaseAnswer!: () => void;
+    const answerGate = new Promise<void>((r) => {
+      releaseAnswer = r;
+    });
+    client.setRequestHandler(v2 ? 'elicitation/create' : ElicitRequestSchema, async () => {
+      await answerGate;
+      return { action, ...(action === 'accept' ? { content: {} } : {}) };
+    });
+    await client.connect(ct);
+    cleanups.push(async () => {
+      releaseList();
+      releaseWrite();
+      releaseAnswer();
+      await client.close();
+      await low.close();
+    });
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    void (
+      isTool
+        ? client.callTool({ name: 'lookup', arguments: {} })
+        : client.getPrompt({ name: 'lookup' })
+    ).catch(() => {});
+    await tick();
+    await tick();
+    releaseAnswer();
+    await elicited;
+    await tick();
+    if (outcome === 'success') releaseWrite();
+    if (outcome === 'reject') rejectWrite();
+    if (outcome === 'close') st.onclose!();
+    if (outcome === 'timeout') await vi.advanceTimersByTimeAsync(10_000);
+    await tick();
+    await tick();
+    const emitted = analytics.named('mcp_elicitation_completed').length;
+    releaseList();
+    await tick();
+    expect(emitted).toBe(1);
+  },
+);
+
+it.each(
+  [false, true].flatMap((v2) =>
+    ['success', 'reject', 'close', 'timeout'].map((outcome) => ({ v2, outcome })),
+  ),
+)('held events release even if completion throws $v2 $outcome', async ({ v2, outcome }) => {
+  const analytics = setup();
+  const high: any = v2
+    ? new McpServer2({ name: 'complete-throws', version: '1' })
+    : new McpServer1({ name: 'complete-throws', version: '1' });
+  let resolveWrite!: () => void;
+  let rejectWrite!: () => void;
+  const write = new Promise<void>((yes, no) => {
+    resolveWrite = yes;
+    rejectWrite = () => no(new Error('failed write'));
+  });
+  const t: any = {
+    start: async () => {},
+    close: async () => {},
+    send: (m: any) => (m.result?.isError ? write : Promise.resolve()),
+  };
+  high.registerTool('lookup', {}, () => {
+    void t.send({
+      jsonrpc: '2.0',
+      id: 'question',
+      method: 'elicitation/create',
+      params: { mode: 'form', message: 'Confirm', requestedSchema: { type: 'object' } },
+    });
+    return new Promise(() => {});
+  });
+  wrapMcpServer(high, { captureContent: true });
+  await high.connect(t);
+  cleanups.push(() => high.close());
+  t.onmessage({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'lookup', arguments: {} },
+  });
+  await tick();
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  const result = {
+    isError: true,
+    get content(): any {
+      throw new Error('completion getter');
+    },
+  };
+  void t.send({ jsonrpc: '2.0', id: 1, result }).catch(() => {});
+  t.onmessage({ jsonrpc: '2.0', id: 'question', result: { action: 'decline' } });
+  if (outcome === 'success') resolveWrite();
+  if (outcome === 'reject') rejectWrite();
+  if (outcome === 'close') t.onclose();
+  if (outcome === 'timeout') await vi.advanceTimersByTimeAsync(10_000);
+  await tick();
+  await tick();
+  expect(analytics.named('mcp_elicitation_completed')).toHaveLength(1);
+  expect(vi.getTimerCount()).toBe(0);
+  resolveWrite();
+});
+
+it.each(
+  [false, true].flatMap((v2) =>
+    ['success', 'reject'].flatMap((outcome) =>
+      [
+        ['accept', 'decline'],
+        ['decline', 'cancel'],
+        ['cancel', 'accept'],
+      ].map(([first, second]) => ({ v2, outcome, first, second })),
+    ),
+  ),
+)(
+  'settlement keeps arrival order for older and new elicitation answers $v2 $outcome $first $second',
+  async ({ v2, outcome, first, second }) => {
+    const analytics = setup();
+    const low: any = v2
+      ? new McpServer2({ name: 'settle-order', version: '1' })
+      : new McpServer1({ name: 'settle-order', version: '1' });
+    let resolveWrite!: () => void;
+    let rejectWrite!: () => void;
+    const write = new Promise<void>((yes, no) => {
+      resolveWrite = yes;
+      rejectWrite = () => no(new Error('failed write'));
+    });
+    const t: any = {
+      start: async () => {},
+      close: async () => {},
+      send: (m: any) => (m.id === 1 && m.result ? write : Promise.resolve()),
+    };
+    low.registerTool('lookup', {}, () => {
+      for (const id of ['a', 'b'])
+        void t.send({
+          jsonrpc: '2.0',
+          id,
+          method: 'elicitation/create',
+          params: { mode: 'form', message: 'Confirm', requestedSchema: { type: 'object' } },
+        });
+      return new Promise(() => {});
+    });
+    wrapMcpServer(low, { captureContent: true });
+    await low.connect(t);
+    cleanups.push(() => low.close());
+    t.onmessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'lookup', arguments: {} },
+    });
+    await tick();
+    const sent = t.send({
+      jsonrpc: '2.0',
+      id: 1,
+      result: { isError: true, content: [{ type: 'text', text: 'failure' }] },
+    });
+    t.onmessage({ jsonrpc: '2.0', id: 'a', result: { action: first, content: {} } });
+    // A newly arrived answer in the send caller's continuation races the held answer.
+    const receive = () =>
+      t.onmessage({ jsonrpc: '2.0', id: 'b', result: { action: second, content: {} } });
+    const arrived = sent.then(receive, receive);
+    if (outcome === 'reject') rejectWrite();
+    else resolveWrite();
+    await arrived;
+    await tick();
+    const actions = analytics
+      .named('mcp_elicitation_completed')
+      .map((e) => e.properties.elicitation_action);
+    const requestIds = analytics
+      .named('mcp_elicitation_completed')
+      .map((e) => e.properties.request_id);
+    expect(actions).toEqual([first, second]);
+    expect(new Set(requestIds).size).toBe(1);
   },
 );

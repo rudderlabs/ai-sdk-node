@@ -1116,11 +1116,17 @@ class Connection {
     else run();
   }
 
-  /** Runs `run` after the request's held failed response, if any, has gone out. */
+  /**
+   * Runs `run` after the request's held failed response, if any, has gone out. Events queued
+   * behind one stay in arrival order, so later ones chain behind them.
+   */
   private afterHeld(ctx: RequestCtx | undefined, run: () => void): void {
     const held = ctx && this.held.get(ctx);
-    if (held) void held.then(() => safe(run, 'mcp'));
-    else run();
+    if (!ctx || !held) return run();
+    this.held.set(
+      ctx,
+      held.then(() => safe(run, 'mcp')),
+    );
   }
 
   private reportedContext(value: unknown): Json {
@@ -1512,7 +1518,8 @@ class Connection {
     ) {
       let release!: () => void;
       const released = new Promise<void>((done) => (release = done));
-      this.held.set(pending.ctx, released);
+      const earlier = this.held.get(pending.ctx);
+      this.held.set(pending.ctx, earlier ? earlier.then(() => released) : released);
       const observer: WriteObserver = { settle: undefined };
       observer.settle = (written: boolean) => {
         if (!observer.settle) return;
@@ -1521,14 +1528,13 @@ class Connection {
         if (list.length) this.writes.set(message, list);
         else this.writes.delete(message);
         clearTimeout(timer);
-        this.afterGate(pending, () => {
-          try {
-            this.complete(pending, message, written);
-          } finally {
-            if (this.held.get(pending.ctx) === released) this.held.delete(pending.ctx);
-            release();
-          }
-        });
+        // Release on the write alone: a blocked name lookup must not strand later events. The
+        // gate's own continuation was queued first, so with the gate open this event goes first.
+        try {
+          this.afterGate(pending, () => this.complete(pending, message, written));
+        } finally {
+          release();
+        }
       };
       const timer = setTimeout(() => safe(() => observer.settle?.(false), 'mcp'), 10_000);
       timer.unref();
