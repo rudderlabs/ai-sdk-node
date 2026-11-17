@@ -135,3 +135,19 @@ it('still drops an oversized non-suppressing span after ordinary truncation', ()
   });
   expect(normalizedSpanToTrackMessage(enriched, options)).toBeUndefined();
 });
+
+it('keeps the message ID consistent with final framework span IDs during core fallback', () => {
+  const deliveryCore = normalizedSpanDeliveryCore(fixtureToSpan(base), options)!;
+  const traceId = '1234567890abcdef1234567890abcdef';
+  const spanId = '1234567890abcdef';
+  const enriched = fixtureToSpan({
+    ...base,
+    traceId,
+    spanId,
+    attributes: { ...base.attributes, 'gen_ai.request.model': 'm'.repeat(40_000) },
+  });
+  const message = normalizedSpanToTrackMessage(enriched, { ...options, deliveryCore })!;
+  expect(jsonByteLength(message)).toBeLessThanOrEqual(32_000);
+  expect(message.properties).toMatchObject({ truncated: true, trace_id: traceId, span_id: spanId });
+  expect(message.messageId).toBe(`${traceId}-${spanId}`);
+});

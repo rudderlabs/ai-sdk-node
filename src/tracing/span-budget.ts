@@ -124,6 +124,7 @@ export function shedSpanAttributes(
     coreSpan.startTimeUnixNano = span.startTimeUnixNano;
     coreSpan.endTimeUnixNano = span.endTimeUnixNano;
     coreSpan.status = { code: span.status.code };
+    core.messageId = message.messageId;
     core.timestamp = message.timestamp;
     Object.assign(message, core);
   }
