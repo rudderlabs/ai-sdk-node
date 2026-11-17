@@ -879,4 +879,165 @@ describe('trackSessionEvents', () => {
     ).rejects.toThrow('stop');
     expect(closed).toBe(2);
   });
+
+  it('resumes a paused answer when the next stream starts with a prompt echo', async () => {
+    const analytics = setup();
+    const [first] = fixture.scenarios.find((s) => s.name === 'custom_tool_pause_resume')!.streams;
+    const at = (n: number) => `2026-11-16T10:00:0${String(n)}.000Z`;
+    const second = [
+      { id: 'sevt_echo_u', type: 'user.message', content: [], processed_at: at(3) },
+      { id: 'sevt_echo_r', type: 'session.status_running', processed_at: at(3) },
+      {
+        id: 'sevt_echo_c',
+        type: 'span.model_request_end',
+        is_error: false,
+        model_usage: { input_tokens: 1, output_tokens: 1 },
+        processed_at: at(4),
+      },
+      {
+        id: 'sevt_echo_i',
+        type: 'session.status_idle',
+        stop_reason: { type: 'end_turn' },
+        processed_at: at(5),
+      },
+    ];
+    const session = { id: 'sesn_echo', agent: { model: 'claude-haiku-5-5' } };
+    for await (const _ of trackSessionEvents(list(first!.events!), { session }));
+    for await (const _ of trackSessionEvents(list(second), { session }));
+    const responses = analytics.named('ai_response_received').map((r) => r.properties);
+    expect(analytics.named('ai_user_prompt_created')).toHaveLength(1);
+    expect(new Set(responses.map((r) => r.interaction_id)).size).toBe(1);
+    expect(responses.map((r) => [r.response_status, r.tool_call_count])).toEqual([
+      ['paused', 0],
+      ['success', 1],
+    ]);
+  });
+
+  it('knows a subagent thread from its cross-posted events alone', async () => {
+    const analytics = setup();
+    const at = '2026-11-16T10:00:01.000Z';
+    const turn = [
+      { id: 'sevt_kid_u', type: 'user.message', content: [], processed_at: at },
+      {
+        id: 'sevt_kid_s',
+        type: 'session.thread_status_running',
+        session_thread_id: 'sthr_kid',
+        processed_at: at,
+      },
+      { id: 'sevt_kid_x', type: 'user.interrupt', session_thread_id: 'sthr_kid', processed_at: at },
+      {
+        id: 'sevt_kid_i',
+        type: 'session.status_idle',
+        stop_reason: { type: 'end_turn' },
+        processed_at: at,
+      },
+    ];
+    // A subagent's custom tool, answered without naming its thread, after the turn ended.
+    const after = [
+      {
+        id: 'ctu_kid',
+        type: 'agent.custom_tool_use',
+        name: 'lookup',
+        input: {},
+        session_thread_id: 'sthr_kid',
+        processed_at: at,
+      },
+      {
+        id: 'sevt_kid_a',
+        type: 'user.custom_tool_result',
+        custom_tool_use_id: 'ctu_kid',
+        content: [],
+        processed_at: at,
+      },
+    ];
+    const session = { id: 'sesn_kid' };
+    for await (const _ of trackSessionEvents(list(turn), { session }));
+    for await (const _ of trackSessionEvents(list(after), { session }));
+    expect(
+      analytics.named('ai_response_received').map((r) => r.properties.response_status),
+    ).toEqual(['success']);
+  });
+
+  it('opens no second answer when the caller ends its interaction mid-turn', async () => {
+    const analytics = setup();
+    const at = '2026-11-16T10:00:01.000Z';
+    const events = [
+      { id: 'sevt_end_u', type: 'user.message', content: [], processed_at: at },
+      {
+        id: 'sevt_end_c',
+        type: 'span.model_request_end',
+        is_error: false,
+        model_usage: { input_tokens: 1, output_tokens: 1 },
+        processed_at: at,
+      },
+      {
+        id: 'sevt_end_i',
+        type: 'session.status_idle',
+        stop_reason: { type: 'end_turn' },
+        processed_at: at,
+      },
+    ];
+    const tracked = trackSessionEvents(list(events), { session: { id: 'sesn_caller_end' } });
+    await aiInteraction({ userId: 'u' }, async (caller) => {
+      await tracked.next();
+      caller.end({ status: 'success' });
+    });
+    for await (const _ of tracked);
+    const responses = analytics.named('ai_response_received');
+    expect(responses).toHaveLength(1);
+    expect(responses[0]!.properties.llm_call_count).toBe(0);
+  });
+
+  it("reads each iterator result once and classifies a throwing getter as the app's error", async () => {
+    const analytics = setup();
+    const at = '2026-11-16T10:00:01.000Z';
+    let reads = 0;
+    const changing = {
+      [Symbol.asyncIterator]: () => ({
+        next: () =>
+          Promise.resolve({
+            done: false,
+            get value() {
+              reads++;
+              return {
+                id: `sevt_get_${String(reads)}`,
+                type: 'user.message',
+                content: [],
+                processed_at: at,
+              };
+            },
+          }),
+      }),
+    };
+    const tracked = trackSessionEvents(changing, { session: { id: 'sesn_getter_value' } });
+    const { value } = await tracked.next();
+    await tracked.return?.();
+    expect([reads, (value as { id: string }).id]).toEqual([1, 'sevt_get_1']);
+    let calls = 0;
+    const throwing = {
+      [Symbol.asyncIterator]: () => ({
+        next: () => {
+          calls++;
+          if (calls === 1)
+            return Promise.resolve({
+              done: false,
+              value: { id: 'sevt_get_u', type: 'user.message', content: [], processed_at: at },
+            });
+          return Promise.resolve({
+            get done(): boolean {
+              throw new Error('done failed');
+            },
+            value: undefined,
+          });
+        },
+      }),
+    };
+    await expect(async () => {
+      for await (const _ of trackSessionEvents(throwing, { session: { id: 'sesn_getter_done' } }));
+    }).rejects.toThrow('done failed');
+    expect(analytics.named('ai_response_received').at(-1)!.properties).toMatchObject({
+      response_status: 'error',
+      error_type: 'app_error',
+    });
+  });
 });

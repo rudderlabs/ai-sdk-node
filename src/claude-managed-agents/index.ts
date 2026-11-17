@@ -106,9 +106,6 @@ const SETTLE_EVENTS = new Set([
   'user.interrupt',
 ]);
 
-/** Events that start a new user turn. */
-const PROMPT_EVENTS = new Set(['user.message', 'user.define_outcome']);
-
 interface CallDraft extends LlmCall {
   startAt?: number | undefined;
   endAt?: number | undefined;
@@ -201,6 +198,9 @@ const seenEvents = new BoundedSet<string>('claude-managed-agents.events');
 /** Subagent threads each session started, keyed like {@link seenEvents}. */
 const childThreads = new BoundedSet<string>('claude-managed-agents.threads');
 
+/** Tool uses of subagent threads, keyed like {@link seenEvents}: the app's answers to them. */
+const childTools = new BoundedSet<string>('claude-managed-agents.child-tools');
+
 /** @internal Exported for tests. */
 export class SessionTracker {
   /** Key prefix in {@link seenEvents} and {@link childThreads}: the session, else this stream. */
@@ -253,12 +253,21 @@ export class SessionTracker {
     }
     const at = timeOf(event);
     const thread = str(event.session_thread_id);
+    // Agent and thread status events that name a thread are cross-posted from a subagent thread,
+    // so that thread is a child even when its session.thread_created was not read.
+    if (thread && (type.startsWith('agent.') || type.startsWith('session.thread_')))
+      childThreads.add(this.#scope + thread);
+    // The app's answer to a subagent's tool, by the tool's ID (answers need not name the thread).
+    const answered = str(event.custom_tool_use_id) ?? str(event.tool_use_id);
     // Cross-posted from a subagent thread (agent events), or aimed at one: not this thread's work.
     if (
-      thread &&
-      (type.startsWith('agent.') ||
-        (type.startsWith('user.') && childThreads.has(this.#scope + thread)))
+      (thread &&
+        (type.startsWith('agent.') ||
+          (type.startsWith('user.') && childThreads.has(this.#scope + thread)))) ||
+      (type.startsWith('user.') && answered && childTools.has(this.#scope + answered))
     ) {
+      if (id && type.startsWith('agent.') && type.endsWith('tool_use'))
+        childTools.add(this.#scope + id);
       if (id && type === 'agent.custom_tool_use') this.#turn?.blocking.set(id, 'deferred_tool');
       else if (id && event.evaluated_permission === 'ask') this.#turn?.blocking.set(id, 'approval');
       return;
@@ -404,9 +413,10 @@ export class SessionTracker {
         startAt: runningAt !== undefined && at !== undefined ? Math.min(runningAt, at) : at,
         // A turn that settles earlier work continues it, also when the settling event was sent
         // before this stream opened (the paused turn is then the only trace of it).
+        // A paused session's next stream continues its turn even when it starts with a prompt
+        // echo, as one stream across the pause would.
         continuation:
-          SETTLE_EVENTS.has(type) ||
-          (!PROMPT_EVENTS.has(type) && !!this.#sessionId && pausedTurns.has(this.#sessionId)),
+          SETTLE_EVENTS.has(type) || (!!this.#sessionId && pausedTurns.has(this.#sessionId)),
         prompted: false,
         starts: new BoundedMap('claude-managed-agents.starts'),
         calls: [],
@@ -485,7 +495,13 @@ export class SessionTracker {
    * snapshot or end holds it. Returns whether it did.
    */
   #report(turn: Turn, at: number | undefined): boolean {
-    if (!turn.borrowed || turn.borrowed.ended) return false;
+    if (!turn.borrowed) return false;
+    // The caller ended its answer mid-turn: the rest of the turn has nowhere to go.
+    if (turn.borrowed.ended) {
+      turn.calls.length = 0;
+      turn.tools.clear();
+      return true;
+    }
     safe(
       () => this.#flush(turn, this.#clock(at), false, new Set()),
       'claude-managed-agents.report',
@@ -667,10 +683,10 @@ export class SessionTracker {
       agentName: _agentName,
       ...interactionOptions
     } = this.#options;
-    const own = turn.borrowed && !turn.borrowed.ended ? undefined : turn.resumed;
-    let interaction = turn.borrowed && !turn.borrowed.ended ? turn.borrowed : undefined;
-    if (!interaction && own && !own.ended) {
-      interaction = own;
+    // The caller's answer stays the turn's, also once the caller ended it.
+    let interaction = turn.borrowed;
+    if (!interaction && turn.resumed && !turn.resumed.ended) {
+      interaction = turn.resumed;
       const startedAt = local(turn.startAt);
       if (startedAt !== undefined) interaction.backdate(startedAt);
     }
@@ -799,10 +815,14 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
       Symbol.asyncIterator in this.#source
         ? this.#source[Symbol.asyncIterator]()
         : this.#source[Symbol.iterator]();
-    let result: IteratorResult<T>;
+    let done: boolean;
+    let value: T;
     this.#pending++;
     try {
-      result = await this.#iterator.next();
+      // Read once: a getter that changes or throws is the source's own read result or failure.
+      const result = await this.#iterator.next();
+      done = result.done === true;
+      value = result.value as T;
     } catch (error) {
       if (!this.#done) this.#finish(error);
       throw error;
@@ -810,15 +830,15 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
       this.#pending--;
     }
     // Closed while the read waited: pass the event on, but its turn has ended.
-    if (this.#done) return result.done ? { done: true, value: undefined } : result;
-    if (result.done) {
+    if (this.#done) return done ? { done: true, value: undefined } : { done: false, value };
+    if (done) {
       this.#finish(undefined);
       return { done: true, value: undefined };
     }
-    const value = obj(result.value);
+    const event = obj(value);
     const tracker = this.#tracker;
-    if (value && tracker) safe(() => tracker.observe(value), 'claude-managed-agents.event');
-    return { done: false, value: result.value };
+    if (event && tracker) safe(() => tracker.observe(event), 'claude-managed-agents.event');
+    return { done: false, value };
   }
 
   /** Stops reading: ends tracking and closes the source, also before the first read. */
