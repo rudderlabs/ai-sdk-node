@@ -554,6 +554,7 @@ const EVENT_OF: Record<string, [event: string, nameKey: string]> = {
 
 interface WriteObserver {
   settle: ((written: boolean) => void) | undefined;
+  claimed?: boolean;
 }
 
 function observeWrite(observer: WriteObserver, promise: unknown): void {
@@ -574,7 +575,10 @@ class Connection {
   readonly kind: string | undefined;
   /** Requests from the client still awaiting their response, by JSON-RPC id. */
   readonly incoming = new BoundedMap<string, Pending>('mcp.incoming');
-  private readonly writes = new Map<Json, WriteObserver>();
+  // A list per message: an app may send one response object for two requests.
+  private readonly writes = new Map<Json, WriteObserver[]>();
+  /** Requests whose failed response is still being written: their later events wait for it. */
+  private readonly held = new WeakMap<RequestCtx, Promise<void>>();
   /** `initialize` requests awaiting their response, with the details for `mcp_client_seen`. */
   readonly initializing = new BoundedMap<
     string,
@@ -1112,6 +1116,13 @@ class Connection {
     else run();
   }
 
+  /** Runs `run` after the request's held failed response, if any, has gone out. */
+  private afterHeld(ctx: RequestCtx | undefined, run: () => void): void {
+    const held = ctx && this.held.get(ctx);
+    if (held) void held.then(() => safe(run, 'mcp'));
+    else run();
+  }
+
   private reportedContext(value: unknown): Json {
     const out: Json = {};
     if (!isObject(value)) return out;
@@ -1319,7 +1330,7 @@ class Connection {
   /** The transport closed: requests it never answered were cancelled, where closing cancels. */
   closed(): void {
     // Observe sends that resolve during terminal close before failing the rest.
-    const writes = [...this.writes.values()];
+    const writes = [...this.writes.values()].flat();
     setImmediate(() => {
       for (const observer of writes) safe(() => observer.settle?.(false), 'mcp');
     });
@@ -1337,13 +1348,16 @@ class Connection {
     // The client refused or answered malformed: invalid_request unless its code says more.
     const code = isObject(message.error) ? errorTypeForCode(message.error.code) : undefined;
     const error = code === 'api_error' ? 'invalid_request' : code;
-    elicitationCompleted(pending.ctx, this.wrapped, {
-      action: action ?? 'cancel',
-      errorType: error ?? (action ? undefined : 'invalid_request'),
-      durationMs: Date.now() - pending.start,
-      toolName: pending.toolName,
-      requestId: pending.requestId,
-    });
+    const durationMs = Date.now() - pending.start;
+    this.afterHeld(pending.ctx, () =>
+      elicitationCompleted(pending.ctx, this.wrapped, {
+        action: action ?? 'cancel',
+        errorType: error ?? (action ? undefined : 'invalid_request'),
+        durationMs,
+        toolName: pending.toolName,
+        requestId: pending.requestId,
+      }),
+    );
   }
 
   /**
@@ -1409,13 +1423,16 @@ class Connection {
       if (pending) {
         this.elicitations.delete(id);
         const reason = String(message.params.reason ?? '').toLowerCase();
-        elicitationCompleted(pending.ctx, this.wrapped, {
-          action: 'cancel',
-          errorType: reason.includes('time') ? 'timeout' : 'cancelled',
-          durationMs: Date.now() - pending.start,
-          toolName: pending.toolName,
-          requestId: pending.requestId,
-        });
+        const durationMs = Date.now() - pending.start;
+        this.afterHeld(pending.ctx, () =>
+          elicitationCompleted(pending.ctx, this.wrapped, {
+            action: 'cancel',
+            errorType: reason.includes('time') ? 'timeout' : 'cancelled',
+            durationMs,
+            toolName: pending.toolName,
+            requestId: pending.requestId,
+          }),
+        );
       }
     }
     return undefined;
@@ -1493,21 +1510,31 @@ class Connection {
       this.capture().errorMessage &&
       (isObject(message.error) || (isObject(message.result) && message.result.isError === true))
     ) {
+      let release!: () => void;
+      const released = new Promise<void>((done) => (release = done));
+      this.held.set(pending.ctx, released);
       const observer: WriteObserver = { settle: undefined };
       observer.settle = (written: boolean) => {
         if (!observer.settle) return;
         observer.settle = undefined;
-        this.writes.delete(message);
+        const list = (this.writes.get(message) ?? []).filter((o) => o !== observer);
+        if (list.length) this.writes.set(message, list);
+        else this.writes.delete(message);
         clearTimeout(timer);
-        this.afterGate(pending, () => this.complete(pending, message, written));
+        this.afterGate(pending, () => {
+          try {
+            this.complete(pending, message, written);
+          } finally {
+            if (this.held.get(pending.ctx) === released) this.held.delete(pending.ctx);
+            release();
+          }
+        });
       };
       const timer = setTimeout(() => safe(() => observer.settle?.(false), 'mcp'), 10_000);
       timer.unref();
-      this.writes.set(message, observer);
+      this.writes.set(message, [...(this.writes.get(message) ?? []), observer]);
       // The next call's gap counts from this response, not from when its write settles.
-      if (pending.ctx.ready)
-        void pending.ctx.ready.then(() => safe(() => this.touchLast(pending, end), 'mcp'));
-      else this.touchLast(pending, end);
+      this.afterGate(pending, () => this.touchLast(pending, end));
     } else this.afterGate(pending, () => this.complete(pending, message, false));
     return undefined;
   }
@@ -1519,7 +1546,11 @@ class Connection {
   }
 
   writeObserver(message: unknown): WriteObserver | undefined {
-    return isObject(message) ? this.writes.get(message) : undefined;
+    const observer = isObject(message)
+      ? this.writes.get(message)?.find((o) => !o.claimed)
+      : undefined;
+    if (observer) observer.claimed = true;
+    return observer;
   }
 
   private complete(pending: Pending, message: Json, written: boolean): void {
