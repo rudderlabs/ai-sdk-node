@@ -1246,7 +1246,7 @@ export class Interaction {
     if (resume) state.pausedInteractions.delete(this.id);
     state.openInteractions.set(this.id, new WeakRef(this));
     forgotten.register(this, this.id);
-    if (resume && r) this.#restorePending(r);
+    if (resume && r) safe(() => this.#restorePending(r), 'Interaction.restore');
   }
 
   /** @internal When it started (epoch ms): the run, or its latest resume. */
@@ -1757,7 +1757,7 @@ export class Interaction {
       retained.fromSpan !== fromSpan &&
       !retained.matched &&
       !this.#calls.includes(retained);
-    const publishedMeta = detached ? ownMeta : { callPurpose, fallbackUsed, byok };
+    const publishedMeta = detached ? ownMeta : (priced?.meta ?? merged);
     const recorded: RecordedCall = {
       spanSource: call.spanSource,
       answerText: this.keepsText || this.capture.answerText ? call.outputText : undefined,
@@ -1765,7 +1765,6 @@ export class Interaction {
       model: call.model ? canonicalModel(call.model) : call.model,
       rawModel: call.model,
       requestedModel: call.requestedModel ?? undefined,
-      agentName: call.agentName,
       callCount,
       errorCount: Math.min(count(call.errorCount ?? (call.errorType ? callCount : 0)), callCount),
       inputTokens,
@@ -1826,13 +1825,15 @@ export class Interaction {
           earlier.agentName ??= recorded.agentName;
           earlier.callPurpose ??= recorded.callPurpose;
           // A repeat published its flags before user code; do not restore stale flags after reentry.
-          if (!repeat) {
+          if (!repeat && !(earlier === retained && earlier.matched)) {
             earlier.fallbackUsed = recorded.fallbackUsed ?? earlier.fallbackUsed;
             earlier.byok = recorded.byok ?? earlier.byok;
           }
           if (!earlier.creditsExplicit) {
             earlier.credits =
-              repeat || repriced ? recorded.credits : (earlier.credits ?? recorded.credits);
+              repeat || repriced || (hook && priced?.b === earlier)
+                ? recorded.credits
+                : (earlier.credits ?? recorded.credits);
             earlier.creditsExplicit = recorded.creditsExplicit;
           }
         }
@@ -2608,32 +2609,34 @@ export class Interaction {
         ...(primary.persistent === true ? { persistent: true } : {}),
       };
     }
-    const hintList = snapshot.outcome_hint as unknown;
-    const hint: Record<string, unknown> | undefined = Array.isArray(hintList)
-      ? {
-          status: (hintList as unknown[])[0],
-          errorType: (hintList as unknown[])[1],
-          calls: (hintList as unknown[])[2],
-          pauseReason: (hintList as unknown[])[3],
-        }
-      : snapshot.outcome_hint;
-    if (
-      hint &&
-      typeof hint.status === 'string' &&
-      RESPONSE_STATUSES.has(hint.status as ResponseStatus) &&
-      typeof hint.calls === 'number' &&
-      Number.isSafeInteger(hint.calls) &&
-      hint.calls >= 0
-    ) {
-      const error = hint.errorType ?? hint.error_type;
-      const reason = hint.pauseReason ?? hint.pause_reason;
-      this.#outcome = {
-        status: hint.status as ResponseStatus,
-        calls: hint.calls,
-        errorType: typeof error === 'string' ? error : undefined,
-        pauseReason: typeof reason === 'string' ? (reason as PauseReason) : undefined,
-      };
-    }
+    safe(() => {
+      const hintList = snapshot.outcome_hint as unknown;
+      const hint: Record<string, unknown> | undefined = Array.isArray(hintList)
+        ? {
+            status: (hintList as unknown[])[0],
+            errorType: (hintList as unknown[])[1],
+            calls: (hintList as unknown[])[2],
+            pauseReason: (hintList as unknown[])[3],
+          }
+        : snapshot.outcome_hint;
+      if (
+        hint &&
+        typeof hint.status === 'string' &&
+        RESPONSE_STATUSES.has(hint.status as ResponseStatus) &&
+        typeof hint.calls === 'number' &&
+        Number.isSafeInteger(hint.calls) &&
+        hint.calls >= 0
+      ) {
+        const error = 'errorType' in hint ? hint.errorType : hint.error_type;
+        const reason = 'pauseReason' in hint ? hint.pauseReason : hint.pause_reason;
+        this.#outcome = {
+          status: hint.status as ResponseStatus,
+          calls: hint.calls,
+          errorType: typeof error === 'string' ? error : undefined,
+          pauseReason: typeof reason === 'string' ? (reason as PauseReason) : undefined,
+        };
+      }
+    }, 'Interaction.restore.outcome');
     if (typeof snapshot.integration === 'string') this.integration = snapshot.integration;
     for (const raw of Array.isArray(snapshot.pending_calls) ? snapshot.pending_calls : []) {
       if (!raw || typeof raw !== 'object') continue;
