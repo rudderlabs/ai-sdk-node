@@ -38,7 +38,12 @@ import {
   toolResponsePart,
   uriPart,
 } from '../core/genai-messages.js';
-import { startInteraction, type EndOptions, type Interaction } from '../core/interaction.js';
+import {
+  openInteraction,
+  startInteraction,
+  type EndOptions,
+  type Interaction,
+} from '../core/interaction.js';
 import { geminiFinishReason, normalizeProvider } from '../core/provider-normalization.js';
 import { toolResultOutcome, parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, Trigger } from '../core/types.js';
@@ -461,6 +466,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     string,
     {
       interaction: WeakRef<Interaction>;
+      interactionId: string;
       ctx?: { spanId: string; traceId: string; ended: boolean } | undefined;
       agentName?: string | undefined;
       parentTool?: string | undefined;
@@ -542,67 +548,55 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     this.#sweep();
     const finished = parentRunId ? this.#finished.get(parentRunId) : undefined;
     const previous = finished?.interaction.deref();
+    // A JSON continuation replaces the in-process object while preserving its ID.
+    const continuation = finished ? openInteraction(finished.interactionId) : undefined;
+    const restored = continuation?.resumed ? continuation : previous;
     const parent: (Pick<RunEntry, 'interaction'> & Partial<RunEntry>) | undefined = parentRunId
       ? (this.#runs.get(parentRunId) ??
-        (previous
+        (restored
           ? {
-              interaction: previous,
+              interaction: restored,
               agentName: finished?.agentName,
               parentTool: finished?.parentTool,
             }
           : undefined))
       : undefined;
-    // A run started inside joinInteraction counts there, though its span keeps its real parent.
-    const joined = state.joinStore.getStore()?.interaction;
-    const joins =
-      joined !== undefined &&
-      currentInteraction() === joined &&
-      !joined.ended &&
-      parentRunId !== undefined;
+    // Start callbacks capture the invocation scope. An explicit child or join owns new work;
+    // framework parentage supplies lineage, and supplies an owner only without an active scope.
+    const current = currentInteraction();
+    const active = current && !current.ended ? current : undefined;
     if (
-      !joins &&
+      !active &&
       ((!parent && parentRunId && this.#closedRuns.has(parentRunId)) || parent?.interaction.ended)
     ) {
-      // Its own children are late too.
       this.#rememberClosed(runId);
       return;
     }
     let entry: RunEntry;
-    if (joins && parent?.interaction !== joined) {
-      entry = { interaction: joined, owner: false, seen: Date.now() };
-      // As for a root run: the handler's client, and cancellation when the interaction ends.
-      joined.adoptAnalytics(this.#analytics);
-      joined.integration ??= INTEGRATION;
-      this.#hook(joined);
-    } else if (parent?.interaction)
-      entry = { interaction: parent.interaction, owner: false, seen: Date.now() };
+    const interaction = active ?? parent?.interaction;
+    if (interaction) entry = { interaction, owner: false, seen: Date.now() };
     else {
-      const active = currentInteraction();
-      if (active && !active.ended) entry = { interaction: active, owner: false, seen: Date.now() };
-      else {
-        // A model run inside a run the handler never saw: it sits on the model constructor only.
-        // (In JS the parent run id is often absent then; LangGraph still tags its node.)
-        if (model && (parentRunId || metadata?.langgraph_node !== undefined))
-          warnOnce(
-            'langchain-unknown-parent',
-            'RudderStackCallbackHandler saw a model run whose parent run it never saw; pass the handler in the invoke/stream config, not the model constructor',
-          );
-        const interaction = startInteraction({
+      // A model run inside a run the handler never saw: it sits on the model constructor only.
+      if (model && (parentRunId || metadata?.langgraph_node !== undefined))
+        warnOnce(
+          'langchain-unknown-parent',
+          'RudderStackCallbackHandler saw a model run whose parent run it never saw; pass the handler in the invoke/stream config, not the model constructor',
+        );
+      entry = {
+        interaction: startInteraction({
           ...identityOf(metadata),
           trigger: this.#trigger,
-          // A LangGraph resume (Command) continues an answer; the user sent no new prompt.
           emitPrompt: this.#emitPrompt && !resume,
-          // Classified only when the app opens the interaction itself.
           classify: false,
           adapterAnalytics: this.#analytics,
-        });
-        entry = { interaction, owner: true, seen: Date.now() };
-      }
-      entry.interaction.adoptAnalytics(this.#analytics);
-      entry.interaction.integration ??= INTEGRATION;
-      this.#hook(entry.interaction);
+        }),
+        owner: true,
+        seen: Date.now(),
+      };
     }
-    // A saved parent can outlive a pause, which consumes its previous end hook.
+    entry.interaction.adoptAnalytics(this.#analytics);
+    entry.interaction.integration ??= INTEGRATION;
+    // A retained parent can outlive a pause, which consumes its previous end hook.
     this.#hook(entry.interaction);
     entry.agentName =
       agentNameOf(metadata, tags) ?? parent?.agentName ?? this.#agentName ?? scalar(runName);
@@ -676,6 +670,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
   #rememberFinished(runId: string, entry: RunEntry): void {
     this.#finished.set(runId, {
       interaction: new WeakRef(entry.interaction),
+      interactionId: entry.interaction.id,
       ctx: entry.span
         ? { spanId: entry.span.ctx.spanId, traceId: entry.span.ctx.traceId, ended: true }
         : undefined,

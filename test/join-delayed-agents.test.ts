@@ -565,3 +565,136 @@ it.each(
     }
   },
 );
+
+it.each(
+  Object.entries(enclosingSpans).flatMap(([type, enclose]) =>
+    [false, true].flatMap((overlap) =>
+      ['constructor', 'registered'].flatMap((mode) =>
+        ['run', 'join', 'explicit-child'].map((scope) => ({ type, enclose, overlap, mode, scope })),
+      ),
+    ),
+  ),
+)(
+  'delayed first Agents wrapper after overlapping empty trace $type overlap=$overlap mode=$mode scope=$scope',
+  async ({ type, enclose, overlap, mode, scope }) => {
+    const a = setup({ emitSpans: true, emitLlmCalls: true });
+    const original = sdk.startInteraction({ userId: 'original' });
+    const caller = sdk.startInteraction({ userId: 'caller' });
+    const processor =
+      mode === 'registered' ? registerOpenAIAgentsTracing() : new RudderStackAgentsTraceProcessor();
+    let release!: () => void;
+    let proceed!: () => void;
+    let entered!: () => void;
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    const ready = new Promise<void>((r) => {
+      entered = r;
+    });
+    const go = new Promise<void>((r) => {
+      proceed = r;
+    });
+    setTracingDisabled(false);
+    setTraceProcessors([
+      {
+        async onTraceStart() {},
+        async onTraceEnd() {},
+        async onSpanStart() {
+          await held;
+        },
+        async onSpanEnd() {},
+        async shutdown() {},
+        async forceFlush() {},
+      },
+      processor,
+    ]);
+    const call = () =>
+      wrapOpenAI({
+        chat: {
+          completions: {
+            create: async (_request: unknown) => ({
+              id: 'concurrent-response',
+              model: 'm',
+              choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+              usage: { prompt_tokens: 2, completion_tokens: 1 },
+            }),
+          },
+        },
+      }).chat.completions.create({ model: 'm', messages: [] });
+    try {
+      const body = () =>
+        withTrace('waiting-trace', async () => {
+          entered();
+          await go;
+          await enclose(async () => {
+            await tick();
+            await call();
+            release();
+            await tick();
+          });
+        });
+      const running =
+        scope === 'join'
+          ? sdk.joinInteraction({ interactionId: original.id }, body)
+          : scope === 'explicit-child'
+            ? sdk.joinInteraction({ interactionId: caller.id }, () => original.run(body))
+            : original.run(body);
+      await ready;
+      if (overlap) await withTrace('empty-overlapping-trace', async () => {});
+      proceed();
+      await running;
+      await tick();
+      original.end();
+      const chats = a
+        .named('ai_otel_span')
+        .filter(
+          (e) => (e.properties.gen_ai as GenAiSummary | undefined)?.operation_name === 'chat',
+        );
+      expect(chats).toHaveLength(1);
+      if (type !== 'generation' && type !== 'response') {
+        const parent = a
+          .named('ai_otel_span')
+          .find((e) => e.properties.span_name === 'original-parent')!;
+        expect(chats[0]!.properties.parent_span_id).toBe(parent.properties.span_id);
+        expect(chats[0]!.properties.trace_id).toBe(parent.properties.trace_id);
+      }
+    } finally {
+      proceed();
+      release();
+      setTracingDisabled(true);
+      setTraceProcessors([]);
+      original.end();
+      caller.end();
+      await processor.shutdown();
+    }
+  },
+);
+
+it.each(['trace end', 'shutdown'] as const)(
+  'pending Agents ends are cleared after emitSpans is disabled: %s',
+  async (exit) => {
+    const a = setup({ emitSpans: true });
+    const processor = new RudderStackAgentsTraceProcessor();
+    setTracingDisabled(false);
+    setTraceProcessors([]);
+    try {
+      await withTrace('disabled-cleanup', async (trace) => {
+        const s = createFunctionSpan({ data: { name: 'unknown', input: 'private' } });
+        s.start();
+        s.end();
+        await processor.onSpanEnd(s);
+        expect(processor.pendingEndCount).toBe(1);
+        sdk.configure({ emitSpans: false });
+        if (exit === 'trace end') await processor.onTraceEnd(trace);
+        else await processor.shutdown();
+        expect(processor.pendingEndCount).toBe(0);
+        expect(a.named('ai_otel_span')).toHaveLength(0);
+      });
+    } finally {
+      sdk.configure({ emitSpans: true });
+      setTracingDisabled(true);
+      setTraceProcessors([]);
+      await processor.shutdown();
+    }
+  },
+);

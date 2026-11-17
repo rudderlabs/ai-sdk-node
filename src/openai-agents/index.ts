@@ -1015,6 +1015,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     string,
     { ctx: { traceId: string; spanId: string; ended: boolean }; interactionId?: string | undefined }
   >('openai-agents.traceParents');
+  readonly #activeTraces = new BoundedSet<string>('openai-agents.activeTraces');
   readonly #pendingEnds = new BoundedMap<string, Span<SpanData>>('openai-agents.pendingEnds');
   readonly #endedTraces = new BoundedSet<string>('openai-agents.endedTraces');
   readonly #interactions = new BoundedMap<string, Interaction>('openai-agents.interactions');
@@ -1053,6 +1054,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     if (state.config.emitSpans)
       safe(() => {
         // Register before the trace body starts, even if every span start is delayed.
+        this.#activeTraces.add(trace.traceId);
         state.integrationSpanResolvers.add(this.#resolve);
         const parent = state.spanStore.getStore();
         if (parent)
@@ -1064,7 +1066,11 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     return Promise.resolve();
   }
   onTraceEnd(trace: { traceId: string }): Promise<void> {
-    if (!state.config.emitSpans) {
+    if (
+      !state.config.emitSpans &&
+      !this.#pendingEnds.size &&
+      !this.#activeTraces.has(trace.traceId)
+    ) {
       safe(() => {
         for (const id of this.#traces.get(trace.traceId) ?? []) this.#spans.delete(id);
         this.#traces.delete(trace.traceId);
@@ -1107,7 +1113,12 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     return this.#onSpanEndWithSpans(span);
   }
   shutdown(): Promise<void> {
-    if (!state.config.emitSpans) {
+    if (
+      !state.config.emitSpans &&
+      !this.#pendingEnds.size &&
+      !this.#activeTraces.size &&
+      !this.#ids.size
+    ) {
       this.#spans.clear();
       this.#traces.clear();
       return Promise.resolve();
@@ -1120,6 +1131,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
 
   #onTraceEndWithSpans(trace: { traceId: string }): Promise<void> {
     safe(() => {
+      this.#activeTraces.delete(trace.traceId);
       this.#traceParents.delete(trace.traceId);
       for (const [id, span] of this.#pendingEnds)
         if (span.traceId === trace.traceId) this.#pendingEnds.delete(id);
@@ -1130,7 +1142,8 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
         node?.detach?.();
         this.#spans.delete(id);
       }
-      if (!this.#spans.size) state.integrationSpanResolvers.delete(this.#resolve);
+      if (!this.#spans.size && !this.#activeTraces.size)
+        state.integrationSpanResolvers.delete(this.#resolve);
       this.#traces.delete(trace.traceId);
       // Late callbacks reuse the reserved IDs and destination until bounded eviction.
       this.#endedTraces.add(trace.traceId);
@@ -1309,7 +1322,8 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
         this.#spans.delete(span.spanId);
         this.#traces.get(span.traceId)?.delete(span.spanId);
         if (!this.#traces.get(span.traceId)?.size) this.#traces.delete(span.traceId);
-        if (!this.#spans.size) state.integrationSpanResolvers.delete(this.#resolve);
+        if (!this.#spans.size && !this.#activeTraces.size)
+          state.integrationSpanResolvers.delete(this.#resolve);
       }
     });
     return Promise.resolve();
@@ -1325,6 +1339,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     this.#ids.clear();
     this.#pendingEnds.clear();
     this.#traceParents.clear();
+    this.#activeTraces.clear();
     this.#endedTraces.clear();
     this.#interactions.clear();
     return Promise.resolve();

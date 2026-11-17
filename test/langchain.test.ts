@@ -37,6 +37,7 @@ import {
   startInteraction,
   type ErrorInfo,
 } from '../src/index.ts';
+import { wrapOpenAI } from '../src/openai/index.ts';
 import { RudderStackCallbackHandler } from '../src/langchain/index.ts';
 import { captureWarnings, checkedClient, setup } from './helpers.ts';
 import { langchainUsageChunk } from './stream-helpers.ts';
@@ -1251,6 +1252,229 @@ it.each(
     } finally {
       original.resume();
       original.end();
+    }
+  },
+);
+
+/** A real LangChain model invoking a wrapped provider, exercising cross-observer deduplication. */
+class SavedConfigWrappedModel extends BaseChatModel {
+  override _llmType() {
+    return 'saved-config-wrapped';
+  }
+  override getLsParams() {
+    return { ls_provider: 'openai', ls_model_name: 'm', ls_model_type: 'chat' as const };
+  }
+  override async _generate(): Promise<ChatResult> {
+    const response = await wrapOpenAI({
+      chat: {
+        completions: {
+          create: async (_request: unknown) => ({
+            id: 'wrapped-sibling-response',
+            model: 'm',
+            usage: { prompt_tokens: 2, completion_tokens: 1 },
+            choices: [{ finish_reason: 'stop', message: { content: 'provider-answer' } }],
+          }),
+        },
+      },
+    }).chat.completions.create({
+      model: 'm',
+      messages: [{ role: 'user', content: 'child-private-content' }],
+    });
+    return {
+      llmOutput: { id: response.id },
+      generations: [{ text: 'provider-answer', message: new AIMessage('provider-answer') }],
+    };
+  }
+}
+
+it.each(
+  [false, true].flatMap((emitSpans) =>
+    ['resumed', 'restored'].flatMap((phase) =>
+      ['ambient', 'join'].flatMap((scope) =>
+        [
+          'invoke',
+          'wrapped-chat',
+          'chain',
+          'tool',
+          'retriever',
+          'abandoned',
+          'nested-abandoned',
+        ].flatMap((kind) =>
+          ['end', 'pause'].map((exit) => ({ emitSpans, phase, scope, kind, exit })),
+        ),
+      ),
+    ),
+  ),
+)(
+  'saved config continuation $phase $scope $kind exit=$exit spans=$emitSpans',
+  async ({ emitSpans, phase, scope, kind, exit }) => {
+    const a = setup({ emitSpans });
+    const original = startInteraction({ userId: 'original' });
+    const handler = new RudderStackCallbackHandler();
+    let config: RunnableConfig | undefined;
+    let target = original;
+    try {
+      await original.run(() =>
+        RunnableLambda.from(async (_i, c) => {
+          config = c;
+          return 'saved';
+        }).invoke('hi', { callbacks: [handler], runName: 'saved-parent' }),
+      );
+      const snapshot = original.pause();
+      if (phase === 'restored')
+        target = startInteraction({ resume: JSON.parse(JSON.stringify(snapshot)) });
+      else original.resume();
+      const work = async () => {
+        const model = new FakeListChatModel({ responses: ['hello'] });
+        if (kind === 'invoke') await model.invoke('hi', config);
+        else if (kind === 'wrapped-chat')
+          await new SavedConfigWrappedModel({}).invoke('hi', config);
+        else if (kind === 'chain')
+          await RunnableLambda.from(async (_i, c) => model.invoke('hi', c)).invoke('hi', config);
+        else if (kind === 'tool')
+          await tool(async () => 'ok', { name: 'late-tool', schema: z.object({}) }).invoke(
+            {},
+            config,
+          );
+        else if (kind === 'retriever')
+          await new (class extends BaseRetriever {
+            lc_namespace = ['review'];
+            override async _getRelevantDocuments() {
+              return [new Document({ pageContent: 'ok' })];
+            }
+          })({}).invoke('hi', config);
+        else if (kind === 'nested-abandoned')
+          await RunnableLambda.from(async (_i, c) => {
+            let n = 0;
+            for await (const _ of await model.stream('hi', c)) if (++n === 2) break;
+            return 'stopped';
+          }).invoke('hi', config);
+        else {
+          let n = 0;
+          for await (const _ of await model.stream('hi', config)) if (++n === 2) break;
+        }
+      };
+      if (scope === 'join') await joinInteraction({ interactionId: target.id }, work);
+      else await target.run(work);
+      if (exit === 'end') target.end();
+      else target.pause();
+      const answer = a.named('ai_response_received').at(-1)!;
+      expect(answer.properties[kind === 'tool' ? 'tool_call_count' : 'llm_call_count']).toBe(
+        kind === 'retriever' ? 0 : 1,
+      );
+      if (kind.includes('abandoned')) {
+        if (exit === 'end') expect(answer.properties.error_type).toBe('cancelled');
+        else
+          expect(
+            (answer.properties.usage_breakdown as Array<{ error_count: number }> | undefined)?.[0]
+              ?.error_count,
+          ).toBe(1);
+      }
+      if (emitSpans) {
+        const spans = a.named('ai_otel_span');
+        expect(spans).toHaveLength(kind === 'chain' || kind === 'nested-abandoned' ? 3 : 2);
+        const parent = spans.find((e) => e.properties.span_name === 'saved-parent')!;
+        expect(
+          spans
+            .filter((e) => e !== parent)
+            .some((e) => e.properties.parent_span_id === parent.properties.span_id),
+        ).toBe(true);
+        expect(spans.every((e) => e.properties.trace_id === parent.properties.trace_id)).toBe(true);
+      }
+      expect(handler.runCount).toBe(0);
+    } finally {
+      target.end();
+      original.resume();
+      original.end();
+    }
+  },
+);
+
+it.each(
+  [false, true].flatMap((emitSpans) =>
+    ['open', 'ended', 'paused', 'cancelled'].flatMap((phase) =>
+      ['chat', 'wrapped-chat', 'chain', 'stream', 'tool', 'retriever'].map((kind) => ({
+        emitSpans,
+        phase,
+        kind,
+      })),
+    ),
+  ),
+)(
+  'saved config explicit child overrides enclosing join $phase $kind spans=$emitSpans',
+  async ({ emitSpans, phase, kind }) => {
+    const a = setup({ emitSpans, emitLlmCalls: true });
+    const original = startInteraction({ userId: 'original', captureContent: true });
+    const target = startInteraction({ userId: 'joined', captureContent: true });
+    const child = startInteraction({ userId: 'child', captureContent: false });
+    const handler = new RudderStackCallbackHandler();
+    let config: RunnableConfig | undefined;
+    try {
+      await original.run(() =>
+        RunnableLambda.from(async (_i, c) => {
+          config = c;
+          return 'saved';
+        }).invoke('hi', { callbacks: [handler], runName: 'saved-parent' }),
+      );
+      if (phase === 'ended') original.end();
+      if (phase === 'paused') original.pause();
+      if (phase === 'cancelled') original.end({ status: 'cancelled' });
+      const work = () =>
+        child.run(async () => {
+          const model = new FakeListChatModel({ responses: ['ok'] });
+          if (kind === 'chat') return model.invoke('child-private-content', config);
+          if (kind === 'wrapped-chat')
+            return new SavedConfigWrappedModel({}).invoke('child-private-content', config);
+          if (kind === 'chain')
+            return RunnableLambda.from(async (_i, c) =>
+              model.invoke('child-private-content', c),
+            ).invoke('hi', config);
+          if (kind === 'stream') {
+            for await (const _ of await model.stream('child-private-content', config)) {
+              // Consume every chunk through the terminal callback.
+            }
+            return 'ok';
+          }
+          if (kind === 'tool')
+            return tool(async () => 'child-private-content', {
+              name: 'child-tool',
+              schema: z.object({ text: z.string() }),
+            }).invoke({ text: 'child-private-content' }, config);
+          return new (class extends BaseRetriever {
+            lc_namespace = ['review'];
+            override async _getRelevantDocuments() {
+              return [new Document({ pageContent: 'child-private-content' })];
+            }
+          })({}).invoke('child-private-content', config);
+        });
+      await joinInteraction({ interactionId: target.id }, work);
+      child.end();
+      target.end();
+      original.end();
+      if (kind === 'wrapped-chat')
+        expect(
+          a
+            .named('ai_response_received')
+            .reduce((n, e) => n + Number(e.properties.llm_call_count), 0),
+        ).toBe(1);
+      if (kind !== 'retriever')
+        expect(
+          a.named('ai_response_received').find((e) => e.userId === 'child')?.properties[
+            kind === 'tool' ? 'tool_call_count' : 'llm_call_count'
+          ],
+        ).toBe(1);
+      if (emitSpans) {
+        const spans = a
+          .named('ai_otel_span')
+          .filter((e) => e.properties.span_name !== 'saved-parent');
+        expect(spans).toHaveLength(kind === 'chain' ? 2 : 1);
+        expect(spans.every((e) => e.userId === 'child')).toBe(true);
+      }
+      expect(JSON.stringify(a.events)).not.toContain('child-private-content');
+    } finally {
+      original.end();
+      target.end();
+      child.end();
     }
   },
 );
