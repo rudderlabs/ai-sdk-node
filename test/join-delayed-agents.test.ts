@@ -450,3 +450,118 @@ it.each(
     }
   },
 );
+
+it.each(
+  Object.entries(enclosingSpans).flatMap(([type, enclose]) =>
+    ['registered', 'prior-agent'].flatMap((mode) =>
+      [false, true].flatMap((delayed) =>
+        ['joined', 'explicit-child'].map((scope) => ({ type, enclose, mode, delayed, scope })),
+      ),
+    ),
+  ),
+)(
+  'delayed Agents parent preserves wrapper adoption: $type mode=$mode delayed=$delayed scope=$scope',
+  async ({ type, enclose, mode, delayed, scope }) => {
+    const a = setup({ emitSpans: true, emitLlmCalls: true });
+    const caller = sdk.startInteraction({ userId: 'caller', captureContent: true });
+    const child = sdk.startInteraction({ userId: 'child', captureContent: false });
+    const processor =
+      mode === 'registered' ? registerOpenAIAgentsTracing() : new RudderStackAgentsTraceProcessor();
+    let release!: () => void;
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    setTracingDisabled(false);
+    setTraceProcessors([
+      {
+        async onTraceStart() {},
+        async onTraceEnd() {},
+        async onSpanStart(s) {
+          if (
+            delayed &&
+            s.spanData.type === type &&
+            !(s.spanData.type === 'agent' && s.spanData.name === 'child-root')
+          )
+            await held;
+        },
+        async onSpanEnd() {},
+        async shutdown() {},
+        async forceFlush() {},
+      },
+      processor,
+    ]);
+    const client = wrapOpenAI({
+      chat: {
+        completions: {
+          create: async (_request: unknown) => ({
+            id: 'child-response',
+            model: 'm',
+            choices: [{ finish_reason: 'stop', message: { content: 'private-child-output' } }],
+            usage: { prompt_tokens: 2, completion_tokens: 1 },
+          }),
+        },
+      },
+    });
+    const work = () =>
+      withTrace('child-delayed', async () => {
+        const body = () =>
+          enclose(async () => {
+            await tick();
+            await client.chat.completions.create({
+              model: 'm',
+              messages: [{ role: 'user', content: 'private-child-input' }],
+            });
+            release();
+            await tick();
+          });
+        if (mode === 'prior-agent')
+          await withAgentSpan(
+            async () => {
+              await tick();
+              await body();
+            },
+            { data: { name: 'child-root' } },
+          );
+        else await body();
+      });
+    try {
+      if (scope === 'explicit-child')
+        await sdk.joinInteraction({ interactionId: caller.id }, () => child.run(work));
+      else await sdk.joinInteraction({ interactionId: child.id }, work);
+      await tick();
+      child.end();
+      caller.end();
+      const chats = a
+        .named('ai_otel_span')
+        .filter(
+          (e) => (e.properties.gen_ai as GenAiSummary | undefined)?.operation_name === 'chat',
+        );
+      expect(chats).toHaveLength(1);
+      expect(chats[0]!.userId).toBe('child');
+      if (type !== 'generation' && type !== 'response') {
+        const parent = a
+          .named('ai_otel_span')
+          .find((e) => e.properties.span_name === 'original-parent')!;
+        expect(chats[0]!.properties.parent_span_id).toBe(parent.properties.span_id);
+        expect(chats[0]!.properties.trace_id).toBe(parent.properties.trace_id);
+      }
+      expect(JSON.stringify(a.events)).not.toContain('private-child');
+      expect(JSON.stringify(a.events)).not.toContain('original-private-content');
+      expect(
+        a.named('ai_response_received').find((e) => e.userId === 'child')!.properties
+          .llm_call_count,
+      ).toBe(1);
+      expect(
+        a.named('ai_response_received').find((e) => e.userId === 'caller')!.properties
+          .llm_call_count,
+      ).toBe(0);
+    } finally {
+      release();
+      setTracingDisabled(true);
+      setTraceProcessors([]);
+      child.end();
+      caller.end();
+      await processor.shutdown();
+    }
+  },
+);

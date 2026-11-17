@@ -1,6 +1,6 @@
 import { safe, warnOnce } from './debug.js';
 import { openInteraction } from './interaction.js';
-import { integrationParent, joinedParent } from './span.js';
+import { joinedParent } from './span.js';
 import { state } from './state.js';
 
 /** Options for {@link joinInteraction}. */
@@ -61,8 +61,7 @@ export function joinInteraction<T>(options: JoinInteractionOptions, fn: () => T)
       );
     // Resolve an enclosing framework span before replacing its invocation scope. A delayed
     // start callback must never acquire the joined interaction from a lazy wrapper lookup.
-    const current = state.interactionStore.getStore();
-    if (current && current !== interaction) integrationParent(current);
+    for (const resolve of [...state.integrationSpanResolvers]) safe(resolve, 'join.framework');
     // Getters, parent resolvers and warning callbacks can synchronously pause/end the target.
     if (
       interaction.paused ||

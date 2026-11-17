@@ -2551,6 +2551,10 @@ export class Interaction {
 
   /** Runs `fn` with this interaction active, so model calls inside report into it. */
   run<T>(fn: () => T): T {
+    // Explicit child runs keep an enclosing framework span's original owner. Resolve it
+    // before installing the child scope, even when upstream start callbacks are delayed.
+    if (state.interactionStore.getStore() !== this)
+      for (const resolve of [...state.integrationSpanResolvers]) safe(resolve, 'run.framework');
     const scope = this.#savedScope();
     if (scope) return state.contextStore.run(scope, () => state.interactionStore.run(this, fn));
     return aiContext({ agentVersion: this.agentVersion, variant: this.variant }, () =>

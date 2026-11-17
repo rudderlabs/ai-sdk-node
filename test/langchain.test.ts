@@ -1197,3 +1197,60 @@ it.each(
     }
   },
 );
+
+it.each(
+  [false, true].flatMap((emitSpans) =>
+    ['direct', 'nested-chain'].flatMap((kind) =>
+      ['end', 'pause'].flatMap((exit) =>
+        [false, true].flatMap((resumed) =>
+          ['ambient', 'join'].map((scope) => ({ emitSpans, kind, exit, resumed, scope })),
+        ),
+      ),
+    ),
+  ),
+)(
+  'saved config cancels abandoned stream: $kind spans=$emitSpans exit=$exit resumed=$resumed scope=$scope',
+  async ({ emitSpans, kind, exit, resumed, scope }) => {
+    const a = setup({ emitSpans });
+    const original = startInteraction({ userId: 'original' });
+    const handler = new RudderStackCallbackHandler();
+    let config: RunnableConfig | undefined;
+    try {
+      await original.run(() =>
+        RunnableLambda.from(async (_i, c) => {
+          config = c;
+          return 'saved';
+        }).invoke('hi', { callbacks: [handler], runName: 'original-parent' }),
+      );
+      if (resumed) {
+        original.pause();
+        original.resume();
+      }
+      const work = async () => {
+        const model = new FakeListChatModel({ responses: ['hello'] });
+        if (kind === 'direct') {
+          let n = 0;
+          for await (const _ of await model.stream('hi', config)) if (++n === 2) break;
+        } else {
+          await RunnableLambda.from(async (_i, c) => {
+            let n = 0;
+            for await (const _ of await model.stream('hi', c)) if (++n === 2) break;
+            return 'stopped';
+          }).invoke('hi', config);
+        }
+      };
+      if (scope === 'join') await joinInteraction({ interactionId: original.id }, work);
+      else await original.run(work);
+      if (exit === 'end') original.end();
+      else original.pause();
+      const answer = a.named('ai_response_received').at(-1)!;
+      expect(answer.properties.llm_call_count).toBe(1);
+      if (exit === 'end') expect(answer.properties.error_type).toBe('cancelled');
+      else expect(answer.properties.response_status).toBe('paused');
+      expect(handler.runCount).toBe(0);
+    } finally {
+      original.resume();
+      original.end();
+    }
+  },
+);

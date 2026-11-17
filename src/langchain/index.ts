@@ -602,6 +602,8 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       entry.interaction.integration ??= INTEGRATION;
       this.#hook(entry.interaction);
     }
+    // A saved parent can outlive a pause, which consumes its previous end hook.
+    this.#hook(entry.interaction);
     entry.agentName =
       agentNameOf(metadata, tags) ?? parent?.agentName ?? this.#agentName ?? scalar(runName);
     entry.parentTool = parent?.tool?.name ?? parent?.parentTool;
