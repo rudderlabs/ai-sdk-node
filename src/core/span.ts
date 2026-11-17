@@ -837,7 +837,7 @@ export function beginIntegrationSpan(
   name: string,
   operation: IntegrationSpan['operation'],
   // null is an explicit framework root, with no ambient SDK span fallback.
-  parent?: IntegrationSpan | null,
+  parent?: { ctx: SdkSpanContext } | null,
   initial: Record<string, unknown> = {},
   startedAt = Date.now(),
   allowEndedInteraction = false,

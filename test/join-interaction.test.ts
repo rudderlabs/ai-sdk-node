@@ -1,9 +1,10 @@
 import { expect, it, vi } from 'vitest';
 import { aiInteraction, configure, joinInteraction, span, startInteraction } from '../src/index.ts';
+import * as sdk from '../src/index.ts';
 import { rearmWarning } from '../src/core/debug.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
 import { state } from '../src/core/state.ts';
-import { setup } from './helpers.ts';
+import { checkedClient, setup } from './helpers.ts';
 
 const client = () =>
   wrapOpenAI({
@@ -313,3 +314,107 @@ it.each(
     target.end();
   }
 });
+
+it.each(['open', 'resumed', 'restored'] as const)(
+  'joined scope uses target defaults for helpers and children: %s',
+  async (phase) => {
+    const a = setup();
+    const callerAnalytics = checkedClient();
+    const identity = {
+      userId: 'joined',
+      anonymousId: 'joined-anon',
+      accountId: 'joined-account',
+      conversationId: 'joined-conv',
+      surface: 'web' as const,
+      feature: 'joined-feature',
+      agentVersion: 'joined-version',
+      variant: 'joined-variant',
+    };
+    let target = sdk.aiContext(
+      { ...identity, analytics: a, context: { sessionId: 'joined-session', app: 'joined-app' } },
+      () => sdk.startInteraction({ emitPrompt: false }),
+    );
+    if (phase !== 'open') {
+      const snapshot = target.pause();
+      if (phase === 'resumed') target.resume();
+      else
+        target = sdk.aiContext(
+          {
+            userId: 'restore-caller',
+            analytics: callerAnalytics,
+            context: { app: 'restore-caller' },
+          },
+          () =>
+            sdk.startInteraction({
+              resume: JSON.parse(JSON.stringify(snapshot)),
+              emitPrompt: false,
+            }),
+        );
+    }
+    await sdk.aiContext(
+      {
+        userId: 'caller',
+        analytics: callerAnalytics,
+        anonymousId: 'caller-anon',
+        accountId: 'caller-account',
+        conversationId: 'caller-conv',
+        surface: 'mobile',
+        feature: 'caller-feature',
+        agentVersion: 'caller-version',
+        variant: 'caller-variant',
+        context: { sessionId: 'caller-session', app: 'caller-app' },
+      },
+      async () => {
+        await sdk.joinInteraction({ interactionId: target.id }, async () => {
+          await Promise.resolve();
+          expect(sdk.currentContext()).toMatchObject(identity);
+          expect(sdk.currentContext()?.analytics).toBe(a);
+          expect(sdk.currentContext()?.context).toEqual(
+            phase === 'restored' ? undefined : { sessionId: 'joined-session', app: 'joined-app' },
+          );
+          sdk.trackAction({ interactionId: target.id, actionType: 'feedback_given' });
+          sdk.trackScore({
+            interactionId: target.id,
+            evaluationName: 'quality',
+            scoreValue: 1,
+            evaluator: 'human',
+          });
+          sdk.trackClassification({
+            interactionId: target.id,
+            intent: 'help',
+            outcome: 'resolved',
+          });
+          const child = sdk.startInteraction({ emitPrompt: false });
+          expect(child.userId).toBe('joined');
+          expect(child.anonymousId).toBe('joined-anon');
+          expect(child.conversationId).toBe('joined-conv');
+          child.end();
+        });
+        expect(sdk.currentContext()?.userId).toBe('caller');
+      },
+    );
+    target.end();
+    const action = a.one('ai_user_action');
+    expect(action.userId).toBe('joined');
+    expect(action.properties).toMatchObject({
+      conversation_id: 'joined-conv',
+      account_id: 'joined-account',
+    });
+    expect(action.context.sessionId).toBe(phase === 'restored' ? undefined : 'joined-session');
+    expect(action.context.app).toBe(phase === 'restored' ? undefined : 'joined-app');
+    expect(callerAnalytics.events).toHaveLength(0);
+    for (const name of ['ai_interaction_scored', 'ai_interaction_classified']) {
+      const event = a.one(name);
+      expect(event.userId).toBe('joined');
+      expect(event.properties).toMatchObject({
+        conversation_id: 'joined-conv',
+        account_id: 'joined-account',
+        feature: 'joined-feature',
+        surface: 'web',
+        agent_version: 'joined-version',
+        variant: 'joined-variant',
+      });
+      expect(event.context.sessionId).toBe(phase === 'restored' ? undefined : 'joined-session');
+    }
+  },
+);

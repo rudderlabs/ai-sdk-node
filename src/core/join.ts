@@ -79,7 +79,7 @@ export function joinInteraction<T>(options: JoinInteractionOptions, fn: () => T)
   const current = state.interactionStore.getStore();
   const scope = { interaction, outer: current === interaction ? undefined : current };
   // Marks the scope, so framework runs started in it count for the joined interaction too.
-  return interaction.run(() =>
+  return interaction.runJoined(() =>
     state.joinStore.run(scope, () => (parent ? state.spanStore.run(parent, fn) : fn())),
   );
 }

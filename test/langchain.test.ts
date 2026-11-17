@@ -7,7 +7,7 @@ import type { BaseMessage } from '@langchain/core/messages';
 import { AIMessage } from '@langchain/core/messages';
 import type { ChatResult } from '@langchain/core/outputs';
 import { BaseRetriever } from '@langchain/core/retrievers';
-import { RunnableLambda, RunnableSequence } from '@langchain/core/runnables';
+import { RunnableLambda, RunnableSequence, type RunnableConfig } from '@langchain/core/runnables';
 import { tool } from '@langchain/core/tools';
 import { FakeListChatModel } from '@langchain/core/utils/testing';
 import {
@@ -28,7 +28,15 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { wrapAnthropic } from '../src/anthropic/index.ts';
 import { markRecorded } from '../src/core/errors.ts';
-import { aiContext, aiInteraction, configure, flush, type ErrorInfo } from '../src/index.ts';
+import {
+  aiContext,
+  aiInteraction,
+  configure,
+  flush,
+  joinInteraction,
+  startInteraction,
+  type ErrorInfo,
+} from '../src/index.ts';
 import { RudderStackCallbackHandler } from '../src/langchain/index.ts';
 import { captureWarnings, checkedClient, setup } from './helpers.ts';
 import { langchainUsageChunk } from './stream-helpers.ts';
@@ -1013,4 +1021,77 @@ describe('limits: run map', () => {
       configure({ limits: null });
     }
   });
+});
+
+it.each(
+  (['open', 'ended'] as const).flatMap((phase) =>
+    (['chat', 'chain', 'tool', 'retriever'] as const).map((kind) => ({ phase, kind })),
+  ),
+)(
+  'saved LangChain config preserves finished parent: $kind interaction=$phase',
+  async ({ phase, kind }) => {
+    const a = setup({ emitSpans: true });
+    const original = startInteraction({ userId: 'original' });
+    const target = startInteraction({ userId: 'joined' });
+    const handler = new RudderStackCallbackHandler();
+    let config: RunnableConfig | undefined;
+    const chain = RunnableLambda.from(async (_input, c) => {
+      config = c;
+      return 'queued';
+    });
+    const retriever = new (class extends BaseRetriever {
+      lc_namespace = ['test'];
+      override async _getRelevantDocuments() {
+        return [new Document({ pageContent: 'found' })];
+      }
+    })({});
+    try {
+      await original.run(() => chain.invoke('hi', { callbacks: [handler], runName: 'old-chain' }));
+      if (phase === 'ended') original.end();
+      const children: Record<typeof kind, () => Promise<unknown>> = {
+        chat: () => new FakeListChatModel({ responses: ['ok'] }).invoke('hi', config),
+        chain: () =>
+          RunnableLambda.from(async () => 'ok').invoke('hi', { ...config, runName: 'late-chain' }),
+        tool: () =>
+          tool(async () => 'ok', { name: 'late-tool', schema: z.object({}) }).invoke({}, config),
+        retriever: () => retriever.invoke('hi', { ...config, runName: 'late-retriever' }),
+      };
+      await joinInteraction({ interactionId: target.id }, children[kind]);
+      target.end();
+      original.end();
+      const spans = a.named('ai_otel_span');
+      const parent = spans.find((e) => e.properties.span_name === 'old-chain')!;
+      const descendants = spans.filter((e) => e !== parent);
+      expect(descendants).toHaveLength(1);
+      for (const child of descendants) {
+        expect(child.properties.parent_span_id).toBe(parent.properties.span_id);
+        expect(child.properties.trace_id).toBe(parent.properties.trace_id);
+        expect(child.properties.interaction_id).toBe(target.id);
+        expect(child.userId).toBe('joined');
+      }
+      expect(handler.runCount).toBe(0);
+    } finally {
+      original.end();
+      target.end();
+    }
+  },
+);
+
+it('finished LangChain lineage stays within maxMapEntries', async () => {
+  setup({ emitSpans: true, limits: { maxMapEntries: 2 } });
+  const original = startInteraction({ userId: 'u' });
+  const handler = new RudderStackCallbackHandler();
+  try {
+    for (let i = 0; i < 3; i++)
+      await original.run(() =>
+        RunnableLambda.from(async () => 'done').invoke('hi', { callbacks: [handler] }),
+      );
+    expect(handler.runCount).toBe(0);
+    expect(handler.finishedRunCount).toBe(2);
+    original.end();
+    expect(handler.runCount).toBe(0);
+  } finally {
+    original.end();
+    configure({ limits: null });
+  }
 });

@@ -1124,6 +1124,7 @@ export class Interaction {
   readonly #explicitAnalytics: AnalyticsClient | undefined;
   #adapterAnalytics: AnalyticsClient | undefined;
   readonly #context: MessageContext | undefined;
+  readonly #scope: NonNullable<ReturnType<typeof state.contextStore.getStore>>;
   // Start of the current segment: the run, or its latest resume.
   #started: number;
   // Wall clock of #started, to place span times (epoch based) on the same timeline.
@@ -1250,6 +1251,9 @@ export class Interaction {
       o.onBehalfOf = resume.onBehalfOf;
       o.agentVersion = resume.agentVersion;
       o.variant = resume.variant;
+      o.context = undefined;
+      o.explicitAnalytics = options.analytics;
+      o.disconnected = undefined;
     }
     this.userId = o.userId;
     this.anonymousId = o.anonymousId;
@@ -1280,6 +1284,21 @@ export class Interaction {
     this.#explicitAnalytics = o.explicitAnalytics;
     this.#adapterAnalytics = o.adapterAnalytics;
     this.#context = o.context;
+    this.#scope = {
+      userId: this.userId,
+      anonymousId: this.anonymousId,
+      conversationId: this.conversationId,
+      feature: this.feature,
+      surface: this.surface,
+      accountId: this.accountId,
+      onBehalfOf: this.onBehalfOf,
+      agentVersion: this.agentVersion,
+      variant: this.variant,
+      analytics: o.explicitAnalytics ?? o.adapterAnalytics ?? state.config.analytics ?? undefined,
+      context: o.context,
+      disconnected: o.disconnected,
+      identityFromCookies: false,
+    };
     const previous = resume ? interactionOwners.restoredSlot(this) : undefined;
     this.#untracked = !(safe(() => admit(previous !== undefined), 'Interaction') ?? true);
     if (this.#untracked) return;
@@ -2520,21 +2539,14 @@ export class Interaction {
   /** A continuation, restored or in process, acts as the run's own saved identity and scope. */
   #savedScope(): ReturnType<typeof state.contextStore.getStore> | undefined {
     if (!this.#resumed && this.#pauseCount === 0) return undefined;
-    return {
-      ...state.contextStore.getStore(),
-      userId: this.userId,
-      anonymousId: this.anonymousId,
-      conversationId: this.conversationId,
-      feature: this.feature,
-      surface: this.surface,
-      accountId: this.accountId,
-      onBehalfOf: this.onBehalfOf,
-      agentVersion: this.agentVersion,
-      variant: this.variant,
-      cookies: undefined,
-      request: undefined,
-      identityFromCookies: false,
-    };
+    return { ...this.#scope, analytics: this.analytics ?? undefined };
+  }
+
+  /** @internal Explicit joins always restore the resolved start scope, including absent fields. */
+  runJoined<T>(fn: () => T): T {
+    return state.contextStore.run({ ...this.#scope, analytics: this.analytics ?? undefined }, () =>
+      state.interactionStore.run(this, fn),
+    );
   }
 
   /** Runs `fn` with this interaction active, so model calls inside report into it. */

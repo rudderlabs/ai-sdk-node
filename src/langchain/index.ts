@@ -449,8 +449,23 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
   get runCount(): number {
     return this.#runs.size;
   }
+  /** @internal Minimal finished identities retained, bounded independently of live runs. */
+  get finishedRunCount(): number {
+    return this.#finished.size;
+  }
   /** Recently finished run IDs: late descendants must not open empty root interactions. */
   readonly #closedRuns = new Set<string>();
+  // Retain only emitted lineage and a weak owner, never a completed run's content or span closure.
+  // The bounded IDs also support configs used in a join after the original interaction ended.
+  readonly #finished = new BoundedMap<
+    string,
+    { interaction: WeakRef<Interaction>; ctx: { spanId: string; traceId: string; ended: boolean } }
+  >('langchain.finishedRuns');
+
+  #parentSpan(runId: string | undefined) {
+    if (!runId) return undefined;
+    return this.#runs.get(runId)?.span ?? this.#finished.get(runId);
+  }
   /** Interactions whose end hook is registered. */
   readonly #hooked = new WeakSet<Interaction>();
   #swept = 0;
@@ -518,13 +533,17 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     }: { model?: boolean; resume?: boolean; runName?: string | undefined } = {},
   ): RunEntry | undefined {
     this.#sweep();
-    const parent = parentRunId ? this.#runs.get(parentRunId) : undefined;
+    const finished = parentRunId ? this.#finished.get(parentRunId) : undefined;
+    const previous = finished?.interaction.deref();
+    const parent: (Pick<RunEntry, 'interaction'> & Partial<RunEntry>) | undefined = parentRunId
+      ? (this.#runs.get(parentRunId) ?? (previous ? { interaction: previous } : undefined))
+      : undefined;
     // A run started inside joinInteraction counts there, though its span keeps its real parent.
     const joined = state.joinStore.getStore()?.interaction;
     const joins = joined !== undefined && !joined.ended && parentRunId !== undefined;
     if (
       !joins &&
-      ((parentRunId && this.#closedRuns.has(parentRunId)) || parent?.interaction.ended)
+      ((!parent && parentRunId && this.#closedRuns.has(parentRunId)) || parent?.interaction.ended)
     ) {
       // Its own children are late too.
       this.#rememberClosed(runId);
@@ -537,7 +556,8 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       joined.adoptAnalytics(this.#analytics);
       joined.integration ??= INTEGRATION;
       this.#hook(joined);
-    } else if (parent) entry = { interaction: parent.interaction, owner: false, seen: Date.now() };
+    } else if (parent?.interaction)
+      entry = { interaction: parent.interaction, owner: false, seen: Date.now() };
     else {
       const active = currentInteraction();
       if (active && !active.ended) entry = { interaction: active, owner: false, seen: Date.now() };
@@ -643,6 +663,11 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
         spanError ?? end?.errorType ?? (end?.status === 'cancelled' ? 'cancelled' : undefined),
       );
     }
+    if (entry.span)
+      this.#finished.set(runId, {
+        interaction: new WeakRef(entry.interaction),
+        ctx: { spanId: entry.span.ctx.spanId, traceId: entry.span.ctx.traceId, ended: true },
+      });
     this.#rememberClosed(runId);
     if (entry.owner) entry.interaction.end(end);
   }
@@ -675,7 +700,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
         entry.interaction,
         `chat ${entry.model ?? ''}`.trim(),
         'chat',
-        parentRunId ? this.#runs.get(parentRunId)?.span : undefined,
+        this.#parentSpan(parentRunId),
         { 'gen_ai.provider.name': entry.provider, 'gen_ai.request.model': entry.model },
       );
     entry.interaction.callStarted(INTEGRATION);
@@ -704,7 +729,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
           entry.interaction,
           runName ?? 'chain',
           'invoke_agent',
-          parentRunId ? this.#runs.get(parentRunId)?.span : undefined,
+          this.#parentSpan(parentRunId),
           entry.interaction.capturesSpanContent ? { 'gen_ai.input.messages': inputs } : {},
         );
     });
@@ -965,7 +990,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
           entry.interaction,
           'retrieval',
           'retrieval',
-          parentRunId ? this.#runs.get(parentRunId)?.span : undefined,
+          this.#parentSpan(parentRunId),
           entry.interaction.capturesSpanContent ? { 'gen_ai.input.messages': _query } : {},
         );
     });
@@ -1009,7 +1034,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
           entry.interaction,
           name ?? 'tool',
           'execute_tool',
-          parentRunId ? this.#runs.get(parentRunId)?.span : undefined,
+          this.#parentSpan(parentRunId),
           {
             'gen_ai.tool.name': name,
             ...(entry.interaction.capturesSpanContent

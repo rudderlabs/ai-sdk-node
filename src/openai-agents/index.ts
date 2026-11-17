@@ -1005,8 +1005,17 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       interaction: Interaction | undefined;
       span?: IntegrationSpan;
       parentId?: string | null;
+      startParent?: {
+        ctx: { traceId: string; spanId: string; ended: boolean };
+        interactionId?: string | undefined;
+      };
     }
   >('openai-agents.spanIds');
+  readonly #traceParents = new BoundedMap<
+    string,
+    { ctx: { traceId: string; spanId: string; ended: boolean }; interactionId?: string | undefined }
+  >('openai-agents.traceParents');
+  readonly #pendingEnds = new BoundedMap<string, Span<SpanData>>('openai-agents.pendingEnds');
   readonly #endedTraces = new BoundedSet<string>('openai-agents.endedTraces');
   readonly #interactions = new BoundedMap<string, Interaction>('openai-agents.interactions');
 
@@ -1028,12 +1037,26 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     if (state.config.emitSpans) state.integrationSpanResolvers.add(this.#resolve);
   }
 
+  /** @internal End callbacks awaiting their authoritative start scope. */
+  get pendingEndCount(): number {
+    return this.#pendingEnds.size;
+  }
+
   /** @internal Entries held, for tests. */
   get sizes(): { spans: number; traces: number } {
     return { spans: this.#spans.size, traces: this.#traces.size };
   }
 
-  onTraceStart(): Promise<void> {
+  onTraceStart(trace: { traceId: string }): Promise<void> {
+    if (state.config.emitSpans)
+      safe(() => {
+        const parent = state.spanStore.getStore();
+        if (parent)
+          this.#traceParents.set(trace.traceId, {
+            ctx: { traceId: parent.traceId, spanId: parent.spanId, ended: true },
+            interactionId: parent.interactionId,
+          });
+      }, WHERE);
     return Promise.resolve();
   }
   onTraceEnd(trace: { traceId: string }): Promise<void> {
@@ -1093,6 +1116,9 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
 
   #onTraceEndWithSpans(trace: { traceId: string }): Promise<void> {
     safe(() => {
+      this.#traceParents.delete(trace.traceId);
+      for (const [id, span] of this.#pendingEnds)
+        if (span.traceId === trace.traceId) this.#pendingEnds.delete(id);
       for (const id of this.#traces.get(trace.traceId) ?? []) {
         const node = this.#spans.get(id);
         if (node?.sdkSpan?.endedAt) this.#recordIntegrationSpan(node.sdkSpan);
@@ -1156,7 +1182,11 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
           interaction,
           text(attrs.name) ?? text(attrs.to_agent) ?? data.type,
           operation,
-          span.parentId ? (this.#spans.get(span.parentId)?.span ?? null) : undefined,
+          span.parentId
+            ? (this.#spans.get(span.parentId)?.span ?? null)
+            : reserved?.startParent?.interactionId === interaction.id
+              ? reserved.startParent
+              : undefined,
           {
             'gen_ai.request.model': text(attrs.model),
             'gen_ai.provider.name':
@@ -1239,13 +1269,32 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
         this.#traces.get(span.traceId) ?? new BoundedSet<string>('openai-agents.traceSpans');
       ids.add(span.spanId);
       this.#traces.set(span.traceId, ids);
-      if (this.#endedTraces.has(span.traceId) && span.endedAt) void this.#onSpanEndWithSpans(span);
+      if (
+        this.#pendingEnds.delete(span.spanId) ||
+        (this.#endedTraces.has(span.traceId) && span.endedAt)
+      )
+        void this.#onSpanEndWithSpans(span);
     });
     return Promise.resolve();
   }
   #onSpanEndWithSpans(span: Span<SpanData>): Promise<void> {
     safe(() => {
-      if (!this.#spans.has(span.spanId)) void this.#onSpanStartWithSpans(span);
+      // End callbacks run independently of start callbacks. Their ambient scope cannot
+      // establish ownership (even the trace owner may differ from a joined span's owner).
+      if (!this.#spans.has(span.spanId)) {
+        if (!this.#endedTraces.has(span.traceId)) {
+          this.#pendingEnds.set(span.spanId, span);
+          // A root's SDK parent was present at trace start. Preserve only its IDs;
+          // it never determines this span's interaction or capture policy.
+          const parent = !span.parentId ? this.#traceParents.get(span.traceId) : undefined;
+          if (parent) {
+            this.#spanId(span.traceId, span.spanId);
+            const reserved = this.#ids.get(`${span.traceId}:${span.spanId}`);
+            if (reserved) reserved.startParent = parent;
+          }
+        }
+        return;
+      }
       this.#recordIntegrationSpan(span);
       this.#record(span);
       if (this.#endedTraces.has(span.traceId)) {
@@ -1266,6 +1315,8 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     this.#spans.clear();
     this.#traces.clear();
     this.#ids.clear();
+    this.#pendingEnds.clear();
+    this.#traceParents.clear();
     this.#endedTraces.clear();
     this.#interactions.clear();
     return Promise.resolve();

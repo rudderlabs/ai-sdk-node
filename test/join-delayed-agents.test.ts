@@ -3,6 +3,11 @@ import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-ho
 import { BasicTracerProvider } from '@opentelemetry/sdk-trace-base';
 import { afterAll, expect, it } from 'vitest';
 import {
+  createFunctionSpan,
+  createAgentSpan,
+  createCustomSpan,
+  createGenerationSpan,
+  createResponseSpan,
   setTraceProcessors,
   setTracingDisabled,
   withTrace,
@@ -151,3 +156,120 @@ it.each(cases)(
     }
   },
 );
+
+const manualSpans = {
+  function: () =>
+    createFunctionSpan({ data: { name: 'joined-manual', input: 'joined-private-content' } }),
+  agent: () => createAgentSpan({ data: { name: 'joined-manual' } }),
+  custom: () =>
+    createCustomSpan({
+      data: { name: 'joined-manual', data: { secret: 'joined-private-content' } },
+    }),
+  generation: () =>
+    createGenerationSpan({ data: { model: 'm', input: [{ content: 'joined-private-content' }] } }),
+  response: () => createResponseSpan({ data: { _input: 'joined-private-content' } }),
+};
+it.each(
+  Object.entries(manualSpans).flatMap(([type, create]) =>
+    [false, true].map((delayed) => ({ type, create, delayed })),
+  ),
+)(
+  'manual Agents start owns identity and capture through end-before-start: $type delayed=$delayed',
+  async ({ create, delayed }) => {
+    const a = setup({ emitSpans: true });
+    const original = sdk.startInteraction({ userId: 'original', captureContent: true });
+    const target = sdk.startInteraction({ userId: 'joined', captureContent: false });
+    const processor = new RudderStackAgentsTraceProcessor();
+    let release!: () => void;
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    setTracingDisabled(false);
+    setTraceProcessors([
+      {
+        async onTraceStart() {},
+        async onTraceEnd() {},
+        async onSpanStart() {
+          if (delayed) await held;
+        },
+        async onSpanEnd() {},
+        async shutdown() {},
+        async forceFlush() {},
+      },
+      processor,
+    ]);
+    try {
+      await original.run(() =>
+        withTrace('manual-joined', async () => {
+          const s = sdk.joinInteraction({ interactionId: target.id }, () => {
+            const s = create();
+            s.start();
+            return s;
+          });
+          await tick();
+          s.end();
+          await tick();
+          if (delayed) expect(a.named('ai_otel_span')).toHaveLength(0);
+          release();
+          await tick();
+        }),
+      );
+      await tick();
+      original.end();
+      target.end();
+      const p = a.one('ai_otel_span');
+      expect(p.userId).toBe('joined');
+      expect(p.properties.interaction_id).toBe(target.id);
+      expect(JSON.stringify(a.events)).not.toContain('joined-private-content');
+    } finally {
+      release();
+      setTracingDisabled(true);
+      setTraceProcessors([]);
+      original.end();
+      target.end();
+      await processor.shutdown();
+    }
+  },
+);
+
+it('unattributed Agents ends are bounded and cleared on trace end and shutdown', async () => {
+  const a = setup({ emitSpans: true, limits: { maxMapEntries: 2 } });
+  const processor = new RudderStackAgentsTraceProcessor();
+  setTracingDisabled(false);
+  setTraceProcessors([]);
+  try {
+    await sdk.aiInteraction({ userId: 'caller', captureContent: true }, () =>
+      withTrace('unattributed', async (trace) => {
+        for (let i = 0; i < 3; i++) {
+          const s = createFunctionSpan({ data: { name: 'unknown', input: 'private' } });
+          s.start();
+          s.end();
+          await processor.onSpanEnd(s);
+        }
+        expect(processor.pendingEndCount).toBe(2);
+        expect(a.named('ai_otel_span')).toHaveLength(0);
+        await processor.onTraceEnd(trace);
+        expect(processor.pendingEndCount).toBe(0);
+        const s = createFunctionSpan({ data: { name: 'unknown' } });
+        s.start();
+        s.end();
+        await processor.onSpanEnd(s);
+        expect(processor.pendingEndCount).toBe(0);
+      }),
+    );
+    await withTrace('shutdown', async () => {
+      const s = createFunctionSpan({ data: { name: 'unknown' } });
+      s.start();
+      s.end();
+      await processor.onSpanEnd(s);
+      expect(processor.pendingEndCount).toBe(1);
+      await processor.shutdown();
+      expect(processor.pendingEndCount).toBe(0);
+    });
+  } finally {
+    setTracingDisabled(true);
+    setTraceProcessors([]);
+    await processor.shutdown();
+    sdk.configure({ limits: null });
+  }
+});
