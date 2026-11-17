@@ -459,12 +459,19 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
   // The bounded IDs also support configs used in a join after the original interaction ended.
   readonly #finished = new BoundedMap<
     string,
-    { interaction: WeakRef<Interaction>; ctx: { spanId: string; traceId: string; ended: boolean } }
+    {
+      interaction: WeakRef<Interaction>;
+      ctx?: { spanId: string; traceId: string; ended: boolean } | undefined;
+      agentName?: string | undefined;
+      parentTool?: string | undefined;
+    }
   >('langchain.finishedRuns');
 
   #parentSpan(runId: string | undefined) {
     if (!runId) return undefined;
-    return this.#runs.get(runId)?.span ?? this.#finished.get(runId);
+    const live = this.#runs.get(runId)?.span;
+    const ctx = this.#finished.get(runId)?.ctx;
+    return live ?? (ctx ? { ctx } : undefined);
   }
   /** Interactions whose end hook is registered. */
   readonly #hooked = new WeakSet<Interaction>();
@@ -536,11 +543,22 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     const finished = parentRunId ? this.#finished.get(parentRunId) : undefined;
     const previous = finished?.interaction.deref();
     const parent: (Pick<RunEntry, 'interaction'> & Partial<RunEntry>) | undefined = parentRunId
-      ? (this.#runs.get(parentRunId) ?? (previous ? { interaction: previous } : undefined))
+      ? (this.#runs.get(parentRunId) ??
+        (previous
+          ? {
+              interaction: previous,
+              agentName: finished?.agentName,
+              parentTool: finished?.parentTool,
+            }
+          : undefined))
       : undefined;
     // A run started inside joinInteraction counts there, though its span keeps its real parent.
     const joined = state.joinStore.getStore()?.interaction;
-    const joins = joined !== undefined && !joined.ended && parentRunId !== undefined;
+    const joins =
+      joined !== undefined &&
+      currentInteraction() === joined &&
+      !joined.ended &&
+      parentRunId !== undefined;
     if (
       !joins &&
       ((!parent && parentRunId && this.#closedRuns.has(parentRunId)) || parent?.interaction.ended)
@@ -605,6 +623,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       for (const [runId, entry] of this.#runs) {
         if (entry.interaction !== interaction) continue;
         this.#runs.delete(runId);
+        this.#rememberFinished(runId, entry);
         this.#rememberClosed(runId);
         if (entry.open) this.#recordCancelled(entry);
       }
@@ -652,6 +671,17 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     if (oldest) this.#closedRuns.delete(oldest);
   }
 
+  #rememberFinished(runId: string, entry: RunEntry): void {
+    this.#finished.set(runId, {
+      interaction: new WeakRef(entry.interaction),
+      ctx: entry.span
+        ? { spanId: entry.span.ctx.spanId, traceId: entry.span.ctx.traceId, ended: true }
+        : undefined,
+      agentName: entry.agentName,
+      parentTool: entry.tool?.name ?? entry.parentTool,
+    });
+  }
+
   #finish(runId: string, end?: EndOptions, output?: unknown, spanError?: unknown): void {
     const entry = this.#runs.get(runId);
     this.#runs.delete(runId);
@@ -663,11 +693,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
         spanError ?? end?.errorType ?? (end?.status === 'cancelled' ? 'cancelled' : undefined),
       );
     }
-    if (entry.span)
-      this.#finished.set(runId, {
-        interaction: new WeakRef(entry.interaction),
-        ctx: { spanId: entry.span.ctx.spanId, traceId: entry.span.ctx.traceId, ended: true },
-      });
+    this.#rememberFinished(runId, entry);
     this.#rememberClosed(runId);
     if (entry.owner) entry.interaction.end(end);
   }

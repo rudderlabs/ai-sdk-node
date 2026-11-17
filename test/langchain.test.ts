@@ -1024,7 +1024,7 @@ describe('limits: run map', () => {
 });
 
 it.each(
-  (['open', 'ended'] as const).flatMap((phase) =>
+  (['open', 'ended', 'paused', 'cancelled'] as const).flatMap((phase) =>
     (['chat', 'chain', 'tool', 'retriever'] as const).map((kind) => ({ phase, kind })),
   ),
 )(
@@ -1037,6 +1037,8 @@ it.each(
     let config: RunnableConfig | undefined;
     const chain = RunnableLambda.from(async (_input, c) => {
       config = c;
+      if (phase === 'paused') original.pause();
+      if (phase === 'cancelled') original.end({ status: 'cancelled' });
       return 'queued';
     });
     const retriever = new (class extends BaseRetriever {
@@ -1095,3 +1097,103 @@ it('finished LangChain lineage stays within maxMapEntries', async () => {
     configure({ limits: null });
   }
 });
+
+it.each(
+  [false, true].flatMap((emitSpans) =>
+    ['chat', 'tool', 'chain'].map((kind) => ({ emitSpans, kind })),
+  ),
+)(
+  'late saved config under original open interaction: $kind emitSpans=$emitSpans',
+  async ({ emitSpans, kind }) => {
+    const a = setup({ emitSpans });
+    const original = startInteraction({ userId: 'original' });
+    const handler = new RudderStackCallbackHandler();
+    let config: RunnableConfig | undefined;
+    try {
+      await original.run(async () => {
+        await RunnableLambda.from(async (_i, c) => {
+          config = c;
+          return 'queued';
+        }).invoke('hi', { callbacks: [handler], runName: 'parent' });
+        const model = () => new FakeListChatModel({ responses: ['ok'] });
+        if (kind === 'chat') await model().invoke('hi', config);
+        if (kind === 'tool')
+          await tool(async () => 'ok', { name: 'late-tool', schema: z.object({}) }).invoke(
+            {},
+            config,
+          );
+        if (kind === 'chain')
+          await RunnableLambda.from(async (_i, c) => model().invoke('hi', c)).invoke('hi', config);
+      });
+      original.end();
+      expect(a.response()[kind === 'tool' ? 'tool_call_count' : 'llm_call_count']).toBe(1);
+    } finally {
+      original.end();
+    }
+  },
+);
+
+it.each(
+  [false, true].flatMap((emitSpans) =>
+    ['chat', 'stream', 'chain', 'tool', 'retriever'].map((kind) => ({ emitSpans, kind })),
+  ),
+)(
+  'explicit child interaction inside a join keeps its calls: $kind emitSpans=$emitSpans',
+  async ({ emitSpans, kind }) => {
+    const a = setup({ emitSpans, emitLlmCalls: true });
+    const target = startInteraction({ userId: 'target', captureContent: true });
+    const child = startInteraction({ userId: 'child', captureContent: false });
+    const handler = new RudderStackCallbackHandler();
+    try {
+      const retriever = new (class extends BaseRetriever {
+        lc_namespace = ['test'];
+        override async _getRelevantDocuments() {
+          return [new Document({ pageContent: 'found' })];
+        }
+      })({});
+      await joinInteraction({ interactionId: target.id }, () =>
+        child.run(() =>
+          RunnableLambda.from(async (_i, c) => {
+            if (kind === 'chat')
+              return new FakeListChatModel({ responses: ['ok'] }).invoke(
+                'child-private-content',
+                c,
+              );
+            if (kind === 'stream') {
+              for await (const _ of await new FakeListChatModel({ responses: ['ok'] }).stream(
+                'child-private-content',
+                c,
+              )) {
+                // Consume the stream through its terminal callback.
+              }
+              return 'ok';
+            }
+            if (kind === 'chain')
+              return RunnableLambda.from(async (_i, inner) =>
+                new FakeListChatModel({ responses: ['ok'] }).invoke('child-private-content', inner),
+              ).invoke('child-private-content', { ...c, runName: 'inner-chain' });
+            if (kind === 'tool')
+              return tool(async () => 'ok', { name: 'inner-tool', schema: z.object({}) }).invoke(
+                {},
+                c,
+              );
+            return retriever.invoke('child-private-content', c);
+          }).invoke('hi', { callbacks: [handler], runName: 'child-chain' }),
+        ),
+      );
+      child.end();
+      target.end();
+      const answers = a.named('ai_response_received');
+      expect(JSON.stringify(a.events)).not.toContain('child-private-content');
+      if (kind !== 'retriever') {
+        const field = kind === 'tool' ? 'tool_call_count' : 'llm_call_count';
+        expect(answers.find((e) => e.userId === 'child')!.properties[field]).toBe(1);
+        expect(answers.find((e) => e.userId === 'target')!.properties[field]).toBe(0);
+      }
+      if (emitSpans) expect(a.named('ai_otel_span').every((e) => e.userId === 'child')).toBe(true);
+    } finally {
+      child.end();
+      target.end();
+    }
+  },
+);

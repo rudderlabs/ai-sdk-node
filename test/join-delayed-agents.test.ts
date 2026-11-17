@@ -391,3 +391,62 @@ it.each(
     }
   },
 );
+
+it.each(
+  Object.entries(enclosingSpans).flatMap(([type, enclose]) =>
+    [false, true].map((delayed) => ({ type, enclose, delayed })),
+  ),
+)(
+  'explicit child interaction overrides an inherited Agents join: $type delayed=$delayed',
+  async ({ enclose, delayed }) => {
+    const a = setup({ emitSpans: true });
+    const target = sdk.startInteraction({ userId: 'target', captureContent: true });
+    const child = sdk.startInteraction({ userId: 'child', captureContent: false });
+    const processor = new RudderStackAgentsTraceProcessor();
+    let release!: () => void;
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    setTracingDisabled(false);
+    setTraceProcessors([
+      {
+        async onTraceStart() {},
+        async onTraceEnd() {},
+        async onSpanStart() {
+          if (delayed) await held;
+        },
+        async onSpanEnd() {},
+        async shutdown() {},
+        async forceFlush() {},
+      },
+      processor,
+    ]);
+    try {
+      await sdk.joinInteraction({ interactionId: target.id }, () =>
+        child.run(() =>
+          withTrace('explicit-child', async () => {
+            await enclose(async () => {
+              release();
+              await tick();
+            });
+            await tick();
+          }),
+        ),
+      );
+      await tick();
+      child.end();
+      target.end();
+      const span = a.one('ai_otel_span');
+      expect(span.userId).toBe('child');
+      expect(span.properties.interaction_id).toBe(child.id);
+      expect(JSON.stringify(a.events)).not.toContain('original-private-content');
+    } finally {
+      release();
+      setTracingDisabled(true);
+      setTraceProcessors([]);
+      child.end();
+      target.end();
+      await processor.shutdown();
+    }
+  },
+);
