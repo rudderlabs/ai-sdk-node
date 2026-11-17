@@ -21,7 +21,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { wrapMcpServer } from '../src/mcp/index.ts';
 import { resetMcpMemory } from '../src/mcp/memory.ts';
 import { setup } from './helpers.ts';
-import { aiContext, currentContext } from '../src/index.ts';
+import { aiContext, currentContext, flush } from '../src/index.ts';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- raw JSON-RPC requests and results */
 /* eslint-disable @typescript-eslint/no-deprecated -- the low-level Server returns JSON-RPC errors as sent */
@@ -712,3 +712,81 @@ it.each(
     expect(elicitation.properties.tool_name).toBe('lookup');
   },
 );
+
+it.each(
+  [false, true].flatMap((v2) =>
+    ['off-result', 'off-rpc', 'split-result', 'split-rpc', 'on-success'].map((mode) => ({
+      v2,
+      mode,
+    })),
+  ),
+)('unheld response reaches public flush before write $v2 $mode', async ({ v2, mode }) => {
+  const analytics = setup();
+  const countsAtFlush: number[] = [];
+  Object.assign(analytics, {
+    flush: (done: () => void) => {
+      countsAtFlush.push(analytics.named('mcp_tool_called').length);
+      done();
+    },
+  });
+  const low: any = v2
+    ? new Server2({ name: 'no-write-wait', version: '1' }, { capabilities: { tools: {} } })
+    : new Server1({ name: 'no-write-wait', version: '1' }, { capabilities: { tools: {} } });
+  low.setRequestHandler(v2 ? 'tools/list' : ListToolsRequestSchema, () => ({
+    tools: [{ name: 'lookup', inputSchema: { type: 'object' } }],
+  }));
+  let returned = false;
+  low.setRequestHandler(v2 ? 'tools/call' : CallToolRequestSchema, () => {
+    returned = true;
+    if (mode.endsWith('rpc'))
+      throw v2 ? new ProtocolError(-32603, 'failure') : new McpError(-32603, 'failure');
+    return {
+      ...(v2 ? { resultType: 'complete' } : {}),
+      isError: mode !== 'on-success',
+      content: [{ type: 'text', text: 'response' }],
+    };
+  });
+  wrapMcpServer(low, {
+    captureContent: mode.startsWith('split')
+      ? { default: true, errorMessage: false }
+      : mode === 'on-success',
+  });
+  let release!: () => void;
+  const write = new Promise<void>((r) => {
+    release = r;
+  });
+  // A write observer attaches a .then to this promise; the protocol's native await does not.
+  const observe = vi.spyOn(write, 'then');
+  let flushed!: Promise<boolean>;
+  const t: any = {
+    start: async () => {},
+    close: async () => {},
+    send: () => {
+      expect(returned).toBe(true);
+      flushed = flush();
+      return write;
+    },
+  };
+  await low.connect(t);
+  cleanups.push(async () => {
+    release();
+    await low.close();
+  });
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  t.onmessage({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'lookup', arguments: {} },
+  });
+  await tick();
+  expect(await flushed).toBe(true);
+  expect(countsAtFlush).toEqual([1]);
+  expect(analytics.named('mcp_tool_called')).toHaveLength(1);
+  expect(analytics.one('mcp_tool_called').properties.error_message).toBeUndefined();
+  expect(observe).not.toHaveBeenCalled();
+  expect(vi.getTimerCount()).toBe(0);
+  release();
+  await tick();
+  expect(analytics.named('mcp_tool_called')).toHaveLength(1);
+});
