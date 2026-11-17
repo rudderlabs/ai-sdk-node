@@ -21,6 +21,7 @@ import { afterEach, expect, it, vi } from 'vitest';
 import { wrapMcpServer } from '../src/mcp/index.ts';
 import { resetMcpMemory } from '../src/mcp/memory.ts';
 import { setup } from './helpers.ts';
+import { aiContext, currentContext } from '../src/index.ts';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- raw JSON-RPC requests and results */
 /* eslint-disable @typescript-eslint/no-deprecated -- the low-level Server returns JSON-RPC errors as sent */
@@ -33,6 +34,109 @@ afterEach(async () => {
   resetMcpMemory();
 });
 const failure = { isError: true, content: [{ type: 'text', text: 'delivered failure' }] };
+
+it.each(
+  [false, true].flatMap((v2) =>
+    ['handler', 'queued'].flatMap((sender) =>
+      ['success', 'reject', 'timeout', 'close'].map((outcome) => ({ v2, sender, outcome })),
+    ),
+  ),
+)(
+  'held error redaction retains request aiContext $v2 $sender $outcome',
+  async ({ v2, sender, outcome }) => {
+    const redactions: Array<string | undefined> = [];
+    const classifications: Array<string | undefined> = [];
+    const analytics = setup({
+      redact: (text) => {
+        const value = currentContext()?.accountId;
+        redactions.push(value);
+        return value ? text.replace(value, '[request value]') : text;
+      },
+    });
+    const high: any = v2
+      ? new McpServer2({ name: 'request-redaction', version: '1' })
+      : new McpServer1({ name: 'request-redaction', version: '1' });
+    const responses: any[] = [];
+    const handlerContexts: Array<string | undefined> = [];
+    high.registerTool('lookup', {}, () => {
+      const value = currentContext()?.accountId;
+      handlerContexts.push(value);
+      const result = {
+        ...(v2 ? { resultType: 'complete' } : {}),
+        isError: true,
+        content: [{ type: 'text', text: `failure for ${value}` }],
+      };
+      if (sender === 'handler') return result;
+      // Model a response dispatched by a separate task, outside the handler's async chain.
+      responses.push({ jsonrpc: '2.0', id: handlerContexts.length - 1, result });
+      return new Promise(() => {});
+    });
+    wrapMcpServer(high, {
+      captureContent: true,
+      classifyToolError: () => {
+        classifications.push(currentContext()?.accountId);
+        return 'api_error';
+      },
+    });
+    const writes: Array<{ resolve: () => void; reject: () => void }> = [];
+    const t: any = {
+      start: async () => {},
+      close: async () => {},
+      send: () =>
+        new Promise<void>((resolve, reject) => {
+          writes.push({ resolve, reject: () => reject(new Error('failed write')) });
+        }),
+    };
+    await high.connect(t);
+    cleanups.push(async () => {
+      writes.forEach((w) => w.resolve());
+      await high.close();
+    });
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const values = ['private-workspace-A', 'private-workspace-B'];
+    for (const [id, accountId] of values.entries())
+      aiContext({ accountId }, () =>
+        t.onmessage({
+          jsonrpc: '2.0',
+          id,
+          method: 'tools/call',
+          params: { name: 'lookup', arguments: {} },
+        }),
+      );
+    await tick();
+    await tick();
+    expect(handlerContexts).toEqual(values);
+    const sent: Promise<unknown>[] = [];
+    aiContext({ accountId: 'unrelated-request' }, () => {
+      for (const response of responses) sent.push(t.send(response).catch(() => {}));
+    });
+    expect(writes).toHaveLength(2);
+    expect(analytics.named('mcp_tool_called')).toHaveLength(0);
+    expect(redactions).toEqual([]);
+    await aiContext({ accountId: 'unrelated-request' }, async () => {
+      if (outcome === 'success') writes.forEach((w) => w.resolve());
+      if (outcome === 'reject') writes.forEach((w) => w.reject());
+      if (outcome === 'close') t.onclose();
+      if (outcome === 'timeout') await vi.advanceTimersByTimeAsync(10_000);
+    });
+    await tick();
+    const events = analytics.named('mcp_tool_called');
+    expect(events).toHaveLength(2);
+    expect(events.map((e) => e.properties.error_message)).toEqual(
+      outcome === 'success'
+        ? values.map(() => 'failure for [request value]')
+        : [undefined, undefined],
+    );
+    expect(redactions).toEqual(outcome === 'success' ? values : []);
+    // Failed writes deliberately omit error_message; another completion hook verifies context.
+    expect(classifications).toEqual(values);
+    writes.forEach((w) => w.resolve());
+    await Promise.all(sent);
+    await tick();
+    expect(analytics.named('mcp_tool_called')).toHaveLength(2);
+    expect(redactions).toEqual(outcome === 'success' ? values : []);
+  },
+);
 
 it.each(
   [false, true].flatMap((v2) => ['accept', 'decline', 'cancel'].map((action) => ({ v2, action }))),

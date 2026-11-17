@@ -337,6 +337,8 @@ interface Wrapped {
 /** Everything known about one request, for the events it causes. */
 interface RequestCtx {
   wrapped: Wrapped;
+  /** Restore the incoming request's async context when its write settles elsewhere. */
+  runInContext: (run: () => void) => void;
   /** `caller_model` of a `tools/call`, read before any app callback can change `_meta`. */
   callerModel?: Json;
   /** Fields every event of the request carries. */
@@ -716,6 +718,7 @@ class Connection {
     put(base, 'trace_id', join.traceId);
     return {
       wrapped: this.wrapped,
+      runInContext: AsyncLocalStorage.snapshot(),
       base,
       userId: id.userId,
       anonymousId: id.anonymousId,
@@ -1112,8 +1115,9 @@ class Connection {
 
   /** Runs `run` once a name lookup (and an async identify) has settled. */
   private afterGate(pending: Pending, run: () => void): void {
-    if (pending.gate) void pending.gate.then(() => safe(run, 'mcp'));
-    else run();
+    const complete = () => pending.ctx.runInContext(run);
+    if (pending.gate) void pending.gate.then(() => safe(complete, 'mcp'));
+    else complete();
   }
 
   /**
