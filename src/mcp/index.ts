@@ -23,6 +23,7 @@ import {
   type ResolvedCapture,
 } from '../core/capture.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { types } from 'node:util';
 import { guardEventProperties } from '../core/content.js';
 import { debug, reportError, safe, warnOnce } from '../core/debug.js';
 import { emit, fitToolEventProperties } from '../core/emit.js';
@@ -557,35 +558,72 @@ const EVENT_OF: Record<string, [event: string, nameKey: string]> = {
 interface WriteObserver {
   settle: ((written: boolean) => void) | undefined;
   claimed?: boolean;
-  capture?: () => void;
 }
 
-function completionCopy(value: unknown, seen = new Map<object, unknown>()): unknown {
-  if (typeof value === 'function') return undefined;
-  if (typeof value !== 'object' || value === null) return value;
-  if (seen.has(value)) return seen.get(value);
-  if (safe(() => value instanceof Date, 'mcp'))
-    return safe(() => new Date(Date.prototype.getTime.call(value)), 'mcp');
-  const array = safe(() => Array.isArray(value), 'mcp') ?? false;
-  const out: object = array ? [] : {};
-  seen.set(value, out);
-  const keys = safe(() => Object.getOwnPropertyNames(value), 'mcp') ?? [];
-  for (const key of keys) {
-    if (key === 'length' && array) continue;
-    const field = safe((): unknown => (value as Json)[key], 'mcp');
-    if (typeof field === 'function') continue;
-    safe(
-      () =>
-        Object.defineProperty(out, key, {
-          value: completionCopy(field, seen),
-          enumerable: Object.prototype.propertyIsEnumerable.call(value, key),
-          writable: true,
-          configurable: true,
-        }),
-      'mcp',
-    );
-  }
-  return out;
+function completionProperty(value: object, key: string): PropertyDescriptor | undefined {
+  return safe(() => Object.getOwnPropertyDescriptor(value, key), 'mcp');
+}
+
+function completionCopy(message: Json, rpc = false): Json | undefined {
+  return safe(() => {
+    const seen = new Map<object, unknown>();
+    let exotic = false;
+    const copy = (value: unknown, only?: readonly PropertyKey[]): unknown => {
+      // Functions are walked too: JSON.stringify calls a function's toJSON.
+      if ((typeof value !== 'object' || value === null) && typeof value !== 'function')
+        return value;
+      if (types.isProxy(value)) {
+        exotic = true;
+        return undefined;
+      }
+      if (seen.has(value)) return seen.get(value);
+      for (
+        let proto: object | null = value;
+        proto;
+        proto = Object.getPrototypeOf(proto) as object | null
+      ) {
+        if (types.isProxy(proto)) {
+          exotic = true;
+          return undefined;
+        }
+        const json = Object.getOwnPropertyDescriptor(proto, 'toJSON');
+        if (json && (!('value' in json) || typeof json.value === 'function')) {
+          exotic = true;
+          return undefined;
+        }
+      }
+      const array = Array.isArray(value);
+      const out: Json = array ? [] : {};
+      seen.set(value, typeof value === 'function' ? undefined : out);
+      for (const key of Reflect.ownKeys(value)) {
+        if (only && !only.includes(key)) continue;
+        const descriptor = Object.getOwnPropertyDescriptor(value, key);
+        if (!descriptor) continue;
+        if (!('value' in descriptor)) {
+          exotic = true;
+          return undefined;
+        }
+        // A JSON-RPC error's data is never read.
+        const field = copy(
+          descriptor.value,
+          rpc && value === message && key === 'error' ? ['code', 'message'] : undefined,
+        );
+        if (exotic) return undefined;
+        if (typeof descriptor.value === 'function') continue;
+        if (array && key === 'length') out.length = field;
+        else
+          Object.defineProperty(out, key, {
+            value: field,
+            enumerable: descriptor.enumerable ?? false,
+            writable: true,
+            configurable: true,
+          });
+      }
+      return typeof value === 'function' ? undefined : out;
+    };
+    const result = copy(message) as Json;
+    return exotic ? undefined : result;
+  }, 'mcp');
 }
 
 function observeWrite(observer: WriteObserver, promise: unknown): void {
@@ -1546,11 +1584,14 @@ class Connection {
     this.incoming.delete(id);
     const end = Date.now();
     pending.completedAt = end;
+    const copy = this.capture().errorMessage ? completionCopy(message, true) : undefined;
     if (
-      this.capture().errorMessage &&
-      (isObject(message.error) || (isObject(message.result) && message.result.isError === true))
+      copy &&
+      (isObject(copy.error) ||
+        (pending.method === 'tools/call' && isObject(copy.result) && copy.result.isError === true))
     ) {
-      // Snapshot after send returns; redact only after a successful write.
+      // Copy before send; redact only after a successful write.
+      const captured = this.captureCompletion(copy);
       let completion: ((written: boolean) => void) | undefined;
       let release!: () => void;
       const released = new Promise<void>((done) => (release = done));
@@ -1576,18 +1617,15 @@ class Connection {
       timer.unref();
       this.writes.set(message, [...(this.writes.get(message) ?? []), observer]);
       // The next call's gap counts from this response, not from when its write settles.
-      observer.capture = () => {
-        const captured = this.captureCompletion(message);
-        this.afterGate(pending, () => {
-          this.complete(pending, captured.message, false, {
-            text: captured.text,
-            stats: captured.stats,
-            classifierResult: captured.classifierResult,
-            save: (emit) => (completion = emit),
-          });
-          this.touchLast(pending, end);
+      this.afterGate(pending, () => {
+        this.complete(pending, captured.message, false, {
+          text: captured.text,
+          stats: captured.stats,
+          classifierResult: captured.classifierResult,
+          save: (emit) => (completion = emit),
         });
-      };
+        this.touchLast(pending, end);
+      });
     } else this.afterGate(pending, () => this.complete(pending, message, false));
     return undefined;
   }
@@ -1613,12 +1651,15 @@ class Connection {
     classifierResult: Json;
   } {
     // Only error code and message are read, never error.data.
-    const rawError = safe((): unknown => message.error, 'mcp');
-    const rawResult = completionCopy(safe((): unknown => message.result, 'mcp'));
+    const rawError: unknown = completionProperty(message, 'error')?.value;
+    const rawResult: unknown = completionProperty(message, 'result')?.value;
+    const errorText = isObject(rawError)
+      ? safe(() => str(completionProperty(rawError, 'message')?.value), 'mcp')
+      : undefined;
     const result = isObject(rawResult) ? rawResult : {};
-    const classifierResult = completionCopy(result) as Json;
+    const classifierResult = completionCopy(result) ?? {};
     const text = safe(() => {
-      if (isObject(rawError)) return str(rawError.message);
+      if (isObject(rawError)) return errorText;
       const content: unknown = result.content;
       return Array.isArray(content)
         ? content
@@ -1636,8 +1677,8 @@ class Connection {
         ...(isObject(rawError)
           ? {
               error: {
-                code: safe((): unknown => rawError.code, 'mcp'),
-                message: safe(() => str(rawError.message), 'mcp'),
+                code: completionProperty(rawError, 'code')?.value as unknown,
+                message: errorText,
               },
             }
           : {}),
@@ -1652,7 +1693,7 @@ class Connection {
   private complete(
     pending: Pending,
     message: Json,
-    written: boolean,
+    _written: boolean,
     hold?: {
       text: string | undefined;
       stats: Json | undefined;
@@ -1660,18 +1701,47 @@ class Connection {
       save: (emit: (written: boolean) => void) => void;
     },
   ): void {
+    if (!hold) {
+      if (isObject(message.error)) {
+        const props: Json = { error_type: errorTypeForCode(message.error.code) };
+        if (this.capture().errorMessage)
+          put(props, 'error_message', errorMessage({ error: message.error }));
+        this.finish(pending, props, undefined, 'error');
+        return;
+      }
+      const result: Json = isObject(message.result) ? message.result : {};
+      if (pending.method === 'tools/call' && result.resultType === 'input_required') {
+        this.inputRequired(pending, result);
+        return;
+      }
+      if (pending.method !== 'tools/call') {
+        this.finish(pending, { result_size_bytes: byteSize(result) }, result, 'success');
+        return;
+      }
+      const failed = result.isError === true;
+      const props: Json = { is_error_result: failed, ...resultStats(result) };
+      if (failed) {
+        const invalid = invalidArguments(pending.inputSchema, pending.args);
+        if (invalid.length) props.invalid_arguments = registeredNames(invalid, pending.inputSchema);
+        props.error_type =
+          classifyToolError(this.options, pending.name, result) ??
+          (invalid.length ? 'invalid_request' : 'api_error');
+        if (this.capture().errorMessage && props.error_type !== 'cancelled')
+          put(props, 'error_message', errorMessage({ result }));
+      }
+      this.finish(pending, props, result, failed ? 'error' : 'success');
+      return;
+    }
     const rawError = safe((): unknown => message.error, 'mcp');
     const rawResult = safe((): unknown => message.result, 'mcp');
     const error = isObject(rawError) ? rawError : undefined;
     const result: Json = isObject(rawResult) ? rawResult : {};
     const finish = (props: Json, result: Json | undefined, status: 'success' | 'error') => {
       const declared =
-        hold && pending.method === 'tools/call'
+        pending.method === 'tools/call'
           ? safe(() => this.declaredEvent(pending, result, status, true), 'mcp')
           : undefined;
-      const send = hold
-        ? this.finish(pending, props, result, status, declared ?? (() => undefined), true)
-        : undefined;
+      const send = this.finish(pending, props, result, status, declared ?? (() => undefined), true);
       const emit = (written: boolean) => {
         if (
           written &&
@@ -1682,13 +1752,11 @@ class Connection {
           put(
             props,
             'error_message',
-            safe(() => errorMessage(hold ? { error: { message: hold.text } } : message), 'mcp'),
+            safe(() => errorMessage({ error: { message: hold.text } }), 'mcp'),
           );
-        if (send) send();
-        else this.finish(pending, props, result, status);
+        send?.();
       };
-      if (hold) hold.save(emit);
-      else emit(written);
+      hold.save(emit);
     };
     if (error) {
       const props: Json = {
@@ -1707,9 +1775,7 @@ class Connection {
     if (pending.method !== 'tools/call') {
       finish(
         {
-          result_size_bytes: hold
-            ? (hold.stats?.result_size_bytes as unknown)
-            : safe(() => byteSize(result), 'mcp'),
+          result_size_bytes: hold.stats?.result_size_bytes as unknown,
         },
         result,
         'success',
@@ -1719,19 +1785,14 @@ class Connection {
     const failed = safe((): unknown => result.isError, 'mcp') === true;
     const props: Json = {
       is_error_result: failed,
-      ...(hold
-        ? hold.stats
-        : (safe(() => resultStats(result), 'mcp') ?? safe(() => resultStats(result), 'mcp'))),
+      ...hold.stats,
     };
     if (failed) {
       const invalid = safe(() => invalidArguments(pending.inputSchema, pending.args), 'mcp') ?? [];
       if (invalid.length) props.invalid_arguments = registeredNames(invalid, pending.inputSchema);
       props.error_type =
-        safe(
-          () =>
-            classifyToolError(this.options, pending.name, hold ? hold.classifierResult : result),
-          'mcp',
-        ) ?? (invalid.length ? 'invalid_request' : 'api_error');
+        safe(() => classifyToolError(this.options, pending.name, hold.classifierResult), 'mcp') ??
+        (invalid.length ? 'invalid_request' : 'api_error');
     }
     finish(props, result, failed ? 'error' : 'success');
   }
@@ -2166,11 +2227,9 @@ function hookTransport(wrapped: Wrapped, transport: McpTransportLike, started: b
     const observer = conn.writeObserver(outgoing);
     try {
       const promise = originalSend(outgoing, options);
-      safe(() => observer?.capture?.(), 'mcp');
       if (observer) observeWrite(observer, promise);
       return promise;
     } catch (err) {
-      safe(() => observer?.capture?.(), 'mcp');
       safe(() => observer?.settle?.(false), 'mcp');
       throw err;
     }

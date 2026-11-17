@@ -117,202 +117,6 @@ it.each([false, true])('held snapshots retain non-callable toJSON fields %s', as
 
 it.each(
   [false, true].flatMap((v2) =>
-    ['prototype', 'revoked'].flatMap((source) =>
-      ['success', 'deadline'].map((outcome) => ({ v2, source, outcome })),
-    ),
-  ),
-)('held Proxy snapshots still emit $v2 $source $outcome', async ({ v2, source, outcome }) => {
-  const analytics = setup();
-  const low: any = v2
-    ? new Server2({ name: 'proxy', version: '1' }, { capabilities: { tools: {} } })
-    : new Server1({ name: 'proxy', version: '1' }, { capabilities: { tools: {} } });
-  low.setRequestHandler(v2 ? 'tools/call' : CallToolRequestSchema, () => new Promise(() => {}));
-  wrapMcpServer(low, { captureContent: true });
-  const target = { ...(v2 ? { resultType: 'complete' } : {}), ...failure };
-  const revocable = Proxy.revocable(target, {});
-  const result =
-    source === 'revoked'
-      ? revocable.proxy
-      : new Proxy(target, {
-          getPrototypeOf: () => {
-            throw new Error('prototype lookup');
-          },
-        });
-  let release!: () => void;
-  const t: any = {
-    start: async () => {},
-    close: async () => {},
-    send: (message: unknown) => {
-      JSON.stringify(message);
-      if (source === 'revoked') revocable.revoke();
-      return new Promise<void>((done) => (release = done));
-    },
-  };
-  await low.connect(t);
-  cleanups.push(async () => {
-    release?.();
-    await low.close();
-  });
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-  t.onmessage({
-    jsonrpc: '2.0',
-    id: 1,
-    method: 'tools/call',
-    params: { name: 'lookup', arguments: {} },
-  });
-  await tick();
-  const sent = t.send({ jsonrpc: '2.0', id: 1, result });
-  expect(analytics.named('mcp_tool_called')).toHaveLength(0);
-  if (outcome === 'deadline') await vi.advanceTimersByTimeAsync(10_000);
-  else {
-    release();
-    await sent;
-  }
-  await tick();
-  expect(analytics.named('mcp_tool_called')).toHaveLength(1);
-  if (outcome === 'deadline')
-    expect(analytics.one('mcp_tool_called').properties).not.toHaveProperty('error_message');
-  else if (source === 'prototype')
-    expect(analytics.one('mcp_tool_called').properties.error_message).toBe('delivered failure');
-  release();
-  await sent;
-  await vi.advanceTimersByTimeAsync(10_000);
-  await tick();
-  expect(analytics.named('mcp_tool_called')).toHaveLength(1);
-});
-
-it.each(
-  [false, true].flatMap((v2) =>
-    ['rpc-toJSON', 'rpc-getter', 'rpc-code', 'exotic-content', 'snapshot-getter'].map((source) => ({
-      v2,
-      source,
-    })),
-  ),
-)('held exotic responses still emit after write $v2 $source', async ({ v2, source }) => {
-  const analytics = setup();
-  const low: any = v2
-    ? new Server2({ name: 'exotic', version: '1' }, { capabilities: { tools: {} } })
-    : new Server1({ name: 'exotic', version: '1' }, { capabilities: { tools: {} } });
-  low.setRequestHandler(v2 ? 'tools/call' : CallToolRequestSchema, () => new Promise(() => {}));
-  const classify = vi.fn((_name: string, _result: any) => undefined);
-  wrapMcpServer(low, { captureContent: true, classifyToolError: classify });
-  let release!: () => void;
-  const written: string[] = [];
-  const t: any = {
-    start: async () => {},
-    close: async () => {},
-    send: (message: unknown) => {
-      written.push(JSON.stringify(message));
-      return new Promise<void>((done) => (release = done));
-    },
-  };
-  await low.connect(t);
-  cleanups.push(async () => {
-    release?.();
-    await low.close();
-  });
-  t.onmessage({
-    jsonrpc: '2.0',
-    id: 1,
-    method: 'tools/call',
-    params: { name: 'lookup', arguments: {} },
-  });
-  await tick();
-  const exotic = {
-    type: 'image',
-    get unused(): never {
-      throw new Error('unused getter');
-    },
-    toJSON: () => ({ type: 'image', data: 'small', mimeType: 'image/png' }),
-  };
-  let reads = 0;
-  const result = {
-    ...(v2 ? { resultType: 'complete' } : {}),
-    isError: true,
-    get content() {
-      if (source === 'snapshot-getter' && reads++ === 0) throw new Error('snapshot getter');
-      return [{ type: 'text', text: 'delivered failure' }, exotic];
-    },
-    _meta: { 'com.rudderstack/http_status': 429 },
-    structuredContent: { statusCode: 429, next_cursor: 'next' },
-  };
-  const data =
-    source === 'rpc-getter'
-      ? Object.defineProperty(
-          Object.defineProperty({}, 'toJSON', { value: () => null }),
-          'unused',
-          {
-            enumerable: true,
-            get: () => {
-              throw new Error('error.data getter');
-            },
-          },
-        )
-      : { toJSON: () => null };
-  const response = {
-    jsonrpc: '2.0',
-    id: 1,
-    ...(source.startsWith('rpc')
-      ? {
-          error:
-            source === 'rpc-code'
-              ? {
-                  get code(): never {
-                    throw new Error('code getter');
-                  },
-                  message: 'delivered failure',
-                  toJSON: () => ({ code: -32603, message: 'delivered failure' }),
-                }
-              : { code: -32603, message: 'delivered failure', data },
-        }
-      : { result }),
-  };
-  if (source === 'snapshot-getter')
-    Object.defineProperty(result, 'toJSON', {
-      value: () => ({
-        ...(v2 ? { resultType: 'complete' } : {}),
-        isError: true,
-        content: [
-          { type: 'text', text: 'delivered failure' },
-          { type: 'image', data: 'small', mimeType: 'image/png' },
-        ],
-        _meta: result._meta,
-        structuredContent: result.structuredContent,
-      }),
-    });
-  const sent = t.send(response);
-  await tick();
-  expect(written).toHaveLength(1);
-  expect(analytics.named('mcp_tool_called')).toHaveLength(0);
-  if (source === 'exotic-content') {
-    result._meta['com.rudderstack/http_status'] = 401;
-    result.structuredContent.statusCode = 401;
-  }
-  release();
-  await sent;
-  await tick();
-  expect(analytics.named('mcp_tool_called')).toHaveLength(1);
-  if (source === 'snapshot-getter')
-    expect(analytics.one('mcp_tool_called').properties).not.toHaveProperty('error_message');
-  else expect(analytics.one('mcp_tool_called').properties.error_message).toBe('delivered failure');
-  if (!source.startsWith('rpc')) {
-    expect(classify).toHaveBeenCalledTimes(1);
-    const copy = classify.mock.calls[0]![1];
-    expect(copy === result).toBe(false);
-    expect(copy.structuredContent).toEqual({ statusCode: 429, next_cursor: 'next' });
-    expect(analytics.one('mcp_tool_called').properties.error_type).toBe('rate_limit');
-    expect(analytics.one('mcp_tool_called').properties.result_size_bytes).toBe(
-      Buffer.byteLength(JSON.stringify(copy)),
-    );
-    expect(analytics.one('mcp_tool_called').properties.result_content_types).toEqual(
-      source === 'snapshot-getter' ? ['structured'] : ['text', 'image', 'structured'],
-    );
-    expect(analytics.one('mcp_tool_called').properties.result_paginated).toBe(true);
-  }
-});
-
-it.each(
-  [false, true].flatMap((v2) =>
     ['handler', 'queued'].flatMap((sender) =>
       ['success', 'reject', 'timeout', 'close'].map((outcome) => ({ v2, sender, outcome })),
     ),
@@ -1573,7 +1377,7 @@ it.each(
     ),
   ),
 )(
-  'held non-tool isError matches main $v2 $kind lookup pending $lookupPending',
+  'non-tool isError is not held and matches main $v2 $kind lookup pending $lookupPending',
   async ({ v2, kind, lookupPending }) => {
     const analytics = setup();
     const low: any = v2
@@ -1638,7 +1442,7 @@ it.each(
     await tick();
     expect(
       analytics.named(kind === 'resource' ? 'mcp_resource_read' : 'mcp_prompt_used'),
-    ).toHaveLength(0);
+    ).toHaveLength(1);
     result.content[0]!.text = 'second'.repeat(100);
     release();
     await sent;
@@ -1667,14 +1471,64 @@ it.each(
           'http-store',
           'http-batch',
           ...(v2 ? ['stdio-channel'] : ['legacy-sse']),
-        ].map((transport) => ({ v2, lookupPending, outcome, transport })),
+        ].flatMap((transport) =>
+          [
+            'toJSON',
+            'getters',
+            'structured-getter',
+            'content-getter',
+            'meta-getter',
+            'message-toJSON',
+            'proxy',
+            'function-accessor',
+            'function-toJSON',
+            'inherited-toJSON',
+            'date',
+            'buffer',
+            'unused-accessor',
+            'symbol-accessor',
+            'prototype-proxy',
+            ...(outcome === 'rpc'
+              ? [
+                  'message-error',
+                  'error-data',
+                  'error-getters',
+                  'error-code',
+                  'error-message',
+                  'error-toJSON',
+                  'error-proxy',
+                ]
+              : ['text-getter', 'message-result', 'result-isError']),
+          ].flatMap((source) =>
+            [false, true].map((writeFails) => ({
+              v2,
+              lookupPending,
+              outcome,
+              transport,
+              source,
+              writeFails,
+            })),
+          ),
+        ),
       ),
     ),
   ),
 )(
-  'held transport serializers match uninstrumented bytes $v2 $lookupPending $outcome $transport',
-  async ({ v2, lookupPending, outcome, transport }) => {
+  'exotic transport serializers match bytes and hold only rpc data $v2 $lookupPending $outcome $transport $source writeFails $writeFails',
+  async ({ v2, lookupPending, outcome, transport, source, writeFails }) => {
+    const held =
+      outcome === 'rpc' &&
+      ![
+        'message-toJSON',
+        'message-error',
+        'error-getters',
+        'error-code',
+        'error-message',
+        'error-toJSON',
+        'error-proxy',
+      ].includes(source);
     const analytics = setup();
+    const baselineEvents: any[] = [];
     const low: any = v2
       ? new Server2(
           { name: 'serializer', version: '1' },
@@ -1690,7 +1544,7 @@ it.each(
       () => new Promise(() => {}),
     );
     let releaseLookup!: () => void;
-    const lookupGate = new Promise<void>((done) => (releaseLookup = done));
+    let lookupGate = new Promise<void>((done) => (releaseLookup = done));
     const listing = async () => {
       if (lookupPending) await lookupGate;
       return {
@@ -1702,6 +1556,7 @@ it.each(
     low.setRequestHandler(v2 ? 'prompts/list' : ListPromptsRequestSchema, listing);
     const classified: unknown[] = [];
     let release!: () => void;
+    let failWrite!: () => void;
     let releaseStore!: () => void;
     let wire = '';
     const stdin = new PassThrough();
@@ -1772,11 +1627,26 @@ it.each(
         });
       }
       const sent = send(message);
-      if (transport === 'http-batch' && message.id === 1) return sent;
-      return Promise.resolve(sent).then(() => new Promise<void>((done) => (release = done)));
+      // Gate the response under test for held cases, including a batched write.
+      if (transport === 'http-batch' && message.id === (held ? 2 : 1)) return sent;
+      return Promise.resolve(sent).then(
+        () =>
+          new Promise<void>((done, reject) => {
+            release = done;
+            failWrite = () => reject(new Error('write failed'));
+          }),
+      );
     };
     const makeResponse = () => {
-      const calls = { structured: 0, content: 0, result: 0 };
+      const calls: Record<string, number> = {};
+      const getter = (value: any, key: string, read: (revision: number) => unknown) => {
+        calls[key] = 0;
+        Object.defineProperty(value, key, {
+          enumerable: true,
+          configurable: true,
+          get: () => read(++calls[key]!),
+        });
+      };
       const block: any = { type: 'text', text: 'first failure' };
       const structured: any = { label: 'first' };
       const result: any = {
@@ -1786,119 +1656,330 @@ it.each(
         structuredContent: structured,
       };
       const size = Buffer.byteLength(JSON.stringify(result));
-      for (const [value, key] of [
-        [structured, 'structured'],
-        [block, 'content'],
-        [result, 'result'],
-      ] as const)
-        Object.defineProperty(value, 'toJSON', {
-          enumerable: true,
-          value: function (this: any) {
-            return { ...this, sequence: ++calls[key] };
+      const response: any = {
+        jsonrpc: '2.0',
+        id: 1,
+        ...(outcome === 'rpc'
+          ? { error: { code: -32603, message: 'first failure', data: result } }
+          : { result }),
+      };
+      if (source === 'message-toJSON') {
+        calls.messageJSON = 0;
+        response.toJSON = function (this: any) {
+          return { ...this, revision: ++calls.messageJSON! };
+        };
+      } else if (source === 'structured-getter')
+        getter(result, 'structuredContent', (revision) => ({ label: 'first', revision }));
+      else if (source === 'content-getter')
+        getter(result, 'content', (revision) => [
+          block,
+          { type: 'text', text: `revision ${revision}` },
+        ]);
+      else if (source === 'meta-getter') getter(result, '_meta', (revision) => ({ revision }));
+      else if (source === 'toJSON') {
+        for (const [value, key] of [
+          [structured, 'structured'],
+          [block, 'content'],
+          [result, 'result'],
+        ] as const) {
+          calls[key] = 0;
+          Object.defineProperty(value, 'toJSON', {
+            enumerable: true,
+            value: function (this: any) {
+              return { ...this, sequence: ++calls[key]! };
+            },
+          });
+        }
+      } else if (source === 'proxy' || source === 'error-proxy') {
+        calls.proxyGet = calls.proxyPrototype = calls.proxyKeys = calls.proxyDescriptor = 0;
+        const proxy = new Proxy(source === 'error-proxy' ? response.error : result, {
+          get: (target, key, receiver) => {
+            ++calls.proxyGet!;
+            return Reflect.get(target, key, receiver);
+          },
+          getPrototypeOf: (target) => {
+            ++calls.proxyPrototype!;
+            return Reflect.getPrototypeOf(target);
+          },
+          ownKeys: (target) => {
+            ++calls.proxyKeys!;
+            return Reflect.ownKeys(target);
+          },
+          getOwnPropertyDescriptor: (target, key) => {
+            ++calls.proxyDescriptor!;
+            return Reflect.getOwnPropertyDescriptor(target, key);
           },
         });
-      return {
-        calls,
-        block,
-        structured,
-        result,
-        size,
-        response: {
-          jsonrpc: '2.0',
-          id: 1,
-          ...(outcome === 'rpc'
-            ? { error: { code: -32603, message: 'first failure', data: result } }
-            : { result }),
-        },
-      };
+        if (source === 'error-proxy') response.error = proxy;
+        else if (outcome === 'rpc') response.error.data = proxy;
+        else response.result = proxy;
+      } else if (source === 'function-accessor' || source === 'function-toJSON') {
+        calls.callback = 0;
+        const callback = () => {};
+        Object.defineProperty(
+          callback,
+          source === 'function-accessor' ? 'unused' : 'toJSON',
+          source === 'function-accessor'
+            ? {
+                get: () => {
+                  ++calls.callback!;
+                  throw new Error('function getter');
+                },
+              }
+            : { value: () => (++calls.callback!, {}) },
+        );
+        structured.callback = callback;
+      } else if (source === 'prototype-proxy') {
+        calls.prototypeGet = 0;
+        Object.setPrototypeOf(
+          structured,
+          new Proxy(
+            {},
+            {
+              get: (target, key, receiver) => {
+                ++calls.prototypeGet!;
+                return Reflect.get(target, key, receiver);
+              },
+            },
+          ),
+        );
+      } else if (source === 'inherited-toJSON') {
+        calls.structured = 0;
+        Object.setPrototypeOf(structured, {
+          toJSON(this: any) {
+            return { ...this, sequence: ++calls.structured! };
+          },
+        });
+      } else if (source === 'date' || source === 'buffer') {
+        calls.valueJSON = 0;
+        const value = source === 'date' ? new Date('2026-01-01') : Buffer.from('plain');
+        const toJSON = value.toJSON.bind(value);
+        Object.setPrototypeOf(
+          value,
+          Object.create(Object.getPrototypeOf(value), {
+            toJSON: {
+              value: () => {
+                ++calls.valueJSON!;
+                return toJSON();
+              },
+            },
+          }),
+        );
+        structured.value = value;
+      } else if (source === 'unused-accessor' || source === 'symbol-accessor') {
+        Object.defineProperty(
+          structured,
+          source === 'symbol-accessor' ? Symbol('unused') : 'unused',
+          {
+            set() {
+              throw new Error('unused setter');
+            },
+          },
+        );
+      } else if (source === 'getters' || source === 'error-getters') {
+        getter(result, 'structuredContent', (revision) => ({ label: 'first', revision }));
+        getter(result, 'content', (revision) => [
+          block,
+          { type: 'text', text: `revision ${revision}` },
+        ]);
+        getter(block, 'text', (revision) => `first failure revision ${revision}`);
+        getter(result, '_meta', (revision) => ({ revision }));
+        if (source === 'error-getters') {
+          getter(response.error, 'message', (revision) => `first failure revision ${revision}`);
+          getter(response.error, 'code', () => -32603);
+        }
+      } else if (source === 'text-getter') {
+        getter(block, 'text', (revision) => `first failure revision ${revision}`);
+      } else if (source === 'message-error') {
+        const error = response.error;
+        getter(response, 'error', () => error);
+      } else if (source === 'error-data') getter(response.error, 'data', () => result);
+      else if (source === 'error-code') getter(response.error, 'code', () => -32603);
+      else if (source === 'error-message')
+        getter(response.error, 'message', (revision) => `first failure revision ${revision}`);
+      else if (source === 'error-toJSON') {
+        calls.errorJSON = 0;
+        response.error.toJSON = function (this: any) {
+          return { ...this, revision: ++calls.errorJSON! };
+        };
+      } else if (source === 'message-result') getter(response, 'result', () => result);
+      else getter(result, 'isError', () => true);
+      return { calls, block, structured, result, size, response };
     };
-    const deliver = async (response: any) => {
-      const sent = t.send(response);
+    const deliver = async (response: any, calls: Record<string, number>) => {
+      const sent = baselineTransport.send(response);
+      const callsAtSend = { ...calls };
       const batchSent =
         transport === 'http-batch' ? t.send({ jsonrpc: '2.0', id: 2, result: {} }) : undefined;
       if (transport === 'http-store') releaseStore();
       await tick();
-      return { sent, batchSent };
+      return { sent, batchSent, callsAtSend };
     };
+    const connect = async (server: any, target: any) => {
+      if (transport === 'stdio-channel') {
+        const handle = serveStdio(() => server, { transport: target });
+        cleanups.push(() => handle.close());
+        await tick();
+        target.onmessage({
+          jsonrpc: '2.0',
+          id: 0,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-11-25',
+            capabilities: {},
+            clientInfo: { name: 'client', version: '1' },
+          },
+        });
+        await tick();
+        release();
+        await tick();
+        wire = '';
+      } else await server.connect(target);
+      return transport === 'stdio-channel' ? server.transport : target;
+    };
+    let baselineTransport: any = t;
+    {
+      const plain: any = v2
+        ? new Server2(
+            { name: 'serializer', version: '1' },
+            { capabilities: { tools: {}, prompts: {} } },
+          )
+        : new Server1(
+            { name: 'serializer', version: '1' },
+            { capabilities: { tools: {}, prompts: {} } },
+          );
+      plain.setRequestHandler(
+        v2 ? method : outcome === 'prompt' ? GetPromptRequestSchema : CallToolRequestSchema,
+        () => new Promise(() => {}),
+      );
+      plain.setRequestHandler(v2 ? 'tools/list' : ListToolsRequestSchema, listing);
+      plain.setRequestHandler(v2 ? 'prompts/list' : ListPromptsRequestSchema, listing);
+      // Data-only RPC errors use an uninstrumented wire baseline. Other cases
+      // force main's path with an accessor and compare its analytics too.
+      if (!held)
+        wrapMcpServer(plain, {
+          captureContent: true,
+          analytics: { track: (event: any) => baselineEvents.push(event) },
+          classifyToolError: (name, result) => {
+            classified.push((result.structuredContent as any)?.label);
+            return 'rate_limit';
+          },
+        });
+      baselineTransport = {
+        start: async () => {},
+        close: async () => {},
+        send: t.send.bind(t),
+        sessionId: t.sessionId,
+      };
+      baselineTransport = await connect(plain, baselineTransport);
+      baselineTransport.onmessage({
+        jsonrpc: '2.0',
+        id: 1,
+        method,
+        params: { name: 'lookup', arguments: {} },
+      });
+      await tick();
+      cleanups.push(() => plain.close());
+    }
     const baseline = makeResponse();
-    const baselineWrite = await deliver(baseline.response);
+    const key = outcome === 'rpc' ? 'error' : 'result';
+    if (!held && source !== 'message-error' && source !== 'message-result') {
+      const value = baseline.response[key];
+      Object.defineProperty(baseline.response, key, { enumerable: true, get: () => value });
+    }
+    const baselineWrite = await deliver(baseline.response, baseline.calls);
     const baselineBytes = wire;
-    expect(baseline.calls).toEqual({ structured: 1, content: 1, result: 1 });
-    release();
-    await baselineWrite.sent;
-    await baselineWrite.batchSent;
+    const baselineWireCalls = { ...baseline.calls };
+    if (writeFails) {
+      failWrite();
+      if (transport === 'http-batch' && !held) await baselineWrite.sent;
+      else await expect(baselineWrite.sent).rejects.toThrow('write failed');
+    } else {
+      release();
+      await baselineWrite.sent;
+    }
+    if (writeFails && baselineWrite.batchSent && !held)
+      await expect(baselineWrite.batchSent).rejects.toThrow('write failed');
+    else await baselineWrite.batchSent;
+    {
+      releaseLookup();
+      await tick();
+      lookupGate = new Promise<void>((done) => (releaseLookup = done));
+    }
     wire = '';
+    resetMcpMemory();
     wrapMcpServer(low, {
+      analytics,
       captureContent: true,
       classifyToolError: (_name, result) => {
         classified.push((result.structuredContent as any)?.label);
         return 'rate_limit';
       },
     });
-    let handle: ReturnType<typeof serveStdio> | undefined;
-    if (transport === 'stdio-channel') {
-      handle = serveStdio(() => low, { transport: t });
-      await tick();
-      t.onmessage({
-        jsonrpc: '2.0',
-        id: 0,
-        method: 'initialize',
-        params: {
-          protocolVersion: '2025-11-25',
-          capabilities: {},
-          clientInfo: { name: 'client', version: '1' },
-        },
-      });
-      await tick();
-      release();
-      await tick();
-      wire = '';
-    } else await low.connect(t);
-    const active: any = transport === 'stdio-channel' ? low.transport : t;
+    const active: any = await connect(low, t);
     cleanups.push(async () => {
       releaseLookup();
       release?.();
-      if (handle) await handle.close();
-      else await low.close();
+      await low.close();
       await peer.close();
     });
     active.onmessage({ jsonrpc: '2.0', id: 1, method, params: { name: 'lookup', arguments: {} } });
     await tick();
     const captured = makeResponse();
     const sent = active.send(captured.response);
-    // Analytics has already taken its copy when send returns.
-    expect(captured.calls).toEqual(
-      transport === 'http-store' || transport === 'http-batch'
-        ? { structured: 0, content: 0, result: 0 }
-        : baseline.calls,
-    );
+    expect(captured.calls).toEqual(baselineWrite.callsAtSend);
     const batchSent =
       transport === 'http-batch' ? t.send({ jsonrpc: '2.0', id: 2, result: {} }) : undefined;
     if (transport === 'http-store') releaseStore();
     await tick();
     expect(wire).toBe(baselineBytes);
-    expect(captured.calls).toEqual(baseline.calls);
-    captured.block.type = 'image';
-    captured.block.text = 'mutated failure'.repeat(100);
-    captured.structured.label = 'mutated';
-    captured.result.isError = false;
+    expect(captured.calls).toEqual(baselineWireCalls);
+    if (!lookupPending) {
+      expect(
+        analytics.named(outcome === 'prompt' ? 'mcp_prompt_used' : 'mcp_tool_called'),
+      ).toHaveLength(held ? 0 : 1);
+    }
     releaseLookup();
-    release();
-    await sent;
-    await batchSent;
+    await tick();
+    expect(
+      analytics.named(outcome === 'prompt' ? 'mcp_prompt_used' : 'mcp_tool_called'),
+    ).toHaveLength(held ? 0 : 1);
+    if (held) expect(captured.calls).toEqual(baselineWireCalls);
+    if (writeFails && (transport !== 'http-batch' || held)) {
+      failWrite();
+      await expect(sent).rejects.toThrow('write failed');
+    } else if (writeFails) {
+      failWrite();
+      await sent;
+    } else {
+      release();
+      await sent;
+    }
+    if (writeFails && batchSent && !held) await expect(batchSent).rejects.toThrow('write failed');
+    else await batchSent;
     await tick();
     expect(captured.calls).toEqual(baseline.calls);
     const p = analytics.one(
       outcome === 'prompt' ? 'mcp_prompt_used' : 'mcp_tool_called',
     ).properties;
     expect(p.tool_status).toBe(outcome === 'prompt' ? 'success' : 'error');
-    if (outcome === 'prompt') expect(p).not.toHaveProperty('error_message');
-    else expect(p.error_message).toBe('first failure');
-    if (outcome === 'isError') expect(classified).toEqual(['first']);
-    if (outcome !== 'rpc') {
-      expect(p.result_size_bytes).toBe(captured.size);
-      if (outcome !== 'prompt') expect(p.result_content_types).toEqual(['text', 'structured']);
+    if (held) {
+      expect(p.error_type).toBe('api_error');
+      if (writeFails) expect(p).not.toHaveProperty('error_message');
+      else expect(p.error_message).toBe('first failure');
+      expect(classified).toEqual([]);
+      return;
     }
+    const baselineEvent = baselineEvents.find(
+      (event) => event.event === (outcome === 'prompt' ? 'mcp_prompt_used' : 'mcp_tool_called'),
+    );
+    const stable = (properties: any) =>
+      Object.fromEntries(
+        Object.entries(properties).filter(
+          ([key]) => !['duration_ms', 'interaction_id'].includes(key),
+        ),
+      );
+    expect(stable(p)).toEqual(stable(baselineEvent.properties));
   },
 );
 
@@ -1909,7 +1990,7 @@ it.each(
     ),
   ),
 )(
-  'held plain copy reads once after send $v2 $lookupPending $throws',
+  'held plain copy snapshots before send and preserves sparse length $v2 $lookupPending $throws',
   async ({ v2, lookupPending, throws }) => {
     const analytics = setup();
     const low: any = v2
@@ -1922,32 +2003,15 @@ it.each(
       if (lookupPending) await gate;
       return { tools: [{ name: 'lookup', inputSchema: { type: 'object' } }] };
     });
-    const serializer = vi.fn(() => ({}));
     class Fields {
       label = 'before send';
-      toJSON = serializer;
+      toJSON = 'data';
       method() {}
     }
     const fields: any = new Fields();
     fields.self = fields;
-    const date = new Date('2026-01-01');
-    Object.defineProperty(date, 'toJSON', { value: serializer });
-    fields.date = date;
-    let reads = 0;
-    let undefinedReads = 0;
-    Object.defineProperty(fields, 'value', {
-      enumerable: true,
-      get: () => {
-        reads++;
-        return fields.label;
-      },
-    });
-    Object.defineProperty(fields, 'unused', {
-      get: () => {
-        undefinedReads++;
-        return undefined;
-      },
-    });
+    fields.sparse = new Array(5);
+    fields.sparse[1] = 'value';
     let classified: any;
     wrapMcpServer(low, {
       captureContent: true,
@@ -1992,21 +2056,20 @@ it.each(
     let sent: Promise<void> | undefined;
     if (throws) expect(() => t.send(response)).toThrow('write failed');
     else sent = t.send(response);
-    expect(reads).toBe(1);
-    expect(undefinedReads).toBe(1);
     fields.label = 'app mutated';
-    date.setUTCFullYear(2030);
     releaseLookup();
     release?.();
     await sent;
     await tick();
-    expect(serializer).not.toHaveBeenCalled();
     expect(Object.getPrototypeOf(classified)).toBe(Object.prototype);
-    expect(classified.label).toBe('send returned');
-    expect(classified.value).toBe('send returned');
+    expect(classified.label).toBe('before send');
+    expect(classified).not.toHaveProperty('value');
+    expect(classified).not.toHaveProperty('unused');
     expect(classified.self).toBe(classified);
-    expect(classified.date.toISOString()).toBe('2026-01-01T00:00:00.000Z');
-    expect(classified).not.toHaveProperty('toJSON');
+    expect(classified.sparse).toHaveLength(5);
+    expect(0 in classified.sparse).toBe(false);
+    expect(classified.sparse[1]).toBe('value');
+    expect(classified.toJSON).toBe('data');
     expect(classified).not.toHaveProperty('method');
     const props = analytics.one('mcp_tool_called').properties;
     if (throws) expect(props).not.toHaveProperty('error_message');
