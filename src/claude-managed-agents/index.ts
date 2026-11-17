@@ -359,8 +359,11 @@ export class SessionTracker {
         return;
       case 'session.status_running':
       case 'session.status_rescheduled':
-        if (this.#turn) this.#turn.waiting = undefined;
-        else if (this.#runningOwner === undefined) this.#running(at);
+        if (this.#turn) {
+          this.#turn.waiting = undefined;
+          // The turn runs at least until this event, also when it is the last one read.
+          if (at !== undefined) this.#turn.lastAt = at;
+        } else if (this.#runningOwner === undefined) this.#running(at);
         return;
       // Only a turn in progress sends these: they start it.
       case 'agent.thinking':
@@ -451,6 +454,7 @@ export class SessionTracker {
         // paused session, belongs to a turn.
         if (!this.#turn && this.#runningOwner !== undefined) this.#open(type, at);
         const turn = this.#turn ?? this.#ending(type, at);
+        if (turn && at !== undefined) turn.lastAt = at;
         this.#error(turn, event);
         return;
       }

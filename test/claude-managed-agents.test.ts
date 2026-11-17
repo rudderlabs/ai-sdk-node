@@ -1910,4 +1910,26 @@ describe('trackSessionEvents', () => {
     expect(analytics.response().prompt_text).toBeUndefined();
     expect(analytics.response().response_text).toBeUndefined();
   });
+
+  it.each([
+    ['session.status_running', {}],
+    ['session.status_rescheduled', {}],
+    [
+      'session.error',
+      { error: { type: 'unknown_error', message: 'x', retry_status: { type: 'terminal' } } },
+    ],
+  ] as const)('keeps server latency up to a last %s event', async (last, fields) => {
+    const analytics = setup();
+    const at = (ms: number) => new Date(Date.parse('2026-11-16T10:00:00.000Z') + ms).toISOString();
+    const events = [
+      { id: 'sevt_last_r', type: 'session.status_running', processed_at: at(0) },
+      { id: 'sevt_last_u', type: 'user.message', content: [], processed_at: at(0) },
+      { id: 'sevt_last_s', type: 'span.model_request_start', processed_at: at(1000) },
+      { id: 'sevt_last_x', type: last, ...fields, processed_at: at(3000) },
+    ];
+    for await (const _ of trackSessionEvents(list(events), {
+      session: { id: `sesn_last_${last}` },
+    }));
+    expect(analytics.response().latency_ms).toBe(3000);
+  });
 });
