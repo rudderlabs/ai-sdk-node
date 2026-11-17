@@ -541,6 +541,7 @@ interface RecordedCall {
   spanSource?: SpanSource | undefined;
   callEventEmitted?: boolean | undefined;
   answerText?: string | undefined;
+  answerFiltered?: boolean;
   provider: string | null | undefined;
   model: string | null | undefined;
   /** Deployed ID of the authoritative usage report, before event canonicalization. */
@@ -2019,6 +2020,7 @@ export class Interaction {
     }
     for (const call of before) {
       if (skipped.has(call)) {
+        call.answerFiltered = true;
         call.answerText = undefined;
         call.content = undefined;
         call.callEventPending = false;
@@ -2461,7 +2463,10 @@ export class Interaction {
         this.#clientDisconnected = true;
       for (const fn of this.#beforeEnd.splice(0)) safe(fn, 'pause');
       this.#filterSpanCalls();
-      const frozenResponse = { text: responseText ?? this.#spanResponseText };
+      const frozenResponse = {
+        text: responseText ?? this.#spanResponseText,
+        source: responseText === undefined ? this.#spanResponseSource : undefined,
+      };
       // Calls whose outcome never arrived are sent now, as unknown: the next segment starts empty.
       for (const tool of this.#tools)
         if (!this.#structuredPending(tool)) safe(() => this.#toolEvent(tool, true), 'pause');
@@ -3154,10 +3159,18 @@ export class Interaction {
     blockReason: BlockReason | undefined,
     final: boolean,
     beforeCapture?: () => void,
-    frozenResponse?: { text: string | undefined },
+    frozenResponse?: { text: string | undefined; source: RecordedCall | undefined },
   ) {
     // Redaction may record buffered usage; capture the segment only after it returns.
-    let selected = frozenResponse ? frozenResponse.text : (responseText ?? this.#spanResponseText);
+    const select = () => {
+      // Only filtering the frozen answer's own call permits pause-time replacement.
+      if (frozenResponse?.source?.answerFiltered) {
+        frozenResponse.text = this.#spanResponseText;
+        frozenResponse.source = this.#spanResponseSource;
+      }
+      return frozenResponse ? frozenResponse.text : (responseText ?? this.#spanResponseText);
+    };
+    let selected = select();
     let captured: string | undefined;
     let text: string | undefined;
     do {
@@ -3167,7 +3180,7 @@ export class Interaction {
       this.#filterSpanCalls();
       // A callback can add a span that changes the inferred response. Redact that
       // answer too, then settle any calls recorded by its capture callbacks.
-      selected = frozenResponse ? frozenResponse.text : (responseText ?? this.#spanResponseText);
+      selected = select();
     } while (selected !== captured);
     this.#spanParents.clear();
     for (const call of this.#calls) call.answerText = undefined;
