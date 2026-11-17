@@ -1,3 +1,8 @@
+import { PassThrough } from 'node:stream';
+import { SSEServerTransport as SSE1 } from '@modelcontextprotocol/sdk/server/sse.js';
+import { StdioServerTransport as Stdio1 } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { WebStandardStreamableHTTPServerTransport as Http1 } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
+import { serveStdio, StdioServerTransport as Stdio2 } from '@modelcontextprotocol/server/stdio';
 import { Client as Client1 } from '@modelcontextprotocol/sdk/client/index.js';
 import { Client as Client2 } from '@modelcontextprotocol/client';
 import { Server as Server1 } from '@modelcontextprotocol/sdk/server/index.js';
@@ -8,6 +13,7 @@ import {
   McpServer as McpServer2,
   ProtocolError,
   InMemoryTransport as Memory2,
+  WebStandardStreamableHTTPServerTransport as Http2,
 } from '@modelcontextprotocol/server';
 import {
   CallToolRequestSchema,
@@ -49,7 +55,7 @@ it.each(
     ? new Server2({ name: 'exotic', version: '1' }, { capabilities: { tools: {} } })
     : new Server1({ name: 'exotic', version: '1' }, { capabilities: { tools: {} } });
   low.setRequestHandler(v2 ? 'tools/call' : CallToolRequestSchema, () => new Promise(() => {}));
-  const classify = vi.fn(() => undefined);
+  const classify = vi.fn((_name: string, _result: any) => undefined);
   wrapMcpServer(low, { captureContent: true, classifyToolError: classify });
   let release!: () => void;
   const written: string[] = [];
@@ -147,18 +153,21 @@ it.each(
   await sent;
   await tick();
   expect(analytics.named('mcp_tool_called')).toHaveLength(1);
-  expect(analytics.one('mcp_tool_called').properties.error_message).toBe('delivered failure');
+  if (source === 'snapshot-getter')
+    expect(analytics.one('mcp_tool_called').properties).not.toHaveProperty('error_message');
+  else expect(analytics.one('mcp_tool_called').properties.error_message).toBe('delivered failure');
   if (!source.startsWith('rpc')) {
-    expect(classify).toHaveBeenCalledExactlyOnceWith('lookup', result);
+    expect(classify).toHaveBeenCalledTimes(1);
+    const copy = classify.mock.calls[0]![1];
+    expect(copy === result).toBe(false);
+    expect(copy.structuredContent).toEqual({ statusCode: 429, next_cursor: 'next' });
     expect(analytics.one('mcp_tool_called').properties.error_type).toBe('rate_limit');
     expect(analytics.one('mcp_tool_called').properties.result_size_bytes).toBe(
-      Buffer.byteLength(written[0]!) - Buffer.byteLength('{"jsonrpc":"2.0","id":1,"result":') - 1,
+      Buffer.byteLength(JSON.stringify(copy)),
     );
-    expect(analytics.one('mcp_tool_called').properties.result_content_types).toEqual([
-      'text',
-      'image',
-      'structured',
-    ]);
+    expect(analytics.one('mcp_tool_called').properties.result_content_types).toEqual(
+      source === 'snapshot-getter' ? ['structured'] : ['text', 'image', 'structured'],
+    );
     expect(analytics.one('mcp_tool_called').properties.result_paginated).toBe(true);
   }
 });
@@ -1504,5 +1513,364 @@ it.each(
     ).properties;
     expect(props.tool_status).toBe('success');
     expect(props).not.toHaveProperty('error_message');
+  },
+);
+it.each(
+  [false, true].flatMap((v2) =>
+    [false, true].flatMap((lookupPending) =>
+      ['rpc', 'isError', 'prompt'].flatMap((outcome) =>
+        [
+          'custom',
+          'memory',
+          'stdio',
+          'http-json',
+          'http-sse',
+          'http-store',
+          'http-batch',
+          ...(v2 ? ['stdio-channel'] : ['legacy-sse']),
+        ].map((transport) => ({ v2, lookupPending, outcome, transport })),
+      ),
+    ),
+  ),
+)(
+  'held transport serializers match uninstrumented bytes $v2 $lookupPending $outcome $transport',
+  async ({ v2, lookupPending, outcome, transport }) => {
+    const analytics = setup();
+    const low: any = v2
+      ? new Server2(
+          { name: 'serializer', version: '1' },
+          { capabilities: { tools: {}, prompts: {} } },
+        )
+      : new Server1(
+          { name: 'serializer', version: '1' },
+          { capabilities: { tools: {}, prompts: {} } },
+        );
+    const method = outcome === 'prompt' ? 'prompts/get' : 'tools/call';
+    low.setRequestHandler(
+      v2 ? method : outcome === 'prompt' ? GetPromptRequestSchema : CallToolRequestSchema,
+      () => new Promise(() => {}),
+    );
+    let releaseLookup!: () => void;
+    const lookupGate = new Promise<void>((done) => (releaseLookup = done));
+    const listing = async () => {
+      if (lookupPending) await lookupGate;
+      return {
+        tools: [{ name: 'lookup', inputSchema: { type: 'object' } }],
+        prompts: [{ name: 'lookup' }],
+      };
+    };
+    low.setRequestHandler(v2 ? 'tools/list' : ListToolsRequestSchema, listing);
+    low.setRequestHandler(v2 ? 'prompts/list' : ListPromptsRequestSchema, listing);
+    const classified: unknown[] = [];
+    let release!: () => void;
+    let releaseStore!: () => void;
+    let wire = '';
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    stdout.on('data', (chunk: Buffer) => {
+      wire += chunk.toString();
+    });
+    const http: any = new (v2 ? Http2 : Http1)({
+      enableJsonResponse: transport === 'http-json' || transport === 'http-batch',
+      ...(transport === 'http-store'
+        ? {
+            eventStore: {
+              replayEventsAfter: async () => 'stream',
+              storeEvent: () => new Promise<string>((done) => (releaseStore = () => done('event'))),
+            },
+          }
+        : {}),
+    });
+    const [peer, memoryTransport] = (v2 ? Memory2 : Memory1).createLinkedPair();
+    peer.onmessage = (message: any) => {
+      wire = JSON.stringify(message);
+    };
+    const legacy: any = transport === 'legacy-sse' ? new SSE1('/messages', {} as any) : undefined;
+    if (legacy) legacy.start = async () => {};
+    if (legacy)
+      legacy._sseResponse = {
+        write: (chunk: string) => {
+          wire = chunk;
+        },
+        end: () => {},
+      };
+    const t: any =
+      transport === 'custom'
+        ? {
+            start: async () => {},
+            close: async () => {},
+            send: (message: unknown) => {
+              wire = JSON.stringify(message);
+              return Promise.resolve();
+            },
+          }
+        : transport === 'memory'
+          ? memoryTransport
+          : transport.startsWith('stdio')
+            ? new (v2 ? Stdio2 : Stdio1)(stdin, stdout)
+            : (legacy ?? http);
+    // Seed HTTP streams to drive the installed send implementations directly.
+    const send = t.send.bind(t);
+    t.send = (message: any) => {
+      if (transport.startsWith('http')) {
+        http._requestToStreamMapping.set(message.id, 'stream');
+        if (transport === 'http-batch') http._requestToStreamMapping.set(2, 'stream');
+        const stream = http._streamMapping.get('stream') ?? {};
+        http._streamMapping.set('stream', stream);
+        Object.assign(stream, {
+          controller: {
+            enqueue: (chunk: Uint8Array) => {
+              wire = new TextDecoder().decode(chunk);
+            },
+          },
+          encoder: new TextEncoder(),
+          cleanup: () => {},
+          resolveJson: (response: Response) => {
+            response.text().then((text) => {
+              wire = text;
+            });
+          },
+        });
+      }
+      const sent = send(message);
+      if (transport === 'http-batch' && message.id === 1) return sent;
+      return Promise.resolve(sent).then(() => new Promise<void>((done) => (release = done)));
+    };
+    const makeResponse = () => {
+      const calls = { structured: 0, content: 0, result: 0 };
+      const block: any = { type: 'text', text: 'first failure' };
+      const structured: any = { label: 'first' };
+      const result: any = {
+        ...(v2 ? { resultType: 'complete' } : {}),
+        isError: true,
+        content: [block],
+        structuredContent: structured,
+      };
+      const size = Buffer.byteLength(JSON.stringify(result));
+      for (const [value, key] of [
+        [structured, 'structured'],
+        [block, 'content'],
+        [result, 'result'],
+      ] as const)
+        Object.defineProperty(value, 'toJSON', {
+          enumerable: true,
+          value: function (this: any) {
+            return { ...this, sequence: ++calls[key] };
+          },
+        });
+      return {
+        calls,
+        block,
+        structured,
+        result,
+        size,
+        response: {
+          jsonrpc: '2.0',
+          id: 1,
+          ...(outcome === 'rpc'
+            ? { error: { code: -32603, message: 'first failure', data: result } }
+            : { result }),
+        },
+      };
+    };
+    const deliver = async (response: any) => {
+      const sent = t.send(response);
+      const batchSent =
+        transport === 'http-batch' ? t.send({ jsonrpc: '2.0', id: 2, result: {} }) : undefined;
+      if (transport === 'http-store') releaseStore();
+      await tick();
+      return { sent, batchSent };
+    };
+    const baseline = makeResponse();
+    const baselineWrite = await deliver(baseline.response);
+    const baselineBytes = wire;
+    expect(baseline.calls).toEqual({ structured: 1, content: 1, result: 1 });
+    release();
+    await baselineWrite.sent;
+    await baselineWrite.batchSent;
+    wire = '';
+    wrapMcpServer(low, {
+      captureContent: true,
+      classifyToolError: (_name, result) => {
+        classified.push((result.structuredContent as any)?.label);
+        return 'rate_limit';
+      },
+    });
+    let handle: ReturnType<typeof serveStdio> | undefined;
+    if (transport === 'stdio-channel') {
+      handle = serveStdio(() => low, { transport: t });
+      await tick();
+      t.onmessage({
+        jsonrpc: '2.0',
+        id: 0,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-11-25',
+          capabilities: {},
+          clientInfo: { name: 'client', version: '1' },
+        },
+      });
+      await tick();
+      release();
+      await tick();
+      wire = '';
+    } else await low.connect(t);
+    const active: any = transport === 'stdio-channel' ? low.transport : t;
+    cleanups.push(async () => {
+      releaseLookup();
+      release?.();
+      if (handle) await handle.close();
+      else await low.close();
+      await peer.close();
+    });
+    active.onmessage({ jsonrpc: '2.0', id: 1, method, params: { name: 'lookup', arguments: {} } });
+    await tick();
+    const captured = makeResponse();
+    const sent = active.send(captured.response);
+    // Analytics has already taken its copy when send returns.
+    expect(captured.calls).toEqual(
+      transport === 'http-store' || transport === 'http-batch'
+        ? { structured: 0, content: 0, result: 0 }
+        : baseline.calls,
+    );
+    const batchSent =
+      transport === 'http-batch' ? t.send({ jsonrpc: '2.0', id: 2, result: {} }) : undefined;
+    if (transport === 'http-store') releaseStore();
+    await tick();
+    expect(wire).toBe(baselineBytes);
+    expect(captured.calls).toEqual(baseline.calls);
+    captured.block.type = 'image';
+    captured.block.text = 'mutated failure'.repeat(100);
+    captured.structured.label = 'mutated';
+    captured.result.isError = false;
+    releaseLookup();
+    release();
+    await sent;
+    await batchSent;
+    await tick();
+    expect(captured.calls).toEqual(baseline.calls);
+    const p = analytics.one(
+      outcome === 'prompt' ? 'mcp_prompt_used' : 'mcp_tool_called',
+    ).properties;
+    expect(p.tool_status).toBe(outcome === 'prompt' ? 'success' : 'error');
+    if (outcome === 'prompt') expect(p).not.toHaveProperty('error_message');
+    else expect(p.error_message).toBe('first failure');
+    if (outcome === 'isError') expect(classified).toEqual(['first']);
+    if (outcome !== 'rpc') {
+      expect(p.result_size_bytes).toBe(captured.size);
+      if (outcome !== 'prompt') expect(p.result_content_types).toEqual(['text', 'structured']);
+    }
+  },
+);
+
+it.each(
+  [false, true].flatMap((v2) =>
+    [false, true].flatMap((lookupPending) =>
+      [false, true].map((throws) => ({ v2, lookupPending, throws })),
+    ),
+  ),
+)(
+  'held plain copy reads once after send $v2 $lookupPending $throws',
+  async ({ v2, lookupPending, throws }) => {
+    const analytics = setup();
+    const low: any = v2
+      ? new Server2({ name: 'copy', version: '1' }, { capabilities: { tools: {} } })
+      : new Server1({ name: 'copy', version: '1' }, { capabilities: { tools: {} } });
+    low.setRequestHandler(v2 ? 'tools/call' : CallToolRequestSchema, () => new Promise(() => {}));
+    let releaseLookup!: () => void;
+    const gate = new Promise<void>((done) => (releaseLookup = done));
+    low.setRequestHandler(v2 ? 'tools/list' : ListToolsRequestSchema, async () => {
+      if (lookupPending) await gate;
+      return { tools: [{ name: 'lookup', inputSchema: { type: 'object' } }] };
+    });
+    const serializer = vi.fn(() => ({}));
+    class Fields {
+      label = 'before send';
+      toJSON = serializer;
+      method() {}
+    }
+    const fields: any = new Fields();
+    fields.self = fields;
+    const date = new Date('2026-01-01');
+    Object.defineProperty(date, 'toJSON', { value: serializer });
+    fields.date = date;
+    let reads = 0;
+    let undefinedReads = 0;
+    Object.defineProperty(fields, 'value', {
+      enumerable: true,
+      get: () => {
+        reads++;
+        return fields.label;
+      },
+    });
+    Object.defineProperty(fields, 'unused', {
+      get: () => {
+        undefinedReads++;
+        return undefined;
+      },
+    });
+    let classified: any;
+    wrapMcpServer(low, {
+      captureContent: true,
+      classifyToolError: (_name, result) => {
+        classified = result.structuredContent;
+        return 'rate_limit';
+      },
+    });
+    let release!: () => void;
+    const t: any = {
+      start: async () => {},
+      close: async () => {},
+      send: () => {
+        fields.label = 'send returned';
+        if (throws) throw new Error('write failed');
+        return new Promise<void>((done) => (release = done));
+      },
+    };
+    await low.connect(t);
+    cleanups.push(async () => {
+      releaseLookup();
+      release?.();
+      await low.close();
+    });
+    t.onmessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'lookup', arguments: {} },
+    });
+    await tick();
+    const response = {
+      jsonrpc: '2.0',
+      id: 1,
+      result: {
+        ...(v2 ? { resultType: 'complete' } : {}),
+        isError: true,
+        content: [{ type: 'text', text: 'first failure' }],
+        structuredContent: fields,
+      },
+    };
+    let sent: Promise<void> | undefined;
+    if (throws) expect(() => t.send(response)).toThrow('write failed');
+    else sent = t.send(response);
+    expect(reads).toBe(1);
+    expect(undefinedReads).toBe(1);
+    fields.label = 'app mutated';
+    date.setUTCFullYear(2030);
+    releaseLookup();
+    release?.();
+    await sent;
+    await tick();
+    expect(serializer).not.toHaveBeenCalled();
+    expect(Object.getPrototypeOf(classified)).toBe(Object.prototype);
+    expect(classified.label).toBe('send returned');
+    expect(classified.value).toBe('send returned');
+    expect(classified.self).toBe(classified);
+    expect(classified.date.toISOString()).toBe('2026-01-01T00:00:00.000Z');
+    expect(classified).not.toHaveProperty('toJSON');
+    expect(classified).not.toHaveProperty('method');
+    const props = analytics.one('mcp_tool_called').properties;
+    if (throws) expect(props).not.toHaveProperty('error_message');
+    else expect(props.error_message).toBe('first failure');
   },
 );

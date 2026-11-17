@@ -557,6 +557,33 @@ const EVENT_OF: Record<string, [event: string, nameKey: string]> = {
 interface WriteObserver {
   settle: ((written: boolean) => void) | undefined;
   claimed?: boolean;
+  capture?: () => void;
+}
+
+function completionCopy(value: unknown, seen = new Map<object, unknown>()): unknown {
+  if (typeof value === 'function') return undefined;
+  if (typeof value !== 'object' || value === null) return value;
+  if (seen.has(value)) return seen.get(value);
+  if (value instanceof Date) return safe(() => new Date(Date.prototype.getTime.call(value)), 'mcp');
+  const out: object = Array.isArray(value) ? [] : {};
+  seen.set(value, out);
+  const keys = safe(() => Object.getOwnPropertyNames(value), 'mcp') ?? [];
+  for (const key of keys) {
+    if (key === 'toJSON' || (key === 'length' && Array.isArray(value))) continue;
+    const field = safe((): unknown => (value as Json)[key], 'mcp');
+    if (typeof field === 'function') continue;
+    safe(
+      () =>
+        Object.defineProperty(out, key, {
+          value: completionCopy(field, seen),
+          enumerable: Object.prototype.propertyIsEnumerable.call(value, key),
+          writable: true,
+          configurable: true,
+        }),
+      'mcp',
+    );
+  }
+  return out;
 }
 
 function observeWrite(observer: WriteObserver, promise: unknown): void {
@@ -1521,8 +1548,7 @@ class Connection {
       this.capture().errorMessage &&
       (isObject(message.error) || (isObject(message.result) && message.result.isError === true))
     ) {
-      // Capture before the lookup gate; redact only after a successful write.
-      const captured = this.captureCompletion(message);
+      // Snapshot after send returns; redact only after a successful write.
       let completion: ((written: boolean) => void) | undefined;
       let release!: () => void;
       const released = new Promise<void>((done) => (release = done));
@@ -1548,15 +1574,18 @@ class Connection {
       timer.unref();
       this.writes.set(message, [...(this.writes.get(message) ?? []), observer]);
       // The next call's gap counts from this response, not from when its write settles.
-      this.afterGate(pending, () => {
-        this.complete(pending, captured.message, false, {
-          text: captured.text,
-          stats: captured.stats,
-          classifierResult: captured.classifierResult,
-          save: (emit) => (completion = emit),
+      observer.capture = () => {
+        const captured = this.captureCompletion(message);
+        this.afterGate(pending, () => {
+          this.complete(pending, captured.message, false, {
+            text: captured.text,
+            stats: captured.stats,
+            classifierResult: captured.classifierResult,
+            save: (emit) => (completion = emit),
+          });
+          this.touchLast(pending, end);
         });
-        this.touchLast(pending, end);
-      });
+      };
     } else this.afterGate(pending, () => this.complete(pending, message, false));
     return undefined;
   }
@@ -1581,15 +1610,11 @@ class Connection {
     stats: Json | undefined;
     classifierResult: Json;
   } {
+    // Only error code and message are read, never error.data.
     const rawError = safe((): unknown => message.error, 'mcp');
-    const rawResult = safe((): unknown => message.result, 'mcp');
+    const rawResult = completionCopy(safe((): unknown => message.result, 'mcp'));
     const result = isObject(rawResult) ? rawResult : {};
-    let classifierResult = result;
-    try {
-      classifierResult = structuredClone({ ...result });
-    } catch {
-      // Exotic results keep the classifier's live-object fallback.
-    }
+    const classifierResult = completionCopy(result) as Json;
     const text = safe(() => {
       if (isObject(rawError)) return str(rawError.message);
       const content: unknown = result.content;
@@ -1603,24 +1628,7 @@ class Connection {
             .join('\n')
         : undefined;
     }, 'mcp');
-    const stats = safe(() => resultStats(result), 'mcp') ?? safe(() => resultStats(result), 'mcp');
-    const captured: Json = {};
-    for (const field of [
-      'isError',
-      'resultType',
-      'content',
-      'structuredContent',
-      '_meta',
-      'nextCursor',
-      'inputRequests',
-      'requestState',
-    ]) {
-      const copy = () => {
-        const value: unknown = result[field];
-        return value === undefined ? undefined : (JSON.parse(JSON.stringify(value)) as unknown);
-      };
-      captured[field] = safe(copy, 'mcp') ?? safe(copy, 'mcp');
-    }
+    const stats = safe(() => resultStats(result), 'mcp');
     return {
       message: {
         ...(isObject(rawError)
@@ -1631,7 +1639,7 @@ class Connection {
               },
             }
           : {}),
-        result: captured,
+        result,
       },
       text,
       stats,
@@ -2156,9 +2164,11 @@ function hookTransport(wrapped: Wrapped, transport: McpTransportLike, started: b
     const observer = conn.writeObserver(outgoing);
     try {
       const promise = originalSend(outgoing, options);
+      safe(() => observer?.capture?.(), 'mcp');
       if (observer) observeWrite(observer, promise);
       return promise;
     } catch (err) {
+      safe(() => observer?.capture?.(), 'mcp');
       safe(() => observer?.settle?.(false), 'mcp');
       throw err;
     }
