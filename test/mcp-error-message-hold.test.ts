@@ -154,7 +154,7 @@ it.each(
   [false, true].flatMap((v2) =>
     ['bigint', 'boxed-number', 'boxed-string'].map((kind) => ({ v2, kind })),
   ),
-)('primitive serializers take main without holding $v2 $kind', async ({ v2, kind }) => {
+)('primitive serializers preserve main reads while holding $v2 $kind', async ({ v2, kind }) => {
   const original = Object.getOwnPropertyDescriptor(BigInt.prototype, 'toJSON');
   const toJSON = vi.fn(function (this: bigint) {
     return this.toString();
@@ -166,7 +166,7 @@ it.each(
     const calls = toJSON.mock.calls.length;
     toJSON.mockClear();
     const actual = await completionBaseline(v2, kind, false);
-    expect(actual.beforeWrite).toBe(1);
+    expect(actual.beforeWrite).toBe(0);
     expect(actual.bytes).toEqual(baseline.bytes);
     expect(actual.events).toEqual(baseline.events);
     expect(toJSON).toHaveBeenCalledTimes(calls);
@@ -1619,12 +1619,18 @@ it.each(
             'inherited-toJSON',
             'date',
             'buffer',
+            'bigint',
+            'boxed-number',
+            'boxed-string',
+            'deep',
+            'message-proxy',
             'unused-accessor',
             'symbol-accessor',
             'prototype-proxy',
             ...(outcome === 'rpc'
               ? [
                   'message-error',
+                  'inherited-error',
                   'error-data',
                   'error-getters',
                   'error-code',
@@ -1632,15 +1638,21 @@ it.each(
                   'error-toJSON',
                   'error-proxy',
                 ]
-              : ['text-getter', 'message-result', 'result-isError']),
+              : [
+                  'text-getter',
+                  'message-result',
+                  'result-isError',
+                  'inherited-result',
+                  'inherited-isError',
+                ]),
           ].flatMap((source) =>
-            [false, true].map((writeFails) => ({
+            ['success', 'reject', 'throw', 'timeout', 'close'].map((writeOutcome) => ({
               v2,
               lookupPending,
               outcome,
               transport,
               source,
-              writeFails,
+              writeOutcome,
             })),
           ),
         ),
@@ -1648,19 +1660,37 @@ it.each(
     ),
   ),
 )(
-  'exotic transport serializers match bytes and hold only rpc data $v2 $lookupPending $outcome $transport $source writeFails $writeFails',
-  async ({ v2, lookupPending, outcome, transport, source, writeFails }) => {
-    const held =
+  'exotic transport serializers match bytes and gate error text $v2 $lookupPending $outcome $transport $source write $writeOutcome',
+  async ({ v2, lookupPending, outcome, transport, source, writeOutcome }) => {
+    const copied =
       outcome === 'rpc' &&
       ![
         'message-toJSON',
+        'message-proxy',
         'message-error',
+        'inherited-error',
         'error-getters',
         'error-code',
         'error-message',
         'error-toJSON',
         'error-proxy',
       ].includes(source);
+    const held = outcome !== 'prompt';
+    const writeFails = writeOutcome !== 'success';
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const originalJSON = Object.getOwnPropertyDescriptor(BigInt.prototype, 'toJSON');
+    if (source === 'bigint') {
+      Object.defineProperty(BigInt.prototype, 'toJSON', {
+        configurable: true,
+        value(this: bigint) {
+          return this.toString();
+        },
+      });
+      cleanups.push(async () => {
+        if (originalJSON) Object.defineProperty(BigInt.prototype, 'toJSON', originalJSON);
+        else Reflect.deleteProperty(BigInt.prototype, 'toJSON');
+      });
+    }
     const analytics = setup();
     const baselineEvents: any[] = [];
     const low: any = v2
@@ -1762,7 +1792,8 @@ it.each(
       }
       const sent = send(message);
       // Gate the response under test for held cases, including a batched write.
-      if (transport === 'http-batch' && message.id === (held ? 2 : 1)) return sent;
+      if (transport === 'http-batch' && message.id === 2) return sent;
+      if (message.id === 1 && writeOutcome === 'throw') throw new Error('write failed');
       return Promise.resolve(sent).then(
         () =>
           new Promise<void>((done, reject) => {
@@ -1900,6 +1931,27 @@ it.each(
           }),
         );
         structured.value = value;
+      } else if (source === 'bigint') structured.value = 1n;
+      else if (source === 'boxed-number') structured.value = new Number(1);
+      else if (source === 'boxed-string') structured.value = new String('x');
+      else if (source === 'deep') {
+        let value = structured;
+        for (let i = 0; i < 3000; i++) value = value.nested = {};
+      } else if (source === 'message-proxy') {
+        calls.messageGet = 0;
+        return {
+          calls,
+          block,
+          structured,
+          result,
+          size,
+          response: new Proxy(response, {
+            get: (target, key, receiver) => (
+              ++calls.messageGet!,
+              Reflect.get(target, key, receiver)
+            ),
+          }),
+        };
       } else if (source === 'unused-accessor' || source === 'symbol-accessor') {
         Object.defineProperty(
           structured,
@@ -1936,12 +1988,26 @@ it.each(
         response.error.toJSON = function (this: any) {
           return { ...this, revision: ++calls.errorJSON! };
         };
+      } else if (source.startsWith('inherited-')) {
+        const key = source.slice('inherited-'.length);
+        const target = key === 'isError' ? result : response;
+        const value = target[key];
+        Reflect.deleteProperty(target, key);
+        const prototype = {};
+        getter(prototype, key, () => value);
+        Object.setPrototypeOf(target, prototype);
       } else if (source === 'message-result') getter(response, 'result', () => result);
       else getter(result, 'isError', () => true);
       return { calls, block, structured, result, size, response };
     };
     const deliver = async (response: any, calls: Record<string, number>) => {
-      const sent = baselineTransport.send(response);
+      let sent: Promise<void>;
+      try {
+        sent = Promise.resolve(baselineTransport.send(response));
+      } catch (err) {
+        sent = Promise.reject(err instanceof Error ? err : new Error(String(err)));
+      }
+      void sent.catch(() => {});
       const callsAtSend = { ...calls };
       const batchSent =
         transport === 'http-batch' ? t.send({ jsonrpc: '2.0', id: 2, result: {} }) : undefined;
@@ -1990,7 +2056,7 @@ it.each(
       plain.setRequestHandler(v2 ? 'prompts/list' : ListPromptsRequestSchema, listing);
       // Data-only RPC errors use an uninstrumented wire baseline. Other cases
       // force main's path with an accessor and compare its analytics too.
-      if (!held)
+      if (!copied)
         wrapMcpServer(plain, {
           captureContent: true,
           analytics: { track: (event: any) => baselineEvents.push(event) },
@@ -2017,24 +2083,31 @@ it.each(
     }
     const baseline = makeResponse();
     const key = outcome === 'rpc' ? 'error' : 'result';
-    if (!held && source !== 'message-error' && source !== 'message-result') {
+    if (
+      !copied &&
+      !['message-error', 'message-result', 'message-proxy'].includes(source) &&
+      !source.startsWith('inherited-')
+    ) {
       const value = baseline.response[key];
       Object.defineProperty(baseline.response, key, { enumerable: true, get: () => value });
     }
     const baselineWrite = await deliver(baseline.response, baseline.calls);
     const baselineBytes = wire;
     const baselineWireCalls = { ...baseline.calls };
-    if (writeFails) {
-      failWrite();
-      if (transport === 'http-batch' && !held) await baselineWrite.sent;
-      else await expect(baselineWrite.sent).rejects.toThrow('write failed');
-    } else {
-      release();
-      await baselineWrite.sent;
-    }
-    if (writeFails && baselineWrite.batchSent && !held)
-      await expect(baselineWrite.batchSent).rejects.toThrow('write failed');
-    else await baselineWrite.batchSent;
+    const settle = async (sent: Promise<void>, target: any) => {
+      if (writeOutcome === 'reject') failWrite();
+      if (writeOutcome === 'close') target.onclose?.();
+      if (writeOutcome === 'timeout' || writeOutcome === 'close') {
+        await vi.advanceTimersByTimeAsync(10_000);
+        release?.();
+      }
+      if (writeOutcome === 'success') release();
+      if (writeOutcome === 'reject' || writeOutcome === 'throw')
+        await expect(sent).rejects.toThrow('write failed');
+      else await sent;
+    };
+    await settle(baselineWrite.sent, baselineTransport);
+    await baselineWrite.batchSent;
     {
       releaseLookup();
       await tick();
@@ -2060,7 +2133,13 @@ it.each(
     active.onmessage({ jsonrpc: '2.0', id: 1, method, params: { name: 'lookup', arguments: {} } });
     await tick();
     const captured = makeResponse();
-    const sent = active.send(captured.response);
+    let sent: Promise<void>;
+    try {
+      sent = Promise.resolve(active.send(captured.response));
+    } catch (err) {
+      sent = Promise.reject(err instanceof Error ? err : new Error(String(err)));
+    }
+    void sent.catch(() => {});
     expect(captured.calls).toEqual(baselineWrite.callsAtSend);
     const batchSent =
       transport === 'http-batch' ? t.send({ jsonrpc: '2.0', id: 2, result: {} }) : undefined;
@@ -2071,33 +2150,28 @@ it.each(
     if (!lookupPending) {
       expect(
         analytics.named(outcome === 'prompt' ? 'mcp_prompt_used' : 'mcp_tool_called'),
-      ).toHaveLength(held ? 0 : 1);
+      ).toHaveLength(held && writeOutcome !== 'throw' ? 0 : 1);
     }
     releaseLookup();
     await tick();
     expect(
       analytics.named(outcome === 'prompt' ? 'mcp_prompt_used' : 'mcp_tool_called'),
-    ).toHaveLength(held ? 0 : 1);
-    if (held) expect(captured.calls).toEqual(baselineWireCalls);
-    if (writeFails && (transport !== 'http-batch' || held)) {
-      failWrite();
-      await expect(sent).rejects.toThrow('write failed');
-    } else if (writeFails) {
-      failWrite();
-      await sent;
-    } else {
-      release();
-      await sent;
-    }
-    if (writeFails && batchSent && !held) await expect(batchSent).rejects.toThrow('write failed');
-    else await batchSent;
+    ).toHaveLength(held && writeOutcome !== 'throw' ? 0 : 1);
+    if (copied) expect(captured.calls).toEqual(baselineWireCalls);
+    await settle(sent, active);
+    await batchSent;
     await tick();
     expect(captured.calls).toEqual(baseline.calls);
     const p = analytics.one(
       outcome === 'prompt' ? 'mcp_prompt_used' : 'mcp_tool_called',
     ).properties;
     expect(p.tool_status).toBe(outcome === 'prompt' ? 'success' : 'error');
-    if (held) {
+    expect(
+      analytics.named(outcome === 'prompt' ? 'mcp_prompt_used' : 'mcp_tool_called'),
+    ).toHaveLength(1);
+    if (writeFails || !held) expect(p).not.toHaveProperty('error_message');
+    else expect(p).toHaveProperty('error_message');
+    if (copied) {
       expect(p.error_type).toBe('api_error');
       if (writeFails) expect(p).not.toHaveProperty('error_message');
       else expect(p.error_message).toBe('first failure');
@@ -2110,7 +2184,7 @@ it.each(
     const stable = (properties: any) =>
       Object.fromEntries(
         Object.entries(properties).filter(
-          ([key]) => !['duration_ms', 'interaction_id'].includes(key),
+          ([key]) => !['duration_ms', 'interaction_id', 'error_message'].includes(key),
         ),
       );
     expect(stable(p)).toEqual(stable(baselineEvent.properties));
