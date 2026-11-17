@@ -27,6 +27,7 @@ import {
   ToolOutputGuardrailTripwireTriggered,
   addTraceProcessor,
   getCurrentSpan,
+  getGlobalTraceProvider,
 } from '@openai/agents';
 import type {
   Agent,
@@ -996,34 +997,107 @@ interface StartOwner {
 }
 interface StartCapture {
   owners: WeakMap<Span<SpanData>, StartOwner>;
-  original: typeof Span.prototype.start;
-  wrapped: typeof Span.prototype.start;
   users: number;
+  prototypes: Map<
+    typeof Span.prototype,
+    {
+      original: typeof Span.prototype.start;
+      wrapped: typeof Span.prototype.start;
+      descriptor: PropertyDescriptor | undefined;
+    }
+  >;
+  retained: Set<object> | undefined;
+  setDescriptor: PropertyDescriptor | undefined;
+  originalSet: ReturnType<typeof getGlobalTraceProvider>['setProcessors'];
+  wrappedSet: ReturnType<typeof getGlobalTraceProvider>['setProcessors'];
+  createDescriptor: PropertyDescriptor | undefined;
+  originalCreate: ReturnType<typeof getGlobalTraceProvider>['createSpan'];
+  wrappedCreate: ReturnType<typeof getGlobalTraceProvider>['createSpan'];
 }
 function observeSpanStarts(): { capture: StartCapture; release: () => void } {
-  const prototype = Span.prototype as typeof Span.prototype & {
+  // ESM and CommonJS can share a provider while exporting different Span classes.
+  const provider = getGlobalTraceProvider() as ReturnType<typeof getGlobalTraceProvider> & {
     [SPAN_START_CAPTURE]?: StartCapture;
   };
-  let capture = prototype[SPAN_START_CAPTURE];
+  let capture = provider[SPAN_START_CAPTURE];
   if (!capture) {
     const owners = new WeakMap<Span<SpanData>, StartOwner>();
-    // Preserve the receiver when forwarding to the library method below.
-    // eslint-disable-next-line @typescript-eslint/unbound-method
-    const original = prototype.start;
-    const wrapped: typeof original = function (this: Span<SpanData>) {
-      safe(() => {
-        if (!this.startedAt && !owners.has(this)) {
-          const run = runs.getStore();
-          owners.set(this, {
-            interaction: run && !run.finished ? run.interaction : currentInteraction(),
-          });
-        }
-      }, WHERE);
-      return original.call(this);
+    const prototypes = new Map<
+      typeof Span.prototype,
+      {
+        original: typeof Span.prototype.start;
+        wrapped: typeof Span.prototype.start;
+        descriptor: PropertyDescriptor | undefined;
+      }
+    >();
+    const observe = (prototype: typeof Span.prototype) => {
+      if (prototypes.has(prototype)) return;
+      // Preserve the receiver when forwarding to the library method below.
+      // eslint-disable-next-line @typescript-eslint/unbound-method
+      const original = prototype.start;
+      const wrapped: typeof original = function (this: Span<SpanData>) {
+        safe(() => {
+          if (!this.startedAt && !owners.has(this)) {
+            const run = runs.getStore();
+            owners.set(this, {
+              interaction: run && !run.finished ? run.interaction : currentInteraction(),
+            });
+          }
+        }, WHERE);
+        return original.call(this);
+      };
+      prototypes.set(prototype, {
+        original,
+        wrapped,
+        descriptor: Object.getOwnPropertyDescriptor(prototype, 'start'),
+      });
+      prototype.start = wrapped;
     };
-    capture = { owners, original, wrapped, users: 0 };
-    Object.defineProperty(prototype, SPAN_START_CAPTURE, { value: capture, configurable: true });
-    prototype.start = wrapped;
+    observe(Span.prototype);
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    const originalCreate = provider.createSpan;
+    const wrappedCreate = function (
+      this: ReturnType<typeof getGlobalTraceProvider>,
+      ...args: Parameters<typeof originalCreate>
+    ) {
+      const span = originalCreate.apply(this, args);
+      if (span.spanId !== 'no-op')
+        safe(() => observe(Object.getPrototypeOf(span) as typeof Span.prototype), WHERE);
+      return span;
+    } as typeof originalCreate;
+    // Agents shuts down every old processor, including ones retained in the new list.
+    // Keep their start observers alive across that synchronous replacement.
+    // eslint-disable-next-line @typescript-eslint/unbound-method
+    const originalSet = provider.setProcessors;
+    const wrappedSet: typeof originalSet = function (
+      this: ReturnType<typeof getGlobalTraceProvider>,
+      processors,
+    ) {
+      const current = provider[SPAN_START_CAPTURE];
+      if (!current) return originalSet.call(this, processors);
+      const previous = current.retained;
+      current.retained = new Set(processors);
+      try {
+        return originalSet.call(this, processors);
+      } finally {
+        current.retained = previous;
+      }
+    };
+    capture = {
+      originalSet,
+      wrappedSet,
+      retained: undefined,
+      setDescriptor: Object.getOwnPropertyDescriptor(provider, 'setProcessors'),
+      owners,
+      prototypes,
+      originalCreate,
+      wrappedCreate,
+      createDescriptor: Object.getOwnPropertyDescriptor(provider, 'createSpan'),
+      users: 0,
+    };
+    Object.defineProperty(provider, SPAN_START_CAPTURE, { value: capture, configurable: true });
+    provider.createSpan = wrappedCreate;
+    provider.setProcessors = wrappedSet;
   }
   capture.users++;
   const shared = capture;
@@ -1034,8 +1108,23 @@ function observeSpanStarts(): { capture: StartCapture; release: () => void } {
       if (released) return;
       released = true;
       if (--shared.users === 0) {
-        if (prototype.start === shared.wrapped) prototype.start = shared.original;
-        Reflect.deleteProperty(prototype, SPAN_START_CAPTURE);
+        if (provider.createSpan === shared.wrappedCreate) {
+          if (shared.createDescriptor)
+            Object.defineProperty(provider, 'createSpan', shared.createDescriptor);
+          else Reflect.deleteProperty(provider, 'createSpan');
+        }
+        for (const [prototype, { wrapped, descriptor }] of shared.prototypes)
+          if (prototype.start === wrapped) {
+            if (descriptor) Object.defineProperty(prototype, 'start', descriptor);
+            else Reflect.deleteProperty(prototype, 'start');
+          }
+        if (provider.setProcessors === shared.wrappedSet) {
+          if (shared.setDescriptor)
+            Object.defineProperty(provider, 'setProcessors', shared.setDescriptor);
+          else Reflect.deleteProperty(provider, 'setProcessors');
+        }
+        shared.prototypes.clear();
+        Reflect.deleteProperty(provider, SPAN_START_CAPTURE);
       }
     },
   };
@@ -1051,6 +1140,12 @@ function observeSpanStarts(): { capture: StartCapture; release: () => void } {
  */
 export class RudderStackAgentsTraceProcessor implements TracingProcessor {
   readonly #startCapture = observeSpanStarts();
+  #stopped = false;
+
+  /** @internal A removed processor is replaced by the registration helper. */
+  get stopped(): boolean {
+    return this.#stopped;
+  }
 
   readonly #spans = new BoundedMap<string, SpanNode>('openai-agents.spans');
   readonly #traces = new BoundedMap<string, Set<string>>('openai-agents.traces');
@@ -1071,6 +1166,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     string,
     { ctx: { traceId: string; spanId: string; ended: boolean }; interactionId?: string | undefined }
   >('openai-agents.traceParents');
+  readonly #retired = new WeakSet<Span<SpanData>>();
   readonly #activeTraces = new BoundedSet<string>('openai-agents.activeTraces');
   readonly #pendingEnds = new BoundedMap<string, Span<SpanData>>('openai-agents.pendingEnds');
   readonly #endedTraces = new BoundedSet<string>('openai-agents.endedTraces');
@@ -1081,6 +1177,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     return this.#ids.size;
   }
   readonly #resolve = () => {
+    if (this.#stopped) return undefined;
     const current = getCurrentSpan();
     if (!current || current.spanId === 'no-op') return undefined;
     // Other SDK processors may await before forwarding onSpanStart. Resolve the
@@ -1093,6 +1190,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
 
   /** @internal Bind lazily for wrappers even when SDK processors dispatch asynchronously. */
   enableSpanContext(): void {
+    if (this.#stopped) return;
     if (state.config.emitSpans) state.integrationSpanResolvers.add(this.#resolve);
   }
 
@@ -1107,6 +1205,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
   }
 
   onTraceStart(trace: { traceId: string }): Promise<void> {
+    if (this.#stopped) return Promise.resolve();
     if (state.config.emitSpans)
       safe(() => {
         // Register before the trace body starts, even if every span start is delayed.
@@ -1122,6 +1221,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     return Promise.resolve();
   }
   onTraceEnd(trace: { traceId: string }): Promise<void> {
+    if (this.#stopped) return Promise.resolve();
     if (
       !state.config.emitSpans &&
       !this.#pendingEnds.size &&
@@ -1136,8 +1236,10 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     return this.#onTraceEndWithSpans(trace);
   }
   onSpanStart(span: Span<SpanData>): Promise<void> {
+    if (this.#stopped || this.#retired.has(span)) return Promise.resolve();
     if (!state.config.emitSpans) {
       safe(() => {
+        if (span.type === 'trace.span' && !this.#startCapture.capture.owners.has(span)) return;
         // Work of a tracked run counts for that run, even inside joinInteraction.
         const run = runs.getStore();
         const interaction =
@@ -1166,6 +1268,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     return this.#onSpanStartWithSpans(span, state.interactionStore.getStore());
   }
   onSpanEnd(span: Span<SpanData>): Promise<void> {
+    if (this.#stopped || this.#retired.has(span)) return Promise.resolve();
     if (!state.config.emitSpans) {
       safe(() => this.#record(span));
       return Promise.resolve();
@@ -1173,7 +1276,10 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     return this.#onSpanEndWithSpans(span);
   }
   shutdown(): Promise<void> {
-    this.#startCapture.release();
+    if (!this.#startCapture.capture.retained?.has(this)) {
+      this.#stopped = true;
+      this.#startCapture.release();
+    }
     if (
       !state.config.emitSpans &&
       !this.#pendingEnds.size &&
@@ -1201,6 +1307,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
         if (node?.sdkSpan?.endedAt) this.#recordIntegrationSpan(node.sdkSpan);
         else node?.span?.end('cancelled');
         node?.detach?.();
+        if (node?.sdkSpan) this.#retired.add(node.sdkSpan);
         this.#spans.delete(id);
       }
       if (!this.#spans.size && !this.#activeTraces.size)
@@ -1216,8 +1323,12 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     startedInteraction: Interaction | undefined,
   ): Promise<void> {
     safe(() => {
-      if (this.#spans.has(span.spanId)) return;
+      if (this.#stopped || this.#retired.has(span)) return;
       const origin = this.#startCapture.capture.owners.get(span);
+      // Public replay bypasses start(). Its callback scope cannot establish ownership;
+      // an end waits boundedly for an authoritative start, or is dropped on cleanup.
+      if (!origin && span.type === 'trace.span') return;
+      if (this.#spans.has(span.spanId)) return;
       if (origin) startedInteraction = origin.interaction;
       const reserved = this.#ids.get(`${span.traceId}:${span.spanId}`);
       if (reserved?.span?.ctx.ended) return;
@@ -1398,6 +1509,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     for (const node of this.#spans.values()) {
       node.span?.end('cancelled');
       node.detach?.();
+      if (node.sdkSpan) this.#retired.add(node.sdkSpan);
     }
     state.integrationSpanResolvers.delete(this.#resolve);
     this.#spans.clear();
@@ -1649,7 +1761,7 @@ function recordRawToolCalls(
 let registered: RudderStackAgentsTraceProcessor | undefined;
 /** Registers and returns the process-wide RudderStack trace processor. Idempotent. */
 export function registerOpenAIAgentsTracing(): RudderStackAgentsTraceProcessor {
-  if (!registered) {
+  if (!registered || registered.stopped) {
     registered = new RudderStackAgentsTraceProcessor();
     addTraceProcessor(registered);
   }
