@@ -569,6 +569,8 @@ interface RecordedCall {
   /** Fees of the server-tool calls, when priced; included in `costUsd`. */
   serverToolCostUsd: number | undefined;
   costUsd: number | undefined;
+  /** The report supplied USD, rather than the SDK estimating it from usage. */
+  costExplicit?: boolean | undefined;
   credits: number | undefined;
   /** `credits` came from the report itself, not the hook: enrichment never replaces it. */
   pricingRevision?: number | undefined;
@@ -761,6 +763,7 @@ const PENDING_CALL_FIELDS: PendingFields = [
   ['cache_write_tokens', 'cacheWriteTokens', 'i'],
   ['cache_write_1h_tokens', 'cacheWrite1hTokens', 'i'],
   ['cost_usd', 'costUsd', 'pf'],
+  ['cost_explicit', 'costExplicit', 'pb'],
   ['credits', 'credits', 'pf'],
   ['credits_explicit', 'creditsExplicit', 'pb'],
   ['call_purpose', 'callPurpose', 's'],
@@ -1595,11 +1598,10 @@ export class Interaction {
       typeof call.costUsd === 'number' && Number.isFinite(call.costUsd) && call.costUsd >= 0
         ? call.costUsd
         : undefined;
+    const costExplicit = costUsd !== undefined;
     let serverToolCostUsd: number | undefined;
-    // Never send a cost the SDK doesn't know: a cancelled call is never priced, another failed
-    // call only with a framework-reported cost (warehouses type a column from its first value).
-    if (call.errorType === 'cancelled') costUsd = undefined;
-    else if (!call.errorType && costUsd === undefined && call.usageKnown !== false) {
+    // Failed calls keep reported amounts, but never estimates from usage.
+    if (!call.errorType && costUsd === undefined && call.usageKnown !== false) {
       const priced = priceCall(
         call.provider,
         call.model,
@@ -1641,7 +1643,7 @@ export class Interaction {
       : (incomingFallback ?? retained?.fallbackUsed);
     const byok = twinFlags ? (retained?.byok ?? incomingByok) : (incomingByok ?? retained?.byok);
     const agentName = retained?.agentName ?? call.agentName;
-    // Credits follow the cost rules: never for a cancelled call, the hook only for a successful one.
+    // Credits follow the cost rules: reported amounts survive; the hook requires success.
     let credits = creditsOf(call.credits);
     const creditsFn = state.config.credits;
     // A repeat enriching a retained report is priced from the retained usage, cost and status.
@@ -1652,7 +1654,7 @@ export class Interaction {
       !retained.matched &&
       call.usageKnown !== false &&
       !call.errorType &&
-      (!fromSpan || !retained.usageKnown);
+      (!fromSpan || (!retained.usageKnown && !retained.errorType));
     const own = {
       provider: call.provider,
       model: call.model,
@@ -1669,9 +1671,13 @@ export class Interaction {
       usageKnown: call.usageKnown !== false,
     };
     const basis = (replacesTwin ? undefined : retained) ?? own;
-    if (basis.errorType === 'cancelled') credits = undefined;
-    else if (credits === undefined && basis.errorType && retained) credits = retained.credits;
-    const creditsExplicit = credits !== undefined;
+    const repeat = retained !== undefined && (retained.fromSpan === fromSpan || retained.matched);
+    if (repeat && basis.errorType === 'cancelled') credits = undefined;
+    let creditsExplicit = credits !== undefined;
+    if (credits === undefined && basis.errorType && retained?.creditsExplicit) {
+      credits = retained.credits;
+      if (repeat) creditsExplicit = true;
+    }
     // A hook that pauses detaches a live twin into the closed segment; this report is then a new call.
     const liveTwin =
       responseKey !== undefined &&
@@ -1686,7 +1692,6 @@ export class Interaction {
         ? creditsFn
         : undefined;
     const merged = { agentName, callPurpose, fallbackUsed, byok };
-    const repeat = retained !== undefined && (retained.fromSpan === fromSpan || retained.matched);
 
     // Publish the enrichment before invoking user code so nested repeats price all metadata.
     if (repeat && retained) {
@@ -1697,7 +1702,7 @@ export class Interaction {
     // What the latest attempt priced: a retry can move past the merged basis and metadata.
     let priced: { b: typeof basis; meta: typeof merged } | undefined;
     const price = (b: typeof basis, calls: number): number | undefined => {
-      if (!hook || b.errorType || !b.usageKnown) return undefined;
+      if (!hook || b.errorType || !b.usageKnown || (!repeat && call.errorType)) return undefined;
       let meta = merged;
       for (let attempt = 0; attempt < 3; attempt++) {
         if (b.errorType || !b.usageKnown) return undefined;
@@ -1787,6 +1792,7 @@ export class Interaction {
       serverToolCallCount,
       serverToolCostUsd,
       costUsd,
+      costExplicit: costUsd === undefined ? undefined : costExplicit,
       credits,
       creditsExplicit,
       ...(priced?.meta ?? merged),
@@ -2674,12 +2680,19 @@ export class Interaction {
         // Older snapshots lack matching state: keep their conservative no-match behavior.
         reportSequence: restored.reportSequence ?? this.#callCount + 1,
         creditsExplicit: restored.creditsExplicit ?? restored.credits !== undefined,
+        // Legacy failed records could only have a reported cost; successful ones are ambiguous.
+        costExplicit:
+          restored.costExplicit ?? (Boolean(restored.errorType) && restored.costUsd !== undefined),
         usageKnown: restored.usageKnown ?? true,
         fromSpan: restored.fromSpan ?? false,
         matched: restored.matched ?? true,
         startedAt: restored.startedAt ?? Date.now(),
         endedAt: restored.endedAt ?? Date.now(),
       } as unknown as RecordedCall;
+      if (c.errorType) {
+        if (!c.costExplicit) c.costUsd = undefined;
+        if (!c.creditsExplicit) c.credits = undefined;
+      }
       if (p.unpriced === true) {
         c.costUsd = undefined;
         c.errorType = undefined;
@@ -3526,6 +3539,17 @@ function creditedTotal(calls: readonly RecordedCall[]): number | undefined {
  * usage, and fields the kept report lacks are filled in.
  */
 function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
+  // Capture reported amounts before authoritative usage replaces either report's pricing.
+  const reportedCost = later.costExplicit
+    ? later.costUsd
+    : kept.costExplicit
+      ? kept.costUsd
+      : undefined;
+  const reportedCredits = later.creditsExplicit
+    ? later.credits
+    : kept.creditsExplicit
+      ? kept.credits
+      : undefined;
   kept.matched = true;
   kept.spanId ??= later.spanId;
   kept.spanSource ??= later.spanSource;
@@ -3546,6 +3570,7 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.serverToolCallCount = later.serverToolCallCount;
     kept.serverToolCostUsd = later.serverToolCostUsd;
     kept.costUsd = later.costUsd;
+    kept.costExplicit = later.costExplicit;
     kept.credits = later.credits;
     kept.creditsExplicit = later.creditsExplicit;
     kept.usageKnown = true;
@@ -3560,6 +3585,7 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.serverToolCallCount = later.serverToolCallCount;
     kept.serverToolCostUsd = later.serverToolCostUsd;
     kept.costUsd = later.costUsd;
+    kept.costExplicit = later.costExplicit;
     kept.credits = later.credits;
     kept.creditsExplicit = later.creditsExplicit;
     kept.usageKnown = true;
@@ -3575,7 +3601,13 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.finishReason = nonEmpty(later.finishReason) ?? kept.finishReason;
   else if (FINISH_ERRORS.get(String(later.finishReason)) === 'length')
     kept.finishReason = later.finishReason;
-  if (kept.errorType === 'cancelled') kept.costUsd = kept.credits = undefined;
+  if (kept.errorType) {
+    kept.costUsd = reportedCost;
+    kept.costExplicit = reportedCost !== undefined;
+    kept.credits = reportedCredits;
+    kept.creditsExplicit = reportedCredits !== undefined;
+    kept.serverToolCostUsd = undefined;
+  }
   kept.model ??= later.model;
   kept.requestedModel ??= later.requestedModel;
   kept.agentName ??= later.agentName;

@@ -811,11 +811,16 @@ it('R2 legacy failed pending calls keep credits through every metadata enrichmen
           [field]: field === 'byok' || field === 'fallbackUsed' ? true : 'answer',
         });
         i.end();
-        expect(a.response()).toMatchObject(fixture.expected);
-        expect(a.named('ai_llm_response_received')[0]!.properties).toMatchObject({
-          credits: 7,
-          error_type: error,
-        });
+        if (explicit === false) {
+          expect(a.response()).not.toHaveProperty('total_credits');
+          expect(a.named('ai_llm_response_received')[0]!.properties).not.toHaveProperty('credits');
+        } else {
+          expect(a.response()).toMatchObject(fixture.expected);
+          expect(a.named('ai_llm_response_received')[0]!.properties).toMatchObject({
+            credits: 7,
+            error_type: error,
+          });
+        }
       }
 });
 

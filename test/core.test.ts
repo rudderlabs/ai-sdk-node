@@ -481,7 +481,7 @@ describe('interaction totals', () => {
     expect(breakdown[0]!.agent_name).toBe('planner');
   });
 
-  it('never prices a cancelled call, even with an explicit cost', async () => {
+  it('keeps a provider-reported cost on a cancelled call', async () => {
     const analytics = setup();
     await aiInteraction({ userId: 'u' }, (i) =>
       i.recordCall({
@@ -492,7 +492,7 @@ describe('interaction totals', () => {
         errorType: 'cancelled',
       }),
     );
-    expect(analytics.response().total_cost_usd).toBeUndefined();
+    expect(analytics.response().total_cost_usd).toBe(0.5);
   });
 
   it('noteOutcome sets the status unless a later call is recorded', async () => {
