@@ -63,6 +63,7 @@ interface Case {
   config: {
     credits?: { per_input_token: number; byok_multiplier: number; on_hook: Step[][] };
     emit_llm_calls?: boolean;
+    emit_spans?: boolean;
     capture_content?: boolean;
     max_calls_per_interaction?: number;
     event_rules?: { tools: Record<string, string> };
@@ -111,6 +112,7 @@ it.each(fixture.cases.filter((c) => !c.sdks || c.sdks.includes('node')))(
         return text;
       },
       emitLlmCalls: config.emit_llm_calls ?? false,
+      emitSpans: config.emit_spans ?? false,
       captureContent: config.capture_content ?? false,
       ...(config.event_rules ? { eventRules: config.event_rules } : {}),
       // Limits outlive setup(): reset them for the cases that set none.

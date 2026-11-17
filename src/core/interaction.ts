@@ -2083,6 +2083,20 @@ export class Interaction {
     this.#callCount -= skipped.size;
     calls.length = 0;
     calls.push(...before.filter((c) => !skipped.has(c)));
+    // Filtered reports must not end an approval wait. Keep the original order of surviving
+    // calls (including folded calls), so a genuine later model call still settles its tools.
+    this.#agentCalls.clear();
+    this.#lastAgent = '';
+    let latestOrder = 0;
+    for (const call of this.#allCalls()) {
+      const agent = nonEmpty(call.agentName) ?? '';
+      const order = call.order ?? 0;
+      this.#agentCalls.set(agent, Math.max(this.#agentCalls.get(agent) ?? 0, order));
+      if (order > latestOrder) {
+        latestOrder = order;
+        this.#lastAgent = agent;
+      }
+    }
     for (const call of this.#calls)
       if (call.reportSequence !== undefined)
         call.reportSequence -= removedBefore(call.reportSequence);
