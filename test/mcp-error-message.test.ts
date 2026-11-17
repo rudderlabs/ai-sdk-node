@@ -554,6 +554,9 @@ it.each(
     at(60);
     await transport.send({ jsonrpc: '2.0', id: 3, result: { content: [] } });
     await new Promise((done) => setImmediate(done));
+    const second = analytics.named('mcp_tool_called').find((e) => e.properties.request_id === '2')!;
+    // Call 2 began while call 1's response write was still held: its gap counts from that response.
+    expect(second.properties.ms_since_previous_call).toBe(10);
     const third = analytics.named('mcp_tool_called').find((e) => e.properties.request_id === '3')!;
     expect(third.properties.ms_since_previous_call).toBe(20);
     expect(third.properties.duration_ms).toBe(10);

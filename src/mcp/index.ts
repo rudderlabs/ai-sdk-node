@@ -1487,7 +1487,8 @@ class Connection {
     const pending = this.incoming.get(id);
     if (!pending) return undefined;
     this.incoming.delete(id);
-    pending.completedAt = Date.now();
+    const end = Date.now();
+    pending.completedAt = end;
     if (
       this.capture().errorMessage &&
       (isObject(message.error) || (isObject(message.result) && message.result.isError === true))
@@ -1503,8 +1504,18 @@ class Connection {
       const timer = setTimeout(() => safe(() => observer.settle?.(false), 'mcp'), 10_000);
       timer.unref();
       this.writes.set(message, observer);
+      // The next call's gap counts from this response, not from when its write settles.
+      if (pending.ctx.ready)
+        void pending.ctx.ready.then(() => safe(() => this.touchLast(pending, end), 'mcp'));
+      else this.touchLast(pending, end);
     } else this.afterGate(pending, () => this.complete(pending, message, false));
     return undefined;
+  }
+
+  private touchLast(pending: Pending, end: number): void {
+    if (pending.method !== 'tools/call' || !pending.ctx.scope) return;
+    const scope = this.wrapped.state.scopes.get(scopeKey(pending.ctx));
+    if (scope) scope.last = Math.max(scope.last ?? end, end);
   }
 
   writeObserver(message: unknown): WriteObserver | undefined {
@@ -1590,10 +1601,7 @@ class Connection {
     Object.assign(p, pending.props, extra);
     const updateLast = () => {
       Object.assign(p, pending.props);
-      if (pending.method === 'tools/call' && pending.ctx.scope) {
-        const scope = this.wrapped.state.scopes.get(scopeKey(pending.ctx));
-        if (scope) scope.last = Math.max(scope.last ?? end, end);
-      }
+      this.touchLast(pending, end);
     };
     if (pending.ctx.ready) void pending.ctx.ready.then(() => safe(updateLast, 'mcp'));
     else updateLast();
