@@ -564,15 +564,29 @@ function completionProperty(value: object, key: string): PropertyDescriptor | un
   return safe(() => Object.getOwnPropertyDescriptor(value, key), 'mcp');
 }
 
+function completionEligible(message: Json, method: string): boolean {
+  if (types.isProxy(message)) return false;
+  const error = completionProperty(message, 'error');
+  if (error && !('value' in error)) return false;
+  if (isObject(error?.value)) return !types.isProxy(error.value);
+  if (method !== 'tools/call') return false;
+  const result = completionProperty(message, 'result');
+  if (!result || !('value' in result) || !isObject(result.value) || types.isProxy(result.value))
+    return false;
+  const isError = completionProperty(result.value, 'isError');
+  return !!isError && 'value' in isError && isError.value === true;
+}
+
 function completionCopy(message: Json, rpc = false): Json | undefined {
   return safe(() => {
     const seen = new Map<object, unknown>();
     let exotic = false;
     const copy = (value: unknown, only?: readonly PropertyKey[]): unknown => {
+      if (typeof value === 'bigint') exotic = true;
       // Functions are walked too: JSON.stringify calls a function's toJSON.
       if ((typeof value !== 'object' || value === null) && typeof value !== 'function')
         return value;
-      if (types.isProxy(value)) {
+      if (types.isProxy(value) || types.isBoxedPrimitive(value)) {
         exotic = true;
         return undefined;
       }
@@ -1584,12 +1598,11 @@ class Connection {
     this.incoming.delete(id);
     const end = Date.now();
     pending.completedAt = end;
-    const copy = this.capture().errorMessage ? completionCopy(message, true) : undefined;
-    if (
-      copy &&
-      (isObject(copy.error) ||
-        (pending.method === 'tools/call' && isObject(copy.result) && copy.result.isError === true))
-    ) {
+    const copy =
+      this.capture().errorMessage && completionEligible(message, pending.method)
+        ? completionCopy(message, true)
+        : undefined;
+    if (copy) {
       // Copy before send; redact only after a successful write.
       const captured = this.captureCompletion(copy);
       let completion: ((written: boolean) => void) | undefined;

@@ -42,6 +42,140 @@ afterEach(async () => {
 });
 const failure = { isError: true, content: [{ type: 'text', text: 'delivered failure' }] };
 
+async function completionBaseline(v2: boolean, kind: string, main: boolean) {
+  const analytics = setup();
+  const Server: any = v2 ? Server2 : Server1;
+  const low = new Server(
+    { name: 'completion-baseline', version: '1' },
+    { capabilities: { tools: {}, resources: {}, prompts: {} } },
+  );
+  const method =
+    kind === 'resource' ? 'resources/read' : kind === 'prompt' ? 'prompts/get' : 'tools/call';
+  low.setRequestHandler(
+    v2
+      ? method
+      : kind === 'resource'
+        ? ReadResourceRequestSchema
+        : kind === 'prompt'
+          ? GetPromptRequestSchema
+          : CallToolRequestSchema,
+    () => new Promise(() => {}),
+  );
+  low.setRequestHandler(v2 ? 'tools/list' : ListToolsRequestSchema, () => ({
+    tools: [{ name: 'lookup', inputSchema: { type: 'object' } }],
+  }));
+  low.setRequestHandler(v2 ? 'prompts/list' : ListPromptsRequestSchema, () => ({
+    prompts: [{ name: 'lookup' }],
+  }));
+  wrapMcpServer(low, { captureContent: true });
+  const bytes: string[] = [];
+  let release!: () => void;
+  const t: any = {
+    start: async () => {},
+    close: async () => {},
+    send: (message: unknown) => {
+      bytes.push(JSON.stringify(message));
+      return new Promise<void>((done) => (release = done));
+    },
+  };
+  await low.connect(t);
+  cleanups.push(async () => {
+    release?.();
+    await low.close();
+  });
+  t.onmessage({
+    jsonrpc: '2.0',
+    id: 1,
+    method,
+    params: kind === 'resource' ? { uri: 'test://lookup' } : { name: 'lookup', arguments: {} },
+  });
+  await tick();
+  const nested = { value: 'plain' };
+  const exotic = ['bigint', 'boxed-number', 'boxed-string'].includes(kind);
+  const result = {
+    ...(v2 && method === 'tools/call' ? { resultType: 'complete' } : {}),
+    isError: exotic,
+    content: [{ type: 'text', text: exotic ? 'delivered failure' : 'success' }],
+    structuredContent: {
+      nested,
+      value:
+        kind === 'bigint'
+          ? 1n
+          : kind === 'boxed-number'
+            ? new Number(1)
+            : kind === 'boxed-string'
+              ? new String('x')
+              : 'plain',
+    },
+  };
+  const response = { jsonrpc: '2.0', id: 1, result };
+  if (main) Object.defineProperty(response, 'result', { enumerable: true, get: () => result });
+  const descriptor = Object.getOwnPropertyDescriptor;
+  let reads = 0;
+  const spy = vi.spyOn(Object, 'getOwnPropertyDescriptor').mockImplementation((value, key) => {
+    if (value === nested) reads++;
+    return descriptor(value, key);
+  });
+  let sent: Promise<void>;
+  try {
+    sent = t.send(response);
+  } finally {
+    spy.mockRestore();
+  }
+  await tick();
+  const beforeWrite = analytics.events.length;
+  release();
+  await sent;
+  await tick();
+  const events = analytics.events.map((event) => ({
+    event: event.event,
+    properties: Object.fromEntries(
+      Object.entries(event.properties).filter(
+        ([key]) => !['duration_ms', 'interaction_id'].includes(key),
+      ),
+    ),
+  }));
+  resetMcpMemory();
+  return { reads, bytes, events, beforeWrite };
+}
+
+it.each(
+  [false, true].flatMap((v2) => ['tool', 'resource', 'prompt'].map((kind) => ({ v2, kind }))),
+)('successful completions are never copied and match main $v2 $kind', async ({ v2, kind }) => {
+  const baseline = await completionBaseline(v2, kind, true);
+  const actual = await completionBaseline(v2, kind, false);
+  expect(actual.reads).toBe(0);
+  expect(actual.beforeWrite).toBe(1);
+  expect(actual.bytes).toEqual(baseline.bytes);
+  expect(actual.events).toEqual(baseline.events);
+});
+
+it.each(
+  [false, true].flatMap((v2) =>
+    ['bigint', 'boxed-number', 'boxed-string'].map((kind) => ({ v2, kind })),
+  ),
+)('primitive serializers take main without holding $v2 $kind', async ({ v2, kind }) => {
+  const original = Object.getOwnPropertyDescriptor(BigInt.prototype, 'toJSON');
+  const toJSON = vi.fn(function (this: bigint) {
+    return this.toString();
+  });
+  if (kind === 'bigint')
+    Object.defineProperty(BigInt.prototype, 'toJSON', { configurable: true, value: toJSON });
+  try {
+    const baseline = await completionBaseline(v2, kind, true);
+    const calls = toJSON.mock.calls.length;
+    toJSON.mockClear();
+    const actual = await completionBaseline(v2, kind, false);
+    expect(actual.beforeWrite).toBe(1);
+    expect(actual.bytes).toEqual(baseline.bytes);
+    expect(actual.events).toEqual(baseline.events);
+    expect(toJSON).toHaveBeenCalledTimes(calls);
+  } finally {
+    if (original) Object.defineProperty(BigInt.prototype, 'toJSON', original);
+    else Reflect.deleteProperty(BigInt.prototype, 'toJSON');
+  }
+});
+
 it.each([false, true])('held snapshots retain non-callable toJSON fields %s', async (v2) => {
   const analytics = setup();
   const Server: any = v2 ? Server2 : Server1;
