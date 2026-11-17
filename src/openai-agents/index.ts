@@ -1024,9 +1024,24 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
   get reservedIds(): number {
     return this.#ids.size;
   }
-  readonly #resolve = () => {
+  readonly #resolve = (reserveOnly = false) => {
     const current = getCurrentSpan();
     if (!current || current.spanId === 'no-op') return undefined;
+    if (reserveOnly) {
+      // Snapshot only identity, never content or a live span/cancellation hook.
+      // The current SDK stack was started before this logical owner is replaced.
+      const owner = currentInteraction();
+      const seen = new Set<string>();
+      for (
+        let span: typeof current | undefined = current;
+        span && !seen.has(span.spanId);
+        span = span.previousSpan
+      ) {
+        seen.add(span.spanId);
+        this.#spanId(span.traceId, span.spanId, owner);
+      }
+      return undefined;
+    }
     // Other SDK processors may await before forwarding onSpanStart. Resolve the
     // active SDK span synchronously so an immediately invoked wrapper can join it.
     if (!this.#spans.has(current.spanId)) {

@@ -763,3 +763,228 @@ it.each(Object.entries(manualSpans))(
     }
   },
 );
+
+const oldPrivate = 'physical-start-private';
+const newPrivate = 'logical-invocation-private';
+const restoreSpanCreators = {
+  function: () => createFunctionSpan({ data: { name: 'physical-parent', input: oldPrivate } }),
+  agent: () => createAgentSpan({ data: { name: 'physical-parent' } }),
+  custom: () => createCustomSpan({ data: { name: 'physical-parent', data: { text: oldPrivate } } }),
+  generation: () =>
+    createGenerationSpan({ data: { model: 'm', input: [{ content: oldPrivate }] } }),
+  response: () => {
+    const s = createResponseSpan();
+    s.spanData._input = oldPrivate;
+    return s;
+  },
+};
+const restoreSpanEnclosers = {
+  function: (body: () => Promise<void>) =>
+    withFunctionSpan(body, { data: { name: 'physical-parent', input: oldPrivate } }),
+  agent: (body: () => Promise<void>) => withAgentSpan(body, { data: { name: 'physical-parent' } }),
+  custom: (body: () => Promise<void>) =>
+    withCustomSpan(body, { data: { name: 'physical-parent', data: { text: oldPrivate } } }),
+  generation: (body: () => Promise<void>) =>
+    withGenerationSpan(body, { data: { model: 'm', input: [{ content: oldPrivate }] } }),
+  response: (body: () => Promise<void>) =>
+    withResponseSpan(async (s) => {
+      s.spanData._input = oldPrivate;
+      await body();
+    }),
+};
+const restoredWrapperCall = () =>
+  wrapOpenAI({
+    chat: {
+      completions: {
+        create: async (_params: unknown) => ({
+          id: 'logical-call',
+          model: 'm',
+          choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+          usage: { prompt_tokens: 2, completion_tokens: 1 },
+        }),
+      },
+    },
+  }).chat.completions.create({ model: 'm', messages: [{ role: 'user', content: newPrivate }] });
+
+it.each(
+  Object.entries(restoreSpanCreators).flatMap(([type, create]) =>
+    [false, true].flatMap((oldCapture) =>
+      ['start-first', 'end-first', 'trace-first'].flatMap((order) =>
+        ['run', 'join'].map((scope) => ({ type, create, oldCapture, order, scope })),
+      ),
+    ),
+  ),
+)(
+  'physical start capture across repeated restore $type capture=$oldCapture order=$order scope=$scope',
+  async ({ type, create, oldCapture, order, scope }) => {
+    const a = setup({ emitSpans: true });
+    const original = sdk.startInteraction({
+      userId: 'physical',
+      captureContent: oldCapture,
+      context: { sessionId: 'physical-session', app: 'physical-app' },
+    });
+    let target = original;
+    const processor = new RudderStackAgentsTraceProcessor();
+    const gate = Promise.withResolvers<void>();
+    let forwarded = 0;
+    setTracingDisabled(false);
+    setTraceProcessors([
+      {
+        async onTraceStart() {},
+        async onTraceEnd() {},
+        async onSpanStart() {
+          await gate.promise;
+          forwarded++;
+        },
+        async onSpanEnd() {},
+        async shutdown() {},
+        async forceFlush() {},
+      },
+      processor,
+    ]);
+    try {
+      const body = () =>
+        withTrace('physical-lifecycle', async () => {
+          const s = create();
+          s.start();
+          await tick();
+          for (let n = 0; n < 3; n++)
+            target = sdk.startInteraction({
+              resume: JSON.parse(JSON.stringify(target.pause())),
+              captureContent: !oldCapture,
+              context: { sessionId: `logical-session-${n}`, app: 'logical-app' },
+            });
+          if (order !== 'start-first') {
+            s.end();
+            await tick();
+          }
+          if (order !== 'trace-first') {
+            gate.resolve();
+            await tick();
+          }
+          if (order === 'start-first') {
+            s.end();
+            await tick();
+          }
+        });
+      await (scope === 'join' && sdk.joinInteraction
+        ? sdk.joinInteraction({ interactionId: original.id }, body)
+        : original.run(body));
+      await tick();
+      gate.resolve();
+      await tick();
+      target.end();
+      const message = a.one('ai_otel_span');
+      expect(message.userId).toBe('physical');
+      expect(message.context.sessionId).toBe('physical-session');
+      expect(message.context.app).toBe('physical-app');
+      if (!oldCapture) expect(JSON.stringify(message)).not.toContain(oldPrivate);
+      else if (type === 'function' || type === 'generation' || type === 'response')
+        expect(JSON.stringify(message)).toContain(oldPrivate);
+      expect(forwarded).toBe(1);
+      expect(processor.pendingEndCount).toBe(0);
+      expect(processor.sizes).toEqual({ spans: 0, traces: 0 });
+    } finally {
+      gate.resolve();
+      await tick();
+      setTracingDisabled(true);
+      setTraceProcessors([]);
+      target.end();
+      await processor.shutdown();
+    }
+  },
+);
+
+it.each(
+  Object.entries(restoreSpanEnclosers).flatMap(([type, enclose]) =>
+    [false, true].flatMap((delayed) =>
+      ['queued', 'fresh'].flatMap((scope) =>
+        [1, 3].flatMap((restores) =>
+          ['start-first', 'end-first'].map((order) => ({
+            type,
+            enclose,
+            delayed,
+            scope,
+            restores,
+            order,
+          })),
+        ),
+      ),
+    ),
+  ),
+)(
+  'lazy resolution preserves physical input $type delayed=$delayed scope=$scope restores=$restores order=$order',
+  async ({ type, enclose, delayed, scope, restores, order }) => {
+    const a = setup({ emitSpans: true, emitLlmCalls: true });
+    const original = sdk.startInteraction({
+      userId: 'physical',
+      captureContent: false,
+      context: { sessionId: 'physical-session', app: 'physical-app' },
+    });
+    let target = original;
+    const processor = new RudderStackAgentsTraceProcessor();
+    const gate = Promise.withResolvers<void>();
+    let forwarded = 0;
+    setTracingDisabled(false);
+    setTraceProcessors([
+      {
+        async onTraceStart() {},
+        async onTraceEnd() {},
+        async onSpanStart() {
+          if (delayed) await gate.promise;
+          forwarded++;
+        },
+        async onSpanEnd() {},
+        async shutdown() {},
+        async forceFlush() {},
+      },
+      processor,
+    ]);
+    try {
+      await original.run(() =>
+        withTrace('lazy-continuation', () =>
+          enclose(async () => {
+            await tick();
+            for (let n = 0; n < restores; n++)
+              target = sdk.startInteraction({
+                resume: JSON.parse(JSON.stringify(target.pause())),
+                captureContent: true,
+              });
+            if (scope === 'fresh') await target.run(restoredWrapperCall);
+            else await restoredWrapperCall();
+            if (order === 'start-first') {
+              gate.resolve();
+              await tick();
+            }
+          }),
+        ),
+      );
+      await tick();
+      gate.resolve();
+      await tick();
+      target.end();
+      const parent = a
+        .named('ai_otel_span')
+        .find(
+          (e) =>
+            e.properties.span_name ===
+            (type === 'generation' || type === 'response' ? type : 'physical-parent'),
+        )!;
+      expect(forwarded).toBe(1);
+      expect(parent).toBeDefined();
+      expect.soft(JSON.stringify(parent)).not.toContain(oldPrivate);
+      expect.soft(parent.context.sessionId).toBe('physical-session');
+      expect.soft(parent.context.app).toBe('physical-app');
+      expect(processor.pendingEndCount).toBe(0);
+      expect(a.named('ai_response_received').at(-1)!.properties.llm_call_count).toBe(1);
+      expect(processor.sizes).toEqual({ spans: 0, traces: 0 });
+    } finally {
+      gate.resolve();
+      await tick();
+      setTracingDisabled(true);
+      setTraceProcessors([]);
+      target.end();
+      await processor.shutdown();
+    }
+  },
+);

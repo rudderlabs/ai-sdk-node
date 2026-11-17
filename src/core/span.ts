@@ -20,7 +20,7 @@ import { queueFull, rememberClient, reportQueueFull } from './emit.js';
 import { reportError, safe } from './debug.js';
 import type { CallContent } from './call-content.js';
 import type { Interaction, LlmCall } from './interaction.js';
-import { activeInteraction, state, type OtelCallOwner } from './state.js';
+import { activeInteraction, continuedInteraction, state, type OtelCallOwner } from './state.js';
 import { VERSION } from '../version.js';
 import { readField } from './defensive.js';
 import type { OtlpAnyValue, OtlpTraceRequest } from '../tracing/otlp.js';
@@ -94,7 +94,9 @@ function sdkParent(interaction: Interaction | undefined): SdkSpanContext | undef
   let active = state.spanStore.getStore();
   while (
     active &&
-    (active.ended || active.integrationSpan?.ctx.ended || active.interaction !== interaction)
+    (active.ended ||
+      active.integrationSpan?.ctx.ended ||
+      continuedInteraction(active.interaction) !== interaction)
   )
     active = active.parent;
   return active;
@@ -206,7 +208,7 @@ export function sdkOwnsCall(interaction: Interaction): WrapperSpan | undefined {
   let active = innermost(interaction);
   // A manual middleware span does not hide the enclosing call. Never cross interactions,
   // including framework parents retained from earlier work.
-  while (active?.interaction === interaction) {
+  while (active && continuedInteraction(active.interaction) === interaction) {
     if (!active.ended && !active.integrationSpan?.ctx.ended) {
       const call =
         active.integrationSpan?.operation === 'chat'
@@ -516,7 +518,8 @@ export function finishWrapperSpan(
   content?: CallContent,
   httpStatus?: number,
 ): string | undefined {
-  if (!ctx || ctx.ended || ctx.finishing || ctx.interaction !== interaction) return undefined;
+  if (!ctx || ctx.ended || ctx.finishing || continuedInteraction(ctx.interaction) !== interaction)
+    return undefined;
   if (suppressed(ctx.integrationSpan?.ctx ?? ctx)) {
     call = completionFields(call, [
       'provider',
@@ -829,7 +832,7 @@ export interface IntegrationSpan {
 export function integrationParent(interaction: Interaction): SdkSpanContext | undefined {
   for (const resolve of state.integrationSpanResolvers) {
     const ctx = safe(resolve, 'integration.context');
-    if (ctx && !ctx.ended && ctx.interaction === interaction) return ctx;
+    if (ctx && !ctx.ended && continuedInteraction(ctx.interaction) === interaction) return ctx;
   }
   return undefined;
 }
