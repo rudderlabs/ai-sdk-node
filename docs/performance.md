@@ -65,7 +65,7 @@ What happens at each cap is in [Limits](configuration.md#limits); an event over 
 
 `test/property/` runs [fast-check](https://fast-check.dev) properties with the unit tests:
 
-- **MCP `_meta`:** any `_meta` leaves the tool result unchanged and yields one conforming `mcp_tool_called`; a `traceparent` gives a trace ID exactly when it is valid W3C, except that a version-00 header with fields after the flags is still read (SDK-6930).
+- **MCP `_meta`:** any `_meta` leaves the tool result unchanged and yields one conforming `mcp_tool_called`; a `traceparent` gives a trace ID exactly when it is valid W3C.
 - **Usage:** whatever an OpenAI, Anthropic or Gemini response carries as usage, the app gets the provider SDK's result unchanged, and every event validates with non-negative integer token totals.
 - **Streams:** recorded OpenAI Chat, OpenAI Responses and Anthropic streams give the same chunks and events however their bytes are split; a cut or corrupted stream reaches the app exactly as the provider SDK alone delivers it, and still ends in one conforming answer.
 
