@@ -22,6 +22,7 @@ import {
   type ToolCall,
 } from '../core/interaction.js';
 import { state, type AiContextValues } from '../core/state.js';
+import { toolResultContent, toolResultOutcome } from '../core/tool-rules.js';
 import type { AnalyticsClient, PauseReason, ResponseStatus } from '../core/types.js';
 
 const INTEGRATION = 'claude-managed-agents' as const;
@@ -118,6 +119,18 @@ interface ToolDraft extends ToolCall {
   at?: number | undefined;
   settled?: boolean | undefined;
 }
+
+/**
+ * A tool result event's outcome as the Anthropic wrapper reads a `tool_result`: a single text
+ * block is its text, JSON is parsed, and a vendor failure in it is an error.
+ */
+const resultOutcome = (
+  event: Json,
+): { error: boolean; result: unknown; errorType?: string | undefined } =>
+  toolResultOutcome(
+    { error: event.is_error === true, result: toolResultContent(event.content ?? null) },
+    { parseResult: true },
+  );
 
 /** The configured `limits.maxCallsPerInteraction`. */
 const maxCalls = (): number => state.config.limits.maxCallsPerInteraction;
@@ -640,8 +653,10 @@ export class SessionTracker {
         tool.errorType = errorType;
         return;
       }
-      tool.result = event.content ?? null;
-      tool.error = event.is_error === true;
+      const outcome = resultOutcome(event);
+      tool.result = outcome.result;
+      tool.error = outcome.error;
+      tool.errorType = outcome.errorType;
       return;
     }
     // A tool already recorded into the answer (past the call cap, or in the caller's interaction).
@@ -653,9 +668,7 @@ export class SessionTracker {
       startedAt !== undefined && at !== undefined ? Math.max(0, at - startedAt) : undefined;
     interaction.recordToolResult(
       toolId,
-      errorType
-        ? { error: true, errorType, durationMs }
-        : { error: event.is_error === true, result: event.content ?? null, durationMs },
+      errorType ? { error: true, errorType, durationMs } : { ...resultOutcome(event), durationMs },
     );
   }
 
@@ -864,6 +877,8 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
   #done = false;
   /** Reads waiting on the source. */
   #pending = 0;
+  /** The source is read through its sync iterator: its values are awaited, as `for await` does. */
+  #sync = false;
   /** return() or throw() closed the source; once is enough. */
   #sourceClosed = false;
 
@@ -885,9 +900,14 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
     try {
       // Read once: a getter that changes or throws is the source's own read result or failure.
       const result = await this.#iterator.next(...args);
+      // As `for await` does: a result that is not an object is the source's failure.
+      if (result === null || (typeof result !== 'object' && typeof result !== 'function'))
+        throw new TypeError(`Iterator result ${String(result)} is not an object`);
       done = Boolean(result.done);
       // A finished read's value is not an event: never read it.
       value = (done ? undefined : result.value) as T;
+      // A sync source's promised value is the event, and its rejection the source's failure.
+      if (!done && this.#sync) value = await value;
     } catch (error) {
       if (!this.#done) this.#finish({ error });
       throw error;
@@ -926,6 +946,7 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
     const asyncIterator = source[Symbol.asyncIterator];
     if (asyncIterator != null)
       return Reflect.apply<object, [], AsyncIterator<T>>(asyncIterator, source, []);
+    this.#sync = true;
     return Reflect.apply(source[Symbol.iterator] as () => Iterator<T>, source, []);
   }
 

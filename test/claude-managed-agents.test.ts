@@ -1159,4 +1159,80 @@ describe('trackSessionEvents', () => {
     await tracked.next();
     expect((await tracked.next('answer')).value).toBe('answer');
   });
+
+  it('reads a tool result as the Anthropic wrapper does, vendor failures included', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const at = '2026-11-16T10:00:01.000Z';
+    const failure = [{ type: 'text', text: '{"successful":false,"temperature":21}' }];
+    const events = [
+      { id: 'sevt_vendor_u', type: 'user.message', content: [], processed_at: at },
+      { id: 'sevt_vendor_t', type: 'agent.tool_use', name: 'weather', input: {}, processed_at: at },
+      {
+        id: 'sevt_vendor_r',
+        type: 'agent.tool_result',
+        tool_use_id: 'sevt_vendor_t',
+        is_error: false,
+        content: failure,
+        processed_at: at,
+      },
+      {
+        id: 'sevt_vendor_i',
+        type: 'session.status_idle',
+        stop_reason: { type: 'end_turn' },
+        processed_at: at,
+      },
+    ];
+    for await (const _ of trackSessionEvents(list(events), { session: { id: 'sesn_vendor' } }));
+    expect(analytics.response().tool_breakdown).toEqual([
+      expect.objectContaining({ tool_name: 'weather', call_count: 1, error_count: 1 }),
+    ]);
+  });
+
+  it('awaits the promised values of a sync source, as for await does', async () => {
+    const analytics = setup();
+    const at = '2026-11-16T10:00:01.000Z';
+    const user = { id: 'sevt_promised_u', type: 'user.message', content: [], processed_at: at };
+    function* promised() {
+      yield Promise.resolve(user);
+      yield Promise.reject(new Error('promised failure'));
+    }
+    const seen: unknown[] = [];
+    await expect(async () => {
+      for await (const event of trackSessionEvents(promised(), {
+        session: { id: 'sesn_promised' },
+      }))
+        seen.push(event);
+    }).rejects.toThrow('promised failure');
+    expect(seen).toEqual([user]);
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'app_error',
+    });
+  });
+
+  it('fails as for await does when the source returns a result that is not an object', async () => {
+    const analytics = setup();
+    const at = '2026-11-16T10:00:01.000Z';
+    let calls = 0;
+    const source = {
+      [Symbol.asyncIterator]: () => ({
+        next: () =>
+          Promise.resolve(
+            calls++ === 0
+              ? {
+                  done: false,
+                  value: { id: 'sevt_prim_u', type: 'user.message', content: [], processed_at: at },
+                }
+              : (42 as unknown as IteratorResult<unknown>),
+          ),
+      }),
+    };
+    await expect(async () => {
+      for await (const _ of trackSessionEvents(source, { session: { id: 'sesn_primitive' } }));
+    }).rejects.toThrow(TypeError);
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'app_error',
+    });
+  });
 });
