@@ -468,6 +468,15 @@ function identity(
   ctx: McpIdentifyContext | undefined = authInfo,
 ): Resolved | Promise<Resolved> {
   if (!options.identify) return withDefaults(undefined, authInfo);
+  // Read the result inside the guard too: a throwing getter on it is an identify failure.
+  const resolve = (result: unknown): Resolved => {
+    try {
+      return withDefaults(result, authInfo);
+    } catch (err) {
+      reportError('user_callback', 'mcp.identify', err);
+      return anonymous(authInfo);
+    }
+  };
   let found: unknown;
   try {
     found = options.identify(authInfo, ctx);
@@ -475,14 +484,14 @@ function identity(
     reportError('user_callback', 'mcp.identify', err);
     return anonymous(authInfo);
   }
-  if (!isThenable(found)) return withDefaults(found, authInfo);
+  if (!isThenable(found)) return resolve(found);
   if (syncOnly) {
     Promise.resolve(found).catch(() => undefined);
     debug('mcp events: async identify() is not awaited here; pass userId and accountId');
     return withDefaults(undefined, authInfo);
   }
   return Promise.resolve(found).then(
-    (resolved) => withDefaults(resolved, authInfo),
+    (resolved) => resolve(resolved),
     (err: unknown) => {
       reportError('user_callback', 'mcp.identify', err);
       return anonymous(authInfo);

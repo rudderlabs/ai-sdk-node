@@ -133,3 +133,25 @@ describe('MCP Events ids are checked after trimming', () => {
     });
   });
 });
+
+describe('identify results with throwing getters', () => {
+  it.each(['userId', 'anonymousId', 'accountId'] as const)(
+    'sends the subscription event anonymously when %s throws',
+    async (key) => {
+      const result = { userId: 'u-1' } as Record<string, unknown>;
+      Object.defineProperty(result, key, {
+        enumerable: true,
+        get(): string {
+          throw new Error('boom');
+        },
+      });
+      const { analytics, server } = await run(() => result);
+      trackMcpEventSubscription(server, {
+        action: 'created',
+        subscriptionId: 'sub-1',
+        eventName: 'comment.created',
+      });
+      expect(analytics.named('mcp_event_subscription_changed')).toHaveLength(1);
+    },
+  );
+});
