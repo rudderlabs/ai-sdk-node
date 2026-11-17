@@ -1657,12 +1657,15 @@ export class Interaction {
       fallbackUsed: flag(call.fallbackUsed, currentCallDetails()?.fallbackUsed),
       byok: flag(call.byok, currentCallDetails()?.byok),
     };
+    // What the latest attempt priced: a retry can move past the merged basis and metadata.
+    let priced: { b: typeof basis; calls: number; meta: typeof merged } | undefined;
     const price = (b: typeof basis, calls: number, meta = merged): number | undefined => {
       if (!hook || b.errorType || !b.usageKnown) return undefined;
       for (let attempt = 0; attempt < 3; attempt++) {
         if (b.errorType || !b.usageKnown) return undefined;
         if (retained?.creditsExplicit && !replacesTwin) return retained.credits;
         const version = retained?.pricingRevision;
+        priced = { b, calls, meta };
         if (retained) retained.pricingActive = true;
         try {
           const raw = withCallDetails({ ...currentCallDetails(), wrapperSpan: undefined }, () =>
@@ -1720,9 +1723,12 @@ export class Interaction {
       retained !== undefined &&
       retained.fromSpan !== fromSpan &&
       !retained.matched &&
-      (basis !== own ||
-        pricedCalls !== callCount ||
-        (Object.keys(merged) as Array<keyof typeof merged>).some((k) => merged[k] !== ownMeta[k]))
+      (priced === undefined ||
+        priced.b !== own ||
+        priced.calls !== callCount ||
+        (Object.keys(ownMeta) as Array<keyof typeof ownMeta>).some(
+          (k) => priced!.meta[k] !== ownMeta[k],
+        ))
     )
       credits = price(own, callCount, ownMeta);
     // Masked here, so an event never holds unmasked content; sent and dropped with the call event.

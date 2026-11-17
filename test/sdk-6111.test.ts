@@ -1521,3 +1521,52 @@ it.each(['started_ns', 'ended_ns', 'twin_matched', 'usage_unknown'])(
     expect(segments(a).at(-1)).toMatchObject({ total_input_tokens: 10 });
   },
 );
+
+it.each(['segment', 'in-process', 'json'] as const)(
+  'reprices a call detached by a pause during a credits retry with its own metadata (%s)',
+  (mode) => {
+    let phase = 0;
+    const a = setup({
+      emitLlmCalls: true,
+      credits: (c) => {
+        // The wrapper's first attempt sees a nested repeat set BYOK; its retry pauses the run.
+        if (phase === 1) {
+          phase = 2;
+          i.recordCall({ ...span, responseId: 'r1', inputTokens: 10, byok: true });
+        } else if (phase === 2) {
+          phase = 3;
+          i.pause();
+        }
+        return c.inputTokens * c.callCount * (c.byok ? 2 : 1);
+      },
+    });
+    let i = startInteraction({ userId: 'u' });
+    const initial = () => i.recordCall({ ...span, responseId: 'r1', inputTokens: 10, byok: false });
+    if (mode === 'segment') initial();
+    else {
+      const track = a.track.bind(a);
+      a.track = (m) => {
+        track(m);
+        if (m.properties?.response_status === 'paused') initial();
+      };
+      const snapshot = i.pause();
+      a.track = track;
+      if (mode === 'json') i = startInteraction({ resume: portable(snapshot) });
+      else i.resume();
+    }
+    phase = 1;
+    i.recordCall({
+      ...span,
+      integration: 'openai',
+      responseId: 'r1',
+      inputTokens: 100,
+      byok: false,
+    });
+    i.end();
+    expect(a.named('ai_llm_response_received').at(-1)!.properties).toMatchObject({
+      input_tokens: 100,
+      byok: false,
+      credits: 100,
+    });
+  },
+);
