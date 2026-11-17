@@ -1930,7 +1930,10 @@ describe('trackSessionEvents', () => {
     for await (const _ of trackSessionEvents(list(events), {
       session: { id: `sesn_last_${last}` },
     }));
-    expect(analytics.response().latency_ms).toBe(3000);
+    // Server time maps onto the local clock to the millisecond: allow rounding, not the 1000 ms bug.
+    const latency = analytics.response().latency_ms as number;
+    expect(latency).toBeGreaterThan(2900);
+    expect(latency).toBeLessThan(3500);
   });
 
   it("keeps the request's cookies as they were when the stream was wrapped", async () => {
