@@ -1659,6 +1659,10 @@ export class Interaction {
     };
     // What the latest attempt priced: a retry can move past the merged basis and metadata.
     let priced: { b: typeof basis; calls: number; meta: typeof merged } | undefined;
+    const pricedAlone = (q: typeof priced): boolean =>
+      q?.b === own &&
+      q.calls === callCount &&
+      (Object.keys(ownMeta) as Array<keyof typeof ownMeta>).every((k) => q.meta[k] === ownMeta[k]);
     const price = (b: typeof basis, calls: number, meta = merged): number | undefined => {
       if (!hook || b.errorType || !b.usageKnown) return undefined;
       for (let attempt = 0; attempt < 3; attempt++) {
@@ -1723,12 +1727,7 @@ export class Interaction {
       retained !== undefined &&
       retained.fromSpan !== fromSpan &&
       !retained.matched &&
-      (priced === undefined ||
-        priced.b !== own ||
-        priced.calls !== callCount ||
-        (Object.keys(ownMeta) as Array<keyof typeof ownMeta>).some(
-          (k) => priced!.meta[k] !== ownMeta[k],
-        ))
+      !pricedAlone(priced)
     )
       credits = price(own, callCount, ownMeta);
     // Masked here, so an event never holds unmasked content; sent and dropped with the call event.
