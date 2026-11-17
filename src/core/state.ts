@@ -154,8 +154,8 @@ interface State {
   otelCallSpans: WeakMap<object, OtelCallOwner>;
   /** Inner model-call spans covered by a sendable SDK call, shared across processors/copies. */
   coveredOtelCallSpans: WeakSet<object>;
-  /** Covered OTel subtrees export under the SDK owner without changing the app's spans. */
-  otelSpanDelivery: WeakMap<object, { owner: WrapperSpan }>;
+  /** Covered OTel subtrees need only the SDK owner's IDs after their model span ends. */
+  otelSpanDelivery: WeakMap<object, { owner: Pick<WrapperSpan, 'traceId' | 'spanId'> }>;
   /** Effective app parents, including children started by an earlier processor's onStart. */
   otelSpanParents: WeakMap<object, object>;
   /** Original OTel IDs already handed to a client; their parent cannot subsequently disappear. */

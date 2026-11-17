@@ -340,6 +340,12 @@ class RudderStackSpanProcessor implements SpanProcessor {
         recordSpan(span, this.preset, this.analytics, owner);
       }
     });
+    // Descendants still need the covered call's IDs, but not the SDK wrapper and its owner.
+    const delivery = state.otelSpanDelivery.get(span);
+    if (delivery)
+      state.otelSpanDelivery.set(span, {
+        owner: { traceId: delivery.owner.traceId, spanId: delivery.owner.spanId },
+      });
     if (state.otelCallSpans.get(span)?.replaced || state.coveredOtelCallSpans.has(span)) return;
     if (!this.#closed) {
       this.exporter.setDeliverySpan(span, () => this.#deliverySpan(span));
