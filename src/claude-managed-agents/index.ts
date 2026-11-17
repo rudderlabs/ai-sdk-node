@@ -132,6 +132,18 @@ const resultOutcome = (
     { parseResult: true },
   );
 
+/** A copy of a capture policy object (two levels deep), so the caller changing it later has no effect. */
+function frozenPolicy(
+  policy: StartInteractionOptions['captureContent'],
+): StartInteractionOptions['captureContent'] {
+  if (policy === null || typeof policy !== 'object') return policy;
+  const { spans } = policy as { spans?: unknown };
+  return {
+    ...policy,
+    ...(spans !== null && typeof spans === 'object' ? { spans: { ...spans } } : {}),
+  };
+}
+
 /** The configured `limits.maxCallsPerInteraction`. */
 const maxCalls = (): number => state.config.limits.maxCallsPerInteraction;
 
@@ -166,6 +178,8 @@ interface Turn {
   compactions: number;
   /** The caller's interaction the turn reports into, fixed when the turn opened. */
   borrowed?: Interaction | undefined;
+  /** The capture policy when the turn opened: a later change to the caller's object is not this turn's. */
+  captureContent: StartInteractionOptions['captureContent'];
   /** The AI context the turn opened in: its answer and conversation resolve inside it. */
   context?: AiContextValues | undefined;
   /** The paused answer this turn continues, resumed when the turn's first event arrived. */
@@ -480,6 +494,7 @@ export class SessionTracker {
         // Whose answer the turn is in is fixed when it starts, wherever its later events are read.
         borrowed: owner.borrowed,
         context: owner.context,
+        captureContent: frozenPolicy(this.#options.captureContent),
       };
       this.#runningAt = this.#runningOwner = undefined;
       if (turn.borrowed) this.#adoptBorrowed(turn);
@@ -692,6 +707,11 @@ export class SessionTracker {
     switch (str(stop?.type)) {
       case 'requires_action': {
         const ids = Array.isArray(stop?.event_ids) ? stop.event_ids : [];
+        // A tool the session waits on is the app's to run or answer (a sandbox tool on a
+        // self-hosted sandbox too): its result settles it after the pause.
+        for (const id of ids)
+          if (turn.tools.has(String(id)) && !turn.blocking.has(String(id)))
+            turn.blocking.set(String(id), 'deferred_tool');
         const reasons = ids.map((e) => turn.blocking.get(String(e)));
         turn.waiting = reasons.includes('approval')
           ? 'approval'
@@ -777,6 +797,7 @@ export class SessionTracker {
     interaction ??= run(() =>
       startInteraction({
         ...interactionOptions,
+        captureContent: turn.captureContent,
         conversationId: this.#conversation(),
         promptText: interactionOptions.promptText ?? turn.promptText,
         emitPrompt: turn.continuation ? false : interactionOptions.emitPrompt,

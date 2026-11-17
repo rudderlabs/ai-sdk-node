@@ -1323,4 +1323,144 @@ describe('trackSessionEvents', () => {
     expect(await tracked.return?.('stop-token')).toEqual({ done: true, value: 'stop-token' });
     expect(received).toEqual([['stop-token']]);
   });
+
+  it('keeps the capture policy a turn opened with when the caller changes it', async () => {
+    const analytics = setup();
+    const events = fixture.scenarios.find((s) => s.name === 'text_turn_capture')!.streams[0]!
+      .events!;
+    const policy: { default: boolean } = { default: false };
+    const tracked = trackSessionEvents(list(events), {
+      session: { id: 'sesn_policy_frozen' },
+      captureContent: policy,
+    });
+    await tracked.next();
+    await tracked.next(); // the user.message opens the turn
+    policy.default = true;
+    for await (const _ of tracked);
+    const json = JSON.stringify(analytics.events);
+    expect(analytics.named('ai_response_received')).toHaveLength(1);
+    expect(json).not.toContain('prompt_text');
+    expect(json).not.toContain('response_text');
+  });
+
+  it('carries a tool the session waits on across the pause, built-in tools too', async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const at = (ms: number) => new Date(Date.parse('2026-11-16T10:00:00.000Z') + ms).toISOString();
+    const first = [
+      { id: 'sevt_wait_u', type: 'user.message', content: [], processed_at: at(0) },
+      {
+        id: 'sevt_wait_t',
+        type: 'agent.tool_use',
+        name: 'bash',
+        input: {},
+        evaluated_permission: 'allow',
+        processed_at: at(100),
+      },
+      {
+        id: 'sevt_wait_i',
+        type: 'session.status_idle',
+        stop_reason: { type: 'requires_action', event_ids: ['sevt_wait_t'] },
+        processed_at: at(200),
+      },
+    ];
+    const second = [
+      {
+        id: 'sevt_wait_r',
+        type: 'user.tool_result',
+        tool_use_id: 'sevt_wait_t',
+        is_error: true,
+        processed_at: at(2100),
+      },
+      {
+        id: 'sevt_wait_e',
+        type: 'session.status_idle',
+        stop_reason: { type: 'end_turn' },
+        processed_at: at(2200),
+      },
+    ];
+    const session = { id: 'sesn_wait_builtin' };
+    for await (const _ of trackSessionEvents(list(first), { session }));
+    for await (const _ of trackSessionEvents(list(second), { session }));
+    const responses = analytics.named('ai_response_received').map((r) => r.properties);
+    expect(responses.map((r) => r.tool_call_count)).toEqual([0, 1]);
+    expect(responses[1]!.tool_breakdown).toEqual([
+      expect.objectContaining({
+        tool_name: 'bash',
+        call_count: 1,
+        error_count: 1,
+        duration_ms: 2000,
+      }),
+    ]);
+  });
+
+  it("keeps a resumed segment's latency when history is read back to back", async () => {
+    const analytics = setup();
+    const [first, second] = fixture.scenarios.find(
+      (s) => s.name === 'custom_tool_pause_resume',
+    )!.streams;
+    const session = { id: 'sesn_back_to_back', agent: { model: 'claude-haiku-5-5' } };
+    for await (const _ of trackSessionEvents(list(first!.events!), { session }));
+    for await (const _ of trackSessionEvents(list(second!.events!), { session }));
+    const final = analytics.named('ai_response_received').at(-1)!.properties;
+    // The resumed segment ran 610 ms on the server; the pause between the reads was ~0.
+    expect(final.latency_ms).toBeGreaterThanOrEqual(605);
+    expect(final.latency_ms).toBeLessThan(1000);
+    expect(final.total_paused_ms).toBeGreaterThanOrEqual(0);
+  });
+
+  // Depends on the edge-cases D2 core change (pending tools across a caller's pause): flips to a
+  // passing test once it lands, and this marker then goes.
+  it.fails("keeps a tool's outcome across the caller's own pause and resume (D2)", async () => {
+    const analytics = setup({ toolBreakdown: true });
+    const at = (ms: number) => new Date(Date.parse('2026-11-16T10:00:00.000Z') + ms).toISOString();
+    const first = [
+      { id: 'sevt_cp_u', type: 'user.message', content: [], processed_at: at(0) },
+      {
+        id: 'sevt_cp_t',
+        type: 'agent.custom_tool_use',
+        name: 'lookup',
+        input: {},
+        processed_at: at(100),
+      },
+      {
+        id: 'sevt_cp_i',
+        type: 'session.status_idle',
+        stop_reason: { type: 'requires_action', event_ids: ['sevt_cp_t'] },
+        processed_at: at(200),
+      },
+    ];
+    const second = [
+      {
+        id: 'sevt_cp_r',
+        type: 'user.custom_tool_result',
+        custom_tool_use_id: 'sevt_cp_t',
+        is_error: true,
+        content: [],
+        processed_at: at(2100),
+      },
+      {
+        id: 'sevt_cp_e',
+        type: 'session.status_idle',
+        stop_reason: { type: 'end_turn' },
+        processed_at: at(2200),
+      },
+    ];
+    const session = { id: 'sesn_caller_pause' };
+    await aiInteraction({ userId: 'u' }, async (caller) => {
+      for await (const _ of trackSessionEvents(list(first), { session }));
+      caller.pause();
+      caller.resume();
+      for await (const _ of trackSessionEvents(list(second), { session }));
+      caller.end({ status: 'success' });
+    });
+    const final = analytics.named('ai_response_received').at(-1)!.properties;
+    expect(final.tool_breakdown).toEqual([
+      expect.objectContaining({
+        tool_name: 'lookup',
+        call_count: 1,
+        error_count: 1,
+        duration_ms: 2000,
+      }),
+    ]);
+  });
 });

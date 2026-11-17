@@ -1218,6 +1218,8 @@ export class Interaction {
   #pausedMs = 0;
   /** The latest pause's length: how far {@link backdate} may move the segment start back. */
   #lastPauseMs = 0;
+  /** How far {@link backdate} moved the segment start back beyond the latest pause. */
+  #beyondPauseMs = 0;
   /** Continued from a `resume` snapshot. */
   readonly #resumed: boolean;
 
@@ -2784,24 +2786,27 @@ export class Interaction {
 
   /**
    * @internal Moves the current segment's start to `startedAt` (epoch ms, never past now), for an
-   * adapter that reads a segment's events after they happened. A first segment moves freely; a
-   * resumed segment's time moves between it and the latest pause, never before that pause began.
-   * No-op while paused.
+   * adapter that reads a segment's events after they happened (its latency is the events' own). On a
+   * resumed segment the moved time comes out of the latest pause, as far as that pause goes. No-op
+   * while paused.
    */
   backdate(startedAt: number): void {
     if (this.ended || this.#pausedAt !== undefined || !Number.isFinite(startedAt)) return;
     const first = !this.#resumed && this.#pauseCount === 0;
     // Positive moves the start back, negative forward (a reader that fell behind the events).
     let shift = this.#startedAt - Math.min(startedAt, Date.now());
-    if (!first) shift = Math.min(shift, this.#lastPauseMs);
     // Forward never past now on the clock latency reads (it can drift from Date.now()).
     shift = Math.max(shift, this.#started - performance.now());
     if (shift === 0) return;
     this.#startedAt -= shift;
     this.#started -= shift;
     if (first) return;
-    this.#pausedMs -= shift;
-    this.#lastPauseMs -= shift;
+    // Paused time gives what it has; a forward move first undoes time taken beyond the pause.
+    const beyond =
+      shift > 0 ? Math.max(0, shift - this.#lastPauseMs) : -Math.min(-shift, this.#beyondPauseMs);
+    this.#beyondPauseMs += beyond;
+    this.#pausedMs -= shift - beyond;
+    this.#lastPauseMs -= shift - beyond;
   }
 
   #restorePending(snapshot: PausedInteraction): void {
