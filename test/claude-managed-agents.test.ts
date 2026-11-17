@@ -1021,4 +1021,79 @@ describe('trackSessionEvents', () => {
       error_type: 'app_error',
     });
   });
+
+  it('never reads the value of a finished read', async () => {
+    setup();
+    const source = {
+      [Symbol.asyncIterator]: () => ({
+        next: () =>
+          Promise.resolve({
+            done: true as const,
+            get value(): undefined {
+              throw new Error('terminal value read');
+            },
+          }),
+      }),
+    };
+    for await (const _ of trackSessionEvents(source, { session: { id: 'sesn_terminal_value' } }));
+  });
+
+  it('ends the turn of a running session whose stream stops before any other event', async () => {
+    const analytics = setup();
+    const at = '2026-11-16T10:00:01.000Z';
+    const running = [{ id: 'sevt_only_running', type: 'session.status_running', processed_at: at }];
+    for await (const _ of trackSessionEvents(list(running), { session: { id: 'sesn_only_eof' } }));
+    const closing = trackSessionEvents(list([{ ...running[0]!, id: 'sevt_only_r2' }]), {
+      session: { id: 'sesn_only_throw' },
+    });
+    await closing.next();
+    await expect(closing.throw?.(new Error('stop'))).rejects.toThrow('stop');
+    expect(
+      analytics
+        .named('ai_response_received')
+        .map((r) => [r.properties.response_status, r.properties.error_type]),
+    ).toEqual([
+      ['cancelled', 'cancelled'],
+      ['error', 'app_error'],
+    ]);
+  });
+
+  it('keeps primary_model when the caller pauses right after a grader cycle', async () => {
+    const analytics = setup();
+    const events = fixture.scenarios.find((s) => s.name === 'grader_then_failed_call')!.streams[0]!
+      .events!;
+    const beforeIdle = events.filter((e) => e.type !== 'session.status_idle');
+    await aiInteraction({ userId: 'u' }, async (caller) => {
+      for await (const _ of trackSessionEvents(list(beforeIdle), {
+        session: { id: 'sesn_grader_pause', agent: { model: 'claude-haiku-5-5' } },
+      }));
+      caller.pause();
+    });
+    expect(analytics.response()).toMatchObject({
+      response_status: 'paused',
+      llm_call_count: 3,
+      primary_model: 'claude-haiku-5-5',
+    });
+  });
+
+  it("ends a turn whose source rejected with undefined as the app's error", async () => {
+    const analytics = setup();
+    const at = '2026-11-16T10:00:01.000Z';
+    async function* failing() {
+      yield { id: 'sevt_undef_u', type: 'user.message', content: [], processed_at: at };
+      // eslint-disable-next-line @typescript-eslint/only-throw-error -- the case under test
+      throw undefined;
+    }
+    let caught = false;
+    try {
+      for await (const _ of trackSessionEvents(failing(), { session: { id: 'sesn_undefined' } }));
+    } catch {
+      caught = true;
+    }
+    expect(caught).toBe(true);
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: 'app_error',
+    });
+  });
 });

@@ -225,7 +225,7 @@ export class SessionTracker {
   #lastError: string | undefined;
   /** An event is being read: a close asked for meanwhile (from a user hook) waits for it. */
   #observing = false;
-  #closeAfter: { error: unknown } | undefined;
+  #closeAfter: { failure: { error: unknown } | undefined } | undefined;
 
   constructor(options: ManagedAgentsTrackingOptions) {
     this.#options = options;
@@ -247,7 +247,7 @@ export class SessionTracker {
       this.#observing = false;
       const after = this.#closeAfter;
       this.#closeAfter = undefined;
-      if (after) this.close(after.error);
+      if (after) this.close(after.failure);
     }
   }
 
@@ -390,16 +390,24 @@ export class SessionTracker {
     }
   }
 
-  /** The stream ended or failed: a turn still open is paused, failed or cancelled. */
-  close(error?: unknown): void {
+  /**
+   * The stream ended, or failed with `failure.error` (any value, `undefined` too): a turn still
+   * open is paused, failed or cancelled.
+   */
+  close(failure?: { error: unknown }): void {
     if (this.#observing) {
-      this.#closeAfter ??= { error };
+      this.#closeAfter ??= { failure };
       return;
     }
-    const turn = this.#turn;
+    // A running session whose stream stopped before any other event still had a turn.
+    const turn =
+      this.#turn ??
+      (this.#runningAt !== undefined
+        ? this.#open('session.status_running', this.#runningAt)
+        : undefined);
     if (!turn) return;
     // Ends as an exception ends an answer: the app's own is app_error, a timeout is timeout.
-    if (error !== undefined) this.#finish(answerEnd(error), undefined);
+    if (failure) this.#finish(answerEnd(failure.error), undefined);
     // A terminal session.error read before the stream ended: the session will not go on.
     else if (turn.errorType)
       this.#finish({ status: 'error', errorType: turn.errorType }, undefined);
@@ -538,10 +546,12 @@ export class SessionTracker {
       turn.tools.clear();
       return true;
     }
-    safe(
-      () => this.#flush(turn, this.#clock(at), false, new Set()),
-      'claude-managed-agents.report',
-    );
+    const { borrowed } = turn;
+    safe(() => {
+      this.#flush(turn, this.#clock(at), false, new Set());
+      // The caller may pause or end its answer before the turn ends: correct it now.
+      if (turn.hasGrader && turn.lastModel) borrowed.primaryModel(turn.lastModel, 'anthropic');
+    }, 'claude-managed-agents.report');
     return true;
   }
 
@@ -858,9 +868,10 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
       // Read once: a getter that changes or throws is the source's own read result or failure.
       const result = await this.#iterator.next();
       done = result.done === true;
-      value = result.value as T;
+      // A finished read's value is not an event: never read it.
+      value = (done ? undefined : result.value) as T;
     } catch (error) {
-      if (!this.#done) this.#finish(error);
+      if (!this.#done) this.#finish({ error });
       throw error;
     } finally {
       this.#pending--;
@@ -868,7 +879,7 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
     // Closed while the read waited: pass the event on, but its turn has ended.
     if (this.#done) return done ? { done: true, value: undefined } : { done: false, value };
     if (done) {
-      this.#finish(undefined);
+      this.#finish();
       return { done: true, value: undefined };
     }
     const event = obj(value);
@@ -879,22 +890,22 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
 
   /** Stops reading: ends tracking and closes the source, also before the first read. */
   async return(): Promise<IteratorResult<T, undefined>> {
-    if (!this.#done) this.#finish(undefined);
+    if (!this.#done) this.#finish();
     // Also after the source ended or failed: its own return() may release resources.
     await this.#closeSource();
     return { done: true, value: undefined };
   }
 
   async throw(error?: unknown): Promise<IteratorResult<T, undefined>> {
-    if (!this.#done) this.#finish(error);
+    if (!this.#done) this.#finish({ error });
     await this.#closeSource();
     throw error;
   }
 
-  #finish(error: unknown): void {
+  #finish(failure?: { error: unknown }): void {
     this.#done = true;
     const tracker = this.#tracker;
-    if (tracker) safe(() => tracker.close(error), 'claude-managed-agents.close');
+    if (tracker) safe(() => tracker.close(failure), 'claude-managed-agents.close');
   }
 
   async #closeSource(): Promise<void> {
