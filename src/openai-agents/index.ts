@@ -1028,7 +1028,12 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     if (!current || current.spanId === 'no-op') return undefined;
     // Other SDK processors may await before forwarding onSpanStart. Resolve the
     // active SDK span synchronously so an immediately invoked wrapper can join it.
-    if (!this.#spans.has(current.spanId)) void this.onSpanStart(current as Span<SpanData>);
+    if (!this.#spans.has(current.spanId)) {
+      // A foreign join may still carry a framework span started by its caller. Wait for
+      // the genuine start callback rather than assigning an unknown span to that join.
+      if (state.joinStore.getStore()) return undefined;
+      void this.onSpanStart(current as Span<SpanData>);
+    }
     return this.#spans.get(current.spanId)?.span?.ctx;
   };
 

@@ -12,12 +12,18 @@ import {
   setTracingDisabled,
   withTrace,
   withFunctionSpan,
+  withAgentSpan,
+  withCustomSpan,
   withGenerationSpan,
   withResponseSpan,
 } from '@openai/agents';
 import * as sdk from '../src/index.ts';
 import { integrationParent } from '../src/core/span.ts';
-import { RudderStackAgentsTraceProcessor } from '../src/openai-agents/index.ts';
+import {
+  RudderStackAgentsTraceProcessor,
+  registerOpenAIAgentsTracing,
+} from '../src/openai-agents/index.ts';
+import { wrapOpenAI } from '../src/openai/index.ts';
 import { createSpanProcessor } from '../src/tracing/setup.ts';
 import { setup } from './helpers.ts';
 import type { GenAiSummary, SpanTrackMessage } from '../src/tracing/types.ts';
@@ -273,3 +279,115 @@ it('unattributed Agents ends are bounded and cleared on trace end and shutdown',
     sdk.configure({ limits: null });
   }
 });
+
+const enclosingSpans = {
+  function: (body: () => Promise<void>) =>
+    withFunctionSpan(body, {
+      data: { name: 'original-parent', input: 'original-private-content' },
+    }),
+  agent: (body: () => Promise<void>) => withAgentSpan(body, { data: { name: 'original-parent' } }),
+  custom: (body: () => Promise<void>) =>
+    withCustomSpan(body, {
+      data: { name: 'original-parent', data: { secret: 'original-private-content' } },
+    }),
+  generation: (body: () => Promise<void>) =>
+    withGenerationSpan(body, {
+      data: { model: 'm', input: [{ content: 'original-private-content' }] },
+    }),
+  response: (body: () => Promise<void>) =>
+    withResponseSpan(body, { data: { _input: 'original-private-content' } }),
+};
+it.each(
+  Object.entries(enclosingSpans).flatMap(([type, enclose]) =>
+    ['registered', 'prior-agent'].flatMap((mode) =>
+      [false, true].map((delayed) => ({ type, enclose, mode, delayed })),
+    ),
+  ),
+)(
+  'lazy Agents parent retains its start owner: $type mode=$mode delayed=$delayed',
+  async ({ type, enclose, mode, delayed }) => {
+    const a = setup({ emitSpans: true });
+    const original = sdk.startInteraction({ userId: 'original', captureContent: false });
+    const target = sdk.startInteraction({ userId: 'target', captureContent: true });
+    const processor =
+      mode === 'registered' ? registerOpenAIAgentsTracing() : new RudderStackAgentsTraceProcessor();
+    let release!: () => void;
+    const held = new Promise<void>((r) => {
+      release = r;
+    });
+    setTracingDisabled(false);
+    setTraceProcessors([
+      {
+        async onTraceStart() {},
+        async onTraceEnd() {},
+        async onSpanStart(s) {
+          if (
+            delayed &&
+            s.spanData.type === type &&
+            !(s.spanData.type === 'agent' && s.spanData.name === 'root')
+          )
+            await held;
+        },
+        async onSpanEnd() {},
+        async shutdown() {},
+        async forceFlush() {},
+      },
+      processor,
+    ]);
+    const client = wrapOpenAI({
+      chat: {
+        completions: {
+          create: async (_request: unknown) => ({
+            id: 'lazy-response',
+            model: 'm',
+            choices: [{ finish_reason: 'stop', message: { content: 'ok' } }],
+            usage: { prompt_tokens: 2, completion_tokens: 1 },
+          }),
+        },
+      },
+    });
+    try {
+      const body = () =>
+        enclose(async () => {
+          await tick();
+          await sdk.joinInteraction({ interactionId: target.id }, () =>
+            client.chat.completions.create({ model: 'm', messages: [] }),
+          );
+          release();
+          await tick();
+        });
+      await original.run(() =>
+        withTrace('lazy-original', () =>
+          mode === 'prior-agent'
+            ? withAgentSpan(
+                async () => {
+                  await tick();
+                  await body();
+                },
+                { data: { name: 'root' } },
+              )
+            : body(),
+        ),
+      );
+      await tick();
+      original.end();
+      target.end();
+      const name = type === 'generation' || type === 'response' ? type : 'original-parent';
+      const parent = a.named('ai_otel_span').find((e) => e.properties.span_name === name)!;
+      expect(parent.userId).toBe('original');
+      expect(parent.properties.interaction_id).toBe(original.id);
+      expect(JSON.stringify(a.events)).not.toContain('original-private-content');
+      expect(
+        a.named('ai_response_received').find((e) => e.userId === 'target')?.properties
+          .llm_call_count,
+      ).toBe(1);
+    } finally {
+      release();
+      setTracingDisabled(true);
+      setTraceProcessors([]);
+      original.end();
+      target.end();
+      await processor.shutdown();
+    }
+  },
+);
