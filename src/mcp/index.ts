@@ -1521,7 +1521,8 @@ class Connection {
       this.capture().errorMessage &&
       (isObject(message.error) || (isObject(message.result) && message.result.isError === true))
     ) {
-      // Derive completion once after the lookup gate; redact only after a successful write.
+      // Capture before the lookup gate; redact only after a successful write.
+      const captured = this.captureCompletion(message);
       let completion: ((written: boolean) => void) | undefined;
       let release!: () => void;
       const released = new Promise<void>((done) => (release = done));
@@ -1548,7 +1549,10 @@ class Connection {
       this.writes.set(message, [...(this.writes.get(message) ?? []), observer]);
       // The next call's gap counts from this response, not from when its write settles.
       this.afterGate(pending, () => {
-        this.complete(pending, message, false, {
+        this.complete(pending, captured.message, false, {
+          text: captured.text,
+          stats: captured.stats,
+          classifierResult: captured.classifierResult,
           save: (emit) => (completion = emit),
         });
         this.touchLast(pending, end);
@@ -1571,11 +1575,78 @@ class Connection {
     return observer;
   }
 
+  private captureCompletion(message: Json): {
+    message: Json;
+    text: string | undefined;
+    stats: Json | undefined;
+    classifierResult: Json;
+  } {
+    const rawError = safe((): unknown => message.error, 'mcp');
+    const rawResult = safe((): unknown => message.result, 'mcp');
+    const result = isObject(rawResult) ? rawResult : {};
+    let classifierResult = result;
+    try {
+      classifierResult = structuredClone({ ...result });
+    } catch {
+      // Exotic results keep the classifier's live-object fallback.
+    }
+    const text = safe(() => {
+      if (isObject(rawError)) return str(rawError.message);
+      const content: unknown = result.content;
+      return Array.isArray(content)
+        ? content
+            .flatMap((item: unknown) =>
+              isObject(item) && item.type === 'text' && typeof item.text === 'string'
+                ? [item.text]
+                : [],
+            )
+            .join('\n')
+        : undefined;
+    }, 'mcp');
+    const stats = safe(() => resultStats(result), 'mcp') ?? safe(() => resultStats(result), 'mcp');
+    const captured: Json = {};
+    for (const field of [
+      'isError',
+      'resultType',
+      'content',
+      'structuredContent',
+      '_meta',
+      'nextCursor',
+      'inputRequests',
+      'requestState',
+    ]) {
+      const copy = () => {
+        const value: unknown = result[field];
+        return value === undefined ? undefined : (JSON.parse(JSON.stringify(value)) as unknown);
+      };
+      captured[field] = safe(copy, 'mcp') ?? safe(copy, 'mcp');
+    }
+    return {
+      message: {
+        ...(isObject(rawError)
+          ? {
+              error: {
+                code: safe((): unknown => rawError.code, 'mcp'),
+                message: safe(() => str(rawError.message), 'mcp'),
+              },
+            }
+          : {}),
+        result: captured,
+      },
+      text,
+      stats,
+      classifierResult,
+    };
+  }
+
   private complete(
     pending: Pending,
     message: Json,
     written: boolean,
     hold?: {
+      text: string | undefined;
+      stats: Json | undefined;
+      classifierResult: Json;
       save: (emit: (written: boolean) => void) => void;
     },
   ): void {
@@ -1584,21 +1655,6 @@ class Connection {
     const error = isObject(rawError) ? rawError : undefined;
     const result: Json = isObject(rawResult) ? rawResult : {};
     const finish = (props: Json, result: Json | undefined, status: 'success' | 'error') => {
-      const text = hold
-        ? safe(() => {
-            if (error) return str(error.message);
-            const content: unknown = result?.content;
-            return Array.isArray(content)
-              ? content
-                  .flatMap((item: unknown) =>
-                    isObject(item) && item.type === 'text' && typeof item.text === 'string'
-                      ? [item.text]
-                      : [],
-                  )
-                  .join('\n')
-              : undefined;
-          }, 'mcp')
-        : undefined;
       const declared =
         hold && pending.method === 'tools/call'
           ? safe(() => this.declaredEvent(pending, result, status, true), 'mcp')
@@ -1611,7 +1667,7 @@ class Connection {
           put(
             props,
             'error_message',
-            safe(() => errorMessage(hold ? { error: { message: text } } : message), 'mcp'),
+            safe(() => errorMessage(hold ? { error: { message: hold.text } } : message), 'mcp'),
           );
         if (send) send();
         else this.finish(pending, props, result, status);
@@ -1634,20 +1690,33 @@ class Connection {
       return;
     }
     if (pending.method !== 'tools/call') {
-      finish({ result_size_bytes: safe(() => byteSize(result), 'mcp') }, result, 'success');
+      finish(
+        {
+          result_size_bytes: hold
+            ? (hold.stats?.result_size_bytes as unknown)
+            : safe(() => byteSize(result), 'mcp'),
+        },
+        result,
+        'success',
+      );
       return;
     }
     const failed = safe((): unknown => result.isError, 'mcp') === true;
     const props: Json = {
       is_error_result: failed,
-      ...(safe(() => resultStats(result), 'mcp') ?? safe(() => resultStats(result), 'mcp')),
+      ...(hold
+        ? hold.stats
+        : (safe(() => resultStats(result), 'mcp') ?? safe(() => resultStats(result), 'mcp'))),
     };
     if (failed) {
       const invalid = safe(() => invalidArguments(pending.inputSchema, pending.args), 'mcp') ?? [];
       if (invalid.length) props.invalid_arguments = registeredNames(invalid, pending.inputSchema);
       props.error_type =
-        safe(() => classifyToolError(this.options, pending.name, result), 'mcp') ??
-        (invalid.length ? 'invalid_request' : 'api_error');
+        safe(
+          () =>
+            classifyToolError(this.options, pending.name, hold ? hold.classifierResult : result),
+          'mcp',
+        ) ?? (invalid.length ? 'invalid_request' : 'api_error');
     }
     finish(props, result, failed ? 'error' : 'success');
   }

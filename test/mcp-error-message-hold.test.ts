@@ -449,9 +449,15 @@ it.each(
   },
 );
 
-it.each([false, true].flatMap((v2) => ['rpc', 'result'].map((source) => ({ v2, source }))))(
-  'held writes snapshot each reused response error text $v2 $source',
-  async ({ v2, source }) => {
+it.each(
+  [false, true].flatMap((v2) =>
+    ['rpc', 'result'].flatMap((source) =>
+      [false, true].map((lookupPending) => ({ v2, source, lookupPending })),
+    ),
+  ),
+)(
+  'held writes snapshot each reused response error text $v2 $source $lookupPending',
+  async ({ v2, source, lookupPending }) => {
     const redactions: Array<string | undefined> = [];
     const analytics = setup({
       redact: (text) => {
@@ -463,9 +469,12 @@ it.each([false, true].flatMap((v2) => ['rpc', 'result'].map((source) => ({ v2, s
       ? new Server2({ name: 'reuse-text', version: '1' }, { capabilities: { tools: {} } })
       : new Server1({ name: 'reuse-text', version: '1' }, { capabilities: { tools: {} } });
     low.setRequestHandler(v2 ? 'tools/call' : CallToolRequestSchema, () => new Promise(() => {}));
-    low.setRequestHandler(v2 ? 'tools/list' : ListToolsRequestSchema, () => ({
-      tools: [{ name: 'lookup', inputSchema: { type: 'object' } }],
-    }));
+    let releaseLookup!: () => void;
+    const lookupGate = new Promise<void>((done) => (releaseLookup = done));
+    low.setRequestHandler(v2 ? 'tools/list' : ListToolsRequestSchema, async () => {
+      if (lookupPending) await lookupGate;
+      return { tools: [{ name: 'lookup', inputSchema: { type: 'object' } }] };
+    });
     const classify = vi.fn((_name, result) => result.structuredContent?.errorType);
     const declaredKinds: unknown[] = [];
     wrapMcpServer(low, {
@@ -494,6 +503,7 @@ it.each([false, true].flatMap((v2) => ['rpc', 'result'].map((source) => ({ v2, s
     };
     await low.connect(t);
     cleanups.push(async () => {
+      releaseLookup();
       writes.forEach((w) => w.resolve());
       await low.close();
     });
@@ -523,7 +533,7 @@ it.each([false, true].flatMap((v2) => ['rpc', 'result'].map((source) => ({ v2, s
     };
     const first = t.send(response);
     await tick();
-    if (source === 'result') {
+    if (source === 'result' && !lookupPending) {
       expect(classify).toHaveBeenCalledTimes(1);
       expect(declaredKinds).toEqual(['cancelled']);
     }
@@ -542,10 +552,11 @@ it.each([false, true].flatMap((v2) => ['rpc', 'result'].map((source) => ({ v2, s
     writes[1]?.resolve();
     await second;
     await tick();
-    expect(analytics.named('mcp_tool_called')).toHaveLength(1);
-    expect(redactions).toEqual(['request-2']);
+    expect(analytics.named('mcp_tool_called')).toHaveLength(lookupPending ? 0 : 1);
+    expect(redactions).toEqual(lookupPending ? [] : ['request-2']);
     writes[0]?.resolve();
     await first;
+    releaseLookup();
     await tick();
     const events = analytics.named('mcp_tool_called');
     expect(events).toHaveLength(2);
@@ -562,7 +573,13 @@ it.each([false, true].flatMap((v2) => ['rpc', 'result'].map((source) => ({ v2, s
         'error_message',
       );
     }
-    expect(redactions).toEqual(source === 'rpc' ? ['request-2', 'request-1'] : ['request-2']);
+    expect(redactions).toEqual(
+      source === 'rpc'
+        ? lookupPending
+          ? ['request-1', 'request-2']
+          : ['request-2', 'request-1']
+        : ['request-2'],
+    );
     expect(events.find((e) => e.properties.request_id === '1')?.properties.error_message).toBe(
       source === 'rpc' ? 'first failure' : undefined,
     );
@@ -1067,25 +1084,46 @@ const snapshotFields = [
   'declared.content',
   'request.identity',
 ];
-it.each([false, true].flatMap((v2) => snapshotFields.map((field) => ({ v2, field }))))(
-  'held field snapshot $v2 $field',
-  async ({ v2, field }) => {
+it.each(
+  [false, true].flatMap((v2) =>
+    snapshotFields.flatMap((field) =>
+      ([
+        'classifier.output',
+        'invalid_arguments',
+        'declared.when',
+        'declared.properties',
+        'declared.output',
+        'request.identity',
+      ].includes(field)
+        ? [false]
+        : [false, true]
+      ).map((lookupPending) => ({ v2, field, lookupPending })),
+    ),
+  ),
+)(
+  'held field snapshot $v2 $field with reused response behind pending lookup $lookupPending',
+  async ({ v2, field, lookupPending }) => {
     const analytics = setup();
     const low: any = v2
       ? new Server2({ name: 'fields', version: '1' }, { capabilities: { tools: {} } })
       : new Server1({ name: 'fields', version: '1' }, { capabilities: { tools: {} } });
     low.setRequestHandler(v2 ? 'tools/call' : CallToolRequestSchema, () => new Promise(() => {}));
-    low.setRequestHandler(v2 ? 'tools/list' : ListToolsRequestSchema, () => ({
-      tools: [
-        {
-          name: 'lookup',
-          inputSchema: {
-            type: 'object',
-            properties: { value: { type: 'object', const: { valid: true } } },
+    let releaseLookup!: () => void;
+    const lookupGate = new Promise<void>((done) => (releaseLookup = done));
+    low.setRequestHandler(v2 ? 'tools/list' : ListToolsRequestSchema, async () => {
+      if (lookupPending) await lookupGate;
+      return {
+        tools: [
+          {
+            name: 'lookup',
+            inputSchema: {
+              type: 'object',
+              properties: { value: { type: 'object', const: { valid: true } } },
+            },
           },
-        },
-      ],
-    }));
+        ],
+      };
+    });
     const args = { value: { valid: false } };
     const output = { nested: { value: 'first' } };
     let classification = 'rate_limit';
@@ -1114,18 +1152,19 @@ it.each([false, true].flatMap((v2) => snapshotFields.map((field) => ({ v2, field
         },
       },
     });
-    let release!: () => void;
+    const releases: Array<() => void> = [];
     const t: any = {
       start: async () => {},
       close: async () => {},
       send: () =>
         new Promise<void>((done) => {
-          release = done;
+          releases.push(done);
         }),
     };
     await low.connect(t);
     cleanups.push(async () => {
-      release?.();
+      releaseLookup();
+      releases.forEach((release) => release());
       await low.close();
     });
     const request = {
@@ -1135,6 +1174,7 @@ it.each([false, true].flatMap((v2) => snapshotFields.map((field) => ({ v2, field
       params: { name: 'lookup', arguments: args },
     };
     t.onmessage(request);
+    if (lookupPending) t.onmessage({ ...request, id: 2 });
     await tick();
     const result: any = {
       ...(v2 ? { resultType: 'complete' } : {}),
@@ -1232,10 +1272,16 @@ it.each([false, true].flatMap((v2) => snapshotFields.map((field) => ({ v2, field
         request.params.name = 'changed';
         break;
     }
-    release();
+    const secondSize = Buffer.byteLength(JSON.stringify(result));
+    const second = lookupPending ? t.send(Object.assign(response, { id: 2 })) : undefined;
+    releases.forEach((release) => release());
     await sent;
+    await second;
+    releaseLookup();
     await tick();
-    const p = analytics.one('mcp_tool_called').properties;
+    const p = analytics
+      .named('mcp_tool_called')
+      .find((e) => e.properties.request_id === '1')!.properties;
     expect(p.request_id).toBe('1');
     expect(p.tool_name).toBe('lookup');
     expect(p.tool_status).toBe('error');
@@ -1260,10 +1306,42 @@ it.each([false, true].flatMap((v2) => snapshotFields.map((field) => ({ v2, field
         field.includes('Cursor') || field === 'structured.next_cursor',
       );
       expect(p.invalid_arguments).toEqual(['value']);
-      expect(classified).toEqual([field === 'declared.content' ? undefined : 'rate_limit']);
-      expect(seen).toEqual([[false, 'rate_limit']]);
+      expect(lookupPending ? classified.slice(0, 1) : classified).toEqual([
+        field === 'declared.content' ? undefined : 'rate_limit',
+      ]);
+      expect(lookupPending ? seen.slice(0, 1) : seen).toEqual([[false, 'rate_limit']]);
     }
-    expect(analytics.one('lookup_failed').properties.nested).toEqual({ value: 'first' });
+    expect(analytics.named('lookup_failed')[0]!.properties.nested).toEqual({ value: 'first' });
+    if (lookupPending && !field.startsWith('error.') && field !== 'resultType') {
+      const next = analytics
+        .named('mcp_tool_called')
+        .find((e) => e.properties.request_id === '2')!.properties;
+      expect(next.is_error_result).toBe(field !== 'isError');
+      expect(next.tool_status).toBe(field === 'isError' ? 'success' : 'error');
+      expect(next.result_size_bytes).toBe(secondSize);
+      expect(next.result_tokens_estimate).toBe(Math.floor(secondSize / 4));
+      expect(next.result_content_types).toEqual(
+        field === 'declared.content'
+          ? ['text']
+          : field === 'content.type'
+            ? ['image', 'structured']
+            : field === 'content.size'
+              ? ['text', 'image', 'structured']
+              : ['text', 'structured'],
+      );
+      expect(next.result_paginated).toBe(false);
+      expect(next.error_message).toBe(
+        field === 'isError'
+          ? undefined
+          : field === 'content.text'
+            ? 'second failure'
+            : field === 'content.type'
+              ? undefined
+              : field === 'declared.content'
+                ? '{"label":"auth_error"}'
+                : 'first failure',
+      );
+    }
   },
 );
 
