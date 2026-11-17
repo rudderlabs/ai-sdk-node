@@ -552,6 +552,17 @@ const EVENT_OF: Record<string, [event: string, nameKey: string]> = {
   'prompts/get': ['mcp_prompt_used', 'prompt_name'],
 };
 
+interface WriteObserver {
+  settle: ((written: boolean) => void) | undefined;
+}
+
+function observeWrite(observer: WriteObserver, promise: unknown): void {
+  void Promise.resolve(promise).then(
+    () => safe(() => observer.settle?.(true), 'mcp'),
+    () => safe(() => observer.settle?.(false), 'mcp'),
+  );
+}
+
 /** Per-connection hook: reads every message, emits events, adds the injected schema and tool. */
 class Connection {
   /** Client details from successful `initialize` (2025-06-18), and who sent them. */
@@ -563,7 +574,7 @@ class Connection {
   readonly kind: string | undefined;
   /** Requests from the client still awaiting their response, by JSON-RPC id. */
   readonly incoming = new BoundedMap<string, Pending>('mcp.incoming');
-  private readonly writes = new Map<Json, (written: boolean) => void>();
+  private readonly writes = new Map<Json, WriteObserver>();
   /** `initialize` requests awaiting their response, with the details for `mcp_client_seen`. */
   readonly initializing = new BoundedMap<
     string,
@@ -994,7 +1005,7 @@ class Connection {
           if (scope.last !== undefined)
             props.ms_since_previous_call = Math.max(0, start - scope.last);
         }
-        scope.last = start;
+        scope.last = Math.max(scope.last ?? start, start);
         if (!answering) {
           const hashKey = JSON.stringify([...scopeParts(ctx), hash]);
           const earlier = this.wrapped.state.argHashes.get(hashKey) ?? 0;
@@ -1307,7 +1318,11 @@ class Connection {
 
   /** The transport closed: requests it never answered were cancelled, where closing cancels. */
   closed(): void {
-    for (const settle of [...this.writes.values()]) settle(false);
+    // Observe sends that resolve during terminal close before failing the rest.
+    const writes = [...this.writes.values()];
+    setImmediate(() => {
+      for (const observer of writes) safe(() => observer.settle?.(false), 'mcp');
+    });
     if (!this.wrapped.adapter.closeCancels(this.transport)) return;
     for (const key of [...this.incoming.keys()]) this.cancelledKey(key);
   }
@@ -1477,20 +1492,23 @@ class Connection {
       this.capture().errorMessage &&
       (isObject(message.error) || (isObject(message.result) && message.result.isError === true))
     ) {
-      const settle = (written: boolean) => {
-        if (!this.writes.delete(message)) return;
+      const observer: WriteObserver = { settle: undefined };
+      observer.settle = (written: boolean) => {
+        if (!observer.settle) return;
+        observer.settle = undefined;
+        this.writes.delete(message);
         clearTimeout(timer);
         this.afterGate(pending, () => this.complete(pending, message, written));
       };
-      const timer = setTimeout(() => safe(() => settle(false), 'mcp'), 10_000);
+      const timer = setTimeout(() => safe(() => observer.settle?.(false), 'mcp'), 10_000);
       timer.unref();
-      this.writes.set(message, settle);
+      this.writes.set(message, observer);
     } else this.afterGate(pending, () => this.complete(pending, message, false));
     return undefined;
   }
 
-  writeCompleted(message: unknown, written: boolean): void {
-    if (isObject(message)) this.writes.get(message)?.(written);
+  writeObserver(message: unknown): WriteObserver | undefined {
+    return isObject(message) ? this.writes.get(message) : undefined;
   }
 
   private complete(pending: Pending, message: Json, written: boolean): void {
@@ -1574,7 +1592,7 @@ class Connection {
       Object.assign(p, pending.props);
       if (pending.method === 'tools/call' && pending.ctx.scope) {
         const scope = this.wrapped.state.scopes.get(scopeKey(pending.ctx));
-        if (scope) scope.last = end;
+        if (scope) scope.last = Math.max(scope.last ?? end, end);
       }
     };
     if (pending.ctx.ready) void pending.ctx.ready.then(() => safe(updateLast, 'mcp'));
@@ -1926,16 +1944,13 @@ function hookTransport(wrapped: Wrapped, transport: McpTransportLike, started: b
   transport.send = (message: unknown, options?: unknown) => {
     const replaced = isObject(message) ? safe(() => conn.outgoingMessage(message)) : undefined;
     const outgoing = replaced ?? message;
+    const observer = conn.writeObserver(outgoing);
     try {
       const promise = originalSend(outgoing, options);
-      // A custom transport may return nothing: that is a completed write.
-      void Promise.resolve(promise).then(
-        () => safe(() => conn.writeCompleted(outgoing, true), 'mcp'),
-        () => safe(() => conn.writeCompleted(outgoing, false), 'mcp'),
-      );
+      if (observer) observeWrite(observer, promise);
       return promise;
     } catch (err) {
-      safe(() => conn.writeCompleted(outgoing, false), 'mcp');
+      safe(() => observer?.settle?.(false), 'mcp');
       throw err;
     }
   };

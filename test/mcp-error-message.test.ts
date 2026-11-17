@@ -1,6 +1,8 @@
 import { PassThrough } from 'node:stream';
 import {
   Server as V2Server,
+  createMcpHandler,
+  ProtocolError,
   InMemoryTransport as V2Memory,
   WebStandardStreamableHTTPServerTransport,
 } from '@modelcontextprotocol/server';
@@ -404,3 +406,219 @@ it.each(fixture.cases.filter((c) => c.write))(
     expect(h.analytics.one(h.event).properties.error_message).toBe(expected ?? undefined);
   },
 );
+
+it.each(
+  ['json', 'sse'].flatMap((mode) =>
+    ['tools/call result', 'tools/call', 'resources/read', 'prompts/get'].map((label) => ({
+      mode,
+      label,
+    })),
+  ),
+)(
+  'modern 2026-07-28 HTTP successful delivery retains error_message ($mode $label)',
+  async ({ mode, label }) => {
+    const method = label.replace(' result', '');
+    const event = (
+      {
+        'tools/call': 'mcp_tool_called',
+        'resources/read': 'mcp_resource_read',
+        'prompts/get': 'mcp_prompt_used',
+      } as any
+    )[method];
+    const analytics = setup();
+    const handler = createMcpHandler(
+      () => {
+        const server = new V2Server(
+          { name: 'review', version: '1' },
+          { capabilities: { tools: {}, resources: {}, prompts: {} } },
+        );
+        server.setRequestHandler('tools/list', () => ({
+          tools: [{ name: 'lookup', inputSchema: { type: 'object' } }],
+        }));
+        server.setRequestHandler(method as any, () => {
+          if (label.endsWith(' result'))
+            return {
+              resultType: 'complete',
+              isError: true,
+              content: [{ type: 'text', text: 'client failure' }],
+            };
+          throw new ProtocolError(-32603, 'client failure');
+        });
+        return wrapMcpServer(server as any, { captureContent: true });
+      },
+      { responseMode: mode as any },
+    );
+    closers.push(() => handler.close());
+    const params =
+      method === 'resources/read'
+        ? { uri: 'db://review' }
+        : { name: 'lookup', ...(method === 'tools/call' ? { arguments: {} } : {}) };
+    const body = {
+      jsonrpc: '2.0',
+      id: 1,
+      method,
+      params: {
+        ...params,
+        _meta: {
+          'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+          'io.modelcontextprotocol/clientCapabilities': {},
+        },
+      },
+    };
+    const request = new Request('http://localhost/mcp', {
+      method: 'POST',
+      headers: {
+        accept: 'application/json, text/event-stream',
+        'content-type': 'application/json',
+        'mcp-protocol-version': '2026-07-28',
+        'mcp-method': method,
+        'mcp-name': method === 'resources/read' ? 'db://review' : 'lookup',
+      },
+      body: JSON.stringify(body),
+    });
+    const response = await handler.fetch(request);
+    const text = await response.text();
+    await new Promise((done) => setImmediate(done));
+    expect(response.status).toBe(200);
+    expect(text).toContain('client failure');
+    expect(analytics.one(event).properties.error_message).toContain('client failure');
+  },
+);
+
+it.each(
+  [false, true].flatMap((v2) =>
+    ['interaction', 'session'].flatMap((scope) =>
+      ['success', 'reject', 'close', 'timeout'].map((outcome) => ({ v2, scope, outcome })),
+    ),
+  ),
+)(
+  'held settlement never rewinds call timing ($v2 $scope $outcome)',
+  async ({ v2, scope, outcome }) => {
+    const analytics = setup();
+    const low: any = v2
+      ? new V2Server({ name: 'timing', version: '1' }, { capabilities: { tools: {} } })
+      : new Server({ name: 'timing', version: '1' }, { capabilities: { tools: {} } });
+    low.setRequestHandler(v2 ? 'tools/call' : CallToolRequestSchema, () => new Promise(() => {}));
+    wrapMcpServer(low, { captureContent: true });
+    let resolve!: () => void;
+    let reject!: () => void;
+    const delayed = new Promise<void>((yes, no) => {
+      resolve = yes;
+      reject = () => no(new Error('failed'));
+    });
+    const transport: any = {
+      ...(scope === 'session' ? { sessionId: 'timing-session' } : {}),
+      start: async () => {},
+      close: async () => {},
+      send: (message: any) => (message.id === 1 ? delayed : Promise.resolve()),
+    };
+    await low.connect(transport);
+    closers.push(() => low.close());
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    const at = (n: number) => vi.setSystemTime(10_000 + n);
+    const call = (id: number) => ({
+      jsonrpc: '2.0',
+      id,
+      method: 'tools/call',
+      params: {
+        name: 'lookup',
+        arguments: {},
+        ...(scope === 'interaction'
+          ? { _meta: { 'com.rudderstack/interaction_id': 'timing-interaction' } }
+          : {}),
+      },
+    });
+    at(0);
+    transport.onmessage(call(1));
+    await new Promise((done) => setImmediate(done));
+    at(10);
+    transport.send({ jsonrpc: '2.0', id: 1, result: TOOL_ERROR }).catch(() => {});
+    at(20);
+    transport.onmessage(call(2));
+    await new Promise((done) => setImmediate(done));
+    at(30);
+    await transport.send({ jsonrpc: '2.0', id: 2, result: { content: [] } });
+    await new Promise((done) => setImmediate(done));
+    at(40);
+    if (outcome === 'success') resolve();
+    if (outcome === 'reject') reject();
+    if (outcome === 'close') {
+      transport.onclose();
+      await new Promise((done) => setImmediate(done));
+    }
+    if (outcome === 'timeout') await vi.advanceTimersByTimeAsync(10_000);
+    await new Promise((done) => setImmediate(done));
+    at(50);
+    transport.onmessage(call(3));
+    await new Promise((done) => setImmediate(done));
+    at(60);
+    await transport.send({ jsonrpc: '2.0', id: 3, result: { content: [] } });
+    await new Promise((done) => setImmediate(done));
+    const third = analytics.named('mcp_tool_called').find((e) => e.properties.request_id === '3')!;
+    expect(third.properties.ms_since_previous_call).toBe(20);
+    expect(third.properties.duration_ms).toBe(10);
+    resolve();
+  },
+);
+
+it
+  .skipIf(!global.gc)
+  .each(
+    [true, false].flatMap((capture) =>
+      [false, true].flatMap((v2) => [false, true].map((success) => ({ capture, v2, success }))),
+    ),
+  )(
+  'unresolved sends release response after timeout ($capture $v2 $success)',
+  async ({ capture, v2, success }) => {
+    const analytics = setup();
+    const low: any = v2
+      ? new V2Server({ name: 'retention', version: '1' }, { capabilities: { tools: {} } })
+      : new Server({ name: 'retention', version: '1' }, { capabilities: { tools: {} } });
+    low.setRequestHandler(v2 ? 'tools/call' : CallToolRequestSchema, () => new Promise(() => {}));
+    wrapMcpServer(low, { captureContent: capture });
+    const pending = new Promise<void>(() => {});
+    const transport: any = { start: async () => {}, close: async () => {}, send: () => pending };
+    await low.connect(transport);
+    closers.push(() => low.close());
+    transport.onmessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'lookup', arguments: {} },
+    });
+    await new Promise((done) => setImmediate(done));
+    vi.useFakeTimers();
+    const ref = (() => {
+      const response = {
+        jsonrpc: '2.0',
+        id: 1,
+        result: {
+          ...TOOL_ERROR,
+          isError: !success,
+          structuredContent: { value: 'x'.repeat(100_000) },
+        },
+      };
+      transport.send(response);
+      return new WeakRef(response);
+    })();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(vi.getTimerCount()).toBe(0);
+    vi.useRealTimers();
+    await new Promise((done) => setImmediate(done));
+    for (let i = 0; i < 5; i++) {
+      global.gc!();
+      await new Promise((done) => setImmediate(done));
+    }
+    expect(ref.deref() === undefined).toBe(true);
+    expect(analytics.named('mcp_tool_called')).toHaveLength(1);
+  },
+);
+
+it('documents Node transport acceptance and each SDK write guarantee', () => {
+  const docs = readFileSync(new URL('../docs/mcp.md', import.meta.url), 'utf8');
+  const changelog = readFileSync(new URL('../spec/CHANGELOG.md', import.meta.url), 'utf8');
+  expect(docs).toContain('Transport acceptance does not guarantee that bytes reached the client');
+  expect(changelog).toContain('Node.js after `transport.send()` resolves');
+  expect(changelog).toContain('Python after the HTTP/SSE/stdio write itself');
+  expect(changelog).toContain('Go after the observed write');
+});
