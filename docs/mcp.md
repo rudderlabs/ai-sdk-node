@@ -109,6 +109,12 @@ Both lines connect a server to a transport, and the integration reads the messag
 | `McpSubscriptionChange`, `McpEventDelivery`, `McpEventDeliveryOutcome`, `McpEventsIdentity` | MCP Events helper types.                                                                                      |
 | `McpServerLike`, `McpHighLevelServerLike`, `McpLowLevelServerLike`, `McpTransportLike`      | The server and transport shapes accepted, so the package needs neither SDK line at type level.                |
 
+## Error messages: observing the final response
+
+With `captureContent`, a failed `mcp_tool_called`, `mcp_resource_read` or `mcp_prompt_used` can carry `error_message` from the final JSON-RPC response: an error's `message` (never `data`), or text content from an `isError` tool result, masked and capped at 200 characters ([fixture](../spec/fixtures/mcp-error-message-v0.1.json)). `wrapMcpServer` observes the transport automatically on SDK 1.x and 2.x: stdio, Streamable HTTP JSON and SSE (stateful and stateless), legacy SSE where supported, and in-memory.
+
+**SDK-6938:** the failed event and later events of the same request, including a declared tool event, wait until the final response's `transport.send()` promise resolves successfully. Rejection, a synchronous throw, transport close or no resolution within 10 seconds releases the events without `error_message`. A late resolution cannot add it. Responses pass through unchanged and send errors still propagate to the caller.
+
 ## Events
 
 Every event is a track call with `context.wrapperLibrary.integration: "mcp"`, the `userId` / `anonymousId` from `identify` (`anonymousId: ai_system` when it returns neither) and `server_name`. The events of a request also carry, when known, `account_id`, `mcp_session_id`, `client_name`, `client_version`, `oauth_client_id`, `auth_method`, `protocol_version`, `interaction_id` and `trace_id`; `mcp_client_seen` carries no `interaction_id` or `trace_id`, and the MCP Events events only `account_id` and what you pass. Schemas: [`spec/ai-events-v0.4.schema.json`](../spec/ai-events-v0.4.schema.json).

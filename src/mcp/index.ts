@@ -362,6 +362,7 @@ interface Pending {
   ctx: RequestCtx;
   method: string;
   start: number;
+  completedAt?: number | undefined;
   name: string;
   args?: Json | undefined;
   props: Json;
@@ -562,6 +563,7 @@ class Connection {
   readonly kind: string | undefined;
   /** Requests from the client still awaiting their response, by JSON-RPC id. */
   readonly incoming = new BoundedMap<string, Pending>('mcp.incoming');
+  private readonly writes = new Map<Json, (written: boolean) => void>();
   /** `initialize` requests awaiting their response, with the details for `mcp_client_seen`. */
   readonly initializing = new BoundedMap<
     string,
@@ -1305,6 +1307,7 @@ class Connection {
 
   /** The transport closed: requests it never answered were cancelled, where closing cancels. */
   closed(): void {
+    for (const settle of [...this.writes.values()]) settle(false);
     if (!this.wrapped.adapter.closeCancels(this.transport)) return;
     for (const key of [...this.incoming.keys()]) this.cancelledKey(key);
   }
@@ -1469,14 +1472,31 @@ class Connection {
     const pending = this.incoming.get(id);
     if (!pending) return undefined;
     this.incoming.delete(id);
-    this.afterGate(pending, () => this.complete(pending, message));
+    pending.completedAt = Date.now();
+    if (
+      this.capture().errorMessage &&
+      (isObject(message.error) || (isObject(message.result) && message.result.isError === true))
+    ) {
+      const settle = (written: boolean) => {
+        if (!this.writes.delete(message)) return;
+        clearTimeout(timer);
+        this.afterGate(pending, () => this.complete(pending, message, written));
+      };
+      const timer = setTimeout(() => safe(() => settle(false), 'mcp'), 10_000);
+      timer.unref();
+      this.writes.set(message, settle);
+    } else this.afterGate(pending, () => this.complete(pending, message, false));
     return undefined;
   }
 
-  private complete(pending: Pending, message: Json): void {
+  writeCompleted(message: unknown, written: boolean): void {
+    if (isObject(message)) this.writes.get(message)?.(written);
+  }
+
+  private complete(pending: Pending, message: Json, written: boolean): void {
     if (isObject(message.error)) {
       const props: Json = { error_type: errorTypeForCode(message.error.code) };
-      if (this.capture().errorMessage)
+      if (written && this.capture().errorMessage)
         put(props, 'error_message', errorMessage({ error: message.error }));
       this.finish(pending, props, undefined, 'error');
       return;
@@ -1498,7 +1518,7 @@ class Connection {
       props.error_type =
         classifyToolError(this.options, pending.name, result) ??
         (invalid.length ? 'invalid_request' : 'api_error');
-      if (this.capture().errorMessage && props.error_type !== 'cancelled')
+      if (written && this.capture().errorMessage && props.error_type !== 'cancelled')
         put(props, 'error_message', errorMessage({ result }));
     }
     this.finish(pending, props, result, failed ? 'error' : 'success');
@@ -1541,7 +1561,7 @@ class Connection {
     status: 'success' | 'error',
   ): void {
     const [event, nameKey] = EVENT_OF[pending.method] ?? ['mcp_tool_called', 'tool_name'];
-    const end = Date.now();
+    const end = pending.completedAt ?? Date.now();
     const p: Json = {
       ...pending.ctx.base,
       [nameKey]: pending.toolName ?? pending.name,
@@ -1905,7 +1925,19 @@ function hookTransport(wrapped: Wrapped, transport: McpTransportLike, started: b
   const conn = new Connection(wrapped, transport, originalSend);
   transport.send = (message: unknown, options?: unknown) => {
     const replaced = isObject(message) ? safe(() => conn.outgoingMessage(message)) : undefined;
-    return originalSend(replaced ?? message, options);
+    const outgoing = replaced ?? message;
+    try {
+      const promise = originalSend(outgoing, options);
+      // A custom transport may return nothing: that is a completed write.
+      void Promise.resolve(promise).then(
+        () => safe(() => conn.writeCompleted(outgoing, true), 'mcp'),
+        () => safe(() => conn.writeCompleted(outgoing, false), 'mcp'),
+      );
+      return promise;
+    } catch (err) {
+      safe(() => conn.writeCompleted(outgoing, false), 'mcp');
+      throw err;
+    }
   };
   const hookOnMessage = () => {
     const onclose = transport.onclose;
