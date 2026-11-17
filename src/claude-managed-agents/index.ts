@@ -166,6 +166,12 @@ interface Turn {
   hasGrader: boolean;
 }
 
+/** Where a turn reports: the caller's interaction, and the AI context it was opened in. */
+interface TurnOwner {
+  borrowed: Interaction | undefined;
+  context: ReturnType<typeof state.contextStore.getStore>;
+}
+
 interface TurnEnd {
   status: ResponseStatus;
   errorType?: string | undefined;
@@ -221,6 +227,8 @@ export class SessionTracker {
   #turn: Turn | undefined;
   /** Server time of the latest `session.status_running` outside a turn. */
   #runningAt: number | undefined;
+  /** Who owns the turn that running event starts, fixed when it is read (see {@link #owner}). */
+  #runningOwner: TurnOwner | undefined;
   /** The latest `session.error`, for a turn that ends at `retries_exhausted` after it. */
   #lastError: string | undefined;
   /** An event is being read: a close asked for meanwhile (from a user hook) waits for it. */
@@ -293,7 +301,11 @@ export class SessionTracker {
         return;
       case 'session.status_running':
         if (this.#turn) this.#turn.waiting = undefined;
-        else this.#runningAt = at;
+        else {
+          this.#runningAt = at;
+          // The turn starts here: it belongs to where this event is read, not a later event.
+          this.#runningOwner = this.#owner();
+        }
         return;
       case 'user.message':
       case 'user.define_outcome': {
@@ -431,7 +443,7 @@ export class SessionTracker {
     let turn = this.#turn;
     if (!turn) {
       const runningAt = this.#runningAt;
-      const ambient = this.#options.interaction ?? currentInteraction();
+      const owner = this.#runningOwner ?? this.#owner();
       // Per the Managed Agents docs, "while the session is idle with requires_action, a
       // user.message returns 400, so answer the calls first": a prompt after a pause means the
       // paused turn was answered and ended off this stream. Its answer ends; the prompt's is new.
@@ -452,11 +464,11 @@ export class SessionTracker {
         interrupted: false,
         compactions: 0,
         hasGrader: false,
-        // Whose answer the turn is in is fixed now, wherever its later events are read.
-        borrowed: ambient && !ambient.ended ? ambient : undefined,
-        context: state.contextStore.getStore(),
+        // Whose answer the turn is in is fixed when it starts, wherever its later events are read.
+        borrowed: owner.borrowed,
+        context: owner.context,
       };
-      this.#runningAt = undefined;
+      this.#runningAt = this.#runningOwner = undefined;
       if (turn.borrowed) this.#adoptBorrowed(turn);
       else if (turn.continuation) this.#resume(turn);
     }
@@ -492,6 +504,15 @@ export class SessionTracker {
       if (tools.length) interaction.recordToolCall(tools.length, tools);
       interaction.end({ status: 'cancelled', errorType: 'cancelled' });
     }, 'claude-managed-agents.end-paused');
+  }
+
+  /** The caller's interaction and AI context where an event is read now. */
+  #owner(): TurnOwner {
+    const ambient = this.#options.interaction ?? currentInteraction();
+    return {
+      borrowed: ambient && !ambient.ended ? ambient : undefined,
+      context: state.contextStore.getStore(),
+    };
   }
 
   /** Resumes this session's paused answer now, with the tools it was waiting on. */
@@ -691,7 +712,7 @@ export class SessionTracker {
   #finish(end: TurnEnd, at: number | undefined): void {
     const turn = this.#turn;
     this.#turn = undefined;
-    this.#runningAt = undefined;
+    this.#runningAt = this.#runningOwner = undefined;
     if (!turn) return;
     safe(() => this.#end(turn, end, at ?? turn.lastAt), 'claude-managed-agents.finish');
   }
@@ -855,19 +876,16 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
     return this;
   }
 
-  async next(): Promise<IteratorResult<T, undefined>> {
+  async next(...args: [] | [unknown]): Promise<IteratorResult<T, undefined>> {
     if (this.#done) return { done: true, value: undefined };
-    this.#iterator ??=
-      Symbol.asyncIterator in this.#source
-        ? this.#source[Symbol.asyncIterator]()
-        : this.#source[Symbol.iterator]();
+    this.#iterator ??= this.#sourceIterator();
     let done: boolean;
     let value: T;
     this.#pending++;
     try {
       // Read once: a getter that changes or throws is the source's own read result or failure.
-      const result = await this.#iterator.next();
-      done = result.done === true;
+      const result = await this.#iterator.next(...args);
+      done = Boolean(result.done);
       // A finished read's value is not an event: never read it.
       value = (done ? undefined : result.value) as T;
     } catch (error) {
@@ -902,6 +920,15 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
     throw error;
   }
 
+  /** The source's iterator, as `for await` picks it: an async one, else a sync one. */
+  #sourceIterator(): AsyncIterator<T> | Iterator<T> {
+    const source = this.#source as Partial<AsyncIterable<T> & Iterable<T>>;
+    const asyncIterator = source[Symbol.asyncIterator];
+    if (asyncIterator != null)
+      return Reflect.apply<object, [], AsyncIterator<T>>(asyncIterator, source, []);
+    return Reflect.apply(source[Symbol.iterator] as () => Iterator<T>, source, []);
+  }
+
   #finish(failure?: { error: unknown }): void {
     this.#done = true;
     const tracker = this.#tracker;
@@ -933,12 +960,7 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
     }
     try {
       if (this.#iterator) await this.#iterator.return?.();
-      else if (!aborted)
-        await (
-          Symbol.asyncIterator in this.#source
-            ? this.#source[Symbol.asyncIterator]()
-            : this.#source[Symbol.iterator]()
-        ).return?.();
+      else if (!aborted) await this.#sourceIterator().return?.();
     } catch {
       // Closing the source never breaks the caller.
     }

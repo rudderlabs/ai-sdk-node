@@ -1096,4 +1096,67 @@ describe('trackSessionEvents', () => {
       error_type: 'app_error',
     });
   });
+
+  it('keeps a turn in the AI context its session.status_running was read in', async () => {
+    setup();
+    const clientA = checkedClient();
+    const clientB = checkedClient();
+    const events = fixture.scenarios.find((s) => s.name === 'text_turn_capture')!.streams[0]!
+      .events!;
+    expect(events[0]!.type).toBe('session.status_running');
+    const tracked = trackSessionEvents(list(events), { session: { id: 'sesn_running_owner' } });
+    await aiContext({ userId: 'a', analytics: clientA }, async () => {
+      await tracked.next();
+    });
+    await aiContext({ userId: 'b', analytics: clientB }, async () => {
+      for await (const _ of tracked);
+    });
+    expect(clientA.names()).toEqual(['ai_user_prompt_created', 'ai_response_received']);
+    expect(clientB.events).toEqual([]);
+  });
+
+  it('reads a source whose async iterator method is nullish as a sync iterable', async () => {
+    setup();
+    let closed = 0;
+    const sync = (n: number) => ({
+      [Symbol.asyncIterator]: n === 0 ? undefined : null,
+      [Symbol.iterator]: () => ({
+        next: () => ({ done: true as const, value: undefined }),
+        return: () => {
+          closed++;
+          return { done: true as const, value: undefined };
+        },
+      }),
+    });
+    for await (const _ of trackSessionEvents(sync(0) as unknown as Iterable<unknown>, {
+      session: { id: 'sesn_nullish_read' },
+    }));
+    await trackSessionEvents(sync(1) as unknown as Iterable<unknown>, {
+      session: { id: 'sesn_nullish_close' },
+    }).return?.();
+    expect(closed).toBe(1);
+  });
+
+  it('treats any truthy done as finished and passes next() arguments on', async () => {
+    setup();
+    const truthy = {
+      [Symbol.asyncIterator]: () => ({
+        next: () =>
+          Promise.resolve({
+            done: 1 as unknown as true,
+            get value(): undefined {
+              throw new Error('finished value read');
+            },
+          }),
+      }),
+    };
+    for await (const _ of trackSessionEvents(truthy, { session: { id: 'sesn_truthy_done' } }));
+    function* echo(): Generator<unknown, void, unknown> {
+      const answer = yield 'question';
+      yield answer;
+    }
+    const tracked = trackSessionEvents(echo(), { session: { id: 'sesn_next_arg' } });
+    await tracked.next();
+    expect((await tracked.next('answer')).value).toBe('answer');
+  });
 });
