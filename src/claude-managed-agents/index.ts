@@ -388,12 +388,10 @@ export class SessionTracker {
     }
     const at = timeOf(event);
     const thread = str(event.session_thread_id);
-    // Agent and thread status events that name a thread are cross-posted from a subagent thread,
-    // so that thread is a child even when its session.thread_created was not read. A thread no
-    // event named so is unknown, not a child: per the Managed Agents docs (multiagent sessions,
-    // "Interrupting with runs open"), "a user.interrupt with no session_thread_id, or naming the
-    // primary thread, stops the agent's turn", and the primary thread's own events name no thread.
-    if (thread && (type.startsWith('agent.') || type.startsWith('session.thread_')))
+    // Creation and cross-posted agent events identify children. Thread status events also
+    // name the primary thread, so they cannot identify a subagent. An unknown thread's
+    // user and span events belong to this turn until creation or agent events identify it.
+    if (thread && (type.startsWith('agent.') || type === 'session.thread_created'))
       childThreads.add(this.#scope + thread);
     // The app's answer to a subagent's tool, by the tool's ID: the docs say to "answer with the
     // tool_use_id or custom_tool_use_id alone", so answers need not name the thread.
@@ -665,13 +663,15 @@ export class SessionTracker {
         ? this.#open('session.status_running', this.#runningAt)
         : undefined);
     if (!turn) return;
-    // Ends as an exception ends an answer: the app's own is app_error, a timeout is timeout.
-    if (failure) this.#finish(answerEnd(failure.error), undefined);
+    // Waiting on the app survives every stream end, including failures.
+    if (turn.waiting)
+      this.#finish({ status: 'paused', pauseReason: turn.waiting }, undefined, true);
+    // An unfinished caller-owned turn survives a failed stream too.
+    else if (failure) this.#finish(answerEnd(failure.error), undefined, true);
     // A terminal session.error read before the stream ended: the session will not go on.
     else if (turn.state.errorType)
       this.#finish({ status: 'error', errorType: turn.state.errorType }, undefined);
-    else if (turn.waiting) this.#finish({ status: 'paused', pauseReason: turn.waiting }, undefined);
-    else this.#finish({ status: 'cancelled', errorType: 'cancelled' }, undefined);
+    else this.#finish({ status: 'cancelled', errorType: 'cancelled' }, undefined, true);
   }
 
   /** Whether this stream can continue this session's paused or caller-owned turn. */
@@ -1074,12 +1074,12 @@ export class SessionTracker {
   }
 
   /** Records the turn's calls and tools and ends (or pauses) its answer. */
-  #finish(end: TurnEnd, at: number | undefined): void {
+  #finish(end: TurnEnd, at: number | undefined, unfinished = false): void {
     const turn = this.#turn;
     this.#turn = undefined;
     this.#runningAt = this.#runningOwner = this.#runningAnswer = undefined;
     if (!turn) return;
-    safe(() => this.#end(turn, end, at ?? turn.lastAt), 'claude-managed-agents.finish');
+    safe(() => this.#end(turn, end, at ?? turn.lastAt, unfinished), 'claude-managed-agents.finish');
   }
 
   /**
@@ -1150,7 +1150,7 @@ export class SessionTracker {
     return interaction;
   }
 
-  #end(turn: Turn, end: TurnEnd, endAt: number | undefined): void {
+  #end(turn: Turn, end: TurnEnd, endAt: number | undefined, unfinished = false): void {
     // Tools still waiting on the app carry over to the segment that resumes the pause.
     const carry = new Set<string>();
     if (end.status === 'paused' && !turn.borrowed)
@@ -1174,7 +1174,7 @@ export class SessionTracker {
       interaction.hintOutcome(end.status, end.errorType, end.pauseReason);
       // Every unfinished turn carries whole state, even when only an interrupt or blocking remains.
       if (this.#sessionId) {
-        if (end.status === 'paused' || end.status === 'cancelled')
+        if (unfinished || end.status === 'paused' || end.status === 'cancelled')
           borrowedTurns.set(this.#sessionId, { interaction, state: turn.state });
         else borrowedTurns.delete(this.#sessionId);
       }

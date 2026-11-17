@@ -195,6 +195,232 @@ describe('claude-managed-agents fixture', () => {
 });
 
 describe('trackSessionEvents', () => {
+  it.each(
+    ['clean EOF', 'AbortError', 'TimeoutError', 'APIConnectionError', 'Error'].flatMap((ending) =>
+      [false, true].map((borrowed) => [ending, borrowed] as const),
+    ),
+  )('pauses a waiting answer across %s (borrowed %s)', async (ending, borrowed) => {
+    const analytics = setup({ toolBreakdown: true, limits: null });
+    const session = { ...fixture.session, id: `sesn_wait_${ending}_${String(borrowed)}` };
+    const first = [
+      { id: 'wait_running', type: 'session.status_running' },
+      { id: 'wait_prompt', type: 'user.message', content: [] },
+      {
+        id: 'wait_call',
+        type: 'span.model_request_end',
+        is_error: false,
+        model_usage: { input_tokens: 10, output_tokens: 2 },
+      },
+      { id: 'wait_tool', type: 'agent.custom_tool_use', name: 'lookup', input: {} },
+      {
+        id: 'wait_idle',
+        type: 'session.status_idle',
+        stop_reason: { type: 'requires_action', event_ids: ['wait_tool'] },
+      },
+    ];
+    async function* source() {
+      yield* first;
+      if (ending !== 'clean EOF') throw Object.assign(new Error('stream failed'), { name: ending });
+    }
+    const read = async () => {
+      for await (const _ of trackSessionEvents(source(), { session }));
+    };
+    const finish = async () => {
+      for await (const _ of trackSessionEvents(
+        list([
+          {
+            id: 'wait_result',
+            type: 'user.custom_tool_result',
+            custom_tool_use_id: 'wait_tool',
+            is_error: true,
+          },
+          { id: 'wait_end', type: 'session.status_idle', stop_reason: { type: 'end_turn' } },
+        ]),
+        { session },
+      ));
+    };
+    if (borrowed) {
+      await aiInteraction({ userId: 'u' }, async (caller) => {
+        const hint = vi.spyOn(caller, 'hintOutcome');
+        if (ending === 'clean EOF') await read();
+        else await expect(read()).rejects.toThrow('stream failed');
+        expect(hint).toHaveBeenLastCalledWith('paused', undefined, 'deferred_tool');
+        expect(analytics.named('ai_response_received')).toHaveLength(0);
+        await finish();
+      });
+    } else {
+      if (ending === 'clean EOF') await read();
+      else await expect(read()).rejects.toThrow('stream failed');
+      expect(analytics.response()).toMatchObject({
+        response_status: 'paused',
+        tool_call_count: 0,
+      });
+      await finish();
+    }
+    const responses = analytics.named('ai_response_received').map((r) => r.properties);
+    expect(responses.map((r) => r.response_status)).toEqual(
+      borrowed ? ['success'] : ['paused', 'success'],
+    );
+    expect(new Set(responses.map((r) => r.interaction_id)).size).toBe(1);
+    expect(responses.reduce((n, r) => n + Number(r.tool_call_count), 0)).toBe(1);
+    expect(responses.at(-1)!.tool_breakdown).toEqual([
+      expect.objectContaining({ tool_name: 'lookup', call_count: 1, error_count: 1 }),
+    ]);
+  });
+
+  it.each(['clean EOF', 'AbortError', 'TimeoutError', 'APIConnectionError', 'Error'])(
+    'carries an unfinished caller turn across %s and replay',
+    async (ending) => {
+      const analytics = setup({
+        toolBreakdown: true,
+        captureContent: true,
+        emitLlmCalls: true,
+        limits: null,
+      });
+      const session = fixture.session;
+      const first = [
+        { id: 'carry_prompt', type: 'user.message', content: [] },
+        {
+          id: 'carry_call',
+          type: 'span.model_request_end',
+          is_error: false,
+          model_usage: { input_tokens: 10, output_tokens: 2 },
+        },
+        { id: 'carry_tool', type: 'agent.tool_use', name: 'bash', input: {} },
+        { id: 'carry_start', type: 'span.model_request_start' },
+        {
+          id: 'carry_text',
+          type: 'agent.message',
+          content: [{ type: 'text', text: 'carried output' }],
+        },
+      ];
+      async function* source() {
+        yield* first;
+        if (ending !== 'clean EOF')
+          throw Object.assign(new Error('stream failed'), { name: ending });
+      }
+      await aiInteraction({ userId: 'u' }, async () => {
+        const read = async () => {
+          for await (const _ of trackSessionEvents(source(), { session }));
+        };
+        if (ending === 'clean EOF') await read();
+        else await expect(read()).rejects.toThrow('stream failed');
+        for await (const _ of trackSessionEvents(
+          list([
+            ...first,
+            {
+              id: 'carry_result',
+              type: 'agent.tool_result',
+              tool_use_id: 'carry_tool',
+              is_error: true,
+            },
+            {
+              id: 'carry_call_end',
+              type: 'span.model_request_end',
+              is_error: false,
+              model_request_start_id: 'carry_start',
+              model_usage: { input_tokens: 5, output_tokens: 1 },
+            },
+            { id: 'carry_end', type: 'session.status_idle', stop_reason: { type: 'end_turn' } },
+          ]),
+          { session },
+        ));
+        expect(inspectSessions().borrowedTurns.size).toBe(0);
+      });
+      expect(analytics.response()).toMatchObject({
+        response_status: 'success',
+        llm_call_count: 2,
+        tool_call_count: 1,
+      });
+      expect
+        .soft(analytics.response().tool_breakdown)
+        .toEqual([expect.objectContaining({ tool_name: 'bash', call_count: 1, error_count: 1 })]);
+      expect(analytics.named('ai_llm_response_received').at(-1)!.properties.output_text).toBe(
+        'carried output',
+      );
+    },
+  );
+
+  it('cancels a primary-thread interrupt after the cassette thread statuses', async () => {
+    const analytics = setup();
+    const cassette = readCassette('claude-managed-agents-tools.json');
+    const events = cassette.interactions.flatMap(
+      (i) => i.response.events?.map((e) => e.payload as Json) ?? [],
+    );
+    const idle = events.findIndex((e) => e.type === 'session.thread_status_idle');
+    const primary = events[idle]!.session_thread_id;
+    expect(events[1]!.type).toBe('session.thread_status_running');
+    expect(events[1]!.session_thread_id).toBe(primary);
+    for await (const _ of trackSessionEvents(
+      list([
+        ...events.slice(0, idle + 1),
+        { id: 'primary_interrupt', type: 'user.interrupt', session_thread_id: primary },
+        { id: 'primary_end', type: 'session.status_idle', stop_reason: { type: 'end_turn' } },
+      ]),
+      { session: fixture.session },
+    ));
+    expect(analytics.response()).toMatchObject({
+      response_status: 'cancelled',
+      error_type: 'cancelled',
+    });
+  });
+
+  it.each([
+    ['option', 'context', 'session', 'option'],
+    [undefined, 'context', 'session', 'context'],
+    [undefined, undefined, 'session', 'session'],
+    [undefined, undefined, undefined, undefined],
+  ])(
+    'resolves conversation IDs in order (%s, %s, %s)',
+    async (option, context, sessionId, expected) => {
+      const analytics = setup();
+      const streams = fixture.scenarios.find((s) => s.name === 'two_turns')!.streams;
+      const read = async () => {
+        for await (const _ of trackSessionEvents(list(streams[0]!.events!), {
+          conversationId: option,
+          session: sessionId ? { id: sessionId } : undefined,
+          model: fixture.price.model,
+        }));
+      };
+      await aiContext({ conversationId: context }, read);
+      const ids = analytics.named('ai_response_received').map((r) => r.properties.conversation_id);
+      expect(ids).toHaveLength(2);
+      expect(ids[0]).toEqual(expected ?? expect.any(String));
+      expect(ids[1]).toBe(ids[0]);
+      if (!expected) {
+        await read();
+        const next = analytics
+          .named('ai_response_received')
+          .slice(2)
+          .map((r) => r.properties.conversation_id);
+        expect(next).toHaveLength(2);
+        expect(next[0]).not.toBe(ids[0]);
+        expect(next[1]).toBe(next[0]);
+      }
+    },
+  );
+
+  it.each([
+    ['billing_error', 'rate_limit'],
+    ['credential_host_unreachable_error', 'connection_error'],
+    ['repository_forbidden_error', 'auth_error'],
+  ])('maps session %s to %s', async (kind, errorType) => {
+    const analytics = setup();
+    for await (const _ of trackSessionEvents(
+      list([
+        { id: 'mapping_prompt', type: 'user.message', content: [] },
+        { id: 'mapping_error', type: 'session.error', error: { type: kind } },
+        {
+          id: 'mapping_idle',
+          type: 'session.status_idle',
+          stop_reason: { type: 'retries_exhausted' },
+        },
+      ]),
+      { session: fixture.session },
+    ));
+    expect(analytics.response()).toMatchObject({ response_status: 'error', error_type: errorType });
+  });
+
   it('reports into the active aiInteraction without ending it', async () => {
     const analytics = setup();
     const events = fixture.scenarios.find((s) => s.name === 'two_turns')!.streams[0]!.events!;
@@ -905,7 +1131,7 @@ describe('trackSessionEvents', () => {
       { id: 'sevt_kid_u', type: 'user.message', content: [], processed_at: at },
       {
         id: 'sevt_kid_s',
-        type: 'session.thread_status_running',
+        type: 'agent.thinking',
         session_thread_id: 'sthr_kid',
         processed_at: at,
       },
