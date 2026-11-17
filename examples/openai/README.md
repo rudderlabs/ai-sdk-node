@@ -36,7 +36,7 @@ Runs the example against the mock LLM server and mock data plane (scripted answe
 | `ai_user_action`         | Thumbs-up after the answer                | `interaction_id` (same as the response), `action_type` = `feedback_given`, `action_details.feedback_value` = 1                |
 | `ai_otel_span`           | With `EMIT_SPANS=1`, the call finished    | `span_name` = `chat <model>`, `gen_ai.operation_name` = `chat`, `interaction_id` (same as the response), token counts         |
 
-All three carry `userId` = `user_42` and the placeholder `anonymousId`; `context.wrapperLibrary.integration` is `openai` on the AI events and `manual` on `ai_user_action`.
+All three carry `userId` = `user_42` and the placeholder `anonymousId`; `context.wrapperLibrary.integration` is `openai` on the AI events, `manual` on `ai_user_action` and `tracing` on `ai_otel_span`.
 
 Live, through the recording proxy, with every event checked against the recording:
 
