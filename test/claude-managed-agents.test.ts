@@ -13,6 +13,10 @@ import type { PausedInteraction } from '../src/core/interaction.ts';
 import { isolated } from '../src/core/classify.ts';
 import {
   resetSessions,
+  SessionTracker,
+  STREAM_LOCAL_TURN_KEYS,
+  TURN_FIELD_COVERAGE,
+  inspectSessions,
   trackSessionEvents,
   type ManagedAgentsSession,
   type ManagedAgentsTrackingOptions,
@@ -2046,5 +2050,212 @@ describe('trackSessionEvents', () => {
     expect(
       analytics.named('ai_llm_response_received').map((e) => e.properties.output_text),
     ).toEqual(['Hi']);
+  });
+});
+
+describe('whole turn state', () => {
+  const event = (type: string, extra: Json = {}): Json => ({ type, ...extra });
+  const call = (extra: Json = {}) =>
+    event('span.model_request_end', {
+      model_usage: { input_tokens: 10, output_tokens: 2 },
+      ...extra,
+    });
+  const idle = (type = 'end_turn', eventIds: string[] = []) =>
+    event('session.status_idle', { stop_reason: { type, event_ids: eventIds } });
+
+  // Each assertion has an uninterrupted control with the same events and initial options.
+  async function across(
+    path: 'reconnect' | 'pause',
+    first: Json[],
+    second: Json[],
+    assert: (analytics: ReturnType<typeof setup>) => void,
+    changed: ManagedAgentsTrackingOptions = {},
+    controlFirst = first,
+  ) {
+    for (const split of [false, true]) {
+      resetSessions();
+      const analytics = setup({ emitLlmCalls: true, captureContent: true, toolBreakdown: true });
+      registerPrice('claude-haiku-5-5', {
+        provider: 'anthropic',
+        inputPerMtok: 1,
+        outputPerMtok: 2,
+      });
+      registerPrice('different-model', {
+        provider: 'anthropic',
+        inputPerMtok: 100,
+        outputPerMtok: 200,
+      });
+      const options = {
+        session: { id: 'whole-state' },
+        model: 'claude-haiku-5-5',
+        agentName: 'original',
+      };
+      const run = async () => {
+        if (split) {
+          await consume(
+            { events: [...first, ...(path === 'pause' ? [idle('requires_action')] : [])] },
+            options,
+          );
+          await consume({ events: second }, { ...options, ...changed });
+        } else await consume({ events: [...controlFirst, ...second] }, options);
+      };
+      if (path === 'reconnect') await aiInteraction({ userId: 'u' }, run);
+      else await run();
+      assert(analytics);
+    }
+  }
+
+  it.each(['reconnect', 'pause'] as const)(
+    'request keeps starting model and agent across %s',
+    async (path) => {
+      await across(
+        path,
+        [event('user.message'), event('span.model_request_start', { id: 'request' })],
+        [call({ model_request_start_id: 'request' }), idle()],
+        (a) =>
+          expect(a.named('ai_llm_response_received').map((e) => e.properties)).toEqual([
+            expect.objectContaining({
+              model: 'claude-haiku-5-5',
+              agent_name: 'original',
+              cost_usd: 0.000014,
+            }),
+          ]),
+        { model: 'different-model', agentName: 'replacement' },
+      );
+    },
+  );
+
+  it.each(['reconnect', 'pause'] as const)('interrupt survives %s', async (path) => {
+    await across(path, [event('user.message'), event('user.interrupt')], [call(), idle()], (a) =>
+      expect(a.named('ai_response_received').at(-1)!.properties.response_status).toBe('cancelled'),
+    );
+  });
+
+  it.each(['reconnect', 'pause'] as const)('grader keeps primary model across %s', async (path) => {
+    await across(
+      path,
+      [
+        event('user.message'),
+        call(),
+        event('agent.thread_context_compacted'),
+        event('span.outcome_evaluation_start', { id: 'grader' }),
+      ],
+      [
+        event('span.outcome_evaluation_end', {
+          outcome_evaluation_start_id: 'grader',
+          usage: { input_tokens: 100 },
+        }),
+        idle(),
+      ],
+      (a) => {
+        const responses = a.named('ai_response_received').map((e) => e.properties);
+        expect(responses.at(-1)!.primary_model).toBe('claude-haiku-5-5');
+        expect(responses.reduce((n, p) => n + Number(p.compaction_count ?? 0), 0)).toBe(1);
+        expect(responses.reduce((n, p) => n + Number(p.llm_call_count), 0)).toBe(2);
+      },
+    );
+  });
+
+  it.each(['reconnect', 'pause'] as const)(
+    'retry error without request start survives %s',
+    async (path) => {
+      await across(
+        path,
+        [
+          event('user.message'),
+          event('agent.message', { content: [{ type: 'text', text: 'partial' }] }),
+          event('session.error', {
+            error: { type: 'model_rate_limited_error', retry_status: { type: 'retrying' } },
+          }),
+        ],
+        [call({ is_error: true }), idle()],
+        (a) =>
+          expect(a.named('ai_llm_response_received').at(-1)!.properties.error_type).toBe(
+            'rate_limit',
+          ),
+        {},
+        // The uninterrupted control reads the start; the split stream joins mid-request.
+        [
+          event('user.message'),
+          event('span.model_request_start', { id: 'uninterrupted-start' }),
+          event('agent.message', { content: [{ type: 'text', text: 'partial' }] }),
+          event('session.error', {
+            error: { type: 'model_rate_limited_error', retry_status: { type: 'retrying' } },
+          }),
+        ],
+      );
+    },
+  );
+
+  it.each(['reconnect', 'pause'] as const)('subagent approval alone survives %s', async (path) => {
+    await across(
+      path,
+      [
+        event('user.message'),
+        event('agent.tool_use', {
+          id: 'child-tool',
+          session_thread_id: 'child',
+          evaluated_permission: 'ask',
+          name: 'approval',
+        }),
+      ],
+      [event('agent.thinking'), idle('requires_action', ['child-tool'])],
+      (a) =>
+        expect(a.named('ai_response_received').at(-1)!.properties.pause_reason).toBe('approval'),
+    );
+  });
+
+  it('covers every real opened turn field with state or the explicit stream-local list', () => {
+    expect(TURN_FIELD_COVERAGE).toBe(true);
+    setup();
+    const tracker = new SessionTracker({});
+    tracker.observe(event('user.message'));
+    // Any runtime field added outside state must be an explicit local exception.
+    for (const key of Object.keys(tracker.inspectTurn()!))
+      expect(['state', ...STREAM_LOCAL_TURN_KEYS]).toContain(key);
+    expect(
+      Object.keys(tracker.inspectTurn()!).filter(
+        (key) => !(STREAM_LOCAL_TURN_KEYS as readonly string[]).includes(key),
+      ),
+    ).toEqual(['state']);
+    tracker.close();
+  });
+
+  it('bounds carried entries and every TurnState map and evicts the oldest', () => {
+    setup({ limits: { maxMapEntries: 2 } });
+    const tracker = new SessionTracker({ session: { id: 'inspect' } });
+    tracker.observe(event('user.message'));
+    const turn = tracker.inspectTurn()!;
+    for (const map of [
+      turn.state.starts,
+      turn.state.recorded,
+      turn.state.blocking,
+      turn.state.tools,
+    ]) {
+      // The maps' value types differ; only key order and retention matter here.
+      const entries = map as Map<string, unknown>;
+      for (const key of ['oldest', 'middle', 'newest']) entries.set(key, undefined);
+      expect([...entries.keys()]).toEqual(['middle', 'newest']);
+    }
+    // Clear synthetic drafts before normal end/flush consumes them.
+    turn.state.tools.clear();
+    tracker.close();
+    resetSessions();
+    for (const borrowed of [false, true]) {
+      const interaction = borrowed ? startInteraction({ emitPrompt: false }) : undefined;
+      for (const id of ['oldest', 'middle', 'newest']) {
+        const next = new SessionTracker({ session: { id }, interaction });
+        next.observe(event('user.message'));
+        next.observe(idle('requires_action'));
+        next.close();
+      }
+      const maps = inspectSessions();
+      expect([...(borrowed ? maps.borrowedTurns : maps.pausedTurns).keys()]).toEqual([
+        'middle',
+        'newest',
+      ]);
+      interaction?.end();
+      resetSessions();
+    }
   });
 });
