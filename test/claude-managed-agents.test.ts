@@ -2005,4 +2005,46 @@ describe('trackSessionEvents', () => {
     expect(ids).toHaveLength(2);
     expect(new Set([...ids, snapshot.interaction_id]).size).toBe(3);
   });
+
+  it("keeps a request's output across a reconnect when its start was not read", async () => {
+    const analytics = setup({ emitLlmCalls: true, captureContent: true });
+    const at = (ms: number) => new Date(Date.parse('2026-11-16T10:00:00.000Z') + ms).toISOString();
+    const first = [
+      {
+        id: 'sevt_rt_u',
+        type: 'user.message',
+        content: [{ type: 'text', text: 'Q' }],
+        processed_at: at(0),
+      },
+      {
+        id: 'sevt_rt_a',
+        type: 'agent.message',
+        content: [{ type: 'text', text: 'Hi' }],
+        processed_at: at(100),
+      },
+    ];
+    const second = [
+      {
+        id: 'sevt_rt_e',
+        type: 'span.model_request_end',
+        is_error: false,
+        model_usage: { input_tokens: 10, output_tokens: 2 },
+        processed_at: at(200),
+      },
+      {
+        id: 'sevt_rt_i',
+        type: 'session.status_idle',
+        stop_reason: { type: 'end_turn' },
+        processed_at: at(300),
+      },
+    ];
+    const session = { id: 'sesn_reconnect_text', agent: { model: 'claude-haiku-5-5' } };
+    await aiInteraction({ userId: 'u' }, async () => {
+      for await (const _ of trackSessionEvents(list(first), { session }));
+      for await (const _ of trackSessionEvents(list(second), { session }));
+    });
+    expect(
+      analytics.named('ai_llm_response_received').map((e) => e.properties.output_text),
+    ).toEqual(['Hi']);
+  });
 });

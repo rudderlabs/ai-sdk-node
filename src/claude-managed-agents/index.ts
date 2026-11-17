@@ -986,7 +986,13 @@ export class SessionTracker {
       interaction.keepAnswer(turn.answer);
       interaction.hintOutcome(end.status, end.errorType, end.pauseReason);
       // A reconnect in the same interaction settles the tools still open.
-      if (this.#sessionId && (turn.recorded.size || turn.starts.size))
+      // Anything a later stream finishes: open requests, a request's output or error, tools.
+      const pending =
+        turn.recorded.size ||
+        turn.starts.size ||
+        turn.requestText !== undefined ||
+        turn.modelError !== undefined;
+      if (this.#sessionId && pending)
         borrowedTurns.set(this.#sessionId, {
           interaction,
           blocking: [...turn.blocking.entries()],
