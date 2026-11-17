@@ -1241,7 +1241,9 @@ export class Interaction {
     const o = safe(() => resolveOptions(options ?? {}), 'Interaction') ?? resolveOptions({});
     this.#startedAt = o.startedAt;
     this.#started = performance.now() - (Date.now() - this.#startedAt);
-    // Snapshot identity and scope are authoritative even when an optional field is absent.
+    // Snapshot identity and scope are authoritative even when an optional field is absent. The
+    // snapshot carries no client, message context or disconnect check: those resolve as for a new
+    // run (the restoring options, then the ambient aiContext), so the run keeps its owner's client.
     if (resume) {
       o.userId = resume.userId;
       o.anonymousId = resume.anonymousId;
@@ -1251,9 +1253,6 @@ export class Interaction {
       o.onBehalfOf = resume.onBehalfOf;
       o.agentVersion = resume.agentVersion;
       o.variant = resume.variant;
-      o.context = undefined;
-      o.explicitAnalytics = options.analytics;
-      o.disconnected = undefined;
     }
     this.userId = o.userId;
     this.anonymousId = o.anonymousId;

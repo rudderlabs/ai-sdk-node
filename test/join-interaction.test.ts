@@ -320,6 +320,8 @@ it.each(['open', 'resumed', 'restored'] as const)(
   async (phase) => {
     const a = setup();
     const callerAnalytics = checkedClient();
+    // Restoring keeps the snapshot's identity; client and message context resolve as for a new run.
+    const restoreAnalytics = checkedClient();
     const identity = {
       userId: 'joined',
       anonymousId: 'joined-anon',
@@ -341,8 +343,8 @@ it.each(['open', 'resumed', 'restored'] as const)(
         target = sdk.aiContext(
           {
             userId: 'restore-caller',
-            analytics: callerAnalytics,
-            context: { app: 'restore-caller' },
+            analytics: restoreAnalytics,
+            context: { sessionId: 'restore-session', app: 'restore-app' },
           },
           () =>
             sdk.startInteraction({
@@ -351,6 +353,11 @@ it.each(['open', 'resumed', 'restored'] as const)(
             }),
         );
     }
+    const owner = phase === 'restored' ? restoreAnalytics : a;
+    const ownerContext =
+      phase === 'restored'
+        ? { sessionId: 'restore-session', app: 'restore-app' }
+        : { sessionId: 'joined-session', app: 'joined-app' };
     await sdk.aiContext(
       {
         userId: 'caller',
@@ -368,10 +375,8 @@ it.each(['open', 'resumed', 'restored'] as const)(
         await sdk.joinInteraction({ interactionId: target.id }, async () => {
           await Promise.resolve();
           expect(sdk.currentContext()).toMatchObject(identity);
-          expect(sdk.currentContext()?.analytics).toBe(a);
-          expect(sdk.currentContext()?.context).toEqual(
-            phase === 'restored' ? undefined : { sessionId: 'joined-session', app: 'joined-app' },
-          );
+          expect(sdk.currentContext()?.analytics).toBe(owner);
+          expect(sdk.currentContext()?.context).toEqual(ownerContext);
           sdk.trackAction({ interactionId: target.id, actionType: 'feedback_given' });
           sdk.trackScore({
             interactionId: target.id,
@@ -394,17 +399,17 @@ it.each(['open', 'resumed', 'restored'] as const)(
       },
     );
     target.end();
-    const action = a.one('ai_user_action');
+    const action = owner.one('ai_user_action');
     expect(action.userId).toBe('joined');
     expect(action.properties).toMatchObject({
       conversation_id: 'joined-conv',
       account_id: 'joined-account',
     });
-    expect(action.context.sessionId).toBe(phase === 'restored' ? undefined : 'joined-session');
-    expect(action.context.app).toBe(phase === 'restored' ? undefined : 'joined-app');
+    expect(action.context).toMatchObject(ownerContext);
     expect(callerAnalytics.events).toHaveLength(0);
+    if (owner !== a) expect(a.named('ai_user_action')).toHaveLength(0);
     for (const name of ['ai_interaction_scored', 'ai_interaction_classified']) {
-      const event = a.one(name);
+      const event = owner.one(name);
       expect(event.userId).toBe('joined');
       expect(event.properties).toMatchObject({
         conversation_id: 'joined-conv',
@@ -414,7 +419,7 @@ it.each(['open', 'resumed', 'restored'] as const)(
         agent_version: 'joined-version',
         variant: 'joined-variant',
       });
-      expect(event.context.sessionId).toBe(phase === 'restored' ? undefined : 'joined-session');
+      expect(event.context).toMatchObject(ownerContext);
     }
   },
 );
