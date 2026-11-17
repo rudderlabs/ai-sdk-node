@@ -637,7 +637,7 @@ function canonicalPendingCall(record: unknown): unknown {
   if (!record || typeof record !== 'object' || Array.isArray(record)) return record;
   const r = record as Record<string, unknown>;
   const edges = ['started', 'ended'];
-  // Only an older encoding is copied, so fields the SDK never reads stay untouched.
+  // Normalize only fields the SDK reads; extension accessors must never run.
   const legacy =
     (!('matched' in r) && 'twin_matched' in r) ||
     (!('usage_known' in r) && typeof r.usage_unknown === 'boolean') ||
@@ -646,7 +646,24 @@ function canonicalPendingCall(record: unknown): unknown {
       return typeof at === 'string' || (at === undefined && typeof r[`${edge}_ns`] === 'number');
     });
   if (!legacy) return record;
-  const p = { ...r };
+  const keys = [
+    ...PENDING_CALL_FIELDS.map(([key]) => key),
+    'last',
+    'last_ok',
+    'history_only',
+    'unpriced',
+    'fees_unknown',
+    'span_source',
+    'rule_outcome',
+    'uncredited',
+    'twin_matched',
+    'usage_unknown',
+    'started_ns',
+    'ended_ns',
+  ];
+  const p: Record<string, unknown> = Object.fromEntries(
+    keys.filter((key) => key in r).map((key) => [key, r[key]]),
+  );
   if (!('matched' in p) && 'twin_matched' in p) p.matched = p.twin_matched;
   if (!('usage_known' in p) && typeof p.usage_unknown === 'boolean')
     p.usage_known = !p.usage_unknown;

@@ -1145,3 +1145,51 @@ it.each(['segment', 'in-process', 'json'])(
     }
   },
 );
+
+it.each(['twin_matched', 'usage_unknown', 'rfc3339', 'nanoseconds'])(
+  'review137 legacy normalization ignores unused getters (%s)',
+  (encoding) => {
+    const a = setup({ emitLlmCalls: true });
+    const original = startInteraction({ userId: 'original-run' });
+    const track = a.track.bind(a);
+    a.track = (m) => {
+      track(m);
+      if (m.properties?.response_status === 'paused')
+        original.recordCall({ ...span, responseId: 'legacy', inputTokens: 10 });
+    };
+    const snapshot = original.pause() as PausedInteraction & {
+      pending_calls: Array<Record<string, unknown>>;
+    };
+    a.track = track;
+    const record = snapshot.pending_calls[0]!;
+    if (encoding === 'twin_matched') {
+      record.twin_matched = record.matched;
+      delete record.matched;
+    } else if (encoding === 'usage_unknown') {
+      record.usage_unknown = !record.usage_known;
+      delete record.usage_known;
+    } else
+      for (const edge of ['started', 'ended']) {
+        const at = Number(record[`${edge}_at`]);
+        if (encoding === 'rfc3339') record[`${edge}_at`] = new Date(at).toISOString();
+        else {
+          record[`${edge}_ns`] = at * 1e6;
+          Reflect.deleteProperty(record, `${edge}_at`);
+        }
+      }
+    let reads = 0;
+    Object.defineProperty(record, 'app_extension', {
+      enumerable: true,
+      get() {
+        reads++;
+        throw new Error('unused');
+      },
+    });
+    const restored = startInteraction({ resume: snapshot });
+    restored.end();
+    expect(reads).toBe(0);
+    expect(restored.id).toBe(original.id);
+    expect(segments(a).at(-1)).toMatchObject({ llm_call_count: 1, total_input_tokens: 10 });
+    expect(a.named('ai_response_received').at(-1)!.userId).toBe('original-run');
+  },
+);
