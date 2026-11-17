@@ -674,7 +674,13 @@ function canonicalPendingCall(record: unknown): unknown {
   for (const edge of edges) {
     if (`${edge}_at` in r) {
       const at = p[`${edge}_at`];
-      if (typeof at === 'string') p[`${edge}_at`] = Date.parse(at);
+      if (typeof at === 'string') {
+        const milliseconds = Date.parse(at);
+        // Date.parse truncates RFC3339Nano fractions to whole milliseconds.
+        const fraction = at.match(/\.(\d+)(?=Z$|[+-]\d{2}:\d{2}$)/i);
+        const fractionalMs = fraction ? Number(`0.${fraction[1]}`) * 1000 : 0;
+        p[`${edge}_at`] = milliseconds + (fractionalMs - Math.trunc(fractionalMs));
+      }
     } else {
       const ns = r[`${edge}_ns`];
       if (typeof ns === 'number') p[`${edge}_at`] = ns / 1e6;

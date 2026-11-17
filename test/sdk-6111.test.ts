@@ -451,7 +451,7 @@ it.each(
   },
 );
 
-it('F11 writes the shared pending-call keys, which Python and Go write too', () => {
+it('F11 writes shared pending-call keys with staged timestamp encodings', () => {
   const a = setup({ emitLlmCalls: true });
   const i = startInteraction({ userId: 'u' });
   const track = a.track.bind(a);
@@ -479,9 +479,16 @@ it('F11 writes the shared pending-call keys, which Python and Go write too', () 
   const fixture = (by: string) =>
     crossSdk.snapshots.find((s) => s.written_by === by)?.snapshot.pending_calls ?? [];
   expect(written).toEqual(fixture('node'));
-  // Every key Node.js writes has the same value in the other two; they may add keys of their own.
   for (const by of ['python', 'go'])
-    fixture('node').forEach((record, n) => expect(fixture(by)[n]).toMatchObject(record));
+    fixture('node').forEach((record, n) => {
+      const other = { ...fixture(by)[n] } as Record<string, unknown>;
+      if (by === 'go')
+        for (const key of ['started_at', 'ended_at']) {
+          expect(typeof other[key]).toBe('string');
+          other[key] = Date.parse(other[key] as string);
+        }
+      expect(other).toMatchObject(record);
+    });
 });
 
 it.each(
@@ -1568,5 +1575,30 @@ it.each(['segment', 'in-process', 'json'] as const)(
       byok: false,
       credits: 100,
     });
+  },
+);
+
+it.each(['epoch-ms', 'rfc3339'])(
+  'restored fractional timestamps preserve the twin matching boundary (%s)',
+  (encoding) => {
+    const a = setup({ emitLlmCalls: true });
+    const snapshot = portable(crossSdk.snapshots.find((e) => e.written_by === 'node')!.snapshot);
+    snapshot.pending_calls = [snapshot.pending_calls![0]!];
+    const record = snapshot.pending_calls[0]!;
+    record.started_at = encoding === 'epoch-ms' ? 100.25 : '1970-01-01T00:00:00.10025Z';
+    record.ended_at = encoding === 'epoch-ms' ? 110.75 : '1970-01-01T00:00:00.11075Z';
+    const i = startInteraction({ resume: snapshot });
+    expect(i.id).toBe(snapshot.interaction_id);
+    i.recordCall({
+      ...span,
+      model: 'example-model',
+      integration: 'openai',
+      inputTokens: 10,
+      startedAt: 111.5,
+      endedAt: 121.5,
+    });
+    i.end();
+    expect(segments(a).at(-1)).toMatchObject({ llm_call_count: 1, total_input_tokens: 10 });
+    expect(a.named('ai_llm_response_received')).toHaveLength(1);
   },
 );
