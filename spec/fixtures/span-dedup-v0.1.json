@@ -865,6 +865,281 @@
       "other_processors_see": [
         "o"
       ]
+    },
+    {
+      "name": "oversized-sdk-replacement-content-first",
+      "description": "Fixed numeric arrays cannot shorten; shed content before larger non-content arrays, then largest first, retaining the mandatory core.",
+      "emit_spans": true,
+      "capture_content": true,
+      "tree": {
+        "kind": "interaction",
+        "label": "A",
+        "anonymous_id": "anon",
+        "conversation_id": "conversation",
+        "children": [
+          {
+            "kind": "otel",
+            "label": "o",
+            "operation": "chat",
+            "children": [
+              {
+                "kind": "integration",
+                "label": "m",
+                "operation": "chat",
+                "initial_attributes": {
+                  "gen_ai.provider.name": "openai",
+                  "gen_ai.system": "openai",
+                  "gen_ai.request.model": "m"
+                },
+                "completion_attributes": {
+                  "gen_ai.input.messages": {
+                    "repeat": 7,
+                    "count": 400
+                  },
+                  "optional.large": {
+                    "repeat": 7,
+                    "count": 1600
+                  },
+                  "optional.medium": {
+                    "repeat": 7,
+                    "count": 100
+                  },
+                  "optional.tiny": true
+                },
+                "start_time_ms": 1760000000000,
+                "end_time_ms": 1760000001500
+              }
+            ]
+          }
+        ]
+      },
+      "expected_spans": [
+        {
+          "label": "m",
+          "parent": null,
+          "replaces": "o",
+          "attribute_keys": [
+            "gen_ai.conversation.id",
+            "gen_ai.operation.name",
+            "gen_ai.provider.name",
+            "gen_ai.request.model",
+            "gen_ai.system",
+            "optional.large",
+            "optional.medium",
+            "optional.tiny",
+            "rudderstack.anonymous_id",
+            "rudderstack.interaction_id",
+            "rudderstack.span_source",
+            "user.id"
+          ],
+          "shed_attribute_keys": [
+            "gen_ai.input.messages"
+          ],
+          "truncated": true
+        }
+      ],
+      "call_span": null,
+      "other_processors_see": [
+        "o"
+      ]
+    },
+    {
+      "name": "oversized-sdk-replacement-largest-next",
+      "description": "Fixed numeric arrays cannot shorten; shed content before larger non-content arrays, then largest first, retaining the mandatory core.",
+      "emit_spans": true,
+      "capture_content": true,
+      "tree": {
+        "kind": "interaction",
+        "label": "A",
+        "anonymous_id": "anon",
+        "conversation_id": "conversation",
+        "children": [
+          {
+            "kind": "otel",
+            "label": "o",
+            "operation": "chat",
+            "children": [
+              {
+                "kind": "integration",
+                "label": "m",
+                "operation": "chat",
+                "initial_attributes": {
+                  "gen_ai.provider.name": "openai",
+                  "gen_ai.system": "openai",
+                  "gen_ai.request.model": "m"
+                },
+                "completion_attributes": {
+                  "gen_ai.input.messages": {
+                    "repeat": 7,
+                    "count": 400
+                  },
+                  "optional.large": {
+                    "repeat": 7,
+                    "count": 2400
+                  },
+                  "optional.medium": {
+                    "repeat": 7,
+                    "count": 100
+                  },
+                  "optional.tiny": true
+                },
+                "start_time_ms": 1760000000000,
+                "end_time_ms": 1760000001500
+              }
+            ]
+          }
+        ]
+      },
+      "expected_spans": [
+        {
+          "label": "m",
+          "parent": null,
+          "replaces": "o",
+          "attribute_keys": [
+            "gen_ai.conversation.id",
+            "gen_ai.operation.name",
+            "gen_ai.provider.name",
+            "gen_ai.request.model",
+            "gen_ai.system",
+            "optional.medium",
+            "optional.tiny",
+            "rudderstack.anonymous_id",
+            "rudderstack.interaction_id",
+            "rudderstack.span_source",
+            "user.id"
+          ],
+          "shed_attribute_keys": [
+            "gen_ai.input.messages",
+            "optional.large"
+          ],
+          "truncated": true
+        }
+      ],
+      "call_span": null,
+      "other_processors_see": [
+        "o"
+      ]
+    },
+    {
+      "name": "oversized-sdk-replacement-largest-then-medium",
+      "description": "Fixed numeric arrays cannot shorten; shed content before larger non-content arrays, then largest first, retaining the mandatory core.",
+      "emit_spans": true,
+      "capture_content": true,
+      "tree": {
+        "kind": "interaction",
+        "label": "A",
+        "anonymous_id": "anon",
+        "conversation_id": "conversation",
+        "children": [
+          {
+            "kind": "otel",
+            "label": "o",
+            "operation": "chat",
+            "children": [
+              {
+                "kind": "integration",
+                "label": "m",
+                "operation": "chat",
+                "initial_attributes": {
+                  "gen_ai.provider.name": "openai",
+                  "gen_ai.system": "openai",
+                  "gen_ai.request.model": "m"
+                },
+                "completion_attributes": {
+                  "gen_ai.input.messages": {
+                    "repeat": 7,
+                    "count": 2000
+                  },
+                  "optional.large": {
+                    "repeat": 7,
+                    "count": 2400
+                  },
+                  "optional.medium": {
+                    "repeat": 7,
+                    "count": 2200
+                  },
+                  "optional.tiny": true
+                },
+                "start_time_ms": 1760000000000,
+                "end_time_ms": 1760000001500
+              }
+            ]
+          }
+        ]
+      },
+      "expected_spans": [
+        {
+          "label": "m",
+          "parent": null,
+          "replaces": "o",
+          "attribute_keys": [
+            "gen_ai.conversation.id",
+            "gen_ai.operation.name",
+            "gen_ai.provider.name",
+            "gen_ai.request.model",
+            "gen_ai.system",
+            "optional.tiny",
+            "rudderstack.anonymous_id",
+            "rudderstack.interaction_id",
+            "rudderstack.span_source",
+            "user.id"
+          ],
+          "shed_attribute_keys": [
+            "gen_ai.input.messages",
+            "optional.large",
+            "optional.medium"
+          ],
+          "truncated": true
+        }
+      ],
+      "call_span": null,
+      "other_processors_see": [
+        "o"
+      ]
+    },
+    {
+      "name": "oversized-non-dedup-sdk-span-still-dropped",
+      "description": "The same completion without OTel suppression remains oversized after string truncation and is dropped.",
+      "emit_spans": true,
+      "capture_content": true,
+      "tree": {
+        "kind": "interaction",
+        "label": "A",
+        "anonymous_id": "anon",
+        "conversation_id": "conversation",
+        "children": [
+          {
+            "kind": "integration",
+            "label": "m",
+            "operation": "chat",
+            "initial_attributes": {
+              "gen_ai.provider.name": "openai",
+              "gen_ai.system": "openai",
+              "gen_ai.request.model": "m"
+            },
+            "completion_attributes": {
+              "gen_ai.input.messages": {
+                "repeat": 7,
+                "count": 2000
+              },
+              "optional.large": {
+                "repeat": 7,
+                "count": 2400
+              },
+              "optional.medium": {
+                "repeat": 7,
+                "count": 2200
+              },
+              "optional.tiny": true
+            },
+            "start_time_ms": 1760000000000,
+            "end_time_ms": 1760000001500
+          }
+        ]
+      },
+      "expected_spans": [],
+      "call_span": null,
+      "other_processors_see": []
     }
   ]
 }

@@ -21,6 +21,8 @@ const mandatorySummary = new Set([
   'conversation_id',
 ]);
 
+const compareKeys = (a: string, b: string) => Buffer.compare(Buffer.from(a), Buffer.from(b));
+
 /** One definition of the core admitted before suppression and retained during shedding. */
 export function mandatorySpanCore(message: SpanTrackMessage): SpanTrackMessage {
   const core = structuredClone(message);
@@ -51,7 +53,10 @@ export function mandatorySpanCore(message: SpanTrackMessage): SpanTrackMessage {
 /** Space for completion's duration/status and a parent ID assigned by delayed integrations. */
 export const SPAN_COMPLETION_RESERVE_BYTES = 96;
 
-/** Drop whole optional fields, content first, then largest first, keeping the admitted core. */
+/** FIXTURE-FORMAT.md#sdk-span-delivery-budget is the shared shedding contract.
+ * Content first, then other optional fields; each group is largest compact-JSON value first.
+ * Equal sizes retain collection order; keyed collections use UTF-8 key order.
+ */
 export function shedSpanAttributes(
   message: SpanTrackMessage,
   admitted: SpanTrackMessage,
@@ -75,7 +80,7 @@ export function shedSpanAttributes(
     candidates.push({ content, bytes: jsonByteLength(value), remove });
   };
   const attributes = (values: OtlpKeyValue[], mandatory = false) => {
-    for (const entry of [...values]) {
+    for (const entry of [...values].sort((a, b) => compareKeys(a.key, b.key))) {
       if (mandatory && admittedAttributes.has(entry.key)) continue;
       add(entry, isContentAttribute(entry.key, scope.scope.name), () => {
         values.splice(values.indexOf(entry), 1);
@@ -93,9 +98,9 @@ export function shedSpanAttributes(
     add(span.status.message, true, () => delete span.status.message);
   if (properties.status_message !== undefined)
     add(properties.status_message, true, () => delete properties.status_message);
-  for (const [key, value] of Object.entries(summary))
+  for (const [key, value] of Object.entries(summary).sort(([a], [b]) => compareKeys(a, b)))
     if (!(key in coreSummary)) add(value, false, () => Reflect.deleteProperty(summary, key));
-  for (const [key, value] of Object.entries(properties))
+  for (const [key, value] of Object.entries(properties).sort(([a], [b]) => compareKeys(a, b)))
     if (!(key in core.properties)) add(value, false, () => Reflect.deleteProperty(properties, key));
   for (const key of ['droppedAttributesCount', 'droppedEventsCount', 'droppedLinksCount'] as const)
     if (span[key] !== undefined) add(span[key], false, () => Reflect.deleteProperty(span, key));

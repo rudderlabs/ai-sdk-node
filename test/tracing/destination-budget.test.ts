@@ -1,4 +1,5 @@
 import { expect, it } from 'vitest';
+import type { OtlpTraceRequest } from '../../src/tracing/otlp.ts';
 import {
   normalizedSpanDeliveryCore,
   normalizedSpanToTrackMessage,
@@ -150,4 +151,36 @@ it('keeps the message ID consistent with final framework span IDs during core fa
   expect(jsonByteLength(message)).toBeLessThanOrEqual(32_000);
   expect(message.properties).toMatchObject({ truncated: true, trace_id: traceId, span_id: spanId });
   expect(message.messageId).toBe(`${traceId}-${spanId}`);
+});
+
+it('sheds equal-size optional attributes in UTF-8 key order regardless of insertion order', () => {
+  const deliveryCore = normalizedSpanDeliveryCore(fixtureToSpan(base), options)!;
+  const remaining = normalizedSpanToTrackMessage(
+    fixtureToSpan({
+      ...base,
+      attributes: { ...base.attributes, 'optional.b': Array(100).fill(7) },
+    }),
+    options,
+  )!;
+  remaining.properties.truncated = true;
+  delete remaining.properties.status_message;
+  delete (remaining.properties.otlp as OtlpTraceRequest).resourceSpans[0].scopeSpans[0].spans[0]
+    .status.message;
+  const maxEventBytes = jsonByteLength(remaining);
+  for (const keys of [
+    ['optional.b', 'optional.a'],
+    ['optional.a', 'optional.b'],
+  ]) {
+    const message = normalizedSpanToTrackMessage(
+      fixtureToSpan({
+        ...base,
+        attributes: {
+          ...base.attributes,
+          ...Object.fromEntries(keys.map((key) => [key, Array(100).fill(7)])),
+        },
+      }),
+      { ...options, deliveryCore, maxEventBytes },
+    )!;
+    expect(message).toEqual(remaining);
+  }
 });
