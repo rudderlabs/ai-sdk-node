@@ -167,6 +167,14 @@ interface RequestStart {
   agentName: string | undefined;
 }
 
+/** Bounded text blocks for one message, kept at its first arrival position. */
+interface PreviewText {
+  text: string;
+  blocks: Map<number, string>;
+  request: boolean;
+  order: number;
+}
+
 /** All work and decisions that survive a stream boundary. New fields belong here by default. */
 interface TurnState {
   /** The turn's first event settled earlier work: no prompt event. */
@@ -178,9 +186,12 @@ interface TurnState {
   /** A model failure reported by `session.error` since the latest request started. */
   modelError?: string | undefined;
   /** Agent text since the latest request started: that request's output. */
-  requestText?: string | undefined;
+  requestText?: (string | PreviewText)[] | undefined;
   /** Preview event IDs -> bounded text not yet replaced by the buffered message. */
-  provisional: BoundedMap<string, { text: string; request: boolean }>;
+  provisional: BoundedMap<string, PreviewText>;
+  /** Message positions are fixed at preview start (or buffered arrival). */
+  messageOrder: number;
+  answerOrder: number;
   /** Latest output event, when its answer is still provisional. */
   answerEventId?: string | undefined;
   /** Calls not recorded yet. */
@@ -490,12 +501,20 @@ export class SessionTracker {
         const preview = id ? turn.state.provisional.get(id) : undefined;
         if (id) turn.state.provisional.delete(id);
         const text = textOf(event.content);
-        if (text || preview) {
+        const order = preview?.order ?? ++turn.state.messageOrder;
+        if ((text || preview?.text) && order >= turn.state.answerOrder) {
           turn.state.answer = text;
           turn.state.answerEventId = undefined;
-          if (text && (!preview || preview.request))
-            turn.state.requestText = (turn.state.requestText ?? '') + text;
+          turn.state.answerOrder = order;
         }
+        if (preview?.request) {
+          turn.state.requestText = turn.state.requestText?.map((part) =>
+            part === preview ? (text ?? '') : part,
+          );
+        } else if (text && !preview) {
+          (turn.state.requestText ??= []).push(text);
+        }
+        this.#compactRequest(turn);
         return;
       }
       case 'agent.tool_use':
@@ -561,8 +580,7 @@ export class SessionTracker {
         return;
       }
       const turn = this.#open(kind, timeOf(start ?? event));
-      if (kind === 'agent.message' && !turn.state.provisional.has(id))
-        turn.state.provisional.set(id, { text: '', request: true });
+      if (kind === 'agent.message' && !turn.state.provisional.has(id)) this.#newPreview(turn, id);
       return;
     }
     const delta = obj(event.delta);
@@ -570,13 +588,59 @@ export class SessionTracker {
     if (delta?.type !== 'content_delta' || content?.type !== 'text') return;
     if (typeof content.text !== 'string') return;
     const turn = this.#open('agent.message', timeOf(event));
-    const preview = turn.state.provisional.get(id) ?? { text: '', request: true };
-    turn.state.provisional.set(id, preview);
+    const index = delta.index;
+    if (typeof index !== 'number' || !Number.isInteger(index) || index < 0) return;
+    const preview = turn.state.provisional.get(id) ?? this.#newPreview(turn, id);
     // Retain one extra code point so the core's normal size rule drops oversized text.
-    preview.text = Array.from(preview.text + content.text)
-      .slice(0, MAX_MASKED_CODE_POINTS + 1)
+    // Once oversized, keep that sentinel instead of dropping text across block boundaries.
+    const remaining = MAX_MASKED_CODE_POINTS + 1 - Array.from(preview.text).length;
+    const fragment = Array.from(content.text).slice(0, remaining).join('');
+    if (fragment) preview.blocks.set(index, (preview.blocks.get(index) ?? '') + fragment);
+    preview.text = [...preview.blocks]
+      .sort(([a], [b]) => a - b)
+      .map(([, text]) => text)
       .join('');
-    turn.state.answerEventId = id;
+    if (preview.text && preview.order >= turn.state.answerOrder) {
+      turn.state.answerEventId = id;
+      turn.state.answerOrder = preview.order;
+    }
+  }
+
+  /** Keep message insertion order: updating a preview must never call BoundedMap.set. */
+  #newPreview(turn: Turn, id: string): PreviewText {
+    const preview: PreviewText = {
+      text: '',
+      blocks: new Map(),
+      request: true,
+      order: ++turn.state.messageOrder,
+    };
+    turn.state.provisional.set(id, preview);
+    (turn.state.requestText ??= []).push(preview);
+    this.#compactRequest(turn);
+    return preview;
+  }
+
+  /** Merge adjacent buffered text while retaining preview positions within the request. */
+  #compactRequest(turn: Turn): void {
+    const parts: (string | PreviewText)[] = [];
+    for (const part of turn.state.requestText ?? []) {
+      if (typeof part !== 'string') {
+        if (part.request) parts.push(part);
+      } else if (part) {
+        const previous = parts.at(-1);
+        if (typeof previous === 'string') parts[parts.length - 1] = previous + part;
+        else parts.push(part);
+      }
+    }
+    turn.state.requestText = parts;
+  }
+
+  /** Buffered replacements and remaining previews share one arrival-ordered composition. */
+  #output(turn: Turn): string | undefined {
+    const text = turn.state.requestText
+      ?.map((part) => (typeof part === 'string' ? part : part.request ? part.text : ''))
+      .join('');
+    return text === '' ? undefined : text;
   }
 
   #answer(turn: Turn): string | undefined {
@@ -651,7 +715,15 @@ export class SessionTracker {
             (!PROMPT_EVENTS.has(type) && !!this.#sessionId && pausedTurns.has(this.#sessionId)),
           prompted: false,
           starts: new BoundedMap('claude-managed-agents.starts'),
-          provisional: new BoundedMap('claude-managed-agents.provisional'),
+          provisional: new BoundedMap(
+            'claude-managed-agents.provisional',
+            maxEntries,
+            (preview) => {
+              preview.request = false;
+            },
+          ),
+          messageOrder: 0,
+          answerOrder: 0,
           calls: [],
           tools: new BoundedMap('claude-managed-agents.tool-drafts'),
           recorded: new BoundedMap('claude-managed-agents.tools'),
@@ -808,12 +880,7 @@ export class SessionTracker {
       serviceTier: speed === 'fast' || speed === 'standard' ? speed : undefined,
       errorType: failed ? (turn.state.modelError ?? 'api_error') : undefined,
       usageKnown: !failed,
-      outputText:
-        (turn.state.requestText ?? '') +
-          [...turn.state.provisional.values()]
-            .filter((p) => p.request)
-            .map((p) => p.text)
-            .join('') || undefined,
+      outputText: this.#output(turn),
       startAt: start?.at,
       endAt: at,
     });

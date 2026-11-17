@@ -2443,25 +2443,169 @@ describe('preview events', () => {
   });
   const options = { userId: 'u', session: { id: 'previews' }, model: 'claude-haiku-5-5' };
 
-  // Exercise the installed SDK's stream parser and the documented event_deltas option.
   async function stream(events: Json[], each?: (event: Json) => void, stopAfter?: number) {
-    const client = new Anthropic({
-      apiKey: 'test',
-      fetch: async () =>
-        new Response(
-          events.map((e) => `event: ${String(e.type)}\ndata: ${JSON.stringify(e)}\n\n`).join(''),
-          { headers: { 'content-type': 'text/event-stream' } },
-        ),
-    });
-    const source = await client.beta.sessions.events.stream(options.session.id, {
-      event_deltas: ['agent.message', 'agent.thinking'],
-    });
     let read = 0;
-    for await (const event of trackSessionEvents(source, options)) {
-      each?.(event as unknown as Json);
+    for await (const event of trackSessionEvents(list(events), options)) {
+      each?.(event);
       if (++read === stopAfter) break;
     }
   }
+
+  // SDK CHANGELOG: 0.109.0 first added Managed Agents event delta streaming.
+  const sdkVersion = (
+    JSON.parse(
+      readFileSync(
+        new URL('../node_modules/@anthropic-ai/sdk/package.json', import.meta.url),
+        'utf8',
+      ),
+    ) as { version: string }
+  ).version;
+  const [major, minor] = sdkVersion.split('.').map(Number);
+  const supportsEventDeltas = major! > 0 || minor! >= 109;
+
+  it.skipIf(!supportsEventDeltas)(
+    'reads previews through the SDK event_deltas parser',
+    async () => {
+      const analytics = setup({ captureContent: true, emitLlmCalls: true });
+      const events = [start(), delta('parsed'), message('parsed'), call, idle()];
+      const client = new Anthropic({
+        apiKey: 'test',
+        fetch: async () =>
+          new Response(
+            events.map((e) => `event: ${String(e.type)}\ndata: ${JSON.stringify(e)}\n\n`).join(''),
+            { headers: { 'content-type': 'text/event-stream' } },
+          ),
+      });
+      const source = await client.beta.sessions.events.stream(options.session.id, {
+        event_deltas: ['agent.message', 'agent.thinking'],
+      });
+      const read: unknown[] = [];
+      for await (const event of trackSessionEvents(source, options)) read.push(event);
+      expect(read).toEqual(events);
+      expect(analytics.response().response_text).toBe('parsed');
+      expect(analytics.named('ai_llm_response_received')[0]!.properties.output_text).toBe('parsed');
+    },
+  );
+
+  it('masks indexed preview blocks like the buffered content array (finding 1)', async () => {
+    for (const preview of [false, true]) {
+      resetSessions();
+      const analytics = setup({ captureContent: true, emitLlmCalls: true });
+      await stream([
+        { type: 'span.model_request_start', id: 'request' },
+        ...(preview
+          ? [
+              start(),
+              delta('password='),
+              {
+                ...delta('\n'),
+                delta: { type: 'content_delta', index: 1, content: { type: 'text', text: '\n' } },
+              },
+              delta('hunter2'),
+            ]
+          : [{ ...message(''), content: [...text('password=hunter2'), ...text('\n')] }]),
+        { type: 'user.interrupt' },
+        { ...call, is_error: true, model_request_start_id: 'request' },
+        idle(),
+      ]);
+      expect(analytics.response().response_text).toBe('password=[secret]\n');
+      expect(analytics.named('ai_llm_response_received')[0]!.properties.output_text).toBe(
+        'password=[secret]\n',
+      );
+      expect(JSON.stringify(analytics.events)).not.toContain('hunter2');
+    }
+  });
+
+  it('redacts previews and buffered replacements in message arrival order (finding 2)', async () => {
+    const controls = [message('CUSTOM-', 'first'), message('SECRET', 'second')];
+    const variants = [
+      [
+        start('first'),
+        delta('CUSTOM', 'first'),
+        start('second'),
+        delta('SECRET', 'second'),
+        delta('-', 'first'),
+      ],
+      [start('first'), delta('CUSTOM-', 'first'), message('SECRET', 'second')],
+      [
+        start('first'),
+        delta('CUSTOM-', 'first'),
+        start('second'),
+        delta('SECRET', 'second'),
+        message('SECRET', 'second'),
+      ],
+      [
+        start('first'),
+        start('second'),
+        delta('SECRET', 'second'),
+        delta('CUSTOM-', 'first'),
+        message('SECRET', 'second'),
+        message('CUSTOM-', 'first'),
+      ],
+    ];
+    // Exercise composition when carried, spilled, closed, failed and recorded into a caller.
+    for (const path of ['end', 'pause', 'spill', 'close', 'error', 'caller']) {
+      for (const events of [controls, ...variants]) {
+        resetSessions();
+        const analytics = setup({
+          captureContent: true,
+          emitLlmCalls: true,
+          redact: (value) => value.replaceAll('CUSTOM-SECRET', '[redacted]'),
+          ...(path === 'spill' ? { limits: { maxCallsPerInteraction: 1 } } : {}),
+        });
+        const run = async () => {
+          const initial = [{ type: 'span.model_request_start', id: 'request' }, ...events];
+          if (path === 'pause') {
+            await stream([...initial, idle('requires_action')]);
+            await stream([call, idle()]);
+          } else {
+            await stream([
+              ...initial,
+              call,
+              ...(path === 'close' || path === 'caller'
+                ? []
+                : path === 'error'
+                  ? [
+                      {
+                        type: 'session.error',
+                        error: {
+                          type: 'model_request_failed_error',
+                          retry_status: { type: 'terminal' },
+                        },
+                      },
+                    ]
+                  : [idle()]),
+            ]);
+          }
+        };
+        if (path === 'caller') await aiInteraction({ userId: 'u' }, run);
+        else await run();
+        expect(analytics.named('ai_llm_response_received')[0]!.properties.output_text).toBe(
+          '[redacted]',
+        );
+        if (path !== 'caller')
+          expect(analytics.named('ai_response_received').at(-1)!.properties.response_text).toBe(
+            'SECRET',
+          );
+      }
+    }
+  });
+
+  it('keeps the prior answer after a start-only redacted message (finding 3)', async () => {
+    for (const preview of [false, true]) {
+      resetSessions();
+      const analytics = setup({ captureContent: true, emitLlmCalls: true });
+      await stream([
+        message('prior', 'prior'),
+        ...(preview ? [start()] : []),
+        { ...message(''), content: [{ type: 'redacted' }] },
+        call,
+        idle(),
+      ]);
+      expect(analytics.response().response_text).toBe('prior');
+      expect(analytics.named('ai_llm_response_received')[0]!.properties.output_text).toBe('prior');
+    }
+  });
 
   it.each([false, true])(
     'preview-only fresh turn (capture %s), buffered control',

@@ -589,6 +589,10 @@ Turn state held by the adapter (pending request output, waiting reasons, and an 
 
 Limits:
 
+- Consume each model request start before its message's previews.
+- A buffered message replaces provisional call text only when it arrives before `span.model_request_end`.
+- Feed preview deltas once; replayed deltas are not deduplicated.
+- Don't merge a subagent thread's preview stream into the tracked primary stream: previews carry no thread routing.
 - Only the session's primary thread is recorded. Subagent and dynamic workflow threads report their model requests and tools on their own thread streams, so their tokens, cost and tools are missing ([SDK-6918](https://linear.app/rudderstack/issue/SDK-6918)). A subagent thread is known by `session.thread_created`, a thread status event or a cross-posted agent event naming it, and the app's answer to a subagent's tool by the tool's ID; up to `limits.maxMapEntries` of each are kept.
 - The stream does not report thinking tokens (no `reasoning_tokens`), time to first token, finish reasons, or the session's runtime and web search fees, which appear only in the session's cent-rounded `usage.list_cost`.
 
