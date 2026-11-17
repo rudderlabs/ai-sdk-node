@@ -1348,7 +1348,9 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       const traceOwner = this.#interactions.get(span.traceId) ?? (joins ? scope?.outer : undefined);
       const interaction = joins
         ? joined
-        : (reserved?.interaction ?? runInteraction ?? startedInteraction ?? traceOwner);
+        : origin
+          ? startedInteraction
+          : (reserved?.interaction ?? runInteraction ?? startedInteraction ?? traceOwner);
       const owner = joins ? traceOwner : interaction;
       if (owner) this.#interactions.set(span.traceId, owner);
       const call = modelCalls.getStore();

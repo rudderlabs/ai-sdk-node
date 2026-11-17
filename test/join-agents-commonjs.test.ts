@@ -345,3 +345,167 @@ it.each(
     }
   },
 );
+
+const secret = 'private-original-explicit-parent';
+const explicitParentCreators = {
+  function: () => agents.createFunctionSpan({ data: { name: 'original-parent', input: secret } }),
+  agent: () => agents.createAgentSpan({ data: { name: 'original-parent' } }),
+  custom: () =>
+    agents.createCustomSpan({ data: { name: 'original-parent', data: { text: secret } } }),
+  generation: () =>
+    agents.createGenerationSpan({
+      data: { model: 'm', input: [{ role: 'user', content: secret }] },
+    }),
+  response: () => {
+    const s = agents.createResponseSpan();
+    s.spanData._input = secret;
+    return s;
+  },
+  task: () => agents.createTaskSpan({ data: { name: 'original-parent' } }),
+  turn: () => agents.createTurnSpan({ data: { turn: 1, agent_name: 'original-parent' } }),
+  handoff: () =>
+    agents.createHandoffSpan({ data: { from_agent: 'a', to_agent: 'original-parent' } }),
+  guardrail: () =>
+    agents.createGuardrailSpan({ data: { name: 'original-parent', triggered: false } }),
+  transcription: () =>
+    agents.createTranscriptionSpan({
+      data: { input: { data: secret, format: 'pcm' }, model: 'm' },
+    }),
+  speech: () =>
+    agents.createSpeechSpan({
+      data: { input: secret, output: { data: '', format: 'pcm' }, model: 'm' },
+    }),
+  speech_group: () => agents.createSpeechGroupSpan({ data: { input: secret } }),
+  mcp_tools: () => agents.createMCPListToolsSpan({ data: { server: 's', result: [] } }),
+};
+it.each(
+  Object.entries(explicitParentCreators).flatMap(([type, create]) =>
+    [false, true].flatMap((delayed) =>
+      [false, true].flatMap((oldCapture) =>
+        ['full', 'messages', 'tools'].flatMap((feature) =>
+          ['start-first', 'end-first', 'trace-first'].flatMap((order) =>
+            [false, true].map((restored) => ({
+              type,
+              create,
+              delayed,
+              oldCapture,
+              feature,
+              order,
+              restored,
+            })),
+          ),
+        ),
+      ),
+    ),
+  ),
+)(
+  'authoritative start beats explicit child reservation $type delayed=$delayed capture=$oldCapture feature=$feature order=$order restored=$restored',
+  async ({ type, create, delayed, oldCapture, feature, order, restored }) => {
+    const globalAnalytics = setup({ emitSpans: true });
+    const physical = checkedClient();
+    const foreignAnalytics = checkedClient();
+    const capture = (enabled: boolean) =>
+      feature === 'full'
+        ? enabled
+        : {
+            spans: {
+              messages: feature === 'messages' && enabled,
+              toolCalls: feature === 'tools' && enabled,
+            },
+          };
+    const original = sdk.startInteraction({
+      userId: 'original-owner',
+      analytics: physical,
+      captureContent: capture(oldCapture),
+      context: { sessionId: 'original-session' },
+    });
+    let target = original;
+    const foreign = sdk.startInteraction({
+      userId: 'foreign-child',
+      analytics: foreignAnalytics,
+      captureContent: capture(!oldCapture),
+      context: { sessionId: 'foreign-session' },
+    });
+    const p = new RudderStackAgentsTraceProcessor();
+    const gate = Promise.withResolvers<void>();
+    let parent: AgentsTypes.Span<AgentsTypes.SpanData> | undefined;
+    agents.setTracingDisabled(false);
+    agents.setTraceProcessors([
+      {
+        async onTraceStart() {},
+        async onTraceEnd() {},
+        async onSpanStart(s) {
+          if (s === parent && delayed) await gate.promise;
+        },
+        async onSpanEnd() {},
+        async shutdown() {},
+        async forceFlush() {},
+      },
+      p,
+    ]);
+    try {
+      await original.run(() =>
+        agents.withTrace('explicit-parent', async () => {
+          parent = create();
+          parent.start();
+          await tick();
+          if (restored)
+            for (let i = 0; i < 3; i++)
+              target = sdk.startInteraction({
+                resume: JSON.parse(JSON.stringify(target.pause())),
+                captureContent: capture(!oldCapture),
+              });
+          await foreign.run(() =>
+            agents.withFunctionSpan(
+              async () => {
+                await tick();
+              },
+              { data: { name: 'foreign-child-span' } },
+              parent,
+            ),
+          );
+          if (order === 'start-first') {
+            gate.resolve();
+            await tick();
+          }
+          parent.end();
+          await tick();
+          if (order === 'end-first') {
+            gate.resolve();
+            await tick();
+          }
+        }),
+      );
+      gate.resolve();
+      await tick();
+      target.end();
+      original.end();
+      foreign.end();
+      const spans = [
+        ...globalAnalytics.events,
+        ...physical.events,
+        ...foreignAnalytics.events,
+      ].filter((e) => e.event === 'ai_otel_span');
+      const name = ['function', 'agent', 'custom', 'task', 'handoff', 'guardrail'].includes(type)
+        ? 'original-parent'
+        : type;
+      const message = spans.find((e) => e.properties.span_name === name)!;
+      expect(message).toBeDefined();
+      expect.soft(message.userId).toBe('original-owner');
+      expect.soft(message.context.sessionId).toBe('original-session');
+      expect.soft(physical.events.includes(message)).toBe(true);
+      const capturesType =
+        feature === 'full' || (type === 'function' ? feature === 'tools' : feature === 'messages');
+      if (!oldCapture || !capturesType)
+        expect.soft(JSON.stringify(message).includes(secret)).toBe(false);
+    } finally {
+      gate.resolve();
+      agents.setTracingDisabled(true);
+      agents.setTraceProcessors([]);
+      target.end();
+      original.end();
+      foreign.end();
+      await p.shutdown();
+    }
+  },
+);
