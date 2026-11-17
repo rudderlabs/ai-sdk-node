@@ -1,3 +1,4 @@
+import { readField } from '../core/defensive.js';
 /**
  * LangChain.js / LangGraph.js callback handler: `@rudderstack/ai/langchain`.
  *
@@ -845,11 +846,16 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       entry.open = undefined;
       // LangChain rejects a run aborted through its signal with a plain Error("Aborted") or,
       // depending on where the abort lands, Error("AbortError").
-      const aborted = err?.message === 'Aborted' || err?.message === 'AbortError';
+      const message = readField(() => err?.message);
+      const aborted = message === 'Aborted' || message === 'AbortError';
       const errorType = aborted ? 'cancelled' : errorTypeForError(err);
       // A provider wrapper underneath may have recorded this failed call already; LangChain
       // can rethrow it wrapped (ContextOverflowError keeps it as `cause`).
-      const sources = [err, (err as { cause?: unknown }).cause, (err as { error?: unknown }).error];
+      const sources = [
+        err,
+        readField(() => (err as { cause?: unknown }).cause),
+        readField(() => (err as { error?: unknown }).error),
+      ];
       if (!sources.some((e) => wasRecorded(e))) {
         markRecorded(err, errorType);
         entry.interaction.recordCall({

@@ -19,6 +19,8 @@ import type { CallContent } from './call-content.js';
 import type { Interaction, LlmCall } from './interaction.js';
 import { state, type OtelCallOwner } from './state.js';
 import { VERSION } from '../version.js';
+import { readField } from './defensive.js';
+import type { OtlpAnyValue, OtlpTraceRequest } from '../tracing/otlp.js';
 
 export interface SpanOptions {
   name: string;
@@ -297,6 +299,66 @@ function sdkSpanOptions(ctx: WrapperSpan, contentMasked = false) {
     deliveryCore: ctx.otelReplaced || ctx.otelCovered ? ctx.deliveryCore : undefined,
   };
 }
+function suppressed(ctx: WrapperSpan): boolean {
+  return Boolean((ctx.otelCovered === true || ctx.otelReplaced === true) && ctx.deliveryCore);
+}
+function completionFields<T extends object>(value: T, keys: string[]): T {
+  return Object.fromEntries(
+    keys.flatMap((key) => {
+      const field = readField(() => stripBinary((value as Record<string, unknown>)[key]));
+      return field === undefined ? [] : [[key, field]];
+    }),
+  ) as T;
+}
+function completionAttributes(value: Record<string, unknown>): Record<string, unknown> {
+  return completionFields(value, readField(() => Object.keys(value)) ?? []);
+}
+function admittedAttributes(core: SpanTrackMessage | undefined): Record<string, unknown> {
+  if (!core) return {};
+  const decode = (value: OtlpAnyValue): unknown => {
+    if ('arrayValue' in value) return value.arrayValue.values.map(decode);
+    if ('kvlistValue' in value)
+      return Object.fromEntries(
+        value.kvlistValue.values.map(({ key, value }) => [key, decode(value)]),
+      );
+    if ('intValue' in value) return BigInt(value.intValue);
+    return Object.values(value)[0];
+  };
+  const span = (core.properties.otlp as OtlpTraceRequest).resourceSpans[0].scopeSpans[0].spans[0];
+  return Object.fromEntries(span.attributes.map(({ key, value }) => [key, decode(value)]));
+}
+/** The admitted core contains no caller-owned objects or capture hooks. */
+function completionCore(ctx: WrapperSpan, failed: boolean): SpanTrackMessage | undefined {
+  const admitted = ctx.deliveryCore;
+  if (!suppressed(ctx) || !admitted) return undefined;
+  const core = structuredClone(admitted);
+  const start = hrTime(ctx.startedAt);
+  const end = hrTime(Math.max(ctx.startedAt, ctx.finishedAt ?? Date.now()));
+  const nanos = ([seconds, fraction]: [number, number]) =>
+    BigInt(seconds) * 1_000_000_000n + BigInt(fraction);
+  const timestamp = new Date(Number(nanos(end) / 1_000_000n));
+  Object.assign(core.properties, {
+    trace_id: ctx.traceId,
+    span_id: ctx.spanId,
+    parent_span_id: ctx.parentSpanId ?? null,
+    start_time: new Date(Number(nanos(start) / 1_000_000n)).toISOString(),
+    end_time: timestamp.toISOString(),
+    duration_ms: Number((nanos(end) - nanos(start)) / 1000n) / 1000,
+    status_code: failed ? 'error' : 'ok',
+    truncated: true,
+  });
+  const span = (core.properties.otlp as OtlpTraceRequest).resourceSpans[0].scopeSpans[0].spans[0];
+  span.traceId = ctx.traceId;
+  span.spanId = ctx.spanId;
+  if (ctx.parentSpanId) span.parentSpanId = ctx.parentSpanId;
+  else delete span.parentSpanId;
+  span.startTimeUnixNano = String(nanos(start));
+  span.endTimeUnixNano = String(nanos(end));
+  span.status = { code: failed ? 2 : 1 };
+  core.messageId = `${ctx.traceId}-${ctx.spanId}`;
+  core.timestamp = timestamp;
+  return core;
+}
 function sdkNormalizedSpan(
   ctx: WrapperSpan,
   name: string,
@@ -306,11 +368,23 @@ function sdkNormalizedSpan(
   failed = error !== undefined,
 ): NormalizedSpan {
   const endedAt = ctx.finishedAt ?? Date.now();
-  const errorMessage =
-    error instanceof Error ? error.message : typeof error === 'string' ? error : undefined;
+  const errorMessage = suppressed(ctx)
+    ? readField(() =>
+        error instanceof Error ? error.message : typeof error === 'string' ? error : undefined,
+      )
+    : error instanceof Error
+      ? error.message
+      : typeof error === 'string'
+        ? error
+        : undefined;
+  const errorType = () =>
+    error !== null && (typeof error === 'object' || typeof error === 'function')
+      ? (error.constructor?.name ?? typeof error)
+      : typeof error;
   const { userId, anonymousId } = ctx.identity;
   const attrs = {
-    ...attributes,
+    ...(suppressed(ctx) ? admittedAttributes(ctx.deliveryCore) : {}),
+    ...(suppressed(ctx) ? completionAttributes(attributes) : attributes),
     ...(interaction
       ? {
           'rudderstack.interaction_id': interaction.id,
@@ -338,10 +412,7 @@ function sdkNormalizedSpan(
             name: 'exception',
             time: hrTime(endedAt),
             attributes: {
-              'exception.type':
-                error !== null && (typeof error === 'object' || typeof error === 'function')
-                  ? (error.constructor?.name ?? typeof error)
-                  : typeof error,
+              'exception.type': suppressed(ctx) ? readField(errorType) : errorType(),
               ...(errorMessage ? { 'exception.message': errorMessage } : {}),
             },
           },
@@ -362,12 +433,23 @@ function send(
   error?: unknown,
   contentMasked = false,
   failed = error !== undefined,
+  coreOnly = false,
 ): void {
   safe(() => {
     const analytics = ctx.analytics;
     if (!analytics) return;
-    const normalized = sdkNormalizedSpan(ctx, name, attributes, interaction, error, failed);
-    const message = normalizedSpanToTrackMessage(normalized, sdkSpanOptions(ctx, contentMasked));
+    let message: SpanTrackMessage | undefined;
+    try {
+      if (coreOnly) message = completionCore(ctx, failed);
+      else {
+        const normalized = sdkNormalizedSpan(ctx, name, attributes, interaction, error, failed);
+        message = normalizedSpanToTrackMessage(normalized, sdkSpanOptions(ctx, contentMasked));
+      }
+    } catch (failure) {
+      if (!suppressed(ctx)) throw failure;
+      message = completionCore(ctx, failed);
+    }
+    message ??= completionCore(ctx, failed);
     if (!message) return;
     rememberClient(analytics);
     state.unflushed = true;
@@ -398,6 +480,21 @@ export function finishWrapperSpan(
   httpStatus?: number,
 ): string | undefined {
   if (!ctx || ctx.ended || ctx.finishing || ctx.interaction !== interaction) return undefined;
+  if (suppressed(ctx.integrationSpan?.ctx ?? ctx)) {
+    call = completionFields(call, [
+      'provider',
+      'requestedModel',
+      'model',
+      'responseId',
+      'usageKnown',
+      'inputTokens',
+      'outputTokens',
+      'finishReason',
+      'errorType',
+    ]);
+    if (content)
+      content = completionFields(content, ['inputMessages', 'outputText', 'outputToolCalls']);
+  }
   if (ctx.integrationSpan) {
     safe(
       () =>
@@ -452,33 +549,50 @@ function sendWrapperSpan(
   httpStatus: number | undefined,
 ): void {
   safe(() => {
-    const attributes = wrapperSpanAttributes(call, httpStatus);
-    if (!ctx.rawResponse && content?.inputMessages)
-      attributes['gen_ai.input.messages'] = content.inputMessages;
-    if (!ctx.rawResponse && (content?.outputText !== undefined || content?.outputToolCalls))
-      attributes['gen_ai.output.messages'] = [
-        {
-          role: 'assistant',
-          parts: [
-            ...(content.outputText !== undefined
-              ? [{ type: 'text', content: content.outputText }]
-              : []),
-            ...(content.outputToolCalls ?? []).map((t) => ({
-              type: 'tool_call',
-              name: t.name,
-              arguments: t.arguments,
-            })),
-          ],
-        },
-      ];
+    const prepared = readField(() => {
+      const attributes = wrapperSpanAttributes(call, httpStatus);
+      if (!ctx.rawResponse && content?.inputMessages)
+        attributes['gen_ai.input.messages'] = content.inputMessages;
+      if (!ctx.rawResponse && (content?.outputText !== undefined || content?.outputToolCalls))
+        attributes['gen_ai.output.messages'] = [
+          {
+            role: 'assistant',
+            parts: [
+              ...(content.outputText !== undefined
+                ? [{ type: 'text', content: content.outputText }]
+                : []),
+              ...(content.outputToolCalls ?? []).map((t) => ({
+                type: 'tool_call',
+                name: t.name,
+                arguments: t.arguments,
+              })),
+            ],
+          },
+        ];
+      return { name: wrapperSpanName(call), attributes };
+    });
+    if (!prepared) {
+      if (suppressed(ctx))
+        send(
+          ctx,
+          ctx.spanName ?? 'chat',
+          {},
+          interaction,
+          ctx.error,
+          true,
+          ctx.error !== undefined || readField(() => call.errorType) !== undefined,
+          true,
+        );
+      return;
+    }
     send(
       ctx,
-      wrapperSpanName(call),
-      attributes,
+      prepared.name,
+      prepared.attributes,
       interaction,
       ctx.rawResponse ? call.errorType : (ctx.error ?? call.errorType),
       true,
-      call.errorType !== undefined,
+      call.errorType !== undefined || (suppressed(ctx) && ctx.error !== undefined),
     );
   }, 'span.finish');
 }
@@ -652,9 +766,11 @@ export function beginIntegrationSpan(
         safe(() => {
           if (!ctx.ended)
             attributes = {
-              ...attributes,
+              ...(suppressed(ctx) ? completionAttributes(attributes) : attributes),
               ...Object.fromEntries(
-                Object.entries(more).filter(([, value]) => value !== undefined),
+                Object.entries(suppressed(ctx) ? completionAttributes(more) : more).filter(
+                  ([, value]) => value !== undefined,
+                ),
               ),
             };
           ctx.spanAttributes = {
@@ -675,15 +791,18 @@ export function beginIntegrationSpan(
               ctx,
               name,
               {
-                ...attributes,
+                ...(suppressed(ctx) ? completionAttributes(attributes) : attributes),
                 'gen_ai.operation.name': operation,
                 'rudderstack.span_source': 'integration',
               },
               interaction,
               error,
             );
-          sendSpan();
-          detach();
+          try {
+            sendSpan();
+          } finally {
+            detach();
+          }
         }, 'integration.end');
       },
     };

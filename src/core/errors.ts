@@ -1,4 +1,5 @@
 import { state } from './state.js';
+import { readField } from './defensive.js';
 import type { ResponseStatus } from './types.js';
 
 /** A spec `error_type`, including provider and framework run-limit types. */
@@ -54,6 +55,36 @@ interface ErrorLike {
   response?: { status?: unknown; statusCode?: unknown } | null;
 }
 
+/** Classification reads each property separately, including nested provider response fields. */
+function errorFields(error: unknown): ErrorLike {
+  const source = Object(error ?? {}) as ErrorLike;
+  const nested = (value: unknown, depth = 0): unknown => {
+    if (value === null || !['object', 'function'].includes(typeof value) || depth >= 3)
+      return value;
+    return new Proxy(
+      {},
+      {
+        get(_target, key) {
+          return nested(
+            readField(() => Reflect.get(value as object, key) as unknown),
+            depth + 1,
+          );
+        },
+      },
+    );
+  };
+  // Leave cause/retry identity intact for recursion and recorded-error lookups.
+  return new Proxy(
+    {},
+    {
+      get(_target, key) {
+        const value = readField(() => Reflect.get(source, key) as unknown);
+        return key === 'cause' || key === 'lastError' ? value : nested(value);
+      },
+    },
+  );
+}
+
 // Provider error codes of quota and rate limits, for errors without an HTTP status (stream events).
 const RATE_LIMIT_CODES = new Set(['insufficient_quota', 'rate_limit_exceeded']);
 
@@ -103,7 +134,7 @@ export function errorTypeForError(err: unknown): string {
 }
 
 function errorType(err: unknown, depth: number): string {
-  const e = (err ?? {}) as ErrorLike;
+  const e = errorFields(err);
   const name =
     `${typeof e.name === 'string' ? e.name : ''} ${typeof e.constructor?.name === 'string' ? e.constructor.name : ''}`.toLowerCase();
   const status =

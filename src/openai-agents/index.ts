@@ -1,3 +1,4 @@
+import { readField } from '../core/defensive.js';
 /**
  * OpenAI Agents SDK integration: `@rudderstack/ai/openai-agents`.
  *
@@ -1290,7 +1291,8 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       data.output.startsWith(TOOL_ERROR_PREFIX);
     node.detach?.();
     node.span.end(
-      span.error?.message ?? (toolFailed ? 'tool_error' : undefined),
+      readField(() => span.error?.message) ??
+        (span.error ? 'error' : toolFailed ? 'tool_error' : undefined),
       span.endedAt ? Date.parse(span.endedAt) : undefined,
     );
   }
