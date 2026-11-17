@@ -15,11 +15,12 @@ import {
   GetPromptRequestSchema,
   ListPromptsRequestSchema,
   ListToolsRequestSchema,
+  ReadResourceRequestSchema,
   McpError,
 } from '@modelcontextprotocol/sdk/types.js';
 import { afterEach, expect, it, vi } from 'vitest';
 import { wrapMcpServer } from '../src/mcp/index.ts';
-import { resetMcpMemory } from '../src/mcp/memory.ts';
+import { memory, resetMcpMemory } from '../src/mcp/memory.ts';
 import { setup } from './helpers.ts';
 import { aiContext, currentContext, flush } from '../src/index.ts';
 
@@ -121,7 +122,21 @@ it.each(
         }
       : { result }),
   };
+  if (source === 'snapshot-getter')
+    Object.defineProperty(result, 'toJSON', {
+      value: () => ({
+        ...(v2 ? { resultType: 'complete' } : {}),
+        isError: true,
+        content: [
+          { type: 'text', text: 'delivered failure' },
+          { type: 'image', data: 'small', mimeType: 'image/png' },
+        ],
+        _meta: result._meta,
+        structuredContent: result.structuredContent,
+      }),
+    });
   const sent = t.send(response);
+  await tick();
   expect(written).toHaveLength(1);
   expect(analytics.named('mcp_tool_called')).toHaveLength(0);
   if (source === 'exotic-content') {
@@ -448,7 +463,26 @@ it.each([false, true].flatMap((v2) => ['rpc', 'result'].map((source) => ({ v2, s
       ? new Server2({ name: 'reuse-text', version: '1' }, { capabilities: { tools: {} } })
       : new Server1({ name: 'reuse-text', version: '1' }, { capabilities: { tools: {} } });
     low.setRequestHandler(v2 ? 'tools/call' : CallToolRequestSchema, () => new Promise(() => {}));
-    wrapMcpServer(low, { captureContent: true });
+    low.setRequestHandler(v2 ? 'tools/list' : ListToolsRequestSchema, () => ({
+      tools: [{ name: 'lookup', inputSchema: { type: 'object' } }],
+    }));
+    const classify = vi.fn((_name, result) => result.structuredContent?.errorType);
+    const declaredKinds: unknown[] = [];
+    wrapMcpServer(low, {
+      captureContent: true,
+      classifyToolError: classify,
+      eventRules: {
+        tools: {
+          lookup: {
+            event: 'lookup_failed',
+            properties: (_args, value) => {
+              declaredKinds.push(value?.errorType);
+              return {};
+            },
+          },
+        },
+      },
+    });
     const writes: Array<{ data: string; resolve: () => void }> = [];
     const t: any = {
       start: async () => {},
@@ -482,14 +516,23 @@ it.each([false, true].flatMap((v2) => ['rpc', 'result'].map((source) => ({ v2, s
             result: {
               ...(v2 ? { resultType: 'complete' } : {}),
               isError: true,
+              structuredContent: { errorType: 'cancelled' },
               content: [{ type: 'text', text: 'first failure' }],
             },
           }),
     };
     const first = t.send(response);
+    await tick();
+    if (source === 'result') {
+      expect(classify).toHaveBeenCalledTimes(1);
+      expect(declaredKinds).toEqual(['cancelled']);
+    }
     response.id = 2;
     if (source === 'rpc') response.error.message = 'second failure';
-    else response.result.content[0].text = 'second failure';
+    else {
+      response.result.content[0].text = 'second failure';
+      response.result.structuredContent.errorType = 'api_error';
+    }
     const second = t.send(response);
     expect(writes).toHaveLength(2);
     expect(writes[0]?.data).toContain('first failure');
@@ -506,9 +549,22 @@ it.each([false, true].flatMap((v2) => ['rpc', 'result'].map((source) => ({ v2, s
     await tick();
     const events = analytics.named('mcp_tool_called');
     expect(events).toHaveLength(2);
-    expect(redactions).toEqual(['request-2', 'request-1']);
+    if (source === 'result') {
+      expect(events.find((e) => e.properties.request_id === '1')?.properties.error_type).toBe(
+        'cancelled',
+      );
+      expect(events.find((e) => e.properties.request_id === '2')?.properties.error_type).toBe(
+        'api_error',
+      );
+      expect(classify).toHaveBeenCalledTimes(2);
+      expect(declaredKinds).toEqual(['cancelled', 'api_error']);
+      expect(events.find((e) => e.properties.request_id === '1')?.properties).not.toHaveProperty(
+        'error_message',
+      );
+    }
+    expect(redactions).toEqual(source === 'rpc' ? ['request-2', 'request-1'] : ['request-2']);
     expect(events.find((e) => e.properties.request_id === '1')?.properties.error_message).toBe(
-      'first failure',
+      source === 'rpc' ? 'first failure' : undefined,
     );
     expect(events.find((e) => e.properties.request_id === '2')?.properties.error_message).toBe(
       'second failure',
@@ -985,3 +1041,359 @@ it.each(
   await tick();
   expect(analytics.named('mcp_tool_called')).toHaveLength(1);
 });
+
+const snapshotFields = [
+  'error.code',
+  'error.message',
+  'error.data',
+  'isError',
+  'resultType',
+  'content.text',
+  'content.type',
+  'content.size',
+  'structuredContent',
+  'nextCursor',
+  'structured.nextCursor',
+  'structured.next_cursor',
+  'meta.status',
+  'structured.status',
+  'structured.statusCode',
+  'classifier.input',
+  'classifier.output',
+  'invalid_arguments',
+  'declared.when',
+  'declared.properties',
+  'declared.output',
+  'declared.content',
+  'request.identity',
+];
+it.each([false, true].flatMap((v2) => snapshotFields.map((field) => ({ v2, field }))))(
+  'held field snapshot $v2 $field',
+  async ({ v2, field }) => {
+    const analytics = setup();
+    const low: any = v2
+      ? new Server2({ name: 'fields', version: '1' }, { capabilities: { tools: {} } })
+      : new Server1({ name: 'fields', version: '1' }, { capabilities: { tools: {} } });
+    low.setRequestHandler(v2 ? 'tools/call' : CallToolRequestSchema, () => new Promise(() => {}));
+    low.setRequestHandler(v2 ? 'tools/list' : ListToolsRequestSchema, () => ({
+      tools: [
+        {
+          name: 'lookup',
+          inputSchema: {
+            type: 'object',
+            properties: { value: { type: 'object', const: { valid: true } } },
+          },
+        },
+      ],
+    }));
+    const args = { value: { valid: false } };
+    const output = { nested: { value: 'first' } };
+    let classification = 'rate_limit';
+    const classified: unknown[] = [];
+    const seen: unknown[] = [];
+    wrapMcpServer(low, {
+      captureContent: true,
+      classifyToolError: (_name, result) => {
+        classified.push((result.structuredContent as any)?.label);
+        return field === 'classifier.input'
+          ? (result.structuredContent as any)?.label
+          : field === 'classifier.output'
+            ? classification
+            : undefined;
+      },
+      eventRules: {
+        tools: {
+          lookup: {
+            event: 'lookup_failed',
+            when: (input) => field !== 'declared.when' || input.value.valid === false,
+            properties: (input, value) => {
+              seen.push([input.value.valid, value?.label]);
+              return output;
+            },
+          },
+        },
+      },
+    });
+    let release!: () => void;
+    const t: any = {
+      start: async () => {},
+      close: async () => {},
+      send: () =>
+        new Promise<void>((done) => {
+          release = done;
+        }),
+    };
+    await low.connect(t);
+    cleanups.push(async () => {
+      release?.();
+      await low.close();
+    });
+    const request = {
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'lookup', arguments: args },
+    };
+    t.onmessage(request);
+    await tick();
+    const result: any = {
+      ...(v2 ? { resultType: 'complete' } : {}),
+      isError: true,
+      content: [{ type: 'text', text: 'first failure' }],
+      structuredContent: { label: 'rate_limit' },
+    };
+    if (field.includes('Cursor'))
+      (field === 'nextCursor' ? result : result.structuredContent).nextCursor = 'first';
+    if (field === 'structured.next_cursor') result.structuredContent.next_cursor = 'first';
+    if (field === 'meta.status') result._meta = { 'com.rudderstack/http_status': 429 };
+    if (field === 'structured.status') result.structuredContent.status = 429;
+    if (field === 'structured.statusCode') result.structuredContent.statusCode = 429;
+    const response: any = {
+      jsonrpc: '2.0',
+      id: 1,
+      ...(field.startsWith('error.')
+        ? { error: { code: -32602, message: 'first failure', data: { unused: 'first' } } }
+        : { result }),
+    };
+    if (field === 'declared.content') {
+      delete result.structuredContent;
+      result.content[0].text = '{"label":"rate_limit"}';
+    }
+    const size = Buffer.byteLength(JSON.stringify(result));
+    const sent = t.send(response);
+    await tick();
+    expect(analytics.named('mcp_tool_called')).toHaveLength(0);
+    switch (field) {
+      case 'error.code':
+        response.error.code = -32603;
+        break;
+      case 'error.message':
+        response.error.message = 'second failure';
+        break;
+      case 'error.data':
+        response.error.data.unused = 'second';
+        break;
+      case 'isError':
+        result.isError = false;
+        break;
+      case 'resultType':
+        result.resultType = 'input_required';
+        result.inputRequests = { changed: { method: 'elicitation/create' } };
+        break;
+      case 'content.text':
+        result.content[0].text = 'second failure';
+        break;
+      case 'content.type':
+        result.content[0].type = 'image';
+        break;
+      case 'content.size':
+        result.content.push({ type: 'image', data: 'x'.repeat(200) });
+        break;
+      case 'structuredContent':
+        result.structuredContent = { label: 'auth_error' };
+        break;
+      case 'nextCursor':
+        delete result.nextCursor;
+        break;
+      case 'structured.nextCursor':
+        delete result.structuredContent.nextCursor;
+        break;
+      case 'structured.next_cursor':
+        delete result.structuredContent.next_cursor;
+        break;
+      case 'meta.status':
+        result._meta['com.rudderstack/http_status'] = 401;
+        break;
+      case 'structured.status':
+        result.structuredContent.status = 401;
+        break;
+      case 'structured.statusCode':
+        result.structuredContent.statusCode = 401;
+        break;
+      case 'classifier.input':
+        result.structuredContent.label = 'auth_error';
+        break;
+      case 'classifier.output':
+        classification = 'auth_error';
+        break;
+      case 'invalid_arguments':
+      case 'declared.when':
+      case 'declared.properties':
+        args.value.valid = true;
+        break;
+      case 'declared.content':
+        result.content[0].text = '{"label":"auth_error"}';
+        break;
+      case 'declared.output':
+        output.nested.value = 'second';
+        break;
+      case 'request.identity':
+        request.id = 2;
+        request.params.name = 'changed';
+        break;
+    }
+    release();
+    await sent;
+    await tick();
+    const p = analytics.one('mcp_tool_called').properties;
+    expect(p.request_id).toBe('1');
+    expect(p.tool_name).toBe('lookup');
+    expect(p.tool_status).toBe('error');
+    expect(p.error_type).toBe(
+      field.startsWith('error.')
+        ? 'invalid_request'
+        : field.includes('status') || field.startsWith('classifier.')
+          ? 'rate_limit'
+          : 'invalid_request',
+    );
+    expect(p.error_message).toBe(
+      field === 'declared.content' ? '{"label":"rate_limit"}' : 'first failure',
+    );
+    if (!field.startsWith('error.')) {
+      expect(p.is_error_result).toBe(true);
+      expect(p.result_size_bytes).toBe(size);
+      expect(p.result_tokens_estimate).toBe(Math.floor(size / 4));
+      expect(p.result_content_types).toEqual(
+        field === 'declared.content' ? ['text'] : ['text', 'structured'],
+      );
+      expect(p.result_paginated).toBe(
+        field.includes('Cursor') || field === 'structured.next_cursor',
+      );
+      expect(p.invalid_arguments).toEqual(['value']);
+      expect(classified).toEqual([field === 'declared.content' ? undefined : 'rate_limit']);
+      expect(seen).toEqual([[false, 'rate_limit']]);
+    }
+    expect(analytics.one('lookup_failed').properties.nested).toEqual({ value: 'first' });
+  },
+);
+
+it.each(
+  [false, true].flatMap((v2) =>
+    ['inputRequests', 'inputRequests.key', 'inputRequests.method', 'requestState'].map((field) => ({
+      v2,
+      field,
+    })),
+  ),
+)('held input snapshot $v2 $field', async ({ v2, field }) => {
+  const analytics = setup();
+  const low: any = v2
+    ? new Server2({ name: 'input-fields', version: '1' }, { capabilities: { tools: {} } })
+    : new Server1({ name: 'input-fields', version: '1' }, { capabilities: { tools: {} } });
+  low.setRequestHandler(v2 ? 'tools/call' : CallToolRequestSchema, () => new Promise(() => {}));
+  low.setRequestHandler(v2 ? 'tools/list' : ListToolsRequestSchema, () => ({
+    tools: [{ name: 'lookup', inputSchema: { type: 'object' } }],
+  }));
+  wrapMcpServer(low, { captureContent: true });
+  let release!: () => void;
+  const t: any = {
+    start: async () => {},
+    close: async () => {},
+    send: () =>
+      new Promise<void>((done) => {
+        release = done;
+      }),
+  };
+  await low.connect(t);
+  cleanups.push(async () => {
+    release?.();
+    await low.close();
+  });
+  t.onmessage({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'lookup', arguments: {} },
+  });
+  await tick();
+  const result: any = {
+    isError: true,
+    resultType: 'input_required',
+    requestState: 'first-state',
+    inputRequests: {
+      first: { method: 'elicitation/create', params: { message: 'first question' } },
+    },
+  };
+  const sent = t.send({ jsonrpc: '2.0', id: 1, result });
+  await tick();
+  switch (field) {
+    case 'inputRequests':
+      result.inputRequests = {};
+      break;
+    case 'inputRequests.key':
+      result.inputRequests.second = result.inputRequests.first;
+      delete result.inputRequests.first;
+      break;
+    case 'inputRequests.method':
+      result.inputRequests.first.method = 'changed';
+      break;
+    case 'requestState':
+      result.requestState = 'second-state';
+      break;
+  }
+  release();
+  await sent;
+  await tick();
+  expect([...memory.inputRequired.keys()]).toHaveLength(1);
+  expect([...memory.inputRequired.keys()][0]).toContain('first-state');
+  expect([...memory.inputRequired.keys()][0]).toContain('"first"');
+  expect([...memory.inputRequired.values()][0]?.requestId).toBe('1');
+  expect(analytics.named('mcp_tool_called')).toHaveLength(0);
+});
+
+it.each([false, true].flatMap((v2) => ['resource', 'prompt'].map((kind) => ({ v2, kind }))))(
+  'held result size snapshot $v2 $kind',
+  async ({ v2, kind }) => {
+    const analytics = setup();
+    const low: any = v2
+      ? new Server2(
+          { name: 'size-fields', version: '1' },
+          { capabilities: { resources: {}, prompts: {} } },
+        )
+      : new Server1(
+          { name: 'size-fields', version: '1' },
+          { capabilities: { resources: {}, prompts: {} } },
+        );
+    const method = kind === 'resource' ? 'resources/read' : 'prompts/get';
+    low.setRequestHandler(
+      v2 ? method : kind === 'resource' ? ReadResourceRequestSchema : GetPromptRequestSchema,
+      () => new Promise(() => {}),
+    );
+    low.setRequestHandler(v2 ? 'prompts/list' : ListPromptsRequestSchema, () => ({
+      prompts: [{ name: 'lookup' }],
+    }));
+    wrapMcpServer(low, { captureContent: true });
+    let release!: () => void;
+    const t: any = {
+      start: async () => {},
+      close: async () => {},
+      send: () =>
+        new Promise<void>((done) => {
+          release = done;
+        }),
+    };
+    await low.connect(t);
+    cleanups.push(async () => {
+      release?.();
+      await low.close();
+    });
+    t.onmessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method,
+      params: kind === 'resource' ? { uri: 'test://lookup' } : { name: 'lookup' },
+    });
+    await tick();
+    const result = { isError: true, content: [{ type: 'text', text: 'first failure' }] };
+    const size = Buffer.byteLength(JSON.stringify(result));
+    const sent = t.send({ jsonrpc: '2.0', id: 1, result });
+    await tick();
+    result.content[0]!.text = 'second'.repeat(100);
+    release();
+    await sent;
+    await tick();
+    expect(
+      analytics.one(kind === 'resource' ? 'mcp_resource_read' : 'mcp_prompt_used').properties
+        .result_size_bytes,
+    ).toBe(size);
+  },
+);
