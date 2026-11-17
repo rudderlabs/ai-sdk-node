@@ -1658,7 +1658,9 @@ export class Interaction {
       byok: flag(call.byok, currentCallDetails()?.byok),
     };
     // What the latest attempt priced: a retry can move past the merged basis and metadata.
-    let priced: { b: typeof basis; calls: number; meta: typeof merged } | undefined;
+    let priced:
+      | { b: typeof basis; calls: number; meta: typeof merged; revision: number | undefined }
+      | undefined;
     const pricedAlone = (q: typeof priced): boolean =>
       q?.b === own &&
       q.calls === callCount &&
@@ -1669,7 +1671,7 @@ export class Interaction {
         if (b.errorType || !b.usageKnown) return undefined;
         if (retained?.creditsExplicit && !replacesTwin) return retained.credits;
         const version = retained?.pricingRevision;
-        priced = { b, calls, meta };
+        priced = { b, calls, meta, revision: version };
         if (retained) retained.pricingActive = true;
         try {
           const raw = withCallDetails({ ...currentCallDetails(), wrapperSpan: undefined }, () =>
@@ -1739,6 +1741,24 @@ export class Interaction {
             outputToolCalls: call.outputToolCalls,
           })
         : undefined;
+    // Capture hooks can enrich a twin after pricing. Settle the newest basis before merging.
+    if (
+      hook &&
+      retained &&
+      priced &&
+      !this.ended &&
+      this.#pauseCount === pauses &&
+      this.#calls.includes(retained) &&
+      priced.revision !== retained.pricingRevision
+    ) {
+      const current = replacesTwin && !retained.matched ? own : retained;
+      credits = price(current, Math.max(current.callCount, callCount, retained.callCount), {
+        agentName: retained.agentName ?? merged.agentName,
+        callPurpose: retained.callPurpose ?? merged.callPurpose,
+        fallbackUsed: retained.fallbackUsed ?? merged.fallbackUsed,
+        byok: retained.byok ?? merged.byok,
+      });
+    }
     completion.content = content;
     completion.captured = true;
     if (this.ended) return false;

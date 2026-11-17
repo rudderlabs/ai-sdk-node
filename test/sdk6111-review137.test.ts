@@ -138,3 +138,33 @@ it.each(['segment', 'in-process', 'json'])(
     });
   },
 );
+
+it.each(['segment', 'in-process', 'json'])(
+  'capture enrichment keeps credits on the published twin basis (%s)',
+  (mode) => {
+    let armed = false;
+    const a = setup({
+      emitLlmCalls: true,
+      captureContent: true,
+      credits: (c) => c.inputTokens * (c.byok ? 2 : 1),
+      redact: (text) => {
+        if (armed && text === 'older') {
+          armed = false;
+          i.recordCall({ ...span, byok: true, fallbackUsed: true });
+        }
+        return text;
+      },
+    });
+    const i = pending(a, mode, { ...span, byok: false, fallbackUsed: false });
+    armed = true;
+    i.recordCall({ ...span, integration: 'openai', inputTokens: 1000, outputText: 'older' });
+    i.end();
+    expect(a.named('ai_llm_response_received').at(-1)!.properties).toMatchObject({
+      input_tokens: 1000,
+      byok: true,
+      fallback_used: true,
+      credits: 2000,
+    });
+    expect(a.named('ai_response_received').at(-1)!.properties.total_credits).toBe(2000);
+  },
+);
