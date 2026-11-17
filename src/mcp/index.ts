@@ -1522,7 +1522,53 @@ class Connection {
       (isObject(message.error) || (isObject(message.result) && message.result.isError === true))
     ) {
       // Keep raw text and completion metadata per write; redact only after success.
-      const snapshot: Json = structuredClone(message);
+      let snapshot = message;
+      let completion: { stats: Json; result: Json } | undefined;
+      try {
+        if (isObject(message.error)) {
+          const code: unknown = message.error.code;
+          snapshot = {
+            error: {
+              code: typeof code === 'number' ? code : undefined,
+              message: str(message.error.message),
+            },
+          };
+        } else if (isObject(message.result)) {
+          const result = message.result;
+          const content = Array.isArray(result.content) ? result.content : [];
+          const status: unknown = isObject(result._meta)
+            ? result._meta['com.rudderstack/http_status']
+            : undefined;
+          const copied = {
+            isError: result.isError === true,
+            resultType: str(result.resultType),
+            content: content.flatMap((item: unknown) => {
+              const text: unknown = isObject(item) && item.type === 'text' ? item.text : undefined;
+              return typeof text === 'string' ? [{ type: 'text', text }] : [];
+            }),
+            _meta: {
+              'com.rudderstack/http_status': typeof status === 'number' ? status : undefined,
+            },
+            structuredContent: Object.fromEntries(
+              ['status', 'statusCode'].map((key) => {
+                const value: unknown = isObject(result.structuredContent)
+                  ? result.structuredContent[key]
+                  : undefined;
+                return [key, typeof value === 'number' ? value : undefined];
+              }),
+            ),
+          };
+          const stats =
+            pending.method === 'tools/call'
+              ? resultStats(result)
+              : { result_size_bytes: byteSize(result) };
+          snapshot = { result: copied };
+          // Callbacks keep the full result contract; event text and stats are per write.
+          completion = { stats, result };
+        }
+      } catch {
+        // Snapshot failure must not discard the live response's event.
+      }
       let release!: () => void;
       const released = new Promise<void>((done) => (release = done));
       const earlier = this.held.get(pending.ctx);
@@ -1538,7 +1584,7 @@ class Connection {
         // Release on the write alone: a blocked name lookup must not strand later events. The
         // gate's own continuation was queued first, so with the gate open this event goes first.
         try {
-          this.afterGate(pending, () => this.complete(pending, snapshot, written));
+          this.afterGate(pending, () => this.complete(pending, snapshot, written, completion));
         } finally {
           release();
         }
@@ -1566,35 +1612,58 @@ class Connection {
     return observer;
   }
 
-  private complete(pending: Pending, message: Json, written: boolean): void {
+  private complete(
+    pending: Pending,
+    message: Json,
+    written: boolean,
+    completion?: { stats: Json; result: Json },
+  ): void {
     if (isObject(message.error)) {
-      const props: Json = { error_type: errorTypeForCode(message.error.code) };
+      const error = message.error;
+      const props: Json = { error_type: errorTypeForCode(safe((): unknown => error.code, 'mcp')) };
       if (written && this.capture().errorMessage)
-        put(props, 'error_message', errorMessage({ error: message.error }));
+        put(
+          props,
+          'error_message',
+          safe(() => errorMessage({ error }), 'mcp'),
+        );
       this.finish(pending, props, undefined, 'error');
       return;
     }
     const result: Json = isObject(message.result) ? message.result : {};
+    const callbackResult = completion?.result ?? result;
     if (pending.method === 'tools/call' && result.resultType === 'input_required') {
-      this.inputRequired(pending, result);
+      this.inputRequired(pending, callbackResult);
       return;
     }
     if (pending.method !== 'tools/call') {
-      this.finish(pending, { result_size_bytes: byteSize(result) }, result, 'success');
+      this.finish(
+        pending,
+        completion?.stats ?? { result_size_bytes: safe(() => byteSize(result), 'mcp') },
+        callbackResult,
+        'success',
+      );
       return;
     }
     const failed = result.isError === true;
-    const props: Json = { is_error_result: failed, ...resultStats(result) };
+    const props: Json = {
+      is_error_result: failed,
+      ...(completion?.stats ?? safe(() => resultStats(result), 'mcp')),
+    };
     if (failed) {
       const invalid = invalidArguments(pending.inputSchema, pending.args);
       if (invalid.length) props.invalid_arguments = registeredNames(invalid, pending.inputSchema);
       props.error_type =
-        classifyToolError(this.options, pending.name, result) ??
+        safe(() => classifyToolError(this.options, pending.name, result, callbackResult), 'mcp') ??
         (invalid.length ? 'invalid_request' : 'api_error');
       if (written && this.capture().errorMessage && props.error_type !== 'cancelled')
-        put(props, 'error_message', errorMessage({ result }));
+        put(
+          props,
+          'error_message',
+          safe(() => errorMessage({ result }), 'mcp'),
+        );
     }
-    this.finish(pending, props, result, failed ? 'error' : 'success');
+    this.finish(pending, props, callbackResult, failed ? 'error' : 'success');
   }
 
   /** A 2026-07-28 `input_required` result: the call goes on in the client's retry. */
@@ -1815,10 +1884,15 @@ const MCP_ERROR_TYPES = new Set([
   'api_error',
 ]);
 
-function classifyToolError(options: Options, toolName: string, result: Json): string | undefined {
+function classifyToolError(
+  options: Options,
+  toolName: string,
+  result: Json,
+  callbackResult = result,
+): string | undefined {
   if (options.classifyToolError) {
     try {
-      const classified = options.classifyToolError(toolName, result);
+      const classified = options.classifyToolError(toolName, callbackResult);
       if (typeof classified === 'string' && MCP_ERROR_TYPES.has(classified)) return classified;
     } catch (err) {
       reportError('user_callback', 'mcp.classifyToolError', err);

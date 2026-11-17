@@ -37,6 +37,119 @@ const failure = { isError: true, content: [{ type: 'text', text: 'delivered fail
 
 it.each(
   [false, true].flatMap((v2) =>
+    ['rpc-toJSON', 'rpc-getter', 'rpc-code', 'exotic-content', 'snapshot-getter'].map((source) => ({
+      v2,
+      source,
+    })),
+  ),
+)('held exotic responses still emit after write $v2 $source', async ({ v2, source }) => {
+  const analytics = setup();
+  const low: any = v2
+    ? new Server2({ name: 'exotic', version: '1' }, { capabilities: { tools: {} } })
+    : new Server1({ name: 'exotic', version: '1' }, { capabilities: { tools: {} } });
+  low.setRequestHandler(v2 ? 'tools/call' : CallToolRequestSchema, () => new Promise(() => {}));
+  const classify = vi.fn(() => undefined);
+  wrapMcpServer(low, { captureContent: true, classifyToolError: classify });
+  let release!: () => void;
+  const written: string[] = [];
+  const t: any = {
+    start: async () => {},
+    close: async () => {},
+    send: (message: unknown) => {
+      written.push(JSON.stringify(message));
+      return new Promise<void>((done) => (release = done));
+    },
+  };
+  await low.connect(t);
+  cleanups.push(async () => {
+    release?.();
+    await low.close();
+  });
+  t.onmessage({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'lookup', arguments: {} },
+  });
+  await tick();
+  const exotic = {
+    type: 'image',
+    get unused(): never {
+      throw new Error('unused getter');
+    },
+    toJSON: () => ({ type: 'image', data: 'small', mimeType: 'image/png' }),
+  };
+  let reads = 0;
+  const result = {
+    ...(v2 ? { resultType: 'complete' } : {}),
+    isError: true,
+    get content() {
+      if (source === 'snapshot-getter' && reads++ === 0) throw new Error('snapshot getter');
+      return [{ type: 'text', text: 'delivered failure' }, exotic];
+    },
+    _meta: { 'com.rudderstack/http_status': 429 },
+    structuredContent: { statusCode: 429, next_cursor: 'next' },
+  };
+  const data =
+    source === 'rpc-getter'
+      ? Object.defineProperty(
+          Object.defineProperty({}, 'toJSON', { value: () => null }),
+          'unused',
+          {
+            enumerable: true,
+            get: () => {
+              throw new Error('error.data getter');
+            },
+          },
+        )
+      : { toJSON: () => null };
+  const response = {
+    jsonrpc: '2.0',
+    id: 1,
+    ...(source.startsWith('rpc')
+      ? {
+          error:
+            source === 'rpc-code'
+              ? {
+                  get code(): never {
+                    throw new Error('code getter');
+                  },
+                  message: 'delivered failure',
+                  toJSON: () => ({ code: -32603, message: 'delivered failure' }),
+                }
+              : { code: -32603, message: 'delivered failure', data },
+        }
+      : { result }),
+  };
+  const sent = t.send(response);
+  expect(written).toHaveLength(1);
+  expect(analytics.named('mcp_tool_called')).toHaveLength(0);
+  if (source === 'exotic-content') {
+    result._meta['com.rudderstack/http_status'] = 401;
+    result.structuredContent.statusCode = 401;
+  }
+  release();
+  await sent;
+  await tick();
+  expect(analytics.named('mcp_tool_called')).toHaveLength(1);
+  expect(analytics.one('mcp_tool_called').properties.error_message).toBe('delivered failure');
+  if (!source.startsWith('rpc')) {
+    expect(classify).toHaveBeenCalledExactlyOnceWith('lookup', result);
+    expect(analytics.one('mcp_tool_called').properties.error_type).toBe('rate_limit');
+    expect(analytics.one('mcp_tool_called').properties.result_size_bytes).toBe(
+      Buffer.byteLength(written[0]!) - Buffer.byteLength('{"jsonrpc":"2.0","id":1,"result":') - 1,
+    );
+    expect(analytics.one('mcp_tool_called').properties.result_content_types).toEqual([
+      'text',
+      'image',
+      'structured',
+    ]);
+    expect(analytics.one('mcp_tool_called').properties.result_paginated).toBe(true);
+  }
+});
+
+it.each(
+  [false, true].flatMap((v2) =>
     ['handler', 'queued'].flatMap((sender) =>
       ['success', 'reject', 'timeout', 'close'].map((outcome) => ({ v2, sender, outcome })),
     ),
