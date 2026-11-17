@@ -3545,7 +3545,7 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.cacheWrite1hTokens = later.cacheWrite1hTokens;
     kept.serverToolCallCount = later.serverToolCallCount;
     kept.serverToolCostUsd = later.serverToolCostUsd;
-    kept.costUsd = later.costUsd ?? kept.costUsd;
+    kept.costUsd = later.costUsd;
     kept.credits = later.credits;
     kept.creditsExplicit = later.creditsExplicit;
     kept.usageKnown = true;
@@ -3564,10 +3564,13 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.creditsExplicit = later.creditsExplicit;
     kept.usageKnown = true;
   }
-  if (kept.costUsd === undefined && !kept.errorType) kept.costUsd = later.costUsd;
+  if (kept.costUsd === undefined && !kept.errorType && !kept.usageKnown)
+    kept.costUsd = later.costUsd;
   // The latest provider classification wins; a known finish failure stays more specific.
-  kept.errorType = later.errorType;
-  kept.errorCount = later.errorCount;
+  if (later.errorType || !later.fromSpan) {
+    kept.errorType = later.errorType;
+    kept.errorCount = later.errorCount;
+  }
   if (!FINISH_ERRORS.has(String(kept.finishReason)))
     kept.finishReason = nonEmpty(later.finishReason) ?? kept.finishReason;
   else if (FINISH_ERRORS.get(String(later.finishReason)) === 'length')
