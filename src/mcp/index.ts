@@ -50,6 +50,7 @@ import {
   idKey,
   argumentsHash,
   byteSize,
+  callerModel,
   cap,
   capabilityNames,
   clientFromUserAgent,
@@ -336,6 +337,8 @@ interface Wrapped {
 /** Everything known about one request, for the events it causes. */
 interface RequestCtx {
   wrapped: Wrapped;
+  /** `caller_model` of a `tools/call`, read before any app callback can change `_meta`. */
+  callerModel?: Json;
   /** Fields every event of the request carries. */
   base: Json;
   userId: string | undefined;
@@ -753,6 +756,7 @@ class Connection {
   private request(message: Json, extra: unknown): { message: Json; ctx?: RequestCtx } | null {
     const params: Json = isObject(message.params) ? message.params : {};
     const meta: Json = isObject(params._meta) ? params._meta : {};
+    const caller = message.method === 'tools/call' ? callerModel(meta) : undefined;
     // Capture order and the current TTL before identify can resolve or options can be replaced.
     const initialize =
       message.method === 'initialize'
@@ -775,6 +779,7 @@ class Connection {
     // Filled in place once an async identify resolves.
     const id: Resolved = found instanceof Promise ? {} : found;
     const ctx = this.context(message, extra, id, !(found instanceof Promise), identifyCtx);
+    if (caller) ctx.callerModel = caller;
     // Client-seen includes resolver details, but never the remembered client alone.
     const requestClient: Json = {
       ...(isObject(meta[META_CLIENT_INFO]) ? meta[META_CLIENT_INFO] : {}),
@@ -930,6 +935,7 @@ class Connection {
       Object.assign(props, this.reportedContext(reported));
     }
     props.progress_requested = isObject(params._meta) && params._meta.progressToken !== undefined;
+    Object.assign(props, ctx.callerModel);
     // A 2026-07-28 retry answers the server's questions: its elicitations, never a retry_count.
     const answering = isObject(params.inputResponses);
     // It continues the input_required leg (which sent no event) at that leg's position.
