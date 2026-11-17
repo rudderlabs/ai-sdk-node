@@ -744,7 +744,7 @@ it.each([false, true])(
   },
 );
 
-it.each(['', 'bad-parent', '0000000000000000', 'ABCDEF0123456789'])(
+it.each(['', 'bad-parent', '0000000000000000', 'ABCDEF0123456789', null, 42])(
   'an ignored malformed parent preserves the first manual span OTel parent: %s',
   async (parentSpanId) => {
     const { context, trace, TraceFlags } = await import('@opentelemetry/api');
@@ -759,7 +759,7 @@ it.each(['', 'bad-parent', '0000000000000000', 'ABCDEF0123456789'])(
     };
     try {
       context.with(trace.setSpanContext(context.active(), parent), () => {
-        joinInteraction({ interactionId: i.id, parentSpanId }, () => {
+        joinInteraction({ interactionId: i.id, parentSpanId } as never, () => {
           span({ name: 'first', operation: 'retrieval' }, () => {});
         });
       });
