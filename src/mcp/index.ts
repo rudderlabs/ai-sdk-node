@@ -564,12 +564,14 @@ function completionCopy(value: unknown, seen = new Map<object, unknown>()): unkn
   if (typeof value === 'function') return undefined;
   if (typeof value !== 'object' || value === null) return value;
   if (seen.has(value)) return seen.get(value);
-  if (value instanceof Date) return safe(() => new Date(Date.prototype.getTime.call(value)), 'mcp');
-  const out: object = Array.isArray(value) ? [] : {};
+  if (safe(() => value instanceof Date, 'mcp'))
+    return safe(() => new Date(Date.prototype.getTime.call(value)), 'mcp');
+  const array = safe(() => Array.isArray(value), 'mcp') ?? false;
+  const out: object = array ? [] : {};
   seen.set(value, out);
   const keys = safe(() => Object.getOwnPropertyNames(value), 'mcp') ?? [];
   for (const key of keys) {
-    if (key === 'toJSON' || (key === 'length' && Array.isArray(value))) continue;
+    if (key === 'length' && array) continue;
     const field = safe((): unknown => (value as Json)[key], 'mcp');
     if (typeof field === 'function') continue;
     safe(

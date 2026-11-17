@@ -42,6 +42,145 @@ afterEach(async () => {
 });
 const failure = { isError: true, content: [{ type: 'text', text: 'delivered failure' }] };
 
+it.each([false, true])('held snapshots retain non-callable toJSON fields %s', async (v2) => {
+  const analytics = setup();
+  const Server: any = v2 ? Server2 : Server1;
+  const result = {
+    ...(v2 ? { resultType: 'complete' } : {}),
+    ...failure,
+    structuredContent: { toJSON: 'x', status: 429 },
+  };
+  const response = { jsonrpc: '2.0', id: 1, result };
+  const bytes: string[] = [];
+  let release!: () => void;
+  const transport = () => ({
+    start: async () => {},
+    close: async () => {},
+    send: (message: unknown) => {
+      bytes.push(JSON.stringify(message));
+      return new Promise<void>((done) => (release = done));
+    },
+  });
+  const baseline = new Server({ name: 'json-data', version: '1' });
+  const plain = transport();
+  await baseline.connect(plain);
+  const baselineSent = plain.send(response);
+  release();
+  await baselineSent;
+  await baseline.close();
+  const low = new Server({ name: 'json-data', version: '1' }, { capabilities: { tools: {} } });
+  low.setRequestHandler(v2 ? 'tools/call' : CallToolRequestSchema, () => new Promise(() => {}));
+  low.setRequestHandler(v2 ? 'tools/list' : ListToolsRequestSchema, async () => ({
+    tools: [{ name: 'lookup', inputSchema: { type: 'object' } }],
+  }));
+  const classify = vi.fn((_name, copy) =>
+    copy.structuredContent?.toJSON === 'x' ? 'rate_limit' : 'api_error',
+  );
+  wrapMcpServer(low, {
+    captureContent: true,
+    classifyToolError: classify,
+    eventRules: {
+      tools: {
+        lookup: {
+          event: 'lookup_failed',
+          properties: (_args, value) => ({ json_data: value }),
+        },
+      },
+    },
+  });
+  const t: any = transport();
+  await low.connect(t);
+  cleanups.push(async () => {
+    release?.();
+    await low.close();
+  });
+  t.onmessage({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'lookup', arguments: {} },
+  });
+  await tick();
+  const sent = t.send(response);
+  expect(analytics.named('mcp_tool_called')).toHaveLength(0);
+  release();
+  await sent;
+  await tick();
+  expect(bytes).toEqual([JSON.stringify(response), JSON.stringify(response)]);
+  const props = analytics.one('mcp_tool_called').properties;
+  expect(props.result_size_bytes).toBe(Buffer.byteLength(JSON.stringify(result)));
+  expect(classify).toHaveBeenCalledTimes(1);
+  expect(classify.mock.calls[0]![1].structuredContent).toEqual(result.structuredContent);
+  expect(props.error_type).toBe('rate_limit');
+  expect(analytics.one('lookup_failed').properties.json_data).toEqual(result.structuredContent);
+});
+
+it.each(
+  [false, true].flatMap((v2) =>
+    ['prototype', 'revoked'].flatMap((source) =>
+      ['success', 'deadline'].map((outcome) => ({ v2, source, outcome })),
+    ),
+  ),
+)('held Proxy snapshots still emit $v2 $source $outcome', async ({ v2, source, outcome }) => {
+  const analytics = setup();
+  const low: any = v2
+    ? new Server2({ name: 'proxy', version: '1' }, { capabilities: { tools: {} } })
+    : new Server1({ name: 'proxy', version: '1' }, { capabilities: { tools: {} } });
+  low.setRequestHandler(v2 ? 'tools/call' : CallToolRequestSchema, () => new Promise(() => {}));
+  wrapMcpServer(low, { captureContent: true });
+  const target = { ...(v2 ? { resultType: 'complete' } : {}), ...failure };
+  const revocable = Proxy.revocable(target, {});
+  const result =
+    source === 'revoked'
+      ? revocable.proxy
+      : new Proxy(target, {
+          getPrototypeOf: () => {
+            throw new Error('prototype lookup');
+          },
+        });
+  let release!: () => void;
+  const t: any = {
+    start: async () => {},
+    close: async () => {},
+    send: (message: unknown) => {
+      JSON.stringify(message);
+      if (source === 'revoked') revocable.revoke();
+      return new Promise<void>((done) => (release = done));
+    },
+  };
+  await low.connect(t);
+  cleanups.push(async () => {
+    release?.();
+    await low.close();
+  });
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  t.onmessage({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'lookup', arguments: {} },
+  });
+  await tick();
+  const sent = t.send({ jsonrpc: '2.0', id: 1, result });
+  expect(analytics.named('mcp_tool_called')).toHaveLength(0);
+  if (outcome === 'deadline') await vi.advanceTimersByTimeAsync(10_000);
+  else {
+    release();
+    await sent;
+  }
+  await tick();
+  expect(analytics.named('mcp_tool_called')).toHaveLength(1);
+  if (outcome === 'deadline')
+    expect(analytics.one('mcp_tool_called').properties).not.toHaveProperty('error_message');
+  else if (source === 'prototype')
+    expect(analytics.one('mcp_tool_called').properties.error_message).toBe('delivered failure');
+  release();
+  await sent;
+  await vi.advanceTimersByTimeAsync(10_000);
+  await tick();
+  expect(analytics.named('mcp_tool_called')).toHaveLength(1);
+});
+
 it.each(
   [false, true].flatMap((v2) =>
     ['rpc-toJSON', 'rpc-getter', 'rpc-code', 'exotic-content', 'snapshot-getter'].map((source) => ({
