@@ -685,3 +685,5 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) and [RELEASING.md](RELEASING.md). Report 
 [MIT](LICENSE.md)
 
 Credits retries preserve the newest retained call usage and metadata when a hook re-enters and matches a twin. The published credits belong to that same usage and metadata. Snapshot outcome hints prefer canonical keys even when their value is null; legacy aliases are read only if the canonical key is absent.
+
+Callbacks may re-enter tracking. Queued event delivery claims the event before invoking the client. A capture callback that enriches a twin invalidates its earlier credit price, so the published credits still match the final usage and metadata. Credits hooks must remain side-effect free and idempotent because pricing may retry.
