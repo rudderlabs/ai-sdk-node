@@ -1205,8 +1205,14 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
           reservation.span = node.span;
           reservation.parentId = span.parentId;
         }
-        // A joined span whose framework parent is not seen yet stays in its trace owner's trace.
-        if (joins && traceOwner && span.parentId && !this.#spans.get(span.parentId)?.span)
+        // An adopted OTel identity takes precedence over the unseen framework parent's trace.
+        if (
+          joins &&
+          traceOwner &&
+          span.parentId &&
+          !this.#spans.get(span.parentId)?.span &&
+          !node.span.ctx.otelReplaced
+        )
           node.span.ctx.traceId = traceOwner.sdkTraceId;
         // A delayed end callback can follow interaction end; inspect SDK completion first.
         node.span.detachFromInteraction();
