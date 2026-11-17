@@ -2105,6 +2105,163 @@ describe('whole turn state', () => {
     }
   }
 
+  it.each([
+    ['end_turn', idle(), { response_status: 'success' }],
+    ['terminated', event('session.status_terminated'), { response_status: 'success' }],
+    [
+      'terminal error',
+      event('session.error', {
+        error: { type: 'mcp_authentication_failed_error', retry_status: { type: 'terminal' } },
+      }),
+      { response_status: 'error', error_type: 'auth_error' },
+    ],
+    ['refusal', idle('refusal'), { response_status: 'error', error_type: 'content_filter' }],
+    [
+      'budget_reached',
+      idle('budget_reached'),
+      { response_status: 'incomplete', error_type: 'max_budget_usd' },
+    ],
+    [
+      'retries_exhausted',
+      idle('retries_exhausted'),
+      { response_status: 'error', error_type: 'api_error' },
+    ],
+  ] as const)('carried event: borrowed ending-only %s', async (_, ending, outcome) => {
+    await across('reconnect', [event('user.message'), call()], [ending], (a) => {
+      expect(a.response()).toMatchObject({ ...outcome, llm_call_count: 1 });
+    });
+  });
+
+  it.each(['reconnect', 'pause'] as const)(
+    'carried event: requires_action-only preserves approval across %s',
+    async (path) => {
+      await across(
+        path,
+        [
+          event('user.message'),
+          call(),
+          event('agent.tool_use', { id: 'approval', name: 'tool', evaluated_permission: 'ask' }),
+        ],
+        [idle('requires_action', ['approval'])],
+        (a) =>
+          expect(a.named('ai_response_received').at(-1)!.properties).toMatchObject({
+            response_status: 'paused',
+            pause_reason: 'approval',
+          }),
+      );
+    },
+  );
+
+  it.each(
+    (['reconnect', 'pause'] as const).flatMap((path) =>
+      (['agent.tool_use', 'agent.custom_tool_use'] as const).flatMap((type) =>
+        [false, true].map((running) => [path, type, running] as const),
+      ),
+    ),
+  )(
+    'carried event: child blocking before primary events across %s (%s, running %s)',
+    async (path, type, running) => {
+      await across(
+        path,
+        [event('user.message'), call()],
+        [
+          ...(running ? [event('session.status_running')] : []),
+          event(type, {
+            id: 'child-blocking',
+            session_thread_id: 'child',
+            evaluated_permission: 'ask',
+            name: 'child tool',
+          }),
+          event('agent.thinking'),
+          idle('requires_action', ['child-blocking']),
+        ],
+        (a) =>
+          expect(a.named('ai_response_received').at(-1)!.properties).toMatchObject({
+            response_status: 'paused',
+            pause_reason: type === 'agent.custom_tool_use' ? 'deferred_tool' : 'approval',
+          }),
+      );
+    },
+  );
+
+  it.each(
+    (['reconnect', 'pause'] as const).flatMap((path) =>
+      (['user.message', 'session.status_running', 'session.status_rescheduled'] as const).map(
+        (start) => [path, start] as const,
+      ),
+    ),
+  )('carried event: retry before request start or output across %s (%s)', async (path, start) => {
+    const error = event('session.error', {
+      error: { type: 'model_rate_limited_error', retry_status: { type: 'retrying' } },
+    });
+    await across(
+      path,
+      [event(start), error],
+      [call({ is_error: true }), idle()],
+      (a) =>
+        expect(a.named('ai_llm_response_received').at(-1)!.properties).toMatchObject({
+          error_type: 'rate_limit',
+        }),
+      {},
+      [event(start), event('span.model_request_start', { id: 'control-start' }), error],
+    );
+  });
+
+  it('carried event: retry-only opening restores borrowed state', async () => {
+    await across(
+      'reconnect',
+      [event('user.message'), event('span.model_request_start', { id: 'request' })],
+      [
+        event('session.error', {
+          error: { type: 'model_rate_limited_error', retry_status: { type: 'retrying' } },
+        }),
+        call({ is_error: true, model_request_start_id: 'request' }),
+        idle(),
+      ],
+      (a) =>
+        expect(a.named('ai_llm_response_received').at(-1)!.properties.error_type).toBe(
+          'rate_limit',
+        ),
+    );
+  });
+
+  it.each([false, true])('metadata leaves carried state unopened (borrowed %s)', (borrowed) => {
+    setup();
+    const interaction = borrowed ? startInteraction({ emitPrompt: false }) : undefined;
+    const options = { session: { id: 'metadata' }, interaction };
+    const first = new SessionTracker(options);
+    first.observe(event('user.message'));
+    first.observe(idle('requires_action'));
+    first.close();
+    const second = new SessionTracker(options);
+    for (const type of ['session.updated', 'session.usage', 'session.thread_created']) {
+      second.observe(event(type, { session_thread_id: 'child' }));
+      expect(second.inspectTurn()).toBeUndefined();
+    }
+    second.close();
+    const maps = inspectSessions();
+    expect((borrowed ? maps.borrowedTurns : maps.pausedTurns).has('metadata')).toBe(true);
+    interaction?.end();
+  });
+
+  it('an ending in another interaction cannot adopt borrowed state', () => {
+    setup();
+    const owner = startInteraction({ emitPrompt: false });
+    const session = { id: 'different-owner' };
+    const first = new SessionTracker({ session, interaction: owner });
+    first.observe(event('user.message'));
+    first.observe(call());
+    first.close();
+    const other = startInteraction({ emitPrompt: false });
+    const second = new SessionTracker({ session, interaction: other });
+    second.observe(idle());
+    expect(second.inspectTurn()).toBeUndefined();
+    expect(inspectSessions().borrowedTurns.get(session.id)?.interaction).toBe(owner);
+    second.close();
+    other.end();
+    owner.end();
+  });
+
   it.each(['reconnect', 'pause'] as const)(
     'request keeps starting model and agent across %s',
     async (path) => {

@@ -387,10 +387,14 @@ export class SessionTracker {
     ) {
       if (id && type.startsWith('agent.') && type.endsWith('tool_use'))
         childTools.add(this.#scope + id);
-      if (id && type === 'agent.custom_tool_use')
-        this.#turn?.state.blocking.set(id, 'deferred_tool');
-      else if (id && event.evaluated_permission === 'ask')
-        this.#turn?.state.blocking.set(id, 'approval');
+      if (id && (type === 'agent.custom_tool_use' || event.evaluated_permission === 'ask')) {
+        if (!this.#turn && (this.#hasCarriedState() || this.#runningOwner !== undefined))
+          this.#open(type, at);
+        this.#turn?.state.blocking.set(
+          id,
+          type === 'agent.custom_tool_use' ? 'deferred_tool' : 'approval',
+        );
+      }
       return;
     }
     switch (type) {
@@ -494,9 +498,10 @@ export class SessionTracker {
         return;
       case 'session.error': {
         // An error while the session runs (a repository that cannot be cloned), or that ends a
-        // paused session, belongs to a turn.
-        if (!this.#turn && this.#runningOwner !== undefined) this.#open(type, at);
-        const turn = this.#turn ?? this.#ending(type, at);
+        // carried session, belongs to a turn.
+        if (!this.#turn && (this.#hasCarriedState() || this.#runningOwner !== undefined))
+          this.#open(type, at);
+        const turn = this.#turn;
         if (turn && at !== undefined) turn.lastAt = at;
         this.#error(turn, event);
         return;
@@ -551,13 +556,22 @@ export class SessionTracker {
     else this.#finish({ status: 'cancelled', errorType: 'cancelled' }, undefined);
   }
 
-  /** The turn an ending event ends: the open one, else this session's paused one (resumed). */
+  /** Whether this stream can continue this session's paused or caller-owned turn. */
+  #hasCarriedState(): boolean {
+    if (!this.#sessionId) return false;
+    if (pausedTurns.has(this.#sessionId)) return true;
+    const borrowed = borrowedTurns.get(this.#sessionId);
+    const owner = this.#runningOwner ?? this.#owner();
+    return !!borrowed && borrowed.interaction === owner.borrowed;
+  }
+
+  /** The turn an ending event ends: the open one, else this session's carried one. */
   #ending(type: string, at: number | undefined): Turn | undefined {
     if (this.#turn) return this.#turn;
     const paused = !!this.#sessionId && pausedTurns.has(this.#sessionId);
     // A running session that ends before any other event (an agent stopped before its first
     // request) still has a turn.
-    if (!paused && this.#runningOwner === undefined) return undefined;
+    if (!this.#hasCarriedState() && this.#runningOwner === undefined) return undefined;
     const turn = this.#open(type, at);
     if (paused) turn.abandoned = true;
     return turn;
@@ -867,11 +881,7 @@ export class SessionTracker {
     const error = obj(event.error);
     const kind = str(error?.type) ?? '';
     const errorType = SESSION_ERRORS[kind] ?? 'api_error';
-    if (
-      turn &&
-      (turn.state.starts.size || turn.state.requestText !== undefined || turn.state.requestSeen)
-    )
-      turn.state.modelError = errorType;
+    if (turn) turn.state.modelError = errorType;
     // A retried error is not the turn's outcome unless it recurs as exhausted or terminal.
     if (str(obj(error?.retry_status)?.type) === 'retrying') return;
     this.#lastError = errorType;
@@ -880,13 +890,14 @@ export class SessionTracker {
 
   #idle(event: Json, at: number | undefined): void {
     const stop = obj(event.stop_reason);
-    // Still waiting on the app: nothing to resume yet.
-    // A pause right after the running event (a subagent's tool) still pauses that turn.
+    // A carried turn or pending running event can pause before any other primary event.
     const turn =
       str(stop?.type) !== 'requires_action'
         ? this.#ending('session.status_idle', at)
         : (this.#turn ??
-          (this.#runningOwner !== undefined ? this.#open('session.status_idle', at) : undefined));
+          (this.#hasCarriedState() || this.#runningOwner !== undefined
+            ? this.#open('session.status_idle', at)
+            : undefined));
     if (!turn) return;
     switch (str(stop?.type)) {
       case 'requires_action': {
