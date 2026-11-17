@@ -4,7 +4,7 @@ import { SpanStatusCode, type Attributes, type HrTime } from '@opentelemetry/api
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { debug } from '../core/debug.js';
 import { errorTypeForError } from '../core/errors.js';
-import { openInteraction } from '../core/interaction.js';
+import { openInteraction, type Interaction } from '../core/interaction.js';
 import { parseToolValue, toolResultOutcome } from '../core/tool-rules.js';
 import type { AnalyticsClient, Integration } from '../core/types.js';
 import { asCount, asString } from './attributes.js';
@@ -180,18 +180,20 @@ const epochMs = (time: HrTime): number => time[0] * 1e3 + time[1] / 1e6;
  * `productEvents`: records a finished LLM-call or tool span into the open interaction named by its
  * `rudderstack.interaction_id`. Other spans, and spans of unknown or ended interactions, are ignored.
  * `analytics` is the tracing setup's client, used when the interaction names none of its own.
+ * `owner` pins the interaction resolved at span start, even if another run now uses its ID.
  */
 export function recordSpan(
   span: ReadableSpan,
   preset: IntegrationPreset,
   analytics?: AnalyticsClient,
+  owner?: Interaction,
 ): void {
   const role = spanRole(span, preset);
   if (!role) return;
   const id = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]);
   if (!id) return;
-  const interaction = openInteraction(id);
-  if (!interaction) {
+  const interaction = owner ?? openInteraction(id);
+  if (!interaction || interaction.ended) {
     debug('span of an unknown or ended interaction ignored', span.name, id);
     return;
   }

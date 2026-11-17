@@ -1,4 +1,4 @@
-import { openInteraction } from '../core/interaction.js';
+import { openInteraction, type Interaction } from '../core/interaction.js';
 import { asString } from './attributes.js';
 import { trace, type Context } from '@opentelemetry/api';
 import {
@@ -169,6 +169,8 @@ class RudderStackSpanProcessor implements SpanProcessor {
   // Identity a non-AI span would carry, kept off the span (it reaches other exporters) so AI
   // descendants can still inherit it.
   readonly #heldIdentity = new WeakMap<object, Identity>();
+  // Hold the product owner until completion: interaction IDs can be reused while a span is open.
+  readonly #productOwners = new WeakMap<object, Interaction>();
 
   onStart(span: Span, parentContext: Context): void {
     if (state.untracked.getStore()) {
@@ -185,7 +187,12 @@ class RudderStackSpanProcessor implements SpanProcessor {
       )
         currentInteraction()?.resume();
       this.#tag(span, parentContext);
-      this.#recordAncestry(span, currentInteraction()?.id);
+      if (this.analytics !== false) {
+        const id = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]) ?? currentInteraction()?.id;
+        const owner = id ? openInteraction(id) : undefined;
+        if (owner) this.#productOwners.set(span, owner);
+        this.#recordAncestry(span, owner);
+      }
       const parent = trace.getSpan(parentContext);
       if (
         parent &&
@@ -268,26 +275,26 @@ class RudderStackSpanProcessor implements SpanProcessor {
     if (Object.keys(held).length > 0) this.#heldIdentity.set(span, held);
   }
 
-  #recordAncestry(span: ReadableSpan, interactionId?: string): void {
-    if (this.analytics === false) return;
-    const id = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]) ?? interactionId;
+  #recordAncestry(span: ReadableSpan, owner?: Interaction): void {
+    if (!owner || owner.ended) return;
     const context = span.spanContext();
-    if (id)
-      openInteraction(id)?.recordSpanAncestry(
-        context.traceId,
-        context.spanId,
-        span.parentSpanContext?.spanId,
-      );
+    owner.recordSpanAncestry(context.traceId, context.spanId, span.parentSpanContext?.spanId);
   }
 
   onEnd(span: ReadableSpan): void {
     if (this.#untracked.has(span)) return;
-    safe(() => {
-      if (this.analytics !== false) {
-        this.#recordAncestry(span);
-        recordSpan(span, this.preset, this.analytics);
-      }
-    });
+    try {
+      safe(() => {
+        if (this.analytics !== false) {
+          const id = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]);
+          const owner = this.#productOwners.get(span) ?? (id ? openInteraction(id) : undefined);
+          this.#recordAncestry(span, owner);
+          recordSpan(span, this.preset, this.analytics, owner);
+        }
+      });
+    } finally {
+      this.#productOwners.delete(span);
+    }
     if (state.otelCallSpans.get(span)?.replaced || state.coveredOtelCallSpans.has(span)) return;
     if (!this.#closed) {
       this.exporter.setDeliverySpan(span, () => this.#deliverySpan(span));
