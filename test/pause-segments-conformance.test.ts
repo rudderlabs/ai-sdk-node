@@ -24,6 +24,8 @@ type Step =
       parent_span_id?: string;
       response_id?: string;
       byok?: boolean;
+      agent_name?: string;
+      fallback_used?: boolean;
       error_type?: string;
       call_purpose?: LlmCall['callPurpose'];
       credits?: number;
@@ -40,7 +42,14 @@ type Step =
     }
   | { op: 'on_event'; event: string; steps: Step[] }
   | { op: 'on_redact'; text: string; steps: Step[] }
-  | { op: 'pause'; json?: boolean; refused?: boolean; reason?: string }
+  | {
+      op: 'pause';
+      json?: boolean;
+      refused?: boolean;
+      reason?: string;
+      pending_call_overrides?: Record<string, unknown>;
+      pending_call_omit?: string[];
+    }
   | { op: 'resume' }
   | { op: 'end' };
 
@@ -126,6 +135,8 @@ it.each(fixture.cases.filter((c) => !c.sdks || c.sdks.includes('node')))(
             outputText: step.output_text,
             responseId: step.response_id,
             byok: step.byok,
+            agentName: step.agent_name,
+            fallbackUsed: step.fallback_used,
             errorType: step.error_type,
             callPurpose: step.call_purpose,
             credits: step.credits,
@@ -162,10 +173,16 @@ it.each(fixture.cases.filter((c) => !c.sdks || c.sdks.includes('node')))(
             expect(snapshot).toBeUndefined();
             expect(interaction.paused).toBe(false);
           }
-          if (step.json && snapshot)
-            interaction = startInteraction({
-              resume: JSON.parse(JSON.stringify(snapshot)) as PausedInteraction,
-            });
+          if (step.json && snapshot) {
+            const stored = JSON.parse(JSON.stringify(snapshot)) as PausedInteraction;
+            if (step.pending_call_overrides || step.pending_call_omit) {
+              expect(stored.pending_calls).toHaveLength(1);
+              const pending = stored.pending_calls![0]!;
+              Object.assign(pending, step.pending_call_overrides);
+              for (const key of step.pending_call_omit ?? []) Reflect.deleteProperty(pending, key);
+            }
+            interaction = startInteraction({ resume: stored });
+          }
         } else if (step.op === 'resume') interaction.resume();
         else interaction.end();
       }
