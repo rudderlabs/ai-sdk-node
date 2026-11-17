@@ -57,13 +57,14 @@ export function spanToTrackMessage(
   span: ReadableSpan,
   options: MapperOptions = {},
   preset: IntegrationPreset = OTEL_PRESET,
+  deliverySpan: ReadableSpan = span,
 ): SpanTrackMessage | undefined {
   const normalized = Object.assign(Object.create(span) as ReadableSpan, {
     attributes: stripBinary(span.attributes) as ReadableSpan['attributes'],
   });
   let genAi = summarizeGenAi(normalized);
   if (preset.summarizeGenAi) genAi = preset.summarizeGenAi(normalized, genAi);
-  return normalizedSpanToTrackMessage(span, {
+  return normalizedSpanToTrackMessage(deliverySpan, {
     captureContent: resolveCapture([options.captureContent]).spans,
     eventName: options.eventName,
     maxEventBytes: options.maxEventBytes,

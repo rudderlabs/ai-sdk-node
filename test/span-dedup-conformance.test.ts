@@ -222,6 +222,11 @@ it.each(fixture.scenarios.map((s) => [s.name, s] as const))('%s', async (_, scen
     expect.arrayContaining(scenario.expected_spans.map(({ label, parent }) => ({ label, parent }))),
   );
   for (const expected of scenario.expected_spans) {
+    if (expected.parent !== null) {
+      const child = exported.find((p) => label(p.span_name) === expected.label)!;
+      const parent = exported.find((p) => label(p.span_name) === expected.parent);
+      if (parent) expect(child.trace_id).toBe(parent.trace_id);
+    }
     if (expected.attribute_keys) {
       const message = a
         .named('ai_otel_span')

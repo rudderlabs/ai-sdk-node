@@ -1,4 +1,4 @@
-import type { SdkSpanContext } from './span.js';
+import type { SdkSpanContext, WrapperSpan } from './span.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ClassifierConfig } from './classify.js';
 import type { CreditsFn } from './pricing.js';
@@ -128,6 +128,8 @@ interface State {
   otelCallSpans: WeakMap<object, OtelCallOwner>;
   /** Inner model-call spans covered by a sendable SDK call, shared across processors/copies. */
   coveredOtelCallSpans: WeakSet<object>;
+  /** Covered OTel subtrees export under the SDK owner without changing the app's spans. */
+  otelSpanDelivery: WeakMap<object, { owner: WrapperSpan; parentSpanId?: string }>;
   /** Interactions a span processor with `linkTraceId` linked to their spans' trace. */
   traceLinked: WeakSet<object>;
   /** Events were sent since the last flush: the exit hook has something to do. */
@@ -210,6 +212,7 @@ const fresh = (): State => ({
   spanSeq: 0,
   otelCallSpans: new WeakMap<object, OtelCallOwner>(),
   coveredOtelCallSpans: new WeakSet<object>(),
+  otelSpanDelivery: new WeakMap(),
   traceLinked: new WeakSet<object>(),
   unflushed: false,
   shuttingDown: false,

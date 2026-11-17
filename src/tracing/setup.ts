@@ -184,6 +184,21 @@ class RudderStackSpanProcessor implements SpanProcessor {
         currentInteraction()?.resume();
       this.#tag(span, parentContext);
       this.#recordAncestry(span, currentInteraction()?.id);
+      const parent = trace.getSpan(parentContext);
+      const inherited = parent && state.otelSpanDelivery.get(parent);
+      if (
+        parent &&
+        inherited &&
+        span.parentSpanContext?.spanId === parent.spanContext().spanId &&
+        span.parentSpanContext.traceId === parent.spanContext().traceId
+      ) {
+        state.otelSpanDelivery.set(span, {
+          owner: inherited.owner,
+          ...(state.coveredOtelCallSpans.has(parent)
+            ? {}
+            : { parentSpanId: span.parentSpanContext.spanId }),
+        });
+      }
       if (state.config.emitSpans) this.#dedup(span);
     });
     this.inner.onStart(span, parentContext);
@@ -194,8 +209,10 @@ class RudderStackSpanProcessor implements SpanProcessor {
     if (this.#closed) return;
     const interaction = currentInteraction() ?? state.spanStore.getStore()?.interaction;
     if (!interaction || interaction.ended || spanRole(span, this.preset) !== 'llm') return;
-    if (sdkOwnsCall(interaction)) {
+    const owner = sdkOwnsCall(interaction);
+    if (owner) {
       state.coveredOtelCallSpans.add(span);
+      state.otelSpanDelivery.set(span, { owner });
       return;
     }
     if (!state.otelCallSpans.has(span))
@@ -258,7 +275,26 @@ class RudderStackSpanProcessor implements SpanProcessor {
       }
     });
     if (state.otelCallSpans.get(span)?.replaced || state.coveredOtelCallSpans.has(span)) return;
-    if (!this.#closed) this.inner.onEnd(span);
+    if (!this.#closed) {
+      const delivery = state.otelSpanDelivery.get(span);
+      if (delivery) {
+        const { owner, parentSpanId } = delivery;
+        this.exporter.setDeliverySpan(
+          span,
+          Object.create(span, {
+            spanContext: { value: () => ({ ...span.spanContext(), traceId: owner.traceId }) },
+            parentSpanContext: {
+              get: () => ({
+                ...span.parentSpanContext,
+                traceId: owner.traceId,
+                spanId: parentSpanId ?? owner.spanId,
+              }),
+            },
+          }) as ReadableSpan,
+        );
+      }
+      this.inner.onEnd(span);
+    }
   }
 
   async forceFlush(): Promise<void> {

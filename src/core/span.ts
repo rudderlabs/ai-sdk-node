@@ -170,7 +170,7 @@ function otelCallContext(
   }
 }
 /** @internal Whether a model-call span starting now belongs to a call an SDK span already owns. */
-export function sdkOwnsCall(interaction: Interaction): boolean {
+export function sdkOwnsCall(interaction: Interaction): WrapperSpan | undefined {
   let active = innermost(interaction);
   // A manual middleware span does not hide the enclosing call. Never cross interactions,
   // including framework parents retained from earlier work.
@@ -184,12 +184,12 @@ export function sdkOwnsCall(interaction: Interaction): boolean {
             : undefined;
       if (call && canSendSpan(call) && !call.ended && !interaction.ended) {
         call.otelCovered = true;
-        return true;
+        return call;
       }
     }
     active = active.parent;
   }
-  return false;
+  return undefined;
 }
 function canSendSpan(ctx: WrapperSpan): boolean {
   if (!ctx.analytics) return false;

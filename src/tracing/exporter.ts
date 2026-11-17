@@ -40,6 +40,7 @@ export class RudderStackSpanExporter implements SpanExporter {
   private readonly analytics: RudderStackClient;
   private readonly preset: IntegrationPreset;
   private isShutdown = false;
+  private readonly deliverySpans = new WeakMap<ReadableSpan, ReadableSpan>();
 
   /**
    * @param options Exporter options; `analytics` defaults to the client passed to `configure()`.
@@ -63,6 +64,11 @@ export class RudderStackSpanExporter implements SpanExporter {
     this.options = options;
     this.analytics = analytics;
     this.preset = preset;
+  }
+
+  /** @internal Processor-only delivery projection; user callbacks still receive the app span. */
+  setDeliverySpan(span: ReadableSpan, delivery: ReadableSpan): void {
+    this.deliverySpans.set(span, delivery);
   }
 
   /** True when the span passes `filter`, `exportAllSpans` or the default AI-span filter. */
@@ -101,7 +107,7 @@ export class RudderStackSpanExporter implements SpanExporter {
       }
       let message;
       try {
-        message = spanToTrackMessage(span, options, this.preset);
+        message = spanToTrackMessage(span, options, this.preset, this.deliverySpans.get(span));
       } catch (error) {
         diag.error(`[rudderstack-ai] failed to map span "${span.name}"; skipped`, error);
         continue;

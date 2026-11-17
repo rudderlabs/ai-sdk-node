@@ -1140,6 +1140,238 @@
       "expected_spans": [],
       "call_span": null,
       "other_processors_see": []
+    },
+    {
+      "name": "covered-model-descendants-wrapper-before-model-end",
+      "description": "Covered OTel descendants keep their IDs and tree in the SDK owner trace; plain processors retain the original OTel tree.",
+      "emit_spans": true,
+      "tree": {
+        "kind": "interaction",
+        "label": "A",
+        "children": [
+          {
+            "kind": "wrapper",
+            "label": "m",
+            "operation": "chat",
+            "children": [
+              {
+                "kind": "otel",
+                "label": "o",
+                "operation": "chat",
+                "end_before_children": false,
+                "children": [
+                  {
+                    "kind": "otel",
+                    "label": "tool",
+                    "operation": "execute_tool",
+                    "children": [
+                      {
+                        "kind": "otel",
+                        "label": "retrieval",
+                        "operation": "retrieval"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expected_spans": [
+        {
+          "label": "m",
+          "parent": null
+        },
+        {
+          "label": "tool",
+          "parent": "m"
+        },
+        {
+          "label": "retrieval",
+          "parent": "tool"
+        }
+      ],
+      "call_span": "m",
+      "other_processors_see": [
+        "o",
+        "tool",
+        "retrieval"
+      ]
+    },
+    {
+      "name": "covered-model-descendants-wrapper-after-model-end",
+      "description": "Covered OTel descendants keep their IDs and tree in the SDK owner trace; plain processors retain the original OTel tree.",
+      "emit_spans": true,
+      "tree": {
+        "kind": "interaction",
+        "label": "A",
+        "children": [
+          {
+            "kind": "wrapper",
+            "label": "m",
+            "operation": "chat",
+            "children": [
+              {
+                "kind": "otel",
+                "label": "o",
+                "operation": "chat",
+                "end_before_children": true,
+                "children": [
+                  {
+                    "kind": "otel",
+                    "label": "tool",
+                    "operation": "execute_tool",
+                    "children": [
+                      {
+                        "kind": "otel",
+                        "label": "retrieval",
+                        "operation": "retrieval"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expected_spans": [
+        {
+          "label": "m",
+          "parent": null
+        },
+        {
+          "label": "tool",
+          "parent": "m"
+        },
+        {
+          "label": "retrieval",
+          "parent": "tool"
+        }
+      ],
+      "call_span": "m",
+      "other_processors_see": [
+        "o",
+        "tool",
+        "retrieval"
+      ]
+    },
+    {
+      "name": "covered-model-descendants-integration-before-model-end",
+      "description": "Covered OTel descendants keep their IDs and tree in the SDK owner trace; plain processors retain the original OTel tree.",
+      "emit_spans": true,
+      "tree": {
+        "kind": "interaction",
+        "label": "A",
+        "children": [
+          {
+            "kind": "integration",
+            "label": "m",
+            "operation": "chat",
+            "children": [
+              {
+                "kind": "otel",
+                "label": "o",
+                "operation": "chat",
+                "end_before_children": false,
+                "children": [
+                  {
+                    "kind": "otel",
+                    "label": "tool",
+                    "operation": "execute_tool",
+                    "children": [
+                      {
+                        "kind": "otel",
+                        "label": "retrieval",
+                        "operation": "retrieval"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expected_spans": [
+        {
+          "label": "m",
+          "parent": null
+        },
+        {
+          "label": "tool",
+          "parent": "m"
+        },
+        {
+          "label": "retrieval",
+          "parent": "tool"
+        }
+      ],
+      "call_span": null,
+      "other_processors_see": [
+        "o",
+        "tool",
+        "retrieval"
+      ]
+    },
+    {
+      "name": "covered-model-descendants-integration-after-model-end",
+      "description": "Covered OTel descendants keep their IDs and tree in the SDK owner trace; plain processors retain the original OTel tree.",
+      "emit_spans": true,
+      "tree": {
+        "kind": "interaction",
+        "label": "A",
+        "children": [
+          {
+            "kind": "integration",
+            "label": "m",
+            "operation": "chat",
+            "children": [
+              {
+                "kind": "otel",
+                "label": "o",
+                "operation": "chat",
+                "end_before_children": true,
+                "children": [
+                  {
+                    "kind": "otel",
+                    "label": "tool",
+                    "operation": "execute_tool",
+                    "children": [
+                      {
+                        "kind": "otel",
+                        "label": "retrieval",
+                        "operation": "retrieval"
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      },
+      "expected_spans": [
+        {
+          "label": "m",
+          "parent": null
+        },
+        {
+          "label": "tool",
+          "parent": "m"
+        },
+        {
+          "label": "retrieval",
+          "parent": "tool"
+        }
+      ],
+      "call_span": null,
+      "other_processors_see": [
+        "o",
+        "tool",
+        "retrieval"
+      ]
     }
   ]
 }
