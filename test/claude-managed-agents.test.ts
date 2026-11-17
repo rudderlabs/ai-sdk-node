@@ -1951,4 +1951,56 @@ describe('trackSessionEvents', () => {
     for await (const _ of tracked);
     expect(analytics.events.map((e) => e.anonymousId)).toEqual(['original', 'original']);
   });
+
+  it.each(['session.status_running', 'session.status_rescheduled'])(
+    'pauses a turn whose %s event is followed by requires_action',
+    async (running) => {
+      const analytics = setup();
+      const at = (ms: number) =>
+        new Date(Date.parse('2026-11-16T10:00:00.000Z') + ms).toISOString();
+      const session = { id: `sesn_running_pause_${running}` };
+      const first = [
+        { id: `sevt_rp_r_${running}`, type: running, processed_at: at(0) },
+        {
+          id: `sevt_rp_i_${running}`,
+          type: 'session.status_idle',
+          stop_reason: { type: 'requires_action', event_ids: ['sevt_child_tool'] },
+          processed_at: at(200),
+        },
+      ];
+      for await (const _ of trackSessionEvents(list(first), { session }));
+      const second = [
+        { id: `sevt_rp_r2_${running}`, type: running, processed_at: at(1000) },
+        {
+          id: `sevt_rp_i2_${running}`,
+          type: 'session.status_idle',
+          stop_reason: { type: 'requires_action', event_ids: ['sevt_child_tool'] },
+          processed_at: at(1200),
+        },
+      ];
+      for await (const _ of trackSessionEvents(list(second), { session }));
+      const responses = analytics.named('ai_response_received').map((r) => r.properties);
+      expect(responses.map((r) => r.response_status)).toEqual(['paused', 'paused']);
+      expect(new Set(responses.map((r) => r.interaction_id)).size).toBe(1);
+      expect(responses[0]!.latency_ms).toBe(200);
+    },
+  );
+
+  it('ignores a resume option: each turn is its own answer', async () => {
+    const analytics = setup();
+    const snapshot = startInteraction({ userId: 'u', emitPrompt: false }).pause()!;
+    const events = fixture.scenarios.find((s) => s.name === 'text_turn_capture')!.streams[0]!
+      .events!;
+    for (const id of ['sesn_resume_a', 'sesn_resume_b'])
+      for await (const _ of trackSessionEvents(list(events), {
+        session: { id },
+        resume: snapshot,
+      } as never));
+    const ids = analytics
+      .named('ai_response_received')
+      .filter((r) => r.properties.response_status === 'success')
+      .map((r) => r.properties.interaction_id);
+    expect(ids).toHaveLength(2);
+    expect(new Set([...ids, snapshot.interaction_id]).size).toBe(3);
+  });
 });

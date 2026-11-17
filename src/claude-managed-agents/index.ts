@@ -291,10 +291,10 @@ export class SessionTracker {
   constructor(options: ManagedAgentsTrackingOptions) {
     // The options as given now: the caller changing its objects later does not change a turn.
     this.#options = Object.fromEntries(
-      Object.entries(options).map(([key, value]) => [
-        key,
-        LIVE.has(key) ? value : plainCopy(value),
-      ]),
+      Object.entries(options)
+        // Each turn's answer is its own: a resume snapshot would merge every turn into one.
+        .filter(([key]) => key !== 'resume')
+        .map(([key, value]) => [key, LIVE.has(key) ? value : plainCopy(value)]),
     );
     // The core reads only the request's cookies: kept as sent, like the other options.
     this.#options.cookies ??= cookieHeader(options.request);
@@ -842,8 +842,12 @@ export class SessionTracker {
   #idle(event: Json, at: number | undefined): void {
     const stop = obj(event.stop_reason);
     // Still waiting on the app: nothing to resume yet.
+    // A pause right after the running event (a subagent's tool) still pauses that turn.
     const turn =
-      str(stop?.type) === 'requires_action' ? this.#turn : this.#ending('session.status_idle', at);
+      str(stop?.type) !== 'requires_action'
+        ? this.#ending('session.status_idle', at)
+        : (this.#turn ??
+          (this.#runningOwner !== undefined ? this.#open('session.status_idle', at) : undefined));
     if (!turn) return;
     switch (str(stop?.type)) {
       case 'requires_action': {
