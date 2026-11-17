@@ -1,4 +1,4 @@
-import { expect, it, vi } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { aiInteraction, configure, joinInteraction, span, startInteraction } from '../src/index.ts';
 import * as sdk from '../src/index.ts';
 import { rearmWarning } from '../src/core/debug.ts';
@@ -516,3 +516,192 @@ it.each(['restored', 'multi-restored', 'ended'] as const)(
     }
   },
 );
+
+// The shared registry can hold an interaction of another, older SDK copy loaded in this process
+// (Denis's review: base and PR builds in one process). Such a copy's interaction lacks runJoined and
+// possibly other newer members; joinInteraction feature-detects them and never throws.
+describe('an interaction of another SDK copy, reached through the shared registry', () => {
+  /** An interaction as an older copy built it: the named members are missing from its class. */
+  const olderCopy = (i: sdk.Interaction, missing: string[]) => {
+    for (const key of missing) Object.defineProperty(i, key, { value: undefined });
+    // Reached through the registry both copies share, as joinInteraction looks it up.
+    expect((state.openInteractions.get(i.id) ?? state.pausedInteractions.get(i.id))?.deref()).toBe(
+      i,
+    );
+    return i;
+  };
+  let responses = 0;
+  /** A wrapped client whose every call has its own response ID. */
+  const distinct = () =>
+    wrapOpenAI({
+      chat: {
+        completions: {
+          create: async (_request: unknown) => ({
+            id: `copy-${++responses}`,
+            model: 'm',
+            choices: [{ finish_reason: 'stop', message: { content: 'hi' } }],
+            usage: { prompt_tokens: 1, completion_tokens: 1 },
+          }),
+        },
+      },
+    });
+  const answers = (a: ReturnType<typeof setup>) =>
+    Object.fromEntries(
+      a.named('ai_response_received').map((e) => [e.userId, e.properties.llm_call_count]),
+    );
+
+  it.each([false, true])(
+    'without runJoined, joins through that copy’s run and keeps the enclosing activation (emitSpans=%s)',
+    async (emitSpans) => {
+      const a = setup({ emitSpans });
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const target = olderCopy(startInteraction({ userId: 'older-copy' }), ['runJoined']);
+      try {
+        await aiInteraction({ userId: 'caller' }, async () => {
+          const activation = state.activationStore.getStore();
+          const result = await joinInteraction({ interactionId: target.id }, async () => {
+            // A join is not an activation, even through the other copy's run.
+            expect(state.activationStore.getStore()).toBe(activation);
+            expect(state.joinStore.getStore()?.interaction).toBe(target);
+            expect(sdk.currentInteraction()).toBe(target);
+            return client().chat.completions.create({ model: 'm', messages: [] });
+          });
+          expect(result.id).toBe('r1');
+        });
+        target.end();
+        expect(answers(a)).toEqual({ caller: 0, 'older-copy': 1 });
+        expect(warn).not.toHaveBeenCalled();
+      } finally {
+        warn.mockRestore();
+      }
+    },
+  );
+
+  it('without runJoined or run, warns at most once a minute and runs fn in the current context', async () => {
+    const a = setup();
+    const onError = vi.fn();
+    configure({ onError });
+    rearmWarning('join:copy');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const target = olderCopy(startInteraction({ userId: 'older-copy' }), ['runJoined', 'run']);
+    const failure = new Error('app');
+    try {
+      await aiInteraction({ userId: 'caller' }, async (caller) => {
+        for (let n = 0; n < 3; n++)
+          await joinInteraction({ interactionId: target.id }, () => {
+            expect(sdk.currentInteraction()).toBe(caller);
+            return distinct().chat.completions.create({ model: 'm', messages: [] });
+          });
+        expect(joinInteraction({ interactionId: target.id }, () => 42)).toBe(42);
+        expect(() =>
+          joinInteraction({ interactionId: target.id }, () => {
+            throw failure;
+          }),
+        ).toThrow(failure);
+      });
+      target.end();
+      expect(answers(a)).toEqual({ caller: 3, 'older-copy': 0 });
+      expect(warn).toHaveBeenCalledTimes(1);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('another copy of @rudderstack/ai'));
+      expect(onError).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it.each(['before fn', 'after fn returns', 'after fn throws', 'never calling fn', 'getter'])(
+    'a join path that fails %s never throws and runs fn once',
+    (when) => {
+      setup();
+      rearmWarning('join:copy');
+      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+      const target = startInteraction({ userId: 'older-copy' });
+      const hostile = new Error('join path');
+      Object.defineProperty(target, 'runJoined', {
+        get() {
+          if (when === 'getter') throw hostile;
+          return <T>(fn: () => T): T => {
+            if (when === 'before fn') throw hostile;
+            if (when === 'never calling fn') return undefined as T;
+            try {
+              fn();
+            } catch {
+              // The other copy swallows fn's error and fails on its own.
+            }
+            throw hostile;
+          };
+        },
+      });
+      // Without a run of its own either, a hostile runJoined getter leaves fn to the current context.
+      if (when === 'getter') Object.defineProperty(target, 'run', { value: undefined });
+      const failure = new Error('app');
+      let calls = 0;
+      try {
+        if (when === 'after fn throws')
+          expect(() =>
+            joinInteraction({ interactionId: target.id }, () => {
+              calls += 1;
+              throw failure;
+            }),
+          ).toThrow(failure);
+        else
+          expect(
+            joinInteraction({ interactionId: target.id }, () => {
+              calls += 1;
+              return 'value';
+            }),
+          ).toBe('value');
+        expect(calls).toBe(1);
+        if (when === 'after fn returns' || when === 'after fn throws')
+          expect(warn).not.toHaveBeenCalled();
+        else expect(warn).toHaveBeenCalledWith(expect.stringContaining('another copy'));
+      } finally {
+        warn.mockRestore();
+        target.end();
+      }
+    },
+  );
+
+  it('without a paused flag, a paused interaction of that copy is found through the paused registry', () => {
+    setup();
+    rearmWarning('join:unknown');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const target = startInteraction({ userId: 'older-copy' });
+    target.pause();
+    olderCopy(target, ['paused', 'runJoined']);
+    try {
+      expect(state.pausedInteractions.get(target.id)?.deref()).toBe(target);
+      joinInteraction({ interactionId: target.id }, () =>
+        expect(sdk.currentInteraction()).toBeUndefined(),
+      );
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('no open, unpaused interaction'));
+    } finally {
+      warn.mockRestore();
+      target.resume();
+      target.end();
+    }
+  });
+
+  it('without an SDK trace, ignores parentSpanId with a warning and still joins', async () => {
+    const a = setup({ emitSpans: true });
+    rearmWarning('join:parent');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const target = olderCopy(startInteraction({ userId: 'older-copy' }), [
+      'runJoined',
+      'sdkTraceId',
+    ]);
+    try {
+      await joinInteraction({ interactionId: target.id, parentSpanId: '1234567890abcdef' }, () =>
+        client().chat.completions.create({ model: 'm', messages: [] }),
+      );
+      target.end();
+      expect(answers(a)).toEqual({ 'older-copy': 1 });
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('cannot parent spans'));
+      expect(
+        a.named('ai_otel_span').every((e) => e.properties.parent_span_id !== '1234567890abcdef'),
+      ).toBe(true);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+});
