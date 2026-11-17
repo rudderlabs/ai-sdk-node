@@ -1,7 +1,7 @@
 import { readFileSync, writeFileSync } from 'node:fs';
 import Anthropic from '@anthropic-ai/sdk';
 import { readCassette, type Cassette } from '@internal/testkit';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   aiContext,
   aiInteraction,
@@ -12,6 +12,7 @@ import {
 import type { PausedInteraction } from '../src/core/interaction.ts';
 import { isolated } from '../src/core/classify.ts';
 import {
+  resetSessions,
   trackSessionEvents,
   type ManagedAgentsSession,
   type ManagedAgentsTrackingOptions,
@@ -32,7 +33,12 @@ interface Expected {
 }
 interface Scenario {
   name: string;
-  options?: { tool_breakdown?: boolean; capture_content?: boolean; session?: null };
+  options?: {
+    tool_breakdown?: boolean;
+    capture_content?: boolean;
+    session?: null;
+    max_map_entries?: number;
+  };
   streams: Stream[];
   expected: Expected[];
 }
@@ -109,6 +115,9 @@ async function run(scenario: Scenario): Promise<Emitted[]> {
   const analytics = setup({
     toolBreakdown: scenario.options?.tool_breakdown === true,
     captureContent: scenario.options?.capture_content === true,
+    ...(scenario.options?.max_map_entries !== undefined && {
+      limits: { maxMapEntries: scenario.options.max_map_entries },
+    }),
   });
   const { price } = fixture;
   registerPrice(price.model, {
@@ -144,6 +153,11 @@ function expectedOf(scenario: Scenario, events: Emitted[]): Expected[] {
     };
   });
 }
+
+// Every test reads its sessions afresh: no paused turn or read event of another test is left.
+beforeEach(() => {
+  resetSessions();
+});
 
 describe('claude-managed-agents fixture', () => {
   it.each(fixture.scenarios.map((s) => [s.name, s] as const))('%s', async (_, scenario) => {
@@ -878,39 +892,6 @@ describe('trackSessionEvents', () => {
       trackSessionEvents(source, { session: { id: 'sesn_abort_t' } }).throw?.(new Error('stop')),
     ).rejects.toThrow('stop');
     expect(closed).toBe(2);
-  });
-
-  it('resumes a paused answer when the next stream starts with a prompt echo', async () => {
-    const analytics = setup();
-    const [first] = fixture.scenarios.find((s) => s.name === 'custom_tool_pause_resume')!.streams;
-    const at = (n: number) => `2026-11-16T10:00:0${String(n)}.000Z`;
-    const second = [
-      { id: 'sevt_echo_u', type: 'user.message', content: [], processed_at: at(3) },
-      { id: 'sevt_echo_r', type: 'session.status_running', processed_at: at(3) },
-      {
-        id: 'sevt_echo_c',
-        type: 'span.model_request_end',
-        is_error: false,
-        model_usage: { input_tokens: 1, output_tokens: 1 },
-        processed_at: at(4),
-      },
-      {
-        id: 'sevt_echo_i',
-        type: 'session.status_idle',
-        stop_reason: { type: 'end_turn' },
-        processed_at: at(5),
-      },
-    ];
-    const session = { id: 'sesn_echo', agent: { model: 'claude-haiku-5-5' } };
-    for await (const _ of trackSessionEvents(list(first!.events!), { session }));
-    for await (const _ of trackSessionEvents(list(second), { session }));
-    const responses = analytics.named('ai_response_received').map((r) => r.properties);
-    expect(analytics.named('ai_user_prompt_created')).toHaveLength(1);
-    expect(new Set(responses.map((r) => r.interaction_id)).size).toBe(1);
-    expect(responses.map((r) => [r.response_status, r.tool_call_count])).toEqual([
-      ['paused', 0],
-      ['success', 1],
-    ]);
   });
 
   it('knows a subagent thread from its cross-posted events alone', async () => {

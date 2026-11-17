@@ -106,6 +106,9 @@ const SETTLE_EVENTS = new Set([
   'user.interrupt',
 ]);
 
+/** Events that start a new user turn. */
+const PROMPT_EVENTS = new Set(['user.message', 'user.define_outcome']);
+
 interface CallDraft extends LlmCall {
   startAt?: number | undefined;
   endAt?: number | undefined;
@@ -201,6 +204,12 @@ const childThreads = new BoundedSet<string>('claude-managed-agents.threads');
 /** Tool uses of subagent threads, keyed like {@link seenEvents}: the app's answers to them. */
 const childTools = new BoundedSet<string>('claude-managed-agents.child-tools');
 
+/** @internal Forgets every session's read events, threads, paused and caller turns (tests only). */
+export function resetSessions(): void {
+  for (const state of [seenEvents, childThreads, childTools, pausedTurns, borrowedTurns])
+    state.clear();
+}
+
 /** @internal Exported for tests. */
 export class SessionTracker {
   /** Key prefix in {@link seenEvents} and {@link childThreads}: the session, else this stream. */
@@ -254,16 +263,22 @@ export class SessionTracker {
     const at = timeOf(event);
     const thread = str(event.session_thread_id);
     // Agent and thread status events that name a thread are cross-posted from a subagent thread,
-    // so that thread is a child even when its session.thread_created was not read.
+    // so that thread is a child even when its session.thread_created was not read. A thread no
+    // event named so is unknown, not a child: per the Managed Agents docs (multiagent sessions,
+    // "Interrupting with runs open"), "a user.interrupt with no session_thread_id, or naming the
+    // primary thread, stops the agent's turn", and the primary thread's own events name no thread.
     if (thread && (type.startsWith('agent.') || type.startsWith('session.thread_')))
       childThreads.add(this.#scope + thread);
-    // The app's answer to a subagent's tool, by the tool's ID (answers need not name the thread).
+    // The app's answer to a subagent's tool, by the tool's ID: the docs say to "answer with the
+    // tool_use_id or custom_tool_use_id alone", so answers need not name the thread.
     const answered = str(event.custom_tool_use_id) ?? str(event.tool_use_id);
-    // Cross-posted from a subagent thread (agent events), or aimed at one: not this thread's work.
+    const child = !!thread && childThreads.has(this.#scope + thread);
+    // Cross-posted from a subagent thread (agent events, a known child's requests), or aimed at
+    // one: not this thread's work. An unknown thread's request counts here, once.
     if (
       (thread &&
         (type.startsWith('agent.') ||
-          (type.startsWith('user.') && childThreads.has(this.#scope + thread)))) ||
+          (child && (type.startsWith('user.') || type.startsWith('span.'))))) ||
       (type.startsWith('user.') && answered && childTools.has(this.#scope + answered))
     ) {
       if (id && type.startsWith('agent.') && type.endsWith('tool_use'))
@@ -409,14 +424,17 @@ export class SessionTracker {
     if (!turn) {
       const runningAt = this.#runningAt;
       const ambient = this.#options.interaction ?? currentInteraction();
+      // Per the Managed Agents docs, "while the session is idle with requires_action, a
+      // user.message returns 400, so answer the calls first": a prompt after a pause means the
+      // paused turn was answered and ended off this stream. Its answer ends; the prompt's is new.
+      if (PROMPT_EVENTS.has(type)) this.#endPaused();
       turn = this.#turn = {
         startAt: runningAt !== undefined && at !== undefined ? Math.min(runningAt, at) : at,
         // A turn that settles earlier work continues it, also when the settling event was sent
         // before this stream opened (the paused turn is then the only trace of it).
-        // A paused session's next stream continues its turn even when it starts with a prompt
-        // echo, as one stream across the pause would.
         continuation:
-          SETTLE_EVENTS.has(type) || (!!this.#sessionId && pausedTurns.has(this.#sessionId)),
+          SETTLE_EVENTS.has(type) ||
+          (!PROMPT_EVENTS.has(type) && !!this.#sessionId && pausedTurns.has(this.#sessionId)),
         prompted: false,
         starts: new BoundedMap('claude-managed-agents.starts'),
         calls: [],
@@ -448,6 +466,24 @@ export class SessionTracker {
     borrowedTurns.delete(this.#sessionId);
     for (const [id, at] of open.recorded) turn.recorded.set(id, at);
     for (const [id, reason] of open.blocking) turn.blocking.set(id, reason);
+  }
+
+  /**
+   * Ends this session's paused answer, which can no longer continue, through the core's end path:
+   * the core decides how a tool the pause left waiting counts.
+   */
+  #endPaused(): void {
+    if (!this.#sessionId) return;
+    const paused = pausedTurns.get(this.#sessionId);
+    if (!paused) return;
+    pausedTurns.delete(this.#sessionId);
+    const { interaction } = paused;
+    if (interaction.ended) return;
+    safe(() => {
+      const tools = paused.tools.map(({ at: _at, settled: _settled, ...tool }) => tool);
+      if (tools.length) interaction.recordToolCall(tools.length, tools);
+      interaction.end({ status: 'cancelled', errorType: 'cancelled' });
+    }, 'claude-managed-agents.end-paused');
   }
 
   /** Resumes this session's paused answer now, with the tools it was waiting on. */
