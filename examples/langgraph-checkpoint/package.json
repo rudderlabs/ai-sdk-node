@@ -12,11 +12,11 @@
     "node": ">=24"
   },
   "dependencies": {
-    "@langchain/anthropic": "1.6.0",
-    "@langchain/core": "1.3.0",
-    "@langchain/langgraph": "1.5.3",
-    "@langchain/langgraph-checkpoint": "1.2.1",
-    "@langchain/openai": "1.7.1",
+    "@langchain/anthropic": "1.6.2",
+    "@langchain/core": "1.3.6",
+    "@langchain/langgraph": "1.7.3",
+    "@langchain/langgraph-checkpoint": "1.2.2",
+    "@langchain/openai": "1.8.2",
     "@rudderstack/ai": "file:../..",
     "@rudderstack/rudder-sdk-node": "3.1.1"
   },
