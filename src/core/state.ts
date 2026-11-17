@@ -102,6 +102,10 @@ interface State {
   integrationSpanResolvers: Set<() => SdkSpanContext | undefined>;
   /** Synchronous wrapper metadata shared across package copies. */
   callDetails: CallDetails | undefined;
+  /** onError is application code, including across package copies. */
+  errorHandlerDepth: number;
+  callbackSequence: number;
+  errorHandlerCallbackEntry: number;
   contextStore: AsyncLocalStorage<AiContextValues>;
   interactionStore: AsyncLocalStorage<Interaction>;
   prices: Map<string, Price>;
@@ -202,6 +206,9 @@ const fresh = (): State => ({
   spanStore: new AsyncLocalStorage<SdkSpanContext>(),
   integrationSpanResolvers: new Set(),
   callDetails: undefined,
+  errorHandlerDepth: 0,
+  callbackSequence: 0,
+  errorHandlerCallbackEntry: 0,
   contextStore: new AsyncLocalStorage<AiContextValues>(),
   interactionStore: new AsyncLocalStorage<Interaction>(),
   prices: new Map<string, Price>(),

@@ -115,15 +115,18 @@ Tracking never throws into your code: an SDK failure inside a wrapper, handler, 
 
 Each contained failure is reported once per kind as a `console.warn` naming the step and the error's type, never its message. Pass `configure({ onError })` to route them to your own logger instead: it gets the error object and `{ kind, where }`, at most once per kind per minute.
 
-| `kind`              | Meaning                                                                                                             |
-| ------------------- | ------------------------------------------------------------------------------------------------------------------- |
-| `internal`          | An SDK step failed (a bug, or a value it could not handle); tracking goes on                                        |
-| `user_callback`     | Your `redact`, `classifier`, `evaluator`, `eventRules` or `onUsageSnapshot` function threw or timed out             |
-| `limit_reached`     | A memory limit refused or dropped data                                                                              |
-| `redaction_timeout` | Shared with the other AI SDKs; never reported here, as masking in Node.js cannot time out (input is capped instead) |
-| `flush_timeout`     | A flush or shutdown gave up waiting                                                                                 |
-| `flush_failed`      | Your RudderStack client's own `flush()` failed; the error passed is your client's, unchanged                        |
-| `client_outdated`   | The RudderStack client is older than the SDK supports                                                               |
+`pause()` called from the same interaction's SDK callback returns `undefined` and reports `pause_refused` with `reason: in_callback` to `onError` (one warning without it). This includes credits/retries, analytics track, redactors, content getters/serializers, and event rules. The interaction is unchanged and credits are kept; pause never throws. `onError`, application/task code, and callbacks for other interactions may pause normally. The shared pricing-wait bound is 5 s (`pricing_in_flight` on expiry); Node's synchronous pricing cannot reach that path.
+
+| `kind`              | Meaning                                                                                                                                    |
+| ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
+| `internal`          | An SDK step failed (a bug, or a value it could not handle); tracking goes on                                                               |
+| `user_callback`     | Your `redact`, `classifier`, `evaluator`, `eventRules` or `onUsageSnapshot` function threw or timed out                                    |
+| `pause_refused`     | Pause left the interaction unchanged. `reason` (`Reason` in Go) is `in_callback` or `pricing_in_flight`; pricing waits are bounded at 5 s. |
+| `limit_reached`     | A memory limit refused or dropped data                                                                                                     |
+| `redaction_timeout` | Shared with the other AI SDKs; never reported here, as masking in Node.js cannot time out (input is capped instead)                        |
+| `flush_timeout`     | A flush or shutdown gave up waiting                                                                                                        |
+| `flush_failed`      | Your RudderStack client's own `flush()` failed; the error passed is your client's, unchanged                                               |
+| `client_outdated`   | The RudderStack client is older than the SDK supports                                                                                      |
 
 ## Debug logging
 

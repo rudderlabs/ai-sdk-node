@@ -60,7 +60,7 @@ it.each(['error_type', 'pause_reason'])(
     expect(error).toBeUndefined();
   },
 );
-it('pricing retry detachment keeps own metadata and credits', () => {
+it('refused retry pause keeps merged metadata and credits', () => {
   let armed = false,
     attempt = 0;
   const priced: unknown[] = [];
@@ -85,12 +85,12 @@ it('pricing retry detachment keeps own metadata and credits', () => {
   );
   expect(p).toMatchObject({
     total_input_tokens: 100,
-    total_credits: 100,
-    usage_breakdown: [{ agent_name: 'own' }],
+    total_credits: 200,
+    usage_breakdown: [{ agent_name: 'retained' }],
   });
   expect(a.named('ai_llm_response_received').at(-1)!.properties).toMatchObject({
-    agent_name: 'own',
-    byok: false,
+    agent_name: 'retained',
+    byok: true,
   });
 });
 it.each(['segment', 'in-process', 'json'])(

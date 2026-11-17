@@ -345,6 +345,8 @@ await aiContext({ accountId: job.workspaceId, onBehalfOf: job.createdBy }, () =>
 - **Waiting for an approval or a person**: `task.pause({ reason: 'approval' })` sends a `paused` answer for the work so far and returns a JSON snapshot; pass it as `resume` to the `aiTask` that continues, in any process. The final answer carries `pause_count` and `total_paused_ms` ([Pauses and resumes](docs/configuration.md#pauses-and-resumes), [example](examples/approval-loop)).
 - `configure({ emitTaskStarted: true })` also sends `ai_task_started` when a run starts, so runs in flight or abandoned show up.
 
+`pause()` called from the same interaction's SDK callback returns `undefined` and reports `pause_refused` with `reason: in_callback` to `onError` (one warning without it). This includes credits/retries, analytics track, redactors, content getters/serializers, and event rules. The interaction is unchanged and credits are kept; pause never throws. `onError`, application/task code, and callbacks for other interactions may pause normally. The shared pricing-wait bound is 5 s (`pricing_in_flight` on expiry); Node's synchronous pricing cannot reach that path.
+
 ## MCP servers
 
 For an MCP server built on either MCP TypeScript SDK line, `@modelcontextprotocol/sdk` 1.x or `@modelcontextprotocol/server` 2.x (`McpServer` or the low-level `Server`), call `wrapMcpServer` once, before `connect()`. On 2.x, wrap each server your `createMcpHandler` or `serveStdio` factory returns. Tools stay untouched:

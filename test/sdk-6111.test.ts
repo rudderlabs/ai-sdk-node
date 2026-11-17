@@ -117,13 +117,13 @@ it.each([undefined, 'same-response'])(
     expect(i.recordCall({ ...span, usageKnown: false, responseId })).toBe(true);
     const accepted = i.recordCall({ ...span, integration: 'openai', inputTokens: 100, responseId });
     expect(pauses).toHaveLength(1);
-    expect(pauses[0]).toBeDefined();
+    expect(pauses[0]).toBeUndefined();
     expect(accepted).toBe(true);
     expect(i.paused).toBe(false);
     i.end();
     const sent = segments(a);
-    expect(sent.map((p) => p.response_status)).toEqual(['paused', 'success']);
-    expect(sent.map((p) => p.total_input_tokens)).toEqual([0, 100]);
+    expect(sent.map((p) => p.response_status)).toEqual(['success']);
+    expect(sent.map((p) => p.total_input_tokens)).toEqual([100]);
     expect(sent.reduce((n, p) => n + Number(p.total_credits ?? 0), 0)).toBe(7);
     const calls = a.named('ai_llm_response_received').map((e) => e.properties);
     expect(calls.reduce((n, p) => n + Number(p.input_tokens), 0)).toBe(100);
@@ -238,7 +238,7 @@ it('D3 restores the shared explicit-credits pending call and keeps its credits t
 });
 
 it.each(['span first', 'wrapper first'] as const)(
-  'F3 a credits hook that pauses prices the report it leaves as a new call by itself (%s)',
+  'F3 a refused credits pause keeps the merged call count (%s)',
   (order) => {
     const hookCalls: number[] = [];
     const a = setup({
@@ -260,33 +260,13 @@ it.each(['span first', 'wrapper first'] as const)(
     };
     const wrapper: LlmCall = { ...span, model: 'gpt-4o', integration: 'openai', inputTokens: 10 };
     for (const call of order === 'span first' ? [aggregate, wrapper] : [wrapper, aggregate])
-      expect(i.recordCall(call)).toBe(true);
+      i.recordCall(call);
     i.end();
     const sent = segments(a);
-    expect(sent.map((p) => p.response_status)).toEqual(['paused', 'success']);
-    // The pause closed the twin's segment, so the later report is a call of its own count.
-    const [first, second] = order === 'span first' ? [3, 1] : [1, 3];
-    expect(sent.map((p) => p.llm_call_count)).toEqual([first, second]);
-    // Only the wrapper's one call has usage to price: never the aggregate's count.
-    expect(sent.map((p) => p.total_credits)).toEqual(
-      order === 'span first' ? [undefined, 1] : [1, undefined],
-    );
-    expect(
-      a
-        .named('ai_llm_response_received')
-        .map((e) => [e.properties.input_tokens, e.properties.credits]),
-    ).toEqual(
-      order === 'span first'
-        ? [
-            [0, undefined],
-            [10, 1],
-          ]
-        : [
-            [10, 1],
-            [0, undefined],
-          ],
-    );
-    expect(hookCalls).toEqual(order === 'span first' ? [3, 1] : [1, 3]);
+    expect(i.paused).toBe(false);
+    expect(sent.map((p) => p.response_status)).toEqual(['success']);
+    expect(sent[0]).toMatchObject({ llm_call_count: 3, total_credits: 3, total_input_tokens: 10 });
+    expect(hookCalls).toEqual(order === 'span first' ? [3] : [1, 3]);
   },
 );
 
@@ -659,7 +639,7 @@ it.each(['object', 'snake_case', 'list'])(
   },
 );
 
-it('G-a enriching repeats price the larger reported call count without replacing retained usage', () => {
+it('G-a enriching repeats price the retained call count and usage', () => {
   const priced: Array<[number, number]> = [];
   const a = setup({
     credits: (call) => {
@@ -673,12 +653,12 @@ it('G-a enriching repeats price the larger reported call count without replacing
   i.end();
   expect(priced).toEqual([
     [10, 1],
-    [10, 3],
+    [10, 1],
   ]);
   expect(a.response()).toMatchObject({
     llm_call_count: 1,
     total_input_tokens: 10,
-    total_credits: 3,
+    total_credits: 1,
   });
 });
 
@@ -708,7 +688,7 @@ it('restores a pending call whose unused extension field is a throwing getter', 
   expect(a.named('ai_response_received').at(-1)!.userId).toBe('original-run');
 });
 
-it('prices a report whose credits hook paused with its own agent, not the detached twin', () => {
+it('refuses a credits pause and preserves the retained agent', () => {
   let paused = false;
   const a = setup({
     emitLlmCalls: true,
@@ -730,10 +710,12 @@ it('prices a report whose credits hook paused with its own agent, not the detach
     agentName: 'wrapper-agent',
   });
   i.end();
-  const wrapperEvent = a
-    .named('ai_llm_response_received')
-    .find((e) => e.properties.agent_name === 'wrapper-agent');
-  expect(wrapperEvent?.properties).toMatchObject({ input_tokens: 100, credits: 7 });
+  expect(i.paused).toBe(false);
+  expect(a.one('ai_llm_response_received').properties).toMatchObject({
+    input_tokens: 100,
+    credits: 2,
+    agent_name: 'span-agent',
+  });
 });
 
 it('sends whole-millisecond latencies for a pending call restored with fractional ones', () => {
@@ -1438,7 +1420,7 @@ it.each(['segment', 'in-process', 'json'])(
 );
 
 it.each(['segment', 'in-process', 'json'])(
-  'calls detached by pause publish their own pricing metadata (%s)',
+  'refused pauses keep merged pricing metadata (%s)',
   (mode) => {
     for (const responseId of ['detached', undefined])
       for (const ownFlags of [undefined, false]) {
@@ -1479,9 +1461,9 @@ it.each(['segment', 'in-process', 'json'])(
         });
         i.end();
         const event = a.named('ai_llm_response_received').at(-1)!.properties;
-        expect(event).toMatchObject({ input_tokens: 100, credits: 7, call_purpose: 'new-purpose' });
-        expect(event.byok).toBe(ownFlags);
-        expect(event.fallback_used).toBe(ownFlags);
+        expect(event).toMatchObject({ input_tokens: 100, credits: 2, call_purpose: 'old-purpose' });
+        expect(event.byok).toBe(true);
+        expect(event.fallback_used).toBe(true);
         expect(segments(a).reduce((n, p) => n + Number(p.total_input_tokens), 0)).toBe(100);
       }
   },
@@ -1530,7 +1512,7 @@ it.each(['started_ns', 'ended_ns', 'twin_matched', 'usage_unknown'])(
 );
 
 it.each(['segment', 'in-process', 'json'] as const)(
-  'reprices a call detached by a pause during a credits retry with its own metadata (%s)',
+  'refuses pauses during retries and keeps newest metadata (%s)',
   (mode) => {
     let phase = 0;
     const a = setup({
@@ -1572,8 +1554,8 @@ it.each(['segment', 'in-process', 'json'] as const)(
     i.end();
     expect(a.named('ai_llm_response_received').at(-1)!.properties).toMatchObject({
       input_tokens: 100,
-      byok: false,
-      credits: 100,
+      byok: true,
+      credits: 200,
     });
   },
 );
