@@ -143,6 +143,11 @@ interface RunTracking {
   callsAtStart: number;
   /** Set when the run moved to another agent (a handoff). */
   handedOff?: boolean;
+  /**
+   * Interactions the app activated inside the run that took model calls from it (a wrapped client
+   * or a model span started there): the RunResult's copy of such a call is theirs, not the run's.
+   */
+  scopedOwners?: Set<Interaction>;
   /** Usage a streamed model call reported so far (raw provider shape), until it finishes. */
   streamUsage?: Record<string, unknown> | undefined;
   /** That call's response ID, which a wrapped client's record of it carries too. */
@@ -191,6 +196,42 @@ function explicitlyScoped(): boolean {
   const run = runs.getStore();
   return run !== undefined && !ownedByRun(run);
 }
+
+/** Agents spans a self-recording provider call (a wrapped client) ran in: a failed nested model span among them is not recorded again. */
+const wrappedSpans = new WeakSet<Span<SpanData>>();
+
+/** An interaction activated inside `run` took one of its model calls (see {@link RunTracking.scopedOwners}). */
+function noteScopedOwner(run: RunTracking, owner: Interaction): void {
+  if (owner === continuedInteraction(run.interaction)) return;
+  (run.scopedOwners ??= new BoundedSet<Interaction>('openai-agents.scopedOwners')).add(owner);
+}
+
+/** Whether an interaction activated inside the run already recorded the call with this response ID. */
+function scopedResponse(run: RunTracking, responseId: string | undefined): boolean {
+  if (!responseId || responseId === 'FAKE_ID' || !run.scopedOwners) return false;
+  for (const owner of run.scopedOwners) if (owner.hasResponse(responseId)) return true;
+  return false;
+}
+
+/**
+ * The interaction a provider call (a wrapped client, an OpenTelemetry model-call span) starting now
+ * belongs to, for the core: the tracked run's own, even inside `joinInteraction`, so that observer
+ * and the run record the call once, in one interaction, under its client and capture policy. Under
+ * an interaction the app activated inside the run, `undefined` leaves the call to that one; the run
+ * notes it, so the call never counts for the run as well.
+ */
+function callOwner(records: boolean): Interaction | undefined {
+  const run = runs.getStore();
+  if (!run || run.finished) return undefined;
+  // The caller records this call itself, failed or not (see wrappedSpans).
+  const span: Span<SpanData> | null = records ? getCurrentSpan() : null;
+  if (span) wrappedSpans.add(span);
+  if (ownedByRun(run)) return continuedInteraction(run.interaction);
+  const scoped = currentInteraction();
+  if (scoped) noteScopedOwner(run, scoped);
+  return undefined;
+}
+
 interface ModelCall {
   run: RunTracking;
   model: Model;
@@ -789,8 +830,9 @@ function recordResponses(
       adapter && call
         ? adapterModel(call, response)
         : (configuredModel(agent, run.runner) ?? text(provider?.model));
-    // Adapter invocations already recorded their responses, independent of tracing and IDs.
-    if (!adapter)
+    // Adapter invocations already recorded their responses, independent of tracing and IDs. A call
+    // made under an interaction the app activated inside the run was recorded there.
+    if (!adapter && !scopedResponse(run, text(response.responseId)))
       interaction.recordCall({
         integration: INTEGRATION,
         provider: run.provider,
@@ -1637,13 +1679,14 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     if ((data.type !== 'generation' && data.type !== 'response') || !interaction || !run) return;
     if (interaction.ended) return;
     // Work of an interaction the app activated inside the run is recorded like a nested run's.
-    let nested = node.scoped === true;
+    let inTool = false;
     let agentName: string | undefined;
     for (let id = node.parentId; id; id = this.#spans.get(id)?.parentId ?? null) {
       const parent = this.#spans.get(id);
-      if (parent?.type === 'function') nested = true;
+      if (parent?.type === 'function') inTool = true;
       agentName ??= parent?.agentName;
     }
+    const nested = inTool || node.scoped === true;
     // Response spans carry the response only while sensitive trace data is on (the default).
     const raw = data.type === 'response' ? object(data._response) : object(data.output?.[0]);
     // The Agents SDK raises on a response cut off at the token limit: still a billed call.
@@ -1698,6 +1741,14 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
           },
         }
       : {};
+    // The run's own turn failed under an interaction activated inside it (a scope in the run's
+    // model or a guardrail): that one records the failure, so the run's error does not again.
+    if (failed && node.scoped && !inTool) {
+      run.modelSpans = true;
+      run.failedCall = undefined;
+    }
+    // A wrapped client in this span recorded its call, failed or not, in the same interaction.
+    if (failed && nested && wrappedSpans.has(span)) return;
     if (failed && !nested) {
       // Recorded with the run's error, which this failure raises: keep what the span held now.
       const shared = new WeakMap<object, unknown>();
@@ -1725,6 +1776,8 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       (adapter ? aiSdkModelName(spanModel) : undefined) ??
       (nested ? undefined : configuredModel(run.currentAgent, run.runner)) ??
       spanModel;
+    // The run's RunResult may hold this response too (a scope inside the run's own model).
+    if (node.scoped) noteScopedOwner(run, interaction);
     interaction.recordCall({
       integration: INTEGRATION,
       provider: run.provider,
@@ -1863,6 +1916,8 @@ async function begin(
   tracking: OpenAIAgentsTrackingOptions,
 ): Promise<{ interaction: Interaction; owned: boolean; run: RunTracking }> {
   registerOpenAIAgentsTracing();
+  // Wrapped provider calls in the run follow the run's ownership (see callOwner).
+  state.callOwnerResolvers.add(callOwner);
   listen(runner);
   observeModelSpans();
   await observeKnownClasses();

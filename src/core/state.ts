@@ -109,6 +109,13 @@ interface State {
    */
   activationStore: AsyncLocalStorage<object>;
   integrationSpanResolvers: Set<() => SdkSpanContext | undefined>;
+  /**
+   * Framework runs that own the work started in them (a tracked OpenAI Agents run): each returns
+   * the interaction a provider call starting now belongs to, or `undefined` to leave it to the
+   * active one. `records`: the caller (a wrapper, a span processor with product events) records
+   * that call itself, failed or not. Shared, so every module format follows the same run.
+   */
+  callOwnerResolvers: Set<(records: boolean) => Interaction | undefined>;
   /** Shared cells let old async bindings follow JSON continuations without retaining a chain of segments. */
   interactionContinuations: WeakMap<Interaction, { current: Interaction }>;
   /** Synchronous wrapper metadata shared across package copies. */
@@ -219,6 +226,7 @@ const fresh = (): State => ({
   joinStore: new AsyncLocalStorage<{ interaction: Interaction; outer: Interaction | undefined }>(),
   activationStore: new AsyncLocalStorage<object>(),
   integrationSpanResolvers: new Set(),
+  callOwnerResolvers: new Set(),
   interactionContinuations: new WeakMap(),
   callDetails: undefined,
   errorHandlerDepth: 0,

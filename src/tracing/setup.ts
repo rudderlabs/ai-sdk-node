@@ -1,4 +1,4 @@
-import { openInteraction, type Interaction } from '../core/interaction.js';
+import { callInteraction, openInteraction, type Interaction } from '../core/interaction.js';
 import { asString } from './attributes.js';
 import { trace, type Context } from '@opentelemetry/api';
 import {
@@ -121,9 +121,12 @@ function contextIdentity(ctx: AiContextValues): CookieIdentity {
  * Attributes the active interaction (or, outside one, the `aiContext` and its cookies) gives a
  * span, and (with `linkTraceId`) links the interaction to the span's trace.
  */
-function aiContextAttributes(span: Span, linkTraceId: boolean): Identity {
+function aiContextAttributes(
+  span: Span,
+  linkTraceId: boolean,
+  interaction: Interaction | undefined,
+): Identity {
   const ctx = currentContext();
-  const interaction = currentInteraction();
   const out: Identity = {};
   const put = (key: string, value: string | number | undefined): void => {
     if (value !== undefined && value !== '') out[key] = String(value);
@@ -178,7 +181,13 @@ class RudderStackSpanProcessor implements SpanProcessor {
     safe(() => {
       // Read application/instrumentation routing before identity tagging adds an ambient ID.
       const explicitId = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]);
-      const ambient = currentInteraction();
+      // A model call in a tracked framework run counts for the run's owner, as a wrapped call
+      // does (even inside joinInteraction); product events record it from this span.
+      const interaction =
+        state.callOwnerResolvers.size > 0 && spanRole(span, this.preset) === 'llm'
+          ? callInteraction(this.analytics !== false)
+          : currentInteraction();
+      const ambient = interaction;
       const parentIdentity = trace.getSpan(parentContext) as
         (Partial<ReadableSpan> & object) | undefined;
       const inheritedId =
@@ -221,7 +230,7 @@ class RudderStackSpanProcessor implements SpanProcessor {
         spanRole(span, this.preset)
       )
         owner?.resume();
-      this.#tag(span, parentContext);
+      this.#tag(span, parentContext, interaction);
       if (this.analytics !== false) this.#recordAncestry(span, owner);
       const parent = trace.getSpan(parentContext);
       if (
@@ -232,15 +241,15 @@ class RudderStackSpanProcessor implements SpanProcessor {
         state.otelSpanParents.set(span, parent);
         if (state.rawOtelSpansSent.has(span)) state.publishedOtelParents.add(parent);
       }
-      if (state.config.emitSpans) this.#dedup(span, explicitId);
+      if (state.config.emitSpans) this.#dedup(span, explicitId, interaction);
     });
     this.inner.onStart(span, parentContext);
   }
 
   /** Observe nesting once; SDK calls replace outer spans independently of export decisions. */
-  #dedup(span: Span, explicitId: string | undefined): void {
+  #dedup(span: Span, explicitId: string | undefined, current: Interaction | undefined): void {
     if (this.#closed) return;
-    const ambient = currentInteraction() ?? state.spanStore.getStore()?.interaction;
+    const ambient = current ?? state.spanStore.getStore()?.interaction;
     const foreign = explicitId !== undefined && explicitId !== ambient?.id;
     // A foreign route never falls back to the ambient SDK call, even when it is unavailable.
     const interaction = foreign ? openInteraction(explicitId) : ambient;
@@ -278,9 +287,9 @@ class RudderStackSpanProcessor implements SpanProcessor {
    * Identity goes on AI spans only: the AI context's values first, then identity inherited from
    * the parent span. A system run (`aiTask`) inherits nothing personal from its parent.
    */
-  #tag(span: Span, parentContext: Context): void {
-    const values = aiContextAttributes(span, this.linkTraceId);
-    const system = currentInteraction()?.trigger === 'system';
+  #tag(span: Span, parentContext: Context, interaction: Interaction | undefined): void {
+    const values = aiContextAttributes(span, this.linkTraceId, interaction);
+    const system = interaction?.trigger === 'system';
     if (!system && this.identityKeys.length > 0) {
       // SDK spans expose their attributes; foreign Span implementations simply yield nothing.
       const parent = trace.getSpan(parentContext) as (Partial<ReadableSpan> & object) | undefined;

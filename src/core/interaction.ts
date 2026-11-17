@@ -1337,6 +1337,14 @@ export class Interaction {
     return this.#callCount;
   }
 
+  /** @internal Whether a call with this provider response ID was recorded here, by any provider. */
+  hasResponse(responseId: string): boolean {
+    // Keys are JSON `[provider, responseId]` pairs: the ID is always the last element.
+    const suffix = `,${JSON.stringify(responseId)}]`;
+    for (const key of this.#seen.keys()) if (key.endsWith(suffix)) return true;
+    return false;
+  }
+
   /** @internal Model calls stored with their details (at most `maxCallsPerInteraction`). */
   get storedCalls(): number {
     return this.#calls.length;
@@ -4241,6 +4249,21 @@ export function resolveInteractionForCall({
 }
 
 /**
+ * @internal The interaction a provider call starting now belongs to: that of a framework run that
+ * owns the work (a tracked OpenAI Agents run, even inside `joinInteraction`), so every observer of
+ * the call and the framework's own record of it count it once, in one interaction; otherwise the
+ * active one (under an interaction the app activated inside such a run, that one). `records`: the
+ * caller records the call itself, failed or not.
+ */
+export function callInteraction(records: boolean): Interaction | undefined {
+  for (const resolve of [...state.callOwnerResolvers]) {
+    const owner = safe(() => resolve(records), 'call.owner');
+    if (owner) return owner;
+  }
+  return activeInteraction();
+}
+
+/**
  * @internal The interaction a model call starting now reports into: the active one (its held
  * prompt event goes out now), or a new ephemeral one that the adapter must end. Ephemeral
  * interactions are never classified; one that follows an ended interaction links to it.
@@ -4252,7 +4275,7 @@ export function interactionForCall({
   analytics: AnalyticsClient | undefined;
   integration: Integration | undefined;
 }): [Interaction, boolean] {
-  const ambient = activeInteraction();
+  const ambient = callInteraction(true);
   const spanInteraction = state.config.emitSpans
     ? state.spanStore.getStore()?.integrationSpan?.ctx.interaction
     : undefined;
