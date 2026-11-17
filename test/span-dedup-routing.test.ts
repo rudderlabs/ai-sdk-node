@@ -14,8 +14,8 @@ afterAll(() => context.disable());
 const cases = [false, true].flatMap((outer) =>
   (['simple', 'batch'] as const).flatMap((processor) =>
     (['wrapper', 'integration'] as const).flatMap((kind) =>
-      (['foreign', 'unknown', 'ended', 'ambient', 'absent'] as const).flatMap((route) =>
-        (route === 'foreign' ? [false, true] : [true]).map((emitSpans) => ({
+      (['foreign', 'unknown', 'ended', 'paused', 'ambient', 'absent'] as const).flatMap((route) =>
+        (route === 'ambient' || route === 'absent' ? [true] : [false, true]).map((emitSpans) => ({
           outer,
           processor,
           kind,
@@ -40,6 +40,7 @@ it.each(cases)(
       conversationId: 'foreign-conversation',
     });
     if (route === 'ended') foreign.end();
+    if (route === 'paused') foreign.pause();
     const response = {
       id: 'local-response',
       model: 'local-model',
@@ -107,13 +108,22 @@ it.each(cases)(
       foreign.end();
       await provider.forceFlush();
       const spans = analytics.named('ai_otel_span');
-      expect(spans.filter((event) => event.properties.interaction_id === foreign.id)).toHaveLength(
-        route === 'foreign' ? 1 : 0,
+      const foreignRoute = route !== 'ambient' && route !== 'absent';
+      const routedId = route === 'unknown' ? 'unknown-interaction' : foreign.id;
+      expect(spans.filter((event) => event.properties.interaction_id === routedId)).toHaveLength(
+        foreignRoute ? 1 : 0,
       );
       expect(spans.filter((event) => event.properties.interaction_id === localId)).toHaveLength(
         emitSpans ? 1 : 0,
       );
-      expect(spans).toHaveLength((route === 'foreign' ? 1 : 0) + (emitSpans ? 1 : 0));
+      expect(spans).toHaveLength((foreignRoute ? 1 : 0) + (emitSpans ? 1 : 0));
+      if (foreignRoute)
+        expect(spans.find((event) => event.properties.interaction_id === routedId)).toMatchObject({
+          properties: {
+            span_name: 'routed-call',
+            gen_ai: { request_model: 'foreign-model' },
+          },
+        });
       if (route === 'foreign') {
         expect(spans.find((event) => event.properties.interaction_id === foreign.id)).toMatchObject(
           {
@@ -126,8 +136,10 @@ it.each(cases)(
         );
       }
       const summaries = analytics.named('ai_response_received');
-      const foreignSummary = summaries.find((event) => event.userId === 'foreign-user');
-      expect(foreignSummary?.properties.llm_call_count ?? 0).toBe(route === 'foreign' ? 1 : 0);
+      const foreignSummary = summaries.findLast((event) => event.userId === 'foreign-user');
+      expect(foreignSummary?.properties.llm_call_count ?? 0).toBe(
+        route === 'foreign' || route === 'paused' ? 1 : 0,
+      );
       if (route === 'foreign') expect(foreignSummary?.properties.total_tokens).toBe(10);
       const localSummary = summaries.find((event) => event.userId === 'local-user');
       const spanCall = route === 'ambient' || route === 'absent';

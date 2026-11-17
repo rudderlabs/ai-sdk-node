@@ -94,7 +94,7 @@ Matching uses active context nesting, never times or model names. Limits:
 - An OpenAI Agents generation or response whose start callback arrives after a child reserved its ID repoints that reservation and unsent children only if no child was sent. If any child was already sent, it keeps the reserved ID, clears the replacement mark and sends normally; the OTel span also exports, preserving both trees.
 - The bare `RudderStackSpanExporter` has no start hook; use the processor.
 - A span is classified when it starts: model-call attributes added later cannot enable adoption. A recording unsampled span observed at start is eligible.
-- Ended spans, ended interactions and spans observed in another interaction never adopt.
+- An explicit `rudderstack.interaction_id` present before processor identity tagging and different from the ambient interaction's ID prevents coverage or adoption by that ambient interaction. Only the open, unpaused interaction it names can cover or adopt it through its own SDK calls; ended, paused or unknown routes export normally. Spans with no explicit ID or the ambient interaction's own ID deduplicate as above. Ended spans never adopt.
 
 ## Entry points
 

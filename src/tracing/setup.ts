@@ -176,6 +176,8 @@ class RudderStackSpanProcessor implements SpanProcessor {
       return;
     }
     safe(() => {
+      // Read application/instrumentation routing before identity tagging adds an ambient ID.
+      const explicitId = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]);
       if (
         this.analytics !== false &&
         (this.preset.isAiSpan ?? isAiSpan)(span) &&
@@ -193,20 +195,25 @@ class RudderStackSpanProcessor implements SpanProcessor {
         state.otelSpanParents.set(span, parent);
         if (state.rawOtelSpansSent.has(span)) state.publishedOtelParents.add(parent);
       }
-      if (state.config.emitSpans) this.#dedup(span);
+      if (state.config.emitSpans) this.#dedup(span, explicitId);
     });
     this.inner.onStart(span, parentContext);
   }
 
   /** Observe nesting once; SDK calls replace outer spans independently of export decisions. */
-  #dedup(span: Span): void {
+  #dedup(span: Span, explicitId: string | undefined): void {
     if (this.#closed) return;
-    const id = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]);
-    const interaction =
-      (id ? openInteraction(id) : undefined) ??
-      currentInteraction() ??
-      state.spanStore.getStore()?.interaction;
-    if (!interaction || interaction.ended || spanRole(span, this.preset) !== 'llm') return;
+    const ambient = currentInteraction() ?? state.spanStore.getStore()?.interaction;
+    const foreign = explicitId !== undefined && explicitId !== ambient?.id;
+    // A foreign route never falls back to the ambient SDK call, even when it is unavailable.
+    const interaction = foreign ? openInteraction(explicitId) : ambient;
+    if (
+      !interaction ||
+      interaction.ended ||
+      (foreign && interaction.paused) ||
+      spanRole(span, this.preset) !== 'llm'
+    )
+      return;
     const owner = sdkOwnsCall(interaction);
     if (owner) {
       const original = span.spanContext();
