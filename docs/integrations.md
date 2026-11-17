@@ -573,7 +573,7 @@ for await (const event of trackSessionEvents(stream, { session, userId })) {
 }
 ```
 
-Preview events are recorded as part of the turn; provisional message text is replaced by the buffered event with the same ID.
+Preview events start and resume a turn; their text is not recorded, so an answer interrupted before its buffered message has no response_text.
 
 The second argument takes every public `startInteraction` option except `resume` (each turn is its own answer, so a `resume` passed anyway is ignored), plus `analytics`, `interaction`, `session` (the object `sessions.create()` or `sessions.retrieve()` returns), `model` and `agentName`. It records each event object as the stream yields it, so an edit made to an event before the adapter reads it is recorded too; to change or mask captured text, use the `redact` hook, not edits to event objects. The adapter imports nothing from `@anthropic-ai/sdk`: any version with `client.beta.sessions` works. [Example](../examples/claude-managed-agents).
 
@@ -591,10 +591,6 @@ Limits:
 
 To keep one answer across reconnects, read the session inside aiInteraction.
 
-- Consume each model request start before its message's previews.
-- A buffered message replaces provisional call text only when it arrives before `span.model_request_end`.
-- Feed preview deltas once; replayed deltas are not deduplicated.
-- Don't merge a subagent thread's preview stream into the tracked primary stream: previews carry no thread routing.
 - Only the session's primary thread is recorded. Subagent and dynamic workflow threads report their model requests and tools on their own thread streams, so their tokens, cost and tools are missing ([SDK-6918](https://linear.app/rudderstack/issue/SDK-6918)). A subagent thread is known by `session.thread_created` or a cross-posted agent event naming it, and the app's answer to a subagent's tool by the tool's ID; up to `limits.maxMapEntries` of each are kept.
 - The stream does not report thinking tokens (no `reasoning_tokens`), time to first token, finish reasons, or the session's runtime and web search fees, which appear only in the session's cent-rounded `usage.list_cost`.
 

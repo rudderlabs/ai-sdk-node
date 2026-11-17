@@ -2713,123 +2713,75 @@ describe('preview events', () => {
     },
   );
 
-  it('masks indexed preview blocks like the buffered content array (finding 1)', async () => {
-    for (const preview of [false, true]) {
-      resetSessions();
-      const analytics = setup({ captureContent: true, emitLlmCalls: true });
-      await stream([
-        { type: 'span.model_request_start', id: 'request' },
-        ...(preview
-          ? [
-              start(),
-              delta('password='),
-              {
-                ...delta('\n'),
-                delta: { type: 'content_delta', index: 1, content: { type: 'text', text: '\n' } },
-              },
-              delta('hunter2'),
-            ]
-          : [{ ...message(''), content: [...text('password=hunter2'), ...text('\n')] }]),
-        { type: 'user.interrupt' },
-        { ...call, is_error: true, model_request_start_id: 'request' },
-        idle(),
-      ]);
-      expect(analytics.response().response_text).toBe('password=[secret]\n');
-      expect(analytics.named('ai_llm_response_received')[0]!.properties.output_text).toBe(
-        'password=[secret]\n',
-      );
-      expect(JSON.stringify(analytics.events)).not.toContain('hunter2');
-    }
-  });
-
-  it('redacts previews and buffered replacements in message arrival order (finding 2)', async () => {
-    const controls = [message('CUSTOM-', 'first'), message('SECRET', 'second')];
-    const variants = [
-      [
-        start('first'),
-        delta('CUSTOM', 'first'),
-        start('second'),
-        delta('SECRET', 'second'),
-        delta('-', 'first'),
-      ],
-      [start('first'), delta('CUSTOM-', 'first'), message('SECRET', 'second')],
-      [
-        start('first'),
-        delta('CUSTOM-', 'first'),
-        start('second'),
-        delta('SECRET', 'second'),
-        message('SECRET', 'second'),
-      ],
-      [
-        start('first'),
-        start('second'),
-        delta('SECRET', 'second'),
-        delta('CUSTOM-', 'first'),
-        message('SECRET', 'second'),
-        message('CUSTOM-', 'first'),
-      ],
+  it.each([
+    'fresh',
+    'interrupted',
+    'ended',
+    'errored',
+    'closed',
+    'paused-then-resumed',
+    'caller-interaction',
+    'spill',
+  ])('never records preview text (%s)', async (path) => {
+    const analytics = setup({
+      captureContent: true,
+      emitLlmCalls: true,
+      ...(path === 'spill' ? { limits: { maxCallsPerInteraction: 1 } } : {}),
+    });
+    const previews = (suffix: string): Json[] => [
+      {
+        ...start(`message-${suffix}`),
+        event: {
+          type: 'agent.message',
+          id: `message-${suffix}`,
+          content: text(`preview-start-${suffix}`),
+        },
+      },
+      delta(`preview-message-${suffix}`, `message-${suffix}`),
+      {
+        ...delta(`preview-unindexed-${suffix}`, `message-${suffix}`),
+        delta: {
+          type: 'content_delta',
+          content: { type: 'text', text: `preview-unindexed-${suffix}` },
+        },
+      },
+      start(`thinking-${suffix}`, 'agent.thinking'),
+      delta(`preview-thinking-${suffix}`, `thinking-${suffix}`),
     ];
-    // Exercise composition when carried, spilled, closed, failed and recorded into a caller.
-    for (const path of ['end', 'pause', 'spill', 'close', 'error', 'caller']) {
-      for (const events of [controls, ...variants]) {
-        resetSessions();
-        const analytics = setup({
-          captureContent: true,
-          emitLlmCalls: true,
-          redact: (value) => value.replaceAll('CUSTOM-SECRET', '[redacted]'),
-          ...(path === 'spill' ? { limits: { maxCallsPerInteraction: 1 } } : {}),
-        });
-        const run = async () => {
-          const initial = [{ type: 'span.model_request_start', id: 'request' }, ...events];
-          if (path === 'pause') {
-            await stream([...initial, idle('requires_action')]);
-            await stream([call, idle()]);
-          } else {
-            await stream([
-              ...initial,
-              call,
-              ...(path === 'close' || path === 'caller'
-                ? []
-                : path === 'error'
-                  ? [
-                      {
-                        type: 'session.error',
-                        error: {
-                          type: 'model_request_failed_error',
-                          retry_status: { type: 'terminal' },
-                        },
-                      },
-                    ]
-                  : [idle()]),
-            ]);
-          }
-        };
-        if (path === 'caller') await aiInteraction({ userId: 'u' }, run);
-        else await run();
-        expect(analytics.named('ai_llm_response_received')[0]!.properties.output_text).toBe(
-          '[redacted]',
-        );
-        if (path !== 'caller')
-          expect(analytics.named('ai_response_received').at(-1)!.properties.response_text).toBe(
-            'SECRET',
-          );
+    const run = async () => {
+      if (path === 'paused-then-resumed') {
+        await stream([...previews('paused'), call, idle('requires_action')]);
+        await stream([...previews('resumed'), call, idle()]);
+        const answers = analytics.named('ai_response_received').map((e) => e.properties);
+        expect(answers.map((e) => e.response_status)).toEqual(['paused', 'success']);
+        expect(answers[1]!.interaction_id).toBe(answers[0]!.interaction_id);
+      } else {
+        const events = [
+          ...previews(path),
+          ...(path === 'interrupted' ? [{ type: 'user.interrupt' }] : []),
+          { ...call, ...(path === 'interrupted' ? { is_error: true } : {}) },
+          ...(path === 'ended' || path === 'interrupted' || path === 'spill' ? [idle()] : []),
+          ...(path === 'errored'
+            ? [
+                {
+                  type: 'session.error',
+                  error: { type: 'model_request_failed_error', retry_status: { type: 'terminal' } },
+                },
+              ]
+            : []),
+        ];
+        await stream(events, undefined, path === 'closed' ? events.length : undefined);
       }
-    }
-  });
-
-  it('keeps the prior answer after a start-only redacted message (finding 3)', async () => {
-    for (const preview of [false, true]) {
-      resetSessions();
-      const analytics = setup({ captureContent: true, emitLlmCalls: true });
-      await stream([
-        message('prior', 'prior'),
-        ...(preview ? [start()] : []),
-        { ...message(''), content: [{ type: 'redacted' }] },
-        call,
-        idle(),
-      ]);
-      expect(analytics.response().response_text).toBe('prior');
-      expect(analytics.named('ai_llm_response_received')[0]!.properties.output_text).toBe('prior');
+    };
+    if (path === 'caller-interaction') await aiInteraction({ userId: 'u' }, run);
+    else await run();
+    expect(analytics.named('ai_user_prompt_created')).toHaveLength(1);
+    expect(analytics.named('ai_response_received').length).toBeGreaterThan(0);
+    expect(analytics.named('ai_llm_response_received').length).toBeGreaterThan(0);
+    expect(JSON.stringify(analytics.events)).not.toContain('preview-');
+    for (const event of analytics.events) {
+      expect(event.properties).not.toHaveProperty('response_text');
+      expect(event.properties).not.toHaveProperty('output_text');
     }
   });
 
@@ -2846,7 +2798,7 @@ describe('preview events', () => {
         expect(analytics.named('ai_response_received')).toHaveLength(1);
         expect(analytics.response()).toMatchObject({ response_status: 'cancelled' });
         expect(analytics.response().response_text).toBe(
-          captureContent ? 'partial answer' : undefined,
+          captureContent && !preview ? 'partial answer' : undefined,
         );
       }
     },
@@ -2865,12 +2817,12 @@ describe('preview events', () => {
       const answers = analytics.named('ai_response_received').map((e) => e.properties);
       expect(answers.map((e) => e.response_status)).toEqual(['paused', 'cancelled']);
       expect(answers[1]!.interaction_id).toBe(answers[0]!.interaction_id);
-      expect(answers[1]!.response_text).toBe('resumed');
+      expect(answers[1]!.response_text).toBe(preview ? undefined : 'resumed');
       expect(analytics.named('ai_user_prompt_created')).toHaveLength(1);
     }
   });
 
-  it('interrupt after previews retains partial answer and call text, buffered control', async () => {
+  it('interrupt before the buffered message has no answer or call text', async () => {
     for (const preview of [false, true]) {
       resetSessions();
       const analytics = setup({ captureContent: true, emitLlmCalls: true });
@@ -2884,28 +2836,23 @@ describe('preview events', () => {
       ]);
       expect(analytics.response()).toMatchObject({
         response_status: 'cancelled',
-        response_text: 'partial',
       });
+      expect(analytics.response().response_text).toBe(preview ? undefined : 'partial');
       expect(
         analytics.named('ai_llm_response_received').map((e) => e.properties.output_text),
-      ).toEqual(['partial']);
+      ).toEqual([preview ? undefined : 'partial']);
     }
   });
 
-  it('previews then buffered message replace provisional text without double counting, buffered control', async () => {
+  it('previews then buffered message record only buffered text without double counting', async () => {
     for (const preview of [false, true]) {
       resetSessions();
       const analytics = setup({ captureContent: true, emitLlmCalls: true });
       await stream([
-        ...(preview ? [start(), delta('different provisional')] : [message('complete')]),
+        ...(preview ? [start(), delta('preview-only text')] : [message('complete')]),
         idle('requires_action'),
       ]);
       expect(analytics.named('ai_response_received')).toHaveLength(1);
-      if (preview)
-        expect(
-          inspectSessions().pausedTurns.get(options.session.id)?.state.provisional.get('message')
-            ?.text,
-        ).toBe('different provisional');
       await stream([message('complete'), call, idle()]);
       expect(analytics.named('ai_response_received').at(-1)!.properties.response_text).toBe(
         'complete',
@@ -2916,17 +2863,16 @@ describe('preview events', () => {
     }
   });
 
-  it('previews and buffered message in one stream replace provisional output, buffered control', () => {
+  it('previews and buffered message in one stream record only buffered output', () => {
     for (const preview of [false, true]) {
       resetSessions();
       const analytics = setup({ captureContent: true, emitLlmCalls: true });
       const tracker = new SessionTracker(options);
       if (preview) {
         tracker.observe(start());
-        tracker.observe(delta('different provisional'));
-        expect(tracker.inspectTurn()?.state.provisional.get('message')?.text).toBe(
-          'different provisional',
-        );
+        tracker.observe(delta('preview-only text'));
+        expect(tracker.inspectTurn()?.state.answer).toBeUndefined();
+        expect(tracker.inspectTurn()?.state.requestText).toBeUndefined();
       }
       tracker.observe(message('complete'));
       tracker.observe(call);
@@ -2940,7 +2886,7 @@ describe('preview events', () => {
   });
 
   it.each(['end', 'error', 'close'] as const)(
-    'preview-only output survives %s, buffered control',
+    'preview-only output is absent on %s, buffered control',
     async (ending) => {
       for (const preview of [false, true]) {
         resetSessions();
@@ -2962,10 +2908,10 @@ describe('preview events', () => {
               : []),
         ]);
         expect(analytics.response()).toMatchObject({
-          response_text: 'partial',
           response_status:
             ending === 'end' ? 'success' : ending === 'error' ? 'error' : 'cancelled',
         });
+        expect(analytics.response().response_text).toBe(preview ? undefined : 'partial');
       }
     },
   );
@@ -3008,7 +2954,7 @@ describe('preview events', () => {
     }
   });
 
-  it('carries bounded provisional text through pause and replaces it on resume', async () => {
+  it('carries preview-opened state through pause without storing preview text', async () => {
     const analytics = setup({
       captureContent: true,
       emitLlmCalls: true,
@@ -3016,7 +2962,9 @@ describe('preview events', () => {
     });
     await stream([start(), delta('partial'), idle('requires_action')]);
     const carried = inspectSessions().pausedTurns.get(options.session.id)!.state;
-    expect(carried.provisional.get('message')?.text).toBe('partial');
+    expect(carried.answer).toBeUndefined();
+    expect(carried.requestText).toBeUndefined();
+    expect(carried).not.toHaveProperty('provisional');
     await stream([message('complete'), call, idle()]);
     expect(analytics.named('ai_response_received').at(-1)!.properties.response_text).toBe(
       'complete',
@@ -3024,19 +2972,18 @@ describe('preview events', () => {
     expect(
       analytics.named('ai_llm_response_received').map((e) => e.properties.output_text),
     ).toEqual(['complete']);
-    expect(carried.provisional.size).toBe(0);
     const tracker = new SessionTracker({});
     for (const id of ['oldest', 'middle', 'newest']) {
       tracker.observe(start(id));
       tracker.observe(delta('x'.repeat(40_000), id));
     }
-    const map = tracker.inspectTurn()!.state.provisional;
-    expect([...map.keys()]).toEqual(['middle', 'newest']);
-    expect(map.get('newest')!.text.length).toBe(32_001);
+    expect(tracker.inspectTurn()!.state).not.toHaveProperty('provisional');
+    expect(tracker.inspectTurn()!.state.answer).toBeUndefined();
+    expect(tracker.inspectTurn()!.state.requestText).toBeUndefined();
     tracker.close();
   });
 
-  it('preview text uses the same capture and redaction rules as buffered text', async () => {
+  it('only buffered text uses capture and redaction rules', async () => {
     for (const preview of [false, true]) {
       resetSessions();
       const analytics = setup({ captureContent: true, emitLlmCalls: true, redact: () => 'masked' });
@@ -3045,8 +2992,10 @@ describe('preview events', () => {
         call,
         idle(),
       ]);
-      expect(analytics.response().response_text).toBe('masked');
-      expect(analytics.named('ai_llm_response_received')[0]!.properties.output_text).toBe('masked');
+      expect(analytics.response().response_text).toBe(preview ? undefined : 'masked');
+      expect(analytics.named('ai_llm_response_received')[0]!.properties.output_text).toBe(
+        preview ? undefined : 'masked',
+      );
       expect(JSON.stringify(analytics.events)).not.toContain('private');
     }
   });
