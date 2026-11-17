@@ -474,3 +474,25 @@ it('R7 provider iteration errors keep provider classification', async () => {
     error_type: 'api_error',
   });
 });
+
+it.each([false, true])('injected cancellation stays cancelled (outer=%s)', async (outer) => {
+  for (const name of ['AbortError', 'CancelledError', 'APIUserAbortError']) {
+    const a = setup({ emitLlmCalls: true });
+    const error = new Error('cancelled');
+    error.name = name;
+    const consume = async () => {
+      async function* messages() {
+        yield assistant(randomUUID(), 'first', OLDER, 10, 2);
+      }
+      const stream = trackMessages(messages(), { userId: 'u' });
+      await stream.next();
+      await expect(stream.throw(error)).rejects.toBe(error);
+    };
+    if (outer) await aiInteraction({ userId: 'u' }, consume);
+    else await consume();
+    expect(a.named('ai_response_received').at(-1)!.properties).toMatchObject({
+      response_status: 'cancelled',
+      error_type: 'cancelled',
+    });
+  }
+});

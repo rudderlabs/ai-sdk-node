@@ -1971,11 +1971,12 @@ function track(
       safe(() => {
         if (untracked) return;
         // Exceptions injected at yield belong to the consumer; iteration failures belong to the SDK.
-        const [status, errorType]: [ResponseStatus, string] = aborted()
-          ? ['cancelled', 'cancelled']
-          : consumerError
-            ? ['error', 'app_error']
-            : [statusForError(err), errorTypeForError(err)];
+        const [status, errorType]: [ResponseStatus, string] =
+          aborted() || statusForError(err) === 'cancelled'
+            ? ['cancelled', 'cancelled']
+            : consumerError
+              ? ['error', 'app_error']
+              : [statusForError(err), errorTypeForError(err)];
         // The integration's own failure: an enclosing interaction keeps this error_type.
         if (!wasRecorded(err)) markRecorded(err, errorType);
         unfinished();

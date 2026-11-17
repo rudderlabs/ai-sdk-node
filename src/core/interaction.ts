@@ -1595,6 +1595,18 @@ export class Interaction {
       serverToolCostUsd = priced?.serverToolCostUsd;
     }
     const callCount = Math.max(count(call.callCount), 1);
+    // Masked here, so an event never holds unmasked content; sent and dropped with the call event.
+    const content =
+      this.capturesCallContent || (currentCallDetails()?.wrapperSpan && this.capturesWrapperContent)
+        ? captureCallContent({
+            inputMessages: call.inputMessages ?? currentCallDetails()?.inputMessages,
+            outputText: call.outputText,
+            outputToolCalls: call.outputToolCalls,
+          })
+        : undefined;
+    completion.content = content;
+    completion.captured = true;
+    if (this.ended) return false;
     // A repeat that enriches a retained report is priced from the merged report.
     const callPurpose =
       retained?.callPurpose ??
@@ -1678,7 +1690,6 @@ export class Interaction {
       q?.b === own &&
       q.calls === callCount &&
       (Object.keys(ownMeta) as Array<keyof typeof ownMeta>).every((k) => q.meta[k] === ownMeta[k]);
-    let priceAttempts = 0;
     const price = (
       b: typeof basis,
       calls: number,
@@ -1687,7 +1698,6 @@ export class Interaction {
     ): number | undefined => {
       if (!hook || b.errorType || !b.usageKnown) return undefined;
       for (let attempt = 0; attempt < budget; attempt++) {
-        priceAttempts++;
         if (b.errorType || !b.usageKnown) return undefined;
         if (retained?.creditsExplicit && !replacesTwin) return retained.credits;
         const version = retained?.pricingRevision;
@@ -1756,41 +1766,6 @@ export class Interaction {
       !pricedAlone(priced)
     )
       credits = price(own, callCount, ownMeta);
-    // Masked here, so an event never holds unmasked content; sent and dropped with the call event.
-    const content =
-      this.capturesCallContent || (currentCallDetails()?.wrapperSpan && this.capturesWrapperContent)
-        ? captureCallContent({
-            inputMessages: call.inputMessages ?? currentCallDetails()?.inputMessages,
-            outputText: call.outputText,
-            outputToolCalls: call.outputToolCalls,
-          })
-        : undefined;
-    // Capture hooks can enrich a twin after pricing. Settle the newest basis before merging.
-    if (
-      hook &&
-      retained &&
-      priced &&
-      !this.ended &&
-      this.#pauseCount === pauses &&
-      (this.#calls.includes(retained) || this.#heldPricing.includes(retained)) &&
-      priced.revision !== retained.pricingRevision &&
-      priceAttempts < 3
-    ) {
-      const current = replacesTwin && !retained.matched ? own : retained;
-      credits = price(
-        current,
-        Math.max(current.callCount, callCount, retained.callCount),
-        {
-          agentName: retained.agentName ?? merged.agentName,
-          callPurpose: retained.callPurpose ?? merged.callPurpose,
-          fallbackUsed: retained.fallbackUsed ?? merged.fallbackUsed,
-          byok: retained.byok ?? merged.byok,
-        },
-        3 - priceAttempts,
-      );
-    }
-    completion.content = content;
-    completion.captured = true;
     if (this.ended) return false;
     // A retained key (restored from a snapshot) has no record to merge into.
     if (responseKey && this.#seen.has(responseKey) && !this.#seen.get(responseKey) && !liveTwin)
