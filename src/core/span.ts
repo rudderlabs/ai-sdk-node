@@ -183,7 +183,6 @@ export function sdkOwnsCall(interaction: Interaction): WrapperSpan | undefined {
             ? (active as WrapperSpan)
             : undefined;
       if (call && canSendSpan(call) && !call.ended && !interaction.ended) {
-        call.otelCovered = true;
         return call;
       }
     }

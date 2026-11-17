@@ -40,7 +40,7 @@ export class RudderStackSpanExporter implements SpanExporter {
   private readonly analytics: RudderStackClient;
   private readonly preset: IntegrationPreset;
   private isShutdown = false;
-  private readonly deliverySpans = new WeakMap<ReadableSpan, ReadableSpan>();
+  private readonly deliverySpans = new WeakMap<ReadableSpan, () => ReadableSpan>();
 
   /**
    * @param options Exporter options; `analytics` defaults to the client passed to `configure()`.
@@ -67,7 +67,7 @@ export class RudderStackSpanExporter implements SpanExporter {
   }
 
   /** @internal Processor-only delivery projection; user callbacks still receive the app span. */
-  setDeliverySpan(span: ReadableSpan, delivery: ReadableSpan): void {
+  setDeliverySpan(span: ReadableSpan, delivery: () => ReadableSpan): void {
     this.deliverySpans.set(span, delivery);
   }
 
@@ -114,6 +114,15 @@ export class RudderStackSpanExporter implements SpanExporter {
       }
       if (!message) continue;
       try {
+        const original = span.spanContext();
+        if (
+          message.properties.trace_id === original.traceId &&
+          message.properties.parent_span_id === (span.parentSpanContext?.spanId ?? null)
+        ) {
+          state.rawOtelSpansSent.add(span);
+          const parent = state.otelSpanParents.get(span);
+          if (parent) state.publishedOtelParents.add(parent);
+        }
         const result = this.analytics.track(message);
         if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
           pending.push(Promise.resolve(result).then(() => undefined, failed));

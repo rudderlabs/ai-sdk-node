@@ -185,19 +185,13 @@ class RudderStackSpanProcessor implements SpanProcessor {
       this.#tag(span, parentContext);
       this.#recordAncestry(span, currentInteraction()?.id);
       const parent = trace.getSpan(parentContext);
-      const inherited = parent && state.otelSpanDelivery.get(parent);
       if (
         parent &&
-        inherited &&
         span.parentSpanContext?.spanId === parent.spanContext().spanId &&
         span.parentSpanContext.traceId === parent.spanContext().traceId
       ) {
-        state.otelSpanDelivery.set(span, {
-          owner: inherited.owner,
-          ...(state.coveredOtelCallSpans.has(parent)
-            ? {}
-            : { parentSpanId: span.parentSpanContext.spanId }),
-        });
+        state.otelSpanParents.set(span, parent);
+        if (state.rawOtelSpansSent.has(span)) state.publishedOtelParents.add(parent);
       }
       if (state.config.emitSpans) this.#dedup(span);
     });
@@ -211,6 +205,15 @@ class RudderStackSpanProcessor implements SpanProcessor {
     if (!interaction || interaction.ended || spanRole(span, this.preset) !== 'llm') return;
     const owner = sdkOwnsCall(interaction);
     if (owner) {
+      const original = span.spanContext();
+      // A preceding processor can synchronously export a child before this onStart.
+      // Keep that published tree; buffering can still project unsent children at export.
+      if (
+        state.publishedOtelParents.has(span) &&
+        (original.traceId !== owner.traceId || original.spanId !== owner.spanId)
+      )
+        return;
+      owner.otelCovered = true;
       state.coveredOtelCallSpans.add(span);
       state.otelSpanDelivery.set(span, { owner });
       return;
@@ -276,25 +279,40 @@ class RudderStackSpanProcessor implements SpanProcessor {
     });
     if (state.otelCallSpans.get(span)?.replaced || state.coveredOtelCallSpans.has(span)) return;
     if (!this.#closed) {
-      const delivery = state.otelSpanDelivery.get(span);
-      if (delivery) {
-        const { owner, parentSpanId } = delivery;
-        this.exporter.setDeliverySpan(
-          span,
-          Object.create(span, {
-            spanContext: { value: () => ({ ...span.spanContext(), traceId: owner.traceId }) },
-            parentSpanContext: {
-              get: () => ({
-                ...span.parentSpanContext,
-                traceId: owner.traceId,
-                spanId: parentSpanId ?? owner.spanId,
-              }),
-            },
-          }) as ReadableSpan,
-        );
-      }
+      this.exporter.setDeliverySpan(span, () => this.#deliverySpan(span));
       this.inner.onEnd(span);
     }
+  }
+
+  /** Resolve after user callbacks and batching, so an earlier processor's child sees its owner. */
+  #deliverySpan(span: ReadableSpan): ReadableSpan {
+    let current: object | undefined = span;
+    const seen = new Set<object>();
+    let delivery = state.otelSpanDelivery.get(current);
+    while (!delivery && current && !seen.has(current)) {
+      seen.add(current);
+      current = state.otelSpanParents.get(current);
+      if (current) delivery = state.otelSpanDelivery.get(current);
+    }
+    if (!delivery) return span;
+    const { owner } = delivery;
+    const parent = state.otelSpanParents.get(span);
+    const parentSpanId =
+      parent && state.coveredOtelCallSpans.has(parent)
+        ? owner.spanId
+        : span.parentSpanContext?.spanId;
+    return Object.create(span, {
+      spanContext: { value: () => ({ ...span.spanContext(), traceId: owner.traceId }) },
+      parentSpanContext: {
+        value: parentSpanId
+          ? {
+              ...span.parentSpanContext,
+              traceId: owner.traceId,
+              spanId: parentSpanId,
+            }
+          : undefined,
+      },
+    }) as ReadableSpan;
   }
 
   async forceFlush(): Promise<void> {

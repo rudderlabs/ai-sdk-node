@@ -129,7 +129,12 @@ interface State {
   /** Inner model-call spans covered by a sendable SDK call, shared across processors/copies. */
   coveredOtelCallSpans: WeakSet<object>;
   /** Covered OTel subtrees export under the SDK owner without changing the app's spans. */
-  otelSpanDelivery: WeakMap<object, { owner: WrapperSpan; parentSpanId?: string }>;
+  otelSpanDelivery: WeakMap<object, { owner: WrapperSpan }>;
+  /** Effective app parents, including children started by an earlier processor's onStart. */
+  otelSpanParents: WeakMap<object, object>;
+  /** Original OTel IDs already handed to a client; their parent cannot subsequently disappear. */
+  rawOtelSpansSent: WeakSet<object>;
+  publishedOtelParents: WeakSet<object>;
   /** Interactions a span processor with `linkTraceId` linked to their spans' trace. */
   traceLinked: WeakSet<object>;
   /** Events were sent since the last flush: the exit hook has something to do. */
@@ -213,6 +218,9 @@ const fresh = (): State => ({
   otelCallSpans: new WeakMap<object, OtelCallOwner>(),
   coveredOtelCallSpans: new WeakSet<object>(),
   otelSpanDelivery: new WeakMap(),
+  otelSpanParents: new WeakMap(),
+  rawOtelSpansSent: new WeakSet(),
+  publishedOtelParents: new WeakSet(),
   traceLinked: new WeakSet<object>(),
   unflushed: false,
   shuttingDown: false,

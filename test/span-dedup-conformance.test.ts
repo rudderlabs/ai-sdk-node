@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { context } from '@opentelemetry/api';
+import { context, trace } from '@opentelemetry/api';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import {
   BasicTracerProvider,
@@ -31,11 +31,13 @@ interface Node {
   completion_attributes?: Record<string, unknown>;
   start_time_ms?: number;
   end_time_ms?: number;
+  child_before_processor?: { label: string; operation: string };
 }
 interface Scenario {
   name: string;
   emit_spans: boolean;
   capture_content?: boolean;
+  processor?: 'simple' | 'batch';
   requires?: 'integration';
   tree: Node;
   expected_spans: {
@@ -75,9 +77,27 @@ it.each(fixture.scenarios.map((s) => [s.name, s] as const))('%s', async (_, scen
     captureContent: scenario.capture_content ?? false,
   });
   const apm = new InMemorySpanExporter();
+  const earlyNodes = (node: Node): Node[] => [node, ...(node.children ?? []).flatMap(earlyNodes)];
+  const early = earlyNodes(scenario.tree).find((node) => node.child_before_processor);
   const provider = new BasicTracerProvider({
     spanProcessors: [
-      createSpanProcessor({ analytics: a, processor: 'simple' }),
+      {
+        onStart(s, parentContext) {
+          if (s.name !== early?.label || !early.child_before_processor) return;
+          const child = early.child_before_processor;
+          context.with(trace.setSpan(parentContext, s), () =>
+            tracer.startActiveSpan(
+              child.label,
+              { attributes: { 'gen_ai.operation.name': child.operation } },
+              (span) => span.end(),
+            ),
+          );
+        },
+        onEnd() {},
+        forceFlush: async () => {},
+        shutdown: async () => {},
+      },
+      createSpanProcessor({ analytics: a, processor: scenario.processor ?? 'simple' }),
       new SimpleSpanProcessor(apm),
     ],
   });
