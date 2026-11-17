@@ -1063,3 +1063,85 @@ it('R1 credits follow retained status and successful twin replacement', () => {
     expect(segments(a).at(-1)).toMatchObject({ response_status: 'success', total_credits: 7 });
   }
 });
+
+it.each(['segment', 'in-process', 'json'])(
+  'review137 filtered reports retain primary order during late twin delivery (%s)',
+  (mode) => {
+    for (const removed of [1, 3]) {
+      const a = setup({ emitLlmCalls: true });
+      const older = {
+        ...span,
+        model: 'older-model',
+        responseId: 'older',
+        inputTokens: 10,
+        startedAt: 200,
+        endedAt: 210,
+      };
+      const i = reviewPending(a, mode, (i) => {
+        for (let n = 0; n < removed; n++)
+          i.recordCall({
+            ...span,
+            model: 'prep',
+            usageKnown: false,
+            spanSource: {
+              traceId: 'trace',
+              spanId: `prep-${n}`,
+              requestModel: 'prep',
+              start: 100,
+              end: 110,
+              usage: false,
+              output: false,
+              error: false,
+              llm: true,
+              ancestors: [],
+            },
+          });
+        i.recordCall({
+          ...older,
+          spanSource: {
+            traceId: 'trace',
+            spanId: 'older',
+            requestModel: 'older-model',
+            start: 200,
+            end: 210,
+            usage: true,
+            output: false,
+            error: false,
+            llm: true,
+            ancestors: [],
+          },
+        });
+        i.recordCall({
+          ...span,
+          integration: 'openai',
+          model: 'latest-model',
+          responseId: 'latest',
+          inputTokens: 10,
+          startedAt: 300,
+          endedAt: 310,
+        });
+      });
+      const track = a.track.bind(a);
+      let entered = false;
+      a.track = (m) => {
+        track(m);
+        if (
+          m.event === 'ai_llm_response_received' &&
+          m.properties?.response_id === 'older' &&
+          !entered
+        ) {
+          entered = true;
+          i.recordCall({ ...older, integration: 'openai' });
+        }
+      };
+      i.pause();
+      expect(entered).toBe(true);
+      expect(segments(a).at(-1)).toMatchObject({
+        primary_model: 'latest-model',
+        llm_call_count: 2,
+        total_input_tokens: 20,
+      });
+      expect(segments(a).reduce((n, p) => n + Number(p.llm_call_count), 0)).toBe(2);
+    }
+  },
+);

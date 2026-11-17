@@ -1952,6 +1952,9 @@ export class Interaction {
     this.#callCount -= skipped.size;
     calls.length = 0;
     calls.push(...before.filter((c) => !skipped.has(c)));
+    for (const call of this.#calls)
+      if (call.reportSequence !== undefined)
+        call.reportSequence -= removedBefore(call.reportSequence);
     let index = before[0]?.callIndex ?? 1;
     for (const call of this.#calls) {
       // Preserve published indices; unpublished calls close the gaps left by skipped calls.
