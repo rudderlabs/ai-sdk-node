@@ -1193,3 +1193,57 @@ it.each(['twin_matched', 'usage_unknown', 'rfc3339', 'nanoseconds'])(
     expect(a.named('ai_response_received').at(-1)!.userId).toBe('original-run');
   },
 );
+
+it.each(['segment', 'in-process', 'json'])(
+  'review137 twin pricing retains newer enrichment (%s)',
+  (mode) => {
+    for (const spanFirst of [true, false])
+      for (const field of ['agentName', 'callPurpose', 'fallbackUsed', 'byok'] as const) {
+        const value = field === 'byok' || field === 'fallbackUsed' ? true : 'answer';
+        let inject = false;
+        const first: LlmCall = {
+          ...wrapper,
+          integration: spanFirst ? 'tracing' : 'openai',
+          inputTokens: spanFirst ? 10 : 100,
+        };
+        const later: LlmCall = {
+          ...wrapper,
+          integration: spanFirst ? 'openai' : 'tracing',
+          inputTokens: spanFirst ? 100 : 10,
+          callCount: spanFirst ? 1 : 2,
+        };
+        const a = setup({
+          emitLlmCalls: true,
+          credits: (c) => {
+            if (inject) {
+              inject = false;
+              i.recordCall({ ...first, [field]: value });
+            }
+            return c[field] === value ? 20 : 10;
+          },
+        });
+        const i = reviewPending(a, mode, (i) => i.recordCall(first));
+        inject = true;
+        i.recordCall(later);
+        expect(inject).toBe(false);
+        i.end();
+        expect(segments(a).at(-1)).toMatchObject({
+          total_input_tokens: 100,
+          llm_call_count: spanFirst ? 1 : 2,
+          total_credits: 20,
+        });
+        if (spanFirst)
+          expect(a.named('ai_llm_response_received').at(-1)!.properties).toMatchObject({
+            credits: 20,
+            [field === 'agentName'
+              ? 'agent_name'
+              : field === 'callPurpose'
+                ? 'call_purpose'
+                : field === 'fallbackUsed'
+                  ? 'fallback_used'
+                  : 'byok']: value,
+          });
+        expect(segments(a).reduce((n, p) => n + Number(p.total_credits ?? 0), 0)).toBe(20);
+      }
+  },
+);

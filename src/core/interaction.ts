@@ -1766,6 +1766,14 @@ export class Interaction {
       const earlier = this.#seen.get(responseKey);
       if (earlier) {
         if (earlier.fromSpan !== fromSpan && !earlier.matched) {
+          if (
+            earlier === retained &&
+            earlier.pricingRevision !== pricingRevision &&
+            !recorded.creditsExplicit
+          ) {
+            recorded.credits = earlier.credits;
+            recorded.creditsExplicit = earlier.creditsExplicit;
+          }
           this.#mergeTwin(earlier, recorded);
           return !fromSpan;
         } else {
@@ -1801,6 +1809,14 @@ export class Interaction {
     // The credit hook may have recorded (or matched) a twin, so select it after re-entry.
     const twin = this.#twin(call, fromSpan, startedAt, endedAt);
     if (twin) {
+      if (
+        twin === retained &&
+        twin.pricingRevision !== pricingRevision &&
+        !recorded.creditsExplicit
+      ) {
+        recorded.credits = twin.credits;
+        recorded.creditsExplicit = twin.creditsExplicit;
+      }
       this.#mergeTwin(twin, recorded);
       return !fromSpan;
     }
