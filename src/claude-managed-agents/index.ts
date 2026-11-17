@@ -14,6 +14,7 @@ import { cookieHeader } from '../core/cookies.js';
 import { currentContext, currentInteraction } from '../core/context.js';
 import { safe, warnOnce } from '../core/debug.js';
 import { answerEnd } from '../core/errors.js';
+import { MAX_MASKED_CODE_POINTS } from '../core/redact.js';
 import {
   nonEmpty,
   startInteraction,
@@ -178,6 +179,10 @@ interface TurnState {
   modelError?: string | undefined;
   /** Agent text since the latest request started: that request's output. */
   requestText?: string | undefined;
+  /** Preview event IDs -> bounded text not yet replaced by the buffered message. */
+  provisional: BoundedMap<string, { text: string; request: boolean }>;
+  /** Latest output event, when its answer is still provisional. */
+  answerEventId?: string | undefined;
   /** Calls not recorded yet. */
   calls: CallDraft[];
   /** Tools not recorded yet. */
@@ -358,6 +363,12 @@ export class SessionTracker {
   #observe(event: Json): void {
     const type = str(event.type);
     if (!type) return;
+    // Previews share the buffered event's ID, and deltas repeat it. Neither is a read event
+    // in history: recording that ID here would discard the eventual complete message.
+    if (type === 'event_start' || type === 'event_delta') {
+      this.#preview(event, type);
+      return;
+    }
     const id = str(event.id);
     if (id) {
       // The consolidation pattern (stream + history) repeats events.
@@ -454,6 +465,7 @@ export class SessionTracker {
           turn.state.starts.set(id, { at, model: this.#model, agentName: this.#options.agentName });
         turn.state.requestSeen = true;
         turn.state.modelError = turn.state.requestText = undefined;
+        for (const preview of turn.state.provisional.values()) preview.request = false;
         return;
       }
       case 'span.model_request_end':
@@ -475,10 +487,14 @@ export class SessionTracker {
       }
       case 'agent.message': {
         const turn = this.#open(type, at);
+        const preview = id ? turn.state.provisional.get(id) : undefined;
+        if (id) turn.state.provisional.delete(id);
         const text = textOf(event.content);
-        if (text) {
+        if (text || preview) {
           turn.state.answer = text;
-          turn.state.requestText = (turn.state.requestText ?? '') + text;
+          turn.state.answerEventId = undefined;
+          if (text && (!preview || preview.request))
+            turn.state.requestText = (turn.state.requestText ?? '') + text;
         }
         return;
       }
@@ -529,6 +545,44 @@ export class SessionTracker {
       default:
         return;
     }
+  }
+
+  /** Opens primary-thread preview work, retaining text until its complete event arrives. */
+  #preview(event: Json, type: string): void {
+    const start = obj(event.event);
+    const id = type === 'event_start' ? str(start?.id) : str(event.event_id);
+    if (!id || seenEvents.has(this.#scope + id)) return;
+    if (type === 'event_start') {
+      const kind = str(start?.type);
+      if (kind !== 'agent.message' && kind !== 'agent.thinking') return;
+      const thread = str(start?.session_thread_id);
+      if (thread) {
+        childThreads.add(this.#scope + thread);
+        return;
+      }
+      const turn = this.#open(kind, timeOf(start ?? event));
+      if (kind === 'agent.message' && !turn.state.provisional.has(id))
+        turn.state.provisional.set(id, { text: '', request: true });
+      return;
+    }
+    const delta = obj(event.delta);
+    const content = obj(delta?.content);
+    if (delta?.type !== 'content_delta' || content?.type !== 'text') return;
+    if (typeof content.text !== 'string') return;
+    const turn = this.#open('agent.message', timeOf(event));
+    const preview = turn.state.provisional.get(id) ?? { text: '', request: true };
+    turn.state.provisional.set(id, preview);
+    // Retain one extra code point so the core's normal size rule drops oversized text.
+    preview.text = Array.from(preview.text + content.text)
+      .slice(0, MAX_MASKED_CODE_POINTS + 1)
+      .join('');
+    turn.state.answerEventId = id;
+  }
+
+  #answer(turn: Turn): string | undefined {
+    return turn.state.answerEventId
+      ? (turn.state.provisional.get(turn.state.answerEventId)?.text ?? turn.state.answer)
+      : turn.state.answer;
   }
 
   /**
@@ -597,6 +651,7 @@ export class SessionTracker {
             (!PROMPT_EVENTS.has(type) && !!this.#sessionId && pausedTurns.has(this.#sessionId)),
           prompted: false,
           starts: new BoundedMap('claude-managed-agents.starts'),
+          provisional: new BoundedMap('claude-managed-agents.provisional'),
           calls: [],
           tools: new BoundedMap('claude-managed-agents.tool-drafts'),
           recorded: new BoundedMap('claude-managed-agents.tools'),
@@ -753,11 +808,17 @@ export class SessionTracker {
       serviceTier: speed === 'fast' || speed === 'standard' ? speed : undefined,
       errorType: failed ? (turn.state.modelError ?? 'api_error') : undefined,
       usageKnown: !failed,
-      outputText: turn.state.requestText,
+      outputText:
+        (turn.state.requestText ?? '') +
+          [...turn.state.provisional.values()]
+            .filter((p) => p.request)
+            .map((p) => p.text)
+            .join('') || undefined,
       startAt: start?.at,
       endAt: at,
     });
     if (startId) turn.state.starts.delete(startId);
+    for (const preview of turn.state.provisional.values()) preview.request = false;
     turn.state.modelError = turn.state.requestText = undefined;
   }
 
@@ -1042,7 +1103,7 @@ export class SessionTracker {
     if (turn.state.compactions) interaction.recordCompaction(turn.state.compactions);
     turn.state.compactions = 0;
     if (turn.borrowed && interaction === turn.borrowed) {
-      interaction.keepAnswer(turn.state.answer);
+      interaction.keepAnswer(this.#answer(turn));
       interaction.hintOutcome(end.status, end.errorType, end.pauseReason);
       // Every unfinished turn carries whole state, even when only an interrupt or blocking remains.
       if (this.#sessionId) {
@@ -1053,14 +1114,14 @@ export class SessionTracker {
       return;
     }
     if (end.status === 'paused') {
-      interaction.pause({ reason: end.pauseReason, responseText: turn.state.answer });
+      interaction.pause({ reason: end.pauseReason, responseText: this.#answer(turn) });
       if (this.#sessionId) pausedTurns.set(this.#sessionId, { interaction, state: turn.state });
       return;
     }
     interaction.end({
       status: end.status,
       errorType: end.errorType,
-      responseText: turn.state.answer,
+      responseText: this.#answer(turn),
     });
   }
 

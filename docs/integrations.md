@@ -573,6 +573,8 @@ for await (const event of trackSessionEvents(stream, { session, userId })) {
 }
 ```
 
+Preview events are recorded as part of the turn; provisional message text is replaced by the buffered event with the same ID.
+
 The second argument takes every public `startInteraction` option except `resume` (each turn is its own answer, so a `resume` passed anyway is ignored), plus `analytics`, `interaction`, `session` (the object `sessions.create()` or `sessions.retrieve()` returns), `model` and `agentName`. It records each event object as the stream yields it, so an edit made to an event before the adapter reads it is recorded too; to change or mask captured text, use the `redact` hook, not edits to event objects. The adapter imports nothing from `@anthropic-ai/sdk`: any version with `client.beta.sessions` works. [Example](../examples/claude-managed-agents).
 
 - **Turns**: one answer per turn, from the turn's first event (usually the echoed `user.message` or `user.define_outcome`) until the session goes idle for any reason but `requires_action`, or terminates. A `user.message` sent with `initial_events` before the stream opened is not on the stream: the turn still sends `ai_user_prompt_created`, without `prompt_text`, and a turn that ends before any prompt echo or model call (the agent stopped at its budget, say) still sends its answer. All turns of one stream share a `conversation_id`: `conversationId`, else the `aiContext` conversation, else the session ID, else one minted for the stream.

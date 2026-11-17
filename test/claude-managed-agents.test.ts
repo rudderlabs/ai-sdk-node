@@ -2416,3 +2416,268 @@ describe('whole turn state', () => {
     }
   });
 });
+
+describe('preview events', () => {
+  const text = (value: string) => [{ type: 'text', text: value }];
+  const start = (id = 'message', type = 'agent.message'): Json => ({
+    type: 'event_start',
+    event: { type, id },
+  });
+  const delta = (value: string, id = 'message'): Json => ({
+    type: 'event_delta',
+    event_id: id,
+    delta: { type: 'content_delta', index: 0, content: { type: 'text', text: value } },
+  });
+  const message = (value: string, id = 'message'): Json => ({
+    type: 'agent.message',
+    id,
+    content: text(value),
+  });
+  const call: Json = {
+    type: 'span.model_request_end',
+    model_usage: { input_tokens: 10, output_tokens: 2 },
+  };
+  const idle = (type = 'end_turn'): Json => ({
+    type: 'session.status_idle',
+    stop_reason: { type },
+  });
+  const options = { userId: 'u', session: { id: 'previews' }, model: 'claude-haiku-5-5' };
+
+  // Exercise the installed SDK's stream parser and the documented event_deltas option.
+  async function stream(events: Json[], each?: (event: Json) => void, stopAfter?: number) {
+    const client = new Anthropic({
+      apiKey: 'test',
+      fetch: async () =>
+        new Response(
+          events.map((e) => `event: ${String(e.type)}\ndata: ${JSON.stringify(e)}\n\n`).join(''),
+          { headers: { 'content-type': 'text/event-stream' } },
+        ),
+    });
+    const source = await client.beta.sessions.events.stream(options.session.id, {
+      event_deltas: ['agent.message', 'agent.thinking'],
+    });
+    let read = 0;
+    for await (const event of trackSessionEvents(source, options)) {
+      each?.(event as unknown as Json);
+      if (++read === stopAfter) break;
+    }
+  }
+
+  it.each([false, true])(
+    'preview-only fresh turn (capture %s), buffered control',
+    async (captureContent) => {
+      for (const preview of [false, true]) {
+        resetSessions();
+        const analytics = setup({ captureContent });
+        await stream(
+          preview ? [start(), delta('partial'), delta(' answer')] : [message('partial answer')],
+        );
+        expect(analytics.named('ai_user_prompt_created')).toHaveLength(1);
+        expect(analytics.named('ai_response_received')).toHaveLength(1);
+        expect(analytics.response()).toMatchObject({ response_status: 'cancelled' });
+        expect(analytics.response().response_text).toBe(
+          captureContent ? 'partial answer' : undefined,
+        );
+      }
+    },
+  );
+
+  it('previews after a pause resume the answer, buffered control', async () => {
+    for (const preview of [false, true]) {
+      resetSessions();
+      const analytics = setup({ captureContent: true });
+      await stream([{ type: 'user.message' }, idle('requires_action')]);
+      await stream(
+        preview ? [start(), delta('resumed')] : [message('resumed')],
+        undefined,
+        preview ? 2 : 1,
+      );
+      const answers = analytics.named('ai_response_received').map((e) => e.properties);
+      expect(answers.map((e) => e.response_status)).toEqual(['paused', 'cancelled']);
+      expect(answers[1]!.interaction_id).toBe(answers[0]!.interaction_id);
+      expect(answers[1]!.response_text).toBe('resumed');
+      expect(analytics.named('ai_user_prompt_created')).toHaveLength(1);
+    }
+  });
+
+  it('interrupt after previews retains partial answer and call text, buffered control', async () => {
+    for (const preview of [false, true]) {
+      resetSessions();
+      const analytics = setup({ captureContent: true, emitLlmCalls: true });
+      await stream([
+        { type: 'user.message' },
+        { type: 'span.model_request_start', id: 'request' },
+        ...(preview ? [start(), delta('partial')] : [message('partial')]),
+        { type: 'user.interrupt' },
+        { ...call, is_error: true, model_request_start_id: 'request' },
+        idle(),
+      ]);
+      expect(analytics.response()).toMatchObject({
+        response_status: 'cancelled',
+        response_text: 'partial',
+      });
+      expect(
+        analytics.named('ai_llm_response_received').map((e) => e.properties.output_text),
+      ).toEqual(['partial']);
+    }
+  });
+
+  it('previews then buffered message replace provisional text without double counting, buffered control', async () => {
+    for (const preview of [false, true]) {
+      resetSessions();
+      const analytics = setup({ captureContent: true, emitLlmCalls: true });
+      await stream([
+        ...(preview ? [start(), delta('different provisional')] : [message('complete')]),
+        idle('requires_action'),
+      ]);
+      expect(analytics.named('ai_response_received')).toHaveLength(1);
+      if (preview)
+        expect(
+          inspectSessions().pausedTurns.get(options.session.id)?.state.provisional.get('message')
+            ?.text,
+        ).toBe('different provisional');
+      await stream([message('complete'), call, idle()]);
+      expect(analytics.named('ai_response_received').at(-1)!.properties.response_text).toBe(
+        'complete',
+      );
+      expect(
+        analytics.named('ai_llm_response_received').map((e) => e.properties.output_text),
+      ).toEqual(['complete']);
+    }
+  });
+
+  it('previews and buffered message in one stream replace provisional output, buffered control', () => {
+    for (const preview of [false, true]) {
+      resetSessions();
+      const analytics = setup({ captureContent: true, emitLlmCalls: true });
+      const tracker = new SessionTracker(options);
+      if (preview) {
+        tracker.observe(start());
+        tracker.observe(delta('different provisional'));
+        expect(tracker.inspectTurn()?.state.provisional.get('message')?.text).toBe(
+          'different provisional',
+        );
+      }
+      tracker.observe(message('complete'));
+      tracker.observe(call);
+      tracker.observe(idle());
+      tracker.close();
+      expect(analytics.response().response_text).toBe('complete');
+      expect(
+        analytics.named('ai_llm_response_received').map((e) => e.properties.output_text),
+      ).toEqual(['complete']);
+    }
+  });
+
+  it.each(['end', 'error', 'close'] as const)(
+    'preview-only output survives %s, buffered control',
+    async (ending) => {
+      for (const preview of [false, true]) {
+        resetSessions();
+        const analytics = setup({ captureContent: true });
+        await stream([
+          ...(preview ? [start(), delta('partial')] : [message('partial')]),
+          ...(ending === 'end'
+            ? [idle()]
+            : ending === 'error'
+              ? [
+                  {
+                    type: 'session.error',
+                    error: {
+                      type: 'mcp_authentication_failed_error',
+                      retry_status: { type: 'terminal' },
+                    },
+                  },
+                ]
+              : []),
+        ]);
+        expect(analytics.response()).toMatchObject({
+          response_text: 'partial',
+          response_status:
+            ending === 'end' ? 'success' : ending === 'error' ? 'error' : 'cancelled',
+        });
+      }
+    },
+  );
+
+  it('thinking previews open a turn without answer text, buffered control', async () => {
+    for (const preview of [false, true]) {
+      resetSessions();
+      const analytics = setup({ captureContent: true });
+      await stream(
+        preview
+          ? [start('thinking', 'agent.thinking')]
+          : [{ type: 'agent.thinking', id: 'thinking' }],
+      );
+      expect(analytics.named('ai_user_prompt_created')).toHaveLength(1);
+      expect(analytics.named('ai_response_received')).toHaveLength(1);
+      expect(analytics.response().response_text).toBeUndefined();
+    }
+  });
+
+  it('preview IDs do not mark buffered events as read, buffered control', async () => {
+    for (const preview of [false, true]) {
+      resetSessions();
+      const analytics = setup({ captureContent: true, emitLlmCalls: true });
+      await stream([
+        ...(preview
+          ? [
+              { ...start(), id: 'message' },
+              { ...delta('partial'), id: 'message' },
+            ]
+          : []),
+        message('complete'),
+        message('complete'),
+        call,
+        idle(),
+      ]);
+      expect(analytics.response().response_text).toBe('complete');
+      expect(
+        analytics.named('ai_llm_response_received').map((e) => e.properties.output_text),
+      ).toEqual(['complete']);
+    }
+  });
+
+  it('carries bounded provisional text through pause and replaces it on resume', async () => {
+    const analytics = setup({
+      captureContent: true,
+      emitLlmCalls: true,
+      limits: { maxMapEntries: 2 },
+    });
+    await stream([start(), delta('partial'), idle('requires_action')]);
+    const carried = inspectSessions().pausedTurns.get(options.session.id)!.state;
+    expect(carried.provisional.get('message')?.text).toBe('partial');
+    await stream([message('complete'), call, idle()]);
+    expect(analytics.named('ai_response_received').at(-1)!.properties.response_text).toBe(
+      'complete',
+    );
+    expect(
+      analytics.named('ai_llm_response_received').map((e) => e.properties.output_text),
+    ).toEqual(['complete']);
+    expect(carried.provisional.size).toBe(0);
+    const tracker = new SessionTracker({});
+    for (const id of ['oldest', 'middle', 'newest']) {
+      tracker.observe(start(id));
+      tracker.observe(delta('x'.repeat(40_000), id));
+    }
+    const map = tracker.inspectTurn()!.state.provisional;
+    expect([...map.keys()]).toEqual(['middle', 'newest']);
+    expect(map.get('newest')!.text.length).toBe(32_001);
+    tracker.close();
+  });
+
+  it('preview text uses the same capture and redaction rules as buffered text', async () => {
+    for (const preview of [false, true]) {
+      resetSessions();
+      const analytics = setup({ captureContent: true, emitLlmCalls: true, redact: () => 'masked' });
+      await stream([
+        ...(preview ? [start(), delta('private')] : [message('private')]),
+        call,
+        idle(),
+      ]);
+      expect(analytics.response().response_text).toBe('masked');
+      expect(analytics.named('ai_llm_response_received')[0]!.properties.output_text).toBe('masked');
+      expect(JSON.stringify(analytics.events)).not.toContain('private');
+    }
+  });
+});
