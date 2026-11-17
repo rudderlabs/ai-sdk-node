@@ -13,11 +13,130 @@ import {
 } from '../src/index.ts';
 import { createSpanProcessor } from '../src/tracing/setup.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
+import { state } from '../src/core/state.ts';
 import { checkedClient, setup } from './helpers.ts';
 
 const json = (value: unknown): PausedInteraction =>
   JSON.parse(JSON.stringify(value)) as PausedInteraction;
 const orders = [[0], [1], [0, 1], [1, 0]];
+
+function restoreInAnotherProcess(snapshot: PausedInteraction): void {
+  execFileSync(
+    process.execPath,
+    [
+      fileURLToPath(new URL('./vitest.mjs', import.meta.resolve('vitest/package.json'))),
+      'run',
+      '--configLoader',
+      'native',
+      'test/restore-routing.test.ts',
+      '-t',
+      'another-process',
+    ],
+    {
+      env: { ...process.env, SDK_RESTORE_ROUTING_SNAPSHOT: JSON.stringify(snapshot) },
+      stdio: 'pipe',
+    },
+  );
+}
+
+function needsGcWorker(name: string): boolean {
+  if (global.gc) return false;
+  execFileSync(
+    process.execPath,
+    [
+      fileURLToPath(new URL('./vitest.mjs', import.meta.resolve('vitest/package.json'))),
+      'run',
+      '--configLoader',
+      'native',
+      '--execArgv=--expose-gc',
+      'test/restore-routing.test.ts',
+      '-t',
+      name,
+    ],
+    { env: process.env, stdio: 'pipe' },
+  );
+  return true;
+}
+
+it('collects a dropped paused interaction and its context while keeping its snapshot', async ({
+  task,
+}) => {
+  if (needsGcWorker(task.name)) return;
+  setup({ limits: { maxOpenInteractions: 1 } });
+  expect(global.gc, 'run with --execArgv=--expose-gc').toBeTypeOf('function');
+  const saved = (() => {
+    const context = { privatePayload: new Uint8Array(1024 * 1024) };
+    const interaction = startInteraction({ userId: 'a', context });
+    interaction.recordCall({ provider: 'openai', model: 'm', inputTokens: 5 });
+    return {
+      interaction: new WeakRef(interaction),
+      context: new WeakRef(context),
+      snapshot: json(interaction.pause()),
+    };
+  })();
+  // Dereferencing keeps the target alive until the next job, so yield before every GC.
+  for (let n = 0; n < 20; n++) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    global.gc!();
+    if (!saved.interaction.deref() && !saved.context.deref()) break;
+  }
+  expect(saved.interaction.deref()).toBeUndefined();
+  expect(saved.context.deref()).toBeUndefined();
+  restoreInAnotherProcess(saved.snapshot);
+  const restored = startInteraction({ resume: saved.snapshot });
+  expect(restored.recordCall({ provider: 'openai', model: 'm', inputTokens: 2 })).toBe(true);
+  expect(restored.userId).toBe('a');
+  restored.end();
+});
+
+it('keeps a collected pause token and slot until JSON restore consumes that reservation', async ({
+  task,
+}) => {
+  if (needsGcWorker(task.name)) return;
+  const analytics = setup({ limits: { maxOpenInteractions: 2, interactionTtlMs: 1000 } });
+  expect(global.gc, 'run with --execArgv=--expose-gc').toBeTypeOf('function');
+  const saved = (() => {
+    const interaction = startInteraction({ interactionId: 'shared', userId: 'a' });
+    return { ref: new WeakRef(interaction), snapshot: json(interaction.pause()) };
+  })();
+  for (let n = 0; n < 20; n++) {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    global.gc!();
+    if (!saved.ref.deref()) break;
+  }
+  expect(saved.ref.deref()).toBeUndefined();
+  const other = startInteraction({ interactionId: 'shared', userId: 'b' });
+  other.pause();
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(Date.now() + 2000);
+  await shutdown();
+  const refused = startInteraction({ userId: 'third' });
+  expect(refused.recordCall({ provider: 'openai', model: 'm' })).toBe(false);
+  refused.end();
+  expect(state.pausedInteractions.has(saved.snapshot.pause_token!)).toBe(true);
+  const restored = startInteraction({ resume: saved.snapshot });
+  expect(restored.recordCall({ provider: 'openai', model: 'm', inputTokens: 2 })).toBe(true);
+  expect(state.pausedInteractions.has(saved.snapshot.pause_token!)).toBe(false);
+  other.run(() => expect(currentInteraction()).toBe(other));
+  const stillRefused = startInteraction({ userId: 'fourth' });
+  expect(stillRefused.recordCall({ provider: 'openai', model: 'm' })).toBe(false);
+  stillRefused.end();
+  const stale = startInteraction({ resume: saved.snapshot });
+  expect(stale.recordCall({ provider: 'openai', model: 'm' })).toBe(false);
+  stale.end();
+  restored.end();
+  const fresh = startInteraction({ userId: 'fresh' });
+  expect(fresh.recordCall({ provider: 'openai', model: 'm' })).toBe(true);
+  fresh.end();
+  other.end();
+  vi.useRealTimers();
+  expect(
+    analytics
+      .named('ai_response_received')
+      .filter((e) => e.userId === 'a')
+      .at(-1)!.properties,
+  ).toMatchObject({ llm_call_count: 1, total_input_tokens: 2 });
+});
 
 it.each(orders.flatMap((order) => [false, true].map((joined) => ({ order, joined }))))(
   'routes saved contexts, wrappers and spans only to their own pause: $order, joined=$joined',
@@ -181,22 +300,7 @@ it('another-process JSON restore never takes a local pause with the same ID', ()
   const source = startInteraction({ interactionId: 'shared', userId: 'a' });
   const snapshot = source.pause();
   source.end();
-  execFileSync(
-    process.execPath,
-    [
-      fileURLToPath(new URL('./vitest.mjs', import.meta.resolve('vitest/package.json'))),
-      'run',
-      '--configLoader',
-      'native',
-      'test/restore-routing.test.ts',
-      '-t',
-      'another-process',
-    ],
-    {
-      env: { ...process.env, SDK_RESTORE_ROUTING_SNAPSHOT: JSON.stringify(snapshot) },
-      stdio: 'pipe',
-    },
-  );
+  restoreInAnotherProcess(snapshot!);
 });
 
 it.each(

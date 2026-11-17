@@ -552,6 +552,32 @@ describe('an interaction of another SDK copy, reached through the shared registr
       a.named('ai_response_received').map((e) => [e.userId, e.properties.llm_call_count]),
     );
 
+  it.each(['sync', 'async', 'throw', 'reject'])(
+    'without runJoined, runs a %s callback exactly once and preserves its outcome',
+    async (kind) => {
+      setup();
+      const target = olderCopy(startInteraction({ userId: 'older-copy' }), ['runJoined']);
+      const failure = new Error('app');
+      const fn = vi.fn(() => {
+        if (kind === 'throw') throw failure;
+        if (kind === 'reject') return Promise.reject(failure);
+        return kind === 'async' ? Promise.resolve(42) : 42;
+      });
+      try {
+        if (kind === 'throw')
+          expect(() => joinInteraction({ interactionId: target.id }, fn)).toThrow(failure);
+        else if (kind === 'reject')
+          await expect(joinInteraction({ interactionId: target.id }, fn)).rejects.toBe(failure);
+        else if (kind === 'async')
+          await expect(joinInteraction({ interactionId: target.id }, fn)).resolves.toBe(42);
+        else expect(joinInteraction({ interactionId: target.id }, fn)).toBe(42);
+        expect(fn).toHaveBeenCalledTimes(1);
+      } finally {
+        target.end();
+      }
+    },
+  );
+
   it.each([false, true])(
     'without runJoined, joins through that copy’s run and keeps the enclosing activation (emitSpans=%s)',
     async (emitSpans) => {
@@ -611,58 +637,61 @@ describe('an interaction of another SDK copy, reached through the shared registr
     }
   });
 
-  it.each(['before fn', 'after fn returns', 'after fn throws', 'never calling fn', 'getter'])(
-    'a join path that fails %s never throws and runs fn once',
-    (when) => {
-      setup();
-      rearmWarning('join:copy');
-      const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
-      const target = startInteraction({ userId: 'older-copy' });
-      const hostile = new Error('join path');
-      Object.defineProperty(target, 'runJoined', {
-        get() {
-          if (when === 'getter') throw hostile;
-          return <T>(fn: () => T): T => {
-            if (when === 'before fn') throw hostile;
-            if (when === 'never calling fn') return undefined as T;
-            try {
-              fn();
-            } catch {
-              // The other copy swallows fn's error and fails on its own.
-            }
-            throw hostile;
-          };
-        },
-      });
-      // Without a run of its own either, a hostile runJoined getter leaves fn to the current context.
-      if (when === 'getter') Object.defineProperty(target, 'run', { value: undefined });
-      const failure = new Error('app');
-      let calls = 0;
-      try {
-        if (when === 'after fn throws')
-          expect(() =>
-            joinInteraction({ interactionId: target.id }, () => {
-              calls += 1;
-              throw failure;
-            }),
-          ).toThrow(failure);
-        else
-          expect(
-            joinInteraction({ interactionId: target.id }, () => {
-              calls += 1;
-              return 'value';
-            }),
-          ).toBe('value');
-        expect(calls).toBe(1);
-        if (when === 'after fn returns' || when === 'after fn throws')
-          expect(warn).not.toHaveBeenCalled();
-        else expect(warn).toHaveBeenCalledWith(expect.stringContaining('another copy'));
-      } finally {
-        warn.mockRestore();
-        target.end();
-      }
-    },
-  );
+  it.each(
+    ['before fn', 'after fn returns', 'after fn throws', 'never calling fn', 'getter'].flatMap(
+      (when) => (['runJoined', 'run'] as const).map((method) => ({ when, method })),
+    ),
+  )('a $method join path that fails $when never throws and runs fn once', ({ when, method }) => {
+    setup();
+    rearmWarning('join:copy');
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const target = startInteraction({ userId: 'older-copy' });
+    const hostile = new Error('join path');
+    if (method === 'run') Object.defineProperty(target, 'runJoined', { value: undefined });
+    Object.defineProperty(target, method, {
+      get() {
+        if (when === 'getter') throw hostile;
+        return <T>(fn: () => T): T => {
+          if (when === 'before fn') throw hostile;
+          if (when === 'never calling fn') return undefined as T;
+          try {
+            fn();
+          } catch {
+            // The other copy swallows fn's error and fails on its own.
+          }
+          throw hostile;
+        };
+      },
+    });
+    // Without a run of its own either, a hostile runJoined getter leaves fn to the current context.
+    if (when === 'getter' && method === 'runJoined')
+      Object.defineProperty(target, 'run', { value: undefined });
+    const failure = new Error('app');
+    let calls = 0;
+    try {
+      if (when === 'after fn throws')
+        expect(() =>
+          joinInteraction({ interactionId: target.id }, () => {
+            calls += 1;
+            throw failure;
+          }),
+        ).toThrow(failure);
+      else
+        expect(
+          joinInteraction({ interactionId: target.id }, () => {
+            calls += 1;
+            return 'value';
+          }),
+        ).toBe('value');
+      expect(calls).toBe(1);
+      if (when === 'after fn returns' || when === 'after fn throws')
+        expect(warn).not.toHaveBeenCalled();
+      else expect(warn).toHaveBeenCalledWith(expect.stringContaining('another copy'));
+    } finally {
+      warn.mockRestore();
+      target.end();
+    }
+  });
 
   it('without a paused flag, a paused interaction of that copy is found through the paused registry', () => {
     setup();

@@ -133,10 +133,9 @@ interface State {
   recordedErrorTypes: WeakMap<object, string>;
   /** Interactions not yet ended, by id, so finished spans can report into them. */
   openInteractions: Map<string, WeakRef<Interaction>>;
-  /** All tracked objects, including simultaneous runs that reuse a public ID. */
   /** Response IDs recorded through newer observers into an older interaction without hasResponse. */
   recordedResponseIds: WeakMap<Interaction, Set<string>>;
-  /** Paused interactions, by per-pause token, shared by the ESM and CommonJS copies so spans resolve them. */
+  /** Paused interaction routing by public ID; restore reservations live in interactionRegistry. */
   pausedInteractions: Map<string, WeakRef<Interaction>>;
   /** Per-object ownership shared with current and keyed-only older SDK copies. */
   interactionRegistry?: InteractionRegistry;

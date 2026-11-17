@@ -987,7 +987,7 @@ function sweepOpen(force = false): void {
     );
 }
 
-/** Open plus paused runs: a paused run holds its slot until it ends. */
+/** Counted open slots and pause reservations, including pauses whose owners were collected. */
 function countedRuns(): number {
   return interactionOwners.size;
 }
