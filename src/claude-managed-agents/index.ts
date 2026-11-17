@@ -184,6 +184,10 @@ interface TurnState {
   tools: BoundedMap<string, ToolDraft>;
   /** Tools already recorded into the interaction (past the call cap), by ID -> server time. */
   recorded: BoundedMap<string, number | undefined>;
+  /** The session is idle waiting on the app (`requires_action`). */
+  waiting?: PauseReason | undefined;
+  /** Every requires_action event ID still awaiting the app's confirmation or custom result. */
+  outstanding: Set<string>;
   /** Blocking events (tool asks, custom tools) -> what a pause on them waits for. */
   blocking: BoundedMap<string, PauseReason>;
   answer?: string | undefined;
@@ -199,15 +203,13 @@ interface TurnState {
   requestSeen: boolean;
 }
 
-/** Only the current stream segment's clock, waiting status and reporting handles. */
+/** Only the current stream segment's clock and reporting handles. */
 interface Turn {
   state: TurnState;
   /** Server time the turn started. */
   startAt?: number | undefined;
   /** Server time of the turn's latest event. */
   lastAt?: number | undefined;
-  /** The session is idle waiting on the app (`requires_action`). */
-  waiting?: PauseReason | undefined;
   /** The caller's interaction the turn reports into, fixed when the turn opened. */
   borrowed?: Interaction | undefined;
   /** A resumed answer's segment start was moved to the turn's first event. */
@@ -226,7 +228,6 @@ interface Turn {
 export const STREAM_LOCAL_TURN_KEYS = [
   'startAt',
   'lastAt',
-  'waiting',
   'borrowed',
   'backdated',
   'context',
@@ -389,6 +390,14 @@ export class SessionTracker {
           (child && (type.startsWith('user.') || type.startsWith('span.'))))) ||
       (type.startsWith('user.') && answered && childTools.has(this.#scope + answered))
     ) {
+      // Cross-posted child tools do not count here, but the primary session can wait on them.
+      if (type === 'user.tool_confirmation' || type === 'user.custom_tool_result') {
+        if (!this.#turn && this.#hasCarriedState()) this.#open(type, at);
+        if (this.#turn) {
+          this.#answered(this.#turn, answered);
+          this.#turn.state.blocking.delete(answered ?? '');
+        }
+      }
       if (id && type.startsWith('agent.') && type.endsWith('tool_use'))
         childTools.add(this.#scope + id);
       if (id && (type === 'agent.custom_tool_use' || event.evaluated_permission === 'ask')) {
@@ -408,7 +417,7 @@ export class SessionTracker {
       case 'session.status_running':
       case 'session.status_rescheduled':
         if (this.#turn) {
-          this.#turn.waiting = undefined;
+          this.#resuming(this.#turn);
           // The turn runs at least until this event, also when it is the last one read.
           if (at !== undefined) this.#turn.lastAt = at;
         } else if (this.#runningOwner === undefined) this.#running(at);
@@ -438,17 +447,24 @@ export class SessionTracker {
         }
         return;
       }
-      case 'user.custom_tool_result':
-        this.#settle(this.#open(type, at), str(event.custom_tool_use_id), event, at);
+      case 'user.custom_tool_result': {
+        const turn = this.#open(type, at);
+        const toolId = str(event.custom_tool_use_id);
+        this.#answered(turn, toolId);
+        this.#settle(turn, toolId, event, at);
         return;
+      }
       case 'user.tool_result':
         this.#settle(this.#open(type, at), str(event.tool_use_id), event, at);
         return;
-      case 'user.tool_confirmation':
-        if (event.result === 'deny')
-          this.#settle(this.#open(type, at), str(event.tool_use_id), event, at, 'denied');
-        else this.#open(type, at).state.blocking.delete(str(event.tool_use_id) ?? '');
+      case 'user.tool_confirmation': {
+        const turn = this.#open(type, at);
+        const toolId = str(event.tool_use_id);
+        this.#answered(turn, toolId);
+        if (event.result === 'deny') this.#settle(turn, toolId, event, at, 'denied');
+        else turn.state.blocking.delete(toolId ?? '');
         return;
+      }
       case 'user.interrupt':
         this.#open(type, at).state.interrupted = true;
         return;
@@ -575,8 +591,8 @@ export class SessionTracker {
         : undefined);
     if (!turn) return;
     // Waiting on the app survives every stream end, including failures.
-    if (turn.waiting)
-      this.#finish({ status: 'paused', pauseReason: turn.waiting }, undefined, true);
+    if (turn.state.waiting)
+      this.#finish({ status: 'paused', pauseReason: turn.state.waiting }, undefined, true);
     // An unfinished caller-owned turn survives a failed stream too.
     else if (failure) this.#finish(answerEnd(failure.error), undefined, true);
     // A terminal session.error read before the stream ended: the session will not go on.
@@ -608,6 +624,7 @@ export class SessionTracker {
 
   #open(type: string, at: number | undefined): Turn {
     let turn = this.#turn;
+    const running = this.#runningOwner !== undefined;
     if (!turn) {
       const runningAt = this.#runningAt;
       const owner = this.#runningOwner ?? this.#owner();
@@ -630,6 +647,8 @@ export class SessionTracker {
           tools: new BoundedMap('claude-managed-agents.tool-drafts'),
           recorded: new BoundedMap('claude-managed-agents.tools'),
           blocking: new BoundedMap('claude-managed-agents.blocking'),
+          waiting: undefined,
+          outstanding: new Set(),
           interrupted: false,
           compactions: 0,
           hasGrader: false,
@@ -654,10 +673,32 @@ export class SessionTracker {
       // A turn whose prompt was sent before this stream (initial_events) still has its prompt event.
       if (!PROMPT_EVENTS.has(type)) this.#sendPrompt(turn);
     }
-    // Any event after a requires_action idle means the app answered.
-    turn.waiting = undefined;
+    // App replies settle only their own ID; agent work is evidence the session resumed.
+    if (
+      running ||
+      type === 'session.status_running' ||
+      type === 'session.status_rescheduled' ||
+      type.startsWith('agent.') ||
+      type.startsWith('span.') ||
+      type === 'system.message' ||
+      type === 'user.tool_result' ||
+      PROMPT_EVENTS.has(type)
+    )
+      this.#resuming(turn);
     if (at !== undefined) turn.lastAt = at;
     return turn;
+  }
+
+  /** The app's reply releases only a call named by requires_action. */
+  #answered(turn: Turn, id: string | undefined): void {
+    if (id && turn.state.outstanding.delete(id) && turn.state.outstanding.size === 0)
+      turn.state.waiting = undefined;
+  }
+
+  /** Evidence of resumed agent work supersedes the session's outstanding app requests. */
+  #resuming(turn: Turn): void {
+    turn.state.waiting = undefined;
+    turn.state.outstanding.clear();
   }
 
   /** A running event outside a turn: the next turn starts here, and so does its answer. */
@@ -914,7 +955,11 @@ export class SessionTracker {
     // A retried error is not the turn's outcome unless it recurs as exhausted or terminal.
     if (str(obj(error?.retry_status)?.type) === 'retrying') return;
     this.#lastError = errorType;
-    if (turn) turn.state.errorType = errorType;
+    if (turn) {
+      // A terminal session error ends the turn even if the app still owed tool replies.
+      this.#resuming(turn);
+      turn.state.errorType = errorType;
+    }
   }
 
   #idle(event: Json, at: number | undefined): void {
@@ -935,16 +980,17 @@ export class SessionTracker {
         // self-hosted sandbox too): its result settles it after the pause.
         for (const id of ids) {
           const key = String(id);
+          turn.state.outstanding.add(key);
           if (
             (turn.state.tools.has(key) || turn.state.recorded.has(key)) &&
             !turn.state.blocking.has(key)
           )
             turn.state.blocking.set(key, 'deferred_tool');
         }
-        const reasons = ids.map((e) => turn.state.blocking.get(String(e)));
-        turn.waiting = reasons.includes('approval')
+        const reasons = [...turn.state.outstanding].map((id) => turn.state.blocking.get(id));
+        turn.state.waiting = reasons.includes('approval')
           ? 'approval'
-          : (reasons.find((r) => r !== undefined) ?? 'other');
+          : (reasons.find((r) => r !== undefined) ?? turn.state.waiting ?? 'other');
         if (at !== undefined) turn.lastAt = at;
         return;
       }

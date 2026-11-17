@@ -2279,6 +2279,230 @@ describe('trackSessionEvents', () => {
   });
 });
 
+describe('blocking call pause regressions', () => {
+  const idle = (ids: string[]): Json => ({
+    type: 'session.status_idle',
+    stop_reason: { type: 'requires_action', event_ids: ids },
+  });
+  const reply = (kind: string, id: string, eventId = `reply-${id}`): Json =>
+    kind === 'confirmation'
+      ? { type: 'user.tool_confirmation', id: eventId, tool_use_id: id, result: 'allow' }
+      : {
+          type: 'user.custom_tool_result',
+          id: eventId,
+          custom_tool_use_id: id,
+          content: [{ type: 'text', text: 'done' }],
+        };
+  const opening = (kinds: string[]): Json[] => [
+    { type: 'user.message', id: 'prompt' },
+    {
+      type: 'span.model_request_end',
+      id: 'model',
+      model_usage: { input_tokens: 10, output_tokens: 2 },
+    },
+    ...kinds.map((kind, i) => ({
+      type: kind === 'confirmation' ? 'agent.tool_use' : 'agent.custom_tool_use',
+      id: `tool-${i}`,
+      name: `tool_${i}`,
+      evaluated_permission: 'ask',
+    })),
+    idle(kinds.map((_, i) => `tool-${i}`)),
+  ];
+  const options = {
+    userId: 'u',
+    session: { id: 'blocking-regression' },
+    model: 'claude-haiku-5-5',
+  };
+  const failure = new Error('stream disconnected');
+
+  async function stream(events: Json[], end: 'clean' | 'closed' | 'failed' = 'clean') {
+    async function* source() {
+      yield* events;
+      if (end === 'failed') throw failure;
+    }
+    const read = async () => {
+      let count = 0;
+      for await (const _ of trackSessionEvents(source(), options))
+        if (end === 'closed' && ++count === events.length) break;
+    };
+    if (end === 'failed') await expect(read()).rejects.toBe(failure);
+    else await read();
+  }
+
+  async function runOwned(owner: string, run: () => Promise<void>) {
+    if (owner === 'interaction') await aiInteraction({ userId: 'u' }, run);
+    else await run();
+  }
+
+  function countedOnce(analytics: ReturnType<typeof setup>, count = 2) {
+    const responses = analytics.named('ai_response_received').map((e) => e.properties);
+    expect(new Set(responses.map((r) => r.interaction_id)).size).toBe(1);
+    expect(responses.every((r) => ['paused', 'success'].includes(String(r.response_status)))).toBe(
+      true,
+    );
+    expect(responses.at(-1)!.response_status).toBe('success');
+    for (const [key, expected] of Object.entries({
+      tool_call_count: count,
+      llm_call_count: 1,
+      total_input_tokens: 10,
+      total_output_tokens: 2,
+    }))
+      expect(
+        responses.reduce((n, r) => n + Number(r[key] ?? 0), 0),
+        key,
+      ).toBe(expected);
+    expect(analytics.named('ai_user_prompt_created')).toHaveLength(1);
+  }
+
+  const cases = (['adapter', 'interaction'] as const).flatMap((owner) =>
+    (['confirmation', 'custom', 'mixed'] as const).flatMap((kind) =>
+      (['forward', 'reverse'] as const).flatMap((order) =>
+        (['clean', 'closed', 'failed'] as const).map((end) => ({ owner, kind, order, end })),
+      ),
+    ),
+  );
+  it.each(cases)(
+    'split replies: $owner / $kind / $order / $end',
+    async ({ owner, kind, order, end }) => {
+      const analytics = setup({ toolBreakdown: true, limits: null });
+      const kinds = kind === 'mixed' ? ['confirmation', 'custom'] : [kind, kind];
+      const [first, second] = order === 'forward' ? [0, 1] : [1, 0];
+      await runOwned(owner, async () => {
+        const initial = [...opening(kinds), reply(kinds[first]!, `tool-${first}`)];
+        await stream(initial, end);
+        // The remaining call keeps the turn waiting, including for caller-owned answers.
+        const carried = (
+          owner === 'adapter' ? inspectSessions().pausedTurns : inspectSessions().borrowedTurns
+        ).get(options.session.id);
+        if (owner === 'adapter') expect(analytics.response().response_status).toBe('paused');
+        expect(carried).toBeDefined();
+        expect(carried!.state).toMatchObject({
+          outstanding: new Set([`tool-${second}`]),
+          waiting: kind === 'custom' ? 'deferred_tool' : 'approval',
+        });
+        // Replayed history must not record tools, replies or model usage a second time.
+        await stream([
+          ...initial,
+          reply(kinds[second]!, `tool-${second}`),
+          { type: 'session.status_running' },
+          { type: 'session.status_idle', stop_reason: { type: 'end_turn' } },
+        ]);
+      });
+      countedOnce(analytics);
+    },
+  );
+
+  it.each(
+    (['adapter', 'interaction'] as const).flatMap((owner) =>
+      (['duplicate', 'unrelated', 'second idle', 'empty reconnect'] as const).map((extra) => ({
+        owner,
+        extra,
+      })),
+    ),
+  )('outstanding replies: $owner / $extra', async ({ owner, extra }) => {
+    const analytics = setup({ toolBreakdown: true, limits: null });
+    await runOwned(owner, async () => {
+      const initial = [...opening(['custom', 'custom']), reply('custom', 'tool-0')];
+      if (extra === 'duplicate') initial.push(reply('custom', 'tool-0', 'duplicate'));
+      if (extra === 'unrelated') initial.push(reply('custom', 'unknown'));
+      // A later idle naming only the new call must retain the older outstanding call.
+      if (extra === 'second idle') initial.push(idle(['tool-2']));
+      await stream(initial);
+      if (extra === 'empty reconnect') await stream([reply('custom', 'unknown')]);
+      const carried = (
+        owner === 'adapter' ? inspectSessions().pausedTurns : inspectSessions().borrowedTurns
+      ).get(options.session.id);
+      expect(carried).toBeDefined();
+      expect(carried!.state).toMatchObject({ waiting: 'deferred_tool' });
+      if (extra === 'second idle') {
+        await stream([reply('custom', 'tool-1')]);
+        const stillWaiting = (
+          owner === 'adapter' ? inspectSessions().pausedTurns : inspectSessions().borrowedTurns
+        ).get(options.session.id);
+        expect(stillWaiting!.state).toMatchObject({ waiting: 'deferred_tool' });
+      }
+      await stream([
+        reply('custom', extra === 'second idle' ? 'tool-2' : 'tool-1'),
+        { type: 'session.status_idle', stop_reason: { type: 'end_turn' } },
+      ]);
+    });
+    countedOnce(analytics);
+  });
+
+  it.each(
+    (['adapter', 'interaction'] as const).flatMap((owner) =>
+      (['confirmation', 'custom'] as const).map((kind) => ({ owner, kind })),
+    ),
+  )('child blocking replies: $owner / $kind', async ({ owner, kind }) => {
+    const analytics = setup({ toolBreakdown: true, limits: null });
+    await runOwned(owner, async () => {
+      const initial = opening([kind, 'custom']);
+      initial[2]!.session_thread_id = 'child';
+      await stream([...initial, reply(kind, 'tool-0')]);
+      const carried = (
+        owner === 'adapter' ? inspectSessions().pausedTurns : inspectSessions().borrowedTurns
+      ).get(options.session.id);
+      expect(carried!.state).toMatchObject({ outstanding: new Set(['tool-1']) });
+      await stream([
+        reply('custom', 'tool-1'),
+        { type: 'session.status_idle', stop_reason: { type: 'end_turn' } },
+      ]);
+    });
+    countedOnce(analytics, 1);
+  });
+
+  it.each(['confirmation', 'custom', 'mixed'])(
+    'all $0 replies clear waiting without running',
+    async (kind) => {
+      const analytics = setup({ limits: null });
+      const kinds = kind === 'mixed' ? ['confirmation', 'custom'] : [kind, kind];
+      const tracker = new SessionTracker(options);
+      for (const event of opening(kinds)) tracker.observe(event);
+      tracker.observe(reply(kinds[1]!, 'tool-1'));
+      expect(tracker.inspectTurn()!.state).toMatchObject({
+        waiting: kind === 'custom' ? 'deferred_tool' : 'approval',
+      });
+      tracker.observe(reply(kinds[0]!, 'tool-0'));
+      expect(tracker.inspectTurn()!.state).toMatchObject({
+        waiting: undefined,
+        outstanding: new Set(),
+      });
+      tracker.close();
+      expect(analytics.response().response_status).toBe('cancelled');
+      expect(inspectSessions().pausedTurns.size).toBe(0);
+    },
+  );
+
+  it.each([
+    'session.status_running',
+    'session.status_rescheduled',
+    'agent.thinking',
+    'span.model_request_start',
+    'event_start',
+  ])('%s clears outstanding wait on reconnect', async (type) => {
+    const analytics = setup({ limits: null });
+    await stream([...opening(['custom', 'custom']), reply('custom', 'tool-0')]);
+    expect(analytics.response().response_status).toBe('paused');
+    const tracker = new SessionTracker(options);
+    tracker.observe(
+      type === 'event_start' ? { type, event: { id: 'preview', type: 'agent.message' } } : { type },
+    );
+    // A running status may defer opening until the next event.
+    if (!tracker.inspectTurn()) tracker.observe(reply('custom', 'unknown'));
+    expect(tracker.inspectTurn()!.state).toMatchObject({
+      waiting: undefined,
+      outstanding: new Set(),
+    });
+    tracker.close();
+    expect(
+      analytics.named('ai_response_received').map((e) => e.properties.response_status),
+    ).toEqual(['paused', 'cancelled']);
+    expect(
+      new Set(analytics.named('ai_response_received').map((e) => e.properties.interaction_id)).size,
+    ).toBe(1);
+  });
+});
+
 describe('whole turn state', () => {
   const event = (type: string, extra: Json = {}): Json => ({ type, ...extra });
   const call = (extra: Json = {}) =>
