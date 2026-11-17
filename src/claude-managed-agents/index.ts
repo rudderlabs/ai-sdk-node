@@ -874,12 +874,14 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
   readonly #source: AsyncIterable<T> | Iterable<T>;
   readonly #tracker: SessionTracker | undefined;
   #iterator: AsyncIterator<T> | Iterator<T> | undefined;
+  /** The iterator's next method, read once as `for await` reads it. */
+  #next: unknown;
   #done = false;
   /** Reads waiting on the source. */
   #pending = 0;
   /** The source is read through its sync iterator: its values are awaited, as `for await` does. */
   #sync = false;
-  /** return() or throw() closed the source; once is enough. */
+  /** The source was closed (return(), throw() or a rejected sync value); once is enough. */
   #sourceClosed = false;
 
   constructor(source: AsyncIterable<T> | Iterable<T>, tracker: SessionTracker | undefined) {
@@ -893,21 +895,26 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
 
   async next(...args: [] | [unknown]): Promise<IteratorResult<T, undefined>> {
     if (this.#done) return { done: true, value: undefined };
-    this.#iterator ??= this.#sourceIterator();
+    const iterator = (this.#iterator ??= this.#sourceIterator());
     let done: boolean;
     let value: T;
     this.#pending++;
     try {
       // Read once: a getter that changes or throws is the source's own read result or failure.
-      const result = await this.#iterator.next(...args);
+      const result = (await Reflect.apply(
+        this.#next as (...a: unknown[]) => unknown,
+        iterator,
+        args,
+      )) as IteratorResult<T>;
       // As `for await` does: a result that is not an object is the source's failure.
       if (result === null || (typeof result !== 'object' && typeof result !== 'function'))
         throw new TypeError(`Iterator result ${String(result)} is not an object`);
       done = Boolean(result.done);
       // A finished read's value is not an event: never read it.
       value = (done ? undefined : result.value) as T;
-      // A sync source's promised value is the event, and its rejection the source's failure.
-      if (!done && this.#sync) value = await value;
+      // A sync source's promised value is the event; a rejection closes the source, as
+      // `for await` does, and is its failure.
+      if (!done && this.#sync) value = await this.#settled(iterator as Iterator<T>, value);
     } catch (error) {
       if (!this.#done) this.#finish({ error });
       throw error;
@@ -926,17 +933,23 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
     return { done: false, value };
   }
 
-  /** Stops reading: ends tracking and closes the source, also before the first read. */
-  async return(): Promise<IteratorResult<T, undefined>> {
+  /**
+   * Stops reading: ends tracking and closes the source, also before the first read and after it
+   * ended. The source's return() gets the argument, and its result or error is the caller's.
+   */
+  async return(...args: [] | [unknown]): Promise<IteratorResult<T, undefined>> {
     if (!this.#done) this.#finish();
-    // Also after the source ended or failed: its own return() may release resources.
-    await this.#closeSource();
-    return { done: true, value: undefined };
+    const result = await this.#closeSource(args);
+    return (result ?? { done: true, value: args[0] }) as IteratorResult<T, undefined>;
   }
 
   async throw(error?: unknown): Promise<IteratorResult<T, undefined>> {
     if (!this.#done) this.#finish({ error });
-    await this.#closeSource();
+    try {
+      await this.#closeSource([]);
+    } catch {
+      // As when a for await body throws: the thrown error wins over a cleanup failure.
+    }
     throw error;
   }
 
@@ -944,10 +957,30 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
   #sourceIterator(): AsyncIterator<T> | Iterator<T> {
     const source = this.#source as Partial<AsyncIterable<T> & Iterable<T>>;
     const asyncIterator = source[Symbol.asyncIterator];
+    let iterator: AsyncIterator<T> | Iterator<T>;
     if (asyncIterator != null)
-      return Reflect.apply<object, [], AsyncIterator<T>>(asyncIterator, source, []);
-    this.#sync = true;
-    return Reflect.apply(source[Symbol.iterator] as () => Iterator<T>, source, []);
+      iterator = Reflect.apply<object, [], AsyncIterator<T>>(asyncIterator, source, []);
+    else {
+      this.#sync = true;
+      iterator = Reflect.apply(source[Symbol.iterator] as () => Iterator<T>, source, []);
+    }
+    this.#next = Reflect.get(iterator, 'next');
+    return iterator;
+  }
+
+  /** A sync source's value, awaited; a rejection closes the source first (its error is lost). */
+  async #settled(iterator: Iterator<T>, value: T): Promise<T> {
+    try {
+      return await value;
+    } catch (error) {
+      this.#sourceClosed = true;
+      try {
+        iterator.return?.();
+      } catch {
+        // The rejection is the failure that counts.
+      }
+      throw error;
+    }
   }
 
   #finish(failure?: { error: unknown }): void {
@@ -956,8 +989,9 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
     if (tracker) safe(() => tracker.close(failure), 'claude-managed-agents.close');
   }
 
-  async #closeSource(): Promise<void> {
-    if (this.#sourceClosed) return;
+  /** Closes the source once: its return() result, or undefined when it has none or was closed. */
+  async #closeSource(args: [] | [unknown]): Promise<unknown> {
+    if (this.#sourceClosed) return undefined;
     this.#sourceClosed = true;
     // An Anthropic stream's controller; a getter that throws leaves the source's own return().
     let abort: (() => void) | undefined;
@@ -979,12 +1013,17 @@ class TrackedEvents<T> implements AsyncIterableIterator<T> {
     } catch {
       // An abort() that throws leaves the source's own return() below.
     }
-    try {
-      if (this.#iterator) await this.#iterator.return?.();
-      else if (!aborted) await this.#sourceIterator().return?.();
-    } catch {
-      // Closing the source never breaks the caller.
-    }
+    if (!this.#iterator && aborted) return undefined;
+    // The source's own cleanup: its failure is the caller's, as with the bare source.
+    const iterator = this.#iterator ?? this.#sourceIterator();
+    const close: unknown = Reflect.get(iterator, 'return');
+    if (typeof close !== 'function') return undefined;
+    const result: unknown = await Reflect.apply<object, [] | [unknown], unknown>(
+      close as (...a: unknown[]) => unknown,
+      iterator,
+      args,
+    );
+    return result !== null && typeof result === 'object' ? result : undefined;
   }
 }
 

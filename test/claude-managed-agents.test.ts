@@ -1235,4 +1235,92 @@ describe('trackSessionEvents', () => {
       error_type: 'app_error',
     });
   });
+
+  it('closes a sync generator when its promised value rejects', async () => {
+    setup();
+    let closed = 0;
+    function* rejecting() {
+      try {
+        yield Promise.reject(new Error('rejected value'));
+      } finally {
+        closed++;
+      }
+    }
+    await expect(async () => {
+      for await (const _ of trackSessionEvents(rejecting(), {
+        session: { id: 'sesn_reject_close' },
+      }));
+    }).rejects.toThrow('rejected value');
+    expect(closed).toBe(1);
+  });
+
+  it("passes the source's cleanup failure to the caller", async () => {
+    setup();
+    const failing = (kind: 'sync' | 'async') => {
+      const iterator = {
+        next: () => ({
+          done: false,
+          value: { id: `sevt_cleanup_${kind}`, type: 'session.status_running' },
+        }),
+        return: () => {
+          throw new Error(`customer cleanup failed (${kind})`);
+        },
+      };
+      return kind === 'sync'
+        ? { [Symbol.iterator]: () => iterator }
+        : {
+            [Symbol.asyncIterator]: () => ({
+              ...iterator,
+              next: () => Promise.resolve(iterator.next()),
+            }),
+          };
+    };
+    for (const kind of ['sync', 'async'] as const) {
+      const tracked = trackSessionEvents(failing(kind) as Iterable<unknown>, {
+        session: { id: `sesn_cleanup_${kind}` },
+      });
+      await tracked.next();
+      await expect(tracked.return?.()).rejects.toThrow(`customer cleanup failed (${kind})`);
+    }
+  });
+
+  it('reads the source iterator next method once, as for await does', async () => {
+    setup();
+    let reads = 0;
+    let calls = 0;
+    const iterator = {
+      get next() {
+        reads++;
+        return () =>
+          Promise.resolve(
+            calls++ < 2
+              ? {
+                  done: false,
+                  value: { id: `sevt_next_${String(calls)}`, type: 'session.status_running' },
+                }
+              : { done: true, value: undefined },
+          );
+      },
+    };
+    const source = { [Symbol.asyncIterator]: () => iterator };
+    for await (const _ of trackSessionEvents(source, { session: { id: 'sesn_next_once' } }));
+    expect(reads).toBe(1);
+  });
+
+  it('passes the return() argument to the source and returns its result', async () => {
+    setup();
+    const received: unknown[][] = [];
+    const source = {
+      [Symbol.asyncIterator]: () => ({
+        next: () => Promise.resolve({ done: true as const, value: undefined }),
+        return: (...args: unknown[]) => {
+          received.push(args);
+          return Promise.resolve({ done: true as const, value: args[0] });
+        },
+      }),
+    };
+    const tracked = trackSessionEvents(source, { session: { id: 'sesn_return_arg' } });
+    expect(await tracked.return?.('stop-token')).toEqual({ done: true, value: 'stop-token' });
+    expect(received).toEqual([['stop-token']]);
+  });
 });
