@@ -1932,4 +1932,20 @@ describe('trackSessionEvents', () => {
     }));
     expect(analytics.response().latency_ms).toBe(3000);
   });
+
+  it("keeps the request's cookies as they were when the stream was wrapped", async () => {
+    const analytics = setup({ identityFromCookies: true });
+    const events = fixture.scenarios.find((s) => s.name === 'text_turn_capture')!.streams[0]!
+      .events!;
+    const request = new Request('http://x', {
+      headers: { cookie: 'rl_anonymous_id=%22original%22' },
+    });
+    const tracked = trackSessionEvents(list(events), {
+      session: { id: 'sesn_request_cookies' },
+      request,
+    });
+    request.headers.set('cookie', 'rl_anonymous_id=%22later%22');
+    for await (const _ of tracked);
+    expect(analytics.events.map((e) => e.anonymousId)).toEqual(['original', 'original']);
+  });
 });

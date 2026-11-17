@@ -10,6 +10,7 @@
 import { randomUUID } from 'node:crypto';
 import { BoundedMap, BoundedSet } from '../core/bounded.js';
 import { checkCaptureContent } from '../core/capture.js';
+import { cookieHeader } from '../core/cookies.js';
 import { currentContext, currentInteraction } from '../core/context.js';
 import { safe, warnOnce } from '../core/debug.js';
 import { answerEnd } from '../core/errors.js';
@@ -295,6 +296,8 @@ export class SessionTracker {
         LIVE.has(key) ? value : plainCopy(value),
       ]),
     );
+    // The core reads only the request's cookies: kept as sent, like the other options.
+    this.#options.cookies ??= cookieHeader(options.request);
     const { session } = options;
     this.#sessionId = nonEmpty(session?.id);
     this.#scope = `${this.#sessionId ?? `stream:${randomUUID()}`}\u0000`;
