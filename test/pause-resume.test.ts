@@ -1918,10 +1918,10 @@ describe('review round 4', () => {
   it('shares paused runs across module copies through the SDK state', () => {
     setup();
     const i = startInteraction({ userId: 'u' });
-    const snapshot = i.pause()!;
-    expect(state.pausedInteractions.get(snapshot.pause_token!)?.deref()).toBe(i);
+    i.pause();
+    expect(state.pausedInteractions.get(i.id)?.deref()).toBe(i);
     i.resume();
-    expect(state.pausedInteractions.has(snapshot.pause_token!)).toBe(false);
+    expect(state.pausedInteractions.has(i.id)).toBe(false);
     i.end();
   });
 

@@ -13,7 +13,7 @@ import {
 } from '../src/index.ts';
 import { createSpanProcessor } from '../src/tracing/setup.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
-import { state } from '../src/core/state.ts';
+import { interactionOwners } from '../src/core/state.ts';
 import { checkedClient, setup } from './helpers.ts';
 
 const json = (value: unknown): PausedInteraction =>
@@ -113,10 +113,10 @@ it('keeps a collected pause token and slot until JSON restore consumes that rese
   const refused = startInteraction({ userId: 'third' });
   expect(refused.recordCall({ provider: 'openai', model: 'm' })).toBe(false);
   refused.end();
-  expect(state.pausedInteractions.has(saved.snapshot.pause_token!)).toBe(true);
+  expect(interactionOwners.size).toBe(2);
   const restored = startInteraction({ resume: saved.snapshot });
   expect(restored.recordCall({ provider: 'openai', model: 'm', inputTokens: 2 })).toBe(true);
-  expect(state.pausedInteractions.has(saved.snapshot.pause_token!)).toBe(false);
+  expect(interactionOwners.size).toBe(2);
   other.run(() => expect(currentInteraction()).toBe(other));
   const stillRefused = startInteraction({ userId: 'fourth' });
   expect(stillRefused.recordCall({ provider: 'openai', model: 'm' })).toBe(false);

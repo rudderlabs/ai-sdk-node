@@ -987,11 +987,6 @@ function sweepOpen(force = false): void {
     );
 }
 
-/** Counted open slots and pause reservations, including pauses whose owners were collected. */
-function countedRuns(): number {
-  return interactionOwners.size;
-}
-
 /**
  * Whether a new interaction may be tracked: fewer than `limits.maxOpenInteractions` are open or
  * paused. A snapshot restore of a run already counted in this process always passes.
@@ -1000,8 +995,10 @@ function admit(restoring = false): boolean {
   sweepOpen();
   if (restoring) return true;
   const max = state.config.limits.maxOpenInteractions;
-  if (countedRuns() >= max) sweepOpen(true);
-  if (countedRuns() < max) return true;
+  // The registry counts open objects and weak pause reservations as slots change.
+  // Normal admission must never enumerate tracked interactions.
+  if (interactionOwners.size >= max) sweepOpen(true);
+  if (interactionOwners.size < max) return true;
   reportError(
     'limit_reached',
     'maxOpenInteractions',

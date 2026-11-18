@@ -15,7 +15,12 @@ import { currentContext, currentInteraction } from '../core/context.js';
 import { resolveIdentity, type CookieIdentity } from '../core/cookies.js';
 import { reportError, safe } from '../core/debug.js';
 import { sdkOwnsCall } from '../core/span.js';
-import { continuedInteraction, interactionOwners, state, type AiContextValues } from '../core/state.js';
+import {
+  continuedInteraction,
+  interactionOwners,
+  state,
+  type AiContextValues,
+} from '../core/state.js';
 import type { AnalyticsClient } from '../core/types.js';
 import { ANONYMOUS_ID_ATTRIBUTE, INTERACTION_ID_ATTRIBUTE } from './constants.js';
 import { RudderStackSpanExporter } from './exporter.js';
@@ -166,7 +171,6 @@ class RudderStackSpanProcessor implements SpanProcessor {
   readonly #untracked = new WeakSet<object>();
   // Shut down: exports nothing, so it never claims or covers a call.
   #closed = false;
-  // Bind the exact object at start: public interaction IDs can be reused across tenants.
   // Identity a non-AI span would carry, kept off the span (it reaches other exporters) so AI
   // descendants can still inherit it.
   readonly #heldIdentity = new WeakMap<object, Identity>();
@@ -333,7 +337,9 @@ class RudderStackSpanProcessor implements SpanProcessor {
             ? id
               ? (interactionOwners.uniqueLookup(id) ?? null)
               : null
-            : pinned ? (continuedInteraction(pinned) ?? null) : null;
+            : pinned
+              ? (continuedInteraction(pinned) ?? null)
+              : null;
         // Save the end-time decision before application code can start descendants.
         this.#productOwners.set(span, owner ? new WeakRef(owner) : null);
         this.#recordAncestry(span, owner ?? undefined);

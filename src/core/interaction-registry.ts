@@ -177,7 +177,7 @@ export class InteractionRegistry {
     return match;
   }
 
-  /** Also used for admission, TTL and shutdown: displaced objects retain their own slots. */
+  /** TTL and shutdown enumerate objects; admission reads the counted size without scanning. */
   *values(): IterableIterator<Interaction> {
     for (const [id, slots] of this.#slots) {
       for (const slot of slots) {
@@ -225,7 +225,7 @@ export class InteractionRegistry {
         continue;
       }
       if (!latest || this.#newer(slot, latest)) latest = slot;
-      if (owner.paused) {
+      if (owner.paused || slot.pauseToken) {
         if (!paused || this.#newer(slot, paused)) paused = slot;
       } else if (!open || this.#newer(slot, open)) open = slot;
     }
