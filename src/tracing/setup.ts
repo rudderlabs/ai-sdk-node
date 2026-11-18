@@ -169,9 +169,9 @@ class RudderStackSpanProcessor implements SpanProcessor {
   // Identity a non-AI span would carry, kept off the span (it reaches other exporters) so AI
   // descendants can still inherit it.
   readonly #heldIdentity = new WeakMap<object, Identity>();
-  // Hold the product decision for descendants, even after completion: IDs can be reused.
-  // null means the start ID was unresolved: neither completion nor descendants may retry it.
-  readonly #productOwners = new WeakMap<object, Interaction | null>();
+  // Keep owners strong while spans are open, then weak for descendants: IDs can be reused.
+  // null or a collected owner forbids completion and descendants from retrying the ID.
+  readonly #productOwners = new WeakMap<object, Interaction | WeakRef<Interaction> | null>();
 
   onStart(span: Span, parentContext: Context): void {
     if (state.untracked.getStore()) {
@@ -204,8 +204,11 @@ class RudderStackSpanProcessor implements SpanProcessor {
         inheritedId !== undefined &&
         parentIdentity !== undefined &&
         this.#productOwners.has(parentIdentity);
+      const inheritedOwner = inheritOwner ? this.#productOwners.get(parentIdentity) : undefined;
       const owner = inheritOwner
-        ? (this.#productOwners.get(parentIdentity) ?? undefined)
+        ? inheritedOwner instanceof WeakRef
+          ? inheritedOwner.deref()
+          : (inheritedOwner ?? undefined)
         : ambient && ambient.id === id
           ? ambient.ended
             ? undefined
@@ -316,13 +319,16 @@ class RudderStackSpanProcessor implements SpanProcessor {
     safe(() => {
       if (this.analytics !== false) {
         const id = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]);
-        const pinned = this.#productOwners.get(span);
+        const saved = this.#productOwners.get(span);
+        const pinned = saved instanceof WeakRef ? (saved.deref() ?? null) : saved;
         const owner =
           pinned === undefined
             ? id
               ? (interactionOwners.uniqueLookup(id) ?? null)
               : null
             : pinned;
+        // Save the end-time decision before application code can start descendants.
+        this.#productOwners.set(span, owner ? new WeakRef(owner) : null);
         this.#recordAncestry(span, owner ?? undefined);
         recordSpan(span, this.preset, this.analytics, owner);
       }
