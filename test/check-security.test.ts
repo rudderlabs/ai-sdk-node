@@ -64,6 +64,18 @@ describe('security audit filter', () => {
     expect(result.stderr).toBe('');
   });
 
+  it.each([
+    ['a null advisory', { severity: 'moderate', via: [null] }],
+    ['a missing via', { severity: 'moderate' }],
+    ['a string via', { severity: 'moderate', via: 'hono' }],
+    ['a null entry', null],
+  ])('fails closed on a moderate entry with %s', (_label, entry) => {
+    const audit = structuredClone(fixture) as AuditReport;
+    (audit.vulnerabilities as Record<string, unknown>).broken = entry;
+    expect(() => filterAudit(audit)).toThrow('invalid entry for broken');
+    expect(runSecurity(JSON.stringify(audit)).status).toBe(1);
+  });
+
   it.each(Object.keys(cases))('handles repro case %s', (name) => {
     const audit = cases[name]!;
     const result = runSecurity(JSON.stringify(audit));

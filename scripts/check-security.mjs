@@ -26,6 +26,18 @@ export function filterAudit(audit) {
   ) {
     throw new Error('npm audit returned invalid vulnerability metadata');
   }
+  for (const [name, entry] of Object.entries(vulnerabilities)) {
+    const validVia = (via) =>
+      typeof via === 'string' ||
+      (!!via && typeof via.url === 'string' && typeof via.severity === 'string');
+    if (
+      typeof entry?.severity !== 'string' ||
+      !Array.isArray(entry.via) ||
+      !entry.via.every(validVia)
+    ) {
+      throw new Error(`npm audit returned an invalid entry for ${name}`);
+    }
+  }
   const blockingEntries = Object.entries(vulnerabilities).filter(([, entry]) =>
     isBlocking(entry?.severity),
   );
