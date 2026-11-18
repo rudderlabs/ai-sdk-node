@@ -1,4 +1,4 @@
-import { captureValue } from './capture-value.js';
+import { captureValue, hasSerializer, serializedBag } from './capture-value.js';
 import { resolveCapture, type SpanCapture } from './capture.js';
 import type * as OtelApi from '@opentelemetry/api';
 import { randomBytes } from 'node:crypto';
@@ -209,6 +209,12 @@ function canSendSpan(ctx: WrapperSpan): boolean {
   );
   return ctx.deliveryCore !== undefined;
 }
+function captureContext(value: unknown): MessageContext | undefined {
+  return captureValue(value, (resolved, _resolve, _size, failed) => {
+    if (failed) throw new Error('span context getter failed');
+    return resolved as MessageContext | undefined;
+  });
+}
 function capturedDestination(interaction: Interaction | undefined) {
   const context = state.contextStore.getStore();
   const identity = interaction
@@ -221,8 +227,9 @@ function capturedDestination(interaction: Interaction | undefined) {
       userId: identity.userId,
       anonymousId: identity.anonymousId ?? (identity.userId ? undefined : SYSTEM_ANONYMOUS_ID),
     },
-    messageContext: stripBinary(interaction ? interaction.spanMessageContext : context?.context) as
-      MessageContext | undefined,
+    messageContext: interaction
+      ? interaction.captureCallback(() => captureContext(interaction.spanMessageContext))
+      : captureContext(context?.context),
     captureContent:
       interaction?.capture.spans ?? resolveCapture([state.config.captureContent]).spans,
   };
@@ -598,6 +605,10 @@ function sendWrapperSpan(
     );
   }, 'span.finish');
 }
+/** A manual span bag: copied when handed over, unless capture must call its own serializer. */
+function held(bag: Record<string, unknown> | undefined): Record<string, unknown> {
+  return bag && hasSerializer(bag) ? bag : { ...bag };
+}
 function wrapperSpanName(call: LlmCall): string {
   return `chat ${call.requestedModel ?? call.model ?? ''}`.trim();
 }
@@ -638,33 +649,77 @@ export function span<T>(options: SpanOptions, cb: (handle: SpanHandle) => T): T 
       parent: active,
       seq: ++state.spanSeq,
     };
-    const attributes: Record<string, unknown> = {
-      ...options.attributes,
-      'gen_ai.operation.name': options.operation,
-      'rudderstack.span_source': 'manual',
+    return {
+      interaction,
+      ctx,
+      bags: [held(options.attributes)],
+      name: options.name,
+      operation: options.operation,
     };
-    return { interaction, ctx, attributes, name: options.name, operation: options.operation };
   }, 'span.begin');
   if (!prepared) return cb(noop);
   const { interaction, ctx, name, operation } = prepared;
-  let { attributes } = prepared;
+  let { bags } = prepared;
   const end = (error?: unknown, failed = false): void => {
     if (ctx.ended) return;
     ctx.ended = true;
-    safe(() => send(ctx, name, attributes, interaction, error, false, failed), 'span.end');
+    // The operation ends here; serializing its attributes is not part of it.
+    ctx.finishedAt = Date.now();
+    safe(() => {
+      const attributes: Record<string, unknown> = {};
+      const capture = () => {
+        // A bag serializer may fail or rewrite the bag; the span is still sent with its own fields.
+        // A bag whose keys cannot be listed is skipped; the other bags and the span still go out.
+        const keysOf = new Map<object, { source: Record<string, unknown>; keys: string[] }>();
+        for (const bag of bags)
+          if (!keysOf.has(bag))
+            try {
+              const source = hasSerializer(bag) ? (serializedBag(bag) ?? {}) : bag;
+              keysOf.set(bag, { source, keys: Object.keys(source) });
+            } catch {
+              keysOf.set(bag, { source: {}, keys: [] });
+            }
+        // Values stay unread until keptAttributes admits their key; later bags win.
+        const view: Record<string, unknown> = {};
+        for (const bag of bags) {
+          const { source, keys } = keysOf.get(bag) ?? { source: {}, keys: [] };
+          for (const key of keys)
+            Object.defineProperty(view, key, {
+              enumerable: true,
+              configurable: true,
+              get: () => source[key],
+            });
+        }
+        Object.assign(
+          attributes,
+          captureValue(undefined, (_unused, resolve) =>
+            keptAttributes(view, ctx.captureContent, operation, resolve),
+          ),
+        );
+      };
+      if (interaction) interaction.captureCallback(capture);
+      else capture();
+      bags = [];
+      send(
+        ctx,
+        name,
+        { ...attributes, 'gen_ai.operation.name': operation, 'rudderstack.span_source': 'manual' },
+        interaction,
+        error,
+        false,
+        failed,
+      );
+    }, 'span.end');
   };
   const handle: SpanHandle = Object.freeze({
     traceId: ctx.traceId,
     spanId: ctx.spanId,
     setAttributes: (more: Record<string, unknown>) => {
       safe(() => {
-        if (!ctx.ended)
-          attributes = {
-            ...attributes,
-            ...more,
-            'gen_ai.operation.name': operation,
-            'rudderstack.span_source': 'manual',
-          };
+        if (ctx.ended) return;
+        const last = bags.at(-1);
+        if (last && !hasSerializer(last) && !hasSerializer(more)) Object.assign(last, more);
+        else bags.push(held(more));
       }, 'span.attributes');
     },
     end: () => end(),

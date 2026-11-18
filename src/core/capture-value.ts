@@ -225,5 +225,36 @@ export function captureValue<T = unknown>(
   }
 }
 
+/**
+ * The object `value`'s own serializer returns, with its properties unread, so a caller reads only
+ * the keys it keeps. Undefined when it fails or returns no plain object.
+ */
+export function serializedBag(value: object): Record<string, unknown> | undefined {
+  running.add(value);
+  try {
+    const serializer: unknown = (value as { toJSON?: unknown }).toJSON;
+    const output: unknown = typeof serializer === 'function' ? serializer.call(value, '') : value;
+    if (output === null || typeof output !== 'object' || Array.isArray(output)) return undefined;
+    // Raw bytes would otherwise become numbered attributes that byte stripping cannot recognize.
+    if (ArrayBuffer.isView(output) || output instanceof ArrayBuffer) return undefined;
+    return output as Record<string, unknown>;
+  } catch {
+    return undefined;
+  } finally {
+    running.delete(value);
+  }
+}
+
+/** Whether capture would call `value`'s own serializer: own or inherited, enumerable or not. */
+export function hasSerializer(value: unknown): boolean {
+  for (
+    let owner = value !== null && typeof value === 'object' ? value : null;
+    owner && owner !== Object.prototype;
+    owner = Object.getPrototypeOf(owner) as object | null
+  )
+    if (Object.hasOwn(owner, 'toJSON')) return true;
+  return false;
+}
+
 /** @internal Distinguishes app serializer re-entry from ordinary SDK callbacks. */
 export const serializerRunning = (): boolean => running.size > 0;

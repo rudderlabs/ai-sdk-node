@@ -1,6 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- app objects with serializers */
 import { expect, it } from 'vitest';
-import { aiInteraction, startInteraction } from '../src/index.ts';
+import { aiInteraction, span, startInteraction } from '../src/index.ts';
 import { beginIntegrationSpan } from '../src/core/span.ts';
 import { RudderStackCallbackHandler } from '../src/langchain/index.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
@@ -39,6 +39,43 @@ const check = (a: any, calls: Record<string, number>, policy: string, tool: bool
   for (const key of KEYS)
     expect(attrs[key], key).toBe(keep.includes(key) ? 'capture-1' : undefined);
 };
+
+it.each(
+  (['execute_tool', 'retrieval', 'invoke_agent'] as const).flatMap((operation) =>
+    ['start', 'setAttributes', 'root bag at start', 'root bag via setAttributes', 'marker'].flatMap(
+      (where) =>
+        POLICIES.map(([policy, captureContent]) => ({ operation, where, policy, captureContent })),
+    ),
+  ),
+)(
+  'manual $operation span ($where) serializes only kept attributes: $policy',
+  ({ operation, where, policy, captureContent }) => {
+    const a = setup({ captureContent, emitSpans: true, redact: false });
+    const { calls, values } = counted();
+    let root = 0;
+    const bag = where.startsWith('root bag')
+      ? {
+          toJSON: () => {
+            root++;
+            return values;
+          },
+        }
+      : where === 'marker'
+        ? { ...values, 'openinference.span.kind': 'TOOL' }
+        : values;
+    const atStart = where !== 'setAttributes' && where !== 'root bag via setAttributes';
+    const i = startInteraction({ userId: 'u' });
+    i.run(() =>
+      span({ name: 'op', operation, attributes: atStart ? bag : { 'app.first': 1 } }, (h) => {
+        if (!atStart) h.setAttributes(bag);
+      }),
+    );
+    i.end();
+    check(a, calls, policy, operation === 'execute_tool' || where === 'marker');
+    // The root bag's own serializer still supplies the permitted metadata, once.
+    expect(root).toBe(where.startsWith('root bag') ? 1 : 0);
+  },
+);
 
 it.each(
   (['execute_tool', 'retrieval', 'invoke_agent', 'chat'] as const).flatMap((operation) =>
