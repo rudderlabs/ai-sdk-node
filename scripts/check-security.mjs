@@ -1,0 +1,74 @@
+import { spawnSync } from 'node:child_process';
+import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+
+// https://github.com/advisories/GHSA-fc5q-39xc-vjpf — remove once a patched picomatch exists.
+const SKIP_ADVISORY = 'GHSA-fc5q-39xc-vjpf';
+const SKIP_RANGE = '<=4.0.7';
+const SKIP_MESSAGE = `${SKIP_ADVISORY} was skipped: no patched picomatch exists (advisory range ${SKIP_RANGE}).`;
+const isBlocking = (severity) => severity === 'high' || severity === 'critical';
+
+export function filterAudit(audit) {
+  if (audit?.error || audit?.auditReportVersion !== 2 || !audit.vulnerabilities) {
+    throw new Error('npm audit did not return a valid vulnerability report');
+  }
+  const vulnerabilities = audit.vulnerabilities;
+  if (typeof vulnerabilities !== 'object' || Array.isArray(vulnerabilities)) {
+    throw new Error('npm audit returned invalid vulnerabilities');
+  }
+  let skipped = false;
+  const advisoriesFor = (name, seen = new Set()) => {
+    if (seen.has(name)) return [];
+    const entry = vulnerabilities[name];
+    if (!entry || !Array.isArray(entry.via)) {
+      throw new Error(`npm audit returned an invalid entry for ${name}`);
+    }
+    const path = new Set(seen).add(name);
+    return entry.via.flatMap((via) => {
+      if (typeof via === 'string') return advisoriesFor(via, path);
+      if (!via || typeof via.url !== 'string' || typeof via.severity !== 'string') {
+        throw new Error(`npm audit returned an invalid advisory for ${name}`);
+      }
+      if (via.url.endsWith(SKIP_ADVISORY) && via.range === SKIP_RANGE) {
+        skipped = true;
+        return [];
+      }
+      return isBlocking(via.severity) ? [via] : [];
+    });
+  };
+  const findings = Object.entries(vulnerabilities).flatMap(([name, entry]) => {
+    const advisories = [...new Set(advisoriesFor(name))];
+    return advisories.length && isBlocking(entry.severity)
+      ? [{ package: name, severity: entry.severity, advisories }]
+      : [];
+  });
+  return { findings, messages: skipped ? [SKIP_MESSAGE] : [] };
+}
+
+function main() {
+  try {
+    const result = spawnSync('npm', ['audit', '--omit=dev', '--workspaces=false', '--json'], {
+      encoding: 'utf8',
+    });
+    if (result.error) throw result.error;
+    const audit = JSON.parse(result.stdout);
+    if (result.signal || ![0, 1].includes(result.status) || audit.error) {
+      throw new Error(`npm audit failed: ${JSON.stringify(audit.error) || result.stderr}`);
+    }
+    const { findings, messages } = filterAudit(audit);
+    for (const message of messages) console.log(message);
+    for (const finding of findings) {
+      for (const advisory of finding.advisories) {
+        console.error(
+          `${finding.package} (${finding.severity}): ${advisory.url} — ${advisory.title}`,
+        );
+      }
+    }
+    process.exitCode = findings.length ? 1 : 0;
+  } catch (error) {
+    console.error('Security audit failed:', error.message);
+    process.exitCode = 1;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) main();

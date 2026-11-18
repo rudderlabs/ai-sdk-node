@@ -233,7 +233,7 @@
     "prepare": "husky",
     "peers:lowest": "node scripts/install-peers.mjs lowest",
     "peers:latest": "node scripts/install-peers.mjs latest",
-    "check:security": "npm audit --omit=dev --audit-level=high --workspaces=false"
+    "check:security": "node scripts/check-security.mjs"
   },
   "engines": {
     "node": ">=24"
