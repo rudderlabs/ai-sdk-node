@@ -1,3 +1,4 @@
+import { captureValue } from './capture-value.js';
 import { plain, stripBinary } from './normalize.js';
 export { plain, stripBinary } from './normalize.js';
 // Per-call content of `ai_llm_response_received` (SDK-6798): input messages, output text and
@@ -96,7 +97,42 @@ function wellFormed(messages: unknown): GenAiMessage[] {
  * The call's content as it will be sent: strings past the masking cap shortened, then every string
  * masked like `prompt_text`. A field with a withheld string (hook failure) is left out whole.
  */
-export function captureCallContent(call: {
+export function captureCallContent(
+  call: {
+    inputMessages?: unknown;
+    outputText?: unknown;
+    outputToolCalls?: unknown;
+  },
+  resolvedView?: (
+    resolved: {
+      inputMessages?: unknown;
+      outputText?: unknown;
+      outputToolCalls?: unknown;
+    },
+    resolve: (value: unknown) => unknown,
+  ) => void,
+  captured?: WeakMap<object, unknown>,
+): CallContent | undefined {
+  const fields: typeof call = {};
+  for (const key of ['inputMessages', 'outputText', 'outputToolCalls'] as const) {
+    try {
+      fields[key] = call[key];
+    } catch (err) {
+      debugError('call content field dropped', err);
+    }
+  }
+  return captureValue(
+    fields,
+    (resolved, resolve) => {
+      const view = (resolved ?? {}) as typeof call;
+      resolvedView?.(view, resolve);
+      return buildCallContent(view);
+    },
+    captured,
+  );
+}
+
+function buildCallContent(call: {
   inputMessages?: unknown;
   outputText?: unknown;
   outputToolCalls?: unknown;

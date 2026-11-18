@@ -1,3 +1,4 @@
+import { captureValue, serializerRunning } from './capture-value.js';
 import { BoundedMap } from './bounded.js';
 import { skippedSpanCalls, validSpanSource, type SpanSource } from './span-call-rules.js';
 import { finishWrapperSpan, newTraceId, type WrapperSpan } from './span.js';
@@ -414,6 +415,8 @@ export interface ToolCall {
   durationMs?: number | undefined;
   /** The call's arguments, passed to declared tool rules only; never sent. */
   args?: unknown;
+  /** Detached arguments from this provider report's capture pass. @internal */
+  capturedArgs?: unknown;
   /** The tool's output, passed to declared tool rules only; never sent. Seeing one settles the call. */
   result?: unknown;
   /** Agent that made the call, sent as `agent_name` on its declared tool event and breakdown. */
@@ -469,6 +472,8 @@ interface RecordedTool {
   id?: string | undefined;
   args?: unknown;
   result?: unknown;
+  resultSize?: number | undefined;
+  capturedValues?: WeakMap<object, unknown>;
   agentName?: string | undefined;
   /** Its outcome or output was seen: a declared tool event can be sent. */
   settled?: boolean;
@@ -498,12 +503,6 @@ const TOOL_STATUS = (tool: RecordedTool) =>
         ? 'denied'
         : 'error';
 
-/** UTF-8 size of a tool result: a string as is, anything else as compact JSON. */
-const resultSize = (result: unknown): number | undefined => {
-  const text = typeof result === 'string' ? result : JSON.stringify(result);
-  return text === undefined ? undefined : Buffer.byteLength(text, 'utf8');
-};
-
 /**
  * App-set fields for every call through a provider wrapper (`wrapOpenAI(client, { callPurpose })`).
  * Values set on `recordCall` win.
@@ -522,6 +521,8 @@ export type CallDetails = CallOptions &
   Pick<LlmCall, 'firstTokenAt' | 'inputMessages'> & {
     wrapperSpan?: WrapperSpan | undefined;
     forcedToolName?: string | undefined;
+    capturedValues?: WeakMap<object, unknown> | undefined;
+    captureResolved?: ((resolve: (value: unknown) => unknown) => void) | undefined;
   };
 
 let ambientDetails: CallDetails | undefined;
@@ -1146,6 +1147,11 @@ export class Interaction {
       this.#callbackEntry = previousEntry;
     }
   }
+  /** @internal Capture app serializers inside the same lifecycle guard as other callbacks. */
+  captureCallback<T>(fn: () => T): T {
+    return this.#callback(fn);
+  }
+
   /** Calls past `maxCallsPerInteraction`, folded per breakdown group. */
   readonly #overflow = new Map<string, RecordedCall>();
   readonly #pendingOverflowCalls = new Map<string, RecordedCall>();
@@ -1360,7 +1366,8 @@ export class Interaction {
     return (
       !this.#untracked &&
       ((!this.ended && state.config.emitLlmCalls && this.capture.llmCalls) ||
-        (state.config.emitSpans && this.capturesSpanContent))
+        // A model-call span carries this content as messages, whatever the tool-call kind says.
+        (state.config.emitSpans && this.capture.spans.messages))
     );
   }
 
@@ -1502,8 +1509,7 @@ export class Interaction {
       captured: false,
     };
     const finish = (): void => {
-      if (!wrapperSpan || wrapperSpan.ended) return;
-      if (!completion.captured && this.capturesWrapperContent)
+      if (!completion.captured && (this.capturesCallContent || this.capturesWrapperContent))
         completion.content = safe(
           () =>
             captureCallContent({
@@ -1512,6 +1518,8 @@ export class Interaction {
             }),
           'span.capture',
         );
+      completion.captured = true;
+      if (!wrapperSpan || wrapperSpan.ended) return;
       finishWrapperSpan(wrapperSpan, this, completion.call, completion.content);
     };
     try {
@@ -1619,14 +1627,35 @@ export class Interaction {
     }
     const callCount = Math.max(count(call.callCount), 1);
     // Masked here, so an event never holds unmasked content; sent and dropped with the call event.
-    const content =
-      this.capturesCallContent || (currentCallDetails()?.wrapperSpan && this.capturesWrapperContent)
-        ? captureCallContent({
-            inputMessages: call.inputMessages ?? currentCallDetails()?.inputMessages,
-            outputText: call.outputText,
-            outputToolCalls: call.outputToolCalls,
-          })
+    let outputText: string | undefined;
+    const callContent =
+      this.capturesCallContent ||
+      (currentCallDetails()?.wrapperSpan && this.capturesWrapperContent);
+    const capturedContent =
+      this.keepsText ||
+      this.capture.answerText ||
+      callContent ||
+      (this.capturesSpanContent && currentCallDetails()?.captureResolved !== undefined)
+        ? captureCallContent(
+            {
+              // Answer text alone has no reader for messages or tool calls: they are not resolved.
+              ...(callContent
+                ? {
+                    inputMessages: call.inputMessages ?? currentCallDetails()?.inputMessages,
+                    outputToolCalls: call.outputToolCalls,
+                  }
+                : {}),
+              outputText: call.outputText,
+            },
+            (resolved, resolve) => {
+              currentCallDetails()?.captureResolved?.(resolve);
+              outputText =
+                typeof resolved.outputText === 'string' ? resolved.outputText : undefined;
+            },
+            currentCallDetails()?.capturedValues,
+          )
         : undefined;
+    const content = callContent ? capturedContent : undefined;
     completion.content = content;
     completion.captured = true;
     if (this.ended) return false;
@@ -1779,7 +1808,7 @@ export class Interaction {
     const firstTokenAt = call.firstTokenAt ?? currentCallDetails()?.firstTokenAt;
     const recorded: RecordedCall = {
       spanSource: call.spanSource,
-      answerText: this.keepsText || this.capture.answerText ? call.outputText : undefined,
+      answerText: this.keepsText || this.capture.answerText ? outputText : undefined,
       provider: call.provider,
       model: call.model ? canonicalModel(call.model) : call.model,
       rawModel: call.model,
@@ -1822,11 +1851,11 @@ export class Interaction {
     };
     if (this.#pausedAt === undefined && !call.errorType) {
       if (fromSpan && this.capture.answerText) {
-        this.#spanResponseText = call.outputText;
+        this.#spanResponseText = outputText;
         this.#spanResponseSource = recorded;
       }
-      if (this.keepsText && typeof call.outputText === 'string' && call.outputText !== '') {
-        this.#answer = call.outputText;
+      if (this.keepsText && outputText !== undefined && outputText !== '') {
+        this.#answer = outputText;
         this.#answerSource = recorded;
       }
     }
@@ -2216,66 +2245,88 @@ export class Interaction {
       if (calls && !this.#addTool(tool)) this.#foldTool(tool);
       return;
     }
-    for (const item of toolCalls) {
-      // An earlier item's callback may have paused the run.
-      this.resume();
-      const call: ToolCall = item !== null && typeof item === 'object' ? item : { id: item };
-      const id = nonEmpty(call.id);
-      const rawName = nonEmpty(call.name);
-      const normalized = normalizeTool(rawName, nonEmpty(call.mcpServer));
-      let tool = id ? this.#toolsById.get(id) : undefined;
-      // An id-less tool span is the execution of a call an adapter already counted.
-      // A side that does not know the agent or parent still matches (wrappers rarely know them).
-      if (!tool && !id && call.span) {
-        const agentName = nonEmpty(call.agentName);
-        const parentTool = nonEmpty(call.parentTool);
-        tool = this.#tools.find(
-          (t) =>
-            t.name === normalized.name &&
-            t.mcpServer === normalized.mcpServer &&
-            (!agentName || !t.agentName || t.agentName === agentName) &&
-            (!parentTool || !t.parentTool || t.parentTool === parentTool) &&
-            !t.settled &&
-            !t.spanMatched,
-        );
-      }
-      if (call.span && tool) tool.spanMatched = true;
-      const ran =
-        call.span === true || typeof call.error === 'boolean' || call.result !== undefined;
-      const candidate =
-        call.structuredCandidate === true ||
-        (rawName !== undefined && rawName === currentCallDetails()?.forcedToolName);
-      if (tool?.capped) {
-        // Counted when it was recorded; past the cap its outcome and event are dropped.
-        if (ran) tool.settled = true;
-        continue;
-      }
-      if (!tool) {
-        tool = emptyTool();
-        const mayWait = id !== undefined && !call.localId && !ran && !candidate;
-        if (!this.#addTool(tool, call.agentName, mayWait)) {
-          // Past the cap: its identity is counted, its outcome and event dropped (as Python and Go).
-          tool.name = normalized.name;
-          tool.mcpServer = normalized.mcpServer;
-          tool.parentTool = nonEmpty(call.parentTool);
-          tool.agentName = nonEmpty(call.agentName);
-          this.#foldTool(tool);
-          continue;
+    const capturedValues = new WeakMap<object, unknown>();
+    captureValue(
+      undefined,
+      (_unused, resolve, size) => {
+        for (const item of toolCalls) {
+          // An earlier item's callback may have paused the run.
+          this.resume();
+          const call: ToolCall = item !== null && typeof item === 'object' ? item : { id: item };
+          const id = nonEmpty(call.id);
+          const rawName = nonEmpty(call.name);
+          const normalized = normalizeTool(rawName, nonEmpty(call.mcpServer));
+          let tool = id ? this.#toolsById.get(id) : undefined;
+          // An id-less tool span is the execution of a call an adapter already counted.
+          // A side that does not know the agent or parent still matches (wrappers rarely know them).
+          if (!tool && !id && call.span) {
+            const agentName = nonEmpty(call.agentName);
+            const parentTool = nonEmpty(call.parentTool);
+            tool = this.#tools.find(
+              (t) =>
+                t.name === normalized.name &&
+                t.mcpServer === normalized.mcpServer &&
+                (!agentName || !t.agentName || t.agentName === agentName) &&
+                (!parentTool || !t.parentTool || t.parentTool === parentTool) &&
+                !t.settled &&
+                !t.spanMatched,
+            );
+          }
+          if (call.span && tool) tool.spanMatched = true;
+          const ran =
+            call.span === true || typeof call.error === 'boolean' || call.result !== undefined;
+          const candidate =
+            call.structuredCandidate === true ||
+            (rawName !== undefined && rawName === currentCallDetails()?.forcedToolName);
+          if (tool?.capped) {
+            // Counted when it was recorded; past the cap its outcome and event are dropped.
+            if (ran) tool.settled = true;
+            continue;
+          }
+          if (!tool) {
+            tool = emptyTool();
+            const mayWait = id !== undefined && !call.localId && !ran && !candidate;
+            if (!this.#addTool(tool, call.agentName, mayWait)) {
+              // Past the cap: its identity is counted, its outcome and event dropped (as Python and Go).
+              tool.name = normalized.name;
+              tool.mcpServer = normalized.mcpServer;
+              tool.parentTool = nonEmpty(call.parentTool);
+              tool.agentName = nonEmpty(call.agentName);
+              this.#foldTool(tool);
+              continue;
+            }
+            if (id) this.#toolsById.set(id, tool);
+          }
+          if (id && !call.localId) tool.id ??= id;
+          if (candidate) tool.structuredCandidate = true;
+          if (call.span || call.result !== undefined) tool.resultSeen = true;
+          tool.rawName ??= rawName;
+          tool.name ??= normalized.name;
+          tool.mcpServer ??= normalized.mcpServer;
+          tool.parentTool ??= nonEmpty(call.parentTool);
+          tool.agentName ??= nonEmpty(call.agentName);
+          const ruled = state.config.toolRules.has(tool.rawName ?? tool.name ?? '');
+          // A span captures only the attributes it keeps; only rules need the call's own values.
+          const spans =
+            this.capturesSpanContent && currentCallDetails()?.captureResolved !== undefined;
+          tool.capturedValues ??= capturedValues;
+          if (tool.args === undefined) {
+            if (ruled && !Object.hasOwn(call, 'capturedArgs')) resolve(call.args);
+            // Rules get the app's original objects until the call settles, as before this series.
+            if (ruled) tool.args = call.args;
+          }
+          if (ruled && tool.result === undefined && call.result !== undefined) {
+            resolve(call.result);
+            tool.resultSize = size(call.result, true);
+          }
+          if (ruled || spans) currentCallDetails()?.captureResolved?.(resolve);
+          mergeToolResult(tool, call);
+          this.#toolEvent(tool, false, resolve);
         }
-        if (id) this.#toolsById.set(id, tool);
-      }
-      if (id && !call.localId) tool.id ??= id;
-      if (candidate) tool.structuredCandidate = true;
-      if (call.span || call.result !== undefined) tool.resultSeen = true;
-      tool.rawName ??= rawName;
-      tool.name ??= normalized.name;
-      tool.mcpServer ??= normalized.mcpServer;
-      tool.parentTool ??= nonEmpty(call.parentTool);
-      tool.agentName ??= nonEmpty(call.agentName);
-      if (tool.args === undefined) tool.args = call.args;
-      mergeToolResult(tool, call);
-      this.#toolEvent(tool);
-    }
+      },
+      [],
+      capturedValues,
+    );
   }
 
   /**
@@ -2341,6 +2392,24 @@ export class Interaction {
           return;
         }
         tool.resultSeen = true;
+        const ruled = state.config.toolRules.has(tool.rawName ?? tool.name ?? '');
+        if (
+          tool.result === undefined &&
+          result.result !== undefined &&
+          (ruled ||
+            (this.capturesSpanContent && currentCallDetails()?.captureResolved !== undefined))
+        )
+          captureValue(
+            // A span captures only the attributes it keeps; only rules need the result itself.
+            ruled ? result.result : undefined,
+            (resolved, resolve, size) => {
+              currentCallDetails()?.captureResolved?.(resolve);
+              if (ruled) tool.resultSize = size(result.result, true);
+              return resolved;
+            },
+            [],
+            (tool.capturedValues ??= new WeakMap()),
+          );
         mergeToolResult(tool, result);
         this.#toolEvent(tool);
       }, 'recordToolResult');
@@ -2975,6 +3044,7 @@ export class Interaction {
    * specific error types and non-error statuses override it. Never throws.
    */
   end(options: EndOptions = {}): Record<string, unknown> | undefined {
+    if (this.#callbackDepth > 0 && serializerRunning()) return undefined;
     try {
       const scope = this.#savedScope();
       return scope
@@ -3184,14 +3254,15 @@ export class Interaction {
     }
   }
 
-  #toolRuleOutcome(tool: RecordedTool): RuleOutcome {
+  #toolRuleOutcome(tool: RecordedTool, resolve?: (value: unknown) => unknown): RuleOutcome {
     return this.#callback(() => {
       const rule = state.config.toolRules.get(tool.rawName ?? tool.name ?? '');
       const outcome: RuleOutcome = { suppressed: false, properties: {} };
       // Freeze the vendor category with the rule before pause snapshots discard raw output.
       if (tool.outputFailure && tool.errorType === 'api_error') outcome.error_type = 'api_error';
+      const { args, result } = tool;
       try {
-        if (rule?.when && !rule.when(tool.args, tool.result)) {
+        if (rule?.when && !rule.when(args, result)) {
           outcome.suppressed = true;
           return outcome;
         }
@@ -3202,14 +3273,29 @@ export class Interaction {
       }
       if (rule?.properties) {
         try {
-          const extra = rule.properties(tool.args, tool.result);
+          const extra = rule.properties(args, result);
           if (extra && typeof extra === 'object' && !Array.isArray(extra))
-            outcome.properties = guardEventProperties(extra, this.capture, TOOL_EVENT_RESERVED);
+            outcome.properties = resolve
+              ? guardEventProperties(
+                  resolve(extra) as Record<string, unknown> | undefined,
+                  this.capture,
+                  TOOL_EVENT_RESERVED,
+                )
+              : captureValue(
+                  extra,
+                  (resolved) =>
+                    guardEventProperties(
+                      resolved as Record<string, unknown> | undefined,
+                      this.capture,
+                      TOOL_EVENT_RESERVED,
+                    ),
+                  tool.capturedValues,
+                );
         } catch (err) {
           reportError('user_callback', 'eventRules.properties', err);
         }
       }
-      const size = safe(() => resultSize(tool.result), 'toolEvent');
+      const size = tool.resultSize;
       if (size !== undefined) outcome.result_size_bytes = size;
       return outcome;
     });
@@ -3241,7 +3327,7 @@ export class Interaction {
   }
 
   /** Sends the declared tool event of a settled call (any call when `final`), once. */
-  #toolEvent(tool: RecordedTool, final = false): void {
+  #toolEvent(tool: RecordedTool, final = false, resolve?: (value: unknown) => unknown): void {
     return this.#callback(() => {
       if (
         this.ended ||
@@ -3256,7 +3342,9 @@ export class Interaction {
       if (!rule) return;
       tool.fired = true;
       safe(() => {
-        const outcome = tool.ruleOutcome ?? this.#toolRuleOutcome(tool);
+        const outcome = tool.ruleOutcome ?? this.#toolRuleOutcome(tool, resolve);
+        // Fired: the originals are no longer needed.
+        tool.args = tool.result = undefined;
         if (outcome.suppressed) return;
         const custom = outcome.properties;
         const p = guardEventProperties(custom, this.capture, TOOL_EVENT_RESERVED);
@@ -3278,7 +3366,7 @@ export class Interaction {
           customKeys = customKeys.filter((key) => key !== 'mcp_server');
         }
         // A frozen outcome without a size predates the result: measure it now, rules untouched.
-        const size = outcome.result_size_bytes ?? safe(() => resultSize(tool.result), 'toolEvent');
+        const size = outcome.result_size_bytes ?? tool.resultSize;
         if (size !== undefined) {
           p.result_size_bytes = size;
           customKeys = customKeys.filter((key) => key !== 'result_size_bytes');
@@ -3860,7 +3948,7 @@ function mergeToolResult(tool: RecordedTool, result: ToolResult): void {
     if (result.error) tool.errorType ??= normalizeToolErrorType(result.errorType);
   }
   if (result.result !== undefined && tool.result === undefined) {
-    tool.result = result.result;
+    if (state.config.toolRules.has(tool.rawName ?? tool.name ?? '')) tool.result = result.result;
     tool.settled = true;
   }
   const ms = result.durationMs;

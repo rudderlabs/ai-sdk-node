@@ -1,3 +1,4 @@
+import { captureValue, contentProjection } from '../core/capture-value.js';
 import { forcedToolName } from '../core/structured-output.js';
 import { toolResultOutcome } from '../core/tool-rules.js';
 import { beginWrapperSpan, finishWrapperSpan, withWrapperSpan } from '../core/span.js';
@@ -105,7 +106,7 @@ const hasCall = (parts: Part[]): boolean => parts.some((p) => p.functionCall);
 
 /** Answer text, without thought summaries. */
 const textOf = (parts: Part[]): string =>
-  parts.map((p) => (typeof p.text === 'string' && !p.thought ? p.text : '')).join('');
+  (parts ?? []).map((p) => (typeof p?.text === 'string' && !p.thought ? p.text : '')).join('');
 
 /** A function response's outcome: Google's convention is an `error` key for a failure. */
 function recordFunctionResponses(interaction: Interaction, parts: Part[]): void {
@@ -168,11 +169,25 @@ function recordResponse(
         ? [{ id: undefined, name: CODE_EXECUTION, args: undefined }]
         : [],
   );
+  // Content is read through the serializers of the Content objects holding it, as streamed.
+  const source = {
+    calls: turns.map(([call]) => call),
+    answers: (response.candidates ?? []).map((c) => c.content),
+  };
   // With automatic function calling the output is the final text and every call it made, as streamed.
-  const outputToolCalls: GenAiToolCall[] | undefined =
-    interaction.capturesWrapperContent && calls.length
-      ? calls.flatMap((c) => (c.name ? [{ name: c.name, arguments: c.args }] : []))
-      : undefined;
+  const outputToolCalls: GenAiToolCall[] | undefined = interaction.capturesWrapperContent
+    ? contentProjection(source, (view) =>
+        [...view.calls, ...view.answers]
+          .flatMap(partsOf)
+          .flatMap((p) =>
+            p?.functionCall?.name
+              ? [{ name: p.functionCall.name, arguments: p.functionCall.args }]
+              : p?.executableCode
+                ? [{ name: CODE_EXECUTION }]
+                : [],
+          ),
+      )
+    : undefined;
   const recorded = interaction.recordCall({
     integration: INTEGRATION,
     provider,
@@ -185,7 +200,10 @@ function recordResponse(
     responseId: response.responseId,
     finishReason: finishReasonOf(response, hasCall(parts)),
     startedAt,
-    outputText: textOf(parts) || undefined,
+    outputText: contentProjection(
+      source,
+      (view) => textOf(view.answers.flatMap(partsOf)) || undefined,
+    ),
     outputToolCalls,
   });
   if (!recorded) return;
@@ -265,13 +283,17 @@ class GoogleStreamObserver extends BaseStreamObserver {
     this.responseId = chunk.responseId ?? this.responseId;
     this.#current = usageOf(chunk.usageMetadata) ?? this.#current;
     const parts = responseParts(chunk);
-    for (const part of parts) {
-      if ((typeof part.text === 'string' && part.text !== '') || part.functionCall)
-        this.noteFirstToken();
-      if (!part.thought) this.noteText(part.text);
-      if (part.functionCall) this.#noteCall(part.functionCall);
-      else if (part.executableCode)
-        this.noteTool(String(this.tools.size), undefined, CODE_EXECUTION);
+    // The output arrived before any serializer runs.
+    if (parts.some((p) => (typeof p.text === 'string' && p.text !== '') || p.functionCall))
+      this.noteFirstToken();
+    // Captured text and tools are read through the serializer of the Content holding the part.
+    for (const { content } of chunk.candidates ?? []) {
+      this.noteProjectedText(content, (view) => textOf(partsOf(view)));
+      partsOf(content).forEach((part, index) => {
+        if (part.functionCall) this.#noteCall(part.functionCall, content, index);
+        else if (part.executableCode)
+          this.noteTool(String(this.tools.size), undefined, CODE_EXECUTION);
+      });
     }
     if (hasCall(parts)) this.#requestCalledTool = true;
     const reason = finishReasonOf(chunk, this.#requestCalledTool);
@@ -298,14 +320,15 @@ class GoogleStreamObserver extends BaseStreamObserver {
     const unseen = this.#historyTurns.length + 1 - this.callCount;
     if (unseen > 0) {
       for (const [content] of this.#historyTurns.slice(0, unseen))
-        for (const part of partsOf(content))
-          if (part.functionCall)
-            this.noteTool(
-              `history:${String(this.tools.size)}`,
-              part.functionCall.id,
-              part.functionCall.name,
-              part.functionCall.args,
-            );
+        partsOf(content).forEach((part, index) => {
+          if (!part.functionCall) return;
+          const key = `history:${String(this.tools.size)}`;
+          this.noteTool(key, part.functionCall.id, part.functionCall.name, part.functionCall.args);
+          this.noteProjectedTool(key, content, (view) => {
+            const call = partsOf(view)[index]?.functionCall;
+            return call ? { name: call.name, args: call.args } : undefined;
+          });
+        });
       this.callCount += unseen;
       this.usageComplete = false;
     }
@@ -317,7 +340,7 @@ class GoogleStreamObserver extends BaseStreamObserver {
 
   // Vertex can stream one call's arguments over several parts (`willContinue`); the parts after
   // the first carry no name and continue it. Every other functionCall part is its own call.
-  #noteCall(call: FunctionCall): void {
+  #noteCall(call: FunctionCall, content: Content | undefined, index: number): void {
     const key = this.#open && !call.name ? this.#open : String(this.tools.size);
     const tool = this.tools.get(key);
     let args = call.args;
@@ -327,6 +350,19 @@ class GoogleStreamObserver extends BaseStreamObserver {
       for (const partial of call.partialArgs) applyPartialArg(merged, partial);
       args = merged;
     }
+    this.noteProjectedTool(key, content, (view) => {
+      const projected = partsOf(view)[index]?.functionCall;
+      if (!projected) return undefined;
+      let args = projected.args;
+      if (args === undefined && projected.partialArgs?.length) {
+        const prior = this.capturedTools.get(key)?.args;
+        const merged =
+          prior && typeof prior === 'object' ? { ...(prior as Record<string, unknown>) } : {};
+        for (const partial of projected.partialArgs) applyPartialArg(merged, partial);
+        args = merged;
+      }
+      return { name: projected.name ?? this.capturedTools.get(key)?.name, args };
+    });
     this.noteTool(key, call.id, call.name, args);
     this.#open = call.willContinue ? key : undefined;
   }
@@ -398,16 +434,23 @@ export function wrapGoogleGenAI<T extends object>(
         const wrapperSpan = invocation
           ? invocation.wrapperSpan
           : beginWrapperSpan(interaction, startedAt, { provider, integration: INTEGRATION, model });
+        const capturedValues = new WeakMap<object, unknown>();
         const captureInput = (): GenAiMessage[] => {
           const config = (isRecord(params.config) ? params.config : undefined) ?? {};
           const chat = owner as { getHistory?: (curated: boolean) => unknown; config?: unknown };
           // A chat sends its curated history before the new message.
           const history = chat.getHistory?.(true);
           const chatConfig = isRecord(chat.config) ? chat.config : {};
-          return inputMessagesOf(
-            config.systemInstruction ?? chatConfig.systemInstruction,
-            history,
-            request,
+          return interaction.captureCallback(() =>
+            captureValue(
+              contentProjection(
+                [config.systemInstruction ?? chatConfig.systemInstruction, history, request],
+                (sources) => inputMessagesOf(...sources),
+              ),
+              undefined,
+              [],
+              capturedValues,
+            ),
           );
         };
         const inputMessages = interaction.capturesWrapperContent
@@ -415,14 +458,25 @@ export function wrapGoogleGenAI<T extends object>(
             ? safe(captureInput, 'google-genai')
             : captureInput()
           : undefined;
-        return { model, request, interaction, ephemeral, inputMessages, wrapperSpan };
+        return {
+          model,
+          request,
+          interaction,
+          ephemeral,
+          inputMessages,
+          wrapperSpan,
+          capturedValues,
+        };
       }, 'google-genai');
       if (!resolved) return original.apply(owner, args);
-      const { model, request, interaction, ephemeral, inputMessages, wrapperSpan } = resolved;
+      const { model, request, interaction, ephemeral, inputMessages, wrapperSpan, capturedValues } =
+        resolved;
       // The request's own contents become the call's `input_messages`; the caller's are never changed.
       const callDetails: CallDetails = inputMessages
         ? { ...scopedDetails, inputMessages }
         : scopedDetails;
+      callDetails.capturedValues = capturedValues;
+      callDetails.capturedValues = capturedValues;
       callDetails.wrapperSpan = wrapperSpan;
       if (state.config.emitSpans && isWrapperMethod(original))
         return withWrapperSpan(callDetails.wrapperSpan, () =>

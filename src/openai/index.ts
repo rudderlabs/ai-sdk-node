@@ -1,3 +1,4 @@
+import { contentProjection } from '../core/capture-value.js';
 /**
  * OpenAI client wrapper: `@rudderstack/ai/openai`.
  *
@@ -368,11 +369,21 @@ function chatInterceptor(
         if (choice.delta?.content || choice.delta?.refusal || choice.delta?.tool_calls?.length) {
           this.noteFirstToken();
         }
-        if ((choice.index ?? 0) === 0) this.noteText(choice.delta?.content);
+        if ((choice.index ?? 0) === 0) {
+          this.noteProjectedText(choice.delta, (delta) => delta?.content);
+        }
         // Tool indices are per choice: key by choice and tool index so n > 1 is not undercounted.
         for (const tc of choice.delta?.tool_calls ?? []) {
           const key = `${String(choice.index ?? 0)}:${String(tc.index)}`;
           this.noteTool(key, tc.id, chatToolName(tc));
+          this.noteProjectedTool(key, choice.delta, (delta) => {
+            const call = delta?.tool_calls?.find((call) => call?.index === tc.index);
+            return call ? { name: chatToolName(call) } : undefined;
+          });
+          this.noteProjectedToolArgs(key, choice.delta, (delta) => {
+            const call = delta?.tool_calls?.find((call) => call?.index === tc.index);
+            return call?.function?.arguments ?? call?.custom?.input;
+          });
           this.noteToolArgs(key, tc.function?.arguments ?? tc.custom?.input);
         }
         // the answer's finish reason is the first choice's
@@ -405,11 +416,13 @@ function chatInterceptor(
         : (choice?.finish_reason ?? undefined);
       // every returned choice was generated: count the tool calls of all of them
       const tools = (response.choices ?? []).flatMap((c) =>
-        (c.message?.tool_calls ?? []).map((t) => ({
-          id: t.id,
-          name: chatToolName(t),
-          args: chatToolArgs(t),
-        })),
+        (c?.message?.tool_calls ?? [])
+          .filter((t) => t != null)
+          .map((t) => ({
+            id: t.id,
+            name: chatToolName(t),
+            args: chatToolArgs(t),
+          })),
       );
       const recorded = interaction.recordCall({
         integration: INTEGRATION,
@@ -426,8 +439,21 @@ function chatInterceptor(
         finishReason,
         usageKnown: usage != null,
         startedAt,
-        outputText: choice?.message?.content ?? undefined,
-        outputToolCalls: interaction.capturesWrapperContent ? toolCalls(tools) : undefined,
+        outputText: contentProjection(choice?.message, (message) => message?.content ?? undefined),
+        outputToolCalls: interaction.capturesWrapperContent
+          ? contentProjection(response.choices, (choices) =>
+              toolCalls(
+                (choices ?? []).flatMap((c) =>
+                  (c?.message?.tool_calls ?? [])
+                    .filter((t) => t != null)
+                    .map((t) => ({
+                      name: chatToolName(t),
+                      args: chatToolArgs(t),
+                    })),
+                ),
+              ),
+            )
+          : undefined,
       });
       // a repeated response (same ID) must not add its tool calls again
       if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
@@ -470,8 +496,8 @@ function chatInterceptor(
 /** Text of a Responses API output (`output_text` is only on SDK-parsed responses). */
 function responsesText(response: ResponsesResponse): string | undefined {
   const parts = (response.output ?? []).flatMap((item) =>
-    item.type === 'message' && Array.isArray(item.content)
-      ? item.content.flatMap((c) => (c.type === 'output_text' && c.text ? [c.text] : []))
+    item?.type === 'message' && Array.isArray(item.content)
+      ? item.content.flatMap((c) => (c?.type === 'output_text' && c.text ? [c.text] : []))
       : [],
   );
   return parts.length ? parts.join('') : undefined;
@@ -485,6 +511,7 @@ function recordResponse(
   startedAt: number | undefined,
   usageKnown = true,
   gateway: GatewayHeaders = {},
+  streamedText?: string,
 ): boolean {
   // A background response (queued / in_progress) is not a finished call; responses.retrieve
   // polling is not tracked, so report nothing rather than a false successful answer.
@@ -534,8 +561,29 @@ function recordResponse(
     errorType,
     usageKnown: usageKnown && usage != null,
     startedAt,
-    outputText: response.output_text ?? responsesText(response),
-    outputToolCalls: interaction.capturesWrapperContent ? toolCalls(tools) : undefined,
+    outputText:
+      streamedText ??
+      (response.output == null
+        ? response.output_text
+        : // The SDK's `output_text` copies the original output, so derive it from the resolved one.
+          contentProjection(
+            response.output,
+            (resolved) =>
+              responsesText({ output: resolved }) ??
+              (typeof response.output_text === 'string' ? '' : undefined),
+          )),
+    outputToolCalls: interaction.capturesWrapperContent
+      ? contentProjection(output, (items) =>
+          toolCalls(
+            (items ?? [])
+              .filter((item) => item && isToolCall(item.type))
+              .map((item) => ({
+                name: itemToolName(item),
+                args: parseToolValue(item.arguments ?? item.input),
+              })),
+          ),
+        )
+      : undefined,
   });
   // a repeated response (same ID) must not add its tool calls again
   if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
@@ -549,6 +597,7 @@ function responsesInterceptor(
 ) {
   class ResponsesObserver extends BaseStreamObserver {
     #final: ResponsesResponse | undefined;
+    #textObserved = false;
     gateway: GatewayHeaders = {};
     // Until a terminal event arrives, a stream that just stops is a cut-off answer.
     override incomplete = true;
@@ -561,12 +610,22 @@ function responsesInterceptor(
         delta?: unknown;
       };
       if (event.type?.endsWith('.delta')) this.noteFirstToken();
-      if (event.type === 'response.output_text.delta') this.noteText(event.delta);
+      if (event.type === 'response.output_text.delta') {
+        if (this.needsText) this.#textObserved = true;
+        this.noteProjectedText(event, (view) => view?.delta);
+      }
       // tool items count as they arrive, so a stream that fails later still reports them
       if (event.item && isToolCall(event.item.type)) {
         const id = event.item.call_id ?? event.item.id;
+        const key = event.item.id ?? id ?? String(this.tools.size);
+        // A stream that fails or is cut off reports these items, so they keep their serializer.
+        this.noteProjectedTool(key, event.item, (item) =>
+          item && isToolCall(item.type)
+            ? { name: itemToolName(item), args: itemToolArgs(item) }
+            : undefined,
+        );
         this.noteTool(
-          event.item.id ?? id ?? String(this.tools.size),
+          key,
           id,
           itemToolName(event.item),
           itemToolArgs(event.item),
@@ -604,6 +663,7 @@ function responsesInterceptor(
           this.startedAt,
           true,
           this.gateway,
+          this.#textObserved ? this.text : undefined,
         );
         if (this.ephemeral) this.interaction.end();
         return;

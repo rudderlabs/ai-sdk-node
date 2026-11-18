@@ -1,5 +1,6 @@
 import type { SDKMessage } from '@anthropic-ai/claude-agent-sdk';
 import { BoundedMap, BoundedSet } from '../core/bounded.js';
+import { contentProjection } from '../core/capture-value.js';
 import { safe } from '../core/debug.js';
 import type { Interaction } from '../core/interaction.js';
 import { beginIntegrationSpan, type IntegrationSpan } from '../core/span.js';
@@ -86,7 +87,9 @@ export class ClaudeIntegrationSpans {
               'gen_ai.tool.name': block.name,
               ...(agent ? { 'gen_ai.agent.name': input?.subagent_type } : {}),
               ...(interaction.capturesSpanContent
-                ? { 'gen_ai.tool.call.arguments': block.input }
+                ? {
+                    'gen_ai.tool.call.arguments': contentProjection(block, (view) => view?.input),
+                  }
                 : {}),
             },
           );
@@ -119,7 +122,9 @@ export class ClaudeIntegrationSpans {
             continue;
           }
           if (interaction.capturesSpanContent)
-            tool?.setAttributes({ 'gen_ai.tool.call.result': block.content });
+            tool?.setAttributes({
+              'gen_ai.tool.call.result': contentProjection(block, (view) => view?.content),
+            });
           const detail = raw.tool_use_result as
             { resolvedModel?: unknown; usage?: Record<string, unknown> } | undefined;
           if (
@@ -163,6 +168,12 @@ export class ClaudeIntegrationSpans {
       if (raw.type === 'result')
         this.finish(interaction, raw.is_error ? 'query_error' : undefined, false);
     }, 'claude.integration.spans');
+  }
+
+  /** Reuse the message report's pass for every span that holds its content. */
+  captureAttributes(interaction: Interaction, resolve: (value: unknown) => unknown): void {
+    for (const span of [...this.#models.values(), ...this.#tools.values()])
+      if (span.ctx.interaction === interaction && !span.ctx.ended) span.captureAttributes(resolve);
   }
 
   settleTask(message: SDKMessage): void {

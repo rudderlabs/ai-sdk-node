@@ -1,3 +1,5 @@
+import { withCallDetails } from '../core/interaction.js';
+import { captureValue, contentProjection } from '../core/capture-value.js';
 /** Google ADK Runner plugin: `@rudderstack/ai/google-adk`. @packageDocumentation */
 import { checkCaptureContent } from '../core/capture.js';
 import {
@@ -43,8 +45,11 @@ interface ModelCall {
   streaming: boolean;
   firstTokenAt?: number;
   inputMessages?: GenAiMessage[] | undefined;
+  capturedValues?: WeakMap<object, unknown> | undefined;
   /** Non-partial responses of this request, merged; SSE sends several (flushes, then usage). */
   response?: LlmResponse;
+  /** The same responses as ADK gave them: content is captured through their own serializers. */
+  responses?: LlmResponse[];
   /** The latest partial SSE response: the request started streaming. */
   partial?: LlmResponse;
   endedAt?: number;
@@ -118,9 +123,9 @@ function mergeResponse(prev: LlmResponse | undefined, next: LlmResponse): LlmRes
 }
 
 const textOf = (response: { content?: LlmResponse['content'] }): string | undefined => {
-  const text = response.content?.parts
-    ?.filter((p) => !p.thought)
-    .map((p) => p.text ?? '')
+  const text = response?.content?.parts
+    ?.filter((p) => !p?.thought)
+    .map((p) => p?.text ?? '')
     .join('');
   return text === '' ? undefined : text;
 };
@@ -244,7 +249,9 @@ export class RudderStackAdkPlugin extends BasePlugin {
       const agent = ctx.invocationContext.agent;
       const model = agent && isLlmAgent(agent) ? agent.canonicalModel : undefined;
       turn.interaction.callStarted('google-adk');
+      const capturedValues = new WeakMap<object, unknown>();
       turn.calls.set(ctx.eventActions, {
+        capturedValues,
         startedAt: Date.now(),
         model: llmRequest.model ?? model?.model,
         provider:
@@ -256,7 +263,17 @@ export class RudderStackAdkPlugin extends BasePlugin {
         agentName: ctx.agentName,
         streaming: ctx.invocationContext.runConfig?.streamingMode === StreamingMode.SSE,
         inputMessages: turn.interaction.capturesCallContent
-          ? inputMessagesOf(llmRequest.config?.systemInstruction, llmRequest.contents)
+          ? turn.interaction.captureCallback(() =>
+              captureValue(
+                contentProjection(
+                  [llmRequest.config?.systemInstruction, llmRequest.contents],
+                  (sources) => inputMessagesOf(...sources),
+                ),
+                undefined,
+                [],
+                capturedValues,
+              ),
+            )
           : undefined,
       });
     }, 'google-adk.beforeModel');
@@ -287,6 +304,7 @@ export class RudderStackAdkPlugin extends BasePlugin {
         return;
       }
       call.response = mergeResponse(call.response, llmResponse);
+      call.responses = [...(call.responses ?? []), llmResponse];
       call.endedAt = Date.now();
       if (!call.streaming) this.#record(turn, ctx.eventActions, call, call.response);
     }, 'google-adk.afterModel');
@@ -327,23 +345,39 @@ export class RudderStackAdkPlugin extends BasePlugin {
         ? errorTypeForError({ code: response.errorCode, message: response.errorMessage })
         : undefined);
     if (failure) turn.errorType = failure;
-    turn.interaction.recordCall({
-      integration: 'google-adk',
-      model: response.modelVersion ?? call.model,
-      requestedModel: call.model,
-      provider: call.provider,
-      agentName: call.agentName,
-      ...usage,
-      usageKnown: usage !== undefined && !failure,
-      errorType: failure,
-      finishReason,
-      startedAt: call.startedAt,
-      endedAt: call.endedAt,
-      firstTokenAt: call.firstTokenAt,
-      inputMessages: call.inputMessages,
-      outputText: textOf(response),
-      outputToolCalls: turn.interaction.capturesCallContent ? tools : undefined,
-    });
+    // The merged response rebuilds `content`; capture reads the responses ADK gave.
+    const sources = response === call.response && call.responses ? call.responses : [response];
+    const partsOf = (views: Array<LlmResponse | undefined> | undefined) =>
+      (views ?? []).flatMap((view) => view?.content?.parts ?? []);
+    withCallDetails({ capturedValues: call.capturedValues }, () =>
+      turn.interaction.recordCall({
+        integration: 'google-adk',
+        model: response.modelVersion ?? call.model,
+        requestedModel: call.model,
+        provider: call.provider,
+        agentName: call.agentName,
+        ...usage,
+        usageKnown: usage !== undefined && !failure,
+        errorType: failure,
+        finishReason,
+        startedAt: call.startedAt,
+        endedAt: call.endedAt,
+        firstTokenAt: call.firstTokenAt,
+        inputMessages: call.inputMessages,
+        outputText: contentProjection(sources, (views) =>
+          textOf({ content: { parts: partsOf(views) } }),
+        ),
+        outputToolCalls: turn.interaction.capturesCallContent
+          ? contentProjection(sources, (views) =>
+              partsOf(views).flatMap((p) =>
+                p?.functionCall?.name
+                  ? [{ name: p.functionCall.name, arguments: p.functionCall.args }]
+                  : [],
+              ),
+            )
+          : undefined,
+      }),
+    );
     for (let nested = turn.parent; nested; nested = nested.turn.parent)
       nested.lastCall = turn.interaction.callCount;
   }

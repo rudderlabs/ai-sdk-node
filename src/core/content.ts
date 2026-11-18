@@ -44,8 +44,17 @@ export function guardEventProperties(
   capture: boolean | ResolvedCapture,
   reserved: ReadonlySet<string>,
 ): Record<string, unknown> {
+  // A serializer may resolve the bag to raw bytes; never enumerate them into numbered properties.
+  const bag =
+    extra &&
+    typeof extra === 'object' &&
+    !Array.isArray(extra) &&
+    !ArrayBuffer.isView(extra) &&
+    !((extra as unknown) instanceof ArrayBuffer)
+      ? extra
+      : {};
   return Object.fromEntries(
-    Object.entries(extra ?? {}).filter(
+    Object.entries(bag).filter(
       ([key]) => !dropContentProperty(key, capture) && !reserved.has(normalizePropertyKey(key)),
     ),
   );

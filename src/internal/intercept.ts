@@ -1,3 +1,4 @@
+import { captureValue, contentProjection } from '../core/capture-value.js';
 import { forcedToolName } from '../core/structured-output.js';
 import {
   beginWrapperSpan,
@@ -506,8 +507,26 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
           const request = params;
           if (onRequest) safe(() => onRequest(tracked, request), 'intercept');
           const inputMessages = spec.inputMessages;
-          if (inputMessages && tracked.capturesWrapperContent)
-            scopedDetails.inputMessages = safe(() => inputMessages(request), 'intercept');
+          if (inputMessages && tracked.capturesWrapperContent) {
+            scopedDetails.capturedValues = new WeakMap();
+            scopedDetails.inputMessages = tracked.captureCallback(() =>
+              captureValue(
+                contentProjection(
+                  {
+                    messages: request.messages,
+                    input: request.input,
+                    instructions: request.instructions,
+                    system: request.system,
+                    contents: request.contents,
+                  },
+                  inputMessages,
+                ),
+                undefined,
+                [],
+                scopedDetails.capturedValues,
+              ),
+            );
+          }
           safe(() => tracked.keepMessages(request.messages ?? request.input), 'intercept');
         }
         // A streaming request counts as an open stream from the start, so an answer whose handler
@@ -549,7 +568,9 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
               scopedDetails.wrapperSpan,
               interaction,
               { provider, model, errorType, integration, startedAt, usageKnown: false },
-              interaction.capturesWrapperContent ? captureCallContent(scopedDetails) : undefined,
+              interaction.capturesWrapperContent
+                ? interaction.captureCallback(() => captureCallContent(scopedDetails))
+                : undefined,
             );
             return;
           }
@@ -674,7 +695,9 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
             usageKnown: false,
             errorType: errorTypeForError(err),
           },
-          interaction.capturesWrapperContent ? captureCallContent(scopedDetails) : undefined,
+          interaction.capturesWrapperContent
+            ? interaction.captureCallback(() => captureCallContent(scopedDetails))
+            : undefined,
         );
       };
       if (fallback && isApiPromise(pending))
@@ -859,6 +882,10 @@ export class BaseStreamObserver implements StreamObserver {
       args?: unknown;
     }
   >();
+  readonly capturedTools = new Map<
+    string,
+    { name?: string | undefined; args?: unknown } | undefined
+  >();
   /** Set when the stream ended without the provider's terminal event. */
   incomplete = false;
   /** A provider terminal already observed takes precedence over later cancellation. */
@@ -872,6 +899,7 @@ export class BaseStreamObserver implements StreamObserver {
   /** Answer text streamed so far, kept only for the classifier and for `output_text`. */
   text = '';
   #points = 0;
+  #capturedValues = new WeakMap<object, unknown>();
   /** Gateway/provider-reported cost, when exposed in the stream. */
   costUsd: number | undefined;
   /** Service tier the provider reported (raw; the core normalises it). */
@@ -916,12 +944,66 @@ export class BaseStreamObserver implements StreamObserver {
     }
   }
 
+  /** Content is observed only while a consumer still needs text. */
+  get needsText(): boolean {
+    return (
+      this.interaction.keepsText ||
+      (this.#points < MAX_MASKED_CODE_POINTS &&
+        ((!this.interaction.ended && this.interaction.capture.answerText) ||
+          this.interaction.capturesCallContent ||
+          (state.config.emitSpans && this.interaction.capture.spans.messages)))
+    );
+  }
+
+  noteProjectedText<T>(value: T, project: (view: T) => unknown): void {
+    if (!this.needsText) return;
+    const captured = this.details?.capturedValues ?? this.#capturedValues;
+    const text = this.interaction.captureCallback(() =>
+      captureValue(contentProjection(value, project), undefined, captured, captured),
+    );
+    this.noteText(text);
+  }
+
+  /** Tool content shares the chunk's resolved view; accounting keeps the original tool. */
+  noteProjectedTool<T>(
+    key: string,
+    value: T,
+    project: (view: T) => { name?: string | undefined; args?: unknown } | undefined,
+  ): void {
+    if (!this.interaction.capturesWrapperContent) return;
+    const captured = this.details?.capturedValues ?? this.#capturedValues;
+    const tool = this.interaction.captureCallback(() =>
+      captureValue(contentProjection(value, project), undefined, captured, captured),
+    );
+    this.capturedTools.set(key, tool ? { ...this.capturedTools.get(key), ...tool } : undefined);
+  }
+
+  noteProjectedToolArgs<T>(key: string, value: T, project: (view: T) => unknown): void {
+    if (!this.tools.has(key) || !this.interaction.capturesWrapperContent) return;
+    const captured = this.details?.capturedValues ?? this.#capturedValues;
+    const chunk = this.interaction.captureCallback(() =>
+      captureValue(contentProjection(value, project), undefined, captured, captured),
+    );
+    if (this.capturedTools.has(key) && !this.capturedTools.get(key)) return;
+    const tool = this.capturedTools.get(key) ?? this.tools.get(key);
+    if (!tool) return;
+    this.capturedTools.set(key, {
+      name: tool.name,
+      args:
+        typeof chunk === 'string'
+          ? (typeof tool.args === 'string' ? tool.args : '') + chunk
+          : chunk === null
+            ? null
+            : tool.args,
+    });
+  }
+
   /** Appends streamed answer text, when the interaction's classifier needs it. */
   noteText(chunk: unknown): void {
     if (typeof chunk !== 'string') return;
     if (this.interaction.keepsText) this.text += chunk;
     // `output_text` is cut at the masking cap, so stop buffering once it is reached.
-    else if (this.#points < MAX_MASKED_CODE_POINTS && this.interaction.capturesWrapperContent) {
+    else if (this.needsText) {
       this.text += chunk;
       this.#points += Array.from(chunk).length;
     }
@@ -937,9 +1019,10 @@ export class BaseStreamObserver implements StreamObserver {
   /** The tools seen so far as `output_tool_calls`, only when the call's content is captured. */
   #toolCalls(): GenAiToolCall[] | undefined {
     if (!this.tools.size || !this.interaction.capturesWrapperContent) return undefined;
-    return [...this.tools.values()].flatMap((t) =>
-      t.name ? [{ name: t.name, arguments: parseToolValue(t.args) }] : [],
-    );
+    return [...this.tools.entries()].flatMap(([key, original]) => {
+      const t = this.capturedTools.has(key) ? this.capturedTools.get(key) : original;
+      return t?.name ? [{ name: t.name, arguments: parseToolValue(t.args) }] : [];
+    });
   }
 
   #recordTools(): void {

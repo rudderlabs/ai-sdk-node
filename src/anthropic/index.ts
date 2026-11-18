@@ -1,3 +1,4 @@
+import { contentProjection } from '../core/capture-value.js';
 /**
  * Anthropic client wrapper: `@rudderstack/ai/anthropic`.
  *
@@ -155,8 +156,14 @@ class MessagesObserver extends BaseStreamObserver {
         break;
       case 'content_block_start':
         if (event.content_block?.type && TOOL_BLOCKS.has(event.content_block.type)) {
+          const key = String(event.index ?? this.tools.size);
+          this.noteProjectedTool(key, event.content_block, (block) =>
+            block?.type && TOOL_BLOCKS.has(block.type)
+              ? { name: block.name, args: block.input }
+              : undefined,
+          );
           this.noteTool(
-            String(event.index ?? this.tools.size),
+            key,
             event.content_block.id,
             event.content_block.name,
             event.content_block.input,
@@ -168,9 +175,18 @@ class MessagesObserver extends BaseStreamObserver {
         break;
       case 'content_block_delta':
         this.noteFirstToken();
-        if (event.delta?.type === 'input_json_delta')
+        if (event.delta?.type === 'input_json_delta') {
+          this.noteProjectedToolArgs(
+            String(event.index),
+            event.delta,
+            (delta) => delta?.partial_json,
+          );
           this.noteToolArgs(String(event.index), event.delta.partial_json);
-        if (event.delta?.type === 'text_delta') this.noteText(event.delta.text);
+        }
+        if (event.delta?.type === 'text_delta')
+          this.noteProjectedText(event.delta, (delta) =>
+            delta?.type === 'text_delta' ? delta.text : undefined,
+          );
         break;
       case 'message_delta':
         if (event.usage) {
@@ -317,10 +333,20 @@ function recordMessage(
     finishReason: message.stop_reason ?? undefined,
     usageKnown: usage != null,
     startedAt,
-    outputText:
-      (message.content ?? []).map((b) => (b.type === 'text' ? (b.text ?? '') : '')).join('') ||
-      undefined,
-    outputToolCalls: interaction.capturesWrapperContent ? toolCalls(tools) : undefined,
+    outputText: contentProjection(
+      message.content,
+      (blocks) =>
+        (blocks ?? []).map((b) => (b?.type === 'text' ? (b.text ?? '') : '')).join('') || undefined,
+    ),
+    outputToolCalls: interaction.capturesWrapperContent
+      ? contentProjection(message.content, (blocks) =>
+          toolCalls(
+            (blocks ?? [])
+              .filter((b) => b?.type && TOOL_BLOCKS.has(b.type))
+              .map((b) => ({ name: b.name, args: b.input })),
+          ),
+        )
+      : undefined,
   });
   if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
 }

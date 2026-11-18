@@ -1,9 +1,11 @@
+import { captureValue } from './capture-value.js';
 import { resolveCapture, type SpanCapture } from './capture.js';
 import type * as OtelApi from '@opentelemetry/api';
 import { randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 import type { NormalizedSpan } from '../tracing/normalized-types.js';
 import { normalizedSpanDeliveryCore, normalizedSpanToTrackMessage } from '../tracing/normalized.js';
+import { isToolSpan, keepsAttribute } from '../tracing/content.js';
 import { LIBRARY_NAME, SYSTEM_ANONYMOUS_ID } from './constants.js';
 import { resolveIdentity } from './cookies.js';
 import { stripBinary } from './normalize.js';
@@ -695,6 +697,41 @@ export function span<T>(options: SpanOptions, cb: (handle: SpanHandle) => T): T 
   });
 }
 
+/**
+ * The attributes this span's content policy keeps, resolved. Dropped ones are never read, so
+ * disabled content runs no app serializer. Kind markers are metadata, resolved first.
+ */
+function keptAttributes(
+  bag: Record<string, unknown>,
+  kinds: SpanCapture,
+  operation: string,
+  resolve: (value: unknown) => unknown,
+): Record<string, unknown> {
+  const keys = Object.keys(bag);
+  const kept = new Map<string, unknown>();
+  const byKind: string[] = [];
+  const take = (key: string): void => {
+    try {
+      kept.set(key, resolve(bag[key]));
+    } catch {
+      // A throwing getter drops only its own attribute.
+    }
+  };
+  for (const key of keys) {
+    const keep = keepsAttribute(key, kinds, false, LIBRARY_NAME);
+    if (keep !== keepsAttribute(key, kinds, true, LIBRARY_NAME)) byKind.push(key);
+    else if (keep) take(key);
+  }
+  const toolSpan = isToolSpan({ ...Object.fromEntries(kept), 'gen_ai.operation.name': operation });
+  for (const key of byKind) if (keepsAttribute(key, kinds, toolSpan, LIBRARY_NAME)) take(key);
+  return Object.fromEntries(
+    keys.flatMap((key) => {
+      const value = kept.get(key);
+      return value === undefined ? [] : [[key, value]];
+    }),
+  );
+}
+
 /** @internal Framework-owned spans; callbacks remain synchronous. */
 export interface IntegrationSpan {
   ctx: WrapperSpan;
@@ -702,6 +739,8 @@ export interface IntegrationSpan {
   setAttributes(attributes: Record<string, unknown>): void;
   end(error?: unknown, endedAt?: number): void;
   detachFromInteraction(): void;
+  /** Detach attributes with the framework report's current capture pass. @internal */
+  captureAttributes(resolve: (value: unknown) => unknown): void;
 }
 /** @internal Resolve framework context lazily, including across bundled entry points. */
 export function integrationParent(interaction: Interaction): SdkSpanContext | undefined {
@@ -759,6 +798,16 @@ export function beginIntegrationSpan(
     const result: IntegrationSpan = {
       ctx,
       operation,
+      captureAttributes(resolve) {
+        attributes = stripBinary(
+          keptAttributes(attributes, ctx.captureContent, operation, resolve),
+        ) as Record<string, unknown>;
+        ctx.spanAttributes = {
+          ...attributes,
+          'gen_ai.operation.name': operation,
+          'rudderstack.span_source': 'integration',
+        };
+      },
       detachFromInteraction() {
         detach();
       },
@@ -786,6 +835,9 @@ export function beginIntegrationSpan(
           ctx.ended = true;
           if (endedAt !== undefined && Number.isFinite(endedAt))
             ctx.finishedAt = Math.max(ctx.startedAt, endedAt);
+          interaction.captureCallback(() =>
+            result.captureAttributes((value) => captureValue(value)),
+          );
           const sendSpan = () =>
             send(
               ctx,
@@ -801,6 +853,7 @@ export function beginIntegrationSpan(
           try {
             sendSpan();
           } finally {
+            attributes = {};
             detach();
           }
         }, 'integration.end');

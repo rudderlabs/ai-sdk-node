@@ -1,3 +1,4 @@
+import { captureValue, contentProjection } from '../core/capture-value.js';
 import { forcedToolName } from '../core/structured-output.js';
 /**
  * Vercel AI SDK language model middleware: `@rudderstack/ai/vercel-ai-sdk`.
@@ -31,7 +32,12 @@ import {
   toolResponsePart,
   uriPart,
 } from '../core/genai-messages.js';
-import { interactionForCall, type Interaction, type ToolCall } from '../core/interaction.js';
+import {
+  withCallDetails,
+  interactionForCall,
+  type Interaction,
+  type ToolCall,
+} from '../core/interaction.js';
 import { reportedCost } from '../core/pricing.js';
 import { MAX_MASKED_CODE_POINTS } from '../core/redact.js';
 import { normalizeProvider } from '../core/provider-normalization.js';
@@ -259,6 +265,9 @@ function filePart(part: { data?: unknown; mediaType?: unknown }): GenAiPart[] {
   const modality = modalityOf(part.mediaType);
   const { data } = part;
   if (data instanceof URL) return uriPart(modality, data.href, part.mediaType);
+  // A captured URL is its href; base64 has no `:`, so any scheme marks a URL.
+  if (typeof data === 'string' && /^[a-z][a-z\d+.-]*:/i.test(data))
+    return uriPart(modality, data, part.mediaType);
   return [blobPart(modality, part.mediaType)];
 }
 
@@ -418,11 +427,13 @@ export function rudderstackMiddleware(
       toolCalls: ToolCall[];
       toolResults: ToolResultPart[];
       text?: string | undefined;
+      outputToolCalls?: GenAiToolCall[] | undefined;
       inputMessages?: GenAiMessage[] | undefined;
       approval?: boolean;
       cancelled: boolean;
       startedAt: number;
       firstTokenAt?: number | undefined;
+      capturedValues?: WeakMap<object, unknown> | undefined;
       span?: IntegrationSpan | undefined;
     },
   ): void => {
@@ -442,50 +453,67 @@ export function rudderstackMiddleware(
         ...(interaction.capturesSpanContent
           ? {
               'gen_ai.input.messages': r.inputMessages,
-              'gen_ai.output.messages': [
-                {
-                  role: 'assistant',
-                  parts: [
-                    { type: 'text', content: r.text },
-                    ...r.toolCalls.map((t) => ({
-                      type: 'tool_call',
-                      name: t.name,
-                      arguments: t.args,
-                    })),
-                    ...r.toolResults
-                      .filter((part) => part.type === 'tool-result')
-                      .map((part) =>
-                        toolResponsePart(part.toolCallId, part.result ?? part.output?.value),
-                      ),
-                  ],
-                },
-              ],
+              'gen_ai.output.messages': contentProjection(
+                r.outputToolCalls ?? outputToolCallsOf(r.toolCalls),
+                (tools) => [
+                  {
+                    role: 'assistant',
+                    parts: [
+                      { type: 'text', content: r.text },
+                      ...(tools ?? []).map((t) => ({
+                        type: 'tool_call',
+                        name: t.name,
+                        arguments: t.arguments,
+                      })),
+                      ...r.toolResults
+                        .filter((part) => part.type === 'tool-result')
+                        .map((part) =>
+                          contentProjection(part, (view) =>
+                            toolResponsePart(
+                              view?.toolCallId ?? part.toolCallId,
+                              view?.result ?? view?.output?.value,
+                            ),
+                          ),
+                        ),
+                    ],
+                  },
+                ],
+              ),
             }
           : {}),
       });
-      r.span?.end(r.cancelled ? 'cancelled' : undefined);
     }
-    const recorded = interaction.recordCall({
-      integration: INTEGRATION,
-      provider: gateway.provider ?? providerOf(model),
-      model: r.modelId ?? requested,
-      requestedModel: requested,
-      ...(u ?? {}),
-      costUsd: gateway.costUsd,
-      serviceTier: serviceTierOf(r.providerMetadata),
-      agentName,
-      responseId: r.responseId,
-      finishReason: finishReasonOf(r.finishReason),
-      // a stream closed before it finished is a cancelled call: tokens kept, unpriced
-      errorType: r.cancelled ? 'cancelled' : undefined,
-      usageKnown: u !== undefined && !r.cancelled,
-      startedAt: r.startedAt,
-      endedAt,
-      firstTokenAt: r.firstTokenAt,
-      outputText: r.text === '' ? undefined : r.text,
-      inputMessages: r.inputMessages,
-      outputToolCalls: interaction.capturesCallContent ? outputToolCallsOf(r.toolCalls) : undefined,
-    });
+    const recorded = withCallDetails(
+      {
+        capturedValues: r.capturedValues,
+        captureResolved: (resolve) => r.span?.captureAttributes(resolve),
+      },
+      () =>
+        interaction.recordCall({
+          integration: INTEGRATION,
+          provider: gateway.provider ?? providerOf(model),
+          model: r.modelId ?? requested,
+          requestedModel: requested,
+          ...(u ?? {}),
+          costUsd: gateway.costUsd,
+          serviceTier: serviceTierOf(r.providerMetadata),
+          agentName,
+          responseId: r.responseId,
+          finishReason: finishReasonOf(r.finishReason),
+          // a stream closed before it finished is a cancelled call: tokens kept, unpriced
+          errorType: r.cancelled ? 'cancelled' : undefined,
+          usageKnown: u !== undefined && !r.cancelled,
+          startedAt: r.startedAt,
+          endedAt,
+          firstTokenAt: r.firstTokenAt,
+          outputText: r.text === '' ? undefined : r.text,
+          inputMessages: r.inputMessages,
+          outputToolCalls: interaction.capturesCallContent
+            ? (r.outputToolCalls ?? outputToolCallsOf(r.toolCalls))
+            : undefined,
+        }),
+    );
+    r.span?.end(r.cancelled ? 'cancelled' : undefined);
     if (recorded && r.toolCalls.length) {
       interaction.recordToolCall(r.toolCalls.length, r.toolCalls);
       for (const part of r.toolResults) recordResponseToolResult(interaction, part);
@@ -542,6 +570,7 @@ export function rudderstackMiddleware(
     startedAt: number,
     seen?: {
       toolCalls: ToolCall[];
+      outputToolCalls?: GenAiToolCall[];
       toolResults: ToolResultPart[];
       usage?: unknown;
       providerMetadata?: unknown;
@@ -578,7 +607,9 @@ export function rudderstackMiddleware(
           // what arrived before the failure
           outputText: seen?.text === '' ? undefined : seen?.text,
           inputMessages: seen?.inputMessages,
-          outputToolCalls: seen?.toolCalls.length ? outputToolCallsOf(seen.toolCalls) : undefined,
+          outputToolCalls:
+            seen?.outputToolCalls ??
+            (seen?.toolCalls.length ? outputToolCallsOf(seen.toolCalls) : undefined),
         });
       }
       // tools the model already invoked still count
@@ -616,10 +647,18 @@ export function rudderstackMiddleware(
         : undefined;
       safe(() => recordPromptToolResults(interaction, params.prompt), WHERE);
       safe(() => interaction.keepMessages(params.prompt), WHERE);
+      const capturedValues = new WeakMap<object, unknown>();
       const inputMessages = safe(
         () =>
-          interaction.capturesCallContent || (emitSpans && interaction.capturesSpanContent)
-            ? promptMessages(params.prompt)
+          interaction.capturesCallContent || (emitSpans && interaction.capture.spans.messages)
+            ? interaction.captureCallback(() =>
+                captureValue<GenAiMessage[]>(
+                  contentProjection(params.prompt, promptMessages),
+                  undefined,
+                  [],
+                  capturedValues,
+                ),
+              )
             : undefined,
         WHERE,
       );
@@ -663,10 +702,20 @@ export function rudderstackMiddleware(
           responseId: result.response?.id,
           modelId: result.response?.modelId,
           toolCalls,
+          outputToolCalls: contentProjection(content, (parts) =>
+            outputToolCallsOf(
+              (parts ?? [])
+                .filter((c) => c?.type === 'tool-call')
+                .map((c) => toolCallOf(c, agentName)),
+            ),
+          ),
           toolResults: content,
-          text: content.map((c) => (c.type === 'text' ? c.text : '')).join(''),
+          text: contentProjection(content, (parts) =>
+            (parts ?? []).map((c) => (c?.type === 'text' ? c.text : '')).join(''),
+          ),
           approval: content.some((c) => c.type === 'tool-approval-request'),
           inputMessages,
+          capturedValues,
           cancelled: false,
           startedAt,
         };
@@ -698,10 +747,18 @@ export function rudderstackMiddleware(
         : undefined;
       safe(() => recordPromptToolResults(interaction, params.prompt), WHERE);
       safe(() => interaction.keepMessages(params.prompt), WHERE);
+      const capturedValues = new WeakMap<object, unknown>();
       const inputMessages = safe(
         () =>
-          interaction.capturesCallContent || (emitSpans && interaction.capturesSpanContent)
-            ? promptMessages(params.prompt)
+          interaction.capturesCallContent || (emitSpans && interaction.capture.spans.messages)
+            ? interaction.captureCallback(() =>
+                captureValue<GenAiMessage[]>(
+                  contentProjection(params.prompt, promptMessages),
+                  undefined,
+                  [],
+                  capturedValues,
+                ),
+              )
             : undefined,
         WHERE,
       );
@@ -736,8 +793,10 @@ export function rudderstackMiddleware(
           responseId?: string;
           modelId?: string;
           toolCalls: ToolCall[];
+          outputToolCalls: GenAiToolCall[];
           toolResults: ToolResultPart[];
           text: string;
+          capturedValues: WeakMap<object, unknown>;
           points: number;
           inputMessages?: GenAiMessage[] | undefined;
           approval?: boolean;
@@ -745,9 +804,11 @@ export function rudderstackMiddleware(
           span?: IntegrationSpan | undefined;
         } = {
           toolCalls: [],
+          outputToolCalls: [],
           toolResults: [],
           text: '',
           points: 0,
+          capturedValues,
           inputMessages,
         };
         if (emitSpans) seen.span = span;
@@ -787,12 +848,25 @@ export function rudderstackMiddleware(
                   // Capture alone stops at the masking cap, where `output_text` is cut.
                   if (
                     interaction.keepsText ||
-                    ((interaction.capturesCallContent ||
-                      (span && interaction.capturesSpanContent)) &&
+                    (((!interaction.ended && interaction.capture.answerText) ||
+                      interaction.capturesCallContent ||
+                      (span && interaction.capture.spans.messages)) &&
                       seen.points < MAX_MASKED_CODE_POINTS)
                   ) {
-                    seen.text += part.delta;
-                    seen.points += Array.from(part.delta).length;
+                    const delta = interaction.captureCallback(() =>
+                      captureValue(
+                        contentProjection(part, (view) =>
+                          view?.type === 'text-delta' ? view.delta : undefined,
+                        ),
+                        undefined,
+                        capturedValues,
+                        capturedValues,
+                      ),
+                    );
+                    if (typeof delta === 'string') {
+                      seen.text += delta;
+                      seen.points += Array.from(delta).length;
+                    }
                   }
                   break;
                 case 'reasoning-delta':
@@ -800,6 +874,24 @@ export function rudderstackMiddleware(
                   interaction.firstTokenAt((seen.firstTokenAt ??= Date.now()));
                   break;
                 case 'tool-call':
+                  if (
+                    interaction.capturesCallContent ||
+                    (emitSpans && interaction.capture.spans.messages)
+                  )
+                    seen.outputToolCalls.push(
+                      ...interaction.captureCallback(() =>
+                        captureValue<GenAiToolCall[]>(
+                          contentProjection(part, (view) =>
+                            view?.type === 'tool-call'
+                              ? (outputToolCallsOf([toolCallOf(view, agentName)]) ?? [])
+                              : [],
+                          ),
+                          undefined,
+                          capturedValues,
+                          capturedValues,
+                        ),
+                      ),
+                    );
                   seen.toolCalls.push({
                     ...toolCallOf(part, agentName),
                     structuredCandidate: part.toolName === forcedToolName(params),

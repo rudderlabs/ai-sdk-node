@@ -1,3 +1,5 @@
+import { stripBinary } from '../core/normalize.js';
+import { captureValue, contentProjection } from '../core/capture-value.js';
 import { readField } from '../core/defensive.js';
 /**
  * OpenAI Agents SDK integration: `@rudderstack/ai/openai-agents`.
@@ -320,7 +322,9 @@ function completeModelCall(call: ModelCall, response: Record<string, unknown>): 
   const provider = object(response.providerData);
   const data = call.span?.spanData;
   const input =
-    interaction.capturesCallContent && data?.type === 'generation' ? chatInput(data.input) : [];
+    interaction.capturesCallContent && data?.type === 'generation'
+      ? contentProjection(data.input, chatInput)
+      : [];
   interaction.recordCall({
     integration: INTEGRATION,
     provider: call.run.provider,
@@ -338,8 +342,14 @@ function completeModelCall(call: ModelCall, response: Record<string, unknown>): 
     endedAt: call.span?.endedAt ? Date.parse(call.span.endedAt) : undefined,
     ...(interaction.capturesCallContent
       ? {
-          inputMessages: input.length ? input : undefined,
-          ...callOutput(response),
+          inputMessages: input,
+          ...{
+            outputText: contentProjection(response, (view) => callOutput(view).outputText),
+            outputToolCalls: contentProjection(
+              response,
+              (view) => callOutput(view).outputToolCalls,
+            ),
+          },
         }
       : {}),
   });
@@ -1338,16 +1348,58 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       object(raw?.usage) ?? (data.type === 'generation' ? object(data.usage) : undefined);
     // The span holds the request (only with sensitive trace data on) and what came back.
     const input = interaction.capturesCallContent
-      ? [
-          ...(data.type === 'response' && !nested ? agentPrompt(run) : []),
-          ...(data.type === 'response' ? responseInput(data._input) : chatInput(data.input)),
-        ]
+      ? contentProjection(
+          {
+            input: data.type === 'generation' ? data.input : undefined,
+            responseInput: data.type === 'response' ? data._input : undefined,
+          },
+          (view) => [
+            ...(data.type === 'response' && !nested ? agentPrompt(run) : []),
+            ...(data.type === 'response'
+              ? responseInput(view.responseInput)
+              : chatInput(view.input)),
+          ],
+        )
       : [];
+    let capturedRaw = node.span?.ctx.spanAttributes?.['gen_ai.output.messages'];
+    const projectedRaw =
+      capturedRaw === undefined
+        ? raw
+        : object(
+            data.type === 'generation' && Array.isArray(capturedRaw)
+              ? (capturedRaw[0] as unknown)
+              : capturedRaw,
+          );
+    const projectedInput = node.span?.ctx.spanAttributes?.['gen_ai.input.messages'];
     const content: CallContent = interaction.capturesCallContent
-      ? { inputMessages: input.length ? input : undefined, ...callOutput(raw) }
+      ? {
+          inputMessages:
+            projectedInput === undefined
+              ? input
+              : contentProjection(projectedInput, (view) => [
+                  ...(data.type === 'response' && !nested ? agentPrompt(run) : []),
+                  ...(data.type === 'response' ? responseInput(view) : chatInput(view)),
+                ]),
+          ...{
+            outputText: contentProjection(projectedRaw, (view) => {
+              capturedRaw = stripBinary(view);
+              return callOutput(view).outputText;
+            }),
+            outputToolCalls: contentProjection(projectedRaw, (view) => {
+              capturedRaw = stripBinary(view);
+              return callOutput(view).outputToolCalls;
+            }),
+          },
+        }
       : {};
     if (failed && !nested) {
-      // Recorded with the run's error, which this failure raises.
+      // Recorded with the run's error, which this failure raises: keep what the span held now.
+      const shared = new WeakMap<object, unknown>();
+      const detach = <T>(value: T): T =>
+        interaction.captureCallback(() => captureValue<T>(value, undefined, shared, shared));
+      for (const key of ['inputMessages', 'outputText', 'outputToolCalls'] as const)
+        if (content[key] !== undefined)
+          (content as Record<string, unknown>)[key] = detach(content[key]);
       run.failedCall = {
         usage,
         responseId: data.type === 'response' ? (data.response_id ?? text(raw?.id)) : text(raw?.id),
@@ -1390,7 +1442,13 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       ...content,
     });
     // The run's own tool calls as the model makes them (a nested run's tools are not tracked).
-    if (!nested && !failed) recordRawToolCalls(interaction, raw, agentName);
+    if (!nested && !failed)
+      recordRawToolCalls(
+        interaction,
+        raw,
+        agentName,
+        capturedRaw as Record<string, unknown> | undefined,
+      );
   }
 }
 
@@ -1424,12 +1482,18 @@ function recordRawToolCalls(
   interaction: Interaction,
   raw: Record<string, unknown> | undefined,
   agentName: string | undefined,
+  capturedRaw?: Record<string, unknown>,
 ): void {
   const calls = rawToolCalls(raw);
+  const capturedCalls = capturedRaw === undefined ? undefined : rawToolCalls(capturedRaw);
   if (calls.length)
     interaction.recordToolCall(
       calls.length,
-      calls.map((call) => ({ ...call, agentName })),
+      calls.map((call, index) => ({
+        ...call,
+        agentName,
+        ...(capturedCalls ? { capturedArgs: capturedCalls[index]?.args } : {}),
+      })),
     );
 }
 
