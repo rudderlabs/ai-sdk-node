@@ -408,7 +408,8 @@ it('emits declared events for tools added by a pause redactor before clearing th
     captureContent: true,
     toolBreakdown: true,
     redact: (text) => {
-      i.recordToolCall(1, [{ name: 'lookup', id: 'redactor-tool' }]);
+      // With an ID the pause would wait on it (SDK-6017); without one it is counted now.
+      i.recordToolCall(1, [{ name: 'lookup' }]);
       return text;
     },
     eventRules: {
@@ -426,10 +427,7 @@ it('emits declared events for tools added by a pause redactor before clearing th
   const i = startInteraction({ userId: 'u', emitPrompt: false });
   i.pause({ responseText: 'approval' });
   expect(analytics.names()).toEqual(['lookup_done', 'ai_response_received']);
-  expect(analytics.one('lookup_done').properties).toMatchObject({
-    tool_call_id: 'redactor-tool',
-    tool_status: 'unknown',
-  });
+  expect(analytics.one('lookup_done').properties).toMatchObject({ tool_status: 'unknown' });
   expect(last(analytics).tool_call_count).toBe(1);
   expect(last(analytics).total_tokens).toBe(12);
   i.resume();
@@ -898,7 +896,8 @@ it.each([
   });
   const i = startInteraction({ userId: 'u', emitPrompt: false });
   i.recordCall({ ...call, responseId: 'initial' });
-  i.recordToolCall(1, [{ id: 'tool', name: 'lookup' }]);
+  // No ID: the pause does not wait on it (SDK-6017), so its rules run at pause.
+  i.recordToolCall(1, [{ name: 'lookup' }]);
   i.beforeEnd(() => {
     if (source === 'finalizer') reenter();
     if (source === 'onError-call') i.recordCall({ ...call, responseId: 'overflow' });
@@ -1006,8 +1005,9 @@ it.each(['call', 'tool'])('publishes the capped %s before onError can pause', (k
     i.recordCall(call);
     i.recordCall(call);
   } else {
-    i.recordToolCall(1, [{ id: 'a', name: 'a' }]);
-    i.recordToolCall(1, [{ id: 'b', name: 'b' }]);
+    // Ran already: the pause does not wait on it (SDK-6017).
+    i.recordToolCall(1, [{ id: 'a', name: 'a', error: false }]);
+    i.recordToolCall(1, [{ id: 'b', name: 'b', error: false }]);
   }
   expect(snapshot).toBeDefined();
   expect(last(analytics)[kind === 'call' ? 'llm_call_count' : 'tool_call_count']).toBe(2);
@@ -1866,8 +1866,11 @@ describe('review round 4', () => {
     const original = startInteraction({ userId: 'u', emitPrompt: false });
     deliverDuring(analytics, () => {
       original.recordToolCall(1, [{ name: 'lookup', id: 't1' }]);
+      // Its agent's next call ends the wait (SDK-6017), so its rules are frozen at pause.
+      original.recordCall(call);
     });
     const snapshot = original.pause();
+    expect(snapshot?.pending_tools?.[0]?.rule_outcome).toBeDefined();
     expect(snapshot?.pending_tools?.[0]?.rule_outcome).not.toHaveProperty('result_size_bytes');
     const i = startInteraction({ resume: snapshot });
     expect(i.id).toBe(original.id);
@@ -1880,8 +1883,11 @@ describe('review round 4', () => {
       let i = startInteraction({ userId: 'u', emitPrompt: false });
       deliverDuring(analytics, () => {
         i.recordToolCall(1, [{ name: 'lookup', id: 't1' }]);
+        // Its agent's next call ends the wait (SDK-6017), so its rules are frozen at pause.
+        i.recordCall(call);
       });
       const snapshot = i.pause();
+      expect(snapshot?.pending_tools?.[0]?.rule_outcome).toBeDefined();
       if (json) i = startInteraction({ resume: portable(snapshot) });
       i.resume();
       i.recordToolResult('t1', { result: 'abcd', error: false });

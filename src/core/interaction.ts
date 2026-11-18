@@ -476,6 +476,17 @@ interface RecordedTool {
   fired?: boolean;
   /** A tool span already completed this call. */
   spanMatched?: boolean;
+  /** Its own agent, else the latest model call's when it was recorded: that agent's next call settles the wait. */
+  agentKey?: string;
+  /** Order in its segment; a carried tool starts the next segment at 0, before every new call. */
+  order?: number;
+  /** Stamp of the model call whose agent it took, so a merge that names that agent re-keys it. */
+  keyCall?: number | undefined;
+  /**
+   * Recorded past the cap but possibly waiting on an approval: kept so a pause can carry it.
+   * Until then it counts by identity only, with no outcome or event, as folded tools do.
+   */
+  capped?: boolean | undefined;
 }
 
 const TOOL_STATUS = (tool: RecordedTool) =>
@@ -597,6 +608,8 @@ interface RecordedCall {
   callEventPending?: boolean;
   /** 1-based order of the call in its interaction (the first call a folded or aggregate report stands for). */
   callIndex?: number;
+  /** Its stamp in the segment's order of model and tool calls (SDK-6017). */
+  order?: number | undefined;
   spanId?: string | undefined;
   /** Masked input and output text, until the call event is sent. */
   content?: CallContent | undefined;
@@ -789,6 +802,7 @@ const PENDING_TOOL_FIELDS: PendingFields = [
   ['raw_name', 'rawName', 's'],
   ['tool_call_id', 'id', 's'],
   ['agent_name', 'agentName', 's'],
+  ['agent_key', 'agentKey', 's'],
   ['mcp_server', 'mcpServer', 's'],
   ['parent_tool', 'parentTool', 's'],
   ['call_count', 'calls', 'i'],
@@ -1166,6 +1180,11 @@ export class Interaction {
   /** Tool calls past `maxCallsPerInteraction`, folded per breakdown identity. */
   readonly #toolOverflow = new Map<string, RecordedTool>();
   readonly #toolsById = new Map<string, RecordedTool>();
+  /** Order of the latest model or tool call in this segment, and of each agent's latest model call. */
+  #order = 0;
+  readonly #agentCalls = new Map<string, number>();
+  /** Agent of the latest model call in this segment; '' when it had none. */
+  #lastAgent = '';
   /** Refused at `maxOpenInteractions`: runs as a no-op. */
   readonly #untracked: boolean;
   #outcome:
@@ -1307,7 +1326,7 @@ export class Interaction {
     return this.#calls.length;
   }
 
-  /** @internal Tool calls stored with their details (at most `maxCallsPerInteraction`). */
+  /** @internal Tool calls stored with their details (at most twice `maxCallsPerInteraction`). */
   get storedTools(): number {
     return this.#tools.length;
   }
@@ -1695,7 +1714,9 @@ export class Interaction {
 
     // Publish the enrichment before invoking user code so nested repeats price all metadata.
     if (repeat && retained) {
+      const named = !nonEmpty(retained.agentName);
       Object.assign(retained, merged);
+      if (named && nonEmpty(retained.agentName)) this.#restampCall(retained);
       retained.pricingRevision = (retained.pricingRevision ?? 0) + 1;
     }
 
@@ -1838,7 +1859,10 @@ export class Interaction {
             (earlier.callPurpose === undefined && recorded.callPurpose !== undefined) ||
             (earlier.byok === undefined && recorded.byok !== undefined) ||
             (earlier.fallbackUsed === undefined && recorded.fallbackUsed !== undefined);
-          earlier.agentName ??= recorded.agentName;
+          if (!nonEmpty(earlier.agentName) && nonEmpty(recorded.agentName)) {
+            earlier.agentName = recorded.agentName;
+            this.#restampCall(earlier);
+          }
           earlier.callPurpose ??= recorded.callPurpose;
           // A repeat published its flags before user code; do not restore stale flags after reentry.
           if (!repeat && !(earlier === retained && earlier.matched)) {
@@ -1867,6 +1891,7 @@ export class Interaction {
     this.#callCount++;
     recorded.reportSequence = this.#callCount;
     this.#writes++;
+    this.#stampCall(recorded);
     recorded.callIndex = this.#callSeq + 1;
     this.#callSeq += callCount;
     this.#noteCallOutcome(recorded);
@@ -1920,7 +1945,9 @@ export class Interaction {
     // A twin that stands for more calls takes more places in `call_index`.
     this.#callSeq += Math.max(0, later.callCount - kept.callCount);
     kept.pricingRevision = (kept.pricingRevision ?? 0) + 1;
+    const named = !nonEmpty(kept.agentName);
     mergeTwin(kept, later);
+    if (named && nonEmpty(kept.agentName)) this.#restampCall(kept);
     // A merge does not advance the call count. Drop a generic app hint when
     // the latest report supplies a specific provider or finish-reason hint.
     if (
@@ -1958,6 +1985,33 @@ export class Interaction {
     }
     // A failure learned after a success must remain unresolved for tasks.
     if (latest && this.#lastOk) this.#lastOk.seq = Math.min(this.#lastOk.seq, this.#callCount - 2);
+  }
+
+  /** A model call by an agent settles the wait on that agent's earlier tool calls (SDK-6017). */
+  #stampCall(call: RecordedCall): void {
+    this.#lastAgent = nonEmpty(call.agentName) ?? '';
+    call.order = ++this.#order;
+    this.#agentCalls.set(this.#lastAgent, call.order);
+  }
+
+  /**
+   * A merge named the agent of a call stamped without one: its stamp moves to that agent, with
+   * the tools that took its empty key, as if the call had been recorded with the agent (SDK-6017).
+   */
+  #restampCall(call: RecordedCall): void {
+    const agent = nonEmpty(call.agentName);
+    // A folded call keeps only totals, under the agent it was folded with.
+    if (agent === undefined || call.order === undefined || !this.#calls.includes(call)) return;
+    if (this.#agentCalls.get(this.#lastAgent) === call.order) this.#lastAgent = agent;
+    const agentless = this.#allCalls().filter((c) => !nonEmpty(c.agentName));
+    const latest = Math.max(0, ...agentless.map((c) => c.order ?? 0));
+    if (latest) this.#agentCalls.set('', latest);
+    else this.#agentCalls.delete('');
+    this.#agentCalls.set(agent, Math.max(this.#agentCalls.get(agent) ?? 0, call.order));
+    for (const tool of this.#tools) if (tool.keyCall === call.order) tool.agentKey = agent;
+    // A tick of its own: a pause in progress settles its tool events again.
+    this.#order++;
+    this.#writes++;
   }
 
   #admitSeen(key: string, call: RecordedCall): void {
@@ -2029,6 +2083,20 @@ export class Interaction {
     this.#callCount -= skipped.size;
     calls.length = 0;
     calls.push(...before.filter((c) => !skipped.has(c)));
+    // Filtered reports must not end an approval wait. Keep the original order of surviving
+    // calls (including folded calls), so a genuine later model call still settles its tools.
+    this.#agentCalls.clear();
+    this.#lastAgent = '';
+    let latestOrder = 0;
+    for (const call of this.#allCalls()) {
+      const agent = nonEmpty(call.agentName) ?? '';
+      const order = call.order ?? 0;
+      this.#agentCalls.set(agent, Math.max(this.#agentCalls.get(agent) ?? 0, order));
+      if (order > latestOrder) {
+        latestOrder = order;
+        this.#lastAgent = agent;
+      }
+    }
     for (const call of this.#calls)
       if (call.reportSequence !== undefined)
         call.reportSequence -= removedBefore(call.reportSequence);
@@ -2100,11 +2168,13 @@ export class Interaction {
 
   /** A call past `maxCallsPerInteraction`: only its totals are kept, in its breakdown group. */
   #fold(call: RecordedCall, max: number): void {
-    if (!this.#overflow.size && !this.#toolOverflow.size) this.#capReached(max);
+    if (this.#underCap()) this.#capReached(max);
     const key = breakdownKey(call);
     const folded = this.#overflow.get(key);
-    if (folded) foldCall(folded, call);
-    else {
+    if (folded) {
+      foldCall(folded, call);
+      folded.order = call.order;
+    } else {
       const first: RecordedCall = {
         ...call,
         matched: true,
@@ -2187,9 +2257,20 @@ export class Interaction {
         );
       }
       if (call.span && tool) tool.spanMatched = true;
+      const ran =
+        call.span === true || typeof call.error === 'boolean' || call.result !== undefined;
+      const candidate =
+        call.structuredCandidate === true ||
+        (rawName !== undefined && rawName === currentCallDetails()?.forcedToolName);
+      if (tool?.capped) {
+        // Counted when it was recorded; past the cap its outcome and event are dropped.
+        if (ran) tool.settled = true;
+        continue;
+      }
       if (!tool) {
         tool = emptyTool();
-        if (!this.#addTool(tool)) {
+        const mayWait = id !== undefined && !call.localId && !ran && !candidate;
+        if (!this.#addTool(tool, call.agentName, mayWait)) {
           // Past the cap: its identity is counted, its outcome and event dropped (as Python and Go).
           tool.name = normalized.name;
           tool.mcpServer = normalized.mcpServer;
@@ -2201,8 +2282,7 @@ export class Interaction {
         if (id) this.#toolsById.set(id, tool);
       }
       if (id && !call.localId) tool.id ??= id;
-      if (call.structuredCandidate || (rawName && rawName === currentCallDetails()?.forcedToolName))
-        tool.structuredCandidate = true;
+      if (candidate) tool.structuredCandidate = true;
       if (call.span || call.result !== undefined) tool.resultSeen = true;
       tool.rawName ??= rawName;
       tool.name ??= normalized.name;
@@ -2215,16 +2295,29 @@ export class Interaction {
     }
   }
 
-  /** Stores a new tool call; `false` past `maxCallsPerInteraction`, where it is folded instead. */
-  #addTool(tool: RecordedTool): boolean {
+  /**
+   * Stores a new tool call; `false` past `maxCallsPerInteraction`, where it is folded instead.
+   * One that may wait on an approval (`mayWait`) is still stored past the cap, as many again at
+   * most, so that a pause can carry it instead of counting it twice (SDK-6017).
+   */
+  #addTool(tool: RecordedTool, agentName?: string, mayWait = false): boolean {
     const max = state.config.limits.maxCallsPerInteraction;
-    if (this.#tools.length < max) {
-      this.#tools.push(tool);
-      this.#writes++;
-      return true;
-    }
-    if (!this.#overflow.size && !this.#toolOverflow.size) this.#capReached(max);
-    return false;
+    const capped = this.#tools.length >= max;
+    if (capped && this.#underCap()) this.#capReached(max);
+    if (capped && !(mayWait && this.#tools.length < 2 * max)) return false;
+    // Wrappers record a call's tools right after it, so those take that call's agent.
+    tool.agentKey = nonEmpty(agentName) ?? this.#lastAgent;
+    if (!nonEmpty(agentName)) tool.keyCall = this.#agentCalls.get(this.#lastAgent);
+    tool.order = ++this.#order;
+    if (capped) tool.capped = true;
+    this.#tools.push(tool);
+    this.#writes++;
+    return true;
+  }
+
+  /** Nothing went past the cap in this segment yet: the first time is reported. */
+  #underCap(): boolean {
+    return !this.#overflow.size && !this.#toolOverflow.size && !this.#tools.at(-1)?.capped;
   }
 
   /** A tool call past the cap: counted in its `tool_breakdown` identity only. */
@@ -2259,6 +2352,11 @@ export class Interaction {
                 )
               : undefined;
         if (!tool || !result || typeof result !== 'object') return;
+        if (tool.capped) {
+          // It ran: counted when recorded, its outcome and event dropped past the cap.
+          tool.settled = true;
+          return;
+        }
         tool.resultSeen = true;
         mergeToolResult(tool, result);
         this.#toolEvent(tool);
@@ -2510,7 +2608,17 @@ export class Interaction {
   #pause({ reason, responseText, extraProperties }: PauseOptions): PausedInteraction | undefined {
     // A synchronous callback cannot wait for its own pause to finish.
     if (this.ended || this.#untracked || this.#pausing) return undefined;
-    if (this.#pausedAt !== undefined) return this.#snapshot();
+    if (this.#pausedAt !== undefined) {
+      // A tool settled since the pause has its result only here: its rules freeze into the snapshot.
+      // One still without an outcome keeps them for its result.
+      this.#pausing = true;
+      try {
+        this.#freezeToolRules(true);
+      } finally {
+        this.#pausing = false;
+      }
+      return this.#snapshot();
+    }
     this.#pausing = true;
     this.#pauseCount++;
     this.#endAfterStreams = false;
@@ -2528,7 +2636,7 @@ export class Interaction {
       };
       // Calls whose outcome never arrived are sent now, as unknown: the next segment starts empty.
       for (const tool of this.#tools)
-        if (!this.#structuredPending(tool)) safe(() => this.#toolEvent(tool, true), 'pause');
+        if (!this.#carried(tool)) safe(() => this.#toolEvent(tool, true), 'pause');
       this.#filterSpanCalls();
       const extras = this.#callback(() => customProperties(extraProperties, this.capture));
       const built = safe(
@@ -2544,11 +2652,11 @@ export class Interaction {
             () => {
               // Redactors can add tools, and delivering events can record more calls and tools. They
               // belong to this segment: settle their events, until none is added, before its totals.
+              // The monotonic counter includes calls, tools and agent changes that can end a wait.
               for (let writes = -1; writes !== this.#writes;) {
                 writes = this.#writes;
                 for (const tool of this.#tools)
-                  if (!this.#structuredPending(tool))
-                    safe(() => this.#toolEvent(tool, true), 'pause');
+                  if (!this.#carried(tool)) safe(() => this.#toolEvent(tool, true), 'pause');
                 this.#filterSpanCalls();
                 this.#emitPendingCalls();
               }
@@ -2570,12 +2678,17 @@ export class Interaction {
       this.#last = this.#lastOk = this.#outcome = this.#primary = undefined;
       // Forget call detail while retaining the bounded response-ID history.
       for (const key of this.#seen.keys()) this.#seen.set(key, undefined);
-      const structured = this.#tools.filter((tool) => this.#structuredPending(tool));
+      const carried = this.#tools.filter((tool) => this.#carried(tool));
       this.#tools.length = 0;
-      this.#tools.push(...structured);
+      this.#tools.push(...carried);
       this.#toolOverflow.clear();
       this.#toolsById.clear();
-      for (const tool of structured) if (tool.id) this.#toolsById.set(tool.id, tool);
+      for (const tool of carried) {
+        // Carried into a new segment, it is an ordinary tool there, as after a JSON restore.
+        tool.capped = undefined;
+        if (tool.id) this.#toolsById.set(tool.id, tool);
+      }
+      this.#restartOrder();
       this.#clientDisconnected = false;
       this.#firstToken = this.#spanResponseText = undefined;
       this.#spanResponseSource = this.#answerSource = undefined;
@@ -2585,7 +2698,11 @@ export class Interaction {
       if (props) this.#send('ai_response_received', () => fitResponseProperties(props, droppable));
       if (state.openInteractions.get(this.id)?.deref() === this)
         state.openInteractions.delete(this.id);
+      // Delivery can record calls and tools: order them as a JSON restore does, before the freeze
+      // decides which tools still wait and again after its rules ran.
+      this.#restartOrder();
       this.#freezeToolRules();
+      this.#restartOrder();
       this.#orderSeen();
       return this.#snapshot();
     } finally {
@@ -2730,10 +2847,31 @@ export class Interaction {
       if (!p || typeof p !== 'object') continue;
       const t = restorePending(p, PENDING_TOOL_FIELDS) as unknown as RecordedTool;
       if (p.rule_outcome !== undefined) t.ruleOutcome = p.rule_outcome as RuleOutcome;
-      if (p.overflow === true) this.#foldTool(t);
-      else this.#tools.push(t);
-      if (t.id && p.overflow !== true) this.#toolsById.set(t.id, t);
+      // An overflow record with an ID that never ran was kept past the cap, in case a pause waits on it.
+      const capped = p.overflow === true && t.id !== undefined && !t.settled;
+      if (capped) t.capped = true;
+      if (p.overflow === true && !capped) this.#foldTool(t);
+      else {
+        this.#tools.push(t);
+        if (t.id) this.#toolsById.set(t.id, t);
+      }
     }
+    this.#restartOrder();
+  }
+
+  /**
+   * A segment after a pause starts with its carried and pending tools, then the calls recorded
+   * during pause delivery: the order a JSON snapshot can rebuild, so both resume paths agree.
+   */
+  #restartOrder(): void {
+    this.#order = 0;
+    this.#agentCalls.clear();
+    this.#lastAgent = '';
+    for (const tool of this.#tools) {
+      tool.order = 0;
+      tool.keyCall = undefined;
+    }
+    for (const call of this.#allCalls()) this.#stampCall(call);
   }
 
   /** Canonical snapshot order also determines in-process history eviction. */
@@ -2814,12 +2952,14 @@ export class Interaction {
         ...pendingRecord(
           {
             ...t,
-            resultSeen: t.structuredCandidate ? t.resultSeen : undefined,
+            // resultSeen stays: seen without an outcome (a duration-only result) still ends a wait.
             eventEmitted: t.structuredCandidate ? t.eventEmitted : undefined,
           },
           PENDING_TOOL_FIELDS,
         ),
-        ...(this.#tools.includes(t) ? {} : { overflow: true }),
+        // An empty key differs from an agent named later: restore must not fall back to that name.
+        ...(t.agentKey === '' && t.agentName ? { agent_key: '' } : {}),
+        ...(this.#tools.includes(t) && !t.capped ? {} : { overflow: true }),
         ...(t.ruleOutcome ? { rule_outcome: t.ruleOutcome } : {}),
       }));
     const optional: Array<[keyof PausedInteraction, string | undefined]> = [
@@ -2934,6 +3074,11 @@ export class Interaction {
       this.#pausedMs += Math.max(0, Date.now() - this.#pausedAt);
       this.#pausedAt = undefined;
       this.#restart();
+      // Never resumed: a tool the pause still waits on never ran, so nothing counts it (SDK-6017).
+      for (const tool of this.#tools.filter((t) => this.#awaited(t))) {
+        this.#tools.splice(this.#tools.indexOf(tool), 1);
+        if (tool.id) this.#toolsById.delete(tool.id);
+      }
     }
     // Calls whose outcome never arrived are sent now, as unknown.
     for (const tool of this.#tools)
@@ -3049,10 +3194,14 @@ export class Interaction {
     return p;
   }
 
-  /** Freezes deferred rules while raw values are still available, after pause delivery. */
-  #freezeToolRules(): void {
+  /**
+   * Freezes deferred rules while raw values are still available, after pause delivery. A tool the
+   * pause waits on now, whenever it was recorded, is left out: its rules run when it settles.
+   */
+  #freezeToolRules(settledOnly = false): void {
     for (const tool of this.#tools) {
-      if (tool.fired || tool.ruleOutcome || !tool.name) continue;
+      if (tool.fired || tool.ruleOutcome || !tool.name || this.#awaited(tool)) continue;
+      if (settledOnly && !tool.settled) continue;
       const rule = state.config.toolRules.get(tool.rawName ?? tool.name);
       if (!rule) continue;
       tool.ruleOutcome = this.#toolRuleOutcome(tool);
@@ -3095,6 +3244,27 @@ export class Interaction {
     return tool.structuredCandidate === true && !tool.resultSeen && !tool.eventEmitted;
   }
 
+  /**
+   * Requested by the model and not run yet (awaiting an approval), and its agent made no later
+   * call: the pause waits on it, so the segment that runs it counts it (SDK-6017).
+   */
+  #awaited(tool: RecordedTool): boolean {
+    return (
+      tool.id !== undefined &&
+      !tool.settled &&
+      !tool.resultSeen &&
+      !tool.fired &&
+      !tool.structuredCandidate &&
+      // A snapshot written before agent_key keys a restored tool by its own agent.
+      (this.#agentCalls.get(tool.agentKey ?? tool.agentName ?? '') ?? 0) <= (tool.order ?? 0)
+    );
+  }
+
+  /** Left out of a paused segment and kept for the next one. */
+  #carried(tool: RecordedTool): boolean {
+    return this.#structuredPending(tool) || this.#awaited(tool);
+  }
+
   /** Sends the declared tool event of a settled call (any call when `final`), once. */
   #toolEvent(tool: RecordedTool, final = false): void {
     return this.#callback(() => {
@@ -3102,6 +3272,7 @@ export class Interaction {
         this.ended ||
         this.#pausedAt !== undefined ||
         tool.fired ||
+        tool.capped ||
         !tool.name ||
         (!tool.settled && !final)
       )
@@ -3327,9 +3498,9 @@ export class Interaction {
         k: 'callCount' | 'inputTokens' | 'outputTokens' | 'cachedInputTokens' | 'cacheWriteTokens',
       ) => calls.reduce((a, c) => a + c[k], 0);
       p.llm_call_count = sum('callCount');
-      // Pending forced tools stay in the snapshot; count them only once their outcome is known.
+      // Pending forced tools and tools the pause waits on stay in the snapshot; a later segment counts them.
       const tools = [...this.#tools, ...this.#toolOverflow.values()].filter(
-        (tool) => status !== 'paused' || !this.#structuredPending(tool),
+        (tool) => status !== 'paused' || !this.#carried(tool),
       );
       p.tool_call_count = tools.reduce((a, t) => a + t.calls, 0);
       // A cancelled turn with no recorded call has unknown usage: omit it rather than report a free turn.

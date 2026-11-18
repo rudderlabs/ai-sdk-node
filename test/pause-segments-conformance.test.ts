@@ -6,6 +6,7 @@ import {
   type Interaction,
   type LlmCall,
   type PausedInteraction,
+  type ResponseStatus,
   type ToolCall,
 } from '../src/index.ts';
 import { setup } from './helpers.ts';
@@ -37,9 +38,11 @@ type Step =
         name: string;
         result?: unknown;
         error?: boolean;
+        error_type?: string;
         agent_name?: string;
       }>;
     }
+  | { op: 'record_tool_result'; id: string; result?: unknown; error?: boolean; error_type?: string }
   | { op: 'on_event'; event: string; steps: Step[] }
   | { op: 'on_redact'; text: string; steps: Step[] }
   | {
@@ -51,7 +54,7 @@ type Step =
       pending_call_omit?: string[];
     }
   | { op: 'resume' }
-  | { op: 'end' };
+  | { op: 'end'; status?: ResponseStatus };
 
 interface Case {
   name: string;
@@ -59,7 +62,9 @@ interface Case {
   config: {
     credits?: { per_input_token: number; byok_multiplier: number; on_hook: Step[][] };
     emit_llm_calls?: boolean;
+    emit_spans?: boolean;
     capture_content?: boolean;
+    tool_breakdown?: boolean;
     max_calls_per_interaction?: number;
     event_rules?: { tools: Record<string, string> };
   };
@@ -107,7 +112,9 @@ it.each(fixture.cases.filter((c) => !c.sdks || c.sdks.includes('node')))(
         return text;
       },
       emitLlmCalls: config.emit_llm_calls ?? false,
+      emitSpans: config.emit_spans ?? false,
       captureContent: config.capture_content ?? false,
+      toolBreakdown: config.tool_breakdown ?? false,
       ...(config.event_rules ? { eventRules: config.event_rules } : {}),
       // Limits outlive setup(): reset them for the cases that set none.
       limits: config.max_calls_per_interaction
@@ -163,9 +170,16 @@ it.each(fixture.cases.filter((c) => !c.sdks || c.sdks.includes('node')))(
             agentName: c.agent_name,
             ...(c.result === undefined ? {} : { result: c.result }),
             ...(c.error === undefined ? {} : { error: c.error }),
+            ...(c.error_type === undefined ? {} : { errorType: c.error_type }),
           }));
           interaction.recordToolCall(calls.length, calls);
-        } else if (step.op === 'on_event') hooks.push({ event: step.event, steps: step.steps });
+        } else if (step.op === 'record_tool_result')
+          interaction.recordToolResult(step.id, {
+            ...(step.result === undefined ? {} : { result: step.result }),
+            ...(step.error === undefined ? {} : { error: step.error }),
+            ...(step.error_type === undefined ? {} : { errorType: step.error_type }),
+          });
+        else if (step.op === 'on_event') hooks.push({ event: step.event, steps: step.steps });
         else if (step.op === 'on_redact') redactors.push({ text: step.text, steps: step.steps });
         else if (step.op === 'pause') {
           const snapshot = interaction.pause();
@@ -184,7 +198,7 @@ it.each(fixture.cases.filter((c) => !c.sdks || c.sdks.includes('node')))(
             interaction = startInteraction({ resume: stored });
           }
         } else if (step.op === 'resume') interaction.resume();
-        else interaction.end();
+        else interaction.end(step.status ? { status: step.status } : {});
       }
     };
     run(steps);
