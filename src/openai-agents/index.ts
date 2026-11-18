@@ -28,9 +28,10 @@ import {
   addTraceProcessor,
   getCurrentSpan,
   getGlobalTraceProvider,
+  Agent,
+  Runner,
 } from '@openai/agents';
 import type {
-  Agent,
   AgentInputItem,
   MCPToolMetaResolver,
   Model,
@@ -38,7 +39,6 @@ import type {
   ModelProvider,
   NonStreamRunOptions,
   RunResult,
-  Runner,
   RunState,
   SpanData,
   StreamedRunResult,
@@ -173,16 +173,21 @@ interface RunTracking {
 type AnyAgent = Agent<any, any>;
 const runs = new AsyncLocalStorage<RunTracking>();
 const modelCalls = new AsyncLocalStorage<ModelCall>();
+// App listeners can launch work that outlives synchronous event dispatch. Its async resources
+// retain this mark; the runner's continuation resumes outside it.
+const listeners = new AsyncLocalStorage<boolean>();
 
 /**
  * Whether work started now is the run's own. An interaction the app activates inside the run
  * (`aiInteraction`, `aiTask`, `interaction.run`; a join alone does not count) owns the work started
  * in it, with its capture policy. Re-activating the run's own interaction keeps it the run's.
+ * App listeners and their spawned work follow the normal ambient ownership rules instead.
  */
 function ownedByRun(run: RunTracking): boolean {
   return (
-    state.activationStore.getStore() === run.activation ||
-    currentInteraction() === continuedInteraction(run.interaction)
+    !listeners.getStore() &&
+    (state.activationStore.getStore() === run.activation ||
+      currentInteraction() === continuedInteraction(run.interaction))
   );
 }
 
@@ -192,7 +197,7 @@ function owningRun(): RunTracking | undefined {
   return run && !run.finished && ownedByRun(run) ? run : undefined;
 }
 
-/** Inside a tracked run, under an interaction the app activated there: recorded like a nested run. */
+/** Independent listener work or an interaction activated inside a run: recorded like a nested run. */
 function explicitlyScoped(): boolean {
   const run = runs.getStore();
   return run !== undefined && !ownedByRun(run);
@@ -302,7 +307,8 @@ function observeSafely<T>(instance: object, reason: string, fn: () => T): T | un
 }
 
 type ObservedMethods = Pick<Model, 'getResponse' | 'getStreamedResponse'> &
-  Pick<ModelProvider, 'getModel'>;
+  Pick<ModelProvider, 'getModel'> &
+  Pick<Runner, 'emit'>;
 
 /** Patch only the prototype that owns a method, preserving its descriptor and receiver. */
 function patchMethod<K extends keyof ObservedMethods>(
@@ -539,6 +545,17 @@ function observeProvider(provider: ModelProvider): void {
 
 let eagerModels: Promise<void> | undefined;
 async function observeKnownClasses(): Promise<void> {
+  // Patch the dispatch boundary, preserving on/once/off identity, ordering, receiver, return
+  // value and thrown errors. Both classes inherit it, including agents reached by handoffs.
+  for (const emitter of [Agent.prototype, Runner.prototype])
+    patchMethod(
+      Object.create(emitter) as object,
+      'emit',
+      (original) =>
+        function (this: Runner, ...args) {
+          return listeners.run<boolean>(true, () => Reflect.apply(original, this, args));
+        },
+    );
   for (const modelClass of [OpenAIResponsesModel, OpenAIChatCompletionsModel])
     observeModel(Object.create(modelClass.prototype) as Model);
   observeProvider(Object.create(OpenAIProvider.prototype) as ModelProvider);
@@ -1064,6 +1081,8 @@ interface SpanNode {
   joined?: boolean | undefined;
   /** Started inside a tracked run under an interaction the app activated there: not the run's own. */
   scoped?: boolean | undefined;
+  /** App listener work can outlive the run and its trace. */
+  listener?: boolean | undefined;
 }
 
 // Processors are awaited sequentially by Agents, so their callbacks cannot capture
@@ -1074,6 +1093,7 @@ interface StartOwner {
   interaction: Interaction | undefined;
   /** See {@link SpanNode.scoped}. */
   scoped?: boolean | undefined;
+  listener?: boolean | undefined;
 }
 interface StartCapture {
   owners: WeakMap<Span<SpanData>, StartOwner>;
@@ -1122,6 +1142,7 @@ function observeSpanStarts(): { capture: StartCapture; release: () => void } {
             owners.set(this, {
               interaction: run ? run.interaction : currentInteraction(),
               scoped: explicitlyScoped(),
+              listener: listeners.getStore(),
             });
           }
         }, WHERE);
@@ -1309,8 +1330,16 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       !this.#activeTraces.has(trace.traceId)
     ) {
       safe(() => {
-        for (const id of this.#traces.get(trace.traceId) ?? []) this.#spans.delete(id);
-        this.#traces.delete(trace.traceId);
+        const ids = this.#traces.get(trace.traceId);
+        for (const id of ids ?? []) {
+          const node = this.#spans.get(id);
+          if (node?.listener && !node.sdkSpan?.endedAt) continue;
+          if (node?.listener && node.sdkSpan) this.#record(node.sdkSpan);
+          this.#spans.delete(id);
+          ids?.delete(id);
+        }
+        if (!ids?.size) this.#traces.delete(trace.traceId);
+        this.#endedTraces.add(trace.traceId);
       }, WHERE);
       return Promise.resolve();
     }
@@ -1331,6 +1360,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
         const call = scoped ? undefined : modelCalls.getStore();
         if (call?.adapter && span.spanData.type === 'generation') call.span = span;
         this.#spans.set(span.spanId, {
+          sdkSpan: span,
           parentId: span.parentId,
           type: span.spanData.type,
           agentName: span.spanData.type === 'agent' ? span.spanData.name : undefined,
@@ -1338,6 +1368,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
           run: runs.getStore(),
           call,
           scoped,
+          listener: origin?.listener ?? listeners.getStore(),
         });
         this.#modelCallStarted(span);
         const ids =
@@ -1354,7 +1385,14 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
   onSpanEnd(span: Span<SpanData>): Promise<void> {
     if (this.#stopped || this.#retired.has(span)) return Promise.resolve();
     if (!state.config.emitSpans) {
-      safe(() => this.#record(span));
+      safe(() => {
+        this.#record(span);
+        if (this.#endedTraces.has(span.traceId)) {
+          this.#spans.delete(span.spanId);
+          this.#traces.get(span.traceId)?.delete(span.spanId);
+          if (!this.#traces.get(span.traceId)?.size) this.#traces.delete(span.traceId);
+        }
+      });
       return Promise.resolve();
     }
     return this.#onSpanEndWithSpans(span);
@@ -1388,15 +1426,20 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
         if (span.traceId === trace.traceId) this.#pendingEnds.delete(id);
       for (const id of this.#traces.get(trace.traceId) ?? []) {
         const node = this.#spans.get(id);
+        // Independent provider work launched by a listener settles under its original scope,
+        // even after the run closes its trace. Maps remain bounded if that work never settles.
+        if (node?.listener && !node.sdkSpan?.endedAt) continue;
+        if (node?.listener && node.sdkSpan) this.#record(node.sdkSpan);
         if (node?.sdkSpan?.endedAt) this.#recordIntegrationSpan(node.sdkSpan);
         else node?.span?.end('cancelled');
         node?.detach?.();
         if (node?.sdkSpan) this.#retired.add(node.sdkSpan);
         this.#spans.delete(id);
+        this.#traces.get(trace.traceId)?.delete(id);
       }
       if (!this.#spans.size && !this.#activeTraces.size)
         state.integrationSpanResolvers.delete(this.#resolve);
-      this.#traces.delete(trace.traceId);
+      if (!this.#traces.get(trace.traceId)?.size) this.#traces.delete(trace.traceId);
       // Late callbacks reuse the reserved IDs and destination until bounded eviction.
       this.#endedTraces.add(trace.traceId);
     }, WHERE);
@@ -1451,6 +1494,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
         call,
         joined: joins,
         scoped,
+        listener: origin?.listener ?? listeners.getStore(),
       });
       const data = span.spanData;
       const operation =
@@ -1751,7 +1795,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       : {};
     // The run's own turn failed under an interaction activated inside it (a scope in the run's
     // model or a guardrail): that one records the failure, so the run's error does not again.
-    if (failed && node.scoped && !inTool) {
+    if (failed && node.scoped && !node.listener && !inTool) {
       run.modelSpans = true;
       run.failedCall = undefined;
     }
@@ -1955,7 +1999,8 @@ async function begin(
 function runIn<T>(interaction: Interaction, run: RunTracking, fn: () => T): T {
   return interaction.run(() => {
     run.activation = state.activationStore.getStore();
-    return runs.run(run, fn);
+    // A nested tracked run started by a listener owns its models and its own listeners.
+    return listeners.run(false, () => modelCalls.exit(() => runs.run(run, fn)));
   });
 }
 
