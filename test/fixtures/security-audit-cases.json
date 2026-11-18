@@ -1,0 +1,796 @@
+{
+  "high": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "other": {
+        "severity": "high",
+        "via": [
+          {
+            "name": "other",
+            "title": "Other vulnerability",
+            "url": "https://github.com/advisories/GHSA-test-test-test",
+            "severity": "high",
+            "range": "<=4.0.7"
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 1,
+        "critical": 0,
+        "total": 1
+      }
+    }
+  },
+  "critical": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "other": {
+        "severity": "critical",
+        "via": [
+          {
+            "name": "other",
+            "title": "Other vulnerability",
+            "url": "https://github.com/advisories/GHSA-test-test-test",
+            "severity": "critical",
+            "range": "<=4.0.7"
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 0,
+        "critical": 1,
+        "total": 1
+      }
+    }
+  },
+  "moderate": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "other": {
+        "severity": "moderate",
+        "via": [
+          {
+            "name": "other",
+            "title": "Other vulnerability",
+            "url": "https://github.com/advisories/GHSA-test-test-test",
+            "severity": "moderate",
+            "range": "<=4.0.7"
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 1,
+        "high": 0,
+        "critical": 0,
+        "total": 1
+      }
+    }
+  },
+  "low": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "other": {
+        "severity": "low",
+        "via": [
+          {
+            "name": "other",
+            "title": "Other vulnerability",
+            "url": "https://github.com/advisories/GHSA-test-test-test",
+            "severity": "low",
+            "range": "<=4.0.7"
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 1,
+        "moderate": 0,
+        "high": 0,
+        "critical": 0,
+        "total": 1
+      }
+    }
+  },
+  "info": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "other": {
+        "severity": "info",
+        "via": [
+          {
+            "name": "other",
+            "title": "Other vulnerability",
+            "url": "https://github.com/advisories/GHSA-test-test-test",
+            "severity": "info",
+            "range": "<=4.0.7"
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 1,
+        "low": 0,
+        "moderate": 0,
+        "high": 0,
+        "critical": 0,
+        "total": 1
+      }
+    }
+  },
+  "skip-only": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "picomatch": {
+        "severity": "high",
+        "via": [
+          {
+            "name": "picomatch",
+            "title": "picomatch vulnerable to ReDoS through single-branch repeated extglobs",
+            "url": "https://github.com/advisories/GHSA-fc5q-39xc-vjpf",
+            "severity": "high",
+            "range": "<=4.0.7"
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 1,
+        "critical": 0,
+        "total": 1
+      }
+    }
+  },
+  "range-changed": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "picomatch": {
+        "severity": "high",
+        "via": [
+          {
+            "name": "picomatch",
+            "title": "picomatch vulnerable to ReDoS through single-branch repeated extglobs",
+            "url": "https://github.com/advisories/GHSA-fc5q-39xc-vjpf",
+            "severity": "high",
+            "range": "<4.0.8"
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 1,
+        "critical": 0,
+        "total": 1
+      }
+    }
+  },
+  "range-changed-inclusive": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "picomatch": {
+        "severity": "high",
+        "via": [
+          {
+            "name": "picomatch",
+            "title": "picomatch vulnerable to ReDoS through single-branch repeated extglobs",
+            "url": "https://github.com/advisories/GHSA-fc5q-39xc-vjpf",
+            "severity": "high",
+            "range": "<=4.0.8"
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 1,
+        "critical": 0,
+        "total": 1
+      }
+    }
+  },
+  "second-picomatch": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "picomatch": {
+        "severity": "high",
+        "via": [
+          {
+            "name": "picomatch",
+            "title": "picomatch vulnerable to ReDoS through single-branch repeated extglobs",
+            "url": "https://github.com/advisories/GHSA-fc5q-39xc-vjpf",
+            "severity": "high",
+            "range": "<=4.0.7"
+          },
+          {
+            "name": "other",
+            "title": "Other vulnerability",
+            "url": "https://github.com/advisories/GHSA-test-test-test",
+            "severity": "high",
+            "range": "<=4.0.7"
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 1,
+        "critical": 0,
+        "total": 1
+      }
+    }
+  },
+  "mixed-chain": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "parent": {
+        "severity": "high",
+        "via": ["picomatch", "other"]
+      },
+      "picomatch": {
+        "severity": "high",
+        "via": [
+          {
+            "name": "picomatch",
+            "title": "picomatch vulnerable to ReDoS through single-branch repeated extglobs",
+            "url": "https://github.com/advisories/GHSA-fc5q-39xc-vjpf",
+            "severity": "high",
+            "range": "<=4.0.7"
+          }
+        ]
+      },
+      "other": {
+        "severity": "high",
+        "via": [
+          {
+            "name": "other",
+            "title": "Other vulnerability",
+            "url": "https://github.com/advisories/GHSA-test-test-test",
+            "severity": "high",
+            "range": "<=4.0.7"
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 3,
+        "critical": 0,
+        "total": 3
+      }
+    }
+  },
+  "cycle-with-high": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "first": {
+        "severity": "high",
+        "via": ["second"]
+      },
+      "second": {
+        "severity": "high",
+        "via": [
+          "first",
+          {
+            "name": "other",
+            "title": "Other vulnerability",
+            "url": "https://github.com/advisories/GHSA-test-test-test",
+            "severity": "high",
+            "range": "<=4.0.7"
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 2,
+        "critical": 0,
+        "total": 2
+      }
+    }
+  },
+  "cycle-only": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "first": {
+        "severity": "high",
+        "via": ["second"]
+      },
+      "second": {
+        "severity": "high",
+        "via": ["first"]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 2,
+        "critical": 0,
+        "total": 2
+      }
+    }
+  },
+  "self-cycle": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "first": {
+        "severity": "high",
+        "via": ["first"]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 1,
+        "critical": 0,
+        "total": 1
+      }
+    }
+  },
+  "cycle-with-skip": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "first": {
+        "severity": "high",
+        "via": ["second"]
+      },
+      "second": {
+        "severity": "high",
+        "via": [
+          "first",
+          {
+            "name": "picomatch",
+            "title": "picomatch vulnerable to ReDoS through single-branch repeated extglobs",
+            "url": "https://github.com/advisories/GHSA-fc5q-39xc-vjpf",
+            "severity": "high",
+            "range": "<=4.0.7"
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 2,
+        "critical": 0,
+        "total": 2
+      }
+    }
+  },
+  "missing-package": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "first": {
+        "severity": "high",
+        "via": ["absent"]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 1,
+        "critical": 0,
+        "total": 1
+      }
+    }
+  },
+  "moderate-missing-package": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "first": {
+        "severity": "moderate",
+        "via": ["absent"]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 1,
+        "high": 0,
+        "critical": 0,
+        "total": 1
+      }
+    }
+  },
+  "empty": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {},
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 0,
+        "critical": 0,
+        "total": 0
+      }
+    }
+  },
+  "empty-high-entry": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "other": {
+        "severity": "high",
+        "via": []
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 1,
+        "critical": 0,
+        "total": 1
+      }
+    }
+  },
+  "high-entry-moderate-advisory": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "other": {
+        "severity": "high",
+        "via": [
+          {
+            "name": "other",
+            "title": "Other vulnerability",
+            "url": "https://github.com/advisories/GHSA-test-test-test",
+            "severity": "moderate",
+            "range": "<=4.0.7"
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 1,
+        "critical": 0,
+        "total": 1
+      }
+    }
+  },
+  "high-entry-low-advisory": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "other": {
+        "severity": "high",
+        "via": [
+          {
+            "name": "other",
+            "title": "Other vulnerability",
+            "url": "https://github.com/advisories/GHSA-test-test-test",
+            "severity": "low",
+            "range": "<=4.0.7"
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 1,
+        "critical": 0,
+        "total": 1
+      }
+    }
+  },
+  "high-entry-info-advisory": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "other": {
+        "severity": "high",
+        "via": [
+          {
+            "name": "other",
+            "title": "Other vulnerability",
+            "url": "https://github.com/advisories/GHSA-test-test-test",
+            "severity": "info",
+            "range": "<=4.0.7"
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 1,
+        "critical": 0,
+        "total": 1
+      }
+    }
+  },
+  "critical-entry-moderate-advisory": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "other": {
+        "severity": "critical",
+        "via": [
+          {
+            "name": "other",
+            "title": "Other vulnerability",
+            "url": "https://github.com/advisories/GHSA-test-test-test",
+            "severity": "moderate",
+            "range": "<=4.0.7"
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 0,
+        "critical": 1,
+        "total": 1
+      }
+    }
+  },
+  "skip-and-moderate-high-entry": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "picomatch": {
+        "severity": "high",
+        "via": [
+          {
+            "name": "picomatch",
+            "title": "picomatch vulnerable to ReDoS through single-branch repeated extglobs",
+            "url": "https://github.com/advisories/GHSA-fc5q-39xc-vjpf",
+            "severity": "high",
+            "range": "<=4.0.7"
+          }
+        ]
+      },
+      "other": {
+        "severity": "high",
+        "via": [
+          "picomatch",
+          {
+            "name": "other",
+            "title": "Other vulnerability",
+            "url": "https://github.com/advisories/GHSA-test-test-test",
+            "severity": "moderate",
+            "range": "<=4.0.7"
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 2,
+        "critical": 0,
+        "total": 2
+      }
+    }
+  },
+  "url-foreign": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "other": {
+        "severity": "high",
+        "via": [
+          {
+            "name": "other",
+            "title": "Other vulnerability",
+            "url": "https://example.test/advisories/GHSA-fc5q-39xc-vjpf",
+            "severity": "high",
+            "range": "<=4.0.7"
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 1,
+        "critical": 0,
+        "total": 1
+      }
+    }
+  },
+  "url-prefix": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "other": {
+        "severity": "high",
+        "via": [
+          {
+            "name": "other",
+            "title": "Other vulnerability",
+            "url": "https://github.com/advisories/GHSA-other-GHSA-fc5q-39xc-vjpf",
+            "severity": "high",
+            "range": "<=4.0.7"
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 1,
+        "critical": 0,
+        "total": 1
+      }
+    }
+  },
+  "url-query": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "other": {
+        "severity": "high",
+        "via": [
+          {
+            "name": "other",
+            "title": "Other vulnerability",
+            "url": "https://github.com/advisories/GHSA-test-test-test?ignored=GHSA-fc5q-39xc-vjpf",
+            "severity": "high",
+            "range": "<=4.0.7"
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 1,
+        "critical": 0,
+        "total": 1
+      }
+    }
+  },
+  "url-fragment": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "other": {
+        "severity": "high",
+        "via": [
+          {
+            "name": "other",
+            "title": "Other vulnerability",
+            "url": "https://github.com/advisories/GHSA-test-test-test#GHSA-fc5q-39xc-vjpf",
+            "severity": "high",
+            "range": "<=4.0.7"
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 1,
+        "critical": 0,
+        "total": 1
+      }
+    }
+  },
+  "url-suffix": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "other": {
+        "severity": "high",
+        "via": [
+          {
+            "name": "other",
+            "title": "Other vulnerability",
+            "url": "https://github.com/advisories/GHSA-fc5q-39xc-vjpf-other",
+            "severity": "high",
+            "range": "<=4.0.7"
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 1,
+        "critical": 0,
+        "total": 1
+      }
+    }
+  },
+  "url-trailing": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "other": {
+        "severity": "high",
+        "via": [
+          {
+            "name": "other",
+            "title": "Other vulnerability",
+            "url": "https://github.com/advisories/GHSA-fc5q-39xc-vjpf/",
+            "severity": "high",
+            "range": "<=4.0.7"
+          }
+        ]
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 1,
+        "critical": 0,
+        "total": 1
+      }
+    }
+  },
+  "metadata-only-high": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {},
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 1,
+        "critical": 0,
+        "total": 1
+      }
+    }
+  }
+}
