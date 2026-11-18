@@ -169,8 +169,8 @@ class RudderStackSpanProcessor implements SpanProcessor {
   // Identity a non-AI span would carry, kept off the span (it reaches other exporters) so AI
   // descendants can still inherit it.
   readonly #heldIdentity = new WeakMap<object, Identity>();
-  // Hold the product owner until completion: interaction IDs can be reused while a span is open.
-  // null means the start ID was unresolved: completion must never retry it.
+  // Hold the product decision for descendants, even after completion: IDs can be reused.
+  // null means the start ID was unresolved: neither completion nor descendants may retry it.
   readonly #productOwners = new WeakMap<object, Interaction | null>();
 
   onStart(span: Span, parentContext: Context): void {
@@ -198,8 +198,15 @@ class RudderStackSpanProcessor implements SpanProcessor {
       // Pin every start ID before classification or tagging can run application code.
       // Matching ambient context proves ownership even when other objects reuse its ID.
       // An ended one still owns it: the span drops instead of reaching a reused ID's owner.
-      const owner =
-        ambient && ambient.id === id
+      const inheritOwner =
+        explicitId === undefined &&
+        !ambient &&
+        inheritedId !== undefined &&
+        parentIdentity !== undefined &&
+        this.#productOwners.has(parentIdentity);
+      const owner = inheritOwner
+        ? (this.#productOwners.get(parentIdentity) ?? undefined)
+        : ambient && ambient.id === id
           ? ambient.ended
             ? undefined
             : ambient
@@ -306,24 +313,20 @@ class RudderStackSpanProcessor implements SpanProcessor {
 
   onEnd(span: ReadableSpan): void {
     if (this.#untracked.has(span)) return;
-    try {
-      safe(() => {
-        if (this.analytics !== false) {
-          const id = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]);
-          const pinned = this.#productOwners.get(span);
-          const owner =
-            pinned === undefined
-              ? id
-                ? (interactionOwners.uniqueLookup(id) ?? null)
-                : null
-              : pinned;
-          this.#recordAncestry(span, owner ?? undefined);
-          recordSpan(span, this.preset, this.analytics, owner);
-        }
-      });
-    } finally {
-      this.#productOwners.delete(span);
-    }
+    safe(() => {
+      if (this.analytics !== false) {
+        const id = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]);
+        const pinned = this.#productOwners.get(span);
+        const owner =
+          pinned === undefined
+            ? id
+              ? (interactionOwners.uniqueLookup(id) ?? null)
+              : null
+            : pinned;
+        this.#recordAncestry(span, owner ?? undefined);
+        recordSpan(span, this.preset, this.analytics, owner);
+      }
+    });
     if (state.otelCallSpans.get(span)?.replaced || state.coveredOtelCallSpans.has(span)) return;
     if (!this.#closed) {
       this.exporter.setDeliverySpan(span, () => this.#deliverySpan(span));

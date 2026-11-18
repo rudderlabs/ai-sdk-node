@@ -125,9 +125,11 @@ export class InteractionRegistry {
       return undefined;
     }
     // An open identity match also makes a paused match ambiguous. Only a
-    // uniquely matching paused object can transfer its slot to a snapshot.
+    // uniquely matching paused object with a counted slot can transfer it to a snapshot.
     const previous = matches[0];
-    return previous?.ref.deref()?.paused ? previous : undefined;
+    return previous && this.#slots.get(owner.id)?.has(previous) && previous.ref.deref()?.paused
+      ? previous
+      : undefined;
   }
 
   restore(owner: Interaction, previous: Slot): void {
