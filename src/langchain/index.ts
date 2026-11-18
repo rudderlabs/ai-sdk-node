@@ -1,3 +1,5 @@
+import { withCallDetails } from '../core/interaction.js';
+import { captureValue, contentProjection } from '../core/capture-value.js';
 import { readField } from '../core/defensive.js';
 /**
  * LangChain.js / LangGraph.js callback handler: `@rudderstack/ai/langchain`.
@@ -320,8 +322,15 @@ function chatMessages(list: unknown): GenAiMessage[] {
   if (!Array.isArray(list)) return [];
   return messages(
     list.map((raw): GenAiMessage | undefined => {
-      const m = obj(raw);
+      let m = obj(raw);
       if (!m) return undefined;
+      // LangChain's own serializer uses the constructor envelope, rather than message fields.
+      if (m.lc === 1 && m.type === 'constructor' && Array.isArray(m.id) && obj(m.kwargs)) {
+        const name = String(m.id.at(-1) ?? '')
+          .replace(/Message(Chunk)?$/, '')
+          .toLowerCase();
+        m = { ...obj(m.kwargs), type: name };
+      }
       const type =
         typeof m._getType === 'function' ? (m._getType as () => unknown).call(m) : m.type;
       const kind = typeof type === 'string' ? type : undefined;
@@ -335,8 +344,24 @@ function chatMessages(list: unknown): GenAiMessage[] {
   );
 }
 
+/** A chat message's text as LangChain's `message.text` reads it: the string, or its text blocks. */
+function chatText(m: Record<string, unknown> | undefined): string | undefined {
+  if (m?.lc === 1 && m.type === 'constructor' && Array.isArray(m.id)) m = obj(m.kwargs);
+  const content = m?.content;
+  if (!Array.isArray(content)) return str(content);
+  return str(
+    content
+      .map((raw) => {
+        const b = obj(raw);
+        return b?.type === 'text' && typeof b.text === 'string' ? b.text : '';
+      })
+      .join(''),
+  );
+}
+
 /** Tool calls a generation requested. */
 function generationToolCalls(m: Record<string, unknown> | undefined): GenAiToolCall[] {
+  if (m?.lc === 1 && m.type === 'constructor' && Array.isArray(m.id)) m = obj(m.kwargs);
   if (!m) return [];
   return messageToolCalls(m).flatMap((p) =>
     p.type === 'tool_call' && typeof p.name === 'string'
@@ -382,7 +407,14 @@ interface RunEntry {
   open?: { usage: Tokens | undefined } | undefined;
   /** Per-call content, kept only while the interaction captures it. */
   content?:
-    { input?: GenAiMessage[]; text: string; points: number; toolChunks: ToolChunks } | undefined;
+    | {
+        input?: GenAiMessage[];
+        text: string;
+        points: number;
+        capturedValues: WeakMap<object, unknown>;
+        toolChunks: ToolChunks;
+      }
+    | undefined;
   /** Last callback for this run (epoch ms). */
   seen: number;
 }
@@ -618,8 +650,9 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     entry.open = { usage: undefined };
     const emitSpans = state.config.emitSpans;
     entry.content =
-      entry.interaction.capturesCallContent || (emitSpans && entry.interaction.capturesSpanContent)
-        ? { text: '', points: 0, toolChunks: new Map() }
+      entry.interaction.capturesCallContent ||
+      (emitSpans && entry.interaction.capture.spans.messages)
+        ? { text: '', points: 0, capturedValues: new WeakMap(), toolChunks: new Map() }
         : undefined;
     const provider = str(metadata?.ls_provider);
     // LangChain ls_provider -> OpenTelemetry gen_ai.provider.name
@@ -704,9 +737,17 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       // One message list per prompt; the classifier reads the first.
       if (Array.isArray(messages))
         this.#runs.get(runId)?.interaction.keepMessages(messages[0] as unknown);
-      const content = this.#runs.get(runId)?.content;
-      if (content && Array.isArray(messages)) {
-        content.input = chatMessages(messages[0]);
+      const entry = this.#runs.get(runId);
+      const content = entry?.content;
+      if (entry && content && Array.isArray(messages)) {
+        content.input = entry.interaction.captureCallback(() =>
+          captureValue(
+            contentProjection(messages[0], chatMessages),
+            undefined,
+            [],
+            content.capturedValues,
+          ),
+        );
         if (emitSpans)
           this.#runs.get(runId)?.span?.setAttributes({ 'gen_ai.input.messages': content.input });
       }
@@ -789,51 +830,73 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       const gen = output.generations?.[0]?.[0] as Generation | undefined;
       const meta = gen?.message?.response_metadata ?? {};
       const kwargs = gen?.message?.additional_kwargs ?? {};
-      entry.interaction.keepAnswer((gen as { text?: unknown } | undefined)?.text);
+      // A chat generation's `text` copies the message content, so read it through the message's
+      // serializer, once for the answer, the span and the call.
+      const shared = entry.content?.capturedValues;
+      const text = !(entry.content || entry.interaction.keepsText)
+        ? undefined
+        : gen?.message
+          ? entry.interaction.captureCallback(() =>
+              captureValue<string | undefined>(
+                contentProjection(gen.message, (view) => chatText(obj(view))),
+                undefined,
+                shared,
+                shared,
+              ),
+            )
+          : str((gen as { text?: unknown } | undefined)?.text);
+      entry.interaction.keepAnswer(text);
       const u = usageOf(output, entry.provider);
       if (state.config.emitSpans)
         entry.span?.setAttributes({
           'gen_ai.usage.input_tokens': u.known ? u.inputTokens : undefined,
           'gen_ai.usage.output_tokens': u.known ? u.outputTokens : undefined,
-          ...(entry.interaction.capturesSpanContent
-            ? { 'gen_ai.output.messages': (gen as { text?: unknown } | undefined)?.text }
-            : {}),
+          ...(entry.interaction.capturesSpanContent ? { 'gen_ai.output.messages': text } : {}),
         });
-      entry.interaction.recordCall({
-        integration: INTEGRATION,
-        provider: entry.provider,
-        model: str(meta.model_name) ?? str(meta.model) ?? str(kwargs.model) ?? entry.model,
-        inputTokens: u.inputTokens,
-        outputTokens: u.outputTokens,
-        reasoningTokens: u.reasoningTokens,
-        cachedInputTokens: u.cachedInputTokens,
-        cacheWriteTokens: u.cacheWriteTokens,
-        cacheWrite1hTokens: u.cacheWrite1hTokens,
-        agentName: entry.agentName,
-        responseId:
-          responseIdOf(meta.id) ??
-          responseIdOf(output.llmOutput?.id) ??
-          responseIdOf(gen?.message?.id),
-        finishReason: finishReasonOf(
-          entry.provider,
-          str(meta.finish_reason) ??
-            str(meta.stop_reason) ??
-            str(kwargs.stop_reason) ??
-            str(gen?.generationInfo?.finish_reason) ??
-            // @langchain/google-genai keeps Gemini's camelCase candidate fields
-            str(gen?.generationInfo?.finishReason),
-        ),
-        usageKnown: u.known,
-        startedAt: entry.startedAt,
-        firstTokenAt: entry.firstTokenAt,
-        ...(entry.content
-          ? {
-              inputMessages: entry.content.input,
-              outputText: str((gen as { text?: unknown } | undefined)?.text),
-              outputToolCalls: generationToolCalls(obj(gen?.message)),
-            }
-          : {}),
-      });
+      withCallDetails(
+        {
+          capturedValues: entry.content?.capturedValues,
+          captureResolved: (resolve) => entry.span?.captureAttributes(resolve),
+        },
+        () =>
+          entry.interaction.recordCall({
+            integration: INTEGRATION,
+            provider: entry.provider,
+            model: str(meta.model_name) ?? str(meta.model) ?? str(kwargs.model) ?? entry.model,
+            inputTokens: u.inputTokens,
+            outputTokens: u.outputTokens,
+            reasoningTokens: u.reasoningTokens,
+            cachedInputTokens: u.cachedInputTokens,
+            cacheWriteTokens: u.cacheWriteTokens,
+            cacheWrite1hTokens: u.cacheWrite1hTokens,
+            agentName: entry.agentName,
+            responseId:
+              responseIdOf(meta.id) ??
+              responseIdOf(output.llmOutput?.id) ??
+              responseIdOf(gen?.message?.id),
+            finishReason: finishReasonOf(
+              entry.provider,
+              str(meta.finish_reason) ??
+                str(meta.stop_reason) ??
+                str(kwargs.stop_reason) ??
+                str(gen?.generationInfo?.finish_reason) ??
+                // @langchain/google-genai keeps Gemini's camelCase candidate fields
+                str(gen?.generationInfo?.finishReason),
+            ),
+            usageKnown: u.known,
+            startedAt: entry.startedAt,
+            firstTokenAt: entry.firstTokenAt,
+            ...(entry.content
+              ? {
+                  inputMessages: entry.content.input,
+                  outputText: text,
+                  outputToolCalls: contentProjection(gen?.message, (view) =>
+                    generationToolCalls(obj(view)),
+                  ),
+                }
+              : {}),
+          }),
+      );
       this.#finish(runId);
     });
   }
@@ -945,17 +1008,26 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
               : {}),
           },
         );
-      entry.interaction.recordToolCall(1, [
+      withCallDetails(
         {
-          id: key,
-          localId: !id,
-          name,
-          args: parseToolValue(input),
-          agentName: entry.agentName,
-          parentTool:
-            scalar(metadata?.parent_tool) ?? scalar(metadata?.parent_tool_name) ?? entry.parentTool,
+          capturedValues: entry.content?.capturedValues,
+          captureResolved: (resolve) => entry.span?.captureAttributes(resolve),
         },
-      ]);
+        () =>
+          entry.interaction.recordToolCall(1, [
+            {
+              id: key,
+              localId: !id,
+              name,
+              args: parseToolValue(input),
+              agentName: entry.agentName,
+              parentTool:
+                scalar(metadata?.parent_tool) ??
+                scalar(metadata?.parent_tool_name) ??
+                entry.parentTool,
+            },
+          ]),
+      );
     });
   }
 
@@ -983,12 +1055,23 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       // A ToolMessage wraps the tool's own output in `content`.
       const isMessage =
         message !== null && typeof message === 'object' && 'tool_call_id' in message;
-      this.#toolResult(runId, message?.status === 'error', isMessage ? message.content : output);
+      const entry = this.#runs.get(runId);
+      if (state.config.emitSpans && entry?.interaction.capturesSpanContent)
+        entry.span?.setAttributes({ 'gen_ai.output.messages': output });
+      withCallDetails(
+        { captureResolved: (resolve) => entry?.span?.captureAttributes(resolve) },
+        () =>
+          this.#toolResult(
+            runId,
+            message?.status === 'error',
+            isMessage ? message.content : output,
+          ),
+      );
       if (state.config.emitSpans)
         this.#finish(
           runId,
           undefined,
-          output,
+          undefined,
           message?.status === 'error' ? 'api_error' : undefined,
         );
       else this.#finish(runId);

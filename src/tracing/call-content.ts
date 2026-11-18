@@ -1,3 +1,4 @@
+import { contentProjection } from '../core/capture-value.js';
 // Per-call content (`input_messages`, `output_tool_calls`) of a model-call span, for `productEvents`.
 // Reads the span as the product-events code receives it; core masks, caps and gates the result.
 import type { Attributes } from '@opentelemetry/api';
@@ -190,19 +191,24 @@ export function spanCallContent(span: ReadableSpan): {
   inputMessages: GenAiMessage[];
   outputToolCalls: GenAiToolCall[];
 } {
-  const a = span.attributes;
-  const input = inputOf(a);
-  const system = systemInstructions(a['gen_ai.system_instructions']);
-  // A system message already leading the input is the same prompt; do not repeat it.
-  const lead = system?.parts.length && input[0]?.role !== 'system' ? [system] : [];
-  const outputToolCalls = outputOf(a).flatMap((m) =>
-    m.parts.flatMap((p): GenAiToolCall[] =>
-      p.type === 'tool_call' && typeof p.name === 'string'
-        ? [{ name: p.name, ...(p.arguments === undefined ? {} : { arguments: p.arguments }) }]
-        : [],
-    ),
-  );
-  return { inputMessages: [...lead, ...input], outputToolCalls };
+  const project = (a: Attributes) => {
+    const input = inputOf(a);
+    const system = systemInstructions(a['gen_ai.system_instructions']);
+    // A system message already leading the input is the same prompt; do not repeat it.
+    const lead = system?.parts.length && input[0]?.role !== 'system' ? [system] : [];
+    const outputToolCalls = outputOf(a).flatMap((m) =>
+      m.parts.flatMap((p): GenAiToolCall[] =>
+        p.type === 'tool_call' && typeof p.name === 'string'
+          ? [{ name: p.name, ...(p.arguments === undefined ? {} : { arguments: p.arguments }) }]
+          : [],
+      ),
+    );
+    return { inputMessages: [...lead, ...input], outputToolCalls };
+  };
+  return {
+    inputMessages: contentProjection(span.attributes, (a) => project(a).inputMessages),
+    outputToolCalls: contentProjection(span.attributes, (a) => project(a).outputToolCalls),
+  };
 }
 
 /** Tool identities and outcomes for accounting; does not depend on content capture. */

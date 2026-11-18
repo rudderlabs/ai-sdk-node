@@ -500,6 +500,7 @@ describe('wrapMcpServer: tool calls', () => {
       capabilities: many,
     });
     await rpc(2, 'tools/call', { name: 't'.repeat(300), arguments: many });
+    await new Promise((resolve) => setImmediate(resolve));
     const seen = props(analytics, 'mcp_client_seen');
     expect(seen.client_name).toBe('c'.repeat(64));
     expect(seen.client_capabilities).toEqual(['unknown']);

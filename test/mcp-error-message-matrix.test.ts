@@ -350,6 +350,10 @@ const stable = (event: any) =>
           'mcp_session_id',
           'ms_since_previous_call',
           'error_message',
+          'result_size_bytes',
+          'result_tokens_estimate',
+          'result_content_types',
+          'result_paginated',
         ].includes(name),
     ),
   );
@@ -357,7 +361,7 @@ const stable = (event: any) =>
 const hasErrorText = (cell: Cell) =>
   cell.field === 'error.data' ||
   cell.field === 'result.structuredContent' ||
-  (['json', 'getter', 'proxy'].includes(cell.kind) &&
+  (['json', 'getter', 'proxy', 'own-toJSON', 'inherited-toJSON'].includes(cell.kind) &&
     !(cell.kind === 'proxy' && ['error.message', 'result.isError'].includes(cell.field)));
 
 it('exhaustive held error_message matrix', async () => {
@@ -386,13 +390,63 @@ it('exhaustive held error_message matrix', async () => {
       if (!isDeepStrictEqual(stable(event), stable(expected)))
         cellFailures.push(`${limited ? 'capture-off' : 'own request'} values:${index + 1}`);
       const revision = limited ? reference.revisions[index] : index + 1;
+      const delivered = raw.wire
+        .flatMap((frame) => frame.split('\n'))
+        .flatMap((line) => {
+          const json = line.startsWith('data: ') ? line.slice(6) : line;
+          if (!json.startsWith('{') && !json.startsWith('[')) return [];
+          try {
+            const value = JSON.parse(json);
+            return Array.isArray(value) ? value : [value];
+          } catch {
+            return [];
+          }
+        })
+        .find((message) => String(message.id) === event.request_id);
+      const wireText =
+        typeof delivered?.error?.message === 'string'
+          ? delivered.error.message
+          : delivered?.result
+            ? delivered.result.content
+                ?.filter((part: any) => part.type === 'text')
+                .map((part: any) => part.text)
+                .join('\n')
+            : undefined;
+      if (
+        cell.transport !== 'memory' &&
+        delivered?.result !== undefined &&
+        cell.field.startsWith('result')
+      ) {
+        const bytes =
+          !cell.reject && delivered?.result !== undefined
+            ? Buffer.byteLength(JSON.stringify(delivered.result))
+            : undefined;
+        if (event.result_size_bytes !== bytes)
+          cellFailures.push(`delivered result size:${index + 1}`);
+        if (
+          event.result_tokens_estimate !== (bytes === undefined ? undefined : Math.floor(bytes / 4))
+        )
+          cellFailures.push(`delivered result tokens:${index + 1}`);
+      }
+      const capturedText =
+        cell.transport !== 'memory' && delivered
+          ? wireText
+          : cell.field === 'error.message' && cell.kind === 'boxed'
+            ? `request ${revision}`
+            : cell.field === 'error.message' && cell.kind === 'date'
+              ? '2026-01-01T00:00:00.000Z'
+              : cell.field === 'error.message' && cell.kind === 'bigint'
+                ? String(revision)
+                : hasErrorText(cell)
+                  ? `failure ${revision}`
+                  : undefined;
       const text =
         cell.capture &&
         !cell.reject &&
         event.tool_status === 'error' &&
         event.error_type !== 'cancelled' &&
-        hasErrorText(cell)
-          ? `failure ${revision}`
+        capturedText !== undefined
+          ? capturedText
           : undefined;
       if (
         event.error_message !== text ||

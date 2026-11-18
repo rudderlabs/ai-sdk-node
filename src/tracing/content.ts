@@ -165,12 +165,26 @@ const ERROR_KEYS = new Set(['exception.message', 'exception.stacktrace', 'error.
  * semconv (also Pydantic AI v3+ and Eve), OpenInference, Traceloop (`TraceloopSpanKindValues.TOOL`),
  * the Vercel AI SDK (`ai.toolCall` spans) and LangSmith's OTel exporter.
  */
-const isToolSpan = (attributes: Attributes): boolean =>
+export const isToolSpan = (attributes: Attributes): boolean =>
   attributes['gen_ai.operation.name'] === 'execute_tool' ||
   attributes['openinference.span.kind'] === 'TOOL' ||
   attributes['traceloop.span.kind'] === 'tool' ||
   attributes['ai.operationId'] === 'ai.toolCall' ||
   attributes['langsmith.span.kind'] === 'tool';
+
+/** Whether `captureSpanContent` keeps span attribute `key` under `kinds`, before masking. */
+export function keepsAttribute(
+  key: string,
+  kinds: SpanCapture,
+  toolSpan: boolean,
+  scope?: string,
+): boolean {
+  if (alwaysStripped(key)) return kinds.http && httpKeys.has(key);
+  if (!isContentAttribute(key, scope)) return true;
+  return toolCallKeys.has(key) || (toolSpan && !ERROR_KEYS.has(key))
+    ? kinds.toolCalls
+    : kinds.messages;
+}
 
 function keepByKind(
   attributes: Attributes,

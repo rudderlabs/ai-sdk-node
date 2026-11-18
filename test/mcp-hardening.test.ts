@@ -112,7 +112,9 @@ async function connected(
   ) {
     const reply = new Promise<any>((resolve) => replies.set(id, resolve));
     await client.send({ jsonrpc: '2.0', id, method, params } as any);
-    return reply;
+    const response = await reply;
+    await new Promise((resolve) => setImmediate(resolve));
+    return response;
   }
   if (!modern)
     await rpc('initialize', {

@@ -145,7 +145,7 @@ it.each(
   const baseline = await completionBaseline(v2, kind, true);
   const actual = await completionBaseline(v2, kind, false);
   expect(actual.reads).toBe(0);
-  expect(actual.beforeWrite).toBe(1);
+  expect(actual.beforeWrite).toBe(0);
   expect(actual.bytes).toEqual(baseline.bytes);
   expect(actual.events).toEqual(baseline.events);
 });
@@ -853,7 +853,7 @@ it.each(
 
 it.each(
   [false, true].flatMap((v2) =>
-    ['success', 'reject', 'close', 'timeout'].map((outcome) => ({ v2, outcome })),
+    ['success', 'reject', 'throw', 'close', 'timeout'].map((outcome) => ({ v2, outcome })),
   ),
 )('held events release even if completion throws $v2 $outcome', async ({ v2, outcome }) => {
   const analytics = setup();
@@ -869,7 +869,10 @@ it.each(
   const t: any = {
     start: async () => {},
     close: async () => {},
-    send: (m: any) => (m.result?.isError ? write : Promise.resolve()),
+    send: (m: any) => {
+      if (m.result?.isError && outcome === 'throw') throw new Error('failed write');
+      return m.result?.isError ? write : Promise.resolve();
+    },
   };
   high.registerTool('lookup', {}, () => {
     void t.send({
@@ -897,7 +900,9 @@ it.each(
       throw new Error('completion getter');
     },
   };
-  void t.send({ jsonrpc: '2.0', id: 1, result }).catch(() => {});
+  if (outcome === 'throw')
+    expect(() => t.send({ jsonrpc: '2.0', id: 1, result })).toThrow('failed write');
+  else void t.send({ jsonrpc: '2.0', id: 1, result }).catch(() => {});
   t.onmessage({ jsonrpc: '2.0', id: 'question', result: { action: 'decline' } });
   if (outcome === 'success') resolveWrite();
   if (outcome === 'reject') rejectWrite();
@@ -1074,76 +1079,78 @@ it.each(
       mode,
     })),
   ),
-)('unheld response reaches public flush before write $v2 $mode', async ({ v2, mode }) => {
-  const analytics = setup();
-  const countsAtFlush: number[] = [];
-  Object.assign(analytics, {
-    flush: (done: () => void) => {
-      countsAtFlush.push(analytics.named('mcp_tool_called').length);
-      done();
-    },
-  });
-  const low: any = v2
-    ? new Server2({ name: 'no-write-wait', version: '1' }, { capabilities: { tools: {} } })
-    : new Server1({ name: 'no-write-wait', version: '1' }, { capabilities: { tools: {} } });
-  low.setRequestHandler(v2 ? 'tools/list' : ListToolsRequestSchema, () => ({
-    tools: [{ name: 'lookup', inputSchema: { type: 'object' } }],
-  }));
-  let returned = false;
-  low.setRequestHandler(v2 ? 'tools/call' : CallToolRequestSchema, () => {
-    returned = true;
-    if (mode.endsWith('rpc'))
-      throw v2 ? new ProtocolError(-32603, 'failure') : new McpError(-32603, 'failure');
-    return {
-      ...(v2 ? { resultType: 'complete' } : {}),
-      isError: mode !== 'on-success',
-      content: [{ type: 'text', text: 'response' }],
+)(
+  'response capture waits for a successful write even when capture is off $v2 $mode',
+  async ({ v2, mode }) => {
+    const analytics = setup();
+    const countsAtFlush: number[] = [];
+    Object.assign(analytics, {
+      flush: (done: () => void) => {
+        countsAtFlush.push(analytics.named('mcp_tool_called').length);
+        done();
+      },
+    });
+    const low: any = v2
+      ? new Server2({ name: 'no-write-wait', version: '1' }, { capabilities: { tools: {} } })
+      : new Server1({ name: 'no-write-wait', version: '1' }, { capabilities: { tools: {} } });
+    low.setRequestHandler(v2 ? 'tools/list' : ListToolsRequestSchema, () => ({
+      tools: [{ name: 'lookup', inputSchema: { type: 'object' } }],
+    }));
+    let returned = false;
+    low.setRequestHandler(v2 ? 'tools/call' : CallToolRequestSchema, () => {
+      returned = true;
+      if (mode.endsWith('rpc'))
+        throw v2 ? new ProtocolError(-32603, 'failure') : new McpError(-32603, 'failure');
+      return {
+        ...(v2 ? { resultType: 'complete' } : {}),
+        isError: mode !== 'on-success',
+        content: [{ type: 'text', text: 'response' }],
+      };
+    });
+    wrapMcpServer(low, {
+      captureContent: mode.startsWith('split')
+        ? { default: true, errorMessage: false }
+        : mode === 'on-success',
+    });
+    let release!: () => void;
+    const write = new Promise<void>((r) => {
+      release = r;
+    });
+    // A write observer attaches a .then to this promise; the protocol's native await does not.
+    const observe = vi.spyOn(write, 'then');
+    let flushed!: Promise<boolean>;
+    const t: any = {
+      start: async () => {},
+      close: async () => {},
+      send: () => {
+        expect(returned).toBe(true);
+        flushed = flush();
+        return write;
+      },
     };
-  });
-  wrapMcpServer(low, {
-    captureContent: mode.startsWith('split')
-      ? { default: true, errorMessage: false }
-      : mode === 'on-success',
-  });
-  let release!: () => void;
-  const write = new Promise<void>((r) => {
-    release = r;
-  });
-  // A write observer attaches a .then to this promise; the protocol's native await does not.
-  const observe = vi.spyOn(write, 'then');
-  let flushed!: Promise<boolean>;
-  const t: any = {
-    start: async () => {},
-    close: async () => {},
-    send: () => {
-      expect(returned).toBe(true);
-      flushed = flush();
-      return write;
-    },
-  };
-  await low.connect(t);
-  cleanups.push(async () => {
+    await low.connect(t);
+    cleanups.push(async () => {
+      release();
+      await low.close();
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    t.onmessage({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'tools/call',
+      params: { name: 'lookup', arguments: {} },
+    });
+    await tick();
+    expect(await flushed).toBe(true);
+    expect(countsAtFlush).toEqual([0]);
+    expect(analytics.named('mcp_tool_called')).toHaveLength(0);
+    expect(observe).toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(1);
     release();
-    await low.close();
-  });
-  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-  t.onmessage({
-    jsonrpc: '2.0',
-    id: 1,
-    method: 'tools/call',
-    params: { name: 'lookup', arguments: {} },
-  });
-  await tick();
-  expect(await flushed).toBe(true);
-  expect(countsAtFlush).toEqual([1]);
-  expect(analytics.named('mcp_tool_called')).toHaveLength(1);
-  expect(analytics.one('mcp_tool_called').properties.error_message).toBeUndefined();
-  expect(observe).not.toHaveBeenCalled();
-  expect(vi.getTimerCount()).toBe(0);
-  release();
-  await tick();
-  expect(analytics.named('mcp_tool_called')).toHaveLength(1);
-});
+    await tick();
+    expect(analytics.named('mcp_tool_called')).toHaveLength(1);
+  },
+);
 
 const snapshotFields = [
   'error.code',
@@ -1397,7 +1404,9 @@ it.each(
       ]);
       expect(lookupPending ? seen.slice(0, 1) : seen).toEqual([[false, 'rate_limit']]);
     }
-    expect(analytics.named('lookup_failed')[0]!.properties.nested).toEqual({ value: 'first' });
+    expect(analytics.named('lookup_failed')[0]!.properties.nested).toEqual({
+      value: field === 'declared.output' ? 'second' : 'first',
+    });
     if (lookupPending && !field.startsWith('error.') && field !== 'resultType') {
       const next = analytics
         .named('mcp_tool_called')
@@ -1511,7 +1520,7 @@ it.each(
     ),
   ),
 )(
-  'non-tool isError is not held and matches main $v2 $kind lookup pending $lookupPending',
+  'non-tool isError keeps success classification and captures size after write $v2 $kind lookup pending $lookupPending',
   async ({ v2, kind, lookupPending }) => {
     const analytics = setup();
     const low: any = v2
@@ -1571,12 +1580,11 @@ it.each(
     });
     await tick();
     const result = { isError: true, content: [{ type: 'text', text: 'first failure' }] };
-    const size = Buffer.byteLength(JSON.stringify(result));
     const sent = t.send({ jsonrpc: '2.0', id: 1, result });
     await tick();
     expect(
       analytics.named(kind === 'resource' ? 'mcp_resource_read' : 'mcp_prompt_used'),
-    ).toHaveLength(1);
+    ).toHaveLength(0);
     result.content[0]!.text = 'second'.repeat(100);
     release();
     await sent;
@@ -1584,7 +1592,7 @@ it.each(
     expect(
       analytics.one(kind === 'resource' ? 'mcp_resource_read' : 'mcp_prompt_used').properties
         .result_size_bytes,
-    ).toBe(size);
+    ).toBe(Buffer.byteLength(JSON.stringify(result)));
     const props = analytics.one(
       kind === 'resource' ? 'mcp_resource_read' : 'mcp_prompt_used',
     ).properties;
@@ -1675,7 +1683,7 @@ it.each(
         'error-toJSON',
         'error-proxy',
       ].includes(source);
-    const held = outcome !== 'prompt';
+    const held = true;
     const writeFails = writeOutcome !== 'success';
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     const originalJSON = Object.getOwnPropertyDescriptor(BigInt.prototype, 'toJSON');
@@ -2161,7 +2169,9 @@ it.each(
     await settle(sent, active);
     await batchSent;
     await tick();
-    expect(captured.calls).toEqual(baseline.calls);
+    // The wire serializer/read counts above are unchanged before write. The SDK then runs
+    // a separate telemetry pass; its serializers and getters add reads after successful writes.
+    if (writeFails) expect(captured.calls).toEqual(baseline.calls);
     const p = analytics.one(
       outcome === 'prompt' ? 'mcp_prompt_used' : 'mcp_tool_called',
     ).properties;
@@ -2169,7 +2179,13 @@ it.each(
     expect(
       analytics.named(outcome === 'prompt' ? 'mcp_prompt_used' : 'mcp_tool_called'),
     ).toHaveLength(1);
-    if (writeFails || !held) expect(p).not.toHaveProperty('error_message');
+    const omittedOnWire =
+      transport !== 'custom' &&
+      transport !== 'memory' &&
+      !!baselineBytes &&
+      ['inherited-error', 'inherited-result'].includes(source);
+    if (writeFails || outcome === 'prompt' || omittedOnWire)
+      expect(p).not.toHaveProperty('error_message');
     else expect(p).toHaveProperty('error_message');
     if (copied) {
       expect(p.error_type).toBe('api_error');
@@ -2184,7 +2200,16 @@ it.each(
     const stable = (properties: any) =>
       Object.fromEntries(
         Object.entries(properties).filter(
-          ([key]) => !['duration_ms', 'interaction_id', 'error_message'].includes(key),
+          ([key]) =>
+            ![
+              'duration_ms',
+              'interaction_id',
+              'error_message',
+              'result_size_bytes',
+              'result_tokens_estimate',
+              'result_content_types',
+              'result_paginated',
+            ].includes(key),
         ),
       );
     expect(stable(p)).toEqual(stable(baselineEvent.properties));

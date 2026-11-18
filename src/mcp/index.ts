@@ -1,3 +1,11 @@
+import {
+  observeTransportWrites,
+  withWriteObservation,
+  waitsForBatch,
+  type DeliveredMessage,
+} from './write-observer.js';
+import { captureValue, hasSerializer } from '../core/capture-value.js';
+import { stripBinary } from '../core/normalize.js';
 /**
  * MCP server integration: `@rudderstack/ai/mcp`.
  *
@@ -555,7 +563,7 @@ const EVENT_OF: Record<string, [event: string, nameKey: string]> = {
   'prompts/get': ['mcp_prompt_used', 'prompt_name'],
 };
 
-interface WriteObserver {
+interface WriteObserver extends DeliveredMessage {
   settle: ((written: boolean) => void) | undefined;
   claimed?: boolean;
 }
@@ -583,6 +591,44 @@ function completionEligible(message: Json, method: string): boolean | undefined 
   const isError = completionProperty(result.value, 'isError');
   if (isError && !('value' in isError)) return undefined;
   return isError?.value === true;
+}
+
+/**
+ * Pairs `original` and its data-property descendants with their delivered JSON, stopping at a
+ * value's own serializer, so a rule property selecting one reuses what the client received.
+ */
+function deliveredAliases(
+  original: unknown,
+  delivered: unknown,
+  aliases: Array<readonly [object, unknown]>,
+  seen: Set<object>,
+  depth = 0,
+): void {
+  if (original === null || typeof original !== 'object' || seen.has(original) || depth > 64) return;
+  // JSON reads these differently from capture; capture walks them itself.
+  if (
+    types.isProxy(original) ||
+    types.isBoxedPrimitive(original) ||
+    original instanceof Map ||
+    original instanceof Set ||
+    original instanceof ArrayBuffer ||
+    ArrayBuffer.isView(original)
+  )
+    return;
+  seen.add(original);
+  aliases.push([original, delivered]);
+  if (hasSerializer(original) || delivered === null || typeof delivered !== 'object') return;
+  for (const key of Object.keys(original)) {
+    const descriptor = Object.getOwnPropertyDescriptor(original, key);
+    if (descriptor && 'value' in descriptor)
+      deliveredAliases(
+        descriptor.value,
+        (delivered as Record<string, unknown>)[key],
+        aliases,
+        seen,
+        depth + 1,
+      );
+  }
 }
 
 function completionCopy(message: Json, rpc = false): Json | undefined {
@@ -648,15 +694,24 @@ function completionCopy(message: Json, rpc = false): Json | undefined {
   }, 'mcp');
 }
 
-function observeWrite(observer: WriteObserver, promise: unknown): void {
+function observeWrite(
+  observer: WriteObserver,
+  promise: unknown,
+  transport: McpTransportLike,
+): void {
   void Promise.resolve(promise).then(
-    () => safe(() => observer.settle?.(true), 'mcp'),
+    async () => {
+      if (!observer.message && waitsForBatch(transport, observer.id)) await observer.delivery;
+      if (observer.ready) await observer.ready;
+      safe(() => observer.settle?.(true), 'mcp');
+    },
     () => safe(() => observer.settle?.(false), 'mcp'),
   );
 }
 
 /** Per-connection hook: reads every message, emits events, adds the injected schema and tool. */
 class Connection {
+  private writeClosed = false;
   /** Client details from successful `initialize` (2025-06-18), and who sent them. */
   client: Json | undefined;
   clientOwner: string | undefined;
@@ -668,6 +723,7 @@ class Connection {
   readonly incoming = new BoundedMap<string, Pending>('mcp.incoming');
   // A list per message: an app may send one response object for two requests.
   private readonly writes = new Map<Json, WriteObserver[]>();
+  readonly observations = new Map<unknown, WriteObserver>();
   /** Requests whose failed response is still being written: their later events wait for it. */
   private readonly held = new WeakMap<RequestCtx, Promise<void>>();
   /** `initialize` requests awaiting their response, with the details for `mcp_client_seen`. */
@@ -1429,6 +1485,7 @@ class Connection {
 
   /** The transport closed: requests it never answered were cancelled, where closing cancels. */
   closed(): void {
+    this.writeClosed = true;
     // Observe sends that resolve during terminal close before failing the rest.
     const writes = [...this.writes.values()].flat();
     setImmediate(() => {
@@ -1539,7 +1596,8 @@ class Connection {
   }
 
   private response(message: Json): Json | undefined {
-    const id = idKey(message.id);
+    const responseId: unknown = message.id;
+    const id = idKey(responseId);
     this.seenAnswered(id, isObject(message.result));
     const init = this.initializing.get(id);
     if (init) {
@@ -1610,17 +1668,43 @@ class Connection {
       ? completionEligible(message, pending.method)
       : false;
     const copy = eligible === true ? completionCopy(message, true) : undefined;
-    if (eligible !== false) {
-      const captured = copy ? this.captureCompletion(copy) : undefined;
-      let completion: ((written: boolean) => void) | undefined;
+    {
+      let capture: ((written: boolean, delivered?: DeliveredMessage) => void) | undefined;
+      let writeResult: boolean | undefined;
+      this.afterGate(pending, () => {
+        capture = this.prepareCompletion(pending, copy ?? message);
+        if (writeResult !== undefined) {
+          capture(writeResult, observer);
+          delete observer.message;
+          capture = undefined;
+        }
+      });
       let release!: () => void;
       const released = new Promise<void>((done) => (release = done));
       const earlier = this.held.get(pending.ctx);
       this.held.set(pending.ctx, earlier ? earlier.then(() => released) : released);
-      const observer: WriteObserver = { settle: undefined };
+      const observer: WriteObserver = {
+        id: responseId,
+        snapshot: (message) =>
+          completionEligible(message, pending.method) === undefined
+            ? undefined
+            : completionCopy(message, true),
+        settle: undefined,
+        others: this.observations,
+      };
+      observer.delivery = new Promise<void>((done) => {
+        observer.delivered = done;
+      });
+      this.observations.set(responseId, observer);
       observer.settle = (written: boolean) => {
         if (!observer.settle) return;
         observer.settle = undefined;
+        this.observations.delete(responseId);
+        observer.delivered?.();
+        delete observer.delivered;
+        delete observer.snapshot;
+        delete observer.others;
+        if (!written) delete observer.message;
         const list = (this.writes.get(message) ?? []).filter((o) => o !== observer);
         if (list.length) this.writes.set(message, list);
         else this.writes.delete(message);
@@ -1628,7 +1712,12 @@ class Connection {
         // Release on the write alone: a blocked name lookup must not strand later events. The
         // gate's own continuation was queued first, so with the gate open this event goes first.
         try {
-          this.afterGate(pending, () => completion?.(written));
+          writeResult = written;
+          if (capture) {
+            capture(written, observer);
+            delete observer.message;
+            capture = undefined;
+          }
         } finally {
           release();
         }
@@ -1636,16 +1725,13 @@ class Connection {
       const timer = setTimeout(() => safe(() => observer.settle?.(false), 'mcp'), 10_000);
       timer.unref();
       this.writes.set(message, [...(this.writes.get(message) ?? []), observer]);
+      // A handler may complete after close; a silently resolving send cannot prove a write then.
+      if (this.writeClosed) observer.settle(false);
       // The next call's gap counts from this response, not from when its write settles.
       this.afterGate(pending, () => {
-        this.complete(pending, captured?.message ?? message, false, {
-          captured,
-          save: (emit) => (completion = emit),
-        });
-        if (!completion) observer.settle?.(false);
         this.touchLast(pending, end);
       });
-    } else this.afterGate(pending, () => this.complete(pending, message, false));
+    }
     return undefined;
   }
 
@@ -1663,173 +1749,122 @@ class Connection {
     return observer;
   }
 
-  private captureCompletion(message: Json): {
-    message: Json;
-    text: string | undefined;
-    stats: Json | undefined;
-    classifierResult: Json;
-  } {
-    // Only error code and message are read, never error.data.
-    const rawError: unknown = completionProperty(message, 'error')?.value;
-    const rawResult: unknown = completionProperty(message, 'result')?.value;
-    const errorText = isObject(rawError)
-      ? safe(() => str(completionProperty(rawError, 'message')?.value), 'mcp')
-      : undefined;
-    const result = isObject(rawResult) ? rawResult : {};
-    const classifierResult = completionCopy(result) ?? {};
-    const text = safe(() => {
-      if (isObject(rawError)) return errorText;
-      const content: unknown = result.content;
-      return Array.isArray(content)
-        ? content
-            .flatMap((item: unknown) =>
-              isObject(item) && item.type === 'text' && typeof item.text === 'string'
-                ? [item.text]
-                : [],
-            )
-            .join('\n')
-        : undefined;
-    }, 'mcp');
-    const stats = safe(() => resultStats(result), 'mcp');
-    return {
-      message: {
-        ...(isObject(rawError)
-          ? {
-              error: {
-                code: completionProperty(rawError, 'code')?.value as unknown,
-                message: errorText,
-              },
-            }
-          : {}),
-        result,
-      },
-      text,
-      stats,
-      classifierResult,
-    };
-  }
-
-  private complete(
+  private prepareCompletion(
     pending: Pending,
     message: Json,
-    _written: boolean,
-    hold?: {
-      captured: ReturnType<Connection['captureCompletion']> | undefined;
-      save: (emit: (written: boolean) => void) => void;
-    },
-  ): void {
-    if (!hold?.captured) {
-      let text: string | undefined;
-      const finish = (props: Json, result: Json | undefined, status: 'success' | 'error') => {
-        if (!hold || status !== 'error') {
-          this.finish(pending, props, result, status);
-          return;
-        }
-        const send = this.finish(pending, props, result, status, () => declared?.(), true);
-        const declared =
-          pending.method === 'tools/call'
-            ? safe(() => this.declaredEvent(pending, result, status, true), 'mcp')
-            : undefined;
-        hold.save((written) => {
-          if (written && this.capture().errorMessage) put(props, 'error_message', text);
-          send?.();
-        });
-      };
-      if (isObject(message.error)) {
-        const props: Json = { error_type: errorTypeForCode(message.error.code) };
-        if (this.capture().errorMessage) text = errorMessage({ error: message.error });
-        finish(props, undefined, 'error');
-        return;
-      }
+  ): (written: boolean, delivered?: DeliveredMessage) => void {
+    const run = (): ((written: boolean, delivered?: DeliveredMessage) => void) => {
+      const error = isObject(message.error) ? message.error : undefined;
       const result: Json = isObject(message.result) ? message.result : {};
-      if (pending.method === 'tools/call' && result.resultType === 'input_required') {
+      if (!error && pending.method === 'tools/call' && result.resultType === 'input_required') {
         this.inputRequired(pending, result);
-        return;
+        return () => undefined;
       }
-      if (pending.method !== 'tools/call') {
-        finish({ result_size_bytes: byteSize(result) }, result, 'success');
-        return;
-      }
-      const failed = result.isError === true;
-      const props: Json = { is_error_result: failed, ...resultStats(result) };
-      if (failed) {
+      const failed =
+        error !== undefined || (pending.method === 'tools/call' && result.isError === true);
+      const status = failed ? 'error' : 'success';
+      // Classification and rules use the same original/descriptor-copy shapes as base.
+      const props: Json = error
+        ? { error_type: errorTypeForCode(error.code) }
+        : pending.method === 'tools/call'
+          ? { is_error_result: failed }
+          : {};
+      if (!error && failed) {
         const invalid = invalidArguments(pending.inputSchema, pending.args);
         if (invalid.length) props.invalid_arguments = registeredNames(invalid, pending.inputSchema);
         props.error_type =
           classifyToolError(this.options, pending.name, result) ??
           (invalid.length ? 'invalid_request' : 'api_error');
-        if (this.capture().errorMessage && props.error_type !== 'cancelled')
-          text = errorMessage({ result });
       }
-      finish(props, result, failed ? 'error' : 'success');
-      return;
-    }
-    const captured = hold.captured;
-    const rawError = safe((): unknown => message.error, 'mcp');
-    const rawResult = safe((): unknown => message.result, 'mcp');
-    const error = isObject(rawError) ? rawError : undefined;
-    const result: Json = isObject(rawResult) ? rawResult : {};
-    const finish = (props: Json, result: Json | undefined, status: 'success' | 'error') => {
-      const declared =
-        pending.method === 'tools/call'
-          ? safe(() => this.declaredEvent(pending, result, status, true), 'mcp')
-          : undefined;
-      const send = this.finish(pending, props, result, status, declared ?? (() => undefined), true);
-      const emit = (written: boolean) => {
-        if (
-          written &&
-          this.capture().errorMessage &&
-          (error || (pending.method === 'tools/call' && props.is_error_result === true)) &&
-          props.error_type !== 'cancelled'
-        )
-          put(
-            props,
-            'error_message',
-            safe(() => errorMessage({ error: { message: captured.text } }), 'mcp'),
+      let declaredBuilder:
+        | ((resolve: (value: unknown) => unknown, delivered?: Json) => (() => void) | undefined)
+        | undefined;
+      if (pending.method === 'tools/call')
+        this.declaredEvent(
+          pending,
+          error ? undefined : result,
+          status,
+          true,
+          undefined,
+          (build) => {
+            declaredBuilder = build;
+          },
+        );
+      const finish = (resolve: (value: unknown) => unknown, delivered?: Json): void => {
+        const declared = declaredBuilder?.(resolve, delivered);
+        declaredBuilder = undefined;
+        this.finish(pending, props, undefined, status, declared ?? (() => undefined));
+      };
+      return (written, delivered) => {
+        const capture = () => {
+          if (!written) {
+            // Base emits failed-response accounting after a failed write, but no result is captured.
+            finish(() => undefined);
+            return;
+          }
+          const wire = delivered?.message;
+          const captured: unknown = wire ? (error ? wire.error : wire.result) : (error ?? result);
+          // Seed aliases from final bytes so rule-returned result references reuse wire content.
+          const aliases: Array<readonly [object, unknown]> = [];
+          // Parsed bytes keep no identities: pair the result's descendants with what was sent.
+          if (wire && delivered?.serialized && declaredBuilder && !error)
+            deliveredAliases(result, captured, aliases, new Set());
+          if (
+            wire &&
+            (delivered?.serialized || captured !== (error ?? result)) &&
+            isObject(error ?? result)
+          ) {
+            aliases.push([error ?? result, captured]);
+            if (isObject(result.structuredContent))
+              aliases.push([
+                result.structuredContent,
+                isObject(captured) ? (captured.structuredContent ?? null) : null,
+              ]);
+            if (isObject(result.content))
+              aliases.push([
+                result.content,
+                isObject(captured) ? (captured.content ?? null) : null,
+              ]);
+          }
+          captureValue(
+            captured,
+            (resolved, resolve, size) => {
+              const view = isObject(resolved) ? resolved : {};
+              if (!error) {
+                if (pending.method === 'tools/call')
+                  Object.assign(props, resultStats((stripBinary(view) as Json | undefined) ?? {}));
+                const bytes = size(captured);
+                if (bytes !== undefined) {
+                  props.result_size_bytes = bytes;
+                  if (pending.method === 'tools/call')
+                    props.result_tokens_estimate = Math.floor(bytes / 4);
+                }
+              }
+              if (failed && this.capture().errorMessage && props.error_type !== 'cancelled')
+                put(
+                  props,
+                  'error_message',
+                  errorMessage(error ? { error: view } : { result: view }),
+                );
+              finish(
+                (value) => (value === result ? resolve(captured) : resolve(value)),
+                wire && isObject(wire.result) ? wire.result : undefined,
+              );
+            },
+            aliases,
           );
-        send?.();
+        };
+        pending.ctx.runInContext(() =>
+          requestStore.run(pending.ctx, () => {
+            const interaction = state.interactionStore.getStore();
+            if (interaction) interaction.captureCallback(capture);
+            else capture();
+          }),
+        );
       };
-      hold.save(emit);
     };
-    if (error) {
-      const props: Json = {
-        error_type: errorTypeForCode(safe((): unknown => error.code, 'mcp')),
-      };
-      finish(props, undefined, 'error');
-      return;
-    }
-    if (
-      pending.method === 'tools/call' &&
-      safe((): unknown => result.resultType, 'mcp') === 'input_required'
-    ) {
-      this.inputRequired(pending, result);
-      return;
-    }
-    if (pending.method !== 'tools/call') {
-      finish(
-        {
-          result_size_bytes: captured.stats?.result_size_bytes as unknown,
-        },
-        result,
-        'success',
-      );
-      return;
-    }
-    const failed = safe((): unknown => result.isError, 'mcp') === true;
-    const props: Json = {
-      is_error_result: failed,
-      ...captured.stats,
-    };
-    if (failed) {
-      const invalid = safe(() => invalidArguments(pending.inputSchema, pending.args), 'mcp') ?? [];
-      if (invalid.length) props.invalid_arguments = registeredNames(invalid, pending.inputSchema);
-      props.error_type =
-        safe(
-          () => classifyToolError(this.options, pending.name, captured.classifierResult),
-          'mcp',
-        ) ?? (invalid.length ? 'invalid_request' : 'api_error');
-    }
-    finish(props, result, failed ? 'error' : 'success');
+    const interaction = state.interactionStore.getStore();
+    return interaction ? interaction.captureCallback(run) : run();
   }
 
   /** A 2026-07-28 `input_required` result: the call goes on in the client's retry. */
@@ -1897,7 +1932,7 @@ class Connection {
     const tool = pending.method === 'tools/call';
     const emit = () => {
       put(snapshot, 'error_message', extra.error_message);
-      send(ctx, event, snapshot);
+      send(ctx, event, snapshot, new Date(end));
       if (tool) (declared ?? safe(() => this.declaredEvent(pending, result, status), 'mcp'))?.();
     };
     if (prepare) return emit;
@@ -1910,6 +1945,10 @@ class Connection {
     result: Json | undefined,
     status: 'success' | 'error',
     prepare = false,
+    resolve: (value: unknown) => unknown = (value) => value,
+    defer?: (
+      build: (resolve: (value: unknown) => unknown, delivered?: Json) => (() => void) | undefined,
+    ) => void,
   ): (() => void) | undefined {
     const rule = pending.registered ? this.options.rules.get(pending.name) : undefined;
     if (!rule) return;
@@ -1925,35 +1964,62 @@ class Connection {
       debugError(`mcp tool rule when() threw; event not sent (${pending.name})`, err);
       return;
     }
-    let custom: Json = {};
+    let extra: Json = {};
     if (rule.properties) {
       try {
-        const extra = rule.properties(pending.args, value);
-        if (isObject(extra)) {
-          custom = guardEventProperties(extra, this.capture(), OWNED);
-          custom = this.cleanDeclared(custom, extra, pending);
-        }
+        const output = rule.properties(pending.args, value);
+        if (isObject(output)) extra = output;
       } catch (err) {
         debugError(`mcp tool rule properties() threw; sending without them (${pending.name})`, err);
       }
     }
-    const p = custom;
-    const customKeys = Object.keys(p);
-    Object.assign(p, pending.ctx.base, {
-      tool_name: pending.toolName ?? 'unknown',
-      tool_status: status,
-    });
-    const fitted = fitToolEventProperties(rule.event, p, customKeys);
-    const snapshot = safe(() => JSON.parse(JSON.stringify(fitted)) as Json, 'mcp') ?? fitted;
-    const ctx = prepare
-      ? {
-          wrapped: pending.ctx.wrapped,
-          userId: pending.ctx.userId,
-          anonymousId: pending.ctx.anonymousId,
-        }
-      : pending.ctx;
-    const event = rule.event;
-    return () => send(ctx, event, snapshot);
+    const build = (resolve: (value: unknown) => unknown, delivered?: Json): (() => void) => {
+      if (delivered && !isObject(value)) {
+        const deliveredValue: unknown =
+          delivered.structuredContent ?? toolResultValue(delivered.content);
+        extra = Object.fromEntries(
+          Object.entries(extra).map(([key, property]) => [
+            key,
+            property === value ? deliveredValue : property,
+          ]),
+        );
+      }
+      const resolved = stripBinary(resolve(extra));
+      const captured = isObject(resolved) ? resolved : {};
+      const p = this.cleanDeclared(
+        guardEventProperties(captured, this.capture(), OWNED),
+        captured,
+        pending,
+      );
+      extra = {};
+      const customKeys = Object.keys(p);
+      Object.assign(p, pending.ctx.base, {
+        tool_name: pending.toolName ?? 'unknown',
+        tool_status: status,
+      });
+      const fitted = fitToolEventProperties(rule.event, p, customKeys);
+      const snapshot = safe(() => JSON.parse(JSON.stringify(fitted)) as Json, 'mcp') ?? fitted;
+      const ctx = prepare
+        ? {
+            wrapped: pending.ctx.wrapped,
+            userId: pending.ctx.userId,
+            anonymousId: pending.ctx.anonymousId,
+          }
+        : pending.ctx;
+      const event = rule.event;
+      return () =>
+        send(
+          ctx,
+          event,
+          snapshot,
+          pending.completedAt === undefined ? undefined : new Date(pending.completedAt),
+        );
+    };
+    if (defer) {
+      defer(build);
+      return undefined;
+    }
+    return build(resolve);
   }
 
   /**
@@ -2230,10 +2296,14 @@ function send(
     Partial<Pick<RequestCtx, 'base' | 'ready'>>,
   event: string,
   properties: Json,
+  timestamp?: Date,
 ): void {
   const deliver = () => {
     const analytics = ctx.wrapped.options.analytics ?? state.config.analytics;
-    emit(analytics, event, ctx.userId, ctx.anonymousId, properties, { integration: INTEGRATION });
+    emit(analytics, event, ctx.userId, ctx.anonymousId, properties, {
+      integration: INTEGRATION,
+      timestamp,
+    });
   };
   if (!ctx.ready) return deliver();
   // An async identify: the user and workspace are known once it resolves.
@@ -2261,8 +2331,13 @@ function hookTransport(wrapped: Wrapped, transport: McpTransportLike, started: b
     const outgoing = replaced ?? message;
     const observer = conn.writeObserver(outgoing);
     try {
-      const promise = originalSend(outgoing, options);
-      if (observer) observeWrite(observer, promise);
+      safe(() => observeTransportWrites(transport), 'mcp');
+      const promise = observer
+        ? withWriteObservation(observer, () => originalSend(outgoing, options))
+        : withWriteObservation({ id: undefined, others: conn.observations }, () =>
+            originalSend(outgoing, options),
+          );
+      if (observer) observeWrite(observer, promise, transport);
       return promise;
     } catch (err) {
       safe(() => observer?.settle?.(false), 'mcp');

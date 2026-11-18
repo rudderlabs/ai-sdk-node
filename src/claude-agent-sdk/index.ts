@@ -1,3 +1,4 @@
+import { captureValue } from '../core/capture-value.js';
 /**
  * Claude Agent SDK integration: `@rudderstack/ai/claude-agent-sdk`.
  *
@@ -357,7 +358,11 @@ function withoutBytes(content: unknown): unknown {
 }
 
 /** Adds an assistant message's blocks to the call's answer. */
-function draftBlocks(draft: CallDraft, content: unknown): void {
+function draftBlocks(
+  draft: CallDraft,
+  content: unknown,
+  launched?: (id: string, prompt: string) => void,
+): void {
   for (const value of Array.isArray(content) ? content : []) {
     if (!isObject(value)) continue;
     const { type } = value;
@@ -369,6 +374,16 @@ function draftBlocks(draft: CallDraft, content: unknown): void {
       if (typeof value.name === 'string' && value.name)
         draft.tools.push({ name: value.name, arguments: value.input });
       draft.parts.push(...toolCallPart(value.id, value.name, value.input));
+      // the subagent's first message comes from the serialized block, like output_tool_calls
+      const prompt = isObject(value.input) ? value.input.prompt : undefined;
+      if (
+        type === 'tool_use' &&
+        typeof value.id === 'string' &&
+        typeof value.name === 'string' &&
+        SUBAGENT_TOOLS.has(value.name) &&
+        typeof prompt === 'string'
+      )
+        launched?.(value.id, prompt);
     } else draft.parts.push(...otherPart(type));
   }
 }
@@ -396,6 +411,8 @@ function systemPromptText(value: unknown): string | undefined {
  */
 /** @internal Exported for tests. */
 export class ResultRecorder {
+  /** Message-level spans reuse the draft's synchronous capture pass. @internal */
+  captureSpans?: (interaction: Interaction, resolve: (value: unknown) => unknown) => void;
   #previous = new BoundedMap<string, UsageTotals>('claude-agent-sdk.previous');
   /** Total cost before this result; `undefined` when unknown (the SDK reported none). */
   #previousCost: number | undefined | typeof FRESH = FRESH;
@@ -611,7 +628,15 @@ export class ResultRecorder {
         }
       }
       const draft = m.id ? this.#turnMessages.get(m.id)?.draft : undefined;
-      if (draft) draftBlocks(draft, m.content);
+      if (draft)
+        interaction.captureCallback(() =>
+          captureValue(m.content, (resolved, resolve) => {
+            draftBlocks(draft, resolved, (id, prompt) => {
+              if (!this.#taskPrompts.has(id)) this.#taskPrompts.set(id, prompt);
+            });
+            this.captureSpans?.(interaction, resolve);
+          }),
+        );
       if (message.parent_tool_use_id) {
         this.#subagentsResolved.add(message.parent_tool_use_id);
         if (m.id) this.#lastSubagentMessage.set(message.parent_tool_use_id, m.id);
@@ -650,9 +675,6 @@ export class ResultRecorder {
                 ? subagentName((block.input as { subagent_type?: unknown } | null)?.subagent_type)
                 : undefined;
             if (subagent) this.#taskAgents.set(block.id, subagent);
-            const launched = (block.input as { prompt?: unknown } | null)?.prompt;
-            if (SUBAGENT_TOOLS.has(block.name) && typeof launched === 'string')
-              this.#taskPrompts.set(block.id, launched);
           }
         } else if (block.type === 'text' && block.text) interaction.firstTokenAt();
       }
@@ -714,7 +736,9 @@ export class ResultRecorder {
       return;
     const thread = this.#thread(user.parent_tool_use_id ?? undefined);
     this.#commit(thread);
-    thread.history.push(...userMessages(user.message.content));
+    thread.history.push(
+      ...interaction.captureCallback(() => userMessages(captureValue(user.message.content))),
+    );
   }
 
   /** A tool_result answers a tool_use seen earlier in this run: its outcome and how long it took. */
@@ -1765,6 +1789,8 @@ function track(
     env,
     systemPrompt,
   });
+  recorder.captureSpans = (interaction, resolve) =>
+    integrationSpans?.captureAttributes(interaction, resolve);
   let primaryOrder = 0;
   const markPrimary = (interaction: Interaction): void => {
     if (primaryOrder < (primarySelections.get(interaction) ?? 0)) return;

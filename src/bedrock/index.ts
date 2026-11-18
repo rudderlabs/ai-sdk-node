@@ -1,3 +1,4 @@
+import { captureValue, contentProjection } from '../core/capture-value.js';
 import { forcedToolName } from '../core/structured-output.js';
 import { beginWrapperSpan, finishWrapperSpan, withWrapperSpan } from '../core/span.js';
 /** Native Amazon Bedrock Runtime Converse wrapper: `@rudderstack/ai/bedrock`. */
@@ -268,10 +269,15 @@ function recordResponse(
       name: block.toolUse?.name,
       args: block.toolUse?.input,
     }));
-  const outputToolCalls: GenAiToolCall[] | undefined =
-    interaction.capturesWrapperContent && tools.length
-      ? tools.flatMap((t) => (t.name ? [{ name: t.name, arguments: parseToolValue(t.args) }] : []))
-      : undefined;
+  const outputToolCalls: GenAiToolCall[] | undefined = interaction.capturesWrapperContent
+    ? contentProjection(blocks, (blocks) =>
+        (blocks ?? []).flatMap((block) =>
+          block?.toolUse?.name
+            ? [{ name: block.toolUse.name, arguments: parseToolValue(block.toolUse.input) }]
+            : [],
+        ),
+      )
+    : undefined;
   const recorded = interaction.recordCall({
     provider: PROVIDER,
     integration: INTEGRATION,
@@ -281,7 +287,10 @@ function recordResponse(
     responseId: output.$metadata?.requestId,
     usageKnown: output.usage != null,
     startedAt,
-    outputText: blocks.map((block) => block.text ?? '').join('') || undefined,
+    outputText: contentProjection(
+      blocks,
+      (blocks) => (blocks ?? []).map((block) => block?.text ?? '').join('') || undefined,
+    ),
     outputToolCalls,
   });
   if (recorded && tools.length) interaction.recordToolCall(tools.length, tools);
@@ -295,11 +304,21 @@ class ConverseStreamObserver extends BaseStreamObserver {
     const event = raw as BedrockStreamEvent;
     const start = event.contentBlockStart;
     const tool = start?.start?.toolUse;
-    if (tool) this.noteTool(String(start.contentBlockIndex), tool.toolUseId, tool.name);
+    if (tool) {
+      this.noteTool(String(start.contentBlockIndex), tool.toolUseId, tool.name);
+      this.noteProjectedTool(String(start.contentBlockIndex), start.start, (view) =>
+        view?.toolUse ? { name: view.toolUse.name } : undefined,
+      );
+    }
     const block = event.contentBlockDelta;
     if (block) {
       this.noteFirstToken();
-      this.noteText(block.delta?.text);
+      this.noteProjectedText(block.delta, (delta) => delta?.text);
+      this.noteProjectedToolArgs(
+        String(block.contentBlockIndex),
+        block.delta,
+        (view) => view?.toolUse?.input,
+      );
       this.noteToolArgs(String(block.contentBlockIndex), block.delta?.toolUse?.input);
     }
     if (event.messageStop) {
@@ -362,20 +381,35 @@ export function wrapBedrock<T extends Sender>(
             integration: INTEGRATION,
             model,
           });
+      const capturedValues = new WeakMap<object, unknown>();
       const inputMessages = interaction.capturesWrapperContent
-        ? wrapperSpan
-          ? safe(() => inputMessagesOf(input), 'bedrock')
-          : inputMessagesOf(input)
+        ? safe(
+            () =>
+              interaction.captureCallback(() =>
+                captureValue<GenAiMessage[]>(
+                  contentProjection(
+                    { system: input?.system, messages: input?.messages },
+                    inputMessagesOf,
+                  ),
+                  undefined,
+                  [],
+                  capturedValues,
+                ),
+              ),
+            'bedrock',
+          )
         : undefined;
-      return { input, model, interaction, ephemeral, inputMessages, wrapperSpan };
+      return { input, model, interaction, ephemeral, inputMessages, wrapperSpan, capturedValues };
     }, 'bedrock');
     if (!resolved) return send(command, ...args);
-    const { input, model, interaction, ephemeral, inputMessages, wrapperSpan } = resolved;
+    const { input, model, interaction, ephemeral, inputMessages, wrapperSpan, capturedValues } =
+      resolved;
     // The command's own messages become the call's `input_messages`; the caller's are never changed.
     const callDetails: CallDetails = inputMessages
       ? { ...scopedDetails, inputMessages }
       : scopedDetails;
     callDetails.forcedToolName = forcedToolName(input);
+    callDetails.capturedValues = capturedValues;
     callDetails.wrapperSpan = wrapperSpan;
     if (state.config.emitSpans && isWrapperMethod(send))
       return withWrapperSpan(callDetails.wrapperSpan, () =>

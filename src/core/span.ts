@@ -1,9 +1,11 @@
+import { captureValue, hasSerializer, serializedBag } from './capture-value.js';
 import { resolveCapture, type SpanCapture } from './capture.js';
 import type * as OtelApi from '@opentelemetry/api';
 import { randomBytes } from 'node:crypto';
 import { createRequire } from 'node:module';
 import type { NormalizedSpan } from '../tracing/normalized-types.js';
 import { normalizedSpanDeliveryCore, normalizedSpanToTrackMessage } from '../tracing/normalized.js';
+import { isToolSpan, keepsAttribute } from '../tracing/content.js';
 import { LIBRARY_NAME, SYSTEM_ANONYMOUS_ID } from './constants.js';
 import { resolveIdentity } from './cookies.js';
 import { stripBinary } from './normalize.js';
@@ -207,6 +209,12 @@ function canSendSpan(ctx: WrapperSpan): boolean {
   );
   return ctx.deliveryCore !== undefined;
 }
+function captureContext(value: unknown): MessageContext | undefined {
+  return captureValue(value, (resolved, _resolve, _size, failed) => {
+    if (failed) throw new Error('span context getter failed');
+    return resolved as MessageContext | undefined;
+  });
+}
 function capturedDestination(interaction: Interaction | undefined) {
   const context = state.contextStore.getStore();
   const identity = interaction
@@ -219,8 +227,9 @@ function capturedDestination(interaction: Interaction | undefined) {
       userId: identity.userId,
       anonymousId: identity.anonymousId ?? (identity.userId ? undefined : SYSTEM_ANONYMOUS_ID),
     },
-    messageContext: stripBinary(interaction ? interaction.spanMessageContext : context?.context) as
-      MessageContext | undefined,
+    messageContext: interaction
+      ? interaction.captureCallback(() => captureContext(interaction.spanMessageContext))
+      : captureContext(context?.context),
     captureContent:
       interaction?.capture.spans ?? resolveCapture([state.config.captureContent]).spans,
   };
@@ -596,6 +605,10 @@ function sendWrapperSpan(
     );
   }, 'span.finish');
 }
+/** A manual span bag: copied when handed over, unless capture must call its own serializer. */
+function held(bag: Record<string, unknown> | undefined): Record<string, unknown> {
+  return bag && hasSerializer(bag) ? bag : { ...bag };
+}
 function wrapperSpanName(call: LlmCall): string {
   return `chat ${call.requestedModel ?? call.model ?? ''}`.trim();
 }
@@ -636,33 +649,77 @@ export function span<T>(options: SpanOptions, cb: (handle: SpanHandle) => T): T 
       parent: active,
       seq: ++state.spanSeq,
     };
-    const attributes: Record<string, unknown> = {
-      ...options.attributes,
-      'gen_ai.operation.name': options.operation,
-      'rudderstack.span_source': 'manual',
+    return {
+      interaction,
+      ctx,
+      bags: [held(options.attributes)],
+      name: options.name,
+      operation: options.operation,
     };
-    return { interaction, ctx, attributes, name: options.name, operation: options.operation };
   }, 'span.begin');
   if (!prepared) return cb(noop);
   const { interaction, ctx, name, operation } = prepared;
-  let { attributes } = prepared;
+  let { bags } = prepared;
   const end = (error?: unknown, failed = false): void => {
     if (ctx.ended) return;
     ctx.ended = true;
-    safe(() => send(ctx, name, attributes, interaction, error, false, failed), 'span.end');
+    // The operation ends here; serializing its attributes is not part of it.
+    ctx.finishedAt = Date.now();
+    safe(() => {
+      const attributes: Record<string, unknown> = {};
+      const capture = () => {
+        // A bag serializer may fail or rewrite the bag; the span is still sent with its own fields.
+        // A bag whose keys cannot be listed is skipped; the other bags and the span still go out.
+        const keysOf = new Map<object, { source: Record<string, unknown>; keys: string[] }>();
+        for (const bag of bags)
+          if (!keysOf.has(bag))
+            try {
+              const source = hasSerializer(bag) ? (serializedBag(bag) ?? {}) : bag;
+              keysOf.set(bag, { source, keys: Object.keys(source) });
+            } catch {
+              keysOf.set(bag, { source: {}, keys: [] });
+            }
+        // Values stay unread until keptAttributes admits their key; later bags win.
+        const view: Record<string, unknown> = {};
+        for (const bag of bags) {
+          const { source, keys } = keysOf.get(bag) ?? { source: {}, keys: [] };
+          for (const key of keys)
+            Object.defineProperty(view, key, {
+              enumerable: true,
+              configurable: true,
+              get: () => source[key],
+            });
+        }
+        Object.assign(
+          attributes,
+          captureValue(undefined, (_unused, resolve) =>
+            keptAttributes(view, ctx.captureContent, operation, resolve),
+          ),
+        );
+      };
+      if (interaction) interaction.captureCallback(capture);
+      else capture();
+      bags = [];
+      send(
+        ctx,
+        name,
+        { ...attributes, 'gen_ai.operation.name': operation, 'rudderstack.span_source': 'manual' },
+        interaction,
+        error,
+        false,
+        failed,
+      );
+    }, 'span.end');
   };
   const handle: SpanHandle = Object.freeze({
     traceId: ctx.traceId,
     spanId: ctx.spanId,
     setAttributes: (more: Record<string, unknown>) => {
       safe(() => {
-        if (!ctx.ended)
-          attributes = {
-            ...attributes,
-            ...more,
-            'gen_ai.operation.name': operation,
-            'rudderstack.span_source': 'manual',
-          };
+        if (ctx.ended) return;
+        const last = bags.at(-1);
+        if (last && !hasSerializer(last) && !hasSerializer(more)) Object.assign(last, more);
+        else bags.push(held(more));
       }, 'span.attributes');
     },
     end: () => end(),
@@ -695,6 +752,41 @@ export function span<T>(options: SpanOptions, cb: (handle: SpanHandle) => T): T 
   });
 }
 
+/**
+ * The attributes this span's content policy keeps, resolved. Dropped ones are never read, so
+ * disabled content runs no app serializer. Kind markers are metadata, resolved first.
+ */
+function keptAttributes(
+  bag: Record<string, unknown>,
+  kinds: SpanCapture,
+  operation: string,
+  resolve: (value: unknown) => unknown,
+): Record<string, unknown> {
+  const keys = Object.keys(bag);
+  const kept = new Map<string, unknown>();
+  const byKind: string[] = [];
+  const take = (key: string): void => {
+    try {
+      kept.set(key, resolve(bag[key]));
+    } catch {
+      // A throwing getter drops only its own attribute.
+    }
+  };
+  for (const key of keys) {
+    const keep = keepsAttribute(key, kinds, false, LIBRARY_NAME);
+    if (keep !== keepsAttribute(key, kinds, true, LIBRARY_NAME)) byKind.push(key);
+    else if (keep) take(key);
+  }
+  const toolSpan = isToolSpan({ ...Object.fromEntries(kept), 'gen_ai.operation.name': operation });
+  for (const key of byKind) if (keepsAttribute(key, kinds, toolSpan, LIBRARY_NAME)) take(key);
+  return Object.fromEntries(
+    keys.flatMap((key) => {
+      const value = kept.get(key);
+      return value === undefined ? [] : [[key, value]];
+    }),
+  );
+}
+
 /** @internal Framework-owned spans; callbacks remain synchronous. */
 export interface IntegrationSpan {
   ctx: WrapperSpan;
@@ -702,6 +794,8 @@ export interface IntegrationSpan {
   setAttributes(attributes: Record<string, unknown>): void;
   end(error?: unknown, endedAt?: number): void;
   detachFromInteraction(): void;
+  /** Detach attributes with the framework report's current capture pass. @internal */
+  captureAttributes(resolve: (value: unknown) => unknown): void;
 }
 /** @internal Resolve framework context lazily, including across bundled entry points. */
 export function integrationParent(interaction: Interaction): SdkSpanContext | undefined {
@@ -759,6 +853,16 @@ export function beginIntegrationSpan(
     const result: IntegrationSpan = {
       ctx,
       operation,
+      captureAttributes(resolve) {
+        attributes = stripBinary(
+          keptAttributes(attributes, ctx.captureContent, operation, resolve),
+        ) as Record<string, unknown>;
+        ctx.spanAttributes = {
+          ...attributes,
+          'gen_ai.operation.name': operation,
+          'rudderstack.span_source': 'integration',
+        };
+      },
       detachFromInteraction() {
         detach();
       },
@@ -786,6 +890,9 @@ export function beginIntegrationSpan(
           ctx.ended = true;
           if (endedAt !== undefined && Number.isFinite(endedAt))
             ctx.finishedAt = Math.max(ctx.startedAt, endedAt);
+          interaction.captureCallback(() =>
+            result.captureAttributes((value) => captureValue(value)),
+          );
           const sendSpan = () =>
             send(
               ctx,
@@ -801,6 +908,7 @@ export function beginIntegrationSpan(
           try {
             sendSpan();
           } finally {
+            attributes = {};
             detach();
           }
         }, 'integration.end');

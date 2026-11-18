@@ -1,3 +1,4 @@
+import { captureValue, contentProjection } from '../core/capture-value.js';
 /** Mastra observability exporter: `@rudderstack/ai/mastra`. @packageDocumentation */
 import { checkCaptureContent } from '../core/capture.js';
 import { EntityType, SpanType, TracingEventType } from '@mastra/core/observability';
@@ -363,13 +364,34 @@ export class RudderStackExporter implements ObservabilityExporter {
         ? startedAt + firstTokenMs
         : undefined;
     if (firstTokenAt !== undefined) trace.interaction.firstTokenAt(firstTokenAt);
+    // A step waiting for its generation's totals keeps only detached content: what the span held
+    // now, not what the app mutates before the generation ends.
+    const deferred = generation !== undefined && !cancelled;
+    const shared = new WeakMap<object, unknown>();
+    const detach = <T>(recipe: T, wanted: boolean): T | undefined =>
+      !deferred
+        ? recipe
+        : wanted
+          ? trace.interaction.captureCallback(() =>
+              captureValue<T>(recipe, undefined, shared, shared),
+            )
+          : undefined;
+    const answerWanted =
+      trace.interaction.keepsText ||
+      trace.interaction.capture.answerText ||
+      trace.interaction.capturesCallContent;
     const content =
       span && trace.interaction.capturesCallContent && Array.isArray(span.input)
-        ? messages(
-            span.input.map((v) => {
-              const m = obj(v);
-              return message(str(m?.role) ?? 'user', textPart(m?.content));
-            }),
+        ? detach(
+            contentProjection(span.input, (input) =>
+              messages(
+                input.map((v) => {
+                  const m = obj(v);
+                  return message(str(m?.role) ?? 'user', textPart(m?.content));
+                }),
+              ),
+            ),
+            true,
           )
         : undefined;
     const call: LlmCall = {
@@ -398,9 +420,15 @@ export class RudderStackExporter implements ObservabilityExporter {
       endedAt: inference?.endedAt ?? time(span?.endTime),
       firstTokenAt,
       inputMessages: content,
-      outputText: str(obj(span?.output)?.text),
+      outputText: detach(
+        contentProjection(span?.output, (output) => str(obj(output)?.text)),
+        answerWanted,
+      ),
       outputToolCalls: trace.interaction.capturesCallContent
-        ? toolCallsOf(obj(span?.output)?.toolCalls)
+        ? detach(
+            contentProjection(span?.output, (output) => toolCallsOf(obj(output)?.toolCalls)),
+            true,
+          )
         : undefined,
     };
     // Generation metadata (reported total cost and final response ID) arrives after its steps.

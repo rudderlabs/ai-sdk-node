@@ -443,3 +443,7 @@ these four framework integrations. The Express/Connect and Node HTTP request mid
 LangGraph and Deep Agents coverage comes
 through LangChain in Node and Python. The shared fixtures describe observed
 framework lifecycles and allow the ports to add thread-pool/goroutine scenarios.
+
+## Serializer capture
+
+Manual span attributes go through `toJSON(key)` at End and context at span start, even with capture off. The span holds detached, byte-free output. Serializer failure, including a throwing getter in its output, gives JSON `null`; fields are never walked. Framework call spans reuse the report capture. OpenTelemetry JS rejects object attributes at `setAttribute`, so exporter and processor attribute paths keep base byte stripping without invoking app serializers. Filters, identity resolvers and extra-property hooks still receive the original OTel span. See [captured serializers](configuration.md#captured-serializers) for counts and limits.
