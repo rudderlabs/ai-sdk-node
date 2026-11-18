@@ -1,4 +1,5 @@
 import { stripBinary } from '../core/normalize.js';
+import { errorKind } from '../core/debug.js';
 import { diag } from '@opentelemetry/api';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { TRACING_INTEGRATION } from './constants.js';
@@ -29,7 +30,10 @@ function resolveIdentity(
       const custom = options.resolveIdentity(span);
       if (custom?.userId || custom?.anonymousId) return custom;
     } catch (error) {
-      diag.warn('[rudderstack-ai] resolveIdentity threw; using the default identity', error);
+      diag.warn(
+        '[rudderstack-ai] resolveIdentity threw; using the default identity',
+        errorKind(error),
+      );
     }
   }
   return fallback(span) ?? {};
@@ -44,7 +48,7 @@ function resolveExtraProperties(
   try {
     return extra(span);
   } catch (error) {
-    diag.warn('[rudderstack-ai] extraProperties threw; ignoring it', error);
+    diag.warn('[rudderstack-ai] extraProperties threw; ignoring it', errorKind(error));
     return undefined;
   }
 }

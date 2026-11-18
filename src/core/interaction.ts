@@ -27,7 +27,7 @@ import {
 } from './constants.js';
 import { aiContext } from './context.js';
 import { resolveIdentity, withSessionId, type CookieInput, type RequestLike } from './cookies.js';
-import { debug, reportError, RudderStackAiError, safe, warnOnce } from './debug.js';
+import { debug, debugError, reportError, RudderStackAiError, safe, warnOnce } from './debug.js';
 import { emit, fitResponseProperties, fitToolEventProperties } from './emit.js';
 import { answerEnd, normalizeToolErrorType, statusForErrorType } from './errors.js';
 import { stripBinary } from './normalize.js';
@@ -3183,7 +3183,7 @@ export class Interaction {
           try {
             await iterator.return?.();
           } catch (err) {
-            debug('error closing source stream', err);
+            debugError('error closing source stream', err);
           }
         }
       }

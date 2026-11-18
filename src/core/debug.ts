@@ -1,10 +1,29 @@
+import { types } from 'node:util';
 import { state } from './state.js';
 
 const PREFIX = '[rudderstack-ai]';
 
-/** A non-secret description for failures that may contain request credentials or headers. */
+/** Exception type only: never inspect message, stack, cause, or an instance's mutable name. */
 export function errorKind(error: unknown): string {
-  return error instanceof Error ? error.name : typeof error;
+  // eslint-disable-next-line @typescript-eslint/no-deprecated -- Error.isError is outside our ES2024 type target
+  const fallback = types.isNativeError(error) ? 'Error' : typeof error;
+  try {
+    // Even reflection invokes proxy traps. Native checks do not execute application code.
+    if (fallback !== 'Error' || types.isProxy(error)) return fallback;
+    const prototype: unknown = Object.getPrototypeOf(error);
+    if (!prototype || types.isProxy(prototype)) return fallback;
+    const constructor = Object.getOwnPropertyDescriptor(prototype, 'constructor');
+    if (!constructor || !('value' in constructor)) return fallback;
+    const value: unknown = constructor.value;
+    if (typeof value !== 'function' || types.isProxy(value)) return fallback;
+    const name = Object.getOwnPropertyDescriptor(value, 'name');
+    return name && 'value' in name && typeof name.value === 'string' && name.value
+      ? name.value
+      : fallback;
+  } catch {
+    // Hostile proxies must not turn logging into a failure.
+  }
+  return fallback;
 }
 
 /** Logs only when `RUDDERSTACK_AI_DEBUG` is set. */
@@ -14,7 +33,7 @@ export function debug(...args: unknown[]): void {
 
 /** Logs a failure without passing its potentially secret-bearing value to the console. */
 export function debugError(message: string, error: unknown): void {
-  debug(`${message} (${errorKind(error)})`);
+  if (process.env.RUDDERSTACK_AI_DEBUG) debug(`${message} (${errorKind(error)})`);
 }
 
 export function warn(message: string): void {
