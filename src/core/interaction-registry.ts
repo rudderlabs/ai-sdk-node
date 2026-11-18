@@ -10,6 +10,8 @@ interface Slot {
 /** One weak slot per object; application IDs are routing keys, never ownership tokens. */
 export class InteractionRegistry {
   readonly #slots = new Map<string, Set<Slot>>();
+  // A snapshot may take over a routing slot while its original object is still live.
+  readonly #live = new Map<string, Set<Slot>>();
   readonly #objects = new WeakMap<Interaction, Slot>();
   readonly #forgotten = new FinalizationRegistry<string>((id) => this.#refresh(id));
   #unsafeLookup = new WeakSet<Interaction>();
@@ -77,6 +79,9 @@ export class InteractionRegistry {
       this.#count++;
     }
     this.#slots.set(owner.id, slots);
+    const live = this.#live.get(owner.id) ?? new Set<Slot>();
+    live.add(slot);
+    this.#live.set(owner.id, live);
     return slot;
   }
 
@@ -88,19 +93,21 @@ export class InteractionRegistry {
 
   unregister(owner: Interaction): void {
     const slot = this.#objects.get(owner);
-    if (slot) this.#remove(owner.id, slot);
+    if (slot) {
+      this.#remove(owner.id, slot);
+      this.#live.get(owner.id)?.delete(slot);
+    }
     this.#refresh(owner.id);
   }
 
-  /** Transfer a unique paused identity match; snapshots cannot prove object ownership. */
+  /** Transfer a paused identity match only when no other live object shares its identity. */
   restoredSlot(owner: Interaction): Slot | undefined {
     const matches: Slot[] = [];
-    for (const slot of this.#slots.get(owner.id) ?? []) {
+    for (const slot of this.#live.get(owner.id) ?? []) {
       const candidate = slot.ref.deref();
       if (
         candidate &&
         !candidate.ended &&
-        candidate.paused &&
         candidate.conversationId === owner.conversationId &&
         candidate.userId === owner.userId &&
         candidate.anonymousId === owner.anonymousId
@@ -117,7 +124,10 @@ export class InteractionRegistry {
       }
       return undefined;
     }
-    return matches[0];
+    // An open identity match also makes a paused match ambiguous. Only a
+    // uniquely matching paused object can transfer its slot to a snapshot.
+    const previous = matches[0];
+    return previous?.ref.deref()?.paused ? previous : undefined;
   }
 
   restore(owner: Interaction, previous: Slot): void {
@@ -128,6 +138,23 @@ export class InteractionRegistry {
 
   lookup(id: string): Interaction | undefined {
     return this.#refresh(id);
+  }
+
+  /** Product routing requires exactly one live object, whether open or paused. */
+  uniqueLookup(id: string): Interaction | undefined {
+    this.#refresh(id);
+    let match: Interaction | undefined;
+    for (const slot of this.#live.get(id) ?? []) {
+      const owner = slot.ref.deref();
+      if (!owner || owner.ended) {
+        this.#live.get(id)?.delete(slot);
+        continue;
+      }
+      if (match) return undefined;
+      match = owner;
+    }
+    if (!this.#live.get(id)?.size) this.#live.delete(id);
+    return match;
   }
 
   /** Also used for admission, TTL and shutdown: displaced objects retain their own slots. */
@@ -158,6 +185,11 @@ export class InteractionRegistry {
   }
 
   #refresh(id: string): Interaction | undefined {
+    for (const slot of this.#live.get(id) ?? []) {
+      const owner = slot.ref.deref();
+      if (!owner || owner.ended) this.#live.get(id)?.delete(slot);
+    }
+    if (!this.#live.get(id)?.size) this.#live.delete(id);
     let latest: Slot | undefined;
     let open: Slot | undefined;
     let paused: Slot | undefined;
@@ -188,6 +220,7 @@ export class InteractionRegistry {
   /** @internal Test isolation, without changing the observed shared Map objects. */
   reset(): void {
     this.#slots.clear();
+    this.#live.clear();
     this.#count = 0;
     this.#unsafeLookup = new WeakSet();
     this.open.clear();

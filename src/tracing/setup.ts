@@ -15,7 +15,7 @@ import { currentContext, currentInteraction } from '../core/context.js';
 import { resolveIdentity, type CookieIdentity } from '../core/cookies.js';
 import { reportError, safe } from '../core/debug.js';
 import { sdkOwnsCall } from '../core/span.js';
-import { state, type AiContextValues } from '../core/state.js';
+import { interactionOwners, state, type AiContextValues } from '../core/state.js';
 import type { AnalyticsClient } from '../core/types.js';
 import { ANONYMOUS_ID_ATTRIBUTE, INTERACTION_ID_ATTRIBUTE } from './constants.js';
 import { RudderStackSpanExporter } from './exporter.js';
@@ -170,7 +170,8 @@ class RudderStackSpanProcessor implements SpanProcessor {
   // descendants can still inherit it.
   readonly #heldIdentity = new WeakMap<object, Identity>();
   // Hold the product owner until completion: interaction IDs can be reused while a span is open.
-  readonly #productOwners = new WeakMap<object, Interaction>();
+  // null means the start ID was unresolved: completion must never retry it.
+  readonly #productOwners = new WeakMap<object, Interaction | null>();
 
   onStart(span: Span, parentContext: Context): void {
     if (state.untracked.getStore()) {
@@ -180,20 +181,41 @@ class RudderStackSpanProcessor implements SpanProcessor {
     safe(() => {
       // Read application/instrumentation routing before identity tagging adds an ambient ID.
       const explicitId = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]);
+      const ambient = currentInteraction();
+      const parentIdentity = trace.getSpan(parentContext) as
+        (Partial<ReadableSpan> & object) | undefined;
+      const inheritedId =
+        ambient?.id ??
+        (ambient?.trigger !== 'system' && this.identityKeys.includes(INTERACTION_ID_ATTRIBUTE)
+          ? asString(
+              parentIdentity?.attributes?.[INTERACTION_ID_ATTRIBUTE] ??
+                (parentIdentity
+                  ? this.#heldIdentity.get(parentIdentity)?.[INTERACTION_ID_ATTRIBUTE]
+                  : undefined),
+            )
+          : undefined);
+      const id = explicitId ?? inheritedId;
+      // Pin every start ID before classification or tagging can run application code.
+      // Matching ambient context proves ownership even when other objects reuse its ID.
+      // An ended one still owns it: the span drops instead of reaching a reused ID's owner.
+      const owner =
+        ambient && ambient.id === id
+          ? ambient.ended
+            ? undefined
+            : ambient
+          : id
+            ? interactionOwners.uniqueLookup(id)
+            : undefined;
+      if (this.analytics !== false && id) this.#productOwners.set(span, owner ?? null);
       if (
         this.analytics !== false &&
+        owner === ambient &&
         (this.preset.isAiSpan ?? isAiSpan)(span) &&
         spanRole(span, this.preset)
       )
-        currentInteraction()?.resume();
+        owner?.resume();
       this.#tag(span, parentContext);
-      if (this.analytics !== false) {
-        const id = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]) ?? currentInteraction()?.id;
-        const ambient = currentInteraction();
-        const owner = ambient?.id === id ? ambient : id ? openInteraction(id) : undefined;
-        if (owner) this.#productOwners.set(span, owner);
-        this.#recordAncestry(span, owner);
-      }
+      if (this.analytics !== false) this.#recordAncestry(span, owner);
       const parent = trace.getSpan(parentContext);
       if (
         parent &&
@@ -288,8 +310,14 @@ class RudderStackSpanProcessor implements SpanProcessor {
       safe(() => {
         if (this.analytics !== false) {
           const id = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]);
-          const owner = this.#productOwners.get(span) ?? (id ? openInteraction(id) : undefined);
-          this.#recordAncestry(span, owner);
+          const pinned = this.#productOwners.get(span);
+          const owner =
+            pinned === undefined
+              ? id
+                ? (interactionOwners.uniqueLookup(id) ?? null)
+                : null
+              : pinned;
+          this.#recordAncestry(span, owner ?? undefined);
           recordSpan(span, this.preset, this.analytics, owner);
         }
       });

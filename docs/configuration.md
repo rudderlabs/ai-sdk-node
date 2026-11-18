@@ -213,7 +213,8 @@ await aiTask(
 - `pause({ reason, responseText, extraProperties })`: `reason` defaults to `other`; `responseText` is sent as `response_text` only with content capture on. Pausing again before a resume sends nothing and returns the same snapshot; after the end it returns `undefined`. `interaction.paused` says whether it is paused.
 - `end()` while paused ends the run: the wait counts as paused time, and the final segment has no calls. A tool call the pause still waits on never ran, so it is not counted and sends no event; one whose outcome was recorded while paused counts in the final segment.
 - A call counted before a pause and reported again after the resume (a manual `recordCall`, a late span) is deduplicated only when both reports carry the same response ID; otherwise it counts again, so counting is not exactly-once across a pause.
-- Known limit: duplicate-identity restores across tenants may lose a follow-up call; they never cross tenants.
+- Known limit: a span that starts while its interaction ID is ambiguous across live tenants, or unresolved, is dropped from product events; it is never resolved again at completion and never reaches another tenant.
+- Known limit: a detached span (no interaction in its context) that names an interaction ID reused across tenants can reach the wrong tenant when an older copy of the SDK, loaded first in the same process, created both tenants' interactions. Give each tenant its own interaction IDs, or start such spans from the interaction's context.
 
 ## Cost
 

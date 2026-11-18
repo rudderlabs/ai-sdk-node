@@ -63,7 +63,7 @@ describe.each(['simple', 'batch'] as const)('%s three sequential tenants', (proc
         }
         await provider.forceFlush();
         for (const [tenant, client] of clients.entries()) {
-          expect(client.named('ai_llm_response_received')).toHaveLength(2);
+          expect(client.named('ai_llm_response_received')).toHaveLength(tenant === 0 ? 2 : 0);
           expect(
             client
               .named('ai_llm_response_received')
@@ -76,7 +76,7 @@ describe.each(['simple', 'batch'] as const)('%s three sequential tenants', (proc
           const totals = client
             .named('ai_response_received')
             .reduce((total, event) => total + Number(event.properties.total_tokens), 0);
-          expect(totals).toBe(10);
+          expect(totals).toBe(tenant === 0 ? 10 : 0);
           for (const other of [0, 1, 2])
             if (other !== tenant)
               expect(JSON.stringify(client.events)).not.toContain(`TENANT_${other}_PRIVATE`);

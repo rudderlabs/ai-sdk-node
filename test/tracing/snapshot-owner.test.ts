@@ -113,10 +113,14 @@ describe.each(['simple', 'batch'] as const)('snapshot sibling %s', (processor) =
               .reduce((n, e) => n + Number(e.properties.tool_call_count), 0);
             if (kind === 'model') {
               expect(aReceivedPrivate, 'B private output must not be delivered to A').toBe(false);
-              expect(bReceivedPrivate, 'B follow-up must be delivered to B').toBe(true);
+              expect(bReceivedPrivate, 'duplicate live owners drop detached follow-ups').toBe(
+                false,
+              );
             } else {
               expect(aTools, 'B tool must not count against A').toBe(0);
-              expect(bTools, 'B must receive its follow-up tool').toBe(resumeBy === 'tool' ? 2 : 1);
+              expect(bTools, 'only explicitly recorded tools count').toBe(
+                resumeBy === 'tool' ? 1 : 0,
+              );
             }
           } finally {
             a.end();

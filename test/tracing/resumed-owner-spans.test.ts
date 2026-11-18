@@ -146,7 +146,7 @@ describe.each(['simple', 'batch'] as const)('%s resume siblings', (processor) =>
           b.end();
           await provider.forceFlush();
           expect(JSON.stringify(clientA.events)).not.toContain('B_PRIVATE_BOTH_PAUSED');
-          expect(JSON.stringify(clientB.events)).toContain('B_PRIVATE_BOTH_PAUSED');
+          expect(JSON.stringify(clientB.events)).not.toContain('B_PRIVATE_BOTH_PAUSED');
         } finally {
           a.end();
           b.end();

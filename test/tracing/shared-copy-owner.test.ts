@@ -60,7 +60,7 @@ describe.each(['simple', 'batch'] as const)('%s shared SDK versions', (processor
           const expected = third ? cc : cb,
             other = third ? cb : cc;
           expect(JSON.stringify(other.events)).not.toContain('NEWEST_PRIVATE_ALTERNATING_COPIES');
-          expect(expected.named('ai_llm_response_received')).toHaveLength(1);
+          expect(expected.named('ai_llm_response_received')).toHaveLength(0);
         } finally {
           a.end();
           b.end();
@@ -128,15 +128,19 @@ describe.each(['simple', 'batch'] as const)('%s shared SDK versions', (processor
               expect(JSON.stringify(ca.events)).not.toContain('B_PRIVATE_FROM_OTHER_SDK_COPY');
               const final = cb.named('ai_response_received').at(-1)!.properties;
               if (kind === 'model') {
-                expect(cb.named('ai_llm_response_received')).toHaveLength(1);
+                expect(cb.named('ai_llm_response_received')).toHaveLength(
+                  route === 'ambient' ? 1 : 0,
+                );
                 expect(final).toMatchObject({
-                  llm_call_count: 1,
-                  total_input_tokens: 2,
-                  total_output_tokens: 3,
+                  llm_call_count: route === 'ambient' ? 1 : 0,
+                  total_input_tokens: route === 'ambient' ? 2 : 0,
+                  total_output_tokens: route === 'ambient' ? 3 : 0,
                 });
               } else {
-                expect(final).toMatchObject({ tool_call_count: 1 });
-                expect(JSON.stringify(cb.events)).toContain('B_PRIVATE_FROM_OTHER_SDK_COPY');
+                expect(final).toMatchObject({ tool_call_count: route === 'ambient' ? 1 : 0 });
+                expect(JSON.stringify(cb.events).includes('B_PRIVATE_FROM_OTHER_SDK_COPY')).toBe(
+                  route === 'ambient',
+                );
               }
             } finally {
               a.end();
@@ -206,10 +210,10 @@ describe.each(['simple', 'batch'] as const)('%s keyed copy lifecycle order', (pr
             ['A_PINNED', 'A_AFTER_B_C_END'],
           );
           expect(cb.named('ai_llm_response_received').map((e) => e.properties.output_text)).toEqual(
-            ['B_BEFORE_C'],
+            [],
           );
           expect(cc.named('ai_llm_response_received').map((e) => e.properties.output_text)).toEqual(
-            ['C_AFTER_B_END'],
+            [],
           );
           expect(JSON.stringify(ca.events)).not.toContain('B_BEFORE_C');
           expect(JSON.stringify(ca.events)).not.toContain('C_AFTER_B_END');

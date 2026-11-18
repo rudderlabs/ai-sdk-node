@@ -162,17 +162,20 @@ describe.each(['simple', 'batch'] as const)('%s replacement span owner', (proces
             userId: 'tenant-a',
             properties: { output_text: 'TENANT_A_PRIVATE_ORIGINAL' },
           });
-          expect(clientB.named('ai_llm_response_received')).toHaveLength(1);
-          expect(clientB.named('ai_llm_response_received')[0]).toMatchObject({
-            userId: 'tenant-b',
-            properties: { output_text: 'TENANT_B_PRIVATE_FOLLOWUP' },
-          });
+          expect(clientB.named('ai_llm_response_received')).toHaveLength(
+            route === 'ambient' ? 1 : 0,
+          );
+          if (route === 'ambient')
+            expect(clientB.named('ai_llm_response_received')[0]).toMatchObject({
+              userId: 'tenant-b',
+              properties: { output_text: 'TENANT_B_PRIVATE_FOLLOWUP' },
+            });
           expect(clientA.named('ai_response_received').at(-1)!.properties).toMatchObject({
             llm_call_count: 1,
           });
           expect(clientB.response()).toMatchObject({
-            llm_call_count: 1,
-            response_text: 'TENANT_B_PRIVATE_FOLLOWUP',
+            llm_call_count: route === 'ambient' ? 1 : 0,
+            ...(route === 'ambient' ? { response_text: 'TENANT_B_PRIVATE_FOLLOWUP' } : {}),
           });
           expect(clientForeign.named('ai_llm_response_received')).toHaveLength(0);
         },
@@ -235,7 +238,7 @@ describe.each(['simple', 'batch'] as const)('%s replacement span owner', (proces
 
 describe.each(['simple', 'batch'] as const)('%s late span attributes', (processor) => {
   it.each(['owned', 'unknown', 'unrouted'] as const)(
-    'records late AI attributes with an %s start',
+    'handles late AI attributes with an %s start',
     async (routing) => {
       setup({ emitLlmCalls: true, captureContent: true, redact: false });
       const analytics = checkedClient();
@@ -266,10 +269,12 @@ describe.each(['simple', 'batch'] as const)('%s late span attributes', (processo
         owner.end();
         await provider.shutdown();
       }
-      expect(analytics.named('ai_llm_response_received')).toHaveLength(1);
+      expect(analytics.named('ai_llm_response_received')).toHaveLength(
+        routing === 'unknown' ? 0 : 1,
+      );
       expect(analytics.response()).toMatchObject({
-        llm_call_count: 1,
-        response_text: 'LATE_OUTPUT',
+        llm_call_count: routing === 'unknown' ? 0 : 1,
+        ...(routing === 'unknown' ? {} : { response_text: 'LATE_OUTPUT' }),
       });
     },
   );

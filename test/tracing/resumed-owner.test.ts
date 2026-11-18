@@ -157,8 +157,8 @@ describe.each(['simple', 'batch'] as const)('both runs pause %s', (processor) =>
           await provider.shutdown();
         }
         expect(JSON.stringify(clientA.events)).not.toContain('TENANT_B_AFTER_SECOND_A_PAUSE');
-        expect(clientB.named('ai_llm_response_received')).toHaveLength(1);
-        expect(clientB.named('ai_response_received').at(-1)!.properties.llm_call_count).toBe(1);
+        expect(clientB.named('ai_llm_response_received')).toHaveLength(0);
+        expect(clientB.named('ai_response_received').at(-1)!.properties.llm_call_count).toBe(0);
       },
     );
   });
