@@ -10,6 +10,37 @@
 - SDK-5992: per-event sampling with stable interaction draws and `sample_rate` on kept events; answers remain unsampled by default.
 - SDK-5991: repeated pause/resume segments, JSON snapshot restoration and optional `ai_task_started` for new background runs.
 
+## [0.15.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.14.0...v0.15.0) (2026-11-18)
+
+
+### Features
+
+* **mcp:** name Claude-User, Codex, Copilot CLI and Devin from the User-Agent ([#135](https://github.com/rudderlabs/ai-sdk-node/issues/135)) ([3be5964](https://github.com/rudderlabs/ai-sdk-node/commit/3be5964a22e78ec839992520e2d8813b5b61e394))
+* **mcp:** record the calling model on mcp_tool_called ([#129](https://github.com/rudderlabs/ai-sdk-node/issues/129)) ([afd1dc6](https://github.com/rudderlabs/ai-sdk-node/commit/afd1dc606dbc87968bdba3d5485669e45467ef7e))
+* send one span per call with emitSpans and the span processor ([#130](https://github.com/rudderlabs/ai-sdk-node/issues/130)) ([74b11cd](https://github.com/rudderlabs/ai-sdk-node/commit/74b11cd77155723f163fa29afec8f9a7945adee5))
+
+
+### Bug Fixes
+
+* **core:** honour toJSON when capturing content ([#149](https://github.com/rudderlabs/ai-sdk-node/issues/149)) ([8701335](https://github.com/rudderlabs/ai-sdk-node/commit/8701335e633edc65a41b85c44ff20ceaec28e659))
+* **core:** sanitize errors in debug logging ([#147](https://github.com/rudderlabs/ai-sdk-node/issues/147)) ([59ca2b5](https://github.com/rudderlabs/ai-sdk-node/commit/59ca2b5822e5bf38e22d733af8d25ae1f759e8c2))
+* correct pause, overflow, twin and snapshot call accounting ([#137](https://github.com/rudderlabs/ai-sdk-node/issues/137)) ([c838f86](https://github.com/rudderlabs/ai-sdk-node/commit/c838f8657b9bccd92b681e3f417a327a030c4a4a))
+* count a tool a pause waits on once, in the resumed segment ([#141](https://github.com/rudderlabs/ai-sdk-node/issues/141)) ([cb7ce83](https://github.com/rudderlabs/ai-sdk-node/commit/cb7ce834432aa363a0dd95bd6e45355d330a4a18))
+* **google-adk:** count AgentTool child runs in the caller's answer ([#131](https://github.com/rudderlabs/ai-sdk-node/issues/131)) ([d82c27f](https://github.com/rudderlabs/ai-sdk-node/commit/d82c27f25f0f189e9a53ee9424a3baeba76b5dd3))
+* keep internal outputFailure out of the public ToolResult type ([#133](https://github.com/rudderlabs/ai-sdk-node/issues/133)) ([f7d3e5d](https://github.com/rudderlabs/ai-sdk-node/commit/f7d3e5d39b039fd4ec6172e18d3e36669157bdd8))
+* **mcp:** attach error_message only after the response write succeeds ([#145](https://github.com/rudderlabs/ai-sdk-node/issues/145)) ([029e4a1](https://github.com/rudderlabs/ai-sdk-node/commit/029e4a1ba70f1f8ef041f84149a04d5b83ddc23b))
+* **mcp:** read traceparent by the W3C rule and trim wire IDs like Python ([#140](https://github.com/rudderlabs/ai-sdk-node/issues/140)) ([53975b9](https://github.com/rudderlabs/ai-sdk-node/commit/53975b995158002baa88de6f6b5a94bab9813297))
+* **otel:** keep a product span's owner from span start ([#148](https://github.com/rudderlabs/ai-sdk-node/issues/148)) ([5a3f7ac](https://github.com/rudderlabs/ai-sdk-node/commit/5a3f7acfd093f8dc80e377c8faef4885cce72a71))
+* reuse the SDK's parsed response instead of reading the body twice ([#136](https://github.com/rudderlabs/ai-sdk-node/issues/136)) ([3e98a93](https://github.com/rudderlabs/ai-sdk-node/commit/3e98a93d373a4210648bbc5f38c78323b9f1ae60))
+
+
+### Miscellaneous
+
+* add overhead benchmarks, a load test and property tests ([#132](https://github.com/rudderlabs/ai-sdk-node/issues/132)) ([193a3d3](https://github.com/rudderlabs/ai-sdk-node/commit/193a3d3e4f40bed021b87cd2709eead7b3470d8f))
+* **deps:** bump @hono/node-server from 2.1.5 to 2.1.6 in the npm-security group across 1 directory ([#110](https://github.com/rudderlabs/ai-sdk-node/issues/110)) ([d45d90e](https://github.com/rudderlabs/ai-sdk-node/commit/d45d90e58853291c246a5c9939f6292af0472ede))
+* **deps:** bump step-security/harden-runner from 2.22.3 to 2.22.4 in the github-actions-version group ([#146](https://github.com/rudderlabs/ai-sdk-node/issues/146)) ([9fd57e0](https://github.com/rudderlabs/ai-sdk-node/commit/9fd57e0f3be7d9f649cc8214af86a9b3010da2c3))
+* skip the unpatched picomatch ReDoS advisory in the security audit ([#150](https://github.com/rudderlabs/ai-sdk-node/issues/150)) ([18b433b](https://github.com/rudderlabs/ai-sdk-node/commit/18b433b817e541cc203503516ef0cefde121c107))
+
 ## [0.14.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.13.0...v0.14.0) (2026-11-16)
 
 
