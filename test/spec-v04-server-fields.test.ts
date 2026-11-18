@@ -155,7 +155,7 @@ describe('credits', () => {
       i.recordCall({ ...call, errorType: 'rate_limit' });
       i.recordCall({ ...call, errorType: 'cancelled', credits: 9 });
     });
-    expect(analytics.response().total_credits).toBe(5);
+    expect(analytics.response().total_credits).toBe(14);
   });
 
   it('reports a throwing or invalid hook and sends no credits', async () => {

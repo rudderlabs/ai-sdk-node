@@ -30,7 +30,9 @@ export interface ConfigureOptions {
    * provider, model, tokens, USD cost and app-set fields. Return a number >= 0, or `undefined` when
    * the call has no credit price. Sent as `credits` per call and `usage_breakdown` entry and as
    * `total_credits` (only when every successful call has credits). Credits set on `recordCall` win.
-   * `null` turns it off.
+   * Must be side-effect free and idempotent: re-entrant or concurrent usage/pricing enrichment
+   * can run it more than once per call. After 3 attempts, credits are omitted and onError receives
+   * kind `credits_unstable`, where `credits`. `null` turns it off.
    */
   credits?: CreditsFn | null;
   /**

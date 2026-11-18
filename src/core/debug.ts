@@ -64,6 +64,9 @@ export function warnOnce(key: string, message: string, everyMs = Infinity): void
 
 /**
  * What failed, for `onError`: `internal` (an SDK bug or a value it could not handle),
+ * `credits_unstable` (pricing changed during all three credits attempts),
+ * `pause_refused` (pause left the interaction unchanged: reason in_callback or pricing_in_flight;
+ * the shared pricing wait bound is 5 s, unreachable with Node synchronous pricing),
  * `user_callback` (your redact, classifier, evaluator or event-rule function threw),
  * `limit_reached` (a memory cap refused or dropped data), `redaction_timeout`, `flush_timeout`
  * (a flush or shutdown gave up waiting), `flush_failed` (your RudderStack client's own flush()
@@ -73,6 +76,8 @@ export function warnOnce(key: string, message: string, everyMs = Infinity): void
 export type ErrorKind =
   | 'internal'
   | 'user_callback'
+  | 'pause_refused'
+  | 'credits_unstable'
   | 'limit_reached'
   | 'redaction_timeout'
   | 'flush_timeout'
@@ -82,6 +87,8 @@ export type ErrorKind =
 export const ERROR_KINDS: readonly ErrorKind[] = [
   'internal',
   'user_callback',
+  'pause_refused',
+  'credits_unstable',
   'limit_reached',
   'redaction_timeout',
   'flush_timeout',
@@ -93,6 +100,8 @@ export const ERROR_KINDS: readonly ErrorKind[] = [
 export interface ErrorInfo {
   kind: ErrorKind;
   where: string;
+  /** Why pause was refused; the interaction is unchanged. */
+  reason?: 'in_callback' | 'pricing_in_flight';
 }
 
 /** `configure({ onError })`: called at most once per kind per minute, never allowed to throw. */
@@ -119,7 +128,15 @@ export function rearmError(kind: ErrorKind): void {
  * one console warning per kind. Default warnings never include the error's message, which can
  * hold secrets; only SDK-made errors ({@link RudderStackAiError}) print theirs. Never throws.
  */
-export function reportError(kind: ErrorKind, where: string, error: unknown): void {
+export const inErrorHandler = (entry: number): boolean =>
+  state.errorHandlerDepth > 0 && entry <= state.errorHandlerCallbackEntry;
+
+export function reportError(
+  kind: ErrorKind,
+  where: string,
+  error: unknown,
+  reason?: ErrorInfo['reason'],
+): void {
   try {
     debugError(`${kind} in ${where}`, error);
     const hook = state.config.onError;
@@ -129,7 +146,15 @@ export function reportError(kind: ErrorKind, where: string, error: unknown): voi
       if (last !== undefined && now - last < ON_ERROR_EVERY_MS) return;
       reported.set(kind, now);
       try {
-        hook(error, { kind, where });
+        const previousEntry = state.errorHandlerCallbackEntry;
+        state.errorHandlerCallbackEntry = ++state.callbackSequence;
+        state.errorHandlerDepth++;
+        try {
+          hook(error, { kind, where, ...(reason ? { reason } : {}) });
+        } finally {
+          state.errorHandlerDepth--;
+          state.errorHandlerCallbackEntry = previousEntry;
+        }
       } catch (err) {
         debugError('onError threw (ignored)', err);
       }

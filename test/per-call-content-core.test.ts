@@ -317,7 +317,7 @@ describe('call_index with a merged twin', () => {
 });
 
 describe('review fixes', () => {
-  it('does not run the redact hook for content once the interaction is over', () => {
+  it('captures before pricing and ignores content reported after the interaction ends', () => {
     let calls = 0;
     const analytics = setup({
       emitLlmCalls: true,
@@ -327,13 +327,16 @@ describe('review fixes', () => {
         return t;
       },
       credits: () => {
-        i.end(); // the hook ends the interaction before content would be built
+        expect(calls).toBeGreaterThan(0); // capture has already settled before pricing
+        i.end();
         return 1;
       },
     });
     const i = startInteraction({ userId: 'u' });
     i.recordCall({ ...call, inputMessages: [text('user', 'hi')], outputText: 'yo' });
-    expect(calls).toBe(0);
+    const capturedCalls = calls;
+    i.recordCall({ ...call, inputMessages: [text('user', 'late')], outputText: 'late' });
+    expect(calls).toBe(capturedCalls);
     expect(
       analytics.named('ai_llm_response_received').every((e) => !('output_text' in e.properties)),
     ).toBe(true);

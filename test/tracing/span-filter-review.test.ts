@@ -1,10 +1,13 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { configure, startInteraction, type LlmCall } from '../../src/index.ts';
 import { spanSource } from '../../src/tracing/span-source.ts';
 import { setup } from '../helpers.ts';
 import { fixtureToSpan } from './helpers.ts';
 
-afterEach(() => configure({ limits: null }));
+afterEach(() => {
+  configure({ limits: null });
+  vi.restoreAllMocks();
+});
 
 it.each([
   ['parent-response', 'child-response', 2],
@@ -241,4 +244,26 @@ it('redacts the surviving inferred answer when a pause callback suppresses its p
   });
   expect(analytics.named('ai_llm_response_received')).toHaveLength(1);
   i.end();
+});
+
+it('filters nested spans recorded during paused call delivery before sending their events', () => {
+  // Keep the parent and child windows overlapping even if the scheduler delays the callback.
+  vi.spyOn(Date, 'now').mockReturnValue(1_700_000_000_000);
+  const analytics = setup({ emitLlmCalls: true });
+  const i = startInteraction({ userId: 'u', emitPrompt: false });
+  // A held span: pause delivers its call event, whose callback reports one nested model call.
+  i.recordCall({ ...call('first'), inputTokens: 5 });
+  let entered = false;
+  const track = analytics.track.bind(analytics);
+  analytics.track = (m) => {
+    track(m);
+    if (m.event !== 'ai_llm_response_received' || entered) return;
+    entered = true;
+    i.recordCall(call('prep'));
+    i.recordCall(call('child', undefined, 'prep'));
+  };
+  i.pause();
+  expect(entered).toBe(true);
+  expect(analytics.response()).toMatchObject({ llm_call_count: 2, total_input_tokens: 15 });
+  expect(analytics.named('ai_llm_response_received')).toHaveLength(2);
 });

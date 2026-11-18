@@ -2751,7 +2751,7 @@ describe('usage snapshot callbacks', () => {
       else await aiInteraction({ userId: 'u' }, consume);
       expect(analytics.response()).toMatchObject({
         response_status: ending === 'throw' ? 'error' : 'cancelled',
-        error_type: ending === 'throw' ? 'api_error' : 'cancelled',
+        error_type: ending === 'throw' ? 'app_error' : 'cancelled',
       });
       expect(close).toHaveBeenCalledOnce();
       expect(callback).toHaveBeenCalledExactlyOnceWith(null);

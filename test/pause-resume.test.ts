@@ -161,7 +161,7 @@ it('keeps a pause requested by a finalizer when end() has no explicit status', (
 });
 
 it.each(['when', 'properties'] as const)(
-  'keeps a pause requested by a declared-tool %s callback when end() has no explicit status',
+  'refuses a pause requested by a declared-tool %s callback when end() has no explicit status',
   (hook) => {
     const analytics = setup({
       eventRules: {
@@ -184,13 +184,13 @@ it.each(['when', 'properties'] as const)(
     i.recordCall(call);
     i.recordToolCall(1, [{ id: 'tool', name: 'lookup' }]);
     i.end();
-    expect(i.paused && !i.ended).toBe(true);
+    expect(i.ended && !i.paused).toBe(true);
     expect(
       analytics.named('ai_response_received').map((e) => e.properties.response_status),
-    ).toEqual(['paused']);
+    ).toEqual(['success']);
     i.resume();
     i.end();
-    expect(last(analytics)).toMatchObject({ response_status: 'success', pause_count: 1 });
+    expect(last(analytics)).toMatchObject({ response_status: 'success' });
   },
 );
 
@@ -1225,7 +1225,7 @@ it('preserves stacked server fields through pending usage JSON restore', () => {
 });
 
 describe('review regressions', () => {
-  it('resumes accepted usage after a credits callback pauses', async () => {
+  it('keeps accepted usage after refusing a credits callback pause', async () => {
     let active: ReturnType<typeof startInteraction>;
     const a = setup({
       credits: () => {
@@ -1237,7 +1237,7 @@ describe('review regressions', () => {
       active = i;
       i.recordCall(call);
     });
-    expect(a.named('ai_response_received')).toHaveLength(2);
+    expect(a.named('ai_response_received')).toHaveLength(1);
     expect(last(a)).toMatchObject({ llm_call_count: 1, total_credits: 1 });
   });
   it('deduplicates a call recorded and paused by its credits callback', async () => {
@@ -1889,7 +1889,7 @@ describe('review round 4', () => {
     },
   );
 
-  it('resumes before each tool of a batch when an earlier tool event pauses the run', () => {
+  it('refuses transport pauses and keeps the whole tool batch', () => {
     const analytics = setup({
       eventRules: { tools: { first: 'First', second: 'Second' } },
     });
@@ -1905,7 +1905,7 @@ describe('review round 4', () => {
     ]);
     expect(analytics.named('Second')).toHaveLength(1);
     i.end();
-    expect(last(analytics).tool_call_count).toBe(1);
+    expect(last(analytics).tool_call_count).toBe(2);
   });
 
   it('shares paused runs across module copies through the SDK state', () => {

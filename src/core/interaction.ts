@@ -27,13 +27,22 @@ import {
 } from './constants.js';
 import { aiContext } from './context.js';
 import { resolveIdentity, withSessionId, type CookieInput, type RequestLike } from './cookies.js';
-import { debug, debugError, reportError, RudderStackAiError, safe, warnOnce } from './debug.js';
+import {
+  debug,
+  debugError,
+  inErrorHandler,
+  reportError,
+  RudderStackAiError,
+  safe,
+  warnOnce,
+} from './debug.js';
 import { emit, fitResponseProperties, fitToolEventProperties } from './emit.js';
 import { answerEnd, normalizeToolErrorType, statusForErrorType } from './errors.js';
 import { stripBinary } from './normalize.js';
 import { creditsOf, priceCall, round8 } from './pricing.js';
 import {
   canonicalModel,
+  isVersionOf,
   normalizeServiceTier,
   routedModel,
   routedProvider,
@@ -346,13 +355,11 @@ function resumeOptions(resume: unknown): InteractionOptions | undefined {
     ['report_count', 'successful_call_sequence', 'pending_compactions', 'call_sequence'].some(
       (key) => key in r && !integer(r[key as keyof PausedInteraction], 0),
     ) ||
-    !validPending(r.pending_calls, PENDING_CALL_FIELDS, [
-      'last',
-      'last_ok',
-      'history_only',
-      'unpriced',
-      'fees_unknown',
-    ]) ||
+    !validPending(
+      Array.isArray(r.pending_calls) ? r.pending_calls.map(canonicalPendingCall) : r.pending_calls,
+      PENDING_CALL_FIELDS,
+      ['last', 'last_ok', 'history_only', 'unpriced', 'fees_unknown'],
+    ) ||
     !validPending(r.pending_tools, PENDING_TOOL_FIELDS, ['overflow'])
   ) {
     warnOnce(
@@ -542,6 +549,7 @@ interface RecordedCall {
   spanSource?: SpanSource | undefined;
   callEventEmitted?: boolean | undefined;
   answerText?: string | undefined;
+  answerFiltered?: boolean;
   provider: string | null | undefined;
   model: string | null | undefined;
   /** Deployed ID of the authoritative usage report, before event canonicalization. */
@@ -561,8 +569,13 @@ interface RecordedCall {
   /** Fees of the server-tool calls, when priced; included in `costUsd`. */
   serverToolCostUsd: number | undefined;
   costUsd: number | undefined;
+  /** The report supplied USD, rather than the SDK estimating it from usage. */
+  costExplicit?: boolean | undefined;
   credits: number | undefined;
   /** `credits` came from the report itself, not the hook: enrichment never replaces it. */
+  pricingRevision?: number | undefined;
+  pricingActive?: boolean | undefined;
+  reportSequence?: number | undefined;
   creditsExplicit?: boolean | undefined;
   callPurpose: string | undefined;
   fallbackUsed: boolean | undefined;
@@ -628,6 +641,62 @@ function restorePending(
   );
 }
 
+/**
+ * A `pending_calls` record under the shared keys. Snapshots written before SDK-6111 by Go
+ * (`twin_matched`, `usage_unknown`, RFC 3339 times) and Python (`started_ns`, `ended_ns`) still restore.
+ */
+function canonicalPendingCall(record: unknown): unknown {
+  if (!record || typeof record !== 'object' || Array.isArray(record)) return record;
+  const r = record as Record<string, unknown>;
+  const edges = ['started', 'ended'];
+  // Normalize only fields the SDK reads; extension accessors must never run.
+  const legacy =
+    (!('matched' in r) && 'twin_matched' in r) ||
+    (!('usage_known' in r) && typeof r.usage_unknown === 'boolean') ||
+    edges.some((edge) => {
+      const at = r[`${edge}_at`];
+      return (
+        typeof at === 'string' || (!(`${edge}_at` in r) && typeof r[`${edge}_ns`] === 'number')
+      );
+    });
+  if (!legacy) return record;
+  const keys = [
+    ...PENDING_CALL_FIELDS.map(([key]) => key),
+    'last',
+    'last_ok',
+    'history_only',
+    'unpriced',
+    'fees_unknown',
+    'span_source',
+    'rule_outcome',
+    'uncredited',
+  ];
+  const p: Record<string, unknown> = Object.fromEntries(
+    keys.filter((key) => key in r).map((key) => [key, r[key]]),
+  );
+  if (!('matched' in r) && 'twin_matched' in r) p.matched = r.twin_matched;
+  if (!('usage_known' in r)) {
+    const unknown = r.usage_unknown;
+    if (typeof unknown === 'boolean') p.usage_known = !unknown;
+  }
+  for (const edge of edges) {
+    if (`${edge}_at` in r) {
+      const at = p[`${edge}_at`];
+      if (typeof at === 'string') {
+        const milliseconds = Date.parse(at);
+        // Date.parse truncates RFC3339Nano fractions to whole milliseconds.
+        const fraction = at.match(/\.(\d+)(?=Z$|[+-]\d{2}:\d{2}$)/i);
+        const fractionalMs = fraction ? Number(`0.${fraction[1]}`) * 1000 : 0;
+        p[`${edge}_at`] = milliseconds + (fractionalMs - Math.trunc(fractionalMs));
+      }
+    } else {
+      const ns = r[`${edge}_ns`];
+      if (typeof ns === 'number') p[`${edge}_at`] = ns / 1e6;
+    }
+  }
+  return p;
+}
+
 /** Rejects malformed portable fields through the normal unusable-snapshot path. */
 function validPending(value: unknown, fields: PendingFields, flags: string[]): boolean {
   if (value === undefined) return true;
@@ -679,10 +748,12 @@ const PENDING_CALL_FIELDS: PendingFields = [
   ['call_event_emitted', 'callEventEmitted', 'b'],
   ['provider', 'provider', 's'],
   ['model', 'model', 's'],
+  ['raw_model', 'rawModel', 's'],
   ['requested_model', 'requestedModel', 's'],
   ['agent_name', 'agentName', 's'],
   ['call_count', 'callCount', 'i'],
   ['call_index', 'callIndex', 'pi'],
+  ['report_sequence', 'reportSequence', 'pi'],
   ['span_id', 'spanId', 's'],
   ['error_count', 'errorCount', 'i'],
   ['input_tokens', 'inputTokens', 'i'],
@@ -692,7 +763,9 @@ const PENDING_CALL_FIELDS: PendingFields = [
   ['cache_write_tokens', 'cacheWriteTokens', 'i'],
   ['cache_write_1h_tokens', 'cacheWrite1hTokens', 'i'],
   ['cost_usd', 'costUsd', 'pf'],
+  ['cost_explicit', 'costExplicit', 'pb'],
   ['credits', 'credits', 'pf'],
+  ['credits_explicit', 'creditsExplicit', 'pb'],
   ['call_purpose', 'callPurpose', 's'],
   ['fallback_used', 'fallbackUsed', 'pb'],
   ['byok', 'byok', 'pb'],
@@ -735,7 +808,8 @@ const sameModel = (a: string | null | undefined, b: string | null | undefined): 
   const x = canonicalModel(a).toLowerCase();
   const y = canonicalModel(b).toLowerCase();
   if (x.includes('claude') || y.includes('claude')) return x === y;
-  return x.startsWith(y) || y.startsWith(x);
+  // A version suffix only: gpt-4o-mini is another model, not a dated gpt-4o.
+  return isVersionOf(x, y) || isVersionOf(y, x);
 };
 
 // New optional server fields are merged over app extras only when the SDK sets them.
@@ -1061,11 +1135,27 @@ export class Interaction {
   #spanResponseSource: RecordedCall | undefined;
   #firstToken: number | undefined;
   readonly #calls: RecordedCall[] = [];
+  #callbackDepth = 0;
+  #callbackEntry = 0;
+
+  #callback<T>(fn: () => T): T {
+    const previousEntry = this.#callbackEntry;
+    this.#callbackEntry = ++state.callbackSequence;
+    this.#callbackDepth++;
+    try {
+      return fn();
+    } finally {
+      this.#callbackDepth--;
+      this.#callbackEntry = previousEntry;
+    }
+  }
   /** Calls past `maxCallsPerInteraction`, folded per breakdown group. */
   readonly #overflow = new Map<string, RecordedCall>();
   readonly #pendingOverflowCalls = new Map<string, RecordedCall>();
   /** Every call recorded, stored or folded; the last one and the last successful one. */
   #callCount = 0;
+  /** Calls and tools admitted so far. Never decreases, unlike `#callCount` after span filtering. */
+  #writes = 0;
   /** Calls reported so far in the interaction, across pauses: the base of `call_index`. */
   #callSeq = 0;
   #last: RecordedCall | undefined;
@@ -1187,7 +1277,9 @@ export class Interaction {
     if (resume) state.pausedInteractions.delete(this.id);
     state.openInteractions.set(this.id, new WeakRef(this));
     forgotten.register(this, this.id);
-    if (resume && r) this.#restorePending(r);
+    if (resume && r) {
+      safe(() => this.#restorePending(r), 'Interaction.restore');
+    }
   }
 
   /** @internal When it started (epoch ms): the run, or its latest resume. */
@@ -1385,18 +1477,20 @@ export class Interaction {
    * A wrapper merged into a span is accepted so its tool calls can still be recorded.
    */
   recordCall(call: LlmCall): boolean {
-    const details = currentCallDetails();
-    const candidate = details?.wrapperSpan;
-    if (!candidate) return this.#completeCall(call);
-    if (candidate.interaction === this && candidate.recording) return false;
-    const wrapperSpan =
-      candidate.interaction === this && !candidate.recording ? candidate : undefined;
-    if (wrapperSpan) wrapperSpan.recording = true;
-    // Hooks can reenter recordCall; only the owning report may complete or join this invocation.
-    return withCallDetails(
-      candidate && candidate.interaction !== this ? {} : { ...details, wrapperSpan },
-      () => this.#completeCall(call),
-    );
+    return this.#callback(() => {
+      const details = currentCallDetails();
+      const candidate = details?.wrapperSpan;
+      if (!candidate) return this.#completeCall(call);
+      if (candidate.interaction === this && candidate.recording) return false;
+      const wrapperSpan =
+        candidate.interaction === this && !candidate.recording ? candidate : undefined;
+      if (wrapperSpan) wrapperSpan.recording = true;
+      // Hooks can reenter recordCall; only the owning report may complete or join this invocation.
+      return withCallDetails(
+        candidate && candidate.interaction !== this ? {} : { ...details, wrapperSpan },
+        () => this.#completeCall(call),
+      );
+    });
   }
 
   #completeCall(call: LlmCall): boolean {
@@ -1471,9 +1565,10 @@ export class Interaction {
           (call.agentName !== undefined && earlier.agentName === undefined) ||
           ((nonEmpty(call.callPurpose) ?? nonEmpty(details?.callPurpose)) !== undefined &&
             earlier.callPurpose === undefined) ||
-          ((call.fallbackUsed ?? details?.fallbackUsed) !== undefined &&
-            earlier.fallbackUsed === undefined) ||
-          ((call.byok ?? details?.byok) !== undefined && earlier.byok === undefined);
+          (typeof (call.fallbackUsed ?? details?.fallbackUsed) === 'boolean' &&
+            (call.fallbackUsed ?? details?.fallbackUsed) !== earlier.fallbackUsed) ||
+          (typeof (call.byok ?? details?.byok) === 'boolean' &&
+            (call.byok ?? details?.byok) !== earlier.byok);
         if (!(earlier.fromSpan !== fromSpan && !earlier.matched) && !enriches) {
           if (call.agentName && !earlier.agentName) earlier.agentName = call.agentName;
           return false;
@@ -1503,11 +1598,10 @@ export class Interaction {
       typeof call.costUsd === 'number' && Number.isFinite(call.costUsd) && call.costUsd >= 0
         ? call.costUsd
         : undefined;
+    const costExplicit = costUsd !== undefined;
     let serverToolCostUsd: number | undefined;
-    // Never send a cost the SDK doesn't know: a cancelled call is never priced, another failed
-    // call only with a framework-reported cost (warehouses type a column from its first value).
-    if (call.errorType === 'cancelled') costUsd = undefined;
-    else if (!call.errorType && costUsd === undefined && call.usageKnown !== false) {
+    // Failed calls keep reported amounts, but never estimates from usage.
+    if (!call.errorType && costUsd === undefined && call.usageKnown !== false) {
       const priced = priceCall(
         call.provider,
         call.model,
@@ -1522,6 +1616,18 @@ export class Interaction {
       serverToolCostUsd = priced?.serverToolCostUsd;
     }
     const callCount = Math.max(count(call.callCount), 1);
+    // Masked here, so an event never holds unmasked content; sent and dropped with the call event.
+    const content =
+      this.capturesCallContent || (currentCallDetails()?.wrapperSpan && this.capturesWrapperContent)
+        ? captureCallContent({
+            inputMessages: call.inputMessages ?? currentCallDetails()?.inputMessages,
+            outputText: call.outputText,
+            outputToolCalls: call.outputToolCalls,
+          })
+        : undefined;
+    completion.content = content;
+    completion.captured = true;
+    if (this.ended) return false;
     // A repeat that enriches a retained report is priced from the merged report.
     const callPurpose =
       retained?.callPurpose ??
@@ -1529,13 +1635,16 @@ export class Interaction {
       nonEmpty(currentCallDetails()?.callPurpose);
     const flag = (v: unknown, fallback: unknown) =>
       typeof v === 'boolean' ? v : typeof fallback === 'boolean' ? fallback : undefined;
-    const fallbackUsed =
-      retained?.fallbackUsed ?? flag(call.fallbackUsed, currentCallDetails()?.fallbackUsed);
-    const byok = retained?.byok ?? flag(call.byok, currentCallDetails()?.byok);
+    const twinFlags = retained !== undefined && retained.fromSpan !== fromSpan && !retained.matched;
+    const incomingFallback = flag(call.fallbackUsed, currentCallDetails()?.fallbackUsed);
+    const incomingByok = flag(call.byok, currentCallDetails()?.byok);
+    const fallbackUsed = twinFlags
+      ? (retained?.fallbackUsed ?? incomingFallback)
+      : (incomingFallback ?? retained?.fallbackUsed);
+    const byok = twinFlags ? (retained?.byok ?? incomingByok) : (incomingByok ?? retained?.byok);
     const agentName = retained?.agentName ?? call.agentName;
-    // Credits follow the cost rules: never for a cancelled call, the hook only for a successful one.
-    let credits = call.errorType === 'cancelled' ? undefined : creditsOf(call.credits);
-    const creditsExplicit = credits !== undefined;
+    // Credits follow the cost rules: reported amounts survive; the hook requires success.
+    let credits = creditsOf(call.credits);
     const creditsFn = state.config.credits;
     // A repeat enriching a retained report is priced from the retained usage, cost and status.
     // A wrapper (or known usage over unknown) replacing a span twin is priced from itself.
@@ -1545,8 +1654,8 @@ export class Interaction {
       !retained.matched &&
       call.usageKnown !== false &&
       !call.errorType &&
-      (!fromSpan || !retained.usageKnown);
-    const basis = (replacesTwin ? undefined : retained) ?? {
+      (!fromSpan || (!retained.usageKnown && !retained.errorType));
+    const own = {
       provider: call.provider,
       model: call.model,
       rawModel: call.model,
@@ -1561,55 +1670,103 @@ export class Interaction {
       errorType: call.errorType,
       usageKnown: call.usageKnown !== false,
     };
-    if (
-      credits === undefined &&
-      (replacesTwin || !retained?.creditsExplicit) &&
-      creditsFn &&
-      !basis.errorType &&
-      basis.usageKnown
-    ) {
-      try {
-        const raw = withCallDetails({ ...currentCallDetails(), wrapperSpan: undefined }, () =>
-          creditsFn({
-            provider: basis.provider,
-            model: basis.rawModel ?? basis.model,
-            inputTokens: basis.inputTokens,
-            outputTokens: basis.outputTokens,
-            reasoningTokens: basis.reasoningTokens,
-            cachedInputTokens: basis.cachedInputTokens,
-            cacheWriteTokens: basis.cacheWriteTokens,
-            serviceTier: basis.serviceTier,
-            costUsd: basis.costUsd,
-            callCount: Math.max(basis.callCount, callCount, retained?.callCount ?? 1),
-            agentName,
-            callPurpose,
-            fallbackUsed,
-            byok,
-          }),
-        );
-        if (raw != null && creditsOf(raw) === undefined)
-          throw new TypeError(
-            'credits must return a finite non-negative number, null or undefined',
-          );
-        credits = creditsOf(raw);
-      } catch (err) {
-        reportError('user_callback', 'credits', err);
-      }
+    const basis = (replacesTwin ? undefined : retained) ?? own;
+    const repeat = retained !== undefined && (retained.fromSpan === fromSpan || retained.matched);
+    if (repeat && basis.errorType === 'cancelled') credits = undefined;
+    let creditsExplicit = credits !== undefined;
+    if (credits === undefined && basis.errorType && retained?.creditsExplicit) {
+      credits = retained.credits;
+      if (repeat) creditsExplicit = true;
     }
-    // Masked here, so an event never holds unmasked content; sent and dropped with the call event.
-    const content =
-      this.capturesCallContent || (currentCallDetails()?.wrapperSpan && this.capturesWrapperContent)
-        ? captureCallContent({
-            inputMessages: call.inputMessages ?? currentCallDetails()?.inputMessages,
-            outputText: call.outputText,
-            outputToolCalls: call.outputToolCalls,
-          })
+    // A hook that pauses detaches a live twin into the closed segment; this report is then a new call.
+    const liveTwin =
+      responseKey !== undefined &&
+      retained !== undefined &&
+      this.#seen.get(responseKey) === retained &&
+      retained.fromSpan !== fromSpan &&
+      !retained.matched;
+    const hook =
+      credits === undefined &&
+      !retained?.pricingActive &&
+      (replacesTwin || !retained?.creditsExplicit)
+        ? creditsFn
         : undefined;
-    completion.content = content;
-    completion.captured = true;
+    const merged = { agentName, callPurpose, fallbackUsed, byok };
+
+    // Publish the enrichment before invoking user code so nested repeats price all metadata.
+    if (repeat && retained) {
+      Object.assign(retained, merged);
+      retained.pricingRevision = (retained.pricingRevision ?? 0) + 1;
+    }
+
+    // What the latest attempt priced: a retry can move past the merged basis and metadata.
+    let priced: { b: typeof basis; meta: typeof merged } | undefined;
+    const price = (b: typeof basis, calls: number): number | undefined => {
+      if (!hook || b.errorType || !b.usageKnown || (!repeat && call.errorType)) return undefined;
+      let meta = merged;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (b.errorType || !b.usageKnown) return undefined;
+        if (retained?.creditsExplicit && !replacesTwin) return retained.credits;
+        const version = retained?.pricingRevision;
+        priced = { b, meta };
+        if (retained) {
+          retained.pricingActive = true;
+          if (repeat) retained.credits = undefined;
+        }
+        try {
+          const raw = withCallDetails({ ...currentCallDetails(), wrapperSpan: undefined }, () =>
+            hook({
+              provider: b.provider,
+              model: b.rawModel ?? b.model,
+              inputTokens: b.inputTokens,
+              outputTokens: b.outputTokens,
+              reasoningTokens: b.reasoningTokens,
+              cachedInputTokens: b.cachedInputTokens,
+              cacheWriteTokens: b.cacheWriteTokens,
+              serviceTier: b.serviceTier,
+              costUsd: b.costUsd,
+              callCount: calls,
+              ...meta,
+            }),
+          );
+          if (raw != null && creditsOf(raw) === undefined)
+            throw new TypeError(
+              'credits must return a finite non-negative number, null or undefined',
+            );
+          if (version === retained?.pricingRevision) return creditsOf(raw);
+          // Rebuild the prospective final basis; a nested result may use discarded usage.
+          if (retained) {
+            b = replacesTwin && !retained.matched ? own : retained;
+            calls = repeat ? b.callCount : Math.max(b.callCount, callCount, retained.callCount);
+            meta = {
+              agentName: retained.agentName ?? merged.agentName,
+              callPurpose: retained.callPurpose ?? merged.callPurpose,
+              fallbackUsed: retained.fallbackUsed ?? merged.fallbackUsed,
+              byok: retained.byok ?? merged.byok,
+            };
+          }
+        } catch (err) {
+          reportError('user_callback', 'credits', err);
+          return undefined;
+        } finally {
+          if (retained) retained.pricingActive = false;
+        }
+      }
+      reportError(
+        'credits_unstable',
+        'credits',
+        new Error('pricing basis changed during three credits attempts'),
+      );
+      return undefined;
+    };
+    const pricedCalls = repeat
+      ? basis.callCount
+      : Math.max(basis.callCount, callCount, retained?.callCount ?? 1);
+    if (hook) credits = price(basis, pricedCalls);
     if (this.ended) return false;
     // A retained key (restored from a snapshot) has no record to merge into.
-    if (responseKey && this.#seen.has(responseKey) && !this.#seen.get(responseKey)) return false;
+    if (responseKey && this.#seen.has(responseKey) && !this.#seen.get(responseKey) && !liveTwin)
+      return false;
     this.resume();
     const timed =
       typeof call.startedAt === 'number' &&
@@ -1623,7 +1780,6 @@ export class Interaction {
       model: call.model ? canonicalModel(call.model) : call.model,
       rawModel: call.model,
       requestedModel: call.requestedModel ?? undefined,
-      agentName: call.agentName,
       callCount,
       errorCount: Math.min(count(call.errorCount ?? (call.errorType ? callCount : 0)), callCount),
       inputTokens,
@@ -1636,11 +1792,10 @@ export class Interaction {
       serverToolCallCount,
       serverToolCostUsd,
       costUsd,
+      costExplicit: costUsd === undefined ? undefined : costExplicit,
       credits,
       creditsExplicit,
-      callPurpose,
-      fallbackUsed,
-      byok,
+      ...(priced?.meta ?? merged),
       latencyMs: timed ? Math.round(endedAt - startedAt) : undefined,
       timeToFirstTokenMs:
         timed &&
@@ -1685,13 +1840,21 @@ export class Interaction {
             (earlier.fallbackUsed === undefined && recorded.fallbackUsed !== undefined);
           earlier.agentName ??= recorded.agentName;
           earlier.callPurpose ??= recorded.callPurpose;
-          earlier.fallbackUsed ??= recorded.fallbackUsed;
-          earlier.byok ??= recorded.byok;
+          // A repeat published its flags before user code; do not restore stale flags after reentry.
+          if (!repeat && !(earlier === retained && earlier.matched)) {
+            earlier.fallbackUsed = recorded.fallbackUsed ?? earlier.fallbackUsed;
+            earlier.byok = recorded.byok ?? earlier.byok;
+          }
           if (!earlier.creditsExplicit) {
-            earlier.credits = repriced ? recorded.credits : (earlier.credits ?? recorded.credits);
+            earlier.credits =
+              repeat || repriced || (hook && priced?.b === earlier)
+                ? recorded.credits
+                : (earlier.credits ?? recorded.credits);
             earlier.creditsExplicit = recorded.creditsExplicit;
           }
         }
+        if (this.paused) return false;
+        this.#emitReadyCalls();
         return false;
       }
     }
@@ -1702,6 +1865,8 @@ export class Interaction {
       return !fromSpan;
     }
     this.#callCount++;
+    recorded.reportSequence = this.#callCount;
+    this.#writes++;
     recorded.callIndex = this.#callSeq + 1;
     this.#callSeq += callCount;
     this.#noteCallOutcome(recorded);
@@ -1728,6 +1893,14 @@ export class Interaction {
             ...recorded,
             spanSource: undefined,
             answerText: undefined,
+            // Seeded as in #fold: a later priced report must not hide this one's unknown cost.
+            overflow: {
+              ok: !recorded.errorType,
+              unpricedOk: !recorded.errorType && recorded.costUsd === undefined,
+              unpricedServerTools:
+                recorded.serverToolCallCount > 0 && recorded.serverToolCostUsd === undefined,
+              uncreditedOk: !recorded.errorType && recorded.credits === undefined,
+            },
           });
       }
       // All usage and pending product events are admitted before transport can reenter.
@@ -1746,6 +1919,7 @@ export class Interaction {
     if (this.#spanResponseSource === later) this.#spanResponseSource = kept;
     // A twin that stands for more calls takes more places in `call_index`.
     this.#callSeq += Math.max(0, later.callCount - kept.callCount);
+    kept.pricingRevision = (kept.pricingRevision ?? 0) + 1;
     mergeTwin(kept, later);
     // A merge does not advance the call count. Drop a generic app hint when
     // the latest report supplies a specific provider or finish-reason hint.
@@ -1755,7 +1929,10 @@ export class Interaction {
       (kept.errorType || this.#finishError(kept))
     )
       this.#outcome = undefined;
-    this.#noteCallOutcome(kept, this.#calls.indexOf(kept));
+    this.#noteCallOutcome(
+      kept,
+      kept.reportSequence !== undefined ? kept.reportSequence - 1 : this.#calls.indexOf(kept),
+    );
     if (kept.responseId)
       this.#admitSeen(JSON.stringify([kept.provider ?? '', kept.responseId]), kept);
     this.#emitReadyCalls();
@@ -1852,6 +2029,9 @@ export class Interaction {
     this.#callCount -= skipped.size;
     calls.length = 0;
     calls.push(...before.filter((c) => !skipped.has(c)));
+    for (const call of this.#calls)
+      if (call.reportSequence !== undefined)
+        call.reportSequence -= removedBefore(call.reportSequence);
     let index = before[0]?.callIndex ?? 1;
     for (const call of this.#calls) {
       // Preserve published indices; unpublished calls close the gaps left by skipped calls.
@@ -1883,6 +2063,7 @@ export class Interaction {
     }
     for (const call of before) {
       if (skipped.has(call)) {
+        call.answerFiltered = true;
         call.answerText = undefined;
         call.content = undefined;
         call.callEventPending = false;
@@ -1891,7 +2072,8 @@ export class Interaction {
   }
 
   #emitPendingCalls(): void {
-    for (const call of this.#calls) this.#emitPendingCall(call);
+    // Calls recorded during delivery wait for the next span filter.
+    for (const call of [...this.#calls]) this.#emitPendingCall(call);
     this.#emitOverflowCalls();
   }
 
@@ -1903,6 +2085,7 @@ export class Interaction {
 
   #emitReadyCalls(): void {
     for (const call of this.#calls) {
+      if (call.pricingActive) return;
       if (
         call.callEventPending &&
         !call.matched &&
@@ -1962,8 +2145,10 @@ export class Interaction {
    * again, but its name and outcome fill in; `n` is used when no IDs are given.
    */
   recordToolCall(n = 1, toolCalls?: ReadonlyArray<string | null | undefined | ToolCall>): void {
-    safe(() => this.#recordToolCall(n, toolCalls), 'recordToolCall');
-    this.#reportCap();
+    return this.#callback(() => {
+      safe(() => this.#recordToolCall(n, toolCalls), 'recordToolCall');
+      this.#reportCap();
+    });
   }
 
   #recordToolCall(
@@ -2035,6 +2220,7 @@ export class Interaction {
     const max = state.config.limits.maxCallsPerInteraction;
     if (this.#tools.length < max) {
       this.#tools.push(tool);
+      this.#writes++;
       return true;
     }
     if (!this.#overflow.size && !this.#toolOverflow.size) this.#capReached(max);
@@ -2060,22 +2246,24 @@ export class Interaction {
    * @param name Internal Gemini fallback for a forced candidate whose call and result omit IDs.
    */
   recordToolResult(id: string | null | undefined, result: ToolResult, name?: string): void {
-    safe(() => {
-      // Gemini permits omitted IDs. Preserve its forced candidate when a named result arrives;
-      // ordinary id-less calls retain their existing outcome accounting.
-      const tool =
-        typeof id === 'string' && id
-          ? this.#toolsById.get(id)
-          : name
-            ? this.#tools.find(
-                (t) => !t.id && t.rawName === name && t.structuredCandidate && !t.settled,
-              )
-            : undefined;
-      if (!tool || !result || typeof result !== 'object') return;
-      tool.resultSeen = true;
-      mergeToolResult(tool, result);
-      this.#toolEvent(tool);
-    }, 'recordToolResult');
+    return this.#callback(() => {
+      safe(() => {
+        // Gemini permits omitted IDs. Preserve its forced candidate when a named result arrives;
+        // ordinary id-less calls retain their existing outcome accounting.
+        const tool =
+          typeof id === 'string' && id
+            ? this.#toolsById.get(id)
+            : name
+              ? this.#tools.find(
+                  (t) => !t.id && t.rawName === name && t.structuredCandidate && !t.settled,
+                )
+              : undefined;
+        if (!tool || !result || typeof result !== 'object') return;
+        tool.resultSeen = true;
+        mergeToolResult(tool, result);
+        this.#toolEvent(tool);
+      }, 'recordToolResult');
+    });
   }
 
   /**
@@ -2294,10 +2482,21 @@ export class Interaction {
    * option in another process; `undefined` once ended or while a pause is in progress, including delivery.
    * A paused run is never ended by the TTL or
    * `shutdown()`, and `aiInteraction` / `aiTask` leave it paused when their body returns. Pausing
-   * again before a resume sends nothing. Never throws.
+   * again before a resume sends nothing. SDK callback re-entry returns undefined with
+   * onError kind pause_refused, reason in_callback, without changing the interaction.
+   * Pricing is synchronous: the shared 5 s pricing_in_flight wait path is unreachable in Node. Never throws.
    */
   pause(options: PauseOptions = {}): PausedInteraction | undefined {
     try {
+      if (this.#callbackDepth > 0 && !inErrorHandler(this.#callbackEntry)) {
+        reportError(
+          'pause_refused',
+          'pause',
+          new RudderStackAiError('pause refused: in_callback'),
+          'in_callback',
+        );
+        return undefined;
+      }
       const scope = this.#savedScope();
       return scope
         ? state.contextStore.run(scope, () => this.#pause(options ?? {}))
@@ -2322,11 +2521,16 @@ export class Interaction {
       if (!this.#clientDisconnected && this.#disconnected && safe(this.#disconnected) === true)
         this.#clientDisconnected = true;
       for (const fn of this.#beforeEnd.splice(0)) safe(fn, 'pause');
+      this.#filterSpanCalls();
+      const frozenResponse = {
+        text: responseText ?? this.#spanResponseText,
+        source: responseText === undefined ? this.#spanResponseSource : undefined,
+      };
       // Calls whose outcome never arrived are sent now, as unknown: the next segment starts empty.
       for (const tool of this.#tools)
         if (!this.#structuredPending(tool)) safe(() => this.#toolEvent(tool, true), 'pause');
       this.#filterSpanCalls();
-      const extras = customProperties(extraProperties, this.capture);
+      const extras = this.#callback(() => customProperties(extraProperties, this.capture));
       const built = safe(
         () =>
           this.#build(
@@ -2338,12 +2542,18 @@ export class Interaction {
             undefined,
             false,
             () => {
-              // Redactors can add tools. Their events and any reentrant writes belong
-              // to this segment, so flush them before capturing its totals.
-              for (const tool of this.#tools)
-                if (!this.#structuredPending(tool))
-                  safe(() => this.#toolEvent(tool, true), 'pause');
+              // Redactors can add tools, and delivering events can record more calls and tools. They
+              // belong to this segment: settle their events, until none is added, before its totals.
+              for (let writes = -1; writes !== this.#writes;) {
+                writes = this.#writes;
+                for (const tool of this.#tools)
+                  if (!this.#structuredPending(tool))
+                    safe(() => this.#toolEvent(tool, true), 'pause');
+                this.#filterSpanCalls();
+                this.#emitPendingCalls();
+              }
             },
+            frozenResponse,
           ),
         'pause',
       );
@@ -2352,7 +2562,6 @@ export class Interaction {
       const droppable = built ? Object.keys(extras).filter((key) => !(key in built)) : [];
       // Finalization belongs to segment latency, not to the wait before resume.
       this.#pausedAt = Date.now();
-      this.#emitPendingCalls();
       this.#pausedResponse = props;
       this.#calls.length = 0;
       this.#overflow.clear();
@@ -2408,46 +2617,103 @@ export class Interaction {
     if (typeof snapshot.outcome === 'string') this.outcome = snapshot.outcome;
     if (snapshot.confidence !== undefined && CONFIDENCES.has(snapshot.confidence))
       this.confidence = snapshot.confidence;
+    // Python's older snapshots stored provider/model and status metadata as positional lists.
+    const primaryList = snapshot.primary as unknown;
+    const primary: Record<string, unknown> | undefined = Array.isArray(primaryList)
+      ? {
+          provider: (primaryList as unknown[])[0],
+          model: (primaryList as unknown[])[1],
+          calls: (primaryList as unknown[])[2],
+          persistent: (primaryList as unknown[])[3],
+        }
+      : snapshot.primary;
     if (
-      snapshot.primary &&
-      typeof snapshot.primary.model === 'string' &&
-      Number.isSafeInteger(snapshot.primary.calls) &&
-      snapshot.primary.calls >= 0
-    )
-      this.#primary = { ...snapshot.primary };
-    if (
-      snapshot.outcome_hint &&
-      RESPONSE_STATUSES.has(snapshot.outcome_hint.status) &&
-      Number.isSafeInteger(snapshot.outcome_hint.calls) &&
-      snapshot.outcome_hint.calls >= 0
-    )
-      this.#outcome = {
-        ...snapshot.outcome_hint,
-        errorType: snapshot.outcome_hint.errorType,
-        pauseReason: snapshot.outcome_hint.pauseReason,
+      primary &&
+      typeof primary.model === 'string' &&
+      typeof primary.calls === 'number' &&
+      Number.isSafeInteger(primary.calls) &&
+      primary.calls >= 0
+    ) {
+      this.#primary = {
+        model: primary.model,
+        calls: primary.calls,
+        ...(typeof primary.provider === 'string' ? { provider: primary.provider } : {}),
+        ...(primary.persistent === true ? { persistent: true } : {}),
       };
+    }
+    safe(() => {
+      const hintList = snapshot.outcome_hint as unknown;
+      const hint: Record<string, unknown> | undefined = Array.isArray(hintList)
+        ? {
+            status: (hintList as unknown[])[0],
+            errorType: (hintList as unknown[])[1],
+            calls: (hintList as unknown[])[2],
+            pauseReason: (hintList as unknown[])[3],
+          }
+        : snapshot.outcome_hint;
+      if (
+        hint &&
+        typeof hint.status === 'string' &&
+        RESPONSE_STATUSES.has(hint.status as ResponseStatus) &&
+        typeof hint.calls === 'number' &&
+        Number.isSafeInteger(hint.calls) &&
+        hint.calls >= 0
+      ) {
+        const error = 'errorType' in hint ? hint.errorType : hint.error_type;
+        const reason = 'pauseReason' in hint ? hint.pauseReason : hint.pause_reason;
+        this.#outcome = {
+          status: hint.status as ResponseStatus,
+          calls: hint.calls,
+          errorType: typeof error === 'string' ? error : undefined,
+          pauseReason: typeof reason === 'string' ? (reason as PauseReason) : undefined,
+        };
+      }
+    }, 'Interaction.restore.outcome');
     if (typeof snapshot.integration === 'string') this.integration = snapshot.integration;
-    for (const p of Array.isArray(snapshot.pending_calls) ? snapshot.pending_calls : []) {
-      if (!p || typeof p !== 'object') continue;
+    for (const raw of Array.isArray(snapshot.pending_calls) ? snapshot.pending_calls : []) {
+      if (!raw || typeof raw !== 'object') continue;
+      const p = canonicalPendingCall(raw) as Record<string, unknown>;
       const restored = restorePending(p, PENDING_CALL_FIELDS);
       if (validSpanSource(p.span_source)) restored.spanSource = p.span_source;
       const c = {
         ...restored,
         // Older snapshots lack matching state: keep their conservative no-match behavior.
+        reportSequence: restored.reportSequence ?? this.#callCount + 1,
+        creditsExplicit: restored.creditsExplicit ?? restored.credits !== undefined,
+        // Legacy failed records could only have a reported cost; successful ones are ambiguous.
+        costExplicit:
+          restored.costExplicit ?? (Boolean(restored.errorType) && restored.costUsd !== undefined),
         usageKnown: restored.usageKnown ?? true,
         fromSpan: restored.fromSpan ?? false,
         matched: restored.matched ?? true,
         startedAt: restored.startedAt ?? Date.now(),
         endedAt: restored.endedAt ?? Date.now(),
       } as unknown as RecordedCall;
+      if (c.errorType) {
+        if (!c.costExplicit) c.costUsd = undefined;
+        if (!c.creditsExplicit) c.credits = undefined;
+      }
       if (p.unpriced === true) {
         c.costUsd = undefined;
         c.errorType = undefined;
       }
       if (p.fees_unknown === true) c.serverToolCostUsd = undefined;
+      // Go wrote a folded group's partial credits with this flag before SDK-6111.
+      if (p.uncredited === true) c.credits = undefined;
+      // Neither marker: a folded group's unsent call event, not the last call's outcome.
+      if (p.history_only === true && c.callEventPending && p.last !== true && p.last_ok !== true) {
+        c.overflow = {
+          ok: !c.errorType,
+          unpricedOk: !c.errorType && c.costUsd === undefined,
+          unpricedServerTools: p.fees_unknown === true,
+          uncreditedOk: !c.errorType && c.credits === undefined,
+        };
+        this.#pendingOverflowCalls.set(breakdownKey(c), c);
+        continue;
+      }
       if (p.history_only !== true) {
         this.#calls.push(c);
-        this.#callCount += c.callCount;
+        this.#callCount++;
       }
       if (p.last === true) this.#last = c;
       // A restored successful call precedes any override applied after restoration.
@@ -2533,6 +2799,14 @@ export class Interaction {
           ...(c === lastOk ? { last_ok: true } : {}),
         });
     }
+    // A folded group's unsent call event: it restores as that event and adds no totals.
+    for (const c of this.#pendingOverflowCalls.values())
+      pending.push({
+        ...callRecord(c),
+        history_only: true,
+        ...(c.overflow?.unpricedOk ? { unpriced: true } : {}),
+        ...(c.overflow?.unpricedServerTools ? { fees_unknown: true } : {}),
+      });
     if (pending.length) s.pending_calls = pending;
     const tools = [...this.#tools, ...this.#toolOverflow.values()];
     if (tools.length)
@@ -2681,7 +2955,7 @@ export class Interaction {
     this.#close();
     this.#settled = true;
     this.#emitPendingCalls();
-    const extras = customProperties(extraProperties, this.capture);
+    const extras = this.#callback(() => customProperties(extraProperties, this.capture));
     const built = safe(
       () => this.#build(status, errorType, responseText, pauseReason, endReason, blockReason, true),
       'end',
@@ -2744,15 +3018,17 @@ export class Interaction {
   // Without a client, events are dropped as they are sent (emit warns once); only the held
   // prompt event waits, so an adapter's client can still arrive with the first call.
   #flush(): void {
-    if (!this.#settled) return;
-    const analytics = this.analytics;
-    for (const [event, props, timestamp] of this.#pending.splice(0)) {
-      emit(analytics, event, this.userId, this.anonymousId, props(), {
-        context: this.#context,
-        integration: this.integration,
-        timestamp,
-      });
-    }
+    return this.#callback(() => {
+      if (!this.#settled) return;
+      const analytics = this.analytics;
+      for (const [event, props, timestamp] of this.#pending.splice(0)) {
+        emit(analytics, event, this.userId, this.anonymousId, props(), {
+          context: this.#context,
+          integration: this.integration,
+          timestamp,
+        });
+      }
+    });
   }
 
   #base(): Record<string, unknown> {
@@ -2785,32 +3061,34 @@ export class Interaction {
   }
 
   #toolRuleOutcome(tool: RecordedTool): RuleOutcome {
-    const rule = state.config.toolRules.get(tool.rawName ?? tool.name ?? '');
-    const outcome: RuleOutcome = { suppressed: false, properties: {} };
-    // Freeze the vendor category with the rule before pause snapshots discard raw output.
-    if (tool.outputFailure && tool.errorType === 'api_error') outcome.error_type = 'api_error';
-    try {
-      if (rule?.when && !rule.when(tool.args, tool.result)) {
+    return this.#callback(() => {
+      const rule = state.config.toolRules.get(tool.rawName ?? tool.name ?? '');
+      const outcome: RuleOutcome = { suppressed: false, properties: {} };
+      // Freeze the vendor category with the rule before pause snapshots discard raw output.
+      if (tool.outputFailure && tool.errorType === 'api_error') outcome.error_type = 'api_error';
+      try {
+        if (rule?.when && !rule.when(tool.args, tool.result)) {
+          outcome.suppressed = true;
+          return outcome;
+        }
+      } catch (err) {
+        reportError('user_callback', 'eventRules.when', err);
         outcome.suppressed = true;
         return outcome;
       }
-    } catch (err) {
-      reportError('user_callback', 'eventRules.when', err);
-      outcome.suppressed = true;
-      return outcome;
-    }
-    if (rule?.properties) {
-      try {
-        const extra = rule.properties(tool.args, tool.result);
-        if (extra && typeof extra === 'object' && !Array.isArray(extra))
-          outcome.properties = guardEventProperties(extra, this.capture, TOOL_EVENT_RESERVED);
-      } catch (err) {
-        reportError('user_callback', 'eventRules.properties', err);
+      if (rule?.properties) {
+        try {
+          const extra = rule.properties(tool.args, tool.result);
+          if (extra && typeof extra === 'object' && !Array.isArray(extra))
+            outcome.properties = guardEventProperties(extra, this.capture, TOOL_EVENT_RESERVED);
+        } catch (err) {
+          reportError('user_callback', 'eventRules.properties', err);
+        }
       }
-    }
-    const size = safe(() => resultSize(tool.result), 'toolEvent');
-    if (size !== undefined) outcome.result_size_bytes = size;
-    return outcome;
+      const size = safe(() => resultSize(tool.result), 'toolEvent');
+      if (size !== undefined) outcome.result_size_bytes = size;
+      return outcome;
+    });
   }
 
   #structuredPending(tool: RecordedTool): boolean {
@@ -2819,57 +3097,59 @@ export class Interaction {
 
   /** Sends the declared tool event of a settled call (any call when `final`), once. */
   #toolEvent(tool: RecordedTool, final = false): void {
-    if (
-      this.ended ||
-      this.#pausedAt !== undefined ||
-      tool.fired ||
-      !tool.name ||
-      (!tool.settled && !final)
-    )
-      return;
-    const rule = state.config.toolRules.get(tool.rawName ?? tool.name);
-    if (!rule) return;
-    tool.fired = true;
-    safe(() => {
-      const outcome = tool.ruleOutcome ?? this.#toolRuleOutcome(tool);
-      if (outcome.suppressed) return;
-      const custom = outcome.properties;
-      const p = guardEventProperties(custom, this.capture, TOOL_EVENT_RESERVED);
-      const base = this.#base();
-      // SDK overrides are no longer custom properties and must survive size trimming.
-      let customKeys = Object.keys(p).filter((key) => !Object.hasOwn(base, key));
-      Object.assign(p, base);
-      p.trigger = this.trigger;
-      if (tool.agentName) p.agent_name = tool.agentName;
-      p.tool_name = tool.name;
-      if (tool.id) p.tool_call_id = tool.id;
-      p.tool_status = TOOL_STATUS(tool);
-      if (outcome.error_type) p.error_type = outcome.error_type;
-      // An unknown outcome never reports a 0 duration.
-      if (tool.durationMs !== undefined && !(tool.error === undefined && tool.durationMs === 0))
-        p.tool_duration_ms = Math.round(tool.durationMs);
-      if (tool.mcpServer) {
-        p.mcp_server = tool.mcpServer;
-        customKeys = customKeys.filter((key) => key !== 'mcp_server');
-      }
-      // A frozen outcome without a size predates the result: measure it now, rules untouched.
-      const size = outcome.result_size_bytes ?? safe(() => resultSize(tool.result), 'toolEvent');
-      if (size !== undefined) {
-        p.result_size_bytes = size;
-        customKeys = customKeys.filter((key) => key !== 'result_size_bytes');
-      }
-      for (const key of customKeys) {
-        const normalized = normalizePropertyKey(key);
-        if (
-          key !== normalized &&
-          (Object.hasOwn(base, normalized) ||
-            (normalized === 'mcp_server' && tool.mcpServer !== undefined) ||
-            (normalized === 'result_size_bytes' && size !== undefined))
-        )
-          Reflect.deleteProperty(p, key);
-      }
-      tool.eventEmitted = true;
-      this.#send(rule.event, () => fitToolEventProperties(rule.event, p, customKeys));
+    return this.#callback(() => {
+      if (
+        this.ended ||
+        this.#pausedAt !== undefined ||
+        tool.fired ||
+        !tool.name ||
+        (!tool.settled && !final)
+      )
+        return;
+      const rule = state.config.toolRules.get(tool.rawName ?? tool.name);
+      if (!rule) return;
+      tool.fired = true;
+      safe(() => {
+        const outcome = tool.ruleOutcome ?? this.#toolRuleOutcome(tool);
+        if (outcome.suppressed) return;
+        const custom = outcome.properties;
+        const p = guardEventProperties(custom, this.capture, TOOL_EVENT_RESERVED);
+        const base = this.#base();
+        // SDK overrides are no longer custom properties and must survive size trimming.
+        let customKeys = Object.keys(p).filter((key) => !Object.hasOwn(base, key));
+        Object.assign(p, base);
+        p.trigger = this.trigger;
+        if (tool.agentName) p.agent_name = tool.agentName;
+        p.tool_name = tool.name;
+        if (tool.id) p.tool_call_id = tool.id;
+        p.tool_status = TOOL_STATUS(tool);
+        if (outcome.error_type) p.error_type = outcome.error_type;
+        // An unknown outcome never reports a 0 duration.
+        if (tool.durationMs !== undefined && !(tool.error === undefined && tool.durationMs === 0))
+          p.tool_duration_ms = Math.round(tool.durationMs);
+        if (tool.mcpServer) {
+          p.mcp_server = tool.mcpServer;
+          customKeys = customKeys.filter((key) => key !== 'mcp_server');
+        }
+        // A frozen outcome without a size predates the result: measure it now, rules untouched.
+        const size = outcome.result_size_bytes ?? safe(() => resultSize(tool.result), 'toolEvent');
+        if (size !== undefined) {
+          p.result_size_bytes = size;
+          customKeys = customKeys.filter((key) => key !== 'result_size_bytes');
+        }
+        for (const key of customKeys) {
+          const normalized = normalizePropertyKey(key);
+          if (
+            key !== normalized &&
+            (Object.hasOwn(base, normalized) ||
+              (normalized === 'mcp_server' && tool.mcpServer !== undefined) ||
+              (normalized === 'result_size_bytes' && size !== undefined))
+          )
+            Reflect.deleteProperty(p, key);
+        }
+        tool.eventEmitted = true;
+        this.#send(rule.event, () => fitToolEventProperties(rule.event, p, customKeys));
+      });
     });
   }
 
@@ -2921,8 +3201,10 @@ export class Interaction {
     if (c.serverToolCostUsd !== undefined) p.server_tool_cost_usd = c.serverToolCostUsd;
     if (c.costUsd !== undefined) p.cost_usd = c.costUsd;
     if (c.credits !== undefined) p.credits = c.credits;
-    if (c.latencyMs !== undefined) p.latency_ms = c.latencyMs;
-    if (c.timeToFirstTokenMs !== undefined) p.time_to_first_token_ms = c.timeToFirstTokenMs;
+    // Whole milliseconds, also for a call restored from a snapshot that kept fractional ones.
+    if (c.latencyMs !== undefined) p.latency_ms = Math.round(c.latencyMs);
+    if (c.timeToFirstTokenMs !== undefined)
+      p.time_to_first_token_ms = Math.round(c.timeToFirstTokenMs);
     if (c.callPurpose) p.call_purpose = c.callPurpose;
     if (c.fallbackUsed !== undefined) p.fallback_used = c.fallbackUsed;
     if (c.byok !== undefined) p.byok = c.byok;
@@ -2951,123 +3233,135 @@ export class Interaction {
     blockReason: BlockReason | undefined,
     final: boolean,
     beforeCapture?: () => void,
+    frozenResponse?: { text: string | undefined; source: RecordedCall | undefined },
   ) {
-    // Redaction may record buffered usage; capture the segment only after it returns.
-    let selected = responseText ?? this.#spanResponseText;
-    let captured: string | undefined;
-    let text: string | undefined;
-    do {
-      captured = selected;
-      text = selected !== undefined && this.capture.answerText ? redactText(selected) : undefined;
-      beforeCapture?.();
-      this.#filterSpanCalls();
-      // A callback can add a span that changes the inferred response. Redact that
-      // answer too, then settle any calls recorded by its capture callbacks.
-      selected = responseText ?? this.#spanResponseText;
-    } while (selected !== captured);
-    this.#spanParents.clear();
-    for (const call of this.#calls) call.answerText = undefined;
-    const calls = this.#allCalls();
-    const last = this.#last;
-    if (status === 'error' && errorType === 'app_error') {
-      const failure = this.#providerFailure();
-      if (failure) ({ status, errorType } = failure);
-    }
-    // The last call decides: a failed final call fails the answer even after earlier
-    // successes (the app caught the error), while a retry that succeeded is a success.
-    // The SDK closing an open interaction (shutdown, TTL): the answer never finished.
-    if (endReason) status = 'incomplete';
-    if (!status && this.#outcome && this.#outcome.calls === this.#callCount) {
-      status = this.#outcome.status;
-      errorType ??= this.#outcome.errorType;
-      pauseReason ??= this.#outcome.pauseReason;
-    }
-    if (!status) {
-      // A last answer cut off at the output-token limit, or filtered, did not finish.
-      const finished = last && this.#finishError(last);
-      if (last?.errorType) {
-        status = statusForErrorType(last.errorType);
-        errorType ??= last.errorType;
-      } else if (finished) {
-        errorType ??= finished;
-        status = statusForErrorType(finished);
-      } else status = 'success';
-    }
-    // A cancelled answer always says so in error_type, as the derived status does.
-    if (status === 'cancelled') errorType ??= 'cancelled';
+    return this.#callback(() => {
+      // Redaction may record buffered usage; capture the segment only after it returns.
+      const select = () => {
+        // Only filtering the frozen answer's own call permits pause-time replacement.
+        if (frozenResponse?.source?.answerFiltered) {
+          frozenResponse.text = this.#spanResponseText;
+          frozenResponse.source = this.#spanResponseSource;
+        }
+        return frozenResponse ? frozenResponse.text : (responseText ?? this.#spanResponseText);
+      };
+      let selected = select();
+      let captured: string | undefined;
+      let text: string | undefined;
+      do {
+        captured = selected;
+        text = selected !== undefined && this.capture.answerText ? redactText(selected) : undefined;
+        beforeCapture?.();
+        this.#filterSpanCalls();
+        // A callback can add a span that changes the inferred response. Redact that
+        // answer too, then settle any calls recorded by its capture callbacks.
+        selected = select();
+      } while (selected !== captured);
+      this.#spanParents.clear();
+      for (const call of this.#calls) call.answerText = undefined;
+      const calls = this.#allCalls();
+      const last = this.#last;
+      if (status === 'error' && errorType === 'app_error') {
+        const failure = this.#providerFailure();
+        if (failure) ({ status, errorType } = failure);
+      }
+      // The last call decides: a failed final call fails the answer even after earlier
+      // successes (the app caught the error), while a retry that succeeded is a success.
+      // The SDK closing an open interaction (shutdown, TTL): the answer never finished.
+      if (endReason) status = 'incomplete';
+      if (!status && this.#outcome && this.#outcome.calls === this.#callCount) {
+        status = this.#outcome.status;
+        errorType ??= this.#outcome.errorType;
+        pauseReason ??= this.#outcome.pauseReason;
+      }
+      if (!status) {
+        // A last answer cut off at the output-token limit, or filtered, did not finish.
+        const finished = last && this.#finishError(last);
+        if (last?.errorType) {
+          status = statusForErrorType(last.errorType);
+          errorType ??= last.errorType;
+        } else if (finished) {
+          errorType ??= finished;
+          status = statusForErrorType(finished);
+        } else status = 'success';
+      }
+      // A cancelled answer always says so in error_type, as the derived status does.
+      if (status === 'cancelled') errorType ??= 'cancelled';
 
-    const p = this.#base();
-    p.response_status = status;
-    if (endReason) p.end_reason = endReason;
-    if (status === 'paused') {
-      if (pauseReason !== undefined && !PAUSE_REASONS.has(pauseReason)) {
-        warnOnce('invalid-pause-reason', `invalid pause reason ${shown(pauseReason)}`);
-        pauseReason = undefined;
+      const p = this.#base();
+      p.response_status = status;
+      if (endReason) p.end_reason = endReason;
+      if (status === 'paused') {
+        if (pauseReason !== undefined && !PAUSE_REASONS.has(pauseReason)) {
+          warnOnce('invalid-pause-reason', `invalid pause reason ${shown(pauseReason)}`);
+          pauseReason = undefined;
+        }
+        p.pause_reason = pauseReason ?? 'other';
       }
-      p.pause_reason = pauseReason ?? 'other';
-    }
-    if (status === 'blocked') {
-      if (blockReason !== undefined && !BLOCK_REASONS.has(blockReason)) {
-        warnOnce('invalid-block-reason', `invalid block reason ${shown(blockReason)}`);
-        blockReason = undefined;
+      if (status === 'blocked') {
+        if (blockReason !== undefined && !BLOCK_REASONS.has(blockReason)) {
+          warnOnce('invalid-block-reason', `invalid block reason ${shown(blockReason)}`);
+          blockReason = undefined;
+        }
+        p.block_reason = blockReason ?? 'other';
       }
-      p.block_reason = blockReason ?? 'other';
-    }
-    p.trigger = this.trigger;
-    if (this.#clientDisconnected) p.client_disconnected = true;
-    const lastOk = this.#lastOk?.call;
-    // The last successful call; when none succeeded, the last attempted one.
-    const named = lastOk ?? last;
-    // A marked run's selection survives later calls and ordinary adapter overrides.
-    const override =
-      this.#primary && (this.#primary.persistent || (this.#lastOk?.seq ?? -1) < this.#primary.calls)
-        ? this.#primary
-        : undefined;
-    const primary =
-      override ?? (named ? { model: named.model, provider: named.provider } : undefined);
-    if (primary?.model) p.primary_model = primary.model;
-    if (primary?.provider) p.primary_provider = primary.provider;
-    p.latency_ms = Math.round(performance.now() - this.#started);
-    if (this.#firstToken !== undefined)
-      p.time_to_first_token_ms = Math.round(this.#firstToken - this.#started);
-    const sum = (
-      k: 'callCount' | 'inputTokens' | 'outputTokens' | 'cachedInputTokens' | 'cacheWriteTokens',
-    ) => calls.reduce((a, c) => a + c[k], 0);
-    p.llm_call_count = sum('callCount');
-    // Pending forced tools stay in the snapshot; count them only once their outcome is known.
-    const tools = [...this.#tools, ...this.#toolOverflow.values()].filter(
-      (tool) => status !== 'paused' || !this.#structuredPending(tool),
-    );
-    p.tool_call_count = tools.reduce((a, t) => a + t.calls, 0);
-    // A cancelled turn with no recorded call has unknown usage: omit it rather than report a free turn.
-    if (status !== 'cancelled' || this.#callCount > 0) {
-      p.total_input_tokens = sum('inputTokens');
-      p.total_output_tokens = sum('outputTokens');
-      if (calls.some((c) => c.reasoningTokens !== undefined))
-        p.total_reasoning_tokens = calls.reduce((a, c) => a + (c.reasoningTokens ?? 0), 0);
-      p.total_tokens = (p.total_input_tokens as number) + (p.total_output_tokens as number);
-      p.total_cached_input_tokens = sum('cachedInputTokens');
-      p.total_cache_write_tokens = sum('cacheWriteTokens');
-    }
-    if (pricedTotal(calls) !== undefined) p.total_cost_usd = pricedTotal(calls);
-    const credits = creditedTotal(calls);
-    if (credits !== undefined) p.total_credits = credits;
-    if (this.#compactions) p.compaction_count = this.#compactions;
-    if (lastOk?.finishReason) p.finish_reason = String(lastOk.finishReason);
-    if (status !== 'success' && status !== 'blocked' && errorType) p.error_type = errorType;
-    if (this.intent) p.intent = this.intent;
-    if (this.outcome) p.outcome = this.outcome;
-    if (this.confidence) p.confidence = this.confidence;
-    const breakdown = this.#breakdown();
-    if (breakdown.length) p.usage_breakdown = breakdown;
-    if (this.toolBreakdown && tools.length) p.tool_breakdown = toolBreakdown(tools);
-    if (text !== undefined) p.response_text = text;
-    if (this.traceId) p.trace_id = this.traceId;
-    if (final && this.#pauseCount > 0) {
-      p.pause_count = this.#pauseCount;
-      p.total_paused_ms = Math.round(this.#pausedMs);
-    }
-    return p;
+      p.trigger = this.trigger;
+      if (this.#clientDisconnected) p.client_disconnected = true;
+      const lastOk = this.#lastOk?.call;
+      // The last successful call; when none succeeded, the last attempted one.
+      const named = lastOk ?? last;
+      // A marked run's selection survives later calls and ordinary adapter overrides.
+      const override =
+        this.#primary &&
+        (this.#primary.persistent || (this.#lastOk?.seq ?? -1) < this.#primary.calls)
+          ? this.#primary
+          : undefined;
+      const primary =
+        override ?? (named ? { model: named.model, provider: named.provider } : undefined);
+      if (primary?.model) p.primary_model = primary.model;
+      if (primary?.provider) p.primary_provider = primary.provider;
+      p.latency_ms = Math.round(performance.now() - this.#started);
+      if (this.#firstToken !== undefined)
+        p.time_to_first_token_ms = Math.round(this.#firstToken - this.#started);
+      const sum = (
+        k: 'callCount' | 'inputTokens' | 'outputTokens' | 'cachedInputTokens' | 'cacheWriteTokens',
+      ) => calls.reduce((a, c) => a + c[k], 0);
+      p.llm_call_count = sum('callCount');
+      // Pending forced tools stay in the snapshot; count them only once their outcome is known.
+      const tools = [...this.#tools, ...this.#toolOverflow.values()].filter(
+        (tool) => status !== 'paused' || !this.#structuredPending(tool),
+      );
+      p.tool_call_count = tools.reduce((a, t) => a + t.calls, 0);
+      // A cancelled turn with no recorded call has unknown usage: omit it rather than report a free turn.
+      if (status !== 'cancelled' || this.#callCount > 0) {
+        p.total_input_tokens = sum('inputTokens');
+        p.total_output_tokens = sum('outputTokens');
+        if (calls.some((c) => c.reasoningTokens !== undefined))
+          p.total_reasoning_tokens = calls.reduce((a, c) => a + (c.reasoningTokens ?? 0), 0);
+        p.total_tokens = (p.total_input_tokens as number) + (p.total_output_tokens as number);
+        p.total_cached_input_tokens = sum('cachedInputTokens');
+        p.total_cache_write_tokens = sum('cacheWriteTokens');
+      }
+      if (pricedTotal(calls) !== undefined) p.total_cost_usd = pricedTotal(calls);
+      const credits = creditedTotal(calls);
+      if (credits !== undefined) p.total_credits = credits;
+      if (this.#compactions) p.compaction_count = this.#compactions;
+      if (lastOk?.finishReason) p.finish_reason = String(lastOk.finishReason);
+      if (status !== 'success' && status !== 'blocked' && errorType) p.error_type = errorType;
+      if (this.intent) p.intent = this.intent;
+      if (this.outcome) p.outcome = this.outcome;
+      if (this.confidence) p.confidence = this.confidence;
+      const breakdown = this.#breakdown();
+      if (breakdown.length) p.usage_breakdown = breakdown;
+      if (this.toolBreakdown && tools.length) p.tool_breakdown = toolBreakdown(tools);
+      if (text !== undefined) p.response_text = text;
+      if (this.traceId) p.trace_id = this.traceId;
+      if (final && this.#pauseCount > 0) {
+        p.pause_count = this.#pauseCount;
+        p.total_paused_ms = Math.round(this.#pausedMs);
+      }
+      return p;
+    });
   }
 
   /** Stored calls, then the folded ones past the cap. */
@@ -3245,6 +3539,17 @@ function creditedTotal(calls: readonly RecordedCall[]): number | undefined {
  * usage, and fields the kept report lacks are filled in.
  */
 function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
+  // Capture reported amounts before authoritative usage replaces either report's pricing.
+  const reportedCost = later.costExplicit
+    ? later.costUsd
+    : kept.costExplicit
+      ? kept.costUsd
+      : undefined;
+  const reportedCredits = later.creditsExplicit
+    ? later.credits
+    : kept.creditsExplicit
+      ? kept.credits
+      : undefined;
   kept.matched = true;
   kept.spanId ??= later.spanId;
   kept.spanSource ??= later.spanSource;
@@ -3264,7 +3569,8 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.cacheWrite1hTokens = later.cacheWrite1hTokens;
     kept.serverToolCallCount = later.serverToolCallCount;
     kept.serverToolCostUsd = later.serverToolCostUsd;
-    kept.costUsd = later.costUsd ?? kept.costUsd;
+    kept.costUsd = later.costUsd;
+    kept.costExplicit = later.costExplicit;
     kept.credits = later.credits;
     kept.creditsExplicit = later.creditsExplicit;
     kept.usageKnown = true;
@@ -3279,19 +3585,29 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.serverToolCallCount = later.serverToolCallCount;
     kept.serverToolCostUsd = later.serverToolCostUsd;
     kept.costUsd = later.costUsd;
+    kept.costExplicit = later.costExplicit;
     kept.credits = later.credits;
     kept.creditsExplicit = later.creditsExplicit;
     kept.usageKnown = true;
   }
-  if (kept.costUsd === undefined && !kept.errorType) kept.costUsd = later.costUsd;
+  if (kept.costUsd === undefined && !kept.errorType && !kept.usageKnown)
+    kept.costUsd = later.costUsd;
   // The latest provider classification wins; a known finish failure stays more specific.
-  kept.errorType = later.errorType;
-  kept.errorCount = later.errorCount;
+  if (later.errorType || !later.fromSpan) {
+    kept.errorType = later.errorType;
+    kept.errorCount = later.errorCount;
+  }
   if (!FINISH_ERRORS.has(String(kept.finishReason)))
     kept.finishReason = nonEmpty(later.finishReason) ?? kept.finishReason;
   else if (FINISH_ERRORS.get(String(later.finishReason)) === 'length')
     kept.finishReason = later.finishReason;
-  if (kept.errorType === 'cancelled') kept.costUsd = kept.credits = undefined;
+  if (kept.errorType) {
+    kept.costUsd = reportedCost;
+    kept.costExplicit = reportedCost !== undefined;
+    kept.credits = reportedCredits;
+    kept.creditsExplicit = reportedCredits !== undefined;
+    kept.serverToolCostUsd = undefined;
+  }
   kept.model ??= later.model;
   kept.requestedModel ??= later.requestedModel;
   kept.agentName ??= later.agentName;
