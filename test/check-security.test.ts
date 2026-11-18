@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
+import reviewCases from './fixtures/security-audit-cases.json' with { type: 'json' };
 import fixture from './fixtures/security-audit.json' with { type: 'json' };
 
 // The script stays JavaScript, outside the TypeScript project, like the other scripts/*.mjs.
@@ -11,13 +12,24 @@ const { filterAudit } = await import(
 );
 const skipMessage =
   'GHSA-fc5q-39xc-vjpf was skipped: no patched picomatch exists (advisory range <=4.0.7).';
-const mastraChain = ['@mastra/core', '@mastra/observability', 'picomatch'];
-const extraAdvisory = {
-  title: 'Another vulnerability',
-  url: 'https://github.com/advisories/GHSA-test-test-test',
-  severity: 'high',
-  range: '<=4.0.7',
-};
+// Reports from the review repro harness, retaining count and advisory fields.
+interface Advisory {
+  name: string;
+  title: string;
+  url: string;
+  severity: string;
+  range: string;
+}
+interface AuditReport {
+  auditReportVersion: number;
+  vulnerabilities: Record<string, { severity: string; via: (string | Advisory)[] }>;
+  metadata: { vulnerabilities: Record<string, number> };
+}
+const cases: Record<string, AuditReport> = reviewCases;
+const blockingNames = (audit: AuditReport) =>
+  Object.entries(audit.vulnerabilities)
+    .filter(([, entry]) => ['high', 'critical'].includes(entry.severity))
+    .map(([name]) => name);
 const directories: string[] = [];
 afterEach(() => {
   for (const directory of directories.splice(0))
@@ -44,7 +56,7 @@ process.exit(${status});
 }
 
 describe('security audit filter', () => {
-  it("passes today's audit output and reports the skip once", () => {
+  it('passes the saved live audit output and reports the skip once', () => {
     expect(filterAudit(fixture)).toEqual({ findings: [], messages: [skipMessage] });
     const result = runSecurity(JSON.stringify(fixture));
     expect(result.status).toBe(0);
@@ -52,106 +64,116 @@ describe('security audit filter', () => {
     expect(result.stderr).toBe('');
   });
 
-  it('fails when the picomatch advisory range changes to <4.0.8', () => {
-    const audit = structuredClone(fixture);
-    audit.vulnerabilities.picomatch.via[0]!.range = '<4.0.8';
-    expect(filterAudit(audit)).toMatchObject({
-      findings: mastraChain.map((name) => ({ package: name, severity: 'high' })),
-      messages: [],
-    });
+  it.each(Object.keys(cases))('handles repro case %s', (name) => {
+    const audit = cases[name]!;
     const result = runSecurity(JSON.stringify(audit));
-    expect(result.status).toBe(1);
-    expect(result.stdout).toBe('');
-    for (const name of mastraChain) {
-      expect(result.stderr).toContain(
-        `${name} (high): ${audit.vulnerabilities.picomatch.via[0]!.url}`,
-      );
+    if (name === 'metadata-only-high') {
+      expect(() => filterAudit(audit)).toThrow('metadata high/critical count');
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('Security audit failed:');
+      expect(result.stdout).toBe('');
+      return;
     }
-    expect(result.stderr).toContain(audit.vulnerabilities.picomatch.via[0]!.title);
+    const cleared = ['skip-only', 'mixed-chain', 'skip-and-moderate-high-entry'].includes(name);
+    const expectedNames = blockingNames(audit).filter(
+      (packageName) => !(cleared && packageName === 'picomatch'),
+    );
+    const { findings, messages } = filterAudit(audit);
+    expect(findings.map((finding: { package: string }) => finding.package)).toEqual(expectedNames);
+    expect(messages).toEqual(cleared ? [skipMessage] : []);
+    expect(result.status).toBe(expectedNames.length ? 1 : 0);
+    expect(result.stdout).toBe(cleared ? `${skipMessage}\n` : '');
+    for (const finding of findings) {
+      expect(result.stderr).toContain(`${finding.package} (${finding.severity}):`);
+      for (const advisory of finding.advisories) {
+        expect(result.stderr).toContain(`${advisory.url} — ${advisory.title}`);
+      }
+      if (!finding.advisories.length) expect(result.stderr).toContain('unresolved advisory chain');
+    }
+    if (!expectedNames.length) expect(result.stderr).toBe('');
   });
 
-  it('fails for an extra high advisory on another package', () => {
-    const audit = {
-      ...fixture,
-      vulnerabilities: {
-        ...fixture.vulnerabilities,
-        other: { severity: 'high', via: [extraAdvisory] },
-      },
-    };
-    expect(filterAudit(audit)).toEqual({
-      findings: [{ package: 'other', severity: 'high', advisories: [extraAdvisory] }],
-      messages: [skipMessage],
-    });
-    const result = runSecurity(JSON.stringify(audit));
-    expect(result.status).toBe(1);
-    expect(result.stderr).toContain(`other (high): ${extraAdvisory.url} — ${extraAdvisory.title}`);
-  });
+  it.each(['foreign', 'prefix', 'query', 'fragment', 'suffix', 'trailing'])(
+    'rejects the url-%s variant even with the correct name and range',
+    (variant) => {
+      const audit = structuredClone(cases['skip-only']!);
+      const advisory = audit.vulnerabilities.picomatch!.via[0] as Advisory;
+      const urlVariant = cases[`url-${variant}`]!.vulnerabilities.other!.via[0] as Advisory;
+      advisory.url = urlVariant.url;
+      expect(filterAudit(audit)).toEqual({
+        findings: [{ package: 'picomatch', severity: 'high', advisories: [advisory] }],
+        messages: [],
+      });
+      expect(runSecurity(JSON.stringify(audit)).status).toBe(1);
+    },
+  );
 
-  it('fails for an extra high advisory on picomatch itself', () => {
-    const audit = structuredClone(fixture);
-    audit.vulnerabilities.picomatch.via.push(extraAdvisory);
+  it('fails for an advisory name mismatch', () => {
+    const audit = structuredClone(cases['skip-only']!);
+    const advisory = audit.vulnerabilities.picomatch!.via[0] as Advisory;
+    advisory.name = 'other';
     expect(filterAudit(audit)).toEqual({
-      findings: mastraChain.map((name) => ({
-        package: name,
-        severity: 'high',
-        advisories: [extraAdvisory],
-      })),
-      messages: [skipMessage],
+      findings: [{ package: 'picomatch', severity: 'high', advisories: [advisory] }],
+      messages: [],
     });
     expect(runSecurity(JSON.stringify(audit)).status).toBe(1);
   });
 
-  it('passes moderate-only findings', () => {
-    const vulnerabilities = Object.fromEntries(
-      Object.entries(fixture.vulnerabilities).filter(([, entry]) => entry.severity === 'moderate'),
-    );
-    const audit = { ...fixture, vulnerabilities };
-    expect(filterAudit(audit)).toEqual({ findings: [], messages: [] });
+  it('clears a critical entry only for the exact skipped advisory', () => {
+    const audit = structuredClone(cases['skip-only']!);
+    audit.vulnerabilities.picomatch!.severity = 'critical';
+    audit.metadata.vulnerabilities.high = 0;
+    audit.metadata.vulnerabilities.critical = 1;
+    expect(filterAudit(audit)).toEqual({ findings: [], messages: [skipMessage] });
     expect(runSecurity(JSON.stringify(audit)).status).toBe(0);
   });
 
-  it('fails for a critical finding', () => {
-    const advisory = { ...extraAdvisory, severity: 'critical' };
-    const audit = {
-      ...fixture,
-      vulnerabilities: {
-        ...fixture.vulnerabilities,
-        other: { severity: 'critical', via: [advisory] },
-      },
-    };
-    expect(filterAudit(audit)).toEqual({
-      findings: [{ package: 'other', severity: 'critical', advisories: [advisory] }],
-      messages: [skipMessage],
-    });
-    expect(runSecurity(JSON.stringify(audit)).status).toBe(1);
+  it('prints no skip line when the exact advisory occurs only in a moderate entry', () => {
+    const audit = structuredClone(cases['skip-only']!);
+    audit.vulnerabilities.picomatch!.severity = 'moderate';
+    audit.metadata.vulnerabilities.high = 0;
+    audit.metadata.vulnerabilities.moderate = 1;
+    expect(filterAudit(audit)).toEqual({ findings: [], messages: [] });
+    const result = runSecurity(JSON.stringify(audit));
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe('');
   });
 
-  it('follows cycles without losing a remaining advisory', () => {
-    const audit = {
-      ...fixture,
-      vulnerabilities: {
-        ...fixture.vulnerabilities,
-        first: { severity: 'high', via: ['second'] },
-        second: { severity: 'high', via: ['first', extraAdvisory] },
-      },
-    };
-    expect(filterAudit(audit)).toEqual({
-      findings: ['first', 'second'].map((name) => ({
-        package: name,
+  it('retains both skipped and moderate advisories on an uncleared entry', () => {
+    const audit = cases['skip-and-moderate-high-entry']!;
+    const { findings } = filterAudit(audit);
+    expect(findings).toEqual([
+      {
+        package: 'other',
         severity: 'high',
-        advisories: [extraAdvisory],
-      })),
-      messages: [skipMessage],
-    });
+        advisories: [audit.vulnerabilities.picomatch!.via[0], audit.vulnerabilities.other!.via[1]],
+      },
+    ]);
   });
 
-  it('does not skip a URL that merely contains the advisory ID', () => {
-    const audit = structuredClone(fixture);
-    audit.vulnerabilities.picomatch.via[0]!.url += '-other';
-    expect(filterAudit(audit)).toMatchObject({
-      findings: mastraChain.map((name) => ({ package: name })),
-      messages: [],
-    });
+  it.each([
+    ['missing metadata', undefined],
+    ['missing counts', {}],
+    ['missing high', { vulnerabilities: { ...fixture.metadata.vulnerabilities, high: undefined } }],
+    ['non-numeric high', { vulnerabilities: { ...fixture.metadata.vulnerabilities, high: '3' } }],
+    [
+      'non-numeric moderate',
+      { vulnerabilities: { ...fixture.metadata.vulnerabilities, moderate: null } },
+    ],
+    [
+      'non-finite critical',
+      { vulnerabilities: { ...fixture.metadata.vulnerabilities, critical: Infinity } },
+    ],
+    ['negative count', { vulnerabilities: { ...fixture.metadata.vulnerabilities, high: -1 } }],
+    ['fractional count', { vulnerabilities: { ...fixture.metadata.vulnerabilities, high: 0.5 } }],
+    ['metadata mismatch', { vulnerabilities: { ...fixture.metadata.vulnerabilities, high: 0 } }],
+  ])('fails closed for %s', (_name, metadata) => {
+    const audit = { ...fixture, metadata };
+    expect(() => filterAudit(audit)).toThrow();
+    const result = runSecurity(JSON.stringify(audit));
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('Security audit failed:');
+    expect(result.stdout).toBe('');
   });
 
   it.each([

@@ -4,6 +4,7 @@ import { pathToFileURL } from 'node:url';
 
 // https://github.com/advisories/GHSA-fc5q-39xc-vjpf — remove once a patched picomatch exists.
 const SKIP_ADVISORY = 'GHSA-fc5q-39xc-vjpf';
+const SKIP_URL = `https://github.com/advisories/${SKIP_ADVISORY}`;
 const SKIP_RANGE = '<=4.0.7';
 const SKIP_MESSAGE = `${SKIP_ADVISORY} was skipped: no patched picomatch exists (advisory range ${SKIP_RANGE}).`;
 const isBlocking = (severity) => severity === 'high' || severity === 'critical';
@@ -16,31 +17,51 @@ export function filterAudit(audit) {
   if (typeof vulnerabilities !== 'object' || Array.isArray(vulnerabilities)) {
     throw new Error('npm audit returned invalid vulnerabilities');
   }
+  const counts = audit.metadata?.vulnerabilities;
+  if (
+    !counts ||
+    ['info', 'low', 'moderate', 'high', 'critical', 'total'].some(
+      (severity) => !Number.isSafeInteger(counts[severity]) || counts[severity] < 0,
+    )
+  ) {
+    throw new Error('npm audit returned invalid vulnerability metadata');
+  }
+  const blockingEntries = Object.entries(vulnerabilities).filter(([, entry]) =>
+    isBlocking(entry?.severity),
+  );
+  if (blockingEntries.length !== counts.high + counts.critical) {
+    throw new Error(
+      'npm audit vulnerability entries do not match the metadata high/critical count',
+    );
+  }
   let skipped = false;
   const advisoriesFor = (name, seen = new Set()) => {
-    if (seen.has(name)) return [];
+    if (seen.has(name)) return { clears: false, advisories: [] };
+    const unresolved = { clears: false, advisories: [] };
+    if (!Object.hasOwn(vulnerabilities, name)) return unresolved;
     const entry = vulnerabilities[name];
-    if (!entry || !Array.isArray(entry.via)) {
-      throw new Error(`npm audit returned an invalid entry for ${name}`);
-    }
+    if (!entry || !Array.isArray(entry.via) || !entry.via.length) return unresolved;
     const path = new Set(seen).add(name);
-    return entry.via.flatMap((via) => {
+    const branches = entry.via.map((via) => {
       if (typeof via === 'string') return advisoriesFor(via, path);
       if (!via || typeof via.url !== 'string' || typeof via.severity !== 'string') {
         throw new Error(`npm audit returned an invalid advisory for ${name}`);
       }
-      if (via.url.endsWith(SKIP_ADVISORY) && via.range === SKIP_RANGE) {
-        skipped = true;
-        return [];
-      }
-      return isBlocking(via.severity) ? [via] : [];
+      const clears = via.url === SKIP_URL && via.name === 'picomatch' && via.range === SKIP_RANGE;
+      return { clears, advisories: [via] };
     });
+    return {
+      clears: branches.every((branch) => branch.clears),
+      advisories: [...new Set(branches.flatMap((branch) => branch.advisories))],
+    };
   };
-  const findings = Object.entries(vulnerabilities).flatMap(([name, entry]) => {
-    const advisories = [...new Set(advisoriesFor(name))];
-    return advisories.length && isBlocking(entry.severity)
-      ? [{ package: name, severity: entry.severity, advisories }]
-      : [];
+  const findings = blockingEntries.flatMap(([name, entry]) => {
+    const { clears, advisories } = advisoriesFor(name);
+    if (clears) {
+      skipped = true;
+      return [];
+    }
+    return [{ package: name, severity: entry.severity, advisories }];
   });
   return { findings, messages: skipped ? [SKIP_MESSAGE] : [] };
 }
@@ -58,6 +79,9 @@ function main() {
     const { findings, messages } = filterAudit(audit);
     for (const message of messages) console.log(message);
     for (const finding of findings) {
+      if (!finding.advisories.length) {
+        console.error(`${finding.package} (${finding.severity}): unresolved advisory chain`);
+      }
       for (const advisory of finding.advisories) {
         console.error(
           `${finding.package} (${finding.severity}): ${advisory.url} — ${advisory.title}`,
