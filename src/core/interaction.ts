@@ -49,7 +49,7 @@ import {
 } from './provider-normalization.js';
 import { redactText } from './redact.js';
 import { scheduleEvaluation } from './score.js';
-import { state, type AiContextValues } from './state.js';
+import { interactionOwners, state, type AiContextValues } from './state.js';
 import type {
   AnalyticsClient,
   AttachmentType,
@@ -958,15 +958,6 @@ const count = (v: unknown): number =>
 const isSpanIntegration = (integration: Integration | undefined): boolean =>
   integration?.startsWith('tracing') ?? false;
 
-// Paused runs (state.pausedInteractions), by id: outside the open registry (no TTL or shutdown
-// ending), but a span that finishes while paused still reports into its run, in either module format.
-// An interaction dropped without end() (a stream never read, startInteraction without end) leaves
-// no entry behind once it is collected.
-const forgotten = new FinalizationRegistry<string>((id) => {
-  if (!state.openInteractions.get(id)?.deref()) state.openInteractions.delete(id);
-  if (!state.pausedInteractions.get(id)?.deref()) state.pausedInteractions.delete(id);
-});
-
 let nextSweep = 0;
 /** At most one TTL sweep per this many ms (piggy-backed on starts and ends: no timer). */
 const SWEEP_EVERY_MS = 1000;
@@ -978,10 +969,8 @@ function sweepOpen(force = false): void {
   nextSweep = now + SWEEP_EVERY_MS;
   const cutoff = now - state.config.limits.interactionTtlMs;
   let expired = 0;
-  for (const [id, ref] of [...state.openInteractions]) {
-    const interaction = ref.deref();
-    if (!interaction || interaction.ended) state.openInteractions.delete(id);
-    else if (!interaction.paused && interaction.startedAt < cutoff) {
+  for (const interaction of [...interactionOwners.values()]) {
+    if (!interaction.paused && interaction.startedAt < cutoff) {
       expired++;
       interaction.end({ status: 'incomplete', endReason: 'ttl_expired' });
     }
@@ -998,20 +987,16 @@ function sweepOpen(force = false): void {
 
 /** Open plus paused runs: a paused run holds its slot until it ends. */
 function countedRuns(): number {
-  for (const [id, ref] of [...state.pausedInteractions]) {
-    const interaction = ref.deref();
-    if (!interaction || interaction.ended) state.pausedInteractions.delete(id);
-  }
-  return state.openInteractions.size + state.pausedInteractions.size;
+  return interactionOwners.size;
 }
 
 /**
  * Whether a new interaction may be tracked: fewer than `limits.maxOpenInteractions` are open or
  * paused. A snapshot restore of a run already counted in this process always passes.
  */
-function admit(resumeId?: string): boolean {
+function admit(restoring = false): boolean {
   sweepOpen();
-  if (resumeId !== undefined && openInteraction(resumeId)) return true;
+  if (restoring) return true;
   const max = state.config.limits.maxOpenInteractions;
   if (countedRuns() >= max) sweepOpen(true);
   if (countedRuns() < max) return true;
@@ -1027,9 +1012,7 @@ function admit(resumeId?: string): boolean {
 
 /** The open or paused (not yet ended) interaction with this id, if any. */
 export function openInteraction(id: string): Interaction | undefined {
-  const interaction =
-    state.openInteractions.get(id)?.deref() ?? state.pausedInteractions.get(id)?.deref();
-  return interaction && !interaction.ended ? interaction : undefined;
+  return interactionOwners.lookup(id);
 }
 
 /** An interaction's fields resolved from its options and the active `aiContext`. */
@@ -1291,11 +1274,11 @@ export class Interaction {
     this.#explicitAnalytics = o.explicitAnalytics;
     this.#adapterAnalytics = o.adapterAnalytics;
     this.#context = o.context;
-    this.#untracked = !(safe(() => admit(resume ? this.id : undefined), 'Interaction') ?? true);
+    const previous = resume ? interactionOwners.restoredSlot(this) : undefined;
+    this.#untracked = !(safe(() => admit(previous !== undefined), 'Interaction') ?? true);
     if (this.#untracked) return;
-    if (resume) state.pausedInteractions.delete(this.id);
-    state.openInteractions.set(this.id, new WeakRef(this));
-    forgotten.register(this, this.id);
+    if (previous) interactionOwners.restore(this, previous);
+    else interactionOwners.register(this);
     if (resume && r) {
       safe(() => this.#restorePending(r), 'Interaction.restore');
     }
@@ -2622,9 +2605,7 @@ export class Interaction {
     this.#pausing = true;
     this.#pauseCount++;
     this.#endAfterStreams = false;
-    if (state.openInteractions.get(this.id)?.deref() === this)
-      state.openInteractions.delete(this.id);
-    state.pausedInteractions.set(this.id, new WeakRef(this));
+    interactionOwners.register(this);
     try {
       if (!this.#clientDisconnected && this.#disconnected && safe(this.#disconnected) === true)
         this.#clientDisconnected = true;
@@ -2696,8 +2677,7 @@ export class Interaction {
       this.#prompt = this.#answer = this.#messages = undefined;
       // Delivery can reenter and record usage. The closed segment is already detached.
       if (props) this.#send('ai_response_received', () => fitResponseProperties(props, droppable));
-      if (state.openInteractions.get(this.id)?.deref() === this)
-        state.openInteractions.delete(this.id);
+      interactionOwners.register(this);
       // Delivery can record calls and tools: order them as a JSON restore does, before the freeze
       // decides which tools still wait and again after its rules ran.
       this.#restartOrder();
@@ -2719,9 +2699,7 @@ export class Interaction {
     this.#pausedMs += Math.max(0, Date.now() - this.#pausedAt);
     this.#pausedAt = undefined;
     this.#restart();
-    if (state.pausedInteractions.get(this.id)?.deref() === this)
-      state.pausedInteractions.delete(this.id);
-    state.openInteractions.set(this.id, new WeakRef(this));
+    interactionOwners.register(this);
   }
 
   /** The next segment's clocks start now. */
@@ -3012,10 +2990,7 @@ export class Interaction {
   /** Marks the interaction ended and forgets it; idempotent. */
   #close(): void {
     this.ended = true;
-    if (state.openInteractions.get(this.id)?.deref() === this)
-      state.openInteractions.delete(this.id);
-    if (state.pausedInteractions.get(this.id)?.deref() === this)
-      state.pausedInteractions.delete(this.id);
+    interactionOwners.unregister(this);
   }
 
   #end({

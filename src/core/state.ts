@@ -1,3 +1,4 @@
+import { InteractionRegistry } from './interaction-registry.js';
 import type { SdkSpanContext, WrapperSpan } from './span.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { ClassifierConfig } from './classify.js';
@@ -117,6 +118,8 @@ interface State {
   openInteractions: Map<string, WeakRef<Interaction>>;
   /** Paused interactions, by id, shared by the ESM and CommonJS copies so spans resolve them. */
   pausedInteractions: Map<string, WeakRef<Interaction>>;
+  /** Per-object ownership shared with current and keyed-only older SDK copies. */
+  interactionRegistry?: InteractionRegistry;
   /** Set while the SDK makes its own model calls (the classifier): nothing inside is tracked. */
   untracked: AsyncLocalStorage<boolean>;
   /** Every RudderStack client the SDK sent through or was given, for `flush()`. */
@@ -255,3 +258,8 @@ function shared(): State {
 }
 
 export const state: State = shared();
+
+export const interactionOwners = (state.interactionRegistry ??= new InteractionRegistry(
+  state.openInteractions,
+  state.pausedInteractions,
+));

@@ -1,4 +1,4 @@
-import { openInteraction } from '../core/interaction.js';
+import { openInteraction, type Interaction } from '../core/interaction.js';
 import { asString } from './attributes.js';
 import { trace, type Context } from '@opentelemetry/api';
 import {
@@ -15,7 +15,7 @@ import { currentContext, currentInteraction } from '../core/context.js';
 import { resolveIdentity, type CookieIdentity } from '../core/cookies.js';
 import { reportError, safe } from '../core/debug.js';
 import { sdkOwnsCall } from '../core/span.js';
-import { state, type AiContextValues } from '../core/state.js';
+import { interactionOwners, state, type AiContextValues } from '../core/state.js';
 import type { AnalyticsClient } from '../core/types.js';
 import { ANONYMOUS_ID_ATTRIBUTE, INTERACTION_ID_ATTRIBUTE } from './constants.js';
 import { RudderStackSpanExporter } from './exporter.js';
@@ -169,6 +169,9 @@ class RudderStackSpanProcessor implements SpanProcessor {
   // Identity a non-AI span would carry, kept off the span (it reaches other exporters) so AI
   // descendants can still inherit it.
   readonly #heldIdentity = new WeakMap<object, Identity>();
+  // Keep owners strong while spans are open, then weak for descendants: IDs can be reused.
+  // null or a collected owner forbids completion and descendants from retrying the ID.
+  readonly #productOwners = new WeakMap<object, Interaction | WeakRef<Interaction> | null>();
 
   onStart(span: Span, parentContext: Context): void {
     if (state.untracked.getStore()) {
@@ -178,14 +181,51 @@ class RudderStackSpanProcessor implements SpanProcessor {
     safe(() => {
       // Read application/instrumentation routing before identity tagging adds an ambient ID.
       const explicitId = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]);
+      const ambient = currentInteraction();
+      const parentIdentity = trace.getSpan(parentContext) as
+        (Partial<ReadableSpan> & object) | undefined;
+      const inheritedId =
+        ambient?.id ??
+        (ambient?.trigger !== 'system' && this.identityKeys.includes(INTERACTION_ID_ATTRIBUTE)
+          ? asString(
+              parentIdentity?.attributes?.[INTERACTION_ID_ATTRIBUTE] ??
+                (parentIdentity
+                  ? this.#heldIdentity.get(parentIdentity)?.[INTERACTION_ID_ATTRIBUTE]
+                  : undefined),
+            )
+          : undefined);
+      const id = explicitId ?? inheritedId;
+      // Pin every start ID before classification or tagging can run application code.
+      // Matching ambient context proves ownership even when other objects reuse its ID.
+      // An ended one still owns it: the span drops instead of reaching a reused ID's owner.
+      const inheritOwner =
+        explicitId === undefined &&
+        !ambient &&
+        inheritedId !== undefined &&
+        parentIdentity !== undefined &&
+        this.#productOwners.has(parentIdentity);
+      const inheritedOwner = inheritOwner ? this.#productOwners.get(parentIdentity) : undefined;
+      const owner = inheritOwner
+        ? inheritedOwner instanceof WeakRef
+          ? inheritedOwner.deref()
+          : (inheritedOwner ?? undefined)
+        : ambient && ambient.id === id
+          ? ambient.ended
+            ? undefined
+            : ambient
+          : id
+            ? interactionOwners.uniqueLookup(id)
+            : undefined;
+      if (this.analytics !== false && id) this.#productOwners.set(span, owner ?? null);
       if (
         this.analytics !== false &&
+        owner === ambient &&
         (this.preset.isAiSpan ?? isAiSpan)(span) &&
         spanRole(span, this.preset)
       )
-        currentInteraction()?.resume();
+        owner?.resume();
       this.#tag(span, parentContext);
-      this.#recordAncestry(span, currentInteraction()?.id);
+      if (this.analytics !== false) this.#recordAncestry(span, owner);
       const parent = trace.getSpan(parentContext);
       if (
         parent &&
@@ -268,24 +308,29 @@ class RudderStackSpanProcessor implements SpanProcessor {
     if (Object.keys(held).length > 0) this.#heldIdentity.set(span, held);
   }
 
-  #recordAncestry(span: ReadableSpan, interactionId?: string): void {
-    if (this.analytics === false) return;
-    const id = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]) ?? interactionId;
+  #recordAncestry(span: ReadableSpan, owner?: Interaction): void {
+    if (!owner || owner.ended) return;
     const context = span.spanContext();
-    if (id)
-      openInteraction(id)?.recordSpanAncestry(
-        context.traceId,
-        context.spanId,
-        span.parentSpanContext?.spanId,
-      );
+    owner.recordSpanAncestry(context.traceId, context.spanId, span.parentSpanContext?.spanId);
   }
 
   onEnd(span: ReadableSpan): void {
     if (this.#untracked.has(span)) return;
     safe(() => {
       if (this.analytics !== false) {
-        this.#recordAncestry(span);
-        recordSpan(span, this.preset, this.analytics);
+        const id = asString(span.attributes[INTERACTION_ID_ATTRIBUTE]);
+        const saved = this.#productOwners.get(span);
+        const pinned = saved instanceof WeakRef ? (saved.deref() ?? null) : saved;
+        const owner =
+          pinned === undefined
+            ? id
+              ? (interactionOwners.uniqueLookup(id) ?? null)
+              : null
+            : pinned;
+        // Save the end-time decision before application code can start descendants.
+        this.#productOwners.set(span, owner ? new WeakRef(owner) : null);
+        this.#recordAncestry(span, owner ?? undefined);
+        recordSpan(span, this.preset, this.analytics, owner);
       }
     });
     if (state.otelCallSpans.get(span)?.replaced || state.coveredOtelCallSpans.has(span)) return;
