@@ -11,15 +11,15 @@
     "node": ">=24"
   },
   "dependencies": {
-    "@ai-sdk/anthropic": "4.0.89",
-    "@ai-sdk/openai": "4.0.103",
-    "@ai-sdk/otel": "1.0.154",
+    "@ai-sdk/anthropic": "4.0.104",
+    "@ai-sdk/openai": "4.0.117",
+    "@ai-sdk/otel": "1.0.172",
     "@opentelemetry/api": "1.9.1",
     "@opentelemetry/sdk-trace-base": "2.12.0",
     "@opentelemetry/sdk-trace-node": "2.12.0",
     "@rudderstack/ai": "file:../..",
     "@rudderstack/rudder-sdk-node": "3.1.1",
-    "ai": "7.0.154",
+    "ai": "7.0.172",
     "zod": "4.6.7"
   },
   "devDependencies": {
