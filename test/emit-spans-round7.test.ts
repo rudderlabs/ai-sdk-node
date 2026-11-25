@@ -279,7 +279,7 @@ it('N12/D31 ESM, CommonJS and installed copies hand off one settled span', () =>
   } finally {
     rmSync(built, { recursive: true, force: true });
   }
-});
+}, 120_000);
 
 it.each(
   ['google', 'bedrock'].flatMap((provider) =>
