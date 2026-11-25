@@ -64,32 +64,26 @@ export class Recorder implements AnalyticsClient {
     return this;
   }
 
-  /** Records a track call. */
   track(message: object, callback?: () => void): this {
     return this.#record('track', message, callback);
   }
 
-  /** Records an identify call. */
   identify(message: object, callback?: () => void): this {
     return this.#record('identify', message, callback);
   }
 
-  /** Records a page call. */
   page(message: object, callback?: () => void): this {
     return this.#record('page', message, callback);
   }
 
-  /** Records a screen call. */
   screen(message: object, callback?: () => void): this {
     return this.#record('screen', message, callback);
   }
 
-  /** Records a group call. */
   group(message: object, callback?: () => void): this {
     return this.#record('group', message, callback);
   }
 
-  /** Records an alias call. */
   alias(message: object, callback?: () => void): this {
     return this.#record('alias', message, callback);
   }

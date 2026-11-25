@@ -3,10 +3,8 @@
  * integers stay exact (`bigint`), every other number is a float (`number`), and objects are `Map`s,
  * which keep key order (plain objects move integer-like keys first). A repeated key keeps its first
  * position and its last value.
- * @internal
  */
 export type Json = null | boolean | string | bigint | number | Json[] | JsonObject;
-/** @internal */
 export type JsonObject = Map<string, Json>;
 
 /** Python's limit on integer digits (`sys.int_info.default_max_str_digits`): longer ones fail to parse. */
@@ -23,7 +21,6 @@ const ESCAPES: Record<string, string> = {
   t: '\t',
 };
 
-/** @internal */
 export function isObject(value: Json | undefined): value is JsonObject {
   return value instanceof Map;
 }
@@ -44,7 +41,6 @@ export function truthy(value: Json | undefined): boolean {
  * Parses one JSON text like Python's `json.loads`: whitespace is only space, tab, CR and LF, raw
  * control characters in strings are refused, and `NaN`/`Infinity` only with `constants`.
  * @throws SyntaxError on anything Python would refuse.
- * @internal
  */
 export function parseJson(text: string, { constants = false } = {}): Json {
   let i = 0;

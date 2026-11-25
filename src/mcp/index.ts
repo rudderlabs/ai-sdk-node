@@ -746,11 +746,7 @@ class Connection {
       remember: boolean;
     }
   >('mcp.initializing');
-  /**
-   * 2026-07-28 requests awaiting their response, with the details for `mcp_client_seen`: a
-   * stateful server rejects a latest-revision client's probe before the client falls back to
-   * `initialize`, so only a request that succeeds reports the client.
-   */
+  /** Only successful requests report clients; a rejected revision probe precedes initialize. */
   readonly seenPending = new BoundedMap<
     string,
     {
@@ -804,8 +800,6 @@ class Connection {
         : undefined) ?? this.wrapped.adapter.header(extra, 'mcp-session-id')
     );
   }
-
-  // ---- incoming --------------------------------------------------------------------------
 
   /** Handles one message from the client; returns the message the server should see, or null to swallow it. */
   incomingMessage(message: Json, extra: unknown): { message: Json; ctx?: RequestCtx } | null {
@@ -1200,10 +1194,7 @@ class Connection {
     return isObject(registry) ? Object.hasOwn(registry, name) : this.wrapped.listedTools.has(name);
   }
 
-  /**
-   * The tool or prompt `name`, found through the server's own `tools/list` or `prompts/list`
-   * handler (every page), called as it is now. Nothing found, or any failure, is `undefined`.
-   */
+  /** Use the server's current list handler and all pages; failures report unknown. */
   private async listed(
     kind: 'tools' | 'prompts',
     name: string,
@@ -1270,10 +1261,7 @@ class Connection {
     else complete();
   }
 
-  /**
-   * Runs `run` after the request's held failed response, if any, has gone out. Events queued
-   * behind one stay in arrival order, so later ones chain behind them.
-   */
+  /** Chain events behind held writes in arrival order. */
   private afterHeld(ctx: RequestCtx | undefined, run: () => void): void {
     const held = ctx && this.held.get(ctx);
     if (!ctx || !held) return run();
@@ -1559,8 +1547,6 @@ class Connection {
       key,
     ]);
   }
-
-  // ---- outgoing --------------------------------------------------------------------------
 
   /** Handles one message to the client; returns the message to send instead, if changed. */
   outgoingMessage(message: Json): Json | undefined {
@@ -2490,8 +2476,6 @@ export function wrapMcpServer<S extends McpServerLike>(
   }
   return server;
 }
-
-// ---- MCP Events (experimental) -----------------------------------------------------------
 
 /** Who an MCP Events record is for: explicit IDs, or auth info passed to `identify`. */
 export interface McpEventsIdentity {
