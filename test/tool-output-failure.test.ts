@@ -206,6 +206,45 @@ describe('shared tool output failure fixture', () => {
     },
   );
 
+  it('keeps a failure that lands while paused across a second snapshot', () => {
+    const analytics = setup({
+      toolBreakdown: true,
+      eventRules: { tools: { lookup: 'lookup_done' } },
+    });
+    let interaction = startInteraction({ userId: 'u' });
+    const track = analytics.track.bind(analytics);
+    let reenter = (): void => {
+      interaction.recordToolCall(1, [
+        toolResultOutcome({
+          id: 'call-1',
+          name: 'lookup',
+          result: { successful: true },
+          error: false,
+        }),
+      ]);
+    };
+    analytics.track = (message) => {
+      track(message);
+      if (message.properties?.response_status === 'paused') reenter();
+    };
+    expect(interaction.pause()).toBeDefined();
+    reenter = () => {};
+    interaction.recordToolResult(
+      'call-1',
+      toolResultOutcome({ result: { successful: false }, error: false }),
+    );
+    const snapshot = interaction.pause();
+    expect(snapshot?.pending_tools?.[0]?.rule_outcome).toMatchObject({ error_type: 'api_error' });
+    interaction = startInteraction({
+      resume: JSON.parse(JSON.stringify(snapshot)) as PausedInteraction,
+    });
+    interaction.end();
+    expect(analytics.one('lookup_done').properties).toMatchObject({
+      tool_status: 'error',
+      error_type: 'api_error',
+    });
+  });
+
   it('ignores class instances and inherited flags; accepts null-prototype objects', () => {
     class Result {
       successful = false;
