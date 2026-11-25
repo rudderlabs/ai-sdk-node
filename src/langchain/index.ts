@@ -43,7 +43,6 @@ import { geminiFinishReason, normalizeProvider } from '../core/provider-normaliz
 import { toolResultOutcome, parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, Trigger } from '../core/types.js';
 
-/** Options for {@link RudderStackCallbackHandler}. */
 export interface RudderStackCallbackHandlerOptions {
   /** RudderStack client for runs when no interaction or context names one. */
   analytics?: AnalyticsClient | undefined;
@@ -58,7 +57,7 @@ export interface RudderStackCallbackHandlerOptions {
   trigger?: Trigger | undefined;
 }
 
-// Run metadata keys read as identity when the handler opens an interaction (same as the Python SDK).
+// Run metadata keys read as identity when the handler opens an interaction.
 const IDENTITY_KEYS = {
   user_id: 'userId',
   anonymous_id: 'anonymousId',
@@ -467,8 +466,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     this.#trigger = options.trigger ?? 'user';
   }
 
-  // LangChain's synchronous tracer protocol binds the invocation context before its
-  // CallbackManager awaits handlers. Enabled only for emitSpans; no off-path work.
+  // The synchronous tracer binds span context before CallbackManager awaits handlers.
   get _addRunToRunMap(): (() => void) | undefined {
     return state.config.emitSpans ? () => undefined : undefined;
   }
@@ -671,8 +669,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     entry.interaction.callStarted(INTEGRATION);
   }
 
-  // @langchain/core's CallbackManager passes (chain, inputs, runId, parentRunId, tags, metadata,
-  // runType, runName), whatever the declared signature says.
+  // Runtime order is (chain, inputs, runId, parentRunId, tags, metadata, runType, runName).
   override handleChainStart(
     _chain: Serialized,
     inputs: unknown,

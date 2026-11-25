@@ -68,7 +68,6 @@ export function usageSnapshot(result: SDKResultMessage): ClaudeUsageBaseline {
   return { modelUsage: result.modelUsage ?? {}, total_cost_usd: result.total_cost_usd };
 }
 
-/** Tracking options for {@link trackedQuery}, {@link trackMessages} and {@link recordClaudeResult}. */
 export interface ClaudeTrackingOptions extends Omit<
   StartInteractionOptions,
   'analytics' | 'adapterAnalytics' | 'emitPrompt'
@@ -134,7 +133,7 @@ function canonicalModelId(model: string): string {
 const snapshotDate = (id: string): string =>
   /[-@](\d{8}|\d{4}-\d{2}-\d{2})(?!\d)/.exec(id)?.[1]?.replaceAll('-', '') ?? '';
 
-/** Oldest snapshot first, ties in code-unit order (never locale collation, so Python sorts alike). */
+/** Oldest snapshot first, ties in code-unit order (never locale collation). */
 function byRecency(a: string, b: string): number {
   const x = canonicalModelId(a);
   const y = canonicalModelId(b);
@@ -204,7 +203,7 @@ interface UsageTotals {
   provider: string | undefined;
 }
 
-// HTTP status of a failed final API call -> spec error_type (same table as the Python SDK).
+// HTTP status of the final failed API call -> error_type.
 const HTTP_ERRORS: Record<number, string> = {
   429: 'rate_limit',
   401: 'auth_error',
@@ -248,12 +247,10 @@ function statusOf(result: SDKResultMessage): {
   };
 }
 
-// The last result of each session seen in this process (least recently used first), so a
-// session's next result (resumed, continued or a later turn) counts its own turn only.
+// Cache each session's last result in LRU order so later results count only their own turn.
 const MAX_SESSIONS = 1000;
 const sessions = new Map<string, ClaudeUsageBaseline>();
-// The conversation each session's turns were reported under, so resuming it keeps that conversation
-// (least recently used first).
+// Cache conversations in LRU order so resumed sessions retain their conversation.
 const conversations = new Map<string, string>();
 
 /** @internal The session caches, for tests: their limit, sizes and a session's conversation. */
@@ -591,7 +588,7 @@ export class ResultRecorder {
       const u = (m.usage ?? {}) as unknown as Record<string, unknown>;
       const hasUsage = typeof m.usage === 'object' && m.usage !== null;
       const parentId = message.parent_tool_use_id ?? undefined;
-      // The launching call's subagent_type (as the Python SDK sees it), else the message's own.
+      // Prefer the launching call's subagent_type over the message's own.
       const agentName =
         (parentId
           ? (this.#taskAgents.get(parentId) ?? subagentName(message.subagent_type))
@@ -807,7 +804,6 @@ export class ResultRecorder {
     this.#callsByModel.set(call.model, (this.#callsByModel.get(call.model) ?? 0) + 1);
   }
 
-  /** Records a result into `interaction`. */
   record(interaction: Interaction, result: SDKResultMessage): void {
     for (const [model, usage] of Object.entries(result.modelUsage ?? {})) {
       if (usage.provider) this.#providerOf(usage.provider, model);
@@ -1207,11 +1203,8 @@ export class ResultRecorder {
   }
 }
 
-/**
- * Records a group's call. With per-call content captured it is recorded as the calls it adds up
- * (the SDK reports totals per model; each call's share follows its own streamed usage, and the
- * shares add up to the group's totals), so every call carries its own input and output.
- */
+/** Captured calls retain stream order and their own input/output; streamed usage determines
+ * shares that sum to the SDK's per-model totals. */
 function recordGroup(interaction: Interaction, call: LlmCall, g: ObservedGroup): void {
   const calls = g.msgs;
   if (!interaction.capturesCallContent || !calls.length) {
@@ -1491,7 +1484,6 @@ function endWithResult(
   });
 }
 
-/** Options for {@link recordClaudeResult}. */
 export interface RecordClaudeResultOptions extends Omit<
   ClaudeTrackingOptions,
   'onUsageSnapshot' | 'requireInteraction' | 'primary'
