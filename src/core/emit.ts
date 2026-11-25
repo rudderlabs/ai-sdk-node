@@ -47,11 +47,11 @@ export interface EmitOptions {
  */
 export const MAX_PROPERTIES_BYTES = 30_000;
 
-const propertiesBytes = (p: Record<string, unknown>): number => {
+const propertiesBytes = (p: unknown): number => {
   try {
     return Buffer.byteLength(JSON.stringify(p), 'utf8');
   } catch {
-    return 0; // not serializable here (a cycle, a BigInt): left to the client, as before
+    return -1; // not serializable here (a cycle, a BigInt): within any budget, left to the client
   }
 };
 
@@ -64,19 +64,24 @@ const propertiesBytes = (p: Record<string, unknown>): number => {
 export function fitProperties(
   event: string,
   properties: Record<string, unknown>,
+  budget = MAX_PROPERTIES_BYTES,
 ): Record<string, unknown> {
-  if (propertiesBytes(properties) <= MAX_PROPERTIES_BYTES) return properties;
+  const bytes = propertiesBytes(properties);
+  if (bytes < 0) return { ...properties }; // a copy, so emit() measures the whole message
+  if (bytes <= budget) return properties;
   const p = { ...properties };
-  const fits = (): boolean => propertiesBytes(p) <= MAX_PROPERTIES_BYTES;
+  const fits = (): boolean => propertiesBytes(p) <= budget;
   const trimmed = (): Record<string, unknown> => {
-    warnOnce('event-too-large', `${event} was over ${MAX_PROPERTIES_BYTES} bytes; trimmed it`);
+    // A smaller budget is the room the rest of the message leaves: the limit hit is the message's.
+    const limit = budget === MAX_PROPERTIES_BYTES ? `${String(budget)} bytes` : '32 KiB';
+    warnOnce('event-too-large', `${event} was over ${limit}; trimmed it`);
     return p;
   };
   if (Array.isArray(p.input_messages)) {
     // Output that overflows on its own goes first, so the input is not shortened for nothing.
     const { input_messages: input, ...rest } = p;
     for (const key of ['output_text', 'output_tool_calls']) {
-      if (propertiesBytes(rest) <= MAX_PROPERTIES_BYTES) break;
+      if (propertiesBytes(rest) <= budget) break;
       Reflect.deleteProperty(rest, key);
       Reflect.deleteProperty(p, key);
     }
@@ -86,7 +91,7 @@ export function fitProperties(
     p.input_truncated = true;
     const fitted = trimInputMessages(
       p.input_messages as GenAiMessage[],
-      propertiesBytes(p) - MAX_PROPERTIES_BYTES,
+      propertiesBytes(p) - budget,
     );
     if (fitted) p.input_messages = fitted;
     else {
@@ -116,6 +121,88 @@ export function fitProperties(
     if (fits()) return trimmed();
   }
   return trimmed();
+}
+
+/**
+ * The RudderStack client logs a message of 32 KiB or more, payload included. With a `beforeEnqueue`
+ * hook it checks its own copy, with its envelope fields added, so 512 bytes are kept for those.
+ */
+const MAX_MESSAGE_BYTES = 32 * 1024 - 512;
+
+/** The message's serialized size; `Infinity` when it can't be serialized (a cycle, a throwing `toJSON`). */
+const messageBytes = (message: TrackMessage): number => {
+  try {
+    return Buffer.byteLength(JSON.stringify(message), 'utf8');
+  } catch {
+    return Infinity;
+  }
+};
+
+/**
+ * Keeps `message` under {@link MAX_MESSAGE_BYTES}, so the client never logs it. The client is sent
+ * the JSON of the context, taken here once, so the SDK sizes exactly what the client serializes and
+ * the app's own code in it (a `toJSON`, a getter) runs once. `properties` shrink into the space the
+ * rest leaves, then the app's `context` goes (our `wrapperLibrary` stays), else the event is dropped
+ * (false).
+ */
+function fitMessage(
+  event: string,
+  message: TrackMessage,
+  propertiesFit: boolean,
+  { context, integration }: EmitOptions,
+): boolean {
+  // Without an app context, the message holds only the SDK's own strings: nothing to snapshot.
+  if (context !== undefined)
+    message.context = jsonForm(message.context) ?? messageContext(undefined, integration);
+  const rest = (): number => propertiesBytes({ ...message, properties: {} }) - 2;
+  const restBytes = rest(); // negative when the rest has no JSON form
+  // A toJSON on properties gets the key 'properties' from the client but '' when they were sized.
+  const keyFree = !('toJSON' in (message.properties ?? {}));
+  if (
+    propertiesFit &&
+    keyFree &&
+    restBytes >= 0 &&
+    restBytes + MAX_PROPERTIES_BYTES < MAX_MESSAGE_BYTES
+  )
+    return true;
+  let measured = 0;
+  const fits = (): boolean => (measured = messageBytes(message)) < MAX_MESSAGE_BYTES;
+  const refit = (): void => {
+    const room = MAX_MESSAGE_BYTES - 1 - rest();
+    message.properties = fitProperties(event, message.properties ?? {}, room);
+  };
+  if (fits()) return true;
+  const untrimmed = message.properties ?? {};
+  refit();
+  if (fits()) return true;
+  // The app's context goes, then a wrapperLibrary an outer layer set inside ours. The context's room
+  // may fit what was trimmed for it.
+  for (const fallback of [
+    { wrapperLibrary: message.context?.wrapperLibrary },
+    messageContext(undefined, integration),
+  ]) {
+    message.context = fallback;
+    message.properties = untrimmed;
+    refit();
+    if (fits()) return true;
+  }
+  if (measured === Infinity)
+    warnOnce('event-dropped-unserializable', `${event} could not be serialized; dropped it`);
+  else warnOnce('event-dropped-too-large', `${event} was over 32 KiB after trimming; dropped it`);
+  return false;
+}
+
+/** The context as the client would serialize it, taken fresh for each event; undefined without one. */
+function jsonForm(context: MessageContext | undefined): MessageContext | undefined {
+  try {
+    // Under its key, as in the client's message, so a toJSON(key) gets the same argument.
+    const form: unknown = (JSON.parse(JSON.stringify({ context })) as { context?: unknown })
+      .context;
+    if (form && typeof form === 'object' && !Array.isArray(form)) return form as MessageContext;
+  } catch {
+    // a BigInt, a cycle, a throwing getter or toJSON
+  }
+  return undefined;
 }
 
 /** Fits response extras with the SDK sampling stamp included in the byte budget. */
@@ -265,15 +352,19 @@ export function emit(
   rememberClient(analytics);
   const sampled = sample(event, properties);
   if (!sampled) return;
-  const message: TrackMessage = {
-    event,
-    properties: fitProperties(event, sampled),
-    context: messageContext(context, integration),
-  };
+  const fitted = fitProperties(event, sampled);
+  let full: MessageContext;
+  try {
+    full = messageContext(context, integration);
+  } catch {
+    full = messageContext(undefined, integration); // reading it threw (a getter, a proxy trap): left out
+  }
+  const message: TrackMessage = { event, properties: fitted, context: full };
   message.timestamp = timestamp ?? new Date();
   if (userId) message.userId = userId;
   if (anonymousId) message.anonymousId = anonymousId;
   if (!userId && !anonymousId) message.anonymousId = SYSTEM_ANONYMOUS_ID;
+  if (!fitMessage(event, message, fitted === sampled, { context, integration })) return;
   let result: unknown;
   try {
     result = analytics.track(message);
