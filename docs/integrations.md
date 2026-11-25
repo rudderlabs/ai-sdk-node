@@ -340,7 +340,9 @@ in it (a retry on 1.85 and later, a fallback model, or a request a queued signal
 interrupts): each earlier request that failed or was interrupted is a call of its own,
 with its model and error, and the step's usage and cost go to the last request. An
 interrupted request is `cancelled`, without a finish reason. A retry Mastra makes before
-sending anything (it drops a file part the provider refuses) is not a call. Up to 1.84,
+sending anything (it drops a file part the provider refuses) is not a call. Retries from a
+model list entry's own `maxRetries` happen inside one inference span, so they are not
+seen: that entry counts once. Up to 1.84,
 a retry gets its own step, ended with finish reason `retry` but without the provider
 error, so that call is `api_error`; such a step can't be told apart from a retry that
 sent nothing, which also counts there. Finish reasons use Mastra's AI SDK values (`stop`, `tool-calls`, `length`),

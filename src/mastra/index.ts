@@ -48,6 +48,9 @@ const num = (v: unknown): number | undefined =>
 const time = (v: Date | undefined): number | undefined => v?.getTime();
 const TOOLS = new Set([SpanType.TOOL_CALL, SpanType.MCP_TOOL_CALL, SpanType.PROVIDER_TOOL_CALL]);
 const ROOTS = new Set([SpanType.AGENT_RUN, SpanType.WORKFLOW_RUN]);
+/** AI SDK errors raised while building a request, before anything is sent. */
+const UNSENT =
+  /^(AI_)?(UnsupportedFunctionality|InvalidPrompt|InvalidArgument|InvalidDataContent|InvalidMessageRole|MessageConversion|Download|LoadAPIKey|LoadSetting)Error$/;
 
 function providerOf(id: string | undefined): string | undefined {
   if (!id) return undefined;
@@ -308,7 +311,11 @@ export class RudderStackExporter implements ObservabilityExporter {
         : undefined;
     if (step && !seen && step.inferenceId !== span.id) {
       const earlier = step.inference?.attempt;
-      if (earlier) (step.attempts ??= []).push(earlier);
+      if (earlier) {
+        (step.attempts ??= []).push(earlier);
+        // The app saw this request's first token even though a later request answers.
+        if (earlier.firstTokenAt !== undefined) interaction.firstTokenAt(earlier.firstTokenAt);
+      }
       if (step.inference) step.inference.attempt = undefined;
       step.inferenceId = span.id;
     }
@@ -318,13 +325,10 @@ export class RudderStackExporter implements ObservabilityExporter {
     // SPAN_ERROR is used by some older event producers; current Mastra ends with errorInfo.
     const ended = event.type === TracingEventType.SPAN_ENDED || String(event.type) === 'span_error';
     if (!ended) return;
-    // Only a failed or interrupted request can be an earlier attempt. One that failed before
-    // reaching the provider (Mastra then retries without an unsupported file part) was never sent.
+    // Only a failed or interrupted request can be an earlier attempt. One the AI SDK refused while
+    // building it (Mastra then retries without an unsupported file part) was never sent.
     const interrupted = node.finishReason === 'interrupted';
-    if (
-      current &&
-      (interrupted || (span.errorInfo && classifyError(spanError(span)) !== 'app_error'))
-    )
+    if (current && (interrupted || (span.errorInfo && !UNSENT.test(String(spanError(span).name)))))
       node.attempt = this.#attemptCall(trace, node, span, interrupted);
     if (span.type === SpanType.MODEL_STEP) this.#call(trace, node, span);
     if (span.type === SpanType.MODEL_GENERATION) this.#recordGeneration(trace, span.id, node);

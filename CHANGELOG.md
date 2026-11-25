@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- SDK-7022: Mastra counts every model request. Retried attempts are now counted as failed calls, with their exact error type on Mastra 1.85+ and `api_error` before 1.85 (whose spans carry no error for them). Fallback-model attempts count as failed calls under their own model, and a request a queued signal interrupts counts as `cancelled`. Usage and cost stay on the request that answered.
+- SDK-7022: Mastra counts each retried, fallback and interrupted model request. Retried attempts are now counted as failed calls, with their exact error type on Mastra 1.85+ and `api_error` before 1.85 (whose spans carry no error for them). Fallback-model attempts count as failed calls under their own model, and a request a queued signal interrupts counts as `cancelled`. Usage and cost stay on the request that answered, and the first token a failed streamed attempt delivered sets `time_to_first_token_ms`.
 
 - SDK-6943: MCP events drop a client-supplied `_meta` `interaction_id` or `trace_id` that is not a UUID or 32 hex digits (the server mints its own `interaction_id`; send a UUID or 32-hex ID to join a client's interaction to the server's events), mask `client_name` and `client_title` with the built-in rules, send `caller_model` as `unknown` when the built-in rules would change it, withhold `client_name`, `client_title`, `error_message`, `call_reason`, `capability_detail` and `feedback_text` when their cut leaves a pattern, withhold `call_reason`, `capability_detail` and `feedback_text` that still match a built-in rule even with redaction off, and omit a `client_version` that does not match the version pattern or that the built-in masking would change (an IP, SSN, card number or phone).
 

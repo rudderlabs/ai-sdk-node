@@ -423,6 +423,7 @@ const callsOf = (analytics: ReturnType<typeof setup>) =>
 it.each([
   ['generate', 'mock-rate-limit', 'rate_limit', 3],
   ['stream', 'mock-rate-limit', 'rate_limit', 3],
+  ['stream', 'mock-stream-error', 'api_error', 3],
   ['generate', 'mock-bad-request', 'invalid_request', 1],
 ] as const)(
   'classifies real provider failures (%s, %s)',
@@ -582,6 +583,49 @@ it('counts a request a signal interrupts as cancelled, with its own input, then 
     llm_call_count: 2,
     total_input_tokens: answer!.input_tokens,
   });
+  await r.exporter.shutdown();
+});
+
+it('times the first token from a streamed request that failed before the retry answered', async () => {
+  const analytics = setup({ emitLlmCalls: true });
+  const r = runtime();
+  llm.script('anthropic.messages', {
+    sse: [
+      {
+        event: 'message_start',
+        data: {
+          type: 'message_start',
+          message: {
+            id: 'msg_partial',
+            type: 'message',
+            role: 'assistant',
+            model: 'claude-haiku-4-5',
+            content: [],
+            stop_reason: null,
+            usage: { input_tokens: 10, output_tokens: 1 },
+          },
+        },
+      },
+      {
+        event: 'content_block_start',
+        data: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+      },
+      {
+        event: 'content_block_delta',
+        data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Par' } },
+      },
+      {
+        event: 'error',
+        data: { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded (mock)' } },
+      },
+    ],
+  });
+  const requests = llm.requests.length;
+  await ask(r.agent, 'stream');
+  expect(llm.requests.length - requests).toBe(2);
+  expect(analytics.response()).toMatchObject({ response_status: 'success', llm_call_count: 2 });
+  // Mastra waits 3 s before the retry; the app saw the failed request's first token before that.
+  expect(analytics.response().time_to_first_token_ms).toBeLessThan(3000);
   await r.exporter.shutdown();
 });
 
