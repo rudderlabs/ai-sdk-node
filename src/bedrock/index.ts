@@ -1,3 +1,4 @@
+import { isRecord } from '../internal/google-genai-content.js';
 import { captureValue, contentProjection } from '../core/capture-value.js';
 import { forcedToolName } from '../core/structured-output.js';
 import { beginWrapperSpan, finishWrapperSpan, withWrapperSpan } from '../core/span.js';
@@ -130,9 +131,6 @@ function toolResultValue(content: unknown): unknown {
   }
   return content;
 }
-
-const isRecord = (v: unknown): v is Record<string, unknown> =>
-  v !== null && typeof v === 'object' && !Array.isArray(v);
 
 /** An image, video or document block: its S3 location as a URI, inline bytes as a bare blob. */
 function mediaPart(modality: string, block: unknown, mime?: string): GenAiPart[] {
@@ -514,15 +512,7 @@ export function wrapBedrock<T extends Sender>(
           withCallDetails(callDetails, () => recordResponse(interaction, output, model, startedAt));
           if (ephemeral) interaction.end();
         } catch (error) {
-          if (callDetails.wrapperSpan) callDetails.wrapperSpan.error = error;
-          finishWrapperSpan(callDetails.wrapperSpan, interaction, {
-            provider: PROVIDER,
-            integration: INTEGRATION,
-            model,
-            startedAt,
-            usageKnown: false,
-            errorType: errorTypeForError(error),
-          });
+          extractionFailed(error);
           throw error;
         }
       }, 'bedrock');

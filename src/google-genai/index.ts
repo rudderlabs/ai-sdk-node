@@ -476,7 +476,6 @@ export function wrapGoogleGenAI<T extends object>(
         ? { ...scopedDetails, inputMessages }
         : scopedDetails;
       callDetails.capturedValues = capturedValues;
-      callDetails.capturedValues = capturedValues;
       callDetails.wrapperSpan = wrapperSpan;
       if (state.config.emitSpans && isWrapperMethod(original))
         return withWrapperSpan(callDetails.wrapperSpan, () =>

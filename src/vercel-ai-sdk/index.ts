@@ -341,6 +341,23 @@ function promptMessages(prompt: unknown): GenAiMessage[] {
 const outputToolCallsOf = (calls: ToolCall[]): GenAiToolCall[] =>
   calls.map((c) => ({ name: c.name ?? '', arguments: c.args }));
 
+interface Observation {
+  usage?: unknown;
+  providerMetadata?: unknown;
+  finishReason?: unknown;
+  responseId?: string | undefined;
+  modelId?: string | undefined;
+  toolCalls: ToolCall[];
+  toolResults: ToolResultPart[];
+  text?: string | undefined;
+  outputToolCalls?: GenAiToolCall[] | undefined;
+  inputMessages?: GenAiMessage[] | undefined;
+  approval?: boolean;
+  firstTokenAt?: number | undefined;
+  capturedValues?: WeakMap<object, unknown> | undefined;
+  span?: IntegrationSpan | undefined;
+}
+
 interface ModelInfo {
   provider?: unknown;
   modelId?: unknown;
@@ -418,23 +435,9 @@ export function rudderstackMiddleware(
   const record = (
     interaction: Interaction,
     model: ModelInfo,
-    r: {
-      usage?: unknown;
-      providerMetadata?: unknown;
-      finishReason?: unknown;
-      responseId?: string | undefined;
-      modelId?: string | undefined;
-      toolCalls: ToolCall[];
-      toolResults: ToolResultPart[];
-      text?: string | undefined;
-      outputToolCalls?: GenAiToolCall[] | undefined;
-      inputMessages?: GenAiMessage[] | undefined;
-      approval?: boolean;
+    r: Observation & {
       cancelled: boolean;
       startedAt: number;
-      firstTokenAt?: number | undefined;
-      capturedValues?: WeakMap<object, unknown> | undefined;
-      span?: IntegrationSpan | undefined;
     },
   ): void => {
     const endedAt = Date.now();
@@ -568,19 +571,7 @@ export function rudderstackMiddleware(
     model: ModelInfo,
     err: unknown,
     startedAt: number,
-    seen?: {
-      toolCalls: ToolCall[];
-      outputToolCalls?: GenAiToolCall[];
-      toolResults: ToolResultPart[];
-      usage?: unknown;
-      providerMetadata?: unknown;
-      responseId?: string;
-      modelId?: string;
-      firstTokenAt?: number;
-      text?: string;
-      inputMessages?: GenAiMessage[] | undefined;
-      span?: IntegrationSpan | undefined;
-    },
+    seen?: Observation,
     endedAt = Date.now(),
   ): void => {
     safe(() => {
@@ -786,22 +777,11 @@ export function rudderstackMiddleware(
       return safe(() => observe(result), WHERE) ?? result;
 
       function observe(result: Awaited<ReturnType<typeof doStream>>) {
-        const seen: {
-          usage?: unknown;
-          providerMetadata?: unknown;
-          finishReason?: unknown;
-          responseId?: string;
-          modelId?: string;
-          toolCalls: ToolCall[];
+        const seen: Observation & {
           outputToolCalls: GenAiToolCall[];
-          toolResults: ToolResultPart[];
           text: string;
           capturedValues: WeakMap<object, unknown>;
           points: number;
-          inputMessages?: GenAiMessage[] | undefined;
-          approval?: boolean;
-          firstTokenAt?: number;
-          span?: IntegrationSpan | undefined;
         } = {
           toolCalls: [],
           outputToolCalls: [],

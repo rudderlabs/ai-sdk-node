@@ -9,7 +9,7 @@ import {
 // Shared machinery for the provider client wrappers. Nothing here modifies the
 // customer's client: a Proxy swaps in interceptors at specific method paths.
 
-import { debug, reportError, safe } from '../core/debug.js';
+import { reportError, safe } from '../core/debug.js';
 import {
   errorTypeForError,
   markRecorded,
@@ -36,7 +36,7 @@ import {
   wrapperMethod,
 } from './wrapper-invocation.js';
 
-export type AnyFn = (...args: never[]) => unknown;
+type AnyFn = (...args: never[]) => unknown;
 type Interceptor = (original: (...args: unknown[]) => unknown) => (...args: unknown[]) => unknown;
 
 /** A wrapped client: the same type, plus `unwrapped` for the original. */
@@ -401,7 +401,7 @@ export interface InterceptorSpec {
 }
 
 /** Streaming params after `prepareStream`. */
-export interface PreparedStream {
+interface PreparedStream {
   params: Record<string, unknown>;
   state: unknown;
   /**
@@ -1143,5 +1143,3 @@ export class BaseStreamObserver implements StreamObserver {
     if (this.ephemeral) this.interaction.end();
   }
 }
-
-export { debug };
