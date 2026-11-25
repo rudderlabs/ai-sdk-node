@@ -346,11 +346,13 @@ export function emit(
   const sampled = sample(event, properties);
   if (!sampled) return;
   const fitted = fitProperties(event, sampled);
-  const message: TrackMessage = {
-    event,
-    properties: fitted,
-    context: messageContext(context, integration),
-  };
+  let full: MessageContext;
+  try {
+    full = messageContext(context, integration);
+  } catch {
+    full = messageContext(undefined, integration); // reading it threw (a getter, a proxy trap): left out
+  }
+  const message: TrackMessage = { event, properties: fitted, context: full };
   message.timestamp = timestamp ?? new Date();
   if (userId) message.userId = userId;
   if (anonymousId) message.anonymousId = anonymousId;

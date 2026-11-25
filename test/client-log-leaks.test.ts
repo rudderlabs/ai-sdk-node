@@ -468,6 +468,67 @@ it.each([false, true])('reads a context proxy once and sends what it read (hook:
   expect(reads).toBe(1);
 });
 
+it.each([
+  [
+    'a top-level getter',
+    {
+      get traits(): never {
+        throw new Error('g');
+      },
+    },
+  ],
+  [
+    'a proxy',
+    new Proxy(
+      {},
+      {
+        ownKeys: (): never => {
+          throw new Error('k');
+        },
+      },
+    ),
+  ],
+])('leaves out a context that throws when read (%s) and keeps the event', (_what, context) => {
+  useClient(false);
+  trackAction({ actionType: 'shared', interactionId: 'i', conversationId: 'c', context });
+  expect(sent).toEqual([
+    expect.objectContaining({ context: { wrapperLibrary: expect.any(Object) } }),
+  ]);
+});
+
+it('keeps the hook margin: no size of context near the limit is logged with a hook', () => {
+  useClient(true);
+  for (let n = 31_800; n <= 32_700; n += 25)
+    trackAction({
+      actionType: 'shared',
+      interactionId: 'i',
+      conversationId: 'c',
+      context: { traits: { t: 'x'.repeat(n) } },
+    });
+  expect(logged()).not.toContain('must be < 32kb');
+});
+
+it('gives a beforeEnqueue hook the context JSON, not the app objects', () => {
+  const seen: unknown[] = [];
+  const analytics = new Analytics('WRITE_KEY', {
+    dataPlaneUrl: 'http://127.0.0.1:1',
+    flushAt: 1000,
+    flushInterval: 3_600_000,
+    beforeEnqueue: <T>(message: T): T => {
+      seen.push((message as { context: { traits: unknown } }).context.traits);
+      return message;
+    },
+  });
+  configure({ analytics });
+  trackAction({
+    actionType: 'shared',
+    interactionId: 'i',
+    conversationId: 'c',
+    context: { traits: { at: new Date(0), id: new IdLike('abc') } },
+  });
+  expect(seen).toEqual([{ at: '1970-01-01T00:00:00.000Z', id: 'abc' }]);
+});
+
 it('leaves out a context with no JSON form and keeps the event', () => {
   useClient(false);
   trackAction({
