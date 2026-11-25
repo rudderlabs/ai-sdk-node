@@ -47,7 +47,7 @@ export interface EmitOptions {
  */
 export const MAX_PROPERTIES_BYTES = 30_000;
 
-const propertiesBytes = (p: Record<string, unknown>): number => {
+const propertiesBytes = (p: unknown): number => {
   try {
     return Buffer.byteLength(JSON.stringify(p), 'utf8');
   } catch {
@@ -64,19 +64,20 @@ const propertiesBytes = (p: Record<string, unknown>): number => {
 export function fitProperties(
   event: string,
   properties: Record<string, unknown>,
+  budget = MAX_PROPERTIES_BYTES,
 ): Record<string, unknown> {
-  if (propertiesBytes(properties) <= MAX_PROPERTIES_BYTES) return properties;
+  if (propertiesBytes(properties) <= budget) return properties;
   const p = { ...properties };
-  const fits = (): boolean => propertiesBytes(p) <= MAX_PROPERTIES_BYTES;
+  const fits = (): boolean => propertiesBytes(p) <= budget;
   const trimmed = (): Record<string, unknown> => {
-    warnOnce('event-too-large', `${event} was over ${MAX_PROPERTIES_BYTES} bytes; trimmed it`);
+    warnOnce('event-too-large', `${event} was over ${String(budget)} bytes; trimmed it`);
     return p;
   };
   if (Array.isArray(p.input_messages)) {
     // Output that overflows on its own goes first, so the input is not shortened for nothing.
     const { input_messages: input, ...rest } = p;
     for (const key of ['output_text', 'output_tool_calls']) {
-      if (propertiesBytes(rest) <= MAX_PROPERTIES_BYTES) break;
+      if (propertiesBytes(rest) <= budget) break;
       Reflect.deleteProperty(rest, key);
       Reflect.deleteProperty(p, key);
     }
@@ -86,7 +87,7 @@ export function fitProperties(
     p.input_truncated = true;
     const fitted = trimInputMessages(
       p.input_messages as GenAiMessage[],
-      propertiesBytes(p) - MAX_PROPERTIES_BYTES,
+      propertiesBytes(p) - budget,
     );
     if (fitted) p.input_messages = fitted;
     else {
@@ -116,6 +117,33 @@ export function fitProperties(
     if (fits()) return trimmed();
   }
   return trimmed();
+}
+
+/** The RudderStack client logs a message this size or larger, payload included. */
+const MAX_MESSAGE_BYTES = 32 * 1024;
+
+/**
+ * Keeps `message` under {@link MAX_MESSAGE_BYTES}, so the client never logs it: `properties` shrink
+ * into the space the rest leaves, then the app's `context` goes (our `wrapperLibrary` stays), else the
+ * event is dropped (false). The client measures the message as given, so this does too. Properties
+ * already within {@link MAX_PROPERTIES_BYTES} need only the rest measured.
+ */
+function fitMessage(event: string, message: TrackMessage, propertiesFit: boolean): boolean {
+  const rest = (): number => propertiesBytes({ ...message, properties: {} }) - 2;
+  if (propertiesFit && rest() + MAX_PROPERTIES_BYTES < MAX_MESSAGE_BYTES) return true;
+  const fits = (): boolean => propertiesBytes(message) < MAX_MESSAGE_BYTES;
+  const refit = (): void => {
+    const room = MAX_MESSAGE_BYTES - 1 - rest();
+    message.properties = fitProperties(event, message.properties ?? {}, room);
+  };
+  if (fits()) return true;
+  refit();
+  if (fits()) return true;
+  message.context = { wrapperLibrary: message.context?.wrapperLibrary };
+  refit();
+  if (fits()) return true;
+  warnOnce('event-dropped-too-large', `${event} was over 32 KiB after trimming; dropped it`);
+  return false;
 }
 
 /** Fits response extras with the SDK sampling stamp included in the byte budget. */
@@ -265,15 +293,17 @@ export function emit(
   rememberClient(analytics);
   const sampled = sample(event, properties);
   if (!sampled) return;
+  const fitted = fitProperties(event, sampled);
   const message: TrackMessage = {
     event,
-    properties: fitProperties(event, sampled),
+    properties: fitted,
     context: messageContext(context, integration),
   };
   message.timestamp = timestamp ?? new Date();
   if (userId) message.userId = userId;
   if (anonymousId) message.anonymousId = anonymousId;
   if (!userId && !anonymousId) message.anonymousId = SYSTEM_ANONYMOUS_ID;
+  if (!fitMessage(event, message, fitted === sampled)) return;
   let result: unknown;
   try {
     result = analytics.track(message);
