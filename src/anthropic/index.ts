@@ -34,7 +34,6 @@ import {
   type Wrapped,
 } from '../internal/intercept.js';
 
-/** Options for {@link wrapAnthropic}. */
 export interface WrapAnthropicOptions extends CallOptions {
   /** RudderStack client for calls made through this wrapper when no interaction or context names one. */
   analytics?: AnalyticsClient | undefined;

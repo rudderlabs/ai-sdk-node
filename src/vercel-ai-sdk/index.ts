@@ -46,7 +46,6 @@ import { toolResultOutcome, parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
 import { aiSdkProviderName } from '../internal/ai-sdk-provider.js';
 
-/** Options for {@link rudderstackMiddleware}. */
 export interface RudderStackMiddlewareOptions {
   /** RudderStack client for calls through this model when no interaction or context names one. */
   analytics?: AnalyticsClient | undefined;
@@ -69,7 +68,6 @@ export interface NormalisedUsage {
 const INTEGRATION = 'vercel-ai-sdk' as const;
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 
-/** Token counts {@link normaliseUsage} returns. */
 export interface Usage {
   inputTokens: number;
   outputTokens: number;
@@ -96,14 +94,9 @@ function gatewayOf(providerMetadata: unknown): {
 }
 
 /**
- * Spec v0.4 token fields from AI SDK usage, in any of its shapes:
- * - v6/v7 provider usage (`inputTokens.total`, `cacheRead`, `cacheWrite`; `outputTokens.total`
- *   includes reasoning);
- * - v6/v7 `generateText` usage (`inputTokenDetails`, `outputTokenDetails`);
- * - v5 provider usage (flat `inputTokens`, `cachedInputTokens`, `reasoningTokens`).
- *
- * `undefined` when the provider reported no usage: unknown, not zero, so the call is never
- * priced at $0. `providerMetadata` fills what v5 usage lacks (Anthropic's cache tokens).
+ * Accepts nested v6/v7 provider totals (output includes reasoning), v6/v7 generateText
+ * token details, and flat v5 usage, with Anthropic cache metadata filling v5 gaps.
+ * Missing usage stays unknown and unpriced.
  */
 function usageOf(usage: unknown, providerMetadata?: unknown): Usage | undefined {
   const u = obj(usage);
@@ -363,9 +356,8 @@ interface ModelInfo {
   modelId?: unknown;
 }
 
-// A failed attempt inside an interaction waits: the AI SDK may retry it, and a retried call counts
-// once, as with the provider wrappers. It is recorded when another call starts or the interaction
-// ends. Shared by every middleware instance, so a fallback model's call records it first.
+// Delay failed attempts until the next call or interaction end so retries count once.
+// Shared across middleware instances so fallback models record the preceding attempt.
 interface Attempt {
   prompt: object;
   model: object;

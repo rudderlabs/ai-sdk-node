@@ -50,7 +50,6 @@ import {
   wrapperMethod,
 } from '../internal/wrapper-invocation.js';
 
-/** Options for {@link wrapBedrock}. */
 export interface WrapBedrockOptions extends CallOptions {
   /** RudderStack client for calls through this wrapper when no interaction or context names one. */
   analytics?: AnalyticsClient | undefined;

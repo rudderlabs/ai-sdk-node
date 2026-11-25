@@ -30,10 +30,8 @@ export function activeTraceparent(): string | undefined {
 }
 
 /**
- * `_meta` for an outbound MCP `tools/call` made inside `interaction`: the interaction ID, its
- * `trace_id` when it has one (set by the app or linked from spans), and the W3C `traceparent` only
- * when a `linkTraceId` span processor linked the interaction and the active span is in that trace,
- * so the tool call never reports another trace than the answer. Keys the caller already set win.
+ * Outbound interaction/trace IDs; traceparent requires a linked, matching active trace.
+ * Caller-supplied keys win.
  */
 export function mcpMeta(
   interaction: Pick<Interaction, 'id' | 'traceId'> | undefined,

@@ -68,10 +68,7 @@ function partMessages(role: string, parts: unknown[]): GenAiMessage[] {
 const hasParts = (v: unknown): v is { role?: unknown; parts: unknown[] } =>
   isRecord(v) && Array.isArray(v.parts);
 
-/**
- * Request contents (a string, a part, a content, or an array of those) as messages. Like the
- * SDK, an array of strings and parts is one user turn.
- */
+/** Request contents as messages; mixed strings and parts form one user turn. */
 function contentMessages(value: unknown): GenAiMessage[] {
   if (Array.isArray(value)) {
     if (value.some(hasParts)) return value.flatMap(contentMessages);

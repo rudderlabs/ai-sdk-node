@@ -1,8 +1,6 @@
 import { normalizeProvider } from '../core/provider-normalization.js';
 
-// 'anthropic.messages' -> 'anthropic', 'openai.responses' -> 'openai'
-// AI SDK provider IDs whose first segment is not the OpenTelemetry gen_ai.provider.name;
-// the shared provider table names them.
+// Special provider prefixes use the shared alias table; other IDs use their first segment.
 const PREFIXES = ['google.generative-ai', 'google.vertex', 'amazon-bedrock', 'azure'];
 
 /** Maps an AI SDK provider ID (`anthropic.messages`) to a `gen_ai.provider.name` value. */

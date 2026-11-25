@@ -6,7 +6,7 @@ interface Flushable {
 export function flushClient(
   client: Flushable | null | undefined,
   onError: (error: unknown) => void,
-  // Off for the span exporter, which never settled a zero-arity sync flush; kept behaviour-identical.
+  // The span exporter leaves zero-arity synchronous flushes pending.
   settleSynchronous = false,
 ): Promise<void> {
   return new Promise((resolve) => {
