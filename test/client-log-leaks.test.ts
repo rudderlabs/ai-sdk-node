@@ -1,6 +1,7 @@
 // Shared with the Python and Go SDKs: the RudderStack client's own log never shows an app value.
 import Analytics from '@rudderstack/rudder-sdk-node';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { restBound } from '../src/core/emit.ts';
 import { configure, startInteraction, trackAction } from '../src/index.ts';
 import { setup } from './helpers.ts';
 
@@ -83,3 +84,31 @@ it.each(Object.entries(oversized))(
     else expect(text).toContain(`${event} was over 32 KiB after trimming; dropped it`);
   },
 );
+
+it('bounds a message at or above its serialized size', () => {
+  const tricky = '<&>"\\\n\u0001 界🙂\ud800'.repeat(50);
+  const messages = [
+    {
+      event: 'e',
+      properties: {},
+      context: { wrapperLibrary: { name: 'x' } },
+      timestamp: new Date(),
+    },
+    {
+      event: tricky,
+      userId: tricky,
+      anonymousId: tricky,
+      properties: {},
+      timestamp: new Date(),
+      context: {
+        traits: { [tricky]: [tricky, 1.2345678901234567e-308, -0, true, null, { n: tricky }] },
+        nested: [[[tricky]]],
+        wrapperLibrary: { name: 'x' },
+      },
+    },
+  ];
+  for (const message of messages)
+    expect(restBound(message)).toBeGreaterThanOrEqual(
+      Buffer.byteLength(JSON.stringify({ ...message, properties: {} })) - 2,
+    );
+});

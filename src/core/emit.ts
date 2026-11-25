@@ -129,8 +129,8 @@ const MAX_MESSAGE_BYTES = 32 * 1024;
  * already within {@link MAX_PROPERTIES_BYTES} need only the rest measured.
  */
 function fitMessage(event: string, message: TrackMessage, propertiesFit: boolean): boolean {
+  if (propertiesFit && restBound(message) + MAX_PROPERTIES_BYTES < MAX_MESSAGE_BYTES) return true;
   const rest = (): number => propertiesBytes({ ...message, properties: {} }) - 2;
-  if (propertiesFit && rest() + MAX_PROPERTIES_BYTES < MAX_MESSAGE_BYTES) return true;
   const fits = (): boolean => propertiesBytes(message) < MAX_MESSAGE_BYTES;
   const refit = (): void => {
     const room = MAX_MESSAGE_BYTES - 1 - rest();
@@ -144,6 +144,30 @@ function fitMessage(event: string, message: TrackMessage, propertiesFit: boolean
   if (fits()) return true;
   warnOnce('event-dropped-too-large', `${event} was over 32 KiB after trimming; dropped it`);
   return false;
+}
+
+/**
+ * At least the serialized size of `message` without its `properties`, without serializing: a UTF-16
+ * unit takes at most 6 bytes in JSON. `Infinity` for what it can't bound (a `toJSON`, a BigInt).
+ */
+export function restBound(message: object): number {
+  let n = 2;
+  for (const [key, value] of Object.entries(message))
+    n += key.length * 6 + 4 + (key === 'properties' ? 2 : jsonBound(value, 0));
+  return n;
+}
+
+function jsonBound(value: unknown, depth: number): number {
+  if (value === null || value === undefined) return 4;
+  if (typeof value === 'string') return value.length * 6 + 2;
+  if (typeof value === 'number' || typeof value === 'boolean') return 24;
+  if (typeof value !== 'object' || depth > 32) return Infinity;
+  if (value instanceof Date) return 32;
+  if (typeof (value as { toJSON?: unknown }).toJSON === 'function') return Infinity;
+  let n = 2;
+  for (const [key, item] of Array.isArray(value) ? value.entries() : Object.entries(value))
+    n += String(key).length * 6 + 4 + jsonBound(item, depth + 1);
+  return n;
 }
 
 /** Fits response extras with the SDK sampling stamp included in the byte budget. */
