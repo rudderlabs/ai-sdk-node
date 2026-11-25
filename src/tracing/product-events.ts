@@ -105,7 +105,7 @@ function openInferenceOutputText(a: Attributes): string | undefined {
 }
 
 /** Call fields from GenAI semconv (incl. OpenLLMetry) and OpenInference attributes, then the preset. */
-export function spanCall(span: ReadableSpan, preset: IntegrationPreset): SpanCall {
+function spanCall(span: ReadableSpan, preset: IntegrationPreset): SpanCall {
   const a = span.attributes;
   const genAi = summarizeGenAi(span);
   const str = (key: string) => asString(a[key]);

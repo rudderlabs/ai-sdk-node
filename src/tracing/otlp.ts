@@ -43,14 +43,14 @@ export interface OtlpSpan {
   status: { code: number; message?: string };
 }
 
-export interface OtlpEvent {
+interface OtlpEvent {
   timeUnixNano: string;
   name: string;
   attributes: OtlpKeyValue[];
   droppedAttributesCount?: number;
 }
 
-export interface OtlpLink {
+interface OtlpLink {
   traceId: string;
   spanId: string;
   traceState?: string;
