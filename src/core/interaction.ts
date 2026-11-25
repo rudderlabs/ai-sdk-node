@@ -318,7 +318,7 @@ export interface PausedInteraction {
   report_count?: number;
   successful_call_sequence?: number;
   pending_compactions?: number;
-  /** Model calls reported across all segments, so `call_index` continues after restoration. Since v0.4 (SDK-6798). */
+  /** Model calls reported across all segments, so `call_index` continues after restoration. Since v0.4. */
   call_sequence?: number;
   user_id?: string;
   anonymous_id?: string;
@@ -541,7 +541,7 @@ export const currentCallDetails = (): CallDetails | undefined =>
 /** @internal Runs `fn` (synchronous) with `details` as defaults for the calls it records. */
 export function withCallDetails<T>(details: CallDetails | undefined, fn: () => T): T {
   if (!details) return fn();
-  // Preserve main's module-local metadata when spans are disabled.
+  // Keep module-local metadata when spans are disabled.
   const shared = state.config.emitSpans;
   const outer = shared ? state.callDetails : ambientDetails;
   if (shared) state.callDetails = details;
@@ -616,7 +616,7 @@ interface RecordedCall {
   callEventPending?: boolean;
   /** 1-based order of the call in its interaction (the first call a folded or aggregate report stands for). */
   callIndex?: number;
-  /** Its stamp in the segment's order of model and tool calls (SDK-6017). */
+  /** Its stamp in the segment's order of model and tool calls. */
   order?: number | undefined;
   spanId?: string | undefined;
   /** Masked input and output text, until the call event is sent. */
@@ -663,8 +663,7 @@ function restorePending(
 }
 
 /**
- * A `pending_calls` record under the shared keys. Snapshots written before SDK-6111 by Go
- * (`twin_matched`, `usage_unknown`, RFC 3339 times) and Python (`started_ns`, `ended_ns`) still restore.
+ * Restore legacy Go (`twin_matched`, `usage_unknown`, RFC 3339) and Python (`started_ns`, `ended_ns`) pending calls.
  */
 function canonicalPendingCall(record: unknown): unknown {
   if (!record || typeof record !== 'object' || Array.isArray(record)) return record;
@@ -834,9 +833,7 @@ const sameModel = (a: string | null | undefined, b: string | null | undefined): 
   return isVersionOf(x, y) || isVersionOf(y, x);
 };
 
-// New optional server fields are merged over app extras only when the SDK sets them.
-// Properties are built when the event is sent, so a held prompt event reflects state
-// (such as the intent) set before the first model call.
+// Set server fields override app extras; build at delivery so held prompts reflect the latest state.
 const RESERVED_PROPERTIES = new Set([
   'spec_version',
   'conversation_id',
@@ -1233,8 +1230,7 @@ export class Interaction {
       }
       options = { ...options, ...resume };
     }
-    // Options the SDK cannot read (a throwing getter, a context that is not an object) are dropped
-    // whole rather than thrown at the caller: the interaction is still tracked.
+    // Drop unreadable options as a whole so the interaction is still tracked without throwing.
     const o = safe(() => resolveOptions(options ?? {}), 'Interaction') ?? resolveOptions({});
     this.#startedAt = o.startedAt;
     this.#started = performance.now() - (Date.now() - this.#startedAt);
@@ -1408,10 +1404,7 @@ export class Interaction {
     await this.#classified;
   }
 
-  /**
-   * @internal A model call of this interaction starts: the held prompt event goes out now,
-   * tagged with that call's integration.
-   */
+  /** @internal Sends the held prompt tagged with the starting model call's integration. */
   callStarted(integration: Integration | undefined): void {
     if (this.ended) return;
     this.resume();
@@ -1958,8 +1951,7 @@ export class Interaction {
     const named = !nonEmpty(kept.agentName);
     mergeTwin(kept, later);
     if (named && nonEmpty(kept.agentName)) this.#restampCall(kept);
-    // A merge does not advance the call count. Drop a generic app hint when
-    // the latest report supplies a specific provider or finish-reason hint.
+    // Without advancing the count, replace a generic app hint with the latest specific error hint.
     if (
       kept === this.#last &&
       this.#outcome?.errorType === 'app_error' &&
@@ -1997,7 +1989,7 @@ export class Interaction {
     if (latest && this.#lastOk) this.#lastOk.seq = Math.min(this.#lastOk.seq, this.#callCount - 2);
   }
 
-  /** A model call by an agent settles the wait on that agent's earlier tool calls (SDK-6017). */
+  /** A model call by an agent settles the wait on that agent's earlier tool calls. */
   #stampCall(call: RecordedCall): void {
     this.#lastAgent = nonEmpty(call.agentName) ?? '';
     call.order = ++this.#order;
@@ -2005,8 +1997,7 @@ export class Interaction {
   }
 
   /**
-   * A merge named the agent of a call stamped without one: its stamp moves to that agent, with
-   * the tools that took its empty key, as if the call had been recorded with the agent (SDK-6017).
+   * Move an agentless call's stamp and associated tools to the agent named by a merge.
    */
   #restampCall(call: RecordedCall): void {
     const agent = nonEmpty(call.agentName);
@@ -2328,9 +2319,8 @@ export class Interaction {
   }
 
   /**
-   * Stores a new tool call; `false` past `maxCallsPerInteraction`, where it is folded instead.
-   * One that may wait on an approval (`mayWait`) is still stored past the cap, as many again at
-   * most, so that a pause can carry it instead of counting it twice (SDK-6017).
+   * Fold tools past the cap and return `false`; retain up to another cap of approval-waiting
+   * tools so a pause can carry them without double-counting.
    */
   #addTool(tool: RecordedTool, agentName?: string, mayWait = false): boolean {
     const max = state.config.limits.maxCallsPerInteraction;
@@ -2698,9 +2688,7 @@ export class Interaction {
             undefined,
             false,
             () => {
-              // Redactors can add tools, and delivering events can record more calls and tools. They
-              // belong to this segment: settle their events, until none is added, before its totals.
-              // The monotonic counter includes calls, tools and agent changes that can end a wait.
+              // Settle re-entrant calls, tools and agent changes before computing this segment's totals.
               for (let writes = -1; writes !== this.#writes;) {
                 writes = this.#writes;
                 for (const tool of this.#tools)
@@ -2860,7 +2848,7 @@ export class Interaction {
         c.errorType = undefined;
       }
       if (p.fees_unknown === true) c.serverToolCostUsd = undefined;
-      // Go wrote a folded group's partial credits with this flag before SDK-6111.
+      // Legacy Go snapshots used this flag for a folded group's partial credits.
       if (p.uncredited === true) c.credits = undefined;
       // Neither marker: a folded group's unsent call event, not the last call's outcome.
       if (p.history_only === true && c.callEventPending && p.last !== true && p.last_ok !== true) {
@@ -2905,8 +2893,7 @@ export class Interaction {
   }
 
   /**
-   * A segment after a pause starts with its carried and pending tools, then the calls recorded
-   * during pause delivery: the order a JSON snapshot can rebuild, so both resume paths agree.
+   * Order carried/pending tools before calls recorded during pause delivery so both resume paths agree.
    */
   #restartOrder(): void {
     this.#order = 0;
@@ -3117,7 +3104,7 @@ export class Interaction {
       this.#pausedMs += Math.max(0, Date.now() - this.#pausedAt);
       this.#pausedAt = undefined;
       this.#restart();
-      // Never resumed: a tool the pause still waits on never ran, so nothing counts it (SDK-6017).
+      // Never resumed: a tool the pause still waits on never ran, so nothing counts it.
       for (const tool of this.#tools.filter((t) => this.#awaited(t))) {
         this.#tools.splice(this.#tools.indexOf(tool), 1);
         if (tool.id) this.#toolsById.delete(tool.id);
@@ -3193,9 +3180,7 @@ export class Interaction {
     return props;
   }
 
-  // The prompt event is held until the first model call (or the end) so it carries
-  // that call's integration tag and an adapter's client can still be picked up.
-  // Its original time is kept in `timestamp`.
+  // Hold prompts for the first call's integration/client (or the end), retaining the original timestamp.
   #send(event: string, properties: () => Record<string, unknown>): void {
     if (this.#untracked) return;
     this.#pending.push([event, properties, new Date()]);
@@ -3305,7 +3290,7 @@ export class Interaction {
 
   /**
    * Requested by the model and not run yet (awaiting an approval), and its agent made no later
-   * call: the pause waits on it, so the segment that runs it counts it (SDK-6017).
+   * call: the pause waits on it, so the segment that runs it counts it.
    */
   #awaited(tool: RecordedTool): boolean {
     return (

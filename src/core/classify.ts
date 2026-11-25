@@ -174,8 +174,6 @@ export function classifierConfig(
   return result;
 }
 
-// ------------------------------------------------------------ turn input
-
 /** Keeps the start and the end of a long text. */
 export function clip(text: string, max: number): string {
   if (text.length <= max) return text;
@@ -267,8 +265,6 @@ export function buildTurn(
     outcomes: config.outcomes,
   };
 }
-
-// ------------------------------------------------------------ the model call
 
 // Turn content can never close the fence or open a tag of its own.
 const fence = (text: string): string => text.replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -469,8 +465,6 @@ export function summaryOf(raw: unknown): string | undefined {
   return text;
 }
 
-// ------------------------------------------------------------ scheduling
-
 const pending = new Set<Promise<void>>();
 const queue: Array<() => Promise<void>> = [];
 let inFlight = 0;
@@ -599,11 +593,7 @@ function untraced<T>(fn: () => T): T {
   return otel.context.with(otel.context.active().setValue(key, true), fn);
 }
 
-/**
- * Queues the classification of an ended interaction. Never blocks or throws; beyond the
- * concurrency cap and the queue, the work is dropped with a warning. The promise settles when
- * it is done.
- */
+/** Never blocks or throws; enqueue's limits apply; the promise settles when done. */
 export function scheduleClassification(
   interaction: Pick<Interaction, 'id' | 'conversationId' | 'capture'>,
   snapshot: TurnSnapshot,

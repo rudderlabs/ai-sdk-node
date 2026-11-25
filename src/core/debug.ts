@@ -123,14 +123,13 @@ export function rearmError(kind: ErrorKind): void {
   warned.delete(`error:${kind}`);
 }
 
-/**
- * Reports a contained failure: to `onError` when configured (rate-limited per kind), otherwise as
- * one console warning per kind. Default warnings never include the error's message, which can
- * hold secrets; only SDK-made errors ({@link RudderStackAiError}) print theirs. Never throws.
- */
 export const inErrorHandler = (entry: number): boolean =>
   state.errorHandlerDepth > 0 && entry <= state.errorHandlerCallbackEntry;
 
+/**
+ * Report to `onError` (rate-limited per kind) or warn once per kind; never throw.
+ * Default warnings omit potentially secret error messages except SDK-made errors.
+ */
 export function reportError(
   kind: ErrorKind,
   where: string,

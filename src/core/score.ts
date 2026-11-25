@@ -9,11 +9,6 @@ import { state } from './state.js';
 import { currentCapture, type ResolvedCapture } from './capture.js';
 import type { AnalyticsClient, MessageContext, Surface, Trigger } from './types.js';
 
-/**
- * Production evaluation scores (`ai_interaction_scored`): from a configured evaluator after each
- * successful answer, or sent by the app with {@link trackScore} for scores from elsewhere.
- */
-
 /** Who or what gave a score: an LLM judge, a deterministic check or a person. */
 export type Evaluator = 'model' | 'code' | 'human';
 
