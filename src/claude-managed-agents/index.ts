@@ -974,7 +974,16 @@ export class SessionTracker {
     }
     // A tool already recorded into the answer (past the call cap, or in the caller's interaction).
     const interaction = turn.interaction ?? turn.borrowed;
-    if (!turn.state.recorded.has(toolId) || !interaction) return;
+    if (!interaction) return;
+    if (!turn.state.recorded.has(toolId)) {
+      // The caller's interaction can hold it without this turn's record (restored from its JSON
+      // snapshot): the core settles a tool it holds under that ID and ignores any other.
+      turn.borrowed?.recordToolResult(
+        toolId,
+        errorType ? { error: true, errorType } : resultOutcome(event),
+      );
+      return;
+    }
     const startedAt = turn.state.recorded.get(toolId);
     turn.state.recorded.delete(toolId);
     const durationMs =
@@ -1158,7 +1167,7 @@ export class SessionTracker {
       interaction.hintOutcome(end.status, end.errorType, end.pauseReason);
       // Every unfinished turn carries whole state, even when only an interrupt or blocking remains.
       if (this.#sessionId) {
-        if (unfinished || end.status === 'paused' || end.status === 'cancelled')
+        if (unfinished || end.status === 'paused')
           borrowedTurns.set(this.#sessionId, { interaction, state: turn.state });
         else borrowedTurns.delete(this.#sessionId);
       }

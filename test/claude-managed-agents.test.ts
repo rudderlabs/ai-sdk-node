@@ -29,6 +29,8 @@ interface Stream {
   events?: Json[];
   cassette?: string;
   stop_after?: number;
+  /** After this stream the caller pauses its interaction and restores it from the JSON snapshot. */
+  caller?: 'pause_restore';
 }
 interface Expected {
   event: string;
@@ -42,6 +44,8 @@ interface Scenario {
     capture_content?: boolean;
     session?: null;
     max_map_entries?: number;
+    /** Every stream is read inside one caller interaction, ended without a status after the last. */
+    caller?: 'interaction';
   };
   streams: Stream[];
   expected: Expected[];
@@ -133,7 +137,28 @@ async function run(scenario: Scenario): Promise<Emitted[]> {
   });
   const options: ManagedAgentsTrackingOptions = { userId: 'user_1' };
   if (scenario.options?.session !== null) options.session = fixture.session;
-  for (const stream of scenario.streams) await consume(stream, options);
+  if (scenario.options?.caller !== 'interaction') {
+    for (const stream of scenario.streams) await consume(stream, options);
+    return analytics.events;
+  }
+  const streams = [...scenario.streams];
+  let resume: PausedInteraction | undefined;
+  while (streams.length) {
+    const opened = resume
+      ? { resume }
+      : { userId: 'user_1', conversationId: fixture.session.id ?? undefined };
+    await aiInteraction(opened, async (caller) => {
+      resume = undefined;
+      while (streams.length) {
+        const stream = streams.shift()!;
+        await consume(stream, options);
+        if (stream.caller === 'pause_restore') {
+          resume = JSON.parse(JSON.stringify(caller.pause())) as PausedInteraction;
+          return;
+        }
+      }
+    });
+  }
   return analytics.events;
 }
 
@@ -2551,6 +2576,73 @@ describe('blocking call pause regressions', () => {
       });
     },
   );
+
+  // A turn that finished cancelled is over: the next turn starts fresh, also when its stream opened
+  // after its prompt was sent, so it has no prompt echo.
+  it.each([
+    ['running statuses first', true],
+    ['a call first', false],
+  ])(
+    'a finished interrupted caller-owned turn leaves the next one alone: %s',
+    async (_, statuses) => {
+      const analytics = setup({ limits: null });
+      await runOwned('interaction', async () => {
+        await stream([
+          ...recorded('session.thread_status_running', 'one'),
+          { type: 'user.interrupt', id: 'one-interrupt' },
+          endTurn('one'),
+        ]);
+        await stream([
+          ...(statuses ? recorded('session.thread_status_running', 'two').slice(0, 2) : []),
+          {
+            type: 'span.model_request_end',
+            id: 'two-model',
+            model_usage: { input_tokens: 10, output_tokens: 2 },
+          },
+          endTurn('two'),
+        ]);
+      });
+      expect(analytics.response()).toMatchObject({ response_status: 'success', llm_call_count: 2 });
+    },
+  );
+
+  // A caller that restores its paused interaction from JSON (in this process or another) has none of
+  // the adapter's own record of its tools; their results still settle them in its interaction.
+  it.each(
+    (['same process', 'another process'] as const).flatMap((where) =>
+      (['custom', 'tool', 'confirmation', 'deny'] as const).map((kind) => ({ where, kind })),
+    ),
+  )('results after a JSON restore settle their tool: $where / $kind', async ({ where, kind }) => {
+    const analytics = setup({ toolBreakdown: true, limits: null });
+    let snapshot: PausedInteraction | undefined;
+    await aiInteraction({ userId: 'u' }, async (caller) => {
+      await stream(opening([kind === 'deny' ? 'confirmation' : kind]));
+      snapshot = caller.pause();
+    });
+    if (where === 'another process') resetSessions();
+    const restored = JSON.parse(JSON.stringify(snapshot)) as PausedInteraction;
+    await aiInteraction({ resume: restored }, async () => {
+      await stream([
+        kind === 'deny'
+          ? { type: 'user.tool_confirmation', id: 'deny-0', tool_use_id: 'tool-0', result: 'deny' }
+          : kind === 'confirmation'
+            ? reply('confirmation', 'tool-0')
+            : { ...reply(kind, 'tool-0'), is_error: true },
+        // A result for a tool the interaction never had changes nothing.
+        { ...reply('custom', 'tool-9'), is_error: true },
+        { type: 'session.status_running', id: 'running' },
+        ...(kind === 'confirmation'
+          ? [{ type: 'agent.tool_result', id: 'ran-0', tool_use_id: 'tool-0', is_error: true }]
+          : []),
+        endTurn('restored'),
+      ]);
+    });
+    const responses = analytics.named('ai_response_received').map((e) => e.properties);
+    expect(responses.map((r) => r.response_status)).toEqual(['paused', 'success']);
+    expect(responses.flatMap((r) => (r.tool_breakdown as Json[] | undefined) ?? [])).toEqual([
+      expect.objectContaining({ tool_name: 'tool_0', call_count: 1, error_count: 1 }),
+    ]);
+  });
 
   it.each(
     (['adapter', 'interaction'] as const).flatMap((owner) =>
