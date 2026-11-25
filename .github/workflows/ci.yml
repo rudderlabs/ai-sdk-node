@@ -88,7 +88,8 @@ jobs:
         run: ./testkit/otel-collector/start.sh >> "$GITHUB_ENV"
 
       - name: Run unit tests with coverage
-        run: npm run test:coverage
+        # Four workers: the ARC pod's 16 GiB limit over the 4 GiB V8 heap its NODE_OPTIONS gives each one.
+        run: npm run test:coverage -- --maxWorkers=4
 
       - name: Add coverage summary
         if: always() && matrix.node == '26'
@@ -151,7 +152,8 @@ jobs:
           done
 
       - name: Run unit tests
-        run: npm test
+        # Four workers: the ARC pod's 16 GiB limit over the 4 GiB V8 heap its NODE_OPTIONS gives each one.
+        run: npm test -- --maxWorkers=4
 
   package:
     name: Build and package checks
