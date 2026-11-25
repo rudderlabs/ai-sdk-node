@@ -206,6 +206,16 @@ function jsonForm(context: MessageContext | undefined): MessageContext | undefin
 }
 
 const bufferToJSON: unknown = Reflect.get(Buffer.prototype, 'toJSON');
+// The intrinsic element count, which Buffer's toJSON uses; an own `length` property can lie.
+const lengthGetter: unknown = Reflect.get(
+  Object.getOwnPropertyDescriptor(
+    Object.getPrototypeOf(Uint8Array.prototype) as object,
+    'length',
+  ) ?? {},
+  'get',
+);
+const typedLength = (view: Uint8Array): number =>
+  Reflect.apply<Uint8Array, [], number>(lengthGetter as (this: Uint8Array) => number, view, []);
 
 /**
  * Whether serializing `value` runs code besides reading its own data. Unlike capture, an
@@ -246,7 +256,10 @@ export function restBound(message: object): number | undefined {
     if (value === null || value === undefined) return add(4);
     if (typeof value === 'string') return add(value.length * 6 + 2);
     if (typeof value === 'number' || typeof value === 'boolean') return add(24);
-    if (typeof value === 'function' || typeof value === 'symbol') return add(4); // left out, or null
+    if (typeof value === 'symbol') return add(4); // left out, or null
+    if (typeof value === 'function')
+      // left out, unless a toJSON turns it into something
+      return types.isProxy(value) || runsCode(value) ? unsized() : add(4);
     if (typeof value === 'bigint') return unsized();
     if (typeof value !== 'object' || depth > 64) return false;
     if (types.isProxy(value)) return unsized(); // its traps are app code
@@ -260,7 +273,7 @@ export function restBound(message: object): number | undefined {
         !Object.hasOwn(value, 'toJSON') &&
         Reflect.get(Buffer.prototype, 'toJSON') === bufferToJSON
       )
-        return add(value.length * 4 + 32); // {"type":"Buffer","data":[255,…]}
+        return add(typedLength(value) * 4 + 32); // {"type":"Buffer","data":[255,…]}
       if (runsCode(value)) return unsized();
     } else if (Object.hasOwn(value, 'toJSON')) return unsized();
     if (Array.isArray(value)) {

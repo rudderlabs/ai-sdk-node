@@ -376,6 +376,57 @@ it.each([false, true])('sizes an array hole by what it inherits (hook: %s)', (ho
   expect(logged()).not.toContain('8812');
 });
 
+it.each([false, true])(
+  'sizes a Buffer by its bytes, not its length property (hook: %s)',
+  (hook) => {
+    useClient(hook);
+    const avatar = Buffer.alloc(16_500, 255);
+    Object.defineProperty(avatar, 'length', { value: 1 });
+    trackAction({
+      actionType: 'shared',
+      interactionId: 'i',
+      conversationId: 'c',
+      context: { traits: { avatar }, note: SECRET },
+    });
+    expect(logged()).not.toContain('8812');
+  },
+);
+
+it('sends a small Buffer whose length property throws, as the client would', () => {
+  useClient(false);
+  const avatar = Buffer.from([1, 2]);
+  Object.defineProperty(avatar, 'length', {
+    get: () => {
+      throw new Error('length');
+    },
+  });
+  trackAction({
+    actionType: 'shared',
+    interactionId: 'i',
+    conversationId: 'c',
+    context: { traits: { avatar } },
+  });
+  expect(sent).toEqual([
+    expect.objectContaining({
+      context: expect.objectContaining({
+        traits: { avatar: { type: 'Buffer', data: [1, 2] } },
+      }),
+    }),
+  ]);
+});
+
+it.each([false, true])('sizes a function by its toJSON (hook: %s)', (hook) => {
+  useClient(hook);
+  const fn = Object.assign(() => 0, { toJSON: () => SECRET.repeat(1500) });
+  trackAction({
+    actionType: 'shared',
+    interactionId: 'i',
+    conversationId: 'c',
+    context: { traits: { fn } },
+  });
+  expect(logged()).not.toContain('8812');
+});
+
 it('passes a context toJSON the key the client would', () => {
   useClient(false);
   const context = {
