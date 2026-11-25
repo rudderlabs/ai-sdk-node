@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { restBound } from '../src/core/emit.ts';
 import { configure, startInteraction, trackAction } from '../src/index.ts';
 import { spanToTrackMessage } from '../src/tracing/mapper.ts';
-import { setup } from './helpers.ts';
+import { FakeAnalytics, setup } from './helpers.ts';
 import { fixtureToSpan } from './tracing/helpers.ts';
 
 const SECRET = 'my order 8812 never arrived';
@@ -198,16 +198,39 @@ it('bounds a message at or above its serialized size', () => {
       })(),
     ].map((value) => ({ event: 'e', properties: {}, timestamp: new Date(), context: { value } })),
   ];
-  for (const message of messages)
-    expect(restBound(message)).toBeGreaterThanOrEqual(
-      Buffer.byteLength(JSON.stringify({ ...message, properties: {} })) - 2,
-    );
+  for (const message of messages) {
+    const bound = restBound(message); // undefined: only the app's own serializer could size it
+    if (bound !== undefined)
+      expect(bound).toBeGreaterThanOrEqual(
+        Buffer.byteLength(JSON.stringify({ ...message, properties: {} })) - 2,
+      );
+  }
+});
+
+it('never runs an app serializer to size a message', () => {
+  setup();
+  let calls = 0;
+  const value = {
+    toJSON: () => {
+      calls++;
+      return 'x';
+    },
+  };
+  trackAction({
+    analytics: new FakeAnalytics(),
+    actionType: 'shared',
+    interactionId: 'i',
+    conversationId: 'c',
+    context: { traits: { value } },
+  });
+  expect(calls).toBe(0);
 });
 
 it('bounds a self-reference on an empty key without overflowing', () => {
   const deep: Record<string, unknown> = {};
   deep[''] = deep;
   expect(restBound({ event: 'e', properties: {}, context: { deep } })).toBe(Infinity);
+  expect(restBound({ event: 'e', context: { n: BigInt(1) } })).toBeUndefined();
 });
 
 it('bounds a self-referencing context quickly', () => {

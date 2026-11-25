@@ -143,7 +143,10 @@ const messageBytes = (message: TrackMessage): number => {
  * already within {@link MAX_PROPERTIES_BYTES} need only the rest measured.
  */
 function fitMessage(event: string, message: TrackMessage, propertiesFit: boolean): boolean {
-  if (propertiesFit && restBound(message) + MAX_PROPERTIES_BYTES < MAX_MESSAGE_BYTES) return true;
+  const bound = restBound(message);
+  // Sizing it would run the app's serializers again (they run once, at capture): left as before.
+  if (bound === undefined) return true;
+  if (propertiesFit && bound + MAX_PROPERTIES_BYTES < MAX_MESSAGE_BYTES) return true;
   const rest = (): number => propertiesBytes({ ...message, properties: {} }) - 2;
   const fits = (): boolean => messageBytes(message) < MAX_MESSAGE_BYTES;
   const refit = (): void => {
@@ -164,30 +167,42 @@ function fitMessage(event: string, message: TrackMessage, propertiesFit: boolean
 
 /**
  * At least the serialized size of `message` without its `properties`, without serializing: a UTF-16
- * unit takes at most 6 bytes in JSON. `Infinity` once past {@link MAX_MESSAGE_BYTES}, which also ends
- * a self-referencing object, or for what it can't bound (a custom `toJSON`, a BigInt).
+ * unit takes at most 6 bytes in JSON. `Infinity` once past {@link MAX_MESSAGE_BYTES} (which also ends
+ * a self-referencing object) or deeper than 64 levels; `undefined` for a value only the app's own
+ * serialization can size (a custom `toJSON`, a boxed value, a BigInt), which the SDK never runs here.
  */
-export function restBound(message: object): number {
+export function restBound(message: object): number | undefined {
   let n = 2;
+  let opaque = false;
   const add = (bytes: number): boolean => (n += bytes) <= MAX_MESSAGE_BYTES;
   const walk = (value: unknown, depth: number): boolean => {
     if (value === null || value === undefined) return add(4);
     if (typeof value === 'string') return add(value.length * 6 + 2);
     if (typeof value === 'number' || typeof value === 'boolean') return add(24);
+    if (typeof value === 'function' || typeof value === 'symbol') return add(4); // left out, or null
+    if (typeof value === 'bigint') {
+      opaque = true;
+      return false;
+    }
     if (typeof value !== 'object' || depth > 64) return false;
-    // A plain Date; anything else with its own serialization (toJSON, boxed values) is measured.
     if (Object.getPrototypeOf(value) === Date.prototype && Reflect.ownKeys(value).length === 0)
       return add(32);
-    if (value instanceof Number || value instanceof Boolean || value instanceof String)
+    if (
+      value instanceof Number ||
+      value instanceof Boolean ||
+      value instanceof String ||
+      typeof (value as { toJSON?: unknown }).toJSON === 'function'
+    ) {
+      opaque = true;
       return false;
-    if (typeof (value as { toJSON?: unknown }).toJSON === 'function') return false;
+    }
     for (const [key, item] of Array.isArray(value) ? value.entries() : Object.entries(value))
       if (!add(String(key).length * 6 + 4) || !walk(item, depth + 1)) return false;
     return add(2);
   };
   for (const [key, value] of Object.entries(message))
     if (!add(key.length * 6 + 4) || !(key === 'properties' ? add(2) : walk(value, 0)))
-      return Infinity;
+      return opaque ? undefined : Infinity;
   return n;
 }
 
