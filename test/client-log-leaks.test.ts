@@ -181,6 +181,66 @@ describe.each([false, true])('beforeEnqueue hook: %s', (hook) => {
       expect.objectContaining({ context: expect.objectContaining({ traits: { bio: 'short' } }) }),
     ]);
   });
+
+  // Past an early large value, or 64 levels down, the bound stops before it sees the getter.
+  type Context = Record<string, unknown>;
+  it.each([
+    ['after a large value', (traits: object): Context => ({ a: 'x'.repeat(6000), traits })],
+    [
+      'deeper than 64 levels',
+      (traits: object): Context => {
+        let nested: Context = { traits };
+        for (let i = 0; i < 70; i++) nested = { a: nested };
+        return nested;
+      },
+    ],
+  ])('a context getter %s is read once', (_where, place) => {
+    useClient(hook);
+    let reads = 0;
+    const traits = {
+      get bio(): string {
+        return reads++ ? SECRET.repeat(1500) : 'short';
+      },
+    };
+    trackAction({
+      actionType: 'shared',
+      interactionId: 'i',
+      conversationId: 'c',
+      context: place(traits),
+    });
+    expect(logged()).not.toContain('8812');
+    expect(reads).toBe(1);
+  });
+});
+
+it('keeps an outer wrapperLibrary when only the app context is too large', () => {
+  useClient(false);
+  trackAction({
+    actionType: 'shared',
+    interactionId: 'i',
+    conversationId: 'c',
+    context: { traits: { bio: SECRET.repeat(1500) }, wrapperLibrary: { name: 'outer' } },
+  });
+  expect(sent).toEqual([
+    expect.objectContaining({
+      context: {
+        wrapperLibrary: expect.objectContaining({ wrapperLibrary: { name: 'outer' } }),
+      },
+    }),
+  ]);
+});
+
+it('says what an event was trimmed to fit, not the room left for it', () => {
+  useClient(false);
+  trackAction({
+    actionType: 'shared',
+    interactionId: 'i',
+    conversationId: 'c',
+    actionDetails: { notes: 'x'.repeat(20_000) },
+    context: { traits: { bio: 'y'.repeat(20_000) } },
+  });
+  expect(logged()).toContain('ai_user_action was over 32 KiB; trimmed it');
+  expect(logged()).not.toMatch(/was over (?!30000 )-?\d+ bytes/);
 });
 
 it('caps the span budget below the client limit', () => {

@@ -73,7 +73,9 @@ export function fitProperties(
   const p = { ...properties };
   const fits = (): boolean => propertiesBytes(p) <= budget;
   const trimmed = (): Record<string, unknown> => {
-    warnOnce('event-too-large', `${event} was over ${String(budget)} bytes; trimmed it`);
+    // A smaller budget is the room the rest of the message leaves: the limit hit is the message's.
+    const limit = budget === MAX_PROPERTIES_BYTES ? `${String(budget)} bytes` : '32 KiB';
+    warnOnce('event-too-large', `${event} was over ${limit}; trimmed it`);
     return p;
   };
   if (Array.isArray(p.input_messages)) {
@@ -150,9 +152,10 @@ function fitMessage(
   integration: Integration | undefined,
 ): boolean {
   let bound = restBound(message);
-  if (bound === undefined) {
-    // Only its own code can size the context: it runs once, here, and the client is sent the JSON
-    // it produced, so what is sized is what is sent. Without a JSON form, the app's context goes.
+  if (bound === undefined || bound === Infinity) {
+    // Only its own code can size the context, or the bound stopped (too large, too deep) before it
+    // saw all of it: the context is serialized once, here, and the client is sent that JSON, so what
+    // is sized is what is sent. Without a JSON form, the app's context goes.
     message.context = jsonForm(message.context) ?? messageContext(undefined, integration);
     bound = restBound(message);
   }
