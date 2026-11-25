@@ -19,9 +19,7 @@ const LLM_OPERATIONS = new Set(['chat', 'text_completion', 'generate_content']);
 /** Older OpenLLMetry `llm.request.type` values of one model request. */
 const OPENLLMETRY_LLM_REQUEST_TYPES = new Set(['chat', 'completion']);
 
-// Explicit API-suffixed IDs only; dotted semconv and unknown provider names stay intact.
-// Sources: AI SDK v7 @ai-sdk/anthropic 4.0.89 and @ai-sdk/openai 4.0.103
-// src/*-provider.ts; google.generative-ai is in spec/fixtures/providers-v0.1.json.
+// Normalize only explicit API-suffixed provider IDs; preserve dotted semconv and unknown IDs.
 const API_PROVIDERS: ReadonlyMap<string, string> = new Map([
   ['anthropic.messages', 'anthropic'],
   ['openai.chat', 'openai'],
