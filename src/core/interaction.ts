@@ -75,7 +75,10 @@ export interface InteractionOptions {
   conversationId?: string | undefined;
   /** Since v0.4. With no explicit or context conversation ID, use interactionId as conversationId. Default: false. */
   oneShot?: boolean | undefined;
-  /** Use your own interaction ID instead of a generated UUID. */
+  /**
+   * Use your own interaction ID instead of a generated UUID. To join MCP server events through
+   * `com.rudderstack/interaction_id`, use a UUID or 32 hex digits: MCP servers ignore other shapes.
+   */
   interactionId?: string | undefined;
   /** The AI feature, for example `support_bot`. */
   feature?: string | undefined;
@@ -86,7 +89,10 @@ export interface InteractionOptions {
   surface?: Surface | undefined;
   /** What the user wants, when known up front, for example `refund_request`. */
   intent?: string | undefined;
-  /** ID of the same interaction in a tracing tool (Langfuse, LangSmith, OpenTelemetry). */
+  /**
+   * ID of the same interaction in a tracing tool (Langfuse, LangSmith, OpenTelemetry). MCP servers keep
+   * it from `com.rudderstack/trace_id` only as a UUID or 32 hex digits.
+   */
   traceId?: string | undefined;
   /** `user` (default) or `system` for app-initiated runs. */
   trigger?: Trigger | undefined;
