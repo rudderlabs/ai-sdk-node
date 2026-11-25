@@ -2661,6 +2661,69 @@ describe('blocking call pause regressions', () => {
     ]);
   });
 
+  // System context goes with the turn it is sent with and reaches the stream before that turn's
+  // prompt: it opens no turn, so the prompt keeps its text.
+  const system: Json = {
+    type: 'system.message',
+    id: 'system',
+    content: [{ type: 'text', text: 'Answer briefly.' }],
+  };
+  it.each([
+    ['before the running statuses', true],
+    ['after the running statuses', false],
+  ])('a system message %s leaves the prompt its text', async (_, first) => {
+    const analytics = setup({ limits: null, captureContent: true });
+    const [running, thread, ...rest] = recorded('session.thread_status_running', 'one');
+    await stream([
+      ...(first ? [system, running!, thread!] : [running!, thread!, system]),
+      ...rest,
+      endTurn('one'),
+    ]);
+    expect(analytics.named('ai_user_prompt_created').map((e) => e.properties.prompt_text)).toEqual([
+      'one prompt',
+    ]);
+    expect(analytics.response()).toMatchObject({ response_status: 'success', llm_call_count: 1 });
+  });
+
+  it('a system message alone opens no answer', async () => {
+    const analytics = setup({ limits: null });
+    await stream([system]);
+    expect(analytics.events).toEqual([]);
+  });
+
+  it('a system message before a prompt after a pause leaves the paused answer to end', async () => {
+    const analytics = setup({ limits: null, captureContent: true });
+    await stream(opening(['custom']));
+    await stream([system, ...recorded('session.thread_status_running', 'two'), endTurn('two')]);
+    const responses = analytics.named('ai_response_received').map((e) => e.properties);
+    expect(responses.map((r) => r.response_status)).toEqual(['paused', 'cancelled', 'success']);
+    expect(new Set(responses.map((r) => r.interaction_id)).size).toBe(2);
+    expect(analytics.named('ai_user_prompt_created').at(-1)!.properties.prompt_text).toBe(
+      'two prompt',
+    );
+  });
+
+  // While the session waits, system context trails a tool result in the same request.
+  it('a system message that trails a tool result continues the paused answer', async () => {
+    const analytics = setup({ limits: null });
+    await stream(opening(['custom']));
+    await stream([
+      reply('custom', 'tool-0'),
+      system,
+      { type: 'session.status_running', id: 'two-running' },
+      {
+        type: 'span.model_request_end',
+        id: 'two-model',
+        model_usage: { input_tokens: 10, output_tokens: 2 },
+      },
+      endTurn('two'),
+    ]);
+    const responses = analytics.named('ai_response_received').map((e) => e.properties);
+    expect(responses.map((r) => r.response_status)).toEqual(['paused', 'success']);
+    expect(new Set(responses.map((r) => r.interaction_id)).size).toBe(1);
+    expect(analytics.named('ai_user_prompt_created')).toHaveLength(1);
+  });
+
   // A subagent's call can arrive after the idle that lists it: it is the call the session waits on,
   // not evidence that it runs again, and the pause takes its reason.
   it.each(

@@ -453,8 +453,12 @@ export class SessionTracker {
       case 'agent.thread_message_received':
       case 'agent.thread_message_sent':
       case 'span.outcome_evaluation_ongoing':
-      case 'system.message':
         this.#open(type, at);
+        return;
+      // System context goes with the turn it is sent with and reaches the stream before that
+      // turn's prompt: it advances an open turn but opens none.
+      case 'system.message':
+        if (this.#turn) this.#open(type, at);
         return;
       case 'span.outcome_evaluation_start': {
         const turn = this.#open(type, at);
