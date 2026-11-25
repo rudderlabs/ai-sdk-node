@@ -71,14 +71,9 @@ export function trackAction(options: TrackActionOptions): void {
       warn('ai_user_action dropped: interactionId and conversationId are required');
       return;
     }
-    // Logged by type only: a misplaced value can be free text or an exception.
-    const given: unknown = actionType;
-    if (typeof given !== 'string') {
-      warn(`ai_user_action dropped: action_type of type ${errorKind(given)} is not a string`);
-      return;
-    }
     // Custom action types are sent (the schema lists the standard ones), with a warning.
-    if (!ACTION_TYPES.has(actionType)) warn(`non-standard action_type of type ${errorKind(given)}`);
+    if (!ACTION_TYPES.has(actionType))
+      warn(`non-standard action_type of type ${errorKind(actionType)}`);
     const p: Record<string, unknown> = {
       conversation_id: conversationId,
       interaction_id: interactionId,

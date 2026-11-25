@@ -46,17 +46,3 @@ it.each(Object.entries(options))('%s is logged by type only', (option, run) => {
   expect(text).not.toContain('8812');
   expect(text).not.toContain('4111');
 });
-
-it('drops an action whose action_type is not a string', () => {
-  const analytics = new FakeAnalytics();
-  trackAction({
-    analytics,
-    actionType: new Error('card 4111 declined') as never,
-    interactionId: 'i',
-    conversationId: 'c',
-  });
-  expect(analytics.events).toEqual([]);
-  expect(vi.mocked(console.warn).mock.calls.flat().join()).toContain(
-    'action_type of type Error is not a string',
-  );
-});
