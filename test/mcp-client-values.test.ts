@@ -24,7 +24,7 @@ const UUID = '3f2c8a9e-5b1d-4c7a-9e2f-6a8b0c1d2e3f';
 const MINTED = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const EMAIL_NAME = 'agent for jane.doe@example.com';
 const MASKED_NAME = 'agent for [email]';
-/** Masking withholds a name this long; with this version, initialize names no client. */
+/** Masking withholds this name and the version fails its check, so initialize supplies no client. */
 const FAILING_CLIENT = { name: 'x'.repeat(32_001), version: 'v1.2.3' };
 
 const closers: Array<() => Promise<unknown>> = [];
