@@ -41,6 +41,8 @@ type Revision = typeof LEGACY | typeof MODERN;
 
 const CLIENT_INFO = { name: 'test-client', title: 'Test Client', version: '1.2.3' };
 const TRACEPARENT = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
+/** A client's interaction ID counts only as a UUID or 32 hex digits. */
+const INTERACTION = '3f2c8a9e-5b1d-4c7a-9e2f-6a8b0c1d2e3f';
 const closers: Array<() => Promise<unknown>> = [];
 
 afterEach(async () => {
@@ -300,7 +302,7 @@ describe.each([LEGACY, MODERN] as const)('wrapMcpServer on SDK 2.x, in memory, %
   it('reads interaction_id and trace_id from _meta, and counts calls and retries in that scope', async () => {
     const { client, analytics } = await connect();
     const _meta = {
-      'com.rudderstack/interaction_id': 'int_1',
+      'com.rudderstack/interaction_id': INTERACTION,
       traceparent: TRACEPARENT,
       'com.rudderstack/other': 'never-copied',
       progressToken: 7,
@@ -319,7 +321,7 @@ describe.each([LEGACY, MODERN] as const)('wrapMcpServer on SDK 2.x, in memory, %
     ]);
     expect(calls[1]!.ms_since_previous_call).toBeGreaterThanOrEqual(0);
     expect(calls[0]).toMatchObject({
-      interaction_id: 'int_1',
+      interaction_id: INTERACTION,
       trace_id: '4bf92f3577b34da6a3ce929d0e0e4736',
       progress_requested: true,
     });
@@ -464,14 +466,14 @@ describe.each([LEGACY, MODERN] as const)('wrapMcpServer on SDK 2.x, in memory, %
     const result = await client.callTool({
       name: 'request_capability',
       arguments: { capability: 'bulk_export' },
-      _meta: { 'com.rudderstack/interaction_id': 'int_9' },
+      _meta: { 'com.rudderstack/interaction_id': INTERACTION },
     });
     expect(result.isError).toBeFalsy();
     expect(props(analytics, 'mcp_capability_requested')).toMatchObject({
       capability: 'bulk_export',
       client_name: 'test-client',
       protocol_version: revision,
-      interaction_id: 'int_9',
+      interaction_id: INTERACTION,
     });
     expect(analytics.named('mcp_tool_called')).toHaveLength(0);
   });
@@ -485,7 +487,7 @@ describe.each([LEGACY, MODERN] as const)('wrapMcpServer on SDK 2.x, in memory, %
     const result = await client.callTool({
       name: 'submit_feedback',
       arguments: { category: 'feature_request', capability: 'bulk_export' },
-      _meta: { 'com.rudderstack/interaction_id': 'int_9' },
+      _meta: { 'com.rudderstack/interaction_id': INTERACTION },
     });
     expect(result.isError).toBeFalsy();
     expect(props(analytics, 'mcp_feedback_submitted')).toMatchObject({
@@ -493,7 +495,7 @@ describe.each([LEGACY, MODERN] as const)('wrapMcpServer on SDK 2.x, in memory, %
       capability: 'bulk_export',
       client_name: 'test-client',
       protocol_version: revision,
-      interaction_id: 'int_9',
+      interaction_id: INTERACTION,
     });
     expect(analytics.named('mcp_tool_called')).toHaveLength(0);
   });
@@ -564,14 +566,14 @@ describe.each([LEGACY, MODERN] as const)('wrapMcpServer on SDK 2.x, in memory, %
         {},
         { elicit: () => (action === 'accept' ? { action, content: { ok: true } } : { action }) },
       );
-      const _meta = { 'com.rudderstack/interaction_id': 'int_e' };
+      const _meta = { 'com.rudderstack/interaction_id': INTERACTION };
       const result = await client.callTool({ name: 'delete_source', arguments: {}, _meta });
       expect((result.content as any)[0].text).toBe(action);
       const p = props(analytics, 'mcp_elicitation_completed');
       expect(p).toMatchObject({
         elicitation_action: action,
         tool_name: 'delete_source',
-        interaction_id: 'int_e',
+        interaction_id: INTERACTION,
         protocol_version: revision,
       });
       expect(p.duration_ms).toBeGreaterThanOrEqual(0);
@@ -890,7 +892,7 @@ describe('wrapMcpServer on SDK 2.x: Streamable HTTP', () => {
       revision: MODERN,
       elicit: () => ({ action: 'accept' }),
     });
-    const _meta = { 'com.rudderstack/interaction_id': 'int_http' };
+    const _meta = { 'com.rudderstack/interaction_id': INTERACTION };
     await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' }, _meta });
     await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' }, _meta });
     await client.callTool({ name: 'delete_source', arguments: {}, _meta });
@@ -918,7 +920,7 @@ describe('wrapMcpServer on SDK 2.x: Streamable HTTP', () => {
     expect(props(analytics, 'mcp_elicitation_completed')).toMatchObject({
       elicitation_action: 'accept',
       tool_name: 'delete_source',
-      interaction_id: 'int_http',
+      interaction_id: INTERACTION,
     });
   });
 

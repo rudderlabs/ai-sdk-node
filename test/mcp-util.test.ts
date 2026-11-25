@@ -1,18 +1,38 @@
 import { readFileSync } from 'node:fs';
 import { sdkV1, sdkV2 } from '../src/mcp/adapters.ts';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { configure } from '../src/index.ts';
 import {
+  agentText,
   argumentsHash,
   canonicalJson,
   cap,
+  clientText,
+  clientVersion,
   closedList,
   errorTypeForCode,
   invalidArguments,
   joinIds,
+  MAX_LABEL_LENGTH,
+  MAX_TEXT_LENGTH,
   resultStats,
   templateMatcher,
   traceIdFromTraceparent,
+  USER_AGENT_VERSION,
 } from '../src/mcp/util.ts';
+
+const clientInfoFixture = JSON.parse(
+  readFileSync(new URL('../spec/fixtures/mcp-client-info-v0.1.json', import.meta.url), 'utf8'),
+) as {
+  max_chars: number;
+  version_pattern: string;
+  cases: Array<{
+    name: string;
+    field: 'client_name' | 'client_title' | 'client_version';
+    value: unknown;
+    expected: string | null;
+  }>;
+};
 
 describe('mcp util', () => {
   it('reads the trace-id of a valid traceparent only', () => {
@@ -53,9 +73,30 @@ describe('mcp util', () => {
   });
 
   it('copies only the RudderStack join keys from _meta', () => {
+    const trace = '0af7651916cd43dd8448eb211c80319c';
     expect(joinIds(undefined)).toEqual({});
     expect(joinIds({ 'com.rudderstack/interaction_id': '', other: 'x' })).toEqual({});
-    expect(joinIds({ 'com.rudderstack/trace_id': 't' })).toEqual({ traceId: 't' });
+    expect(joinIds({ 'com.rudderstack/trace_id': trace })).toEqual({ traceId: trace });
+  });
+
+  it('client metadata fixture: limits match', () => {
+    expect(MAX_LABEL_LENGTH).toBe(clientInfoFixture.max_chars);
+    expect(USER_AGENT_VERSION.source).toBe(clientInfoFixture.version_pattern);
+  });
+
+  it.each(clientInfoFixture.cases)(
+    'client metadata fixture: $name',
+    ({ field, value, expected }) => {
+      const read = field === 'client_version' ? clientVersion : clientText;
+      expect(read(value) ?? null).toBe(expected);
+    },
+  );
+
+  // call_reason and capability_detail (MAX_TEXT_LENGTH), feedback_text (2000): the text past the cut kept the phone from matching.
+  it.each([MAX_TEXT_LENGTH, 2000])('agent text cut at %i never exposes a pattern', (max) => {
+    const head = 'x'.repeat(max - 13);
+    expect(agentText(`${head} 415-555-0100-9`, max)).toBeUndefined();
+    expect(agentText(`${head} 415-555-0100`, max)).toBe(`${head} [phone]`);
   });
 
   it('names invalid arguments one level deep', () => {
@@ -221,4 +262,34 @@ it('detects the @hono/mcp StreamableHTTPTransport without a dependency', () => {
   const transport = new StreamableHTTPTransport();
   expect(sdkV1.transportKind(transport)).toBe('streamable_http');
   expect(sdkV2.transportKind(transport)).toBe('streamable_http');
+});
+
+const AGENT_TEXT = JSON.parse(
+  readFileSync(new URL('../spec/fixtures/mcp-agent-text-v0.1.json', import.meta.url), 'utf8'),
+) as {
+  max_chars: Record<string, number>;
+  cases: {
+    name: string;
+    field: string;
+    redaction: 'on' | 'off';
+    text: string;
+    expected: string | null;
+  }[];
+};
+
+describe('agent-text fixture (mcp-agent-text-v0.1.json)', () => {
+  afterEach(() => configure({ redact: true }));
+
+  it('max_chars matches the SDK', () => {
+    expect(AGENT_TEXT.max_chars).toEqual({
+      call_reason: MAX_TEXT_LENGTH,
+      capability_detail: MAX_TEXT_LENGTH,
+      feedback_text: 2000,
+    });
+  });
+
+  it.each(AGENT_TEXT.cases.map((c) => [c.name, c] as const))('%s', (_name, c) => {
+    configure({ redact: c.redaction === 'on' });
+    expect(agentText(c.text, AGENT_TEXT.max_chars[c.field] ?? 0) ?? null).toBe(c.expected);
+  });
 });

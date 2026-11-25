@@ -216,7 +216,7 @@ describe.each([
             tool_name: 'submit_feedback',
             ...(capture ? { feedback: ' email ann@example.com ' } : {}),
           },
-          _meta: { 'com.rudderstack/interaction_id': 'joined' },
+          _meta: { 'com.rudderstack/interaction_id': '3f2c8a9e-5b1d-4c7a-9e2f-6a8b0c1d2e3f' },
         });
         expect(result.isError).toBeFalsy();
         expect(result.content).toEqual([
@@ -236,7 +236,7 @@ describe.each([
           oauth_client_id: 'oauth',
           auth_method: 'oauth',
           feedback_tool_name: 'submit_feedback',
-          interaction_id: 'joined',
+          interaction_id: '3f2c8a9e-5b1d-4c7a-9e2f-6a8b0c1d2e3f',
         });
         expect(event.properties).not.toHaveProperty('capability');
         if (capture) expect(event.properties.feedback_text).toBe('email [email]');

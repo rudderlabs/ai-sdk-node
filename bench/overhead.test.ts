@@ -1,6 +1,7 @@
 // Per-interaction and per-MCP-call overhead. Run with `npm run bench`; BENCH_OPS and BENCH_BATCHES
 // scale it, `-t <scenario>` picks scenarios. The same scenario IDs run in the Python and Go SDKs.
 
+import { randomUUID } from 'node:crypto';
 import type OpenAI from 'openai';
 import { afterAll, it } from 'vitest';
 import { aiInteraction, configure } from '../src/index.ts';
@@ -157,13 +158,12 @@ it(
     const server = mcpServer('bench-mcp');
     wrapMcpServer(server, { analytics: nullAnalytics });
     const wrapped = await connectMcp(server);
-    let n = 0;
     // A new interaction ID per call, as from an agent answering many users.
     const call = (client: typeof plain) =>
       client.callTool({
         name: 'lookup_order',
         arguments: { order: 'A-1' },
-        _meta: { 'com.rudderstack/interaction_id': `bench-${String(n++)}` },
+        _meta: { 'com.rudderstack/interaction_id': randomUUID() },
       });
     try {
       await bench({

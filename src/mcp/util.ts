@@ -1,13 +1,13 @@
 /** Pure helpers for the MCP server integration: `_meta` reading, result sizes, schema checks. */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { hasSensitive, redactText } from '../core/redact.js';
+import { hasSensitive, MAX_MASKED_CODE_POINTS, maskText, redactText } from '../core/redact.js';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- JSON-RPC payloads are untyped wire data */
 
 export type Json = Record<string, any>;
 
-/** Longest ID or name read off the wire (`_meta` values, session, tool); longer values are cut. */
+/** Longest ID or name read off the wire (session, tool, identify results); longer values are cut. */
 export const MAX_ID_LENGTH = 256;
 /** Longest label (`delivery_mode`, `failure_reason`, an argument or capability name). */
 export const MAX_LABEL_LENGTH = 64;
@@ -40,14 +40,60 @@ export function cap(text: string, max: number): string {
 export const opaque = (v: unknown, max = MAX_ID_LENGTH): string | undefined =>
   typeof v === 'string' ? cap(v.replace(WHITE_SPACE_TRIM, ''), max) || undefined : undefined;
 
-/** Client labels: remove Unicode Cc, normalize Unicode White_Space, then cap code points. */
-export function clientLabel(value: unknown): string | undefined {
+/** Client metadata clean-up: remove Unicode Cc, then normalize Unicode White_Space and trim. */
+function cleanClient(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
-  const cleaned = value
-    .replace(/\p{Cc}/gu, '')
-    .replace(/\p{White_Space}+/gu, ' ')
-    .replace(/^ +| +$/g, '');
-  return cap(cleaned, MAX_LABEL_LENGTH) || undefined;
+  return (
+    value
+      .replace(/\p{Cc}/gu, '')
+      .replace(/\p{White_Space}+/gu, ' ')
+      .replace(/^ +| +$/g, '') || undefined
+  );
+}
+
+/** Cuts masked text to `max` code points; withheld when the cut exposes a pattern the removed text kept from matching. */
+function cutUnexposed(masked: string, max: number): string | undefined {
+  const cut = cap(masked, max);
+  return hasSensitive(cut) ? undefined : cut;
+}
+
+/**
+ * `client_name` and `client_title` (spec/fixtures/mcp-client-info-v0.1.json): cleaned, masked with
+ * the built-in rules only (never the app's hook), then cut; withheld when masking withholds or
+ * the masked text still looks sensitive, before or after the cut.
+ */
+export function clientText(value: unknown): string | undefined {
+  const cleaned = cleanClient(value);
+  const masked = cleaned === undefined ? undefined : maskText(cleaned);
+  return masked && !hasSensitive(masked) ? cutUnexposed(masked, MAX_LABEL_LENGTH) : undefined;
+}
+
+/**
+ * Agent-written opt-in text (`call_reason`, `capability_detail`, `feedback_text`): trimmed, masked
+ * like other opt-in text, then cut to `max` code points; withheld when masking fails or the text
+ * still looks sensitive, before or after the cut.
+ */
+export function agentText(text: string, max: number): string | undefined {
+  const trimmed = text.trim();
+  if (overMaskCap(trimmed)) return undefined;
+  const masked = redactText(trimmed);
+  return masked && !hasSensitive(masked) ? cutUnexposed(masked, max) : undefined;
+}
+
+/** Over the masking cap: withheld without scanning, with redaction on or off. */
+function overMaskCap(text: string): boolean {
+  if (text.length <= MAX_MASKED_CODE_POINTS) return false;
+  let n = 0;
+  for (const _ of text) if (++n > MAX_MASKED_CODE_POINTS) return true;
+  return false;
+}
+
+/** `client_version`: cleaned, then kept only as a version the built-in rules leave unchanged. */
+export function clientVersion(value: unknown): string | undefined {
+  const cleaned = cleanClient(value);
+  return cleaned && USER_AGENT_VERSION.test(cleaned) && !hasSensitive(cleaned)
+    ? cleaned
+    : undefined;
 }
 
 /** `_meta` objects whose `model` names the calling model, in precedence order: SEP-2817, then Codex CLI. */
@@ -92,7 +138,8 @@ export function callerModel(meta: unknown): Json {
       value.length <= MAX_LABEL_LENGTH &&
       CALLER_MODEL.test(value) &&
       !CALLER_MODEL_UNKNOWN_PREFIXES.some((prefix) => lower.startsWith(prefix)) &&
-      !CALLER_MODEL_UNKNOWN_EXTENSIONS.some((extension) => lower.endsWith(extension));
+      !CALLER_MODEL_UNKNOWN_EXTENSIONS.some((extension) => lower.endsWith(extension)) &&
+      !hasSensitive(value); // an SSN, an sk- key or an IP also fits the pattern
     return { caller_model: valid ? value : 'unknown', caller_model_source: 'client_metadata' };
   }
   return {};
@@ -166,13 +213,23 @@ export function traceIdFromTraceparent(value: unknown): string | undefined {
   return /^0+$/.test(traceId) || /^0+$/.test(parentId) ? undefined : traceId;
 }
 
+const CLIENT_ID =
+  /^(?:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}|[0-9A-Fa-f]{32})$/;
+
+/** A client-sent `_meta` ID, trimmed: kept only as a UUID or 32 hex digits, never all zeros. */
+function clientId(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const id = value.replace(WHITE_SPACE_TRIM, '');
+  return CLIENT_ID.test(id) && /[1-9A-Fa-f]/.test(id) ? id : undefined;
+}
+
 /** `interaction_id` and `trace_id` from a request's `_meta`; nothing else is read. */
 export function joinIds(meta: unknown): { interactionId?: string; traceId?: string } {
   if (!isObject(meta)) return {};
   const out: { interactionId?: string; traceId?: string } = {};
-  const interactionId = opaque(meta[META_INTERACTION_ID]);
+  const interactionId = clientId(meta[META_INTERACTION_ID]);
   if (interactionId) out.interactionId = interactionId;
-  const traceId = traceIdFromTraceparent(meta[META_TRACEPARENT]) ?? opaque(meta[META_TRACE_ID]);
+  const traceId = traceIdFromTraceparent(meta[META_TRACEPARENT]) ?? clientId(meta[META_TRACE_ID]);
   if (traceId) out.traceId = traceId;
   return out;
 }
@@ -380,7 +437,7 @@ export function clientFromUserAgent(
 /**
  * `error_message` of a failed request (spec/fixtures/mcp-error-message-v0.1.json): an `isError`
  * result's text content, or a JSON-RPC `{ error }`'s message; masked, then capped. Withheld when
- * empty, when masking fails or when the masked text still looks sensitive.
+ * empty, when masking fails or when the masked text still looks sensitive, before or after the cap.
  */
 export function errorMessage(failure: {
   result?: Json | undefined;
@@ -396,7 +453,7 @@ export function errorMessage(failure: {
           .join('\n')
       : undefined;
   const trimmed = text?.trim();
-  if (!trimmed) return undefined;
+  if (!trimmed || overMaskCap(trimmed)) return undefined;
   const masked = redactText(trimmed);
-  return masked && !hasSensitive(masked) ? cap(masked, MAX_TEXT_LENGTH) || undefined : undefined;
+  return masked && !hasSensitive(masked) ? cutUnexposed(masked, MAX_TEXT_LENGTH) : undefined;
 }

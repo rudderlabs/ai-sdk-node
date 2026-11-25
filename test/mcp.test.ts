@@ -39,6 +39,8 @@ import { checkedClient, setup, type FakeAnalytics } from './helpers.ts';
 
 const CLIENT_INFO = { name: 'test-client', title: 'Test Client', version: '1.2.3' };
 const TRACEPARENT = '00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01';
+/** A client's interaction ID counts only as a UUID or 32 hex digits. */
+const INTERACTION = '3f2c8a9e-5b1d-4c7a-9e2f-6a8b0c1d2e3f';
 const closers: Array<() => Promise<unknown>> = [];
 
 afterEach(async () => {
@@ -156,7 +158,7 @@ describe('wrapMcpServer: clients', () => {
   it('keeps counting across servers rebuilt per request with the same name', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     const analytics = setup();
-    const _meta = { 'com.rudderstack/interaction_id': 'int_shared' };
+    const _meta = { 'com.rudderstack/interaction_id': INTERACTION };
     for (let i = 0; i < 3; i++) {
       const { server } = workspaceServer();
       wrapMcpServer(server);
@@ -175,7 +177,7 @@ describe('wrapMcpServer: clients', () => {
 
   it('keeps call counters apart for different server names', async () => {
     const analytics = setup();
-    const _meta = { 'com.rudderstack/interaction_id': 'int_shared' };
+    const _meta = { 'com.rudderstack/interaction_id': INTERACTION };
     for (const name of ['workspace-mcp', 'billing-mcp']) {
       const { server } = workspaceServer(name);
       wrapMcpServer(server);
@@ -192,7 +194,7 @@ describe('wrapMcpServer: clients', () => {
   it('keeps state when a server is wrapped again, with the new options', async () => {
     const { server } = workspaceServer();
     const analytics = wrap(server);
-    const _meta = { 'com.rudderstack/interaction_id': 'int_shared' };
+    const _meta = { 'com.rudderstack/interaction_id': INTERACTION };
     const first = await connect(server);
     await first.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' }, _meta });
     await first.close();
@@ -308,7 +310,7 @@ describe('wrapMcpServer: tool calls', () => {
     const analytics = wrap(server);
     const client = await connect(server);
     const _meta = {
-      'com.rudderstack/interaction_id': 'int_1',
+      'com.rudderstack/interaction_id': INTERACTION,
       traceparent: TRACEPARENT,
       'com.rudderstack/other': 'never-copied',
       progressToken: 7,
@@ -329,14 +331,14 @@ describe('wrapMcpServer: tool calls', () => {
     expect(calls[0]).not.toHaveProperty('ms_since_previous_call');
     expect(calls[1]!.ms_since_previous_call).toBeGreaterThanOrEqual(0);
     expect(calls[0]).toMatchObject({
-      interaction_id: 'int_1',
+      interaction_id: INTERACTION,
       trace_id: '4bf92f3577b34da6a3ce929d0e0e4736',
       progress_requested: true,
     });
     expect(JSON.stringify(analytics.events)).not.toContain('never-copied');
   });
 
-  it('falls back to com.rudderstack/trace_id and caps opaque _meta values', async () => {
+  it('falls back to a 32-hex com.rudderstack/trace_id and mints over any other interaction_id', async () => {
     const { server } = workspaceServer();
     const analytics = wrap(server);
     const client = await connect(server);
@@ -345,13 +347,16 @@ describe('wrapMcpServer: tool calls', () => {
       arguments: { workspace_id: 'w' },
       _meta: {
         traceparent: '00-00000000000000000000000000000000-00f067aa0ba902b7-01',
-        'com.rudderstack/trace_id': 'lf-trace-1',
+        'com.rudderstack/trace_id': '0AF7651916CD43DD8448EB211C80319C',
         'com.rudderstack/interaction_id': 'x'.repeat(1000),
       },
     });
     const p = props(analytics, 'mcp_tool_called');
-    expect(p.trace_id).toBe('lf-trace-1');
-    expect(p.interaction_id).toBe('x'.repeat(256));
+    expect(p.trace_id).toBe('0AF7651916CD43DD8448EB211C80319C');
+    expect(p.interaction_id).toMatch(
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
+    expect(p).not.toHaveProperty('call_index');
   });
 
   it('reports a tool that throws as an error result', async () => {
@@ -515,7 +520,7 @@ describe('wrapMcpServer: tool calls', () => {
     const client = await connect(server);
     configure({ limits: { maxMapEntries: 1000 } });
     onTestFinished(() => configure({ limits: null }));
-    const _meta = { 'com.rudderstack/interaction_id': 'int_hashes' };
+    const _meta = { 'com.rudderstack/interaction_id': INTERACTION };
     const list = (id: string) =>
       client.callTool({ name: 'list_destinations', arguments: { workspace_id: id }, _meta });
     await list('w0');
@@ -689,6 +694,20 @@ describe('wrapMcpServer: request_context', () => {
       expect(reason).toHaveLength(200);
     },
   );
+
+  it('withholds call_reason when the cut leaves a pattern', async () => {
+    const { server } = workspaceServer();
+    const analytics = wrap(server, { requestContext: true, captureContent: true });
+    const client = await connect(server);
+    await client.callTool({
+      name: 'list_destinations',
+      arguments: {
+        workspace_id: 'w',
+        request_context: { call_reason: `${'x'.repeat(187)} 415-555-0100-9` },
+      },
+    });
+    expect(props(analytics, 'mcp_tool_called')).not.toHaveProperty('call_reason');
+  });
 
   it.each([undefined, false, true, {}])(
     'leaves native context alone with requestContext %s',
@@ -908,7 +927,7 @@ describe('wrapMcpServer: declared tool events and capability requests', () => {
     const result = await client.callTool({
       name: 'request_capability',
       arguments: { capability: 'bulk_export', detail: 'export all' },
-      _meta: { 'com.rudderstack/interaction_id': 'int_9' },
+      _meta: { 'com.rudderstack/interaction_id': INTERACTION },
     });
     expect(result.isError).toBeFalsy();
     await client.callTool({ name: 'request_capability', arguments: { capability: 'teleport' } });
@@ -916,7 +935,7 @@ describe('wrapMcpServer: declared tool events and capability requests', () => {
     expect(known).toMatchObject({
       capability: 'bulk_export',
       client_name: 'test-client',
-      interaction_id: 'int_9',
+      interaction_id: INTERACTION,
     });
     expect(other).toMatchObject({ capability: 'other' });
     expect(analytics.named('mcp_tool_called')).toHaveLength(0);
@@ -933,7 +952,12 @@ describe('wrapMcpServer: declared tool events and capability requests', () => {
     const { tools } = await client.listTools();
     const tool = tools.find((t) => t.name === 'request_capability')!;
     expect(Object.keys(tool.inputSchema.properties!)).toEqual(['capability', 'detail']);
-    for (const detail of ['merge two workspaces', 'email ann@example.com']) {
+    // The cut must not expose a pattern the removed text kept from matching.
+    for (const detail of [
+      'merge two workspaces',
+      'email ann@example.com',
+      `${'x'.repeat(187)} 415-555-0100-9`,
+    ]) {
       await client.callTool({
         name: 'request_capability',
         arguments: { capability: 'other', detail },
@@ -947,6 +971,7 @@ describe('wrapMcpServer: declared tool events and capability requests', () => {
     expect(events.map((p) => p.capability_detail)).toEqual([
       'merge two workspaces',
       'email [email]',
+      undefined,
       undefined,
     ]);
     // With masking off, text that still looks sensitive is withheld.
@@ -1575,7 +1600,7 @@ describe('wrapMcpServer: limits (maxMapEntries)', () => {
 
   it('caps the argument hashes of a server across its scopes', async () => {
     const { reports, analytics, client } = await oneTool();
-    const _meta = { 'com.rudderstack/interaction_id': 'int_1' };
+    const _meta = { 'com.rudderstack/interaction_id': INTERACTION };
     for (const workspace_id of ['w1', 'w2', 'w3', 'w1'])
       await client.callTool({ name: 'list_destinations', arguments: { workspace_id }, _meta });
     expect(callState('one-tool').argHashes.size).toBe(2);
