@@ -2500,6 +2500,58 @@ describe('blocking call pause regressions', () => {
     },
   );
 
+  // Recorded order: the session's running status, the primary thread's, then the prompt.
+  const recorded = (type: string, p: string): Json[] => [
+    { type: 'session.status_running', id: `${p}-running` },
+    { type, id: `${p}-thread`, session_thread_id: 'sthr_main' },
+    { type: 'user.message', id: `${p}-prompt`, content: [{ type: 'text', text: `${p} prompt` }] },
+    {
+      type: 'span.model_request_end',
+      id: `${p}-model`,
+      model_usage: { input_tokens: 10, output_tokens: 2 },
+    },
+  ];
+  const endTurn = (p: string): Json => ({
+    type: 'session.status_idle',
+    id: `${p}-done`,
+    stop_reason: { type: 'end_turn' },
+  });
+
+  it.each(['session.thread_status_running', 'session.thread_status_rescheduled'])(
+    'a %s before the prompt leaves the prompt to the evaluator',
+    async (type) => {
+      const prompts: Array<string | undefined> = [];
+      setup({
+        limits: null,
+        evaluator: (t) => {
+          prompts.push(t.prompt);
+          return null;
+        },
+      });
+      await stream([...recorded(type, 'one'), endTurn('one')]);
+      await vi.waitFor(() => expect(prompts).toEqual(['one prompt']));
+    },
+  );
+
+  it.each(['session.thread_status_running', 'session.thread_status_rescheduled'])(
+    'a %s before a new prompt leaves a cancelled caller-owned turn behind',
+    async (type) => {
+      const analytics = setup({ limits: null });
+      await runOwned('interaction', async () => {
+        await stream([
+          ...recorded(type, 'one'),
+          { type: 'user.interrupt', id: 'one-interrupt' },
+          endTurn('one'),
+        ]);
+        await stream([...recorded(type, 'two'), endTurn('two')]);
+      });
+      expect(analytics.response()).toMatchObject({
+        response_status: 'success',
+        llm_call_count: 2,
+      });
+    },
+  );
+
   it.each(
     (['adapter', 'interaction'] as const).flatMap((owner) =>
       pairs.flatMap(({ kind, kinds }) =>

@@ -437,12 +437,14 @@ export class SessionTracker {
           if (at !== undefined) this.#turn.lastAt = at;
         } else if (this.#runningOwner === undefined) this.#running(at);
         return;
-      // A thread running again resumes the session's turn (a reconnect can miss the session's own
-      // status), but never starts one: a child can run outside the primary's turns.
+      // A thread running again resumes a waiting turn as the session's status does (a reconnect can
+      // miss that one), but opens none: the turn opens with its next event, such as its prompt.
       case 'session.thread_status_running':
       case 'session.thread_status_rescheduled':
-        if (this.#turn || this.#hasCarriedState() || this.#runningOwner !== undefined)
-          this.#open(type, at);
+        if (this.#turn) {
+          this.#resuming(this.#turn);
+          if (at !== undefined) this.#turn.lastAt = at;
+        } else if (this.#runningOwner === undefined && this.#hasCarriedState()) this.#running(at);
         return;
       // Only a turn in progress sends these: they start it.
       case 'agent.thinking':
@@ -706,8 +708,6 @@ export class SessionTracker {
       running ||
       type === 'session.status_running' ||
       type === 'session.status_rescheduled' ||
-      type === 'session.thread_status_running' ||
-      type === 'session.thread_status_rescheduled' ||
       type.startsWith('agent.') ||
       type === 'span.model_request_start'
     )
