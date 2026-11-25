@@ -21,6 +21,8 @@ import { setup, FakeAnalytics } from './helpers.ts';
 /* eslint-disable @typescript-eslint/no-deprecated -- legacy elicitation is covered on purpose */
 const sha = (text: string) =>
   `sha256:${createHash('sha256').update(text, 'utf8').digest('hex').slice(0, 16)}`;
+/** A client's interaction ID counts only as a UUID or 32 hex digits. */
+const INTERACTION = '3f2c8a9e-5b1d-4c7a-9e2f-6a8b0c1d2e3f';
 const captured: FakeAnalytics[] = [];
 const closers: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -255,7 +257,7 @@ describe.each(['v1', 'v2'] as const)('MCP event hardening (%s)', (sdk) => {
           true,
         );
         const _meta = {
-          'com.rudderstack/interaction_id': 'shared-interaction',
+          'com.rudderstack/interaction_id': INTERACTION,
           'io.modelcontextprotocol/protocolVersion': '2026-07-28',
           'io.modelcontextprotocol/clientInfo': { name: 'client', version: '1' },
           'io.modelcontextprotocol/clientCapabilities': { elicitation: { form: {} } },
@@ -341,7 +343,7 @@ describe.each(['v1', 'v2'] as const)('MCP event hardening (%s)', (sdk) => {
         true,
       );
       const _meta = {
-        'com.rudderstack/interaction_id': 'shared-interaction',
+        'com.rudderstack/interaction_id': INTERACTION,
         'io.modelcontextprotocol/protocolVersion': '2026-07-28',
         'io.modelcontextprotocol/clientInfo': { name: 'client', version: '1' },
         'io.modelcontextprotocol/clientCapabilities': { elicitation: { form: {} } },
@@ -364,7 +366,7 @@ describe.each(['v1', 'v2'] as const)('MCP event hardening (%s)', (sdk) => {
         true,
       );
       const _meta = {
-        'com.rudderstack/interaction_id': 'shared-interaction',
+        'com.rudderstack/interaction_id': INTERACTION,
         'io.modelcontextprotocol/protocolVersion': '2026-07-28',
         'io.modelcontextprotocol/clientInfo': { name: 'client', version: '1' },
         'io.modelcontextprotocol/clientCapabilities': { elicitation: { form: {} } },
@@ -401,7 +403,8 @@ describe.each(['v1', 'v2'] as const)('MCP event hardening (%s)', (sdk) => {
     ['😀'.repeat(100), '😀'.repeat(64)],
     ['\u0007\n ', undefined],
     ['a'.repeat(63) + ' b', 'a'.repeat(63) + ' '],
-  ])('cleans all client labels %j', async (input, expected) => {
+    ['agent for jane.doe@example.com', 'agent for [email]'],
+  ])('cleans and masks all client labels %j; none is a version', async (input, expected) => {
     const { analytics, rpc, server } = await connect(
       { mcpEvents: true },
       { name: input, title: input, version: input },
@@ -417,11 +420,12 @@ describe.each(['v1', 'v2'] as const)('MCP event hardening (%s)', (sdk) => {
     for (const event of ['mcp_client_seen', 'mcp_tool_called', 'mcp_event_subscription_changed']) {
       const p = analytics.one(event).properties;
       for (const key of event === 'mcp_client_seen'
-        ? ['client_name', 'client_title', 'client_version']
+        ? ['client_name', 'client_title']
         : ['client_name']) {
         if (expected) expect(p[key]).toBe(expected);
         else expect(p).not.toHaveProperty(key);
       }
+      expect(p).not.toHaveProperty('client_version');
     }
     expect(analytics.one('mcp_event_subscription_changed').properties.argument_keys).toEqual([
       'unknown',

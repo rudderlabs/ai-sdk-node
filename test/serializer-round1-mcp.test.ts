@@ -66,7 +66,7 @@ async function harness(v2: boolean, transport: string, properties: any) {
       params: {
         name: 'lookup',
         arguments: {},
-        _meta: { 'com.rudderstack/interaction_id': 'round1-scope' },
+        _meta: { 'com.rudderstack/interaction_id': '3f2c8a9e-5b1d-4c7a-9e2f-6a8b0c1d2e3f' },
       },
     });
     await tick();

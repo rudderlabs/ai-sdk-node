@@ -427,7 +427,7 @@ describe.each(['v1', 'v2'] as const)('MCP parity rules (%s)', (sdk) => {
   });
 });
 
-const SESSION_META = { 'com.rudderstack/interaction_id': 'shared-interaction' };
+const SESSION_META = { 'com.rudderstack/interaction_id': '3f2c8a9e-5b1d-4c7a-9e2f-6a8b0c1d2e3f' };
 
 describe('callback properties (R2b)', () => {
   it('cleans aliases, binds request_id to the request and emits snake_case only', async () => {
@@ -531,18 +531,18 @@ describe('elicitation continuations (R4)', () => {
       inputResponses: { confirm: { action: 'accept' } },
     };
     vi.useFakeTimers({ toFake: ['Date'] });
-    await call('session-1');
-    await call('session-2', answer);
+    await call(`3f2c8a9e-5b1d-4c7a-9e2f-6a8b0c1d2e31`);
+    await call(`3f2c8a9e-5b1d-4c7a-9e2f-6a8b0c1d2e32`, answer);
     expect(analytics.named('mcp_elicitation_completed').at(-1)?.properties).not.toHaveProperty(
       'request_id',
     );
-    await call('session-1', answer);
+    await call(`3f2c8a9e-5b1d-4c7a-9e2f-6a8b0c1d2e31`, answer);
     expect(analytics.named('mcp_elicitation_completed').at(-1)?.properties.request_id).toBe(
       'sha256:82f3e9c695dc6b8d',
     );
-    await call('session-3');
+    await call(`3f2c8a9e-5b1d-4c7a-9e2f-6a8b0c1d2e33`);
     vi.setSystemTime(Date.now() + 3_600_001);
-    await call('session-3', answer);
+    await call(`3f2c8a9e-5b1d-4c7a-9e2f-6a8b0c1d2e33`, answer);
     expect(analytics.named('mcp_elicitation_completed').at(-1)?.properties).not.toHaveProperty(
       'request_id',
     );

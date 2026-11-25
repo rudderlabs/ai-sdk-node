@@ -524,7 +524,7 @@ it.each(
         name: 'lookup',
         arguments: {},
         ...(scope === 'interaction'
-          ? { _meta: { 'com.rudderstack/interaction_id': 'timing-interaction' } }
+          ? { _meta: { 'com.rudderstack/interaction_id': '3f2c8a9e-5b1d-4c7a-9e2f-6a8b0c1d2e3f' } }
           : {}),
       },
     });

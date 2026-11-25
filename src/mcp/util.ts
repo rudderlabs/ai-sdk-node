@@ -1,13 +1,13 @@
 /** Pure helpers for the MCP server integration: `_meta` reading, result sizes, schema checks. */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { hasSensitive, redactText } from '../core/redact.js';
+import { hasSensitive, maskText, redactText } from '../core/redact.js';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- JSON-RPC payloads are untyped wire data */
 
 export type Json = Record<string, any>;
 
-/** Longest ID or name read off the wire (`_meta` values, session, tool); longer values are cut. */
+/** Longest ID or name read off the wire (session, tool, identify results); longer values are cut. */
 export const MAX_ID_LENGTH = 256;
 /** Longest label (`delivery_mode`, `failure_reason`, an argument or capability name). */
 export const MAX_LABEL_LENGTH = 64;
@@ -40,14 +40,34 @@ export function cap(text: string, max: number): string {
 export const opaque = (v: unknown, max = MAX_ID_LENGTH): string | undefined =>
   typeof v === 'string' ? cap(v.replace(WHITE_SPACE_TRIM, ''), max) || undefined : undefined;
 
-/** Client labels: remove Unicode Cc, normalize Unicode White_Space, then cap code points. */
-export function clientLabel(value: unknown): string | undefined {
+/** Client metadata clean-up: remove Unicode Cc, then normalize Unicode White_Space and trim. */
+function cleanClient(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
-  const cleaned = value
-    .replace(/\p{Cc}/gu, '')
-    .replace(/\p{White_Space}+/gu, ' ')
-    .replace(/^ +| +$/g, '');
-  return cap(cleaned, MAX_LABEL_LENGTH) || undefined;
+  return (
+    value
+      .replace(/\p{Cc}/gu, '')
+      .replace(/\p{White_Space}+/gu, ' ')
+      .replace(/^ +| +$/g, '') || undefined
+  );
+}
+
+/**
+ * `client_name` and `client_title` (spec/fixtures/mcp-client-info-v0.1.json): cleaned, masked with
+ * the built-in rules only (never the app's hook), then cut; withheld when masking withholds or
+ * the masked text still looks sensitive.
+ */
+export function clientText(value: unknown): string | undefined {
+  const cleaned = cleanClient(value);
+  const masked = cleaned === undefined ? undefined : maskText(cleaned);
+  return masked && !hasSensitive(masked) ? cap(masked, MAX_LABEL_LENGTH) : undefined;
+}
+
+/** `client_version`: cleaned, then kept only as a version the built-in rules leave unchanged. */
+export function clientVersion(value: unknown): string | undefined {
+  const cleaned = cleanClient(value);
+  return cleaned && USER_AGENT_VERSION.test(cleaned) && !hasSensitive(cleaned)
+    ? cleaned
+    : undefined;
 }
 
 /** `_meta` objects whose `model` names the calling model, in precedence order: SEP-2817, then Codex CLI. */
@@ -166,13 +186,23 @@ export function traceIdFromTraceparent(value: unknown): string | undefined {
   return /^0+$/.test(traceId) || /^0+$/.test(parentId) ? undefined : traceId;
 }
 
+const CLIENT_ID =
+  /^(?:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}|[0-9A-Fa-f]{32})$/;
+
+/** A client-sent `_meta` ID, trimmed: kept only as a UUID or 32 hex digits, never all zeros. */
+function clientId(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const id = value.replace(WHITE_SPACE_TRIM, '');
+  return CLIENT_ID.test(id) && /[1-9A-Fa-f]/.test(id) ? id : undefined;
+}
+
 /** `interaction_id` and `trace_id` from a request's `_meta`; nothing else is read. */
 export function joinIds(meta: unknown): { interactionId?: string; traceId?: string } {
   if (!isObject(meta)) return {};
   const out: { interactionId?: string; traceId?: string } = {};
-  const interactionId = opaque(meta[META_INTERACTION_ID]);
+  const interactionId = clientId(meta[META_INTERACTION_ID]);
   if (interactionId) out.interactionId = interactionId;
-  const traceId = traceIdFromTraceparent(meta[META_TRACEPARENT]) ?? opaque(meta[META_TRACE_ID]);
+  const traceId = traceIdFromTraceparent(meta[META_TRACEPARENT]) ?? clientId(meta[META_TRACE_ID]);
   if (traceId) out.traceId = traceId;
   return out;
 }

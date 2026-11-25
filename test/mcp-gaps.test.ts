@@ -1173,7 +1173,7 @@ it('keeps retry_count counting repeats, including successful stateless calls wit
     await rpc('tools/call', {
       name: 'lookup',
       arguments: {},
-      _meta: { 'com.rudderstack/interaction_id': 'shared' },
+      _meta: { 'com.rudderstack/interaction_id': '3f2c8a9e-5b1d-4c7a-9e2f-6a8b0c1d2e3f' },
     });
   await rpc('tools/call', { name: 'lookup', arguments: {} });
   expect(analytics.named('mcp_tool_called').map((e) => e.properties.retry_count)).toEqual([

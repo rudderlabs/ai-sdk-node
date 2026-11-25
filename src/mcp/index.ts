@@ -63,7 +63,8 @@ import {
   cap,
   capabilityNames,
   clientFromUserAgent,
-  clientLabel,
+  clientText,
+  clientVersion,
   eventRequestId,
   registeredNames,
   closedList,
@@ -556,6 +557,12 @@ function put(target: Json, key: string, value: unknown): void {
   if (value !== undefined && value !== null && value !== '') target[key] = value;
 }
 
+/** A client source's name and version under the client metadata rules; either may be absent. */
+const checkedClient = (info: unknown): McpClientInfo => ({
+  name: clientText((info as Json | null | undefined)?.name),
+  version: clientVersion((info as Json | null | undefined)?.version),
+});
+
 /** The `mcp_tool_called` property name for a request method's subject. */
 const EVENT_OF: Record<string, [event: string, nameKey: string]> = {
   'tools/call': ['mcp_tool_called', 'tool_name'],
@@ -829,14 +836,17 @@ class Connection {
     // The connection's client belongs to whoever initialized it, never to another caller.
     const connectionClient =
       resolved && this.clientOwner === ownerKey(id) ? this.client : undefined;
-    let client = [initClient, metaClient, connectionClient].find(
-      (info) => clientLabel(info?.name) ?? clientLabel(info?.version),
-    );
-    if (!clientLabel(client?.name) && !clientLabel(client?.version) && this.options.resolveClient) {
+    // A source whose name and version both fail the client metadata rules is skipped.
+    let client: McpClientInfo | undefined;
+    for (const info of [initClient, metaClient, connectionClient]) {
+      client = checkedClient(info);
+      if (client.name ?? client.version) break;
+    }
+    if (!client?.name && !client?.version && this.options.resolveClient) {
       try {
         const found = this.options.resolveClient(identifyCtx);
         // Read both inside the guard: a throwing getter falls through to the later sources.
-        client = { name: found?.name, version: found?.version };
+        client = checkedClient(found);
       } catch (err) {
         reportError('user_callback', 'mcp.resolveClient', err);
       }
@@ -850,8 +860,8 @@ class Connection {
     put(base, 'server_name', this.server.name);
     put(base, 'server_version', this.server.version);
     put(base, 'account_id', id.accountId);
-    put(base, 'client_name', clientLabel(client?.name));
-    put(base, 'client_version', clientLabel(client?.version));
+    put(base, 'client_name', client?.name);
+    put(base, 'client_version', client?.version);
     put(
       base,
       'protocol_version',
@@ -887,8 +897,9 @@ class Connection {
       !str(ctx.base.client_version) &&
       this.clientOwner === ownerKey(id)
     ) {
-      put(ctx.base, 'client_name', clientLabel(this.client?.name));
-      put(ctx.base, 'client_version', clientLabel(this.client?.version));
+      const client = checkedClient(this.client);
+      put(ctx.base, 'client_name', client.name);
+      put(ctx.base, 'client_version', client.version);
     }
     if (
       !useRemembered ||
@@ -923,8 +934,7 @@ class Connection {
       return;
     }
     const key = clientKey(id);
-    const name = clientLabel(client?.name);
-    const version = clientLabel(client?.version);
+    const { name, version } = checkedClient(client);
     if (!remember || key === undefined || (!name && !version)) return;
     const existing = this.wrapped.state.clients.get(key);
     if (existing && existing.sequence > sequence) return;
@@ -982,18 +992,14 @@ class Connection {
             return;
           }
           // Read both before assigning: any throwing getter falls through to the User-Agent.
-          const foundName = clientLabel(found?.name);
-          const foundVersion = clientLabel(found?.version);
-          name = foundName;
-          version = foundVersion;
+          ({ name, version } = checkedClient(found));
         } catch (err) {
           reportError('user_callback', 'mcp.clientInfoFallback', err);
         }
-      if (!name && !version) {
-        const client = clientFromUserAgent(this.wrapped.adapter.header(extra, 'user-agent'));
-        name = clientLabel(client?.name);
-        version = clientLabel(client?.version);
-      }
+      if (!name && !version)
+        ({ name, version } = checkedClient(
+          clientFromUserAgent(this.wrapped.adapter.header(extra, 'user-agent')),
+        ));
       requestClient.name = name;
       requestClient.version = version;
       put(ctx.base, 'client_name', requestClient.name);
@@ -1441,7 +1447,7 @@ class Connection {
     p.server_name = this.server.name;
     put(p, 'server_version', this.server.version);
     put(p, 'client_name', str(client.name));
-    put(p, 'client_title', clientLabel(client.title));
+    put(p, 'client_title', clientText(client.title));
     put(p, 'client_version', str(client.version));
     if (capabilities) p.client_capabilities = capabilities;
     put(p, 'protocol_version', ctx.base.protocol_version);
@@ -2048,7 +2054,7 @@ class Connection {
           break;
         }
         case 'clienttitle':
-          put(custom, 'client_title', clientLabel(value));
+          put(custom, 'client_title', clientText(value));
           break;
       }
     }
@@ -2608,7 +2614,7 @@ export function trackMcpEventSubscription(
     if (typeof change.historyTruncated === 'boolean') p.history_truncated = change.historyTruncated;
     put(p, 'failure_reason', opaque(change.failureReason, MAX_LABEL_LENGTH));
     put(p, 'mcp_session_id', opaque(change.sessionId));
-    put(p, 'client_name', clientLabel(change.clientName));
+    put(p, 'client_name', clientText(change.clientName));
     Object.assign(p, base);
     send(ctx, 'mcp_event_subscription_changed', p);
     const key = JSON.stringify([

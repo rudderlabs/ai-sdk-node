@@ -7,7 +7,7 @@ import { configure } from '../../src/index.ts';
 import { INTERACTION_ID_META, mcpMeta, TRACE_ID_META } from '../../src/internal/mcp-meta.ts';
 import { wrapMcpServer } from '../../src/mcp/index.ts';
 import { resetMcpMemory } from '../../src/mcp/memory.ts';
-import { joinIds, MAX_ID_LENGTH, traceIdFromTraceparent } from '../../src/mcp/util.ts';
+import { joinIds, traceIdFromTraceparent } from '../../src/mcp/util.ts';
 import { connectMcp, mcpServer } from '../../bench/support.ts';
 import { Collect, runs, specErrors } from './support.ts';
 
@@ -23,21 +23,23 @@ const hex = (length: number): fc.Arbitrary<string> =>
 const traceparent = fc
   .tuple(hex(32), hex(16), fc.constantFrom('00', '01'))
   .map(([trace, parent, flags]) => ({ trace, value: `00-${trace}-${parent}-${flags}` }));
-/** IDs as an agent sends them: non-empty, no surrounding space, within the cap. */
+/** IDs as an agent sends them: a UUID or 32 hex digits, in either case. */
 const id = fc.oneof(
   fc.uuid(),
-  fc
-    .string({ minLength: 1, maxLength: MAX_ID_LENGTH })
-    .filter((s) => s.trim() === s && s.length > 0),
+  hex(32),
+  hex(32).map((s) => s.toUpperCase()),
 );
+/** The only client-sent IDs the join keeps. */
+const CLIENT_ID =
+  /^(?:[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}|[0-9A-Fa-f]{32})$/;
 /** Anything a client could put in `_meta`, sometimes with the keys the join reads. */
 const anyMeta = fc
   .tuple(
     fc.dictionary(fc.string(), fc.jsonValue({ maxDepth: 2 }), { maxKeys: 6 }),
     fc.record(
       {
-        [INTERACTION_ID_META]: fc.oneof(id, fc.jsonValue({ maxDepth: 1 })),
-        [TRACE_ID_META]: fc.oneof(hex(32), fc.jsonValue({ maxDepth: 1 })),
+        [INTERACTION_ID_META]: fc.oneof(id, fc.string(), fc.jsonValue({ maxDepth: 1 })),
+        [TRACE_ID_META]: fc.oneof(id, fc.string(), fc.jsonValue({ maxDepth: 1 })),
         traceparent: fc.oneof(
           traceparent.map((t) => t.value),
           fc.string(),
@@ -54,15 +56,14 @@ const anyMeta = fc
   });
 
 describe('_meta join', () => {
-  it('never throws and returns only bounded, non-empty IDs', () => {
+  it('never throws and returns only UUID or 32-hex IDs, never all zeros', () => {
     fc.assert(
       fc.property(fc.oneof(fc.anything(), anyMeta), (meta) => {
         const out = joinIds(meta);
         expect(Object.keys(out).every((k) => k === 'interactionId' || k === 'traceId')).toBe(true);
         for (const value of Object.values(out)) {
-          expect(typeof value).toBe('string');
-          expect(Array.from(value).length).toBeGreaterThan(0);
-          expect(Array.from(value).length).toBeLessThanOrEqual(MAX_ID_LENGTH);
+          expect(value).toMatch(CLIENT_ID);
+          expect(value).toMatch(/[1-9A-Fa-f]/);
         }
       }),
       runs(500),

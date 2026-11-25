@@ -5,14 +5,31 @@ import {
   argumentsHash,
   canonicalJson,
   cap,
+  clientText,
+  clientVersion,
   closedList,
   errorTypeForCode,
   invalidArguments,
   joinIds,
+  MAX_LABEL_LENGTH,
   resultStats,
   templateMatcher,
   traceIdFromTraceparent,
+  USER_AGENT_VERSION,
 } from '../src/mcp/util.ts';
+
+const clientInfoFixture = JSON.parse(
+  readFileSync(new URL('../spec/fixtures/mcp-client-info-v0.1.json', import.meta.url), 'utf8'),
+) as {
+  max_chars: number;
+  version_pattern: string;
+  cases: Array<{
+    name: string;
+    field: 'client_name' | 'client_title' | 'client_version';
+    value: unknown;
+    expected: string | null;
+  }>;
+};
 
 describe('mcp util', () => {
   it('reads the trace-id of a valid traceparent only', () => {
@@ -53,10 +70,24 @@ describe('mcp util', () => {
   });
 
   it('copies only the RudderStack join keys from _meta', () => {
+    const trace = '0af7651916cd43dd8448eb211c80319c';
     expect(joinIds(undefined)).toEqual({});
     expect(joinIds({ 'com.rudderstack/interaction_id': '', other: 'x' })).toEqual({});
-    expect(joinIds({ 'com.rudderstack/trace_id': 't' })).toEqual({ traceId: 't' });
+    expect(joinIds({ 'com.rudderstack/trace_id': trace })).toEqual({ traceId: trace });
   });
+
+  it('client metadata fixture: limits match', () => {
+    expect(MAX_LABEL_LENGTH).toBe(clientInfoFixture.max_chars);
+    expect(USER_AGENT_VERSION.source).toBe(clientInfoFixture.version_pattern);
+  });
+
+  it.each(clientInfoFixture.cases)(
+    'client metadata fixture: $name',
+    ({ field, value, expected }) => {
+      const read = field === 'client_version' ? clientVersion : clientText;
+      expect(read(value) ?? null).toBe(expected);
+    },
+  );
 
   it('names invalid arguments one level deep', () => {
     const schema = {
