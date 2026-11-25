@@ -952,7 +952,12 @@ describe('wrapMcpServer: declared tool events and capability requests', () => {
     const { tools } = await client.listTools();
     const tool = tools.find((t) => t.name === 'request_capability')!;
     expect(Object.keys(tool.inputSchema.properties!)).toEqual(['capability', 'detail']);
-    for (const detail of ['merge two workspaces', 'email ann@example.com']) {
+    // The cut must not expose a pattern the removed text kept from matching.
+    for (const detail of [
+      'merge two workspaces',
+      'email ann@example.com',
+      `${'x'.repeat(187)} 415-555-0100-9`,
+    ]) {
       await client.callTool({
         name: 'request_capability',
         arguments: { capability: 'other', detail },
@@ -966,6 +971,7 @@ describe('wrapMcpServer: declared tool events and capability requests', () => {
     expect(events.map((p) => p.capability_detail)).toEqual([
       'merge two workspaces',
       'email [email]',
+      undefined,
       undefined,
     ]);
     // With masking off, text that still looks sensitive is withheld.

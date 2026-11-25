@@ -1,7 +1,7 @@
 /** Pure helpers for the MCP server integration: `_meta` reading, result sizes, schema checks. */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { hasSensitive, maskText, redactText } from '../core/redact.js';
+import { hasSensitive, MAX_MASKED_CODE_POINTS, maskText, redactText } from '../core/redact.js';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- JSON-RPC payloads are untyped wire data */
 
@@ -74,8 +74,18 @@ export function clientText(value: unknown): string | undefined {
  * still looks sensitive, before or after the cut.
  */
 export function agentText(text: string, max: number): string | undefined {
-  const masked = redactText(text.trim());
+  const trimmed = text.trim();
+  if (overMaskCap(trimmed)) return undefined;
+  const masked = redactText(trimmed);
   return masked && !hasSensitive(masked) ? cutUnexposed(masked, max) : undefined;
+}
+
+/** Over the masking cap: withheld without scanning, with redaction on or off. */
+function overMaskCap(text: string): boolean {
+  if (text.length <= MAX_MASKED_CODE_POINTS) return false;
+  let n = 0;
+  for (const _ of text) if (++n > MAX_MASKED_CODE_POINTS) return true;
+  return false;
 }
 
 /** `client_version`: cleaned, then kept only as a version the built-in rules leave unchanged. */
@@ -443,7 +453,7 @@ export function errorMessage(failure: {
           .join('\n')
       : undefined;
   const trimmed = text?.trim();
-  if (!trimmed) return undefined;
+  if (!trimmed || overMaskCap(trimmed)) return undefined;
   const masked = redactText(trimmed);
   return masked && !hasSensitive(masked) ? cutUnexposed(masked, MAX_TEXT_LENGTH) : undefined;
 }
