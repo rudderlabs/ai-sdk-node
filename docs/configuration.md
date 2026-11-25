@@ -402,3 +402,14 @@ A capture callback that enriches a twin invalidates its earlier credit price, so
 ## Callback re-entry
 
 Callbacks may re-enter tracking. Queued event delivery claims the event before invoking the client.
+
+Interaction state publication must finish before application code runs. Pausing keeps its
+in-progress guard active through finalization, redaction, tool events and delivery. Calls
+accepted during finalization belong to the closing segment; calls accepted during delivery
+belong to the next segment. Each accepted call is emitted and counted once.
+
+- Cap notices after call/tool publication.
+- Prompt/response preparation outside state publication.
+- `beforeEnd` hooks detached before invocation.
+- Pending batch detached before `track`; flush callbacks outside interaction operations.
+- Startup or outside publication: identity/trace/disconnect/error classification.

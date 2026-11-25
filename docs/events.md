@@ -258,6 +258,8 @@ What each integration gives a rule (`tool_status` and `tool_duration_ms` follow 
 | Tracing `productEvents` (tool spans) | `gen_ai.tool.call.arguments`, `input.value`, `ai.toolCall.args` | `gen_ai.tool.call.result`, `output.value`, `ai.toolCall.result`        | the tool span ends              |
 | Manual                               | `recordToolCall(1, [{ id, name, args }])`                       | `recordToolResult(id, { error, result })`                              | the result, else the end        |
 
+Fired flag set before tool filters/properties hooks.
+
 ## ai_interaction_classified
 
 Opt-in. After each answer, your own model client labels the interaction with one of your intents and an outcome, sent as one `ai_interaction_classified` event. Nothing waits for it: the answer and its events go out first.
