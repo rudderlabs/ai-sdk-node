@@ -2395,6 +2395,111 @@ describe('blocking call pause regressions', () => {
     },
   );
 
+  // An approved call runs only after the reconnect: its result there keeps its outcome and time,
+  // as an app reply does.
+  it.each(cases)(
+    'results after split replies keep their outcome: $owner / $kind / $order / $end',
+    async ({ owner, kinds, order, end }) => {
+      const analytics = setup({ toolBreakdown: true, limits: null });
+      const [first, second] = order === 'forward' ? [0, 1] : [1, 0];
+      const at = (ms: number) => new Date(Date.parse('2026-11-16T10:00:00Z') + ms).toISOString();
+      const timed = (event: Json, ms: number): Json => ({ ...event, processed_at: at(ms) });
+      // An app reply is the call's error result; a confirmation lets the agent run it later.
+      const answer = (i: number, ms: number): Json =>
+        timed(
+          kinds[i] === 'confirmation'
+            ? reply('confirmation', `tool-${i}`)
+            : { ...reply(kinds[i]!, `tool-${i}`), is_error: true },
+          ms,
+        );
+      const ran = kinds.flatMap((kind, i) =>
+        kind === 'confirmation'
+          ? [
+              timed(
+                {
+                  type: 'agent.tool_result',
+                  id: `ran-${i}`,
+                  tool_use_id: `tool-${i}`,
+                  is_error: true,
+                },
+                1500,
+              ),
+            ]
+          : [],
+      );
+      await runOwned(owner, async () => {
+        const initial = opening(kinds).map((event) =>
+          timed(event, String(event.type).includes('tool_use') ? 100 : 0),
+        );
+        await stream([...initial, answer(first, 600)], end);
+        await stream([
+          answer(second, 1000),
+          timed({ type: 'session.status_running', id: 'running' }, 1100),
+          ...ran,
+          timed(
+            { type: 'session.status_idle', id: 'done', stop_reason: { type: 'end_turn' } },
+            1600,
+          ),
+        ]);
+      });
+      countedOnce(analytics);
+      const breakdown = analytics
+        .named('ai_response_received')
+        .flatMap((r) => (r.properties.tool_breakdown as Json[] | undefined) ?? []);
+      for (const i of [0, 1]) {
+        const replyAt = i === first ? 600 : 1000;
+        expect(
+          breakdown.filter((t) => t.tool_name === `tool_${i}`),
+          `tool_${i}`,
+        ).toEqual([
+          expect.objectContaining({
+            call_count: 1,
+            error_count: 1,
+            duration_ms: (kinds[i] === 'confirmation' ? 1500 : replyAt) - 100,
+          }),
+        ]);
+      }
+    },
+  );
+
+  // A reconnect that missed the session-wide transition still reads the threads' own statuses.
+  it.each(
+    (['adapter', 'interaction'] as const).flatMap((owner) =>
+      ['session.thread_status_running', 'session.thread_status_rescheduled'].flatMap((type) =>
+        (['child', 'primary'] as const).map((thread) => ({ owner, type, thread })),
+      ),
+    ),
+  )(
+    'thread status is resumption evidence: $owner / $type / $thread',
+    async ({ owner, type, thread }) => {
+      const analytics = setup({ toolBreakdown: true, limits: null });
+      await runOwned(owner, async () => {
+        const initial = opening(['custom', 'custom']);
+        initial[2]!.session_thread_id = 'child';
+        await stream([...initial, reply('custom', 'tool-0')]);
+        // tool-1 was answered while disconnected; the session went on running.
+        await stream([
+          {
+            type,
+            id: 'thread-status',
+            session_thread_id: thread === 'child' ? 'child' : 'sthr_main',
+          },
+        ]);
+        if (owner === 'interaction') {
+          const carried = inspectSessions().borrowedTurns.get(options.session.id);
+          expect(carried!.state.waiting).toBeUndefined();
+          expect(carried!.state.outstanding.size).toBe(0);
+        }
+      });
+      expect(inspectSessions().pausedTurns.size).toBe(0);
+      const statuses = analytics
+        .named('ai_response_received')
+        .map((e) => e.properties.response_status);
+      expect(statuses.at(-1)).toBe('cancelled');
+      expect(statuses.includes('paused')).toBe(owner === 'adapter');
+    },
+  );
+
   it.each(
     (['adapter', 'interaction'] as const).flatMap((owner) =>
       pairs.flatMap(({ kind, kinds }) =>
@@ -2479,6 +2584,8 @@ describe('blocking call pause regressions', () => {
   it.each([
     'session.status_running',
     'session.status_rescheduled',
+    'session.thread_status_running',
+    'session.thread_status_rescheduled',
     'agent.thinking',
     'span.model_request_start',
     'event_start',
@@ -2488,7 +2595,11 @@ describe('blocking call pause regressions', () => {
     expect(analytics.response().response_status).toBe('paused');
     const tracker = new SessionTracker(options);
     tracker.observe(
-      type === 'event_start' ? { type, event: { id: 'preview', type: 'agent.message' } } : { type },
+      type === 'event_start'
+        ? { type, event: { id: 'preview', type: 'agent.message' } }
+        : type.startsWith('session.thread_')
+          ? { type, session_thread_id: 'sthr_main' }
+          : { type },
     );
     // A running status may defer opening until the next event.
     if (!tracker.inspectTurn()) tracker.observe(reply('custom', 'unknown'));
@@ -2539,9 +2650,14 @@ describe('blocking call pause regressions', () => {
 
   it.each(
     replyKinds.flatMap((kind) =>
-      ['agent.tool_use', 'agent.thinking', 'span.model_request_start', 'event_start'].map(
-        (evidence) => ({ kind, evidence }),
-      ),
+      [
+        'agent.tool_use',
+        'agent.thinking',
+        'span.model_request_start',
+        'event_start',
+        'session.thread_status_running',
+        'session.thread_status_rescheduled',
+      ].map((evidence) => ({ kind, evidence })),
     ),
   )('child resumption: $kind / $evidence', async ({ kind, evidence }) => {
     const analytics = setup({ limits: null });

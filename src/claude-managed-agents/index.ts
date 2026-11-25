@@ -437,6 +437,13 @@ export class SessionTracker {
           if (at !== undefined) this.#turn.lastAt = at;
         } else if (this.#runningOwner === undefined) this.#running(at);
         return;
+      // A thread running again resumes the session's turn (a reconnect can miss the session's own
+      // status), but never starts one: a child can run outside the primary's turns.
+      case 'session.thread_status_running':
+      case 'session.thread_status_rescheduled':
+        if (this.#turn || this.#hasCarriedState() || this.#runningOwner !== undefined)
+          this.#open(type, at);
+        return;
       // Only a turn in progress sends these: they start it.
       case 'agent.thinking':
       case 'agent.thread_message_received':
@@ -699,6 +706,8 @@ export class SessionTracker {
       running ||
       type === 'session.status_running' ||
       type === 'session.status_rescheduled' ||
+      type === 'session.thread_status_running' ||
+      type === 'session.thread_status_rescheduled' ||
       type.startsWith('agent.') ||
       type === 'span.model_request_start'
     )
@@ -1127,13 +1136,12 @@ export class SessionTracker {
 
   #end(turn: Turn, end: TurnEnd, endAt: number | undefined, unfinished = false): void {
     if (end.status !== 'paused') this.#resuming(turn);
-    // Tools still waiting on the app carry over to the segment that resumes the pause.
+    // Tools still waiting on the app or on their result (an approved call runs after the pause)
+    // carry over to the segment that resumes the pause, where that result settles them.
     const carry = new Set<string>();
     if (end.status === 'paused' && !turn.borrowed)
-      for (const [key, tool] of turn.state.tools) {
-        const reason = turn.state.blocking.get(key);
-        if (!tool.settled && reason) carry.add(key);
-      }
+      for (const [key, tool] of turn.state.tools)
+        if (!tool.settled && !tool.localId) carry.add(key);
     const local = this.#clock(endAt);
     const interaction = this.#flush(turn, local, true, carry);
     // Read after the fact (history), the answer started at the turn's first event, also when a
