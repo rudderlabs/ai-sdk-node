@@ -119,8 +119,20 @@ export function fitProperties(
   return trimmed();
 }
 
-/** The RudderStack client logs a message this size or larger, payload included. */
-const MAX_MESSAGE_BYTES = 32 * 1024;
+/**
+ * The RudderStack client logs a message of 32 KiB or more, payload included. With a `beforeEnqueue`
+ * hook it checks its own copy, with its envelope fields added, so 512 bytes are kept for those.
+ */
+const MAX_MESSAGE_BYTES = 32 * 1024 - 512;
+
+/** The message's serialized size; `Infinity` when it can't be serialized (a cycle, a throwing `toJSON`). */
+const messageBytes = (message: TrackMessage): number => {
+  try {
+    return Buffer.byteLength(JSON.stringify(message), 'utf8');
+  } catch {
+    return Infinity;
+  }
+};
 
 /**
  * Keeps `message` under {@link MAX_MESSAGE_BYTES}, so the client never logs it: `properties` shrink
@@ -131,7 +143,7 @@ const MAX_MESSAGE_BYTES = 32 * 1024;
 function fitMessage(event: string, message: TrackMessage, propertiesFit: boolean): boolean {
   if (propertiesFit && restBound(message) + MAX_PROPERTIES_BYTES < MAX_MESSAGE_BYTES) return true;
   const rest = (): number => propertiesBytes({ ...message, properties: {} }) - 2;
-  const fits = (): boolean => propertiesBytes(message) < MAX_MESSAGE_BYTES;
+  const fits = (): boolean => messageBytes(message) < MAX_MESSAGE_BYTES;
   const refit = (): void => {
     const room = MAX_MESSAGE_BYTES - 1 - rest();
     message.properties = fitProperties(event, message.properties ?? {}, room);

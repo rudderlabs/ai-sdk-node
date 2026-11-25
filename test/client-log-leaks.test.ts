@@ -1,9 +1,11 @@
 // Shared with the Python and Go SDKs: the RudderStack client's own log never shows an app value.
 import Analytics from '@rudderstack/rudder-sdk-node';
-import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { restBound } from '../src/core/emit.ts';
 import { configure, startInteraction, trackAction } from '../src/index.ts';
+import { spanToTrackMessage } from '../src/tracing/mapper.ts';
 import { setup } from './helpers.ts';
+import { fixtureToSpan } from './tracing/helpers.ts';
 
 const SECRET = 'my order 8812 never arrived';
 const methods = ['debug', 'warn', 'error', 'log', 'info', 'trace'] as const;
@@ -28,6 +30,14 @@ const oversized: Record<string, () => unknown> = {
       userId: SECRET.repeat(1300),
     });
   },
+  'context just under 32 KiB': () => {
+    trackAction({
+      actionType: 'shared',
+      interactionId: 'i',
+      conversationId: 'c',
+      context: { traits: { bio: SECRET.repeat(1200) } },
+    });
+  },
   'prompt text and context': () =>
     startInteraction({
       userId: 'u',
@@ -41,23 +51,41 @@ const outcomes: Record<string, [string, 'sent' | 'dropped']> = {
   action_details: ['ai_user_action', 'dropped'], // nothing in it the SDK may trim
   context: ['ai_response_received', 'sent'], // without the app's context
   'user ID': ['ai_user_action', 'dropped'],
+  'context just under 32 KiB': ['ai_user_action', 'sent'], // without the app's context
   'prompt text and context': ['ai_user_prompt_created', 'sent'], // without prompt_text
 };
 
-beforeEach(() => {
-  setup();
+function useClient(hook: boolean): void {
   const analytics = new Analytics('WRITE_KEY', {
     dataPlaneUrl: 'http://127.0.0.1:1',
     flushAt: 1000,
     flushInterval: 3_600_000,
+    // A pass-through hook makes the client size-check its own, slightly larger, copy.
+    ...(hook ? { beforeEnqueue: <T>(message: T): T => message } : {}),
   });
   const track = analytics.track.bind(analytics);
-  sent = [];
   analytics.track = (message: Parameters<typeof track>[0]) => {
-    sent.push(JSON.parse(JSON.stringify(message)));
+    try {
+      sent.push(JSON.parse(JSON.stringify(message)));
+    } catch {
+      sent.push({ event: (message as { event: string }).event, unserializable: true });
+    }
     return track(message);
   };
   configure({ analytics, captureContent: true });
+}
+
+function logged(): string {
+  return methods
+    .flatMap((method) => vi.mocked(console[method]).mock.calls)
+    .flat()
+    .map((arg) => (typeof arg === 'string' ? arg : String(JSON.stringify(arg))))
+    .join('\n');
+}
+
+beforeEach(() => {
+  setup();
+  sent = [];
   vi.stubEnv('RUDDERSTACK_AI_DEBUG', '1');
   for (const method of methods) vi.spyOn(console, method).mockImplementation(() => undefined);
 });
@@ -66,24 +94,56 @@ afterEach(() => {
   vi.unstubAllEnvs();
 });
 
-it.each(Object.entries(oversized))(
-  'an oversized event never reaches the client log: %s',
-  (name, run) => {
-    run();
-    const text = methods
-      .flatMap((method) => vi.mocked(console[method]).mock.calls)
-      .flat()
-      .map((arg) => (typeof arg === 'string' ? arg : JSON.stringify(arg)))
-      .join('\n');
-    expect(text).not.toContain('8812');
-    for (const message of sent)
-      expect(Buffer.byteLength(JSON.stringify(message))).toBeLessThan(32 * 1024);
-    const [event, outcome] = outcomes[name]!;
-    if (outcome === 'sent')
-      expect(sent.map((m) => (m as { event: string }).event)).toContain(event);
-    else expect(text).toContain(`${event} was over 32 KiB after trimming; dropped it`);
-  },
-);
+describe.each([false, true])('beforeEnqueue hook: %s', (hook) => {
+  it.each(Object.entries(oversized))(
+    'an oversized event never reaches the client log: %s',
+    (name, run) => {
+      useClient(hook);
+      run();
+      const text = logged();
+      expect(text).not.toContain('8812');
+      for (const message of sent)
+        expect(Buffer.byteLength(JSON.stringify(message))).toBeLessThan(32 * 1024);
+      const [event, outcome] = outcomes[name]!;
+      if (outcome === 'sent')
+        expect(sent.map((m) => (m as { event: string }).event)).toContain(event);
+      else expect(text).toContain(`${event} was over 32 KiB after trimming; dropped it`);
+    },
+  );
+
+  it('an unserializable context never reaches the client log', () => {
+    useClient(hook);
+    const traits: Record<string, unknown> = {};
+    traits[SECRET] = traits;
+    trackAction({
+      actionType: 'shared',
+      interactionId: 'i',
+      conversationId: 'c',
+      context: { traits },
+    });
+    expect(logged()).not.toContain('8812');
+    expect(sent).toEqual([
+      expect.objectContaining({
+        event: 'ai_user_action',
+        context: expect.not.objectContaining({ traits }),
+      }),
+    ]);
+  });
+});
+
+it('caps the span budget below the client limit', () => {
+  const span = fixtureToSpan({
+    traceId: '1'.repeat(32),
+    spanId: '2'.repeat(16),
+    name: 'chat',
+    kind: 'client',
+    startTimeUnixNano: '1000000000',
+    endTimeUnixNano: '2000000000',
+    attributes: { 'gen_ai.operation.name': 'chat', 'app.note': SECRET.repeat(2500) },
+  });
+  const message = spanToTrackMessage(span, { maxEventBytes: 100_000, captureContent: true });
+  expect(Buffer.byteLength(JSON.stringify(message))).toBeLessThanOrEqual(32_000);
+});
 
 it('bounds a message at or above its serialized size', () => {
   const tricky = '<&>"\\\n\u0001 界🙂\ud800'.repeat(50);

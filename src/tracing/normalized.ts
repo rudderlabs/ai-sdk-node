@@ -80,7 +80,7 @@ export function normalizedSpanDeliveryCore(
 ): SpanTrackMessage | undefined {
   const core = mandatorySpanCore(buildSpanTrackMessage(span, options));
   return jsonByteLength(core) + SPAN_COMPLETION_RESERVE_BYTES <=
-    (options.maxEventBytes ?? DEFAULT_MAX_EVENT_BYTES)
+    Math.min(options.maxEventBytes ?? DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_EVENT_BYTES)
     ? core
     : undefined;
 }
@@ -98,7 +98,11 @@ export function normalizedSpanToTrackMessage(
 ): SpanTrackMessage | undefined {
   const message = buildSpanTrackMessage(span, options);
   const { properties } = message;
-  const maxBytes = options.maxEventBytes ?? DEFAULT_MAX_EVENT_BYTES;
+  // Capped: the RudderStack client logs a message over 32 KiB with its payload.
+  const maxBytes = Math.min(
+    options.maxEventBytes ?? DEFAULT_MAX_EVENT_BYTES,
+    DEFAULT_MAX_EVENT_BYTES,
+  );
   const { truncated, fits } = truncateToFit(
     properties.otlp as OtlpTraceRequest,
     () => jsonByteLength(message),
