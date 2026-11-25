@@ -1,4 +1,3 @@
-import { types } from 'node:util';
 import { VERSION } from '../version.js';
 import { LIBRARY_NAME, SPEC_VERSION, SYSTEM_ANONYMOUS_ID } from './constants.js';
 import {
@@ -140,31 +139,25 @@ const messageBytes = (message: TrackMessage): number => {
 };
 
 /**
- * Keeps `message` under {@link MAX_MESSAGE_BYTES}, so the client never logs it: `properties` shrink
- * into the space the rest leaves, then the app's `context` goes (our `wrapperLibrary` stays), else the
- * event is dropped (false). The client measures the message as given, so this does too. Properties
- * already within {@link MAX_PROPERTIES_BYTES} need only the rest measured.
+ * Keeps `message` under {@link MAX_MESSAGE_BYTES}, so the client never logs it. The client is sent
+ * the JSON of the context, taken here once, so the SDK sizes exactly what the client serializes and
+ * the app's own code in it (a `toJSON`, a getter) runs once. `properties` shrink into the space the
+ * rest leaves, then the app's `context` goes (our `wrapperLibrary` stays), else the event is dropped
+ * (false).
  */
 function fitMessage(
   event: string,
   message: TrackMessage,
   propertiesFit: boolean,
-  integration: Integration | undefined,
+  { context, integration }: EmitOptions,
 ): boolean {
-  let bound = restBound(message);
-  if (bound === undefined || bound === Infinity) {
-    // Only its own code can size the context, or the bound stopped (too large, too deep) before it
-    // saw all of it: the context is serialized once, here, and the client is sent that JSON, so what
-    // is sized is what is sent. Without a JSON form, the app's context goes.
+  // Without an app context, the message holds only the SDK's own strings: nothing to snapshot.
+  if (context !== undefined)
     message.context = jsonForm(message.context) ?? messageContext(undefined, integration);
-    bound = restBound(message);
-  }
-  if (bound === undefined) {
-    message.context = messageContext(undefined, integration);
-    bound = restBound(message) ?? Infinity;
-  }
-  if (propertiesFit && bound + MAX_PROPERTIES_BYTES < MAX_MESSAGE_BYTES) return true;
   const rest = (): number => propertiesBytes({ ...message, properties: {} }) - 2;
+  const restBytes = rest(); // negative when the rest has no JSON form
+  if (propertiesFit && restBytes >= 0 && restBytes + MAX_PROPERTIES_BYTES < MAX_MESSAGE_BYTES)
+    return true;
   let measured = 0;
   const fits = (): boolean => (measured = messageBytes(message)) < MAX_MESSAGE_BYTES;
   const refit = (): void => {
@@ -203,88 +196,6 @@ function jsonForm(context: MessageContext | undefined): MessageContext | undefin
     // a BigInt, a cycle, a throwing getter or toJSON
   }
   return undefined;
-}
-
-const bufferToJSON: unknown = Reflect.get(Buffer.prototype, 'toJSON');
-// The intrinsic element count, which Buffer's toJSON uses; an own `length` property can lie.
-const lengthGetter: unknown = Reflect.get(
-  Object.getOwnPropertyDescriptor(
-    Object.getPrototypeOf(Uint8Array.prototype) as object,
-    'length',
-  ) ?? {},
-  'get',
-);
-const typedLength = (view: Uint8Array): number =>
-  Reflect.apply<Uint8Array, [], number>(lengthGetter as (this: Uint8Array) => number, view, []);
-
-/**
- * Whether serializing `value` runs code besides reading its own data. Unlike capture, an
- * `Object.prototype.toJSON` counts: the client's serializer runs it.
- */
-const runsCode = (value: object): boolean => {
-  if (types.isBoxedPrimitive(value)) return true;
-  for (let o: object | null = value; o; o = Object.getPrototypeOf(o) as object | null)
-    if (types.isProxy(o) || Object.hasOwn(o, 'toJSON')) return true;
-  return false;
-};
-
-/**
- * At least the serialized size of `message` without its `properties`, without serializing or
- * running app code: a UTF-16 unit takes at most 6 bytes in JSON. `Infinity` once past
- * {@link MAX_MESSAGE_BYTES} (which also ends a self-referencing object) or deeper than 64 levels;
- * `undefined` for a value only its own code can size (a `toJSON`, a getter, a proxy, a boxed value,
- * a BigInt).
- */
-export function restBound(message: object): number | undefined {
-  let n = 2;
-  let opaque = false;
-  const add = (bytes: number): boolean => (n += bytes) <= MAX_MESSAGE_BYTES;
-  const unsized = (): false => {
-    opaque = true;
-    return false;
-  };
-  // Without a global toJSON, a plain object or array runs no code of its own but an own toJSON.
-  const globalJson =
-    Object.hasOwn(Object.prototype, 'toJSON') || Object.hasOwn(Array.prototype, 'toJSON');
-  const entry = (value: object, key: string | number, depth: number): boolean => {
-    const own = Object.getOwnPropertyDescriptor(value, key);
-    // A getter could return something else to the client; an array hole is read through the prototype.
-    if (!own || !('value' in own)) return unsized();
-    return add(String(key).length * 6 + 4) && walk(own.value, depth + 1);
-  };
-  const walk = (value: unknown, depth: number): boolean => {
-    if (value === null || value === undefined) return add(4);
-    if (typeof value === 'string') return add(value.length * 6 + 2);
-    if (typeof value === 'number' || typeof value === 'boolean') return add(24);
-    if (typeof value === 'symbol') return add(4); // left out, or null
-    if (typeof value === 'function')
-      // left out, unless a toJSON turns it into something
-      return types.isProxy(value) || runsCode(value) ? unsized() : add(4);
-    if (typeof value === 'bigint') return unsized();
-    if (typeof value !== 'object' || depth > 64) return false;
-    if (types.isProxy(value)) return unsized(); // its traps are app code
-    const proto: unknown = Object.getPrototypeOf(value);
-    if (globalJson || (proto !== Object.prototype && proto !== Array.prototype && proto !== null)) {
-      if (types.isDate(value) && proto === Date.prototype && Reflect.ownKeys(value).length === 0)
-        return add(32);
-      if (
-        types.isUint8Array(value) &&
-        proto === Buffer.prototype &&
-        !Object.hasOwn(value, 'toJSON') &&
-        Reflect.get(Buffer.prototype, 'toJSON') === bufferToJSON
-      )
-        return add(typedLength(value) * 4 + 32); // {"type":"Buffer","data":[255,…]}
-      if (runsCode(value)) return unsized();
-    } else if (Object.hasOwn(value, 'toJSON')) return unsized();
-    if (Array.isArray(value)) {
-      for (let i = 0; i < value.length; i++) if (!entry(value, i, depth)) return false;
-    } else for (const key of Object.keys(value)) if (!entry(value, key, depth)) return false;
-    return add(2);
-  };
-  for (const [key, value] of Object.entries(message))
-    if (!add(key.length * 6 + 4) || !(key === 'properties' ? add(2) : walk(value, 0)))
-      return opaque ? undefined : Infinity;
-  return n;
 }
 
 /** Fits response extras with the SDK sampling stamp included in the byte budget. */
@@ -444,7 +355,7 @@ export function emit(
   if (userId) message.userId = userId;
   if (anonymousId) message.anonymousId = anonymousId;
   if (!userId && !anonymousId) message.anonymousId = SYSTEM_ANONYMOUS_ID;
-  if (!fitMessage(event, message, fitted === sampled, integration)) return;
+  if (!fitMessage(event, message, fitted === sampled, { context, integration })) return;
   let result: unknown;
   try {
     result = analytics.track(message);

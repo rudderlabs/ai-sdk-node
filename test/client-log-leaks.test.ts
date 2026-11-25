@@ -1,7 +1,6 @@
 // Shared with the Python and Go SDKs: the RudderStack client's own log never shows an app value.
 import Analytics from '@rudderstack/rudder-sdk-node';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { restBound } from '../src/core/emit.ts';
 import { configure, startInteraction, trackAction } from '../src/index.ts';
 import { spanToTrackMessage } from '../src/tracing/mapper.ts';
 import { setup } from './helpers.ts';
@@ -257,54 +256,30 @@ it('caps the span budget below the client limit', () => {
   expect(Buffer.byteLength(JSON.stringify(message))).toBeLessThanOrEqual(32_000);
 });
 
-it('bounds a message at or above its serialized size', () => {
-  const tricky = '<&>"\\\n\u0001 界🙂\ud800'.repeat(50);
-  const messages = [
-    {
-      event: 'e',
-      properties: {},
-      context: { wrapperLibrary: { name: 'x' } },
-      timestamp: new Date(),
-    },
-    {
-      event: tricky,
-      userId: tricky,
-      anonymousId: tricky,
-      properties: {},
-      timestamp: new Date(),
-      context: {
-        traits: { [tricky]: [tricky, 1.2345678901234567e-308, -0, true, null, { n: tricky }] },
-        nested: [[[tricky]]],
-        wrapperLibrary: { name: 'x' },
-      },
-    },
-    ...[
-      Array.from({ length: 50 }, () => new Number(1.2345678901234567e-308)),
-      Array.from({ length: 50 }, () => new Boolean(false)),
-      Buffer.alloc(100, 255),
-      Buffer.alloc(0),
-      Object.assign(new Date(), { toJSON: () => tricky }),
-      Object.assign(new Number(1), { toJSON: () => tricky }),
-      new (class extends Number {
-        toJSON(): string {
-          return tricky;
-        }
-      })(1),
-      Object.assign(new String('s'), { toString: () => tricky }),
-      Object.assign(Object.create(Number.prototype) as object, { a: tricky }),
-      new (class extends Date {
-        override toJSON(): string {
-          return tricky;
-        }
-      })(),
-    ].map((value) => ({ event: 'e', properties: {}, timestamp: new Date(), context: { value } })),
+it('sends tricky context values byte for byte as the client would', () => {
+  const tricky = '<&>"\\\n\u0001 界🙂\ud800'.repeat(50);
+  const values = [
+    { [tricky]: [tricky, 1.2345678901234567e-308, -0, true, null, { n: tricky }] },
+    Array.from({ length: 50 }, () => new Number(1.2345678901234567e-308)),
+    Array.from({ length: 50 }, () => new Boolean(false)),
+    Buffer.alloc(100, 255),
+    Object.assign(new Date(0), { toJSON: () => tricky }),
+    Object.assign(new Number(1), { toJSON: () => tricky }),
+    Object.assign(new String('s'), { toString: () => tricky }),
+    Object.assign(Object.create(Number.prototype) as object, { a: tricky }),
   ];
-  for (const message of messages) {
-    const bound = restBound(message); // undefined: only the app's own serializer could size it
-    if (bound !== undefined)
-      expect(bound).toBeGreaterThanOrEqual(
-        Buffer.byteLength(JSON.stringify({ ...message, properties: {} })) - 2,
-      );
+  for (const value of values) {
+    sent = [];
+    useClient(false);
+    const expected = JSON.stringify({ value });
+    trackAction({
+      actionType: 'shared',
+      interactionId: 'i',
+      conversationId: 'c',
+      context: { value },
+    });
+    const context = (sent[0] as { context: Record<string, unknown> }).context;
+    expect(JSON.stringify({ value: context.value })).toBe(expected);
   }
 });
 
@@ -469,32 +444,41 @@ it('keeps the event when only an outer wrapperLibrary is too large', () => {
   ]);
 });
 
-it('sizes a context without reading its getters or proxies', () => {
-  const trap = (): never => {
-    throw new Error('read');
-  };
-  const getter = Object.defineProperty({}, 'x', { get: trap, enumerable: true });
-  const proxy = new Proxy(
-    {},
-    { ownKeys: trap, get: trap, getOwnPropertyDescriptor: trap, getPrototypeOf: trap },
+it.each([false, true])('reads a context proxy once and sends what it read (hook: %s)', (hook) => {
+  useClient(hook);
+  let reads = 0;
+  const traits = new Proxy(
+    { bio: '' },
+    {
+      get: (target, key, receiver): unknown =>
+        key === 'bio'
+          ? reads++
+            ? SECRET.repeat(1500)
+            : 'short'
+          : Reflect.get(target, key, receiver),
+    },
   );
-  for (const value of [getter, [getter], proxy, { proxy }])
-    expect(restBound({ event: 'e', properties: {}, context: { value } })).toBeUndefined();
+  trackAction({
+    actionType: 'shared',
+    interactionId: 'i',
+    conversationId: 'c',
+    context: { traits },
+  });
+  expect(logged()).not.toContain('8812');
+  expect(reads).toBe(1);
 });
 
-it('bounds a self-reference on an empty key without overflowing', () => {
-  const deep: Record<string, unknown> = {};
-  deep[''] = deep;
-  expect(restBound({ event: 'e', properties: {}, context: { deep } })).toBe(Infinity);
-  expect(restBound({ event: 'e', context: { n: BigInt(1) } })).toBeUndefined();
-});
-
-it('bounds a self-referencing context quickly', () => {
-  const user: Record<string, unknown> = { id: 'u' };
-  for (const key of ['profile', 'account', 'session']) user[key] = { user };
-  const started = Date.now();
-  restBound({ event: 'e', properties: {}, context: { traits: user }, timestamp: new Date() });
-  expect(Date.now() - started).toBeLessThan(100);
+it('leaves out a context with no JSON form and keeps the event', () => {
+  useClient(false);
+  trackAction({
+    actionType: 'shared',
+    interactionId: 'i',
+    conversationId: 'c',
+    context: { traits: { n: BigInt(1) } },
+  });
+  expect(sent).toEqual([
+    expect.objectContaining({ context: { wrapperLibrary: expect.any(Object) } }),
+  ]);
 });
 
 it('says an event that cannot be serialized was dropped for that, not its size', () => {

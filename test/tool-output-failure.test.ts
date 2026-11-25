@@ -229,7 +229,8 @@ describe('shared tool output failure fixture', () => {
       const parse = vi.spyOn(JSON, 'parse');
       try {
         handler.handleToolEnd(output, 'run-1');
-        expect(parse.mock.calls.length).toBe(1);
+        // The output is decoded once (emit's context snapshot parses its own JSON).
+        expect(parse.mock.calls.filter(([text]) => text === output)).toHaveLength(1);
       } finally {
         parse.mockRestore();
       }
