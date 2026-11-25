@@ -3358,7 +3358,10 @@ export class Interaction {
         p.tool_name = tool.name;
         if (tool.id) p.tool_call_id = tool.id;
         p.tool_status = TOOL_STATUS(tool);
-        if (outcome.error_type) p.error_type = outcome.error_type;
+        // A vendor failure merged after the outcome froze still reports its category.
+        const errorType =
+          tool.outputFailure && tool.errorType === 'api_error' ? 'api_error' : outcome.error_type;
+        if (errorType) p.error_type = errorType;
         // An unknown outcome never reports a 0 duration.
         if (tool.durationMs !== undefined && !(tool.error === undefined && tool.durationMs === 0))
           p.tool_duration_ms = Math.round(tool.durationMs);
