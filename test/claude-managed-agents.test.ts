@@ -2724,6 +2724,55 @@ describe('blocking call pause regressions', () => {
     expect(analytics.named('ai_user_prompt_created')).toHaveLength(1);
   });
 
+  // An app can answer a call as soon as its event arrives; the idle that lists it still follows,
+  // and waits on nothing that was answered.
+  it.each(
+    (['adapter', 'interaction'] as const).flatMap((owner) =>
+      replyKinds.flatMap((kind) =>
+        (['primary', 'child'] as const).flatMap((thread) =>
+          (['clean', 'closed', 'failed'] as const).map((end) => ({ owner, kind, thread, end })),
+        ),
+      ),
+    ),
+  )(
+    'a call answered before its idle does not pause: $owner / $kind / $thread / $end',
+    async ({ owner, kind, thread, end }) => {
+      const analytics = setup({ limits: null });
+      const events = opening([kind]);
+      if (thread === 'child') events[2]!.session_thread_id = 'child';
+      const listed = events.pop()!;
+      await runOwned(owner, async () => {
+        await stream([...events, reply(kind, 'tool-0'), listed], end);
+        const carried = inspectSessions().borrowedTurns.get(options.session.id);
+        expect(carried?.state.waiting).toBeUndefined();
+        expect(carried?.state.outstanding.size ?? 0).toBe(0);
+      });
+      expect(inspectSessions().pausedTurns.size).toBe(0);
+      expect(
+        analytics.named('ai_response_received').map((e) => e.properties.response_status),
+      ).not.toContain('paused');
+    },
+  );
+
+  it('an idle that lists an answered and an unanswered call waits on the unanswered one', () => {
+    setup({ limits: null });
+    const tracker = new SessionTracker(options);
+    const events = opening(['custom', 'confirmation']);
+    const listed = events.pop()!;
+    for (const event of [...events, reply('custom', 'tool-0'), listed]) tracker.observe(event);
+    expect(tracker.inspectTurn()!.state.waiting).toBe('approval');
+    expect([...tracker.inspectTurn()!.state.outstanding.keys()]).toEqual(['tool-1']);
+    tracker.close();
+  });
+
+  it('an idle that lists no calls still waits on the app', () => {
+    setup({ limits: null });
+    const tracker = new SessionTracker(options);
+    for (const event of [...opening([]), idle([])]) tracker.observe(event);
+    expect(tracker.inspectTurn()!.state.waiting).toBe('other');
+    tracker.close();
+  });
+
   // A subagent's call can arrive after the idle that lists it: it is the call the session waits on,
   // not evidence that it runs again, and the pause takes its reason.
   it.each(

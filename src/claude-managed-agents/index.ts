@@ -201,6 +201,8 @@ interface TurnState {
   waiting?: PauseReason | undefined;
   /** Blocking call ID -> pause reason, retained until its answer or resumption evidence. */
   outstanding: BoundedMap<string, PauseReason>;
+  /** Calls the app answered: an idle that lists one afterwards does not wait on it. */
+  answered: BoundedSet<string>;
   /** Blocking events (tool asks, custom tools) -> what a pause on them waits for. */
   blocking: BoundedMap<string, PauseReason>;
   answer?: string | undefined;
@@ -686,6 +688,7 @@ export class SessionTracker {
           blocking: new BoundedMap('claude-managed-agents.blocking'),
           waiting: undefined,
           outstanding: new BoundedMap('claude-managed-agents.outstanding'),
+          answered: new BoundedSet('claude-managed-agents.answered'),
           interrupted: false,
           compactions: 0,
           hasGrader: false,
@@ -733,9 +736,11 @@ export class SessionTracker {
     this.#waitingReason(turn);
   }
 
-  /** The app's reply releases only a call named by requires_action. */
+  /** The app's reply releases only its own call, also one an idle lists after the reply. */
   #answered(turn: Turn, id: string | undefined): void {
-    if (id && turn.state.outstanding.delete(id)) this.#waitingReason(turn);
+    if (!id) return;
+    turn.state.answered.add(id);
+    if (turn.state.outstanding.delete(id)) this.#waitingReason(turn);
   }
 
   /** Approval takes precedence only while an approval call is still outstanding. */
@@ -1045,6 +1050,8 @@ export class SessionTracker {
         // self-hosted sandbox too): its result settles it after the pause.
         for (const id of ids) {
           const key = String(id);
+          // The app can answer a call before the idle lists it: nothing to wait on then.
+          if (turn.state.answered.has(key)) continue;
           if (
             (turn.state.tools.has(key) || turn.state.recorded.has(key)) &&
             !turn.state.blocking.has(key)
@@ -1053,8 +1060,8 @@ export class SessionTracker {
           turn.state.outstanding.set(key, turn.state.blocking.get(key) ?? 'other');
         }
         this.#waitingReason(turn);
-        // Even an idle without listed calls waits on the app until resumption evidence.
-        turn.state.waiting ??= 'other';
+        // An idle without listed calls still waits on the app until resumption evidence.
+        if (!ids.length) turn.state.waiting ??= 'other';
         if (at !== undefined) turn.lastAt = at;
         return;
       }
