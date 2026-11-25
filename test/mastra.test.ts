@@ -586,42 +586,64 @@ it('counts a request a signal interrupts as cancelled, with its own input, then 
   await r.exporter.shutdown();
 });
 
-it('times the first token from the request that answered, not a failed streamed attempt', async () => {
-  const analytics = setup({ emitLlmCalls: true });
-  const r = runtime();
-  llm.script('anthropic.messages', {
-    sse: [
+it.each([
+  ['no text', []],
+  [
+    'text',
+    [
       {
-        event: 'message_start',
-        data: {
-          type: 'message_start',
-          message: {
-            id: 'msg_partial',
-            type: 'message',
-            role: 'assistant',
-            model: 'claude-haiku-4-5',
-            content: [],
-            stop_reason: null,
-            usage: { input_tokens: 10, output_tokens: 1 },
-          },
-        },
+        event: 'content_block_start',
+        data: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
       },
       {
-        event: 'error',
-        data: { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded (mock)' } },
+        event: 'content_block_delta',
+        data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Par' } },
       },
     ],
-  });
-  const requests = llm.requests.length;
-  await ask(r.agent, 'stream');
-  expect(llm.requests.length - requests).toBe(2);
-  expect(analytics.response()).toMatchObject({ response_status: 'success', llm_call_count: 2 });
-  // The failed request streamed no token, and Mastra waits 3 s before the retry. Before 1.85
-  // each retry has its own step, which times its own first chunk, as on main.
-  if (attemptsShareStep(r.observed))
-    expect(analytics.response().time_to_first_token_ms).toBeGreaterThanOrEqual(3000);
-  await r.exporter.shutdown();
-});
+  ],
+])(
+  'times the first token from the request that answered, after a failed attempt streamed %s',
+  async (_name, text) => {
+    const analytics = setup({ emitLlmCalls: true });
+    const r = runtime();
+    llm.script('anthropic.messages', {
+      sse: [
+        {
+          event: 'message_start',
+          data: {
+            type: 'message_start',
+            message: {
+              id: 'msg_partial',
+              type: 'message',
+              role: 'assistant',
+              model: 'claude-haiku-4-5',
+              content: [],
+              stop_reason: null,
+              usage: { input_tokens: 10, output_tokens: 1 },
+            },
+          },
+        },
+        ...text,
+        {
+          event: 'error',
+          data: {
+            type: 'error',
+            error: { type: 'overloaded_error', message: 'Overloaded (mock)' },
+          },
+        },
+      ],
+    });
+    const requests = llm.requests.length;
+    await ask(r.agent, 'stream');
+    expect(llm.requests.length - requests).toBe(2);
+    expect(analytics.response()).toMatchObject({ response_status: 'success', llm_call_count: 2 });
+    // Mastra waits 3 s before the retry. Before 1.85 each retry has its own step, which times
+    // its own first chunk, as on main.
+    if (attemptsShareStep(r.observed))
+      expect(analytics.response().time_to_first_token_ms).toBeGreaterThanOrEqual(3000);
+    await r.exporter.shutdown();
+  },
+);
 
 it('does not count a retry Mastra makes without sending the request', async () => {
   const analytics = setup({ emitLlmCalls: true });
