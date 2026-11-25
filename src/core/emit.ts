@@ -1,4 +1,6 @@
+import { types } from 'node:util';
 import { VERSION } from '../version.js';
+import { captureValue } from './capture-value.js';
 import { LIBRARY_NAME, SPEC_VERSION, SYSTEM_ANONYMOUS_ID } from './constants.js';
 import {
   debug,
@@ -142,10 +144,23 @@ const messageBytes = (message: TrackMessage): number => {
  * event is dropped (false). The client measures the message as given, so this does too. Properties
  * already within {@link MAX_PROPERTIES_BYTES} need only the rest measured.
  */
-function fitMessage(event: string, message: TrackMessage, propertiesFit: boolean): boolean {
-  const bound = restBound(message);
-  // Sizing it would run the app's serializers again (they run once, at capture): left as before.
-  if (bound === undefined) return true;
+function fitMessage(
+  event: string,
+  message: TrackMessage,
+  propertiesFit: boolean,
+  { context, integration }: EmitOptions,
+): boolean {
+  let bound = restBound(message);
+  if (bound === undefined) {
+    // Only its own code can size the app's context: the client is sent its capture instead, so what
+    // is sized is what is sent, and that code never runs again. Without a capture, the context goes.
+    message.context = messageContext(capturedContext(context), integration);
+    bound = restBound(message);
+  }
+  if (bound === undefined) {
+    message.context = messageContext(undefined, integration);
+    bound = restBound(message) ?? Infinity;
+  }
   if (propertiesFit && bound + MAX_PROPERTIES_BYTES < MAX_MESSAGE_BYTES) return true;
   const rest = (): number => propertiesBytes({ ...message, properties: {} }) - 2;
   const fits = (): boolean => messageBytes(message) < MAX_MESSAGE_BYTES;
@@ -165,39 +180,92 @@ function fitMessage(event: string, message: TrackMessage, propertiesFit: boolean
   return false;
 }
 
+/** Each app context's latest capture, shared by spans and events so its serializers run once. */
+const capturedContexts = new WeakMap<object, MessageContext | undefined>();
+
+/** @internal Keeps a span's capture of the app context for the events that follow. */
+export function rememberContext(context: unknown, captured: unknown): void {
+  if (context && typeof context === 'object')
+    capturedContexts.set(
+      context,
+      captured && typeof captured === 'object' && !Array.isArray(captured)
+        ? (captured as MessageContext)
+        : undefined,
+    );
+}
+
+/** The app context as captured once, by a span or an earlier event; undefined without a JSON form. */
+function capturedContext(context: MessageContext | undefined): MessageContext | undefined {
+  if (!context) return undefined;
+  if (!capturedContexts.has(context)) {
+    let captured: unknown;
+    try {
+      captured = captureValue(context, (resolved, _resolve, _size, failed) =>
+        failed ? undefined : resolved,
+      );
+    } catch {
+      captured = undefined;
+    }
+    rememberContext(context, captured);
+  }
+  return capturedContexts.get(context);
+}
+
+const bufferToJSON: unknown = Reflect.get(Buffer.prototype, 'toJSON');
+
 /**
- * At least the serialized size of `message` without its `properties`, without serializing: a UTF-16
- * unit takes at most 6 bytes in JSON. `Infinity` once past {@link MAX_MESSAGE_BYTES} (which also ends
- * a self-referencing object) or deeper than 64 levels; `undefined` for a value only the app's own
- * serialization can size (a custom `toJSON`, a boxed value, a BigInt), which the SDK never runs here.
+ * Whether serializing `value` runs code besides reading its own data. Unlike capture, an
+ * `Object.prototype.toJSON` counts: the client's serializer runs it.
+ */
+const runsCode = (value: object): boolean => {
+  if (types.isBoxedPrimitive(value)) return true;
+  for (let o: object | null = value; o; o = Object.getPrototypeOf(o) as object | null)
+    if (types.isProxy(o) || Object.hasOwn(o, 'toJSON')) return true;
+  return false;
+};
+
+/**
+ * At least the serialized size of `message` without its `properties`, without serializing or
+ * running app code: a UTF-16 unit takes at most 6 bytes in JSON. `Infinity` once past
+ * {@link MAX_MESSAGE_BYTES} (which also ends a self-referencing object) or deeper than 64 levels;
+ * `undefined` for a value only its own code can size (a `toJSON`, a getter, a proxy, a boxed value,
+ * a BigInt).
  */
 export function restBound(message: object): number | undefined {
   let n = 2;
   let opaque = false;
   const add = (bytes: number): boolean => (n += bytes) <= MAX_MESSAGE_BYTES;
+  const unsized = (): false => {
+    opaque = true;
+    return false;
+  };
   const walk = (value: unknown, depth: number): boolean => {
     if (value === null || value === undefined) return add(4);
     if (typeof value === 'string') return add(value.length * 6 + 2);
     if (typeof value === 'number' || typeof value === 'boolean') return add(24);
     if (typeof value === 'function' || typeof value === 'symbol') return add(4); // left out, or null
-    if (typeof value === 'bigint') {
-      opaque = true;
-      return false;
-    }
+    if (typeof value === 'bigint') return unsized();
     if (typeof value !== 'object' || depth > 64) return false;
-    if (Object.getPrototypeOf(value) === Date.prototype && Reflect.ownKeys(value).length === 0)
+    if (types.isProxy(value)) return unsized(); // its traps are app code
+    const proto: unknown = Object.getPrototypeOf(value);
+    if (types.isDate(value) && proto === Date.prototype && Reflect.ownKeys(value).length === 0)
       return add(32);
     if (
-      value instanceof Number ||
-      value instanceof Boolean ||
-      value instanceof String ||
-      typeof (value as { toJSON?: unknown }).toJSON === 'function'
-    ) {
-      opaque = true;
-      return false;
-    }
-    for (const [key, item] of Array.isArray(value) ? value.entries() : Object.entries(value))
-      if (!add(String(key).length * 6 + 4) || !walk(item, depth + 1)) return false;
+      types.isUint8Array(value) &&
+      proto === Buffer.prototype &&
+      !Object.hasOwn(value, 'toJSON') &&
+      Reflect.get(Buffer.prototype, 'toJSON') === bufferToJSON
+    )
+      return add(value.length * 4 + 32); // {"type":"Buffer","data":[255,…]}
+    if (runsCode(value)) return unsized();
+    const entry = (key: string | number): boolean => {
+      const own = Object.getOwnPropertyDescriptor(value, key);
+      if (own && !('value' in own)) return unsized(); // a getter could return something else to the client
+      return add(String(key).length * 6 + 4) && walk(own?.value, depth + 1);
+    };
+    if (Array.isArray(value)) {
+      for (let i = 0; i < value.length; i++) if (!entry(i)) return false;
+    } else for (const key of Object.keys(value)) if (!entry(key)) return false;
     return add(2);
   };
   for (const [key, value] of Object.entries(message))
@@ -363,7 +431,7 @@ export function emit(
   if (userId) message.userId = userId;
   if (anonymousId) message.anonymousId = anonymousId;
   if (!userId && !anonymousId) message.anonymousId = SYSTEM_ANONYMOUS_ID;
-  if (!fitMessage(event, message, fitted === sampled)) return;
+  if (!fitMessage(event, message, fitted === sampled, { context, integration })) return;
   let result: unknown;
   try {
     result = analytics.track(message);

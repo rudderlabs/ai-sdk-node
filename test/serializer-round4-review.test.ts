@@ -76,20 +76,15 @@ const view = (kind: string): any =>
     : kind === 'DataView'
       ? new DataView(new ArrayBuffer(2))
       : new ArrayBuffer(2);
-const sizeOf = (bytes: unknown, hooked = false): number | undefined => {
+const sizeOf = (bytes: unknown): number | undefined => {
   const a = setup({
     captureContent: true,
     eventRules: { tools: { lookup: { event: 'looked_up' } } },
   });
-  const drive = () => {
-    const i = startInteraction({ userId: 'u' });
-    i.recordToolCall(1, [{ id: 't1', name: 'lookup', args: { q: 1 } }]);
-    i.recordToolResult('t1', { result: bytes, error: false });
-    i.end();
-  };
-  // The test helpers stringify events, so they are read after the hook is removed.
-  if (hooked) withInheritedHook(drive);
-  else drive();
+  const i = startInteraction({ userId: 'u' });
+  i.recordToolCall(1, [{ id: 't1', name: 'lookup', args: { q: 1 } }]);
+  i.recordToolResult('t1', { result: bytes, error: false });
+  i.end();
   expect(a.named('looked_up')).toHaveLength(1);
   return a.one('looked_up').properties.result_size_bytes as number | undefined;
 };
@@ -121,10 +116,20 @@ it('an inherited Object.prototype.toJSON is ignored by capture and by the size c
   expect(baseline.size).toBe(Buffer.byteLength(JSON.stringify(value)));
 });
 it('a throwing inherited toJSON does not interrupt tool-result settlement', () => {
-  const plain = sizeOf({ a: [1, { b: 2 }] });
-  expect(sizeOf({ a: [1, { b: 2 }] }, true)).toBe(plain);
-  expect(sizeOf(new Uint8Array([1, 2]), true)).toBe(sizeOf(new Uint8Array([1, 2])));
-  expect(sizeOf(Buffer.from([1, 2]), true)).toBe(sizeOf(Buffer.from([1, 2])));
+  for (const result of [{ a: [1, { b: 2 }] }, new Uint8Array([1, 2]), Buffer.from([1, 2])]) {
+    const a = setup({
+      captureContent: true,
+      eventRules: { tools: { lookup: { event: 'looked_up' } } },
+    });
+    const i = startInteraction({ userId: 'u' });
+    i.recordToolCall(1, [{ id: 't1', name: 'lookup', args: { q: 1 } }]);
+    // No message serializes under the hook, so its event is dropped before the client (which
+    // would throw on it); settlement still completes and the interaction goes on.
+    withInheritedHook(() => i.recordToolResult('t1', { result, error: false }));
+    i.end();
+    expect(a.named('looked_up')).toHaveLength(0);
+    expect(a.named('ai_response_received')).toHaveLength(1);
+  }
 });
 
 // An attribute bag's own serializer, inherited or non-enumerable, runs at End for both entry points.

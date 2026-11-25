@@ -15,7 +15,7 @@ import type {
   SpanIdentity,
   SpanTrackMessage,
 } from '../tracing/types.js';
-import { rememberClient } from './emit.js';
+import { rememberClient, rememberContext } from './emit.js';
 import { reportError, safe } from './debug.js';
 import type { CallContent } from './call-content.js';
 import type { Interaction, LlmCall } from './interaction.js';
@@ -210,10 +210,12 @@ function canSendSpan(ctx: WrapperSpan): boolean {
   return ctx.deliveryCore !== undefined;
 }
 function captureContext(value: unknown): MessageContext | undefined {
-  return captureValue(value, (resolved, _resolve, _size, failed) => {
+  const captured = captureValue(value, (resolved, _resolve, _size, failed) => {
     if (failed) throw new Error('span context getter failed');
     return resolved as MessageContext | undefined;
   });
+  rememberContext(value, captured); // the interaction's later events send it, not the app's object
+  return captured;
 }
 function capturedDestination(interaction: Interaction | undefined) {
   const context = state.contextStore.getStore();

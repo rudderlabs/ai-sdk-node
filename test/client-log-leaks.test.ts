@@ -4,7 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { restBound } from '../src/core/emit.ts';
 import { configure, startInteraction, trackAction } from '../src/index.ts';
 import { spanToTrackMessage } from '../src/tracing/mapper.ts';
-import { FakeAnalytics, setup } from './helpers.ts';
+import { setup } from './helpers.ts';
 import { fixtureToSpan } from './tracing/helpers.ts';
 
 const SECRET = 'my order 8812 never arrived';
@@ -142,6 +142,45 @@ describe.each([false, true])('beforeEnqueue hook: %s', (hook) => {
       }),
     ]);
   });
+
+  it('a Buffer in the context is sized as the client serializes it', () => {
+    useClient(hook);
+    trackAction({
+      actionType: 'shared',
+      interactionId: 'i',
+      conversationId: 'c',
+      context: { traits: { avatar: Buffer.alloc(16_500, 255) }, note: SECRET },
+    });
+    expect(logged()).not.toContain('8812');
+    expect(sent).toEqual([
+      expect.objectContaining({
+        event: 'ai_user_action',
+        context: expect.not.objectContaining({ note: SECRET }),
+      }),
+    ]);
+  });
+
+  it('a context getter is read once, and what was sized is sent', () => {
+    useClient(hook);
+    let reads = 0;
+    const traits = {
+      get bio(): string {
+        reads++;
+        return reads === 1 ? 'short' : SECRET.repeat(1500);
+      },
+    };
+    trackAction({
+      actionType: 'shared',
+      interactionId: 'i',
+      conversationId: 'c',
+      context: { traits },
+    });
+    expect(logged()).not.toContain('8812');
+    expect(reads).toBe(1);
+    expect(sent).toEqual([
+      expect.objectContaining({ context: expect.objectContaining({ traits: { bio: 'short' } }) }),
+    ]);
+  });
 });
 
 it('caps the span budget below the client limit', () => {
@@ -182,6 +221,8 @@ it('bounds a message at or above its serialized size', () => {
     ...[
       Array.from({ length: 50 }, () => new Number(1.2345678901234567e-308)),
       Array.from({ length: 50 }, () => new Boolean(false)),
+      Buffer.alloc(100, 255),
+      Buffer.alloc(0),
       Object.assign(new Date(), { toJSON: () => tricky }),
       Object.assign(new Number(1), { toJSON: () => tricky }),
       new (class extends Number {
@@ -207,8 +248,8 @@ it('bounds a message at or above its serialized size', () => {
   }
 });
 
-it('never runs an app serializer to size a message', () => {
-  setup();
+it('runs a context serializer once and sends its result', () => {
+  useClient(false);
   let calls = 0;
   const value = {
     toJSON: () => {
@@ -217,13 +258,29 @@ it('never runs an app serializer to size a message', () => {
     },
   };
   trackAction({
-    analytics: new FakeAnalytics(),
     actionType: 'shared',
     interactionId: 'i',
     conversationId: 'c',
-    context: { traits: { value } },
+    context: { traits: { value, avatar: Buffer.from([1, 2]) } },
   });
-  expect(calls).toBe(0);
+  expect(calls).toBe(1);
+  // Sent as captured: native bytes are left out, as in a span's context.
+  expect(sent).toEqual([
+    expect.objectContaining({ context: expect.objectContaining({ traits: { value: 'x' } }) }),
+  ]);
+});
+
+it('sizes a context without reading its getters or proxies', () => {
+  const trap = (): never => {
+    throw new Error('read');
+  };
+  const getter = Object.defineProperty({}, 'x', { get: trap, enumerable: true });
+  const proxy = new Proxy(
+    {},
+    { ownKeys: trap, get: trap, getOwnPropertyDescriptor: trap, getPrototypeOf: trap },
+  );
+  for (const value of [getter, [getter], proxy, { proxy }])
+    expect(restBound({ event: 'e', properties: {}, context: { value } })).toBeUndefined();
 });
 
 it('bounds a self-reference on an empty key without overflowing', () => {
