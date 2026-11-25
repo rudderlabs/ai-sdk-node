@@ -1,7 +1,8 @@
+import { nativeByteView } from './serializer-helpers.ts';
 /* eslint-disable @typescript-eslint/no-explicit-any -- mutating app objects */
 import { expect, it, vi } from 'vitest';
-import { span, startInteraction } from '../src/index.ts';
 import { captureValue } from '../src/core/capture-value.ts';
+import { span, startInteraction } from '../src/index.ts';
 import { setup } from './helpers.ts';
 import { spanAttributes } from './serializer-capture-driver.ts';
 
@@ -70,12 +71,7 @@ it('array elements whose toJSON returns an unsupported value keep a null placeho
 });
 
 // Thread 3: accessor hooks on native byte views are never read.
-const view = (kind: string): any =>
-  kind === 'Uint8Array'
-    ? new Uint8Array([1, 2])
-    : kind === 'DataView'
-      ? new DataView(new ArrayBuffer(2))
-      : new ArrayBuffer(2);
+const view = nativeByteView;
 const sizeOf = (bytes: unknown): number | undefined => {
   const a = setup({
     captureContent: true,

@@ -1,34 +1,35 @@
-import { PassThrough } from 'node:stream';
+import { Client as Client2 } from '@modelcontextprotocol/client';
+import { Client as Client1 } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport as Memory1 } from '@modelcontextprotocol/sdk/inMemory.js';
+import { Server as Server1 } from '@modelcontextprotocol/sdk/server/index.js';
+import { McpServer as McpServer1 } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { SSEServerTransport as SSE1 } from '@modelcontextprotocol/sdk/server/sse.js';
 import { StdioServerTransport as Stdio1 } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { WebStandardStreamableHTTPServerTransport as Http1 } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
-import { serveStdio, StdioServerTransport as Stdio2 } from '@modelcontextprotocol/server/stdio';
-import { Client as Client1 } from '@modelcontextprotocol/sdk/client/index.js';
-import { Client as Client2 } from '@modelcontextprotocol/client';
-import { Server as Server1 } from '@modelcontextprotocol/sdk/server/index.js';
-import { McpServer as McpServer1 } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { InMemoryTransport as Memory1 } from '@modelcontextprotocol/sdk/inMemory.js';
-import {
-  Server as Server2,
-  McpServer as McpServer2,
-  ProtocolError,
-  InMemoryTransport as Memory2,
-  WebStandardStreamableHTTPServerTransport as Http2,
-} from '@modelcontextprotocol/server';
 import {
   CallToolRequestSchema,
   ElicitRequestSchema,
   GetPromptRequestSchema,
   ListPromptsRequestSchema,
   ListToolsRequestSchema,
-  ReadResourceRequestSchema,
   McpError,
+  ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
+import {
+  WebStandardStreamableHTTPServerTransport as Http2,
+  McpServer as McpServer2,
+  InMemoryTransport as Memory2,
+  ProtocolError,
+  Server as Server2,
+} from '@modelcontextprotocol/server';
+import { serveStdio, StdioServerTransport as Stdio2 } from '@modelcontextprotocol/server/stdio';
+import { PassThrough } from 'node:stream';
 import { afterEach, expect, it, vi } from 'vitest';
+import { aiContext, currentContext, flush } from '../src/index.ts';
 import { wrapMcpServer } from '../src/mcp/index.ts';
 import { memory, resetMcpMemory } from '../src/mcp/memory.ts';
 import { setup } from './helpers.ts';
-import { aiContext, currentContext, flush } from '../src/index.ts';
+import { scopedToolCall } from './mcp-helpers.ts';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- raw JSON-RPC requests and results */
 /* eslint-disable @typescript-eslint/no-deprecated -- the low-level Server returns JSON-RPC errors as sent */
@@ -494,18 +495,7 @@ it.each(
     cleanups.push(() => low.close());
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     const at = (n: number) => vi.setSystemTime(10_000 + n);
-    const call = (id: number) => ({
-      jsonrpc: '2.0',
-      id,
-      method: 'tools/call',
-      params: {
-        name: 'lookup',
-        arguments: {},
-        ...(scope === 'interaction'
-          ? { _meta: { 'com.rudderstack/interaction_id': '3f2c8a9e-5b1d-4c7a-9e2f-6a8b0c1d2e3f' } }
-          : {}),
-      },
-    });
+    const call = scopedToolCall(scope);
     at(0);
     transport.onmessage(call(1));
     await tick();

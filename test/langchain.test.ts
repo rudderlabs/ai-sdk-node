@@ -1,14 +1,15 @@
-import { ChatAnthropic } from '@langchain/anthropic';
 import Anthropic from '@anthropic-ai/sdk';
+import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
+import { ChatAnthropic } from '@langchain/anthropic';
 import { Document } from '@langchain/core/documents';
-import { AIMessage } from '@langchain/core/messages';
-import { RunnableLambda, RunnableSequence } from '@langchain/core/runnables';
 import { BaseChatModel } from '@langchain/core/language_models/chat_models';
-import { BaseRetriever } from '@langchain/core/retrievers';
 import type { BaseMessage } from '@langchain/core/messages';
+import { AIMessage } from '@langchain/core/messages';
 import type { ChatResult } from '@langchain/core/outputs';
-import { FakeListChatModel } from '@langchain/core/utils/testing';
+import { BaseRetriever } from '@langchain/core/retrievers';
+import { RunnableLambda, RunnableSequence } from '@langchain/core/runnables';
 import { tool } from '@langchain/core/tools';
+import { FakeListChatModel } from '@langchain/core/utils/testing';
 import {
   Annotation,
   Command,
@@ -22,16 +23,15 @@ import {
 } from '@langchain/langgraph';
 import { ToolNode, toolsCondition } from '@langchain/langgraph/prebuilt';
 import { ChatOpenAI } from '@langchain/openai';
-import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
 import { createDeepAgent } from 'deepagents';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { aiContext, aiInteraction, flush } from '../src/index.ts';
 import { wrapAnthropic } from '../src/anthropic/index.ts';
 import { markRecorded } from '../src/core/errors.ts';
+import { aiContext, aiInteraction, configure, flush, type ErrorInfo } from '../src/index.ts';
 import { RudderStackCallbackHandler } from '../src/langchain/index.ts';
-import { configure, type ErrorInfo } from '../src/index.ts';
 import { captureWarnings, checkedClient, setup } from './helpers.ts';
+import { langchainUsageChunk } from './stream-helpers.ts';
 
 const PRICES = {
   'gpt-4o-mini': { inputPerMtok: 0.15, outputPerMtok: 0.6, cachedInputPerMtok: 0.075 },
@@ -641,17 +641,7 @@ describe('RudderStackCallbackHandler', () => {
   it('keeps the usage a stream broke off with, summed over chunks', async () => {
     const analytics = setup();
     const handler = new RudderStackCallbackHandler();
-    const chunk = (input: number, output: number) => ({
-      chunk: {
-        message: {
-          usage_metadata: {
-            input_tokens: input,
-            output_tokens: output,
-            total_tokens: input + output,
-          },
-        },
-      },
-    });
+    const chunk = langchainUsageChunk;
     await aiInteraction({ userId: 'u' }, async () => {
       handler.handleChatModelStart({ lc: 1, type: 'not_implemented', id: [] }, [[]], 'run-s');
       // As @langchain/anthropic sends them: input on message_start, output on message_delta.
@@ -669,17 +659,7 @@ describe('RudderStackCallbackHandler', () => {
   it('keeps the usage a stream reported before it failed, on the call and the answer', async () => {
     const analytics = setup({ emitLlmCalls: true });
     const handler = new RudderStackCallbackHandler();
-    const chunk = (input: number, output: number) => ({
-      chunk: {
-        message: {
-          usage_metadata: {
-            input_tokens: input,
-            output_tokens: output,
-            total_tokens: input + output,
-          },
-        },
-      },
-    });
+    const chunk = langchainUsageChunk;
     await aiInteraction({ userId: 'u' }, async () => {
       handler.handleChatModelStart({ lc: 1, type: 'not_implemented', id: [] }, [[]], 'run-f');
       handler.handleLLMNewToken('', undefined, 'run-f', undefined, undefined, chunk(25, 0));

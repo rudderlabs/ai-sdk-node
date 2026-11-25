@@ -1,7 +1,10 @@
+import { messageStream } from './stream-helpers.ts';
 // SDK-6798: per-call content (`input_messages`, `output_text`, `output_tool_calls`) of the OpenAI
 // Agents SDK and Claude Agent SDK integrations. Real OpenAI models against the mock LLM server,
 // and Claude message streams; every emitted event is schema-checked by `setup()`.
-import { randomUUID } from 'node:crypto';
+import type { SDKMessage, SDKResultMessage, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
+import { query } from '@anthropic-ai/claude-agent-sdk';
+import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
 import {
   Agent,
   OpenAIProvider,
@@ -10,16 +13,14 @@ import {
   setTracingDisabled,
   tool,
 } from '@openai/agents';
-import { ScriptedModel, assistantMessage } from '@openai/agents/testing';
-import type { SDKMessage, SDKResultMessage, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
-import { query } from '@anthropic-ai/claude-agent-sdk';
-import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
+import { assistantMessage, ScriptedModel } from '@openai/agents/testing';
+import { randomUUID } from 'node:crypto';
 import OpenAI from 'openai';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
+import { trackedQuery, trackMessages } from '../src/claude-agent-sdk/index.ts';
 import { aiInteraction } from '../src/index.ts';
 import { trackedRun, trackedRunStreamed } from '../src/openai-agents/index.ts';
-import { trackedQuery, trackMessages } from '../src/claude-agent-sdk/index.ts';
 import { setup, type Emitted } from './helpers.ts';
 
 vi.mock('@anthropic-ai/claude-agent-sdk', { spy: true });
@@ -376,9 +377,7 @@ describe('OpenAI Agents SDK per-call content', () => {
 // ---------------------------------------------------------------------------------------------
 
 describe('Claude Agent SDK per-call content', () => {
-  async function* stream(items: SDKMessage[]) {
-    yield* items;
-  }
+  const stream = messageStream;
   const sessionId = () => randomUUID();
   const usage = (input: number, output: number) =>
     ({

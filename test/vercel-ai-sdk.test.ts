@@ -9,9 +9,9 @@ import {
   jsonSchema,
   stepCountIs,
   streamText,
+  tool,
   toTextStream,
   toUIMessageStream,
-  tool,
   wrapLanguageModel,
   type LanguageModel,
 } from 'ai';
@@ -19,7 +19,7 @@ import { convertArrayToReadableStream, MockLanguageModelV4 } from 'ai/test';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { aiContext, aiInteraction, Interaction, startInteraction } from '../src/index.ts';
 import { normaliseUsage, rudderstackMiddleware } from '../src/vercel-ai-sdk/index.ts';
-import { captureWarnings, checkedClient, setup } from './helpers.ts';
+import { captureWarnings, checkedClient, sdkFault, setup } from './helpers.ts';
 
 const PRICES = {
   'gpt-4o-mini': { inputPerMtok: 0.15, outputPerMtok: 0.6 },
@@ -874,9 +874,7 @@ describe('containment: SDK failures never reach the caller', () => {
     rudderstackMiddleware().wrapGenerate!({ doGenerate, model, params } as unknown as GenerateArgs);
   const stream = async (doStream: () => Promise<unknown>): Promise<unknown> =>
     rudderstackMiddleware().wrapStream!({ doStream, model, params } as unknown as StreamArgs);
-  const fault = () => {
-    throw new Error('sdk bug');
-  };
+  const fault = sdkFault;
 
   it('returns the provider result when interaction setup or keepMessages throws', async () => {
     setup();

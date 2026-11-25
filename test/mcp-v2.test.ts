@@ -1,7 +1,5 @@
-import { createServer, type IncomingMessage } from 'node:http';
-import type { AddressInfo } from 'node:net';
-import { PassThrough } from 'node:stream';
 import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import { McpServer as V1McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
   InMemoryTransport,
   McpServer,
@@ -19,7 +17,9 @@ import {
   type Transport,
 } from '@modelcontextprotocol/server';
 import { StdioServerTransport, serveStdio } from '@modelcontextprotocol/server/stdio';
-import { McpServer as V1McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { createServer, type IncomingMessage } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
@@ -29,6 +29,7 @@ import {
 } from '../src/mcp/index.ts';
 import { resetMcpMemory, serverMemory } from '../src/mcp/memory.ts';
 import { setup, type FakeAnalytics } from './helpers.ts';
+import { wrapTestMcpServer } from './mcp-helpers.ts';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 /* eslint-disable @typescript-eslint/no-deprecated -- the low-level Server is covered on purpose */
@@ -227,11 +228,7 @@ async function httpClient(url: URL, options: ClientOptions): Promise<Client> {
   return client;
 }
 
-function wrap(server: object, options: WrapMcpServerOptions = {}): FakeAnalytics {
-  const analytics = setup();
-  wrapMcpServer(server as any, options);
-  return analytics;
-}
+const wrap = wrapTestMcpServer;
 
 const props = (analytics: FakeAnalytics, name: string) => analytics.one(name).properties;
 

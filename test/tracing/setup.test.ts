@@ -1,3 +1,4 @@
+import { assertSpanEventsConform, startMockDataPlane } from '@internal/testkit';
 import { trace } from '@opentelemetry/api';
 import { resourceFromAttributes } from '@opentelemetry/resources';
 import {
@@ -7,12 +8,11 @@ import {
 } from '@opentelemetry/sdk-trace-base';
 import { NodeTracerProvider } from '@opentelemetry/sdk-trace-node';
 import Analytics from '@rudderstack/rudder-sdk-node';
-import { assertSpanEventsConform, startMockDataPlane } from '@internal/testkit';
 import { afterEach, describe, expect, it } from 'vitest';
+import { aiInteraction } from '../../src/index.ts';
 import { createSpanProcessor, registerTracing } from '../../src/tracing/setup.ts';
 import { registerVercelAISDKTracing } from '../../src/tracing/vercel-ai-sdk/index.ts';
-import { aiInteraction } from '../../src/index.ts';
-import { setup } from '../helpers.ts';
+import { setup, unhandledRejectionListener } from '../helpers.ts';
 import { createCapture } from './helpers.ts';
 
 afterEach(() => {
@@ -157,9 +157,7 @@ describe('registerTracing', () => {
 
   it('leaves no unhandled rejection when the refused provider fails to shut down', async () => {
     const unhandled: unknown[] = [];
-    const listener = (reason: unknown): void => {
-      unhandled.push(reason);
-    };
+    const listener = unhandledRejectionListener(unhandled);
     process.on('unhandledRejection', listener);
     try {
       const capture = createCapture();

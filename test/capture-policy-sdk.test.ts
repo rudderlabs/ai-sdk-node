@@ -2,6 +2,7 @@ import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { afterEach, describe, expect, it } from 'vitest';
+import { rearmWarning } from '../src/core/debug.ts';
 import {
   configure,
   isCaptureContentEnabled,
@@ -14,8 +15,8 @@ import {
 } from '../src/index.ts';
 import { wrapMcpServer, type WrapMcpServerOptions } from '../src/mcp/index.ts';
 import { resetMcpMemory } from '../src/mcp/memory.ts';
-import { rearmWarning } from '../src/core/debug.ts';
 import { captureWarnings, setup } from './helpers.ts';
+import { rpcClient } from './mcp-helpers.ts';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- raw JSON-RPC requests and results */
 /* eslint-disable @typescript-eslint/no-deprecated -- the low-level Server and isCaptureContentEnabled */
@@ -204,15 +205,8 @@ async function mcp(options: WrapMcpServerOptions, config: ConfigureOptions = {})
     () => client.close(),
     () => low.close(),
   );
-  let nextId = 0;
-  async function rpc(method: string, params: Record<string, unknown>) {
-    const id = ++nextId;
-    const reply = new Promise<any>((resolve) => replies.set(id, resolve));
-    await client.send({ jsonrpc: '2.0', id, method, params } as any);
-    const message = await reply;
-    await new Promise((resolve) => setImmediate(resolve));
-    return message;
-  }
+
+  const rpc = rpcClient(client, replies);
   return { analytics, rpc };
 }
 

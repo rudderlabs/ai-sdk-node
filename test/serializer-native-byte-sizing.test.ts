@@ -1,14 +1,10 @@
-/* eslint-disable @typescript-eslint/no-explicit-any -- mutating app objects */
+import { nativeByteView } from './serializer-helpers.ts';
+
 import { expect, it } from 'vitest';
 import { startInteraction } from '../src/index.ts';
 import { setup } from './helpers.ts';
 
-const view = (kind: string): any =>
-  kind === 'Uint8Array'
-    ? new Uint8Array([1, 2])
-    : kind === 'DataView'
-      ? new DataView(new ArrayBuffer(2))
-      : new ArrayBuffer(2);
+const view = nativeByteView;
 
 const sizeOf = (bytes: unknown): number | undefined => {
   const a = setup({

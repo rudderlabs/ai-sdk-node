@@ -1,15 +1,16 @@
+import { serializerToolCall } from './mcp-helpers.ts';
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-deprecated -- cover both MCP SDK lines and native writes */
-import { expect, it, vi } from 'vitest';
-import { PassThrough } from 'node:stream';
 import { Server as Server1 } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport as Stdio1 } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { WebStandardStreamableHTTPServerTransport as Http1 } from '@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js';
+import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import {
-  Server as Server2,
   WebStandardStreamableHTTPServerTransport as Http2,
+  Server as Server2,
 } from '@modelcontextprotocol/server';
 import { StdioServerTransport as Stdio2 } from '@modelcontextprotocol/server/stdio';
-import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { PassThrough } from 'node:stream';
+import { expect, it, vi } from 'vitest';
 import { wrapMcpServer } from '../src/mcp/index.ts';
 import { resetMcpMemory } from '../src/mcp/memory.ts';
 import { setup } from './helpers.ts';
@@ -58,19 +59,7 @@ async function harness(v2: boolean, transport: string, properties: any) {
     eventRules: { tools: { lookup: { event: 'lookup_done', properties } } },
   });
   await server.connect(t);
-  const call = async (id: number) => {
-    t.onmessage({
-      jsonrpc: '2.0',
-      id,
-      method: 'tools/call',
-      params: {
-        name: 'lookup',
-        arguments: {},
-        _meta: { 'com.rudderstack/interaction_id': '3f2c8a9e-5b1d-4c7a-9e2f-6a8b0c1d2e3f' },
-      },
-    });
-    await tick();
-  };
+  const call = serializerToolCall(t, tick);
   const close = async () => {
     await server.close();
     resetMcpMemory();

@@ -1,5 +1,3 @@
-import { createServer, type IncomingMessage, type Server as HttpServer } from 'node:http';
-import type { AddressInfo } from 'node:net';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { SSEClientTransport } from '@modelcontextprotocol/sdk/client/sse.js';
 import { StreamableHTTPClientTransport } from '@modelcontextprotocol/sdk/client/streamableHttp.js';
@@ -15,21 +13,23 @@ import {
   ListToolsRequestSchema,
   McpError,
 } from '@modelcontextprotocol/sdk/types.js';
+import { createServer, type Server as HttpServer, type IncomingMessage } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest';
 import { z } from 'zod';
 import { z as z3 } from 'zod/v3';
-import { configure, type ErrorInfo } from '../src/index.ts';
 import { rearmWarning } from '../src/core/debug.ts';
-import { callState, memory, resetMcpMemory, serverMemory } from '../src/mcp/memory.ts';
-import { dropOlderThan } from '../src/mcp/util.ts';
+import { configure, type ErrorInfo } from '../src/index.ts';
 import {
   trackMcpEventSubscription,
   wrapMcpEventSender,
   wrapMcpServer,
   type McpAuthInfo,
-  type WrapMcpServerOptions,
 } from '../src/mcp/index.ts';
-import { checkedClient, setup, type FakeAnalytics } from './helpers.ts';
+import { callState, memory, resetMcpMemory, serverMemory } from '../src/mcp/memory.ts';
+import { dropOlderThan } from '../src/mcp/util.ts';
+import { checkedClient, setup, unhandledRejectionListener, type FakeAnalytics } from './helpers.ts';
+import { wrapTestMcpServer } from './mcp-helpers.ts';
 
 /* eslint-disable @typescript-eslint/no-explicit-any */
 /* eslint-disable @typescript-eslint/no-deprecated -- the low-level Server and HTTP+SSE are covered on purpose */
@@ -109,11 +109,7 @@ async function connect(
   return client;
 }
 
-function wrap(server: object, options: WrapMcpServerOptions = {}): FakeAnalytics {
-  const analytics = setup();
-  wrapMcpServer(server as any, options);
-  return analytics;
-}
+const wrap = wrapTestMcpServer;
 
 const props = (analytics: FakeAnalytics, name: string) => analytics.one(name).properties;
 
@@ -1297,9 +1293,7 @@ describe('wrapMcpServer: identify', () => {
 describe('wrapMcpServer: containment', () => {
   it('never leaves an unhandled rejection when processing an async identity fails', async () => {
     const unhandled: unknown[] = [];
-    const listener = (reason: unknown): void => {
-      unhandled.push(reason);
-    };
+    const listener = unhandledRejectionListener(unhandled);
     process.on('unhandledRejection', listener);
     try {
       const { server } = workspaceServer();

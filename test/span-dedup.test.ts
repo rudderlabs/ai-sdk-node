@@ -11,6 +11,7 @@ import { aiInteraction, span } from '../src/index.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
 import { createSpanProcessor } from '../src/tracing/setup.ts';
 import { setup, type FakeAnalytics } from './helpers.ts';
+import { agentsSdkSpan } from './tracing/span-helpers.ts';
 
 // Apps register a context manager (NodeTracerProvider.register(), NodeSDK); nesting needs one.
 const manager = new AsyncLocalStorageContextManager().enable();
@@ -385,16 +386,7 @@ describe('adoption edge cases', () => {
     const a = setup({ emitSpans: true });
     const { provider, active } = tracing(a);
     const processor = new RudderStackAgentsTraceProcessor();
-    const sdk = (spanId: string, parentId: string | null, type: string) =>
-      ({
-        spanId,
-        parentId,
-        traceId: 'sdk-trace',
-        startedAt: new Date().toISOString(),
-        endedAt: null,
-        error: null,
-        spanData: { type, name: spanId, model: 'gpt-4o-mini' },
-      }) as unknown as Parameters<typeof processor.onSpanStart>[0];
+    const sdk = agentsSdkSpan;
     await aiInteraction({ userId: 'u' }, () =>
       active('chat outer', model, async () => {
         await processor.onSpanStart(sdk('gen', null, 'generation'));
@@ -513,16 +505,7 @@ describe('class fixes: nesting and SDK completion', () => {
     const provider = new BasicTracerProvider({ spanProcessors: [rejectErrors(a)] });
     const tracer = provider.getTracer('app');
     const processor = new RudderStackAgentsTraceProcessor();
-    const sdk = (spanId: string, parentId: string | null, type: string) =>
-      ({
-        spanId,
-        parentId,
-        traceId: 'sdk-trace',
-        startedAt: new Date().toISOString(),
-        endedAt: null,
-        error: null,
-        spanData: { type, name: spanId, model: 'gpt-4o-mini' },
-      }) as unknown as Parameters<typeof processor.onSpanStart>[0];
+    const sdk = agentsSdkSpan;
     let root: Span | undefined;
     let outer: Span | undefined;
     await aiInteraction({ userId: 'u' }, () =>

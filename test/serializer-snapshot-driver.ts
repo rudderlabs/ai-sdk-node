@@ -1,19 +1,20 @@
+import { serializerToolCall } from './mcp-helpers.ts';
 /* eslint-disable @typescript-eslint/no-explicit-any, @typescript-eslint/no-deprecated -- shared descriptors and both native MCP SDK lines */
-import { expect, vi, type MockInstance } from 'vitest';
-import { PassThrough } from 'node:stream';
 import { Server as Server1 } from '@modelcontextprotocol/sdk/server/index.js';
 import { StdioServerTransport as Stdio1 } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { Server as Server2 } from '@modelcontextprotocol/server';
 import { StdioServerTransport as Stdio2 } from '@modelcontextprotocol/server/stdio';
-import { configure, type Interaction } from '../src/index.ts';
+import { PassThrough } from 'node:stream';
+import { expect, vi, type MockInstance } from 'vitest';
 import { withCallDetails } from '../src/core/interaction.ts';
 import { beginWrapperSpan } from '../src/core/span.ts';
-import { wrapOpenAI } from '../src/openai/index.ts';
+import { configure, type Interaction } from '../src/index.ts';
 import { wrapMcpServer } from '../src/mcp/index.ts';
 import { resetMcpMemory } from '../src/mcp/memory.ts';
-import { materialize, spanAttributes, type SerializerCase } from './serializer-capture-driver.ts';
+import { wrapOpenAI } from '../src/openai/index.ts';
 import type { FakeAnalytics } from './helpers.ts';
+import { materialize, spanAttributes, type SerializerCase } from './serializer-capture-driver.ts';
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 
@@ -201,19 +202,7 @@ export async function round1McpFixture(c: SerializerCase, a: FakeAnalytics): Pro
     },
   });
   let clock: MockInstance<() => number> | undefined;
-  const call = async (id: number) => {
-    t.onmessage({
-      jsonrpc: '2.0',
-      id,
-      method: 'tools/call',
-      params: {
-        name: 'lookup',
-        arguments: {},
-        _meta: { 'com.rudderstack/interaction_id': '3f2c8a9e-5b1d-4c7a-9e2f-6a8b0c1d2e3f' },
-      },
-    });
-    await tick();
-  };
+  const call = serializerToolCall(t, tick);
   try {
     await server.connect(t);
     if (!timing) {
