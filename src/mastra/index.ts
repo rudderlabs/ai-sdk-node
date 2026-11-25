@@ -110,16 +110,20 @@ function failure(span: AnyExportedSpan, modelCall = false): string | undefined {
     return modelCall ? undefined : 'content_filter';
   if (span.outcome === 'blocked' || span.stopReason === 'guardrail') return 'guardrail_trip';
   if (!span.errorInfo && span.outcome !== 'error') return undefined;
+  const error = spanError(span);
+  return modelCall ? errorTypeForError(error) : classifyError(error);
+}
+
+/** Serialized Mastra errors keep the provider status/cause in details. Never emit the message. */
+function spanError(span: AnyExportedSpan): Record<string, unknown> {
   const info = span.errorInfo;
-  // Serialized Mastra errors keep the provider status/cause in details. Never emit the message.
   const details = obj(info?.details);
-  const error = {
+  return {
     ...details,
     name: details?.name ?? info?.name,
     message: info?.message,
     cause: details?.cause,
   };
-  return modelCall ? errorTypeForError(error) : classifyError(error);
 }
 
 function nodeOf(span: AnyExportedSpan, previous?: Node): Node {
@@ -305,6 +309,7 @@ export class RudderStackExporter implements ObservabilityExporter {
     if (step && !seen && step.inferenceId !== span.id) {
       const earlier = step.inference?.attempt;
       if (earlier) (step.attempts ??= []).push(earlier);
+      if (step.inference) step.inference.attempt = undefined;
       step.inferenceId = span.id;
     }
     // Replayed or late events of an earlier inference no longer decorate the step.
@@ -313,7 +318,14 @@ export class RudderStackExporter implements ObservabilityExporter {
     // SPAN_ERROR is used by some older event producers; current Mastra ends with errorInfo.
     const ended = event.type === TracingEventType.SPAN_ENDED || String(event.type) === 'span_error';
     if (!ended) return;
-    if (current) node.attempt = this.#attemptCall(trace, node, span);
+    // Only a failed or interrupted request can be an earlier attempt. One that failed before
+    // reaching the provider (Mastra then retries without an unsupported file part) was never sent.
+    const interrupted = node.finishReason === 'interrupted';
+    if (
+      current &&
+      (interrupted || (span.errorInfo && classifyError(spanError(span)) !== 'app_error'))
+    )
+      node.attempt = this.#attemptCall(trace, node, span, interrupted);
     if (span.type === SpanType.MODEL_STEP) this.#call(trace, node, span);
     if (span.type === SpanType.MODEL_GENERATION) this.#recordGeneration(trace, span.id, node);
     if (TOOLS.has(span.type) && !node.recorded) {
@@ -385,13 +397,21 @@ export class RudderStackExporter implements ObservabilityExporter {
   }
 
   /** An ended inference as a call of its own: that request's model, usage, cost and error. */
-  #attemptCall(trace: Trace, inference: Node, span: AnyExportedSpan): LlmCall {
+  #attemptCall(
+    trace: Trace,
+    inference: Node,
+    span: AnyExportedSpan,
+    interrupted: boolean,
+  ): LlmCall {
     const step = inference.parent ? trace.nodes.get(inference.parent) : undefined;
     const generation = step?.parent ? trace.nodes.get(step.parent) : undefined;
     const call = this.#llmCall(trace, inference, inference, generation, span, false, true);
     call.responseId = inference.responseId;
-    // A queued signal cancelled this request; its replacement answers.
-    if (inference.finishReason === 'interrupted') call.errorType ??= 'cancelled';
+    // A queued signal cancelled this request before it finished; its replacement answers.
+    if (interrupted) {
+      call.errorType ??= 'cancelled';
+      call.finishReason = undefined;
+    }
     return call;
   }
 

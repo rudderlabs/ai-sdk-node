@@ -535,6 +535,9 @@ it('counts each fallback-model attempt under its own model, also when events are
       const earlier = e.type === TracingEventType.SPAN_STARTED ? lastEnded.get(step) : undefined;
       return earlier ? [e, startOf(earlier), earlier] : [e];
     }),
+    'without inference starts': events.filter(
+      (e) => !inference(e) || e.type !== TracingEventType.SPAN_STARTED,
+    ),
   };
   for (const [name, replay] of Object.entries(replays)) {
     const replayed = setup();
@@ -568,6 +571,7 @@ it('counts a request a signal interrupts as cancelled, with its own input, then 
   expect(llm.requests.length - requests).toBe(2);
   const [interrupted, answer] = callsOf(analytics);
   expect(interrupted).toMatchObject({ error_type: 'cancelled', model: 'claude-haiku-4-5' });
+  expect(interrupted).not.toHaveProperty('finish_reason');
   expect(interrupted!.input_tokens ?? 0).toBe(0);
   expect(JSON.stringify(interrupted!.input_messages)).toContain('Hello');
   expect(JSON.stringify(interrupted!.input_messages)).not.toContain('Also say goodbye');
@@ -579,6 +583,64 @@ it('counts a request a signal interrupts as cancelled, with its own input, then 
     total_input_tokens: answer!.input_tokens,
   });
   await r.exporter.shutdown();
+});
+
+it('does not count a retry Mastra makes without sending the request', async () => {
+  const analytics = setup({ emitLlmCalls: true });
+  const r = runtime();
+  const requests = llm.requests.length;
+  // The provider refuses the file part before sending; Mastra retries without it.
+  await r.agent.generate([
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: 'Read this archive' },
+        { type: 'file', data: new Uint8Array([80, 75, 3, 4]), mediaType: 'application/zip' },
+      ],
+    },
+  ]);
+  expect(llm.requests.length - requests).toBe(1);
+  // Before 1.85 the dropped attempt has its own step, ended as `retry` with nothing to show it
+  // was never sent.
+  expect(analytics.response()).toMatchObject({
+    response_status: 'success',
+    llm_call_count: attemptsShareStep(r.observed) ? 1 : 2,
+  });
+  await r.exporter.shutdown();
+});
+
+it('captures the content of a request that answers once', async () => {
+  setup({ emitLlmCalls: true, captureContent: true });
+  let serialized = 0;
+  const input = [{ toJSON: () => (serialized++, { role: 'user', content: 'Hello' }) }];
+  const startTime = new Date();
+  const span = (id: string, type: SpanType, parentSpanId?: string, extra: object = {}) =>
+    ({
+      id,
+      traceId: 'capture-once',
+      name: id,
+      type,
+      parentSpanId,
+      startTime,
+      ...extra,
+    }) as unknown as TracingEvent['exportedSpan'];
+  const ended = { endTime: startTime, attributes: { usage: { inputTokens: 2, outputTokens: 1 } } };
+  const { SPAN_STARTED: start, SPAN_ENDED: end } = TracingEventType;
+  const events: Array<[TracingEventType, TracingEvent['exportedSpan']]> = [
+    [start, span('root', SpanType.AGENT_RUN)],
+    [start, span('generation', SpanType.MODEL_GENERATION, 'root')],
+    [start, span('step', SpanType.MODEL_STEP, 'generation', { input })],
+    [start, span('inference', SpanType.MODEL_INFERENCE, 'step', { input })],
+    [end, span('inference', SpanType.MODEL_INFERENCE, 'step', { input, ...ended })],
+    [end, span('step', SpanType.MODEL_STEP, 'generation', { input, ...ended })],
+    [end, span('generation', SpanType.MODEL_GENERATION, 'root', { endTime: startTime })],
+    [end, span('root', SpanType.AGENT_RUN, undefined, { endTime: startTime })],
+  ];
+  const exporter = new RudderStackExporter();
+  for (const [type, exportedSpan] of events)
+    await exporter.exportTracingEvent({ type, exportedSpan });
+  expect(serialized).toBe(1);
+  await exporter.shutdown();
 });
 
 it('records cache and reasoning usage and MCP/provider tools from real observability spans', async () => {
