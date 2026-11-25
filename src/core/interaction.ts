@@ -3947,7 +3947,6 @@ function normalizeTool(
   return server && tool ? { name: tool, mcpServer: mcpServer ?? server } : { name, mcpServer };
 }
 
-// A failure from any source sticks; the first measured duration and output win.
 /** A declared event's category: the frozen outcome's, or a vendor failure merged after it froze. */
 function eventErrorType(tool: RecordedTool, frozen: string | undefined): string | undefined {
   return tool.outputFailure && tool.errorType === 'api_error' ? 'api_error' : frozen;
@@ -3959,6 +3958,7 @@ function snapshotRuleOutcome(tool: RecordedTool, outcome: RuleOutcome): RuleOutc
   return errorType ? { ...outcome, error_type: errorType } : outcome;
 }
 
+// A failure from any source sticks; the first measured duration and output win.
 function mergeToolResult(tool: RecordedTool, result: ToolResult): void {
   if (result.outputFailure) tool.outputFailure = true;
   if (typeof result.error === 'boolean') {
