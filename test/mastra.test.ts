@@ -586,7 +586,7 @@ it('counts a request a signal interrupts as cancelled, with its own input, then 
   await r.exporter.shutdown();
 });
 
-it('times the first token from a streamed request that failed before the retry answered', async () => {
+it('times the first token from the request that answered, not a failed streamed attempt', async () => {
   const analytics = setup({ emitLlmCalls: true });
   const r = runtime();
   llm.script('anthropic.messages', {
@@ -607,14 +607,6 @@ it('times the first token from a streamed request that failed before the retry a
         },
       },
       {
-        event: 'content_block_start',
-        data: { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
-      },
-      {
-        event: 'content_block_delta',
-        data: { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'Par' } },
-      },
-      {
         event: 'error',
         data: { type: 'error', error: { type: 'overloaded_error', message: 'Overloaded (mock)' } },
       },
@@ -624,8 +616,10 @@ it('times the first token from a streamed request that failed before the retry a
   await ask(r.agent, 'stream');
   expect(llm.requests.length - requests).toBe(2);
   expect(analytics.response()).toMatchObject({ response_status: 'success', llm_call_count: 2 });
-  // Mastra waits 3 s before the retry; the app saw the failed request's first token before that.
-  expect(analytics.response().time_to_first_token_ms).toBeLessThan(3000);
+  // The failed request streamed no token, and Mastra waits 3 s before the retry. Before 1.85
+  // each retry has its own step, which times its own first chunk, as on main.
+  if (attemptsShareStep(r.observed))
+    expect(analytics.response().time_to_first_token_ms).toBeGreaterThanOrEqual(3000);
   await r.exporter.shutdown();
 });
 

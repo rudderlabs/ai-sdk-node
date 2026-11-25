@@ -311,11 +311,7 @@ export class RudderStackExporter implements ObservabilityExporter {
         : undefined;
     if (step && !seen && step.inferenceId !== span.id) {
       const earlier = step.inference?.attempt;
-      if (earlier) {
-        (step.attempts ??= []).push(earlier);
-        // The app saw this request's first token even though a later request answers.
-        if (earlier.firstTokenAt !== undefined) interaction.firstTokenAt(earlier.firstTokenAt);
-      }
+      if (earlier) (step.attempts ??= []).push(earlier);
       if (step.inference) step.inference.attempt = undefined;
       step.inferenceId = span.id;
     }
