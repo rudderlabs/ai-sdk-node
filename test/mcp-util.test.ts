@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { sdkV1, sdkV2 } from '../src/mcp/adapters.ts';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it } from 'vitest';
+import { configure } from '../src/index.ts';
 import {
   agentText,
   argumentsHash,
@@ -261,4 +262,34 @@ it('detects the @hono/mcp StreamableHTTPTransport without a dependency', () => {
   const transport = new StreamableHTTPTransport();
   expect(sdkV1.transportKind(transport)).toBe('streamable_http');
   expect(sdkV2.transportKind(transport)).toBe('streamable_http');
+});
+
+const AGENT_TEXT = JSON.parse(
+  readFileSync(new URL('../spec/fixtures/mcp-agent-text-v0.1.json', import.meta.url), 'utf8'),
+) as {
+  max_chars: Record<string, number>;
+  cases: {
+    name: string;
+    field: string;
+    redaction: 'on' | 'off';
+    text: string;
+    expected: string | null;
+  }[];
+};
+
+describe('agent-text fixture (mcp-agent-text-v0.1.json)', () => {
+  afterEach(() => configure({ redact: true }));
+
+  it('max_chars matches the SDK', () => {
+    expect(AGENT_TEXT.max_chars).toEqual({
+      call_reason: MAX_TEXT_LENGTH,
+      capability_detail: MAX_TEXT_LENGTH,
+      feedback_text: 2000,
+    });
+  });
+
+  it.each(AGENT_TEXT.cases.map((c) => [c.name, c] as const))('%s', (_name, c) => {
+    configure({ redact: c.redaction === 'on' });
+    expect(agentText(c.text, AGENT_TEXT.max_chars[c.field] ?? 0) ?? null).toBe(c.expected);
+  });
 });
