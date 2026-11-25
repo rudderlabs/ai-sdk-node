@@ -560,6 +560,16 @@ it('says an event that cannot be serialized was dropped for that, not its size',
   expect(logged()).not.toContain('over 32 KiB');
 });
 
+it.each([false, true])('sizes properties with a toJSON under their key (hook: %s)', (hook) => {
+  useClient(hook);
+  startInteraction({ userId: 'u' }).end({
+    extraProperties: {
+      toJSON: (key: string) => (key === 'properties' ? { big: SECRET.repeat(1500) } : {}),
+    },
+  });
+  expect(logged()).not.toContain('8812');
+});
+
 it('keeps text that fits once the app context is left out', () => {
   useClient(false);
   startInteraction({ userId: 'u', context: { traits: { bio: SECRET.repeat(1200) } } }).end({

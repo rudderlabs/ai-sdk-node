@@ -156,7 +156,14 @@ function fitMessage(
     message.context = jsonForm(message.context) ?? messageContext(undefined, integration);
   const rest = (): number => propertiesBytes({ ...message, properties: {} }) - 2;
   const restBytes = rest(); // negative when the rest has no JSON form
-  if (propertiesFit && restBytes >= 0 && restBytes + MAX_PROPERTIES_BYTES < MAX_MESSAGE_BYTES)
+  // A toJSON on properties gets the key 'properties' from the client but '' when they were sized.
+  const keyFree = !('toJSON' in (message.properties ?? {}));
+  if (
+    propertiesFit &&
+    keyFree &&
+    restBytes >= 0 &&
+    restBytes + MAX_PROPERTIES_BYTES < MAX_MESSAGE_BYTES
+  )
     return true;
   let measured = 0;
   const fits = (): boolean => (measured = messageBytes(message)) < MAX_MESSAGE_BYTES;
