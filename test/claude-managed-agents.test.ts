@@ -829,21 +829,22 @@ describe('trackSessionEvents', () => {
     });
     const paused = analytics.named('ai_response_received').map((r) => r.properties);
     expect(paused).toHaveLength(1);
+    // The custom tool waits on the app: it counts in the segment that resumes the pause.
     expect(paused[0]).toMatchObject({
       response_status: 'paused',
       llm_call_count: 1,
-      tool_call_count: 1,
+      tool_call_count: 0,
       total_input_tokens: 30,
       total_output_tokens: 8,
     });
-    // The paused segment holds the work; restoring the snapshot counts nothing twice.
+    // The paused segment holds the call; restoring the snapshot counts nothing twice.
     expect(snapshot).toMatchObject({ pause_count: 1 });
     await aiInteraction({ resume: snapshot! }, async (resumed) => {
       resumed.end({ status: 'success' });
     });
     expect(analytics.named('ai_response_received').at(-1)!.properties).toMatchObject({
       llm_call_count: 0,
-      tool_call_count: 0,
+      tool_call_count: 1,
       total_input_tokens: 0,
     });
   });
@@ -1638,9 +1639,7 @@ describe('trackSessionEvents', () => {
     expect(final.total_paused_ms).toBeGreaterThanOrEqual(0);
   });
 
-  // Depends on the edge-cases D2 core change (pending tools across a caller's pause): flips to a
-  // passing test once it lands, and this marker then goes.
-  it.fails("keeps a tool's outcome across the caller's own pause and resume (D2)", async () => {
+  it("keeps a tool's outcome across the caller's own pause and resume", async () => {
     const analytics = setup({ toolBreakdown: true });
     const at = (ms: number) => new Date(Date.parse('2026-11-16T10:00:00.000Z') + ms).toISOString();
     const first = [
@@ -1995,68 +1994,64 @@ describe('trackSessionEvents', () => {
     );
   });
 
-  // The tool is in the core before the pause: its outcome after the pause needs the edge-cases D2
-  // core change (pending tools across a pause), and this marker goes when it lands.
-  it.fails(
-    'carries a tool already recorded at the call cap when a pause names it (D2)',
-    async () => {
-      const analytics = setup({
-        toolBreakdown: true,
-        limits: { maxCallsPerInteraction: 2, maxMapEntries: 1 },
-      });
-      const at = (ms: number) =>
-        new Date(Date.parse('2026-11-16T10:00:00.000Z') + ms).toISOString();
-      const first = [
-        { id: 'sevt_rec_u', type: 'user.message', content: [], processed_at: at(0) },
-        { id: 'sevt_rec_h', type: 'agent.tool_use', name: 'held', input: {}, processed_at: at(50) },
-        {
-          id: 'sevt_rec_t',
-          type: 'agent.tool_use',
-          name: 'bash',
-          input: {},
-          processed_at: at(100),
-        },
-        {
-          id: 'sevt_rec_c',
-          type: 'span.model_request_end',
-          is_error: false,
-          model_usage: { input_tokens: 1, output_tokens: 1 },
-          processed_at: at(150),
-        },
-        {
-          id: 'sevt_rec_i',
-          type: 'session.status_idle',
-          stop_reason: { type: 'requires_action', event_ids: ['sevt_rec_t'] },
-          processed_at: at(200),
-        },
-      ];
-      const second = [
-        {
-          id: 'sevt_rec_r',
-          type: 'user.tool_result',
-          tool_use_id: 'sevt_rec_t',
-          is_error: true,
-          processed_at: at(2000),
-        },
-        {
-          id: 'sevt_rec_e',
-          type: 'session.status_idle',
-          stop_reason: { type: 'end_turn' },
-          processed_at: at(2100),
-        },
-      ];
-      const session = { id: 'sesn_recorded_pause' };
-      for await (const _ of trackSessionEvents(list(first), { session }));
-      for await (const _ of trackSessionEvents(list(second), { session }));
-      const bash = analytics
-        .named('ai_response_received')
-        .flatMap((r) => (r.properties.tool_breakdown as Json[] | undefined) ?? [])
-        .filter((t) => t.tool_name === 'bash');
-      // Counted once across the segments, with its outcome.
-      expect(bash.reduce((n, t) => n + (t.call_count as number), 0)).toBe(1);
-      expect(bash.reduce((n, t) => n + ((t.error_count as number | undefined) ?? 0), 0)).toBe(1);
-    },
-  );
+  // The tool is in the core before the pause; its result after the pause still settles it there.
+  it('carries a tool already recorded at the call cap when a pause names it', async () => {
+    const analytics = setup({
+      toolBreakdown: true,
+      limits: { maxCallsPerInteraction: 2, maxMapEntries: 1 },
+    });
+    const at = (ms: number) => new Date(Date.parse('2026-11-16T10:00:00.000Z') + ms).toISOString();
+    const first = [
+      { id: 'sevt_rec_u', type: 'user.message', content: [], processed_at: at(0) },
+      // A request's tool uses follow its end, as the session stream sends them.
+      {
+        id: 'sevt_rec_c',
+        type: 'span.model_request_end',
+        is_error: false,
+        model_usage: { input_tokens: 1, output_tokens: 1 },
+        processed_at: at(50),
+      },
+      { id: 'sevt_rec_h', type: 'agent.tool_use', name: 'held', input: {}, processed_at: at(100) },
+      {
+        id: 'sevt_rec_t',
+        type: 'agent.tool_use',
+        name: 'bash',
+        input: {},
+        processed_at: at(150),
+      },
+      {
+        id: 'sevt_rec_i',
+        type: 'session.status_idle',
+        stop_reason: { type: 'requires_action', event_ids: ['sevt_rec_t'] },
+        processed_at: at(200),
+      },
+    ];
+    const second = [
+      {
+        id: 'sevt_rec_r',
+        type: 'user.tool_result',
+        tool_use_id: 'sevt_rec_t',
+        is_error: true,
+        processed_at: at(2000),
+      },
+      {
+        id: 'sevt_rec_e',
+        type: 'session.status_idle',
+        stop_reason: { type: 'end_turn' },
+        processed_at: at(2100),
+      },
+    ];
+    const session = { id: 'sesn_recorded_pause' };
+    for await (const _ of trackSessionEvents(list(first), { session }));
+    for await (const _ of trackSessionEvents(list(second), { session }));
+    const bash = analytics
+      .named('ai_response_received')
+      .flatMap((r) => (r.properties.tool_breakdown as Json[] | undefined) ?? [])
+      .filter((t) => t.tool_name === 'bash');
+    // Counted once across the segments, with its outcome.
+    expect(bash.reduce((n, t) => n + (t.call_count as number), 0)).toBe(1);
+    expect(bash.reduce((n, t) => n + ((t.error_count as number | undefined) ?? 0), 0)).toBe(1);
+  });
 
   it('ends the answer of a running event without a time, once', async () => {
     const analytics = setup();
