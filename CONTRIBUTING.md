@@ -50,7 +50,7 @@ scripts/            example tiers (run-tier.mjs), peer-version installer, cookie
 - Every event emitted in a test is validated against the spec schema (see `test/helpers.ts`).
 - Keep behaviour and payloads identical to the Python SDK (`rudderlabs/ai-sdk-python`): event and property names, integration tags, `context.wrapperLibrary`, error types and option semantics (camelCase here, snake_case there).
 - Span events' `properties.otlp` can also be checked against a real OpenTelemetry Collector: `./testkit/otel-collector/start.sh` (Docker) prints `OTEL_COLLECTOR_URL` and `OTEL_COLLECTOR_OUTPUT`; export them and the collector tests run instead of being skipped.
-- A new peer version range must pass the full suite at its lowest and latest versions (the `Peer dependencies` CI jobs).
+- A new peer version range must pass the full suite at its lowest and latest versions. The `Peer dependencies` CI jobs run only on pushes to main and release PRs, so run `npm run peers:lowest` and `npm run peers:latest` with `npm test` before opening the PR.
 
 ## Shared spec and fixtures
 

@@ -17,8 +17,7 @@ on:
     - cron: '17 3 * * *'
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
 
 env:
   HUSKY: 0
@@ -26,8 +25,11 @@ env:
 jobs:
   cassette-examples:
     name: Examples with cassettes
-    runs-on: ubuntu-latest
+    runs-on: arc-amd64
+    timeout-minutes: 30
     environment: live-examples
+    permissions:
+      contents: read # actions/checkout
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
@@ -86,8 +88,11 @@ jobs:
   example:
     name: ${{ matrix.example }}
     if: github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
+    runs-on: arc-amd64
+    timeout-minutes: 30
     environment: live-examples
+    permissions:
+      contents: read # actions/checkout
     strategy:
       fail-fast: false
       matrix:
