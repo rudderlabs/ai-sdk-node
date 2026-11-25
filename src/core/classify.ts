@@ -198,7 +198,7 @@ function partText(part: unknown): string {
  * Chat messages as role + text, from OpenAI, Anthropic, Responses API, AI SDK or LangChain
  * shapes. Tool messages and non-text parts are left out.
  */
-export function textMessages(raw: unknown): TurnMessage[] {
+function textMessages(raw: unknown): TurnMessage[] {
   if (typeof raw === 'string') return raw ? [{ role: 'user', content: raw }] : [];
   if (!Array.isArray(raw)) return [];
   const out: TurnMessage[] = [];
@@ -274,7 +274,7 @@ export function buildTurn(
 const fence = (text: string): string => text.replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 /** The classifier prompt: closed lists, JSON only, the turn fenced as untrusted data. */
-export function classifierPrompt(
+function classifierPrompt(
   turn: ClassifyTurn,
   intentSummary: boolean,
 ): { system: string; user: string } {
@@ -413,7 +413,7 @@ async function callModel(
 }
 
 /** The first JSON object in a model reply. */
-export function parseReply(text: string): ClassifyResult | undefined {
+function parseReply(text: string): ClassifyResult | undefined {
   const start = text.indexOf('{');
   const end = text.lastIndexOf('}');
   if (start < 0 || end <= start) return undefined;
@@ -434,7 +434,7 @@ export function parseReply(text: string): ClassifyResult | undefined {
 }
 
 /** Shared label normalization for the classifier hook and app-sent classifications. */
-export function classificationLabels(
+function classificationLabels(
   parsed: ClassifyResult,
   intents: readonly string[] | undefined,
   outcomes: readonly string[],

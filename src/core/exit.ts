@@ -3,7 +3,7 @@ import { state } from './state.js';
 import { flush } from './task.js';
 
 /** Longest the exit flush keeps a finished process alive. */
-export const EXIT_FLUSH_TIMEOUT_MS = 2_000;
+const EXIT_FLUSH_TIMEOUT_MS = 2_000;
 
 /**
  * `beforeExit`: flushes what was sent since the last flush, at most once per batch, so the

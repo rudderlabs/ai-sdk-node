@@ -113,7 +113,7 @@ export class RudderStackAiError extends Error {
 }
 
 /** Shortest gap between two `onError` calls of the same kind. */
-export const ON_ERROR_EVERY_MS = 60_000;
+const ON_ERROR_EVERY_MS = 60_000;
 
 const reported = new Map<ErrorKind, number>();
 

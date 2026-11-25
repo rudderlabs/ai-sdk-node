@@ -174,7 +174,7 @@ const BEDROCK_PROFILES = ['us.', 'us-gov.', 'eu.', 'apac.', 'jp.', 'au.', 'in.',
  * `claude-sonnet-4-5`; the literal ID wins a tie); for `azure.ai.openai` a deployment name
  * mapped with `configure({ azureDeploymentModels })` is priced as its base model.
  */
-export function lookupPrice(
+function lookupPrice(
   provider: string | null | undefined,
   model: string | null | undefined,
 ): Price | undefined {

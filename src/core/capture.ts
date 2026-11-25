@@ -200,9 +200,6 @@ export function resolveCapture(raw: readonly unknown[]): ResolvedCapture {
 /** Span content kinds kept, as resolved. */
 export type SpanCapture = ResolvedCapture['spans'];
 
-/** `false` for every feature (no level set). */
-export const NO_CAPTURE: ResolvedCapture = resolveCapture([]);
-
 /** Content property name (snake_case) to the policy that gates it. */
 export function capturesField(capture: ResolvedCapture, field: string): boolean {
   switch (field) {
