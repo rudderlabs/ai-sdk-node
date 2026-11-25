@@ -363,6 +363,31 @@ it('sends an ordinary context byte for byte as the client would', () => {
   );
 });
 
+it.each([false, true])('sizes an array hole by what it inherits (hook: %s)', (hook) => {
+  useClient(hook);
+  class Holey extends Array<unknown> {}
+  Object.defineProperty(Holey.prototype, 0, { value: SECRET.repeat(1500), configurable: true });
+  trackAction({
+    actionType: 'shared',
+    interactionId: 'i',
+    conversationId: 'c',
+    context: { traits: { list: new Holey(1) } },
+  });
+  expect(logged()).not.toContain('8812');
+});
+
+it('passes a context toJSON the key the client would', () => {
+  useClient(false);
+  const context = {
+    traits: { plan: 'pro' },
+    toJSON(key: string) {
+      return { traits: { plan: 'pro', key } };
+    },
+  };
+  trackAction({ actionType: 'shared', interactionId: 'i', conversationId: 'c', context });
+  expect((sent[0] as { context: { traits: { key: string } } }).context.traits.key).toBe('context');
+});
+
 it('sends what a reused context holds at each event', () => {
   useClient(false);
   const shared = { traits: { id: new IdLike('A') } as Record<string, unknown> };

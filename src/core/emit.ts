@@ -195,7 +195,9 @@ function fitMessage(
 /** The context as the client would serialize it, taken fresh for each event; undefined without one. */
 function jsonForm(context: MessageContext | undefined): MessageContext | undefined {
   try {
-    const form: unknown = JSON.parse(JSON.stringify(context) ?? 'null');
+    // Under its key, as in the client's message, so a toJSON(key) gets the same argument.
+    const form: unknown = (JSON.parse(JSON.stringify({ context })) as { context?: unknown })
+      .context;
     if (form && typeof form === 'object' && !Array.isArray(form)) return form as MessageContext;
   } catch {
     // a BigInt, a cycle, a throwing getter or toJSON
@@ -236,8 +238,9 @@ export function restBound(message: object): number | undefined {
     Object.hasOwn(Object.prototype, 'toJSON') || Object.hasOwn(Array.prototype, 'toJSON');
   const entry = (value: object, key: string | number, depth: number): boolean => {
     const own = Object.getOwnPropertyDescriptor(value, key);
-    if (own && !('value' in own)) return unsized(); // a getter could return something else to the client
-    return add(String(key).length * 6 + 4) && walk(own?.value, depth + 1);
+    // A getter could return something else to the client; an array hole is read through the prototype.
+    if (!own || !('value' in own)) return unsized();
+    return add(String(key).length * 6 + 4) && walk(own.value, depth + 1);
   };
   const walk = (value: unknown, depth: number): boolean => {
     if (value === null || value === undefined) return add(4);
