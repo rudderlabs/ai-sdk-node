@@ -26,13 +26,13 @@ configure({
 | `prices`                | none                  | Model prices in USD per million tokens, keyed by model name (see [Cost](#cost)). Merged into the registered prices; `clearPrices()` empties the table.                                                                                                                                                                                                                                                            |
 | `azureDeploymentModels` | none                  | Azure OpenAI deployment name to base model, used only to price calls with provider `azure.ai.openai` (see [Cloud model IDs](#cloud-model-ids)); events keep the deployment name. Replaces the previous mapping; `{}` or `undefined` clears it. Names and models are matched case-insensitively. A non-string or empty name or model throws a `TypeError` and changes nothing. `clearPrices()` leaves it in place. |
 | `credits`               | none                  | Prices each successful call in your own credits (see [Credits](#credits)).                                                                                                                                                                                                                                                                                                                                        |
-| `captureContent`        | `false`               | Send agent and user text: `true` for every kind, or an object per kind (see [Content capture](#content-capture)). Per interaction: `aiInteraction({ captureContent })`.                                                                                                                                                                                                                                           |
+| `captureContent`        | `false`               | Send agent and user text: `true` for every kind, or an object per kind (see [Content capture](privacy.md#capture-policy)). Per interaction: `aiInteraction({ captureContent })`.                                                                                                                                                                                                                                           |
 | `emitLlmCalls`          | `false`               | Also emit `ai_llm_response_received` for every model call.                                                                                                                                                                                                                                                                                                                                                        |
 | `emitSpans`             | `false`               | Emit one `ai_otel_span` per provider wrapper request and manual `span()` operation, independently of `emitLlmCalls`. Span content follows `captureContent`, including when product call events are off. Spans bypass product-event sampling. See [Tracing](tracing.md#sdk-wrapper-and-manual-spans).                                                                                                              |
 | `emitTaskStarted`       | `false`               | Also emit [`ai_task_started`](events.md#ai_task_started) when an `aiTask` run starts (not when it resumes).                                                                                                                                                                                                                                                                                                       |
 | `toolBreakdown`         | `false`               | Add [`tool_breakdown`](events.md#tool-breakdown) to `ai_response_received`. Per interaction: `aiInteraction({ toolBreakdown })`, `aiTask`.                                                                                                                                                                                                                                                                        |
 | `identityFromCookies`   | `true`                | Read `anonymousId`, `context.sessionId` and a fallback `userId` from the RudderStack JavaScript SDK cookies of a `request` or `cookies` input. Per interaction: `aiInteraction({ identityFromCookies })`.                                                                                                                                                                                                         |
-| `redact`                | `true`                | [Masking](../README.md#privacy) of captured text: built-in patterns, plus your `(text) => string` hook when you pass one. `false` turns it off. Anything else throws a `TypeError`.                                                                                                                                                                                                                               |
+| `redact`                | `true`                | [Masking](privacy.md) of captured text: built-in patterns, plus your `(text) => string` hook when you pass one. `false` turns it off. Anything else throws a `TypeError`.                                                                                                                                                                                                                               |
 | `eventRules`            | none                  | [Declared tool events](events.md#declared-tool-events): `{ tools: { toolName: 'event_name' \| { event, properties, when } } }`.                                                                                                                                                                                                                                                                                   |
 | `classifier`            | none                  | [Intent classification](events.md#ai_interaction_classified) with your own model client, `{ client, model, intents, outcomes?, intentSummary?, timeoutMs? }`, or your own function, `{ classify, intents?, outcomes?, timeoutMs? }`. Invalid options log a warning and leave classification off; `null` turns it off.                                                                                             |
 | `evaluator`             | none                  | [Production evaluation](events.md#ai_interaction_scored): `(turn) => score \| score[] \| undefined` (sync or async), run after each successful answer; each score is sent as `ai_interaction_scored`. A non-function throws a `TypeError`; `null` turns it off.                                                                                                                                                   |
@@ -52,34 +52,11 @@ configure({
 
 ## Content capture
 
-`captureContent` is off by default: no prompt, answer, feedback or failure text is sent. `true` turns every kind on. An object turns kinds on one at a time; unset kinds take `default`, then the level above:
-
-```ts
-configure({ captureContent: { default: false, callReason: true, errorMessage: true } });
-aiInteraction({ captureContent: { llmCalls: false } }, run); // the rest follows configure()
-```
-
-| Key                | Sends                                                                                                     |
-| ------------------ | --------------------------------------------------------------------------------------------------------- |
-| `default`          | Every key not set at this level (not `intentSummary` or `spans.http`).                                    |
-| `answerText`       | `prompt_text` and `response_text`.                                                                        |
-| `llmCalls`         | `input_messages`, `input_truncated`, `output_text` and `output_tool_calls` (with `emitLlmCalls`).         |
-| `spans`            | Span content: a boolean for all kinds but `http`, or `{ default, messages, toolCalls, http }`, see below. |
-| `feedbackText`     | `feedback_text` (`trackAction`, MCP `submit_feedback`) and `capability_detail`.                           |
-| `scoreExplanation` | Score `explanation`.                                                                                      |
-| `intentSummary`    | `intent_summary`, only when set: `false` drops it; unset keeps the classifier's own `intentSummary`.      |
-| `callReason`       | MCP `call_reason`, and its field in `request_context`.                                                    |
-| `errorMessage`     | MCP `error_message`.                                                                                      |
-
-`spans` covers the [tracing exporter](tracing.md) and SDK spans: `messages` is prompt, completion, instruction, retrieval and error text, `gen_ai.*.message` and `gen_ai.choice` events and the status message; `toolCalls` is tool arguments and results; unset kinds take `spans.default`, then `default`. `http: true` (off unless set) keeps `url.path` and `url.full` / `http.url` / `http.target` without the query string. `url.query`, the user agent, client addresses and headers are never sent.
-
-Levels, most general first: `configure()`, then the interaction or task (it resolves when it starts), the MCP wrapper, or the tracing exporter (both read `configure()` on each request or export). A boolean at any level sets every kind at that level, as before; `true` and `false` behave exactly as in earlier versions. Custom properties named like a content field follow that field's key. Masking and length caps always apply. In the object form, an unknown key or a non-boolean value throws a `TypeError`; any other value is read with `Boolean()` as before, with a warning when it is not a boolean.
+See [Privacy](privacy.md#capture-policy).
 
 ## Privacy and masking
 
-Captured text uses the [built-in patterns and your `redact` hook](../README.md#privacy).
-
-- `maskText(text): string | undefined` from `@rudderstack/ai` applies the same patterns to text you send yourself, such as free text a [declared tool event](events.md#declared-tool-events) rule's `properties` returns: the SDK sends those as returned. It ignores `configure({ redact })` and the hooks; `undefined` means the text is over 32,000 code points, which you should not send.
+See [Privacy](privacy.md#custom-properties).
 
 ## Sampling
 
@@ -217,6 +194,8 @@ await aiTask(
 - Known limit: a span that starts while its interaction ID is ambiguous across live tenants, or unresolved, is dropped from product events; it is never resolved again at completion and never reaches another tenant.
 - Known limit: a detached span (no interaction in its context) that names an interaction ID reused across tenants can reach the wrong tenant when an older copy of the SDK, loaded first in the same process, created both tenants' interactions. Give each tenant its own interaction IDs, or start such spans from the interaction's context.
 
+Snapshot outcome hints prefer canonical keys even when their value is null; legacy aliases are read only if the canonical key is absent.
+
 ## Cost
 
 No prices ship with the package: list prices change and many customers negotiate their own.
@@ -267,6 +246,26 @@ RudderStack warehouse destinations create a column with the type of the first va
 | ClickHouse                      | `ALTER TABLE ai_response_received MODIFY COLUMN total_cost_usd Nullable(Float64);`                                                     |
 | Snowflake, Redshift, Databricks | Types cannot change in place: add a `double precision` / `DOUBLE` column, copy the values, drop the old column and rename the new one. |
 
+### Cloud model IDs and pricing
+
+Claude models use the same family name in `primary_model`, `usage_breakdown.model` and per-call events across adapters: `global.anthropic.claude-haiku-4-5-20251001-v1:0` and `claude-haiku-4-5@20251001` become `claude-haiku-4-5`. Pricing and credits use each deployed ID with its own usage, even when a Claude Agent SDK usage alias covers several deployed IDs; returned provider messages keep those IDs. OpenAI and Gemini names keep their existing forms.
+
+No prices ship with the package. A registered name prices that exact model or the model plus a version suffix (`-2024-08-06`, `-20251001`, `-0613`, `-v2`, `:0`, `@20241022`, `-latest`), never another model of the family (`gpt-4o` does not price `gpt-4o-mini`); a router's vendor-prefixed name (`openai/gpt-4o`) matches the bare name on any provider. Register the base model once; cloud model IDs find it:
+
+- Amazon Bedrock (provider `aws.bedrock`, from `wrapBedrock` or `wrapAnthropic(client, { provider: 'aws.bedrock' })`): `anthropic.claude-sonnet-4-5-20250929-v1:0`, inference profiles `us.`, `us-gov.`, `eu.`, `apac.`, `jp.`, `au.`, `in.` and `global.` in front of it, and other vendors (`amazon.nova-pro-v1:0` → `nova-pro`). The profile, then the vendor prefix, is dropped; a price registered for the full ID still wins.
+- Vertex AI: `claude-sonnet-4-5@20250929` → `claude-sonnet-4-5` (an `@revision` is a version suffix).
+- Gemini: the Gemini API (`gcp.gemini`) and Vertex AI (`gcp.vertex_ai`) are priced separately, so register each provider you call. `google` and `google.vertex` are accepted aliases: a price for `google` prices `gcp.gemini` calls, one for `google.vertex` prices `gcp.vertex_ai` calls. A price with no provider prices every provider.
+- Azure OpenAI deployment names are your own, so map them explicitly. Calls keep the deployment name; only the price lookup uses the base model.
+
+```ts
+const openai = wrapOpenAI(new AzureOpenAI({ deployment: 'support-prod' }), {
+  provider: 'azure.ai.openai',
+});
+configure({ azureDeploymentModels: { 'support-prod': 'gpt-4o' } });
+```
+
+Never guessed: an Azure deployment without a mapping, a Bedrock profile or `vendor.` prefix on any provider but `aws.bedrock`, and another model of the family (`anthropic.claude-sonnet-4-5-mini-v1:0` is not `claude-sonnet-4-5`). On equal names, a price for the call's provider beats one for its alias, which beats one with no provider. Tier multipliers, long-context rates and server-tool fees: [Cost](configuration.md#cost).
+
 ## API reference
 
 Public names per entry point. Names marked deprecated in the type declarations are internal and will be removed in 1.0.
@@ -295,6 +294,111 @@ Each entry point also exports the TypeScript types of its options (`ConfigureOpt
 
 ## Captured serializers
 
-Captured content honors `toJSON(key)`, including class serializers, once per value in each report. A later report of the same object is serialized again. Call events, wrapper spans, tool events, sizes and rule-returned properties reuse detached output from that report. Raw bytes in the serializer output are stripped; text the serializer returns follows the existing masking and capture controls. Native buffers and byte views bypass app serializers, and serializers on `Object.prototype` are ignored. A serializer failure, including a throwing getter in its returned value or re-entry while it runs, produces JSON `null`; its fields are never walked, the event is still sent, and the failure never reaches the app. Non-nullable event fields such as `input_messages`, `output_text` and `output_tool_calls` are omitted when their root serializer fails. A failed custom-property root leaves the declared event intact. MCP results are captured only after a successful write; a failed write captures no result content or rule properties. Handler duration and completion timestamps are measured when the handler completes. Callbacks, rules and error classification keep their original inputs, as do request controls, application results and stream chunks. Pending tool calls keep the application's own argument objects until their result settles, so rules always receive them. Classifier/evaluator text follows the captured projection. Manual span attributes are captured at End; span context is captured at start even with content capture off. A serializer cannot pause or end its own interaction while capture runs. Known limit: a `toJSON` getter that ends its own interaction while the SDK reads the property is not guarded, and that call's report is lost.
+See [Privacy](privacy.md#captured-serializers).
 
-App serializers that an app serializer calls itself are outside the SDK's serializer count. Each request captures its content when it is handed to the provider; response content is captured when the response arrives or the stream ends. Known limit: JSON restore drops deferred call content (a pre-existing gap tracked separately); in-process resume retains it. Pause snapshots omit call content and raw tool arguments/results; deferred rule outcomes contain only detached properties and sizes. OpenTelemetry JS accepts primitives and homogeneous primitive arrays, so its attribute/export paths retain base byte stripping without dispatching app serializers.
+## Identity and cookies
+
+Every event needs `userId` or `anonymousId`. Pass them to `aiInteraction`, or set them once per request with `aiContext({ userId, accountId, ... }, fn)`; nested contexts inherit. Runs with neither use `anonymousId: 'ai_system'`.
+
+### Request middleware
+
+When the browser runs the RudderStack JavaScript SDK (v3), its cookies give server-side AI events the browser's `anonymousId` and session, so they join the same user journey. Add the middleware (no framework dependency):
+
+```ts
+import { aiContextMiddleware, withAiContext } from '@rudderstack/ai/middleware';
+
+app.use(aiContextMiddleware()); // Express, Connect
+export const POST = withAiContext(async (request: Request) => handle(request)); // Next.js App Router
+serve({ fetch: withAiContext(app.fetch) }); // Hono, or any Fetch-style handler
+```
+
+Without middleware, pass `request` (an `IncomingMessage`, a Fetch `Request`, anything with a `cookie` header) or `cookies` (a raw `Cookie` header or a name-to-value map, for queues and WebSockets) to `aiInteraction`, `startInteraction` or `aiContext`.
+
+| Cookie            | Becomes             | Rule                                                                        |
+| ----------------- | ------------------- | --------------------------------------------------------------------------- |
+| `rl_anonymous_id` | `anonymousId`       | Unless set explicitly                                                       |
+| `rl_session`      | `context.sessionId` | Session ID only; none once the session has expired                          |
+| `rl_user_id`      | `userId`            | Fallback only: an explicit or context `userId` or `anonymousId` always wins |
+
+- **Precedence**: interaction options, then `aiContext` values, then cookies. A `context.sessionId` you set wins too.
+- **`rl_user_id` after logout**: the cookie stays until the browser SDK's `reset()` runs. If you log users out server-side without calling `reset()`, the next person on that device is attributed to the previous user. Call `reset()` on logout, or pass `identityFromCookies: false` or an explicit `anonymousId` for signed-out requests.
+- Only `rl_anonymous_id`, `rl_user_id` and `rl_session` are kept; unreadable cookies are skipped; legacy v1.1 (`RudderEncrypt:`) cookies are not supported. Opt out with `configure({ identityFromCookies: false })`.
+
+Without middleware, pass `request` (an `IncomingMessage`, a Fetch `Request`, anything with a `cookie` header) or `cookies` (a raw `Cookie` header or a name-to-value map, for queues and WebSockets) to `aiInteraction`, `startInteraction` or `aiContext`.
+
+| Cookie            | Becomes             | Rule                                                                        |
+| ----------------- | ------------------- | --------------------------------------------------------------------------- |
+| `rl_anonymous_id` | `anonymousId`       | Unless set explicitly                                                       |
+| `rl_session`      | `context.sessionId` | Session ID only; none once the session has expired                          |
+| `rl_user_id`      | `userId`            | Fallback only: an explicit or context `userId` or `anonymousId` always wins |
+
+- **Precedence**: interaction options, then `aiContext` values, then cookies. A `context.sessionId` you set wins too.
+- **`rl_user_id` after logout**: the cookie stays until the browser SDK's `reset()` runs. If you log users out server-side without calling `reset()`, the next person on that device is attributed to the previous user. Call `reset()` on logout, or pass `identityFromCookies: false` or an explicit `anonymousId` for signed-out requests.
+- Only `rl_anonymous_id`, `rl_user_id` and `rl_session` are kept; unreadable cookies are skipped; legacy v1.1 (`RudderEncrypt:`) cookies are not supported. Opt out with `configure({ identityFromCookies: false })`.
+
+## Background tasks
+
+For LLM work with no user in front of it (a schedule, webhook, Slack mention, queue message or another agent) use `aiTask` instead of `aiInteraction`:
+
+```ts
+await aiContext({ accountId: job.workspaceId, onBehalfOf: job.createdBy }, () =>
+  aiTask('alert-triage', { triggerSource: 'schedule' }, async () => {
+    const verdict = await anthropic.messages.create({
+      model: 'claude-haiku-4-5',
+      max_tokens: 500,
+      messages,
+    });
+    await aiTask('draft-status-update', {}, () => draftUpdate(verdict)); // a sub-agent, chained automatically
+  }),
+);
+```
+
+- **The system is the actor**: task events have no `userId` (`anonymousId: 'ai_system'`) and never inherit the person of an enclosing interaction, context, cookie or parent span. Put the customer in `accountId` and the human the work is for in `onBehalfOf`. Always set a stable, scoped `conversationId` for bots and jobs; using only the shared `ai_system` identity can merge unrelated traffic ([cookieless bot example](../examples/cookieless-bot)).
+- **Chaining**: inside another interaction or task, `parent_interaction_id`, `conversation_id` and `trigger_source: agent` default from it. Pass `parentInteractionId` to link a run started elsewhere, or `null` for none.
+- **Flush**: a top-level task flushes every client when it ends, so a cron script or Lambda can exit; a chained sub-agent does not (`flush: true` / `false` overrides).
+- No prompt event, and no classification unless you pass `classify: true`.
+- **Waiting for an approval or a person**: `task.pause({ reason: 'approval' })` sends a `paused` answer for the work so far and returns a JSON snapshot; pass it as `resume` to the `aiTask` that continues, in any process. The final answer carries `pause_count` and `total_paused_ms` ([Pauses and resumes](configuration.md#pauses-and-resumes), [example](../examples/approval-loop)).
+- `configure({ emitTaskStarted: true })` also sends `ai_task_started` when a run starts, so runs in flight or abandoned show up.
+
+`pause()` called from the same interaction's SDK callback returns `undefined` and reports `pause_refused` with `reason: in_callback` to `onError` (one warning without it). This includes credits/retries, analytics track, redactors, content getters/serializers, and event rules. The interaction is unchanged and credits are kept; pause never throws. `onError`, application/task code, and callbacks for other interactions may pause normally. The shared pricing-wait bound is 5 s (`pricing_in_flight` on expiry); Node's synchronous pricing cannot reach that path.
+
+## Flush and shutdown
+
+The RudderStack client batches in the background. Before a script, queue worker or serverless handler exits:
+
+```ts
+const done = await flush(); // false if it ran out of time (flush_timeout) or your client's flush failed (flush_failed)
+```
+
+`flush()` waits for pending classifications and evaluations, then sends everything queued in every RudderStack client the SDK has used (`configure()`'s and those given to interactions, contexts, wrappers, handlers and tracing) until their queues are empty, all within one `flush({ timeoutMs })` (default 10 s). A data plane that never answers cannot hang the handler. It never throws. Because it drains your client's queue, your own `client.flush()` afterwards has nothing left to fail on: when your client's flush fails, the SDK passes your client's error, unchanged, to `onError` as `flush_failed` (from `flush()`, `shutdown()`, `aiTask` and tracing `forceFlush()`, including an error that arrives after the deadline), so handle flush errors there. `flush()` and `shutdown()` then resolve `false`; `aiTask` keeps its own result and `forceFlush()` resolves `undefined` ([Errors](configuration.md#errors)). A top-level `aiTask` flushes for you, waiting at most 2 s (`aiTask(name, { flush: { timeoutMs } }, fn)` changes it, `flush: false` skips it).
+
+- **Shutdown.** `shutdown({ timeoutMs })` stops queueing new classifications and evaluations, ends every open interaction as `response_status: incomplete` with `end_reason: shutdown`, then flushes. It never closes your RudderStack client. The SDK installs no signal handlers, so call it from yours: `process.once('SIGTERM', async () => { await shutdown(); process.exit(0); })`.
+- **Process exit.** With `flushOnExit` (on by default), a process whose event loop empties (`beforeExit`) with events sent since the last flush flushes for at most 2 s first. `configure({ flushOnExit: false })` turns it off.
+- **Serverless.** AWS Lambda: `await flush()` before returning. Vercel: `waitUntil(flush())`. Cloud Run and containers: `shutdown()` on SIGTERM.
+- **Client.** Use `@rudderstack/rudder-sdk-node` 3.0.16 or later. Older versions slow down bursts of events (the SDK warns once, as `client_outdated`). For bursty servers, set `flushAt` to 100–200 so each request carries more events.
+
+## Troubleshooting
+
+| Symptom                                    | Cause and fix                                                                                                                                                                                |
+| ------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| No events, warning `no RudderStack client` | No client anywhere: call `configure({ analytics })`.                                                                                                                                         |
+| Events missing from a Lambda or script     | The process exited before the client sent its batch: `await flush()`.                                                                                                                        |
+| One answer split into many                 | Calls ran outside `aiInteraction`, a stream was read after it ended, or a LangChain handler is on the model constructor. Wrap each user turn; return or `bind` streams.                      |
+| No `total_cost_usd`                        | The provider/gateway reported no cost and a model is not priced (see [Cost](configuration.md#cost)), a call failed or was cancelled, or a streamed OpenAI-compatible call had no usage. |
+| No `ai_interaction_classified`             | No classifier, an interaction the SDK opened itself, an answer that failed, or a classifier error (logged once).                                                                             |
+| Cost column is an integer in the warehouse | The first loaded value was `0`: see [warehouse column types](configuration.md#warehouse-column-types).                                                                                  |
+| No `trace_id`                              | It is opt-in since 0.5.0: pass `traceId` / `setTraceId()`, or register the span processor with `linkTraceId: true`.                                                                          |
+| Prompt event arrives late                  | It is held until the first model call starts, so it carries that call's integration; it keeps its original timestamp.                                                                        |
+| Declared tool event without its properties | `properties()` threw, or its output took the event over the 30,000-byte budget (warning logged).                                                                                             |
+
+Set `RUDDERSTACK_AI_DEBUG` to any non-empty value (read on every log call) to log everything tracking drops or ignores with `console.debug`, prefixed `[rudderstack-ai]`: errors by type only, never event payloads or captured text. Warnings (`console.warn`, same prefix) print without it, most once per process; an option value outside its list (a surface, confidence, status, pause or block reason, or action type) is named by its type only, never the value. Tracking never throws into your code: failures it contained go to `configure({ onError })` when set ([Errors](configuration.md#errors)).
+
+## Credits
+
+Credits retries preserve the newest retained call usage and metadata when a hook re-enters and matches a twin. The published credits belong to that same usage and metadata.
+
+A capture callback that enriches a twin invalidates its earlier credit price, so the published credits still match the final usage and metadata.
+
+## Callback re-entry
+
+Callbacks may re-enter tracking. Queued event delivery claims the event before invoking the client.

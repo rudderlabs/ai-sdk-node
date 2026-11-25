@@ -1,0 +1,67 @@
+# Privacy
+
+Sent by default: IDs, models, token counts, latency, cost, status, tool names. Never sent by default: prompt, answer and feedback text, tool arguments and results, traits.
+
+Custom properties named `prompt_text`, `response_text`, `feedback_text`, `intent_summary`, `explanation`, `call_reason` or `capability_detail` are dropped while content capture is off, with one warning per name. Use another name for non-content metadata.
+
+`configure({ captureContent: true })` (or per interaction) adds `prompt_text` (from `promptText`), `response_text` and `action_details.feedback_text`, and, with `emitLlmCalls`, each call's `input_messages`, `output_text` and `output_tool_calls`. Captured text, and the classifier's `intent_summary` are masked before they leave the process:
+
+| Pattern                                                                                                                                                                                                                           | Becomes    |
+| --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------- |
+| Email addresses                                                                                                                                                                                                                   | `[email]`  |
+| Phone numbers: `+` and 9-15 digits, or 10-12 digits in common groupings                                                                                                                                                           | `[phone]`  |
+| Payment card numbers that pass the Luhn check                                                                                                                                                                                     | `[card]`   |
+| IPv4 and IPv6 addresses                                                                                                                                                                                                           | `[ip]`     |
+| PEM private keys, API keys and tokens (`sk-`, Stripe `sk_live_`/`rk_live_`, Google `AIza` and `ya29.`, Slack, GitHub, AWS, JWTs, `Bearer`), passwords in connection URLs, values of `api_key=`, `token=`, `password=` and similar | `[secret]` |
+| US Social Security numbers                                                                                                                                                                                                        | `[ssn]`    |
+| IBANs (checksum-validated)                                                                                                                                                                                                        | `[iban]`   |
+
+```ts
+configure({
+  captureContent: true,
+  redact: (text) => text.replace(/\b(?:Mr|Mrs|Ms)\. [A-Z][a-z]+/g, '[name]'), // runs after the built-ins; synchronous
+});
+```
+
+- **Limits**: patterns catch fixed shapes only. Names, postal addresses and free-form IDs are not caught; some order numbers look like phone numbers and get masked. Use the hook, or leave capture off.
+- **Fail closed**: if the hook throws or returns a non-string, the field is dropped. Text over 32,000 characters is withheld rather than masked.
+- `redact: false` turns masking off; `redact: true` restores the built-ins only. Agent-written MCP text (`call_reason`, `capability_detail`, `feedback_text`, `error_message`) that still matches a built-in rule is withheld either way ([`spec/fixtures/mcp-agent-text-v0.1.json`](../spec/fixtures/mcp-agent-text-v0.1.json)). Both SDKs share the patterns ([`spec/fixtures/redaction-v0.1.json`](../spec/fixtures/redaction-v0.1.json)).
+- `maskText(text): string | undefined` applies the built-ins to text you send yourself, such as a declared tool event's `properties`, which are sent as returned.
+- Keep personal data in RudderStack `identify` calls, not in AI events: the `userId` on every event joins it to that profile.
+
+## Capture policy
+
+`captureContent` is off by default: no prompt, answer, feedback or failure text is sent. `true` turns every kind on. An object turns kinds on one at a time; unset kinds take `default`, then the level above:
+
+```ts
+configure({ captureContent: { default: false, callReason: true, errorMessage: true } });
+aiInteraction({ captureContent: { llmCalls: false } }, run); // the rest follows configure()
+```
+
+| Key                | Sends                                                                                                     |
+| ------------------ | --------------------------------------------------------------------------------------------------------- |
+| `default`          | Every key not set at this level (not `intentSummary` or `spans.http`).                                    |
+| `answerText`       | `prompt_text` and `response_text`.                                                                        |
+| `llmCalls`         | `input_messages`, `input_truncated`, `output_text` and `output_tool_calls` (with `emitLlmCalls`).         |
+| `spans`            | Span content: a boolean for all kinds but `http`, or `{ default, messages, toolCalls, http }`, see below. |
+| `feedbackText`     | `feedback_text` (`trackAction`, MCP `submit_feedback`) and `capability_detail`.                           |
+| `scoreExplanation` | Score `explanation`.                                                                                      |
+| `intentSummary`    | `intent_summary`, only when set: `false` drops it; unset keeps the classifier's own `intentSummary`.      |
+| `callReason`       | MCP `call_reason`, and its field in `request_context`.                                                    |
+| `errorMessage`     | MCP `error_message`.                                                                                      |
+
+`spans` covers the [tracing exporter](tracing.md) and SDK spans: `messages` is prompt, completion, instruction, retrieval and error text, `gen_ai.*.message` and `gen_ai.choice` events and the status message; `toolCalls` is tool arguments and results; unset kinds take `spans.default`, then `default`. `http: true` (off unless set) keeps `url.path` and `url.full` / `http.url` / `http.target` without the query string. `url.query`, the user agent, client addresses and headers are never sent.
+
+Levels, most general first: `configure()`, then the interaction or task (it resolves when it starts), the MCP wrapper, or the tracing exporter (both read `configure()` on each request or export). A boolean at any level sets every kind at that level, as before; `true` and `false` behave exactly as in earlier versions. Custom properties named like a content field follow that field's key. Masking and length caps always apply. In the object form, an unknown key or a non-boolean value throws a `TypeError`; any other value is read with `Boolean()` as before, with a warning when it is not a boolean.
+
+## Custom properties
+
+Captured text uses the [built-in patterns and your `redact` hook](privacy.md).
+
+- `maskText(text): string | undefined` from `@rudderstack/ai` applies the same patterns to text you send yourself, such as free text a [declared tool event](events.md#declared-tool-events) rule's `properties` returns: the SDK sends those as returned. It ignores `configure({ redact })` and the hooks; `undefined` means the text is over 32,000 code points, which you should not send.
+
+## Captured serializers
+
+Captured content honors `toJSON(key)`, including class serializers, once per value in each report. A later report of the same object is serialized again. Call events, wrapper spans, tool events, sizes and rule-returned properties reuse detached output from that report. Raw bytes in the serializer output are stripped; text the serializer returns follows the existing masking and capture controls. Native buffers and byte views bypass app serializers, and serializers on `Object.prototype` are ignored. A serializer failure, including a throwing getter in its returned value or re-entry while it runs, produces JSON `null`; its fields are never walked, the event is still sent, and the failure never reaches the app. Non-nullable event fields such as `input_messages`, `output_text` and `output_tool_calls` are omitted when their root serializer fails. A failed custom-property root leaves the declared event intact. MCP results are captured only after a successful write; a failed write captures no result content or rule properties. Handler duration and completion timestamps are measured when the handler completes. Callbacks, rules and error classification keep their original inputs, as do request controls, application results and stream chunks. Pending tool calls keep the application's own argument objects until their result settles, so rules always receive them. Classifier/evaluator text follows the captured projection. Manual span attributes are captured at End; span context is captured at start even with content capture off. A serializer cannot pause or end its own interaction while capture runs. Known limit: a `toJSON` getter that ends its own interaction while the SDK reads the property is not guarded, and that call's report is lost.
+
+App serializers that an app serializer calls itself are outside the SDK's serializer count. Each request captures its content when it is handed to the provider; response content is captured when the response arrives or the stream ends. Known limit: JSON restore drops deferred call content (a pre-existing gap tracked separately); in-process resume retains it. Pause snapshots omit call content and raw tool arguments/results; deferred rule outcomes contain only detached properties and sizes. OpenTelemetry JS accepts primitives and homogeneous primitive arrays, so its attribute/export paths retain base byte stripping without dispatching app serializers.

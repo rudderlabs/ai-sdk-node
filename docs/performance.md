@@ -70,3 +70,7 @@ What happens at each cap is in [Limits](configuration.md#limits); an event over 
 - **Streams:** recorded OpenAI Chat, OpenAI Responses and Anthropic streams give the same chunks and events however their bytes are split; a cut or corrupted stream reaches the app exactly as the provider SDK alone delivers it, and still ends in one conforming answer.
 
 CI uses a fixed seed; locally each run draws new inputs and prints the seed of any failure. `FC_SEED` and `FC_RUNS` override both.
+
+## Client throughput
+
+For bursty servers, set `flushAt` to 100–200 so each request carries more events.

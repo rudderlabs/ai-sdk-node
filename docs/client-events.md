@@ -96,7 +96,7 @@ Sent only by the client, each with `source: "client"`:
 | `ai_suggestion_shown`                                                               | AI output the user can act on appeared: a fix, an autofill, action items, starters | `conversation_id`, `interaction_id`, `suggestion_kind`, `item_count`                              |
 | `ai_feedback_requested`                                                             | The app asked for feedback                                                         | `conversation_id`, `interaction_id`, `trigger` (what made the app ask)                            |
 | `ai_limit_reached`                                                                  | The user hit a usage wall                                                          | `limit_type`: `rate`, `quota`, `credits` or `plan`                                                |
-| A [declared tool event](../README.md#declared-tool-events) name, with `tool_status` | A tool the client ran itself finished; the server never sees its outcome           | `conversation_id`, `interaction_id`, `tool_name`, `tool_status`; never arguments or results       |
+| A [declared tool event](events.md#declared-tool-events) name, with `tool_status` | A tool the client ran itself finished; the server never sees its outcome           | `conversation_id`, `interaction_id`, `tool_name`, `tool_status`; never arguments or results       |
 
 `ai_suggestion_shown` is the denominator of acceptance rate (`accepted`, `edited`, `rejected`, `reverted`) and `ai_feedback_requested` that of feedback response rate. Rendering a normal chat answer sends nothing.
 
