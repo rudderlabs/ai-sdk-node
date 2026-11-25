@@ -166,9 +166,38 @@ it('bounds a message at or above its serialized size', () => {
         wrapperLibrary: { name: 'x' },
       },
     },
+    ...[
+      Array.from({ length: 50 }, () => new Number(1.2345678901234567e-308)),
+      Array.from({ length: 50 }, () => new Boolean(false)),
+      Object.assign(new Date(), { toJSON: () => tricky }),
+      new (class extends Date {
+        override toJSON(): string {
+          return tricky;
+        }
+      })(),
+    ].map((value) => ({ event: 'e', properties: {}, timestamp: new Date(), context: { value } })),
   ];
   for (const message of messages)
     expect(restBound(message)).toBeGreaterThanOrEqual(
       Buffer.byteLength(JSON.stringify({ ...message, properties: {} })) - 2,
     );
+});
+
+it('bounds a self-referencing context quickly', () => {
+  const user: Record<string, unknown> = { id: 'u' };
+  for (const key of ['profile', 'account', 'session']) user[key] = { user };
+  const started = Date.now();
+  restBound({ event: 'e', properties: {}, context: { traits: user }, timestamp: new Date() });
+  expect(Date.now() - started).toBeLessThan(100);
+});
+
+it('keeps text that fits once the app context is left out', () => {
+  useClient(false);
+  startInteraction({ userId: 'u', context: { traits: { bio: SECRET.repeat(1200) } } }).end({
+    responseText: 'a'.repeat(8000),
+  });
+  const response = sent.find((m) => (m as { event: string }).event === 'ai_response_received') as {
+    properties: Record<string, unknown>;
+  };
+  expect(response.properties.response_text).toBe('a'.repeat(8000));
 });

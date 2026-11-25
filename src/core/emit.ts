@@ -149,9 +149,11 @@ function fitMessage(event: string, message: TrackMessage, propertiesFit: boolean
     message.properties = fitProperties(event, message.properties ?? {}, room);
   };
   if (fits()) return true;
+  const untrimmed = message.properties ?? {};
   refit();
   if (fits()) return true;
   message.context = { wrapperLibrary: message.context?.wrapperLibrary };
+  message.properties = untrimmed; // the context's room may fit what was trimmed for it
   refit();
   if (fits()) return true;
   warnOnce('event-dropped-too-large', `${event} was over 32 KiB after trimming; dropped it`);
@@ -160,25 +162,28 @@ function fitMessage(event: string, message: TrackMessage, propertiesFit: boolean
 
 /**
  * At least the serialized size of `message` without its `properties`, without serializing: a UTF-16
- * unit takes at most 6 bytes in JSON. `Infinity` for what it can't bound (a `toJSON`, a BigInt).
+ * unit takes at most 6 bytes in JSON. `Infinity` once past {@link MAX_MESSAGE_BYTES}, which also ends
+ * a self-referencing object, or for what it can't bound (a custom `toJSON`, a BigInt).
  */
 export function restBound(message: object): number {
   let n = 2;
+  const add = (bytes: number): boolean => (n += bytes) <= MAX_MESSAGE_BYTES;
+  const walk = (value: unknown): boolean => {
+    if (value === null || value === undefined) return add(4);
+    if (typeof value === 'string') return add(value.length * 6 + 2);
+    if (typeof value === 'number' || typeof value === 'boolean') return add(24);
+    if (typeof value !== 'object') return false;
+    if (value instanceof Number || value instanceof Boolean) return add(24);
+    if (value instanceof String) return add(value.length * 6 + 2);
+    if (Object.getPrototypeOf(value) === Date.prototype && !Object.hasOwn(value, 'toJSON'))
+      return add(32);
+    if (typeof (value as { toJSON?: unknown }).toJSON === 'function') return false;
+    for (const [key, item] of Array.isArray(value) ? value.entries() : Object.entries(value))
+      if (!add(String(key).length * 6 + 4) || !walk(item)) return false;
+    return add(2);
+  };
   for (const [key, value] of Object.entries(message))
-    n += key.length * 6 + 4 + (key === 'properties' ? 2 : jsonBound(value, 0));
-  return n;
-}
-
-function jsonBound(value: unknown, depth: number): number {
-  if (value === null || value === undefined) return 4;
-  if (typeof value === 'string') return value.length * 6 + 2;
-  if (typeof value === 'number' || typeof value === 'boolean') return 24;
-  if (typeof value !== 'object' || depth > 32) return Infinity;
-  if (value instanceof Date) return 32;
-  if (typeof (value as { toJSON?: unknown }).toJSON === 'function') return Infinity;
-  let n = 2;
-  for (const [key, item] of Array.isArray(value) ? value.entries() : Object.entries(value))
-    n += String(key).length * 6 + 4 + jsonBound(item, depth + 1);
+    if (!add(key.length * 6 + 4) || !(key === 'properties' ? add(2) : walk(value))) return Infinity;
   return n;
 }
 
