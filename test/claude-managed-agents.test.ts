@@ -3419,6 +3419,8 @@ describe('whole turn state', () => {
       for (const key of ['oldest', 'middle', 'newest']) entries.set(key, undefined);
       expect([...entries.keys()]).toEqual(['middle', 'newest']);
     }
+    for (const key of ['oldest', 'middle', 'newest']) turn.state.answered.add(key);
+    expect([...turn.state.answered]).toEqual(['middle', 'newest']);
     // Clear synthetic drafts before normal end/flush consumes them.
     turn.state.tools.clear();
     tracker.close();
