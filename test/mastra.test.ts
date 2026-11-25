@@ -514,16 +514,35 @@ it('counts each fallback-model attempt under its own model, also when events are
   expect(analytics.response()).toMatchObject(expected);
   await r.exporter.shutdown();
 
-  const replayed = setup();
-  // setup() clears registered prices, so the replay checks counts and tokens.
+  // setup() clears registered prices, so the replays check counts and tokens.
   delete (expected as Partial<typeof expected>).total_cost_usd;
-  const exporter = new RudderStackExporter();
-  for (const { event } of r.observed) {
-    await exporter.exportTracingEvent(event);
-    await exporter.exportTracingEvent(event);
+  const events = r.observed.map(({ event }) => event);
+  const inference = (e: TracingEvent) => e.exportedSpan.type === SpanType.MODEL_INFERENCE;
+  const startOf = (e: TracingEvent) =>
+    events.find(
+      (s) => s.exportedSpan.id === e.exportedSpan.id && s.type === TracingEventType.SPAN_STARTED,
+    )!;
+  const lastEnded = new Map<string | undefined, TracingEvent>();
+  const replays = {
+    'each event twice': events.flatMap((e) => [e, e]),
+    'an ended inference again before the next': events.flatMap((e) =>
+      inference(e) && e.type === TracingEventType.SPAN_ENDED ? [e, startOf(e), e] : [e],
+    ),
+    'an ended inference again after the next started': events.flatMap((e) => {
+      if (!inference(e)) return [e];
+      const step = e.exportedSpan.parentSpanId;
+      if (e.type === TracingEventType.SPAN_ENDED) lastEnded.set(step, e);
+      const earlier = e.type === TracingEventType.SPAN_STARTED ? lastEnded.get(step) : undefined;
+      return earlier ? [e, startOf(earlier), earlier] : [e];
+    }),
+  };
+  for (const [name, replay] of Object.entries(replays)) {
+    const replayed = setup();
+    const exporter = new RudderStackExporter();
+    for (const event of replay) await exporter.exportTracingEvent(event);
+    expect(replayed.response(), name).toMatchObject(expected);
+    await exporter.shutdown();
   }
-  expect(replayed.response()).toMatchObject(expected);
-  await exporter.shutdown();
 });
 
 it('counts a request a signal interrupts as cancelled, with its own input, then its replacement', async () => {

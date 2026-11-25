@@ -79,6 +79,8 @@ interface Node {
   toolId?: string | undefined;
   pendingCall?: LlmCall | undefined;
   inference?: Node | undefined;
+  /** Span ID of the step's current inference. */
+  inferenceId?: string | undefined;
   /** An ended inference as its own call, used if a later inference of its step makes it an earlier attempt. */
   attempt?: LlmCall | undefined;
   /** A step's earlier attempts (retries, fallback models, interrupted requests), recorded before it. */
@@ -159,6 +161,7 @@ function nodeOf(span: AnyExportedSpan, previous?: Node): Node {
     toolId: str(a.toolCallId) ?? previous?.toolId,
     pendingCall: previous?.pendingCall,
     inference: previous?.inference,
+    inferenceId: previous?.inferenceId,
     attempt: previous?.attempt,
     attempts: previous?.attempts,
   };
@@ -267,7 +270,8 @@ export class RudderStackExporter implements ObservabilityExporter {
       this.#close(span.traceId, trace);
       return;
     }
-    const node = nodeOf(span, trace.nodes.get(span.id));
+    const seen = trace.nodes.get(span.id);
+    const node = nodeOf(span, seen);
     trace.nodes.set(span.id, node);
     const { interaction } = trace;
     if (
@@ -298,16 +302,18 @@ export class RudderStackExporter implements ObservabilityExporter {
       span.type === SpanType.MODEL_INFERENCE && node.parent
         ? trace.nodes.get(node.parent)
         : undefined;
-    if (step) {
+    if (step && !seen && step.inferenceId !== span.id) {
       const earlier = step.inference?.attempt;
-      if (earlier && event.type === TracingEventType.SPAN_STARTED)
-        (step.attempts ??= []).push(earlier);
-      step.inference = node;
+      if (earlier) (step.attempts ??= []).push(earlier);
+      step.inferenceId = span.id;
     }
+    // Replayed or late events of an earlier inference no longer decorate the step.
+    const current = step?.inferenceId === span.id;
+    if (current) step.inference = node;
     // SPAN_ERROR is used by some older event producers; current Mastra ends with errorInfo.
     const ended = event.type === TracingEventType.SPAN_ENDED || String(event.type) === 'span_error';
     if (!ended) return;
-    if (step) node.attempt = this.#attemptCall(trace, node, span);
+    if (current) node.attempt = this.#attemptCall(trace, node, span);
     if (span.type === SpanType.MODEL_STEP) this.#call(trace, node, span);
     if (span.type === SpanType.MODEL_GENERATION) this.#recordGeneration(trace, span.id, node);
     if (TOOLS.has(span.type) && !node.recorded) {
