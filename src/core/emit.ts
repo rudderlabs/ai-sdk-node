@@ -1,6 +1,5 @@
 import { types } from 'node:util';
 import { VERSION } from '../version.js';
-import { captureValue } from './capture-value.js';
 import { LIBRARY_NAME, SPEC_VERSION, SYSTEM_ANONYMOUS_ID } from './constants.js';
 import {
   debug,
@@ -148,13 +147,13 @@ function fitMessage(
   event: string,
   message: TrackMessage,
   propertiesFit: boolean,
-  { context, integration }: EmitOptions,
+  integration: Integration | undefined,
 ): boolean {
   let bound = restBound(message);
   if (bound === undefined) {
-    // Only its own code can size the app's context: the client is sent its capture instead, so what
-    // is sized is what is sent, and that code never runs again. Without a capture, the context goes.
-    message.context = messageContext(capturedContext(context), integration);
+    // Only its own code can size the context: it runs once, here, and the client is sent the JSON
+    // it produced, so what is sized is what is sent. Without a JSON form, the app's context goes.
+    message.context = jsonForm(message.context) ?? messageContext(undefined, integration);
     bound = restBound(message);
   }
   if (bound === undefined) {
@@ -173,45 +172,32 @@ function fitMessage(
   const untrimmed = message.properties ?? {};
   refit();
   if (fits()) return true;
-  message.context = { wrapperLibrary: message.context?.wrapperLibrary };
-  message.properties = untrimmed; // the context's room may fit what was trimmed for it
-  refit();
-  if (fits()) return true;
+  // The app's context goes, then a wrapperLibrary an outer layer set inside ours. The context's room
+  // may fit what was trimmed for it.
+  for (const fallback of [
+    { wrapperLibrary: message.context?.wrapperLibrary },
+    messageContext(undefined, integration),
+  ]) {
+    message.context = fallback;
+    message.properties = untrimmed;
+    refit();
+    if (fits()) return true;
+  }
   if (measured === Infinity)
     warnOnce('event-dropped-unserializable', `${event} could not be serialized; dropped it`);
   else warnOnce('event-dropped-too-large', `${event} was over 32 KiB after trimming; dropped it`);
   return false;
 }
 
-/** Each app context's latest capture, shared by spans and events so its serializers run once. */
-const capturedContexts = new WeakMap<object, MessageContext | undefined>();
-
-/** @internal Keeps a span's capture of the app context for the events that follow. */
-export function rememberContext(context: unknown, captured: unknown): void {
-  if (context && typeof context === 'object')
-    capturedContexts.set(
-      context,
-      captured && typeof captured === 'object' && !Array.isArray(captured)
-        ? (captured as MessageContext)
-        : undefined,
-    );
-}
-
-/** The app context as captured once, by a span or an earlier event; undefined without a JSON form. */
-function capturedContext(context: MessageContext | undefined): MessageContext | undefined {
-  if (!context) return undefined;
-  if (!capturedContexts.has(context)) {
-    let captured: unknown;
-    try {
-      captured = captureValue(context, (resolved, _resolve, _size, failed) =>
-        failed ? undefined : resolved,
-      );
-    } catch {
-      captured = undefined;
-    }
-    rememberContext(context, captured);
+/** The context as the client would serialize it, taken fresh for each event; undefined without one. */
+function jsonForm(context: MessageContext | undefined): MessageContext | undefined {
+  try {
+    const form: unknown = JSON.parse(JSON.stringify(context) ?? 'null');
+    if (form && typeof form === 'object' && !Array.isArray(form)) return form as MessageContext;
+  } catch {
+    // a BigInt, a cycle, a throwing getter or toJSON
   }
-  return capturedContexts.get(context);
+  return undefined;
 }
 
 const bufferToJSON: unknown = Reflect.get(Buffer.prototype, 'toJSON');
@@ -242,6 +228,14 @@ export function restBound(message: object): number | undefined {
     opaque = true;
     return false;
   };
+  // Without a global toJSON, a plain object or array runs no code of its own but an own toJSON.
+  const globalJson =
+    Object.hasOwn(Object.prototype, 'toJSON') || Object.hasOwn(Array.prototype, 'toJSON');
+  const entry = (value: object, key: string | number, depth: number): boolean => {
+    const own = Object.getOwnPropertyDescriptor(value, key);
+    if (own && !('value' in own)) return unsized(); // a getter could return something else to the client
+    return add(String(key).length * 6 + 4) && walk(own?.value, depth + 1);
+  };
   const walk = (value: unknown, depth: number): boolean => {
     if (value === null || value === undefined) return add(4);
     if (typeof value === 'string') return add(value.length * 6 + 2);
@@ -251,24 +245,21 @@ export function restBound(message: object): number | undefined {
     if (typeof value !== 'object' || depth > 64) return false;
     if (types.isProxy(value)) return unsized(); // its traps are app code
     const proto: unknown = Object.getPrototypeOf(value);
-    if (types.isDate(value) && proto === Date.prototype && Reflect.ownKeys(value).length === 0)
-      return add(32);
-    if (
-      types.isUint8Array(value) &&
-      proto === Buffer.prototype &&
-      !Object.hasOwn(value, 'toJSON') &&
-      Reflect.get(Buffer.prototype, 'toJSON') === bufferToJSON
-    )
-      return add(value.length * 4 + 32); // {"type":"Buffer","data":[255,…]}
-    if (runsCode(value)) return unsized();
-    const entry = (key: string | number): boolean => {
-      const own = Object.getOwnPropertyDescriptor(value, key);
-      if (own && !('value' in own)) return unsized(); // a getter could return something else to the client
-      return add(String(key).length * 6 + 4) && walk(own?.value, depth + 1);
-    };
+    if (globalJson || (proto !== Object.prototype && proto !== Array.prototype && proto !== null)) {
+      if (types.isDate(value) && proto === Date.prototype && Reflect.ownKeys(value).length === 0)
+        return add(32);
+      if (
+        types.isUint8Array(value) &&
+        proto === Buffer.prototype &&
+        !Object.hasOwn(value, 'toJSON') &&
+        Reflect.get(Buffer.prototype, 'toJSON') === bufferToJSON
+      )
+        return add(value.length * 4 + 32); // {"type":"Buffer","data":[255,…]}
+      if (runsCode(value)) return unsized();
+    } else if (Object.hasOwn(value, 'toJSON')) return unsized();
     if (Array.isArray(value)) {
-      for (let i = 0; i < value.length; i++) if (!entry(i)) return false;
-    } else for (const key of Object.keys(value)) if (!entry(key)) return false;
+      for (let i = 0; i < value.length; i++) if (!entry(value, i, depth)) return false;
+    } else for (const key of Object.keys(value)) if (!entry(value, key, depth)) return false;
     return add(2);
   };
   for (const [key, value] of Object.entries(message))
@@ -434,7 +425,7 @@ export function emit(
   if (userId) message.userId = userId;
   if (anonymousId) message.anonymousId = anonymousId;
   if (!userId && !anonymousId) message.anonymousId = SYSTEM_ANONYMOUS_ID;
-  if (!fitMessage(event, message, fitted === sampled, { context, integration })) return;
+  if (!fitMessage(event, message, fitted === sampled, integration)) return;
   let result: unknown;
   try {
     result = analytics.track(message);

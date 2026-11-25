@@ -264,9 +264,72 @@ it('runs a context serializer once and sends its result', () => {
     context: { traits: { value, avatar: Buffer.from([1, 2]) } },
   });
   expect(calls).toBe(1);
-  // Sent as captured: native bytes are left out, as in a span's context.
   expect(sent).toEqual([
-    expect.objectContaining({ context: expect.objectContaining({ traits: { value: 'x' } }) }),
+    expect.objectContaining({
+      context: expect.objectContaining({
+        traits: { value: 'x', avatar: { type: 'Buffer', data: [1, 2] } },
+      }),
+    }),
+  ]);
+});
+
+class IdLike {
+  constructor(readonly hex: string) {}
+  toJSON(): string {
+    return this.hex;
+  }
+}
+
+it('sends an ordinary context byte for byte as the client would', () => {
+  useClient(false);
+  const traits = {
+    id: new IdLike('65f0c0ffee'),
+    site: new URL('https://example.test/a?b=1'),
+    at: new Date(0),
+    tags: new Map([['k', 'v']]),
+    avatar: Buffer.from([1, 2, 3]),
+    image: 'data:image/png;base64,AAAA',
+    media: { type: 'image', data: 'kept' },
+  };
+  const expected = JSON.stringify(traits); // what the client serializes from the app's own object
+  trackAction({
+    actionType: 'shared',
+    interactionId: 'i',
+    conversationId: 'c',
+    context: { traits },
+  });
+  expect(JSON.stringify((sent[0] as { context: { traits: unknown } }).context.traits)).toBe(
+    expected,
+  );
+});
+
+it('sends what a reused context holds at each event', () => {
+  useClient(false);
+  const shared = { traits: { id: new IdLike('A') } as Record<string, unknown> };
+  for (const id of ['A', 'B']) {
+    shared.traits.id = new IdLike(id);
+    trackAction({ actionType: 'shared', interactionId: 'i', conversationId: 'c', context: shared });
+  }
+  expect(sent.map((m) => (m as { context: { traits: { id: string } } }).context.traits.id)).toEqual(
+    ['A', 'B'],
+  );
+});
+
+it('keeps the event when only an outer wrapperLibrary is too large', () => {
+  useClient(false);
+  trackAction({
+    actionType: 'shared',
+    interactionId: 'i',
+    conversationId: 'c',
+    context: { wrapperLibrary: { name: 'outer', note: SECRET.repeat(1500) } },
+  });
+  expect(logged()).not.toContain('8812');
+  expect(sent).toEqual([
+    expect.objectContaining({
+      context: {
+        wrapperLibrary: expect.not.objectContaining({ wrapperLibrary: expect.anything() }),
+      },
+    }),
   ]);
 });
 

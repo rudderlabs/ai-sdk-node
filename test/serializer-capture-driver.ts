@@ -59,6 +59,13 @@ export const serializerFixture: { cases: SerializerCase[]; base_parity_guards: a
   readFileSync(new URL('../spec/fixtures/serializer-capture-v0.1.json', import.meta.url), 'utf8'),
 );
 
+// Node-only counts over the shared fixture. L4-pause-from-span-context: the span captures the
+// context once, and each of the 2 events at end() serializes it once more to size what it sends
+// (SDK-7221); the RudderStack client itself would run it 2+ times per event.
+const NODE_SERIALIZER_CALLS: Record<string, Record<string, number>> = {
+  'L4-pause-from-span-context': { value: 3 },
+};
+
 export function materialize(
   desc: any,
   counts: Record<string, number>,
@@ -314,7 +321,10 @@ function check(
       ).toBe(true);
     else expect(value, `${c.id}: absent ${path}`).toBeUndefined();
   }
-  for (const [name, value] of Object.entries(c.expect.serializer_calls ?? {}))
+  for (const [name, value] of Object.entries({
+    ...c.expect.serializer_calls,
+    ...NODE_SERIALIZER_CALLS[c.id],
+  }))
     expect(counts[name] ?? 0, `${c.id}: ${name} serializer calls`).toBe(value);
   for (const text of c.expect.never_emitted ?? [])
     expect(JSON.stringify(a.events), c.id).not.toContain(text);
