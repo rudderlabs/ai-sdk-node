@@ -721,7 +721,6 @@ class Connection {
   /** Client details from successful `initialize` (2025-06-18), and who sent them. */
   client: Json | undefined;
   clientOwner: string | undefined;
-  capabilities: string[] | undefined;
   protocolVersion: string | undefined;
   private initializeSequence = 0;
   readonly kind: string | undefined;
@@ -1615,7 +1614,6 @@ class Connection {
             this.initializeSequence = init.sequence;
             this.client = init.client;
             this.clientOwner = ownerKey(init.identity);
-            this.capabilities = init.capabilities;
             this.protocolVersion = protocolVersion;
             if (!this.server.version && isObject(result.serverInfo))
               this.wrapped.serverVersion = opaque(result.serverInfo.version);
@@ -1888,7 +1886,6 @@ class Connection {
         {
           start,
           requestId: pending.ctx.eventRequestId,
-          toolName: pending.toolName ?? 'unknown',
           position:
             typeof callIndex === 'number'
               ? {

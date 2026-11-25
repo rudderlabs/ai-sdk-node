@@ -24,14 +24,10 @@ const SPEC_EVENTS = new Set([
   'ai_llm_response_received',
   'ai_limit_reached',
 ]);
-export const CLIENT_COPIES = new Set([
-  'ai_user_prompt_created',
-  'ai_response_received',
-  'ai_user_action',
-]);
+const CLIENT_COPIES = new Set(['ai_user_prompt_created', 'ai_response_received', 'ai_user_action']);
 /** What an app-caught failure may report. */
 const FAILURE_STATUSES = ['cancelled', 'error', 'incomplete', 'timeout'];
-export const CLIENT_ONLY = new Set([
+const CLIENT_ONLY = new Set([
   'ai_assistant_opened',
   'ai_assistant_closed',
   'ai_conversation_started',
@@ -498,17 +494,13 @@ export function check(
         actionsOf(iid)[isClient ? 'client' : 'server'].add(action);
       }
       // not later feedback
-      if (!isClient && truthy(get(props, 'surface')) && TURN_EVENTS.has(name)) {
-        surfaces.set(iid, get(props, 'surface'));
-      }
-      if (isClient && truthy(get(props, 'surface')) && !clientSurfaces.has(iid)) {
-        clientSurfaces.set(iid, get(props, 'surface'));
-      }
-      if (!isClient && truthy(get(props, 'feature')) && TURN_EVENTS.has(name)) {
-        features.set(iid, get(props, 'feature'));
-      }
-      if (isClient && truthy(get(props, 'feature')) && !clientFeatures.has(iid)) {
-        clientFeatures.set(iid, get(props, 'feature'));
+      for (const [field, server, browser] of [
+        ['surface', surfaces, clientSurfaces],
+        ['feature', features, clientFeatures],
+      ] as const) {
+        const values = isClient ? browser : server;
+        if (truthy(get(props, field)) && (isClient ? !values.has(iid) : TURN_EVENTS.has(name)))
+          values.set(iid, get(props, field));
       }
       if (name === 'ai_response_received' && !isClient && (!paused || !answers.has(iid))) {
         answers.set(iid, props);
