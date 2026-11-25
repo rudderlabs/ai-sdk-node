@@ -851,7 +851,7 @@ export class SessionTracker {
     const startId = str(event.model_request_start_id);
     const speed = str(usage.speed);
     const start = startId ? turn.state.starts.get(startId) : undefined;
-    const model = start ? start.model : this.#modelOrWarn();
+    const model = this.#modelOrWarn(start ? start.model : this.#model);
     turn.state.requestSeen = true;
     if (!failed && model) turn.state.lastModel = model;
     this.#push(turn, {
@@ -912,13 +912,14 @@ export class SessionTracker {
     };
   }
 
-  #modelOrWarn(): string | undefined {
-    if (!this.#model)
+  /** A call's model; a call without one is unpriced, which warns once. */
+  #modelOrWarn(model: string | undefined): string | undefined {
+    if (!model)
       warnOnce(
         'claude-managed-agents-model',
         'claude-managed-agents: pass `session` or `model` to trackSessionEvents; calls are unpriced without a model',
       );
-    return this.#model;
+    return model;
   }
 
   #tool(turn: Turn, type: string, event: Json, id: string | undefined, at: number | undefined) {

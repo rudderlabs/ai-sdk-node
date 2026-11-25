@@ -11,6 +11,7 @@ import {
 } from '../src/index.ts';
 import type { PausedInteraction } from '../src/core/interaction.ts';
 import { isolated } from '../src/core/classify.ts';
+import { rearmWarning } from '../src/core/debug.ts';
 import {
   resetSessions,
   SessionTracker,
@@ -39,6 +40,8 @@ interface Expected {
 }
 interface Scenario {
   name: string;
+  /** Warn-once keys the scenario must warn under, once each, with a fragment of the warning's text. */
+  warnings?: { key: string; text: string }[];
   options?: {
     tool_breakdown?: boolean;
     capture_content?: boolean;
@@ -190,7 +193,21 @@ beforeEach(() => {
 
 describe('claude-managed-agents fixture', () => {
   it.each(fixture.scenarios.map((s) => [s.name, s] as const))('%s', async (_, scenario) => {
-    const events = await run(scenario);
+    for (const { key } of scenario.warnings ?? []) rearmWarning(key);
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+    let events: Emitted[];
+    let warned: string[];
+    try {
+      events = await run(scenario);
+    } finally {
+      warned = warn.mock.calls.map(([message]) => String(message));
+      warn.mockRestore();
+    }
+    for (const { key, text } of scenario.warnings ?? [])
+      expect(
+        warned.filter((message) => message.includes(text)),
+        key,
+      ).toHaveLength(1);
     for (const e of events)
       expect((e.context.wrapperLibrary as Json).integration).toBe('claude-managed-agents');
     if (process.env.UPDATE_FIXTURES) {
