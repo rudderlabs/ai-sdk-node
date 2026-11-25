@@ -79,6 +79,10 @@ interface Node {
   toolId?: string | undefined;
   pendingCall?: LlmCall | undefined;
   inference?: Node | undefined;
+  /** An ended inference as its own call, used if a later inference of its step makes it an earlier attempt. */
+  attempt?: LlmCall | undefined;
+  /** A step's earlier attempts (retries, fallback models, interrupted requests), recorded before it. */
+  attempts?: LlmCall[] | undefined;
 }
 interface Trace {
   root: string;
@@ -120,6 +124,7 @@ function nodeOf(span: AnyExportedSpan, previous?: Node): Node {
   const a = obj(span.attributes) ?? {};
   const cost = obj(a.costContext);
   const finishReason = str(a.finishReason) ?? previous?.finishReason;
+  const modelCall = span.type === SpanType.MODEL_STEP || span.type === SpanType.MODEL_INFERENCE;
   return {
     type: span.type,
     parent: span.parentSpanId,
@@ -146,12 +151,16 @@ function nodeOf(span: AnyExportedSpan, previous?: Node): Node {
           ? 'content_filter'
           : finishReason,
     errorType:
-      failure(span, span.type === SpanType.MODEL_STEP || span.type === SpanType.MODEL_INFERENCE) ??
-      previous?.errorType,
+      failure(span, modelCall) ??
+      previous?.errorType ??
+      // Before 1.85 Mastra ends the step of a failed request it retries as `retry`, without the error.
+      (span.type === SpanType.MODEL_STEP && finishReason === 'retry' ? 'api_error' : undefined),
     recorded: previous?.recorded ?? false,
     toolId: str(a.toolCallId) ?? previous?.toolId,
     pendingCall: previous?.pendingCall,
     inference: previous?.inference,
+    attempt: previous?.attempt,
+    attempts: previous?.attempts,
   };
 }
 
@@ -283,14 +292,22 @@ export class RudderStackExporter implements ObservabilityExporter {
         },
       ]);
     }
-    // Inference decorates the step; it is never a second recordCall.
-    if (span.type === SpanType.MODEL_INFERENCE && node.parent) {
-      const step = trace.nodes.get(node.parent);
-      if (step) step.inference = node;
+    // A step's last inference decorates the step. Each earlier one is a request of its own: a retry
+    // (1.85+; before, each retry had its own step), a fallback model or a signal-interrupted request.
+    const step =
+      span.type === SpanType.MODEL_INFERENCE && node.parent
+        ? trace.nodes.get(node.parent)
+        : undefined;
+    if (step) {
+      const earlier = step.inference?.attempt;
+      if (earlier && event.type === TracingEventType.SPAN_STARTED)
+        (step.attempts ??= []).push(earlier);
+      step.inference = node;
     }
     // SPAN_ERROR is used by some older event producers; current Mastra ends with errorInfo.
     const ended = event.type === TracingEventType.SPAN_ENDED || String(event.type) === 'span_error';
     if (!ended) return;
+    if (step) node.attempt = this.#attemptCall(trace, node, span);
     if (span.type === SpanType.MODEL_STEP) this.#call(trace, node, span);
     if (span.type === SpanType.MODEL_GENERATION) this.#recordGeneration(trace, span.id, node);
     if (TOOLS.has(span.type) && !node.recorded) {
@@ -350,8 +367,37 @@ export class RudderStackExporter implements ObservabilityExporter {
   #call(trace: Trace, node: Node, span?: AnyExportedSpan, cancelled = false): void {
     if (node.recorded) return;
     node.recorded = true;
-    const inference = node.inference;
     const generation = node.parent ? trace.nodes.get(node.parent) : undefined;
+    // Generation metadata (reported total cost and final response ID) arrives after its steps.
+    const deferred = generation !== undefined && !cancelled;
+    const call = this.#llmCall(trace, node, node.inference, generation, span, cancelled, deferred);
+    // The last inference is this call; drop its standalone copy.
+    if (node.inference) node.inference.attempt = undefined;
+    if (call.firstTokenAt !== undefined) trace.interaction.firstTokenAt(call.firstTokenAt);
+    if (deferred) node.pendingCall = call;
+    else this.#record(trace, node, call);
+  }
+
+  /** An ended inference as a call of its own: that request's model, usage, cost and error. */
+  #attemptCall(trace: Trace, inference: Node, span: AnyExportedSpan): LlmCall {
+    const step = inference.parent ? trace.nodes.get(inference.parent) : undefined;
+    const generation = step?.parent ? trace.nodes.get(step.parent) : undefined;
+    const call = this.#llmCall(trace, inference, inference, generation, span, false, true);
+    call.responseId = inference.responseId;
+    // A queued signal cancelled this request; its replacement answers.
+    if (inference.finishReason === 'interrupted') call.errorType ??= 'cancelled';
+    return call;
+  }
+
+  #llmCall(
+    trace: Trace,
+    node: Node,
+    inference: Node | undefined,
+    generation: Node | undefined,
+    span: AnyExportedSpan | undefined,
+    cancelled: boolean,
+    deferred: boolean,
+  ): LlmCall {
     const u = node.usage ?? inference?.usage;
     const input = obj(u?.inputDetails);
     const output = obj(u?.outputDetails);
@@ -363,10 +409,8 @@ export class RudderStackExporter implements ObservabilityExporter {
       streaming && firstTokenMs !== undefined && startedAt !== undefined
         ? startedAt + firstTokenMs
         : undefined;
-    if (firstTokenAt !== undefined) trace.interaction.firstTokenAt(firstTokenAt);
-    // A step waiting for its generation's totals keeps only detached content: what the span held
-    // now, not what the app mutates before the generation ends.
-    const deferred = generation !== undefined && !cancelled;
+    // A call recorded later keeps only detached content: what the span held now, not what the
+    // app mutates before then.
     const shared = new WeakMap<object, unknown>();
     const detach = <T>(recipe: T, wanted: boolean): T | undefined =>
       !deferred
@@ -394,7 +438,7 @@ export class RudderStackExporter implements ObservabilityExporter {
             true,
           )
         : undefined;
-    const call: LlmCall = {
+    return {
       integration: 'mastra',
       model: inference?.responseModel ?? node.model ?? inference?.model ?? generation?.model,
       requestedModel: node.model ?? generation?.model,
@@ -431,12 +475,14 @@ export class RudderStackExporter implements ObservabilityExporter {
           )
         : undefined,
     };
-    // Generation metadata (reported total cost and final response ID) arrives after its steps.
-    if (generation && !cancelled) node.pendingCall = call;
-    else {
-      trace.interaction.recordCall(call);
-      trace.lastCallError = call.errorType;
-    }
+  }
+
+  /** Records a step's earlier attempts, then its own call. */
+  #record(trace: Trace, step: Node, call: LlmCall): void {
+    for (const attempt of step.attempts ?? []) trace.interaction.recordCall(attempt);
+    step.attempts = undefined;
+    trace.interaction.recordCall(call);
+    trace.lastCallError = call.errorType;
   }
 
   #recordGeneration(trace: Trace, id: string, generation: Node): void {
@@ -449,18 +495,17 @@ export class RudderStackExporter implements ObservabilityExporter {
       if (generation.costUsd !== undefined && totalOnly)
         call.costUsd = generation.costUsd / steps.length;
       if (index === steps.length - 1) call.responseId ??= generation.responseId;
-      trace.interaction.recordCall(call);
-      trace.lastCallError = call.errorType;
       step.pendingCall = undefined;
+      this.#record(trace, step, call);
     }
   }
 
   #recordPending(trace: Trace): void {
     for (const node of trace.nodes.values()) {
-      if (!node.pendingCall) continue;
-      trace.interaction.recordCall(node.pendingCall);
-      trace.lastCallError = node.pendingCall.errorType;
+      const call = node.pendingCall;
+      if (!call) continue;
       node.pendingCall = undefined;
+      this.#record(trace, node, call);
     }
   }
 

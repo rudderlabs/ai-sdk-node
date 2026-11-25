@@ -62,16 +62,19 @@ function runtime(
     toolGate?: () => Promise<void>;
     afterAnswer?: () => void;
     gatewayCost?: string;
+    fallbackModel?: string;
   } = {},
 ) {
-  registerPrice(model, {
-    provider: 'anthropic',
-    inputPerMtok: 1,
-    outputPerMtok: 5,
-    cachedInputPerMtok: 0.1,
-    cacheWritePerMtok: 1.25,
-    cacheWrite1hPerMtok: 2,
-  });
+  for (const priced of [model, behavior.fallbackModel])
+    if (priced)
+      registerPrice(priced, {
+        provider: 'anthropic',
+        inputPerMtok: 1,
+        outputPerMtok: 5,
+        cachedInputPerMtok: 0.1,
+        cacheWritePerMtok: 1.25,
+        cacheWrite1hPerMtok: 2,
+      });
   const exporter = new RudderStackExporter(options);
   const observed: Array<{ event: TracingEvent; interactionId: string | undefined }> = [];
   const original = exporter.exportTracingEvent.bind(exporter);
@@ -138,7 +141,12 @@ function runtime(
     name: 'Support',
     instructions: 'Use lookup_order for order questions.',
     tools: { lookup_order: lookupOrder },
-    model: languageModel,
+    model: behavior.fallbackModel
+      ? [
+          { model: languageModel, maxRetries: 0 },
+          { model: provider(behavior.fallbackModel), maxRetries: 0 },
+        ]
+      : languageModel,
     ...(behavior.inputProcessors ? { inputProcessors: behavior.inputProcessors } : {}),
   });
   const parent = new Agent({
@@ -376,24 +384,181 @@ it('captures and redacts per-call text using the shared content pipeline', async
   await r.exporter.shutdown();
 });
 
-it.each([
-  ['mock-rate-limit', 'rate_limit', 3],
-  ['mock-bad-request', 'invalid_request', 1],
-] as const)('classifies real provider failures (%s)', async (model, errorType, callCount) => {
-  const analytics = setup();
-  const r = runtime({}, model);
-  const requests = llm.requests.length;
-  try {
-    await r.agent.generate('Hello');
-  } catch {
-    /* reported through Mastra spans */
+type Mode = 'generate' | 'stream';
+async function ask(agent: ReturnType<typeof runtime>['agent'], mode: Mode): Promise<void> {
+  if (mode === 'generate') {
+    await agent.generate('Hello');
+    return;
   }
-  expect(analytics.response()).toMatchObject({
-    response_status: 'error',
-    error_type: errorType,
-    llm_call_count: callCount,
+  const result = await agent.stream('Hello');
+  for await (const _ of result.fullStream) {
+    /* consume */
+  }
+}
+
+const rateLimited = {
+  status: 429,
+  headers: { 'retry-after': '0' },
+  json: {
+    type: 'error',
+    error: { type: 'rate_limit_error', message: 'Rate limit reached (mock)' },
+  },
+};
+
+/** Mastra 1.85+ keeps a retried request in its step as another MODEL_INFERENCE; 1.84 and earlier open a step per retry. */
+function attemptsShareStep(observed: Array<{ event: TracingEvent }>): boolean {
+  const steps = observed
+    .filter(
+      ({ event }) =>
+        event.type === TracingEventType.SPAN_STARTED &&
+        event.exportedSpan.type === SpanType.MODEL_INFERENCE,
+    )
+    .map(({ event }) => event.exportedSpan.parentSpanId);
+  return new Set(steps).size < steps.length;
+}
+
+const callsOf = (analytics: ReturnType<typeof setup>) =>
+  analytics.named('ai_llm_response_received').map((e) => e.properties);
+
+it.each([
+  ['generate', 'mock-rate-limit', 'rate_limit', 3],
+  ['stream', 'mock-rate-limit', 'rate_limit', 3],
+  ['generate', 'mock-bad-request', 'invalid_request', 1],
+] as const)(
+  'classifies real provider failures (%s, %s)',
+  async (mode, model, errorType, callCount) => {
+    const analytics = setup({ emitLlmCalls: true });
+    const r = runtime({}, model);
+    const requests = llm.requests.length;
+    try {
+      await ask(r.agent, mode);
+    } catch {
+      /* reported through Mastra spans */
+    }
+    expect(analytics.response()).toMatchObject({
+      response_status: 'error',
+      error_type: errorType,
+      llm_call_count: callCount,
+    });
+    expect(llm.requests.length - requests).toBe(callCount);
+    const calls = callsOf(analytics);
+    expect(calls.at(-1)).toMatchObject({ error_type: errorType });
+    // Before 1.85 Mastra ends a retried request's step as finish `retry`, without its error.
+    const ownError = attemptsShareStep(r.observed) ? errorType : 'api_error';
+    for (const call of calls.slice(0, -1)) expect(call.error_type).toBe(ownError);
+    for (const call of calls) expect(call.input_tokens ?? 0).toBe(0);
+    await r.exporter.shutdown();
+  },
+);
+
+it.each(['generate', 'stream'] as const)(
+  'counts a retried request and the one that answered, with usage and cost on the answer (%s)',
+  async (mode) => {
+    const analytics = setup({ emitLlmCalls: true });
+    const r = runtime({}, undefined, false, { gatewayCost: '0.0075' });
+    llm.script('anthropic.messages', rateLimited);
+    const requests = llm.requests.length;
+    await ask(r.agent, mode);
+    expect(llm.requests.length - requests).toBe(2);
+    const [retried, answer] = callsOf(analytics);
+    const shared = attemptsShareStep(r.observed);
+    expect(retried!.error_type).toBe(shared ? 'rate_limit' : 'api_error');
+    expect(retried!.input_tokens ?? 0).toBe(0);
+    expect(retried).not.toHaveProperty('cost_usd');
+    expect(answer).not.toHaveProperty('error_type');
+    expect(answer).toMatchObject({ model: 'claude-haiku-4-5' });
+    expect(answer!.input_tokens).toBeGreaterThan(0);
+    // Mastra reports a gateway total only when every step has a cost; before 1.85 the retried
+    // step has none, so the registered price applies.
+    if (shared) expect(answer!.cost_usd).toBe(0.0075);
+    else expect(answer!.cost_usd).toBeGreaterThan(0);
+    expect(analytics.response()).toMatchObject({
+      response_status: 'success',
+      llm_call_count: 2,
+      total_input_tokens: answer!.input_tokens,
+      total_output_tokens: answer!.output_tokens,
+      total_cost_usd: answer!.cost_usd,
+    });
+    await r.exporter.shutdown();
+  },
+);
+
+it('counts each fallback-model attempt under its own model, also when events are replayed', async () => {
+  const analytics = setup({ emitLlmCalls: true });
+  const r = runtime({}, 'mock-rate-limit', false, { fallbackModel: 'claude-haiku-4-5' });
+  const requests = llm.requests.length;
+  await r.agent.generate('Hello');
+  const sent = llm.requests.length - requests;
+  expect(sent).toBeGreaterThan(1);
+  const calls = callsOf(analytics);
+  expect(calls.map((c) => c.model)).toEqual([
+    ...Array<string>(sent - 1).fill('mock-rate-limit'),
+    'claude-haiku-4-5',
+  ]);
+  for (const call of calls.slice(0, -1)) {
+    expect(call.error_type).toBe('rate_limit');
+    expect(call.input_tokens ?? 0).toBe(0);
+    expect(call).not.toHaveProperty('cost_usd');
+  }
+  const answer = calls.at(-1)!;
+  expect(answer).not.toHaveProperty('error_type');
+  expect(answer.input_tokens).toBeGreaterThan(0);
+  expect(answer.cost_usd).toBeGreaterThan(0);
+  const expected = {
+    response_status: 'success',
+    llm_call_count: sent,
+    total_input_tokens: answer.input_tokens,
+    total_output_tokens: answer.output_tokens,
+    total_cost_usd: answer.cost_usd,
+  };
+  expect(analytics.response()).toMatchObject(expected);
+  await r.exporter.shutdown();
+
+  const replayed = setup();
+  // setup() clears registered prices, so the replay checks counts and tokens.
+  delete (expected as Partial<typeof expected>).total_cost_usd;
+  const exporter = new RudderStackExporter();
+  for (const { event } of r.observed) {
+    await exporter.exportTracingEvent(event);
+    await exporter.exportTracingEvent(event);
+  }
+  expect(replayed.response()).toMatchObject(expected);
+  await exporter.shutdown();
+});
+
+it('counts a request a signal interrupts as cancelled, with its own input, then its replacement', async () => {
+  const analytics = setup({ emitLlmCalls: true, captureContent: true });
+  const r = runtime();
+  llm.script('anthropic.messages', { hang: true });
+  const requests = llm.requests.length;
+  const target = { resourceId: 'signal-user', threadId: 'signal-thread' };
+  const result = await r.agent.stream('Hello', {
+    memory: { resource: target.resourceId, thread: target.threadId },
   });
-  expect(llm.requests.length - requests).toBe(callCount);
+  const consumed = (async () => {
+    for await (const _ of result.fullStream) {
+      /* consume */
+    }
+  })();
+  await vi.waitFor(() => expect(llm.requests.length - requests).toBe(1));
+  r.agent.sendSignal(
+    { type: 'user-message', contents: 'Also say goodbye' },
+    { runId: result.runId, ...target },
+  );
+  await consumed;
+  expect(llm.requests.length - requests).toBe(2);
+  const [interrupted, answer] = callsOf(analytics);
+  expect(interrupted).toMatchObject({ error_type: 'cancelled', model: 'claude-haiku-4-5' });
+  expect(interrupted!.input_tokens ?? 0).toBe(0);
+  expect(JSON.stringify(interrupted!.input_messages)).toContain('Hello');
+  expect(JSON.stringify(interrupted!.input_messages)).not.toContain('Also say goodbye');
+  expect(JSON.stringify(answer!.input_messages)).toContain('Also say goodbye');
+  expect(answer).not.toHaveProperty('error_type');
+  expect(analytics.response()).toMatchObject({
+    response_status: 'success',
+    llm_call_count: 2,
+    total_input_tokens: answer!.input_tokens,
+  });
   await r.exporter.shutdown();
 });
 

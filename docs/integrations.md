@@ -335,7 +335,12 @@ Each root `AGENT_RUN` or `WORKFLOW_RUN` opens one interaction on span start and
 emits exactly one `ai_response_received` on span end. Each `MODEL_STEP` records
 one call, with model/provider, input/output tokens, cache reads/writes (including
 one-hour writes), reasoning tokens when reported, finish reason, and time to
-first token. Finish reasons use Mastra's AI SDK values (`stop`, `tool-calls`, `length`),
+first token. Every model request counts once. When Mastra sends more than one request
+in a step (a retry on 1.85 and later, a fallback model, or a request a queued signal
+interrupts), each earlier request is a call of its own, with its model and error, and
+the step's usage and cost go to the last request. An interrupted request is `cancelled`.
+Up to 1.84, a retry gets its own step, ended with finish reason `retry` but without the
+provider error, so that call is `api_error`. Finish reasons use Mastra's AI SDK values (`stop`, `tool-calls`, `length`),
 rather than the provider's raw reason. Inference spans supply provider timing and streaming state;
 streaming flags control lifetime and TTFT, since v0.4 has no emitted streaming boolean.
 generation spans provide defaults when inference spans are absent. Neither
