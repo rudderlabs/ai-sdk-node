@@ -1,3 +1,4 @@
+import { nonEmpty as text } from '../core/interaction.js';
 import { stripBinary } from '../core/normalize.js';
 import { captureValue, contentProjection } from '../core/capture-value.js';
 import { readField } from '../core/defensive.js';
@@ -8,7 +9,7 @@ import { readField } from '../core/defensive.js';
  */
 import { checkCaptureContent } from '../core/capture.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { randomBytes } from 'node:crypto';
+import { randomId } from '../core/span.js';
 import { Readable } from 'node:stream';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import {
@@ -91,8 +92,6 @@ const GUARDRAIL_ERRORS = [
 
 const num = (value: unknown): number =>
   typeof value === 'number' && Number.isFinite(value) ? value : 0;
-const text = (value: unknown): string | undefined =>
-  typeof value === 'string' && value ? value : undefined;
 const object = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : undefined;
 
@@ -1262,11 +1261,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     const key = `${traceId}:${spanId}`;
     let reserved = this.#ids.get(key);
     if (!reserved) {
-      let id: string;
-      do {
-        id = randomBytes(8).toString('hex');
-      } while (/^0+$/.test(id));
-      reserved = { id, interaction };
+      reserved = { id: randomId(8), interaction };
       this.#ids.set(key, reserved);
     }
     return reserved.id;

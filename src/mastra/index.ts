@@ -1,3 +1,4 @@
+import { nonEmpty as str } from '../core/interaction.js';
 import { captureValue, contentProjection } from '../core/capture-value.js';
 /** Mastra observability exporter: `@rudderstack/ai/mastra`. @packageDocumentation */
 import { checkCaptureContent } from '../core/capture.js';
@@ -40,7 +41,6 @@ export interface RudderStackExporterOptions extends Omit<
   sessionId?: string | number | undefined;
 }
 
-const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined);
 const obj = (v: unknown): Record<string, unknown> | undefined =>
   v !== null && typeof v === 'object' ? (v as Record<string, unknown>) : undefined;
 const num = (v: unknown): number | undefined =>

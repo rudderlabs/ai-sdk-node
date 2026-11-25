@@ -1,3 +1,4 @@
+import { nonEmpty as str } from '../core/interaction.js';
 import { withCallDetails } from '../core/interaction.js';
 import { captureValue, contentProjection } from '../core/capture-value.js';
 import { readField } from '../core/defensive.js';
@@ -119,7 +120,6 @@ function agentNameOf(metadata: Record<string, unknown> | undefined, tags: string
 
 const INTEGRATION = 'langchain' as const;
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
-const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined);
 
 interface UsageMetadata {
   input_tokens?: number;

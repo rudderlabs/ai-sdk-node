@@ -66,7 +66,6 @@ interface ToolCall {
 interface AgentToolCall {
   plugin: RudderStackAdkPlugin;
   turn: Turn;
-  agent: BaseAgent;
   name: string;
   /** Why the agent's run failed. */
   errorType?: string | undefined;
@@ -405,7 +404,7 @@ export class RudderStackAdkPlugin extends BasePlugin {
       const agent = childOf(tool);
       let agentTool: AgentToolCall | undefined;
       if (agent) {
-        agentTool = { plugin: this, turn, agent, name: tool.name };
+        agentTool = { plugin: this, turn, name: tool.name };
         RudderStackAdkPlugin.#agentTools.set(ctx, agentTool);
         RudderStackAdkPlugin.#watch(agent);
       }

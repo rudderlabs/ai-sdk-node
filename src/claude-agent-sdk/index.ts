@@ -126,7 +126,7 @@ const MODEL_SUFFIX_PARTS = [
 /** Provider-neutral model ID used only to match SDK usage aliases to observed calls. */
 function canonicalModelId(model: string): string {
   let value = model.toLowerCase();
-  if (value.includes('/')) value = value.slice(value.lastIndexOf('/') + 1);
+  value = value.slice(value.lastIndexOf('/') + 1);
   return value.replace(/^(?:[a-z0-9-]+\.)*anthropic\./, '');
 }
 
@@ -164,7 +164,7 @@ function canonicalModelBase(model: string): string {
   let value = canonicalModelId(model);
   for (;;) {
     const stripped = MODEL_SUFFIX_PARTS.reduce(
-      (current, pattern) => (pattern.test(current) ? current.replace(pattern, '') : current),
+      (current, pattern) => current.replace(pattern, ''),
       value,
     );
     if (stripped === value) return value;

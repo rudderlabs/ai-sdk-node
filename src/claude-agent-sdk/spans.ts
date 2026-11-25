@@ -192,8 +192,8 @@ export class ClaudeIntegrationSpans {
     const tool = this.#tools.get(id);
     if (!tool || tool.ctx.ended) return;
     const error = status === 'completed' ? undefined : status === 'failed' ? 'failed' : 'cancelled';
-    for (const model of this.#models.values()) if (model.ctx.parent === tool?.ctx) model.end(error);
-    tool?.end(error);
+    for (const model of this.#models.values()) if (model.ctx.parent === tool.ctx) model.end(error);
+    tool.end(error);
     this.#background.delete(id);
   }
 

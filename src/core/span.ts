@@ -77,7 +77,7 @@ const validTrace = (id: unknown): id is string =>
   typeof id === 'string' && /^[a-f0-9]{32}$/.test(id) && !/^0+$/.test(id);
 const validSpan = (id: unknown): id is string =>
   typeof id === 'string' && /^[a-f0-9]{16}$/.test(id) && !/^0+$/.test(id);
-function randomId(bytes: number): string {
+export function randomId(bytes: number): string {
   let id: string;
   do {
     id = randomBytes(bytes).toString('hex');
