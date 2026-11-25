@@ -599,7 +599,7 @@ Exit code 0: pass, 1: a check failed, 2: bad usage or an unreadable file. `what-
 | Prompt event arrives late                  | It is held until the first model call starts, so it carries that call's integration; it keeps its original timestamp.                                                                        |
 | Declared tool event without its properties | `properties()` threw, or its output took the event over the 30,000-byte budget (warning logged).                                                                                             |
 
-Set `RUDDERSTACK_AI_DEBUG` to any non-empty value (read on every log call) to log everything tracking drops or ignores with `console.debug`, prefixed `[rudderstack-ai]`: errors by type only, never event payloads or captured text. Warnings (`console.warn`, same prefix) print without it, most once per process. Tracking never throws into your code: failures it contained go to `configure({ onError })` when set ([Errors](docs/configuration.md#errors)).
+Set `RUDDERSTACK_AI_DEBUG` to any non-empty value (read on every log call) to log everything tracking drops or ignores with `console.debug`, prefixed `[rudderstack-ai]`: errors by type only, never event payloads or captured text. Warnings (`console.warn`, same prefix) print without it, most once per process; an option value outside its list (a surface, confidence, status, pause or block reason, or action type) is named by its type only, never the value. Tracking never throws into your code: failures it contained go to `configure({ onError })` when set ([Errors](docs/configuration.md#errors)).
 
 ## Compatibility
 

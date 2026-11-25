@@ -31,6 +31,7 @@ import { resolveIdentity, withSessionId, type CookieInput, type RequestLike } fr
 import {
   debug,
   debugError,
+  errorKind,
   inErrorHandler,
   reportError,
   RudderStackAiError,
@@ -909,20 +910,11 @@ function dropSdkAliases(custom: Record<string, unknown>, sdk: Record<string, unk
 export const nonEmpty = (v: unknown): string | undefined =>
   typeof v === 'string' && v !== '' ? v : undefined;
 
-/** A value for a warning: JSON when it can be, else its type (a BigInt, a cycle). Never throws. */
-export function shown(v: unknown): string {
-  try {
-    return JSON.stringify(v) ?? typeof v;
-  } catch {
-    return typeof v;
-  }
-}
-
 /** A spec `surface`, or `undefined` (with a warning for a value outside the list). */
 export function surfaceOf(v: unknown): Surface | undefined {
   if (v === undefined || v === null || v === '') return undefined;
   if (SURFACES.has(v as Surface)) return v as Surface;
-  warnOnce('invalid-surface', `invalid surface ${shown(v)}; not sent`);
+  warnOnce('invalid-surface', `invalid surface of type ${errorKind(v)}; not sent`);
   return undefined;
 }
 
@@ -1438,7 +1430,10 @@ export class Interaction {
    */
   setConfidence(confidence: Confidence | undefined): void {
     if (confidence !== undefined && !CONFIDENCES.has(confidence)) {
-      warnOnce('invalid-confidence', `invalid confidence ${shown(confidence)}; not sent`);
+      warnOnce(
+        'invalid-confidence',
+        `invalid confidence of type ${errorKind(confidence)}; not sent`,
+      );
       return;
     }
     this.confidence = confidence;
@@ -3084,7 +3079,7 @@ export class Interaction {
       // A typo must not lose the answer: derive the status from the calls instead.
       warnOnce(
         'invalid-status',
-        `end(): invalid status ${shown(status)}; using the status derived from the calls`,
+        `end(): invalid status of type ${errorKind(status)}; using the status derived from the calls`,
       );
       status = undefined;
     }
@@ -3527,14 +3522,20 @@ export class Interaction {
       if (endReason) p.end_reason = endReason;
       if (status === 'paused') {
         if (pauseReason !== undefined && !PAUSE_REASONS.has(pauseReason)) {
-          warnOnce('invalid-pause-reason', `invalid pause reason ${shown(pauseReason)}`);
+          warnOnce(
+            'invalid-pause-reason',
+            `invalid pause reason of type ${errorKind(pauseReason)}`,
+          );
           pauseReason = undefined;
         }
         p.pause_reason = pauseReason ?? 'other';
       }
       if (status === 'blocked') {
         if (blockReason !== undefined && !BLOCK_REASONS.has(blockReason)) {
-          warnOnce('invalid-block-reason', `invalid block reason ${shown(blockReason)}`);
+          warnOnce(
+            'invalid-block-reason',
+            `invalid block reason of type ${errorKind(blockReason)}`,
+          );
           blockReason = undefined;
         }
         p.block_reason = blockReason ?? 'other';
