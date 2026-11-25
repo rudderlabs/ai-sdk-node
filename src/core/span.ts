@@ -23,6 +23,7 @@ import { state, type OtelCallOwner } from './state.js';
 import { VERSION } from '../version.js';
 import { readField } from './defensive.js';
 import type { OtlpAnyValue, OtlpTraceRequest } from '../tracing/otlp.js';
+import { hrTimeToNanos } from '../tracing/otlp.js';
 
 export interface SpanOptions {
   name: string;
@@ -343,16 +344,14 @@ function completionCore(ctx: WrapperSpan, failed: boolean): SpanTrackMessage | u
   const core = structuredClone(admitted);
   const start = hrTime(ctx.startedAt);
   const end = hrTime(Math.max(ctx.startedAt, ctx.finishedAt ?? Date.now()));
-  const nanos = ([seconds, fraction]: [number, number]) =>
-    BigInt(seconds) * 1_000_000_000n + BigInt(fraction);
-  const timestamp = new Date(Number(nanos(end) / 1_000_000n));
+  const timestamp = new Date(Number(hrTimeToNanos(end) / 1_000_000n));
   Object.assign(core.properties, {
     trace_id: ctx.traceId,
     span_id: ctx.spanId,
     parent_span_id: ctx.parentSpanId ?? null,
-    start_time: new Date(Number(nanos(start) / 1_000_000n)).toISOString(),
+    start_time: new Date(Number(hrTimeToNanos(start) / 1_000_000n)).toISOString(),
     end_time: timestamp.toISOString(),
-    duration_ms: Number((nanos(end) - nanos(start)) / 1000n) / 1000,
+    duration_ms: Number((hrTimeToNanos(end) - hrTimeToNanos(start)) / 1000n) / 1000,
     status_code: failed ? 'error' : 'ok',
     truncated: true,
   });
@@ -361,8 +360,8 @@ function completionCore(ctx: WrapperSpan, failed: boolean): SpanTrackMessage | u
   span.spanId = ctx.spanId;
   if (ctx.parentSpanId) span.parentSpanId = ctx.parentSpanId;
   else delete span.parentSpanId;
-  span.startTimeUnixNano = String(nanos(start));
-  span.endTimeUnixNano = String(nanos(end));
+  span.startTimeUnixNano = String(hrTimeToNanos(start));
+  span.endTimeUnixNano = String(hrTimeToNanos(end));
   span.status = { code: failed ? 2 : 1 };
   core.messageId = `${ctx.traceId}-${ctx.spanId}`;
   core.timestamp = timestamp;

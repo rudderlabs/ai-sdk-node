@@ -1605,10 +1605,7 @@ export class Interaction {
       if (count(n)) serverToolCalls[kind] = count(n);
     const serverToolCallCount = Object.values(serverToolCalls).reduce((a, n) => a + n, 0);
     // An invalid framework cost is ignored, so registered prices can apply instead.
-    let costUsd =
-      typeof call.costUsd === 'number' && Number.isFinite(call.costUsd) && call.costUsd >= 0
-        ? call.costUsd
-        : undefined;
+    let costUsd = creditsOf(call.costUsd);
     const costExplicit = costUsd !== undefined;
     let serverToolCostUsd: number | undefined;
     // Failed calls keep reported amounts, but never estimates from usage.

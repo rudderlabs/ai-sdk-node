@@ -250,7 +250,7 @@ export function buildTurn(
   const answer = snapshot.answer === undefined ? undefined : clip(snapshot.answer, third);
   let budget = TURN_CHAR_CAP - (clippedPrompt?.length ?? 0) - (answer?.length ?? 0);
   const history: TurnMessage[] = [];
-  for (const m of [...earlier].reverse()) {
+  for (const m of earlier.toReversed()) {
     if (budget <= 0) break;
     const content = clip(m.content, budget);
     history.unshift({ role: m.role, content });
