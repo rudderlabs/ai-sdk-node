@@ -2,7 +2,7 @@ import {
   schemaOmissionFixture,
   requestHandoffFixture,
   round1McpFixture,
-} from './serializer-capture-round1-driver.ts';
+} from './serializer-snapshot-driver.ts';
 import { documentationFixture } from './serializer-capture-docs-driver.ts';
 import {
   lateProviderFixture,
