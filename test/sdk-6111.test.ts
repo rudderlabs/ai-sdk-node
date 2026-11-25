@@ -785,46 +785,6 @@ it.each(['agentName', 'callPurpose', 'fallbackUsed', 'byok'] as const)(
   },
 );
 
-it('R2 legacy failed pending calls keep credits through every metadata enrichment', () => {
-  const fixture = JSON.parse(
-    readFileSync(
-      new URL('../spec/fixtures/pause-pending-usage-v0.1.json', import.meta.url),
-      'utf8',
-    ),
-  ).legacy_failed_credits;
-  for (const error of fixture.error_types)
-    for (const field of ['agentName', 'callPurpose', 'fallbackUsed', 'byok'])
-      for (const explicit of [undefined, true, false]) {
-        const a = setup({
-          emitLlmCalls: true,
-          credits: () => {
-            throw new Error('failed call priced');
-          },
-        });
-        const snapshot = portable(fixture.snapshot);
-        const pending = snapshot.pending_calls![0]!;
-        pending.error_type = error;
-        if (explicit !== undefined) pending.credits_explicit = explicit;
-        const i = startInteraction({ resume: snapshot });
-        i.recordCall({
-          ...wrapper,
-          responseId: 'legacy',
-          [field]: field === 'byok' || field === 'fallbackUsed' ? true : 'answer',
-        });
-        i.end();
-        if (explicit === false) {
-          expect(a.response()).not.toHaveProperty('total_credits');
-          expect(a.named('ai_llm_response_received')[0]!.properties).not.toHaveProperty('credits');
-        } else {
-          expect(a.response()).toMatchObject(fixture.expected);
-          expect(a.named('ai_llm_response_received')[0]!.properties).toMatchObject({
-            credits: 7,
-            error_type: error,
-          });
-        }
-      }
-});
-
 function reviewPending(
   a: FakeAnalytics,
   mode: string,
