@@ -405,23 +405,25 @@ export class SessionTracker {
     ) {
       // Cross-posted child tools do not count here, but the primary session can wait on them.
       // Child work advances the session and its clock, without recording that work here.
+      const call = id && type.startsWith('agent.') && type.endsWith('tool_use') ? id : undefined;
       const turn =
         this.#turn || this.#hasCarriedState() || this.#runningOwner !== undefined
-          ? this.#open(type, at)
+          ? this.#open(type, at, call)
           : undefined;
       if (answered && turn) {
         this.#answered(turn, answered);
         turn.state.blocking.delete(answered);
       }
-      if (id && type.startsWith('agent.') && type.endsWith('tool_use'))
-        childTools.add(this.#scope + id);
+      if (call) childTools.add(this.#scope + call);
       if (id && (type === 'agent.custom_tool_use' || event.evaluated_permission === 'ask')) {
         if (!this.#turn && (this.#hasCarriedState() || this.#runningOwner !== undefined))
-          this.#open(type, at);
-        this.#turn?.state.blocking.set(
-          id,
-          type === 'agent.custom_tool_use' ? 'deferred_tool' : 'approval',
-        );
+          this.#open(type, at, call);
+        if (this.#turn)
+          this.#blocks(
+            this.#turn,
+            id,
+            type === 'agent.custom_tool_use' ? 'deferred_tool' : 'approval',
+          );
       }
       return;
     }
@@ -533,7 +535,7 @@ export class SessionTracker {
       case 'agent.tool_use':
       case 'agent.mcp_tool_use':
       case 'agent.custom_tool_use':
-        this.#tool(this.#open(type, at), type, event, id, at);
+        this.#tool(this.#open(type, at, id), type, event, id, at);
         return;
       case 'agent.tool_result':
         this.#settle(this.#open(type, at), str(event.tool_use_id), event, at);
@@ -652,7 +654,8 @@ export class SessionTracker {
     return turn;
   }
 
-  #open(type: string, at: number | undefined): Turn {
+  /** Opens or continues the turn an event belongs to; `call` is the ID of a tool call event. */
+  #open(type: string, at: number | undefined, call?: string): Turn {
     let turn = this.#turn;
     const running = this.#runningOwner !== undefined;
     if (!turn) {
@@ -703,17 +706,27 @@ export class SessionTracker {
       // A turn whose prompt was sent before this stream (initial_events) still has its prompt event.
       if (!PROMPT_EVENTS.has(type)) this.#sendPrompt(turn);
     }
-    // App replies settle only their own ID; agent work is evidence the session resumed.
+    // App replies settle only their own ID; agent work is evidence the session resumed, but a call
+    // the session waits on is not: its event can arrive after the idle that lists it.
+    const awaited = call !== undefined && turn.state.outstanding.has(call);
     if (
       running ||
       type === 'session.status_running' ||
       type === 'session.status_rescheduled' ||
-      type.startsWith('agent.') ||
+      (type.startsWith('agent.') && !awaited) ||
       type === 'span.model_request_start'
     )
       this.#resuming(turn);
     if (at !== undefined) turn.lastAt = at;
     return turn;
+  }
+
+  /** A call that waits on the app; one an idle already listed (its event came late) sets the reason. */
+  #blocks(turn: Turn, id: string, reason: PauseReason): void {
+    turn.state.blocking.set(id, reason);
+    if (!turn.state.outstanding.has(id)) return;
+    turn.state.outstanding.set(id, reason);
+    this.#waitingReason(turn);
   }
 
   /** The app's reply releases only a call named by requires_action. */
@@ -937,8 +950,8 @@ export class SessionTracker {
       tool.error = true;
       tool.errorType = 'denied';
       tool.settled = true;
-    } else if (id && type === 'agent.custom_tool_use') turn.state.blocking.set(id, 'deferred_tool');
-    else if (id && event.evaluated_permission === 'ask') turn.state.blocking.set(id, 'approval');
+    } else if (id && type === 'agent.custom_tool_use') this.#blocks(turn, id, 'deferred_tool');
+    else if (id && event.evaluated_permission === 'ask') this.#blocks(turn, id, 'approval');
     // Flush a full draft buffer before the bounded map would discard unrecorded work.
     const full = !turn.state.tools.has(key) && turn.state.tools.size >= maxEntries();
     if (full) this.#flush(turn, this.#clock(at), false, new Set());

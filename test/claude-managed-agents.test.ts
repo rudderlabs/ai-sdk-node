@@ -2661,6 +2661,82 @@ describe('blocking call pause regressions', () => {
     ]);
   });
 
+  // A subagent's call can arrive after the idle that lists it: it is the call the session waits on,
+  // not evidence that it runs again, and the pause takes its reason.
+  it.each(
+    (['adapter', 'interaction'] as const).flatMap((owner) =>
+      (['confirmation', 'custom', 'mcp'] as const).flatMap((kind) =>
+        (['clean', 'closed', 'failed'] as const).map((end) => ({ owner, kind, end })),
+      ),
+    ),
+  )(
+    'a call that arrives after its idle keeps the wait: $owner / $kind / $end',
+    async ({ owner, kind, end }) => {
+      const analytics = setup({ limits: null });
+      const call: Json =
+        kind === 'custom'
+          ? { type: 'agent.custom_tool_use', id: 'late', name: 'late_tool' }
+          : {
+              type: kind === 'mcp' ? 'agent.mcp_tool_use' : 'agent.tool_use',
+              id: 'late',
+              name: 'late_tool',
+              evaluated_permission: 'ask',
+            };
+      const reason = kind === 'custom' ? 'deferred_tool' : 'approval';
+      await runOwned(owner, async () => {
+        await stream(
+          [
+            ...recorded('session.thread_status_running', 'one'),
+            { type: 'session.thread_created', id: 'child-created', session_thread_id: 'child' },
+            {
+              type: 'session.thread_status_idle',
+              id: 'child-idle',
+              session_thread_id: 'child',
+              stop_reason: { type: 'requires_action', event_ids: ['late'] },
+            },
+            idle(['late']),
+            { ...call, session_thread_id: 'child' },
+          ],
+          end,
+        );
+        const carried = (
+          owner === 'adapter' ? inspectSessions().pausedTurns : inspectSessions().borrowedTurns
+        ).get(options.session.id);
+        expect(carried!.state.waiting).toBe(reason);
+        expect([...carried!.state.outstanding.keys()]).toEqual(['late']);
+        await stream([
+          kind === 'custom'
+            ? { type: 'user.custom_tool_result', id: 'late-reply', custom_tool_use_id: 'late' }
+            : {
+                type: 'user.tool_confirmation',
+                id: 'late-reply',
+                tool_use_id: 'late',
+                result: 'allow',
+              },
+          { type: 'session.status_running', id: 'two-running' },
+          {
+            type: 'span.model_request_end',
+            id: 'two-model',
+            model_usage: { input_tokens: 10, output_tokens: 2 },
+          },
+          endTurn('two'),
+        ]);
+      });
+      const responses = analytics.named('ai_response_received').map((e) => e.properties);
+      expect(new Set(responses.map((r) => r.interaction_id)).size).toBe(1);
+      expect(responses.map((r) => [r.response_status, r.pause_reason])).toEqual(
+        owner === 'adapter'
+          ? [
+              ['paused', reason],
+              ['success', undefined],
+            ]
+          : [['success', undefined]],
+      );
+      expect(responses.reduce((n, r) => n + Number(r.llm_call_count ?? 0), 0)).toBe(2);
+      expect(analytics.named('ai_user_prompt_created')).toHaveLength(1);
+    },
+  );
+
   it.each(
     (['adapter', 'interaction'] as const).flatMap((owner) =>
       pairs.flatMap(({ kind, kinds }) =>
