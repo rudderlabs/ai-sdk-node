@@ -701,18 +701,18 @@ Gateways and routers (`openrouter`, `litellm`, `gateway`) may serve another mode
 
 ## Compatibility
 
-All are optional peer dependencies.
+All are optional peer dependencies. The lowest/latest peer matrix runs on main, release PRs and manual runs; ordinary PR unit tests use the pinned development versions.
 
 | Package                                                                    | Supported                                                          | Tested in CI                               |
 | -------------------------------------------------------------------------- | ------------------------------------------------------------------ | ------------------------------------------ |
 | `openai`                                                                   | `>=7.0.0 <8.0.0`                                                   | 7.0.0 and latest 7.x                       |
-| `@anthropic-ai/sdk`                                                        | `>=0.100.0 <1.0.0`                                                 | 0.100.0 and latest                         |
+| `@anthropic-ai/sdk`                                                        | `>=0.100.0 <1.0.0` or `>=1.0.0 <2.0.0`                             | 0.100.0 and latest 1.x                     |
 | `@aws-sdk/client-bedrock-runtime`                                          | `>=3.779.0 <4.0.0`                                                 | 3.779.0 and latest 3.x                     |
 | `@google/genai`                                                            | `>=2.0.0 <3.0.0`                                                   | 2.0.0 and latest 2.x                       |
 | `ai` (Vercel AI SDK)                                                       | `>=5.0.0 <8.0.0`                                                   | 5.0.0, 6.0.0, 7.0.0 and the latest of each |
 | `@langchain/core`                                                          | `>=1.2.14 <2.0.0`                                                  | 1.2.14 and latest 1.x                      |
 | `@anthropic-ai/claude-agent-sdk`                                           | `>=0.3.142 <0.4.0`                                                 | 0.3.142 and latest 0.3.x                   |
-| `@openai/agents`                                                           | `>=0.20.0 <0.21.0`                                                 | 0.20.0 and latest 0.20.x                   |
+| `@openai/agents`                                                           | `>=0.20.0 <0.22.0`                                                 | 0.20.0 and latest 0.21.x                   |
 | `@modelcontextprotocol/sdk` (MCP servers)                                  | `>=1.31.0 <2.0.0`                                                  | 1.31.0 and latest 1.x                      |
 | `@modelcontextprotocol/server` (MCP servers)                               | `>=2.0.0 <3.0.0`                                                   | 2.0.0 and latest 2.x                       |
 | `@opentelemetry/api` (tracing)                                             | `>=1.9.0 <2.0.0`                                                   | 1.9.0 and latest 1.x                       |
