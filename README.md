@@ -73,37 +73,37 @@ for await (const chunk of stream) send(chunk); // the interaction ends when the 
 
 ## Integrations
 
-| Integration | Entry point | Page |
-| --- | --- | --- |
-| OpenAI | `@rudderstack/ai/openai` | [Setup](docs/integrations.md#openai) |
-| OpenAI Agents SDK | `@rudderstack/ai/openai-agents` | [Setup](docs/integrations.md#openai-agents-sdk) |
-| Gateways and routers | `@rudderstack/ai/openai` | [Setup](docs/integrations.md#gateways-and-routers) |
-| Anthropic | `@rudderstack/ai/anthropic` | [Setup](docs/integrations.md#anthropic) |
-| Google Gen AI | `@rudderstack/ai/google-genai` | [Setup](docs/integrations.md#google-gen-ai) |
-| Google ADK | `@rudderstack/ai/google-adk` | [Setup](docs/integrations.md#google-adk) |
-| Amazon Bedrock | `@rudderstack/ai/bedrock` | [Setup](docs/integrations.md#amazon-bedrock) |
-| Vercel AI SDK | `@rudderstack/ai/vercel-ai-sdk` | [Setup](docs/integrations.md#vercel-ai-sdk) |
-| LangChain and LangGraph | `@rudderstack/ai/langchain` | [Setup](docs/integrations.md#langchain-and-langgraph) |
-| Claude Agent SDK | `@rudderstack/ai/claude-agent-sdk` | [Setup](docs/integrations.md#claude-agent-sdk) |
-| Mastra | `@rudderstack/ai/mastra` | [Setup](docs/integrations.md#mastra) |
-| MCP servers | `@rudderstack/ai/mcp` | [Setup](docs/mcp.md#setup) |
-| Request middleware | `@rudderstack/ai/middleware` | [Setup](docs/integrations.md#request-middleware) |
-| OpenTelemetry | `@rudderstack/ai/tracing` | [Setup](docs/tracing.md#choose-a-setup) |
-| Other frameworks | `@rudderstack/ai` | [Setup](docs/integrations.md#other-frameworks) |
+| Integration             | Entry point                        | Page                                                  |
+| ----------------------- | ---------------------------------- | ----------------------------------------------------- |
+| OpenAI                  | `@rudderstack/ai/openai`           | [Setup](docs/integrations.md#openai)                  |
+| OpenAI Agents SDK       | `@rudderstack/ai/openai-agents`    | [Setup](docs/integrations.md#openai-agents-sdk)       |
+| Gateways and routers    | `@rudderstack/ai/openai`           | [Setup](docs/integrations.md#gateways-and-routers)    |
+| Anthropic               | `@rudderstack/ai/anthropic`        | [Setup](docs/integrations.md#anthropic)               |
+| Google Gen AI           | `@rudderstack/ai/google-genai`     | [Setup](docs/integrations.md#google-gen-ai)           |
+| Google ADK              | `@rudderstack/ai/google-adk`       | [Setup](docs/integrations.md#google-adk)              |
+| Amazon Bedrock          | `@rudderstack/ai/bedrock`          | [Setup](docs/integrations.md#amazon-bedrock)          |
+| Vercel AI SDK           | `@rudderstack/ai/vercel-ai-sdk`    | [Setup](docs/integrations.md#vercel-ai-sdk)           |
+| LangChain and LangGraph | `@rudderstack/ai/langchain`        | [Setup](docs/integrations.md#langchain-and-langgraph) |
+| Claude Agent SDK        | `@rudderstack/ai/claude-agent-sdk` | [Setup](docs/integrations.md#claude-agent-sdk)        |
+| Mastra                  | `@rudderstack/ai/mastra`           | [Setup](docs/integrations.md#mastra)                  |
+| MCP servers             | `@rudderstack/ai/mcp`              | [Setup](docs/mcp.md#setup)                            |
+| Request middleware      | `@rudderstack/ai/middleware`       | [Setup](docs/integrations.md#request-middleware)      |
+| OpenTelemetry           | `@rudderstack/ai/tracing`          | [Setup](docs/tracing.md#choose-a-setup)               |
+| Other frameworks        | `@rudderstack/ai`                  | [Setup](docs/integrations.md#other-frameworks)        |
 
 ## Documentation
 
-| Page | What it covers |
-| --- | --- |
-| [configuration](docs/configuration.md) | Options, identity, tasks, pause/resume, flush, cost and errors |
-| [integrations](docs/integrations.md) | Provider wrappers, framework handlers, manual calls and compatibility |
-| [events](docs/events.md) | Event properties, tool events, classification and scores |
-| [privacy](docs/privacy.md) | Capture policy, masking, custom properties and serializers |
-| [migration](docs/migration.md) | Capture checks, comparisons and upgrade notes |
-| [mcp](docs/mcp.md) | Server setup, protocol revisions, joins, feedback and limits |
-| [tracing](docs/tracing.md) | OpenTelemetry setup, SDK spans, product events and privacy |
-| [client-events](docs/client-events.md) | Browser and mobile copies, joins, feedback and engagement |
-| [performance](docs/performance.md) | Budgets, measurements, load and property tests |
+| Page                                   | What it covers                                                        |
+| -------------------------------------- | --------------------------------------------------------------------- |
+| [configuration](docs/configuration.md) | Options, identity, tasks, pause/resume, flush, cost and errors        |
+| [integrations](docs/integrations.md)   | Provider wrappers, framework handlers, manual calls and compatibility |
+| [events](docs/events.md)               | Event properties, tool events, classification and scores              |
+| [privacy](docs/privacy.md)             | Capture policy, masking, custom properties and serializers            |
+| [migration](docs/migration.md)         | Capture checks, comparisons and upgrade notes                         |
+| [mcp](docs/mcp.md)                     | Server setup, protocol revisions, joins, feedback and limits          |
+| [tracing](docs/tracing.md)             | OpenTelemetry setup, SDK spans, product events and privacy            |
+| [client-events](docs/client-events.md) | Browser and mobile copies, joins, feedback and engagement             |
+| [performance](docs/performance.md)     | Budgets, measurements, load and property tests                        |
 
 ## Compatibility
 

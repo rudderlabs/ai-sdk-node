@@ -68,7 +68,7 @@ Send prompt text or feedback text from the client only if you would capture it o
 
 ## One-shot features
 
-A feature with no thread (a Generate button, a suggested fix, a prefilled form) is a one-turn conversation: `conversation_id` is the `interaction_id`. `aiInteraction({ oneShot: true, ... })` without an explicit or context `conversationId` does this, so the client copies and `trackAction` use the interaction's ID for both. The default still generates a separate conversation ID for existing chat callers:
+For one-shot features, use the interaction's ID for both client IDs (see [interaction options](configuration.md#interaction-options)):
 
 ```ts
 const res = await fetch('/api/describe', { method: 'POST', body: JSON.stringify({ listingId }) });
@@ -86,16 +86,16 @@ rudderanalytics.track('ai_user_action', {
 
 Sent only by the client, each with `source: "client"`:
 
-| Event                                                                               | When                                                                               | Fields                                                                                            |
-| ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `ai_assistant_opened`, `ai_assistant_closed`                                        | The user opens the assistant, or closes it explicitly                              | `entry_point` (open), `open_duration_ms` and `close_method` (close), `conversation_id` when known |
-| `ai_conversation_started`                                                           | The user starts a new conversation                                                 | `conversation_id` once the server created it                                                      |
-| `ai_conversation_switched`                                                          | The user opens another conversation                                                | `conversation_id`, `from_conversation_id`                                                         |
-| `ai_conversation_renamed`, `_deleted`, `_pinned`, `_shared`                         | The user renames, deletes, pins or shares a conversation                           | `conversation_id`; never the title or a share link                                                |
-| `ai_agent_selected`                                                                 | The user picks the agent, mode or persona that answers next                        | `agent_name` or `mode`, with `from_agent_name` / `from_mode`                                      |
-| `ai_suggestion_shown`                                                               | AI output the user can act on appeared: a fix, an autofill, action items, starters | `conversation_id`, `interaction_id`, `suggestion_kind`, `item_count`                              |
-| `ai_feedback_requested`                                                             | The app asked for feedback                                                         | `conversation_id`, `interaction_id`, `trigger` (what made the app ask)                            |
-| `ai_limit_reached`                                                                  | The user hit a usage wall                                                          | `limit_type`: `rate`, `quota`, `credits` or `plan`                                                |
+| Event                                                                            | When                                                                               | Fields                                                                                            |
+| -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `ai_assistant_opened`, `ai_assistant_closed`                                     | The user opens the assistant, or closes it explicitly                              | `entry_point` (open), `open_duration_ms` and `close_method` (close), `conversation_id` when known |
+| `ai_conversation_started`                                                        | The user starts a new conversation                                                 | `conversation_id` once the server created it                                                      |
+| `ai_conversation_switched`                                                       | The user opens another conversation                                                | `conversation_id`, `from_conversation_id`                                                         |
+| `ai_conversation_renamed`, `_deleted`, `_pinned`, `_shared`                      | The user renames, deletes, pins or shares a conversation                           | `conversation_id`; never the title or a share link                                                |
+| `ai_agent_selected`                                                              | The user picks the agent, mode or persona that answers next                        | `agent_name` or `mode`, with `from_agent_name` / `from_mode`                                      |
+| `ai_suggestion_shown`                                                            | AI output the user can act on appeared: a fix, an autofill, action items, starters | `conversation_id`, `interaction_id`, `suggestion_kind`, `item_count`                              |
+| `ai_feedback_requested`                                                          | The app asked for feedback                                                         | `conversation_id`, `interaction_id`, `trigger` (what made the app ask)                            |
+| `ai_limit_reached`                                                               | The user hit a usage wall                                                          | `limit_type`: `rate`, `quota`, `credits` or `plan`                                                |
 | A [declared tool event](events.md#declared-tool-events) name, with `tool_status` | A tool the client ran itself finished; the server never sees its outcome           | `conversation_id`, `interaction_id`, `tool_name`, `tool_status`; never arguments or results       |
 
 `ai_suggestion_shown` is the denominator of acceptance rate (`accepted`, `edited`, `rejected`, `reverted`) and `ai_feedback_requested` that of feedback response rate. Rendering a normal chat answer sends nothing.
@@ -109,7 +109,7 @@ Sent only by the client, each with `source: "client"`:
 | `ai_user_action`         | `trackAction`, unless `serverFeedback: false` | Clicks, copies, feedback, `clicked_through`          |
 | Engagement events        | Never                                         | As above                                             |
 
-When the client sends the feedback itself, turn the server copy off with `configure({ serverFeedback: false })`: `trackAction` then sends nothing.
+See [server feedback](events.md#ai_user_action) for disabling the server copy.
 
 ## Validate
 

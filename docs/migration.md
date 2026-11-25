@@ -38,10 +38,10 @@ Exit code 0: pass, 1: a check failed, 2: bad usage or an unreadable file. `what-
 
 Events carry `specVersion` `0.4.0`. The server schema and conformance fixture are now `ai-events-v0.4.schema.json` and `conformance-v0.4.json`. The client schema remains `ai-client-events-v0.2.schema.json`, following the v0.3 release precedent. The migration checker accepts both 0.3.0 and 0.4.0 captures.
 
-- **One-shot and client events (SDK-5989)**: opt into `oneShot` for interactions without a thread. Client events cover prompts, suggestions, feedback, exports, conversation and agent controls, limits and declared tools on web and mobile.
-- **Server fields (SDK-5990)**: blocked answers, denied tools, confidence, credits, per-call timing and purpose, fallback and BYOK flags, agent versions, variants, MCP result sizes, compaction and `context_limit` errors.
-- **Sampling (SDK-5992)**: `sampleRates` controls each event; kept events carry `sample_rate`. Events of one interaction share a stable draw. Answers are unsampled by default.
-- **Pause/resume (SDK-5991)**: paused and final answer segments share an interaction ID, including after JSON restore. Final answers carry pause counts and total paused time. Optional `ai_task_started` fires once per new background run.
+- **One-shot and client events**: opt into `oneShot` for interactions without a thread. Client events cover prompts, suggestions, feedback, exports, conversation and agent controls, limits and declared tools on web and mobile.
+- **Server fields**: blocked answers, denied tools, confidence, credits, per-call timing and purpose, fallback and BYOK flags, agent versions, variants, MCP result sizes, compaction and `context_limit` errors.
+- **Sampling**: `sampleRates` controls each event; kept events carry `sample_rate`. Events of one interaction share a stable draw. Answers are unsampled by default.
+- **Pause/resume**: paused and final answer segments share an interaction ID, including after JSON restore. Final answers carry pause counts and total paused time. Optional `ai_task_started` fires once per new background run.
 
 ## Upgrading to 0.7.0
 
@@ -61,7 +61,7 @@ No API was removed. Events follow spec v0.3 (`context.wrapperLibrary.specVersion
 - **`trace_id` from spans is opt-in.** In 0.4.0 the tracing span processor set it automatically from the first span started inside the interaction; now `trace_id` is sent only when you pass one (`traceId`, `setTraceId()`) or register the processor with `linkTraceId: true` (`registerTracing({ linkTraceId: true })`, and likewise `createSpanProcessor` and the Vercel AI SDK variants). A value you pass always wins.
 - **`rudderStackMcpToolMeta()`** sends `com.rudderstack/trace_id` when the interaction has a `trace_id`, and `traceparent` only with `linkTraceId: true` and an active span in that trace (before: `traceparent` whenever an OpenTelemetry span was active). By default neither is sent.
 - **Google Gen AI provider labels**: `wrapGoogleGenAI` events send `provider` `gcp.gemini` (Gemini API) and `gcp.vertex_ai` (Vertex AI) instead of `google` and `google.vertex`, the labels every other integration already sent. Update queries and dashboards that filter on the old values.
-- **Gemini API and Vertex AI prices are separate.** `google` stays an alias of `gcp.gemini` and `google.vertex` of `gcp.vertex_ai`, but a `google` price no longer prices Vertex AI calls: register it again with `provider: 'gcp.vertex_ai'` ([Cloud model IDs and pricing](configuration.md#cloud-model-ids-and-pricing)).
+- **Gemini API and Vertex AI prices are separate.** `google` stays an alias of `gcp.gemini` and `google.vertex` of `gcp.vertex_ai`, but a `google` price no longer prices Vertex AI calls: register it again with `provider: 'gcp.vertex_ai'` ([Cloud model IDs and pricing](configuration.md#cloud-model-ids)).
 - **Claude Agent SDK reasoning tokens**: `modelUsage` `thinkingTokens` is sent as `reasoning_tokens` / `total_reasoning_tokens` when the CLI records it (absent otherwise, never estimated).
 - **LangChain with Gemini**: thinking tokens LangChain.js leaves out of `output_tokens` (but not out of `total_tokens`) are now counted as output and `reasoning_tokens`, and priced. Gemini finish reasons are mapped as for Google Gen AI: `MAX_TOKENS` is `length` (an `incomplete` answer), `SAFETY` and the other blocked reasons `content_filter` (an `error`); before, both answers were `success`.
 - **Event size**: properties are kept within 30,000 bytes. An oversized event drops captured text, then `tool_breakdown` and `usage_breakdown` entries from the end (before: sent whole, and rejected by RudderStack over 32 KiB); a declared tool event drops its `properties()` output.
@@ -78,3 +78,9 @@ No API was removed. Behaviour changes:
 - A provider stream returned from `aiInteraction` keeps the interaction open until it is read, instead of being cancelled.
 - A missing RudderStack client or a throwing `track()` now logs one warning.
 - Internals exported in 0.2.0 still work but are deprecated and will be removed in 1.0: `resolveInteractionForCall`, `isCaptureContentEnabled`, `Interaction.interactionId` / `bound` / `useAdapterAnalytics` / `noteOutcome` / `markFirstToken` / `setPrimaryModel` / `onBeforeEnd`, `normaliseUsage`, the `IntegrationPreset` type and the tracing helpers (`asCount`, `asString`, `spanToTrackMessage`, `summarizeGenAi`, the attribute-name constants, `VERCEL_AI_SDK_PRESET`, `summarizeVercelAISDK`, `vercelAISDKIdentity`).
+
+### Tracing changes from 0.2.0
+
+- With `captureContent: true`, content inside exported spans is masked by default; `redact: false` restores 0.2.0 behaviour.
+- The span processor adds `user.id`, `rudderstack.anonymous_id` and the other AI-context attributes to AI spans only, and spans inside `aiTask` never take the requesting person's identity.
+- With `productEvents`, span-built events now go to the tracing setup's client (`registerTracing({ analytics })`), not only `configure()`'s.
