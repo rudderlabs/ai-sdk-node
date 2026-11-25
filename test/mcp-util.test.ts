@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { sdkV1, sdkV2 } from '../src/mcp/adapters.ts';
 import { describe, expect, it } from 'vitest';
 import {
+  agentText,
   argumentsHash,
   canonicalJson,
   cap,
@@ -12,6 +13,7 @@ import {
   invalidArguments,
   joinIds,
   MAX_LABEL_LENGTH,
+  MAX_TEXT_LENGTH,
   resultStats,
   templateMatcher,
   traceIdFromTraceparent,
@@ -88,6 +90,13 @@ describe('mcp util', () => {
       expect(read(value) ?? null).toBe(expected);
     },
   );
+
+  // call_reason and capability_detail (MAX_TEXT_LENGTH), feedback_text (2000): the text past the cut kept the phone from matching.
+  it.each([MAX_TEXT_LENGTH, 2000])('agent text cut at %i never exposes a pattern', (max) => {
+    const head = 'x'.repeat(max - 13);
+    expect(agentText(`${head} 415-555-0100-9`, max)).toBeUndefined();
+    expect(agentText(`${head} 415-555-0100`, max)).toBe(`${head} [phone]`);
+  });
 
   it('names invalid arguments one level deep', () => {
     const schema = {

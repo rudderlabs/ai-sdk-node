@@ -695,6 +695,20 @@ describe('wrapMcpServer: request_context', () => {
     },
   );
 
+  it('withholds call_reason when the cut leaves a pattern', async () => {
+    const { server } = workspaceServer();
+    const analytics = wrap(server, { requestContext: true, captureContent: true });
+    const client = await connect(server);
+    await client.callTool({
+      name: 'list_destinations',
+      arguments: {
+        workspace_id: 'w',
+        request_context: { call_reason: `${'x'.repeat(187)} 415-555-0100-9` },
+      },
+    });
+    expect(props(analytics, 'mcp_tool_called')).not.toHaveProperty('call_reason');
+  });
+
   it.each([undefined, false, true, {}])(
     'leaves native context alone with requestContext %s',
     async (requestContext) => {

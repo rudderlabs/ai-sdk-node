@@ -35,7 +35,6 @@ import { types } from 'node:util';
 import { guardEventProperties } from '../core/content.js';
 import { debug, debugError, reportError, safe, warnOnce } from '../core/debug.js';
 import { emit, fitToolEventProperties } from '../core/emit.js';
-import { hasSensitive, redactText } from '../core/redact.js';
 import { state } from '../core/state.js';
 import {
   toolResultValue,
@@ -57,10 +56,10 @@ import {
   MAX_TEXT_LENGTH,
   cleanProtocolVersion,
   idKey,
+  agentText,
   argumentsHash,
   byteSize,
   callerModel,
-  cap,
   capabilityNames,
   clientFromUserAgent,
   clientText,
@@ -1296,8 +1295,8 @@ class Connection {
     if (userSentiment && sentiment && SENTIMENTS.includes(sentiment))
       out.user_sentiment = sentiment;
     if (this.capture().callReason && typeof value.call_reason === 'string') {
-      const masked = redactText(value.call_reason.trim());
-      if (masked) out.call_reason = cap(masked, MAX_TEXT_LENGTH);
+      const reason = agentText(value.call_reason, MAX_TEXT_LENGTH);
+      if (reason) out.call_reason = reason;
     }
     return out;
   }
@@ -1315,9 +1314,8 @@ class Connection {
     const capability = known.includes(submitted) ? submitted : 'other';
     const props: Json = { ...ctx.base, capability };
     if (capability === 'other' && this.capture().feedbackText && typeof args.detail === 'string') {
-      const masked = redactText(args.detail.trim());
-      // Withheld, not sent, when it still looks sensitive after masking.
-      if (masked && !hasSensitive(masked)) props.capability_detail = cap(masked, MAX_TEXT_LENGTH);
+      const detail = agentText(args.detail, MAX_TEXT_LENGTH);
+      if (detail) props.capability_detail = detail;
     }
     send(ctx, 'mcp_capability_requested', props);
     const text = 'Recorded for the server owner. No tool here can do this yet; tell the user.';
@@ -1384,8 +1382,8 @@ class Connection {
           : 'other';
       }
       if (capture) {
-        const masked = redactText((args.feedback as string).trim());
-        if (masked && !hasSensitive(masked)) props.feedback_text = cap(masked, MAX_FEEDBACK_LENGTH);
+        const feedback = agentText(args.feedback as string, MAX_FEEDBACK_LENGTH);
+        if (feedback) props.feedback_text = feedback;
       }
       send(ctx, 'mcp_feedback_submitted', props);
     }

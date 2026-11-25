@@ -202,6 +202,17 @@ describe('client_name, client_title and client_version', () => {
     });
   });
 
+  it('checks the clientInfoFallback result when no other source names a client', async () => {
+    const { analytics, client } = await connected(FAILING_CLIENT, {
+      clientInfoFallback: () => ({ name: EMAIL_NAME, version: 'v1.2.3' }),
+    });
+    await client.callTool({ name: 'lookup', arguments: {} });
+    const p = analytics.one('mcp_tool_called').properties;
+    expect(p.client_name).toBe(MASKED_NAME);
+    expect(p).not.toHaveProperty('client_version');
+    expect(JSON.stringify(analytics.events)).not.toContain('jane.doe');
+  });
+
   it('checks resolveClient and clientInfoFallback results', async () => {
     const { analytics, client } = await connected(FAILING_CLIENT, {
       resolveClient: () => ({ name: `${EMAIL_NAME}\n`, version: 'latest' }),

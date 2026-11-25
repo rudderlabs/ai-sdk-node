@@ -51,15 +51,31 @@ function cleanClient(value: unknown): string | undefined {
   );
 }
 
+/** Cuts masked text to `max` code points; withheld when the cut exposes a pattern the removed text kept from matching. */
+function cutUnexposed(masked: string, max: number): string | undefined {
+  const cut = cap(masked, max);
+  return hasSensitive(cut) ? undefined : cut;
+}
+
 /**
  * `client_name` and `client_title` (spec/fixtures/mcp-client-info-v0.1.json): cleaned, masked with
  * the built-in rules only (never the app's hook), then cut; withheld when masking withholds or
- * the masked text still looks sensitive.
+ * the masked text still looks sensitive, before or after the cut.
  */
 export function clientText(value: unknown): string | undefined {
   const cleaned = cleanClient(value);
   const masked = cleaned === undefined ? undefined : maskText(cleaned);
-  return masked && !hasSensitive(masked) ? cap(masked, MAX_LABEL_LENGTH) : undefined;
+  return masked && !hasSensitive(masked) ? cutUnexposed(masked, MAX_LABEL_LENGTH) : undefined;
+}
+
+/**
+ * Agent-written opt-in text (`call_reason`, `capability_detail`, `feedback_text`): trimmed, masked
+ * like other opt-in text, then cut to `max` code points; withheld when masking fails or the text
+ * still looks sensitive, before or after the cut.
+ */
+export function agentText(text: string, max: number): string | undefined {
+  const masked = redactText(text.trim());
+  return masked && !hasSensitive(masked) ? cutUnexposed(masked, max) : undefined;
 }
 
 /** `client_version`: cleaned, then kept only as a version the built-in rules leave unchanged. */
@@ -112,7 +128,8 @@ export function callerModel(meta: unknown): Json {
       value.length <= MAX_LABEL_LENGTH &&
       CALLER_MODEL.test(value) &&
       !CALLER_MODEL_UNKNOWN_PREFIXES.some((prefix) => lower.startsWith(prefix)) &&
-      !CALLER_MODEL_UNKNOWN_EXTENSIONS.some((extension) => lower.endsWith(extension));
+      !CALLER_MODEL_UNKNOWN_EXTENSIONS.some((extension) => lower.endsWith(extension)) &&
+      !hasSensitive(value); // an SSN, an sk- key or an IP also fits the pattern
     return { caller_model: valid ? value : 'unknown', caller_model_source: 'client_metadata' };
   }
   return {};
@@ -410,7 +427,7 @@ export function clientFromUserAgent(
 /**
  * `error_message` of a failed request (spec/fixtures/mcp-error-message-v0.1.json): an `isError`
  * result's text content, or a JSON-RPC `{ error }`'s message; masked, then capped. Withheld when
- * empty, when masking fails or when the masked text still looks sensitive.
+ * empty, when masking fails or when the masked text still looks sensitive, before or after the cap.
  */
 export function errorMessage(failure: {
   result?: Json | undefined;
@@ -428,5 +445,5 @@ export function errorMessage(failure: {
   const trimmed = text?.trim();
   if (!trimmed) return undefined;
   const masked = redactText(trimmed);
-  return masked && !hasSensitive(masked) ? cap(masked, MAX_TEXT_LENGTH) || undefined : undefined;
+  return masked && !hasSensitive(masked) ? cutUnexposed(masked, MAX_TEXT_LENGTH) : undefined;
 }
