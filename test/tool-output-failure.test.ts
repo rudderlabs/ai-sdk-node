@@ -144,6 +144,107 @@ describe('shared tool output failure fixture', () => {
     },
   );
 
+  // A pause freezes a successful result's rule outcome; a vendor failure merged after resume
+  // still reports its category, while the frozen callback properties stay as they were.
+  it.each([
+    ['wrapper', false],
+    ['wrapper', true],
+    ['span', false],
+    ['span', true],
+  ] as const)(
+    'keeps a failure merged after a frozen success (%s, JSON restore: %s)',
+    (source, restore) => {
+      const seen: unknown[] = [];
+      const analytics = setup({
+        toolBreakdown: true,
+        eventRules: {
+          tools: {
+            lookup: {
+              event: 'lookup_done',
+              properties: (_args, result) => {
+                seen.push(result);
+                return {};
+              },
+            },
+          },
+        },
+      });
+      let interaction = startInteraction({ userId: 'u' });
+      const track = analytics.track.bind(analytics);
+      analytics.track = (message) => {
+        track(message);
+        if (message.properties?.response_status === 'paused')
+          interaction.recordToolCall(1, [
+            toolResultOutcome({
+              id: 'call-1',
+              name: 'lookup',
+              result: { successful: true },
+              error: false,
+            }),
+          ]);
+      };
+      const snapshot = interaction.pause();
+      expect(snapshot?.pending_tools?.[0]?.rule_outcome).toBeDefined();
+      if (restore)
+        interaction = startInteraction({
+          resume: JSON.parse(JSON.stringify(snapshot)) as PausedInteraction,
+        });
+      else interaction.resume();
+      const failure = toolResultOutcome({ result: { successful: false }, error: false });
+      if (source === 'wrapper') interaction.recordToolResult('call-1', failure);
+      else
+        interaction.recordToolCall(1, [{ ...failure, id: 'call-1', name: 'lookup', span: true }]);
+      interaction.end();
+      expect(analytics.one('lookup_done').properties).toMatchObject({
+        tool_status: 'error',
+        error_type: 'api_error',
+      });
+      expect(seen).toEqual([{ successful: true }]);
+      expect(analytics.named('ai_response_received').at(-1)?.properties.tool_breakdown).toEqual([
+        expect.objectContaining({ tool_name: 'lookup', error_types: { api_error: 1 } }),
+      ]);
+    },
+  );
+
+  it('keeps a failure that lands while paused across a second snapshot', () => {
+    const analytics = setup({
+      toolBreakdown: true,
+      eventRules: { tools: { lookup: 'lookup_done' } },
+    });
+    let interaction = startInteraction({ userId: 'u' });
+    const track = analytics.track.bind(analytics);
+    let reenter = (): void => {
+      interaction.recordToolCall(1, [
+        toolResultOutcome({
+          id: 'call-1',
+          name: 'lookup',
+          result: { successful: true },
+          error: false,
+        }),
+      ]);
+    };
+    analytics.track = (message) => {
+      track(message);
+      if (message.properties?.response_status === 'paused') reenter();
+    };
+    expect(interaction.pause()).toBeDefined();
+    reenter = () => {};
+    interaction.recordToolResult(
+      'call-1',
+      toolResultOutcome({ result: { successful: false }, error: false }),
+    );
+    const snapshot = interaction.pause();
+    expect(snapshot?.pending_tools?.[0]?.rule_outcome).toMatchObject({ error_type: 'api_error' });
+    interaction = startInteraction({
+      resume: JSON.parse(JSON.stringify(snapshot)) as PausedInteraction,
+    });
+    interaction.end();
+    expect(analytics.one('lookup_done').properties).toMatchObject({
+      tool_status: 'error',
+      error_type: 'api_error',
+    });
+  });
+
   it('ignores class instances and inherited flags; accepts null-prototype objects', () => {
     class Result {
       successful = false;

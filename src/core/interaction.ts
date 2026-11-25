@@ -3008,7 +3008,7 @@ export class Interaction {
         // An empty key differs from an agent named later: restore must not fall back to that name.
         ...(t.agentKey === '' && t.agentName ? { agent_key: '' } : {}),
         ...(this.#tools.includes(t) && !t.capped ? {} : { overflow: true }),
-        ...(t.ruleOutcome ? { rule_outcome: t.ruleOutcome } : {}),
+        ...(t.ruleOutcome ? { rule_outcome: snapshotRuleOutcome(t, t.ruleOutcome) } : {}),
       }));
     const optional: Array<[keyof PausedInteraction, string | undefined]> = [
       ['user_id', this.userId],
@@ -3358,7 +3358,8 @@ export class Interaction {
         p.tool_name = tool.name;
         if (tool.id) p.tool_call_id = tool.id;
         p.tool_status = TOOL_STATUS(tool);
-        if (outcome.error_type) p.error_type = outcome.error_type;
+        const errorType = eventErrorType(tool, outcome.error_type);
+        if (errorType) p.error_type = errorType;
         // An unknown outcome never reports a 0 duration.
         if (tool.durationMs !== undefined && !(tool.error === undefined && tool.durationMs === 0))
           p.tool_duration_ms = Math.round(tool.durationMs);
@@ -3944,6 +3945,17 @@ function normalizeTool(
   const tool = name.slice(separator + 2);
   // An explicit server wins over the one in the name.
   return server && tool ? { name: tool, mcpServer: mcpServer ?? server } : { name, mcpServer };
+}
+
+/** A declared event's category: the frozen outcome's, or a vendor failure merged after it froze. */
+function eventErrorType(tool: RecordedTool, frozen: string | undefined): string | undefined {
+  return tool.outputFailure && tool.errorType === 'api_error' ? 'api_error' : frozen;
+}
+
+/** A frozen outcome as a snapshot carries it, with a vendor category merged after it froze. */
+function snapshotRuleOutcome(tool: RecordedTool, outcome: RuleOutcome): RuleOutcome {
+  const errorType = eventErrorType(tool, outcome.error_type);
+  return errorType ? { ...outcome, error_type: errorType } : outcome;
 }
 
 // A failure from any source sticks; the first measured duration and output win.
