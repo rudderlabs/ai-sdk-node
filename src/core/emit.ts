@@ -51,7 +51,7 @@ const propertiesBytes = (p: unknown): number => {
   try {
     return Buffer.byteLength(JSON.stringify(p), 'utf8');
   } catch {
-    return 0; // not serializable here (a cycle, a BigInt): left to the client, as before
+    return -1; // not serializable here (a cycle, a BigInt): within any budget, left to the client
   }
 };
 
@@ -66,7 +66,9 @@ export function fitProperties(
   properties: Record<string, unknown>,
   budget = MAX_PROPERTIES_BYTES,
 ): Record<string, unknown> {
-  if (propertiesBytes(properties) <= budget) return properties;
+  const bytes = propertiesBytes(properties);
+  if (bytes < 0) return { ...properties }; // a copy, so emit() measures the whole message
+  if (bytes <= budget) return properties;
   const p = { ...properties };
   const fits = (): boolean => propertiesBytes(p) <= budget;
   const trimmed = (): Record<string, unknown> => {
@@ -168,22 +170,24 @@ function fitMessage(event: string, message: TrackMessage, propertiesFit: boolean
 export function restBound(message: object): number {
   let n = 2;
   const add = (bytes: number): boolean => (n += bytes) <= MAX_MESSAGE_BYTES;
-  const walk = (value: unknown): boolean => {
+  const walk = (value: unknown, depth: number): boolean => {
     if (value === null || value === undefined) return add(4);
     if (typeof value === 'string') return add(value.length * 6 + 2);
     if (typeof value === 'number' || typeof value === 'boolean') return add(24);
-    if (typeof value !== 'object') return false;
-    if (value instanceof Number || value instanceof Boolean) return add(24);
-    if (value instanceof String) return add(value.length * 6 + 2);
-    if (Object.getPrototypeOf(value) === Date.prototype && !Object.hasOwn(value, 'toJSON'))
+    if (typeof value !== 'object' || depth > 64) return false;
+    // A plain Date; anything else with its own serialization (toJSON, boxed values) is measured.
+    if (Object.getPrototypeOf(value) === Date.prototype && Reflect.ownKeys(value).length === 0)
       return add(32);
+    if (value instanceof Number || value instanceof Boolean || value instanceof String)
+      return false;
     if (typeof (value as { toJSON?: unknown }).toJSON === 'function') return false;
     for (const [key, item] of Array.isArray(value) ? value.entries() : Object.entries(value))
-      if (!add(String(key).length * 6 + 4) || !walk(item)) return false;
+      if (!add(String(key).length * 6 + 4) || !walk(item, depth + 1)) return false;
     return add(2);
   };
   for (const [key, value] of Object.entries(message))
-    if (!add(key.length * 6 + 4) || !(key === 'properties' ? add(2) : walk(value))) return Infinity;
+    if (!add(key.length * 6 + 4) || !(key === 'properties' ? add(2) : walk(value, 0)))
+      return Infinity;
   return n;
 }
 

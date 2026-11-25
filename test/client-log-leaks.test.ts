@@ -111,6 +111,19 @@ describe.each([false, true])('beforeEnqueue hook: %s', (hook) => {
     },
   );
 
+  it('unserializable action details never reach the client log', () => {
+    useClient(hook);
+    const details: Record<string, unknown> = {};
+    details[SECRET] = details;
+    trackAction({
+      actionType: 'shared',
+      interactionId: 'i',
+      conversationId: 'c',
+      actionDetails: details,
+    });
+    expect(logged()).not.toContain('8812');
+  });
+
   it('an unserializable context never reaches the client log', () => {
     useClient(hook);
     const traits: Record<string, unknown> = {};
@@ -170,6 +183,14 @@ it('bounds a message at or above its serialized size', () => {
       Array.from({ length: 50 }, () => new Number(1.2345678901234567e-308)),
       Array.from({ length: 50 }, () => new Boolean(false)),
       Object.assign(new Date(), { toJSON: () => tricky }),
+      Object.assign(new Number(1), { toJSON: () => tricky }),
+      new (class extends Number {
+        toJSON(): string {
+          return tricky;
+        }
+      })(1),
+      Object.assign(new String('s'), { toString: () => tricky }),
+      Object.assign(Object.create(Number.prototype) as object, { a: tricky }),
       new (class extends Date {
         override toJSON(): string {
           return tricky;
@@ -181,6 +202,12 @@ it('bounds a message at or above its serialized size', () => {
     expect(restBound(message)).toBeGreaterThanOrEqual(
       Buffer.byteLength(JSON.stringify({ ...message, properties: {} })) - 2,
     );
+});
+
+it('bounds a self-reference on an empty key without overflowing', () => {
+  const deep: Record<string, unknown> = {};
+  deep[''] = deep;
+  expect(restBound({ event: 'e', properties: {}, context: { deep } })).toBe(Infinity);
 });
 
 it('bounds a self-referencing context quickly', () => {
