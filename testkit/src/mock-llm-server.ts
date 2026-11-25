@@ -61,10 +61,7 @@ export interface MockLlmServer {
 export type ScriptRoute =
   'openai.chat' | 'openai.responses' | 'anthropic.messages' | 'google.generate' | 'google.stream';
 
-/**
- * An exact reply: a JSON body, a server-sent event stream, or `hang` (accept the
- * request and never answer, so the client times out or aborts).
- */
+/** A JSON reply, SSE stream or unanswered request for timeout and abort tests. */
 export type ScriptedReply =
   | { status?: number; headers?: Record<string, string>; json: unknown }
   | {

@@ -148,10 +148,7 @@ function newClient({ revision, capabilities = {}, elicit }: ClientOptions): Clie
   return client;
 }
 
-/**
- * A client over in-memory transports. 2025-06-18 connects one server the classic way; 2026-07-28
- * serves the connection with `serveStdio`, the SDK's entry that speaks the stateless revision.
- */
+/** Connects an in-memory client using direct or stateless server transport for its revision. */
 async function inMemory(
   server: McpServer | Server | (() => McpServer | Server),
   options: ClientOptions & { authInfo?: AuthInfo },

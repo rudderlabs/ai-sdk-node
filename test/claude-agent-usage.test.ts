@@ -1,5 +1,5 @@
 import { messageStream } from './stream-helpers.ts';
-// SDK-6111 (Claude Agent SDK adapter): turn extras across deployed-ID rows, provider hints, dated rows.
+// turn extras across deployed-ID rows, provider hints, dated rows.
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { SDKMessage, SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';

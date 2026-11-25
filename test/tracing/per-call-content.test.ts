@@ -1,4 +1,4 @@
-// productEvents: per-call content (SDK-6798) built from model-call span attributes.
+// productEvents: per-call content built from model-call span attributes.
 import { describe, expect, it } from 'vitest';
 import { startInteraction } from '../../src/index.ts';
 import { createSpanProcessor } from '../../src/tracing/setup.ts';

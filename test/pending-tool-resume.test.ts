@@ -1,5 +1,5 @@
 import { pauseAndContinue } from './interaction-helpers.ts';
-// SDK-6017 (D2): a tool call the pause waits on is counted once, in the segment that runs it.
+// a tool call the pause waits on is counted once, in the segment that runs it.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   startInteraction,

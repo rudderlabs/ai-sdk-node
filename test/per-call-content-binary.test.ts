@@ -1,4 +1,4 @@
-// SDK-6798 review: tool results and media never carry bytes; one modality and file-part scheme.
+// tool results and media never carry bytes; one modality and file-part scheme.
 import { ConverseCommand } from '@aws-sdk/client-bedrock-runtime';
 import Anthropic from '@anthropic-ai/sdk';
 import { AIMessage, HumanMessage, ToolMessage } from '@langchain/core/messages';

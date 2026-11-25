@@ -38,10 +38,7 @@ const usage = (shape: Record<string, fc.Arbitrary<unknown>>): fc.Arbitrary<unkno
 const json = (body: unknown): Response =>
   new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } });
 
-/**
- * Runs `call` on the raw and the wrapped client: the app sees the same result or the same error
- * (a provider SDK that `rejects` odd usage throws itself), and the SDK sends one conforming answer.
- */
+/** Wrapped clients preserve raw results and errors while emitting one conforming response. */
 async function check<C extends object>(
   make: () => C,
   wrap: (client: C) => C,

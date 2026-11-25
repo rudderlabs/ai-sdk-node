@@ -29,7 +29,7 @@ const manualSpan = (attributes: Record<string, unknown>) => {
   return a;
 };
 
-// Thread 1: a root serializer on the attributes bag never drops the span or the SDK-owned fields.
+// a root serializer on the attributes bag never drops the span or the SDK-owned fields.
 it.each([
   ['returns null', () => null],
   [
@@ -53,7 +53,7 @@ it.each([
   expect(attrs['rudderstack.span_source']).toBe('manual');
 });
 
-// Thread 2: unsupported serializer returns keep their array position; cycles stay omitted.
+// unsupported serializer returns keep their array position; cycles stay omitted.
 it('array elements whose toJSON returns an unsupported value keep a null placeholder', () => {
   const item = (v: () => unknown) => ({ toJSON: v });
   const out = captureValue(
@@ -70,7 +70,7 @@ it('array elements whose toJSON returns an unsupported value keep a null placeho
   expect(captureValue(cyclic, (resolved) => resolved)).toEqual([1]);
 });
 
-// Thread 3: accessor hooks on native byte views are never read.
+// accessor hooks on native byte views are never read.
 const view = nativeByteView;
 const sizeOf = (bytes: unknown): number | undefined => {
   const a = setup({
@@ -102,7 +102,7 @@ it.each(['Uint8Array', 'DataView', 'ArrayBuffer'])(
   },
 );
 
-// Thread 4: the sizing tree never inherits Object.prototype serializers.
+// the sizing tree never inherits Object.prototype serializers.
 it('an inherited Object.prototype.toJSON is ignored by capture and by the size callback', () => {
   const value = { a: [1, { b: 2 }], c: { d: 'x' } };
   const run = () => captureValue(value, (resolved, _r, size) => ({ resolved, size: size(value) }));

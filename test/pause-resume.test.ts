@@ -408,7 +408,7 @@ it('emits declared events for tools added by a pause redactor before clearing th
     captureContent: true,
     toolBreakdown: true,
     redact: (text) => {
-      // With an ID the pause would wait on it (SDK-6017); without one it is counted now.
+      // With an ID the pause would wait on it; without one it is counted now.
       i.recordToolCall(1, [{ name: 'lookup' }]);
       return text;
     },
@@ -896,7 +896,7 @@ it.each([
   });
   const i = startInteraction({ userId: 'u', emitPrompt: false });
   i.recordCall({ ...call, responseId: 'initial' });
-  // No ID: the pause does not wait on it (SDK-6017), so its rules run at pause.
+  // No ID: the pause does not wait on it, so its rules run at pause.
   i.recordToolCall(1, [{ name: 'lookup' }]);
   i.beforeEnd(() => {
     if (source === 'finalizer') reenter();
@@ -1005,7 +1005,7 @@ it.each(['call', 'tool'])('publishes the capped %s before onError can pause', (k
     i.recordCall(call);
     i.recordCall(call);
   } else {
-    // Ran already: the pause does not wait on it (SDK-6017).
+    // Ran already: the pause does not wait on it.
     i.recordToolCall(1, [{ id: 'a', name: 'a', error: false }]);
     i.recordToolCall(1, [{ id: 'b', name: 'b', error: false }]);
   }
@@ -1866,7 +1866,7 @@ describe('review round 4', () => {
     const original = startInteraction({ userId: 'u', emitPrompt: false });
     deliverDuring(analytics, () => {
       original.recordToolCall(1, [{ name: 'lookup', id: 't1' }]);
-      // Its agent's next call ends the wait (SDK-6017), so its rules are frozen at pause.
+      // Its agent's next call ends the wait, so its rules are frozen at pause.
       original.recordCall(call);
     });
     const snapshot = original.pause();
@@ -1883,7 +1883,7 @@ describe('review round 4', () => {
       let i = startInteraction({ userId: 'u', emitPrompt: false });
       deliverDuring(analytics, () => {
         i.recordToolCall(1, [{ name: 'lookup', id: 't1' }]);
-        // Its agent's next call ends the wait (SDK-6017), so its rules are frozen at pause.
+        // Its agent's next call ends the wait, so its rules are frozen at pause.
         i.recordCall(call);
       });
       const snapshot = i.pause();

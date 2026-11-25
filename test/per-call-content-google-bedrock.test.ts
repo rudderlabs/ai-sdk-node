@@ -1,5 +1,5 @@
 import { errorStream } from './stream-helpers.ts';
-// Per-call content (SDK-6798) of `ai_llm_response_received` for the Google Gen AI and Bedrock wrappers.
+// Per-call content of `ai_llm_response_received` for the Google Gen AI and Bedrock wrappers.
 import {
   ConverseCommand,
   ConverseStreamCommand,

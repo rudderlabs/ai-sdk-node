@@ -1,4 +1,4 @@
-// SDK-6111 / SDK-6017: call merging and pending usage across pause edge cases.
+// call merging and pending usage across pause edge cases.
 import { readFileSync } from 'node:fs';
 import { afterEach, expect, it } from 'vitest';
 import { configure, startInteraction, type LlmCall, type PausedInteraction } from '../src/index.ts';
@@ -92,7 +92,7 @@ it('P2 a tool recorded by a synchronous track callback during paused call delive
     track(m);
     if (m.event !== 'ai_llm_response_received' || entered) return;
     entered = true;
-    // No ID: the pause does not wait on it (SDK-6017), so it is counted now.
+    // No ID: the pause does not wait on it, so it is counted now.
     i.recordToolCall(1, [{ name: 'lookup' }]);
   };
   i.pause();

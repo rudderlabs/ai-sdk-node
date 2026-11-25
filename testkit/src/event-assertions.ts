@@ -190,10 +190,7 @@ export const EXAMPLE_IDENTITY = {
   anonymous_id: '3f2b8c1e-7a4d-4e9b-b6c5-0d1e2f3a4b5c',
 };
 
-/**
- * Checks each `ai_response_received` (and its interaction's events) against the calls
- * recorded in `cassette`; the provider comes from the caller, identity from the examples.
- */
+/** Checks interaction events against cassette calls, using caller provider and example identity. */
 export function assertCassetteEvents(
   events: TrackedEvent[],
   cassette: Cassette,
@@ -248,11 +245,7 @@ export interface ExamplePrice {
 
 const round8 = (n: number): number => Math.round(n * 1e8) / 1e8;
 
-/**
- * `total_cost_usd` of `calls` at `price`, each call rounded to 8 decimals as the SDKs price it.
- * `input` includes cached and cache-write tokens; `cache_write_1h` is the part of `cache_write`
- * written to Anthropic's 1-hour cache.
- */
+/** Prices calls with cached tokens included, rounding each call to eight decimals. */
 export function expectedCost(
   calls: Array<Partial<Usage> & { cache_write_1h?: number }>,
   price: ExamplePrice,

@@ -1,7 +1,5 @@
 import { messageStream } from './stream-helpers.ts';
-// SDK-6798: per-call content (`input_messages`, `output_text`, `output_tool_calls`) of the OpenAI
-// Agents SDK and Claude Agent SDK integrations. Real OpenAI models against the mock LLM server,
-// and Claude message streams; every emitted event is schema-checked by `setup()`.
+// Per-call content for OpenAI Agents, LangChain and Claude Agent SDK adapters.
 import type { SDKMessage, SDKResultMessage, SDKUserMessage } from '@anthropic-ai/claude-agent-sdk';
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';

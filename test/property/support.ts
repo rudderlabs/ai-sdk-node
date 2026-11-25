@@ -2,10 +2,7 @@ import { readCassette, schemaErrors, spanSchemaErrors, type TrackedEvent } from 
 import fc from 'fast-check';
 import { VERSION, type TrackMessage } from '../../src/index.ts';
 
-/**
- * fast-check settings: a fixed seed in CI (FC_SEED overrides it), so a red run reproduces; a fresh
- * seed locally, printed by fast-check when a property fails. FC_RUNS raises the run count.
- */
+/** FC_SEED reproduces failures; FC_RUNS sets the number of generated cases. */
 export const runs = (numRuns = 100): fc.Parameters<unknown> => {
   const seed = process.env.FC_SEED ?? (process.env.CI ? '5688' : undefined);
   return {
@@ -77,11 +74,7 @@ export function chunked(body: Uint8Array, cuts: readonly number[]): Response {
 export const cutsIn = (length: number): fc.Arbitrary<number[]> =>
   fc.array(fc.integer({ min: 1, max: Math.max(1, length - 1) }), { maxLength: 40 });
 
-/**
- * Values a provider could put where a token count belongs: counts, zero, negatives, fractions,
- * numbers past 2^53, strings, booleans, null, nested objects and arrays. Magnitudes stay below
- * 1e15, so sums of several fields cannot overflow to Infinity: no provider reports such counts.
- */
+/** Generates valid and malformed token counts with magnitudes below 1e15. */
 export const oddNumber: fc.Arbitrary<unknown> = fc.oneof(
   { weight: 4, arbitrary: fc.nat({ max: 2_000_000 }) },
   fc.integer({ min: -1_000_000, max: -1 }),
