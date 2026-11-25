@@ -2,7 +2,7 @@ import { currentCapture } from './capture.js';
 import { dropContentProperty } from './content.js';
 import { ACTION_TYPES } from './constants.js';
 import { resolveIdentity, withSessionId } from './cookies.js';
-import { safe, warn } from './debug.js';
+import { errorKind, safe, warn } from './debug.js';
 import { emit } from './emit.js';
 import { debug } from './debug.js';
 import { nonEmpty, surfaceOf, versions } from './interaction.js';
@@ -72,7 +72,8 @@ export function trackAction(options: TrackActionOptions): void {
       return;
     }
     // Custom action types are sent (the schema lists the standard ones), with a warning.
-    if (!ACTION_TYPES.has(actionType)) warn(`non-standard action_type ${String(actionType)}`);
+    if (!ACTION_TYPES.has(actionType))
+      warn(`non-standard action_type of type ${errorKind(actionType)}`);
     const p: Record<string, unknown> = {
       conversation_id: conversationId,
       interaction_id: interactionId,

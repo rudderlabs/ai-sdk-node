@@ -1353,7 +1353,7 @@ describe('trackAction', () => {
         actionType: 'liked' as never,
       }),
     );
-    expect(warnings.join()).toMatch(/non-standard action_type liked/);
+    expect(warnings.join()).toContain('non-standard action_type of type string');
     expect(analytics.events).toHaveLength(1);
   });
 
