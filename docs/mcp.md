@@ -224,7 +224,7 @@ Enable `user:org:read` on the Clerk OAuth application and list it in protected r
 
 ## Joining the calling agent
 
-The server reads exactly these keys from a request's `_meta`:
+For joining, the server reads these keys from a request's `_meta`; attribution also reads client, protocol and caller-model metadata:
 
 - `com.rudderstack/interaction_id` becomes `interaction_id`;
 - the trace-id of a valid W3C `traceparent` becomes `trace_id`, else `com.rudderstack/trace_id`. Valid means lowercase hex, a version other than `ff` and no all-zero ID; version `00` is exactly 55 characters, and only later versions may add fields after the flags ([fixture](../spec/fixtures/mcp-traceparent-v0.1.json)).

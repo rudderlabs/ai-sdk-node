@@ -15,7 +15,7 @@ belong to the next segment. Each accepted call is emitted and counted once.
 | Classifier/evaluator                           | Scheduled after response publication                                                  | Turn copied, work scheduled after response publication            | Turn copied, work scheduled after response publication                             |
 | JSON serialization hooks                       | Property sizing/serialization outside publication                                     | Event encoding outside `_lock`                                    | Tool properties normalized/sized outside `mu`; delivery serialization outside `mu` |
 | Identity/trace/disconnect/error classification | Startup or outside publication                                                        | Startup/request state or outside `_lock`                          | Startup or outside `mu`                                                            |
-| Credit/pricing                                 | No callable hook; static price registry                                               | No callable hook; static price registry                           | No callable hook; static price registry                                            |
+| Credit/pricing                                 | Callable credits hook; static USD price registry                                               | Callable credits hook; static USD price registry                           | Callable credits hook; static USD price registry                                            |
 
 Regression matrices in the pause tests exercise Pause, End and RecordCall in each callable
 family above that runs on an existing interaction, including separate call/tool cap notices.

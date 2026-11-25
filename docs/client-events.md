@@ -49,7 +49,7 @@ thumbsUp.onclick = () =>
 
 `ai_user_action` and `ai_response_received` need `interaction_id` and `conversation_id`. A client copy of `ai_user_prompt_created` needs `interaction_id` and may leave out `conversation_id` on the first message of a thread the server has not created yet. Use the same `userId` (or `anonymousId`) the server uses, so both copies land on one user. `clicked_through` is sent from the client: `action_details.card_kind` and `target_type`, never the URL (`trackAction` accepts it too). To undo feedback, send `feedback_retracted`: the latest `feedback_given` or `feedback_retracted` per `interaction_id` is the final state.
 
-Fields only a client copy carries (the SDK never sends them):
+Fields a client copy carries (`input_method` is also sent by the server):
 
 | Event                    | Field                                      | Values                                                                                                                                   |
 | ------------------------ | ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
@@ -104,8 +104,8 @@ Sent only by the client, each with `source: "client"`:
 
 | Event                    | Server (this SDK)                             | Client (`source: "client"`)                          |
 | ------------------------ | --------------------------------------------- | ---------------------------------------------------- |
-| `ai_user_prompt_created` | Always                                        | Optional, for prompts the server never receives      |
-| `ai_response_received`   | Always                                        | Optional, for what only the client sees; not counted |
+| `ai_user_prompt_created` | User turns, unless `emitPrompt: false`        | Optional, for prompts the server never receives      |
+| `ai_response_received`   | Paused and final segments                     | Optional, for what only the client sees; not counted |
 | `ai_user_action`         | `trackAction`, unless `serverFeedback: false` | Clicks, copies, feedback, `clicked_through`          |
 | Engagement events        | Never                                         | As above                                             |
 
@@ -113,4 +113,4 @@ When the client sends the feedback itself, turn the server copy off with `config
 
 ## Validate
 
-In the source's Live Events view, a client copy shows `properties.source` `client` and the same `interaction_id` as the server's `ai_response_received` for that answer. Validate the `properties` object against [`spec/ai-client-events-v0.2.schema.json`](../spec/ai-client-events-v0.2.schema.json) (client copies also against [`spec/ai-events-v0.4.schema.json`](../spec/ai-events-v0.4.schema.json)), or run `npx @rudderstack/ai check` on a capture; in the warehouse, join the two on `interaction_id` and filter answers with `source IS NULL OR source = 'server'`.
+In the source's Live Events view, a client copy shows `properties.source` `client` and the same `interaction_id` as the server's `ai_response_received` for that answer. Validate the `properties` object against [`spec/ai-client-events-v0.2.schema.json`](../spec/ai-client-events-v0.2.schema.json) (client copies also against [`spec/ai-events-v0.4.schema.json`](../spec/ai-events-v0.4.schema.json)), or run `npx @rudderstack/ai check events.jsonl` on a capture; in the warehouse, join the two on `interaction_id` and filter answers with `source IS NULL OR source = 'server'`.

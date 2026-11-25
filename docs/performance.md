@@ -10,7 +10,7 @@ What `@rudderstack/ai` costs your app, and the limits that keep it bounded. The 
 
 ## Overhead
 
-The overhead is the median (p50) of the same call with and without the SDK. "CI" is a GitHub-hosted `ubuntu-latest` runner (Intel Xeon Platinum 8573C, 2 vCPUs, Node.js 24.22.2); "laptop" is an Apple M4 Pro (Node.js 24.22.1). Shared runners vary from run to run, by up to 2× on these figures, so the budget leaves room for that.
+The overhead is the median (p50) of the same call with and without the SDK. "CI" was measured on a GitHub-hosted `ubuntu-latest` runner (Intel Xeon Platinum 8573C, 2 vCPUs, Node.js 24.22.2); "laptop" was measured on an Apple M4 Pro (Node.js 24.22.1). Shared runners vary from run to run, by up to 2× on these figures, so the budget leaves room for that.
 
 | Work                                                            | Budget (CI) | CI      | Laptop  |
 | --------------------------------------------------------------- | ----------- | ------- | ------- |
