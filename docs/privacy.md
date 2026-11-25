@@ -24,17 +24,21 @@ configure({
 ```
 
 - **Limits**: patterns catch fixed shapes only. Names, postal addresses and free-form IDs are not caught; some order numbers look like phone numbers and get masked. Use the hook, or leave capture off.
-- **Fail closed**: if the hook throws or returns a non-string, the field is dropped. Text over 32,000 characters is withheld rather than masked.
+- **Fail closed**: if the hook throws or returns a non-string, the field is dropped. When masking is enabled, text over 32,000 code points is withheld rather than masked.
 - `redact: false` turns masking off; `redact: true` restores the built-ins only. Agent-written MCP text (`call_reason`, `capability_detail`, `feedback_text`, `error_message`) that still matches a built-in rule is withheld either way ([`spec/fixtures/mcp-agent-text-v0.1.json`](../spec/fixtures/mcp-agent-text-v0.1.json)). Both SDKs share the patterns ([`spec/fixtures/redaction-v0.1.json`](../spec/fixtures/redaction-v0.1.json)).
 - Keep personal data in RudderStack `identify` calls, not in AI events: the `userId` on every event joins it to that profile.
 
 ## Capture policy
 
-`captureContent` is off by default: no prompt, answer, feedback or failure text is sent. `true` turns every kind on. An object turns kinds on one at a time; unset kinds take `default`, then the level above:
+`captureContent` is off by default: no prompt, answer, feedback or failure text is sent. `true` turns ordinary content kinds on; `intentSummary` and `spans.http` change only when explicitly set. An object turns kinds on one at a time; unset kinds take `default`, then the level above:
 
 ```ts
 configure({ captureContent: { default: false, callReason: true, errorMessage: true } });
 aiInteraction({ captureContent: { llmCalls: false } }, run); // the rest follows configure()
+aiInteraction(
+  { captureContent: { default: false, intentSummary: false, spans: { http: false } } },
+  run,
+); // also disables explicitly enabled intent summaries and HTTP capture
 ```
 
 | Key                | Sends                                                                                                     |
@@ -49,9 +53,9 @@ aiInteraction({ captureContent: { llmCalls: false } }, run); // the rest follows
 | `callReason`       | MCP `call_reason`, and its field in `request_context`.                                                    |
 | `errorMessage`     | MCP `error_message`.                                                                                      |
 
-`spans` covers the [tracing exporter](tracing.md) and SDK spans: `messages` is prompt, completion, instruction, retrieval and error text, `gen_ai.*.message` and `gen_ai.choice` events and the status message; `toolCalls` is tool arguments and results; unset kinds take `spans.default`, then `default`. `http: true` (off unless set) keeps `url.path` and `url.full` / `http.url` / `http.target` without the query string. `url.query`, the user agent, client addresses and headers are never sent.
+`spans` covers the [tracing exporter](tracing.md) and SDK spans: `messages` is prompt, completion, instruction, retrieval and error text, `gen_ai.*.message` and `gen_ai.choice` events and the status message; `toolCalls` is tool arguments and results; unset kinds take `spans.default`, then `default`. `http: true` (off unless set) keeps `url.path` and `url.full` / `http.url` / `http.target` without the query string. `url.full`, `http.url` and `http.target` also lose fragments; `url.path` is kept as is, as is `http.route`. `url.query`, user agents (`user_agent.original`, `http.user_agent`), client addresses (`client.address`, `network.peer.address`, `http.client_ip`, `net.peer.ip`) and headers (`http.request.header.*`, `http.response.header.*`, including the Vercel AI SDK's `ai.request.headers.*`) are never sent.
 
-Levels, most general first: `configure()`, then the interaction or task (it resolves when it starts), the MCP wrapper, or the tracing exporter (both read `configure()` on each request or export). A boolean at any level sets every kind at that level, as before; `true` and `false` behave exactly as in earlier versions. Custom properties named like a content field follow that field's key. Masking and length caps always apply. In the object form, an unknown key or a non-boolean value throws a `TypeError`; any other value is read with `Boolean()` as before, with a warning when it is not a boolean.
+Levels, most general first: `configure()`, then the interaction or task (it resolves when it starts), the MCP wrapper, or the tracing exporter (both read `configure()` on each request or export). A boolean at any level sets ordinary content kinds at that level, leaving explicit `intentSummary` and `spans.http` settings unchanged; `true` and `false` behave exactly as in earlier versions. Custom properties named like a content field follow that field's key. The masking scan cap applies only with masking enabled; `redact: false` bypasses both. [Event-byte budgets](events.md) and per-call content truncation still apply, as do the stricter MCP text rules above. In the object form, an unknown key or a non-boolean value throws a `TypeError`; any other value is read with `Boolean()` as before, with a warning when it is not a boolean.
 
 ## Custom properties
 
@@ -67,6 +71,6 @@ Captured content honors `toJSON(key)`, including class serializers, once per val
 
 App serializers that an app serializer calls itself are outside the SDK's serializer count. Each request captures its content when it is handed to the provider; response content is captured when the response arrives or the stream ends. See [pause snapshot limits](configuration.md#pauses-and-resumes); See [OTel serializer boundaries](tracing.md#serializer-capture).
 
-Property sizing/serialization outside publication.
+See [callback re-entry guarantees for property sizing and serialization](configuration.md#callback-re-entry).
 
 Tool results and media remove native bytes: native byte buffers are removed from nested containers before serialization (including native object/model fields), except inside Go custom-marshaler output with spans off; cyclic edges are omitted, `data:` URIs become `data:<media type>` and base64 payloads of media objects are dropped; media is `image`, `audio`, `video` or `document`, with `file` parts for provider-held file IDs.

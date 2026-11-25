@@ -370,7 +370,7 @@ Pydantic AI's `metadata` (run metadata your app passes) and `gen_ai.agent.descri
 
 With capture off, status descriptions and `exception.message` / `exception.stacktrace` on exception events are also removed; status codes, `exception.type` and other exception attributes are kept, and captured error text is masked with capture on. The known content-key stripping/masking and always-stripped attribute rules apply to span, event, resource, instrumentation scope and link attributes; app-defined custom attributes are outside this policy.
 
-Other events keep their non-content attributes. Set `captureContent: true` (or `configure({ captureContent: true })`) to keep content. With capture on, captured content is [masked](privacy.md) like product-event text: every string inside object and array values is masked recursively, non-string leaves are kept, and any withheld nested string drops the whole attribute. Caller spans are not mutated. Per-call HTTP headers the Vercel AI SDK records (`ai.request.headers.*`, which can hold API keys) are never exported; neither are HTTP headers (`http.request.header.*`, `http.response.header.*`), client addresses (`client.address`, `network.peer.address`, `http.client_ip`, `net.peer.ip`), user agents (`user_agent.original`, `http.user_agent`) or `url.query`. URLs (`url.full`, `url.path`, `http.url`, `http.target`) are kept only with explicit `captureContent.spans.http`, without query strings or fragments (`url.path` as is; `http.route` is kept), which HTTP spans carry with `exportAllSpans`. `ai.response.providerMetadata` counts as content. Identity attributes (`user.id`, `session.id`, `rudderstack.anonymous_id`, `rudderstack.interaction_id`, `gen_ai.conversation.id`, AI SDK runtime context you opt in to) are not content and are kept. The span processor adds them only to AI spans, never to HTTP, database or other spans that may go to other exporters; inside `aiTask`, spans never take the requesting person's identity from a parent span; outside an interaction, AI spans take the browser cookie identity of the `aiContext`.
+Other events keep their non-content attributes. Set `captureContent: true` (or `configure({ captureContent: true })`) to keep content. With capture on, captured content is [masked](privacy.md) like product-event text: every string inside object and array values is masked recursively, non-string leaves are kept, and any withheld nested string drops the whole attribute. Caller spans are not mutated. HTTP attributes follow the [explicit HTTP capture and always-stripped attribute policy](privacy.md#capture-policy); HTTP spans require `exportAllSpans`. `ai.response.providerMetadata` counts as content. Identity attributes (`user.id`, `session.id`, `rudderstack.anonymous_id`, `rudderstack.interaction_id`, `gen_ai.conversation.id`, AI SDK runtime context you opt in to) are not content and are kept. The span processor adds them only to AI spans, never to HTTP, database or other spans that may go to other exporters; inside `aiTask`, spans never take the requesting person's identity from a parent span; outside an interaction, AI spans take the browser cookie identity of the `aiContext`.
 
 ## Size limits, forwarding and diagnostics
 
@@ -380,12 +380,7 @@ Other events keep their non-content attributes. Set `captureContent: true` (or `
 
 ## Compatibility
 
-| Package                                   | Supported                              | Tested in CI         |
-| ----------------------------------------- | -------------------------------------- | -------------------- |
-| `@opentelemetry/api`                      | `>=1.9.0 <2.0.0`                       | 1.9.0 and latest 1.x |
-| `@opentelemetry/sdk-trace-base` / `-node` | `>=2.0.0 <3.0.0`                       | 2.0.0 and latest 2.x |
-| `@ai-sdk/otel` (Vercel AI SDK v7 preset)  | `>=1.0.0 <2.0.0`                       | 1.0.0 and latest 1.x |
-| `ai` (Vercel AI SDK v7 preset)            | `>=5.0.0 <8.0.0`; the preset needs 7.x | 7.0.0 and latest 7.x |
+See the [supported ranges and actual CI coverage](integrations.md#compatibility), including the OpenTelemetry API latest-mode cap. The Vercel AI SDK v7 preset requires `ai` 7.x.
 
 ## Raw response paths
 

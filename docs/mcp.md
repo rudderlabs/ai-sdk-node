@@ -8,7 +8,7 @@
 - [Exports](#exports)
 - [Events](#events)
 - [Protocol revisions](#protocol-revisions)
-- [Identity](configuration.md#identity-and-cookies)
+- [Identity](#identity)
 - [Auth providers](#auth-providers)
 - [Joining the calling agent](#joining-the-calling-agent)
 - [Agent-reported context](#agent-reported-context)
