@@ -332,10 +332,22 @@ paired with `@mastra/observability` 1.23.1 and the AI SDK v7 Anthropic provider
 dependency on `@mastra/observability`.
 
 Each root `AGENT_RUN` or `WORKFLOW_RUN` opens one interaction on span start and
-emits exactly one `ai_response_received` on span end. Each `MODEL_STEP` records
+emits exactly one `ai_response_received` on span end. Each model request records
 one call, with model/provider, input/output tokens, cache reads/writes (including
 one-hour writes), reasoning tokens when reported, finish reason, and time to
-first token. Finish reasons use Mastra's AI SDK values (`stop`, `tool-calls`, `length`),
+first token. A `MODEL_STEP` is one call, except when Mastra sends more than one request
+in it (a retry on 1.85 and later, a fallback model, or a request a queued signal
+interrupts): each earlier request that failed or was interrupted is a call of its own,
+with its model and error, and the step's usage and cost go to the last request. An
+interrupted earlier request is `cancelled`, without a finish reason (a durable agent ends
+the interrupted request's step instead, which then counts as Mastra reports it). A retry
+Mastra makes before sending anything (it drops a file part the provider refuses) is not a
+call. Retries from `maxRetries` (the agent's, a call's or a model list entry's) happen
+inside one inference span, so they are not seen: each Mastra attempt counts once. Time to
+first token comes from the request that answered, also when an earlier attempt streamed
+text before failing. Up to 1.84, a retry gets its own step, ended with finish reason
+`retry` but without the provider error, so that call is `api_error`; a retry that sent
+nothing also counts there. Finish reasons use Mastra's AI SDK values (`stop`, `tool-calls`, `length`),
 rather than the provider's raw reason. Inference spans supply provider timing and streaming state;
 streaming flags control lifetime and TTFT, since v0.4 has no emitted streaming boolean.
 generation spans provide defaults when inference spans are absent. Neither
