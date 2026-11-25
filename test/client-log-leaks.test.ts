@@ -298,6 +298,24 @@ it('bounds a self-referencing context quickly', () => {
   expect(Date.now() - started).toBeLessThan(100);
 });
 
+it('says an event that cannot be serialized was dropped for that, not its size', () => {
+  useClient(false);
+  Object.defineProperty(Object.prototype, 'toJSON', {
+    configurable: true,
+    value: () => {
+      throw Error('inherited');
+    },
+  });
+  try {
+    trackAction({ actionType: 'shared', interactionId: 'i', conversationId: 'c' });
+  } finally {
+    delete (Object.prototype as Record<string, unknown>).toJSON;
+  }
+  expect(sent).toEqual([]);
+  expect(logged()).toContain('ai_user_action could not be serialized; dropped it');
+  expect(logged()).not.toContain('over 32 KiB');
+});
+
 it('keeps text that fits once the app context is left out', () => {
   useClient(false);
   startInteraction({ userId: 'u', context: { traits: { bio: SECRET.repeat(1200) } } }).end({

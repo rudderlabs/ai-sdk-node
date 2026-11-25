@@ -163,7 +163,8 @@ function fitMessage(
   }
   if (propertiesFit && bound + MAX_PROPERTIES_BYTES < MAX_MESSAGE_BYTES) return true;
   const rest = (): number => propertiesBytes({ ...message, properties: {} }) - 2;
-  const fits = (): boolean => messageBytes(message) < MAX_MESSAGE_BYTES;
+  let measured = 0;
+  const fits = (): boolean => (measured = messageBytes(message)) < MAX_MESSAGE_BYTES;
   const refit = (): void => {
     const room = MAX_MESSAGE_BYTES - 1 - rest();
     message.properties = fitProperties(event, message.properties ?? {}, room);
@@ -176,7 +177,9 @@ function fitMessage(
   message.properties = untrimmed; // the context's room may fit what was trimmed for it
   refit();
   if (fits()) return true;
-  warnOnce('event-dropped-too-large', `${event} was over 32 KiB after trimming; dropped it`);
+  if (measured === Infinity)
+    warnOnce('event-dropped-unserializable', `${event} could not be serialized; dropped it`);
+  else warnOnce('event-dropped-too-large', `${event} was over 32 KiB after trimming; dropped it`);
   return false;
 }
 
