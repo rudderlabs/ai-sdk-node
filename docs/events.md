@@ -199,7 +199,7 @@ Drop the `GROUP BY` for the whole run's total. `parent_tool` in `tool_breakdown`
 
 ## Declared tool events
 
-Tool calls are often the product event you care about (a memory saved, a ticket created, a PR opened). Name the tools and the events they become; nothing else in the app changes:
+Turn tool calls into product events, such as a memory saved, ticket created or PR opened. Map tool names to event names; no other app changes are needed:
 
 ```ts
 configure({
@@ -471,11 +471,11 @@ Totals belong on `ai_response_received`; don't add these to it.
 
 ## MCP server events
 
-An MCP server wrapped with `wrapMcpServer` (`@rudderstack/ai/mcp`) sends its own events, with `context.wrapperLibrary.integration: "mcp"`: `mcp_client_seen`, `mcp_tool_called`, `mcp_elicitation_completed`, `mcp_resource_read`, `mcp_prompt_used`, `mcp_feedback_submitted` (opt-in), `mcp_capability_requested` (deprecated: use `feedbackRequests`), declared tool events from its own `eventRules`, and, with the experimental MCP Events helpers, `mcp_event_subscription_changed` and `mcp_event_delivered`. They follow the same 30,000-byte properties budget. Fields, options and how each signal is derived: [docs/mcp.md](mcp.md#events).
+See [MCP server events](mcp.md#events) for event names, fields and signals, [options](mcp.md#options) for opt-ins and [declared tool events](mcp.md#declared-tool-events) for rules and the 30,000-byte properties budget. Use [feedbackRequests](mcp.md#unmet-demand-request_capability) instead of deprecated capability requests. [MCP Events helpers](mcp.md#mcp-events-experimental) are experimental.
 
 ## context.wrapperLibrary
 
-Every event carries `context.wrapperLibrary` next to the `context.library` set by the RudderStack SDK, so RudderStack can see which integration produced it:
+Every event carries `context.wrapperLibrary` to identify its integration, alongside the RudderStack SDK's `context.library`:
 
 ```json
 {

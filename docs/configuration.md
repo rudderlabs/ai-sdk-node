@@ -42,7 +42,7 @@ configure({
 | `flushOnExit`           | `true`                | When the event loop empties (`beforeExit`) and events were sent since the last flush, flush for at most 2 s first. No signal handlers: call `shutdown()` from your own SIGTERM handler.                                                                                                                                                                                                                           |
 | `sampleRates`           | none                  | Share of each event to send, by event name, from 0 to 1 (see [Sampling](#sampling)). Replaces the previous rates; `null` clears them. A rate outside 0 to 1, or an empty event name, throws a `TypeError` and changes nothing.                                                                                                                                                                                    |
 
-`configure` changes only the keys you pass. Invalid `eventRules`, `evaluator`, `azureDeploymentModels` or `redact` throw before anything changes. Settings live on `globalThis`, so the ESM and CommonJS builds loaded in one process share them.
+`configure` changes only the keys you pass. Invalid `eventRules`, `evaluator`, `azureDeploymentModels` or `redact` throw before anything changes. ESM and CommonJS builds in one process share settings.
 
 **Which client is used:** `aiInteraction({ analytics })` or `aiContext({ analytics })`, then the client passed to the integration (`wrapOpenAI(client, { analytics })`, `rudderstackMiddleware({ analytics })`, `new RudderStackCallbackHandler({ analytics })`, `trackedQuery(params, { analytics })`), then `configure({ analytics })`.
 
@@ -199,7 +199,7 @@ No prices ship with the package: list prices change and many customers negotiate
    - `estimateCost(provider, model, input, output, cached?, cacheWrite?, cacheWrite1h?, { serviceTier?, serverToolCalls? })` prices one call the same way.
 3. Otherwise **tokens only**: no `cost_usd`.
 
-The SDK never sends a cost it doesn't know: an unpriced, failed or cancelled call keeps its tokens but has no `cost_usd` and adds nothing to totals (a failed OpenAI Responses API response keeps its reported tokens). `total_cost_usd` is the sum of the priced calls, sent only when every successful call was priced, so a partial total never understates spend. A real priced `0` is sent as `0`.
+Unknown costs are never sent: an unpriced, failed or cancelled call keeps its tokens but has no `cost_usd` and adds nothing to totals (a failed OpenAI Responses API response keeps its reported tokens). `total_cost_usd` is the sum of the priced calls, sent only when every successful call was priced, so a partial total never understates spend. A real priced `0` is sent as `0`.
 
 Token totals follow the spec: `input_tokens` includes cached and cache-write tokens for every provider (Anthropic and Claude Agent SDK counts are normalised), with cache reads also reported as `cached_input_tokens`.
 
@@ -301,7 +301,7 @@ Without middleware, pass `request` (an `IncomingMessage`, a Fetch `Request`, any
 
 ## Background tasks
 
-For LLM work with no user in front of it (a schedule, webhook, Slack mention, queue message or another agent) use `aiTask` instead of `aiInteraction`:
+Use `aiTask` instead of `aiInteraction` for background LLM work, such as schedules, webhooks, Slack mentions, queue messages or other agents:
 
 ```ts
 await aiContext({ accountId: job.workspaceId, onBehalfOf: job.createdBy }, () =>
@@ -335,7 +335,7 @@ The RudderStack client batches in the background.
 const done = await flush(); // false if it ran out of time (flush_timeout) or your client's flush failed (flush_failed)
 ```
 
-**Serverless and scripts:** call `await flush()` from `@rudderstack/ai` before the process or handler exits. It waits for pending classifications and evaluations, then sends everything queued in every RudderStack client the SDK has used (the configured one and those given to interactions, contexts, integrations and tracing) until their queues are empty, calling the client's `flush()` again while events remain (older clients send one batch per call). All of it shares one deadline, `flush({ timeoutMs })`, default 10 seconds. It resolves to `false` when time ran out (reported as `flush_timeout`; the client keeps sending in the background), and never throws. Because it drains your client's queue, your own `client.flush()` afterwards has nothing left to fail on: when your client's flush fails, the SDK passes your client's error, unchanged, to `onError` as `flush_failed` (from `flush()`, `shutdown()`, `aiTask` and tracing `forceFlush()`, including an error that arrives after the deadline), so handle flush errors there. `flush()` and `shutdown()` then resolve `false`; `aiTask` keeps its own result and `forceFlush()` resolves `undefined`. A top-level `aiTask` flushes for you, waiting at most 2 seconds for its classification and flush together (`flush: { timeoutMs }` changes it; running out is reported as `flush_timeout`); a task that chains to the interaction it runs in (a sub-agent) does not, so it never waits on the network before returning (pass `flush: true` to change that).
+**Serverless and scripts:** call `await flush()` from `@rudderstack/ai` before the process or handler exits. It waits for pending classifications and evaluations, then sends everything queued in every RudderStack client the SDK has used (the configured one and those given to interactions, contexts, integrations and tracing) until their queues are empty, calling the client's `flush()` again while events remain (older clients send one batch per call). All of it shares one deadline, `flush({ timeoutMs })`, default 10 seconds. It resolves to `false` when time ran out (reported as `flush_timeout`; the client keeps sending in the background), and never throws. It drains your client's queue, leaving nothing for a later `client.flush()`. If the client's flush fails, the SDK passes your client's error, unchanged, to `onError` as `flush_failed` (from `flush()`, `shutdown()`, `aiTask` and tracing `forceFlush()`, including an error that arrives after the deadline), so handle flush errors there. `flush()` and `shutdown()` then resolve `false`; `aiTask` keeps its own result and `forceFlush()` resolves `undefined`. A top-level `aiTask` flushes for you, waiting at most 2 seconds for its classification and flush together (`flush: { timeoutMs }` changes it; running out is reported as `flush_timeout`); a task that chains to the interaction it runs in (a sub-agent) does not, so it never waits on the network before returning (pass `flush: true` to change that).
 
 - **Shutdown.** `shutdown({ timeoutMs })` stops queueing new classifications and evaluations, ends every active, unpaused interaction as `response_status: incomplete` with `end_reason: shutdown`, then flushes. It never closes your RudderStack client. The SDK installs no signal handlers, so call it from yours: `process.once('SIGTERM', async () => { await shutdown(); process.exit(0); })`.
 - **Serverless.** AWS Lambda: `await flush()` before returning. Vercel: `waitUntil(flush())`. Cloud Run and containers: `shutdown()` on SIGTERM.
@@ -358,15 +358,10 @@ An option value outside its list (a surface, confidence, status, pause or block 
 
 ## Callback re-entry
 
-`pause()` called from the same interaction's SDK callback returns `undefined` and reports `pause_refused` with `reason: in_callback` to `onError` (one warning without it). This includes credits/retries, analytics track, redactors, content getters/serializers, and event rules. The interaction is unchanged and credits are kept; pause never throws. `onError`, application/task code, and callbacks for other interactions may pause normally. Node's synchronous pricing cannot reach the shared `pricing_in_flight` path; see [pause refusal errors](#errors) for its wait bound.
+`pause()` called from the same interaction's SDK callback returns `undefined` and reports `pause_refused` with `reason: in_callback` to `onError` (one warning without it). This includes credits/retries, analytics track, redactors, content getters/serializers, and event rules. The interaction is unchanged and credits are kept; pause never throws. `onError`, application/task code, and callbacks for other interactions may pause normally. See [pause refusal errors](#errors) for the wait bound.
 
-Callbacks may re-enter tracking. Queued event delivery claims the event before invoking the client.
+Callbacks may re-enter tracking.
 
-Interaction state publication must finish before application code runs. Pausing keeps its
-in-progress guard active through finalization, redaction, tool events and delivery. Calls
-accepted during finalization belong to the closing segment; calls accepted during delivery
-belong to the next segment. Each accepted call is emitted and counted once.
+Calls accepted during finalization belong to the closing segment. Calls accepted during delivery belong to the next segment. Each accepted call is emitted and counted once.
 
-The SDK marks a declared tool rule as fired before invoking its filters and properties hooks, so re-entry cannot send that tool's declared event twice. Custom-property sizing and serialization run outside state publication, so application serialization hooks do not run while interaction state is being published.
-
-The SDK publishes call/tool state before reporting cap notices and prepares prompt/response content outside state publication. It detaches `beforeEnd` hooks before invoking them and pending event batches before calling `track()`. Flush callbacks run outside interaction operations. Identity, trace, disconnect and error-classification hooks run at startup or outside state publication.
+Re-entry cannot send a tool's declared event twice. Application serialization hooks run outside interaction state publication.

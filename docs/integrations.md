@@ -21,7 +21,7 @@ Setup, options and edge cases per integration. See [Interactions](#interactions)
 
 ## Interactions
 
-Not supported: embeddings (`embedContent` and other non-chat methods pass through untracked; spec v0.4 has no embedding event).
+Embeddings are unsupported. `embedContent` and other non-chat methods pass through untracked; spec v0.4 has no embedding event.
 
 When a model request forces exactly one named tool, matching response calls without a tool result returned before the final End count as structured output, not tool calls: they are excluded from `tool_call_count`, `tool_breakdown` and unknown-outcome declared tool events; model calls and tokens still count. This covers OpenAI Chat and Responses named function choices, Anthropic named tool choices, Bedrock Converse named tool choices, Gemini `ANY` with one allowed function name, and Vercel middleware's named tool choice, without library markers. A tool result or an already emitted tool event keeps the call real. Pause does not exclude candidates: their pending state survives JSON snapshots, and a result after resume keeps them real. Native OpenAI `response_format` / `json_schema` has no tool calls and is unchanged. Model spans apply the same rule when `gen_ai.request.tool_choice`, `gen_ai.request.toolChoice`, `ai.prompt.toolChoice` or JSON `llm.invocation_parameters` exposes the choice and message attributes expose tool identities; later input tool results or execution spans keep the tool real. Spans without that request choice retain existing accounting. Each exclusion logs the name, call ID and `structured output: forced tool with no result` through `RUDDERSTACK_AI_DEBUG`; the recording-based check command has no exclusion-reason field, so the debug log is the inspection path.
 
@@ -59,7 +59,7 @@ const interactionId = await aiInteraction(
 - **Per-interaction overrides**: `analytics`, `captureContent`, `toolBreakdown`, `classify`, `identityFromCookies`, `context` (merged into every event's context).
 - **Failure isolation**: see [Errors](configuration.md#errors).
 
-Rules that apply to all of them, because breaking them produces wrong numbers:
+For accurate counts:
 
 - **One `aiInteraction` per user turn**, not per conversation or per process. See [interaction options](configuration.md#interaction-options) for conversation IDs and `oneShot`.
 - **Resending the history each turn is fine** (`useChat`, a LangGraph checkpointer, your own message array): each turn reports only the calls it made, and the resent messages count as that call's input tokens, as the provider bills them.
@@ -139,7 +139,7 @@ Models resolved by a custom provider whose class cannot be observed (for example
 - **Streaming:** the interaction ends when the run completes or fails, or when you stop consuming the stream (`cancelled`). Consume the returned result, `toStream()` or `toTextStream()`, or await `completed`; returned from `aiInteraction`, the outer interaction stays open until then.
 - **Exports:** `trackedRun`, `trackedRunStreamed`, `rudderStackMcpToolMeta`, `registerOpenAIAgentsTracing` (idempotent; returns the process-wide `RudderStackAgentsTraceProcessor`) and the `OpenAIAgentsTrackingOptions` type.
 
-- **OpenAI Agents SDK:** the call's input comes from the Agents SDK trace span, which holds it only while sensitive trace data is on (the default), and `output_text` and `output_tool_calls` come from the response. The JS Agents SDK has no model-call start hook (its `agent_start` hook fires per agent turn before the input filter and can only be attached to the runner by the app), so unlike the Python SDK there is no `input_messages` with sensitive trace data off.
+- **OpenAI Agents SDK:** the call's input comes from the Agents SDK trace span, which holds it only while sensitive trace data is on (the default), and `output_text` and `output_tool_calls` come from the response. Unlike Python, the JS Agents SDK cannot capture `input_messages` with sensitive trace data off. It has no model-call start hook. Apps can attach `agent_start` to the runner, but it fires per agent turn before the input filter.
 
 ## Anthropic
 
@@ -174,7 +174,7 @@ const bedrock = wrapBedrock(new BedrockRuntimeClient({ region: 'us-east-1' }), {
 await bedrock.send(new ConverseCommand({ modelId, messages, toolConfig }));
 ```
 
-Install `@aws-sdk/client-bedrock-runtime` (an optional peer; see [Compatibility](#compatibility)). Options are `analytics` (client for calls when no interaction or context names one), `callPurpose`, `fallbackUsed` and `byok`; the provider is always `aws.bedrock`. The wrapper proxies the AWS SDK v3 client's `send()` without modifying the client and tracks `ConverseCommand` and `ConverseStreamCommand`; the aggregated `BedrockRuntime` client's `converse()` and `converseStream()` are tracked through the same `send()`. Other commands pass through. `wrapped.unwrapped` returns the original client. Provider `aws.bedrock`, integration `bedrock`; `model` is the request `modelId` (Converse responses carry none) and `response_id` the AWS request ID (`$metadata.requestId`), for streams too. This is also the API Strands agents call.
+Install `@aws-sdk/client-bedrock-runtime` (an optional peer; see [Compatibility](#compatibility)). Options are `analytics` (client for calls when no interaction or context names one), `callPurpose`, `fallbackUsed` and `byok`; the provider is always `aws.bedrock`. The wrapper preserves the AWS SDK v3 client and tracks `send()` with `ConverseCommand` and `ConverseStreamCommand`, plus `BedrockRuntime.converse()` and `.converseStream()`. Other commands pass through. `wrapped.unwrapped` returns the original client. Provider `aws.bedrock`, integration `bedrock`; `model` is the request `modelId` (Converse responses carry none) and `response_id` the AWS request ID (`$metadata.requestId`), for streams too. This is also the API Strands agents call.
 
 - Usage: AWS `inputTokens` excludes cache reads and writes, so `input_tokens` = `inputTokens + cacheReadInputTokens + cacheWriteInputTokens`. For 30 + 10 read + 5 written input and 8 output tokens at 3 / 15 / 0.3 / 3.75 USD per million: `input_tokens` 45, cost `(30×3 + 10×0.3 + 5×3.75 + 8×15) / 1e6` = 0.00023175.
 
@@ -216,7 +216,7 @@ Tracks `models.generateContent`, `models.generateContentStream` and the `sendMes
 - Automatic function calling (a `CallableTool` in `config.tools`) makes one request per round. Each counts in `llm_call_count` and its function calls in `tool_call_count`. Without streaming, Google returns only the last request's usage, so the call is reported with that usage and left unpriced; a stream reports every request's usage.
 - A function response tells its outcome by Google's convention: an `error` key is a failed tool call. The Gemini API sends no function call `id`, so a response can only be tied to its call (for `tool_breakdown` errors) when the model sent one.
 - Errors map by HTTP status: 429 `RESOURCE_EXHAUSTED` is `rate_limit`, 400 `INVALID_ARGUMENT` is `invalid_request`, 401 and 403 `PERMISSION_DENIED` are `auth_error`.
-- `embedContent` and every other method pass through untracked: AI events v0.4 has no embedding event.
+- Other methods, including `embedContent`, [pass through untracked](#interactions).
 
 ## Vercel AI SDK
 
@@ -291,7 +291,7 @@ import { RudderStackCallbackHandler } from '@rudderstack/ai/langchain';
 const handler = new RudderStackCallbackHandler({ agentName: 'support_agent' });
 ```
 
-Works with any chat model, chain, agent or LangGraph.js graph, for every provider LangChain supports. Peer: `@langchain/core` (see [Compatibility](#compatibility)). Pass the handler in the `invoke` / `stream` config, not the model constructor: a constructor handler never sees the agent's run, so each model call would become its own answer (it logs a warning).
+Works with any chat model, chain, agent or LangGraph.js graph, for every provider LangChain supports. Peer: `@langchain/core` (see [Compatibility](#compatibility)). Pass the handler in the `invoke` or `stream` config. A model-constructor handler misses the agent run, reports each model call as its own answer and logs a warning.
 
 | Option       | Default | Meaning                                                                    |
 | ------------ | ------- | -------------------------------------------------------------------------- |
@@ -359,16 +359,9 @@ await mastra.getAgent('support').generate('Hello', {
 await observability.flush();
 ```
 
-The optional peer is `@mastra/core >=1.82.0 <2.0.0`. The tested minimum is 1.82.0,
-paired with `@mastra/observability` 1.23.1 and the AI SDK v7 Anthropic provider
-4.0.89. The exporter implements the core interface directly; it has no runtime
-dependency on `@mastra/observability`.
+The optional peer is `@mastra/core >=1.82.0 <2.0.0`. The tested minimum is 1.82.0 with `@mastra/observability` 1.23.1 and the AI SDK v7 Anthropic provider 4.0.89. The exporter has no runtime dependency on `@mastra/observability`.
 
-Each root `AGENT_RUN` or `WORKFLOW_RUN` opens one interaction on span start and
-emits exactly one `ai_response_received` on span end. Each model request records
-one call, with model/provider, input/output tokens, cache reads/writes (including
-one-hour writes), reasoning tokens when reported, finish reason, and time to
-first token. A `MODEL_STEP` is one call, except when Mastra sends more than one request
+Each root `AGENT_RUN` or `WORKFLOW_RUN` opens one interaction at span start and emits exactly one `ai_response_received` at span end. Each model request records one call with model, provider, input/output tokens, cache reads/writes (including one-hour writes), reported reasoning tokens, finish reason and time to first token. A `MODEL_STEP` is one call, except when Mastra sends more than one request
 in it (a retry on 1.85 and later, a fallback model, or a request a queued signal
 interrupts): each earlier request that failed or was interrupted is a call of its own,
 with its model and error, and the step's usage and cost go to the last request. An
@@ -387,37 +380,14 @@ generation spans provide defaults when inference spans are absent. Neither
 inference nor generation usage is counted again. Register your rates with
 `registerPrice` / `registerPrices` to compute cost through the shared pricing core.
 
-Nested agents, including Mastra's built-in agent tools and agents inside workflows,
-contribute calls to the root answer with their own `agent_name` in `usage_breakdown`.
-They do not emit a second answer or repeat aggregated usage. Tools record measured
-duration, success/failure and agent attribution in `tool_breakdown` when enabled;
-nested tools include `parent_tool`, and MCP tools include `mcp_server`. An independent
-run started after an ended interaction links to it with `parent_interaction_id`.
+Nested agents, including built-in agent tools and workflow agents, add calls to the root answer under their own `agent_name` in `usage_breakdown`. They emit no second answer or repeated usage. With `toolBreakdown` enabled, tools record measured duration, success/failure and agent attribution. Nested tools include `parent_tool`; MCP tools include `mcp_server`. Independent runs started after an interaction ends link to it with `parent_interaction_id`.
 
-**Context:** AsyncLocalStorage survives to the exporter. At root start the exporter captures the active
-`aiInteraction`, then associates subsequent events by Mastra trace ID. It reports
-into that interaction and leaves its ending to the caller. Await generation or
-consume `agent.stream(...).fullStream` inside the interaction callback; for a stream
-consumed later, return `interaction.bind(result.fullStream)`. If context is unavailable,
-pass `interaction` explicitly to the exporter (use an exporter per request).
-Without either, the exporter opens the root interaction itself. Explicit options
-win over `span.metadata` identity and `AgentRunAttributes.conversationId`;
-`sessionId` is forwarded as `context.sessionId`. `client` (or `analytics`) falls back
-behind the active interaction's client, matching the other adapters.
+**Context:** At root start, the exporter captures the active `aiInteraction` and reports subsequent events by Mastra trace ID. The caller ends that interaction. Await generation or consume `agent.stream(...).fullStream` inside the interaction callback. For later consumption, return `interaction.bind(result.fullStream)`. Without context, pass `interaction` explicitly to an exporter per request.
+Without either, the exporter opens the root interaction. Explicit options win over `span.metadata` identity and `AgentRunAttributes.conversationId`. `sessionId` becomes `context.sessionId`. The active interaction's client takes precedence over `client` or `analytics`, as in other adapters.
 
-The exporter accepts the same interaction/product options as `startInteraction`,
-plus `client`, `interaction`, `sessionId`, and an `agentName` fallback. Prompt and
-answer capture is off by default; `captureContent` and global masking/redaction
-rules apply through the shared core. Per-call text requires both `captureContent`
-and `emitLlmCalls`. Tool arguments/results are passed only to declared tool rules,
-which apply the same capture and redaction policy as the other adapters.
+The exporter accepts `startInteraction` options plus `client`, `interaction`, `sessionId` and an `agentName` fallback. Prompt and answer capture defaults off. `captureContent` and global masking/redaction rules apply; per-call text also requires `emitLlmCalls`. Only declared tool rules receive tool arguments and results, under the shared capture and redaction policy.
 
-Errors map through the core classifier; provider errors retain their category,
-and aborted runs are cancelled. Drain Mastra's observability bus (`observability.flush()`)
-before calling `exporter.flush()` or `shutdown()`. `flush()` sends what is queued and
-leaves runs in flight open, so it is safe in a server handling concurrent requests.
-`shutdown()` also ends unfinished interactions the exporter owns as cancelled and
-ignores later exports. Borrowed interactions remain caller-owned.
+Errors use the shared classifier. Provider errors retain their category; aborted runs are cancelled. Call `observability.flush()` before `exporter.flush()` or `shutdown()`. `flush()` sends queued events and keeps runs open, so concurrent requests are safe. `shutdown()` also cancels unfinished interactions it owns and ignores later exports. Borrowed interactions remain caller-owned.
 
 Mastra spans do **not** emit `ai_otel_span`, including with `emitSpans` enabled.
 See the [runnable example](../examples/mastra).
@@ -497,37 +467,22 @@ Failed model calls are unpriced and use the core error classifier. Run and agent
 errors fail the one answer without emitting raw error messages.
 
 Tools include name, duration, success/failure and `agent_name` in `tool_breakdown`
-when enabled. ADK calls the after-tool hook after its tool-error hook too; the
-plugin deduplicates those notifications. `transfer_to_agent` and parallel
+when enabled. Repeated ADK tool notifications count once. `transfer_to_agent` and parallel
 sub-agents contribute their own model calls within the parent interaction.
 
 An agent run through `AgentTool` counts in the same answer too: its model calls,
 tokens and cost, and its tools under its own `agent_name` with the AgentTool as
 `parent_tool`. Nested AgentTools work the same way. A failed child run marks its
 AgentTool call failed in `tool_breakdown`; the answer's status follows the parent
-run, as for any failed tool. ADK runs the child in a new Runner without the parent's
-plugins, so the plugin has two side effects:
+run, as for any failed tool. The plugin has two AgentTool side effects:
 
-- The first time an AgentTool runs, the plugin appends one `beforeAgentCallback` to
-  the AgentTool's agent and its sub-agents, after their own callbacks (ADK can start
-  a later AgentTool run at the sub-agent that answered last). All plugin instances
-  share it. It registers the calling plugin on the child's Runner when the run
-  belongs to a tracked turn, and does nothing otherwise.
+- On an AgentTool's first run, the plugin appends one shared `beforeAgentCallback` after the agent's and sub-agents' own callbacks. This covers later runs starting at the last answering sub-agent. It tracks child runs only within a tracked turn.
 - ADK logs `Plugin 'rudderstack' registered.` at INFO level once per AgentTool call.
 
-This relies on two ADK internals that ADK's TypeScript types mark private:
-AgentTool's `agent` field, and the tool context that AgentTool's Runner holds in its
-`ForwardingArtifactService`, which matches a child run to the exact AgentTool call.
-If a later ADK hides either, child runs go uncounted again; the AgentTool call itself
-is still recorded. They also go uncounted when the agent's `beforeAgentCallback`
-array is frozen.
+Child tracking relies on ADK's private agent and tool-context APIs. If ADK hides either, child runs go uncounted; the AgentTool call is still recorded. Child runs also go uncounted when the agent's `beforeAgentCallback` array is frozen.
 
-`captureContent` is off by default. Opting in uses the shared masking and redaction
-pipeline for prompt, answer and per-call messages. Per-call content also requires
-`emitLlmCalls`. Tool arguments/results are passed to the core's tool-rule pipeline,
-which controls content capture and masking just as for other adapters.
-All plugin callbacks return `undefined` and contain tracking failures with `safe()`;
-they do not replace ADK events or results.
+`captureContent` defaults off. Captured prompts, answers and per-call messages use shared masking and redaction. Per-call content also requires `emitLlmCalls`. Tool arguments and results follow the shared tool-rule capture and masking controls.
+Plugin callbacks return `undefined`, contain tracking failures and preserve ADK events and results.
 
 The plugin never emits `ai_otel_span`, even with `emitSpans` enabled.
 

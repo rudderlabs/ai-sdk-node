@@ -1,6 +1,6 @@
 # Migration
 
-When you move an app's own AI events to this SDK, record what the app sends and check it. In the harness or test that drives the app, make the recorder the app's own RudderStack client, wherever the app builds it and before `configure()` runs, so legacy calls are recorded too:
+When migrating your app's AI events, record and check them. In the app harness or test, replace the app's RudderStack client with the recorder before `configure()` so legacy calls are recorded too:
 
 ```ts
 import { configure } from '@rudderstack/ai';
@@ -12,7 +12,7 @@ const analytics = new Recorder('events.jsonl');
 configure({ analytics });
 ```
 
-The recorder creates the file in the current folder, where it's easy to commit by accident: record outside the repo (for example in a temp folder) or add the capture file to `.gitignore`.
+The recorder writes in the current folder. To avoid committing captures, record outside the repo (for example in a temp folder) or add the file to `.gitignore`.
 
 Then drive the app and check the capture, or compare a capture with the AI events switched off (`before.jsonl`) with one switched on, for the PR description:
 
@@ -47,7 +47,7 @@ Events carry `specVersion` `0.4.0`. The server schema and conformance fixture ar
 
 No API was removed.
 
-- **RudderStack client**: install `@rudderstack/rudder-sdk-node` 3.0.16 or later before upgrading; npm reports `ERESOLVE` against an older one.
+- **RudderStack client**: [upgrade the client before upgrading](../README.md#install).
 - **`app_error`**: an answer that fails in your own code after a successful model call has `error_type: app_error`, not `api_error`. An error from a model call, or one that carries a provider signal (HTTP status, provider error code or provider error class), keeps its type. Update queries that count `api_error` as all failures.
 - **Usage on failed streams**: a streamed call that fails partway keeps the tokens it already reported and still counts in `llm_call_count` (unpriced). A Claude Agent SDK run that ends without a result counts the calls its assistant messages reported.
 

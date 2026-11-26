@@ -2,7 +2,7 @@
 
 The [shared client specification](../spec/CLIENT-EVENTS.md) documents additions since v0.4; schema filenames and the server SDK spec version remain unchanged.
 
-The server sends the AI events. A client app, web or mobile, can send its own copies of what only it sees (clicks, copies, prompts typed before the server knew the thread) and engagement events with no server counterpart, with a RudderStack client SDK (JavaScript, iOS, Android, React Native or Flutter). Those events carry `source: "client"`; the SDK's events have no `source` (absent means `server`). Dashboards count answers with `source` absent or `server`, so client copies never double-count.
+Web and mobile apps can use a RudderStack client SDK (JavaScript, iOS, Android, React Native or Flutter) to send client-only signals: clicks, copies, prompts typed before the server knew the thread, and engagement events. Client events carry `source: "client"`. Server SDK events omit `source`, which means `server`. Dashboards count answers with `source` absent or `server` to avoid double-counting client copies.
 
 - [Join the client to the answer](#join-the-client-to-the-answer)
 - [Send a client copy](#send-a-client-copy)

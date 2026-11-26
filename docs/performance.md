@@ -1,6 +1,6 @@
 # Performance and limits
 
-What `@rudderstack/ai` costs your app, and the limits that keep it bounded. The SDK does its work in your process, next to each model call and MCP request. A model call takes hundreds of milliseconds to seconds, while the SDK adds tens to hundreds of microseconds: well under 1% of the call.
+The SDK runs in your process alongside model calls and MCP requests. It adds tens to hundreds of microseconds to a model call lasting hundreds of milliseconds to seconds: well under 1%.
 
 - [Overhead](#overhead)
 - [How it is measured](#how-it-is-measured)
@@ -22,11 +22,11 @@ The overhead is the median (p50) of the same call with and without the SDK. "CI"
 | `emitSpans`, added per streamed chunk                           | ≤ +4 µs     | +2.7 µs | +0.6 µs |
 | `captureContent` with `emitLlmCalls`, 8 KB of prompt and answer | ≤ 1 ms      | 413 µs  | 188 µs  |
 
-An interaction leaves nothing behind once it ends: the benchmark's retained-heap column (heap still in use per call after a full garbage collection, measured over a second round of calls) is 0 for every scenario. MCP keeps a few entries per session or interaction (call positions and argument hashes for `retry_count`), up to `limits.maxMapEntries` per map. The budget is a published target, not a CI gate: every pull request reports the numbers in its `Performance` workflow summary.
+Every scenario retains 0 heap per ended interaction, measured after full garbage collection over a second round of calls. MCP keeps a few entries per session or interaction (call positions and argument hashes for `retry_count`), up to `limits.maxMapEntries` per map. The budget is a published target, not a CI gate: every pull request reports the numbers in its `Performance` workflow summary.
 
 ## How it is measured
 
-`npm run bench` runs each scenario against an OpenAI endpoint and an MCP server in the same process, so no network time is counted, with a RudderStack client that drops every event, so the numbers are the SDK's own work. Batches with and without the SDK alternate, so drift on a shared machine hits both.
+`npm run bench` uses an in-process OpenAI endpoint and MCP server and a RudderStack client that drops all events. This measures SDK work without network time. Batches alternate with and without the SDK so machine drift affects both.
 
 | Scenario                          | What runs                                                                           |
 | --------------------------------- | ----------------------------------------------------------------------------------- |
@@ -46,7 +46,7 @@ Each run reports p50 and p99 per call, CPU time (`process.cpuUsage()`, which inc
 
 The run fails if any prompt, answer or tool-call event goes missing while the data plane is healthy, an interaction stays open, an MCP map grows past its cap (lowered to 2,000 so a short run evicts), the SDK reports an `internal` error, the heap after garbage collection grows more than 25% (plus 8 MB) from the end of warm-up, the data plane rejected nothing in the second phase, or the flush after it recovers does not finish. On CI, 30 seconds at 500 interactions per second delivered all 15,000 answers and 15,000 tool calls; the heap went from 52 MB after warm-up to 45 MB at the end. Pull requests run 30 seconds; `main` and a nightly job run 5 minutes. `LOAD_SECONDS`, `LOAD_RATE` and `LOAD_WORKERS` change the run.
 
-Throughput is bounded by the RudderStack client, not this SDK: on the laptop, 3,000 interactions per second (about 9,000 events per second) went through without loss. A burst faster than the client sends fills its queue of 20,000 events (`maxInternalQueueSize`), and the client drops what does not fit. While the data plane is down, the client retries and then drops batches; the SDK's memory stays flat.
+Throughput is bounded by the RudderStack client, not this SDK: on the laptop, 3,000 interactions per second (about 9,000 events per second) went through without loss. See [client queue limits](configuration.md#limits) for burst handling. While the data plane is down, the client retries and then drops batches; the SDK's memory stays flat.
 
 ## Limits
 

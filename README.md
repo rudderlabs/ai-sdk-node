@@ -1,6 +1,6 @@
 # @rudderstack/ai
 
-Standard AI product events for Node.js backends. Each answer your AI feature gives becomes a small set of RudderStack track events (prompt, answer with totals, feedback), sent through the RudderStack Node.js client you already use and following the [AI events spec v0.4](spec/ai-events-v0.4.schema.json).
+AI product events for Node.js backends. Each answer produces RudderStack track events for the prompt, answer totals and feedback, sent through your RudderStack Node.js client under the [AI events spec v0.4](spec/ai-events-v0.4.schema.json).
 
 ## What it is
 
@@ -16,7 +16,7 @@ See [Tracing](docs/tracing.md#choose-a-setup) for product analytics and observab
 npm install --save-exact @rudderstack/ai@0.15.0 @rudderstack/rudder-sdk-node@3.1.1
 ```
 
-`@rudderstack/rudder-sdk-node` must be 3.0.16 or later: it is an optional peer dependency with `>=3.0.16`, so npm stops with `ERESOLVE` when an older version is installed. Upgrade it in the same command.
+`@rudderstack/rudder-sdk-node` requires 3.0.16 or later as an optional peer. Older versions cause npm `ERESOLVE`; upgrade it in the same command.
 
 Install the framework you use; [supported optional peers](docs/integrations.md#compatibility) are listed with their integrations.
 
