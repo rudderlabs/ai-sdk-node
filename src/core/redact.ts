@@ -509,6 +509,8 @@ function mayFold(text: string): boolean {
  * view, or `undefined` when only today's engine applies. Exported for tests.
  */
 export function maskSpans(text: string): Span[] | undefined {
+  // Untyped callers can pass parsed JSON; a non-string threw in the string engine before too.
+  if (typeof text !== 'string') throw new TypeError('masking expects a string');
   if (!mayFold(text)) return undefined;
   const folded = foldedView(text);
   if (!folded || folded.cur === text) return undefined;
