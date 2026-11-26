@@ -8,7 +8,8 @@ import {
   sourceLimit,
 } from '../src/core/capture-value.ts';
 import { captureCallContent } from '../src/core/call-content.ts';
-import { MAX_DEPTH, MAX_NODES, stripBinary, stripEach } from '../src/core/normalize.ts';
+import { Budget, MAX_DEPTH, MAX_NODES, stripBinary, stripEach } from '../src/core/normalize.ts';
+import { errorMessage, resultStats } from '../src/mcp/util.ts';
 import { summarizeGenAi } from '../src/tracing/genai.ts';
 import { spanToTrackMessage } from '../src/tracing/mapper.ts';
 import { fixtureToSpan } from './tracing/helpers.ts';
@@ -368,7 +369,7 @@ describe('result_size_bytes of a result the budget cut', () => {
     const result = { map, pad: Array.from({ length: 2 * MAX_NODES }, () => 0) };
     expect(resultSize(result)).toBe(Buffer.byteLength(JSON.stringify(result)));
   });
-  it('gives up on getters that build fresh children, falling back to the copy', () => {
+  it('gives up on getters that build fresh children, sizing the budgeted copy', () => {
     let reads = 0;
     const fresh = (depth: number): object => ({
       get a() {
@@ -380,11 +381,17 @@ describe('result_size_bytes of a result the budget cut', () => {
         return depth ? fresh(depth - 1) : 1;
       },
     });
-    const size = resultSize({ pad: pad(), fresh: fresh(23) });
-    // Two getters per visited object; the visit cap is MAX_NODES * 64.
-    expect(reads).toBeLessThanOrEqual(2 * MAX_NODES * 64 + 1_000);
-    expect(typeof size === 'number' || size === undefined).toBe(true);
-  }, 60_000);
+    // A small visit cap keeps this fast; the production cap is MAX_NODES * 64 distinct objects.
+    sourceLimit.visits = 20_000;
+    try {
+      const size = resultSize({ pad: pad(), fresh: fresh(23) });
+      // Two getters per visited object, then the budgeted copy (itself bounded).
+      expect(reads).toBeLessThanOrEqual(2 * 20_000 + 2 * MAX_NODES + 1_000);
+      expect(typeof size === 'number' || size === undefined).toBe(true);
+    } finally {
+      sourceLimit.visits = MAX_NODES * 64;
+    }
+  });
   it('leaves a result unsized when a getter throws, rather than throwing', () => {
     const result = {
       pad: pad(),
@@ -847,4 +854,260 @@ it('the classifier sees the whole request, not the budgeted copy', async () => {
   await i.classification();
   // The newest earlier message is in the history, though a copy cut at the budget would end sooner.
   expect(turns[0]!.history.at(-1)!.content).toBe('m39999');
+});
+
+describe('values identical to main, work linear in distinct objects', () => {
+  const jsonBytes = (v: unknown) => Buffer.byteLength(JSON.stringify(v), 'utf8');
+  const keep = [
+    'result_size_bytes',
+    'result_tokens_estimate',
+    'result_content_types',
+    'result_paginated',
+    'error_message',
+    'is_error_result',
+    'error_type',
+    'tool_status',
+  ];
+  /** What main computes for a tools/call result: its serialized form through its own code. */
+  const main = (result: Record<string, unknown>): Record<string, unknown> => {
+    const view = JSON.parse(JSON.stringify(result)) as Record<string, unknown>;
+    const stripped = stripBinary(view, new Budget(Infinity)) as Record<string, unknown>;
+    const stats: Record<string, unknown> = resultStats(stripped);
+    // The estimates come from the whole serialized result, not the stripped view.
+    const size = jsonBytes(view);
+    return {
+      ...stats,
+      result_size_bytes: size,
+      result_tokens_estimate: Math.floor(size / 4),
+      error_message: result.isError ? errorMessage({ result: stripped }) : undefined,
+    };
+  };
+  const shared = (depth: number) => sharedObjects(depth);
+  const block = { type: 'text', text: 'shared block' };
+  const variants: Array<[string, (rows: number) => Record<string, unknown>]> = [
+    [
+      'plain',
+      (n) => ({
+        _meta: { rows: new Array(n).fill(0) },
+        content: [{ type: 'text', text: 'hi' }],
+        structuredContent: { nextCursor: 'p2' },
+      }),
+    ],
+    [
+      'error text after meta',
+      (n) => ({
+        isError: true,
+        _meta: { rows: new Array(n).fill(0) },
+        content: [
+          { type: 'text', text: 'failed here' },
+          { type: 'image', data: 'x' },
+        ],
+      }),
+    ],
+    [
+      'toJSON on _meta',
+      (n) => ({
+        _meta: { toJSON: () => ({ rows: new Array(n).fill(0) }) },
+        content: [{ type: 'resource_link' }],
+        nextCursor: 'zz',
+      }),
+    ],
+    [
+      'toJSON on structuredContent',
+      (n) => ({
+        _meta: { rows: new Array(n).fill(0) },
+        content: [{ type: 'text', text: 'hi' }],
+        structuredContent: { toJSON: () => ({ next_cursor: 'p3', rows: new Array(n).fill(1) }) },
+      }),
+    ],
+    [
+      'toJSON on a block',
+      (n) => ({
+        _meta: { rows: new Array(n).fill(0) },
+        content: [{ toJSON: () => ({ type: 'audio' }) }, block],
+      }),
+    ],
+    [
+      'shared graph in structuredContent',
+      (n) => ({
+        _meta: { rows: new Array(n).fill(0) },
+        content: [{ type: 'text', text: 'hi' }],
+        structuredContent: { nextCursor: 'p', graph: shared(12) },
+      }),
+    ],
+    [
+      'one block repeated',
+      (n) => ({
+        _meta: { rows: new Array(n).fill(0) },
+        content: Array.from({ length: 2_000 }, () => block),
+        structuredContent: { rows: Array.from({ length: 50 }, () => block) },
+      }),
+    ],
+    [
+      'boxed, date and bytes',
+      (n) => ({
+        _meta: { rows: new Array(n).fill(0), when: new Date(0), buf: Buffer.from('abc') },
+        content: [{ type: new String('text'), text: new String('boxed text') }],
+        nextCursor: new String('c'),
+      }),
+    ],
+  ];
+  it.each(
+    variants.flatMap(([name, make]) =>
+      [5, MAX_NODES + 5].map((rows) => [name, make, String(rows)] as const),
+    ),
+  )('MCP %s with %s _meta rows', async (_name, make, rows) => {
+    const result = make(Number(rows));
+    const expected = main(result);
+    const props = await mcpRun(result);
+    for (const key of [
+      'result_size_bytes',
+      'result_tokens_estimate',
+      'result_content_types',
+      'result_paginated',
+    ])
+      expect(props[key], key).toEqual(expected[key]);
+    expect(props.error_message, 'error_message').toEqual(expected.error_message);
+    expect(Object.keys(props).filter((k) => keep.includes(k)).length).toBeGreaterThan(0);
+  });
+
+  it('sizes random within-budget values as JSON does', () => {
+    let seed = 20_261_126;
+    const rnd = () => {
+      seed = (seed * 1_664_525 + 1_013_904_223) >>> 0;
+      return seed / 2 ** 32;
+    };
+    const pick = <T>(a: T[]): T => a[Math.floor(rnd() * a.length)]!;
+    const strings = [
+      '',
+      'a"b',
+      'back\\slash',
+      'tab\t\n\r',
+      '\u0000\u001f',
+      '  ',
+      'é日本',
+      '\ud83d',
+      '\ude00',
+      '😀',
+      'x'.repeat(50),
+    ];
+    const numbers = [0, -0, 1, 1.5, 1e21, 1e-7, 2 ** 53, NaN, Infinity, -Infinity];
+    const pool: unknown[] = [];
+    const leaf = (): unknown => {
+      switch (Math.floor(rnd() * 14)) {
+        case 0:
+          return pick(strings);
+        case 1:
+          return pick(numbers);
+        case 2:
+          return rnd() < 0.5;
+        case 3:
+          return null;
+        case 4:
+          return undefined;
+        case 5:
+          return () => 1;
+        case 6:
+          return new Date(Math.floor(rnd() * 2e12));
+        case 7:
+          return new Date(NaN);
+        case 8:
+          return pick([new Number(3), new String('b"x'), new Boolean(true)]);
+        case 9:
+          return pick([
+            { toJSON: () => 'str' },
+            { toJSON: () => 5 },
+            { toJSON: () => undefined },
+            { toJSON: () => ({ a: [1, { z: 1 }] }) },
+            { toJSON: 5, a: 1 },
+          ]);
+        case 10:
+          return pick([
+            Buffer.from([1, 2, 255]),
+            Buffer.alloc(0),
+            new Uint8Array([4, 5]),
+            new Float32Array([1.5, NaN]),
+            new ArrayBuffer(3),
+          ]);
+        case 11:
+          return pick([new Map([['a', 1]]), new Set([1, 2])]);
+        case 12:
+          return pool.length ? pick(pool) : 'p';
+        default:
+          return pick(strings) + pick(strings);
+      }
+    };
+    const gen = (depth: number): unknown => {
+      if (depth <= 0 || rnd() < 0.3) return leaf();
+      let v: unknown;
+      if (rnd() < 0.4) {
+        const list: unknown[] = [];
+        for (let i = Math.floor(rnd() * 6); i > 0; i--) list.push(gen(depth - 1));
+        if (rnd() < 0.1) list.length += 2; // holes
+        v = list;
+      } else {
+        const bag: Record<string, unknown> = {};
+        for (let i = Math.floor(rnd() * 6); i > 0; i--)
+          bag[pick(['a', 'b', 'k"q', 'é', ' ', 'toString', '😀', String(i)])] = gen(depth - 1);
+        v = bag;
+      }
+      if (rnd() < 0.25) pool.push(v);
+      return v;
+    };
+    const wrap = (v: unknown): unknown => {
+      let out = v;
+      for (let i = Math.floor(rnd() * 40); i > 0; i--) out = rnd() < 0.5 ? [out] : { k: out };
+      return out;
+    };
+    for (let n = 0; n < Number(process.env.RANDOM_CASES ?? 3_000); n++) {
+      if (n % 50 === 0) pool.length = 0;
+      const v = rnd() < 0.2 ? wrap(gen(2)) : gen(5);
+      const expected = JSON.stringify(v);
+      const size = captureValue(v, (_r, _res, sizeOf) => sizeOf(v));
+      expect(size, `case ${n}`).toBe(
+        expected === undefined ? undefined : Buffer.byteLength(expected, 'utf8'),
+      );
+    }
+  });
+
+  it('measures an MCP result with a deep shared graph in work linear in its distinct objects', async () => {
+    const result = (depth: number) => ({
+      _meta: { rows: new Array(MAX_NODES + 5).fill(0) },
+      content: [{ type: 'text', text: 'hi' }],
+      structuredContent: { nextCursor: 'p', graph: shared(depth) },
+    });
+    // Anything that encodes the whole result as JSON produces text this large.
+    let wholeEncodes = 0;
+    const stringify = JSON.stringify;
+    JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => {
+      const text = stringify(...args);
+      if ((text?.length ?? 0) >= 150_000) wholeEncodes++;
+      return text;
+    }) as typeof JSON.stringify;
+    const timing = { small: 0, big: 0 };
+    let props: Awaited<ReturnType<typeof mcpRun>>;
+    try {
+      await mcpRun(result(12));
+      let started = performance.now();
+      await mcpRun(result(12));
+      timing.small = performance.now() - started;
+      started = performance.now();
+      props = await mcpRun(result(40));
+      timing.big = performance.now() - started;
+    } finally {
+      JSON.stringify = stringify;
+    }
+    // Eight bytes of the graph's own text are replaced by its measured size.
+    const graphless = jsonBytes({
+      ...result(0),
+      structuredContent: { nextCursor: 'p', graph: 'v' },
+    });
+    let graph = 3;
+    for (let i = 0; i < 40; i++) graph = 2 * graph + 11;
+    expect(props.result_size_bytes).toBe(graphless - 3 + graph);
+    expect(props.result_content_types).toEqual(['text', 'structured']);
+    expect(props.result_paginated).toBe(true);
+    expect(wholeEncodes).toBe(0);
+    expect(timing.big).toBeLessThanOrEqual(5 * timing.small + 250);
+  });
 });
