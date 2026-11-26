@@ -795,6 +795,15 @@ describe('fields derived from a cut copy', () => {
     expect(String(props.error_message)).toContain('public failure');
     expect(JSON.stringify(props)).not.toContain('internal secret');
   });
+  it('reads signals from the raw result when only a nested field has a serializer', async () => {
+    const props = await mcpRun({
+      _meta: { toJSON: () => ({ rows: new Array(MAX_NODES + 5).fill(0) }) },
+      content: [{ type: 'text', text: 'hi' }],
+      structuredContent: { nextCursor: 'page-2' },
+    });
+    expect(props.result_content_types).toEqual(['text', 'structured']);
+    expect(props.result_paginated).toBe(true);
+  });
   it('sizes a cut result with a shared deep subtree without expanding it', async () => {
     const result = (depth: number) => ({
       _meta: { rows: new Array(MAX_NODES + 5).fill(0) },

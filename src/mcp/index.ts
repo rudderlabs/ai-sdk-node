@@ -1844,7 +1844,7 @@ class Connection {
           }
           captureValue(
             captured,
-            (resolved, resolve, size, _failed, cut, serialized) => {
+            (resolved, resolve, size, _failed, cut) => {
               const view = isObject(resolved) ? resolved : {};
               if (!state) {
                 if (inputRequired(view)) return;
@@ -1858,10 +1858,13 @@ class Connection {
                 !error && pending.method === 'tools/call'
                   ? (stripBinary(view, copy) as Json | undefined)
                   : undefined;
-              // Without a wire snapshot `captured` is the raw result: once a serializer ran, only its
-              // output (the view) may be read, never the raw object.
+              // Without a wire snapshot `captured` is the raw result: a result with its own serializer
+              // reads only that output (the view); a nested serializer (say on `_meta`) governs only
+              // its own field, so the other top-level fields still read from the raw result.
               const whole: Json | undefined =
-                (cut() || copy.cut) && isObject(captured) && (wire || !serialized())
+                (cut() || copy.cut) &&
+                isObject(captured) &&
+                (wire || !hasSerializer(error ?? result))
                   ? captured
                   : undefined;
               if (!error) {
