@@ -68,7 +68,7 @@ Send prompt text or feedback text from the client only if you would capture it o
 
 ## One-shot features
 
-For one-shot features, use the interaction's ID for both client IDs (see [interaction options](configuration.md#interaction-options)):
+A feature with no thread (a Generate button, a suggested fix, a prefilled form) is a one-turn conversation: `conversation_id` is the `interaction_id`. `aiInteraction({ oneShot: true, ... })` without an explicit or context `conversationId` does this, so the client copies and `trackAction` use the interaction's ID for both. The default still generates a separate conversation ID for existing chat callers:
 
 ```ts
 const res = await fetch('/api/describe', { method: 'POST', body: JSON.stringify({ listingId }) });
