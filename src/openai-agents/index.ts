@@ -115,6 +115,8 @@ export interface OpenAIAgentsTrackingOptions extends Omit<
 interface RunTracking {
   interaction: Interaction;
   finished?: boolean;
+  /** Set once the run's own `runner.run` started: a later run started inside it is a plain run. */
+  invoked?: boolean;
   /** The activation token the run started under; work under a newer one is not the run's own. */
   activation?: object | undefined;
   /** Successful observed top-level model invocations in this segment. */
@@ -176,16 +178,22 @@ const modelCalls = new AsyncLocalStorage<ModelCall>();
 // App listeners can launch work that outlives synchronous event dispatch. Its async resources
 // retain this mark; the runner's continuation resumes outside it.
 const listeners = new AsyncLocalStorage<boolean>();
+// A plain run (not trackedRun) started inside a tracked run, and whether it started under a join
+// of another interaction, which then owns its work.
+const plainRuns = new AsyncLocalStorage<{ run: RunTracking; joined: boolean }>();
 
 /**
  * Whether work started now is the run's own. An interaction the app activates inside the run
  * (`aiInteraction`, `aiTask`, `interaction.run`; a join alone does not count) owns the work started
  * in it, with its capture policy. Re-activating the run's own interaction keeps it the run's.
- * App listeners and their spawned work follow the normal ambient ownership rules instead.
+ * App listeners and their spawned work, and a plain run started under a join of another
+ * interaction, follow the normal ambient ownership rules instead.
  */
 function ownedByRun(run: RunTracking): boolean {
+  const plain = plainRuns.getStore();
   return (
     !listeners.getStore() &&
+    !(plain?.run === run && plain.joined) &&
     (state.activationStore.getStore() === run.activation ||
       currentInteraction() === continuedInteraction(run.interaction))
   );
@@ -321,7 +329,7 @@ function observeSafely<T>(instance: object, reason: string, fn: () => T): T | un
 
 type ObservedMethods = Pick<Model, 'getResponse' | 'getStreamedResponse'> &
   Pick<ModelProvider, 'getModel'> &
-  Pick<Runner, 'emit'>;
+  Pick<Runner, 'emit' | 'run'>;
 
 /** Patch only the prototype that owns a method, preserving its descriptor and receiver. */
 function patchMethod<K extends keyof ObservedMethods>(
@@ -569,6 +577,25 @@ async function observeKnownClasses(): Promise<void> {
           return listeners.run<boolean>(true, () => Reflect.apply(original, this, args));
         },
     );
+  // Mark a plain run started inside a tracked run (in a tool or guardrail): its lifecycle events
+  // are not the run's, and under a join of another interaction its work follows the join.
+  patchMethod(
+    Object.create(Runner.prototype) as object,
+    'run',
+    (original) =>
+      function (this: Runner, ...args: unknown[]) {
+        // eslint-disable-next-line @typescript-eslint/no-unsafe-return -- Reflect.apply cannot type an overloaded method.
+        const start = (): ReturnType<typeof original> => Reflect.apply(original, this, args);
+        const run = runs.getStore();
+        if (!run || run.finished) return start();
+        if (this === run.runner && !run.invoked) {
+          run.invoked = true;
+          return start();
+        }
+        const joined = currentInteraction() !== continuedInteraction(run.interaction);
+        return plainRuns.run({ run, joined }, start);
+      },
+  );
   for (const modelClass of [OpenAIResponsesModel, OpenAIChatCompletionsModel])
     observeModel(Object.create(modelClass.prototype) as Model);
   observeProvider(Object.create(OpenAIProvider.prototype) as ModelProvider);
@@ -1017,7 +1044,12 @@ function listen(runner: Runner): void {
   const active = () => {
     const interaction = currentInteraction();
     const run = runs.getStore();
-    return interaction && run?.runner === runner && !run.finished && !interaction.ended
+    // A plain run on the same runner, started inside the run, is not the run.
+    return interaction &&
+      run?.runner === runner &&
+      !run.finished &&
+      !interaction.ended &&
+      plainRuns.getStore()?.run !== run
       ? { interaction, run }
       : undefined;
   };
@@ -1363,8 +1395,8 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     if (!state.config.emitSpans) {
       safe(() => {
         if (span.type === 'trace.span' && !this.#startCapture.capture.owners.has(span)) return;
-        // Work of a tracked run counts for that run, even inside joinInteraction; an
-        // interaction the app activated inside the run owns the work started there.
+        // Work of a tracked run counts for that run, even inside joinInteraction, except a plain run
+        // started there; an interaction the app activated inside the run owns work started in it.
         const origin = this.#startCapture.capture.owners.get(span);
         const run = owningRun();
         const interaction =
@@ -1473,8 +1505,8 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
       const reserved = this.#ids.get(`${span.traceId}:${span.spanId}`);
       if (reserved?.span?.ctx.ended) return;
       // Work of a tracked run counts for that run, unless the app activated an interaction inside
-      // it (that one owns its work). Other spans started inside joinInteraction count there,
-      // without moving their trace's owner.
+      // it (that one owns its work). Other spans started inside joinInteraction (a plain run's
+      // too) count there, without moving their trace's owner.
       const runInteraction = owningRun()?.interaction;
       const scoped = origin?.scoped ?? explicitlyScoped();
       const scope = state.joinStore.getStore();

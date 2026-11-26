@@ -418,12 +418,12 @@ it.each(
     [false, true].map((emitSpans) => ({ api, emitSpans, scope: 'none' as const, joined: true })),
   ),
 )(
-  'a join alone inside a tracked run leaves the work to the run: $api, spans=$emitSpans',
+  'a plain run started under a join alone inside a tracked run counts for the join: $api, spans=$emitSpans',
   async (c) => {
     const { a, outer, target } = await scenario(c);
     expect({ outer: llmCalls(a, outer.id), joined: llmCalls(a, target.id) }).toEqual({
-      outer: 3,
-      joined: 0,
+      outer: 2,
+      joined: 1,
     });
   },
 );

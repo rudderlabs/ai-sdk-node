@@ -1,8 +1,8 @@
 // One provider call made inside a tracked OpenAI Agents run is recorded once, by the interaction
-// that owns it: the run's, even inside joinInteraction; an interaction the app activates inside the
-// run (with or without a join around it) owns it instead, and a join entered inside that one wins
-// over it. The owner's client and capture policy apply, and no path records the call through both
-// the wrapped client and the Agents integration. Reproduces the python#123 final review's Node
+// that owns it: the run's, even inside joinInteraction (a plain run started there belongs to the
+// join); an interaction the app activates inside the run (with or without a join around it) owns it
+// instead, and a join entered inside that one wins over it. The owner's client and capture policy
+// apply, and no path records the call through both the wrapped client and the Agents integration. Reproduces the python#123 final review's Node
 // finding (a wrapped provider in a tracked run's model, inside a join) against the real runner.
 import {
   Agent,
@@ -230,11 +230,16 @@ async function scenario(c: Case): Promise<Outcome> {
 
 type Owner = 'outer' | 'target' | 'child';
 /** The interaction that owns the provider call under the explicit-scope rule. */
-const ownerOf = (scopes: Scopes): Owner => {
+const ownerOf = (scopes: Scopes, placement: Case['placement']): Owner => {
   const innermost = scopes.at(-1);
-  // A join alone does not move a tracked run's work; inside an activated interaction it wins.
+  // A join alone does not move the run's own model call; a plain run started under it, or a join
+  // inside an activated interaction, belongs to the join.
   if (innermost === 'child') return 'child';
-  if (innermost === 'join' && (scopes as readonly string[]).includes('child')) return 'target';
+  if (
+    innermost === 'join' &&
+    (placement === 'nested-run' || (scopes as readonly string[]).includes('child'))
+  )
+    return 'target';
   return 'outer';
 };
 
@@ -250,7 +255,7 @@ const ofCall = (e: Emitted) =>
   );
 
 function expectOneOwner(c: Case, r: Outcome) {
-  const owner = ownerOf(c.scopes);
+  const owner = ownerOf(c.scopes, c.placement);
   const interactions = { outer: r.outer, target: r.target, child: r.child };
   const all = [r.clients.outer, r.clients.target, r.clients.child].flatMap((x) => x.events);
   const calls = Object.fromEntries(
