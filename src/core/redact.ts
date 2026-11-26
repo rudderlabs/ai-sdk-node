@@ -40,7 +40,7 @@ const SECRET_KEYS = [
   ].map(ci),
 ].join('|');
 
-type CheckName = 'luhn' | 'ipv6' | 'phone' | 'ssn' | 'iban';
+type CheckName = 'luhn' | 'card_trailing_group' | 'ipv6' | 'phone' | 'ssn' | 'iban';
 
 /** One built-in rule, exactly as `spec/fixtures/redaction-v0.1.json` lists it. */
 export interface RuleSource {
@@ -131,8 +131,7 @@ export const RULE_SOURCES: readonly RuleSource[] = [
   },
   {
     name: 'card',
-    pattern:
-      '(?<![0-9])[0-9](?:[ -]?[0-9]){12,18}(?:(?<![ -][0-9])(?<![ -][0-9]{2})|(?!/))(?![0-9])',
+    pattern: '(?<![0-9])[0-9](?:[ -]?[0-9]){12,18}(?![0-9])',
     token: 'card',
     check: 'luhn',
   },
@@ -144,11 +143,18 @@ export const RULE_SOURCES: readonly RuleSource[] = [
     check: 'phone',
   },
   {
-    // Runs last, so it only takes an SSN with a lone trailing hyphen that no earlier rule (phone, card) took.
+    // Runs after phone and card, so it only takes an SSN with a lone trailing hyphen they did not take.
     name: 'us_ssn_trailing_hyphen',
     pattern: '(?<![0-9-])[0-9]{3}-[0-9]{2}-[0-9]{4}(?=-(?![0-9]))',
     token: 'ssn',
     check: 'ssn',
+  },
+  {
+    // Runs last, so a phone number the phone rule took keeps `[phone]`; a card's short last group is masked with it.
+    name: 'card_trailing_group',
+    pattern: '(?<![0-9])[0-9](?:[ -]?[0-9]){12,18}(?![0-9])',
+    token: 'card',
+    check: 'card_trailing_group',
   },
 ];
 
@@ -184,6 +190,14 @@ function phone(match: string): boolean {
   return match.startsWith('+') ? n >= 9 && n <= 15 : n >= 10 && n <= 12;
 }
 
+// The match ends in a space or hyphen and one or two digits, and what precedes them is a card number.
+function cardTrailingGroup(match: string): boolean {
+  const m = /[ -][0-9]{1,2}$/.exec(match);
+  if (!m) return false;
+  const head = match.slice(0, m.index);
+  return digits(head).length >= 13 && luhn(head);
+}
+
 // Area 000, 666 and 900-999, group 00 and serial 0000 are never issued.
 function ssn(match: string): boolean {
   const [area = '', group = '', serial = ''] = match.split('-');
@@ -204,7 +218,14 @@ function iban(match: string): boolean {
   return rest === 1;
 }
 
-const CHECKS: Record<CheckName, (match: string) => boolean> = { luhn, ipv6, phone, ssn, iban };
+const CHECKS: Record<CheckName, (match: string) => boolean> = {
+  luhn,
+  card_trailing_group: cardTrailingGroup,
+  ipv6,
+  phone,
+  ssn,
+  iban,
+};
 const TOKENS: Record<RuleSource['token'], string> = {
   secret: '[secret]',
   email: '[email]',
