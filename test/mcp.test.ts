@@ -1214,6 +1214,70 @@ describe('wrapMcpServer: HTTP transports', () => {
     ]);
   });
 
+  const SESSION_UUID = '6f1c2a8e-3b4d-4c5e-9f60-718293a4b5c6';
+
+  /** Stateless Streamable HTTP: a server and transport per request, the client's own Mcp-Session-Id. */
+  async function statelessSession(header: string) {
+    const analytics = setup();
+    const url = await listen((req, res) => {
+      const { server } = workspaceServer('stateless-mcp');
+      wrapMcpServer(server);
+      const transport = new StreamableHTTPServerTransport({});
+      void server.connect(transport).then(() => transport.handleRequest(req, res));
+    });
+    const client = new Client(CLIENT_INFO);
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(`${url}/mcp`), {
+        requestInit: { headers: { 'Mcp-Session-Id': header } },
+      }),
+    );
+    closers.push(() => client.close());
+    for (let i = 0; i < 2; i++)
+      await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' } });
+    return analytics;
+  }
+
+  it('does not send a client-supplied Mcp-Session-Id that is not ID-shaped, but still scopes by it', async () => {
+    const analytics = await statelessSession('jane.doe@example.com');
+    const calls = analytics.named('mcp_tool_called').map((e) => e.properties);
+    expect(calls).toHaveLength(2);
+    for (const p of calls) expect(p).not.toHaveProperty('mcp_session_id');
+    expect(calls.map((p) => p.call_index)).toEqual([0, 1]);
+    expect(props(analytics, 'mcp_client_seen')).not.toHaveProperty('mcp_session_id');
+  });
+
+  it('sends a client-supplied UUID Mcp-Session-Id trimmed, and scopes by it', async () => {
+    const analytics = await statelessSession(`  ${SESSION_UUID} `);
+    const calls = analytics.named('mcp_tool_called').map((e) => e.properties);
+    expect(calls.map((p) => [p.mcp_session_id, p.call_index])).toEqual([
+      [SESSION_UUID, 0],
+      [SESSION_UUID, 1],
+    ]);
+    expect(props(analytics, 'mcp_client_seen')).toMatchObject({ mcp_session_id: SESSION_UUID });
+  });
+
+  it('keeps the SSE transport session ID whatever the Mcp-Session-Id header says', async () => {
+    const { server } = workspaceServer('sse-spoof-mcp');
+    const analytics = wrap(server);
+    let transport: SSEServerTransport | undefined;
+    const url = await listen((req, res) => {
+      if (req.method === 'GET') {
+        transport = new SSEServerTransport('/messages', res);
+        void server.connect(transport);
+      } else void transport?.handlePostMessage(req, res);
+    });
+    const client = new Client(CLIENT_INFO);
+    await client.connect(
+      new SSEClientTransport(new URL(`${url}/sse`), {
+        requestInit: { headers: { 'Mcp-Session-Id': 'jane.doe@example.com' } },
+      }),
+    );
+    closers.push(() => client.close());
+    await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' } });
+    expect(props(analytics, 'mcp_client_seen').mcp_session_id).toBe(transport!.sessionId);
+    expect(props(analytics, 'mcp_tool_called').mcp_session_id).toBe(transport!.sessionId);
+  });
+
   it('detects the deprecated HTTP+SSE transport', async () => {
     const { server } = workspaceServer('sse-mcp');
     const analytics = wrap(server);

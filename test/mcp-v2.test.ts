@@ -219,9 +219,15 @@ async function statelessHttp(
   return listen((request) => handler.fetch(request, { authInfo: AUTH }));
 }
 
-async function httpClient(url: URL, options: ClientOptions): Promise<Client> {
+async function httpClient(
+  url: URL,
+  options: ClientOptions,
+  headers?: Record<string, string>,
+): Promise<Client> {
   const client = newClient(options);
-  await client.connect(new StreamableHTTPClientTransport(url));
+  await client.connect(
+    new StreamableHTTPClientTransport(url, headers && { requestInit: { headers } }),
+  );
   return client;
 }
 
@@ -843,6 +849,39 @@ describe('wrapMcpServer on SDK 2.x: Streamable HTTP', () => {
     });
     expect(props(analytics, 'mcp_tool_called')).not.toHaveProperty('mcp_session_id');
   });
+
+  describe.each([LEGACY, MODERN] as const)(
+    'stateless %s: client-supplied Mcp-Session-Id',
+    (revision) => {
+      const UUID = '6f1c2a8e-3b4d-4c5e-9f60-718293a4b5c6';
+      const callTwice = async (header: string) => {
+        const analytics = setup();
+        const url = await statelessHttp({});
+        const client = await httpClient(url, { revision }, { 'Mcp-Session-Id': header });
+        for (let i = 0; i < 2; i++)
+          await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' } });
+        return analytics;
+      };
+
+      it('does not send one that is not ID-shaped, but still scopes by it', async () => {
+        const analytics = await callTwice('jane.doe@example.com');
+        const calls = analytics.named('mcp_tool_called').map((e) => e.properties);
+        expect(calls).toHaveLength(2);
+        for (const p of calls) expect(p).not.toHaveProperty('mcp_session_id');
+        expect(calls.map((p) => p.call_index)).toEqual([0, 1]);
+        expect(props(analytics, 'mcp_client_seen')).not.toHaveProperty('mcp_session_id');
+      });
+
+      it('sends a UUID one trimmed, and scopes by it', async () => {
+        const analytics = await callTwice(`  ${UUID} `);
+        const calls = analytics.named('mcp_tool_called').map((e) => e.properties);
+        expect(calls.map((p) => [p.mcp_session_id, p.call_index])).toEqual([
+          [UUID, 0],
+          [UUID, 1],
+        ]);
+      });
+    },
+  );
 
   it('resolves clients and picks workspace identity per stateless HTTP call', async () => {
     const analytics = setup();

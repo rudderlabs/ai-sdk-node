@@ -16,6 +16,7 @@ import {
   MAX_LABEL_LENGTH,
   MAX_TEXT_LENGTH,
   resultStats,
+  sessionIdFrom,
   templateMatcher,
   traceIdFromTraceparent,
   USER_AGENT_VERSION,
@@ -47,6 +48,23 @@ describe('mcp util', () => {
       42,
     ])
       expect(traceIdFromTraceparent(bad)).toBeUndefined();
+  });
+
+  it.each(
+    (
+      JSON.parse(
+        readFileSync(new URL('../spec/fixtures/mcp-session-id-v0.1.json', import.meta.url), 'utf8'),
+      ) as {
+        cases: Array<{
+          name: string;
+          issued: string | null;
+          header: string | null;
+          expected: string | null;
+        }>;
+      }
+    ).cases,
+  )('mcp_session_id fixture: $name', ({ issued, header, expected }) => {
+    expect(sessionIdFrom(issued ?? undefined, header ?? undefined)).toBe(expected ?? undefined);
   });
 
   it.each(
