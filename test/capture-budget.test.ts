@@ -1241,6 +1241,41 @@ describe('the span summary reads each attribute once', () => {
     expect('fn' in lazy).toBe(false);
     expect('kept' in lazy).toBe(true);
   });
+  it('counts only own, enumerable, string-keyed attributes, and never runs a hidden getter', () => {
+    let ran = 0;
+    const attributes: Record<string | symbol, unknown> = Object.create({
+      'gen_ai.provider.name': 'inherited',
+    }) as Record<string, unknown>;
+    attributes['gen_ai.usage.prompt_tokens'] = 5;
+    Object.defineProperty(attributes, 'gen_ai.usage.input_tokens', {
+      value: 99,
+      enumerable: false,
+    });
+    Object.defineProperty(attributes, 'gen_ai.request.model', {
+      enumerable: false,
+      get: () => {
+        ran++;
+        throw new Error('hidden getter');
+      },
+    });
+    attributes[Symbol.for('gen_ai.response.model')] = 'symbol';
+    const summary = summarizeGenAi({ attributes } as never);
+    expect(summary).toEqual({ input_tokens: 5 });
+    const lazy = strippedAttributes(attributes);
+    expect(Object.keys(lazy)).toEqual(['gen_ai.usage.prompt_tokens']);
+    expect('gen_ai.provider.name' in lazy).toBe(false);
+    const span = fixtureToSpan({
+      traceId: '0af7651916cd43dd8448eb211c80319c',
+      spanId: 'b7ad6b7169203331',
+      name: 'chat',
+      kind: 'client',
+      startTimeUnixNano: '1760000000123456789',
+      endTimeUnixNano: '1760000001623999999',
+      attributes,
+    });
+    expect(() => spanToTrackMessage(span)).not.toThrow();
+    expect(ran).toBe(0);
+  });
   it('never touches an attribute it does not read, through the mapper', () => {
     let appReads = 0;
     const attributes = {

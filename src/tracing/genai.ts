@@ -23,9 +23,13 @@ export function strippedAttributes<A extends object>(attributes: A): A {
   const entry = (key: string | symbol): ReturnType<typeof stripEntry> => {
     let found = entries.get(key);
     if (!found) {
-      found = Object.hasOwn(attributes, key)
-        ? stripEntry((attributes as Record<string | symbol, unknown>)[key], attributes)
-        : { present: false };
+      // Only own, enumerable, string-keyed properties count, as for the whole-bag copy; the
+      // descriptor is read without running a getter.
+      found =
+        typeof key === 'string' &&
+        Object.getOwnPropertyDescriptor(attributes, key)?.enumerable === true
+          ? stripEntry((attributes as Record<string | symbol, unknown>)[key], attributes)
+          : { present: false };
       entries.set(key, found);
     }
     return found;
@@ -33,7 +37,7 @@ export function strippedAttributes<A extends object>(attributes: A): A {
   const view = new Proxy({} as A, {
     get: (_, key) => entry(key).value,
     has: (_, key) => entry(key).present,
-    ownKeys: () => Reflect.ownKeys(attributes).filter((key) => entry(key).present),
+    ownKeys: () => Object.keys(attributes).filter((key) => entry(key).present),
     getOwnPropertyDescriptor: (_, key) =>
       entry(key).present
         ? { enumerable: true, configurable: true, get: () => entry(key).value }
