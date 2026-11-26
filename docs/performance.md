@@ -28,15 +28,17 @@ Every scenario retains 0 heap per ended interaction, measured after full garbage
 
 `npm run bench` uses an in-process OpenAI endpoint and MCP server and a RudderStack client that drops all events. This measures SDK work without network time. Batches alternate with and without the SDK so machine drift affects both.
 
-| Scenario                          | What runs                                                                           |
-| --------------------------------- | ----------------------------------------------------------------------------------- |
-| `interaction/manual`              | `aiInteraction` with one `recordCall`: all of it is SDK work, so it has no baseline |
-| `interaction/openai`              | `aiInteraction` with one wrapped chat completion                                    |
-| `interaction/openai-stream`       | The same, streamed: 100 content chunks                                              |
-| `interaction/openai+content`      | A 4 KB prompt and a 4 KB answer, `captureContent` and `emitLlmCalls` on, all masked |
-| `interaction/openai+spans`        | `interaction/openai` with `emitSpans`                                               |
-| `interaction/openai-stream+spans` | `interaction/openai-stream` with `emitSpans`                                        |
-| `mcp/tools-call`                  | One `tools/call` through `wrapMcpServer`, over in-memory transports                 |
+| Scenario                           | What runs                                                                           |
+| ---------------------------------- | ----------------------------------------------------------------------------------- |
+| `interaction/manual`               | `aiInteraction` with one `recordCall`: all of it is SDK work, so it has no baseline |
+| `interaction/openai`               | `aiInteraction` with one wrapped chat completion                                    |
+| `interaction/openai-stream`        | The same, streamed: 100 content chunks                                              |
+| `interaction/openai+content`       | A 4 KB prompt and a 4 KB answer, `captureContent` and `emitLlmCalls` on, all masked |
+| `interaction/openai+content-cjk`   | The same, in CJK text with fullwidth punctuation                                    |
+| `interaction/openai+content-emoji` | The same, in text with emoji ZWJ sequences                                          |
+| `interaction/openai+spans`         | `interaction/openai` with `emitSpans`                                               |
+| `interaction/openai-stream+spans`  | `interaction/openai-stream` with `emitSpans`                                        |
+| `mcp/tools-call`                   | One `tools/call` through `wrapMcpServer`, over in-memory transports                 |
 
 Each run reports p50 and p99 per call, CPU time (`process.cpuUsage()`, which includes garbage-collector threads), extra garbage collections per 10,000 calls and heap retained per call after a full collection. Node.js has no per-call allocation counter, so allocation pressure shows as garbage collections. The Python and Go SDKs run the same scenario IDs. `BENCH_OPS` and `BENCH_BATCHES` scale a run; `npm run bench -- -t spans` picks scenarios; results go to `bench/results/node.json`.
 
