@@ -883,6 +883,37 @@ describe('wrapMcpServer on SDK 2.x: Streamable HTTP', () => {
     },
   );
 
+  // A rejected header is never sent, but it still keeps one client's pending leg from another's.
+  it('scopes elicitation continuations by a rejected Mcp-Session-Id', async () => {
+    const analytics = setup();
+    const url = await statelessHttp({});
+    const answer = { action: 'accept', content: { ok: true } };
+    const beta = await httpClient(
+      url,
+      { revision: MODERN, elicit: () => answer },
+      { 'Mcp-Session-Id': 'beta session' },
+    );
+    // Beta runs a whole call while alpha's first leg waits for its retry.
+    const alpha = await httpClient(
+      url,
+      {
+        revision: MODERN,
+        elicit: async () => {
+          await beta.callTool({ name: 'delete_source', arguments: {} });
+          return answer;
+        },
+      },
+      { 'Mcp-Session-Id': 'alpha session' },
+    );
+    await alpha.callTool({ name: 'delete_source', arguments: {} });
+    const calls = analytics.named('mcp_tool_called').map((e) => e.properties);
+    expect(calls.map((p) => p.call_index)).toEqual([0, 0]);
+    for (const p of calls) expect(p).not.toHaveProperty('mcp_session_id');
+    const completed = analytics.named('mcp_elicitation_completed').map((e) => e.properties);
+    expect(completed).toHaveLength(2);
+    for (const p of completed) expect(p.request_id).toEqual(expect.any(String));
+  });
+
   it('resolves clients and picks workspace identity per stateless HTTP call', async () => {
     const analytics = setup();
     const identify = vi.fn<NonNullable<WrapMcpServerOptions['identify']>>((_auth, ctx) => ({
@@ -1000,6 +1031,21 @@ describe('MCP Events (experimental) on SDK 2.x', () => {
       subscription_action: 'created',
     });
   });
+
+  it.each(['session-abc', '6f1c2a8e-3b4d-4c5e-9f60-718293a4b5c6'])(
+    'sends the app-supplied subscription sessionId %s as given',
+    (sessionId) => {
+      const server = workspaceServer();
+      const analytics = wrap(server, { mcpEvents: true });
+      trackMcpEventSubscription(server, {
+        action: 'created',
+        subscriptionId: 'sub_1',
+        eventName: 'comment.created',
+        sessionId,
+      });
+      expect(props(analytics, 'mcp_event_subscription_changed').mcp_session_id).toBe(sessionId);
+    },
+  );
 });
 
 describe('wrapMcpServer: a 2.x client probing a stateful server with 2026-07-28', () => {
