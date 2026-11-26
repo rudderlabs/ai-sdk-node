@@ -4,21 +4,13 @@ Wraps an `openai` client with `wrapOpenAI`, streams one Chat Completions answer 
 
 ## Run
 
-From the repository root, build the package once (`npm run build`), then:
-
-```sh
-cd examples/openai
-cp .env.example .env    # OPENAI_API_KEY, RUDDERSTACK_WRITE_KEY, RUDDERSTACK_DATA_PLANE_URL
-npm start
-```
+[Setup](../README.md#setup). Set `OPENAI_API_KEY`.
 
 - `OPENAI_MODEL`: another model (default `gpt-4.1-mini`).
 - `OPENAI_BASE_URL`: an OpenAI-compatible endpoint.
 - `EMIT_SPANS=1`: also send one `ai_otel_span` for the model call (`emitSpans`), the product-and-traces setup ([choose a setup](../../docs/tracing.md#choose-a-setup)).
 
 ## Test without keys
-
-From the repository root:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/openai/
@@ -52,6 +44,5 @@ npm run test:examples:ollama -- openai
 
 ## Notes
 
-- Identity: the `anonymousId` is a placeholder; in your app forward the one your browser SDK generated (`rudderanalytics.getAnonymousId()`) so AI events join the same user journey.
-- Content capture is on (`captureContent: true`), so events carry `prompt_text` and `response_text`. The library default is off; review for PII before enabling it in production.
+- Content capture is on (`captureContent: true`).
 - A failing provider call still produces `ai_response_received`; the script prints one line, flushes the RudderStack client and exits with code 1.

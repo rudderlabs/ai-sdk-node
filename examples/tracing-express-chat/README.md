@@ -4,11 +4,9 @@ An Express `POST /chat` endpoint that streams a Vercel AI SDK answer with a `loo
 
 ## Run
 
-From the repository root, build the package once (`npm run build`), then:
+[Setup](../README.md#setup). Set `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`.
 
 ```sh
-cd examples/tracing-express-chat
-cp .env.example .env    # fill in OPENAI_API_KEY or ANTHROPIC_API_KEY, RUDDERSTACK_WRITE_KEY and RUDDERSTACK_DATA_PLANE_URL
 npm start               # prints "listening on 3000"
 ```
 
@@ -22,8 +20,6 @@ curl -N http://localhost:3000/chat \
 - `PORT` overrides the port (default `3000`).
 
 ## Test without keys
-
-From the repository root:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/tracing-express-chat/

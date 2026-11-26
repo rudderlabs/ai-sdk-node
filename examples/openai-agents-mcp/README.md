@@ -11,25 +11,15 @@ The server process sends its own events (`mcp_client_seen`, `mcp_tool_called`) t
 
 ## Run
 
-From the repository root, build the package once, then:
-
-```sh
-cd examples/openai-agents-mcp
-cp .env.example .env    # fill in OPENAI_API_KEY, RUDDERSTACK_WRITE_KEY and RUDDERSTACK_DATA_PLANE_URL
-npm start
-```
+[Setup](../README.md#setup). Set `OPENAI_API_KEY`.
 
 ## Run it live
-
-From the repository root, after `npm run build`:
 
 ```sh
 OPENAI_API_KEY=<key> RUDDERSTACK_WRITE_KEY=<write key> RUDDERSTACK_DATA_PLANE_URL=<data plane URL> npm start -w examples/openai-agents-mcp
 ```
 
 ## Test against the mocks
-
-From the repository root, after `npm run build`:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/openai-agents-mcp/

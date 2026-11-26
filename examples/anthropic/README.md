@@ -4,20 +4,12 @@ Wraps an `@anthropic-ai/sdk` client with `wrapAnthropic` and streams one answer 
 
 ## Run
 
-From the repository root, build the package once (`npm run build`), then:
-
-```sh
-cd examples/anthropic
-cp .env.example .env    # fill in ANTHROPIC_API_KEY, RUDDERSTACK_WRITE_KEY and RUDDERSTACK_DATA_PLANE_URL
-npm start
-```
+[Setup](../README.md#setup). Set `ANTHROPIC_API_KEY`.
 
 - `ANTHROPIC_MODEL` selects another model (default `claude-haiku-4-5`).
 - `ANTHROPIC_BASE_URL` points the client at another Anthropic API endpoint.
 
 ## Test without keys
-
-From the repository root:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/anthropic/
@@ -49,6 +41,5 @@ npm run test:examples:litellm -- anthropic
 
 ## Notes
 
-- Identity: the `anonymousId` is a placeholder; in your app forward the one your browser SDK generated (`rudderanalytics.getAnonymousId()`) so AI events join the same user journey.
-- Content capture is on (`captureContent: true`), so events carry `prompt_text` and `response_text`. The library default is off; review for PII before enabling it in production.
+- Content capture is on (`captureContent: true`).
 - On a provider error the script prints one line, flushes the RudderStack client and exits with code 1.

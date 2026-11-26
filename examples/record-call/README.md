@@ -4,20 +4,12 @@ Manual instrumentation for a provider `@rudderstack/ai` does not wrap: a plain `
 
 ## Run
 
-From the repository root, build the package once (`npm run build`), then:
-
-```sh
-cd examples/record-call
-cp .env.example .env    # MISTRAL_API_KEY, RUDDERSTACK_WRITE_KEY, RUDDERSTACK_DATA_PLANE_URL
-npm start
-```
+[Setup](../README.md#setup). Set `MISTRAL_API_KEY`.
 
 - `MISTRAL_MODEL`: another model (default `mistral-small-latest`). The price in `src/index.ts` is registered for the configured model; set your own rates.
 - `MISTRAL_BASE_URL`: another endpoint (default `https://api.mistral.ai`).
 
 ## Test without keys
-
-From the repository root:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/record-call/
@@ -41,4 +33,4 @@ No live run: the example is not in the live tier (`scripts/run-tier.mjs`), which
 
 - `inputTokens` includes cached and cache-write tokens; see `LlmCall` in the package for every field (`cachedInputTokens`, `reasoningTokens`, `costUsd`, ...).
 - A cost the provider reports (`costUsd`) wins over a registered price.
-- Content capture is on (`captureContent: true`), so events carry `prompt_text` and `response_text`. The library default is off; review for PII before enabling it in production.
+- Content capture is on (`captureContent: true`).

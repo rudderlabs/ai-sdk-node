@@ -4,20 +4,12 @@ An AWS Lambda-style handler that answers with the OpenAI Responses API inside `a
 
 ## Run
 
-From the repository root, build the package once (`npm run build`), then:
-
-```sh
-cd examples/lambda-handler
-cp .env.example .env    # OPENAI_API_KEY, RUDDERSTACK_WRITE_KEY, RUDDERSTACK_DATA_PLANE_URL
-npm start
-```
+[Setup](../README.md#setup). Set `OPENAI_API_KEY`.
 
 - `OPENAI_MODEL` overrides the model (default `gpt-4.1-mini`); `OPENAI_BASE_URL` an OpenAI-compatible endpoint.
 - To deploy, set the variables from `.env.example` in the function environment and use the exported `handler` as the entry point. The direct invocation at the bottom of `src/index.ts` is only for running locally.
 
 ## Test without keys
-
-From the repository root:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/lambda-handler/
@@ -43,4 +35,4 @@ npm run test:examples:live -- lambda-handler
 ## Notes
 
 - A server-side handler knows the user only, so events carry `userId` and no `anonymousId`.
-- Content capture is on (`captureContent: true`). The library default is off; review for PII before enabling it in production.
+- Content capture is on (`captureContent: true`).

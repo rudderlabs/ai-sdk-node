@@ -4,21 +4,13 @@ A triage agent hands off to an `orders` or a `returns` specialist, each with its
 
 ## Run
 
-From the repository root, build the package once (`npm run build`), then:
-
-```sh
-cd examples/openai-agents
-cp .env.example .env    # OPENAI_API_KEY, RUDDERSTACK_WRITE_KEY, RUDDERSTACK_DATA_PLANE_URL
-npm start
-```
+[Setup](../README.md#setup). Set `OPENAI_API_KEY`.
 
 - `OPENAI_MODEL`: another model (default `gpt-4.1-mini`).
 - `OPENAI_BASE_URL`: an OpenAI-compatible endpoint (Ollama: `http://127.0.0.1:11434/v1`, any API key).
 - `OPENAI_AGENTS_API`: `responses` (the default for api.openai.com) or `chat_completions` (the default for other endpoints).
 
 ## Test without keys
-
-From the repository root:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/openai-agents/
@@ -35,10 +27,9 @@ Scripts the mock LLM server from `spec/fixtures/cassettes/openai-agents-triage-r
 
 Both events carry `userId` = `user_42` and `context.wrapperLibrary.integration` = `openai-agents`.
 
-No live run: the example is not in the live tier (`scripts/run-tier.mjs`).
+The example is not in the live tier (`scripts/run-tier.mjs`). The manual `Live examples` workflow runs `npm start`.
 
 ## Notes
 
-- Content capture and the tool breakdown are on (`captureContent: true`, `toolBreakdown: true`). Content capture is off by default; review for PII before enabling it in production.
+- Content capture and the tool breakdown are on (`captureContent: true`, `toolBreakdown: true`).
 - A failed run is still recorded (`response_status: error`); the script prints one line and exits with code 1.
-- The `anonymousId` is a placeholder: forward the one the RudderStack JavaScript SDK set in the user's browser.

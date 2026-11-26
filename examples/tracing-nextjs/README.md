@@ -4,11 +4,9 @@ A Next.js App Router route, `POST /api/chat`, that answers with the Vercel AI SD
 
 ## Run
 
-From the repository root, build the package once (`npm run build`), then:
+[Setup](../README.md#setup). Set `OPENAI_API_KEY` or `ANTHROPIC_API_KEY`.
 
 ```sh
-cd examples/tracing-nextjs
-cp .env.example .env    # fill in OPENAI_API_KEY or ANTHROPIC_API_KEY, RUDDERSTACK_WRITE_KEY and RUDDERSTACK_DATA_PLANE_URL
 npm run dev             # or: npm run build, then npm start
 ```
 
@@ -21,8 +19,6 @@ curl http://localhost:3000/api/chat \
 OpenAI is used when `OPENAI_API_KEY` is set (`OPENAI_MODEL`, default `gpt-5-mini`), Anthropic when only `ANTHROPIC_API_KEY` is (`ANTHROPIC_MODEL`, default `claude-sonnet-4-5`). `OPENAI_BASE_URL` / `ANTHROPIC_BASE_URL` point at another endpoint.
 
 ## Test without keys
-
-From the repository root:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/tracing-nextjs/

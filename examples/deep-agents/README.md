@@ -4,20 +4,12 @@ A support desk built with [Deep Agents](https://github.com/langchain-ai/deepagen
 
 ## Run
 
-From the repository root, build the package once (`npm run build`), then:
-
-```sh
-cd examples/deep-agents
-cp .env.example .env    # ANTHROPIC_API_KEY, GOOGLE_API_KEY, RUDDERSTACK_WRITE_KEY, RUDDERSTACK_DATA_PLANE_URL
-npm start
-```
+[Setup](../README.md#setup). Set `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`.
 
 - `GOOGLE_API_KEY` is the Gemini API key (from Google AI Studio). `@langchain/google-genai` reads `GOOGLE_API_KEY`, else `GEMINI_API_KEY`; the [`google-genai`](../google-genai) example, on the Google Gen AI SDK, reads `GEMINI_API_KEY`.
 - `ANTHROPIC_MODEL` (default `claude-haiku-4-5`) and `GEMINI_MODEL` (default `gemini-3.5-flash-lite`) select other models; register their prices too. `ANTHROPIC_BASE_URL` / `GEMINI_BASE_URL` point at other endpoints.
 
 ## Test without keys
-
-From the repository root:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/deep-agents/
@@ -66,5 +58,5 @@ npm run test:examples:live -- deep-agents
     total  calls=6 input=12752 output=652 cached=0 reasoning=0 tools=4 cost_usd=0.0156416 ...
   ```
 
-- Identity: `userId`, `anonymousId` and `conversationId` are placeholders; in your app pass your user ID, the `anonymousId` your browser SDK generated (`rudderanalytics.getAnonymousId()`) and your chat thread ID.
-- Content capture is on (`captureContent: true`). The library default is off; review for PII before enabling it in production.
+- Identity: `userId` and `conversationId` are placeholders. Pass your user ID and chat thread ID.
+- Content capture is on (`captureContent: true`).

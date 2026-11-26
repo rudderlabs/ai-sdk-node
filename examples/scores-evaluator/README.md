@@ -6,13 +6,7 @@ Events sent: `ai_user_prompt_created`, `ai_response_received`, three `ai_interac
 
 ## Run
 
-From the repository root, build the package once, then:
-
-```sh
-cd examples/scores-evaluator
-cp .env.example .env    # fill in OPENAI_API_KEY, RUDDERSTACK_WRITE_KEY and RUDDERSTACK_DATA_PLANE_URL
-npm start
-```
+[Setup](../README.md#setup). Set `OPENAI_API_KEY`.
 
 Set `OPENAI_MODEL` to use another model (default `gpt-4.1-mini`); the judge uses the same model.
 
@@ -20,12 +14,10 @@ Set `OPENAI_MODEL` to use another model (default `gpt-4.1-mini`); the judge uses
 
 - **The evaluator runs in the background:** nothing waits for it, its own model calls are never tracked, and it runs only for answers with `response_status: success`.
 - **Flush with the SDK's `flush()`:** it waits for pending evaluations before flushing the RudderStack client, so the scores leave before the process exits. It never throws; a failed delivery shows as `[Rudder] error` lines.
-- **Content capture is on** (`captureContent: true`), so events carry `prompt_text`, `response_text` and the score's `explanation`. The library default is off; review for PII before enabling it in production.
+- **Content capture is on** (`captureContent: true`), so events carry `prompt_text`, `response_text` and the score's `explanation`.
 - **Errors:** a failing provider call still produces `ai_response_received` with `response_status: error` and no evaluator score; the script prints one line and exits with code 1.
 
 ## Test against the mocks
-
-From the repository root, after `npm run build`:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/scores-evaluator/

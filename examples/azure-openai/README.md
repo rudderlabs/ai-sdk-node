@@ -4,20 +4,12 @@
 
 ## Run
 
-From the repository root, build the package once (`npm run build`), then:
-
-```sh
-cd examples/azure-openai
-cp .env.example .env    # fill in AZURE_OPENAI_API_KEY, AZURE_OPENAI_ENDPOINT, RUDDERSTACK_WRITE_KEY and RUDDERSTACK_DATA_PLANE_URL
-npm start
-```
+[Setup](../README.md#setup). Set `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`.
 
 - `AZURE_OPENAI_DEPLOYMENT`: your deployment name (default `support-chat`); `AZURE_OPENAI_BASE_MODEL`: the base model it serves (default `gpt-4o-mini`).
 - `AZURE_OPENAI_API_VERSION`: API version (default `2024-10-21`).
 
 ## Test without keys
-
-From the repository root:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/azure-openai/
@@ -41,4 +33,4 @@ npm run test:examples:live -- azure-openai
 
 ## Notes
 
-- Content capture is on, so events carry prompt and answer text. The library default is off: review for PII before enabling it in production.
+- Content capture is on.

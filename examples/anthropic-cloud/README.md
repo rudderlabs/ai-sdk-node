@@ -4,20 +4,12 @@ Claude Haiku 4.5 through the Anthropic SDK's cloud clients, `AnthropicBedrock` (
 
 ## Run
 
-From the repository root, build the package once (`npm run build`), then:
-
-```sh
-cd examples/anthropic-cloud
-cp .env.example .env    # ANTHROPIC_CLOUD=bedrock or vertex, that cloud's settings, RUDDERSTACK_WRITE_KEY and RUDDERSTACK_DATA_PLANE_URL
-npm start
-```
+[Setup](../README.md#setup). Set `ANTHROPIC_CLOUD` to `bedrock` or `vertex`. Configure that cloud below.
 
 - Bedrock: a Bedrock API key (`AWS_BEARER_TOKEN_BEDROCK`) and `AWS_REGION`; `BEDROCK_MODEL_ID` overrides the model.
 - Vertex AI: `ANTHROPIC_VERTEX_PROJECT_ID` and `CLOUD_ML_REGION`; credentials from Application Default Credentials, or an access token in `ANTHROPIC_VERTEX_ACCESS_TOKEN`; `VERTEX_MODEL_ID` overrides the model.
 
 ## Test without keys
-
-From the repository root:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/anthropic-cloud/
@@ -41,4 +33,4 @@ npm run test:examples:live -- anthropic-cloud-bedrock anthropic-cloud-vertex
 
 ## Notes
 
-- Content capture is on, so events carry prompt and answer text. The library default is off: review for PII before enabling it in production.
+- Content capture is on.

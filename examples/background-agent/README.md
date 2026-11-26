@@ -4,19 +4,11 @@ A scheduled job with no UI, the way an alert-triage agent runs from cron, a queu
 
 ## Run
 
-From the repository root, build the package once (`npm run build`), then:
-
-```sh
-cd examples/background-agent
-cp .env.example .env    # ANTHROPIC_API_KEY, RUDDERSTACK_WRITE_KEY, RUDDERSTACK_DATA_PLANE_URL
-npm start
-```
+[Setup](../README.md#setup). Set `ANTHROPIC_API_KEY`.
 
 - `ANTHROPIC_MODEL` overrides the model (default `claude-haiku-4-5`); `ANTHROPIC_BASE_URL` another endpoint.
 
 ## Test without keys
-
-From the repository root:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/background-agent/
@@ -33,10 +25,10 @@ Runs against the mock LLM server's built-in responses (no cassette) and the mock
 | Both of the above      | Every run                    | No `userId`, `anonymousId` = `ai_system`, `trigger` = `system`, `account_id` = `workspace_acme`, `on_behalf_of` = `user_42`, `llm_call_count` = 1, `primary_provider` = `anthropic`, `total_cost_usd` > 0 |
 | `ai_response_received` | Provider error (test: a 429) | `task_name` = `alert-triage`, `response_status` = `error`, `error_type` = `rate_limit`; the script exits 1                                                                                                |
 
-No live run: the example is not in the live tier (`scripts/run-tier.mjs`).
+The example is not in the live tier (`scripts/run-tier.mjs`). The manual `Live examples` workflow runs `npm start`.
 
 ## Notes
 
 - Actor vs beneficiary: the job is the actor (`anonymousId: ai_system`); the customer is `account_id` and the user who owns the job is `on_behalf_of`, so job runs never count as that user's activity.
 - `aiTask` flushes the RudderStack client when each task ends, so the script needs no `analytics.flush()` of its own.
-- Content capture is off (the library default): background jobs often process customer data.
+- Content capture is off: background jobs often process customer data.

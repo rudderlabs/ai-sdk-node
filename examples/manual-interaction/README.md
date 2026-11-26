@@ -6,13 +6,7 @@ Events sent: `ai_user_prompt_created`, `ai_response_received`.
 
 ## Run
 
-From the repository root, build the package once, then:
-
-```sh
-cd examples/manual-interaction
-cp .env.example .env    # fill in OPENAI_API_KEY, RUDDERSTACK_WRITE_KEY and RUDDERSTACK_DATA_PLANE_URL
-npm start
-```
+[Setup](../README.md#setup). Set `OPENAI_API_KEY`.
 
 `OPENAI_BASE_URL` points it at any OpenAI-compatible endpoint (default `https://api.openai.com/v1`); `OPENAI_MODEL` picks the model (default `gpt-4.1-mini`).
 
@@ -20,11 +14,9 @@ npm start
 
 - **No wrapper:** every call, tool and the final status are reported by your code. Pass `integration: 'manual'` in `recordCall`.
 - **Errors are yours to record:** on a failure the script ends the interaction with `statusForError(err)` and `errorTypeForError(err)` (an HTTP 429 maps to `rate_limit`), prints one line, flushes the RudderStack client and exits with code 1.
-- **Content capture is on** (`captureContent: true`), so events carry `prompt_text` and `response_text`. The library default is off; review for PII before enabling it in production.
+- **Content capture is on** (`captureContent: true`).
 
 ## Test against the mocks
-
-From the repository root, after `npm run build`:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/manual-interaction/

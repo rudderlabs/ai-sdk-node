@@ -16,13 +16,9 @@ A live run needs a Clerk development instance. In the Clerk Dashboard:
 
 The server advertises `user:org:read` in `/.well-known/oauth-protected-resource/mcp`. The client must request it: the consent screen lets the user select an organisation. If consent is disabled, Clerk uses the user's last active organisation. Without that scope, the token has no `org_id` and events have no `account_id`.
 
-From the repository root:
+[Setup](../README.md#setup). Set Clerk keys.
 
 ```sh
-npm ci
-npm run build
-cd examples/mcp-server-clerk
-cp .env.example .env    # fill in Clerk and RudderStack keys
 npm start              # http://localhost:3006/mcp
 ```
 
@@ -35,8 +31,6 @@ npm start              # http://localhost:3006/mcp
 Stop the server with Ctrl-C to flush analytics. It also flushes on `SIGTERM`.
 
 ## Test against the mocks
-
-From the repository root, after `npm run build`:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/mcp-server-clerk/

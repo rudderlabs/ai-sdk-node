@@ -4,21 +4,13 @@ A Claude agent calls a `lookup_order` tool on a real local MCP server (`src/mcp-
 
 ## Run
 
-From the repository root, build the package once (`npm run build`), then:
-
-```sh
-cd examples/claude-agent-sdk
-cp .env.example .env    # ANTHROPIC_API_KEY, RUDDERSTACK_WRITE_KEY, RUDDERSTACK_DATA_PLANE_URL
-npm start
-```
+[Setup](../README.md#setup). Set `ANTHROPIC_API_KEY`.
 
 - stdio is the default: the Claude Agent SDK starts `src/mcp-server.ts` itself.
 - Streamable HTTP: start the server with `node src/mcp-server.ts http`, which prints `MCP_HTTP_URL=http://127.0.0.1:<port>/mcp`, then in another terminal run `MCP_TRANSPORT=http MCP_HTTP_URL=<that URL> npm start`.
 - `ANTHROPIC_MODEL` overrides the model (default `claude-haiku-4-5`); `ANTHROPIC_BASE_URL` another endpoint.
 
 ## Test without keys
-
-From the repository root:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/claude-agent-sdk/
@@ -36,7 +28,7 @@ Replays `spec/fixtures/cassettes/examples/node-claude-agent-sdk-mcp.json`, a rec
 
 Every event carries `context.wrapperLibrary.integration` = `claude-agent-sdk`.
 
-Live, through the recording proxy, with every event checked against the recording (stdio only):
+The manual `Live examples` workflow runs `npm start`. Live, through the recording proxy, with every event checked against the recording (stdio only):
 
 ```sh
 npm run test:examples:live -- claude-agent-sdk
@@ -44,6 +36,5 @@ npm run test:examples:live -- claude-agent-sdk
 
 ## Notes
 
-- Identity: the example passes `userId` and an `anonymousId`. The `anonymousId` is a placeholder; in your app forward the one your browser SDK generated (`rudderanalytics.getAnonymousId()`).
-- Content capture is on (`captureContent: true`), so events carry `prompt_text` and `response_text`. The library default is off; review for PII before enabling it in production.
+- Content capture is on (`captureContent: true`).
 - OpenAI Responses' built-in MCP tool also accepts an HTTP `server_url`, but the hosted API, not the local client, connects to it, so it cannot reach a loopback-only server like this one.
