@@ -60,6 +60,8 @@ To deliver more, raise `flushAt`, or spread the work over more processes. A larg
 
 See [Limits](configuration.md#limits) and [event size](events.md#events).
 
+Captured content keeps 64 levels of nesting and at most 100,000 values of each captured value (a context, a content field, a tool argument or result), counting a shared object at each place it appears; later values are left out. Input messages over that budget lose their newest messages, which the event size trim would otherwise keep.
+
 ## Property tests
 
 `test/property/` runs [fast-check](https://fast-check.dev) properties with the unit tests:

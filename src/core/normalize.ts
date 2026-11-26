@@ -54,14 +54,33 @@ function stripNormal(value: unknown): unknown {
 }
 
 const MAX_DEPTH = 64;
+/** Values one captured value keeps, counted depth first at each place: a shared object counts each time. */
+export const MAX_NODES = 100_000;
+
+/** What one captured value may still keep: the root counts itself, then each value a walk reaches. */
+export class Budget {
+  left = MAX_NODES - 1;
+  /** Counts one more value; false once spent, so the walk stops and leaves the rest out. */
+  take(): boolean {
+    if (this.left <= 0) return false;
+    this.left--;
+    return true;
+  }
+}
 
 /**
  * A plain JSON-safe copy of caller data: a value that refers back to an object on its own path
  * (a cycle) or sits deeper than 64 levels is left out (its key or array element is dropped);
  * `bigint` becomes a string, a `Date` its ISO string; functions, symbols and `undefined` are left
- * out of objects and become null placeholders in arrays. Byte views stay as they are, for {@link stripBinary} to remove.
+ * out of objects and become null placeholders in arrays. Values past the {@link MAX_NODES} budget
+ * are left out, with no placeholder. Byte views stay as they are, for {@link stripBinary} to remove.
  */
-export function plain(value: unknown, path: object[] = [], preserveBigint = false): unknown {
+export function plain(
+  value: unknown,
+  path: object[] = [],
+  preserveBigint = false,
+  budget = new Budget(),
+): unknown {
   switch (typeof value) {
     case 'bigint':
       return preserveBigint ? value : String(value);
@@ -79,32 +98,42 @@ export function plain(value: unknown, path: object[] = [], preserveBigint = fals
   if (path.length >= MAX_DEPTH || path.includes(value)) return undefined;
   path.push(value);
   try {
-    if (Array.isArray(value) || value instanceof Set)
-      return Array.from(value).flatMap((v) => {
-        const p = plain(v, path, preserveBigint);
-        if (p !== undefined) return [p];
+    if (Array.isArray(value) || value instanceof Set) {
+      const out: unknown[] = [];
+      for (const v of Array.from(value)) {
+        if (!budget.take()) break;
+        const p = plain(v, path, preserveBigint, budget);
+        if (p !== undefined) out.push(p);
         // JSON array positions survive unsupported leaves; only cycles/depth edges disappear.
-        return ['undefined', 'function', 'symbol'].includes(typeof v) ? [null] : [];
-      });
-    const entries =
-      value instanceof Map
-        ? [...value.entries()].flatMap(([k, v]) =>
-            ['string', 'number', 'boolean', 'bigint'].includes(typeof k) ? [[String(k), v]] : [],
-          )
-        : Object.entries(value);
-    return Object.fromEntries(
-      entries.flatMap(([k, v]) => {
-        const p = plain(v, path, preserveBigint);
-        return p === undefined ? [] : [[k, p]];
-      }),
-    );
+        else if (['undefined', 'function', 'symbol'].includes(typeof v)) out.push(null);
+      }
+      return out;
+    }
+    const out: Array<[string, unknown]> = [];
+    const visit = (k: string, read: () => unknown): void => {
+      const p = plain(read(), path, preserveBigint, budget);
+      if (p !== undefined) out.push([k, p]);
+    };
+    if (value instanceof Map) {
+      for (const [k, v] of [...value.entries()]) {
+        if (!budget.take()) break;
+        if (!['string', 'number', 'boolean', 'bigint'].includes(typeof k)) continue;
+        visit(String(k), () => v);
+      }
+    } else {
+      for (const k of Object.keys(value)) {
+        if (!budget.take()) break;
+        visit(k, () => (value as Record<string, unknown>)[k]);
+      }
+    }
+    return Object.fromEntries(out);
   } finally {
     path.pop();
   }
 }
 
 /** Safe shared container policy; byte leaves and cyclic edges are omitted. */
-export function stripBinary(value: unknown): unknown {
-  const normal = plain(value, [], true);
+export function stripBinary(value: unknown, budget = new Budget()): unknown {
+  const normal = plain(value, [], true, budget);
   return isBytes(normal) ? undefined : stripNormal(normal);
 }

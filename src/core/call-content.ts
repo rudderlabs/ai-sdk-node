@@ -121,9 +121,14 @@ export function captureCallContent(
     }
   }
   return captureValue(
-    fields,
-    (resolved, resolve) => {
-      const view = (resolved ?? {}) as typeof call;
+    undefined,
+    (_root, resolve) => {
+      // Each content field is its own captured value, with its own budget.
+      const view: typeof call = {};
+      for (const key of Object.keys(fields) as Array<keyof typeof call>) {
+        const resolved = resolve(fields[key]);
+        if (resolved !== undefined) view[key] = resolved;
+      }
       resolvedView?.(view, resolve);
       return buildCallContent(view);
     },
