@@ -186,13 +186,23 @@ function exactJsonSize(root: unknown, hooks: SizeHooks): number | undefined | ty
         return out;
       }
       if (value instanceof Map || value instanceof Set) return { size: 2, height: 0 };
-      if (value instanceof Number || value instanceof String || value instanceof Boolean)
-        return measure(value.valueOf(), depth, key, strict);
+      // Unboxed through the native methods, as the walk does, never an overridden `valueOf`.
+      if (value instanceof Number)
+        return measure(Number.prototype.valueOf.call(value), depth, key, strict);
+      if (value instanceof String)
+        return measure(String.prototype.valueOf.call(value), depth, key, strict);
+      if (value instanceof Boolean)
+        return measure(Boolean.prototype.valueOf.call(value), depth, key, strict);
       let size = 2;
       let height = 0;
       let count = 0;
       const add = (name: string | undefined, item: unknown): void => {
         if (flag.state !== 'ok') return;
+        // Every index and key counts, not only objects: a huge sparse array must stop too.
+        if (++flag.visits > sourceLimit.visits) {
+          fail('capped');
+          return;
+        }
         const m = measure(item, depth + 1, name ?? String(count), strict);
         if (m === 'omit' && name !== undefined) return;
         const inner = m === 'omit' ? NULL : m;
@@ -204,13 +214,14 @@ function exactJsonSize(root: unknown, hooks: SizeHooks): number | undefined | ty
       };
       if (Array.isArray(value)) {
         // By index, as JSON.stringify and the walk read an array.
-        for (let i = 0; i < value.length; i++)
+        for (let i = 0; i < value.length && flag.state === 'ok'; i++)
           add(
             undefined,
             read(value, i, () => value[i]),
           );
       } else {
         for (const name of Object.keys(value)) {
+          if (flag.state !== 'ok') break;
           let item: unknown;
           try {
             item = read(value, name, () => (value as Record<string, unknown>)[name]);
@@ -563,6 +574,9 @@ export function captureValue<T = unknown>(
     },
     read(owner, key) {
       try {
+        // Only own, enumerable, string-keyed properties exist in the copy; the descriptor is read
+        // without running a getter.
+        if (!Object.getOwnPropertyDescriptor(owner, String(key))?.enumerable) return undefined;
         return readOnce(owner, key, () => (owner as Record<string | number, unknown>)[key]);
       } catch {
         return undefined;

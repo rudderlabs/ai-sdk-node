@@ -969,6 +969,35 @@ describe('values identical to main, work linear in distinct objects', () => {
       }),
     ],
     [
+      'hidden, inherited and symbol signals',
+      (n) => {
+        const structured: Record<string | symbol, unknown> = { [Symbol('nextCursor')]: 'p' };
+        Object.defineProperty(structured, 'nextCursor', { value: 'p', enumerable: false });
+        Object.defineProperty(structured, 'next_cursor', {
+          enumerable: false,
+          get: () => {
+            throw new Error('hidden getter');
+          },
+        });
+        const inheritedType = Object.assign(Object.create({ type: 'text' }) as object, {
+          text: 'inherited',
+        });
+        const hiddenType = Object.defineProperty({ text: 'hidden' }, 'type', {
+          value: 'image',
+          enumerable: false,
+        });
+        const root = Object.create({
+          structuredContent: { nextCursor: 'p' },
+          nextCursor: 'p',
+        }) as Record<string, unknown>;
+        return Object.assign(root, {
+          _meta: { rows: new Array(n).fill(0) },
+          content: [inheritedType, hiddenType],
+          structuredContent: structured,
+        });
+      },
+    ],
+    [
       'boxed, date and bytes',
       (n) => ({
         _meta: { rows: new Array(n).fill(0), when: new Date(0), buf: Buffer.from('abc') },
@@ -979,9 +1008,9 @@ describe('values identical to main, work linear in distinct objects', () => {
   ];
   it.each(
     variants.flatMap(([name, make]) =>
-      [5, MAX_NODES + 5].map((rows) => [name, make, String(rows)] as const),
+      [5, MAX_NODES + 5].map((rows) => [name, String(rows), make] as const),
     ),
-  )('MCP %s with %s _meta rows', async (_name, make, rows) => {
+  )('MCP %s with %s _meta rows', async (_name, rows, make) => {
     const result = make(Number(rows));
     const expected = main(result);
     const props = await mcpRun(result);
@@ -1030,6 +1059,35 @@ describe('values identical to main, work linear in distinct objects', () => {
       const props = await mcpRun(run.result(rows));
       expect(run.seen).toEqual(oracle.seen);
       expect(props.result_paginated).toBe(true);
+    }
+  });
+
+  it('unboxes wrappers through the native methods, as the walk does', () => {
+    const wrapped = {
+      n: Object.assign(new Number(7), { valueOf: () => 12345 }),
+      s: Object.assign(new String('ab'), { valueOf: () => 'yyyyyyyyyyy' }),
+      b: Object.assign(new Boolean(false), { valueOf: () => true }),
+    };
+    const size = captureValue(wrapped, (_r, _res, sizeOf) => sizeOf(wrapped));
+    expect(size).toBe(jsonBytes({ n: 7, s: 'ab', b: false }));
+  });
+
+  it('stops measuring a huge sparse array at the visit cap', () => {
+    let reads = 0;
+    const sparse = new Proxy(new Array<unknown>(5_000_000), {
+      get(target, key, receiver) {
+        if (typeof key === 'string' && /^\d+$/.test(key)) reads++;
+        return Reflect.get(target, key, receiver) as unknown;
+      },
+    });
+    sourceLimit.visits = 1_000;
+    try {
+      const size = captureValue(sparse, (_r, _res, sizeOf) => sizeOf(sparse));
+      expect(typeof size === 'number' || size === undefined).toBe(true);
+      // The exact sizer stops at the cap; the budgeted copy it falls back to reads at most MAX_NODES.
+      expect(reads).toBeLessThanOrEqual(1_000 + MAX_NODES + 10);
+    } finally {
+      sourceLimit.visits = MAX_NODES * 64;
     }
   });
 
