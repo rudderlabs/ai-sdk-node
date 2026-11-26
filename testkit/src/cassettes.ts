@@ -509,10 +509,7 @@ export interface RecordingProxy {
 }
 
 export interface RecordingProxyOptions {
-  /**
-   * Base URL requests are forwarded to, e.g. `http://127.0.0.1:11434`, or a function of the request
-   * path for an app that calls several providers.
-   */
+  /** Upstream base URL, or a function choosing it from the request path. */
   upstream: string | ((path: string) => string);
   /** JSON merged into request bodies whose path ends with `pathSuffix`; never recorded. */
   bodyOverride?: { pathSuffix: string; body: Json };

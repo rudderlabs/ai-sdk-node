@@ -1,7 +1,7 @@
 /** OTel-independent input accepted by the shared span and OTLP builders. */
 export type SpanAttributes = Record<string, unknown>;
 export type SpanTime = [number, number];
-export interface NormalizedContext {
+interface NormalizedContext {
   traceId: string;
   spanId: string;
   traceFlags: number;
@@ -18,7 +18,7 @@ export interface NormalizedLink {
   attributes?: SpanAttributes | undefined;
   droppedAttributesCount?: number | undefined;
 }
-export interface NormalizedStatus {
+interface NormalizedStatus {
   code: number;
   message?: string | undefined;
 }

@@ -47,7 +47,7 @@ interface Case {
     /** Keep numeric per-call durations and original event timestamps relative to T0. */
     exactCallTiming?: boolean;
     emitLlmCalls?: boolean;
-    /** Keep `call_index` in the expected events (cases from before SDK-6798 do not list it). */
+    /** Keep call_index only when the fixture includes it. */
     perCallContent?: boolean;
     toolBreakdown?: boolean;
     prices?: Record<string, ModelPrice>;
@@ -1586,7 +1586,7 @@ const CASES: Case[] = [
   },
 ];
 
-// Review regressions are appended so every earlier fixture span ID stays unchanged.
+// Appending cases preserves existing fixture span IDs.
 const failedFallback: Case = {
   name: 'sdk6898_review_failed_parent_successful_fallback',
   description:

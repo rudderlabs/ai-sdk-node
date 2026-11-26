@@ -1,3 +1,4 @@
+import { nonEmpty as text } from '../core/interaction.js';
 import { stripBinary } from '../core/normalize.js';
 import { captureValue, contentProjection } from '../core/capture-value.js';
 import { readField } from '../core/defensive.js';
@@ -8,7 +9,7 @@ import { readField } from '../core/defensive.js';
  */
 import { checkCaptureContent } from '../core/capture.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { randomBytes } from 'node:crypto';
+import { randomId } from '../core/span.js';
 import { Readable } from 'node:stream';
 import type { ReadableStream as NodeReadableStream } from 'node:stream/web';
 import {
@@ -91,8 +92,6 @@ const GUARDRAIL_ERRORS = [
 
 const num = (value: unknown): number =>
   typeof value === 'number' && Number.isFinite(value) ? value : 0;
-const text = (value: unknown): string | undefined =>
-  typeof value === 'string' && value ? value : undefined;
 const object = (value: unknown): Record<string, unknown> | undefined =>
   value !== null && typeof value === 'object' ? (value as Record<string, unknown>) : undefined;
 
@@ -111,7 +110,6 @@ export interface OpenAIAgentsTrackingOptions extends Omit<
   provider?: string | undefined;
 }
 
-/** Per-run state shared by the run helpers, the runner listeners and the trace processor. */
 interface RunTracking {
   interaction: Interaction;
   finished?: boolean;
@@ -267,11 +265,7 @@ function patchMethod<K extends keyof ObservedMethods>(
 }
 let observingSpans = false;
 
-/**
- * Observe the adapter's own generation span, including a NoopSpan when tracing is disabled.
- * AiSdkModel exposes no model-name getter, and empty responses have no model metadata. Keeping
- * the span object lets us read its identifier without enabling tracing or changing trace data.
- */
+/** Keep generation spans, including NoopSpan, to read model IDs absent from getters or empty responses. */
 function observeModelSpans(): void {
   if (observingSpans) return;
   const prototype = Object.create(NoopSpan.prototype) as Span<SpanData>;
@@ -515,11 +509,7 @@ function usageFields(usage: Record<string, unknown> | undefined): {
 // Chat Completions `finish_reason`s kept as sent; the rest of a completed response is `stop`.
 const CHAT_FINISH = new Set(['length', 'content_filter']);
 
-/**
- * Chat Completions' terms for a raw Responses or Chat Completions response: `stop` when completed,
- * `length` when cut off at the output-token limit (Responses `incomplete` with `max_output_tokens`,
- * Chat `length`), otherwise the Responses incomplete reason or status (`content_filter`, `failed`).
- */
+/** Completed responses stop; output-token limits yield length; other incomplete reasons/statuses pass through. */
 function finishReason(raw: Record<string, unknown> | undefined): string {
   const chat = text(object((Array.isArray(raw?.choices) ? raw.choices : [])[0])?.finish_reason);
   if (chat) return CHAT_FINISH.has(chat) ? chat : 'stop';
@@ -563,7 +553,7 @@ function toolName(item: Record<string, unknown>): string | undefined {
   return name?.endsWith('_call') ? name.slice(0, -'_call'.length) : name;
 }
 
-/** Per-call content of a model call, for `ai_llm_response_received` (set only when it is captured). */
+/** Retained only for captured model calls. */
 interface CallContent {
   inputMessages?: GenAiMessage[] | undefined;
   outputText?: string | undefined;
@@ -864,14 +854,8 @@ function recordFailedCall(interaction: Interaction, run: RunTracking, error: unk
   });
 }
 
-/**
- * A non-streamed run that failed with an error carrying no RunState (a provider error): its
- * finished native calls, from the run context's usage, when no native calls were recorded by
- * the trace processor or a wrapped client. Adapter calls are already recorded and subtracted.
- * After a handoff the total spans agents and models
- * that cannot be told apart: it is left without model or agent, so unpriced. Several requests
- * are left unpriced too.
- */
+/** Without RunState, use context usage only when no native calls were recorded, subtracting adapters.
+ * Handoffs and multiple requests stay unpriced because their models/agents cannot be distinguished. */
 function recordContextUsage(interaction: Interaction, run: RunTracking): void {
   const usage = object(run.context?.usage);
   const start = run.contextStart;
@@ -1050,8 +1034,6 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
   onTraceStart(): Promise<void> {
     return Promise.resolve();
   }
-  // Keep the disabled callbacks identical to main and small enough to inline;
-  // span-enabled bookkeeping lives in separate methods.
   onTraceEnd(trace: { traceId: string }): Promise<void> {
     if (!state.config.emitSpans) {
       safe(() => {
@@ -1262,11 +1244,7 @@ export class RudderStackAgentsTraceProcessor implements TracingProcessor {
     const key = `${traceId}:${spanId}`;
     let reserved = this.#ids.get(key);
     if (!reserved) {
-      let id: string;
-      do {
-        id = randomBytes(8).toString('hex');
-      } while (/^0+$/.test(id));
-      reserved = { id, interaction };
+      reserved = { id: randomId(8), interaction };
       this.#ids.set(key, reserved);
     }
     return reserved.id;

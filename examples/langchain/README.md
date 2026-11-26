@@ -4,20 +4,12 @@ Runs a LangGraph.js agent (model, `lookup_order` tool, model) with one `RudderSt
 
 ## Run
 
-From the repository root, build the package once (`npm run build`), then:
-
-```sh
-cd examples/langchain
-cp .env.example .env    # ANTHROPIC_API_KEY or OPENAI_API_KEY, RUDDERSTACK_WRITE_KEY, RUDDERSTACK_DATA_PLANE_URL
-npm start
-```
+[Setup](../README.md#setup). Set `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`.
 
 - `LLM_PROVIDER=anthropic|openai` picks the provider; it defaults to `anthropic` when `ANTHROPIC_API_KEY` is set.
 - `ANTHROPIC_MODEL` (default `claude-haiku-4-5`) or `OPENAI_MODEL` (default `gpt-4.1-mini`) overrides the model; `ANTHROPIC_BASE_URL` / `OPENAI_BASE_URL` another endpoint.
 
 ## Test without keys
-
-From the repository root:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/langchain/
@@ -48,6 +40,5 @@ npm run test:examples:ollama -- langchain
 
 ## Notes
 
-- Identity: it passes `userId` and an `anonymousId`. The `anonymousId` is a placeholder; in your app forward the one your browser SDK generated (`rudderanalytics.getAnonymousId()`) so AI events join the same user journey.
-- Content capture is on (`captureContent: true`), so events carry `prompt_text` and `response_text`. The library default is off; review for PII before enabling it in production.
+- Content capture is on (`captureContent: true`).
 - Errors: a failing provider call (for example a 429 `insufficient_quota`) still produces `ai_response_received` with `response_status: error` and `error_type: rate_limit`; the script prints one line, flushes the RudderStack client and exits with code 1.

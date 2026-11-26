@@ -1,13 +1,14 @@
 import { schemaErrors, spanSchemaErrors, type TrackedEvent } from '@internal/testkit';
 import { afterEach, expect } from 'vitest';
+import { interactionOwners, state } from '../src/core/state.ts';
 import {
   clearPrices,
   configure,
   type ConfigureOptions,
+  type ErrorInfo,
   type TrackMessage,
   VERSION,
 } from '../src/index.ts';
-import { interactionOwners, state } from '../src/core/state.ts';
 
 /** A message as this package emits it: properties and context are always set. */
 export type Emitted = TrackMessage & Required<Pick<TrackMessage, 'properties' | 'context'>>;
@@ -119,3 +120,18 @@ export async function captureWarnings(fn: () => unknown): Promise<string[]> {
   }
   return warnings;
 }
+
+export const errorReports = () => {
+  const calls: ErrorInfo[] = [];
+  return { calls, onError: (_e: unknown, info: ErrorInfo) => calls.push(info) };
+};
+
+export const unhandledRejectionListener = (unhandled: unknown[]) => {
+  return (reason: unknown): void => {
+    unhandled.push(reason);
+  };
+};
+
+export const sdkFault = () => {
+  throw new Error('sdk bug');
+};

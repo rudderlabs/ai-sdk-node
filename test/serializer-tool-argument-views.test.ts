@@ -18,8 +18,7 @@ class Order {
   }
 }
 
-// Pending tool-call arguments stay strongly held until the result settles, so rules always see
-// the app's own objects (SDK-6948 R5).
+// Pending arguments stay held until settlement so rules see the app's own objects.
 const argCases: Array<[string, () => any, (args: any) => boolean, (args: any) => any, number]> = [
   ['class', () => new Order(3), (a) => a instanceof Order, (a) => ({ total: a.total() }), 6],
   [

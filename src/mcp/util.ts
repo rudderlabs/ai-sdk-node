@@ -1,25 +1,26 @@
+/// <reference lib="es2025.regexp" />
 /** Pure helpers for the MCP server integration: `_meta` reading, result sizes, schema checks. */
 
 import { createHash, randomUUID } from 'node:crypto';
-import { hasSensitive, MAX_MASKED_CODE_POINTS, maskText, redactText } from '../core/redact.js';
+import { hasSensitive, maskText, redactText, tooLong as overMaskCap } from '../core/redact.js';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- JSON-RPC payloads are untyped wire data */
 
 export type Json = Record<string, any>;
 
 /** Longest ID or name read off the wire (session, tool, identify results); longer values are cut. */
-export const MAX_ID_LENGTH = 256;
+const MAX_ID_LENGTH = 256;
 /** Longest label (`delivery_mode`, `failure_reason`, an argument or capability name). */
 export const MAX_LABEL_LENGTH = 64;
 /** Most names sent in a list (`argument_keys`, `invalid_arguments`, `client_capabilities`, `token_scopes`). */
-export const MAX_LIST_ITEMS = 100;
+const MAX_LIST_ITEMS = 100;
 /** Longest agent-written text (`call_reason`, `capability_detail`) sent, in code points. */
 export const MAX_TEXT_LENGTH = 200;
 export const WHITE_SPACE_TRIM = /^\p{White_Space}+|\p{White_Space}+$/gu;
 
 export const META_INTERACTION_ID = 'com.rudderstack/interaction_id';
-export const META_TRACE_ID = 'com.rudderstack/trace_id';
-export const META_TRACEPARENT = 'traceparent';
+const META_TRACE_ID = 'com.rudderstack/trace_id';
+const META_TRACEPARENT = 'traceparent';
 export const META_PROTOCOL_VERSION = 'io.modelcontextprotocol/protocolVersion';
 export const META_CLIENT_INFO = 'io.modelcontextprotocol/clientInfo';
 export const META_CLIENT_CAPABILITIES = 'io.modelcontextprotocol/clientCapabilities';
@@ -78,14 +79,6 @@ export function agentText(text: string, max: number): string | undefined {
   if (overMaskCap(trimmed)) return undefined;
   const masked = redactText(trimmed);
   return masked && !hasSensitive(masked) ? cutUnexposed(masked, max) : undefined;
-}
-
-/** Over the masking cap: withheld without scanning, with redaction on or off. */
-function overMaskCap(text: string): boolean {
-  if (text.length <= MAX_MASKED_CODE_POINTS) return false;
-  let n = 0;
-  for (const _ of text) if (++n > MAX_MASKED_CODE_POINTS) return true;
-  return false;
 }
 
 /** `client_version`: cleaned, then kept only as a version the built-in rules leave unchanged. */
@@ -350,9 +343,7 @@ export function invalidArguments(schema: unknown, args: unknown): string[] {
 
 /** A matcher for an RFC 6570 URI template: every `{…}` expression matches one or more characters. */
 export function templateMatcher(template: string): RegExp {
-  const literal = template
-    .split(/\{[^}]*\}/)
-    .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+  const literal = template.split(/\{[^}]*\}/).map(RegExp.escape);
   return new RegExp(`^${literal.join('.+?')}$`);
 }
 

@@ -22,9 +22,7 @@ export class InteractionRegistry {
     readonly open: Index,
     readonly paused: Index,
   ) {
-    // Older copies have no shared registration sequence. Map membership says only
-    // open/paused, not which owner was created last. Equal or absent times cannot
-    // establish ownership, so those objects require an explicit object context.
+    // Legacy owners with missing or equal timestamps require explicit object context.
     const existing = new Set<Interaction>();
     for (const index of [open, paused]) {
       for (const ref of index.values()) {
@@ -49,8 +47,7 @@ export class InteractionRegistry {
       }
     }
     for (const owner of owners) this.#slot(owner);
-    // Observe writes on the existing Map objects, including references held by older
-    // loaded SDK copies. Their keyed-only registrations must join the same order.
+    // Intercept existing Maps' writes so older SDK copies' registrations join the same order.
     for (const index of [open, paused]) {
       index.set = (id, ref) => {
         const owner = ref.deref();
@@ -115,8 +112,7 @@ export class InteractionRegistry {
         matches.push(slot);
     }
     if (matches.length > 1) {
-      // Retain every original slot and order. An ID-only follow-up cannot tell
-      // these originals (or the restored object) apart, even after one ends.
+      // Retain original slots/order: ID-only follow-ups remain ambiguous even after one ends.
       this.#unsafeLookup.add(owner);
       for (const slot of matches) {
         const candidate = slot.ref.deref();
@@ -124,8 +120,7 @@ export class InteractionRegistry {
       }
       return undefined;
     }
-    // An open identity match also makes a paused match ambiguous. Only a
-    // uniquely matching paused object with a counted slot can transfer it to a snapshot.
+    // Transfer only a unique paused match's counted slot; an open match makes it ambiguous.
     const previous = matches[0];
     return previous && this.#slots.get(owner.id)?.has(previous) && previous.ref.deref()?.paused
       ? previous

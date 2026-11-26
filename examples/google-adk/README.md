@@ -3,18 +3,13 @@
 A real ADK `InMemoryRunner` uses Gemini to call `lookup_order` and stream its answer.
 The plugin reports one interaction per turn, including all model requests and tools.
 
-```sh
-npm install --save-exact
-cp .env.example .env
-# Fill in Gemini and RudderStack credentials.
-npm start
-```
+[Setup](../README.md#setup).
 
-Build the SDK at the repository root first (`npm run build`). The default is
+Set `GEMINI_API_KEY`. The default is
 `gemini-3.5-flash-lite`, the cheapest current Gemini Flash model used by the repository's
 Google Gen AI example. Override it with `GEMINI_MODEL`; set `GEMINI_BASE_URL` to route
 through a proxy. The example maps `GEMINI_API_KEY` to ADK's `GOOGLE_GENAI_API_KEY` in
-memory. Content capture is enabled here and disabled by default in the library.
+memory. Content capture is enabled here.
 Replace the registered prices with the rates you pay.
 
 The Runner user ID becomes `userId`, and the session ID becomes `conversation_id`.

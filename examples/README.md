@@ -1,112 +1,100 @@
 # Examples
 
-Each example is a small npm workspace package that uses `@rudderstack/ai` from this repository, the way an app would use the published package. Each has its own README (what it sends, how to run it) and a `test/e2e.test.ts`.
+Small npm workspaces that use `@rudderstack/ai` from this repository as an app would use the published package. Each example has its own README and `test/e2e.test.ts`.
 
-| Example                                                    | Shows                                                                                                                                                                                                                                                                        | Keys it needs                                            | Tested                  |
-| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------- | ----------------------- |
-| [`openai`](openai)                                         | `wrapOpenAI`, a streamed answer, `trackAction` feedback                                                                                                                                                                                                                      | `OPENAI_API_KEY`                                         | cassette, ollama, live  |
-| [`openai-responses`](openai-responses)                     | Responses API with a reasoning model: a streamed function call, `previous_response_id`, reasoning tokens, an `incomplete` answer                                                                                                                                             | `OPENAI_API_KEY`                                         | cassette, live          |
-| [`azure-openai`](azure-openai)                             | `AzureOpenAI` through `wrapOpenAI`: a deployment, streamed usage, the base model Azure reports                                                                                                                                                                               | Azure OpenAI key and endpoint                            | cassette, live          |
-| [`openrouter`](openrouter)                                 | OpenRouter through `wrapOpenAI`: the served vendor, `usage.cost`, the requested router model                                                                                                                                                                                 | `OPENROUTER_API_KEY`                                     | cassette, live          |
-| [`litellm-proxy`](litellm-proxy)                           | The LiteLLM proxy through `wrapOpenAI`: a model group that falls back, reported as one call with the served deployment and the proxy's cost                                                                                                                                  | A LiteLLM proxy                                          | cassette, litellm       |
-| [`google-genai`](google-genai)                             | `wrapGoogleGenAI`: Gemini chat function calling and a streamed answer, reported as provider `gcp.gemini`                                                                                                                                                                     | `GEMINI_API_KEY`                                         | cassette, live          |
-| [`google-adk`](google-adk)                                 | `RudderStackAdkPlugin`: real Gemini Runner, tool loop and streamed answer                                                                                                                                                                                                    | `GEMINI_API_KEY`                                         | cassette, live          |
-| [`openai-agents`](openai-agents)                           | `trackedRun`: a triage agent hands off to one of two specialists with tools; session as conversation; Responses or Chat Completions                                                                                                                                          | `OPENAI_API_KEY`                                         | cassette, manual        |
-| [`anthropic`](anthropic)                                   | `wrapAnthropic` with `messages.stream()`, `registerPrice`                                                                                                                                                                                                                    | `ANTHROPIC_API_KEY`                                      | cassette, litellm, live |
-| [`anthropic-thinking-cache`](anthropic-thinking-cache)     | Extended thinking (reasoning tokens) and a one-hour prompt cache: a write, then a read, priced at their own rates                                                                                                                                                            | `ANTHROPIC_API_KEY`                                      | cassette, live          |
-| [`anthropic-cloud`](anthropic-cloud)                       | `AnthropicBedrock` and `AnthropicVertex` through `wrapAnthropic`: `aws.bedrock` / `gcp.vertex_ai`, one price for their model IDs                                                                                                                                             | Bedrock API key, or a Vertex AI access token             | cassette, live          |
-| [`provider-retries`](provider-retries)                     | The Anthropic client retrying a 429: one call, priced once; an error once the retries are used up                                                                                                                                                                            | `ANTHROPIC_API_KEY`                                      | cassette, live          |
-| [`bedrock-converse`](bedrock-converse)                     | `wrapBedrock`: a Converse tool call, then the streamed answer                                                                                                                                                                                                                | AWS credentials and `AWS_REGION`                         | cassette, manual        |
-| [`vercel-ai-sdk`](vercel-ai-sdk)                           | `rudderstackMiddleware`, a multi-step tool loop                                                                                                                                                                                                                              | `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` (`LLM_PROVIDER`) | cassette, ollama, live  |
-| [`mastra`](mastra)                                         | `RudderStackExporter`, an Anthropic Mastra agent and a tool loop                                                                                                                                                                                                             | `ANTHROPIC_API_KEY`                                      | cassette, live          |
-| [`langchain`](langchain)                                   | `RudderStackCallbackHandler` on a LangGraph.js agent                                                                                                                                                                                                                         | `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` (`LLM_PROVIDER`) | cassette, ollama, live  |
-| [`langgraph-checkpoint`](langgraph-checkpoint)             | LangGraph.js graph on a real chat model: `Send` fan-out to a subgraph, `interrupt()` (answer `paused`), resumed in a new process from a file checkpoint as the same answer (`success`, no second prompt); `npm start`, then `npm run resume`                                 | `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` (`LLM_PROVIDER`) | cassette, ollama, live  |
-| [`deep-agents`](deep-agents)                               | Real Deep Agents (`deepagents`) across providers: a Claude `support` agent delegates through `task` to a Gemini `researcher` and a Claude `billing` subagent; per-agent usage and cost, `parent_tool`                                                                        | `ANTHROPIC_API_KEY`, `GOOGLE_API_KEY`                    | cassette, live          |
-| [`claude-agent-sdk`](claude-agent-sdk)                     | `trackedQuery` with a tool on a local MCP server over stdio or Streamable HTTP; `mcp_server` on the tool                                                                                                                                                                     | `ANTHROPIC_API_KEY`                                      | cassette, live, manual  |
-| [`claude-agent-sdk-subagents`](claude-agent-sdk-subagents) | `trackedQuery` with a `researcher` subagent launched by the `Agent` tool: per-agent usage, and the subagent's MCP tool with `parent_tool`                                                                                                                                    | `ANTHROPIC_API_KEY`                                      | cassette, manual        |
-| [`background-agent`](background-agent)                     | `aiTask`: a scheduled job for a customer account with a chained sub-task, no `userId`, automatic flush                                                                                                                                                                       | `ANTHROPIC_API_KEY`                                      | mock, manual            |
-| [`approval-loop`](approval-loop)                           | A task that pauses twice for approval and resumes from saved JSON; optional `ai_task_started`                                                                                                                                                                                |
-| [`lambda-handler`](lambda-handler)                         | An AWS Lambda handler that awaits `flush()` before returning, so the response and classification events are not lost                                                                                                                                                         | `OPENAI_API_KEY`                                         | cassette, live          |
-| [`cookieless-bot`](cookieless-bot)                         | A Slack mention (`aiInteraction`) and a daily digest (`aiTask`) with no cookies: explicit `userId`, workspace-scoped `anonymousId`, `accountId` and `conversationId`                                                                                                         | `ANTHROPIC_API_KEY`                                      | cassette, live          |
-| [`manual-interaction`](manual-interaction)                 | `startInteraction` with `recordCall`, `recordToolCall` and `end` around a plain `fetch` client that has no wrapper                                                                                                                                                           | `OPENAI_API_KEY`                                         | mock                    |
-| [`scores-evaluator`](scores-evaluator)                     | `configure({ evaluator })` with a code check and an LLM judge, plus `trackScore` for a human review: `ai_interaction_scored`                                                                                                                                                 | `OPENAI_API_KEY`                                         | mock                    |
-| [`cost-estimation`](cost-estimation)                       | `registerPrices` for `total_cost_usd` on every answer, `estimateCost` for your own estimate and a what-if on another model                                                                                                                                                   | `OPENAI_API_KEY`                                         | mock                    |
-| [`mcp-server`](mcp-server)                                 | `wrapMcpServer` on an MCP server over stdio (`npm start`) and Streamable HTTP (`npm run start:http`): OAuth identity, `request_context`, a declared tool event and `request_capability`; `npm run demo` plays the agent                                                      | none (`MCP_DEMO_TOKEN` for HTTP)                         | mock, live (data plane) |
-| [`mcp-server-clerk`](mcp-server-clerk)                     | Clerk OAuth over Streamable HTTP: verified user and organisation on MCP events                                                                                                                                                                                               | Clerk instance                                           | mock                    |
-| [`mcp-server-lowlevel`](mcp-server-lowlevel)               | `wrapMcpServer` on a low-level 1.x `Server` over stdio and Streamable HTTP: a tool call, a protocol error, a resource read and a prompt; `npm run demo` plays the agent                                                                                                      | none                                                     | mock, live (data plane) |
-| [`mcp-server-v2`](mcp-server-v2)                           | `wrapMcpServer` on `@modelcontextprotocol/server` 2.x, 2025-06-18 and 2026-07-28, stdio and stateless Streamable HTTP, `input_required` elicitation; `npm run demo` plays the agent                                                                                          | none (`MCP_DEMO_TOKEN` for HTTP)                         | mock, live (data plane) |
-| [`openai-agents-mcp`](openai-agents-mcp)                   | An OpenAI Agents SDK agent calling `mcp-server`: `rudderStackMcpToolMeta()` joins each `mcp_tool_called` to its answer on `interaction_id`, and on `trace_id` passed as the run's `traceId`                                                                                  | `OPENAI_API_KEY`                                         | mock, live (data plane) |
-| [`streaming-failures`](streaming-failures)                 | A streamed answer with two parallel tool calls, stopped by the user or by a provider error mid-stream: the status, tokens and tools seen before the failure                                                                                                                  | `ANTHROPIC_API_KEY`                                      | cassette, live (abort)  |
-| [`record-call`](record-call)                               | Manual instrumentation: a plain `fetch` to the Mistral API reported with `interaction.recordCall`, priced with `registerPrice`; a failed call with `errorTypeForError`                                                                                                       | `MISTRAL_API_KEY`                                        | mock                    |
-| [`express-middleware`](express-middleware)                 | `aiContextMiddleware` on an Express route: `anonymousId`, `userId` and session from the browser SDK's cookies, no identity in code                                                                                                                                           | `OPENAI_API_KEY`                                         | mock                    |
-| [`chat-app`](chat-app)                                     | Full stack: a Hono + Vercel AI SDK (Anthropic) chat backend with feedback, and a static page with the RudderStack JavaScript SDK whose cookies stitch browser and AI events (anonymousId and session); `RUDDERSTACK_TRACING=1` also sends its spans, joined to the AI events | `ANTHROPIC_API_KEY`                                      | mock                    |
+| Example                                                            | Shows                                                                              |
+| ------------------------------------------------------------------ | ---------------------------------------------------------------------------------- |
+| [`openai`](openai)                                                 | `wrapOpenAI`, a streamed answer, `trackAction` feedback                            |
+| [`openai-responses`](openai-responses)                             | Responses API streaming, function calls, reasoning tokens and incomplete answers.  |
+| [`azure-openai`](azure-openai)                                     | Azure deployments and streamed usage through `wrapOpenAI`.                         |
+| [`openrouter`](openrouter)                                         | OpenRouter routing and gateway-reported cost through `wrapOpenAI`.                 |
+| [`litellm-proxy`](litellm-proxy)                                   | A LiteLLM fallback reported as one call with the served deployment and cost.       |
+| [`google-genai`](google-genai)                                     | Gemini function calling and streaming through `wrapGoogleGenAI`.                   |
+| [`google-adk`](google-adk)                                         | A Gemini Runner tool loop through `RudderStackAdkPlugin`.                          |
+| [`openai-agents`](openai-agents)                                   | Agent handoffs and tools through `trackedRun`.                                     |
+| [`anthropic`](anthropic)                                           | `wrapAnthropic` with `messages.stream()`, `registerPrice`                          |
+| [`anthropic-thinking-cache`](anthropic-thinking-cache)             | Extended thinking and a one-hour prompt cache with separate prices.                |
+| [`anthropic-cloud`](anthropic-cloud)                               | Bedrock and Vertex AI clients through `wrapAnthropic`.                             |
+| [`provider-retries`](provider-retries)                             | An Anthropic 429 retry counted and priced as one call.                             |
+| [`bedrock-converse`](bedrock-converse)                             | `wrapBedrock`: a Converse tool call, then the streamed answer                      |
+| [`vercel-ai-sdk`](vercel-ai-sdk)                                   | `rudderstackMiddleware`, a multi-step tool loop                                    |
+| [`mastra`](mastra)                                                 | `RudderStackExporter`, an Anthropic Mastra agent and a tool loop                   |
+| [`langchain`](langchain)                                           | `RudderStackCallbackHandler` on a LangGraph.js agent                               |
+| [`langgraph-checkpoint`](langgraph-checkpoint)                     | A LangGraph graph that pauses and resumes from a file checkpoint.                  |
+| [`deep-agents`](deep-agents)                                       | Deep Agents delegation across Claude and Gemini with per-agent usage and cost.     |
+| [`claude-agent-sdk`](claude-agent-sdk)                             | A Claude agent calling a local MCP server through `trackedQuery`.                  |
+| [`claude-agent-sdk-subagents`](claude-agent-sdk-subagents)         | A Claude subagent through `trackedQuery` with usage and MCP tool attribution.      |
+| [`background-agent`](background-agent)                             | A scheduled `aiTask` with a chained sub-task and automatic flush.                  |
+| [`approval-loop`](approval-loop)                                   | A task that pauses twice for approval and resumes from saved JSON.                 |
+| [`lambda-handler`](lambda-handler)                                 | A Lambda handler that flushes response and classification events before returning. |
+| [`cookieless-bot`](cookieless-bot)                                 | A Slack mention and daily digest with explicit identity and no cookies.            |
+| [`manual-interaction`](manual-interaction)                         | Manual interaction tracking around a plain `fetch` client.                         |
+| [`scores-evaluator`](scores-evaluator)                             | Code checks, an LLM judge and human review through `trackScore`.                   |
+| [`cost-estimation`](cost-estimation)                               | Registered prices and `estimateCost` for a what-if comparison.                     |
+| [`mcp-server`](mcp-server)                                         | An MCP server tracked over stdio and Streamable HTTP.                              |
+| [`mcp-server-clerk`](mcp-server-clerk)                             | A Clerk-protected MCP server with verified user and organisation identity.         |
+| [`mcp-server-lowlevel`](mcp-server-lowlevel)                       | A low-level MCP server tracked over stdio and Streamable HTTP.                     |
+| [`mcp-server-v2`](mcp-server-v2)                                   | An MCP 2.x server with protocol revisions and elicitation.                         |
+| [`openai-agents-mcp`](openai-agents-mcp)                           | An agent and MCP server joined by interaction and trace IDs.                       |
+| [`streaming-failures`](streaming-failures)                         | A user-aborted stream and a provider error with partial usage.                     |
+| [`record-call`](record-call)                                       | A plain Mistral `fetch` call reported with `recordCall`.                           |
+| [`express-middleware`](express-middleware)                         | Browser cookie identity on an Express route through `aiContextMiddleware`.         |
+| [`chat-app`](chat-app)                                             | A Hono chat app with browser cookie identity, feedback and optional tracing.       |
+| [`tracing-openai-instrumentation`](tracing-openai-instrumentation) | OpenAI instrumentation spans exported through `registerTracing`.                   |
+| [`tracing-vercel-ai-sdk`](tracing-vercel-ai-sdk)                   | AI SDK agent, model and tool spans through `registerVercelAISDKTracing`.           |
+| [`tracing-express-chat`](tracing-express-chat)                     | An Express chat endpoint traced per request and flushed on `SIGTERM`.              |
+| [`tracing-nextjs`](tracing-nextjs)                                 | A Next.js route with tracing joined to product events and `waitUntil(flush())`.    |
 
-Every example also needs `RUDDERSTACK_WRITE_KEY` and `RUDDERSTACK_DATA_PLANE_URL` (a RudderStack source's write key and your data plane URL).
+## Setup
 
-**Tested** says where the example runs besides your own machine ([Tests](#tests)): `mock` and `cassette` in `npm run test:examples` (every pull request), `ollama` and `litellm` in their CI tiers (every pull request), `live` in the nightly `Live examples` workflow, `manual` in that workflow's manual run.
-
-Common to all examples:
-
-- **Identity:** each sends `userId` and an `anonymousId` (except `background-agent`, whose events are the system's: `anonymousId: ai_system`, with the human in `on_behalf_of`, and `express-middleware`, which reads both from cookies). The simple examples use a placeholder (`3f2b8c1e-7a4d-4e9b-b6c5-0d1e2f3a4b5c`); in your app, read it from the browser SDK's cookies with `@rudderstack/ai/middleware`, as `chat-app` and `express-middleware` do.
-- **Content capture is on** (`captureContent: true`), so events carry `prompt_text` and `response_text` (the MCP servers send no text). The library default is off; review for PII before enabling it in production.
-- **Errors:** a failing provider call (for example a 429, which maps to `error_type: rate_limit`) still produces `ai_response_received` with `response_status: error`; the scripts print one line, flush the RudderStack client and exit with code 1, and `chat-app` shows the failure in the chat. When the data plane is unreachable, scripts that call `analytics.flush()` print `RudderStack flush failed: …` and exit with code 1; those that rely on the SDK's `flush()` or `aiTask` (which never throw) show only the RudderStack client's `[Rudder] error` lines.
-- **Provider:** `vercel-ai-sdk`, `langchain` and `langgraph-checkpoint` use `LLM_PROVIDER=anthropic|openai` (default `anthropic` when `ANTHROPIC_API_KEY` is set). `chat-app` uses Anthropic; set `RUDDERSTACK_JS_WRITE_KEY` to a JavaScript source's key for its browser SDK (a server source's key is rejected), and optionally `RUDDERSTACK_CONFIG_URL`.
-
-## Run one against the real APIs
-
-From the repository root:
+Use Node 24 to run TypeScript directly. From the repository root:
 
 ```sh
 npm ci
-npm run build                  # the examples import the built package
+npm run build
 cd examples/openai
-cp .env.example .env           # then fill in real values; .env is gitignored
+cp .env.example .env
 npm start
 ```
 
-`npm start` runs `node --env-file-if-exists=.env src/index.ts` (`src/server.ts` for the servers: `chat-app`, `express-middleware`, `tracing-express-chat`); Node 24 runs the TypeScript directly. `tracing-nextjs` runs with `npm run dev` (or `npm run build`, then `npm start`). Each example's README lists its other scripts and settings.
+Choose an example directory in place of `openai`. Fill in its provider credentials in `.env`. Set `RUDDERSTACK_WRITE_KEY` to your RudderStack source's write key. Set `RUDDERSTACK_DATA_PLANE_URL` to your data plane URL. `.env` is gitignored.
+
+`npm start` runs `node --env-file-if-exists=.env src/index.ts`. `chat-app`, `express-middleware` and `tracing-express-chat` use `src/server.ts`. Each README lists different commands and settings.
+
+Content capture is off by default. With capture off, events carry no prompt or answer text. Examples that enable `captureContent: true` send `prompt_text` and `response_text`. Review for PII before enabling it in production. MCP servers send no text. MCP tool arguments and results are never sent.
+
+The simple examples use the placeholder `anonymousId` `3f2b8c1e-7a4d-4e9b-b6c5-0d1e2f3a4b5c`. In your app, forward the browser SDK's `rudderanalytics.getAnonymousId()` to join the same user journey. `@rudderstack/ai/middleware` reads identity from the browser SDK's cookies, as `chat-app` and `express-middleware` show.
+
+A failing provider call still produces `ai_response_received` with `response_status: error`. A 429 maps to `error_type: rate_limit`. Command-line scripts print one line, flush the RudderStack client and exit 1. `chat-app` shows the failure in the chat.
+
+Scripts that call `analytics.flush()` print `RudderStack flush failed: …` and exit 1 when delivery fails. The SDK's `flush()` and `aiTask` never throw. Failed delivery through them shows the client's `[Rudder] error` lines.
 
 ## Tests
 
-### Mock and cassette: `npm run test:examples`
-
-`npm run test:examples` (from the root, after `npm run build`; config `vitest.examples.config.ts`, which runs `examples/*/test/**/*.test.ts`) starts every example as a real child process with:
-
-- the provider base URL (`OPENAI_BASE_URL`, `ANTHROPIC_BASE_URL`, `GEMINI_BASE_URL`, `MISTRAL_BASE_URL`, `AWS_ENDPOINT_URL_BEDROCK_RUNTIME`, ...) pointing at a local mock LLM server (`testkit/src/mock-llm-server.ts`) that speaks the OpenAI (Chat Completions and Responses), Anthropic, Gemini and Bedrock Converse HTTP APIs, so the real SDKs, frameworks and the Claude Code binary run unchanged;
-- `RUDDERSTACK_DATA_PLANE_URL` pointing at a local mock data plane (`testkit/src/mock-data-plane.ts`) that receives the batches the real `@rudderstack/rudder-sdk-node` client sends.
-
-**mock** examples get scripted replies from the mock server. **cassette** examples have it replay recorded provider traffic, and their test derives the expected event values (tokens, models, status, tools) from that recording ([`spec/fixtures/CASSETTE-FORMAT.md`](../spec/fixtures/CASSETTE-FORMAT.md)): `spec/fixtures/cassettes/examples/node-<example>.json`, and for `openai-agents`, `google-genai` and `bedrock-converse` the shared `spec/fixtures/cassettes/openai-agents-triage-*.json`, `google-genai.json` and `bedrock-converse.json`. A cassette with `synthetic: true` is written from the provider's documented examples until a live run records it. `bedrock-converse` runs the real `BedrockRuntimeClient` with dummy credentials, so CI needs no AWS account.
-
-Each test checks the received events against `spec/ai-events-v0.4.schema.json`, and span events (`ai_otel_span`) against `spec/ai-otel-span-v0.1.schema.json` plus a strict OTLP/JSON check. The MCP examples are checked field by field (`test/expected.ts`).
-
-To run one example's test, pass its directory (the trailing slash keeps `examples/openai/` from also matching `openai-agents`):
+Run from the repository root after the build in [Setup](#setup):
 
 ```sh
-npx vitest run --config vitest.examples.config.ts examples/openai/
+npm run test:examples
 ```
 
-### Local models: `npm run test:examples:ollama` and `npm run test:examples:litellm`
+`vitest.examples.config.ts` discovers `examples/*/test/**/*.test.ts`. Tests start real example processes against the mock LLM server and mock data plane. Provider base URLs point at `testkit/src/mock-llm-server.ts`. It speaks OpenAI Chat Completions and Responses, Anthropic, Gemini and Bedrock Converse. `RUDDERSTACK_DATA_PLANE_URL` points at `testkit/src/mock-data-plane.ts`. Real provider SDKs and the Claude Code binary run unchanged.
 
-`scripts/run-tier.mjs` runs examples against a real model server through a recording proxy, with the mock data plane, and checks every event against the recorded traffic:
+Mock tests use scripted replies. Cassette tests replay recorded traffic and derive expected tokens, models, status and tools from it. See [cassette format](../spec/fixtures/CASSETTE-FORMAT.md). Recordings live in `spec/fixtures/cassettes/examples/node-<example>.json`. Some examples use shared cassettes, listed in their READMEs. `synthetic: true` marks traffic written from provider documentation until a live run records it. Bedrock tests use dummy credentials and need no AWS account.
 
-- **ollama**: `openai`, `vercel-ai-sdk`, `langchain` and `langgraph-checkpoint` against Ollama on `127.0.0.1:11434` serving `qwen3:1.7b` (OpenAI API).
-- **litellm**: `anthropic` and `litellm-proxy` against a LiteLLM proxy on `127.0.0.1:4000` (`testkit/litellm/config.yaml`), which falls back to the same local model.
+Tests check product events against `spec/ai-events-v0.4.schema.json`. Span events use `spec/ai-otel-span-v0.1.schema.json` and a strict OTLP/JSON check. MCP events are also checked field by field in `test/expected.ts`.
 
-CI runs both on every pull request. Pass example names after the tier to run only those: `node scripts/run-tier.mjs ollama openai`.
+Each README keeps its exact test command. A trailing slash keeps `examples/openai/` from also matching `openai-agents`.
 
-### Real APIs: `npm run test:examples:live`
+```sh
+npm run test:examples:ollama
+npm run test:examples:litellm
+npm run test:examples:live
+```
 
-The same script against the real provider APIs: every example marked `live` whose keys are set (others print `skipped, no key (...)`), each recording written to `artifacts/cassettes/examples/node-<example>.json`, under the committed cassette's name so promoting it is a copy. `streaming-failures` runs only the user abort live. It also runs the MCP examples (`live (data plane)`) against the real data plane when `RUDDERSTACK_WRITE_KEY` and `RUDDERSTACK_DATA_PLANE_URL` are set (plus `OPENAI_API_KEY` for `openai-agents-mcp`), and prints `skipped, not set (...)` with the missing names otherwise.
+`scripts/run-tier.mjs` uses a recording proxy and checks events against recorded traffic. The Ollama tier runs `qwen3:1.7b` through the OpenAI API at `127.0.0.1:11434`. The LiteLLM tier uses `testkit/litellm/config.yaml` at `127.0.0.1:4000` and falls back to that local model. Both use the mock data plane. The Ollama tier runs `openai`, `vercel-ai-sdk`, `langchain` and `langgraph-checkpoint`. The LiteLLM tier runs `anthropic` and `litellm-proxy`. CI runs mock, cassette and both local tiers on every pull request.
 
-The `Live examples` workflow runs this nightly and on demand. Its manual run also starts each `manual` example with `npm start` against the real APIs and RudderStack, skipping one whose secrets are not configured. `chat-app`, `express-middleware`, `tracing-express-chat` and `tracing-nextjs` are long-running servers and run only in `npm run test:examples`.
+Pass example names to select runs: `node scripts/run-tier.mjs ollama openai`.
 
-## Advanced: OpenTelemetry export
+The live tier runs examples whose provider keys are set. Missing keys produce `skipped, no key (...)`. Recordings go to `artifacts/cassettes/examples/node-<example>.json` under the committed cassette's name, so promotion is a copy. MCP live runs use the real data plane when RudderStack credentials are set. Missing credentials produce `skipped, not set (...)`.
 
-These send OpenTelemetry AI spans to RudderStack as `ai_otel_span` events ([docs/tracing.md](../docs/tracing.md)).
-
-| Example                                                            | Shows                                                                                                                                                                        | Keys it needs                           | Tested       |
-| ------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------- | ------------ |
-| [`tracing-openai-instrumentation`](tracing-openai-instrumentation) | `registerTracing` with `@opentelemetry/instrumentation-openai`: GenAI spans as `ai_otel_span` events                                                                         | `OPENAI_API_KEY`                        | mock, manual |
-| [`tracing-vercel-ai-sdk`](tracing-vercel-ai-sdk)                   | `registerVercelAISDKTracing`: every AI SDK step, model call and tool call as a span event                                                                                    | `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` | mock, manual |
-| [`tracing-express-chat`](tracing-express-chat)                     | An Express chat endpoint on the Vercel AI SDK, traced per request and flushed on `SIGTERM`                                                                                   | `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` | mock         |
-| [`tracing-nextjs`](tracing-nextjs)                                 | A Next.js route handler: `@vercel/otel` with RudderStack's span processor, `LegacyOpenTelemetry`, spans joined to `aiInteraction`'s product events, and `waitUntil(flush())` | `OPENAI_API_KEY` or `ANTHROPIC_API_KEY` | mock         |
+The `Live examples` workflow runs nightly and on demand. Manual workflow runs also start the other command-line examples with `npm start` when their secrets are configured. Long-running servers run only in `npm run test:examples`. Each README lists its live commands and limits.

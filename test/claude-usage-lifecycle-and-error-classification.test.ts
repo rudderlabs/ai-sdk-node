@@ -1,7 +1,10 @@
+import type { SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import type { SDKMessage, SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
 import { describe, expect, it, vi } from 'vitest';
+import errors from '../spec/fixtures/classify-errors-v0.1.json' with { type: 'json' };
+import titleFixture from '../spec/fixtures/claude-title-call-v0.1.json' with { type: 'json' };
+import { trackMessages, usageSnapshot } from '../src/claude-agent-sdk/index.ts';
 import {
   aiInteraction,
   classifyError,
@@ -9,26 +12,14 @@ import {
   startInteraction,
   trackAction,
 } from '../src/index.ts';
-import { trackMessages, usageSnapshot } from '../src/claude-agent-sdk/index.ts';
-import titleFixture from '../spec/fixtures/claude-title-call-v0.1.json' with { type: 'json' };
-import errors from '../spec/fixtures/classify-errors-v0.1.json' with { type: 'json' };
 import { setup } from './helpers.ts';
+import { consumeMessages, sdkErrorStream, titleCallTurn } from './stream-helpers.ts';
 
-function turn(): SDKMessage[] {
-  const session_id = randomUUID();
-  return structuredClone(titleFixture.messages).map((m) => ({ ...m, session_id })) as SDKMessage[];
-}
+const turn = titleCallTurn(titleFixture);
 
-async function* stream(items: SDKMessage[], error?: Error): AsyncGenerator<SDKMessage> {
-  yield* items;
-  if (error) throw error;
-}
+const stream = sdkErrorStream;
 
-async function consume(messages: AsyncIterable<SDKMessage>): Promise<SDKMessage[]> {
-  const seen = [];
-  for await (const message of messages) seen.push(message);
-  return seen;
-}
+const consume = consumeMessages;
 
 describe('SDK-6031 Claude usage lifecycle', () => {
   it('calls the snapshot callback at stream close after unfinished-turn cleanup', async () => {

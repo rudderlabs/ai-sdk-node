@@ -1,4 +1,5 @@
-// SDK-6017 (D2): a tool call the pause waits on is counted once, in the segment that runs it.
+import { pauseAndContinue } from './interaction-helpers.ts';
+// a tool call the pause waits on is counted once, in the segment that runs it.
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   startInteraction,
@@ -23,14 +24,7 @@ const toolEvents = (a: FakeAnalytics, event: string) =>
 
 describe.each(['in-process', 'json'] as const)('a tool the pause waits on (%s)', (mode) => {
   // Pauses, then continues in process or in an interaction restored from the JSON snapshot.
-  const continued = (i: Interaction): Interaction => {
-    const snapshot = i.pause();
-    if (mode === 'in-process') {
-      i.resume();
-      return i;
-    }
-    return startInteraction({ resume: portable(snapshot) });
-  };
+  const continued = pauseAndContinue(mode, portable);
 
   it('is counted once, after resume, with its declared event fired once', () => {
     const a = setup({ eventRules: { tools: { approve_me: 'Approved' } }, toolBreakdown: true });
@@ -197,15 +191,7 @@ it.each(['in-process', 'json'] as const)(
 );
 
 describe.each(['in-process', 'json'] as const)('a duration-only result (%s)', (mode) => {
-  const continued = (i: Interaction): Interaction => {
-    // A fresh snapshot: the one taken at the pause predates the result.
-    const snapshot = i.pause();
-    if (mode === 'in-process') {
-      i.resume();
-      return i;
-    }
-    return startInteraction({ resume: portable(snapshot) });
-  };
+  const continued = pauseAndContinue(mode, portable);
 
   it('recorded while paused ends the wait: the next pause counts the tool', () => {
     const a = setup({ eventRules: { tools: { approve_me: 'Approved' } } });
@@ -436,14 +422,7 @@ describe.each(['in-process', 'json'] as const)(
         toolBreakdown: true,
         onError: () => undefined,
       });
-    const continued = (i: Interaction): Interaction => {
-      const snapshot = i.pause();
-      if (mode === 'in-process') {
-        i.resume();
-        return i;
-      }
-      return startInteraction({ resume: portable(snapshot) });
-    };
+    const continued = pauseAndContinue(mode, portable);
     // One settled tool fills the cap; the next one is recorded past it.
     const started = (): Interaction => {
       const i = startInteraction({ userId: 'u' });

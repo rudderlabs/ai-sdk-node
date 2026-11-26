@@ -8,10 +8,11 @@ import {
   ValidationException,
 } from '@aws-sdk/client-bedrock-runtime';
 import { describe, expect, it, vi } from 'vitest';
-import { aiInteraction } from '../src/index.ts';
 import { wrapBedrock } from '../src/bedrock/index.ts';
 import { Interaction } from '../src/core/interaction.ts';
+import { aiInteraction } from '../src/index.ts';
 import { setup } from './helpers.ts';
+import { errorStream } from './stream-helpers.ts';
 
 type Reply = unknown;
 type ReplyFn = (command: unknown, options?: unknown) => unknown;
@@ -57,10 +58,7 @@ const usage = {
   cacheWriteInputTokens: 5,
 };
 
-async function* chunks(values: unknown[], error?: Error): AsyncGenerator {
-  yield* values;
-  if (error) throw error;
-}
+const chunks = errorStream;
 
 const answer = (stopReason: string, text = 'done') => ({
   output: { message: { role: 'assistant', content: [{ text }] } },

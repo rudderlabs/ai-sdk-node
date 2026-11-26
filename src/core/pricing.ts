@@ -146,9 +146,6 @@ export function clearPrices(): void {
   state.prices.clear();
 }
 
-// What may follow a registered name on the same model: dates, snapshot numbers, versions and
-// tags (`-2024-08-06`, `-20251001`, `-0613`, `-001`, `-v2`, `:0`, `@20241022`, `-latest`), never
-// a word such as `-mini`, which names another model. Shared with the Python SDK.
 // Labels naming the same service share prices: `google` and `google.vertex` (the Google Gen AI
 // labels before 0.5.0) stay accepted for `gcp.gemini` and `gcp.vertex_ai`. The Gemini API and
 // Vertex AI are priced separately.
@@ -174,7 +171,7 @@ const BEDROCK_PROFILES = ['us.', 'us-gov.', 'eu.', 'apac.', 'jp.', 'au.', 'in.',
  * `claude-sonnet-4-5`; the literal ID wins a tie); for `azure.ai.openai` a deployment name
  * mapped with `configure({ azureDeploymentModels })` is priced as its base model.
  */
-export function lookupPrice(
+function lookupPrice(
   provider: string | null | undefined,
   model: string | null | undefined,
 ): Price | undefined {

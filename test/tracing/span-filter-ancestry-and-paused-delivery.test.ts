@@ -152,7 +152,7 @@ it.each(['redactor', 'tool callback'] as const)(
       emitLlmCalls: true,
       redact: (text) => {
         if (text === 'pause answer' && source === 'redactor') add();
-        // No ID: the pause does not wait on it (SDK-6017), so its rules run at pause.
+        // No ID: the pause does not wait on it, so its rules run at pause.
         if (text === 'pause answer' && source === 'tool callback')
           i.recordToolCall(1, [{ name: 'lookup' }]);
         return text;

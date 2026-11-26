@@ -1,18 +1,8 @@
-import { PassThrough } from 'node:stream';
-import {
-  Server as V2Server,
-  createMcpHandler,
-  ProtocolError,
-  InMemoryTransport as V2Memory,
-  WebStandardStreamableHTTPServerTransport,
-} from '@modelcontextprotocol/server';
-import { StdioServerTransport as V2Stdio } from '@modelcontextprotocol/server/stdio';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
-import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
-import { readFileSync } from 'node:fs';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import { SSEServerTransport } from '@modelcontextprotocol/sdk/server/sse.js';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import {
   CallToolRequestSchema,
   ErrorCode,
@@ -21,12 +11,23 @@ import {
   McpError,
   ReadResourceRequestSchema,
 } from '@modelcontextprotocol/sdk/types.js';
+import {
+  createMcpHandler,
+  ProtocolError,
+  InMemoryTransport as V2Memory,
+  Server as V2Server,
+  WebStandardStreamableHTTPServerTransport,
+} from '@modelcontextprotocol/server';
+import { StdioServerTransport as V2Stdio } from '@modelcontextprotocol/server/stdio';
+import { readFileSync } from 'node:fs';
+import { PassThrough } from 'node:stream';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { configure } from '../src/index.ts';
 import { wrapMcpServer, type WrapMcpServerOptions } from '../src/mcp/index.ts';
 import { resetMcpMemory } from '../src/mcp/memory.ts';
 import { errorMessage } from '../src/mcp/util.ts';
 import { setup } from './helpers.ts';
+import { rpcClient, scopedToolCall } from './mcp-helpers.ts';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- raw JSON-RPC requests and results */
 /* eslint-disable @typescript-eslint/no-deprecated -- the low-level Server returns JSON-RPC errors as sent */
@@ -91,15 +92,8 @@ async function server(
     () => client.close(),
     () => low.close(),
   );
-  let nextId = 0;
-  async function rpc(method: string, params: Record<string, unknown>) {
-    const id = ++nextId;
-    const reply = new Promise<any>((resolve) => replies.set(id, resolve));
-    await client.send({ jsonrpc: '2.0', id, method, params } as any);
-    const message = await reply;
-    await new Promise((resolve) => setImmediate(resolve));
-    return message;
-  }
+
+  const rpc = rpcClient(client, replies);
   return { analytics, rpc };
 }
 
@@ -516,18 +510,7 @@ it.each(
     closers.push(() => low.close());
     vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
     const at = (n: number) => vi.setSystemTime(10_000 + n);
-    const call = (id: number) => ({
-      jsonrpc: '2.0',
-      id,
-      method: 'tools/call',
-      params: {
-        name: 'lookup',
-        arguments: {},
-        ...(scope === 'interaction'
-          ? { _meta: { 'com.rudderstack/interaction_id': '3f2c8a9e-5b1d-4c7a-9e2f-6a8b0c1d2e3f' } }
-          : {}),
-      },
-    });
+    const call = scopedToolCall(scope);
     at(0);
     transport.onmessage(call(1));
     await new Promise((done) => setImmediate(done));

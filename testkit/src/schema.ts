@@ -53,10 +53,7 @@ export interface TrackedEvent {
   [key: string]: unknown;
 }
 
-/**
- * Returns the problems with one emitted event (empty when it conforms): spec schema,
- * identity and `context.wrapperLibrary` (including `specVersion`).
- */
+/** Lists schema, identity and wrapper-library problems in an emitted event. */
 export function schemaErrors(event: TrackedEvent, expectedVersion?: string): string[] {
   const errors: string[] = [];
   const name = event.event ?? '';

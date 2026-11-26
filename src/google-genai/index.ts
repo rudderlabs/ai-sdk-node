@@ -52,7 +52,6 @@ import {
   type Wrapped,
 } from '../internal/intercept.js';
 
-/** Options for {@link wrapGoogleGenAI}. */
 export interface WrapGoogleGenAIOptions extends CallOptions {
   /** RudderStack client for calls made through this wrapper when no interaction or context names one. */
   analytics?: AnalyticsClient | undefined;
@@ -235,10 +234,7 @@ function applyPartialArg(args: Record<string, unknown>, partial: PartialArg): vo
   target[leaf] = typeof value === 'string' && typeof current === 'string' ? current + value : value;
 }
 
-/**
- * Whether `err` came from a request, not from the SDK's own work between requests (a tool): the
- * SDK's ApiError, an HTTP status, or a failed fetch.
- */
+/** Request failures have an ApiError, an HTTP status, or a failed fetch; tool failures do not. */
 function fromRequest(err: unknown): boolean {
   if (!err || typeof err !== 'object') return false;
   const e = err as { name?: unknown; message?: unknown; status?: unknown };
@@ -471,11 +467,9 @@ export function wrapGoogleGenAI<T extends object>(
       if (!resolved) return original.apply(owner, args);
       const { model, request, interaction, ephemeral, inputMessages, wrapperSpan, capturedValues } =
         resolved;
-      // The request's own contents become the call's `input_messages`; the caller's are never changed.
       const callDetails: CallDetails = inputMessages
         ? { ...scopedDetails, inputMessages }
         : scopedDetails;
-      callDetails.capturedValues = capturedValues;
       callDetails.capturedValues = capturedValues;
       callDetails.wrapperSpan = wrapperSpan;
       if (state.config.emitSpans && isWrapperMethod(original))

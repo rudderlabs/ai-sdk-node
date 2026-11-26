@@ -12,7 +12,7 @@ const { filterAudit } = await import(
 );
 const skipMessage =
   'GHSA-fc5q-39xc-vjpf was skipped: no patched picomatch exists (advisory range <=4.0.7).';
-// Reports from the review repro harness, retaining count and advisory fields.
+// Report parsing retains counts and advisory fields.
 interface Advisory {
   name: string;
   title: string;

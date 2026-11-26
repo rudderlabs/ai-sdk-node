@@ -4,20 +4,12 @@ Wraps an AWS SDK v3 `BedrockRuntimeClient` with `wrapBedrock` and runs one answe
 
 ## Run
 
-From the repository root, build the package once (`npm run build`), then:
-
-```sh
-cd examples/bedrock-converse
-cp .env.example .env    # AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_REGION, RUDDERSTACK_WRITE_KEY, RUDDERSTACK_DATA_PLANE_URL
-npm start
-```
+[Setup](../README.md#setup). Set `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_REGION`.
 
 - Any source of the AWS default credential chain works (for example `AWS_PROFILE`); `AWS_SESSION_TOKEN` for temporary credentials. `AWS_REGION` defaults to `us-east-1`.
 - `BEDROCK_MODEL_ID` selects another model or inference profile (default `us.anthropic.claude-sonnet-4-5-20250929-v1:0`).
 
 ## Test without keys
-
-From the repository root:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/bedrock-converse/
@@ -34,9 +26,9 @@ Runs the real `BedrockRuntimeClient` against the mock LLM server (`AWS_ENDPOINT_
 
 Every event carries `context.wrapperLibrary.integration` = `bedrock`.
 
-No live run: the example is not in the live tier (`scripts/run-tier.mjs`).
+The example is not in the live tier (`scripts/run-tier.mjs`). The manual `Live examples` workflow runs `npm start`.
 
 ## Notes
 
-- Content capture is off (the library default), so events carry no prompt or answer text.
+- Content capture is off.
 - Errors: a failing call (for example a `ThrottlingException`) still produces `ai_response_received` with `response_status: error` and `error_type: rate_limit`; the script prints one line, flushes the RudderStack client and exits with code 1.

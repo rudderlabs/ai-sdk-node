@@ -1,27 +1,18 @@
-import { randomUUID } from 'node:crypto';
 import type { SDKMessage, SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
+import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { registerPrice, startInteraction } from '../src/index.ts';
-import { trackMessages } from '../src/claude-agent-sdk/index.ts';
-import titleFixture from '../spec/fixtures/claude-title-call-v0.1.json' with { type: 'json' };
 import restoredFixture from '../spec/fixtures/claude-restored-usage-v0.1.json' with { type: 'json' };
+import titleFixture from '../spec/fixtures/claude-title-call-v0.1.json' with { type: 'json' };
+import { trackMessages } from '../src/claude-agent-sdk/index.ts';
+import { registerPrice, startInteraction } from '../src/index.ts';
 import { setup } from './helpers.ts';
+import { consumeMessages, sdkErrorStream, titleCallTurn } from './stream-helpers.ts';
 
-function turn(): SDKMessage[] {
-  const session_id = randomUUID();
-  return structuredClone(titleFixture.messages).map((m) => ({ ...m, session_id })) as SDKMessage[];
-}
+const turn = titleCallTurn(titleFixture);
 
-async function* stream(items: SDKMessage[], error?: Error): AsyncGenerator<SDKMessage> {
-  yield* items;
-  if (error) throw error;
-}
+const stream = sdkErrorStream;
 
-async function consume(messages: AsyncIterable<SDKMessage>): Promise<SDKMessage[]> {
-  const seen = [];
-  for await (const message of messages) seen.push(message);
-  return seen;
-}
+const consume = consumeMessages;
 
 describe('SDK-6031 Claude usage', () => {
   it.each(restoredFixture.cases)(

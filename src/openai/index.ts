@@ -33,7 +33,6 @@ import {
   type Wrapped,
 } from '../internal/intercept.js';
 
-/** Options for {@link wrapOpenAI}. */
 export interface WrapOpenAIOptions extends CallOptions {
   /** RudderStack client for calls made through this wrapper when no interaction or context names one. */
   analytics?: AnalyticsClient | undefined;
@@ -271,10 +270,7 @@ function responsesInputMessages(params: Record<string, unknown>): GenAiMessage[]
   ]);
 }
 
-/**
- * The finish reason `chat.completions.parse()` throws on after the call returned (any choice cut off
- * or filtered): the app gets an exception, so the answer fails. A completed call otherwise succeeds.
- */
+/** Parse helpers throw on length or filtering after a billed response, so the answer fails. */
 function parseThrows(response: ChatResponse, options: unknown): string | undefined {
   const opts = options as
     | { __metadata?: { helperMethod?: unknown }; headers?: Record<string, unknown> }

@@ -82,10 +82,7 @@ export function runExample(
   };
 }
 
-/**
- * Environment that points an example at the mock LLM server and the mock data plane
- * instead of the real APIs. Variable names match the examples' `.env.example`.
- */
+/** Points example API and data-plane requests at the mock servers. */
 export function mockEnv(
   llm: { openaiBaseUrl: string; anthropicBaseUrl: string; googleBaseUrl: string },
   dataPlane: { url: string },

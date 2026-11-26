@@ -4,19 +4,11 @@ The Anthropic client retries a throttled call (429, then success) inside one `me
 
 ## Run
 
-From the repository root, build the package once (`npm run build`), then:
-
-```sh
-cd examples/provider-retries
-cp .env.example .env    # fill in ANTHROPIC_API_KEY, RUDDERSTACK_WRITE_KEY and RUDDERSTACK_DATA_PLANE_URL
-npm start
-```
+[Setup](../README.md#setup). Set `ANTHROPIC_API_KEY`.
 
 `ANTHROPIC_BASE_URL` points the client at another Anthropic API endpoint.
 
 ## Test without keys
-
-From the repository root:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/provider-retries/
@@ -40,4 +32,4 @@ npm run test:examples:live -- provider-retries
 
 ## Notes
 
-- Content capture is on, so events carry prompt and answer text. The library default is off: review for PII before enabling it in production.
+- Content capture is on.

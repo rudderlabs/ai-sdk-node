@@ -4,20 +4,12 @@ Wraps an `openai` client with `wrapOpenAI` and uses the Responses API with a rea
 
 ## Run
 
-From the repository root, build the package once (`npm run build`), then:
-
-```sh
-cd examples/openai-responses
-cp .env.example .env    # OPENAI_API_KEY, RUDDERSTACK_WRITE_KEY, RUDDERSTACK_DATA_PLANE_URL
-npm start
-```
+[Setup](../README.md#setup). Set `OPENAI_API_KEY`.
 
 - `OPENAI_MODEL`: another reasoning model (default `gpt-5-mini`; the price in `src/prices.ts` is registered under whichever model runs).
 - `OPENAI_BASE_URL`: another OpenAI API endpoint.
 
 ## Test without keys
-
-From the repository root:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/openai-responses/
@@ -44,5 +36,4 @@ npm run test:examples:live -- openai-responses
 
 ## Notes
 
-- Content capture is on, so events carry prompt and answer text. The library default is off; review for PII before enabling it in production.
-- The `anonymousId` is a placeholder: forward the one your browser SDK generated.
+- Content capture is on.

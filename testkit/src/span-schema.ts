@@ -20,10 +20,7 @@ export const SPAN_SCHEMA_PATH = new URL(
 const ajv = new Ajv2020({ strict: false, allErrors: true });
 const validate = ajv.compile(JSON.parse(readFileSync(SPAN_SCHEMA_PATH, 'utf8')));
 
-/**
- * Normalises an event built by the SDK (before the RudderStack client adds `type` and serialises
- * dates) to its wire form, so schema validation sees what the data plane would.
- */
+/** Normalises SDK events to their data-plane wire form for schema validation. */
 export function toWireEvent(event: object): TrackedEvent {
   return JSON.parse(JSON.stringify({ type: 'track', ...event })) as TrackedEvent;
 }

@@ -132,9 +132,8 @@ const logFlushError: FlushErrorLogger = (error) =>
   debugError('analytics flush failed (ignored)', error);
 
 /**
- * Errors from clients' flush() while the caller waits. One that arrives after the caller stopped
- * waiting (a flush that outlived the deadline) is reported as `flush_failed` right away, so it still
- * reaches `onError`. Each error is reported once.
+ * Collect flush errors while open; after closure, immediately report late errors to `onError`
+ * as `flush_failed`. Report each error once.
  */
 class Failures {
   readonly #items: unknown[] = [];
@@ -147,7 +146,6 @@ class Failures {
     else this.#items.push(error);
   };
 
-  /** Stops collecting; the errors collected so far. */
   close(): unknown[] {
     this.#closed = true;
     return this.#items.splice(0);
@@ -155,11 +153,10 @@ class Failures {
 }
 
 /**
- * Hands the first error a client's flush() failed with to `onError` as `flush_failed`, unchanged;
- * `false` when there was one. The SDK's flush already sent (or dropped) what the client held, so the
- * app's own later flush() finds an empty queue: without this, the client's error would be lost to it.
+ * Report the first flush error unchanged as `flush_failed` and return `false`: the app's later
+ * flush finds an empty queue and cannot recover that error.
  */
-export function noFailure(failures: unknown[], where: string): boolean {
+function noFailure(failures: unknown[], where: string): boolean {
   if (!failures.length) return true;
   reportError('flush_failed', where, failures[0]);
   return false;
@@ -168,18 +165,18 @@ export function noFailure(failures: unknown[], where: string): boolean {
 /** Default for `flush()` and `shutdown()`: one deadline for classifications and every client. */
 export const CLIENT_FLUSH_TIMEOUT_MS = 10_000;
 /** Longest an `aiTask` waits on its classification and flush when it ends. */
-export const TASK_FLUSH_TIMEOUT_MS = 2_000;
+const TASK_FLUSH_TIMEOUT_MS = 2_000;
 /** Pause before flushing again when a flush left the queue as it was (a failing data plane). */
 const RETRY_DELAY_MS = 50;
 
 /** One timer for a whole flush: `expired` turns true when it fires; `wait` settles then. */
-export interface Deadline {
+interface Deadline {
   readonly expired: boolean;
   readonly wait: Promise<false>;
   clear(): void;
 }
 
-export function deadline(ms: number): Deadline {
+function deadline(ms: number): Deadline {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const d = {
     expired: false,
@@ -204,12 +201,11 @@ const queued = (client: unknown): number | undefined => {
 };
 
 /**
- * Flushes one RudderStack client until its queue is empty, by `until`: rudder-sdk-node before
- * 3.0.16 sends one batch per `flush()`, so it is called again while events are queued. Promise-,
- * callback- and synchronous clients all settle. Never rejects; `false` when the deadline came first
- * (the flush itself goes on). A flush() that fails ends the drain; its error goes to `onError`.
+ * Drain the queue by the shared deadline, repeating flush for pre-3.0.16 single-batch clients.
+ * Support promise, callback and synchronous clients; never reject. Return `false` on timeout
+ * while the flush continues; a failure ends the drain and reaches `onError`.
  */
-export async function drainClient(
+async function drainClient(
   client: { flush?: (callback?: (error?: unknown) => void) => unknown } | null | undefined,
   until: Deadline,
   onError: FlushErrorLogger = logFlushError,

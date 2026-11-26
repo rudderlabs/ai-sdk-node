@@ -4,11 +4,9 @@ A report graph whose nodes call a real chat model (`ChatAnthropic`, or `ChatOpen
 
 ## Run
 
-From the repository root, build the package once (`npm run build`), then:
+[Setup](../README.md#setup). Set `ANTHROPIC_API_KEY` or `OPENAI_API_KEY`.
 
 ```sh
-cd examples/langgraph-checkpoint
-cp .env.example .env    # ANTHROPIC_API_KEY or OPENAI_API_KEY, RUDDERSTACK_WRITE_KEY, RUDDERSTACK_DATA_PLANE_URL
 npm start               # stops at interrupt(): paused for approval
 npm run resume          # a new process continues the same thread
 ```
@@ -18,8 +16,6 @@ npm run resume          # a new process continues the same thread
 - `LANGGRAPH_CHECKPOINT_FILE` (default `.langgraph-checkpoint.json`) and `LANGGRAPH_THREAD_ID` (default `thread-42`) are shared by both runs.
 
 ## Test without keys
-
-From the repository root:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/langgraph-checkpoint/
@@ -53,4 +49,4 @@ npm run test:examples:ollama -- langgraph-checkpoint
 
 - Checkpointer: `src/json-file-saver.ts` is an example-only file saver. Atomic writes make a sequential pause and resume safe, but it does not coordinate concurrent writers. The official `@langchain/langgraph-checkpoint-sqlite` needs the native `better-sqlite3` build, which this repository's install (lifecycle scripts disabled) skips. In production use a database-backed LangGraph saver (Postgres, SQLite, Redis, MongoDB).
 - `interaction_id` is set by the app in both processes (`report-<thread_id>`): one report per thread. A chat thread would keep a per-turn ID in graph state.
-- Content capture is on (`captureContent: true`), so events carry `prompt_text` and `response_text`. The library default is off; review for PII before enabling it in production.
+- Content capture is on (`captureContent: true`).

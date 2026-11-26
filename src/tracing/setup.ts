@@ -147,10 +147,7 @@ function aiContextAttributes(span: Span, linkTraceId: boolean): Identity {
   return out;
 }
 
-/**
- * Delegates to a Batch/Simple processor; `onStart` adds AI-context identity, `forceFlush` also
- * flushes the RudderStack client, and both it and `shutdown` wait for pending classifications.
- */
+/** Delegate with AI-context identity, classification waits and an additional client force-flush. */
 class RudderStackSpanProcessor implements SpanProcessor {
   constructor(
     private readonly inner: SpanProcessor,

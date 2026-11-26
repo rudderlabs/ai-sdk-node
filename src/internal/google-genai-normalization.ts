@@ -28,11 +28,7 @@ export function usageOf(usage: UsageMetadata | undefined): Usage | undefined {
   };
 }
 
-/**
- * Gemini's `finishReason` as a spec `finish_reason`; unknown values pass through. Gemini says
- * `STOP` for a function call too, so a call in the parts makes it `tool_calls`. A blocked
- * prompt (no candidates, a `promptFeedback.blockReason`) is `content_filter`.
- */
+/** STOP with a tool becomes tool_calls; blocked prompts become content_filter; unknown values pass through. */
 export function finishReasonOf(
   response: {
     candidates?: Array<{ finishReason?: string }>;

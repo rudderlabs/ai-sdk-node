@@ -50,11 +50,7 @@ export const sdkV1: SdkAdapter = {
   closeCancels: () => false,
 };
 
-/**
- * `@modelcontextprotocol/server` 2.x: `extra.request` is the web `Request`; `serveStdio` connects
- * each instance to a channel in front of its real transport; and on 2026-07-28 over HTTP each
- * request has its own transport, whose stream the client closes to cancel.
- */
+/** MCP 2.x uses web Request, unwraps stdio channels, and treats HTTP stream close as cancellation on 2026-07-28. */
 export const sdkV2: SdkAdapter = {
   transportKind(transport) {
     const name = className(transport);

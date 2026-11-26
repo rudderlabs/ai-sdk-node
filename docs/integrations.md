@@ -1,6 +1,6 @@
 # Integrations
 
-Setup, options and edge cases per integration. The rules every integration shares (one interaction per user turn, streams, flushing) are in the [README](../README.md#choose-your-integration).
+Setup, options and edge cases per integration. See [Interactions](#interactions) for the shared lifecycle rules.
 
 - [Interactions](#interactions)
 - [OpenAI](#openai)
@@ -8,7 +8,7 @@ Setup, options and edge cases per integration. The rules every integration share
 - [Anthropic](#anthropic)
 - [Amazon Bedrock](#amazon-bedrock)
 - [Google Gen AI](#google-gen-ai)
-- [Vercel AI SDK](#vercel-ai-sdk)
+- [Vercel AI SDK](integrations.md#vercel-ai-sdk)
 - [LangChain and LangGraph](#langchain-and-langgraph)
 - [Mastra](#mastra)
 - [Google ADK](#google-adk)
@@ -21,9 +21,11 @@ Setup, options and edge cases per integration. The rules every integration share
 
 ## Interactions
 
+Embeddings are unsupported. `embedContent` and other non-chat methods pass through untracked; spec v0.4 has no embedding event.
+
 When a model request forces exactly one named tool, matching response calls without a tool result returned before the final End count as structured output, not tool calls: they are excluded from `tool_call_count`, `tool_breakdown` and unknown-outcome declared tool events; model calls and tokens still count. This covers OpenAI Chat and Responses named function choices, Anthropic named tool choices, Bedrock Converse named tool choices, Gemini `ANY` with one allowed function name, and Vercel middleware's named tool choice, without library markers. A tool result or an already emitted tool event keeps the call real. Pause does not exclude candidates: their pending state survives JSON snapshots, and a result after resume keeps them real. Native OpenAI `response_format` / `json_schema` has no tool calls and is unchanged. Model spans apply the same rule when `gen_ai.request.tool_choice`, `gen_ai.request.toolChoice`, `ai.prompt.toolChoice` or JSON `llm.invocation_parameters` exposes the choice and message attributes expose tool identities; later input tool results or execution spans keep the tool real. Spans without that request choice retain existing accounting. Each exclusion logs the name, call ID and `structured output: forced tool with no result` through `RUDDERSTACK_AI_DEBUG`; the recording-based check command has no exclusion-reason field, so the debug log is the inspection path.
 
-An interaction is one user-visible answer: one `ai_user_prompt_created` and one `ai_response_received`, however many model calls, tools or agents it took.
+An interaction is one user-visible answer: one `ai_user_prompt_created` for a user turn unless disabled, and `ai_response_received` for each paused or final segment, however many model calls, tools or agents it took.
 
 ```ts
 import { aiInteraction } from '@rudderstack/ai';
@@ -51,11 +53,18 @@ const interactionId = await aiInteraction(
 - **Cut off or filtered.** When the last call's `finish_reason` is `length` (or `max_tokens`, Anthropic's term), the answer is `response_status: incomplete` with `error_type: length`; at `content_filter` it is `error` with `error_type: content_filter`. The call keeps its tokens and cost. The rule reads the recorded `finish_reason`, so it applies to `recordCall` too; each integration below says how it maps its provider's values.
 - **`primary_model`** names the last successful call (else the last attempted one).
 - **The prompt event** is held until the first model call starts (it carries the integration's name), with its original timestamp. An intent set before that lands on both events; later, only on `ai_response_received`.
-- **Streams.** Returning a `Response` with a body, a `ReadableStream`, an async generator, or a provider SDK stream (`openai.chat.completions.create({ stream: true })`, `anthropic.messages.stream()`) keeps the interaction open until the stream ends; provider streams are returned as is, still yours to read. Anything consumed after the callback returned in another way needs `interaction.bind(stream)`. A provider stream you stop reading early (`break`, an abort, or still open when the interaction ends) is recorded as a cancelled call with the tokens seen so far, unpriced; the SDK never closes your stream.
+- **Streams.** Returning a `Response` with a body, a `ReadableStream`, an async generator, or a provider SDK stream (`openai.chat.completions.create({ stream: true })`, `anthropic.messages.stream()`) keeps the interaction open until the stream ends; provider streams are returned as is, still yours to read. Anything consumed after the callback returned in another way needs `interaction.bind(stream)`. A provider stream you stop reading early (`break`, an abort, or still open when the interaction ends) is recorded as a cancelled call with the tokens seen so far, unpriced; the SDK never closes your stream. See [OpenAI cancellation and usage](#openai) for streams that report usage only at the end.
 - **Calls outside an interaction** each send their own `ai_response_received` (`trigger: system` unless the context has an identity). A call that runs after its interaction ended logs a warning and becomes a separate answer whose `parent_interaction_id` is the ended one. Neither is classified.
 - **Manual control**: `const interaction = startInteraction(options)`, then `interaction.run(fn)` (any number of times) and `interaction.end({ status?, errorType?, responseText?, extraProperties? })`. An invalid `status` logs a warning and the status is derived from the calls.
 - **Per-interaction overrides**: `analytics`, `captureContent`, `toolBreakdown`, `classify`, `identityFromCookies`, `context` (merged into every event's context).
-- **Failure isolation**: tracking never throws into your code. Provider errors are recorded and rethrown unchanged; the SDK never throws into your LLM call or `flush()`. Delivery errors belong to the RudderStack client: handle them with its `errorHandler` option (`new Analytics(key, { errorHandler })`), and an unhandled client error can still surface from the client's own timers.
+- **Failure isolation**: see [Errors](configuration.md#errors).
+
+For accurate counts:
+
+- **One `aiInteraction` per user turn**, not per conversation or per process. See [interaction options](configuration.md#interaction-options) for conversation IDs and `oneShot`.
+- **Resending the history each turn is fine** (`useChat`, a LangGraph checkpointer, your own message array): each turn reports only the calls it made, and the resent messages count as that call's input tokens, as the provider bills them.
+- **One integration per call path**: a call reported twice with the same provider response ID counts once, but do not stack a LangChain handler on a wrapped client on purpose.
+- **Serverless and workers**: `await flush()` before the handler returns ([details](configuration.md#flush-and-shutdown)).
 
 ## OpenAI
 
@@ -66,7 +75,7 @@ import { wrapOpenAI } from '@rudderstack/ai/openai';
 const openai = wrapOpenAI(new OpenAI(), { analytics, provider: 'openai', streamUsage: true });
 ```
 
-Tracks `chat.completions.create`, `responses.create` and `beta.responses.create`, streaming or not, the helpers built on them (`chat.completions.parse()`, `.stream()`, `.runTools()`, `responses.parse()`, `.stream()`), and clients made with `.withOptions()`. `.withResponse()` keeps working. `wrapped.unwrapped` returns the original client. Peer: `openai` `>=7.0.0 <8.0.0`.
+Tracks `chat.completions.create`, `responses.create` and `beta.responses.create`, streaming or not, the helpers built on them (`chat.completions.parse()`, `.stream()`, `.runTools()`, `responses.parse()`, `.stream()`), and clients made with `.withOptions()`. `.withResponse()` keeps working. `wrapped.unwrapped` returns the original client. Peer: see [Compatibility](#compatibility).
 
 | Option        | Default                   | Meaning                                                                                                          |
 | ------------- | ------------------------- | ---------------------------------------------------------------------------------------------------------------- |
@@ -76,9 +85,10 @@ Tracks `chat.completions.create`, `responses.create` and `beta.responses.create`
 
 - By default `stream_options` is sent to every host. A request the endpoint rejects (HTTP 400 or 422 naming the parameter, or with no error code) is sent once more as you wrote it, so a working call never breaks; once a host names the parameter, that client and its `withOptions()` copies stop adding it there. Other rejections (a content filter, a prompt too long) are not resent. `streamUsage: true` always adds it (no resend); `false` never does. Without usage, a streamed call has no tokens and no cost.
 - `finish_reason` uses Chat Completions' terms on both APIs: a Responses output with only tool calls is `tool_calls`, `incomplete` at `max_output_tokens` is `length`, and a refusal (`message.refusal`, a Responses `refusal` part) is `refusal`; a streamed Chat Completions refusal keeps the wire's `stop`; Responses `incomplete` for `content_filter` is `content_filter`. When the answer's last call finished at `length` the answer is `response_status: incomplete` with `error_type: length`, and at `content_filter` it is `error` with `error_type: content_filter`, streamed or not, `parse()` or not; the call keeps its tokens and cost. A refusal is visible through `finish_reason` only and stays `success`.
+- A cancelled OpenAI Chat Completions stream, which reports usage only at the end, keeps 0 tokens if stopped before its final usage chunk.
 - `service_tier` (Chat Completions and Responses) is sent as `service_tier`. Responses `web_search_call`, `file_search_call`, `code_interpreter_call` and `image_generation_call` items count as server tool calls by kind; function, custom, MCP and computer calls do not. Calls of the Responses `mcp` tool get no RudderStack `_meta` keys ([MCP joins](mcp.md#joining-the-calling-agent)): OpenAI's servers make them, not this process.
 - In a chat app the Responses API's `previous_response_id` keeps history on OpenAI's side; nothing changes for tracking.
-- Gateways: with `provider: 'openrouter'` or `'litellm'`, the call is reported under the served model's vendor prefix, OpenRouter's and the LiteLLM proxy's `usage.cost` (or the proxy's `x-litellm-response-cost` header) is its cost, and the LiteLLM proxy's `x-litellm-model-name` header is its served model. See [Gateways and routers](../README.md#gateways-and-routers).
+  See [Gateways and routers](integrations.md#gateways-and-routers).
 - Not tracked: non-streamed `background: true` responses (only queued; they pass through, and polling is not intercepted), `Stream.tee()`, and a call consumed only through `.asResponse()`. OpenAI tool results carry no error flag, so `tool_breakdown` has no `error_count` for OpenAI.
 
 ## OpenAI Agents SDK
@@ -103,9 +113,9 @@ const stream = await trackedRunStreamed(runner, triageAgent, question, {}, { use
 for await (const event of stream) render(event);
 ```
 
-`trackedRun(runner, agent, input, runOptions?, tracking?)` runs `runner.run` and reports the whole run, across handoffs, as one interaction; inside `aiInteraction` (or with `tracking.interaction`) it reports into that one instead. `trackedRunStreamed` does the same for `runner.run(..., { stream: true })`. If tracking cannot start, the run goes untracked with a warning. Peer: `@openai/agents` `>=0.20.0 <0.21.0`.
+`trackedRun(runner, agent, input, runOptions?, tracking?)` runs `runner.run` and reports the whole run, across handoffs, as one interaction; inside `aiInteraction` (or with `tracking.interaction`) it reports into that one instead. `trackedRunStreamed` does the same for `runner.run(..., { stream: true })`. If tracking cannot start, the run goes untracked with a warning. Peer: `@openai/agents` (see [Compatibility](#compatibility)).
 
-Models resolved by a custom provider whose class cannot be observed (for example, a plain-object provider) are first seen when called, so their calls are counted as before this fix. An `aisdk()` model behind such a provider may be counted from both its response and its span.
+Models resolved by a custom provider whose class cannot be observed (for example, a plain-object provider) are first seen when called, so their calls are counted. An `aisdk()` model behind such a provider may be counted from both its response and its span.
 
 | `tracking` option | Default            | Meaning                                                                      |
 | ----------------- | ------------------ | ---------------------------------------------------------------------------- |
@@ -129,6 +139,8 @@ Models resolved by a custom provider whose class cannot be observed (for example
 - **Streaming:** the interaction ends when the run completes or fails, or when you stop consuming the stream (`cancelled`). Consume the returned result, `toStream()` or `toTextStream()`, or await `completed`; returned from `aiInteraction`, the outer interaction stays open until then.
 - **Exports:** `trackedRun`, `trackedRunStreamed`, `rudderStackMcpToolMeta`, `registerOpenAIAgentsTracing` (idempotent; returns the process-wide `RudderStackAgentsTraceProcessor`) and the `OpenAIAgentsTrackingOptions` type.
 
+- **OpenAI Agents SDK:** the call's input comes from the Agents SDK trace span, which holds it only while sensitive trace data is on (the default), and `output_text` and `output_tool_calls` come from the response. Unlike Python, the JS Agents SDK cannot capture `input_messages` with sensitive trace data off. It has no model-call start hook. Apps can attach `agent_start` to the runner, but it fires per agent turn before the input filter.
+
 ## Anthropic
 
 ```ts
@@ -138,7 +150,7 @@ import { wrapAnthropic } from '@rudderstack/ai/anthropic';
 const anthropic = wrapAnthropic(new Anthropic(), { analytics });
 ```
 
-Tracks `messages.create` (with or without `stream: true`), `beta.messages.create` and the helpers built on them: `messages.stream()`, `messages.parse()` and the beta tool runner. For `AnthropicBedrock` and `AnthropicVertex` pass `{ provider: 'aws.bedrock' }` or `{ provider: 'gcp.vertex_ai' }`. `wrapped.unwrapped` returns the original client. Peer: `@anthropic-ai/sdk` `>=0.100.0 <1.0.0`.
+Tracks `messages.create` (with or without `stream: true`), `beta.messages.create` and the helpers built on them: `messages.stream()`, `messages.parse()` and the beta tool runner. For `AnthropicBedrock` and `AnthropicVertex` pass `{ provider: 'aws.bedrock' }` or `{ provider: 'gcp.vertex_ai' }`. `wrapped.unwrapped` returns the original client. Peer: `@anthropic-ai/sdk` (see [Compatibility](#compatibility)).
 
 | Option      | Default     | Meaning                                                   |
 | ----------- | ----------- | --------------------------------------------------------- |
@@ -162,9 +174,11 @@ const bedrock = wrapBedrock(new BedrockRuntimeClient({ region: 'us-east-1' }), {
 await bedrock.send(new ConverseCommand({ modelId, messages, toolConfig }));
 ```
 
-Install `@aws-sdk/client-bedrock-runtime` (an optional peer, `>=3.779.0 <4.0.0`). The only option is `analytics` (client for calls when no interaction or context names one); the provider is always `aws.bedrock`. The wrapper proxies the AWS SDK v3 client's `send()` without modifying the client and tracks `ConverseCommand` and `ConverseStreamCommand`; the aggregated `BedrockRuntime` client's `converse()` and `converseStream()` are tracked through the same `send()`. Other commands pass through. `wrapped.unwrapped` returns the original client. Provider `aws.bedrock`, integration `bedrock`; `model` is the request `modelId` (Converse responses carry none) and `response_id` the AWS request ID (`$metadata.requestId`), for streams too. This is also the API Strands agents call.
+Install `@aws-sdk/client-bedrock-runtime` (an optional peer; see [Compatibility](#compatibility)). Options are `analytics` (client for calls when no interaction or context names one), `callPurpose`, `fallbackUsed` and `byok`; the provider is always `aws.bedrock`. The wrapper preserves the AWS SDK v3 client and tracks `send()` with `ConverseCommand` and `ConverseStreamCommand`, plus `BedrockRuntime.converse()` and `.converseStream()`. Other commands pass through. `wrapped.unwrapped` returns the original client. Provider `aws.bedrock`, integration `bedrock`; `model` is the request `modelId` (Converse responses carry none) and `response_id` the AWS request ID (`$metadata.requestId`), for streams too. This is also the API Strands agents call.
 
-- `input_tokens` = `inputTokens + cacheReadInputTokens + cacheWriteInputTokens` (AWS reports `inputTokens` without cache tokens); cache reads are also `cached_input_tokens` and cache writes `cache_write_tokens`. Streams report usage in the `metadata` event only.
+- Usage: AWS `inputTokens` excludes cache reads and writes, so `input_tokens` = `inputTokens + cacheReadInputTokens + cacheWriteInputTokens`. For 30 + 10 read + 5 written input and 8 output tokens at 3 / 15 / 0.3 / 3.75 USD per million: `input_tokens` 45, cost `(30×3 + 10×0.3 + 5×3.75 + 8×15) / 1e6` = 0.00023175.
+
+- Cache reads are also `cached_input_tokens` and cache writes `cache_write_tokens`. Streams report usage in the `metadata` event only.
 - `finish_reason` from `stopReason`: `end_turn`, `stop_sequence` → `stop`; `tool_use` → `tool_calls`; `max_tokens` → `length`; `guardrail_intervened`, `content_filtered` → `content_filter`; anything else as sent. So `max_tokens` leaves the answer `incomplete` (`error_type: length`) and a guardrail or filter fails it (`error_type: content_filter`).
 - Tool calls: every `toolUse` block; in a stream, `contentBlockStart.start.toolUse` plus the `toolUse.input` deltas of the same `contentBlockIndex`, parsed as JSON at the end. Tool outcomes: each `toolResult` block a later request in the same interaction sends back, `status: 'error'` a failure; its value is the single `json` block, the single `text` block (parsed when it is JSON), or the content as sent.
 - Errors: the AWS SDK's `ThrottlingException` is `rate_limit`, `ValidationException` `invalid_request`, `AccessDeniedException` `auth_error`, and `$metadata.httpStatusCode` is used as the status. The SDK throws modelled stream exceptions from the stream iterator: that call fails with the mapped type and the tools seen so far count. A stream that ends without `messageStop` is an `api_error`. A call outside an interaction ends its answer with the error; inside `aiInteraction` the answer stays open (you may retry in it).
@@ -189,7 +203,7 @@ const vertex = wrapGoogleGenAI(
 );
 ```
 
-Tracks `models.generateContent`, `models.generateContentStream` and the `sendMessage` / `sendMessageStream` of chats from `chats.create`, including parallel function calls and automatic function calling. Provider is `gcp.gemini` for the Gemini API and `gcp.vertex_ai` for a Vertex AI client (`vertexai: true`), the OpenTelemetry `gen_ai.provider.name` values every integration sends; pass `provider` to override it. The two are priced separately: register a price for each provider you call. Prices registered under the 0.4.0 labels still apply: `google` prices `gcp.gemini` calls and `google.vertex` prices `gcp.vertex_ai` calls. `wrapped.unwrapped` returns the original client. Peer: `@google/genai` `>=2.0.0 <3.0.0`.
+Tracks `models.generateContent`, `models.generateContentStream` and the `sendMessage` / `sendMessageStream` of chats from `chats.create`, including parallel function calls and automatic function calling. Provider is `gcp.gemini` for the Gemini API and `gcp.vertex_ai` for a Vertex AI client (`vertexai: true`), the OpenTelemetry `gen_ai.provider.name` values every integration sends; pass `provider` to override it. The two are priced separately: register a price for each provider you call. Prices registered under the 0.4.0 labels still apply: `google` prices `gcp.gemini` calls and `google.vertex` prices `gcp.vertex_ai` calls. `wrapped.unwrapped` returns the original client. Peer: `@google/genai` (see [Compatibility](#compatibility)).
 
 | Option      | Default                                               | Meaning                                                   |
 | ----------- | ----------------------------------------------------- | --------------------------------------------------------- |
@@ -202,7 +216,7 @@ Tracks `models.generateContent`, `models.generateContentStream` and the `sendMes
 - Automatic function calling (a `CallableTool` in `config.tools`) makes one request per round. Each counts in `llm_call_count` and its function calls in `tool_call_count`. Without streaming, Google returns only the last request's usage, so the call is reported with that usage and left unpriced; a stream reports every request's usage.
 - A function response tells its outcome by Google's convention: an `error` key is a failed tool call. The Gemini API sends no function call `id`, so a response can only be tied to its call (for `tool_breakdown` errors) when the model sent one.
 - Errors map by HTTP status: 429 `RESOURCE_EXHAUSTED` is `rate_limit`, 400 `INVALID_ARGUMENT` is `invalid_request`, 401 and 403 `PERMISSION_DENIED` are `auth_error`.
-- `embedContent` and every other method pass through untracked: AI events v0.4 has no embedding event.
+- Other methods, including `embedContent`, [pass through untracked](#interactions).
 
 ## Vercel AI SDK
 
@@ -224,7 +238,26 @@ AI SDK v5, v6 and v7 (peer `ai` `>=5.0.0 <8.0.0`; the `@rudderstack/ai/tracing/v
 | `analytics` | none    | Client for calls through this model when no interaction or context names one |
 | `agentName` | none    | Label for this model's `usage_breakdown` entries (`planner`, `writer`)       |
 
-**In a chat app** (`useChat`): the client sends the chat `id` and the whole message history on every request. Open one `aiInteraction` per request with `conversationId: id`, and return the streamed `Response` (see the [README](../README.md#vercel-ai-sdk)). With Express, the response is piped after your handler returns, so bind the stream:
+```ts
+const model = wrapLanguageModel({
+  model: anthropic('claude-haiku-4-5'),
+  middleware: rudderstackMiddleware(),
+});
+
+export async function POST(req: Request) {
+  const { id, messages } = (await req.json()) as { id: string; messages: UIMessage[] }; // useChat sends the full history
+  const modelMessages = await convertToModelMessages(messages);
+  return aiInteraction({ userId, conversationId: id }, (interaction) => {
+    const result = streamText({ model, messages: modelMessages, tools, stopWhen: stepCountIs(5) });
+    return createUIMessageStreamResponse({
+      headers: { 'x-interaction-id': interaction.id },
+      stream: toUIMessageStream({ stream: result.stream }),
+    });
+  });
+}
+```
+
+**In a chat app** (`useChat`): the client sends the chat `id` and the whole message history on every request. Open one `aiInteraction` per request with `conversationId: id`, and return the streamed `Response` (see the example above). With Express, the response is piped after your handler returns, so bind the stream:
 
 ```ts
 import { pipeUIMessageStreamToResponse, streamText, toUIMessageStream } from 'ai';
@@ -247,7 +280,7 @@ app.post('/api/chat', (req, res) =>
 - A provider `tool-approval-request` (a provider-executed tool, such as an OpenAI MCP tool, waiting for approval) ends the answer `paused` with `pause_reason: approval`, unless a later call in the interaction answers. A client tool with `needsApproval` is not seen: the AI SDK asks for that approval after the model call, outside the middleware. `finish_reason` is the AI SDK's unified finish reason (`stop`, `length`, `tool-calls`, ...), except `content-filter`, sent as `content_filter`: it fails the answer (`error_type: content_filter`); `length` leaves it `incomplete`. A service tier in provider metadata (`providerMetadata.openai.serviceTier`) is sent as `service_tier`.
 - Outbound MCP calls (`@ai-sdk/mcp`) get no RudderStack `_meta` keys: the middleware wraps the model, not the MCP client.
 - Tokens: cache reads and writes are reported where the provider gives them; reasoning tokens are counted in the output tokens once. With AI SDK v5, Anthropic cache tokens come from its provider metadata.
-- Vercel AI Gateway (`gateway('openai/gpt-4o')`, Node.js only): `providerMetadata.gateway.cost` (a decimal string) is the call's cost, ahead of registered prices, streamed or not; `routing.finalProvider` is the provider that served it (`bedrock` → `aws.bedrock`), else the model's vendor prefix. `model` is the served model and `requested_model` the gateway model ID when they differ.
+- For Vercel AI Gateway cost, served-provider attribution and requested model IDs, see [Gateways and routers](#gateways-and-routers).
 - Tracing the AI SDK with OpenTelemetry instead (or as well): [docs/tracing.md](tracing.md#vercel-ai-sdk-v7).
 
 ## LangChain and LangGraph
@@ -258,7 +291,7 @@ import { RudderStackCallbackHandler } from '@rudderstack/ai/langchain';
 const handler = new RudderStackCallbackHandler({ agentName: 'support_agent' });
 ```
 
-Works with any chat model, chain, agent or LangGraph.js graph, for every provider LangChain supports. Peer: `@langchain/core` `>=1.2.14 <2.0.0`. Pass the handler in the `invoke` / `stream` config, not the model constructor: a constructor handler never sees the agent's run, so each model call would become its own answer (it logs a warning).
+Works with any chat model, chain, agent or LangGraph.js graph, for every provider LangChain supports. Peer: `@langchain/core` (see [Compatibility](#compatibility)). Pass the handler in the `invoke` or `stream` config. A model-constructor handler misses the agent run, reports each model call as its own answer and logs a warning.
 
 | Option       | Default | Meaning                                                                    |
 | ------------ | ------- | -------------------------------------------------------------------------- |
@@ -267,7 +300,7 @@ Works with any chat model, chain, agent or LangGraph.js graph, for every provide
 | `emitPrompt` | `true`  | Send `ai_user_prompt_created` for interactions the handler opens           |
 | `trigger`    | `user`  | Trigger of interactions the handler opens (`system` for background agents) |
 
-**Inside `aiInteraction`** (recommended) every model call reports into it, and wrapped clients called inside the run join the same answer. For LangGraph with a checkpointer, pass the `thread_id` as `conversationId`. Agent attribution prefers `agent_name`/`lc_agent_name` metadata, then an `agent:<name>` tag, an inherited parent agent, the handler's `agentName`, and finally the top-level run name. That last fallback labels LangGraph/Deep Agents roots without relabeling their child runs.
+**Inside `aiInteraction`** (recommended) every model call reports into it, and wrapped clients called inside the run join the same answer. For LangGraph with a checkpointer, pass the `thread_id` as `conversationId`. Agent attribution prefers `agent_name`/`lc_agent_name` metadata, then an `agent:<name>` tag, an inherited parent agent, the handler's `agentName`, and finally the top-level run name. That last fallback labels LangGraph/Deep Agents roots without relabeling their child runs. A tool run inside another tool run (a Deep Agents subagent inside `task`) has that tool as `parent_tool` in `tool_breakdown`.
 
 **Outside `aiInteraction`**, each top-level run opens its own interaction and reads identity from the run's `metadata`:
 
@@ -295,7 +328,7 @@ A graph that stops at `interrupt()` ends its answer with `response_status: pause
 Install the Node-only Mastra packages and register the exporter with observability:
 
 ```sh
-npm install --save-exact @rudderstack/ai @mastra/core@1.82.0 @mastra/observability@1.23.1 @ai-sdk/anthropic@4.0.89
+npm install --save-exact @rudderstack/ai@0.15.0 @mastra/core@1.82.0 @mastra/observability@1.23.1 @ai-sdk/anthropic@4.0.89
 ```
 
 ```ts
@@ -326,16 +359,9 @@ await mastra.getAgent('support').generate('Hello', {
 await observability.flush();
 ```
 
-The optional peer is `@mastra/core >=1.82.0 <2.0.0`. The tested minimum is 1.82.0,
-paired with `@mastra/observability` 1.23.1 and the AI SDK v7 Anthropic provider
-4.0.89. The exporter implements the core interface directly; it has no runtime
-dependency on `@mastra/observability`.
+The optional peer is `@mastra/core >=1.82.0 <2.0.0`. The tested minimum is 1.82.0 with `@mastra/observability` 1.23.1 and the AI SDK v7 Anthropic provider 4.0.89. The exporter has no runtime dependency on `@mastra/observability`.
 
-Each root `AGENT_RUN` or `WORKFLOW_RUN` opens one interaction on span start and
-emits exactly one `ai_response_received` on span end. Each model request records
-one call, with model/provider, input/output tokens, cache reads/writes (including
-one-hour writes), reasoning tokens when reported, finish reason, and time to
-first token. A `MODEL_STEP` is one call, except when Mastra sends more than one request
+Each root `AGENT_RUN` or `WORKFLOW_RUN` opens one interaction at span start and emits exactly one `ai_response_received` at span end. Each model request records one call with model, provider, input/output tokens, cache reads/writes (including one-hour writes), reported reasoning tokens, finish reason and time to first token. A `MODEL_STEP` is one call, except when Mastra sends more than one request
 in it (a retry on 1.85 and later, a fallback model, or a request a queued signal
 interrupts): each earlier request that failed or was interrupted is a call of its own,
 with its model and error, and the step's usage and cost go to the last request. An
@@ -354,41 +380,16 @@ generation spans provide defaults when inference spans are absent. Neither
 inference nor generation usage is counted again. Register your rates with
 `registerPrice` / `registerPrices` to compute cost through the shared pricing core.
 
-Nested agents, including Mastra's built-in agent tools and agents inside workflows,
-contribute calls to the root answer with their own `agent_name` in `usage_breakdown`.
-They do not emit a second answer or repeat aggregated usage. Tools record measured
-duration, success/failure and agent attribution in `tool_breakdown` when enabled;
-nested tools include `parent_tool`, and MCP tools include `mcp_server`. An independent
-run started after an ended interaction links to it with `parent_interaction_id`.
+Nested agents, including built-in agent tools and workflow agents, add calls to the root answer under their own `agent_name` in `usage_breakdown`. They emit no second answer or repeated usage. With `toolBreakdown` enabled, tools record measured duration, success/failure and agent attribution. Nested tools include `parent_tool`; MCP tools include `mcp_server`. Independent runs started after an interaction ends link to it with `parent_interaction_id`.
 
-**Context:** real Agent tests with Mastra's event bus confirm that AsyncLocalStorage
-survives to the exporter. At root start the exporter captures the active
-`aiInteraction`, then associates subsequent events by Mastra trace ID. It reports
-into that interaction and leaves its ending to the caller. Await generation or
-consume `agent.stream(...).fullStream` inside the interaction callback; for a stream
-consumed later, return `interaction.bind(result.fullStream)`. If context is unavailable,
-pass `interaction` explicitly to the exporter (use an exporter per request).
-Without either, the exporter opens the root interaction itself. Explicit options
-win over `span.metadata` identity and `AgentRunAttributes.conversationId`;
-`sessionId` is forwarded as `context.sessionId`. `client` (or `analytics`) falls back
-behind the active interaction's client, matching the other adapters.
+**Context:** At root start, the exporter captures the active `aiInteraction` and reports subsequent events by Mastra trace ID. The caller ends that interaction. Await generation or consume `agent.stream(...).fullStream` inside the interaction callback. For later consumption, return `interaction.bind(result.fullStream)`. Without context, pass `interaction` explicitly to an exporter per request.
+Without either, the exporter opens the root interaction. Explicit options win over `span.metadata` identity and `AgentRunAttributes.conversationId`. `sessionId` becomes `context.sessionId`. The active interaction's client takes precedence over `client` or `analytics`, as in other adapters.
 
-The exporter accepts the same interaction/product options as `startInteraction`,
-plus `client`, `interaction`, `sessionId`, and an `agentName` fallback. Prompt and
-answer capture is off by default; `captureContent` and global masking/redaction
-rules apply through the shared core. Per-call text requires both `captureContent`
-and `emitLlmCalls`. Tool arguments/results are passed only to declared tool rules,
-which apply the same capture and redaction policy as the other adapters.
+The exporter accepts `startInteraction` options plus `client`, `interaction`, `sessionId` and an `agentName` fallback. Prompt and answer capture defaults off. `captureContent` and global masking/redaction rules apply; per-call text also requires `emitLlmCalls`. Only declared tool rules receive tool arguments and results, under the shared capture and redaction policy.
 
-Errors map through the core classifier; provider errors retain their category,
-and aborted runs are cancelled. Drain Mastra's observability bus (`observability.flush()`)
-before calling `exporter.flush()` or `shutdown()`. `flush()` sends what is queued and
-leaves runs in flight open, so it is safe in a server handling concurrent requests.
-`shutdown()` also ends unfinished interactions the exporter owns as cancelled and
-ignores later exports. Borrowed interactions remain caller-owned.
+Errors use the shared classifier. Provider errors retain their category; aborted runs are cancelled. Call `observability.flush()` before `exporter.flush()` or `shutdown()`. `flush()` sends queued events and keeps runs open, so concurrent requests are safe. `shutdown()` also cancels unfinished interactions it owns and ignores later exports. Borrowed interactions remain caller-owned.
 
 Mastra spans do **not** emit `ai_otel_span`, including with `emitSpans` enabled.
-Mastra span export under `emitSpans` belongs to the SDK-6799 follow-up.
 See the [runnable example](../examples/mastra).
 
 ## Google ADK
@@ -396,7 +397,7 @@ See the [runnable example](../examples/mastra).
 Install the TypeScript ADK and register the plugin on a Runner (or InMemoryRunner):
 
 ```sh
-npm install --save-exact @rudderstack/ai @google/adk@2.5.0
+npm install --save-exact @rudderstack/ai@0.15.0 @google/adk@2.5.0
 ```
 
 ```ts
@@ -438,7 +439,7 @@ it in `afterRunCallback` or `onRunErrorCallback`. Runner `userId` supplies ident
 values. The prompt comes only from that turn's user message; system instructions
 and conversation history are never used as the product prompt.
 
-**Context:** real Runner tests confirm AsyncLocalStorage survives into the plugin's
+**Context:** AsyncLocalStorage survives into the plugin's
 run and SSE model callbacks. The plugin captures an active `aiInteraction` at run
 start, reports calls/tools into it and leaves ending to the caller. Consume the
 iterator inside the interaction callback. Creating an iterator inside ALS and
@@ -466,43 +467,29 @@ Failed model calls are unpriced and use the core error classifier. Run and agent
 errors fail the one answer without emitting raw error messages.
 
 Tools include name, duration, success/failure and `agent_name` in `tool_breakdown`
-when enabled. ADK calls the after-tool hook after its tool-error hook too; the
-plugin deduplicates those notifications. `transfer_to_agent` and parallel
+when enabled. Repeated ADK tool notifications count once. `transfer_to_agent` and parallel
 sub-agents contribute their own model calls within the parent interaction.
 
 An agent run through `AgentTool` counts in the same answer too: its model calls,
 tokens and cost, and its tools under its own `agent_name` with the AgentTool as
 `parent_tool`. Nested AgentTools work the same way. A failed child run marks its
 AgentTool call failed in `tool_breakdown`; the answer's status follows the parent
-run, as for any failed tool. ADK runs the child in a new Runner without the parent's
-plugins, so the plugin has two side effects:
+run, as for any failed tool. The plugin has two AgentTool side effects:
 
-- The first time an AgentTool runs, the plugin appends one `beforeAgentCallback` to
-  the AgentTool's agent and its sub-agents, after their own callbacks (ADK can start
-  a later AgentTool run at the sub-agent that answered last). All plugin instances
-  share it. It registers the calling plugin on the child's Runner when the run
-  belongs to a tracked turn, and does nothing otherwise.
+- On an AgentTool's first run, the plugin appends one shared `beforeAgentCallback` after the agent's and sub-agents' own callbacks. This covers later runs starting at the last answering sub-agent. It tracks child runs only within a tracked turn.
 - ADK logs `Plugin 'rudderstack' registered.` at INFO level once per AgentTool call.
 
-This relies on two ADK internals that ADK's TypeScript types mark private:
-AgentTool's `agent` field, and the tool context that AgentTool's Runner holds in its
-`ForwardingArtifactService`, which matches a child run to the exact AgentTool call.
-If a later ADK hides either, child runs go uncounted again; the AgentTool call itself
-is still recorded. They also go uncounted when the agent's `beforeAgentCallback`
-array is frozen.
+Child tracking relies on ADK's private agent and tool-context APIs. If ADK hides either, child runs go uncounted; the AgentTool call is still recorded. Child runs also go uncounted when the agent's `beforeAgentCallback` array is frozen.
 
-`captureContent` is off by default. Opting in uses the shared masking and redaction
-pipeline for prompt, answer and per-call messages. Per-call content also requires
-`emitLlmCalls`. Tool arguments/results are passed to the core's tool-rule pipeline,
-which controls content capture and masking just as for other adapters.
-All plugin callbacks return `undefined` and contain tracking failures with `safe()`;
-they do not replace ADK events or results.
+`captureContent` defaults off. Captured prompts, answers and per-call messages use shared masking and redaction. Per-call content also requires `emitLlmCalls`. Tool arguments and results follow the shared tool-rule capture and masking controls.
+Plugin callbacks return `undefined`, contain tracking failures and preserve ADK events and results.
 
-The plugin never emits `ai_otel_span`, even with `emitSpans` enabled. ADK span export
-under `emitSpans` belongs to SDK-6799. This integration is **Node.js only**: ADK also
+The plugin never emits `ai_otel_span`, even with `emitSpans` enabled.
+
+This integration is **Node.js only**: ADK also
 has Python and Go SDKs. In Python, ADK's native OTel spans with `product_events`
 give the same answer ([guide](https://github.com/rudderlabs/ai-sdk-python/blob/main/docs/tracing.md#google-adk));
-ADK Go's spans don't map cleanly yet. See the [runnable example](../examples/google-adk).
+ADK Go `generate_content` model spans, including nested Anthropic calls, map through the [model-call rules](tracing.md#product-events-from-spans). Agent, workflow and step spans do not become product calls; use an explicit interaction to own the run's answer rather than ADK lifecycle spans. See the [runnable example](../examples/google-adk).
 
 ## Claude Agent SDK
 
@@ -521,7 +508,7 @@ for await (const message of trackedQuery(
 }
 ```
 
-`trackedQuery` is a drop-in for `query()` and keeps its control methods (`interrupt()`, `setPermissionMode()`, ...). Cost, tokens and models come from the SDK's result messages, including the SDK's own cost. Peer: `@anthropic-ai/claude-agent-sdk` `>=0.3.142 <0.4.0`.
+`trackedQuery` is a drop-in for `query()` and keeps its control methods (`interrupt()`, `setPermissionMode()`, ...). Cost, tokens and models come from the SDK's result messages, including the SDK's own cost. Peer: `@anthropic-ai/claude-agent-sdk` (see [Compatibility](#compatibility)).
 
 The second argument takes every `startInteraction` option (`userId`, `conversationId`, `feature`, `classify`, ...) plus `analytics` (client when no interaction or context names one), `interaction` (report into this one instead of the active one), `usageBaseline` (below), `onUsageSnapshot`, `agentName`, `primary` and `requireInteraction` (default `false`).
 
@@ -560,7 +547,17 @@ Stream lifetime differs between SDKs: Node’s `query()` starts the SDK run and 
 
 For an unknown session without a baseline or resume flag, historical usage is detected when the main model's excess input plus cache tokens, after subtracting all same-model calls this turn, exceeds the first main call's input plus cache tokens: prior history carries another prompt/context, while a small title call fits this allowance ([shared threshold and cases](../spec/fixtures/claude-restored-usage-v0.1.json)).
 
-Without a baseline the turn reports the main loop's tokens from the result's per-turn usage and subagents' from their messages, priced with your registered prices, and no SDK cost; models that appear only in the SDK's totals (its internal calls) are left out. A subagent's calls and tools are attributed to the `subagent_type` of the `Task` / `Agent` call that launched it (else the message's own `subagent_type`), and its tools carry that call's name as `parent_tool`. Each model's tokens and cost add up to `modelUsage`; how they are split between agents: [multi-agent](../README.md#multi-agent).
+Claude Agent SDK call counts come from streamed assistant messages; a resumed run without `usageBaseline` can undercount subagent output tokens. Save a baseline for complete deltas when subagent observations are incomplete.
+
+Without a baseline the turn reports the main loop's tokens from the result's per-turn usage and subagents' from their messages, priced with your registered prices, and no SDK cost; models that appear only in the SDK's totals (its internal calls) are left out. The message's own `subagent_type` is a fallback. See [Attribution](#attribution) for subagent usage and cost.
+
+### Attribution
+
+Internal Claude CLI bookkeeping calls that appear only in `ResultMessage.modelUsage` are excluded when the tracked message stream proves no assistant response and no subagent used that model. A standalone `recordClaudeResult()` has no stream to distinguish them, so it maps every reported row.
+
+A subagent's calls and tools take the `subagent_type` of the `Task` / `Agent` call that launched it, and its tools carry that call's name as `parent_tool`. Calls and tools without a derived subagent name use the run's `agentName`, when supplied.
+
+A subagent's answer, which is not streamed, counts from its tool result's usage. With a known baseline, each model's tokens and cost add up to the SDK's `modelUsage` delta. When streamed messages fall short, the main loop keeps the result's own usage and the subagents share the rest. A model's cost is split between its agents by Claude's price ratios. See the [no-baseline limitation](#claude-agent-sdk).
 
 - **Your own `query()` loop**: `trackMessages(query(...), options)` passes the messages through and tracks them (`resumed: true` for a stream continuing a session this process has not seen and no baseline is known). `recordClaudeResult(result, options)` maps a single `result` message into the given, active or a new interaction (no prompt event) and returns the `ai_response_received` properties when it ends it; besides the tracking options it takes `end` (default `true`), `callsByModel` (API calls per `modelUsage` key; default `num_turns` for the most expensive model, 1 for the others) and `resumed`.
 - Status: error results map to `error_type` `max_turns`, `max_budget_usd`, `during_execution`, `max_structured_output_retries`, or `no_result` when the CLI exits without a result; `max_turns` and `max_budget_usd` leave the answer `incomplete`. A successful result whose `stop_reason` is `max_tokens` is `incomplete` with `error_type: length`. A failed final API call (`is_error` on a `success` result) maps by `api_error_status`: 429 `rate_limit`, 401/403 `auth_error`, 400/422 `invalid_request`, 408/504 `timeout`, else `api_error`. An aborted turn (`terminal_reason: aborted...`, or the `abortController` fired) is `cancelled`. A turn ended by a deferred tool call (`terminal_reason: tool_deferred`) is `paused` with `pause_reason: deferred_tool`. The main loop's call carries the result's `stop_reason` as `finish_reason`. The main loop's calls carry the result's `service_tier`, server tool calls and 1-hour cache writes, shared across every deployed ID they ran under; subagent calls do not (only `result.usage` reports them). With `emitLlmCalls`, `ai_llm_response_received` is per model and turn, not per API call. MCP tool names are `mcp__<server>__<tool>`. Consumer-injected cancellation (`AbortError` in Node, `CancelledError` in Python) through `throw` / `athrow` reports `cancelled`; other injected exceptions report `app_error`. Provider iteration failures retain provider classification, and the original exception is re-raised unchanged.
@@ -575,29 +572,18 @@ import { aiContextMiddleware, withAiContext } from '@rudderstack/ai/middleware';
 
 app.use(aiContextMiddleware()); // Express, Connect
 export const POST = withAiContext(async (request: Request) => handle(request)); // Fetch-style handlers
+serve({ fetch: withAiContext(app.fetch) }); // Hono, or any Fetch-style handler
 ```
 
-A response closed before it finished (`aiContextMiddleware`) or an aborted `request.signal` (`withAiContext`) adds `client_disconnected: true` to the answer. Without middleware, pass `request` or `cookies` to `aiInteraction`, `startInteraction` or `aiContext`: see [Identity](../README.md#identity).
+A response closed before it finished (`aiContextMiddleware`) or an aborted `request.signal` (`withAiContext`) adds `client_disconnected: true` to the answer. Without middleware, pass `request` or `cookies` to `aiInteraction`, `startInteraction` or `aiContext`: see [Identity](configuration.md#identity-and-cookies).
 
 ## Tracing only
 
-No wrapper: OpenTelemetry spans from your instrumentation become the interaction's calls with `productEvents: true`.
-
-```ts
-import { configure, aiInteraction } from '@rudderstack/ai';
-import { registerTracing } from '@rudderstack/ai/tracing';
-
-configure({ analytics });
-registerTracing({ productEvents: true });
-```
-
-Spans count only inside an open `aiInteraction`; spans outside one, or ending after it ended, produce no product events. A call seen both by a wrapper and by a span counts once. Which spans count: [docs/tracing.md](tracing.md#product-events-from-spans).
+See [Product events from spans](tracing.md#product-events-from-spans).
 
 ## Tool output failures
 
-The one vendor output convention the wrappers read is top-level boolean `successful: false`. A function tool returning a plain object such as `{ "successful": false, "error": "backend down" }`, or a string containing that JSON object, counts as a failed call with `error_type: "api_error"` on its declared tool event and in `tool_breakdown`. This applies to OpenAI, Anthropic, Bedrock, Gemini, OpenAI Agents, Vercel AI SDK (including product events from tool spans), LangChain and Claude Agent SDK tool results.
-
-String `"false"`, arrays, missing keys, true, nested `successful: false` and non-JSON strings retain their existing outcomes. Framework failure signals keep their existing categories and a call counts once. Returned content, duration and tool identity are preserved.
+See [Tool output failures](events.md#tool-output-failures).
 
 ## Using Composio
 
@@ -659,18 +645,52 @@ await aiInteraction({ userId, conversationId }, async (interaction) => {
 | `startedAt`, `endedAt`                  | Epoch ms (`endedAt` defaults to now), to match a call that spans also report                                                             |
 | `outputText`                            | The call's answer text, for a configured classifier                                                                                      |
 
-`recordToolCall(count, calls?)` counts tool calls; each `ToolCall` takes `id` (a repeated one is merged), `name` (`mcp__server__tool` names are split), `mcpServer`, `parentTool`, `agentName`, `error`, `errorType`, `durationMs` (measured, never estimated) and `args` / `result` (for [declared tool events](../README.md#declared-tool-events) only, never sent). `recordToolResult(id, { error, errorType, durationMs, result })` completes a recorded call by `id`.
+`recordToolCall(count, calls?)` counts tool calls; each `ToolCall` takes `id` (a repeated one is merged), `name` (`mcp__server__tool` names are split), `mcpServer`, `parentTool`, `agentName`, `error`, `errorType`, `durationMs` (measured, never estimated) and `args` / `result` (for [declared tool events](events.md#declared-tool-events) only, never sent). `recordToolResult(id, { error, errorType, durationMs, result })` completes a recorded call by `id`.
 
-Framework tracing is opt-in with `emitSpans`. LangChain follows `parentRunId`
-(including retrievers), OpenAI Agents follows `parentId`, and Claude subagents
-follow `parent_tool_use_id`. Wrapped model calls join integration model spans
-instead of emitting duplicates. Vercel middleware observes model steps but cannot
-observe local tool execution start/end; use manual `span()` for those tools.
-Inputs, outputs, tool payloads and documents require `captureContent`.
-See [tracing](tracing.md) for parent context, deduplication and observation limits.
+Framework spans and observation limits: [Tracing](tracing.md#framework-spans).
 
-Vercel AI SDK is Node-only. Python supports the other three framework integrations;
+## Gateways and routers
+
+- **OpenRouter**: `wrapOpenAI(new OpenAI({ baseURL: 'https://openrouter.ai/api/v1' }), { provider: 'openrouter' })`. Its `usage.cost` is the call's cost.
+- **LiteLLM proxy**: `wrapOpenAI(new OpenAI({ baseURL: 'http://localhost:4000/v1' }), { provider: 'litellm' })`. The served deployment comes from the `x-litellm-model-name` header (the body's `model` is the alias you asked for), the cost from `x-litellm-response-cost`, or from `usage.cost` in a stream. Node.js reaches LiteLLM through its proxy only; the Python SDK also instruments the LiteLLM SDK.
+- **Vercel AI Gateway** (Node.js only): `rudderstackMiddleware` on a `gateway(...)` model ([Vercel AI SDK](integrations.md#vercel-ai-sdk)) reads `providerMetadata.gateway`: `cost` (a decimal string) is the call's cost, ahead of registered prices, streamed or not; `routing.finalProvider` is the provider that served it (`bedrock` → `aws.bedrock`), else the model's vendor prefix.
+
+Gateways and routers (`openrouter`, `litellm`, `gateway`) may serve another model than the one requested. `model` / `primary_model` keep the full served name (`openai/gpt-4o`) and the call is reported under its vendor prefix (`openai`; the shared table in `spec/fixtures/providers-v0.1.json` names aliases such as `mistralai` → `mistral`); a served model without a prefix keeps the gateway's name. `requested_model`, on `usage_breakdown` entries and `ai_llm_response_received`, holds the requested model when another one served the call (not for a dated version of it). See [Cost](configuration.md#cost) for price precedence.
+
+## Compatibility
+
+The adapter and tracing packages are optional peer dependencies. The lowest/latest peer matrix runs on main, release PRs and manual runs; ordinary PR unit tests use the pinned development versions.
+
+| Package                                                                    | Supported                                                          | Tested in CI                                                    |
+| -------------------------------------------------------------------------- | ------------------------------------------------------------------ | --------------------------------------------------------------- |
+| Node.js                                                                    | `>=24`                                                             | 24, 26 on main, release PRs and manual runs; 26 on ordinary PRs |
+| `openai`                                                                   | `>=7.0.0 <8.0.0`                                                   | 7.0.0 and latest 7.x                                            |
+| `@anthropic-ai/sdk`                                                        | `>=0.100.0 <1.0.0` or `>=1.0.0 <2.0.0`                             | 0.100.0 and latest 1.x                                          |
+| `@aws-sdk/client-bedrock-runtime`                                          | `>=3.779.0 <4.0.0`                                                 | 3.779.0 and latest 3.x                                          |
+| `@google/genai`                                                            | `>=2.0.0 <3.0.0`                                                   | 2.0.0 and latest 2.x                                            |
+| `ai` (Vercel AI SDK)                                                       | `>=5.0.0 <8.0.0`                                                   | 5.0.0, 6.0.0, 7.0.0 and the latest of each                      |
+| `@langchain/core`                                                          | `>=1.2.14 <2.0.0`                                                  | 1.2.14 and latest 1.x                                           |
+| `@anthropic-ai/claude-agent-sdk`                                           | `>=0.3.142 <0.4.0`                                                 | 0.3.142 and latest 0.3.x                                        |
+| `@openai/agents`                                                           | `>=0.20.0 <0.22.0`                                                 | 0.20.0 and latest 0.21.x                                        |
+| `@modelcontextprotocol/sdk` (MCP servers)                                  | `>=1.31.0 <2.0.0`                                                  | 1.31.0 and latest 1.x                                           |
+| `@modelcontextprotocol/server` (MCP servers)                               | `>=2.0.0 <3.0.0`                                                   | 2.0.0 and latest 2.x                                            |
+| `@opentelemetry/api` (tracing)                                             | `>=1.9.0 <2.0.0`                                                   | 1.9.0 and 1.9.1 (latest mode capped below 1.10.0)               |
+| `@opentelemetry/sdk-trace-base`, `@opentelemetry/sdk-trace-node` (tracing) | `>=2.0.0 <3.0.0`                                                   | 2.0.0 and latest 2.x                                            |
+| `@ai-sdk/otel` (Vercel AI SDK tracing)                                     | `>=1.0.0 <2.0.0`                                                   | 1.0.0 and latest 1.x                                            |
+| `@rudderstack/rudder-sdk-node`                                             | `>=3.0.16` (optional peer; any client with `track(message)` works) | 3.0.16                                                          |
+
+The Python SDK, [`rudderstack-ai`](https://github.com/rudderlabs/ai-sdk-python), sends the same events: both run the shared fixtures in [`spec/fixtures/`](../spec/fixtures).
+
+## Cross-SDK differences
+
+- Node.js only: Mastra (a Node.js framework), the Google ADK TypeScript plugin (Python ADK uses its native OTel spans with `product_events` instead), the Vercel AI SDK integration (and with it the Vercel AI Gateway and the `@rudderstack/ai/tracing/vercel-ai-sdk` span processor), `withAiContext` for Fetch-style handlers. Python only: the LiteLLM SDK integration (Node.js covers LiteLLM through its proxy), `aflush()`, `propagate()` (Node.js carries context through `AsyncLocalStorage`), the Django and Flask middleware, MCP servers on the `mcp` package.
+
+Python supports LangChain, OpenAI Agents SDK and Claude Agent SDK;
 Go has no LangChain, OpenAI Agents SDK, Claude Agent SDK or Vercel integration.
 LangGraph and Deep Agents are covered through LangChain in Node and Python.
 
 The Express/Connect and Node HTTP request middleware is also Node-only.
+
+Runnable apps for every integration are in [`examples/`](../examples), including [LangGraph interrupt and resume](../examples/langgraph-checkpoint), [Deep Agents across Claude and Gemini](../examples/deep-agents), [Claude subagents](../examples/claude-agent-sdk-subagents), a [cookieless bot](../examples/cookieless-bot) and [stream failures](../examples/streaming-failures).
+
+Go exception: with `emit_spans` off, a value's own `MarshalJSON` or `MarshalText` output is stripped as plain data; bytes that the marshaler encodes as ordinary text, including base64, can reach per-call content. This preserves the app's chosen serialized representation; spans on inspects native fields first.

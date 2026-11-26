@@ -58,7 +58,7 @@ export function cookieHeader(request: RequestLike | null | undefined): string | 
 }
 
 /** Splits a `Cookie` header into raw (still URL-encoded) values; a repeated name keeps the last value. */
-export function parseCookieHeader(header: string): Record<string, string> {
+function parseCookieHeader(header: string): Record<string, string> {
   const out: Record<string, string> = {};
   for (const pair of header.split(';')) {
     const at = pair.indexOf('=');

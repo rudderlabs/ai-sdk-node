@@ -26,10 +26,7 @@ interface Case {
   spans?: FixtureSpan[];
   /** `throw_on_span_id`: the client's track() throws for that span's message. */
   client?: { throw_on_span_id: string };
-  /**
-   * `exact`: compare the whole message except context. `truncation`: the cut point depends on the
-   * SDK-specific context size, so compare only identity, `truncated` and the size bound.
-   */
+  /** Exact cases compare whole messages; truncation cases compare identity and size bounds. */
   compare: 'exact' | 'truncation';
   /** `aiContext` values active when the span starts; the span processor's `onStart` applies them. */
   aiContext?: { userId?: string; anonymousId?: string; conversationId?: string };

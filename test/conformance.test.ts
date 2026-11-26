@@ -936,7 +936,7 @@ function normalise(events: Json[], exactCallTiming = false, perCallContent = fal
     if ('parent_interaction_id' in props)
       props.parent_interaction_id = symbol(props.parent_interaction_id, 'int');
     props.conversation_id = symbol(props.conversation_id, 'conv');
-    // Scenarios from before SDK-6798 do not list call_index; `per_call_content` scenarios do.
+    // Only per_call_content scenarios include call_index.
     if (!perCallContent && e.event === 'ai_llm_response_received') delete props.call_index;
     const measured = (v: unknown) => (typeof v === 'number' && v >= 0 ? '<number>' : v);
     for (const k of [

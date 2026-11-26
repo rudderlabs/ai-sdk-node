@@ -3,16 +3,11 @@
 An Anthropic support agent calls `lookup_order`. Mastra's observability bus sends its
 model steps and tools to `RudderStackExporter`, which emits one answer event for the run.
 
-```sh
-npm install --save-exact
-cp .env.example .env
-# Fill in Anthropic and RudderStack credentials in .env.
-npm start
-```
+[Setup](../README.md#setup).
 
-Run from this directory after building the SDK (`npm run build` at the repo root).
+Set `ANTHROPIC_API_KEY`.
 The default model is `claude-haiku-4-5`; `ANTHROPIC_MODEL` and `ANTHROPIC_BASE_URL` override it.
-Content capture is enabled in this example and disabled by default in the library.
+Content capture is enabled in this example.
 Prices are explicitly registered in the example; replace them with your own rates.
 
 Identity comes from `tracingOptions.metadata`. Inside `aiInteraction`, the exporter

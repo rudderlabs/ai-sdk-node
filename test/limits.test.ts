@@ -1,26 +1,17 @@
 import { schemaErrors, type TrackedEvent } from '@internal/testkit';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import {
-  aiInteraction,
-  configure,
-  startInteraction,
-  VERSION,
-  type ErrorInfo,
-} from '../src/index.ts';
 import { BoundedMap, BoundedSet } from '../src/core/bounded.ts';
 import { DEFAULT_LIMITS } from '../src/core/config.ts';
 import { state } from '../src/core/state.ts';
-import { setup } from './helpers.ts';
+import { aiInteraction, configure, startInteraction, VERSION } from '../src/index.ts';
+import { errorReports, setup } from './helpers.ts';
 
 afterEach(() => {
   vi.useRealTimers();
   configure({ limits: null });
 });
 
-const reports = () => {
-  const calls: ErrorInfo[] = [];
-  return { calls, onError: (_e: unknown, info: ErrorInfo) => calls.push(info) };
-};
+const reports = errorReports;
 
 describe('spec: end_reason', () => {
   const event = (properties: Record<string, unknown>): TrackedEvent => ({

@@ -20,21 +20,13 @@ litellm_settings:
   fallbacks: [{ unavailable-model: [qwen3:1.7b] }]
 ```
 
-From the repository root, build the package once (`npm run build`), then:
-
-```sh
-cd examples/litellm-proxy
-cp .env.example .env    # LITELLM_BASE_URL, LITELLM_API_KEY, LITELLM_MODEL, RUDDERSTACK_WRITE_KEY, RUDDERSTACK_DATA_PLANE_URL
-npm start
-```
+[Setup](../README.md#setup). Set `LITELLM_BASE_URL`, `LITELLM_API_KEY`, `LITELLM_MODEL`.
 
 - `LITELLM_BASE_URL`: the proxy (default `http://127.0.0.1:4000/v1`).
 - `LITELLM_API_KEY`: the proxy's master key, when it has one (default `sk-litellm`).
 - `LITELLM_MODEL`: a model group with a fallback (default `unavailable-model`).
 
 ## Test without keys
-
-From the repository root:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/litellm-proxy/
@@ -61,4 +53,4 @@ npm run test:examples:litellm -- litellm-proxy
 ## Notes
 
 - `requested_model` is also on `ai_llm_response_received`, sent only with `emitLlmCalls: true`.
-- Content capture is off (the library default), so events carry no prompt or answer text.
+- Content capture is off.

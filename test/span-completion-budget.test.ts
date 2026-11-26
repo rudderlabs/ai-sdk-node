@@ -2,18 +2,19 @@ import { context } from '@opentelemetry/api';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import { BasicTracerProvider } from '@opentelemetry/sdk-trace-base';
 import { afterAll, expect, it } from 'vitest';
-import { aiInteraction, currentInteraction } from '../src/index.ts';
-import { wrapOpenAI } from '../src/openai/index.ts';
-import { createSpanProcessor } from '../src/tracing/setup.ts';
 import {
   beginIntegrationSpan,
   beginWrapperSpan,
   finishWrapperSpan,
   withWrapperSpan,
 } from '../src/core/span.ts';
-import { setup } from './helpers.ts';
+import { aiInteraction, currentInteraction } from '../src/index.ts';
+import { wrapOpenAI } from '../src/openai/index.ts';
 import type { OtlpTraceRequest } from '../src/tracing/otlp.ts';
+import { createSpanProcessor } from '../src/tracing/setup.ts';
 import { jsonByteLength } from '../src/tracing/truncate.ts';
+import { setup } from './helpers.ts';
+import { nestedSpanWork } from './tracing/span-helpers.ts';
 context.setGlobalContextManager(new AsyncLocalStorageContextManager().enable());
 afterAll(() => context.disable());
 const model = { 'gen_ai.operation.name': 'chat', 'gen_ai.provider.name': 'openai' };
@@ -198,10 +199,14 @@ it.each(cases)(
     });
     const tracer = provider.getTracer('review');
     let called = 0;
-    const work = () => {
-      called++;
-      if (inner) tracer.startSpan('inner', { attributes: model }).end();
-    };
+    const work = nestedSpanWork(
+      () => {
+        called++;
+      },
+      inner,
+      tracer,
+      model,
+    );
     await aiInteraction(
       { userId: 'u', context: { traits: { blob: 'a'.repeat(bytes) } } },
       async () => {

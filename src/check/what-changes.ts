@@ -153,7 +153,7 @@ export function whatChanges(
     else {
       // Compare every occurrence in capture order; a change in a later turn counts too.
       const lines: string[] = [];
-      const [firstB, firstA] = [b[0], a[0]];
+      const [firstB, firstA] = [b[0], a[0]] as [JsonObject, JsonObject];
       // equal occurrences pair first, whatever their order (concurrent jobs finish in any order);
       // the rest pair in capture order, and unmatched ones with the other side's first occurrence
       const restB = [...b];
@@ -163,26 +163,22 @@ export function whatChanges(
         if (twin < 0) restA.push(m);
         else restB.splice(twin, 1);
       }
-      const pairs: [JsonObject, JsonObject][] =
-        firstB && firstA
-          ? [
-              ...restB.flatMap((mb, i): [JsonObject, JsonObject][] => {
-                const ma = restA[i];
-                return ma ? [[mb, ma]] : [];
-              }),
-              ...restA.slice(restB.length).map((ma): [JsonObject, JsonObject] => [firstB, ma]),
-              ...restB.slice(restA.length).map((mb): [JsonObject, JsonObject] => [mb, firstA]),
-            ]
-          : [];
-      let example: [JsonObject, JsonObject] | undefined =
-        firstB && firstA ? [firstB, firstA] : undefined;
+      const pairs: [JsonObject, JsonObject][] = [
+        ...restB.flatMap((mb, i): [JsonObject, JsonObject][] => {
+          const ma = restA[i];
+          return ma ? [[mb, ma]] : [];
+        }),
+        ...restA.slice(restB.length).map((ma): [JsonObject, JsonObject] => [firstB, ma]),
+        ...restB.slice(restA.length).map((mb): [JsonObject, JsonObject] => [mb, firstA]),
+      ];
+      let example: [JsonObject, JsonObject] = [firstB, firstA];
       for (const pair of pairs) {
         const d = diff(fields(pair[0]), fields(pair[1]));
         if (d.length && !lines.length) example = pair; // show the first pair that actually differs
         lines.push(...d.filter((line) => !lines.includes(line)));
       }
       status = lines.length || b.length !== a.length ? 'changed' : 'unchanged';
-      if (status === 'changed' && example) changed.push([name, lines, ...example]);
+      if (status === 'changed') changed.push([name, lines, ...example]);
     }
     print(`| \`${name}\` | ${status} | ${b.length} | ${a.length} |`);
   }

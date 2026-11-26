@@ -7,19 +7,11 @@ A Slack bot handler and a nightly cron job, both answering with a wrapped Anthro
 
 ## Run
 
-From the repository root, build the package once (`npm run build`), then:
-
-```sh
-cd examples/cookieless-bot
-cp .env.example .env    # ANTHROPIC_API_KEY, RUDDERSTACK_WRITE_KEY, RUDDERSTACK_DATA_PLANE_URL
-npm start
-```
+[Setup](../README.md#setup). Set `ANTHROPIC_API_KEY`.
 
 - `ANTHROPIC_MODEL` overrides the model (default `claude-haiku-4-5`); `ANTHROPIC_BASE_URL` another endpoint.
 
 ## Test without keys
-
-From the repository root:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/cookieless-bot/
@@ -47,4 +39,4 @@ npm run test:examples:live -- cookieless-bot
 
 - Why not leave identity out: an event with neither `userId` nor `anonymousId` is sent with `anonymousId: "ai_system"`, the same value for every bot, job and tenant. Machine activity then never counts as a person's, but identity-based analytics see it all as one anonymous user whose journeys merge across workspaces. Pass a tenant-scoped `anonymousId` (or the real `userId` when a person asked) and a stable `conversationId` for every bot and job.
 - A top-level `aiTask` flushes the RudderStack client when it ends, so a cron process can exit right away.
-- Content capture is on (`captureContent: true`). The library default is off; review for PII before enabling it in production.
+- Content capture is on (`captureContent: true`).

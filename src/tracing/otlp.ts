@@ -43,14 +43,14 @@ export interface OtlpSpan {
   status: { code: number; message?: string };
 }
 
-export interface OtlpEvent {
+interface OtlpEvent {
   timeUnixNano: string;
   name: string;
   attributes: OtlpKeyValue[];
   droppedAttributesCount?: number;
 }
 
-export interface OtlpLink {
+interface OtlpLink {
   traceId: string;
   spanId: string;
   traceState?: string;
@@ -93,7 +93,7 @@ function toAnyValue(value: unknown): OtlpAnyValue {
   if (typeof value === 'number') {
     if (Number.isInteger(value) && value >= -(2 ** 63) && value < 2 ** 63) {
       const integer = value.toString();
-      // Preserve main's decimal spelling, except where rounding spells an out-of-range int64.
+      // Keep decimal int64 spelling, correcting rounding below the int64 floor.
       return { intValue: BigInt(integer) >= -(2n ** 63n) ? integer : BigInt(value).toString() };
     }
     // proto3 JSON spells non-finite doubles as strings.

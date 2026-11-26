@@ -1,13 +1,14 @@
+import { httpUserAgentExtra } from './mcp-helpers.ts';
 // Client-supplied interaction_id, trace_id and client_* values through the real server wrapper
 // (spec/fixtures/mcp-traceparent-v0.1.json, spec/fixtures/mcp-client-info-v0.1.json).
 
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
   InMemoryTransport as V2InMemoryTransport,
   McpServer as V2McpServer,
 } from '@modelcontextprotocol/server';
-import { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ConfigureOptions } from '../src/index.ts';
 import {
@@ -52,10 +53,7 @@ async function connected(
 }
 
 type Sdk = 'v1' | 'v2';
-const httpExtra = (sdk: Sdk, userAgent: string) =>
-  sdk === 'v1'
-    ? { requestInfo: { headers: { 'user-agent': userAgent } } }
-    : { request: new Request('http://localhost/mcp', { headers: { 'user-agent': userAgent } }) };
+const httpExtra = httpUserAgentExtra;
 
 /** One stateless HTTP-style `tools/call`: no initialize, its own `_meta` and User-Agent. */
 async function statelessCall(

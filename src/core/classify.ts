@@ -174,8 +174,6 @@ export function classifierConfig(
   return result;
 }
 
-// ------------------------------------------------------------ turn input
-
 /** Keeps the start and the end of a long text. */
 export function clip(text: string, max: number): string {
   if (text.length <= max) return text;
@@ -198,7 +196,7 @@ function partText(part: unknown): string {
  * Chat messages as role + text, from OpenAI, Anthropic, Responses API, AI SDK or LangChain
  * shapes. Tool messages and non-text parts are left out.
  */
-export function textMessages(raw: unknown): TurnMessage[] {
+function textMessages(raw: unknown): TurnMessage[] {
   if (typeof raw === 'string') return raw ? [{ role: 'user', content: raw }] : [];
   if (!Array.isArray(raw)) return [];
   const out: TurnMessage[] = [];
@@ -250,7 +248,7 @@ export function buildTurn(
   const answer = snapshot.answer === undefined ? undefined : clip(snapshot.answer, third);
   let budget = TURN_CHAR_CAP - (clippedPrompt?.length ?? 0) - (answer?.length ?? 0);
   const history: TurnMessage[] = [];
-  for (const m of [...earlier].reverse()) {
+  for (const m of earlier.toReversed()) {
     if (budget <= 0) break;
     const content = clip(m.content, budget);
     history.unshift({ role: m.role, content });
@@ -268,13 +266,11 @@ export function buildTurn(
   };
 }
 
-// ------------------------------------------------------------ the model call
-
 // Turn content can never close the fence or open a tag of its own.
 const fence = (text: string): string => text.replace(/</g, '&lt;').replace(/>/g, '&gt;');
 
 /** The classifier prompt: closed lists, JSON only, the turn fenced as untrusted data. */
-export function classifierPrompt(
+function classifierPrompt(
   turn: ClassifyTurn,
   intentSummary: boolean,
 ): { system: string; user: string } {
@@ -413,7 +409,7 @@ async function callModel(
 }
 
 /** The first JSON object in a model reply. */
-export function parseReply(text: string): ClassifyResult | undefined {
+function parseReply(text: string): ClassifyResult | undefined {
   const start = text.indexOf('{');
   const end = text.lastIndexOf('}');
   if (start < 0 || end <= start) return undefined;
@@ -434,7 +430,7 @@ export function parseReply(text: string): ClassifyResult | undefined {
 }
 
 /** Shared label normalization for the classifier hook and app-sent classifications. */
-export function classificationLabels(
+function classificationLabels(
   parsed: ClassifyResult,
   intents: readonly string[] | undefined,
   outcomes: readonly string[],
@@ -468,8 +464,6 @@ export function summaryOf(raw: unknown): string | undefined {
   if (!text || hasSensitive(text)) return undefined;
   return text;
 }
-
-// ------------------------------------------------------------ scheduling
 
 const pending = new Set<Promise<void>>();
 const queue: Array<() => Promise<void>> = [];
@@ -599,11 +593,7 @@ function untraced<T>(fn: () => T): T {
   return otel.context.with(otel.context.active().setValue(key, true), fn);
 }
 
-/**
- * Queues the classification of an ended interaction. Never blocks or throws; beyond the
- * concurrency cap and the queue, the work is dropped with a warning. The promise settles when
- * it is done.
- */
+/** Never blocks or throws; enqueue's limits apply; the promise settles when done. */
 export function scheduleClassification(
   interaction: Pick<Interaction, 'id' | 'conversationId' | 'capture'>,
   snapshot: TurnSnapshot,

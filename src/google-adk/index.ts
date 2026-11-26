@@ -66,7 +66,6 @@ interface ToolCall {
 interface AgentToolCall {
   plugin: RudderStackAdkPlugin;
   turn: Turn;
-  agent: BaseAgent;
   name: string;
   /** Why the agent's run failed. */
   errorType?: string | undefined;
@@ -137,10 +136,7 @@ const textOf = (response: { content?: LlmResponse['content'] }): string | undefi
 export class RudderStackAdkPlugin extends BasePlugin {
   /** AgentTool calls in flight across plugins, by their tool context. */
   static readonly #agentTools = new WeakMap<object, AgentToolCall>();
-  /**
-   * Added once to each AgentTool's agent, shared by all plugins. ADK gives AgentTool's Runner no
-   * plugins, so this registers the calling plugin on it.
-   */
+  // Share one adoption callback: AgentTool's Runner starts without plugins.
   static readonly #adopt = (ctx: Context): undefined => {
     safe(() => {
       const run = ctx.invocationContext;
@@ -153,7 +149,6 @@ export class RudderStackAdkPlugin extends BasePlugin {
     return undefined;
   };
 
-  /** The AgentTool call that started this run. */
   static #callerOf(run: InvocationContext): AgentToolCall | undefined {
     const ctx = toolContextOf(run);
     return typeof ctx === 'object' && ctx !== null
@@ -226,7 +221,6 @@ export class RudderStackAdkPlugin extends BasePlugin {
     return Promise.resolve(undefined);
   }
 
-  /** Tracks an AgentTool's run as part of the turn that called it. */
   #nest(run: InvocationContext, caller: AgentToolCall): void {
     this.#turns.set(run.invocationId, {
       interaction: caller.turn.interaction,
@@ -405,7 +399,7 @@ export class RudderStackAdkPlugin extends BasePlugin {
       const agent = childOf(tool);
       let agentTool: AgentToolCall | undefined;
       if (agent) {
-        agentTool = { plugin: this, turn, agent, name: tool.name };
+        agentTool = { plugin: this, turn, name: tool.name };
         RudderStackAdkPlugin.#agentTools.set(ctx, agentTool);
         RudderStackAdkPlugin.#watch(agent);
       }
@@ -531,7 +525,6 @@ export class RudderStackAdkPlugin extends BasePlugin {
     else if (errorType) turn.interaction.hintOutcome(statusForErrorType(errorType), errorType);
   }
 
-  /** Records the agent's streamed requests that already got their responses. */
   #settle(turn: Turn, agentName: string): void {
     for (const [key, call] of turn.calls)
       if (call.streaming && call.response && call.agentName === agentName)

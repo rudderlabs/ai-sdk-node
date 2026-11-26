@@ -4,19 +4,11 @@ Two answers on Claude Haiku 4.5 with extended thinking (`budget_tokens: 1024`) a
 
 ## Run
 
-From the repository root, build the package once (`npm run build`), then:
-
-```sh
-cd examples/anthropic-thinking-cache
-cp .env.example .env    # fill in ANTHROPIC_API_KEY, RUDDERSTACK_WRITE_KEY and RUDDERSTACK_DATA_PLANE_URL
-npm start
-```
+[Setup](../README.md#setup). Set `ANTHROPIC_API_KEY`.
 
 `ANTHROPIC_BASE_URL` points the client at another Anthropic API endpoint.
 
 ## Test without keys
-
-From the repository root:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/anthropic-thinking-cache/
@@ -41,4 +33,4 @@ npm run test:examples:live -- anthropic-thinking-cache
 
 ## Notes
 
-- Content capture is on, so events carry prompt and answer text (the answer leaves the thinking out). The library default is off: review for PII before enabling it in production.
+- Content capture is on. The answer text leaves the thinking out.

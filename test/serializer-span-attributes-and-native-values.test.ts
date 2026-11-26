@@ -1,7 +1,8 @@
+import { nativeByteView } from './serializer-helpers.ts';
 /* eslint-disable @typescript-eslint/no-explicit-any -- mutating app objects */
 import { expect, it, vi } from 'vitest';
-import { span, startInteraction } from '../src/index.ts';
 import { captureValue } from '../src/core/capture-value.ts';
+import { span, startInteraction } from '../src/index.ts';
 import { setup } from './helpers.ts';
 import { spanAttributes } from './serializer-capture-driver.ts';
 
@@ -28,7 +29,7 @@ const manualSpan = (attributes: Record<string, unknown>) => {
   return a;
 };
 
-// Thread 1: a root serializer on the attributes bag never drops the span or the SDK-owned fields.
+// a root serializer on the attributes bag never drops the span or the SDK-owned fields.
 it.each([
   ['returns null', () => null],
   [
@@ -52,7 +53,7 @@ it.each([
   expect(attrs['rudderstack.span_source']).toBe('manual');
 });
 
-// Thread 2: unsupported serializer returns keep their array position; cycles stay omitted.
+// unsupported serializer returns keep their array position; cycles stay omitted.
 it('array elements whose toJSON returns an unsupported value keep a null placeholder', () => {
   const item = (v: () => unknown) => ({ toJSON: v });
   const out = captureValue(
@@ -69,13 +70,8 @@ it('array elements whose toJSON returns an unsupported value keep a null placeho
   expect(captureValue(cyclic, (resolved) => resolved)).toEqual([1]);
 });
 
-// Thread 3: accessor hooks on native byte views are never read.
-const view = (kind: string): any =>
-  kind === 'Uint8Array'
-    ? new Uint8Array([1, 2])
-    : kind === 'DataView'
-      ? new DataView(new ArrayBuffer(2))
-      : new ArrayBuffer(2);
+// accessor hooks on native byte views are never read.
+const view = nativeByteView;
 const sizeOf = (bytes: unknown): number | undefined => {
   const a = setup({
     captureContent: true,
@@ -106,7 +102,7 @@ it.each(['Uint8Array', 'DataView', 'ArrayBuffer'])(
   },
 );
 
-// Thread 4: the sizing tree never inherits Object.prototype serializers.
+// the sizing tree never inherits Object.prototype serializers.
 it('an inherited Object.prototype.toJSON is ignored by capture and by the size callback', () => {
   const value = { a: [1, { b: 2 }], c: { d: 'x' } };
   const run = () => captureValue(value, (resolved, _r, size) => ({ resolved, size: size(value) }));

@@ -180,8 +180,7 @@ export interface OtelCallOwner {
   replaced: boolean;
 }
 
-// Shared through globalThis so an app that loads both the ESM and the CJS build
-// (dual package hazard) still has one config, one price table and one context.
+// Share config, prices and contexts across ESM/CJS package copies through globalThis.
 const KEY = Symbol.for('@rudderstack/ai.state');
 const holder = globalThis as typeof globalThis & { [KEY]?: State };
 

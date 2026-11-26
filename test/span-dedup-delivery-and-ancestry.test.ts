@@ -1,6 +1,5 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-// Reproductions from the executing review of #130: span replacement under load, shutdown, mixed
-// filters, delayed framework callbacks, JSON restore and delayed children.
+// Span delivery survives shutdown, filters, delayed callbacks and restored interactions.
 import { context, SpanStatusCode } from '@opentelemetry/api';
 import { AsyncLocalStorageContextManager } from '@opentelemetry/context-async-hooks';
 import { BasicTracerProvider } from '@opentelemetry/sdk-trace-base';
@@ -596,7 +595,7 @@ it.each([
   },
 );
 
-// SDK-6799 executing review at 27cd608: mixed presets, intervening manual work and destinations.
+// Mixed presets preserve span ancestry across manual work and destinations.
 async function reviewCall(kind: 'wrapper' | 'integration', work: () => void, streaming = false) {
   if (kind === 'integration') {
     const chat = beginIntegrationSpan(currentInteraction()!, 'integration model', 'chat')!;

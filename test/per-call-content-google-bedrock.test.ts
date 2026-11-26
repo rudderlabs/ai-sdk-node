@@ -1,4 +1,11 @@
-// Per-call content (SDK-6798) of `ai_llm_response_received` for the Google Gen AI and Bedrock wrappers.
+import { errorStream } from './stream-helpers.ts';
+// Per-call content of `ai_llm_response_received` for the Google Gen AI and Bedrock wrappers.
+import {
+  ConverseCommand,
+  ConverseStreamCommand,
+  type Message,
+  type SystemContentBlock,
+} from '@aws-sdk/client-bedrock-runtime';
 import {
   ApiError,
   GoogleGenAI,
@@ -6,17 +13,11 @@ import {
   type GenerateContentResponse,
   type Part,
 } from '@google/genai';
-import {
-  ConverseCommand,
-  ConverseStreamCommand,
-  type Message,
-  type SystemContentBlock,
-} from '@aws-sdk/client-bedrock-runtime';
 import { startMockLlmServer, type MockLlmServer, type ScriptedReply } from '@internal/testkit';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { aiInteraction } from '../src/index.ts';
 import { wrapBedrock } from '../src/bedrock/index.ts';
 import { wrapGoogleGenAI } from '../src/google-genai/index.ts';
+import { aiInteraction } from '../src/index.ts';
 import { setup, type FakeAnalytics } from './helpers.ts';
 
 const CONTENT_FIELDS = ['input_messages', 'input_truncated', 'output_text', 'output_tool_calls'];
@@ -308,10 +309,7 @@ describe('Bedrock per-call content', () => {
       return Promise.resolve(this.replies.shift());
     }
   }
-  async function* events(values: unknown[], error?: Error): AsyncGenerator {
-    yield* values;
-    if (error) throw error;
-  }
+  const events = errorStream;
   const modelId = 'us.anthropic.claude-sonnet-4-5-20250929-v1:0';
   const answer = (content: unknown[], stopReason = 'end_turn') => ({
     output: { message: { role: 'assistant', content } },

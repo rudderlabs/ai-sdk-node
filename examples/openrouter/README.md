@@ -4,19 +4,11 @@ The OpenAI client against [OpenRouter](https://openrouter.ai), wrapped with `wra
 
 ## Run
 
-From the repository root, build the package once (`npm run build`), then:
-
-```sh
-cd examples/openrouter
-cp .env.example .env    # OPENROUTER_API_KEY, RUDDERSTACK_WRITE_KEY, RUDDERSTACK_DATA_PLANE_URL
-npm start
-```
+[Setup](../README.md#setup). Set `OPENROUTER_API_KEY`.
 
 - `OPENROUTER_MODEL`: another model (default the free `openai/gpt-oss-20b:free`).
 
 ## Test without keys
-
-From the repository root:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/openrouter/
@@ -42,4 +34,4 @@ npm run test:examples:live -- openrouter
 
 - `cost_usd` is OpenRouter's `usage.cost`, ahead of any registered price (registered prices match the bare name, `gpt-oss-20b`).
 - `requested_model` is also on `ai_llm_response_received`, sent only with `emitLlmCalls: true`.
-- Content capture is off (the library default), so events carry no prompt or answer text.
+- Content capture is off.

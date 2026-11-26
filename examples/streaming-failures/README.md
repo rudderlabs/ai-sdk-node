@@ -4,11 +4,9 @@ Streams an Anthropic answer in which the model calls two tools in parallel (`loo
 
 ## Run
 
-From the repository root, build the package once (`npm run build`), then:
+[Setup](../README.md#setup). Set `ANTHROPIC_API_KEY`.
 
 ```sh
-cd examples/streaming-failures
-cp .env.example .env    # ANTHROPIC_API_KEY, RUDDERSTACK_WRITE_KEY, RUDDERSTACK_DATA_PLANE_URL
 npm start abort
 ```
 
@@ -17,8 +15,6 @@ npm start abort
 - `ANTHROPIC_MODEL` overrides the model (default `claude-haiku-4-5`); `ANTHROPIC_BASE_URL` another endpoint.
 
 ## Test without keys
-
-From the repository root:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/streaming-failures/
@@ -42,4 +38,4 @@ npm run test:examples:live -- streaming-failures
 
 ## Notes
 
-- Content capture is on (`captureContent: true`), so events carry `prompt_text`. The library default is off; review for PII before enabling it in production.
+- Content capture is on (`captureContent: true`), so events carry `prompt_text`.

@@ -1,3 +1,4 @@
+import { twoPrompts, messageStream, hostileMessageStream } from './stream-helpers.ts';
 // Runs the real Claude Agent SDK, which runs the real Claude Code binary, against the
 // local mock Anthropic API. Queued-prompt regressions control query input/output ordering.
 import { randomUUID } from 'node:crypto';
@@ -103,9 +104,7 @@ describe('trackedQuery', () => {
   });
 
   describe.each(['trackMessages', 'trackedQuery'] as const)('%s agentName', (entryPoint) => {
-    async function* stream(items: SDKMessage[]) {
-      yield* items;
-    }
+    const stream = messageStream;
     const threeRuns = async (named: boolean) => {
       const analytics = setup();
       const expected: Array<Record<string, unknown>> = [];
@@ -508,14 +507,7 @@ describe('trackedQuery', () => {
       const interaction = mode.includes('first') ? startInteraction({ userId: 'u' }) : undefined;
       const final = result();
       const accepted = Promise.withResolvers<void>();
-      async function* prompts(): AsyncGenerator<SDKUserMessage> {
-        for (const text of ['first', 'second'])
-          yield {
-            type: 'user',
-            message: { role: 'user', content: text },
-            parent_tool_use_id: null,
-          };
-      }
+      const prompts = twoPrompts;
       const querySpy = vi.mocked(query).mockImplementationOnce(({ prompt }) => {
         // The SDK consumes input independently of the caller reading its output.
         void (async () => {
@@ -573,14 +565,7 @@ describe('trackedQuery', () => {
       const finals = [result(), result()];
       finals[1]!.session_id = finals[0]!.session_id;
       const accepted: SDKUserMessage[] = [];
-      async function* prompts(): AsyncGenerator<SDKUserMessage> {
-        for (const text of ['first', 'second'])
-          yield {
-            type: 'user',
-            message: { role: 'user', content: text },
-            parent_tool_use_id: null,
-          };
-      }
+      const prompts = twoPrompts;
       // Control the SDK's input/output ordering: accept both prompts before any result.
       const querySpy = vi.mocked(query).mockImplementationOnce(({ prompt }) => {
         const source = async function* () {
@@ -2148,9 +2133,7 @@ describe('trackMessages agentName fallbacks', () => {
   it('ignores agentName without an interaction when requireInteraction is true', async () => {
     const analytics = setup({ emitLlmCalls: true, toolBreakdown: true });
     const items = [assistantMessage({ id: 'main' }), result()];
-    async function* messages() {
-      yield* items;
-    }
+    const messages = (messageStream<SDKMessage>).bind(undefined, items);
     const seen: SDKMessage[] = [];
     for await (const item of trackMessages(messages(), {
       requireInteraction: true,
@@ -2976,11 +2959,7 @@ describe('usage snapshot callbacks', () => {
 });
 
 describe('containment', () => {
-  const stream = async function* (items: SDKMessage[], fail?: unknown): AsyncGenerator<SDKMessage> {
-    for (const item of items) yield item;
-    // eslint-disable-next-line @typescript-eslint/only-throw-error -- a hostile non-Error value on purpose
-    if (fail !== undefined) throw fail;
-  };
+  const stream = hostileMessageStream;
 
   it('passes messages through when starting a turn fails', async () => {
     setup();
@@ -3034,11 +3013,7 @@ describe('containment', () => {
 });
 
 describe('a run that ends without a result', () => {
-  const stream = async function* (items: SDKMessage[], fail?: unknown): AsyncGenerator<SDKMessage> {
-    for (const item of items) yield item;
-    // eslint-disable-next-line @typescript-eslint/only-throw-error -- the test's own error value
-    if (fail !== undefined) throw fail;
-  };
+  const stream = hostileMessageStream;
   // m1 arrives as two messages (one per content block) repeating the same usage.
   const items = () => [
     assistantMessage({ id: 'm1', input: 10, output: 4, toolId: 't1' }),

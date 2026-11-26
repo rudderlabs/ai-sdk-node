@@ -46,7 +46,6 @@ import { toolResultOutcome, parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient } from '../core/types.js';
 import { aiSdkProviderName } from '../internal/ai-sdk-provider.js';
 
-/** Options for {@link rudderstackMiddleware}. */
 export interface RudderStackMiddlewareOptions {
   /** RudderStack client for calls through this model when no interaction or context names one. */
   analytics?: AnalyticsClient | undefined;
@@ -69,7 +68,6 @@ export interface NormalisedUsage {
 const INTEGRATION = 'vercel-ai-sdk' as const;
 const num = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
 
-/** Token counts {@link normaliseUsage} returns. */
 export interface Usage {
   inputTokens: number;
   outputTokens: number;
@@ -96,14 +94,9 @@ function gatewayOf(providerMetadata: unknown): {
 }
 
 /**
- * Spec v0.4 token fields from AI SDK usage, in any of its shapes:
- * - v6/v7 provider usage (`inputTokens.total`, `cacheRead`, `cacheWrite`; `outputTokens.total`
- *   includes reasoning);
- * - v6/v7 `generateText` usage (`inputTokenDetails`, `outputTokenDetails`);
- * - v5 provider usage (flat `inputTokens`, `cachedInputTokens`, `reasoningTokens`).
- *
- * `undefined` when the provider reported no usage: unknown, not zero, so the call is never
- * priced at $0. `providerMetadata` fills what v5 usage lacks (Anthropic's cache tokens).
+ * Accepts nested v6/v7 provider totals (output includes reasoning), v6/v7 generateText
+ * token details, and flat v5 usage, with Anthropic cache metadata filling v5 gaps.
+ * Missing usage stays unknown and unpriced.
  */
 function usageOf(usage: unknown, providerMetadata?: unknown): Usage | undefined {
   const u = obj(usage);
@@ -341,14 +334,30 @@ function promptMessages(prompt: unknown): GenAiMessage[] {
 const outputToolCallsOf = (calls: ToolCall[]): GenAiToolCall[] =>
   calls.map((c) => ({ name: c.name ?? '', arguments: c.args }));
 
+interface Observation {
+  usage?: unknown;
+  providerMetadata?: unknown;
+  finishReason?: unknown;
+  responseId?: string | undefined;
+  modelId?: string | undefined;
+  toolCalls: ToolCall[];
+  toolResults: ToolResultPart[];
+  text?: string | undefined;
+  outputToolCalls?: GenAiToolCall[] | undefined;
+  inputMessages?: GenAiMessage[] | undefined;
+  approval?: boolean;
+  firstTokenAt?: number | undefined;
+  capturedValues?: WeakMap<object, unknown> | undefined;
+  span?: IntegrationSpan | undefined;
+}
+
 interface ModelInfo {
   provider?: unknown;
   modelId?: unknown;
 }
 
-// A failed attempt inside an interaction waits: the AI SDK may retry it, and a retried call counts
-// once, as with the provider wrappers. It is recorded when another call starts or the interaction
-// ends. Shared by every middleware instance, so a fallback model's call records it first.
+// Delay failed attempts until the next call or interaction end so retries count once.
+// Shared across middleware instances so fallback models record the preceding attempt.
 interface Attempt {
   prompt: object;
   model: object;
@@ -418,23 +427,9 @@ export function rudderstackMiddleware(
   const record = (
     interaction: Interaction,
     model: ModelInfo,
-    r: {
-      usage?: unknown;
-      providerMetadata?: unknown;
-      finishReason?: unknown;
-      responseId?: string | undefined;
-      modelId?: string | undefined;
-      toolCalls: ToolCall[];
-      toolResults: ToolResultPart[];
-      text?: string | undefined;
-      outputToolCalls?: GenAiToolCall[] | undefined;
-      inputMessages?: GenAiMessage[] | undefined;
-      approval?: boolean;
+    r: Observation & {
       cancelled: boolean;
       startedAt: number;
-      firstTokenAt?: number | undefined;
-      capturedValues?: WeakMap<object, unknown> | undefined;
-      span?: IntegrationSpan | undefined;
     },
   ): void => {
     const endedAt = Date.now();
@@ -568,19 +563,7 @@ export function rudderstackMiddleware(
     model: ModelInfo,
     err: unknown,
     startedAt: number,
-    seen?: {
-      toolCalls: ToolCall[];
-      outputToolCalls?: GenAiToolCall[];
-      toolResults: ToolResultPart[];
-      usage?: unknown;
-      providerMetadata?: unknown;
-      responseId?: string;
-      modelId?: string;
-      firstTokenAt?: number;
-      text?: string;
-      inputMessages?: GenAiMessage[] | undefined;
-      span?: IntegrationSpan | undefined;
-    },
+    seen?: Observation,
     endedAt = Date.now(),
   ): void => {
     safe(() => {
@@ -786,22 +769,11 @@ export function rudderstackMiddleware(
       return safe(() => observe(result), WHERE) ?? result;
 
       function observe(result: Awaited<ReturnType<typeof doStream>>) {
-        const seen: {
-          usage?: unknown;
-          providerMetadata?: unknown;
-          finishReason?: unknown;
-          responseId?: string;
-          modelId?: string;
-          toolCalls: ToolCall[];
+        const seen: Observation & {
           outputToolCalls: GenAiToolCall[];
-          toolResults: ToolResultPart[];
           text: string;
           capturedValues: WeakMap<object, unknown>;
           points: number;
-          inputMessages?: GenAiMessage[] | undefined;
-          approval?: boolean;
-          firstTokenAt?: number;
-          span?: IntegrationSpan | undefined;
         } = {
           toolCalls: [],
           outputToolCalls: [],

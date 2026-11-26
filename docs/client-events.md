@@ -2,7 +2,7 @@
 
 The [shared client specification](../spec/CLIENT-EVENTS.md) documents additions since v0.4; schema filenames and the server SDK spec version remain unchanged.
 
-The server sends the AI events. A client app, web or mobile, can send its own copies of what only it sees (clicks, copies, prompts typed before the server knew the thread) and engagement events with no server counterpart, with a RudderStack client SDK (JavaScript, iOS, Android, React Native or Flutter). Those events carry `source: "client"`; the SDK's events have no `source` (absent means `server`). Dashboards count answers with `source` absent or `server`, so client copies never double-count.
+Web and mobile apps can use a RudderStack client SDK (JavaScript, iOS, Android, React Native or Flutter) to send client-only signals: clicks, copies, prompts typed before the server knew the thread, and engagement events. Client events carry `source: "client"`. Server SDK events omit `source`, which means `server`. Dashboards count answers with `source` absent or `server` to avoid double-counting client copies.
 
 - [Join the client to the answer](#join-the-client-to-the-answer)
 - [Send a client copy](#send-a-client-copy)
@@ -49,7 +49,7 @@ thumbsUp.onclick = () =>
 
 `ai_user_action` and `ai_response_received` need `interaction_id` and `conversation_id`. A client copy of `ai_user_prompt_created` needs `interaction_id` and may leave out `conversation_id` on the first message of a thread the server has not created yet. Use the same `userId` (or `anonymousId`) the server uses, so both copies land on one user. `clicked_through` is sent from the client: `action_details.card_kind` and `target_type`, never the URL (`trackAction` accepts it too). To undo feedback, send `feedback_retracted`: the latest `feedback_given` or `feedback_retracted` per `interaction_id` is the final state.
 
-Fields only a client copy carries (the SDK never sends them):
+Fields a client copy carries (`input_method` is also sent by the server):
 
 | Event                    | Field                                      | Values                                                                                                                                   |
 | ------------------------ | ------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------- |
@@ -86,17 +86,17 @@ rudderanalytics.track('ai_user_action', {
 
 Sent only by the client, each with `source: "client"`:
 
-| Event                                                                               | When                                                                               | Fields                                                                                            |
-| ----------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
-| `ai_assistant_opened`, `ai_assistant_closed`                                        | The user opens the assistant, or closes it explicitly                              | `entry_point` (open), `open_duration_ms` and `close_method` (close), `conversation_id` when known |
-| `ai_conversation_started`                                                           | The user starts a new conversation                                                 | `conversation_id` once the server created it                                                      |
-| `ai_conversation_switched`                                                          | The user opens another conversation                                                | `conversation_id`, `from_conversation_id`                                                         |
-| `ai_conversation_renamed`, `_deleted`, `_pinned`, `_shared`                         | The user renames, deletes, pins or shares a conversation                           | `conversation_id`; never the title or a share link                                                |
-| `ai_agent_selected`                                                                 | The user picks the agent, mode or persona that answers next                        | `agent_name` or `mode`, with `from_agent_name` / `from_mode`                                      |
-| `ai_suggestion_shown`                                                               | AI output the user can act on appeared: a fix, an autofill, action items, starters | `conversation_id`, `interaction_id`, `suggestion_kind`, `item_count`                              |
-| `ai_feedback_requested`                                                             | The app asked for feedback                                                         | `conversation_id`, `interaction_id`, `trigger` (what made the app ask)                            |
-| `ai_limit_reached`                                                                  | The user hit a usage wall                                                          | `limit_type`: `rate`, `quota`, `credits` or `plan`                                                |
-| A [declared tool event](../README.md#declared-tool-events) name, with `tool_status` | A tool the client ran itself finished; the server never sees its outcome           | `conversation_id`, `interaction_id`, `tool_name`, `tool_status`; never arguments or results       |
+| Event                                                                            | When                                                                               | Fields                                                                                            |
+| -------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------- |
+| `ai_assistant_opened`, `ai_assistant_closed`                                     | The user opens the assistant, or closes it explicitly                              | `entry_point` (open), `open_duration_ms` and `close_method` (close), `conversation_id` when known |
+| `ai_conversation_started`                                                        | The user starts a new conversation                                                 | `conversation_id` once the server created it                                                      |
+| `ai_conversation_switched`                                                       | The user opens another conversation                                                | `conversation_id`, `from_conversation_id`                                                         |
+| `ai_conversation_renamed`, `_deleted`, `_pinned`, `_shared`                      | The user renames, deletes, pins or shares a conversation                           | `conversation_id`; never the title or a share link                                                |
+| `ai_agent_selected`                                                              | The user picks the agent, mode or persona that answers next                        | `agent_name` or `mode`, with `from_agent_name` / `from_mode`                                      |
+| `ai_suggestion_shown`                                                            | AI output the user can act on appeared: a fix, an autofill, action items, starters | `conversation_id`, `interaction_id`, `suggestion_kind`, `item_count`                              |
+| `ai_feedback_requested`                                                          | The app asked for feedback                                                         | `conversation_id`, `interaction_id`, `trigger` (what made the app ask)                            |
+| `ai_limit_reached`                                                               | The user hit a usage wall                                                          | `limit_type`: `rate`, `quota`, `credits` or `plan`                                                |
+| A [declared tool event](events.md#declared-tool-events) name, with `tool_status` | A tool the client ran itself finished; the server never sees its outcome           | `conversation_id`, `interaction_id`, `tool_name`, `tool_status`; never arguments or results       |
 
 `ai_suggestion_shown` is the denominator of acceptance rate (`accepted`, `edited`, `rejected`, `reverted`) and `ai_feedback_requested` that of feedback response rate. Rendering a normal chat answer sends nothing.
 
@@ -104,13 +104,13 @@ Sent only by the client, each with `source: "client"`:
 
 | Event                    | Server (this SDK)                             | Client (`source: "client"`)                          |
 | ------------------------ | --------------------------------------------- | ---------------------------------------------------- |
-| `ai_user_prompt_created` | Always                                        | Optional, for prompts the server never receives      |
-| `ai_response_received`   | Always                                        | Optional, for what only the client sees; not counted |
+| `ai_user_prompt_created` | User turns, unless `emitPrompt: false`        | Optional, for prompts the server never receives      |
+| `ai_response_received`   | Paused and final segments                     | Optional, for what only the client sees; not counted |
 | `ai_user_action`         | `trackAction`, unless `serverFeedback: false` | Clicks, copies, feedback, `clicked_through`          |
 | Engagement events        | Never                                         | As above                                             |
 
-When the client sends the feedback itself, turn the server copy off with `configure({ serverFeedback: false })`: `trackAction` then sends nothing.
+See [server feedback](events.md#ai_user_action) for disabling the server copy.
 
 ## Validate
 
-In the source's Live Events view, a client copy shows `properties.source` `client` and the same `interaction_id` as the server's `ai_response_received` for that answer. Validate the `properties` object against [`spec/ai-client-events-v0.2.schema.json`](../spec/ai-client-events-v0.2.schema.json) (client copies also against [`spec/ai-events-v0.4.schema.json`](../spec/ai-events-v0.4.schema.json)), or run `npx @rudderstack/ai check` on a capture; in the warehouse, join the two on `interaction_id` and filter answers with `source IS NULL OR source = 'server'`.
+In the source's Live Events view, a client copy shows `properties.source` `client` and the same `interaction_id` as the server's `ai_response_received` for that answer. Validate the `properties` object against [`spec/ai-client-events-v0.2.schema.json`](../spec/ai-client-events-v0.2.schema.json) (client copies also against [`spec/ai-events-v0.4.schema.json`](../spec/ai-events-v0.4.schema.json)), or run `npx @rudderstack/ai check events.jsonl` on a capture; in the warehouse, join the two on `interaction_id` and filter answers with `source IS NULL OR source = 'server'`.

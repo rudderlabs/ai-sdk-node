@@ -10,7 +10,7 @@ export function jsonByteLength(value: unknown): number {
 }
 
 /** Cuts a string to at most `maxBytes` UTF-8 bytes without splitting a character. */
-export function truncateUtf8(value: string, maxBytes: number): string {
+function truncateUtf8(value: string, maxBytes: number): string {
   const bytes = Buffer.from(value);
   if (bytes.length <= maxBytes) return value;
   let end = maxBytes;

@@ -4,11 +4,9 @@ An Express `POST /chat` endpoint with `aiContextMiddleware()` from `@rudderstack
 
 ## Run
 
-From the repository root, build the package once (`npm run build`), then:
+[Setup](../README.md#setup). Set `OPENAI_API_KEY`.
 
 ```sh
-cd examples/express-middleware
-cp .env.example .env    # OPENAI_API_KEY, RUDDERSTACK_WRITE_KEY, RUDDERSTACK_DATA_PLANE_URL
 npm start               # prints "listening on 3000"
 ```
 
@@ -25,8 +23,6 @@ curl http://localhost:3000/chat \
 - `PORT` overrides the port (default `3000`).
 
 ## Test without keys
-
-From the repository root:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/express-middleware/
@@ -48,4 +44,4 @@ No live run: the example is a long-running server, so it is not in the live tier
 - Precedence: identity passed to `aiInteraction` wins over `aiContext` values, which win over cookies; `rl_user_id` is a fallback only.
 - After a server-side logout, call the browser SDK's `reset()` so the next person on the device is not attributed to the previous user via `rl_user_id`.
 - `SIGTERM` / `SIGINT` flush pending RudderStack events before exit. A request without `message` answers 400; a failed provider call answers 502 and still sends `ai_response_received` with `response_status: error`.
-- Content capture is on (`captureContent: true`), so events carry `prompt_text` and `response_text`. The library default is off; review for PII before enabling it in production.
+- Content capture is on (`captureContent: true`).

@@ -1,4 +1,5 @@
-// SDK-6111 (Claude Agent SDK adapter): turn extras across deployed-ID rows, provider hints, dated rows.
+import { messageStream } from './stream-helpers.ts';
+// turn extras across deployed-ID rows, provider hints, dated rows.
 import { randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import type { SDKMessage, SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
@@ -120,9 +121,7 @@ const c2Frames = (session: string, first: string, second: string): SDKMessage[] 
 
 const run = (frames: SDKMessage[], resumed: boolean) =>
   aiInteraction({ userId: 'u' }, async () => {
-    async function* messages() {
-      yield* frames;
-    }
+    const messages = (messageStream<SDKMessage>).bind(undefined, frames);
     for await (const _ of trackMessages(messages(), { resumed }));
   });
 
@@ -401,9 +400,7 @@ it.each(
     frames.splice(start, end - start, ...frames.slice(start, end).reverse());
   }
   await i.run(async () => {
-    async function* messages() {
-      yield* frames;
-    }
+    const messages = (messageStream<SDKMessage>).bind(undefined, frames);
     for await (const _ of trackMessages(messages(), {
       usageBaseline: { modelUsage: {}, total_cost_usd: 0 },
     }));

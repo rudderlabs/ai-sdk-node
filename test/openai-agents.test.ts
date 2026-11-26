@@ -1,5 +1,8 @@
+import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
 import {
+  addTraceProcessor,
   Agent,
+  getCurrentSpan,
   InputGuardrailTripwireTriggered,
   MaxTurnsExceededError,
   ModelBehaviorError,
@@ -7,46 +10,42 @@ import {
   RunContext,
   Runner,
   RunState,
-  Usage,
-  getCurrentSpan,
-  addTraceProcessor,
   setTraceProcessors,
   setTracingDisabled,
   tool,
   toolSearchTool,
+  Usage,
   type MCPServer,
   type Model,
   type ModelProvider,
-  type ModelResponse,
   type ModelRequest,
+  type ModelResponse,
   type StreamEvent,
 } from '@openai/agents';
+import { aisdk, AiSdkModel as BaseAiSdkModel } from '@openai/agents-extensions/ai-sdk';
 import {
-  ScriptedModel,
   assistantMessage,
   functionCall,
   modelError,
   modelStream,
   modelStreamResponder,
+  ScriptedModel,
 } from '@openai/agents/testing';
-import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
-import { aisdk, AiSdkModel as BaseAiSdkModel } from '@openai/agents-extensions/ai-sdk';
 import { convertArrayToReadableStream, MockLanguageModelV4 } from 'ai/test';
 import OpenAI from 'openai';
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { aiInteraction, Interaction } from '../src/index.ts';
+import { aiInteraction, configure, Interaction, type ErrorInfo } from '../src/index.ts';
 import { INTERACTION_ID_META } from '../src/internal/mcp-meta.ts';
-import { configure, type ErrorInfo } from '../src/index.ts';
 import {
+  registerOpenAIAgentsTracing,
   RudderStackAgentsTraceProcessor,
   rudderStackMcpToolMeta,
   trackedRun,
-  registerOpenAIAgentsTracing,
   trackedRunStreamed,
 } from '../src/openai-agents/index.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
-import { setup } from './helpers.ts';
+import { sdkFault, setup } from './helpers.ts';
 
 const response = (
   id: string,
@@ -2240,9 +2239,7 @@ describe('OpenAI Agents SDK', () => {
 
 describe('containment: SDK failures never reach the caller', () => {
   afterEach(() => vi.restoreAllMocks());
-  const fault = () => {
-    throw new Error('sdk bug');
-  };
+  const fault = sdkFault;
   async function* textStream(id: string): AsyncGenerator<StreamEvent> {
     yield { type: 'output_text_delta', delta: 'hi' };
     yield {

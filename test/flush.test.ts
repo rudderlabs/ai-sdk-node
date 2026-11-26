@@ -1,6 +1,9 @@
-import Analytics from '@rudderstack/rudder-sdk-node';
 import { startMockDataPlane } from '@internal/testkit';
+import Analytics from '@rudderstack/rudder-sdk-node';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { rememberClient } from '../src/core/emit.ts';
+import { onBeforeExit } from '../src/core/exit.ts';
+import { state } from '../src/core/state.ts';
 import {
   aiInteraction,
   aiTask,
@@ -11,10 +14,7 @@ import {
   startInteraction,
   type ErrorInfo,
 } from '../src/index.ts';
-import { rememberClient } from '../src/core/emit.ts';
-import { onBeforeExit } from '../src/core/exit.ts';
-import { state } from '../src/core/state.ts';
-import { captureWarnings, checkedClient, setup } from './helpers.ts';
+import { captureWarnings, checkedClient, errorReports, setup } from './helpers.ts';
 
 afterEach(() => {
   vi.useRealTimers();
@@ -23,10 +23,7 @@ afterEach(() => {
   state.clients.clear();
 });
 
-const reports = () => {
-  const calls: ErrorInfo[] = [];
-  return { calls, onError: (_e: unknown, info: ErrorInfo) => calls.push(info) };
-};
+const reports = errorReports;
 
 /** A client like rudder-sdk-node <= 3.0.14: each flush() sends one batch of `flushAt` events. */
 function oldClient(flushAt = 2) {

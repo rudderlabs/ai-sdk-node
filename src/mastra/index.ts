@@ -1,3 +1,4 @@
+import { nonEmpty as str } from '../core/interaction.js';
 import { captureValue, contentProjection } from '../core/capture-value.js';
 /** Mastra observability exporter: `@rudderstack/ai/mastra`. @packageDocumentation */
 import { checkCaptureContent } from '../core/capture.js';
@@ -25,7 +26,6 @@ import type { AnalyticsClient } from '../core/types.js';
 import { aiSdkProviderName } from '../internal/ai-sdk-provider.js';
 import { flushClient } from '../internal/flush.js';
 
-/** Identity and product options for interactions opened by {@link RudderStackExporter}. */
 export interface RudderStackExporterOptions extends Omit<
   StartInteractionOptions,
   'adapterAnalytics'
@@ -40,7 +40,6 @@ export interface RudderStackExporterOptions extends Omit<
   sessionId?: string | number | undefined;
 }
 
-const str = (v: unknown): string | undefined => (typeof v === 'string' && v ? v : undefined);
 const obj = (v: unknown): Record<string, unknown> | undefined =>
   v !== null && typeof v === 'object' ? (v as Record<string, unknown>) : undefined;
 const num = (v: unknown): number | undefined =>
@@ -318,7 +317,7 @@ export class RudderStackExporter implements ObservabilityExporter {
     // Replayed or late events of an earlier inference no longer decorate the step.
     const current = step?.inferenceId === span.id;
     if (current) step.inference = node;
-    // SPAN_ERROR is used by some older event producers; current Mastra ends with errorInfo.
+    // Accept legacy span_error producers too.
     const ended = event.type === TracingEventType.SPAN_ENDED || String(event.type) === 'span_error';
     if (!ended) return;
     // Only a failed or interrupted request can be an earlier attempt. One the AI SDK refused while

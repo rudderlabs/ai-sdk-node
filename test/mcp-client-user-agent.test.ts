@@ -1,10 +1,10 @@
-import { readFileSync } from 'node:fs';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import {
   InMemoryTransport as V2InMemoryTransport,
   McpServer as V2McpServer,
 } from '@modelcontextprotocol/server';
-import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { wrapMcpServer, type WrapMcpServerOptions } from '../src/mcp/index.ts';
 import { resetMcpMemory } from '../src/mcp/memory.ts';
@@ -15,6 +15,7 @@ import {
   USER_AGENT_VERSIONLESS,
 } from '../src/mcp/util.ts';
 import { setup } from './helpers.ts';
+import { httpUserAgentExtra } from './mcp-helpers.ts';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- raw JSON-RPC over both SDK lines' transports */
 
@@ -62,10 +63,7 @@ afterEach(async () => {
 
 type Sdk = 'v1' | 'v2';
 /** Where each SDK line's transport puts the HTTP request headers. */
-const httpExtra = (sdk: Sdk, userAgent: string) =>
-  sdk === 'v1'
-    ? { requestInfo: { headers: { 'user-agent': userAgent } } }
-    : { request: new Request('http://localhost/mcp', { headers: { 'user-agent': userAgent } }) };
+const httpExtra = httpUserAgentExtra;
 
 /** A stateless HTTP-style call: no initialize, the request carries its own headers. */
 async function server(

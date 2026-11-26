@@ -212,7 +212,7 @@ const RULES = RULE_SOURCES.map((r) => ({
 /** Text longer than this (in code points) is withheld rather than masked. */
 export const MAX_MASKED_CODE_POINTS = 32_000;
 
-function tooLong(text: string): boolean {
+export function tooLong(text: string): boolean {
   if (text.length <= MAX_MASKED_CODE_POINTS) return false;
   let n = 0;
   for (const _ of text) if (++n > MAX_MASKED_CODE_POINTS) return true;

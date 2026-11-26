@@ -55,7 +55,6 @@ export const memory = {
     {
       start: number;
       requestId: string | undefined;
-      toolName: string;
       position?: Position | undefined;
     }
   >('mcp.inputRequired'),

@@ -18,26 +18,22 @@ Request context is off by default. This example opts in explicitly with `request
 
 ## Run
 
-From the repository root, build the package once, then:
+[Setup](../README.md#setup). Set `MCP_DEMO_TOKEN`.
 
 ```sh
-cd examples/mcp-server
-cp .env.example .env    # fill in RUDDERSTACK_WRITE_KEY, RUDDERSTACK_DATA_PLANE_URL and MCP_DEMO_TOKEN
 npm start               # stdio: add it to an MCP client as `node --env-file=.env src/index.ts`
 npm run start:http      # Streamable HTTP on http://127.0.0.1:3005/mcp, Authorization: Bearer <MCP_DEMO_TOKEN>
 ```
 
 ## Run it live
 
-`npm run demo` (`src/demo.ts`) plays the agent: it starts the server over stdio, then over Streamable HTTP, and makes the calls above on each, so the events land in your RudderStack source. From the repository root, after `npm run build`:
+`npm run demo` (`src/demo.ts`) plays the agent: it starts the server over stdio, then over Streamable HTTP, and makes the calls above on each, so the events land in your RudderStack source.
 
 ```sh
 RUDDERSTACK_WRITE_KEY=<write key> RUDDERSTACK_DATA_PLANE_URL=<data plane URL> npm run demo -w examples/mcp-server
 ```
 
 ## Test against the mocks
-
-From the repository root, after `npm run build`:
 
 ```sh
 npx vitest run --config vitest.examples.config.ts examples/mcp-server/

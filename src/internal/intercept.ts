@@ -9,7 +9,7 @@ import {
 // Shared machinery for the provider client wrappers. Nothing here modifies the
 // customer's client: a Proxy swaps in interceptors at specific method paths.
 
-import { debug, reportError, safe } from '../core/debug.js';
+import { reportError, safe } from '../core/debug.js';
 import {
   errorTypeForError,
   markRecorded,
@@ -36,7 +36,7 @@ import {
   wrapperMethod,
 } from './wrapper-invocation.js';
 
-export type AnyFn = (...args: never[]) => unknown;
+type AnyFn = (...args: never[]) => unknown;
 type Interceptor = (original: (...args: unknown[]) => unknown) => (...args: unknown[]) => unknown;
 
 /** A wrapped client: the same type, plus `unwrapped` for the original. */
@@ -45,16 +45,9 @@ export type Wrapped<T> = T & {
   readonly unwrapped: T;
 };
 
-/**
- * Proxies `client`, swapping in `interceptors` at dotted paths such as
- * `chat.completions.create`.
- *
- * Other methods on an intercepted resource (SDK helpers like `parse()`, `stream()`,
- * `runTools()`) run with the proxy as `this`, and the resource's `_client` resolves
- * to the wrapped client, so the helpers' internal `create()` calls are tracked too.
- * Everything else runs bound to the real object, so SDK classes with private
- * fields keep working.
- */
+/** Proxies dotted method paths; resource helpers use the proxy as `this` and route `_client`
+ * to the wrapper so their internal calls are tracked. Other methods bind to the real object
+ * to preserve SDK private-field access. */
 export function wrapClient<T extends object>(
   client: T,
   interceptors: Record<string, Interceptor>,
@@ -376,8 +369,7 @@ export interface InterceptorSpec {
   onRequest?: (interaction: Interaction, params: Record<string, unknown>) => void;
   /** A request passed through untracked (e.g. a background response that is only queued). */
   untracked?: (params: Record<string, unknown>) => boolean;
-  /** Record a non-streaming response. */
-  /** Returns `false` when the response is not a finished call (nothing was recorded). */
+  /** Records a non-streaming response; returns `false` for an unfinished call. */
   onResponse(
     interaction: Interaction,
     response: unknown,
@@ -400,8 +392,7 @@ export interface InterceptorSpec {
   prepareStream?: (params: Record<string, unknown>) => PreparedStream;
 }
 
-/** Streaming params after `prepareStream`. */
-export interface PreparedStream {
+interface PreparedStream {
   params: Record<string, unknown>;
   state: unknown;
   /**
@@ -628,7 +619,7 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
           }, 'intercept');
           if (wrapped) return wrapped;
           closeStream?.();
-          // Main falls back to response extraction when observer construction fails.
+          // Without an observer or wrapper span, response extraction can still record the call.
           if (observerCreated || scopedDetails.wrapperSpan) return result;
         }
         closeStream?.();
@@ -1143,5 +1134,3 @@ export class BaseStreamObserver implements StreamObserver {
     if (this.ephemeral) this.interaction.end();
   }
 }
-
-export { debug };
