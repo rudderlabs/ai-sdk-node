@@ -1,4 +1,4 @@
-import { stripBinary } from '../core/normalize.js';
+import { stripEach } from '../core/normalize.js';
 import type { NormalizedSpan } from './normalized-types.js';
 import { asCount, asString } from './attributes.js';
 import type { GenAiSummary } from './types.js';
@@ -12,7 +12,8 @@ function asStringArray(value: unknown): string[] | undefined {
 
 /** Builds `properties.gen_ai` from OpenTelemetry GenAI semantic-convention attributes. */
 export function summarizeGenAi(span: NormalizedSpan): GenAiSummary {
-  const a = stripBinary(span.attributes) as NormalizedSpan['attributes'];
+  // Each attribute is captured alone, so a large one cannot hide the usage or the IDs.
+  const a = stripEach(span.attributes);
   const summary: GenAiSummary = {};
   const set = <K extends keyof GenAiSummary>(key: K, value: GenAiSummary[K] | undefined): void => {
     if (value !== undefined) summary[key] = value;

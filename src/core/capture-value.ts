@@ -1,4 +1,7 @@
-import { Budget, cutMedia, MAX_NODES, stripBinary, stripShared } from './normalize.js';
+import { Budget, cutMedia, MAX_DEPTH, MAX_NODES, stripBinary, stripShared } from './normalize.js';
+
+/** Values the provider responses a root's projections read may hold together (a test seam). */
+export const sourceLimit = { nodes: MAX_NODES * MAX_DEPTH };
 
 // These references exist only while the app serializer is running synchronously.
 const running = new Set<object>();
@@ -240,6 +243,7 @@ export function captureValue<T = unknown>(
   const root = <R>(run: () => R): R => {
     if (!nesting) {
       budget = new Budget();
+      sources = undefined;
       cut.clear();
     }
     nesting++;
@@ -249,10 +253,12 @@ export function captureValue<T = unknown>(
       nesting--;
     }
   };
-  // A projection reads its source with a budget of its own, so only the projected value counts.
+  // A projection reads its source with a larger budget of its own, shared by the root's projections,
+  // so only the projected value counts against the root's.
+  let sources: Budget | undefined;
   const ownBudget = (source: unknown): unknown => {
     const outer = budget;
-    budget = new Budget();
+    budget = sources ??= new Budget(sourceLimit.nodes);
     try {
       return resolve(source);
     } finally {
@@ -490,6 +496,18 @@ export function captureValue<T = unknown>(
     memo.clear();
     path.clear();
   }
+}
+
+/** Captures each block of a message alone, so a large one (a tool input) cannot cut a later one. */
+export function captureBlocks(content: unknown): unknown {
+  if (!Array.isArray(content)) return captureValue(content);
+  return captureValue(
+    undefined,
+    (_unused, resolve) => content.map((block: unknown) => resolve(block)),
+    [],
+    undefined,
+    (blocks) => (blocks as unknown[]).map((block) => stripBinary(block)),
+  );
 }
 
 /**

@@ -1850,15 +1850,18 @@ class Connection {
                 state = begin(view);
               }
               const { failed, props, finish } = state;
+              // Once the budget cut the copy, signals (content types, pagination, the error text)
+              // come from the whole result, as isError does; within it, from the copy.
+              const copy = new Budget();
+              const shown =
+                !error && pending.method === 'tools/call'
+                  ? (stripBinary(view, copy) as Json | undefined)
+                  : undefined;
+              const whole: Json | undefined =
+                (cut() || copy.cut) && isObject(captured) ? captured : undefined;
               if (!error) {
-                if (pending.method === 'tools/call') {
-                  // Once the budget cut the copy, content types and pagination come from the
-                  // whole result (as isError does); within it, from the copy.
-                  const copy = new Budget();
-                  const shown = stripBinary(view, copy) as Json | undefined;
-                  const whole = cut() || copy.cut ? captured : undefined;
-                  Object.assign(props, resultStats((isObject(whole) ? whole : shown) ?? {}));
-                }
+                if (pending.method === 'tools/call')
+                  Object.assign(props, resultStats(whole ?? shown ?? {}));
                 const bytes = size(captured);
                 if (bytes !== undefined) {
                   props.result_size_bytes = bytes;
@@ -1870,7 +1873,7 @@ class Connection {
                 put(
                   props,
                   'error_message',
-                  errorMessage(error ? { error: view } : { result: view }),
+                  errorMessage(error ? { error: whole ?? view } : { result: whole ?? view }),
                 );
               finish(
                 (value) => (value === result ? resolve(captured) : resolve(value)),

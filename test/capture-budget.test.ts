@@ -1,9 +1,17 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
-import { captureValue, contentProjection } from '../src/core/capture-value.ts';
+import {
+  captureBlocks,
+  captureValue,
+  contentProjection,
+  sourceLimit,
+} from '../src/core/capture-value.ts';
 import { captureCallContent } from '../src/core/call-content.ts';
-import { MAX_NODES, stripBinary, stripEach } from '../src/core/normalize.ts';
+import { MAX_DEPTH, MAX_NODES, stripBinary, stripEach } from '../src/core/normalize.ts';
+import { summarizeGenAi } from '../src/tracing/genai.ts';
+import { spanToTrackMessage } from '../src/tracing/mapper.ts';
+import { fixtureToSpan } from './tracing/helpers.ts';
 import { span, startInteraction } from '../src/index.ts';
 import { setup } from './helpers.ts';
 
@@ -600,36 +608,38 @@ describe('output tool calls count each value once', () => {
   });
 });
 
-describe('an MCP tool result with a large _meta before isError', () => {
-  const run = async (result: unknown) => {
-    // eslint-disable-next-line @typescript-eslint/no-deprecated -- the low-level server is what a custom transport drives
-    const { Server } = await import('@modelcontextprotocol/sdk/server/index.js');
-    const { CallToolRequestSchema, ListToolsRequestSchema } =
-      await import('@modelcontextprotocol/sdk/types.js');
-    const { wrapMcpServer } = await import('../src/mcp/index.ts');
-    const { resetMcpMemory } = await import('../src/mcp/memory.ts');
-    const { serializerToolCall } = await import('./mcp-helpers.ts');
-    const a = setup({ captureContent: true, redact: false });
-    const server = new Server({ name: 'budget', version: '1' }, { capabilities: { tools: {} } });
-    server.setRequestHandler(CallToolRequestSchema, () => new Promise(() => {}));
-    server.setRequestHandler(ListToolsRequestSchema, () => ({
-      tools: [{ name: 'lookup', inputSchema: { type: 'object' } }],
-    }));
-    const t = { start: async () => {}, close: async () => {}, send: async () => {} } as {
-      onmessage?: (message: unknown) => void;
-      send: (message: unknown) => Promise<void>;
-    };
-    wrapMcpServer(server, { analytics: a });
-    await server.connect(t as never);
-    const tick = () => new Promise((resolve) => setImmediate(resolve));
-    await serializerToolCall(t as never, tick)(1);
-    await t.send({ jsonrpc: '2.0', id: 1, result });
-    await tick();
-    const props = a.one('mcp_tool_called').properties;
-    await server.close();
-    resetMcpMemory();
-    return props;
+const mcpRun = async (result: unknown) => {
+  // eslint-disable-next-line @typescript-eslint/no-deprecated -- the low-level server is what a custom transport drives
+  const { Server } = await import('@modelcontextprotocol/sdk/server/index.js');
+  const { CallToolRequestSchema, ListToolsRequestSchema } =
+    await import('@modelcontextprotocol/sdk/types.js');
+  const { wrapMcpServer } = await import('../src/mcp/index.ts');
+  const { resetMcpMemory } = await import('../src/mcp/memory.ts');
+  const { serializerToolCall } = await import('./mcp-helpers.ts');
+  const a = setup({ captureContent: true, redact: false });
+  const server = new Server({ name: 'budget', version: '1' }, { capabilities: { tools: {} } });
+  server.setRequestHandler(CallToolRequestSchema, () => new Promise(() => {}));
+  server.setRequestHandler(ListToolsRequestSchema, () => ({
+    tools: [{ name: 'lookup', inputSchema: { type: 'object' } }],
+  }));
+  const t = { start: async () => {}, close: async () => {}, send: async () => {} } as {
+    onmessage?: (message: unknown) => void;
+    send: (message: unknown) => Promise<void>;
   };
+  wrapMcpServer(server, { analytics: a });
+  await server.connect(t as never);
+  const tick = () => new Promise((resolve) => setImmediate(resolve));
+  await serializerToolCall(t as never, tick)(1);
+  await t.send({ jsonrpc: '2.0', id: 1, result });
+  await tick();
+  const props = a.one('mcp_tool_called').properties;
+  await server.close();
+  resetMcpMemory();
+  return props;
+};
+
+describe('an MCP tool result with a large _meta before isError', () => {
+  const run = mcpRun;
   const meta = () => ({ big: Array.from({ length: MAX_NODES + 1_000 }, () => 0) });
   it('reads content types and pagination from the whole result once the copy is cut', async () => {
     const props = await run({
@@ -694,4 +704,92 @@ it('reads an app getter once however many passes measure the result', () => {
   const first = { g: ['x'], big: result.big };
   expect(resultSize(result)).toBe(Buffer.byteLength(JSON.stringify(first)));
   expect(reads).toBe(1);
+});
+
+describe('fields derived from a cut copy', () => {
+  it('a projection reads past a large field of its source', () => {
+    const source = { unused: new Array(MAX_NODES).fill(0), text: 'tail' };
+    expect(captureValue(contentProjection(source, (view: { text?: unknown }) => view.text))).toBe(
+      'tail',
+    );
+  });
+  it('sibling projections share one source budget', () => {
+    sourceLimit.nodes = 1_000;
+    try {
+      const reads: number[] = [];
+      const source = { rows: Array.from({ length: 5_000 }, (_, i) => i) };
+      const project = (view: { rows?: unknown[] }) => {
+        if (view.rows) reads.push(view.rows.length);
+        return view.rows?.length;
+      };
+      captureValue(Array.from({ length: 5 }, () => contentProjection(source, project)));
+      // One source walk between the siblings, not five.
+      expect(reads[0]).toBe(998);
+      expect(reads.reduce((a, b) => a + b, 0)).toBe(998);
+    } finally {
+      sourceLimit.nodes = MAX_NODES * MAX_DEPTH;
+    }
+  });
+  it('each block of a message is captured alone', () => {
+    const blocks = [
+      { type: 'text', text: 'first' },
+      { type: 'tool_use', input: { rows: new Array(MAX_NODES + 5).fill(0) } },
+      { type: 'text', text: 'tail answer' },
+    ];
+    const out = captureBlocks(blocks) as Array<{ text?: string }>;
+    expect(out).toHaveLength(3);
+    expect(out[2]!.text).toBe('tail answer');
+    // Captured as one root, the large input would cut the last block.
+    expect(captureValue<unknown[]>(blocks)).toHaveLength(2);
+  });
+  it('the span summary reads usage and IDs past a large attribute', () => {
+    const attributes = {
+      big: new Array(MAX_NODES + 5).fill(0),
+      'gen_ai.provider.name': 'openai',
+      'gen_ai.usage.input_tokens': 7,
+      'gen_ai.usage.output_tokens': 3,
+      'gen_ai.response.finish_reasons': ['stop'],
+      'gen_ai.conversation.id': 'conv-1',
+    };
+    expect(summarizeGenAi({ attributes } as never)).toMatchObject({
+      provider_name: 'openai',
+      input_tokens: 7,
+      output_tokens: 3,
+      finish_reasons: ['stop'],
+      conversation_id: 'conv-1',
+    });
+    const span = fixtureToSpan({
+      traceId: '0af7651916cd43dd8448eb211c80319c',
+      spanId: 'b7ad6b7169203331',
+      name: 'chat',
+      kind: 'client',
+      startTimeUnixNano: '1760000000123456789',
+      endTimeUnixNano: '1760000001623999999',
+      attributes,
+    });
+    let seen: Record<string, unknown> | undefined;
+    spanToTrackMessage(
+      span,
+      {},
+      {
+        integration: 'tracing',
+        summarizeGenAi: (normalized, genAi) => {
+          seen = normalized.attributes;
+          return genAi;
+        },
+      },
+    );
+    expect(seen?.['gen_ai.usage.input_tokens']).toBe(7);
+  });
+  it('error text and signals of an MCP result come from the whole result once cut', async () => {
+    const run = mcpRun;
+    const props = await run({
+      isError: true,
+      _meta: { rows: new Array(MAX_NODES + 5).fill(0) },
+      content: [{ type: 'text', text: 'the real failure' }],
+    });
+    expect(props.is_error_result).toBe(true);
+    expect(props.result_content_types).toEqual(['text']);
+    expect(String(props.error_message)).toContain('the real failure');
+  });
 });

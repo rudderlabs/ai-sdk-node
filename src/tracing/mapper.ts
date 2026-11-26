@@ -1,4 +1,4 @@
-import { stripBinary } from '../core/normalize.js';
+import { stripEach } from '../core/normalize.js';
 import { errorKind } from '../core/debug.js';
 import { diag } from '@opentelemetry/api';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
@@ -64,7 +64,7 @@ export function spanToTrackMessage(
   deliverySpan?: () => ReadableSpan,
 ): SpanTrackMessage | undefined {
   const normalized = Object.assign(Object.create(span) as ReadableSpan, {
-    attributes: stripBinary(span.attributes) as ReadableSpan['attributes'],
+    attributes: stripEach(span.attributes),
   });
   let genAi = summarizeGenAi(normalized);
   if (preset.summarizeGenAi) genAi = preset.summarizeGenAi(normalized, genAi);

@@ -69,13 +69,16 @@ export const cutMedia = (
     ? kept.filter(([k]) => !PAYLOAD_KEYS.has(k))
     : kept;
 
-const MAX_DEPTH = 64;
+export const MAX_DEPTH = 64;
 /** Values one captured value keeps, counted depth first at each place: a shared object counts each time. */
 export const MAX_NODES = 100_000;
 
 /** What one captured value may still keep: the root counts itself, then each value a walk reaches. */
 export class Budget {
-  left = MAX_NODES - 1;
+  left: number;
+  constructor(total = MAX_NODES) {
+    this.left = total - 1;
+  }
   /** Whether a value was refused: the budget cut something. */
   cut = false;
   /** Counts one more value; false once spent, so the walk stops and leaves the rest out. */
