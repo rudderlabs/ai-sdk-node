@@ -302,6 +302,37 @@ function outdated(client: object): void {
   );
 }
 
+/**
+ * True when the RudderStack client's own `enqueue` would refuse the next event: its queue holds
+ * `maxInternalQueueSize` events and it signals nothing (no throw, no callback). Anything else,
+ * including a client without these fields, is false.
+ */
+export function queueFull(client: object): boolean {
+  try {
+    const { queue, maxInternalQueueSize } = client as {
+      queue?: unknown;
+      maxInternalQueueSize?: unknown;
+    };
+    return (
+      Array.isArray(queue) &&
+      typeof maxInternalQueueSize === 'number' &&
+      Number.isFinite(maxInternalQueueSize) &&
+      queue.length >= maxInternalQueueSize
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Reports one event the client's full queue refused; identical text in the Python SDK. */
+export function reportQueueFull(): void {
+  reportError(
+    'limit_reached',
+    'track',
+    new RudderStackAiError("the RudderStack client's queue is full; events are dropped"),
+  );
+}
+
 /** Remembers and guards a client the SDK sent through, so `flush()` reaches it safely. */
 export function rememberClient(analytics: AnalyticsClient | null | undefined): void {
   if (!analytics || typeof analytics !== 'object') return;
@@ -366,6 +397,7 @@ export function emit(
   if (!userId && !anonymousId) message.anonymousId = SYSTEM_ANONYMOUS_ID;
   if (!fitMessage(event, message, fitted === sampled, { context, integration })) return;
   let result: unknown;
+  const refused = queueFull(analytics);
   try {
     result = analytics.track(message);
   } catch (err) {
@@ -376,6 +408,8 @@ export function emit(
     debugError('track() threw', err);
     return;
   }
+  if (refused) reportQueueFull();
+  // A refusal means the queue is full, so the exit flush still has events to send.
   state.unflushed = true;
   // An async client's rejection must not become an unhandled rejection in the caller's process.
   ignoreRejection(result, 'analytics client rejected (ignored)');

@@ -1,7 +1,7 @@
 import { diag } from '@opentelemetry/api';
 import type { ReadableSpan, SpanExporter } from '@opentelemetry/sdk-trace-base';
 import { errorKind, reportError } from '../core/debug.js';
-import { rememberClient } from '../core/emit.js';
+import { queueFull, rememberClient, reportQueueFull } from '../core/emit.js';
 import { state } from '../core/state.js';
 import { captureContentOf, resolveCapture } from '../core/capture.js';
 import { flushClient } from '../core/task.js';
@@ -123,7 +123,9 @@ export class RudderStackSpanExporter implements SpanExporter {
           const parent = state.otelSpanParents.get(span);
           if (parent) state.publishedOtelParents.add(parent);
         }
+        const refused = queueFull(this.analytics);
         const result = this.analytics.track(message);
+        if (refused) reportQueueFull();
         if (result && typeof (result as PromiseLike<unknown>).then === 'function') {
           pending.push(Promise.resolve(result).then(() => undefined, failed));
         }

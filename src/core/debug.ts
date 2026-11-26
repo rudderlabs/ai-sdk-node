@@ -68,7 +68,8 @@ export function warnOnce(key: string, message: string, everyMs = Infinity): void
  * `pause_refused` (pause left the interaction unchanged: reason in_callback or pricing_in_flight;
  * the shared pricing wait bound is 5 s, unreachable with Node synchronous pricing),
  * `user_callback` (your redact, classifier, evaluator or event-rule function threw),
- * `limit_reached` (a memory cap refused or dropped data), `redaction_timeout`, `flush_timeout`
+ * `limit_reached` (a memory cap refused or dropped data, or the RudderStack client's full queue
+ * refused an event: where `track`), `redaction_timeout`, `flush_timeout`
  * (a flush or shutdown gave up waiting), `flush_failed` (your RudderStack client's own flush()
  * failed; the error passed is your client's, unchanged) and `client_outdated` (the RudderStack
  * client is too old).

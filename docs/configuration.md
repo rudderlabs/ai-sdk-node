@@ -74,7 +74,7 @@ The SDK keeps bounded memory however long the process runs. Each limit is set wi
 | `maxCallsPerInteraction` | `1000`               | Model calls and tool calls past it still count in the totals, `usage_breakdown` and `tool_breakdown`, but tool outcomes and declared tool events are dropped, even if the outcome came with the call or a later outcome in the same segment matches a retained ID. A tool call past it with an ID and no outcome is still kept, up to as many again, in case a pause waits on it: when carried through a pause, its later outcome matches, it counts once in the segment that runs it, and it can send its declared event, so at most twice that many tool calls are kept, identity only (name, ID, agent, MCP server, parent tool). |
 | `maxMapEntries`          | `10000`              | Each integration map (MCP servers, sessions, scopes and argument hashes per server; OpenAI Agents spans and traces; Claude Agent SDK prompts and result bookkeeping; RudderStack clients for `flush()`) drops its oldest entries.                                                                                                                                                                                                                                                                                                                                                                                                    |
 
-The RudderStack client queue defaults to 20,000 events, set with the client's `maxInternalQueueSize`. A burst faster than the client sends fills its queue, and the client drops what does not fit.
+The RudderStack client queue defaults to 20,000 events, set with the client's `maxInternalQueueSize`. A burst faster than the client sends fills its queue, and the client drops what does not fit. The SDK reports each dropped event as `limit_reached` (see [Errors](#errors)); a client without `queue` and `maxInternalQueueSize` fields (a custom client) gets no report.
 
 ## Errors
 
@@ -90,7 +90,7 @@ Each contained failure is reported once per kind as a `console.warn` naming the 
 | `user_callback`     | Your `redact`, `classifier`, `evaluator`, `eventRules` or `onUsageSnapshot` function threw or timed out                                    |
 | `credits_unstable`  | Pricing changed during all three credits attempts; the call has no credits.                                                                |
 | `pause_refused`     | Pause left the interaction unchanged. `reason` (`Reason` in Go) is `in_callback` or `pricing_in_flight`; pricing waits are bounded at 5 s. |
-| `limit_reached`     | A memory limit refused or dropped data                                                                                                     |
+| `limit_reached`     | A memory limit refused or dropped data, or the RudderStack client's full queue dropped an event (`where` is `track`)                       |
 | `redaction_timeout` | Shared with the other AI SDKs; never reported here, as masking in Node.js cannot time out (input is capped instead)                        |
 | `flush_timeout`     | A flush or shutdown gave up waiting                                                                                                        |
 | `flush_failed`      | Your RudderStack client's own `flush()` failed; the error passed is your client's, unchanged                                               |

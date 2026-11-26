@@ -1,5 +1,5 @@
 import { schemaErrors, spanSchemaErrors, type TrackedEvent } from '@internal/testkit';
-import { afterEach, expect } from 'vitest';
+import { afterEach, expect, vi } from 'vitest';
 import { interactionOwners, state } from '../src/core/state.ts';
 import {
   clearPrices,
@@ -60,6 +60,39 @@ export class FakeAnalytics {
   }
 }
 
+/** Refuses events past `maxInternalQueueSize` without a signal, as the real client's `enqueue` does; nothing drains. */
+export class BoundedAnalytics extends FakeAnalytics {
+  readonly queue: unknown[] = [];
+  // Without it the SDK reports a client older than 3.0.15.
+  readonly queueBytes = 0;
+
+  constructor(readonly maxInternalQueueSize: number) {
+    super();
+  }
+
+  override track(message: TrackMessage): void {
+    if (this.queue.length >= this.maxInternalQueueSize) return;
+    this.queue.push(message);
+    super.track(message);
+  }
+}
+
+/** Lifts onError's once-a-minute limit: each report moves the clock past it. Call `vi.useRealTimers()` after. */
+export function unlimitedErrors(): {
+  reports: Array<{ error: unknown; info: ErrorInfo }>;
+  onError: (error: unknown, info: ErrorInfo) => void;
+} {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const reports: Array<{ error: unknown; info: ErrorInfo }> = [];
+  return {
+    reports,
+    onError: (error, info) => {
+      reports.push({ error, info });
+      vi.setSystemTime(Date.now() + 61_000);
+    },
+  };
+}
+
 const checked: FakeAnalytics[] = [];
 
 afterEach(() => {
@@ -97,6 +130,13 @@ export function setup({
     flushOnExit: false,
     ...options,
   });
+  checked.push(analytics);
+  return analytics;
+}
+
+/** A client with a full-queue refusal, schema-checked too, without touching global config. */
+export function boundedClient(capacity: number): BoundedAnalytics {
+  const analytics = new BoundedAnalytics(capacity);
   checked.push(analytics);
   return analytics;
 }
