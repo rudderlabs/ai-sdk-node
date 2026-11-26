@@ -56,18 +56,27 @@ function stripNormal(value: unknown, shared?: Map<object, unknown>): unknown {
 }
 
 /** An object whose keys mark it as media, as {@link stripNormal} reads them. */
-const isMedia = (value: Record<string, unknown>): boolean =>
+const isMedia = (value: Record<string, unknown>, kind: unknown = value.type): boolean =>
   Object.keys(value).some((k) => MEDIA_KEYS.has(k)) ||
-  (typeof value.type === 'string' && MEDIA_TYPES.has(value.type));
+  (typeof kind === 'string' && MEDIA_TYPES.has(kind));
 
 /** A media or `Buffer`-typed object the budget cut: its marker may be among the values left out, so its payload goes too. */
 export const cutMedia = (
   original: object,
   kept: Array<[string, unknown]>,
-): Array<[string, unknown]> =>
-  isMedia(original as Record<string, unknown>) || (original as { type?: unknown }).type === 'Buffer'
+  // How the walk reads `type` (once, with its getter-error handling); a throwing getter is no marker.
+  readType: () => unknown = () => (original as { type?: unknown }).type,
+): Array<[string, unknown]> => {
+  let kind: unknown;
+  try {
+    kind = readType();
+  } catch {
+    kind = undefined;
+  }
+  return isMedia(original as Record<string, unknown>, kind) || kind === 'Buffer'
     ? kept.filter(([k]) => !PAYLOAD_KEYS.has(k))
     : kept;
+};
 
 export const MAX_DEPTH = 64;
 /** Values one captured value keeps, counted depth first at each place: a shared object counts each time. */

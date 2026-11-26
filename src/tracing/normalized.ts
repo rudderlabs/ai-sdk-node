@@ -169,7 +169,7 @@ function buildSpanTrackMessage(
   const conversationId =
     asString(span.attributes['gen_ai.conversation.id']) ?? options.conversationId;
   if (conversationId) properties.conversation_id = conversationId;
-  const genAi = options.genAi ?? summarizeGenAi({ ...span, attributes: content.attributes });
+  const genAi = options.genAi ?? summarizeGenAi(span);
   if (Object.keys(genAi).length > 0) properties.gen_ai = genAi;
   properties.truncated = false;
   properties.otlp = otlp;

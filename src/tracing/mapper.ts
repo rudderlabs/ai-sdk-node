@@ -1,9 +1,8 @@
-import { Budget, stripBinary } from '../core/normalize.js';
+import { strippedAttributes, summarizeGenAi } from './genai.js';
 import { errorKind } from '../core/debug.js';
 import { diag } from '@opentelemetry/api';
 import type { ReadableSpan } from '@opentelemetry/sdk-trace-base';
 import { TRACING_INTEGRATION } from './constants.js';
-import { summarizeGenAi } from './genai.js';
 import { defaultIdentity } from './identity.js';
 import { normalizedSpanToTrackMessage } from './normalized.js';
 import { resolveCapture } from '../core/capture.js';
@@ -64,7 +63,7 @@ export function spanToTrackMessage(
   deliverySpan?: () => ReadableSpan,
 ): SpanTrackMessage | undefined {
   const normalized = Object.assign(Object.create(span) as ReadableSpan, {
-    attributes: stripBinary(span.attributes, new Budget(Infinity)) as ReadableSpan['attributes'],
+    attributes: strippedAttributes(span.attributes),
   });
   let genAi = summarizeGenAi(normalized);
   if (preset.summarizeGenAi) genAi = preset.summarizeGenAi(normalized, genAi);

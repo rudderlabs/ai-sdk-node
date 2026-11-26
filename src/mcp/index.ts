@@ -610,19 +610,19 @@ function completionEligible(message: Json, method: string): boolean | undefined 
  * as the capture copy has them: after the same serializers, each property read once.
  */
 function topLevel(top: TopLevel, captured: unknown): Json {
-  const text = (value: unknown): unknown => stripBinary(top.view(value));
-  const root = top.view(captured);
+  const text = (value: unknown, key: string): unknown => stripBinary(top.view(value, key));
+  const root = top.view(captured, '');
   if (root === null || typeof root !== 'object' || Array.isArray(root)) return {};
   const shown: Json = {};
   const blocks: unknown[] = [];
   const message = top.read(root, 'message');
-  if (message !== undefined) shown.message = text(message);
-  let content = top.view(top.read(root, 'content'));
+  if (message !== undefined) shown.message = text(message, 'message');
+  let content = top.view(top.read(root, 'content'), 'content');
   if (content instanceof Set) content = Array.from(content);
   if (Array.isArray(content)) {
     shown.content = blocks;
     for (let i = 0; i < content.length; i++) {
-      const block = top.view(top.read(content, i));
+      const block = top.view(top.read(content, i), String(i));
       if (block === null || typeof block !== 'object' || Array.isArray(block)) {
         blocks.push(block === null || typeof block !== 'object' ? undefined : []);
         continue;
@@ -630,24 +630,24 @@ function topLevel(top: TopLevel, captured: unknown): Json {
       const entry: Json = {};
       for (const key of ['type', 'text']) {
         const field = top.read(block, key);
-        if (field !== undefined) entry[key] = text(field);
+        if (field !== undefined) entry[key] = text(field, key);
       }
       blocks.push(entry);
     }
   }
-  const structured = top.view(top.read(root, 'structuredContent'));
+  const structured = top.view(top.read(root, 'structuredContent'), 'structuredContent');
   if (structured !== undefined) {
     if (structured !== null && typeof structured === 'object' && !Array.isArray(structured)) {
       const cursors: Json = {};
       for (const key of ['nextCursor', 'next_cursor']) {
         const field = top.read(structured, key);
-        if (field !== undefined) cursors[key] = text(field);
+        if (field !== undefined) cursors[key] = text(field, key);
       }
       shown.structuredContent = cursors;
     } else shown.structuredContent = structured;
   }
   const cursor = top.read(root, 'nextCursor');
-  if (cursor !== undefined) shown.nextCursor = text(cursor);
+  if (cursor !== undefined) shown.nextCursor = text(cursor, 'nextCursor');
   return shown;
 }
 

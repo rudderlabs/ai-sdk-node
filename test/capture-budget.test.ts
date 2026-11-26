@@ -672,6 +672,31 @@ it('an object the budget cut whose type is Buffer loses its bytes', () => {
   );
 });
 
+it('a cut object marker reads `type` once, and a throwing getter cannot escape', () => {
+  const filler = Object.fromEntries(Array.from({ length: MAX_NODES }, (_, i) => [`k${i}`, 0]));
+  let reads = 0;
+  const counted: Record<string, unknown> = { data: 'AAAA' };
+  Object.defineProperty(counted, 'type', {
+    enumerable: true,
+    get: () => {
+      reads++;
+      return 'image';
+    },
+  });
+  Object.assign(counted, filler);
+  expect(captureValue<Record<string, unknown>>(counted)).not.toHaveProperty('data');
+  expect(reads).toBe(1);
+  const throwing: Record<string, unknown> = { data: 'AAAA' };
+  Object.defineProperty(throwing, 'type', {
+    enumerable: true,
+    get: () => {
+      throw new Error('boom');
+    },
+  });
+  Object.assign(throwing, filler);
+  expect(() => captureValue(throwing)).not.toThrow();
+});
+
 it('a function or class with a toJSON is left out before the serializer is called', () => {
   let calls = 0;
   const fn = Object.assign(() => 1, { toJSON: () => (calls++, 'fn') });
@@ -971,6 +996,43 @@ describe('values identical to main, work linear in distinct objects', () => {
     expect(Object.keys(props).filter((k) => keep.includes(k)).length).toBeGreaterThan(0);
   });
 
+  it('calls each serializer as JSON.stringify does: its own key, once', async () => {
+    const calls = () => {
+      const seen: Record<string, string[]> = { root: [], structured: [], item: [] };
+      const result = (rows: number) => ({
+        _meta: { rows: new Array(rows).fill(0) },
+        content: [
+          {
+            toJSON(key: string) {
+              seen.item!.push(key);
+              return { type: 'text', text: 'hi' };
+            },
+          },
+        ],
+        structuredContent: {
+          toJSON(key: string) {
+            seen.structured!.push(key);
+            return { nextCursor: key === 'structuredContent' ? 'p' : '' };
+          },
+        },
+        toJSON(this: Record<string, unknown>, key: string) {
+          seen.root!.push(key);
+          const { toJSON: _drop, ...rest } = this;
+          return rest;
+        },
+      });
+      return { seen, result };
+    };
+    for (const rows of [5, MAX_NODES + 5]) {
+      const oracle = calls();
+      JSON.stringify(oracle.result(rows));
+      const run = calls();
+      const props = await mcpRun(run.result(rows));
+      expect(run.seen).toEqual(oracle.seen);
+      expect(props.result_paginated).toBe(true);
+    }
+  });
+
   it('sizes random within-budget values as JSON does', () => {
     let seed = 20_261_126;
     const rnd = () => {
@@ -1018,6 +1080,7 @@ describe('values identical to main, work linear in distinct objects', () => {
             { toJSON: () => 'str' },
             { toJSON: () => 5 },
             { toJSON: () => undefined },
+            { toJSON: () => () => 1 },
             { toJSON: () => ({ a: [1, { z: 1 }] }) },
             { toJSON: 5, a: 1 },
           ]);
@@ -1110,4 +1173,42 @@ describe('values identical to main, work linear in distinct objects', () => {
     expect(wholeEncodes).toBe(0);
     expect(timing.big).toBeLessThanOrEqual(5 * timing.small + 250);
   });
+});
+
+it('the span summary reads usage past a deep shared app attribute without walking it', () => {
+  const graph = (depth: number) => ({
+    app: sharedObjects(depth),
+    'gen_ai.usage.input_tokens': 7,
+    'gen_ai.provider.name': 'openai',
+  });
+  const summarize = (depth: number) => () => {
+    summarizeGenAi({ attributes: graph(depth) } as never);
+  };
+  stays(summarize(22), summarize(12));
+  expect(summarizeGenAi({ attributes: graph(22) } as never)).toMatchObject({
+    input_tokens: 7,
+    provider_name: 'openai',
+  });
+  const span = fixtureToSpan({
+    traceId: '0af7651916cd43dd8448eb211c80319c',
+    spanId: 'b7ad6b7169203331',
+    name: 'chat',
+    kind: 'client',
+    startTimeUnixNano: '1760000000123456789',
+    endTimeUnixNano: '1760000001623999999',
+    attributes: graph(22),
+  });
+  let seen: unknown;
+  spanToTrackMessage(
+    span,
+    {},
+    {
+      integration: 'tracing',
+      summarizeGenAi: (normalized, genAi) => {
+        seen = normalized.attributes['gen_ai.usage.input_tokens'];
+        return genAi;
+      },
+    },
+  );
+  expect(seen).toBe(7);
 });

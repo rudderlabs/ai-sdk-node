@@ -10,10 +10,40 @@ function asStringArray(value: unknown): string[] | undefined {
   return strings.length > 0 ? strings : undefined;
 }
 
+/**
+ * Each attribute as a copy of the whole bag would have it, copied only when read: the summary is
+ * not content, but an attribute it never reads (a large app value) is never walked.
+ */
+export function strippedAttributes<A extends object>(attributes: A): A {
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(attributes)) {
+    // A whole-bag copy leaves out these entries, so they are not keys here either.
+    const raw = (attributes as Record<string, unknown>)[key];
+    if (
+      raw === undefined ||
+      typeof raw === 'function' ||
+      typeof raw === 'symbol' ||
+      ArrayBuffer.isView(raw) ||
+      raw instanceof ArrayBuffer
+    )
+      continue;
+    let copy: { value: unknown } | undefined;
+    Object.defineProperty(out, key, {
+      enumerable: true,
+      get: () =>
+        (copy ??= {
+          value: stripBinary((attributes as Record<string, unknown>)[key], new Budget(Infinity), [
+            attributes,
+          ]),
+        }).value,
+    });
+  }
+  return out as A;
+}
+
 /** Builds `properties.gen_ai` from OpenTelemetry GenAI semantic-convention attributes. */
 export function summarizeGenAi(span: NormalizedSpan): GenAiSummary {
-  // The summary is not content: it reads the whole bag, as before the budget existed.
-  const a = stripBinary(span.attributes, new Budget(Infinity)) as NormalizedSpan['attributes'];
+  const a = strippedAttributes(span.attributes);
   const summary: GenAiSummary = {};
   const set = <K extends keyof GenAiSummary>(key: K, value: GenAiSummary[K] | undefined): void => {
     if (value !== undefined) summary[key] = value;

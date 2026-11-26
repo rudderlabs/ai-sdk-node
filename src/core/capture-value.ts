@@ -86,7 +86,8 @@ function propertyReads(): { once: ReadOnce; recall: ReadOnce } {
 
 /** Reads one level of a value at a time, as the copy would have it, each property once. */
 export interface TopLevel {
-  view(value: unknown): unknown;
+  /** `key` is the property name (the index for an array item, '' for the root), as JSON.stringify passes it. */
+  view(value: unknown, key: string): unknown;
   read(owner: object, key: string | number): unknown;
 }
 
@@ -463,7 +464,13 @@ export function captureValue<T = unknown>(
           for (const key of Object.keys(value)) {
             if (spent()) {
               // A cut media object may have lost its marker: its payload goes too.
-              normal.splice(0, normal.length, ...cutMedia(value, normal));
+              normal.splice(
+                0,
+                normal.length,
+                ...cutMedia(value, normal, () =>
+                  readOnce(value, 'type', () => (value as { type?: unknown }).type),
+                ),
+              );
               break;
             }
             visit(key, () => readOnce(value, key, () => (value as Record<string, unknown>)[key]));
@@ -530,22 +537,26 @@ export function captureValue<T = unknown>(
   };
   const top: TopLevel = {
     // One level of `value` as the copy has it: what its serializer returns, else itself.
-    view(item) {
-      if (typeof item === 'function' || typeof item === 'symbol') return undefined;
-      if (typeof item === 'bigint') return String(item);
-      if (typeof item === 'number') return Number.isFinite(item) ? item : null;
-      if (item === null || typeof item !== 'object' || isBytes(item)) return item;
+    view(item, key) {
+      // The value as the walk's leaf cases have it; `dispatch` false for a serializer's own return.
+      const leaf = (v: unknown): unknown => {
+        if (typeof v === 'function' || typeof v === 'symbol') return undefined;
+        if (typeof v === 'bigint') return String(v);
+        if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+        return v;
+      };
+      if (item === null || typeof item !== 'object' || isBytes(item)) return leaf(item);
       try {
         const serializer = findSerializer(item);
         const out =
           typeof serializer === 'function'
-            ? outputOf(item, serializer as (key: string) => unknown, '')
+            ? outputOf(item, serializer as (key: string) => unknown, key)
             : item;
         // JSON unboxes wrappers, as the walk does.
         if (out instanceof Number) return Number.prototype.valueOf.call(out);
         if (out instanceof String) return String.prototype.valueOf.call(out);
         if (out instanceof Boolean) return Boolean.prototype.valueOf.call(out);
-        return out;
+        return leaf(out);
       } catch {
         return null;
       }
