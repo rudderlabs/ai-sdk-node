@@ -42,8 +42,8 @@ export interface EmitOptions {
 }
 
 /**
- * Byte budget for an event's serialized `properties`. RudderStack rejects an event over 32 KiB, so
- * the rest of the message (identity, context, timestamps) keeps about 2.7 KB. Identical in Python.
+ * Byte budget for an event's serialized `properties`: the rest of the message (identity, context,
+ * timestamps) keeps about 2.7 KB of the RudderStack client's 32 KiB limit. Identical in Python and Go.
  */
 export const MAX_PROPERTIES_BYTES = 30_000;
 
