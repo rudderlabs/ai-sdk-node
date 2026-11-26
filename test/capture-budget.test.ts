@@ -1212,3 +1212,52 @@ it('the span summary reads usage past a deep shared app attribute without walkin
   );
   expect(seen).toBe(7);
 });
+
+describe('the span summary reads each attribute once', () => {
+  it('uses the first value a getter returns', () => {
+    let reads = 0;
+    const attributes = {
+      get 'gen_ai.usage.input_tokens'() {
+        reads++;
+        return reads === 1 ? 7 : 8;
+      },
+    };
+    expect(summarizeGenAi({ attributes } as never).input_tokens).toBe(7);
+    expect(reads).toBe(1);
+  });
+  it('never touches an attribute it does not read, through the mapper', () => {
+    let appReads = 0;
+    const attributes = {
+      get app() {
+        appReads++;
+        return sharedObjects(40);
+      },
+      'gen_ai.usage.input_tokens': 7,
+    };
+    const span = fixtureToSpan({
+      traceId: '0af7651916cd43dd8448eb211c80319c',
+      spanId: 'b7ad6b7169203331',
+      name: 'chat',
+      kind: 'client',
+      startTimeUnixNano: '1760000000123456789',
+      endTimeUnixNano: '1760000001623999999',
+      attributes,
+    });
+    let readsAtSummary = -1;
+    let tokens: unknown;
+    spanToTrackMessage(
+      span,
+      {},
+      {
+        integration: 'tracing',
+        summarizeGenAi: (normalized, genAi) => {
+          readsAtSummary = appReads;
+          tokens = normalized.attributes['gen_ai.usage.input_tokens'];
+          return genAi;
+        },
+      },
+    );
+    expect(tokens).toBe(7);
+    expect(readsAtSummary).toBe(0);
+  });
+});

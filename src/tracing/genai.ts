@@ -10,35 +10,37 @@ function asStringArray(value: unknown): string[] | undefined {
   return strings.length > 0 ? strings : undefined;
 }
 
+const wrapped = new WeakSet<object>();
+
 /**
- * Each attribute as a copy of the whole bag would have it, copied only when read: the summary is
- * not content, but an attribute it never reads (a large app value) is never walked.
+ * Each attribute as a copy of the whole bag would have it, read from the app's bag once and copied
+ * only when asked for: an attribute nobody reads (a large app value) is never touched. An already
+ * wrapped bag is returned as is.
  */
 export function strippedAttributes<A extends object>(attributes: A): A {
-  const out: Record<string, unknown> = {};
-  for (const key of Object.keys(attributes)) {
-    // A whole-bag copy leaves out these entries, so they are not keys here either.
-    const raw = (attributes as Record<string, unknown>)[key];
-    if (
-      raw === undefined ||
-      typeof raw === 'function' ||
-      typeof raw === 'symbol' ||
-      ArrayBuffer.isView(raw) ||
-      raw instanceof ArrayBuffer
-    )
-      continue;
-    let copy: { value: unknown } | undefined;
-    Object.defineProperty(out, key, {
-      enumerable: true,
-      get: () =>
-        (copy ??= {
-          value: stripBinary((attributes as Record<string, unknown>)[key], new Budget(Infinity), [
-            attributes,
-          ]),
-        }).value,
-    });
-  }
-  return out as A;
+  if (wrapped.has(attributes)) return attributes;
+  const copies = new Map<string | symbol, unknown>();
+  const read = (key: string | symbol): unknown => {
+    if (!copies.has(key))
+      copies.set(
+        key,
+        stripBinary((attributes as Record<string | symbol, unknown>)[key], new Budget(Infinity), [
+          attributes,
+        ]),
+      );
+    return copies.get(key);
+  };
+  const view = new Proxy({} as A, {
+    get: (_, key) => (Object.hasOwn(attributes, key) ? read(key) : undefined),
+    has: (_, key) => Object.hasOwn(attributes, key),
+    ownKeys: () => Reflect.ownKeys(attributes),
+    getOwnPropertyDescriptor: (_, key) =>
+      Object.hasOwn(attributes, key)
+        ? { enumerable: true, configurable: true, get: () => read(key) }
+        : undefined,
+  });
+  wrapped.add(view);
+  return view;
 }
 
 /** Builds `properties.gen_ai` from OpenTelemetry GenAI semantic-convention attributes. */
