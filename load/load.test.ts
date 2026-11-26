@@ -3,10 +3,11 @@
 // local data plane. Phase 1 has a healthy data plane, phase 2 one that answers HTTP 500.
 //
 // Run with `npm run load`; LOAD_SECONDS (phase 1; phase 2 runs half as long), LOAD_RATE
-// (interactions per second, each followed by one MCP call) and LOAD_WORKERS scale it. The rate is
-// paced so the RudderStack client keeps up: unpaced, the workers outrun the client's own queue
-// (20,000 events) and it drops events, which says nothing about this SDK. The same workload runs in
-// the Python and Go SDKs.
+// (interactions per second, each followed by one MCP call) and LOAD_WORKERS scale it. Phase 1 also
+// waits while the RudderStack client's queue is half full: a fast machine outruns the client, which
+// then drops events, and that says nothing about this SDK. Phase 2 lets the queue fill, and every
+// event must be delivered, refused by the full queue, or lost after the client's retries. The same
+// workload runs in the Python and Go SDKs.
 
 import { appendFileSync } from 'node:fs';
 import { performance } from 'node:perf_hooks';
@@ -30,6 +31,44 @@ const MAX_MAP_ENTRIES = 2_000;
 const HEAP_GROWTH = 1.25;
 const HEAP_SLACK = 8 * 1024 * 1024;
 const SERVER = 'load-mcp';
+const EVENTS = {
+  prompts: 'ai_user_prompt_created',
+  responses: 'ai_response_received',
+  mcpCalls: 'mcp_tool_called',
+} as const;
+type Counts = Record<keyof typeof EVENTS, number>;
+
+/** The client, counting by event name what its full queue refused and what it lost after retries. */
+class CountingClient extends Analytics {
+  readonly refused = new Map<string, number>();
+  readonly lost = new Map<string, number>();
+
+  private get internals(): { queue: unknown[]; maxInternalQueueSize: number } {
+    return this as unknown as { queue: unknown[]; maxInternalQueueSize: number };
+  }
+
+  full(): boolean {
+    return this.internals.queue.length >= this.internals.maxInternalQueueSize;
+  }
+
+  /** Over half full: phase 1 workers wait, so that phase measures the SDK, not the client's throughput. */
+  backedUp(): boolean {
+    return this.internals.queue.length > this.internals.maxInternalQueueSize / 2;
+  }
+
+  override track(message: Parameters<Analytics['track']>[0], callback?: () => void) {
+    const name = message.event;
+    if (this.full()) this.refused.set(name, (this.refused.get(name) ?? 0) + 1);
+    // The client calls this per event with the error once its retries are spent.
+    const counted = (err?: Error): void => {
+      if (err) this.lost.set(name, (this.lost.get(name) ?? 0) + 1);
+      (callback as unknown as ((err?: Error) => void) | undefined)?.(err);
+    };
+    return super.track(message, counted);
+  }
+}
+const total = (counts: Map<string, number>): number =>
+  [...counts.values()].reduce((a, b) => a + b, 0);
 
 const tools = [
   {
@@ -50,7 +89,7 @@ const mb = (bytes: number): string => (bytes / 1024 / 1024).toFixed(1);
 it('keeps memory bounded and delivers every event under sustained load', async () => {
   expect(gc, 'run with --expose-gc (npm run load)').toBeTypeOf('function');
   const dataPlane = await startCountingDataPlane();
-  const analytics = new Analytics('LOAD_WRITE_KEY', {
+  const analytics = new CountingClient('LOAD_WRITE_KEY', {
     dataPlaneUrl: dataPlane.url,
     flushAt: 200,
     flushInterval: 1000,
@@ -111,7 +150,11 @@ it('keeps memory bounded and delivers every event under sustained load', async (
     return id;
   }
 
-  async function phase(seconds: number, warmup?: () => Promise<void>): Promise<number> {
+  async function phase(
+    seconds: number,
+    warmup?: () => Promise<void>,
+    keepUp = false,
+  ): Promise<number> {
     const started = performance.now();
     const until = started + seconds * 1000;
     let next = started;
@@ -128,6 +171,10 @@ it('keeps memory bounded and delivers every event under sustained load', async (
           if (now >= until) break;
           if (now < next) {
             await new Promise((resolve) => setTimeout(resolve, next - now));
+            continue;
+          }
+          if (keepUp && analytics.backedUp()) {
+            next = now + 10; // every worker waits for the client to catch up
             continue;
           }
           next = now + 1000 / RATE;
@@ -157,21 +204,45 @@ it('keeps memory bounded and delivers every event under sustained load', async (
   }
 
   let warmHeap = 0;
-  const phase1 = await phase(SECONDS, async () => {
-    warmHeap = await heapAfterGc();
-  });
+  const phase1 = await phase(
+    SECONDS,
+    async () => {
+      warmHeap = await heapAfterGc();
+    },
+    true,
+  );
   const sent1 = { ...done };
   expect(await flush({ timeoutMs: 30_000 })).toBe(true);
-  const delivered1 = {
-    prompts: dataPlane.counts.get('ai_user_prompt_created') ?? 0,
-    responses: dataPlane.counts.get('ai_response_received') ?? 0,
-    mcpCalls: dataPlane.counts.get('mcp_tool_called') ?? 0,
-  };
+  const delivered = (): Counts => ({
+    prompts: dataPlane.counts.get(EVENTS.prompts) ?? 0,
+    responses: dataPlane.counts.get(EVENTS.responses) ?? 0,
+    mcpCalls: dataPlane.counts.get(EVENTS.mcpCalls) ?? 0,
+  });
+  const delivered1 = delivered();
+  const refused1 = total(analytics.refused);
+  analytics.refused.clear();
+  analytics.lost.clear();
 
   dataPlane.failing = true;
   const phase2 = await phase(SECONDS / 2);
   dataPlane.failing = false;
   const recovered = await flush({ timeoutMs: 30_000 });
+  const delivered2 = delivered();
+  const sent2: Counts = {
+    prompts: done.interactions - sent1.interactions,
+    responses: done.interactions - sent1.interactions,
+    mcpCalls: done.mcpCalls - sent1.mcpCalls,
+  };
+  // Each phase-2 event is delivered, refused by the full queue or lost after the client's retries.
+  const accounted2 = Object.fromEntries(
+    Object.entries(EVENTS).map(([key, event]) => [
+      key,
+      delivered2[key as keyof Counts] -
+        delivered1[key as keyof Counts] +
+        (analytics.refused.get(event) ?? 0) +
+        (analytics.lost.get(event) ?? 0),
+    ]),
+  );
   await Promise.all(sessions.map(({ client }) => client.close()));
   const endHeap = await heapAfterGc();
   const calls = callState(SERVER);
@@ -196,8 +267,8 @@ it('keeps memory bounded and delivers every event under sustained load', async (
     '',
     '| Phase | Seconds | Interactions | MCP calls | Interactions/s | Data plane |',
     '| --- | --- | --- | --- | --- | --- |',
-    `| 1 healthy | ${phase1.toFixed(0)} | ${String(sent1.interactions)} | ${String(sent1.mcpCalls)} | ${(sent1.interactions / phase1).toFixed(0)} | ${String(delivered1.prompts)} prompts, ${String(delivered1.responses)} answers, ${String(delivered1.mcpCalls)} tool calls delivered |`,
-    `| 2 HTTP 500 | ${phase2.toFixed(0)} | ${String(done.interactions - sent1.interactions)} | ${String(done.mcpCalls - sent1.mcpCalls)} | ${((done.interactions - sent1.interactions) / phase2).toFixed(0)} | ${String(dataPlane.rejectedBatches)} batches rejected |`,
+    `| 1 healthy | ${phase1.toFixed(0)} | ${String(sent1.interactions)} | ${String(sent1.mcpCalls)} | ${(sent1.interactions / phase1).toFixed(0)} | ${String(delivered1.prompts)} prompts, ${String(delivered1.responses)} answers, ${String(delivered1.mcpCalls)} tool calls delivered; ${String(refused1)} events refused by the full client queue |`,
+    `| 2 HTTP 500 | ${phase2.toFixed(0)} | ${String(done.interactions - sent1.interactions)} | ${String(done.mcpCalls - sent1.mcpCalls)} | ${((done.interactions - sent1.interactions) / phase2).toFixed(0)} | ${String(dataPlane.rejectedBatches)} batches rejected; ${String(total(analytics.refused))} events refused by the full client queue, ${String(total(analytics.lost))} lost after retries |`,
     '',
     `Heap after GC: ${mb(warmHeap)} MB after warm-up, ${mb(endHeap)} MB at the end. Open interactions at the end: ${String(state.openInteractions.size)}. MCP map sizes (cap ${String(MAX_MAP_ENTRIES)}): ${JSON.stringify(maps)}. Contained errors: ${JSON.stringify(Object.fromEntries(errors))}.`,
     '',
@@ -215,6 +286,9 @@ it('keeps memory bounded and delivers every event under sustained load', async (
     0,
   );
   expect(recovered, 'flush after the data plane recovered').toBe(true);
+  expect(accounted2, 'each phase-2 event is delivered, refused by the full queue or lost').toEqual(
+    sent2,
+  );
   expect(state.openInteractions.size).toBe(0);
   expect(state.pausedInteractions.size).toBe(0);
   for (const size of Object.values(maps)) expect(size).toBeLessThanOrEqual(MAX_MAP_ENTRIES);
