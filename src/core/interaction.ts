@@ -314,6 +314,8 @@ export interface PausedInteraction {
   /** Internal W3C trace for SDK spans; independent of application trace_id. */
   sdk_trace_id?: string;
   pending_tools?: Array<Record<string, unknown>>;
+  /** IDs of tool calls earlier segments counted, oldest first: a later report of one adds no count or event. */
+  counted_tool_ids?: string[];
   /** Report ordering and post-capture compactions, independent of usage totals. */
   report_count?: number;
   successful_call_sequence?: number;
@@ -368,7 +370,9 @@ function resumeOptions(resume: unknown): InteractionOptions | undefined {
       PENDING_CALL_FIELDS,
       ['last', 'last_ok', 'history_only', 'unpriced', 'fees_unknown'],
     ) ||
-    !validPending(r.pending_tools, PENDING_TOOL_FIELDS, ['overflow'])
+    !validPending(r.pending_tools, PENDING_TOOL_FIELDS, ['overflow']) ||
+    ('counted_tool_ids' in r &&
+      !(Array.isArray(r.counted_tool_ids) && r.counted_tool_ids.every((id) => nonEmpty(id))))
   ) {
     warnOnce(
       'invalid-resume',
@@ -1164,6 +1168,8 @@ export class Interaction {
   /** Tool calls past `maxCallsPerInteraction`, folded per breakdown identity. */
   readonly #toolOverflow = new Map<string, RecordedTool>();
   readonly #toolsById = new Map<string, RecordedTool>();
+  /** IDs earlier segments counted (insertion-ordered, newest `maxCallsPerInteraction` kept). */
+  readonly #countedToolIds = new Set<string>();
   /** Order of the latest model or tool call in this segment, and of each agent's latest model call. */
   #order = 0;
   readonly #agentCalls = new Map<string, number>();
@@ -2239,10 +2245,12 @@ export class Interaction {
       undefined,
       (_unused, resolve, size) => {
         for (const item of toolCalls) {
-          // An earlier item's callback may have paused the run.
-          this.resume();
           const call: ToolCall = item !== null && typeof item === 'object' ? item : { id: item };
           const id = nonEmpty(call.id);
+          // An earlier item's callback may have paused the run.
+          this.resume();
+          // Counted by an earlier segment: no record or event, but the run still resumes.
+          if (id && !this.#toolsById.has(id) && this.#countedToolIds.has(id)) continue;
           const rawName = nonEmpty(call.name);
           const normalized = normalizeTool(rawName, nonEmpty(call.mcpServer));
           let tool = id ? this.#toolsById.get(id) : undefined;
@@ -2335,6 +2343,17 @@ export class Interaction {
     this.#tools.push(tool);
     this.#writes++;
     return true;
+  }
+
+  /** Remembers a counted tool ID, dropping the oldest past the cap. */
+  #countToolId(id: string | undefined): void {
+    if (!id || this.#countedToolIds.has(id)) return;
+    this.#countedToolIds.add(id);
+    // A loop, so a limit lowered mid-run trims down at the next counted ID.
+    for (const oldest of this.#countedToolIds) {
+      if (this.#countedToolIds.size <= state.config.limits.maxCallsPerInteraction) break;
+      this.#countedToolIds.delete(oldest);
+    }
   }
 
   /** Nothing went past the cap in this segment yet: the first time is reported. */
@@ -2715,6 +2734,9 @@ export class Interaction {
       // Forget call detail while retaining the bounded response-ID history.
       for (const key of this.#seen.keys()) this.#seen.set(key, undefined);
       const carried = this.#tools.filter((tool) => this.#carried(tool));
+      // What this segment counted is forgotten by the by-ID map below: remember it for late reports.
+      const kept = new Set(carried);
+      for (const tool of this.#tools) if (!kept.has(tool)) this.#countToolId(tool.id);
       this.#tools.length = 0;
       this.#tools.push(...carried);
       this.#toolOverflow.clear();
@@ -2889,6 +2911,8 @@ export class Interaction {
         if (t.id) this.#toolsById.set(t.id, t);
       }
     }
+    for (const id of Array.isArray(snapshot.counted_tool_ids) ? snapshot.counted_tool_ids : [])
+      this.#countToolId(id);
     this.#restartOrder();
   }
 
@@ -2994,6 +3018,7 @@ export class Interaction {
         ...(this.#tools.includes(t) && !t.capped ? {} : { overflow: true }),
         ...(t.ruleOutcome ? { rule_outcome: snapshotRuleOutcome(t, t.ruleOutcome) } : {}),
       }));
+    if (this.#countedToolIds.size) s.counted_tool_ids = [...this.#countedToolIds];
     const optional: Array<[keyof PausedInteraction, string | undefined]> = [
       ['user_id', this.userId],
       ['anonymous_id', this.anonymousId],
