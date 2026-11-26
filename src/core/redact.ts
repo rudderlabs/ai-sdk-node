@@ -125,8 +125,7 @@ export const RULE_SOURCES: readonly RuleSource[] = [
   },
   {
     name: 'us_ssn',
-    pattern:
-      '(?<![0-9-])(?:(?<![0-9][ -])[0-9]{3}-[0-9]{2}-[0-9]{4}(?![0-9]|-[0-9])|[0-9]{3}-[0-9]{2}-[0-9]{4}(?![0-9-]))',
+    pattern: '(?<![0-9-])[0-9]{3}-[0-9]{2}-[0-9]{4}(?![0-9-])',
     token: 'ssn',
     check: 'ssn',
   },
@@ -143,6 +142,13 @@ export const RULE_SOURCES: readonly RuleSource[] = [
       '(?<![A-Za-z0-9+])(?<![0-9][ .-])(?:\\+[0-9]{1,3}(?:[ .-]?(?:\\([0-9]{1,4}\\)|[0-9]{1,4})){2,6}|(?:\\([0-9]{2,4}\\)[ .-]?|[0-9]{2,4}[ .-])[0-9]{3,4}[ .-][0-9]{3,4}|[0-9]{4,5}[ .-][0-9]{5,6})(?![0-9A-Za-z]|[ .-][0-9])',
     token: 'phone',
     check: 'phone',
+  },
+  {
+    // Runs last, so it only takes an SSN with a lone trailing hyphen that no earlier rule (phone, card) took.
+    name: 'us_ssn_trailing_hyphen',
+    pattern: '(?<![0-9-])[0-9]{3}-[0-9]{2}-[0-9]{4}(?=-(?![0-9]))',
+    token: 'ssn',
+    check: 'ssn',
   },
 ];
 
