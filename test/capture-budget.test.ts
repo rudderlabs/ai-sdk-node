@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it, vi } from 'vitest';
 import { captureValue, contentProjection } from '../src/core/capture-value.ts';
 import { captureCallContent } from '../src/core/call-content.ts';
-import { MAX_NODES, stripBinary } from '../src/core/normalize.ts';
+import { MAX_NODES, stripBinary, stripEach } from '../src/core/normalize.ts';
 import { span, startInteraction } from '../src/index.ts';
 import { setup } from './helpers.ts';
 
@@ -429,4 +429,12 @@ describe('surviving mutants', () => {
     expect(big.length).toBeGreaterThan(0);
     expect(big.length).toBeLessThan(10);
   });
+});
+
+it('a bag detached key by key that is itself media loses its payload keys', () => {
+  const bag = { mime_type: 'image/png', data: 'AAAA', note: 'kept' };
+  expect(stripEach(bag)).toEqual({ mime_type: 'image/png', note: 'kept' });
+  expect(stripEach(bag)).toEqual(stripBinary(bag));
+  const content = { inputMessages: [{ role: 'user', parts: [] }], outputText: 'ok' };
+  expect(stripEach(content)).toEqual(stripBinary(content));
 });

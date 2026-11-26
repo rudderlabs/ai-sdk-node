@@ -176,8 +176,11 @@ export function stripShared(value: unknown, shared: Map<object, unknown>): unkno
 /** {@link stripBinary} of each entry on its own, so each has its own budget; undefined entries go. */
 export function stripEach<R>(record: R): R {
   if (record === null || typeof record !== 'object') return record;
+  // A media marker on the record itself still removes its payload keys, as for the whole.
+  const media = isMedia(record as Record<string, unknown>);
   return Object.fromEntries(
     Object.entries(record).flatMap(([k, v]): Array<[string, unknown]> => {
+      if (media && PAYLOAD_KEYS.has(k)) return [];
       const stripped = stripBinary(v, new Budget(), [record]); // as a level of the whole
       return stripped === undefined ? [] : [[k, stripped]];
     }),
