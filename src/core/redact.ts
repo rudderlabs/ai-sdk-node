@@ -215,8 +215,45 @@ const TOKENS: Record<RuleSource['token'], string> = {
   iban: '[iban]',
 };
 
+// Literals (rare first characters: the search is fast) of which every match holds at least one, so a text without any skips the regex scan.
+const NEEDS: Record<string, string[]> = {
+  pem_private_key: ['-----BEGIN'],
+  bearer: ['Bearer', 'bearer'],
+  jwt: ['J'],
+  openai_anthropic_key: ['-'],
+  stripe_key: ['_live_', '_test_'],
+  google_api_key: ['AIza'],
+  google_oauth_token: ['ya29.'],
+  slack_token: ['xox'],
+  github_token: ['_'],
+  aws_access_key: ['IA'],
+  url_password: ['://'],
+  key_value_secret: [':', '='],
+  email: ['@'],
+  ipv4: ['.'],
+  ipv6: [':'],
+  us_ssn: ['-'],
+  us_ssn_trailing_hyphen: ['-'],
+};
+
+const LOCAL = new RegExp(`[A-Za-z0-9._%+${U}-]`);
+/**
+ * Where the email rule's next match can start at or after `from`: a match starts at the start of a
+ * local-part run (the lookbehind) and that run ends at an `@`, so text between `@`s is skipped.
+ */
+function emailStart(s: string, from: number): number {
+  for (let p = s.indexOf('@', from); p >= 0; p = s.indexOf('@', p + 1)) {
+    let r = p;
+    while (r > from && LOCAL.test(s.charAt(r - 1))) r--;
+    if (r < p) return r;
+  }
+  return -1;
+}
+
 const RULES = RULE_SOURCES.map((r) => ({
   pattern: new RegExp(r.pattern, 'g'),
+  needs: NEEDS[r.name] ?? [],
+  start: r.name === 'email' ? emailStart : undefined,
   token: TOKENS[r.token],
   check: r.check && CHECKS[r.check],
   keep: r.keep_group === 1,
@@ -302,7 +339,8 @@ export interface Span {
 /** Today's engine, the fast path (exported for tests): each rule replaces matches in the previous rule's output. */
 export function replaceRules(text: string): string {
   let out = text;
-  for (const { pattern, token, check, keep } of RULES) {
+  for (const { pattern, needs, token, check, keep } of RULES) {
+    if (needs.length && !needs.some((n) => out.includes(n))) continue;
     out = out.replace(pattern, (m: string, group: unknown) => {
       if (check && !check(m)) return m;
       return keep && typeof group === 'string' ? group + token : token;
@@ -350,21 +388,11 @@ function ownView(text: string): View {
  * finding an origin cost per change, not per character.
  */
 function foldedView(text: string): View | undefined {
-  const pieces: string[] = [];
-  const runF: number[] = []; // folded start of each run
-  const runT: number[] = []; // text start of each run
-  const runW: number[] = []; // 0: unchanged stretch; else the width of the one source code point
-  let fLen = 0;
+  let cur = '';
+  // Runs as [folded start, text start, width] triples; width 0 is an unchanged stretch, else the one source code point's.
+  const runs: number[] = [];
   let from = 0;
   let changed = false;
-  const flush = (to: number): void => {
-    if (to === from) return;
-    pieces.push(text.slice(from, to));
-    runF.push(fLen);
-    runT.push(from);
-    runW.push(0);
-    fLen += to - from;
-  };
   for (let i = 0; i < text.length;) {
     const c = text.charCodeAt(i);
     const bmp = c < 0xd800 || c > 0xdfff;
@@ -375,36 +403,41 @@ function foldedView(text: string): View | undefined {
     const cp = bmp ? c : (text.codePointAt(i) ?? c);
     const w = cp > 0xffff ? 2 : 1;
     const folded = foldOf(cp);
-    if (bmp && bmpClass[c] === 0) bmpClass[c] = folded === text[i] ? 1 : 2;
-    if (folded === String.fromCodePoint(cp)) {
+    const same = folded.length === w && folded.codePointAt(0) === cp;
+    if (bmp && bmpClass[c] === 0) bmpClass[c] = same ? 1 : 2;
+    if (same) {
       i += w;
       continue;
     }
     changed = true;
-    flush(i);
+    if (i > from) {
+      runs.push(cur.length, from, 0);
+      cur += text.slice(from, i);
+    }
     if (folded) {
-      pieces.push(folded);
-      runF.push(fLen);
-      runT.push(i);
-      runW.push(w);
-      fLen += folded.length;
+      runs.push(cur.length, i, w);
+      cur += folded;
     }
     i += w;
     from = i;
   }
   if (!changed) return undefined;
-  flush(text.length);
+  if (from < text.length) {
+    runs.push(cur.length, from, 0);
+    cur += text.slice(from);
+  }
   const src = (o: number): number => {
     let lo = 0;
-    let hi = runF.length - 1;
+    let hi = runs.length / 3 - 1;
     while (lo < hi) {
       const mid = (lo + hi + 1) >> 1;
-      if (at(runF, mid) <= o) lo = mid;
+      if (at(runs, mid * 3) <= o) lo = mid;
       else hi = mid - 1;
     }
-    return runW[lo] ? at(runT, lo) : at(runT, lo) + o - at(runF, lo);
+    const t = at(runs, lo * 3 + 1);
+    return at(runs, lo * 3 + 2) ? t : t + o - at(runs, lo * 3);
   };
-  return { cur: pieces.join(''), src };
+  return { cur, src };
 }
 
 /**
@@ -446,10 +479,17 @@ function viewSpans(text: string, view: View): Span[] {
     return { s, e: s + width(s) };
   };
 
-  for (const { pattern, token, check, keep } of RULES) {
+  for (const { pattern, needs, start, token, check, keep } of RULES) {
+    if (needs.length && !needs.some((n) => cur.includes(n))) continue;
     const cuts: { a: number; b: number; os: number; oe: number }[] = [];
     pattern.lastIndex = 0;
-    for (let m = pattern.exec(cur); m; m = pattern.exec(cur)) {
+    const next = (): RegExpExecArray | null => {
+      const from = start ? start(cur, pattern.lastIndex) : pattern.lastIndex;
+      if (from < 0) return null;
+      pattern.lastIndex = from;
+      return pattern.exec(cur);
+    };
+    for (let m = next(); m; m = next()) {
       const kept = keep && typeof m[1] === 'string' ? m[1].length : 0;
       if (check && !check(m[0].slice(kept))) continue;
       const a = m.index + kept;
