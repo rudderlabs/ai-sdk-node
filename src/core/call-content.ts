@@ -1,5 +1,5 @@
 import { captureValue } from './capture-value.js';
-import { plain, stripBinary } from './normalize.js';
+import { Budget, plain, stripBinary } from './normalize.js';
 export { plain, stripBinary } from './normalize.js';
 // `captureContent` and either `emitLlmCalls` or `emitSpans` opt in to GenAI per-call content.
 import { debugError } from './debug.js';
@@ -165,14 +165,25 @@ function buildCallContent(call: {
     if (text !== undefined) content.outputText = text;
   });
   attempt(() => {
-    const raw = plain(call.outputToolCalls);
+    // One budget for the field: calls sharing a large argument cannot multiply it, and parsed JSON text counts too.
+    const budget = new Budget();
+    const raw = plain(call.outputToolCalls, [], false, budget);
     if (!Array.isArray(raw)) return;
-    const calls = raw.flatMap((t): GenAiToolCall[] => {
-      if (!isObject(t) || typeof t.name !== 'string' || t.name === '') return [];
-      return t.arguments === undefined
-        ? [{ name: t.name }]
-        : [{ name: t.name, arguments: parseToolValue(t.arguments) }];
-    });
+    const calls: GenAiToolCall[] = [];
+    for (const t of raw) {
+      if (!isObject(t) || typeof t.name !== 'string' || t.name === '') continue;
+      if (t.arguments === undefined) calls.push({ name: t.name });
+      else if (typeof t.arguments !== 'string')
+        calls.push({ name: t.name, arguments: t.arguments });
+      else {
+        if (budget.left <= 0) break;
+        const parsed = parseToolValue(t.arguments);
+        calls.push({
+          name: t.name,
+          arguments: parsed === t.arguments ? parsed : plain(parsed, [], false, budget),
+        });
+      }
+    }
     if (!calls.length) return;
     const hit = { cut: false };
     const masked = maskValue(capStrings(stripBinary(calls), hit)) as GenAiToolCall[] | undefined;

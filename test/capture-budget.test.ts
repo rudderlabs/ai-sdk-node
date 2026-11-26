@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { expect, it } from 'vitest';
 import { captureValue } from '../src/core/capture-value.ts';
+import { captureCallContent } from '../src/core/call-content.ts';
 import { MAX_NODES, stripBinary } from '../src/core/normalize.ts';
 import { span, startInteraction } from '../src/index.ts';
 import { setup } from './helpers.ts';
@@ -226,4 +227,18 @@ it('a result with one object referenced several times is sized exactly', () => {
   expect(resultSize(result)).toBe(Buffer.byteLength(JSON.stringify(result)));
   const wide = { rows: Array.from({ length: 130 }, () => Array.from({ length: 1536 }, () => 0.5)) };
   expect(resultSize(wide)).toBe(Buffer.byteLength(JSON.stringify(wide)));
+});
+
+it.each([
+  ['an object argument', (shared: unknown[]) => shared],
+  ['JSON text', (shared: unknown[]) => JSON.stringify(shared)],
+])('50 output tool calls sharing a 90,000-item argument stay within the budget: %s', (_n, arg) => {
+  const shared = Array.from({ length: 90_000 }, (_, i) => i);
+  const argument = arg(shared);
+  const started = Date.now();
+  const content = captureCallContent({
+    outputToolCalls: Array.from({ length: 50 }, () => ({ name: 't', arguments: argument })),
+  });
+  expect(Date.now() - started).toBeLessThan(10_000);
+  expect(count(content?.outputToolCalls)).toBeLessThanOrEqual(MAX_NODES);
 });
