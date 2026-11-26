@@ -824,3 +824,27 @@ describe('fields derived from a cut copy', () => {
     expect(String(props.error_message)).toContain('the real failure');
   });
 });
+
+it('the classifier sees the whole request, not the budgeted copy', async () => {
+  const turns: Array<{ history: Array<{ content: string }> }> = [];
+  setup({
+    classifier: {
+      classify: (turn) => {
+        turns.push(turn);
+        return { intent: 'x', outcome: 'resolved' };
+      },
+    },
+  });
+  const i = startInteraction({ userId: 'u', classify: true });
+  const messages = Array.from({ length: 40_000 }, (_, n) => ({
+    role: n % 2 ? 'assistant' : 'user',
+    content: `m${n}`,
+  }));
+  messages.push({ role: 'user', content: 'final question' });
+  i.keepMessages(messages);
+  i.keepAnswer('an answer');
+  i.end({ responseText: 'an answer' });
+  await i.classification();
+  // The newest earlier message is in the history, though a copy cut at the budget would end sooner.
+  expect(turns[0]!.history.at(-1)!.content).toBe('m39999');
+});
