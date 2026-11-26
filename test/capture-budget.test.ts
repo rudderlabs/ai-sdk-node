@@ -194,3 +194,36 @@ it('a map entry whose key is left out still counts', () => {
   const out = captureValue({ m: new Map(entries), after: 'v' });
   expect(out).toEqual({ m: {} });
 });
+
+/** The `result_size_bytes` an SDK sends for a plain tool result (a tool with an event rule). */
+function resultSize(result: unknown): unknown {
+  const a = setup({
+    captureContent: true,
+    redact: false,
+    eventRules: { tools: { lookup: { event: 'Lookup', properties: () => ({}) } } },
+  });
+  const i = startInteraction({ userId: 'u' });
+  i.recordToolCall(1, [{ id: 't', name: 'lookup', result }]);
+  i.end();
+  return a.one('Lookup').properties.result_size_bytes;
+}
+
+const sizeCases = (
+  JSON.parse(
+    readFileSync(new URL('../spec/fixtures/capture-budget-v0.1.json', import.meta.url), 'utf8'),
+  ) as { result_size_cases: Array<{ name: string; input: unknown; result_size_bytes: number }> }
+).result_size_cases;
+
+it.each(sizeCases)('capture-budget result size: $name', (c) => {
+  const input = build(c.input);
+  expect(resultSize(input)).toBe(c.result_size_bytes);
+  expect(Buffer.byteLength(JSON.stringify(input))).toBe(c.result_size_bytes);
+});
+
+it('a result with one object referenced several times is sized exactly', () => {
+  const shared = { k: 'é', n: [1, 2.5, null, undefined, () => 1], d: new Date(0) };
+  const result = { a: shared, b: shared, list: [shared, shared], buf: Buffer.from([1, 22, 255]) };
+  expect(resultSize(result)).toBe(Buffer.byteLength(JSON.stringify(result)));
+  const wide = { rows: Array.from({ length: 130 }, () => Array.from({ length: 1536 }, () => 0.5)) };
+  expect(resultSize(wide)).toBe(Buffer.byteLength(JSON.stringify(wide)));
+});

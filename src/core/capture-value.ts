@@ -12,6 +12,95 @@ interface Resolved {
   invalid?: boolean;
 }
 
+const FALLBACK = Symbol('size from the captured copy');
+const BUFFER_JSON = Buffer.byteLength('{"type":"Buffer","data":[]}');
+const jsonBytes = (v: unknown): number => Buffer.byteLength(JSON.stringify(v), 'utf8');
+
+/**
+ * UTF-8 bytes of `value` as compact JSON, exact at any size: each object is measured once and its
+ * size added at every place it appears. Undefined when JSON would not hold it (a cycle, a bigint, a
+ * throwing getter, more than 64 levels); FALLBACK when an app serializer is involved, which is
+ * sized from the captured copy.
+ */
+function exactJsonSize(root: unknown): number | undefined | typeof FALLBACK {
+  const done = new Map<object, { size: number; height: number }>();
+  const path = new Set<object>();
+  const flag = { state: 'ok' as 'ok' | 'invalid' | 'fallback' };
+  const fail = (to: 'invalid' | 'fallback'): number => {
+    if (flag.state !== 'fallback') flag.state = to;
+    return 0;
+  };
+  // Size of one value; `omit` marks one JSON leaves out of an object. Height counts object levels below.
+  const measure = (value: unknown, depth: number): { size: number; height: number } | 'omit' => {
+    if (typeof value === 'bigint') return { size: fail('invalid'), height: 0 };
+    if (typeof value === 'undefined' || typeof value === 'function' || typeof value === 'symbol')
+      return 'omit';
+    if (value === null || typeof value !== 'object') return { size: jsonBytes(value), height: 0 };
+    if (value instanceof Date)
+      return {
+        size: Number.isNaN(value.getTime()) ? 4 : jsonBytes(value.toISOString()),
+        height: 0,
+      };
+    const prior = done.get(value);
+    if (prior) return depth + prior.height >= 64 ? { size: fail('invalid'), height: 0 } : prior;
+    if (path.has(value) || depth >= 64) return { size: fail('invalid'), height: 0 };
+    if (value instanceof Map || value instanceof Set) return { size: 2, height: 0 };
+    if (value instanceof Number || value instanceof String || value instanceof Boolean) {
+      const unboxed = measure(value.valueOf(), depth);
+      return unboxed;
+    }
+    const bytes = ArrayBuffer.isView(value) || value instanceof ArrayBuffer;
+    if (!bytes && (running.has(value) || recipe in value || hasSerializer(value)))
+      return { size: fail('fallback'), height: 0 };
+    path.add(value);
+    try {
+      let size = 2;
+      let height = 0;
+      let count = 0;
+      const add = (key: string | undefined, item: unknown): void => {
+        if (flag.state !== 'ok') return;
+        const m = measure(item, depth + 1);
+        if (m === 'omit' && key !== undefined) return;
+        const inner = m === 'omit' ? { size: 4, height: 0 } : m;
+        height = Math.max(
+          height,
+          inner.height + (typeof item === 'object' && item !== null ? 1 : 0),
+        );
+        size += inner.size + (key === undefined ? 0 : jsonBytes(key) + 1) + (count++ ? 1 : 0);
+      };
+      if (Buffer.isBuffer(value)) {
+        let n = BUFFER_JSON;
+        for (const byte of value) n += String(byte).length + 1;
+        if (value.length) n -= 1;
+        return { size: n, height: 0 };
+      }
+      if (Array.isArray(value)) {
+        for (const item of value) add(undefined, item);
+      } else {
+        for (const key of Object.keys(value)) {
+          if (bytes && key === 'toJSON') continue;
+          let item: unknown;
+          try {
+            item = (value as Record<string, unknown>)[key];
+          } catch {
+            return { size: fail('invalid'), height: 0 };
+          }
+          add(key, item);
+        }
+      }
+      const out = { size, height };
+      done.set(value, out);
+      return out;
+    } finally {
+      path.delete(value);
+    }
+  };
+  const total = measure(root, 0);
+  if (flag.state === 'fallback') return FALLBACK;
+  if (flag.state === 'invalid' || total === 'omit') return undefined;
+  return total.size;
+}
+
 /** A content projection consumed during capture, never retained on the completed report. */
 export function contentProjection<T, R>(value: T, project: (resolved: T) => R): R {
   return { [recipe]: (resolve: (value: unknown) => unknown) => project(resolve(value) as T) } as R;
@@ -253,6 +342,10 @@ export function captureValue<T = unknown>(
     return value;
   };
   const size = (value: unknown, stringAsText = false): number | undefined => {
+    if (typeof value !== 'string' || !stringAsText) {
+      const exact = exactJsonSize(value);
+      if (exact !== FALLBACK) return exact;
+    }
     const resolved = root(() => walk(value));
     if (resolved.invalid) return undefined;
     // The memoised json shares sub-trees: measure a copy bounded by its own budget.
