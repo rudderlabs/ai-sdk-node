@@ -8,6 +8,11 @@ import { state } from './state.js';
  * `spec/fixtures/redaction-v0.1.json`: no `\b`, `\d`, `\w` or flags, because Python's
  * `re` makes those Unicode-aware; boundaries are explicit ASCII classes instead.
  *
+ * The rules also run over a folded view of the text (format characters dropped, each code
+ * point NFKC-normalised on its own) and the masked spans of both views are united, so values
+ * split by invisible characters or written in fullwidth forms are masked and the rest of the
+ * text is sent as written.
+ *
  * Not caught: names, postal addresses, free-form IDs and anything else without a fixed shape.
  */
 
@@ -120,13 +125,13 @@ export const RULE_SOURCES: readonly RuleSource[] = [
   },
   {
     name: 'us_ssn',
-    pattern: '(?<![0-9-])[0-9]{3}-[0-9]{2}-[0-9]{4}(?![0-9-])',
+    pattern: '(?<![0-9-])[0-9]{3}-[0-9]{2}-[0-9]{4}(?![0-9]|-[0-9])',
     token: 'ssn',
     check: 'ssn',
   },
   {
     name: 'card',
-    pattern: '(?<![0-9])[0-9](?:[ -]?[0-9]){12,18}(?![0-9])',
+    pattern: '(?<![0-9])[0-9](?:[ -]?[0-9]){12,18}(?<![ -][0-9])(?<![ -][0-9]{2})(?![0-9])',
     token: 'card',
     check: 'luhn',
   },
@@ -219,8 +224,70 @@ export function tooLong(text: string): boolean {
   return false;
 }
 
-/** Replaces emails, phone numbers, payment cards, IP addresses, IDs and API keys/tokens with tokens. */
-export function maskBuiltIn(text: string): string {
+// Unicode 17.0 Cf code points, as in `format_characters` of the fixture (hex, single or range).
+export const FORMAT_CHARACTERS: readonly string[] = [
+  '00AD',
+  '0600-0605',
+  '061C',
+  '06DD',
+  '070F',
+  '0890-0891',
+  '08E2',
+  '180E',
+  '200B-200F',
+  '202A-202E',
+  '2060-2064',
+  '2066-206F',
+  'FEFF',
+  'FFF9-FFFB',
+  '110BD',
+  '110CD',
+  '13430-1343F',
+  '1BCA0-1BCA3',
+  '1D173-1D17A',
+  'E0001',
+  'E0020-E007F',
+];
+
+const FORMAT_RANGES = FORMAT_CHARACTERS.map((item) => {
+  const [lo = '', hi = lo] = item.split('-');
+  return [parseInt(lo, 16), parseInt(hi, 16)] as const;
+});
+const FORMAT_CLASS = new RegExp(
+  `[${FORMAT_RANGES.map(([lo, hi]) => `\\u{${lo.toString(16)}}-\\u{${hi.toString(16)}}`).join('')}]`,
+  'u',
+);
+const FORMAT_SET = new Set<number>();
+for (const [lo, hi] of FORMAT_RANGES) for (let c = lo; c <= hi; c++) FORMAT_SET.add(c);
+
+/** Index into an array known to hold `i`. */
+const at = <T>(items: readonly T[], i: number): T => items[i] as T;
+
+const NON_ASCII = /[\u0080-\uffff]/;
+// How one code point folds: 0 not seen yet, 1 unchanged, 2 dropped or changed (see `foldOf`).
+const bmpClass = new Uint8Array(0x10000);
+bmpClass.fill(1, 0, 0x80);
+const foldCache = new Map<number, string>();
+
+/** What a code point becomes in the folded view: '' for a format character, else its own NFKC form. */
+function foldOf(cp: number): string {
+  let folded = foldCache.get(cp);
+  if (folded === undefined) {
+    folded = FORMAT_SET.has(cp) ? '' : String.fromCodePoint(cp).normalize('NFKC');
+    foldCache.set(cp, folded);
+  }
+  return folded;
+}
+
+/** The replaced range `[s, e)` of the text and its token. */
+export interface Span {
+  s: number;
+  e: number;
+  token: string;
+}
+
+/** Today's engine, the fast path (exported for tests): each rule replaces matches in the previous rule's output. */
+export function replaceRules(text: string): string {
   let out = text;
   for (const { pattern, token, check, keep } of RULES) {
     out = out.replace(pattern, (m: string, group: unknown) => {
@@ -229,6 +296,249 @@ export function maskBuiltIn(text: string): string {
     });
   }
   return out;
+}
+
+/**
+ * A view of the text the rules run over: `cur` is its current string and `src(o)` the text position
+ * where the view's `o`th original character came from (equal positions: one source code point).
+ */
+interface View {
+  cur: string;
+  src: (o: number) => number;
+}
+
+/** A replacement in a view: `cur[cs, cs+len)` stands for original characters `[fa, fb)`, text `[os, oe)`. */
+interface Tok {
+  cs: number;
+  len: number;
+  fa: number;
+  fb: number;
+  os: number;
+  oe: number;
+  text: string;
+  /** Current minus original positions after this token (all tokens up to it). */
+  d: number;
+}
+
+/** The text itself; both units of a surrogate pair share one origin. */
+function ownView(text: string): View {
+  const src = (o: number): number => {
+    const c = text.charCodeAt(o);
+    return c >= 0xdc00 && c <= 0xdfff && o > 0 && (text.charCodeAt(o - 1) & 0xfc00) === 0xd800
+      ? o - 1
+      : o;
+  };
+  return { cur: text, src };
+}
+
+/**
+ * Every code point of `text` without its format characters, NFKC-normalised on its own, or
+ * `undefined` when that is the text itself. Unchanged stretches are runs, so building it and
+ * finding an origin cost per change, not per character.
+ */
+function foldedView(text: string): View | undefined {
+  const pieces: string[] = [];
+  const runF: number[] = []; // folded start of each run
+  const runT: number[] = []; // text start of each run
+  const runW: number[] = []; // 0: unchanged stretch; else the width of the one source code point
+  let fLen = 0;
+  let from = 0;
+  let changed = false;
+  const flush = (to: number): void => {
+    if (to === from) return;
+    pieces.push(text.slice(from, to));
+    runF.push(fLen);
+    runT.push(from);
+    runW.push(0);
+    fLen += to - from;
+  };
+  for (let i = 0; i < text.length;) {
+    const c = text.charCodeAt(i);
+    const bmp = c < 0xd800 || c > 0xdfff;
+    if (bmp && bmpClass[c] === 1) {
+      i++;
+      continue;
+    }
+    const cp = bmp ? c : (text.codePointAt(i) ?? c);
+    const w = cp > 0xffff ? 2 : 1;
+    const folded = foldOf(cp);
+    if (bmp && bmpClass[c] === 0) bmpClass[c] = folded === text[i] ? 1 : 2;
+    if (folded === String.fromCodePoint(cp)) {
+      i += w;
+      continue;
+    }
+    changed = true;
+    flush(i);
+    if (folded) {
+      pieces.push(folded);
+      runF.push(fLen);
+      runT.push(i);
+      runW.push(w);
+      fLen += folded.length;
+    }
+    i += w;
+    from = i;
+  }
+  if (!changed) return undefined;
+  flush(text.length);
+  const src = (o: number): number => {
+    let lo = 0;
+    let hi = runF.length - 1;
+    while (lo < hi) {
+      const mid = (lo + hi + 1) >> 1;
+      if (at(runF, mid) <= o) lo = mid;
+      else hi = mid - 1;
+    }
+    return runW[lo] ? at(runT, lo) : at(runT, lo) + o - at(runF, lo);
+  };
+  return { cur: pieces.join(''), src };
+}
+
+/**
+ * Runs the rules over a view as `replaceRules` does and returns its final replacements in text
+ * positions. A replacement never splits one code point's folded form, a surrogate pair or an
+ * earlier token; overlapping replacements of one rule become one. Only the (few) tokens are
+ * tracked, never every character.
+ */
+function viewSpans(text: string, view: View): Span[] {
+  const { src } = view;
+  let { cur } = view;
+  let toks: Tok[] = [];
+  const width = (s: number): number => ((text.codePointAt(s) ?? 0) > 0xffff ? 2 : 1);
+  // The last token starting at or before `p`.
+  const find = (p: number): number => {
+    let lo = 0;
+    let hi = toks.length - 1;
+    let found = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (at(toks, mid).cs <= p) {
+        found = mid;
+        lo = mid + 1;
+      } else hi = mid - 1;
+    }
+    return found;
+  };
+  const inside = (j: number, p: number): boolean => j >= 0 && p < at(toks, j).cs + at(toks, j).len;
+  const origin = (j: number, p: number): number => p - (j >= 0 ? at(toks, j).d : 0);
+
+  for (const { pattern, token, check, keep } of RULES) {
+    const cuts: { a: number; b: number }[] = [];
+    pattern.lastIndex = 0;
+    for (let m = pattern.exec(cur); m; m = pattern.exec(cur)) {
+      const kept = keep && typeof m[1] === 'string' ? m[1].length : 0;
+      if (check && !check(m[0].slice(kept))) continue;
+      let a = m.index + kept;
+      let b = m.index + m[0].length;
+      const ja = find(a);
+      if (inside(ja, a)) a = at(toks, ja).cs;
+      else {
+        let o = origin(ja, a);
+        while (
+          a > 0 &&
+          !(ja >= 0 && a === at(toks, ja).cs + at(toks, ja).len) &&
+          src(o - 1) === src(o)
+        ) {
+          a--;
+          o--;
+        }
+      }
+      const jb = find(b - 1);
+      if (inside(jb, b - 1)) b = at(toks, jb).cs + at(toks, jb).len;
+      else {
+        let o = origin(jb, b - 1);
+        while (b < cur.length && toks[jb + 1]?.cs !== b && src(o + 1) === src(o)) {
+          b++;
+          o++;
+        }
+      }
+      const prev = cuts[cuts.length - 1];
+      if (prev && a < prev.b) prev.b = Math.max(b, prev.b);
+      else cuts.push({ a, b });
+    }
+    if (!cuts.length) continue;
+    const nextToks: Tok[] = [];
+    const pieces: string[] = [];
+    let pos = 0;
+    let shift = 0;
+    let t = 0;
+    for (const { a, b } of cuts) {
+      for (; t < toks.length && at(toks, t).cs < a; t++) {
+        nextToks.push({ ...at(toks, t), cs: at(toks, t).cs + shift });
+      }
+      while (t < toks.length && at(toks, t).cs < b) t++; // swallowed by this replacement
+      const ja = find(a);
+      const first = inside(ja, a) ? at(toks, ja) : undefined;
+      const jb = find(b - 1);
+      const last = inside(jb, b - 1) ? at(toks, jb) : undefined;
+      const fa = first ? first.fa : origin(ja, a);
+      const fb = last ? last.fb : origin(jb, b - 1) + 1;
+      const os = first ? first.os : src(fa);
+      const oe = last ? last.oe : src(fb - 1) + width(src(fb - 1));
+      nextToks.push({ cs: a + shift, len: token.length, fa, fb, os, oe, text: token, d: 0 });
+      pieces.push(cur.slice(pos, a), token);
+      shift += token.length - (b - a);
+      pos = b;
+    }
+    for (; t < toks.length; t++) nextToks.push({ ...at(toks, t), cs: at(toks, t).cs + shift });
+    pieces.push(cur.slice(pos));
+    let d = 0;
+    for (const k of nextToks) {
+      d += k.len - (k.fb - k.fa);
+      k.d = d;
+    }
+    cur = pieces.join('');
+    toks = nextToks;
+  }
+  return toks.map((k) => ({ s: k.os, e: k.oe, token: k.text }));
+}
+
+/** Spans of the text's own view: what today's engine replaces. Exported for tests. */
+export function ownSpans(text: string): Span[] {
+  return viewSpans(text, ownView(text));
+}
+
+/** Whether F (the folded view) can differ from `text`: cheap whole-string checks first. */
+function mayFold(text: string): boolean {
+  if (!NON_ASCII.test(text)) return false;
+  return text.normalize('NFKC') !== text || FORMAT_CLASS.test(text);
+}
+
+/**
+ * The spans to replace: the union of the rules' spans over the text's own view and its folded
+ * view, or `undefined` when only today's engine applies. Exported for tests.
+ */
+export function maskSpans(text: string): Span[] | undefined {
+  if (!mayFold(text)) return undefined;
+  const folded = foldedView(text);
+  if (!folded || folded.cur === text) return undefined;
+  const foldSpans = viewSpans(text, folded);
+  if (!foldSpans.length) return undefined;
+  const parts = [
+    ...ownSpans(text).map((p) => ({ ...p, view: 0 })),
+    ...foldSpans.map((p) => ({ ...p, view: 1 })),
+  ];
+  parts.sort((x, y) => x.s - y.s || y.e - x.e || x.view - y.view);
+  const merged: Span[] = [];
+  for (const { s, e, token } of parts) {
+    const last = merged[merged.length - 1];
+    if (last && s < last.e) last.e = Math.max(last.e, e);
+    else merged.push({ s, e, token });
+  }
+  return merged;
+}
+
+/** Replaces emails, phone numbers, payment cards, IP addresses, IDs and API keys/tokens with tokens. */
+export function maskBuiltIn(text: string): string {
+  const spans = maskSpans(text);
+  if (!spans) return replaceRules(text);
+  let out = '';
+  let pos = 0;
+  for (const { s, e, token } of spans) {
+    out += text.slice(pos, s) + token;
+    pos = e;
+  }
+  return out + text.slice(pos);
 }
 
 /**
