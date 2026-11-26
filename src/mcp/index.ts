@@ -1870,11 +1870,13 @@ class Connection {
             // No eager copy: only a rule's inputs resolve the result (`resolve(captured)` below).
             undefined,
             (_unused, resolve, size, _failed, top) => {
+              // Sizing walks the result in document order, so each serializer is first called as the
+              // copy's walk would have; the signals and the error text then reuse those outputs.
+              const bytes = error ? undefined : size(captured);
               // What the signals and the error text read, as the copy has it, without copying.
               const shown = topLevel(top, captured);
               if (!error) {
                 if (pending.method === 'tools/call') Object.assign(props, resultSignals(shown));
-                const bytes = size(captured);
                 if (bytes !== undefined) {
                   props.result_size_bytes = bytes;
                   if (pending.method === 'tools/call')

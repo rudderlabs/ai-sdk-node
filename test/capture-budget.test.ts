@@ -1062,6 +1062,16 @@ describe('values identical to main, work linear in distinct objects', () => {
     }
   });
 
+  it('calls a shared serializer first in document order, as the copy walk did', async () => {
+    const shared = {
+      toJSON: (key: string) => (key === '_meta' ? { a: 1 } : { type: 'text', text: 'late' }),
+    };
+    const props = await mcpRun({ _meta: shared, content: [shared] });
+    // The first occurrence (_meta) decides the output every later occurrence reuses.
+    expect(props.result_content_types).toEqual([]);
+    expect(props.result_size_bytes).toBe(jsonBytes({ _meta: { a: 1 }, content: [{ a: 1 }] }));
+  });
+
   it('unboxes wrappers through the native methods, as the walk does', () => {
     const wrapped = {
       n: Object.assign(new Number(7), { valueOf: () => 12345 }),
