@@ -226,10 +226,19 @@ function scopedResponse(run: RunTracking, responseId: string | undefined): boole
   return false;
 }
 
+/** The run's observed model wrapper is executing, or an Agents model span (generation, response) is current. */
+function inModelExecution(run: RunTracking): boolean {
+  if (modelCalls.getStore()?.run === run) return true;
+  const current: Span<SpanData> | null = getCurrentSpan();
+  const type = current?.spanData.type;
+  return type === 'generation' || type === 'response';
+}
+
 /**
  * The interaction a provider call (a wrapped client, an OpenTelemetry model-call span) starting now
- * belongs to, for the core: the tracked run's own, even inside `joinInteraction`, so that observer
- * and the run record the call once, in one interaction, under its client and capture policy. Under
+ * belongs to, for the core: the tracked run's own for the run's model execution, even inside
+ * `joinInteraction`, so that observer and the run record the call once, in one interaction, under
+ * its client and capture policy. Any other call (a tool, a guardrail) follows the ambient owner. Under
  * an interaction the app activated inside the run, `undefined` leaves the call to that one; the run
  * notes it, so the call never counts for the run as well.
  */
@@ -239,7 +248,11 @@ function callOwner(records: boolean): Interaction | undefined {
   // The caller records this call itself, failed or not (see wrappedSpans).
   const span: Span<SpanData> | null = records ? getCurrentSpan() : null;
   if (span) wrappedSpans.add(span);
-  if (ownedByRun(run)) return continuedInteraction(run.interaction);
+  if (ownedByRun(run)) {
+    // Only the run's model execution is the run's call: a tool, guardrail or other app code
+    // follows the ambient owner, which is the joined interaction inside `joinInteraction`.
+    return inModelExecution(run) ? continuedInteraction(run.interaction) : undefined;
+  }
   const scoped = currentInteraction();
   if (scoped) noteScopedOwner(run, scoped);
   return undefined;
