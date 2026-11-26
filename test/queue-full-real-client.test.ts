@@ -2,8 +2,9 @@
 // supported @rudderstack/rudder-sdk-node release stops exposing them or stops dropping on them.
 import { createRequire } from 'node:module';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import Analytics from '@rudderstack/rudder-sdk-node';
 import Lowest from 'rudder-sdk-node-3-0-16';
+// Its own alias: CI's peer jobs swap @rudderstack/rudder-sdk-node for other versions.
+import Highest from 'rudder-sdk-node-3-1-1';
 import { span, startInteraction } from '../src/index.ts';
 import { setup, unlimitedErrors } from './helpers.ts';
 
@@ -16,7 +17,7 @@ afterEach(() => {
 
 describe.each([
   ['3.0.16', 'rudder-sdk-node-3-0-16', Lowest],
-  ['3.1.1', '@rudderstack/rudder-sdk-node', Analytics],
+  ['3.1.1', 'rudder-sdk-node-3-1-1', Highest],
 ] as const)('real client %s', (version, pkg, Client) => {
   it('is the pinned release', () => {
     expect((require(`${pkg}/package.json`) as { version: string }).version).toBe(version);
