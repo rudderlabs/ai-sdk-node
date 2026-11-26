@@ -518,7 +518,12 @@ export function finishWrapperSpan(
   content?: CallContent,
   httpStatus?: number,
 ): string | undefined {
-  if (!ctx || ctx.ended || ctx.finishing || continuedInteraction(ctx.interaction) !== interaction)
+  if (
+    !ctx ||
+    ctx.ended ||
+    ctx.finishing ||
+    continuedInteraction(ctx.interaction) !== continuedInteraction(interaction)
+  )
     return undefined;
   if (suppressed(ctx.integrationSpan?.ctx ?? ctx)) {
     call = completionFields(call, [

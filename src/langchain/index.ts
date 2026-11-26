@@ -668,7 +668,10 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
   #rememberFinished(runId: string, entry: RunEntry): void {
     this.#finished.set(runId, {
       interaction: new WeakRef(entry.interaction),
-      slot: interactionOwners.slotOf(entry.interaction),
+      slot:
+        typeof interactionOwners.slotOf === 'function'
+          ? interactionOwners.slotOf(entry.interaction)
+          : undefined,
       ctx: entry.span
         ? { spanId: entry.span.ctx.spanId, traceId: entry.span.ctx.traceId, ended: true }
         : undefined,

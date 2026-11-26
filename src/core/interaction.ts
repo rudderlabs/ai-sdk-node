@@ -2724,7 +2724,9 @@ export class Interaction {
     this.#pauseCount++;
     this.#endAfterStreams = false;
     this.#pauseToken = randomUUID();
-    interactionOwners.pause(this, this.#pauseToken);
+    // An older SDK copy's shared registry has no pause(); it restores by ID as before.
+    if (typeof interactionOwners.pause === 'function')
+      interactionOwners.pause(this, this.#pauseToken);
     try {
       if (!this.#clientDisconnected && this.#disconnected && safe(this.#disconnected) === true)
         this.#clientDisconnected = true;

@@ -76,22 +76,30 @@ export async function aiTask<T>(
   };
   let task: Interaction | undefined;
   try {
-    return await state.contextStore.run(ctx, () =>
-      aiInteraction(
-        {
-          ...rest,
-          conversationId: nonEmpty(rest.conversationId) ?? chained?.conversationId,
-          triggerSource: nonEmpty(rest.triggerSource) ?? (parent ? 'agent' : undefined),
-          taskName,
-          parentInteractionId: parent,
-          trigger: 'system',
-          emitPrompt: false,
-        },
-        (interaction) => {
-          task = interaction;
-          interaction.taskStarted();
-          return fn(interaction);
-        },
+    // Rebind the continued interaction first, as aiContext does, so the cleared context applies.
+    const bound = activeInteraction();
+    const scoped = <R>(cb: () => R): R =>
+      bound && bound !== state.interactionStore.getStore()
+        ? state.interactionStore.run(bound, cb)
+        : cb();
+    return await scoped(() =>
+      state.contextStore.run(ctx, () =>
+        aiInteraction(
+          {
+            ...rest,
+            conversationId: nonEmpty(rest.conversationId) ?? chained?.conversationId,
+            triggerSource: nonEmpty(rest.triggerSource) ?? (parent ? 'agent' : undefined),
+            taskName,
+            parentInteractionId: parent,
+            trigger: 'system',
+            emitPrompt: false,
+          },
+          (interaction) => {
+            task = interaction;
+            interaction.taskStarted();
+            return fn(interaction);
+          },
+        ),
       ),
     );
   } finally {
