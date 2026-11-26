@@ -15,7 +15,7 @@ import type {
   SpanIdentity,
   SpanTrackMessage,
 } from '../tracing/types.js';
-import { rememberClient } from './emit.js';
+import { queueFull, rememberClient, reportQueueFull } from './emit.js';
 import { reportError, safe } from './debug.js';
 import type { CallContent } from './call-content.js';
 import type { Interaction, LlmCall } from './interaction.js';
@@ -463,12 +463,14 @@ function send(
     state.unflushed = true;
     ctx.sent = true;
     let result;
+    const refused = queueFull(analytics);
     try {
       result = analytics.track(message);
     } catch (error) {
       ctx.sent = false;
       throw error;
     }
+    if (refused) reportQueueFull();
     if (result && typeof (result as unknown as PromiseLike<unknown>).then === 'function')
       void Promise.resolve(result).catch((error: unknown) =>
         reportError('internal', 'span.track', error),
