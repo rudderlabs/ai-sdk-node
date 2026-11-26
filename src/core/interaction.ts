@@ -314,7 +314,7 @@ export interface PausedInteraction {
   /** Internal W3C trace for SDK spans; independent of application trace_id. */
   sdk_trace_id?: string;
   pending_tools?: Array<Record<string, unknown>>;
-  /** IDs of tool calls earlier segments counted, oldest first: a later report of one is ignored. */
+  /** IDs of tool calls earlier segments counted, oldest first: a later report of one adds no count or event. */
   counted_tool_ids?: string[];
   /** Report ordering and post-capture compactions, independent of usage totals. */
   report_count?: number;
@@ -2349,7 +2349,7 @@ export class Interaction {
   #countToolId(id: string | undefined): void {
     if (!id || this.#countedToolIds.has(id)) return;
     this.#countedToolIds.add(id);
-    // A loop, so a limit lowered mid-run trims at once.
+    // A loop, so a limit lowered mid-run trims down at the next counted ID.
     for (const oldest of this.#countedToolIds) {
       if (this.#countedToolIds.size <= state.config.limits.maxCallsPerInteraction) break;
       this.#countedToolIds.delete(oldest);
