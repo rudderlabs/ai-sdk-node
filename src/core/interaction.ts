@@ -989,13 +989,14 @@ function sweepOpen(force = false): void {
 
 /**
  * Whether a new interaction may be tracked: fewer than `limits.maxOpenInteractions` are open or
- * paused. A snapshot restore of a run already counted in this process always passes.
+ * paused. A restore of a paused object still alive in this process always passes; a collected
+ * one is admitted normally.
  */
 function admit(restoring = false): boolean {
   sweepOpen();
   if (restoring) return true;
   const max = state.config.limits.maxOpenInteractions;
-  // The registry counts open objects and weak pause reservations as slots change.
+  // The registry counts open and live paused objects as slots change; collected pauses free theirs.
   // Normal admission must never enumerate tracked interactions.
   if (interactionOwners.size >= max) sweepOpen(true);
   if (interactionOwners.size < max) return true;
@@ -1300,7 +1301,9 @@ export class Interaction {
     };
     const token = resume && typeof r?.pause_token === 'string' ? r.pause_token : undefined;
     const previous = resume ? interactionOwners.restoredSlot(this, token) : undefined;
-    this.#untracked = !(safe(() => admit(previous !== undefined), 'Interaction') ?? true);
+    this.#untracked = !(
+      safe(() => admit(previous?.ref.deref() !== undefined), 'Interaction') ?? true
+    );
     if (this.#untracked) return;
     if (previous) {
       const original = previous.ref.deref();

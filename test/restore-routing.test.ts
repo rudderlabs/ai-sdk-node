@@ -89,7 +89,7 @@ it('collects a dropped paused interaction and its context while keeping its snap
   restored.end();
 });
 
-it('keeps a collected pause token and slot until JSON restore consumes that reservation', async ({
+it('a collected pause frees its slot; its JSON restore goes through normal admission once', async ({
   task,
 }) => {
   if (needsGcWorker(task.name)) return;
@@ -107,20 +107,15 @@ it('keeps a collected pause token and slot until JSON restore consumes that rese
   expect(saved.ref.deref()).toBeUndefined();
   const other = startInteraction({ interactionId: 'shared', userId: 'b' });
   other.pause();
-  vi.useFakeTimers({ toFake: ['Date'] });
-  vi.setSystemTime(Date.now() + 2000);
-  await shutdown();
-  const refused = startInteraction({ userId: 'third' });
-  expect(refused.recordCall({ provider: 'openai', model: 'm' })).toBe(false);
-  refused.end();
-  expect(interactionOwners.size).toBe(2);
+  expect(interactionOwners.size).toBe(1);
   const restored = startInteraction({ resume: saved.snapshot });
   expect(restored.recordCall({ provider: 'openai', model: 'm', inputTokens: 2 })).toBe(true);
   expect(interactionOwners.size).toBe(2);
   other.run(() => expect(currentInteraction()).toBe(other));
-  const stillRefused = startInteraction({ userId: 'fourth' });
-  expect(stillRefused.recordCall({ provider: 'openai', model: 'm' })).toBe(false);
-  stillRefused.end();
+  const refused = startInteraction({ userId: 'third' });
+  expect(refused.recordCall({ provider: 'openai', model: 'm' })).toBe(false);
+  refused.end();
+  // The token was consumed: a second restore is a normal admission and the cap is reached.
   const stale = startInteraction({ resume: saved.snapshot });
   expect(stale.recordCall({ provider: 'openai', model: 'm' })).toBe(false);
   stale.end();
@@ -129,7 +124,6 @@ it('keeps a collected pause token and slot until JSON restore consumes that rese
   expect(fresh.recordCall({ provider: 'openai', model: 'm' })).toBe(true);
   fresh.end();
   other.end();
-  vi.useRealTimers();
   expect(
     analytics
       .named('ai_response_received')

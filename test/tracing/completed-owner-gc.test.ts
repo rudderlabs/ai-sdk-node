@@ -67,8 +67,8 @@ it
       if (retention === 'app') expect(held).toHaveLength(1);
       if (retention === 'memory') expect(memory.getFinishedSpans()).toHaveLength(1);
       if (refs.snapshot) {
-        // Collection releases the owner/client, while its token keeps a counted reservation.
-        expect(interactionOwners.size).toBe(1);
+        // Collection releases the owner/client and its slot; the restore is admitted normally.
+        expect(interactionOwners.size).toBe(0);
         const restored = new Interaction({ resume: refs.snapshot });
         expect(restored.recordCall({ provider: 'openai', model: 'owner-mock' })).toBe(true);
         restored.end();

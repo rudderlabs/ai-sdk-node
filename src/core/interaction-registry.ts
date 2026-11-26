@@ -16,7 +16,11 @@ export class InteractionRegistry {
   readonly #slots = new Map<string, Set<Slot>>();
   // A snapshot may take over a routing slot while its original object is still live.
   readonly #live = new Map<string, Set<Slot>>();
+  // Tokens of paused objects that are still alive; they count as slots.
   readonly #pauses = new Map<string, Slot>();
+  // Tokens of collected pauses: uncounted, weak on the slot (kept alive only by its saved work), capped.
+  readonly #collected = new Map<string, WeakRef<Slot>>();
+  #collectedAdds = 0;
   readonly #objects = new WeakMap<Interaction, Slot>();
   readonly #forgotten = new FinalizationRegistry<string>((id) => this.#refresh(id));
   #unsafeLookup = new WeakSet<Interaction>();
@@ -26,6 +30,8 @@ export class InteractionRegistry {
   constructor(
     readonly open: Index,
     readonly paused: Index,
+    /** Cap for collected-pause tokens: `limits.maxOpenInteractions`. */
+    readonly limit: () => number = () => 10_000,
   ) {
     // Legacy owners with missing or equal timestamps require explicit object context.
     const existing = new Set<Interaction>();
@@ -115,10 +121,10 @@ export class InteractionRegistry {
     this.#refresh(owner.id);
   }
 
-  /** Transfer a paused identity match only when no other live object shares its identity. */
+  /** The slot of the pause a token names; without a token, never one (ambiguous matches are marked). */
   restoredSlot(owner: Interaction, token?: string): Slot | undefined {
     if (token !== undefined) {
-      const slot = this.#pauses.get(token);
+      const slot = this.#pauses.get(token) ?? this.#collected.get(token)?.deref();
       const candidate = slot?.ref.deref();
       return slot?.id === owner.id && (!candidate || (candidate.paused && !candidate.ended))
         ? slot
@@ -145,11 +151,8 @@ export class InteractionRegistry {
       }
       return undefined;
     }
-    // Transfer only a unique paused match's counted slot; an open match makes it ambiguous.
-    const previous = matches[0];
-    return previous && this.#slots.get(owner.id)?.has(previous) && previous.ref.deref()?.paused
-      ? previous
-      : undefined;
+    // A snapshot without a token never takes over a paused slot: it goes through normal admission.
+    return undefined;
   }
 
   /** The slot of an interaction already registered, never creating one. */
@@ -191,7 +194,7 @@ export class InteractionRegistry {
       for (const slot of slots) {
         const owner = slot.ref.deref();
         if (owner && !owner.ended) yield owner;
-        else if (!slot.pauseToken || owner?.ended) this.#remove(id, slot);
+        else this.#drop(id, slot, owner);
       }
       if (!slots.size) this.#slots.delete(id);
     }
@@ -201,11 +204,46 @@ export class InteractionRegistry {
     return this.#count;
   }
 
+  /** @internal Pause tokens kept (live pauses plus capped collected ones). */
+  get tokenCount(): number {
+    return this.#pauses.size + this.#collected.size;
+  }
+
   #remove(id: string, slot: Slot): void {
     if (this.#slots.get(id)?.delete(slot)) this.#count--;
     if (slot.pauseToken) {
       this.#pauses.delete(slot.pauseToken);
+      this.#collected.delete(slot.pauseToken);
       delete slot.pauseToken;
+    }
+  }
+
+  /** A dead slot: an ended owner is removed; a collected paused one frees its slot but keeps its token. */
+  #drop(id: string, slot: Slot, owner: Interaction | undefined): void {
+    if (owner || !slot.pauseToken) {
+      this.#remove(id, slot);
+      return;
+    }
+    if (this.#slots.get(id)?.delete(slot)) this.#count--;
+    const token = slot.pauseToken;
+    this.#pauses.delete(token);
+    this.#collected.set(token, new WeakRef(slot));
+    this.#trimCollected();
+  }
+
+  #trimCollected(): void {
+    const max = this.limit();
+    // Entries whose saved work is gone have a dead slot; sweep them once per `max` additions.
+    if (++this.#collectedAdds >= Math.max(max, 1)) {
+      this.#collectedAdds = 0;
+      for (const [token, ref] of this.#collected) if (!ref.deref()) this.#collected.delete(token);
+    }
+    while (this.#collected.size > max) {
+      const oldest = this.#collected.keys().next().value;
+      if (oldest === undefined) break;
+      const evicted = this.#collected.get(oldest)?.deref();
+      if (evicted?.pauseToken === oldest) delete evicted.pauseToken;
+      this.#collected.delete(oldest);
     }
   }
 
@@ -229,7 +267,7 @@ export class InteractionRegistry {
     for (const slot of slots ?? []) {
       const owner = slot.ref.deref();
       if (!owner || owner.ended) {
-        if (!slot.pauseToken || owner?.ended) this.#remove(id, slot);
+        this.#drop(id, slot, owner);
         continue;
       }
       if (!latest || this.#newer(slot, latest)) latest = slot;
@@ -253,6 +291,7 @@ export class InteractionRegistry {
   reset(): void {
     this.#slots.clear();
     this.#pauses.clear();
+    this.#collected.clear();
     this.#live.clear();
     this.#count = 0;
     this.#unsafeLookup = new WeakSet();

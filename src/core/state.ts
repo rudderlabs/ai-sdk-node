@@ -285,6 +285,7 @@ export const state: State = shared();
 export const interactionOwners = (state.interactionRegistry ??= new InteractionRegistry(
   state.openInteractions,
   state.pausedInteractions,
+  () => state.config.limits.maxOpenInteractions,
 ));
 
 state.interactionContinuations ??= new WeakMap();
