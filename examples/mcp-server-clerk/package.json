@@ -11,8 +11,8 @@
     "node": ">=24"
   },
   "dependencies": {
-    "@clerk/backend": "3.29.0",
-    "@clerk/express": "2.1.90",
+    "@clerk/backend": "3.31.1",
+    "@clerk/express": "2.1.93",
     "@clerk/mcp-tools": "0.9.0",
     "@modelcontextprotocol/sdk": "1.32.2",
     "@rudderstack/ai": "file:../..",
