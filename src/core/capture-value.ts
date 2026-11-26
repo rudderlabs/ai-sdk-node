@@ -209,6 +209,8 @@ export function captureValue<T = unknown>(
     walkFailed: boolean,
     /** Whether the budget cut any value walked so far. */
     cut: () => boolean,
+    /** Whether an app serializer ran during the walk. */
+    serialized: () => boolean,
   ) => T,
   captured: ReadonlyArray<readonly [object, unknown]> | WeakMap<object, unknown> = [],
   remembered?: WeakMap<object, unknown>,
@@ -234,6 +236,7 @@ export function captureValue<T = unknown>(
     if (!cut.has(value)) memo.set(value, output);
   };
   let anyCut = false;
+  let anySerialized = false;
   const spent = (): boolean => {
     if (budget.take()) return false;
     anyCut = true;
@@ -316,6 +319,7 @@ export function captureValue<T = unknown>(
         return failed;
       }
       if (typeof serializer === 'function') {
+        anySerialized = true;
         running.add(value);
         let output: Resolved;
         try {
@@ -485,7 +489,18 @@ export function captureValue<T = unknown>(
   };
   try {
     const resolved = resolve(value);
-    return detach(build ? build(resolved, resolve, size, walkFailed, () => anyCut) : resolved) as T;
+    return detach(
+      build
+        ? build(
+            resolved,
+            resolve,
+            size,
+            walkFailed,
+            () => anyCut,
+            () => anySerialized,
+          )
+        : resolved,
+    ) as T;
   } finally {
     if (remembered) {
       // One pass: each distinct container is stripped once and reused where it appears; consumers

@@ -76,6 +76,7 @@ import {
   mintId,
   names,
   opaque,
+  resultSignals,
   resultStats,
   sessionIdFrom,
   str,
@@ -1843,7 +1844,7 @@ class Connection {
           }
           captureValue(
             captured,
-            (resolved, resolve, size, _failed, cut) => {
+            (resolved, resolve, size, _failed, cut, serialized) => {
               const view = isObject(resolved) ? resolved : {};
               if (!state) {
                 if (inputRequired(view)) return;
@@ -1857,11 +1858,15 @@ class Connection {
                 !error && pending.method === 'tools/call'
                   ? (stripBinary(view, copy) as Json | undefined)
                   : undefined;
+              // Without a wire snapshot `captured` is the raw result: once a serializer ran, only its
+              // output (the view) may be read, never the raw object.
               const whole: Json | undefined =
-                (cut() || copy.cut) && isObject(captured) ? captured : undefined;
+                (cut() || copy.cut) && isObject(captured) && (wire || !serialized())
+                  ? captured
+                  : undefined;
               if (!error) {
                 if (pending.method === 'tools/call')
-                  Object.assign(props, resultStats(whole ?? shown ?? {}));
+                  Object.assign(props, resultStats(shown ?? {}), whole ? resultSignals(whole) : {});
                 const bytes = size(captured);
                 if (bytes !== undefined) {
                   props.result_size_bytes = bytes;

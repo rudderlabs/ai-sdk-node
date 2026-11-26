@@ -781,6 +781,55 @@ describe('fields derived from a cut copy', () => {
     );
     expect(seen?.['gen_ai.usage.input_tokens']).toBe(7);
   });
+  it('never reads the raw result for error text once a serializer ran', async () => {
+    const raw = {
+      isError: true,
+      content: [{ type: 'text', text: 'internal secret' }],
+      toJSON: () => ({
+        isError: true,
+        content: [{ type: 'text', text: 'public failure' }],
+        _meta: { rows: new Array(MAX_NODES + 5).fill(0) },
+      }),
+    };
+    const props = await mcpRun(raw);
+    expect(String(props.error_message)).toContain('public failure');
+    expect(JSON.stringify(props)).not.toContain('internal secret');
+  });
+  it('sizes a cut result with a shared deep subtree without expanding it', async () => {
+    const result = (depth: number) => ({
+      _meta: { rows: new Array(MAX_NODES + 5).fill(0) },
+      content: [{ type: 'text', text: 'hi' }],
+      structuredContent: { nextCursor: 'p', shared: sharedObjects(depth) },
+    });
+    // The largest text anything encodes: expanding the shared subtree would produce tens of MB.
+    let largest = 0;
+    const stringify = JSON.stringify;
+    JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => {
+      const text = stringify(...args);
+      largest = Math.max(largest, text?.length ?? 0);
+      return text;
+    }) as typeof JSON.stringify;
+    let props: Awaited<ReturnType<typeof mcpRun>>;
+    try {
+      props = await mcpRun(result(22));
+    } finally {
+      JSON.stringify = stringify;
+    }
+    expect(props.result_content_types).toEqual(['text', 'structured']);
+    expect(props.result_paginated).toBe(true);
+    expect(largest).toBeLessThan(5_000_000);
+  });
+  it('reports signals of a cut result with a cycle past the cut', async () => {
+    const structured: Record<string, unknown> = { nextCursor: 'p' };
+    structured.self = structured;
+    const props = await mcpRun({
+      _meta: { rows: new Array(MAX_NODES + 5).fill(0) },
+      content: [{ type: 'text', text: 'hi' }],
+      structuredContent: structured,
+    });
+    expect(props.result_content_types).toEqual(['text', 'structured']);
+    expect(props.result_paginated).toBe(true);
+  });
   it('error text and signals of an MCP result come from the whole result once cut', async () => {
     const run = mcpRun;
     const props = await run({
