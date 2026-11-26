@@ -1,7 +1,18 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { aiInteraction, configure, maskText, trackAction } from '../src/index.ts';
-import { maskBuiltIn, redactText, RULE_SOURCES } from '../src/core/redact.ts';
+import {
+  FOLD_CACHE_MAX,
+  FORMAT_CHARACTERS,
+  foldCacheSize,
+  maskBuiltIn,
+  maskSpans,
+  ownSpans,
+  replaceRules,
+  redactText,
+  RULE_SOURCES,
+  type Span,
+} from '../src/core/redact.ts';
 import { setup } from './helpers.ts';
 
 interface FixtureCase {
@@ -12,7 +23,11 @@ interface FixtureCase {
 }
 const fixture = JSON.parse(
   readFileSync(new URL('../spec/fixtures/redaction-v0.1.json', import.meta.url), 'utf8'),
-) as { rules: unknown[]; cases: FixtureCase[] };
+) as {
+  rules: unknown[];
+  format_characters: string[];
+  cases: FixtureCase[];
+};
 
 describe('built-in masking (shared fixture)', () => {
   it.each(fixture.cases.map((c) => [c.name, c] as const))('%s', (_name, c) => {
@@ -24,6 +39,63 @@ describe('built-in masking (shared fixture)', () => {
 
   it('compiles exactly the rule sources the fixture lists', () => {
     expect(RULE_SOURCES).toEqual(fixture.rules);
+  });
+});
+
+it('lists exactly the format characters the fixture lists', () => {
+  expect(FORMAT_CHARACTERS).toEqual(fixture.format_characters);
+});
+
+// Today's engine ties tracking to: each rule replaces its matches in the previous rule's output.
+const applySpans = (text: string, spans: Span[]): string => {
+  let out = '';
+  let pos = 0;
+  for (const { s, e, token } of spans) {
+    out += text.slice(pos, s) + token;
+    pos = e;
+  }
+  return out + text.slice(pos);
+};
+const covered = (spans: Span[]): Set<number> => {
+  const set = new Set<number>();
+  for (const { s, e } of spans) for (let i = s; i < e; i++) set.add(i);
+  return set;
+};
+
+describe('masking guarantee', () => {
+  const INSERTS = ['\u200B', '\u00AD', '\uFEFF', '\u{E0020}'];
+  function* variants(input: string): Generator<string> {
+    yield input;
+    const cps = Array.from(input);
+    for (let i = 0; i <= cps.length; i++) {
+      const head = cps.slice(0, i).join('');
+      const tail = cps.slice(i).join('');
+      for (const ch of INSERTS) yield head + ch + tail;
+      const cp = cps[i]?.codePointAt(0);
+      if (cp === undefined) continue;
+      const rest = cps.slice(i + 1).join('');
+      if (cp >= 0x21 && cp <= 0x7e) yield head + String.fromCodePoint(cp + 0xfee0) + rest;
+      else if (cp === 0x20) yield `${head}\u3000${rest}`;
+    }
+  }
+
+  it('never unmasks what the own view masks, and the own view equals the plain engine', () => {
+    let n = 0;
+    for (const c of fixture.cases) {
+      if (c.repeat) continue;
+      for (const v of variants(c.input)) {
+        n++;
+        const own = ownSpans(v);
+        const plain = applySpans(v, own);
+        const merged = maskSpans(v) ?? own;
+        const mergedCovered = covered(merged);
+        const left = [...covered(own)].filter((i) => !mergedCovered.has(i));
+        if (plain !== replaceRules(v) || left.length) {
+          expect.fail(`${JSON.stringify(v)}: plain ${plain} left ${left.join()}`);
+        }
+      }
+    }
+    expect(n).toBeGreaterThan(20_000);
   });
 });
 
@@ -174,5 +246,16 @@ describe('masking of opt-in text fields', () => {
     await run();
     expect(texts(analytics)).toEqual([undefined, undefined, undefined]);
     expect(calls).toBe(0);
+  });
+});
+
+describe('fold cache', () => {
+  it('stays bounded however many distinct code points it sees', () => {
+    let text = '';
+    for (let cp = 0x4e00; cp < 0x4e00 + FOLD_CACHE_MAX + 500; cp++)
+      text += String.fromCodePoint(cp) + '\u200b';
+    for (let i = 0; i < text.length; i += 30_000) maskBuiltIn(text.slice(i, i + 30_000));
+    expect(foldCacheSize()).toBeLessThanOrEqual(FOLD_CACHE_MAX);
+    expect(maskBuiltIn('\u9fa5\u200b4111 1111 1111 1111')).toBe('\u9fa5\u200b[card]');
   });
 });

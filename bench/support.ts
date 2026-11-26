@@ -18,6 +18,12 @@ const encoder = new TextEncoder();
 /** A 4 KB user prompt with an email address and a phone number for masking to find. */
 export const LONG_PROMPT = `${'Where is my order? '.repeat(100)}Reach me at jane.doe@example.com or +1 415 555 0100. ${'Thanks. '.repeat(260)}`;
 const LONG_ANSWER = 'Your order ships tomorrow. '.repeat(150);
+const CONTACT = 'Reach me at jane.doe@example.com or +1 415 555 0100. ';
+
+/** Like {@link LONG_PROMPT} for CJK text with fullwidth punctuation, which NFKC folds. */
+export const CJK_TEXT = `${'我的订单在哪里？请尽快回复，谢谢。'.repeat(100)}${CONTACT}${'谢谢（再次）。'.repeat(300)}`;
+/** Like {@link LONG_PROMPT} for emoji with ZWJ sequences, which hold format characters. */
+export const EMOJI_TEXT = `${'Where is my order? 👩‍💻👍🏽 '.repeat(100)}${CONTACT}${'Thanks 👨‍👩‍👧 '.repeat(260)}`;
 
 function completion(content: string): string {
   return JSON.stringify({
@@ -107,8 +113,8 @@ function sse(events: Uint8Array[]): Response {
 export interface FakeOpenAIOptions {
   /** Content chunks per streamed answer. */
   streamChunks?: number;
-  /** Answer with the 4 KB text instead of a short one. */
-  longAnswer?: boolean;
+  /** Answer with the 4 KB text (or this text) instead of a short one. */
+  longAnswer?: boolean | string;
   /** Fail every `failEvery`th request with HTTP 429. */
   failEvery?: number;
 }
@@ -122,7 +128,13 @@ export function fakeOpenAI({
   longAnswer = false,
   failEvery,
 }: FakeOpenAIOptions = {}): OpenAI {
-  const text = completion(longAnswer ? LONG_ANSWER : 'Your order ships tomorrow.');
+  const text = completion(
+    typeof longAnswer === 'string'
+      ? longAnswer
+      : longAnswer
+        ? LONG_ANSWER
+        : 'Your order ships tomorrow.',
+  );
   const stream = chatStreamEvents(streamChunks);
   let requests = 0;
   const fetch = async (_url: unknown, init?: { body?: unknown }): Promise<Response> => {

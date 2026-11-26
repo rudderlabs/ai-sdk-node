@@ -10,7 +10,9 @@ import { wrapOpenAI } from '../src/openai/index.ts';
 import { report, run, type Result, type Scenario } from './harness.ts';
 import {
   chatParams,
+  CJK_TEXT,
   connectMcp,
+  EMOJI_TEXT,
   fakeOpenAI,
   LONG_PROMPT,
   mcpServer,
@@ -46,13 +48,20 @@ async function consume(client: OpenAI): Promise<void> {
   for await (const _ of stream);
 }
 
-function openaiScenario(id: string, what: string, options: { long?: boolean } = {}): Scenario {
-  const raw = fakeOpenAI({ longAnswer: options.long ?? false });
-  const wrapped = wrapOpenAI(fakeOpenAI({ longAnswer: options.long ?? false }));
-  const params = options.long
-    ? { ...chatParams, messages: [{ role: 'user' as const, content: LONG_PROMPT }] }
+// `long: true` is the 4 KB prompt and answer; a string uses that text for both.
+function openaiScenario(
+  id: string,
+  what: string,
+  options: { long?: boolean | string } = {},
+): Scenario {
+  const long = options.long ?? false;
+  const raw = fakeOpenAI({ longAnswer: long });
+  const wrapped = wrapOpenAI(fakeOpenAI({ longAnswer: long }));
+  const prompt = typeof long === 'string' ? long : LONG_PROMPT;
+  const params = long
+    ? { ...chatParams, messages: [{ role: 'user' as const, content: prompt }] }
     : chatParams;
-  const start = options.long ? { ...user, promptText: LONG_PROMPT } : user;
+  const start = long ? { ...user, promptText: prompt } : user;
   return {
     id,
     what,
@@ -124,6 +133,34 @@ it(
         'interaction/openai+content',
         '4 KB prompt and answer, captureContent and emitLlmCalls on, all text masked',
         { long: true },
+      ),
+      { captureContent: true, emitLlmCalls: true },
+    ),
+  TIMEOUT,
+);
+
+it(
+  'interaction/openai+content-cjk',
+  () =>
+    bench(
+      openaiScenario(
+        'interaction/openai+content-cjk',
+        'CJK text with fullwidth punctuation, captureContent and emitLlmCalls on, all text masked',
+        { long: CJK_TEXT },
+      ),
+      { captureContent: true, emitLlmCalls: true },
+    ),
+  TIMEOUT,
+);
+
+it(
+  'interaction/openai+content-emoji',
+  () =>
+    bench(
+      openaiScenario(
+        'interaction/openai+content-emoji',
+        'emoji with ZWJ sequences, captureContent and emitLlmCalls on, all text masked',
+        { long: EMOJI_TEXT },
       ),
       { captureContent: true, emitLlmCalls: true },
     ),
