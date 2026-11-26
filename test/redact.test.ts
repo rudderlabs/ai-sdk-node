@@ -88,7 +88,8 @@ describe('masking guarantee', () => {
         const own = ownSpans(v);
         const plain = applySpans(v, own);
         const merged = maskSpans(v) ?? own;
-        const left = [...covered(own)].filter((i) => !covered(merged).has(i));
+        const mergedCovered = covered(merged);
+        const left = [...covered(own)].filter((i) => !mergedCovered.has(i));
         if (plain !== replaceRules(v) || left.length) {
           expect.fail(`${JSON.stringify(v)}: plain ${plain} left ${left.join()}`);
         }
