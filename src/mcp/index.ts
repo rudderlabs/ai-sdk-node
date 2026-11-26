@@ -77,6 +77,7 @@ import {
   names,
   opaque,
   resultStats,
+  sessionIdFrom,
   str,
   templateMatcher,
   type Json,
@@ -788,11 +789,15 @@ class Connection {
     return this.wrapped.options;
   }
 
+  /** The `mcp_session_id` to send: an issued ID, else a client header only when ID-shaped. */
   sessionId(extra: unknown): string | undefined {
-    return opaque(this.rawSessionId(extra));
+    return sessionIdFrom(
+      this.transport.sessionId,
+      this.wrapped.adapter.header(extra, 'mcp-session-id'),
+    );
   }
 
-  /** The session id as sent, for state keys. */
+  /** The session id as received, for in-process state keys (a header is never sent unless ID-shaped). */
   rawSessionId(extra: unknown): string | undefined {
     return (
       (typeof this.transport.sessionId === 'string' && opaque(this.transport.sessionId)
@@ -874,7 +879,7 @@ class Connection {
       anonKey: id.raw?.userId ? '' : (id.raw?.anonymousId ?? ''),
       requestId: idKey(message.id),
       eventRequestId: eventRequestId(message.id),
-      scope: sessionId
+      scope: opaque(rawSession)
         ? `session:${rawSession}`
         : join.interactionId && `interaction:${String(rawInteraction)}`,
     };

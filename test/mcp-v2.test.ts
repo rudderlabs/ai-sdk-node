@@ -219,9 +219,15 @@ async function statelessHttp(
   return listen((request) => handler.fetch(request, { authInfo: AUTH }));
 }
 
-async function httpClient(url: URL, options: ClientOptions): Promise<Client> {
+async function httpClient(
+  url: URL,
+  options: ClientOptions,
+  headers?: Record<string, string>,
+): Promise<Client> {
   const client = newClient(options);
-  await client.connect(new StreamableHTTPClientTransport(url));
+  await client.connect(
+    new StreamableHTTPClientTransport(url, headers && { requestInit: { headers } }),
+  );
   return client;
 }
 
@@ -844,6 +850,70 @@ describe('wrapMcpServer on SDK 2.x: Streamable HTTP', () => {
     expect(props(analytics, 'mcp_tool_called')).not.toHaveProperty('mcp_session_id');
   });
 
+  describe.each([LEGACY, MODERN] as const)(
+    'stateless %s: client-supplied Mcp-Session-Id',
+    (revision) => {
+      const UUID = '6f1c2a8e-3b4d-4c5e-9f60-718293a4b5c6';
+      const callTwice = async (header: string) => {
+        const analytics = setup();
+        const url = await statelessHttp({});
+        const client = await httpClient(url, { revision }, { 'Mcp-Session-Id': header });
+        for (let i = 0; i < 2; i++)
+          await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' } });
+        return analytics;
+      };
+
+      it('does not send one that is not ID-shaped, but still scopes by it', async () => {
+        const analytics = await callTwice('jane.doe@example.com');
+        const calls = analytics.named('mcp_tool_called').map((e) => e.properties);
+        expect(calls).toHaveLength(2);
+        for (const p of calls) expect(p).not.toHaveProperty('mcp_session_id');
+        expect(calls.map((p) => p.call_index)).toEqual([0, 1]);
+        expect(props(analytics, 'mcp_client_seen')).not.toHaveProperty('mcp_session_id');
+      });
+
+      it('sends a UUID one trimmed, and scopes by it', async () => {
+        const analytics = await callTwice(`  ${UUID} `);
+        const calls = analytics.named('mcp_tool_called').map((e) => e.properties);
+        expect(calls.map((p) => [p.mcp_session_id, p.call_index])).toEqual([
+          [UUID, 0],
+          [UUID, 1],
+        ]);
+      });
+    },
+  );
+
+  // A rejected header is never sent, but it still keeps one client's pending leg from another's.
+  it('scopes elicitation continuations by a rejected Mcp-Session-Id', async () => {
+    const analytics = setup();
+    const url = await statelessHttp({});
+    const answer = { action: 'accept', content: { ok: true } };
+    const beta = await httpClient(
+      url,
+      { revision: MODERN, elicit: () => answer },
+      { 'Mcp-Session-Id': 'beta session' },
+    );
+    // Beta runs a whole call while alpha's first leg waits for its retry.
+    const alpha = await httpClient(
+      url,
+      {
+        revision: MODERN,
+        elicit: async () => {
+          await beta.callTool({ name: 'delete_source', arguments: {} });
+          return answer;
+        },
+      },
+      { 'Mcp-Session-Id': 'alpha session' },
+    );
+    await alpha.callTool({ name: 'delete_source', arguments: {} });
+    const calls = analytics.named('mcp_tool_called').map((e) => e.properties);
+    expect(calls.map((p) => p.call_index)).toEqual([0, 0]);
+    for (const p of calls) expect(p).not.toHaveProperty('mcp_session_id');
+    const completed = analytics.named('mcp_elicitation_completed').map((e) => e.properties);
+    expect(completed).toHaveLength(2);
+    for (const p of completed) expect(p.request_id).toEqual(expect.any(String));
+  });
+
   it('resolves clients and picks workspace identity per stateless HTTP call', async () => {
     const analytics = setup();
     const identify = vi.fn<NonNullable<WrapMcpServerOptions['identify']>>((_auth, ctx) => ({
@@ -961,6 +1031,21 @@ describe('MCP Events (experimental) on SDK 2.x', () => {
       subscription_action: 'created',
     });
   });
+
+  it.each(['session-abc', '6f1c2a8e-3b4d-4c5e-9f60-718293a4b5c6'])(
+    'sends the app-supplied subscription sessionId %s as given',
+    (sessionId) => {
+      const server = workspaceServer();
+      const analytics = wrap(server, { mcpEvents: true });
+      trackMcpEventSubscription(server, {
+        action: 'created',
+        subscriptionId: 'sub_1',
+        eventName: 'comment.created',
+        sessionId,
+      });
+      expect(props(analytics, 'mcp_event_subscription_changed').mcp_session_id).toBe(sessionId);
+    },
+  );
 });
 
 describe('wrapMcpServer: a 2.x client probing a stateful server with 2026-07-28', () => {

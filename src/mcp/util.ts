@@ -216,6 +216,11 @@ function clientId(value: unknown): string | undefined {
   return CLIENT_ID.test(id) && /[1-9A-Fa-f]/.test(id) ? id : undefined;
 }
 
+/** `mcp_session_id`: the transport's issued ID as is; else the client's header, only when ID-shaped. */
+export function sessionIdFrom(issued: unknown, header: unknown): string | undefined {
+  return (typeof issued === 'string' ? opaque(issued) : undefined) ?? clientId(header);
+}
+
 /** `interaction_id` and `trace_id` from a request's `_meta`; nothing else is read. */
 export function joinIds(meta: unknown): { interactionId?: string; traceId?: string } {
   if (!isObject(meta)) return {};
