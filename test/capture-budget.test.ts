@@ -575,3 +575,27 @@ it('each attribute of an integration span keeps its own budget', async () => {
   expect((kept['gen_ai.input.messages'] as unknown[]).length).toBe(60_000);
   expect((kept['gen_ai.output.messages'] as unknown[]).length).toBe(60_000);
 });
+
+describe('output tool calls count each value once', () => {
+  const kept = (n: number, args: string) =>
+    captureCallContent({
+      outputToolCalls: Array.from({ length: n }, () => ({ name: 't', arguments: args })),
+    })?.outputToolCalls;
+  it('keeps 33,333 calls exactly at the budget (call, name, arguments)', () => {
+    expect(kept(33_333, '{}')).toHaveLength(33_333);
+  });
+  it('keeps 30,000 calls that fit', () => {
+    expect(kept(30_000, '{}')).toHaveLength(30_000);
+  });
+  it('keeps a prefix over the budget, not an empty field', () => {
+    expect(kept(40_000, '{}')).toHaveLength(33_333);
+  });
+  it('counts what parsed JSON text holds once', () => {
+    // Four values a call: the call, its name, its arguments and the one inside them.
+    const out = kept(30_000, '{"a":1}')!;
+    // 24,999 calls whole, then one whose arguments the budget emptied.
+    expect(out).toHaveLength(25_000);
+    expect(out[24_998]).toEqual({ name: 't', arguments: { a: 1 } });
+    expect(out[24_999]).toEqual({ name: 't', arguments: {} });
+  });
+});

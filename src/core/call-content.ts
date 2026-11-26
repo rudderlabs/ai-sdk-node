@@ -168,22 +168,25 @@ function buildCallContent(call: {
     if (text !== undefined) content.outputText = text;
   });
   attempt(() => {
-    // One budget for the field: calls sharing a large argument cannot multiply it, and parsed JSON text counts too.
+    // One budget for the field, counting each value once in the output's shape: the call, its name,
+    // its arguments when present, and what those hold (parsed JSON text instead of the text itself).
+    const field = call.outputToolCalls;
+    if (!Array.isArray(field)) return;
     const budget = new Budget();
-    const raw = plain(call.outputToolCalls, [], false, budget);
-    if (!Array.isArray(raw)) return;
     const calls: GenAiToolCall[] = [];
-    for (const t of raw) {
+    for (const t of field as unknown[]) {
+      if (!budget.take()) break;
       if (!isObject(t) || typeof t.name !== 'string' || t.name === '') continue;
-      if (t.arguments === undefined) calls.push({ name: t.name });
-      else if (typeof t.arguments !== 'string')
-        calls.push({ name: t.name, arguments: t.arguments });
+      if (!budget.take() || (t.arguments !== undefined && !budget.take())) break;
+      // Seeded with the field and the call, so nesting counts from the field.
+      const copied = plain(t.arguments, [field, t], false, budget);
+      if (copied === undefined) calls.push({ name: t.name });
+      else if (typeof copied !== 'string') calls.push({ name: t.name, arguments: copied });
       else {
-        if (budget.left <= 0) break;
-        const parsed = parseToolValue(t.arguments);
+        const parsed = parseToolValue(copied);
         calls.push({
           name: t.name,
-          arguments: parsed === t.arguments ? parsed : plain(parsed, [], false, budget),
+          arguments: parsed === copied ? parsed : plain(parsed, [field, t], false, budget),
         });
       }
     }
