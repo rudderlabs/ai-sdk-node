@@ -408,9 +408,9 @@ export function emit(
     debugError('track() threw', err);
     return;
   }
-  // Nothing was queued, so nothing is left to flush.
   if (refused) reportQueueFull();
-  else state.unflushed = true;
+  // A refusal means the queue is full, so the exit flush still has events to send.
+  state.unflushed = true;
   // An async client's rejection must not become an unhandled rejection in the caller's process.
   ignoreRejection(result, 'analytics client rejected (ignored)');
 }

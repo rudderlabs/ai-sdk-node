@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { span, startInteraction } from '../src/index.ts';
+import { state } from '../src/core/state.ts';
 import { RudderStackSpanExporter } from '../src/tracing/exporter.ts';
 import { boundedClient, FakeAnalytics, setup, unlimitedErrors } from './helpers.ts';
 import { fixtureToSpan } from './tracing/helpers.ts';
@@ -38,6 +39,14 @@ describe('events refused by a full client queue', () => {
     interaction();
     expect(reports).toHaveLength(3);
     expect(client.queue).toHaveLength(1);
+  });
+
+  it('a refused event still arms the exit flush, since the full queue holds events', () => {
+    const client = boundedClient(0);
+    setup({ analytics: client, onError: () => undefined });
+    state.unflushed = false;
+    interaction();
+    expect(state.unflushed).toBe(true);
   });
 
   it('span: reports each refused span', () => {
