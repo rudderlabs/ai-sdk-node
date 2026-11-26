@@ -60,12 +60,14 @@ const isMedia = (value: Record<string, unknown>): boolean =>
   Object.keys(value).some((k) => MEDIA_KEYS.has(k)) ||
   (typeof value.type === 'string' && MEDIA_TYPES.has(value.type));
 
-/** A media object the budget cut: its marker may be among the values left out, so its payload goes too. */
+/** A media or `Buffer`-typed object the budget cut: its marker may be among the values left out, so its payload goes too. */
 export const cutMedia = (
   original: object,
   kept: Array<[string, unknown]>,
 ): Array<[string, unknown]> =>
-  isMedia(original as Record<string, unknown>) ? kept.filter(([k]) => !PAYLOAD_KEYS.has(k)) : kept;
+  isMedia(original as Record<string, unknown>) || (original as { type?: unknown }).type === 'Buffer'
+    ? kept.filter(([k]) => !PAYLOAD_KEYS.has(k))
+    : kept;
 
 const MAX_DEPTH = 64;
 /** Values one captured value keeps, counted depth first at each place: a shared object counts each time. */

@@ -599,3 +599,69 @@ describe('output tool calls count each value once', () => {
     expect(out[24_999]).toEqual({ name: 't', arguments: {} });
   });
 });
+
+describe('an MCP tool result with a large _meta before isError', () => {
+  const run = async (result: unknown) => {
+    // eslint-disable-next-line @typescript-eslint/no-deprecated -- the low-level server is what a custom transport drives
+    const { Server } = await import('@modelcontextprotocol/sdk/server/index.js');
+    const { CallToolRequestSchema, ListToolsRequestSchema } =
+      await import('@modelcontextprotocol/sdk/types.js');
+    const { wrapMcpServer } = await import('../src/mcp/index.ts');
+    const { resetMcpMemory } = await import('../src/mcp/memory.ts');
+    const { serializerToolCall } = await import('./mcp-helpers.ts');
+    const a = setup({ captureContent: true, redact: false });
+    const server = new Server({ name: 'budget', version: '1' }, { capabilities: { tools: {} } });
+    server.setRequestHandler(CallToolRequestSchema, () => new Promise(() => {}));
+    server.setRequestHandler(ListToolsRequestSchema, () => ({
+      tools: [{ name: 'lookup', inputSchema: { type: 'object' } }],
+    }));
+    const t = { start: async () => {}, close: async () => {}, send: async () => {} } as {
+      onmessage?: (message: unknown) => void;
+      send: (message: unknown) => Promise<void>;
+    };
+    wrapMcpServer(server, { analytics: a });
+    await server.connect(t as never);
+    const tick = () => new Promise((resolve) => setImmediate(resolve));
+    await serializerToolCall(t as never, tick)(1);
+    await t.send({ jsonrpc: '2.0', id: 1, result });
+    await tick();
+    const props = a.one('mcp_tool_called').properties;
+    await server.close();
+    resetMcpMemory();
+    return props;
+  };
+  const meta = () => ({ big: Array.from({ length: MAX_NODES + 1_000 }, () => 0) });
+  it.each([
+    ['a plain object', () => ({ content: [], _meta: meta(), isError: true })],
+    ['a serializer on _meta', () => ({ content: [], _meta: { toJSON: meta }, isError: true })],
+  ])('is reported as an error: %s', async (_name, make) => {
+    const props = await run(make());
+    expect(props.tool_status).toBe('error');
+    expect(props.is_error_result).toBe(true);
+  });
+});
+
+it('an object the budget cut whose type is Buffer loses its bytes', () => {
+  const out = captureValue({ content: { data: new Array(MAX_NODES).fill(65), type: 'Buffer' } });
+  expect(out).toEqual({ content: {} });
+  expect(stripBinary({ content: { data: new Array(MAX_NODES).fill(65), type: 'Buffer' } })).toEqual(
+    { content: {} },
+  );
+});
+
+it('a function or class with a toJSON is left out before the serializer is called', () => {
+  let calls = 0;
+  const fn = Object.assign(() => 1, { toJSON: () => (calls++, 'fn') });
+  // eslint-disable-next-line @typescript-eslint/no-extraneous-class -- a class is the value under test
+  class Klass {
+    static toJSON() {
+      calls++;
+      return 'class';
+    }
+  }
+  const value = { a: fn, b: Klass, c: [fn, Klass], d: 1 };
+  expect(captureValue(value)).toEqual({ d: 1, c: [null, null] });
+  expect(stripBinary(value)).toEqual({ d: 1, c: [null, null] });
+  captureValue(value, (_r, _res, size) => size(value));
+  expect(calls).toBe(0);
+});
