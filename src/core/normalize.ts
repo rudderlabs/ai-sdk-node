@@ -182,6 +182,16 @@ export function stripBinary(value: unknown, budget = new Budget(), path: object[
   return isBytes(normal) ? undefined : stripNormal(normal);
 }
 
+/**
+ * One entry of a bag as {@link stripBinary} of the whole bag has it, copied unbudgeted: `present` is
+ * false when the whole-bag copy leaves the entry out (a function, undefined, native bytes).
+ */
+export function stripEntry(value: unknown, bag: object): { present: boolean; value?: unknown } {
+  const normal = plain(value, [bag], true, new Budget(Infinity));
+  if (normal === undefined || isBytes(normal)) return { present: false };
+  return { present: true, value: stripNormal(normal) };
+}
+
 /** {@link stripBinary} of an already captured value, each distinct container stripped once (see `shared`). */
 export function stripShared(value: unknown, shared: Map<object, unknown>): unknown {
   return isBytes(value) ? undefined : stripNormal(value, shared);

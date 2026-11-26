@@ -10,7 +10,7 @@ import {
 import { captureCallContent } from '../src/core/call-content.ts';
 import { Budget, MAX_DEPTH, MAX_NODES, stripBinary, stripEach } from '../src/core/normalize.ts';
 import { errorMessage, resultStats } from '../src/mcp/util.ts';
-import { summarizeGenAi } from '../src/tracing/genai.ts';
+import { strippedAttributes, summarizeGenAi } from '../src/tracing/genai.ts';
 import { spanToTrackMessage } from '../src/tracing/mapper.ts';
 import { fixtureToSpan } from './tracing/helpers.ts';
 import { span, startInteraction } from '../src/index.ts';
@@ -1224,6 +1224,22 @@ describe('the span summary reads each attribute once', () => {
     };
     expect(summarizeGenAi({ attributes } as never).input_tokens).toBe(7);
     expect(reads).toBe(1);
+  });
+  it('has the keys and values the whole-bag copy has', () => {
+    const attributes = {
+      kept: 'x',
+      nested: { a: [1, undefined, () => 1] },
+      gone: undefined,
+      fn: () => 1,
+      bytes: Buffer.from('ab'),
+      view: new Uint8Array(2),
+    };
+    const whole = stripBinary(attributes, new Budget(Infinity)) as Record<string, unknown>;
+    const lazy = strippedAttributes(attributes);
+    expect(Object.keys(lazy)).toEqual(Object.keys(whole));
+    expect({ ...lazy }).toEqual(whole);
+    expect('fn' in lazy).toBe(false);
+    expect('kept' in lazy).toBe(true);
   });
   it('never touches an attribute it does not read, through the mapper', () => {
     let appReads = 0;

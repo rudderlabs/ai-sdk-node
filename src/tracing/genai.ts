@@ -1,4 +1,4 @@
-import { Budget, stripBinary } from '../core/normalize.js';
+import { stripEntry } from '../core/normalize.js';
 import type { NormalizedSpan } from './normalized-types.js';
 import { asCount, asString } from './attributes.js';
 import type { GenAiSummary } from './types.js';
@@ -13,30 +13,30 @@ function asStringArray(value: unknown): string[] | undefined {
 const wrapped = new WeakSet<object>();
 
 /**
- * Each attribute as a copy of the whole bag would have it, read from the app's bag once and copied
- * only when asked for: an attribute nobody reads (a large app value) is never touched. An already
- * wrapped bag is returned as is.
+ * Each attribute as a whole-bag copy would have it, including which keys exist: read from the app's
+ * bag once, when asked for, and copied then. An attribute nobody asks about is never touched
+ * (`ownKeys` asks about all of them, as the whole-bag copy did). An already wrapped bag is reused.
  */
 export function strippedAttributes<A extends object>(attributes: A): A {
   if (wrapped.has(attributes)) return attributes;
-  const copies = new Map<string | symbol, unknown>();
-  const read = (key: string | symbol): unknown => {
-    if (!copies.has(key))
-      copies.set(
-        key,
-        stripBinary((attributes as Record<string | symbol, unknown>)[key], new Budget(Infinity), [
-          attributes,
-        ]),
-      );
-    return copies.get(key);
+  const entries = new Map<string | symbol, ReturnType<typeof stripEntry>>();
+  const entry = (key: string | symbol): ReturnType<typeof stripEntry> => {
+    let found = entries.get(key);
+    if (!found) {
+      found = Object.hasOwn(attributes, key)
+        ? stripEntry((attributes as Record<string | symbol, unknown>)[key], attributes)
+        : { present: false };
+      entries.set(key, found);
+    }
+    return found;
   };
   const view = new Proxy({} as A, {
-    get: (_, key) => (Object.hasOwn(attributes, key) ? read(key) : undefined),
-    has: (_, key) => Object.hasOwn(attributes, key),
-    ownKeys: () => Reflect.ownKeys(attributes),
+    get: (_, key) => entry(key).value,
+    has: (_, key) => entry(key).present,
+    ownKeys: () => Reflect.ownKeys(attributes).filter((key) => entry(key).present),
     getOwnPropertyDescriptor: (_, key) =>
-      Object.hasOwn(attributes, key)
-        ? { enumerable: true, configurable: true, get: () => read(key) }
+      entry(key).present
+        ? { enumerable: true, configurable: true, get: () => entry(key).value }
         : undefined,
   });
   wrapped.add(view);
