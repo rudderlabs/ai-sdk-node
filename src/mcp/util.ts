@@ -274,8 +274,9 @@ const CONTENT_TYPES = new Set(['text', 'image', 'audio', 'resource_link', 'resou
 export const byteSize = (value: unknown): number =>
   Buffer.byteLength(JSON.stringify(value ?? null) ?? 'null', 'utf8');
 
-/** Content types and pagination of a `tools/call` result: a few top-level keys, never its content. */
-export function resultSignals(result: Json): Json {
+/** Size, rough token count, content types and pagination of a `tools/call` result. Never its content. */
+export function resultStats(result: Json): Json {
+  const size = byteSize(result);
   const types: string[] = [];
   for (const block of Array.isArray(result.content) ? result.content : []) {
     const type: unknown = (block as Json | null)?.type;
@@ -285,20 +286,12 @@ export function resultSignals(result: Json): Json {
   if (result.structuredContent !== undefined) types.push('structured');
   const structured = isObject(result.structuredContent) ? result.structuredContent : {};
   return {
+    result_size_bytes: size,
+    result_tokens_estimate: Math.floor(size / 4),
     result_content_types: types,
     result_paginated: Boolean(
       str(result.nextCursor) ?? str(structured.nextCursor) ?? str(structured.next_cursor),
     ),
-  };
-}
-
-/** Size, rough token count, content types and pagination of a `tools/call` result. Never its content. */
-export function resultStats(result: Json): Json {
-  const size = byteSize(result);
-  return {
-    result_size_bytes: size,
-    result_tokens_estimate: Math.floor(size / 4),
-    ...resultSignals(result),
   };
 }
 

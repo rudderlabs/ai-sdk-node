@@ -15,7 +15,8 @@ interface Resolved {
   invalid?: boolean;
 }
 
-const FALLBACK = Symbol('size from the captured copy');
+const FALLBACK = Symbol('size an app serializer produced');
+const CAPPED = Symbol('too much work to measure exactly');
 const BUFFER_JSON = Buffer.byteLength('{"type":"Buffer","data":[]}');
 const jsonBytes = (v: unknown): number => Buffer.byteLength(JSON.stringify(v), 'utf8');
 
@@ -101,13 +102,16 @@ function serializerOf(value: object, readOnce: ReadOnce): unknown {
  * more than MAX_NODES * 64 distinct objects are visited (getters that build fresh children), which
  * are sized from the captured copy.
  */
-function exactJsonSize(root: unknown, recall: ReadOnce): number | undefined | typeof FALLBACK {
+function exactJsonSize(
+  root: unknown,
+  recall: ReadOnce,
+): number | undefined | typeof FALLBACK | typeof CAPPED {
   const done = new Map<object, { size: number; height: number }>();
   const bytesDone = new Map<object, number>();
   const path = new Set<object>();
-  const flag = { state: 'ok' as 'ok' | 'invalid' | 'fallback', visits: 0 };
-  const fail = (to: 'invalid' | 'fallback'): number => {
-    if (flag.state !== 'fallback') flag.state = to;
+  const flag = { state: 'ok' as 'ok' | 'invalid' | 'fallback' | 'capped', visits: 0 };
+  const fail = (to: 'invalid' | 'fallback' | 'capped'): number => {
+    if (flag.state !== 'fallback' && flag.state !== 'capped') flag.state = to;
     return 0;
   };
   // Size of one value; `omit` marks one JSON leaves out of an object. Height counts object levels below.
@@ -121,7 +125,7 @@ function exactJsonSize(root: unknown, recall: ReadOnce): number | undefined | ty
     const prior = done.get(value);
     if (prior) return depth + prior.height >= 64 ? { size: fail('invalid'), height: 0 } : prior;
     if (path.has(value) || depth >= 64) return { size: fail('invalid'), height: 0 };
-    if (++flag.visits > MAX_NODES * 64) return { size: fail('fallback'), height: 0 };
+    if (++flag.visits > MAX_NODES * 64) return { size: fail('capped'), height: 0 };
     // An app serializer, checked before the special cases: only Date's own is built in.
     let custom = running.has(value) || recipe in value;
     if (!custom) {
@@ -185,6 +189,7 @@ function exactJsonSize(root: unknown, recall: ReadOnce): number | undefined | ty
     }
   };
   const total = measure(root, 0);
+  if (flag.state === 'capped') return CAPPED;
   if (flag.state === 'fallback') return FALLBACK;
   if (flag.state === 'invalid' || total === 'omit') return undefined;
   return total.size;
@@ -209,6 +214,8 @@ export function captureValue<T = unknown>(
     walkFailed: boolean,
     /** Whether the budget cut any value walked so far. */
     cut: () => boolean,
+    /** The root as `resolved` was before the budget existed: a view for fields that are not content. */
+    full: () => unknown,
   ) => T,
   captured: ReadonlyArray<readonly [object, unknown]> | WeakMap<object, unknown> = [],
   remembered?: WeakMap<object, unknown>,
@@ -226,6 +233,8 @@ export function captureValue<T = unknown>(
   // Each root has its own budget; walks nested in one (a recipe's resolves) share it.
   let budget = new Budget();
   let nesting = 0;
+  // Set while a walk stands in for the unbudgeted one: only captured content is budgeted.
+  let unbounded = false;
   // Values this root's budget cut short are never memoised: a later root of the report captures
   // them whole. Their serializer output is kept so the app serializer still runs once per report.
   const cut = new Set<object>();
@@ -242,7 +251,7 @@ export function captureValue<T = unknown>(
   };
   const root = <R>(run: () => R): R => {
     if (!nesting) {
-      budget = new Budget();
+      budget = new Budget(unbounded ? Infinity : MAX_NODES);
       sources = undefined;
       cut.clear();
     }
@@ -258,7 +267,7 @@ export function captureValue<T = unknown>(
   let sources: Budget | undefined;
   const ownBudget = (source: unknown): unknown => {
     const outer = budget;
-    budget = sources ??= new Budget(sourceLimit.nodes);
+    budget = sources ??= new Budget(unbounded ? Infinity : sourceLimit.nodes);
     try {
       return resolve(source);
     } finally {
@@ -463,6 +472,17 @@ export function captureValue<T = unknown>(
     }
     return jsonBytes(value);
   };
+  // The size of a serializer-owned result as the unbudgeted copy measures it.
+  const fullSize = (target: unknown): number | undefined => {
+    unbounded = true;
+    try {
+      const resolved = root(() => walk(target));
+      if (resolved.invalid || resolved.json === undefined) return undefined;
+      return treeSize(resolved.json, new Budget(Infinity), new Map());
+    } finally {
+      unbounded = false;
+    }
+  };
   const size = (value: unknown, stringAsText = false): number | undefined => {
     const resolved = root(() => walk(value));
     const walkCut = budget.cut;
@@ -479,13 +499,29 @@ export function captureValue<T = unknown>(
     // Within the budget the copy is the measure; once it cut, a plain value is measured exactly.
     if ((walkCut || sizingCut) && !(typeof value === 'string' && stringAsText)) {
       const exact = exactJsonSize(value, recall);
+      if (exact === CAPPED) return bytes; // hostile getters: the copy, not an unbounded walk
       if (exact !== FALLBACK) return exact;
+      return fullSize(value);
     }
     return bytes;
   };
+  let fullView: { value: unknown } | undefined;
+  const full = (): unknown => {
+    if (!fullView) {
+      unbounded = true;
+      try {
+        fullView = { value: resolve(value) };
+      } finally {
+        unbounded = false;
+      }
+    }
+    return fullView.value;
+  };
   try {
     const resolved = resolve(value);
-    return detach(build ? build(resolved, resolve, size, walkFailed, () => anyCut) : resolved) as T;
+    return detach(
+      build ? build(resolved, resolve, size, walkFailed, () => anyCut, full) : resolved,
+    ) as T;
   } finally {
     if (remembered) {
       // One pass: each distinct container is stripped once and reused where it appears; consumers

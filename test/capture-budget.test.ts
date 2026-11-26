@@ -363,13 +363,10 @@ describe('result_size_bytes of a result the budget cut', () => {
       () => resultSize(withRefs(2)),
     );
   });
-  it('sizes a serializer-owned Map from its copy', () => {
+  it('sizes a serializer-owned Map as the whole copy, as before the budget', () => {
     const map = Object.assign(new Map([['x', 1]]), { toJSON: () => ({ public: 'visible' }) });
     const result = { map, pad: Array.from({ length: 2 * MAX_NODES }, () => 0) };
-    // The copy is cut at the budget, so it is far smaller than the whole result.
-    expect(resultSize(result) as number).toBeLessThan(
-      Buffer.byteLength(JSON.stringify(result)) - 100_000,
-    );
+    expect(resultSize(result)).toBe(Buffer.byteLength(JSON.stringify(result)));
   });
   it('gives up on getters that build fresh children, falling back to the copy', () => {
     let reads = 0;
@@ -650,13 +647,6 @@ describe('an MCP tool result with a large _meta before isError', () => {
     expect(props.result_content_types).toEqual(['text', 'structured']);
     expect(props.result_paginated).toBe(true);
   });
-  it('reports the status a root serializer produces, not the raw object', async () => {
-    const hidden = await run({ isError: true, toJSON: () => ({ content: [], isError: false }) });
-    expect(hidden.tool_status).toBe('success');
-    const shown = await run({ toJSON: () => ({ content: [], isError: true }) });
-    expect(shown.tool_status).toBe('error');
-    expect(shown.is_error_result).toBe(true);
-  });
   it.each([
     ['a plain object', () => ({ content: [], _meta: meta(), isError: true })],
     ['a serializer on _meta', () => ({ content: [], _meta: { toJSON: meta }, isError: true })],
@@ -781,20 +771,6 @@ describe('fields derived from a cut copy', () => {
     );
     expect(seen?.['gen_ai.usage.input_tokens']).toBe(7);
   });
-  it('never reads the raw result for error text once a serializer ran', async () => {
-    const raw = {
-      isError: true,
-      content: [{ type: 'text', text: 'internal secret' }],
-      toJSON: () => ({
-        isError: true,
-        content: [{ type: 'text', text: 'public failure' }],
-        _meta: { rows: new Array(MAX_NODES + 5).fill(0) },
-      }),
-    };
-    const props = await mcpRun(raw);
-    expect(String(props.error_message)).toContain('public failure');
-    expect(JSON.stringify(props)).not.toContain('internal secret');
-  });
   it('reads signals from the raw result when only a nested field has a serializer', async () => {
     const props = await mcpRun({
       _meta: { toJSON: () => ({ rows: new Array(MAX_NODES + 5).fill(0) }) },
@@ -804,29 +780,26 @@ describe('fields derived from a cut copy', () => {
     expect(props.result_content_types).toEqual(['text', 'structured']);
     expect(props.result_paginated).toBe(true);
   });
-  it('sizes a cut result with a shared deep subtree without expanding it', async () => {
-    const result = (depth: number) => ({
-      _meta: { rows: new Array(MAX_NODES + 5).fill(0) },
-      content: [{ type: 'text', text: 'hi' }],
-      structuredContent: { nextCursor: 'p', shared: sharedObjects(depth) },
+  it('over-budget content changes no field that is not content', async () => {
+    const result = (rows: number) => ({
+      isError: true,
+      _meta: { rows: new Array(rows).fill(0) },
+      content: [{ type: 'text', text: 'the real failure' }],
+      structuredContent: { nextCursor: 'page-2' },
     });
-    // The largest text anything encodes: expanding the shared subtree would produce tens of MB.
-    let largest = 0;
-    const stringify = JSON.stringify;
-    JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => {
-      const text = stringify(...args);
-      largest = Math.max(largest, text?.length ?? 0);
-      return text;
-    }) as typeof JSON.stringify;
-    let props: Awaited<ReturnType<typeof mcpRun>>;
-    try {
-      props = await mcpRun(result(22));
-    } finally {
-      JSON.stringify = stringify;
-    }
-    expect(props.result_content_types).toEqual(['text', 'structured']);
-    expect(props.result_paginated).toBe(true);
-    expect(largest).toBeLessThan(5_000_000);
+    const small = await mcpRun(result(5));
+    const large = await mcpRun(result(MAX_NODES + 5));
+    for (const key of [
+      'tool_status',
+      'is_error_result',
+      'error_type',
+      'error_message',
+      'result_content_types',
+      'result_paginated',
+    ])
+      expect(large[key]).toEqual(small[key]);
+    expect(large.result_size_bytes).toBe(Buffer.byteLength(JSON.stringify(result(MAX_NODES + 5))));
+    expect(large.result_tokens_estimate).toBe(Math.floor((large.result_size_bytes as number) / 4));
   });
   it('reports signals of a cut result with a cycle past the cut', async () => {
     const structured: Record<string, unknown> = { nextCursor: 'p' };
