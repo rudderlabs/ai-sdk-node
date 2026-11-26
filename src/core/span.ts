@@ -9,7 +9,7 @@ import { normalizedSpanDeliveryCore, normalizedSpanToTrackMessage } from '../tra
 import { isToolSpan, keepsAttribute } from '../tracing/content.js';
 import { LIBRARY_NAME, SYSTEM_ANONYMOUS_ID } from './constants.js';
 import { resolveIdentity } from './cookies.js';
-import { stripBinary } from './normalize.js';
+import { stripBinary, stripEach } from './normalize.js';
 import type { AnalyticsClient, MessageContext } from './types.js';
 import type {
   WrapperLibrary as SpanTrackWrapper,
@@ -728,8 +728,12 @@ export function span<T>(options: SpanOptions, cb: (handle: SpanHandle) => T): T 
         }
         Object.assign(
           attributes,
-          captureValue(undefined, (_unused, resolve) =>
-            keptAttributes(view, ctx.captureContent, operation, resolve),
+          captureValue(
+            undefined,
+            (_unused, resolve) => keptAttributes(view, ctx.captureContent, operation, resolve),
+            [],
+            undefined,
+            stripEach, // each attribute is its own captured value
           ),
         );
       };
@@ -890,9 +894,7 @@ export function beginIntegrationSpan(
       ctx,
       operation,
       captureAttributes(resolve) {
-        attributes = stripBinary(
-          keptAttributes(attributes, ctx.captureContent, operation, resolve),
-        ) as Record<string, unknown>;
+        attributes = stripEach(keptAttributes(attributes, ctx.captureContent, operation, resolve));
         ctx.spanAttributes = {
           ...attributes,
           'gen_ai.operation.name': operation,

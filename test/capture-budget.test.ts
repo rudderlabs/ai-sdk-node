@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
-import { expect, it } from 'vitest';
-import { captureValue } from '../src/core/capture-value.ts';
+import { describe, expect, it, vi } from 'vitest';
+import { captureValue, contentProjection } from '../src/core/capture-value.ts';
 import { captureCallContent } from '../src/core/call-content.ts';
 import { MAX_NODES, stripBinary } from '../src/core/normalize.ts';
 import { span, startInteraction } from '../src/index.ts';
@@ -166,7 +166,7 @@ it('remembering many entries that share one deep graph stays bounded', () => {
   const remembered = new WeakMap<object, unknown>();
   const started = Date.now();
   captureValue(report, undefined, [], remembered);
-  expect(Date.now() - started).toBeLessThan(10_000);
+  expect(Date.now() - started).toBeLessThan(2_000);
   expect(remembered.has(graph)).toBe(true);
 });
 
@@ -241,4 +241,192 @@ it.each([
   });
   expect(Date.now() - started).toBeLessThan(10_000);
   expect(count(content?.outputToolCalls)).toBeLessThanOrEqual(MAX_NODES);
+});
+
+// Review round 1.
+const part = (): { type: string; content: string } => ({ type: 'text', content: 'x' });
+const call = (): { name: string; arguments: { a: number } } => ({
+  name: 't',
+  arguments: { a: 1 },
+});
+const tool = (n: number) => Array.from({ length: n }, call);
+const messages = (n: number) => [{ role: 'user', parts: Array.from({ length: n }, part) }];
+
+it('each content field keeps what it would alone, however large the others are', () => {
+  setup({ captureContent: true, redact: false });
+  const input = captureCallContent({ inputMessages: messages(20_000) })!;
+  const calls = captureCallContent({ outputToolCalls: tool(30_000) })!;
+  const both = captureCallContent({
+    inputMessages: messages(20_000),
+    outputToolCalls: tool(30_000),
+  })!;
+  expect(input.inputMessages?.[0]?.parts).toHaveLength(20_000);
+  expect(calls.outputToolCalls!.length).toBeGreaterThan(20_000);
+  expect(calls.outputToolCalls!.length).toBeLessThan(30_000);
+  expect(both.inputMessages?.[0]?.parts).toHaveLength(20_000);
+  expect(both.outputToolCalls).toHaveLength(calls.outputToolCalls!.length);
+});
+
+it('a tool rule that returns a shared graph is settled quickly by recordToolCall', () => {
+  const a = setup({
+    captureContent: true,
+    emitLlmCalls: true,
+    redact: false,
+    eventRules: {
+      tools: { lookup: { event: 'Lookup', properties: () => ({ g: sharedObjects(40) }) } },
+    },
+  });
+  const started = Date.now();
+  const i = startInteraction({ userId: 'u' });
+  i.recordToolCall(1, [{ id: 't1', name: 'lookup', result: 'ok' }]);
+  i.end();
+  expect(Date.now() - started).toBeLessThan(5_000);
+  expect(a.named('Lookup')).toHaveLength(1);
+});
+
+describe('result_size_bytes within the budget is the base measure', () => {
+  const bytes = (v: unknown) => Buffer.byteLength(JSON.stringify(v));
+  it('sizes a Map, Date or wrapper with its own toJSON by what it serializes to', () => {
+    const map = Object.assign(new Map([['x', 1]]), { toJSON: () => ({ public: 'visible' }) });
+    const date = Object.assign(new Date(0), { toJSON: () => 'custom-date-text' });
+    const num = Object.assign(new Number(7), { toJSON: () => 'seven-as-text' });
+    for (const v of [{ m: map }, { d: date }, { n: num }]) expect(resultSize(v)).toBe(bytes(v));
+  });
+  it('leaves a result deeper than 64 levels unsized', () => {
+    let deep: unknown = 1;
+    for (let i = 0; i < 70; i++) deep = { d: deep };
+    expect(resultSize(deep)).toBeUndefined();
+  });
+  it('reads a getter once', () => {
+    let reads = 0;
+    const result = {
+      get a() {
+        reads++;
+        return 1;
+      },
+    };
+    resultSize(result);
+    expect(reads).toBe(1);
+  });
+});
+
+describe('result_size_bytes of a result the budget cut', () => {
+  const pad = () => Array.from({ length: MAX_NODES }, () => 0);
+  it('measures a shared Buffer once', () => {
+    const buffer = Buffer.alloc(250_000, 7);
+    const result = { pad: pad(), buffers: Array.from({ length: 1_500 }, () => buffer) };
+    const started = Date.now();
+    const each = Buffer.byteLength(JSON.stringify(buffer));
+    const shell = Buffer.byteLength(JSON.stringify({ pad: result.pad, buffers: [] }));
+    expect(resultSize(result)).toBe(shell + 1_500 * each + 1_499);
+    expect(Date.now() - started).toBeLessThan(1_500);
+  });
+  it('sizes a serializer-owned Map from its copy', () => {
+    const map = Object.assign(new Map([['x', 1]]), { toJSON: () => ({ public: 'visible' }) });
+    const result = { map, pad: Array.from({ length: 2 * MAX_NODES }, () => 0) };
+    // The copy is cut at the budget, so it is far smaller than the whole result.
+    expect(resultSize(result) as number).toBeLessThan(
+      Buffer.byteLength(JSON.stringify(result)) - 100_000,
+    );
+  });
+  it('gives up on getters that build fresh children, falling back to the copy', () => {
+    const fresh = (depth: number): object => ({
+      get a() {
+        return depth ? fresh(depth - 1) : 1;
+      },
+      get b() {
+        return depth ? fresh(depth - 1) : 1;
+      },
+    });
+    const started = Date.now();
+    const size = resultSize({ pad: pad(), fresh: fresh(24) });
+    expect(Date.now() - started).toBeLessThan(30_000);
+    expect(typeof size === 'number' || size === undefined).toBe(true);
+  }, 60_000);
+});
+
+it('reads an array only as far as the budget, and a Set or Map lazily', () => {
+  let reads = 0;
+  const array = new Array<number>(MAX_NODES + 50_000);
+  for (let i = 0; i < array.length; i++)
+    Object.defineProperty(array, i, {
+      enumerable: true,
+      get: () => {
+        reads++;
+        return 1;
+      },
+    });
+  captureValue(array);
+  expect(reads).toBe(MAX_NODES - 1);
+  reads = 0;
+  stripBinary(array);
+  expect(reads).toBe(MAX_NODES - 1);
+});
+
+it('an object the budget cut that is media loses its payload keys', () => {
+  const filler = Object.fromEntries(Array.from({ length: MAX_NODES }, (_, i) => [`k${i}`, 0]));
+  const media = { data: 'AAAA', ...filler, mime_type: 'image/png' };
+  for (const out of [captureValue<object>(media), stripBinary(media) as object])
+    expect(Object.keys(out)).not.toContain('data');
+  const plainObject = { data: 'AAAA', ...filler };
+  expect(captureValue<Record<string, unknown>>(plainObject).data).toBe('AAAA');
+});
+
+it("a projection's source has a budget of its own", () => {
+  const input = Array.from({ length: 60_000 }, () => 'v');
+  const out = captureValue<{ input: unknown[] }>(
+    contentProjection(input, (resolved) => ({ input: resolved })),
+  );
+  expect(out.input).toHaveLength(60_000);
+});
+
+describe('surviving mutants', () => {
+  const formula = (d: number, glue: number) => {
+    let n = 3; // "v"
+    for (let i = 0; i < d; i++) n = 2 * n + glue;
+    return n;
+  };
+  it('sizes a shared object graph from a budgeted copy first, exactly when it cut', () => {
+    let size: number | undefined;
+    const started = Date.now();
+    captureValue(sharedObjects(28), (resolved, _resolve, sizeOf) => {
+      size = sizeOf(resolved);
+      return undefined;
+    });
+    expect(size).toBe(formula(28, 11));
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+  it('sizes a shared array graph the same way', () => {
+    let size: number | undefined;
+    const started = Date.now();
+    captureValue(sharedArrays(28), (resolved, _resolve, sizeOf) => {
+      size = sizeOf(resolved);
+      return undefined;
+    });
+    expect(size).toBe(formula(28, 3));
+    expect(Date.now() - started).toBeLessThan(5_000);
+  });
+  it('counts a Map entry whose key is left out in the plain copy', () => {
+    const entries = Array.from({ length: MAX_NODES - 2 }, (): [object, number] => [{}, 1]);
+    expect(stripBinary({ m: new Map(entries), after: 'v' })).toEqual({ m: {} });
+  });
+  it('stops requesting values once the walk budget is spent', () => {
+    let reads = 0;
+    const array = new Array<number>(MAX_NODES * 2);
+    for (let i = 0; i < array.length; i++)
+      Object.defineProperty(array, i, { enumerable: true, get: () => ++reads });
+    captureValue(undefined, (_root, resolve) => resolve(array) && undefined);
+    expect(reads).toBeLessThanOrEqual(MAX_NODES);
+  });
+  it('parses JSON-text tool arguments only while the field has budget', () => {
+    const text = JSON.stringify(Array.from({ length: 90_000 }, (_, i) => i));
+    const parse = vi.spyOn(JSON, 'parse');
+    captureCallContent({
+      outputToolCalls: Array.from({ length: 50 }, () => ({ name: 't', arguments: text })),
+    });
+    const big = parse.mock.calls.filter(([arg]) => typeof arg === 'string' && arg.length > 1e5);
+    parse.mockRestore();
+    expect(big.length).toBeGreaterThan(0);
+    expect(big.length).toBeLessThan(10);
+  });
 });

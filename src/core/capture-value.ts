@@ -1,4 +1,4 @@
-import { Budget, MAX_NODES, stripBinary } from './normalize.js';
+import { Budget, cutMedia, MAX_NODES, stripBinary, stripShared } from './normalize.js';
 
 // These references exist only while the app serializer is running synchronously.
 const running = new Set<object>();
@@ -16,16 +16,26 @@ const FALLBACK = Symbol('size from the captured copy');
 const BUFFER_JSON = Buffer.byteLength('{"type":"Buffer","data":[]}');
 const jsonBytes = (v: unknown): number => Buffer.byteLength(JSON.stringify(v), 'utf8');
 
+/** The `toJSON` capture would call on `value`: own or inherited. */
+function serializerOf(value: object): unknown {
+  for (let owner: object | null = value; owner && owner !== Object.prototype;) {
+    if (Object.hasOwn(owner, 'toJSON')) return (value as { toJSON?: unknown }).toJSON;
+    owner = Object.getPrototypeOf(owner) as object | null;
+  }
+  return undefined;
+}
+
 /**
- * UTF-8 bytes of `value` as compact JSON, exact at any size: each object is measured once and its
- * size added at every place it appears. Undefined when JSON would not hold it (a cycle, a bigint, a
- * throwing getter, more than 64 levels); FALLBACK when an app serializer is involved, which is
- * sized from the captured copy.
+ * UTF-8 bytes of `value` as compact JSON, for a value the budget cut: each object is measured once
+ * and its size added at every place it appears. Undefined when JSON would not hold it (a cycle, a
+ * bigint, a throwing getter, more than 64 levels); FALLBACK when an app serializer is involved, or
+ * more than MAX_NODES * 64 distinct objects are visited (getters that build fresh children), which
+ * are sized from the captured copy.
  */
 function exactJsonSize(root: unknown): number | undefined | typeof FALLBACK {
   const done = new Map<object, { size: number; height: number }>();
   const path = new Set<object>();
-  const flag = { state: 'ok' as 'ok' | 'invalid' | 'fallback' };
+  const flag = { state: 'ok' as 'ok' | 'invalid' | 'fallback', visits: 0 };
   const fail = (to: 'invalid' | 'fallback'): number => {
     if (flag.state !== 'fallback') flag.state = to;
     return 0;
@@ -36,22 +46,34 @@ function exactJsonSize(root: unknown): number | undefined | typeof FALLBACK {
     if (typeof value === 'undefined' || typeof value === 'function' || typeof value === 'symbol')
       return 'omit';
     if (value === null || typeof value !== 'object') return { size: jsonBytes(value), height: 0 };
+    const prior = done.get(value);
+    if (prior) return depth + prior.height >= 64 ? { size: fail('invalid'), height: 0 } : prior;
+    if (path.has(value) || depth >= 64) return { size: fail('invalid'), height: 0 };
+    if (++flag.visits > MAX_NODES * 64) return { size: fail('fallback'), height: 0 };
+    const bytes = ArrayBuffer.isView(value) || value instanceof ArrayBuffer;
+    if (!bytes) {
+      // An app serializer, checked before the special cases: only Date's own is built in.
+      let custom = running.has(value) || recipe in value;
+      if (!custom) {
+        try {
+          const serializer = serializerOf(value);
+          custom =
+            typeof serializer === 'function' &&
+            !(value instanceof Date && serializer === Date.prototype.toJSON);
+        } catch {
+          custom = true;
+        }
+      }
+      if (custom) return { size: fail('fallback'), height: 0 };
+    }
     if (value instanceof Date)
       return {
         size: Number.isNaN(value.getTime()) ? 4 : jsonBytes(value.toISOString()),
         height: 0,
       };
-    const prior = done.get(value);
-    if (prior) return depth + prior.height >= 64 ? { size: fail('invalid'), height: 0 } : prior;
-    if (path.has(value) || depth >= 64) return { size: fail('invalid'), height: 0 };
     if (value instanceof Map || value instanceof Set) return { size: 2, height: 0 };
-    if (value instanceof Number || value instanceof String || value instanceof Boolean) {
-      const unboxed = measure(value.valueOf(), depth);
-      return unboxed;
-    }
-    const bytes = ArrayBuffer.isView(value) || value instanceof ArrayBuffer;
-    if (!bytes && (running.has(value) || recipe in value || hasSerializer(value)))
-      return { size: fail('fallback'), height: 0 };
+    if (value instanceof Number || value instanceof String || value instanceof Boolean)
+      return measure(value.valueOf(), depth);
     path.add(value);
     try {
       let size = 2;
@@ -72,7 +94,9 @@ function exactJsonSize(root: unknown): number | undefined | typeof FALLBACK {
         let n = BUFFER_JSON;
         for (const byte of value) n += String(byte).length + 1;
         if (value.length) n -= 1;
-        return { size: n, height: 0 };
+        const out = { size: n, height: 0 };
+        done.set(value, out);
+        return out;
       }
       if (Array.isArray(value)) {
         for (const item of value) add(undefined, item);
@@ -121,6 +145,8 @@ export function captureValue<T = unknown>(
   ) => T,
   captured: ReadonlyArray<readonly [object, unknown]> | WeakMap<object, unknown> = [],
   remembered?: WeakMap<object, unknown>,
+  // Detaches the built value; a builder whose fields are separate captured values detaches each on its own.
+  detach: (built: unknown) => unknown = stripBinary,
 ): T {
   const memo = new Map<object, Resolved>(
     captured instanceof WeakMap
@@ -156,6 +182,16 @@ export function captureValue<T = unknown>(
       nesting--;
     }
   };
+  // A projection reads its source with a budget of its own, so only the projected value counts.
+  const ownBudget = (source: unknown): unknown => {
+    const outer = budget;
+    budget = new Budget();
+    try {
+      return resolve(source);
+    } finally {
+      budget = outer;
+    }
+  };
   const walk = (value: unknown, key = '', depth = 0, strict = false, dispatch = true): Resolved => {
     if (typeof value === 'bigint') return { value: String(value), json: undefined, invalid: true };
     if (['undefined', 'function', 'symbol'].includes(typeof value))
@@ -181,7 +217,7 @@ export function captureValue<T = unknown>(
       if (recipe in value) {
         let output: Resolved;
         try {
-          output = walk((value as Recipe)[recipe](resolve), key, depth + 1);
+          output = walk((value as Recipe)[recipe](ownBudget), key, depth + 1);
         } catch {
           output = { value: null, json: null };
         }
@@ -245,14 +281,27 @@ export function captureValue<T = unknown>(
       if (Array.isArray(value) || value instanceof Set) {
         const json: unknown[] = [];
         const normal: unknown[] = [];
-        for (const [index, item] of Array.from(value).entries()) {
-          if (spent()) break;
+        const add = (item: unknown, index: number): void => {
           const resolved = walk(item, String(index), depth + 1, strict);
           invalid ||= resolved.invalid === true;
           json.push(resolved.json ?? null);
           if (resolved.value !== undefined) normal.push(resolved.value);
           // JSON gives null for unsupported returns; only cycle and depth edges are omitted.
           else if (!resolved.invalid) normal.push(null);
+        };
+        // Read lazily: the budget is checked before each value is requested.
+        if (Array.isArray(value)) {
+          const length = value.length;
+          for (let i = 0; i < length; i++) {
+            if (spent()) break;
+            add(value[i], i);
+          }
+        } else {
+          let index = 0;
+          for (const item of value) {
+            if (spent()) break;
+            add(item, index++);
+          }
         }
         output = {
           value: normal,
@@ -278,14 +327,18 @@ export function captureValue<T = unknown>(
           if (resolved.value !== undefined) normal.push([key, resolved.value]);
         };
         if (value instanceof Map) {
-          for (const [key, item] of [...value.entries()]) {
+          for (const [key, item] of value) {
             if (spent()) break;
             if (!['string', 'number', 'boolean', 'bigint'].includes(typeof key)) continue;
             visit(String(key), () => item);
           }
         } else {
           for (const key of Object.keys(value)) {
-            if (spent()) break;
+            if (spent()) {
+              // A cut media object may have lost its marker: its payload goes too.
+              normal.splice(0, normal.length, ...cutMedia(value, normal));
+              break;
+            }
             visit(key, () => (value as Record<string, unknown>)[key]);
           }
         }
@@ -312,17 +365,25 @@ export function captureValue<T = unknown>(
   // Null-prototype containers cannot inherit a serializer from Object.prototype.
   const bare = <C extends object>(container: C): C => Object.setPrototypeOf(container, null) as C;
   const sizingJson = (value: unknown, sizing: Budget): unknown => {
-    if (Buffer.isBuffer(value)) return bare({ type: 'Buffer', data: bare(Array.from(value)) });
-    if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer)
+    // Bytes count one each, so a shared buffer cannot multiply its length.
+    if (Buffer.isBuffer(value)) {
+      const data: number[] = [];
+      for (const byte of value) {
+        if (!sizing.take()) break;
+        data.push(byte);
+      }
+      return bare({ type: 'Buffer', data: bare(data) });
+    }
+    if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
       // An own `toJSON` on a byte view is an app serializer: native bytes bypass it, and its
       // value is never read.
-      return bare(
-        Object.fromEntries(
-          Object.keys(value)
-            .filter((key) => key !== 'toJSON')
-            .map((key) => [key, (value as unknown as Record<string, unknown>)[key]]),
-        ),
-      );
+      const out: Array<[string, unknown]> = [];
+      for (const key of Object.keys(value)) {
+        if (!sizing.take()) break;
+        if (key !== 'toJSON') out.push([key, (value as unknown as Record<string, unknown>)[key]]);
+      }
+      return bare(Object.fromEntries(out));
+    }
     if (Array.isArray(value)) {
       const out: unknown[] = [];
       for (const item of value) {
@@ -342,32 +403,36 @@ export function captureValue<T = unknown>(
     return value;
   };
   const size = (value: unknown, stringAsText = false): number | undefined => {
-    if (typeof value !== 'string' || !stringAsText) {
+    const resolved = root(() => walk(value));
+    const walkCut = budget.cut;
+    let text: string | undefined;
+    let sizingCut = false;
+    if (!resolved.invalid) {
+      // The memoised json shares sub-trees: measure a copy bounded by its own budget.
+      const sizing = new Budget();
+      text =
+        stringAsText && typeof value === 'string' && typeof resolved.json === 'string'
+          ? resolved.json
+          : JSON.stringify(sizingJson(resolved.json, sizing));
+      sizingCut = sizing.cut;
+    }
+    // Within the budget the copy is the measure; once it cut, a plain value is measured exactly.
+    if ((walkCut || sizingCut) && !(typeof value === 'string' && stringAsText)) {
       const exact = exactJsonSize(value);
       if (exact !== FALLBACK) return exact;
     }
-    const resolved = root(() => walk(value));
     if (resolved.invalid) return undefined;
-    // The memoised json shares sub-trees: measure a copy bounded by its own budget.
-    const text =
-      stringAsText && typeof value === 'string' && typeof resolved.json === 'string'
-        ? resolved.json
-        : JSON.stringify(sizingJson(resolved.json, new Budget()));
     return text === undefined ? undefined : Buffer.byteLength(text, 'utf8');
   };
   try {
     const resolved = resolve(value);
-    return stripBinary(build ? build(resolved, resolve, size, walkFailed) : resolved) as T;
+    return detach(build ? build(resolved, resolve, size, walkFailed) : resolved) as T;
   } finally {
     if (remembered) {
-      // Each entry is its own root; the total is capped so many large shared entries cannot add up.
-      let work = MAX_NODES * 64;
-      for (const [key, output] of memo) {
-        if (work <= 0) break;
-        const entry = new Budget();
-        remembered.set(key, stripBinary(output.value, entry));
-        work -= MAX_NODES - entry.left;
-      }
+      // One pass: each distinct container is stripped once and reused where it appears; consumers
+      // re-walk it with their own budget and depth cap.
+      const shared = new Map<object, unknown>();
+      for (const [key, output] of memo) remembered.set(key, stripShared(output.value, shared));
     }
     memo.clear();
     path.clear();

@@ -1,5 +1,5 @@
 import { captureValue } from './capture-value.js';
-import { Budget, plain, stripBinary } from './normalize.js';
+import { Budget, plain, stripBinary, stripEach } from './normalize.js';
 export { plain, stripBinary } from './normalize.js';
 // `captureContent` and either `emitLlmCalls` or `emitSpans` opt in to GenAI per-call content.
 import { debugError } from './debug.js';
@@ -133,6 +133,9 @@ export function captureCallContent(
       return buildCallContent(view);
     },
     captured,
+    undefined,
+    // Each content field is detached on its own, so a large one cannot cut another.
+    stripEach,
   );
 }
 
