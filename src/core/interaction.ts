@@ -2735,7 +2735,8 @@ export class Interaction {
       for (const key of this.#seen.keys()) this.#seen.set(key, undefined);
       const carried = this.#tools.filter((tool) => this.#carried(tool));
       // What this segment counted is forgotten by the by-ID map below: remember it for late reports.
-      for (const tool of this.#tools) if (!carried.includes(tool)) this.#countToolId(tool.id);
+      const kept = new Set(carried);
+      for (const tool of this.#tools) if (!kept.has(tool)) this.#countToolId(tool.id);
       this.#tools.length = 0;
       this.#tools.push(...carried);
       this.#toolOverflow.clear();
