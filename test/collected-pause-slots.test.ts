@@ -62,7 +62,7 @@ describe.skipIf(!globalThis.gc)('collected paused interactions', () => {
     } finally {
       next.end();
     }
-  });
+  }, 120_000); // 20,000 pause/collect cycles take ~20 s under coverage instrumentation
 
   it('a collected pause restores under normal admission, evicted or not', async () => {
     setup({ limits: { maxOpenInteractions: 2, interactionTtlMs: 60000 }, onError: () => {} });
