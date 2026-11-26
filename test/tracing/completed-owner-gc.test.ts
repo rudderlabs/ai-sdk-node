@@ -49,14 +49,14 @@ it
         userId: 'tenant-a',
         analytics,
       });
-      if (lifecycle === 'paused') owner.pause();
+      const snapshot = lifecycle === 'paused' ? owner.pause() : undefined;
       const span = owner.run(() =>
         provider.getTracer('retained-owner').startSpan('plain', {}, ROOT_CONTEXT),
       );
       span.end();
       if (lifecycle === 'ended') owner.end();
       if (retention === 'app') held.push(span);
-      return { owner: new WeakRef(owner), analytics: new WeakRef(analytics) };
+      return { owner: new WeakRef(owner), analytics: new WeakRef(analytics), snapshot };
     })();
     try {
       if (retention !== 'batch') await provider.forceFlush();
@@ -66,6 +66,14 @@ it
       expect([...interactionOwners.values()]).toHaveLength(0);
       if (retention === 'app') expect(held).toHaveLength(1);
       if (retention === 'memory') expect(memory.getFinishedSpans()).toHaveLength(1);
+      if (refs.snapshot) {
+        // Collection releases the owner/client and its slot; the restore is admitted normally.
+        expect(interactionOwners.size).toBe(0);
+        const restored = new Interaction({ resume: refs.snapshot });
+        expect(restored.recordCall({ provider: 'openai', model: 'owner-mock' })).toBe(true);
+        restored.end();
+      }
+      expect(interactionOwners.size).toBe(0);
       const next = new Interaction({ interactionId: 'next-owner', userId: 'tenant-b' });
       try {
         expect([...interactionOwners.values()]).toEqual([next]);

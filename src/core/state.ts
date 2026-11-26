@@ -100,7 +100,24 @@ interface State {
     sampleRates: Map<string, number>;
   };
   spanStore: AsyncLocalStorage<SdkSpanContext>;
+  /** The innermost `joinInteraction` scope: the joined interaction, and the one it was entered from. */
+  joinStore: AsyncLocalStorage<{ interaction: Interaction; outer: Interaction | undefined }>;
+  /**
+   * A fresh token per explicit activation (`interaction.run`, so `aiInteraction` and `aiTask` too);
+   * joins and restored bindings keep the enclosing one. Integrations compare it with the token a
+   * framework run started under, to tell an interaction the app activated inside that run.
+   */
+  activationStore: AsyncLocalStorage<object>;
   integrationSpanResolvers: Set<() => SdkSpanContext | undefined>;
+  /**
+   * Framework runs that own the work started in them (a tracked OpenAI Agents run): each returns
+   * the interaction a provider call starting now belongs to, or `undefined` to leave it to the
+   * active one. `records`: the caller (a wrapper, a span processor with product events) records
+   * that call itself, failed or not. Shared, so every module format follows the same run.
+   */
+  callOwnerResolvers: Set<(records: boolean) => Interaction | undefined>;
+  /** Shared cells let old async bindings follow JSON continuations without retaining a chain of segments. */
+  interactionContinuations: WeakMap<Interaction, { current: Interaction }>;
   /** Synchronous wrapper metadata shared across package copies. */
   callDetails: CallDetails | undefined;
   /** onError is application code, including across package copies. */
@@ -116,7 +133,9 @@ interface State {
   recordedErrorTypes: WeakMap<object, string>;
   /** Interactions not yet ended, by id, so finished spans can report into them. */
   openInteractions: Map<string, WeakRef<Interaction>>;
-  /** Paused interactions, by id, shared by the ESM and CommonJS copies so spans resolve them. */
+  /** Response IDs recorded through newer observers into an older interaction without hasResponse. */
+  recordedResponseIds: WeakMap<Interaction, Set<string>>;
+  /** Paused interaction routing by public ID; restore reservations live in interactionRegistry. */
   pausedInteractions: Map<string, WeakRef<Interaction>>;
   /** Per-object ownership shared with current and keyed-only older SDK copies. */
   interactionRegistry?: InteractionRegistry;
@@ -135,8 +154,8 @@ interface State {
   otelCallSpans: WeakMap<object, OtelCallOwner>;
   /** Inner model-call spans covered by a sendable SDK call, shared across processors/copies. */
   coveredOtelCallSpans: WeakSet<object>;
-  /** Covered OTel subtrees export under the SDK owner without changing the app's spans. */
-  otelSpanDelivery: WeakMap<object, { owner: WrapperSpan }>;
+  /** Covered OTel subtrees need only the SDK owner's IDs after their model span ends. */
+  otelSpanDelivery: WeakMap<object, { owner: Pick<WrapperSpan, 'traceId' | 'spanId'> }>;
   /** Effective app parents, including children started by an earlier processor's onStart. */
   otelSpanParents: WeakMap<object, object>;
   /** Original OTel IDs already handed to a client; their parent cannot subsequently disappear. */
@@ -206,7 +225,11 @@ const fresh = (): State => ({
     sampleRates: new Map(),
   },
   spanStore: new AsyncLocalStorage<SdkSpanContext>(),
+  joinStore: new AsyncLocalStorage<{ interaction: Interaction; outer: Interaction | undefined }>(),
+  activationStore: new AsyncLocalStorage<object>(),
   integrationSpanResolvers: new Set(),
+  callOwnerResolvers: new Set(),
+  interactionContinuations: new WeakMap(),
   callDetails: undefined,
   errorHandlerDepth: 0,
   callbackSequence: 0,
@@ -217,6 +240,7 @@ const fresh = (): State => ({
   recordedErrors: new WeakSet<object>(),
   recordedErrorTypes: new WeakMap<object, string>(),
   openInteractions: new Map<string, WeakRef<Interaction>>(),
+  recordedResponseIds: new WeakMap<Interaction, Set<string>>(),
   pausedInteractions: new Map<string, WeakRef<Interaction>>(),
   untracked: new AsyncLocalStorage<boolean>(),
   clients: new Set<WeakRef<object>>(),
@@ -261,4 +285,21 @@ export const state: State = shared();
 export const interactionOwners = (state.interactionRegistry ??= new InteractionRegistry(
   state.openInteractions,
   state.pausedInteractions,
+  () => state.config.limits.maxOpenInteractions,
 ));
+
+state.interactionContinuations ??= new WeakMap();
+
+/** @internal The logical owner of an interaction binding across in-process JSON restoration. */
+export function continuedInteraction(
+  interaction: Interaction | undefined,
+): Interaction | undefined {
+  return interaction
+    ? (state.interactionContinuations.get(interaction)?.current ?? interaction)
+    : undefined;
+}
+
+/** @internal A queued scope follows the current segment, including its terminal state. */
+export function activeInteraction(): Interaction | undefined {
+  return continuedInteraction(state.interactionStore.getStore());
+}

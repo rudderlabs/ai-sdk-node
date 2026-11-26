@@ -1,5 +1,5 @@
 import { captureValue, serializerRunning } from './capture-value.js';
-import { BoundedMap } from './bounded.js';
+import { BoundedMap, BoundedSet } from './bounded.js';
 import { skippedSpanCalls, validSpanSource, type SpanSource } from './span-call-rules.js';
 import { finishWrapperSpan, newTraceId, type WrapperSpan } from './span.js';
 import { randomUUID } from 'node:crypto';
@@ -26,7 +26,7 @@ import {
   RESPONSE_STATUSES,
   SURFACES,
 } from './constants.js';
-import { aiContext } from './context.js';
+import { aiContext, currentContext } from './context.js';
 import { resolveIdentity, withSessionId, type CookieInput, type RequestLike } from './cookies.js';
 import {
   debug,
@@ -51,7 +51,7 @@ import {
 } from './provider-normalization.js';
 import { redactText } from './redact.js';
 import { scheduleEvaluation } from './score.js';
-import { interactionOwners, state, type AiContextValues } from './state.js';
+import { activeInteraction, interactionOwners, state, type AiContextValues } from './state.js';
 import type {
   AnalyticsClient,
   AttachmentType,
@@ -299,6 +299,8 @@ export interface PauseOptions {
  */
 export interface PausedInteraction {
   interaction_id: string;
+  /** Opaque identity of this pause; only its saved contexts may follow an in-process restore. */
+  pause_token?: string;
   conversation_id: string;
   trigger: Trigger;
   /** Pauses so far, this one included. */
@@ -985,21 +987,19 @@ function sweepOpen(force = false): void {
     );
 }
 
-/** Open plus paused runs: a paused run holds its slot until it ends. */
-function countedRuns(): number {
-  return interactionOwners.size;
-}
-
 /**
  * Whether a new interaction may be tracked: fewer than `limits.maxOpenInteractions` are open or
- * paused. A snapshot restore of a run already counted in this process always passes.
+ * paused. A restore of a paused object still alive in this process always passes; a collected
+ * one is admitted normally.
  */
 function admit(restoring = false): boolean {
   sweepOpen();
   if (restoring) return true;
   const max = state.config.limits.maxOpenInteractions;
-  if (countedRuns() >= max) sweepOpen(true);
-  if (countedRuns() < max) return true;
+  // The registry counts open and live paused objects as slots change; collected pauses free theirs.
+  // Normal admission must never enumerate tracked interactions.
+  if (interactionOwners.size >= max) sweepOpen(true);
+  if (interactionOwners.size < max) return true;
   reportError(
     'limit_reached',
     'maxOpenInteractions',
@@ -1019,7 +1019,7 @@ export function openInteraction(id: string): Interaction | undefined {
 function resolveOptions(options: InteractionOptions) {
   const now = Date.now();
   const startedAt = typeof options.startedAt === 'number' ? options.startedAt : now;
-  const ctx = state.contextStore.getStore() ?? {};
+  const ctx = currentContext() ?? {};
   const identity = resolveIdentity(options, ctx);
   const trigger: Trigger = options.trigger ?? 'user';
   const context = options.context ?? ctx.context;
@@ -1103,6 +1103,7 @@ export class Interaction {
   traceId: string | undefined;
   /** @internal W3C trace shared by SDK spans, persisted in pause snapshots. */
   #sdkTraceId: string | undefined;
+  #pauseToken: string | undefined;
   /** @internal The lazily allocated SDK span trace; independent of application traceId. */
   get sdkTraceId(): string {
     return this.spanTraceId();
@@ -1124,6 +1125,7 @@ export class Interaction {
   readonly #explicitAnalytics: AnalyticsClient | undefined;
   #adapterAnalytics: AnalyticsClient | undefined;
   readonly #context: MessageContext | undefined;
+  readonly #scope: NonNullable<ReturnType<typeof state.contextStore.getStore>>;
   // Start of the current segment: the run, or its latest resume.
   #started: number;
   // Wall clock of #started, to place span times (epoch based) on the same timeline.
@@ -1240,7 +1242,9 @@ export class Interaction {
     const o = safe(() => resolveOptions(options ?? {}), 'Interaction') ?? resolveOptions({});
     this.#startedAt = o.startedAt;
     this.#started = performance.now() - (Date.now() - this.#startedAt);
-    // Snapshot identity and scope are authoritative even when an optional field is absent.
+    // Snapshot identity and scope are authoritative even when an optional field is absent. The
+    // snapshot carries no client, message context or disconnect check: those resolve as for a new
+    // run (the restoring options, then the ambient aiContext), so the run keeps its owner's client.
     if (resume) {
       o.userId = resume.userId;
       o.anonymousId = resume.anonymousId;
@@ -1280,10 +1284,37 @@ export class Interaction {
     this.#explicitAnalytics = o.explicitAnalytics;
     this.#adapterAnalytics = o.adapterAnalytics;
     this.#context = o.context;
-    const previous = resume ? interactionOwners.restoredSlot(this) : undefined;
-    this.#untracked = !(safe(() => admit(previous !== undefined), 'Interaction') ?? true);
+    this.#scope = {
+      userId: this.userId,
+      anonymousId: this.anonymousId,
+      conversationId: this.conversationId,
+      feature: this.feature,
+      surface: this.surface,
+      accountId: this.accountId,
+      onBehalfOf: this.onBehalfOf,
+      agentVersion: this.agentVersion,
+      variant: this.variant,
+      analytics: o.explicitAnalytics ?? o.adapterAnalytics ?? state.config.analytics ?? undefined,
+      context: o.context,
+      disconnected: o.disconnected,
+      identityFromCookies: false,
+    };
+    const token = resume && typeof r?.pause_token === 'string' ? r.pause_token : undefined;
+    const previous = resume ? interactionOwners.restoredSlot(this, token) : undefined;
+    this.#untracked = !(
+      safe(() => admit(previous?.ref.deref() !== undefined), 'Interaction') ?? true
+    );
     if (this.#untracked) return;
-    if (previous) interactionOwners.restore(this, previous);
+    if (previous) {
+      const original = previous.ref.deref();
+      if (original && token) {
+        const binding = state.interactionContinuations.get(original) ?? { current: this };
+        binding.current = this;
+        state.interactionContinuations.set(original, binding);
+        state.interactionContinuations.set(this, binding);
+      }
+    }
+    if (previous) interactionOwners.restore(this, previous, token);
     else interactionOwners.register(this);
     if (resume && r) {
       safe(() => this.#restorePending(r), 'Interaction.restore');
@@ -1308,6 +1339,14 @@ export class Interaction {
   /** @internal Model calls recorded so far, folded ones included. */
   get callCount(): number {
     return this.#callCount;
+  }
+
+  /** @internal Whether a call with this provider response ID was recorded here, by any provider. */
+  hasResponse(responseId: string): boolean {
+    // Keys are JSON `[provider, responseId]` pairs: the ID is always the last element.
+    const suffix = `,${JSON.stringify(responseId)}]`;
+    for (const key of this.#seen.keys()) if (key.endsWith(suffix)) return true;
+    return false;
   }
 
   /** @internal Model calls stored with their details (at most `maxCallsPerInteraction`). */
@@ -2520,30 +2559,33 @@ export class Interaction {
   /** A continuation, restored or in process, acts as the run's own saved identity and scope. */
   #savedScope(): ReturnType<typeof state.contextStore.getStore> | undefined {
     if (!this.#resumed && this.#pauseCount === 0) return undefined;
-    return {
-      ...state.contextStore.getStore(),
-      userId: this.userId,
-      anonymousId: this.anonymousId,
-      conversationId: this.conversationId,
-      feature: this.feature,
-      surface: this.surface,
-      accountId: this.accountId,
-      onBehalfOf: this.onBehalfOf,
-      agentVersion: this.agentVersion,
-      variant: this.variant,
-      cookies: undefined,
-      request: undefined,
-      identityFromCookies: false,
-    };
+    return { ...this.#scope, analytics: this.analytics ?? undefined };
+  }
+
+  /** @internal Resolved defaults for a continuation whose async binding predates JSON restore. */
+  get savedContext(): NonNullable<ReturnType<typeof state.contextStore.getStore>> {
+    return { ...this.#scope, analytics: this.analytics ?? undefined };
+  }
+
+  /** @internal Explicit joins always restore the resolved start scope, including absent fields. */
+  runJoined<T>(fn: () => T): T {
+    return state.contextStore.run({ ...this.#scope, analytics: this.analytics ?? undefined }, () =>
+      state.interactionStore.run(this, fn),
+    );
   }
 
   /** Runs `fn` with this interaction active, so model calls inside report into it. */
   run<T>(fn: () => T): T {
+    // Explicit child runs keep an enclosing framework span's original owner. Resolve it
+    // before installing the child scope, even when upstream start callbacks are delayed.
+    if (state.interactionStore.getStore() !== this)
+      for (const resolve of [...state.integrationSpanResolvers]) safe(resolve, 'run.framework');
     const scope = this.#savedScope();
-    if (scope) return state.contextStore.run(scope, () => state.interactionStore.run(this, fn));
-    return aiContext({ agentVersion: this.agentVersion, variant: this.variant }, () =>
-      state.interactionStore.run(this, fn),
-    );
+    // A new activation token marks this as explicit (a join is not), even for the same interaction.
+    const activate = () =>
+      state.activationStore.run({}, () => state.interactionStore.run(this, fn));
+    if (scope) return state.contextStore.run(scope, activate);
+    return aiContext({ agentVersion: this.agentVersion, variant: this.variant }, activate);
   }
 
   /**
@@ -2681,7 +2723,10 @@ export class Interaction {
     this.#pausing = true;
     this.#pauseCount++;
     this.#endAfterStreams = false;
-    interactionOwners.register(this);
+    this.#pauseToken = randomUUID();
+    // An older SDK copy's shared registry has no pause(); it restores by ID as before.
+    if (typeof interactionOwners.pause === 'function')
+      interactionOwners.pause(this, this.#pauseToken);
     try {
       if (!this.#clientDisconnected && this.#disconnected && safe(this.#disconnected) === true)
         this.#clientDisconnected = true;
@@ -2955,6 +3000,7 @@ export class Interaction {
       successful_call_sequence: this.#lastOk ? this.#lastOk.seq + 1 : 0,
       pending_compactions: this.#compactions,
     };
+    if (this.#pauseToken) s.pause_token = this.#pauseToken;
     if (this.#sdkTraceId) s.sdk_trace_id = this.#sdkTraceId;
     // Only `call_index` needs it, which is sent with `emitLlmCalls`.
     if (this.#callSeq && state.config.emitLlmCalls) s.call_sequence = this.#callSeq;
@@ -4211,6 +4257,21 @@ export function resolveInteractionForCall({
 }
 
 /**
+ * @internal The interaction a provider call starting now belongs to: that of a framework run that
+ * owns the work (a tracked OpenAI Agents run, even inside `joinInteraction`), so every observer of
+ * the call and the framework's own record of it count it once, in one interaction; otherwise the
+ * active one (under an interaction the app activated inside such a run, that one). `records`: the
+ * caller records the call itself, failed or not.
+ */
+export function callInteraction(records: boolean): Interaction | undefined {
+  for (const resolve of [...state.callOwnerResolvers]) {
+    const owner = safe(() => resolve(records), 'call.owner');
+    if (owner) return owner;
+  }
+  return activeInteraction();
+}
+
+/**
  * @internal The interaction a model call starting now reports into: the active one (its held
  * prompt event goes out now), or a new ephemeral one that the adapter must end. Ephemeral
  * interactions are never classified; one that follows an ended interaction links to it.
@@ -4222,7 +4283,7 @@ export function interactionForCall({
   analytics: AnalyticsClient | undefined;
   integration: Integration | undefined;
 }): [Interaction, boolean] {
-  const ambient = state.interactionStore.getStore();
+  const ambient = callInteraction(true);
   const spanInteraction = state.config.emitSpans
     ? state.spanStore.getStore()?.integrationSpan?.ctx.interaction
     : undefined;
@@ -4238,7 +4299,7 @@ export function interactionForCall({
       'a model call ran after its aiInteraction ended, so it is reported as a separate answer: return the stream or Response from the handler, or use interaction.bind(stream)',
     );
   }
-  const { userId, anonymousId } = resolveIdentity({}, state.contextStore.getStore());
+  const { userId, anonymousId } = resolveIdentity({}, currentContext());
   const trigger: Trigger = userId || anonymousId ? 'user' : 'system';
   return [
     new Interaction({
@@ -4249,4 +4310,22 @@ export function interactionForCall({
     }),
     true,
   ];
+}
+
+/** @internal Record through an SDK copy that may predate the response-history query. */
+export function recordInteractionCall(interaction: Interaction, call: LlmCall): boolean {
+  const responseId = call.responseId;
+  const recorded = interaction.recordCall(call);
+  if (recorded && responseId && typeof interaction.hasResponse !== 'function') {
+    let seen = state.recordedResponseIds.get(interaction);
+    if (!seen) {
+      seen = new BoundedSet<string>(
+        'interaction.responseIds',
+        () => state.config.limits.maxCallsPerInteraction,
+      );
+      state.recordedResponseIds.set(interaction, seen);
+    }
+    seen.add(responseId);
+  }
+  return recorded;
 }

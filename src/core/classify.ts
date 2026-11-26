@@ -1,3 +1,4 @@
+import { currentContext } from './context.js';
 import { createRequire } from 'node:module';
 import { debug, reportError, safe, warn, warnOnce } from './debug.js';
 import { nonEmpty, surfaceOf, versions, type Interaction } from './interaction.js';
@@ -692,7 +693,7 @@ export interface TrackClassificationOptions extends Omit<TrackScoreOptions, keyo
 export function trackClassification(options: TrackClassificationOptions): void {
   safe(() => {
     const o = options ?? ({} as TrackClassificationOptions);
-    const ctx = state.contextStore.getStore() ?? {};
+    const ctx = currentContext() ?? {};
     const conversationId = nonEmpty(o.conversationId) ?? nonEmpty(ctx.conversationId);
     if (!nonEmpty(o.interactionId) || !conversationId) {
       warnOnce(

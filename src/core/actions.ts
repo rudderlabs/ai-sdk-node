@@ -1,3 +1,4 @@
+import { currentContext } from './context.js';
 import { currentCapture } from './capture.js';
 import { dropContentProperty } from './content.js';
 import { ACTION_TYPES } from './constants.js';
@@ -65,7 +66,7 @@ export function trackAction(options: TrackActionOptions): void {
       return;
     }
     const { actionType, interactionId, actionDetails } = options ?? ({} as TrackActionOptions);
-    const ctx = state.contextStore.getStore() ?? {};
+    const ctx = currentContext() ?? {};
     const conversationId = nonEmpty(options?.conversationId) ?? nonEmpty(ctx.conversationId);
     if (!interactionId || !conversationId) {
       warn('ai_user_action dropped: interactionId and conversationId are required');
@@ -176,7 +177,7 @@ export function trackLimitReached(options: TrackLimitReachedOptions): void {
       warn('ai_limit_reached dropped: limitType is required');
       return;
     }
-    const ctx = state.contextStore.getStore() ?? {};
+    const ctx = currentContext() ?? {};
     const p: Record<string, unknown> = { limit_type: limitType };
     const fields: Array<[string, string | undefined]> = [
       ['interaction_id', nonEmpty(o.interactionId)],

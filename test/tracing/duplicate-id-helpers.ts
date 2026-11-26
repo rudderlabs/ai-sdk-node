@@ -23,8 +23,12 @@ export function setup(emitSpans: boolean): void {
     limits: { maxOpenInteractions: 10000, interactionTtlMs: 60000 },
   });
 }
-export const portable = (value: PausedInteraction | undefined): PausedInteraction =>
-  JSON.parse(JSON.stringify(value));
+/** Main's legacy snapshots have no token and cannot redirect a pinned object's context. */
+export const portable = (value: PausedInteraction | undefined): PausedInteraction => {
+  const snapshot: PausedInteraction = JSON.parse(JSON.stringify(value));
+  delete snapshot.pause_token;
+  return snapshot;
+};
 export const identity = (id = '1') => ({
   interactionId: id,
   userId: '1',

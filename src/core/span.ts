@@ -1,4 +1,5 @@
 import { captureValue, hasSerializer, serializedBag } from './capture-value.js';
+import { currentContext } from './context.js';
 import { resolveCapture, type SpanCapture } from './capture.js';
 import type * as OtelApi from '@opentelemetry/api';
 import { randomBytes } from 'node:crypto';
@@ -19,7 +20,7 @@ import { queueFull, rememberClient, reportQueueFull } from './emit.js';
 import { reportError, safe } from './debug.js';
 import type { CallContent } from './call-content.js';
 import type { Interaction, LlmCall } from './interaction.js';
-import { state, type OtelCallOwner } from './state.js';
+import { activeInteraction, continuedInteraction, state, type OtelCallOwner } from './state.js';
 import { VERSION } from '../version.js';
 import { readField } from './defensive.js';
 import type { OtlpAnyValue, OtlpTraceRequest } from '../tracing/otlp.js';
@@ -46,6 +47,8 @@ export interface SdkSpanContext {
   integrationSpan?: IntegrationSpan | undefined;
   /** Start order, compared with OTel model-call spans to tell which one is nested. */
   seq?: number | undefined;
+  /** Epoch ms the span really started; a framework span can be resolved lazily, after later ones. */
+  startedAt?: number | undefined;
   /** A provider wrapper's model call. */
   call?: boolean | undefined;
   /** This call adopted an enclosing OTel model-call span’s IDs. */
@@ -91,7 +94,9 @@ function sdkParent(interaction: Interaction | undefined): SdkSpanContext | undef
   let active = state.spanStore.getStore();
   while (
     active &&
-    (active.ended || active.integrationSpan?.ctx.ended || active.interaction !== interaction)
+    (active.ended ||
+      active.integrationSpan?.ctx.ended ||
+      continuedInteraction(active.interaction) !== interaction)
   )
     active = active.parent;
   return active;
@@ -112,9 +117,15 @@ function otelParent(): { traceId: string; spanId: string } | undefined {
 }
 /** The most recently started of the active SDK spans (ambient, framework or `extra`). */
 function innermost(interaction: Interaction, extra?: SdkSpanContext): SdkSpanContext | undefined {
+  // Nested spans start later. Start time first, as a framework span can be resolved lazily;
+  // start order breaks ties.
+  const later = (a: SdkSpanContext, b: SdkSpanContext) =>
+    (a.startedAt ?? 0) !== (b.startedAt ?? 0)
+      ? (a.startedAt ?? 0) > (b.startedAt ?? 0)
+      : (a.seq ?? 0) > (b.seq ?? 0);
   let newest: SdkSpanContext | undefined;
   for (const candidate of [sdkParent(interaction), integrationParent(interaction), extra])
-    if (candidate && (!newest || (candidate.seq ?? 0) > (newest.seq ?? 0))) newest = candidate;
+    if (candidate && (!newest || later(candidate, newest))) newest = candidate;
   return newest;
 }
 /**
@@ -174,12 +185,30 @@ function otelCallContext(
     return undefined;
   }
 }
+/** @internal joinInteraction's parent: new SDK spans nest under `spanId` in the interaction's trace. */
+export function joinedParent(
+  interaction: Interaction,
+  spanId: unknown,
+): SdkSpanContext | undefined {
+  if (!validSpan(spanId)) return undefined;
+  // Resolve framework spans active now first: one begun lazily must order before the join.
+  integrationParent(interaction);
+  return {
+    interaction,
+    interactionId: interaction.id,
+    traceId: interaction.sdkTraceId,
+    spanId,
+    ended: false,
+    startedAt: Date.now(),
+    seq: ++state.spanSeq,
+  };
+}
 /** @internal Whether a model-call span starting now belongs to a call an SDK span already owns. */
 export function sdkOwnsCall(interaction: Interaction): WrapperSpan | undefined {
   let active = innermost(interaction);
   // A manual middleware span does not hide the enclosing call. Never cross interactions,
   // including framework parents retained from earlier work.
-  while (active?.interaction === interaction) {
+  while (active && continuedInteraction(active.interaction) === interaction) {
     if (!active.ended && !active.integrationSpan?.ctx.ended) {
       const call =
         active.integrationSpan?.operation === 'chat'
@@ -217,7 +246,7 @@ function captureContext(value: unknown): MessageContext | undefined {
   });
 }
 function capturedDestination(interaction: Interaction | undefined) {
-  const context = state.contextStore.getStore();
+  const context = currentContext();
   const identity = interaction
     ? { userId: interaction.userId, anonymousId: interaction.anonymousId }
     : resolveIdentity({}, context);
@@ -489,7 +518,13 @@ export function finishWrapperSpan(
   content?: CallContent,
   httpStatus?: number,
 ): string | undefined {
-  if (!ctx || ctx.ended || ctx.finishing || ctx.interaction !== interaction) return undefined;
+  if (
+    !ctx ||
+    ctx.ended ||
+    ctx.finishing ||
+    continuedInteraction(ctx.interaction) !== continuedInteraction(interaction)
+  )
+    return undefined;
   if (suppressed(ctx.integrationSpan?.ctx ?? ctx)) {
     call = completionFields(call, [
       'provider',
@@ -637,7 +672,7 @@ const noop: SpanHandle = Object.freeze({
 export function span<T>(options: SpanOptions, cb: (handle: SpanHandle) => T): T {
   if (!state.config.emitSpans || state.untracked.getStore()) return cb(noop);
   const prepared = safe(() => {
-    const ambient = state.interactionStore.getStore() ?? state.spanStore.getStore()?.interaction;
+    const ambient = activeInteraction() ?? state.spanStore.getStore()?.interaction;
     const interaction = ambient?.ended ? undefined : ambient;
     const active = interaction ? innermost(interaction) : sdkParent(undefined);
     const ctx: WrapperSpan = {
@@ -802,7 +837,7 @@ export interface IntegrationSpan {
 export function integrationParent(interaction: Interaction): SdkSpanContext | undefined {
   for (const resolve of state.integrationSpanResolvers) {
     const ctx = safe(resolve, 'integration.context');
-    if (ctx && !ctx.ended && ctx.interaction === interaction) return ctx;
+    if (ctx && !ctx.ended && continuedInteraction(ctx.interaction) === interaction) return ctx;
   }
   return undefined;
 }
@@ -811,7 +846,7 @@ export function beginIntegrationSpan(
   name: string,
   operation: IntegrationSpan['operation'],
   // null is an explicit framework root, with no ambient SDK span fallback.
-  parent?: IntegrationSpan | null,
+  parent?: { ctx: SdkSpanContext } | null,
   initial: Record<string, unknown> = {},
   startedAt = Date.now(),
   allowEndedInteraction = false,
