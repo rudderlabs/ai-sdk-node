@@ -16,6 +16,35 @@ const FALLBACK = Symbol('size from the captured copy');
 const BUFFER_JSON = Buffer.byteLength('{"type":"Buffer","data":[]}');
 const jsonBytes = (v: unknown): number => Buffer.byteLength(JSON.stringify(v), 'utf8');
 
+const isBytes = (v: unknown): v is ArrayBufferView | ArrayBuffer =>
+  ArrayBuffer.isView(v) || v instanceof ArrayBuffer;
+
+/**
+ * UTF-8 bytes of a native byte view as JSON (a Buffer as `{type, data}`, any other as an object of
+ * its own keys), once per identity so a shared one costs its length once.
+ */
+function bytesSize(value: ArrayBufferView | ArrayBuffer, memo: Map<object, number>): number {
+  const known = memo.get(value);
+  if (known !== undefined) return known;
+  let n: number;
+  if (Buffer.isBuffer(value)) {
+    n = BUFFER_JSON;
+    for (const byte of value) n += String(byte).length + 1;
+    if (value.length) n -= 1;
+  } else {
+    n = 2;
+    let count = 0;
+    for (const key of Object.keys(value)) {
+      // An own `toJSON` on a byte view is an app serializer: native bytes bypass it.
+      if (key === 'toJSON') continue;
+      n += jsonBytes(key) + 1 + jsonBytes((value as unknown as Record<string, unknown>)[key]);
+      if (count++) n += 1;
+    }
+  }
+  memo.set(value, n);
+  return n;
+}
+
 /** The `toJSON` capture would call on `value`: own or inherited. */
 function serializerOf(value: object): unknown {
   for (let owner: object | null = value; owner && owner !== Object.prototype;) {
@@ -34,6 +63,7 @@ function serializerOf(value: object): unknown {
  */
 function exactJsonSize(root: unknown): number | undefined | typeof FALLBACK {
   const done = new Map<object, { size: number; height: number }>();
+  const bytesDone = new Map<object, number>();
   const path = new Set<object>();
   const flag = { state: 'ok' as 'ok' | 'invalid' | 'fallback', visits: 0 };
   const fail = (to: 'invalid' | 'fallback'): number => {
@@ -46,26 +76,25 @@ function exactJsonSize(root: unknown): number | undefined | typeof FALLBACK {
     if (typeof value === 'undefined' || typeof value === 'function' || typeof value === 'symbol')
       return 'omit';
     if (value === null || typeof value !== 'object') return { size: jsonBytes(value), height: 0 };
+    // Native bytes are leaves: the walk lets them past the depth cap.
+    if (isBytes(value)) return { size: bytesSize(value, bytesDone), height: -1 };
     const prior = done.get(value);
     if (prior) return depth + prior.height >= 64 ? { size: fail('invalid'), height: 0 } : prior;
     if (path.has(value) || depth >= 64) return { size: fail('invalid'), height: 0 };
     if (++flag.visits > MAX_NODES * 64) return { size: fail('fallback'), height: 0 };
-    const bytes = ArrayBuffer.isView(value) || value instanceof ArrayBuffer;
-    if (!bytes) {
-      // An app serializer, checked before the special cases: only Date's own is built in.
-      let custom = running.has(value) || recipe in value;
-      if (!custom) {
-        try {
-          const serializer = serializerOf(value);
-          custom =
-            typeof serializer === 'function' &&
-            !(value instanceof Date && serializer === Date.prototype.toJSON);
-        } catch {
-          custom = true;
-        }
+    // An app serializer, checked before the special cases: only Date's own is built in.
+    let custom = running.has(value) || recipe in value;
+    if (!custom) {
+      try {
+        const serializer = serializerOf(value);
+        custom =
+          typeof serializer === 'function' &&
+          !(value instanceof Date && serializer === Date.prototype.toJSON);
+      } catch {
+        custom = true;
       }
-      if (custom) return { size: fail('fallback'), height: 0 };
     }
+    if (custom) return { size: fail('fallback'), height: 0 };
     if (value instanceof Date)
       return {
         size: Number.isNaN(value.getTime()) ? 4 : jsonBytes(value.toISOString()),
@@ -86,23 +115,16 @@ function exactJsonSize(root: unknown): number | undefined | typeof FALLBACK {
         const inner = m === 'omit' ? { size: 4, height: 0 } : m;
         height = Math.max(
           height,
-          inner.height + (typeof item === 'object' && item !== null ? 1 : 0),
+          inner.height + (typeof item === 'object' && item !== null && !isBytes(item) ? 1 : 0),
         );
         size += inner.size + (key === undefined ? 0 : jsonBytes(key) + 1) + (count++ ? 1 : 0);
       };
-      if (Buffer.isBuffer(value)) {
-        let n = BUFFER_JSON;
-        for (const byte of value) n += String(byte).length + 1;
-        if (value.length) n -= 1;
-        const out = { size: n, height: 0 };
-        done.set(value, out);
-        return out;
-      }
       if (Array.isArray(value)) {
-        for (const item of value) add(undefined, item);
+        // By index, as JSON.stringify and the walk read an array.
+        // eslint-disable-next-line @typescript-eslint/prefer-for-of
+        for (let i = 0; i < value.length; i++) add(undefined, value[i]);
       } else {
         for (const key of Object.keys(value)) {
-          if (bytes && key === 'toJSON') continue;
           let item: unknown;
           try {
             item = (value as Record<string, unknown>)[key];
@@ -362,58 +384,42 @@ export function captureValue<T = unknown>(
       return undefined;
     }
   };
-  // Null-prototype containers cannot inherit a serializer from Object.prototype.
-  const bare = <C extends object>(container: C): C => Object.setPrototypeOf(container, null) as C;
-  const sizingJson = (value: unknown, sizing: Budget): unknown => {
-    // Bytes count one each, so a shared buffer cannot multiply its length.
-    if (Buffer.isBuffer(value)) {
-      const data: number[] = [];
-      for (const byte of value) {
-        if (!sizing.take()) break;
-        data.push(byte);
-      }
-      return bare({ type: 'Buffer', data: bare(data) });
-    }
-    if (ArrayBuffer.isView(value) || value instanceof ArrayBuffer) {
-      // An own `toJSON` on a byte view is an app serializer: native bytes bypass it, and its
-      // value is never read.
-      const out: Array<[string, unknown]> = [];
-      for (const key of Object.keys(value)) {
-        if (!sizing.take()) break;
-        if (key !== 'toJSON') out.push([key, (value as unknown as Record<string, unknown>)[key]]);
-      }
-      return bare(Object.fromEntries(out));
-    }
+  // UTF-8 bytes of the memoised json as compact JSON. It shares sub-trees, so each place counts
+  // against `sizing`; a byte view is one value, sized once per identity.
+  const treeSize = (value: unknown, sizing: Budget, bytesDone: Map<object, number>): number => {
+    if (isBytes(value)) return bytesSize(value, bytesDone);
     if (Array.isArray(value)) {
-      const out: unknown[] = [];
+      let n = 2;
+      let count = 0;
       for (const item of value) {
         if (!sizing.take()) break;
-        out.push(sizingJson(item, sizing));
+        n += treeSize(item, sizing, bytesDone) + (count++ ? 1 : 0);
       }
-      return bare(out);
+      return n;
     }
     if (value !== null && typeof value === 'object') {
-      const out: Array<[string, unknown]> = [];
+      let n = 2;
+      let count = 0;
       for (const key of Object.keys(value)) {
         if (!sizing.take()) break;
-        out.push([key, sizingJson((value as Record<string, unknown>)[key], sizing)]);
+        const item = (value as Record<string, unknown>)[key];
+        n += jsonBytes(key) + 1 + treeSize(item, sizing, bytesDone) + (count++ ? 1 : 0);
       }
-      return bare(Object.fromEntries(out));
+      return n;
     }
-    return value;
+    return jsonBytes(value);
   };
   const size = (value: unknown, stringAsText = false): number | undefined => {
     const resolved = root(() => walk(value));
     const walkCut = budget.cut;
-    let text: string | undefined;
+    let bytes: number | undefined;
     let sizingCut = false;
-    if (!resolved.invalid) {
-      // The memoised json shares sub-trees: measure a copy bounded by its own budget.
+    if (!resolved.invalid && resolved.json !== undefined) {
       const sizing = new Budget();
-      text =
+      bytes =
         stringAsText && typeof value === 'string' && typeof resolved.json === 'string'
-          ? resolved.json
-          : JSON.stringify(sizingJson(resolved.json, sizing));
+          ? Buffer.byteLength(resolved.json, 'utf8')
+          : treeSize(resolved.json, sizing, new Map());
       sizingCut = sizing.cut;
     }
     // Within the budget the copy is the measure; once it cut, a plain value is measured exactly.
@@ -421,8 +427,7 @@ export function captureValue<T = unknown>(
       const exact = exactJsonSize(value);
       if (exact !== FALLBACK) return exact;
     }
-    if (resolved.invalid) return undefined;
-    return text === undefined ? undefined : Buffer.byteLength(text, 'utf8');
+    return bytes;
   };
   try {
     const resolved = resolve(value);

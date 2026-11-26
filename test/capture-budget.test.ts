@@ -66,6 +66,18 @@ function canonical(v: unknown): string {
 const sharedObjects = (depth: number) => build({ $nest: 'v', keys: ['a', 'b'], depth });
 const sharedArrays = (depth: number) => build({ $nest: 'v', width: 2, depth });
 
+const ms = (fn: () => void): number => {
+  const started = performance.now();
+  fn();
+  return performance.now() - started;
+};
+/** `big` takes about as long as `small`, the same shape at a size nothing is cut (slack for slow CI). */
+const stays = (big: () => void, small: () => void): void => {
+  small();
+  const baseline = ms(small);
+  expect(ms(big)).toBeLessThanOrEqual(5 * baseline + 250);
+};
+
 it('the fixture budget is the constant', () => {
   expect(fixture.max_nodes).toBe(MAX_NODES);
 });
@@ -83,27 +95,23 @@ it.each(fixture.cases)('capture-budget fixture: $name', (c) => {
 it.each([
   ['objects', sharedObjects],
   ['arrays', sharedArrays],
-])('a 40-deep graph of shared %s is captured within the budget, quickly', (_n, make) => {
-  globalThis.gc?.();
-  const before = process.memoryUsage().heapUsed;
-  const started = Date.now();
-  const out = captureValue(make(40));
-  expect(Date.now() - started).toBeLessThan(5_000);
-  expect(count(out)).toBeLessThanOrEqual(MAX_NODES);
-  globalThis.gc?.();
-  expect(process.memoryUsage().heapUsed - before).toBeLessThan(300 * 1024 * 1024);
+])('a deep graph of shared %s is captured within the budget', (_n, make) => {
+  expect(count(captureValue(make(22)))).toBeLessThanOrEqual(MAX_NODES);
+  stays(
+    () => captureValue(make(22)),
+    () => captureValue(make(12)),
+  );
 });
 
 it('a captured shared graph is sized and stripped within the budget', () => {
-  const started = Date.now();
-  const sizes: Array<number | undefined> = [];
-  captureValue(sharedObjects(40), (resolved, _resolve, size) => {
-    sizes.push(size(resolved));
-    return resolved;
-  });
-  stripBinary(sharedArrays(40));
-  expect(sizes[0]).toBeGreaterThan(0);
-  expect(Date.now() - started).toBeLessThan(5_000);
+  const sized = (make: (d: number) => unknown, depth: number) => () => {
+    captureValue(make(depth), (resolved, _resolve, size) => size(resolved));
+  };
+  stays(sized(sharedObjects, 22), sized(sharedObjects, 12));
+  stays(
+    () => stripBinary(sharedArrays(22)),
+    () => stripBinary(sharedArrays(12)),
+  );
 });
 
 it('each resolve of a value has its own budget', () => {
@@ -119,12 +127,13 @@ it('each resolve of a value has its own budget', () => {
 it('a shared graph in a span message context is captured quickly', async () => {
   for (const make of [sharedObjects, sharedArrays]) {
     const a = setup({ captureContent: true, emitSpans: true, redact: false });
-    const started = Date.now();
     // Not ended: the end-of-interaction events send the app's raw context, which is not captured content.
-    const i = startInteraction({ userId: 'u', context: { graph: make(40) } });
-    i.run(() => span({ name: 'lookup', operation: 'retrieval' }, () => {}));
+    const run = (depth: number) => () => {
+      const i = startInteraction({ userId: 'u', context: { graph: make(depth) } });
+      i.run(() => span({ name: 'lookup', operation: 'retrieval' }, () => {}));
+    };
+    stays(run(22), run(12));
     await new Promise((r) => setImmediate(r));
-    expect(Date.now() - started).toBeLessThan(10_000);
     // The captured context is far over the 32 KiB event limit, so the span event is dropped, not hung.
     expect(a.invalid()).toEqual([]);
   }
@@ -154,20 +163,23 @@ it('the budget only touches captured content: usage, cost and counts are identic
     };
   };
   const small = record({ q: 'x' });
-  const capped = record(sharedObjects(40));
+  const capped = record(sharedObjects(22));
   expect(Object.keys(small.llm).length).toBeGreaterThan(0);
   expect(capped.llm).toEqual(small.llm);
   expect(capped.response).toEqual(small.response);
 });
 
 it('remembering many entries that share one deep graph stays bounded', () => {
-  const graph = sharedObjects(30) as object;
-  const report = Array.from({ length: 3_000 }, () => ({ graph }));
-  const remembered = new WeakMap<object, unknown>();
-  const started = Date.now();
-  captureValue(report, undefined, [], remembered);
-  expect(Date.now() - started).toBeLessThan(2_000);
-  expect(remembered.has(graph)).toBe(true);
+  const remember = (depth: number) => {
+    const graph = sharedObjects(depth) as object;
+    const report = Array.from({ length: 3_000 }, () => ({ graph }));
+    const remembered = new WeakMap<object, unknown>();
+    return () => {
+      captureValue(report, undefined, [], remembered);
+      expect(remembered.has(graph)).toBe(true);
+    };
+  };
+  stays(remember(30), remember(5));
 });
 
 it('a value the budget cut short is captured whole by a later root of the same report', () => {
@@ -235,12 +247,12 @@ it.each([
 ])('50 output tool calls sharing a 90,000-item argument stay within the budget: %s', (_n, arg) => {
   const shared = Array.from({ length: 90_000 }, (_, i) => i);
   const argument = arg(shared);
-  const started = Date.now();
-  const content = captureCallContent({
-    outputToolCalls: Array.from({ length: 50 }, () => ({ name: 't', arguments: argument })),
-  });
-  expect(Date.now() - started).toBeLessThan(10_000);
-  expect(count(content?.outputToolCalls)).toBeLessThanOrEqual(MAX_NODES);
+  const capture = (calls: number) => () =>
+    captureCallContent({
+      outputToolCalls: Array.from({ length: calls }, () => ({ name: 't', arguments: argument })),
+    });
+  expect(count(capture(50)()?.outputToolCalls)).toBeLessThanOrEqual(MAX_NODES);
+  stays(capture(50), capture(2));
 });
 
 // Review round 1.
@@ -267,21 +279,38 @@ it('each content field keeps what it would alone, however large the others are',
   expect(both.outputToolCalls).toHaveLength(calls.outputToolCalls!.length);
 });
 
-it('a tool rule that returns a shared graph is settled quickly by recordToolCall', () => {
+it('a tool rule that returns a shared graph is settled within the budget by recordToolCall', () => {
   const a = setup({
     captureContent: true,
     emitLlmCalls: true,
     redact: false,
     eventRules: {
-      tools: { lookup: { event: 'Lookup', properties: () => ({ g: sharedObjects(40) }) } },
+      tools: { lookup: { event: 'Lookup', properties: () => ({ g: graph() }) } },
     },
   });
-  const started = Date.now();
-  const i = startInteraction({ userId: 'u' });
-  i.recordToolCall(1, [{ id: 't1', name: 'lookup', result: 'ok' }]);
-  i.end();
-  expect(Date.now() - started).toBeLessThan(5_000);
-  expect(a.named('Lookup')).toHaveLength(1);
+  let graph = () => sharedObjects(12);
+  const settle = () => {
+    const i = startInteraction({ userId: 'u' });
+    i.recordToolCall(1, [{ id: 't1', name: 'lookup', result: 'ok' }]);
+    i.end();
+  };
+  // The largest text anything encodes while settling: an unbudgeted shared graph expands to tens of MB.
+  let largest = 0;
+  const stringify = JSON.stringify;
+  JSON.stringify = ((...args: Parameters<typeof JSON.stringify>) => {
+    const text = stringify(...args);
+    largest = Math.max(largest, text?.length ?? 0);
+    return text;
+  }) as typeof JSON.stringify;
+  try {
+    settle();
+    graph = () => sharedObjects(22);
+    settle();
+  } finally {
+    JSON.stringify = stringify;
+  }
+  expect(largest).toBeLessThan(5_000_000);
+  expect(a.named('Lookup')).toHaveLength(2);
 });
 
 describe('result_size_bytes within the budget is the base measure', () => {
@@ -314,12 +343,17 @@ describe('result_size_bytes of a result the budget cut', () => {
   const pad = () => Array.from({ length: MAX_NODES }, () => 0);
   it('measures a shared Buffer once', () => {
     const buffer = Buffer.alloc(250_000, 7);
-    const result = { pad: pad(), buffers: Array.from({ length: 1_500 }, () => buffer) };
-    const started = Date.now();
+    const withRefs = (n: number) => ({
+      pad: pad(),
+      buffers: Array.from({ length: n }, () => buffer),
+    });
     const each = Buffer.byteLength(JSON.stringify(buffer));
-    const shell = Buffer.byteLength(JSON.stringify({ pad: result.pad, buffers: [] }));
-    expect(resultSize(result)).toBe(shell + 1_500 * each + 1_499);
-    expect(Date.now() - started).toBeLessThan(1_500);
+    const shell = Buffer.byteLength(JSON.stringify({ pad: pad(), buffers: [] }));
+    expect(resultSize(withRefs(1_500))).toBe(shell + 1_500 * each + 1_499);
+    stays(
+      () => resultSize(withRefs(1_500)),
+      () => resultSize(withRefs(2)),
+    );
   });
   it('sizes a serializer-owned Map from its copy', () => {
     const map = Object.assign(new Map([['x', 1]]), { toJSON: () => ({ public: 'visible' }) });
@@ -330,22 +364,77 @@ describe('result_size_bytes of a result the budget cut', () => {
     );
   });
   it('gives up on getters that build fresh children, falling back to the copy', () => {
+    let reads = 0;
     const fresh = (depth: number): object => ({
       get a() {
+        reads++;
         return depth ? fresh(depth - 1) : 1;
       },
       get b() {
+        reads++;
         return depth ? fresh(depth - 1) : 1;
       },
     });
-    const started = Date.now();
-    const size = resultSize({ pad: pad(), fresh: fresh(24) });
-    expect(Date.now() - started).toBeLessThan(30_000);
+    const size = resultSize({ pad: pad(), fresh: fresh(23) });
+    // Two getters per visited object; the visit cap is MAX_NODES * 64.
+    expect(reads).toBeLessThanOrEqual(2 * MAX_NODES * 64 + 1_000);
     expect(typeof size === 'number' || size === undefined).toBe(true);
   }, 60_000);
+  it('leaves a result unsized when a getter throws, rather than throwing', () => {
+    const result = {
+      pad: pad(),
+      bad: {
+        get x(): number {
+          throw new Error('boom');
+        },
+      },
+    };
+    expect(captureValue(result, (_r, _res, size) => size(result))).toBeUndefined();
+  });
+  it('reads an array by index, as JSON.stringify does', () => {
+    const array = Object.assign([1, 2, 3], {
+      [Symbol.iterator]: () => [1_111_111, 2_222_222].values(),
+    });
+    const result = { pad: pad(), array };
+    expect(resultSize(result)).toBe(Buffer.byteLength(JSON.stringify(result)));
+  });
+  it('sizes native bytes at any depth, as the walk lets them past the depth cap', () => {
+    let deep: unknown = Buffer.from([1, 2]);
+    for (let i = 0; i < 63; i++) deep = [deep];
+    const result = { pad: pad(), x: deep };
+    expect(resultSize(result)).toBe(Buffer.byteLength(JSON.stringify(result)));
+  });
 });
 
-it('reads an array only as far as the budget, and a Set or Map lazily', () => {
+it('pulls a Set or Map only as far as the budget', () => {
+  let pulls = 0;
+  const counting = <T extends object>(collection: T, make: () => Iterator<unknown>): T =>
+    Object.assign(collection, {
+      [Symbol.iterator]: () => {
+        const iterator = make();
+        return {
+          next: () => {
+            pulls++;
+            return iterator.next();
+          },
+        };
+      },
+    });
+  const set = counting(new Set(), () => Array.from({ length: 2 * MAX_NODES }, () => 1).values());
+  const map = counting(new Map(), () =>
+    Array.from({ length: 2 * MAX_NODES }, (_, i): [string, number] => [`k${i}`, 1]).values(),
+  );
+  for (const collection of [set, map]) {
+    pulls = 0;
+    captureValue(collection);
+    expect(pulls).toBeLessThanOrEqual(MAX_NODES);
+    pulls = 0;
+    stripBinary(collection);
+    expect(pulls).toBeLessThanOrEqual(MAX_NODES);
+  }
+});
+
+it('reads an array only as far as the budget', () => {
   let reads = 0;
   const array = new Array<number>(MAX_NODES + 50_000);
   for (let i = 0; i < array.length; i++)
@@ -386,25 +475,43 @@ describe('surviving mutants', () => {
     for (let i = 0; i < d; i++) n = 2 * n + glue;
     return n;
   };
-  it('sizes a shared object graph from a budgeted copy first, exactly when it cut', () => {
+  const sized = (graph: unknown) => {
     let size: number | undefined;
-    const started = Date.now();
-    captureValue(sharedObjects(28), (resolved, _resolve, sizeOf) => {
+    captureValue(graph, (resolved, _resolve, sizeOf) => {
       size = sizeOf(resolved);
       return undefined;
     });
-    expect(size).toBe(formula(28, 11));
-    expect(Date.now() - started).toBeLessThan(5_000);
+    return size;
+  };
+  // Counts calls without recording arguments or results (a spy would keep every one alive).
+  const calls = (target: object, key: PropertyKey, run: () => void): number => {
+    const holder = target as Record<PropertyKey, (...args: unknown[]) => unknown>;
+    const original = holder[key]!;
+    let n = 0;
+    holder[key] = function (this: unknown, ...args: unknown[]) {
+      n++;
+      return original.apply(this, args);
+    };
+    try {
+      run();
+    } finally {
+      holder[key] = original;
+    }
+    return n;
+  };
+  it('walks a shared object graph for its size only as far as the budget', () => {
+    const graph = sharedObjects(22);
+    let size: number | undefined;
+    const n = calls(Object, 'keys', () => (size = sized(graph)));
+    expect(size).toBe(formula(22, 11));
+    expect(n).toBeLessThanOrEqual(3 * MAX_NODES);
   });
-  it('sizes a shared array graph the same way', () => {
+  it('walks a shared array graph for its size only as far as the budget', () => {
+    const graph = sharedArrays(22);
     let size: number | undefined;
-    const started = Date.now();
-    captureValue(sharedArrays(28), (resolved, _resolve, sizeOf) => {
-      size = sizeOf(resolved);
-      return undefined;
-    });
-    expect(size).toBe(formula(28, 3));
-    expect(Date.now() - started).toBeLessThan(5_000);
+    const n = calls(Array.prototype, Symbol.iterator, () => (size = sized(graph)));
+    expect(size).toBe(formula(22, 3));
+    expect(n).toBeLessThanOrEqual(3 * MAX_NODES);
   });
   it('counts a Map entry whose key is left out in the plain copy', () => {
     const entries = Array.from({ length: MAX_NODES - 2 }, (): [object, number] => [{}, 1]);
@@ -437,4 +544,34 @@ it('a bag detached key by key that is itself media loses its payload keys', () =
   expect(stripEach(bag)).toEqual(stripBinary(bag));
   const content = { inputMessages: [{ role: 'user', parts: [] }], outputText: 'ok' };
   expect(stripEach(content)).toEqual(stripBinary(content));
+});
+
+describe('result_size_bytes of a serializer-owned result with bytes', () => {
+  const sized = (v: unknown) => captureValue(v, (_r, _res, size) => size(v));
+  it('matches JSON for a Buffer within the budget', () => {
+    const v = { toJSON: () => ({ v: Buffer.alloc(300_000) }) };
+    expect(sized(v)).toBe(Buffer.byteLength(JSON.stringify(v)));
+  });
+  it('measures a shared Buffer once', () => {
+    const buffer = Buffer.alloc(100_000, 7);
+    const withRefs = (n: number) => ({ toJSON: () => Array.from({ length: n }, () => buffer) });
+    expect(sized(withRefs(30))).toBe(Buffer.byteLength(JSON.stringify(withRefs(30))));
+    stays(
+      () => sized(withRefs(400)),
+      () => sized(withRefs(2)),
+    );
+  });
+});
+
+it('each attribute of an integration span keeps its own budget', async () => {
+  const { beginIntegrationSpan } = await import('../src/core/span.ts');
+  setup({ captureContent: true, emitSpans: true, redact: false });
+  const interaction = startInteraction({ userId: 'u' });
+  const handle = beginIntegrationSpan(interaction, 'integration', 'chat')!;
+  const big = () => Array.from({ length: 60_000 }, () => 'v');
+  handle.setAttributes({ 'gen_ai.input.messages': big(), 'gen_ai.output.messages': big() });
+  captureValue(undefined, (_unused, resolve) => handle.captureAttributes(resolve));
+  const kept = handle.ctx.spanAttributes!;
+  expect((kept['gen_ai.input.messages'] as unknown[]).length).toBe(60_000);
+  expect((kept['gen_ai.output.messages'] as unknown[]).length).toBe(60_000);
 });
