@@ -314,16 +314,16 @@ interface View {
   src: (o: number) => number;
 }
 
-/** A replacement in a view: `cur[cs, cs+len)` stands for original characters `[fa, fb)`, text `[os, oe)`. */
+/**
+ * A stretch of `cur` that a replacement produced: `cur[cs, cs+len)` is part of token `id`, standing
+ * for `vw` original characters (a replacement a later match cut apart keeps `vw` on its first piece).
+ */
 interface Tok {
   cs: number;
   len: number;
-  fa: number;
-  fb: number;
-  os: number;
-  oe: number;
-  text: string;
-  /** Current minus original positions after this token (all tokens up to it). */
+  id: number;
+  vw: number;
+  /** Current minus original positions after this piece (all pieces up to it). */
   d: number;
 }
 
@@ -403,16 +403,16 @@ function foldedView(text: string): View | undefined {
 
 /**
  * Runs the rules over a view as `replaceRules` does and returns its final replacements in text
- * positions. A replacement never splits one code point's folded form, a surrogate pair or an
- * earlier token; overlapping replacements of one rule become one. Only the (few) tokens are
- * tracked, never every character.
+ * positions: a match replaces exactly its own range of the view, and a token takes the origin of
+ * its first and last replaced characters. Only the (few) tokens are tracked, never every character.
  */
 function viewSpans(text: string, view: View): Span[] {
   const { src } = view;
   let { cur } = view;
   let toks: Tok[] = [];
+  const meta: { os: number; oe: number; text: string }[] = [];
   const width = (s: number): number => ((text.codePointAt(s) ?? 0) > 0xffff ? 2 : 1);
-  // The last token starting at or before `p`.
+  // The last piece starting at or before `p`.
   const find = (p: number): number => {
     let lo = 0;
     let hi = toks.length - 1;
@@ -427,41 +427,28 @@ function viewSpans(text: string, view: View): Span[] {
     return found;
   };
   const inside = (j: number, p: number): boolean => j >= 0 && p < at(toks, j).cs + at(toks, j).len;
+  // The view position of the plain character at `p`.
   const origin = (j: number, p: number): number => p - (j >= 0 ? at(toks, j).d : 0);
+  // The text range `[s, e)` the character at `p` came from.
+  const ends = (p: number): { s: number; e: number } => {
+    const j = find(p);
+    if (inside(j, p)) {
+      const m = at(meta, at(toks, j).id);
+      return { s: m.os, e: m.oe };
+    }
+    const s = src(origin(j, p));
+    return { s, e: s + width(s) };
+  };
 
   for (const { pattern, token, check, keep } of RULES) {
-    const cuts: { a: number; b: number }[] = [];
+    const cuts: { a: number; b: number; os: number; oe: number }[] = [];
     pattern.lastIndex = 0;
     for (let m = pattern.exec(cur); m; m = pattern.exec(cur)) {
       const kept = keep && typeof m[1] === 'string' ? m[1].length : 0;
       if (check && !check(m[0].slice(kept))) continue;
-      let a = m.index + kept;
-      let b = m.index + m[0].length;
-      const ja = find(a);
-      if (inside(ja, a)) a = at(toks, ja).cs;
-      else {
-        let o = origin(ja, a);
-        while (
-          a > 0 &&
-          !(ja >= 0 && a === at(toks, ja).cs + at(toks, ja).len) &&
-          src(o - 1) === src(o)
-        ) {
-          a--;
-          o--;
-        }
-      }
-      const jb = find(b - 1);
-      if (inside(jb, b - 1)) b = at(toks, jb).cs + at(toks, jb).len;
-      else {
-        let o = origin(jb, b - 1);
-        while (b < cur.length && toks[jb + 1]?.cs !== b && src(o + 1) === src(o)) {
-          b++;
-          o++;
-        }
-      }
-      const prev = cuts[cuts.length - 1];
-      if (prev && a < prev.b) prev.b = Math.max(b, prev.b);
-      else cuts.push({ a, b });
+      const a = m.index + kept;
+      const b = m.index + m[0].length;
+      cuts.push({ a, b, os: ends(a).s, oe: ends(b - 1).e });
     }
     if (!cuts.length) continue;
     const nextToks: Tok[] = [];
@@ -469,20 +456,26 @@ function viewSpans(text: string, view: View): Span[] {
     let pos = 0;
     let shift = 0;
     let t = 0;
-    for (const { a, b } of cuts) {
-      for (; t < toks.length && at(toks, t).cs < a; t++) {
-        nextToks.push({ ...at(toks, t), cs: at(toks, t).cs + shift });
+    for (const { a, b, os, oe } of cuts) {
+      let vw = b - a;
+      for (; t < toks.length && at(toks, t).cs < b; t++) {
+        const k = at(toks, t);
+        const end = k.cs + k.len;
+        if (end <= a) {
+          nextToks.push({ ...k, cs: k.cs + shift });
+          continue;
+        }
+        vw -= Math.min(end, b) - Math.max(k.cs, a);
+        if (k.cs < a) nextToks.push({ ...k, cs: k.cs + shift, len: a - k.cs });
+        if (end > b) {
+          // The rest of this piece follows the new token and may be cut again.
+          toks[t] = { ...k, cs: b, len: end - b, vw: k.cs < a ? 0 : k.vw };
+          break;
+        }
+        if (k.cs >= a) vw += k.vw;
       }
-      while (t < toks.length && at(toks, t).cs < b) t++; // swallowed by this replacement
-      const ja = find(a);
-      const first = inside(ja, a) ? at(toks, ja) : undefined;
-      const jb = find(b - 1);
-      const last = inside(jb, b - 1) ? at(toks, jb) : undefined;
-      const fa = first ? first.fa : origin(ja, a);
-      const fb = last ? last.fb : origin(jb, b - 1) + 1;
-      const os = first ? first.os : src(fa);
-      const oe = last ? last.oe : src(fb - 1) + width(src(fb - 1));
-      nextToks.push({ cs: a + shift, len: token.length, fa, fb, os, oe, text: token, d: 0 });
+      meta.push({ os, oe, text: token });
+      nextToks.push({ cs: a + shift, len: token.length, id: meta.length - 1, vw, d: 0 });
       pieces.push(cur.slice(pos, a), token);
       shift += token.length - (b - a);
       pos = b;
@@ -491,13 +484,21 @@ function viewSpans(text: string, view: View): Span[] {
     pieces.push(cur.slice(pos));
     let d = 0;
     for (const k of nextToks) {
-      d += k.len - (k.fb - k.fa);
+      d += k.len - k.vw;
       k.d = d;
     }
     cur = pieces.join('');
     toks = nextToks;
   }
-  return toks.map((k) => ({ s: k.os, e: k.oe, token: k.text }));
+  const seen = new Set<number>();
+  const out: Span[] = [];
+  for (const { id } of toks) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const m = at(meta, id);
+    out.push({ s: m.os, e: m.oe, token: m.text });
+  }
+  return out;
 }
 
 /** Spans of the text's own view: what today's engine replaces. Exported for tests. */
