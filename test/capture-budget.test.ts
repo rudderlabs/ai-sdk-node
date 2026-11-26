@@ -665,3 +665,17 @@ it('a function or class with a toJSON is left out before the serializer is calle
   captureValue(value, (_r, _res, size) => size(value));
   expect(calls).toBe(0);
 });
+
+it('reads an app getter once however many passes measure the result', () => {
+  let reads = 0;
+  const result = {
+    get g() {
+      reads++;
+      return reads === 1 ? ['x'] : ['x', 'a much longer second value'];
+    },
+    big: Array.from({ length: MAX_NODES }, () => 0),
+  };
+  const first = { g: ['x'], big: result.big };
+  expect(resultSize(result)).toBe(Buffer.byteLength(JSON.stringify(first)));
+  expect(reads).toBe(1);
+});

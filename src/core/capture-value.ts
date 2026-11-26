@@ -45,10 +45,47 @@ function bytesSize(value: ArrayBufferView | ArrayBuffer, memo: Map<object, numbe
   return n;
 }
 
+type ReadOnce = (owner: object, key: string | number, read: () => unknown) => unknown;
+class Threw {
+  constructor(readonly error: unknown) {}
+}
+
+/**
+ * Property reads of app objects. `once` records what the walk reads, so no later pass reads a getter
+ * again (as on base); `recall` serves the exact measure from that record without growing it, and
+ * reads only what the walk never reached.
+ */
+function propertyReads(): { once: ReadOnce; recall: ReadOnce } {
+  const reads = new WeakMap<object, Map<string | number, unknown>>();
+  const settle = (value: unknown): unknown => {
+    if (value instanceof Threw) throw value.error;
+    return value;
+  };
+  return {
+    once(owner, key, read) {
+      let seen = reads.get(owner);
+      if (!seen) reads.set(owner, (seen = new Map<string | number, unknown>()));
+      if (!seen.has(key)) {
+        try {
+          seen.set(key, read());
+        } catch (error) {
+          seen.set(key, new Threw(error));
+        }
+      }
+      return settle(seen.get(key));
+    },
+    recall(owner, key, read) {
+      const seen = reads.get(owner);
+      return seen?.has(key) ? settle(seen.get(key)) : read();
+    },
+  };
+}
+
 /** The `toJSON` capture would call on `value`: own or inherited. */
-function serializerOf(value: object): unknown {
+function serializerOf(value: object, readOnce: ReadOnce): unknown {
   for (let owner: object | null = value; owner && owner !== Object.prototype;) {
-    if (Object.hasOwn(owner, 'toJSON')) return (value as { toJSON?: unknown }).toJSON;
+    if (Object.hasOwn(owner, 'toJSON'))
+      return readOnce(value, 'toJSON', () => (value as { toJSON?: unknown }).toJSON);
     owner = Object.getPrototypeOf(owner) as object | null;
   }
   return undefined;
@@ -61,7 +98,7 @@ function serializerOf(value: object): unknown {
  * more than MAX_NODES * 64 distinct objects are visited (getters that build fresh children), which
  * are sized from the captured copy.
  */
-function exactJsonSize(root: unknown): number | undefined | typeof FALLBACK {
+function exactJsonSize(root: unknown, recall: ReadOnce): number | undefined | typeof FALLBACK {
   const done = new Map<object, { size: number; height: number }>();
   const bytesDone = new Map<object, number>();
   const path = new Set<object>();
@@ -86,7 +123,7 @@ function exactJsonSize(root: unknown): number | undefined | typeof FALLBACK {
     let custom = running.has(value) || recipe in value;
     if (!custom) {
       try {
-        const serializer = serializerOf(value);
+        const serializer = serializerOf(value, recall);
         custom =
           typeof serializer === 'function' &&
           !(value instanceof Date && serializer === Date.prototype.toJSON);
@@ -121,13 +158,16 @@ function exactJsonSize(root: unknown): number | undefined | typeof FALLBACK {
       };
       if (Array.isArray(value)) {
         // By index, as JSON.stringify and the walk read an array.
-        // eslint-disable-next-line @typescript-eslint/prefer-for-of
-        for (let i = 0; i < value.length; i++) add(undefined, value[i]);
+        for (let i = 0; i < value.length; i++)
+          add(
+            undefined,
+            recall(value, i, () => value[i]),
+          );
       } else {
         for (const key of Object.keys(value)) {
           let item: unknown;
           try {
-            item = (value as Record<string, unknown>)[key];
+            item = recall(value, key, () => (value as Record<string, unknown>)[key]);
           } catch {
             return { size: fail('invalid'), height: 0 };
           }
@@ -176,6 +216,7 @@ export function captureValue<T = unknown>(
       : captured.map(([key, value]) => [key, { value, json: value }]),
   );
   const path = new Set<object>();
+  const { once: readOnce, recall } = propertyReads();
   let walkFailed = false;
   // Each root has its own budget; walks nested in one (a recipe's resolves) share it.
   let budget = new Budget();
@@ -254,7 +295,7 @@ export function captureValue<T = unknown>(
           owner && owner !== Object.prototype;
         ) {
           if (Object.hasOwn(owner, 'toJSON')) {
-            serializer = (value as { toJSON?: unknown }).toJSON;
+            serializer = readOnce(value, 'toJSON', () => (value as { toJSON?: unknown }).toJSON);
             break;
           }
           owner = Object.getPrototypeOf(owner) as object | null;
@@ -316,7 +357,10 @@ export function captureValue<T = unknown>(
           const length = value.length;
           for (let i = 0; i < length; i++) {
             if (spent()) break;
-            add(value[i], i);
+            add(
+              readOnce(value, i, () => value[i]),
+              i,
+            );
           }
         } else {
           let index = 0;
@@ -361,7 +405,7 @@ export function captureValue<T = unknown>(
               normal.splice(0, normal.length, ...cutMedia(value, normal));
               break;
             }
-            visit(key, () => (value as Record<string, unknown>)[key]);
+            visit(key, () => readOnce(value, key, () => (value as Record<string, unknown>)[key]));
           }
         }
         output = {
@@ -424,7 +468,7 @@ export function captureValue<T = unknown>(
     }
     // Within the budget the copy is the measure; once it cut, a plain value is measured exactly.
     if ((walkCut || sizingCut) && !(typeof value === 'string' && stringAsText)) {
-      const exact = exactJsonSize(value);
+      const exact = exactJsonSize(value, recall);
       if (exact !== FALLBACK) return exact;
     }
     return bytes;
