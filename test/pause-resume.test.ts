@@ -1933,3 +1933,46 @@ describe('review round 4', () => {
     expect(last(analytics)).not.toHaveProperty('padding');
   });
 });
+
+describe('unknown snapshot keys', () => {
+  // A snapshot written by a newer SDK may carry fields this one does not know, such as
+  // `counted_tool_ids`: restore ignores them, in process and from JSON, with the same totals.
+  const totals = (analytics: ReturnType<typeof setup>) => {
+    const p = last(analytics);
+    return {
+      llm: p.llm_call_count,
+      tools: p.tool_call_count,
+      input: p.input_tokens,
+      output: p.output_tokens,
+      pauses: p.pause_count,
+    };
+  };
+  const run = (mode: 'baseline' | 'json' | 'process') => {
+    const analytics = setup();
+    const original = startInteraction({ userId: 'u' });
+    original.recordCall(call);
+    original.recordToolCall(1, [{ id: 'call_1', name: 'search', error: false }]);
+    const snapshot = original.pause()!;
+    expect(snapshot.pause_token).toEqual(expect.any(String));
+    const withKey = { ...snapshot, counted_tool_ids: ['call_1'] } as PausedInteraction;
+    const resume =
+      mode === 'baseline'
+        ? (JSON.parse(JSON.stringify(snapshot)) as PausedInteraction)
+        : mode === 'json'
+          ? (JSON.parse(JSON.stringify(withKey)) as PausedInteraction)
+          : withKey;
+    const restored = startInteraction({ resume });
+    restored.recordCall(call);
+    restored.end();
+    return totals(analytics);
+  };
+
+  it.each(['json', 'process'] as const)(
+    'restores a snapshot with counted_tool_ids (%s)',
+    (mode) => {
+      const baseline = run('baseline');
+      expect(baseline).toMatchObject({ llm: 1, pauses: 1 });
+      expect(run(mode)).toEqual(baseline);
+    },
+  );
+});
