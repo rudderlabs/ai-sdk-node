@@ -1311,7 +1311,7 @@ export class Interaction {
         state.interactionContinuations.set(this, binding);
       }
     }
-    if (previous) interactionOwners.restore(this, previous);
+    if (previous) interactionOwners.restore(this, previous, token);
     else interactionOwners.register(this);
     if (resume && r) {
       safe(() => this.#restorePending(r), 'Interaction.restore');

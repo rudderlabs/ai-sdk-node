@@ -1,8 +1,10 @@
 import type { Interaction } from './interaction.js';
 
 type Index = Map<string, WeakRef<Interaction>>;
-interface Slot {
+export interface Slot {
   ref: WeakRef<Interaction>;
+  /** The interaction restored from this slot's own pause token, even after the original is collected. */
+  restored?: WeakRef<Interaction>;
   order: number;
   sequence: number;
   id: string;
@@ -150,7 +152,13 @@ export class InteractionRegistry {
       : undefined;
   }
 
-  restore(owner: Interaction, previous: Slot): void {
+  /** The slot of an interaction already registered, never creating one. */
+  slotOf(owner: Interaction): Slot | undefined {
+    return this.#objects.get(owner);
+  }
+
+  restore(owner: Interaction, previous: Slot, token?: string): void {
+    if (token !== undefined) previous.restored = new WeakRef(owner);
     this.#remove(owner.id, previous);
     this.#slot(owner).order = previous.order;
     this.#refresh(owner.id);

@@ -8,7 +8,8 @@ import { readField } from '../core/defensive.js';
  * @packageDocumentation
  */
 import { beginIntegrationSpan, type IntegrationSpan } from '../core/span.js';
-import { continuedInteraction, state } from '../core/state.js';
+import { continuedInteraction, interactionOwners, state } from '../core/state.js';
+import type { Slot } from '../core/interaction-registry.js';
 import { MAX_MASKED_CODE_POINTS } from '../core/redact.js';
 import { BaseCallbackHandler } from '@langchain/core/callbacks/base';
 import type { Serialized } from '@langchain/core/load/serializable';
@@ -38,12 +39,7 @@ import {
   toolResponsePart,
   uriPart,
 } from '../core/genai-messages.js';
-import {
-  openInteraction,
-  startInteraction,
-  type EndOptions,
-  type Interaction,
-} from '../core/interaction.js';
+import { startInteraction, type EndOptions, type Interaction } from '../core/interaction.js';
 import { geminiFinishReason, normalizeProvider } from '../core/provider-normalization.js';
 import { toolResultOutcome, parseToolValue } from '../core/tool-rules.js';
 import type { AnalyticsClient, Trigger } from '../core/types.js';
@@ -466,7 +462,8 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     string,
     {
       interaction: WeakRef<Interaction>;
-      interactionId: string;
+      /** Binds a collected owner to the interaction restored from its own pause token. */
+      slot: Slot | undefined;
       ctx?: { spanId: string; traceId: string; ended: boolean } | undefined;
       agentName?: string | undefined;
       parentTool?: string | undefined;
@@ -547,10 +544,11 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
   ): RunEntry | undefined {
     this.#sweep();
     const finished = parentRunId ? this.#finished.get(parentRunId) : undefined;
-    const previous = continuedInteraction(finished?.interaction.deref());
-    // A JSON continuation replaces the in-process object while preserving its ID.
-    const continuation = finished ? openInteraction(finished.interactionId) : undefined;
-    const restored = continuation?.resumed ? continuation : previous;
+    // A saved config continues only into its own interaction, or the one restored from that
+    // interaction's own pause token. A public ID alone can belong to another tenant.
+    const restored = continuedInteraction(
+      finished?.interaction.deref() ?? finished?.slot?.restored?.deref(),
+    );
     const parent: (Pick<RunEntry, 'interaction'> & Partial<RunEntry>) | undefined = parentRunId
       ? (this.#runs.get(parentRunId) ??
         (restored
@@ -670,7 +668,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
   #rememberFinished(runId: string, entry: RunEntry): void {
     this.#finished.set(runId, {
       interaction: new WeakRef(entry.interaction),
-      interactionId: entry.interaction.id,
+      slot: interactionOwners.slotOf(entry.interaction),
       ctx: entry.span
         ? { spanId: entry.span.ctx.spanId, traceId: entry.span.ctx.traceId, ended: true }
         : undefined,
