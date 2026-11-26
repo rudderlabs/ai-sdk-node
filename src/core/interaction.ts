@@ -1170,8 +1170,6 @@ export class Interaction {
   readonly #toolsById = new Map<string, RecordedTool>();
   /** IDs earlier segments counted (insertion-ordered, newest `maxCallsPerInteraction` kept). */
   readonly #countedToolIds = new Set<string>();
-  /** IDs of this segment's tool calls folded past the cap, which no record keeps. */
-  #foldedToolIds: string[] = [];
   /** Order of the latest model or tool call in this segment, and of each agent's latest model call. */
   #order = 0;
   readonly #agentCalls = new Map<string, number>();
@@ -2249,10 +2247,10 @@ export class Interaction {
         for (const item of toolCalls) {
           const call: ToolCall = item !== null && typeof item === 'object' ? item : { id: item };
           const id = nonEmpty(call.id);
-          // Counted by an earlier segment: no record, event or resume, as for a late result.
-          if (id && !this.#toolsById.has(id) && this.#countedToolIds.has(id)) continue;
           // An earlier item's callback may have paused the run.
           this.resume();
+          // Counted by an earlier segment: no record or event, but the run still resumes.
+          if (id && !this.#toolsById.has(id) && this.#countedToolIds.has(id)) continue;
           const rawName = nonEmpty(call.name);
           const normalized = normalizeTool(rawName, nonEmpty(call.mcpServer));
           let tool = id ? this.#toolsById.get(id) : undefined;
@@ -2287,17 +2285,11 @@ export class Interaction {
             const mayWait = id !== undefined && !call.localId && !ran && !candidate;
             if (!this.#addTool(tool, call.agentName, mayWait)) {
               // Past the cap: its identity is counted, its outcome and event dropped (as Python and Go).
-              const max = state.config.limits.maxCallsPerInteraction;
               tool.name = normalized.name;
               tool.mcpServer = normalized.mcpServer;
               tool.parentTool = nonEmpty(call.parentTool);
               tool.agentName = nonEmpty(call.agentName);
               this.#foldTool(tool);
-              if (id) {
-                // Only the newest `max` IDs survive the counted set, so older ones need not be kept.
-                this.#foldedToolIds.push(id);
-                if (this.#foldedToolIds.length > 2 * max) this.#foldedToolIds.splice(0, max);
-              }
               continue;
             }
             if (id) this.#toolsById.set(id, tool);
@@ -2357,11 +2349,11 @@ export class Interaction {
   #countToolId(id: string | undefined): void {
     if (!id || this.#countedToolIds.has(id)) return;
     this.#countedToolIds.add(id);
-    if (this.#countedToolIds.size > state.config.limits.maxCallsPerInteraction)
-      for (const oldest of this.#countedToolIds) {
-        this.#countedToolIds.delete(oldest);
-        break;
-      }
+    // A loop, so a limit lowered mid-run trims at once.
+    for (const oldest of this.#countedToolIds) {
+      if (this.#countedToolIds.size <= state.config.limits.maxCallsPerInteraction) break;
+      this.#countedToolIds.delete(oldest);
+    }
   }
 
   /** Nothing went past the cap in this segment yet: the first time is reported. */
@@ -2744,7 +2736,6 @@ export class Interaction {
       const carried = this.#tools.filter((tool) => this.#carried(tool));
       // What this segment counted is forgotten by the by-ID map below: remember it for late reports.
       for (const tool of this.#tools) if (!carried.includes(tool)) this.#countToolId(tool.id);
-      for (const id of this.#foldedToolIds.splice(0)) this.#countToolId(id);
       this.#tools.length = 0;
       this.#tools.push(...carried);
       this.#toolOverflow.clear();

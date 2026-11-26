@@ -39,12 +39,12 @@ describe('late report of a tool call the paused segment counted', () => {
     expect(toolCalls(analytics)).toBe(1);
   });
 
-  it('ignores a re-record while still paused and does not resume (a2)', () => {
+  it('ignores a re-record while still paused for counting but resumes the run (a2)', () => {
     const analytics = setup(rules);
     const i = unresolved();
     i.pause();
     i.recordToolCall(1, rerecord('t1'));
-    expect(i.paused).toBe(true);
+    expect(i.paused).toBe(false);
     i.end();
     expect(analytics.named('lookup_done')).toHaveLength(1);
     expect(toolCalls(analytics)).toBe(1);
@@ -149,6 +149,21 @@ describe('cap', () => {
     restored.recordToolCall(1, rerecord('t1'));
     restored.end();
     expect(analytics.named('ai_response_received').at(-1)!.properties.tool_call_count).toBe(1);
+  });
+
+  it('does not remember a tool call folded past the cap: it counts again after a resume', () => {
+    const analytics = setup({ ...rules, limits: { maxCallsPerInteraction: 1 } });
+    const i = startInteraction({ userId: 'u', emitPrompt: false });
+    i.recordToolCall(2, [
+      { name: 'lookup', id: 't1', result: 'ok', error: false },
+      { name: 'lookup', id: 't2', result: 'ok', error: false },
+    ]);
+    const snapshot = json(i.pause());
+    expect(snapshot.counted_tool_ids).toEqual(['t1']);
+    i.resume();
+    i.recordToolCall(1, [{ name: 'lookup', id: 't2', result: 'ok', error: false }]);
+    i.end();
+    expect(toolCalls(analytics)).toBe(2 + 1);
   });
 
   it('trims a longer restored list to the reader config, newest kept', () => {
