@@ -34,34 +34,86 @@ function isBytes(v: unknown): boolean {
  * `mime_type`, `mimeType`, `media_type`, `mediaType` or `source_type` key, or a media
  * `type`) loses its `data`, `bytes`, `base64` and `b64_json` keys.
  */
-function stripNormal(value: unknown): unknown {
+function stripNormal(value: unknown, shared?: Map<object, unknown>): unknown {
   if (typeof value === 'string') {
     const uri = DATA_URI.exec(value);
     return uri ? `data:${uri[1] ?? ''}` : value;
   }
-  if (Array.isArray(value)) return value.filter((v) => !isBytes(v)).map(stripNormal);
-  if (isObject(value)) {
-    const media =
-      Object.keys(value).some((k) => MEDIA_KEYS.has(k)) ||
-      (typeof value.type === 'string' && MEDIA_TYPES.has(value.type));
-    return Object.fromEntries(
-      Object.entries(value)
-        .filter(([k, v]) => !isBytes(v) && !(media && PAYLOAD_KEYS.has(k)))
-        .map(([k, v]) => [k, stripNormal(v)]),
-    );
-  }
-  return value;
+  if (!Array.isArray(value) && !isObject(value)) return value;
+  // With a cache, each distinct container is stripped once and its output reused at every place.
+  const known = shared?.get(value);
+  if (known !== undefined) return known;
+  const media = !Array.isArray(value) && isMedia(value);
+  const out = Array.isArray(value)
+    ? value.filter((v) => !isBytes(v)).map((v) => stripNormal(v, shared))
+    : Object.fromEntries(
+        Object.entries(value)
+          .filter(([k, v]) => !isBytes(v) && !(media && PAYLOAD_KEYS.has(k)))
+          .map(([k, v]) => [k, stripNormal(v, shared)]),
+      );
+  shared?.set(value, out);
+  return out;
 }
 
-const MAX_DEPTH = 64;
+/** An object whose keys mark it as media, as {@link stripNormal} reads them. */
+const isMedia = (value: Record<string, unknown>, kind: unknown = value.type): boolean =>
+  Object.keys(value).some((k) => MEDIA_KEYS.has(k)) ||
+  (typeof kind === 'string' && MEDIA_TYPES.has(kind));
+
+/** A media or `Buffer`-typed object the budget cut: its marker may be among the values left out, so its payload goes too. */
+export const cutMedia = (
+  original: object,
+  kept: Array<[string, unknown]>,
+  // How the walk reads `type` (once, with its getter-error handling); a throwing getter is no marker.
+  readType: () => unknown = () => (original as { type?: unknown }).type,
+): Array<[string, unknown]> => {
+  let kind: unknown;
+  try {
+    kind = readType();
+  } catch {
+    kind = undefined;
+  }
+  return isMedia(original as Record<string, unknown>, kind) || kind === 'Buffer'
+    ? kept.filter(([k]) => !PAYLOAD_KEYS.has(k))
+    : kept;
+};
+
+export const MAX_DEPTH = 64;
+/** Values one captured value keeps, counted depth first at each place: a shared object counts each time. */
+export const MAX_NODES = 100_000;
+
+/** What one captured value may still keep: the root counts itself, then each value a walk reaches. */
+export class Budget {
+  left: number;
+  constructor(total = MAX_NODES) {
+    this.left = total - 1;
+  }
+  /** Whether a value was refused: the budget cut something. */
+  cut = false;
+  /** Counts one more value; false once spent, so the walk stops and leaves the rest out. */
+  take(): boolean {
+    if (this.left <= 0) {
+      this.cut = true;
+      return false;
+    }
+    this.left--;
+    return true;
+  }
+}
 
 /**
  * A plain JSON-safe copy of caller data: a value that refers back to an object on its own path
  * (a cycle) or sits deeper than 64 levels is left out (its key or array element is dropped);
  * `bigint` becomes a string, a `Date` its ISO string; functions, symbols and `undefined` are left
- * out of objects and become null placeholders in arrays. Byte views stay as they are, for {@link stripBinary} to remove.
+ * out of objects and become null placeholders in arrays. Values past the {@link MAX_NODES} budget
+ * are left out, with no placeholder. Byte views stay as they are, for {@link stripBinary} to remove.
  */
-export function plain(value: unknown, path: object[] = [], preserveBigint = false): unknown {
+export function plain(
+  value: unknown,
+  path: object[] = [],
+  preserveBigint = false,
+  budget = new Budget(),
+): unknown {
   switch (typeof value) {
     case 'bigint':
       return preserveBigint ? value : String(value);
@@ -79,32 +131,82 @@ export function plain(value: unknown, path: object[] = [], preserveBigint = fals
   if (path.length >= MAX_DEPTH || path.includes(value)) return undefined;
   path.push(value);
   try {
-    if (Array.isArray(value) || value instanceof Set)
-      return Array.from(value).flatMap((v) => {
-        const p = plain(v, path, preserveBigint);
-        if (p !== undefined) return [p];
+    if (Array.isArray(value) || value instanceof Set) {
+      const out: unknown[] = [];
+      const add = (v: unknown): void => {
+        const p = plain(v, path, preserveBigint, budget);
+        if (p !== undefined) out.push(p);
         // JSON array positions survive unsupported leaves; only cycles/depth edges disappear.
-        return ['undefined', 'function', 'symbol'].includes(typeof v) ? [null] : [];
-      });
-    const entries =
-      value instanceof Map
-        ? [...value.entries()].flatMap(([k, v]) =>
-            ['string', 'number', 'boolean', 'bigint'].includes(typeof k) ? [[String(k), v]] : [],
-          )
-        : Object.entries(value);
-    return Object.fromEntries(
-      entries.flatMap(([k, v]) => {
-        const p = plain(v, path, preserveBigint);
-        return p === undefined ? [] : [[k, p]];
-      }),
-    );
+        else if (['undefined', 'function', 'symbol'].includes(typeof v)) out.push(null);
+      };
+      // Read lazily: the budget is checked before each value is requested.
+      if (Array.isArray(value)) {
+        const length = value.length;
+        for (let i = 0; i < length; i++) {
+          if (!budget.take()) break;
+          add(value[i]);
+        }
+      } else
+        for (const v of value) {
+          if (!budget.take()) break;
+          add(v);
+        }
+      return out;
+    }
+    const out: Array<[string, unknown]> = [];
+    const visit = (k: string, read: () => unknown): void => {
+      const p = plain(read(), path, preserveBigint, budget);
+      if (p !== undefined) out.push([k, p]);
+    };
+    if (value instanceof Map) {
+      for (const [k, v] of value) {
+        if (!budget.take()) break;
+        if (!['string', 'number', 'boolean', 'bigint'].includes(typeof k)) continue;
+        visit(String(k), () => v);
+      }
+      return Object.fromEntries(out);
+    }
+    for (const k of Object.keys(value)) {
+      if (!budget.take()) return Object.fromEntries(cutMedia(value, out));
+      visit(k, () => (value as Record<string, unknown>)[k]);
+    }
+    return Object.fromEntries(out);
   } finally {
     path.pop();
   }
 }
 
 /** Safe shared container policy; byte leaves and cyclic edges are omitted. */
-export function stripBinary(value: unknown): unknown {
-  const normal = plain(value, [], true);
+export function stripBinary(value: unknown, budget = new Budget(), path: object[] = []): unknown {
+  const normal = plain(value, path, true, budget);
   return isBytes(normal) ? undefined : stripNormal(normal);
+}
+
+/**
+ * One entry of a bag as {@link stripBinary} of the whole bag has it, copied unbudgeted: `present` is
+ * false when the whole-bag copy leaves the entry out (a function, undefined, native bytes).
+ */
+export function stripEntry(value: unknown, bag: object): { present: boolean; value?: unknown } {
+  const normal = plain(value, [bag], true, new Budget(Infinity));
+  if (normal === undefined || isBytes(normal)) return { present: false };
+  return { present: true, value: stripNormal(normal) };
+}
+
+/** {@link stripBinary} of an already captured value, each distinct container stripped once (see `shared`). */
+export function stripShared(value: unknown, shared: Map<object, unknown>): unknown {
+  return isBytes(value) ? undefined : stripNormal(value, shared);
+}
+
+/** {@link stripBinary} of each entry on its own, so each has its own budget; undefined entries go. */
+export function stripEach<R>(record: R): R {
+  if (record === null || typeof record !== 'object') return record;
+  // A media marker on the record itself still removes its payload keys, as for the whole.
+  const media = isMedia(record as Record<string, unknown>);
+  return Object.fromEntries(
+    Object.entries(record).flatMap(([k, v]): Array<[string, unknown]> => {
+      if (media && PAYLOAD_KEYS.has(k)) return [];
+      const stripped = stripBinary(v, new Budget(), [record]); // as a level of the whole
+      return stripped === undefined ? [] : [[k, stripped]];
+    }),
+  ) as R;
 }

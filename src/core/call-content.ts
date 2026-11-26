@@ -1,5 +1,5 @@
 import { captureValue } from './capture-value.js';
-import { plain, stripBinary } from './normalize.js';
+import { Budget, plain, stripBinary, stripEach } from './normalize.js';
 export { plain, stripBinary } from './normalize.js';
 // `captureContent` and either `emitLlmCalls` or `emitSpans` opt in to GenAI per-call content.
 import { debugError } from './debug.js';
@@ -121,13 +121,21 @@ export function captureCallContent(
     }
   }
   return captureValue(
-    fields,
-    (resolved, resolve) => {
-      const view = (resolved ?? {}) as typeof call;
+    undefined,
+    (_root, resolve) => {
+      // Each content field is its own captured value, with its own budget.
+      const view: typeof call = {};
+      for (const key of Object.keys(fields) as Array<keyof typeof call>) {
+        const resolved = resolve(fields[key]);
+        if (resolved !== undefined) view[key] = resolved;
+      }
       resolvedView?.(view, resolve);
       return buildCallContent(view);
     },
     captured,
+    undefined,
+    // Each content field is detached on its own, so a large one cannot cut another.
+    stripEach,
   );
 }
 
@@ -160,14 +168,28 @@ function buildCallContent(call: {
     if (text !== undefined) content.outputText = text;
   });
   attempt(() => {
-    const raw = plain(call.outputToolCalls);
-    if (!Array.isArray(raw)) return;
-    const calls = raw.flatMap((t): GenAiToolCall[] => {
-      if (!isObject(t) || typeof t.name !== 'string' || t.name === '') return [];
-      return t.arguments === undefined
-        ? [{ name: t.name }]
-        : [{ name: t.name, arguments: parseToolValue(t.arguments) }];
-    });
+    // One budget for the field, counting each value once in the output's shape: the call, its name,
+    // its arguments when present, and what those hold (parsed JSON text instead of the text itself).
+    const field = call.outputToolCalls;
+    if (!Array.isArray(field)) return;
+    const budget = new Budget();
+    const calls: GenAiToolCall[] = [];
+    for (const t of field as unknown[]) {
+      if (!budget.take()) break;
+      if (!isObject(t) || typeof t.name !== 'string' || t.name === '') continue;
+      if (!budget.take() || (t.arguments !== undefined && !budget.take())) break;
+      // Seeded with the field and the call, so nesting counts from the field.
+      const copied = plain(t.arguments, [field, t], false, budget);
+      if (copied === undefined) calls.push({ name: t.name });
+      else if (typeof copied !== 'string') calls.push({ name: t.name, arguments: copied });
+      else {
+        const parsed = parseToolValue(copied);
+        calls.push({
+          name: t.name,
+          arguments: parsed === copied ? parsed : plain(parsed, [field, t], false, budget),
+        });
+      }
+    }
     if (!calls.length) return;
     const hit = { cut: false };
     const masked = maskValue(capStrings(stripBinary(calls), hit)) as GenAiToolCall[] | undefined;

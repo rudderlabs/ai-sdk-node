@@ -3331,7 +3331,7 @@ export class Interaction {
           if (extra && typeof extra === 'object' && !Array.isArray(extra))
             outcome.properties = resolve
               ? guardEventProperties(
-                  resolve(extra) as Record<string, unknown> | undefined,
+                  stripBinary(resolve(extra)) as Record<string, unknown> | undefined,
                   this.capture,
                   TOOL_EVENT_RESERVED,
                 )

@@ -1,4 +1,4 @@
-import { captureValue } from '../core/capture-value.js';
+import { captureBlocks, captureValue } from '../core/capture-value.js';
 /**
  * Claude Agent SDK integration: `@rudderstack/ai/claude-agent-sdk`.
  *
@@ -627,8 +627,11 @@ export class ResultRecorder {
       const draft = m.id ? this.#turnMessages.get(m.id)?.draft : undefined;
       if (draft)
         interaction.captureCallback(() =>
-          captureValue(m.content, (resolved, resolve) => {
-            draftBlocks(draft, resolved, (id, prompt) => {
+          captureValue(undefined, (_unused, resolve) => {
+            const blocks = Array.isArray(m.content)
+              ? (m.content as unknown[]).map((block) => resolve(block)) // each its own captured value
+              : resolve(m.content);
+            draftBlocks(draft, blocks, (id, prompt) => {
               if (!this.#taskPrompts.has(id)) this.#taskPrompts.set(id, prompt);
             });
             this.captureSpans?.(interaction, resolve);
@@ -734,7 +737,7 @@ export class ResultRecorder {
     const thread = this.#thread(user.parent_tool_use_id ?? undefined);
     this.#commit(thread);
     thread.history.push(
-      ...interaction.captureCallback(() => userMessages(captureValue(user.message.content))),
+      ...interaction.captureCallback(() => userMessages(captureBlocks(user.message.content))),
     );
   }
 
