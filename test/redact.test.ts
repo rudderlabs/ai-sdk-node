@@ -2,7 +2,9 @@ import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import { aiInteraction, configure, maskText, trackAction } from '../src/index.ts';
 import {
+  FOLD_CACHE_MAX,
   FORMAT_CHARACTERS,
+  foldCacheSize,
   maskBuiltIn,
   maskSpans,
   ownSpans,
@@ -243,5 +245,16 @@ describe('masking of opt-in text fields', () => {
     await run();
     expect(texts(analytics)).toEqual([undefined, undefined, undefined]);
     expect(calls).toBe(0);
+  });
+});
+
+describe('fold cache', () => {
+  it('stays bounded however many distinct code points it sees', () => {
+    let text = '';
+    for (let cp = 0x4e00; cp < 0x4e00 + FOLD_CACHE_MAX + 500; cp++)
+      text += String.fromCodePoint(cp) + '\u200b';
+    for (let i = 0; i < text.length; i += 30_000) maskBuiltIn(text.slice(i, i + 30_000));
+    expect(foldCacheSize()).toBeLessThanOrEqual(FOLD_CACHE_MAX);
+    expect(maskBuiltIn('\u9fa5\u200b4111 1111 1111 1111')).toBe('\u9fa5\u200b[card]');
   });
 });

@@ -268,14 +268,19 @@ const NON_ASCII = /[\u0080-\uffff]/;
 // How one code point folds: 0 not seen yet, 1 unchanged, 2 dropped or changed (see `foldOf`).
 const bmpClass = new Uint8Array(0x10000);
 bmpClass.fill(1, 0, 0x80);
+// Code points the cache remembers; later ones are recomputed on each lookup, so memory stays bounded.
+export const FOLD_CACHE_MAX = 8192;
 const foldCache = new Map<number, string>();
+
+/** Number of cached folds. Exported for tests. */
+export const foldCacheSize = (): number => foldCache.size;
 
 /** What a code point becomes in the folded view: '' for a format character, else its own NFKC form. */
 function foldOf(cp: number): string {
   let folded = foldCache.get(cp);
   if (folded === undefined) {
     folded = FORMAT_SET.has(cp) ? '' : String.fromCodePoint(cp).normalize('NFKC');
-    foldCache.set(cp, folded);
+    if (foldCache.size < FOLD_CACHE_MAX) foldCache.set(cp, folded);
   }
   return folded;
 }
