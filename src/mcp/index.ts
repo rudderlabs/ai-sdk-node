@@ -5,7 +5,7 @@ import {
   type DeliveredMessage,
 } from './write-observer.js';
 import { captureValue, hasSerializer } from '../core/capture-value.js';
-import { stripBinary } from '../core/normalize.js';
+import { Budget, stripBinary } from '../core/normalize.js';
 /**
  * MCP server integration: `@rudderstack/ai/mcp`.
  *
@@ -1749,58 +1749,80 @@ class Connection {
     const run = (): ((written: boolean, delivered?: DeliveredMessage) => void) => {
       const error = isObject(message.error) ? message.error : undefined;
       const result: Json = isObject(message.result) ? message.result : {};
-      if (!error && pending.method === 'tools/call' && result.resultType === 'input_required') {
-        this.inputRequired(pending, result);
-        return () => undefined;
-      }
-      const failed =
-        error !== undefined || (pending.method === 'tools/call' && result.isError === true);
-      const status = failed ? 'error' : 'success';
-      // Classification and rules use the same original/descriptor-copy shapes as base.
-      const props: Json = error
-        ? { error_type: errorTypeForCode(error.code) }
-        : pending.method === 'tools/call'
-          ? { is_error_result: failed }
-          : {};
-      if (!error && failed) {
-        const invalid = invalidArguments(pending.inputSchema, pending.args);
-        if (invalid.length) props.invalid_arguments = registeredNames(invalid, pending.inputSchema);
-        props.error_type =
-          classifyToolError(this.options, pending.name, result) ??
-          (invalid.length ? 'invalid_request' : 'api_error');
-      }
-      let declaredBuilder:
-        | ((resolve: (value: unknown) => unknown, delivered?: Json) => (() => void) | undefined)
-        | undefined;
-      if (pending.method === 'tools/call')
-        this.declaredEvent(
-          pending,
-          error ? undefined : result,
-          status,
-          true,
-          undefined,
-          (build) => {
-            declaredBuilder = build;
-          },
-        );
-      const finish = (resolve: (value: unknown) => unknown, delivered?: Json): void => {
-        const declared = declaredBuilder?.(resolve, delivered);
-        declaredBuilder = undefined;
-        this.finish(pending, props, undefined, status, declared ?? (() => undefined));
+      // A result with its own serializer reports its status from what the serializer produced: the
+      // wire form, or else the capture's copy. Fields the serializer left out are not restored.
+      const deferred = !error && pending.method === 'tools/call' && hasSerializer(result);
+      /** The status, props and event builder for `seen`, the result whose fields drive them. */
+      const begin = (seen: Json) => {
+        const failed =
+          error !== undefined || (pending.method === 'tools/call' && seen.isError === true);
+        const status = failed ? 'error' : 'success';
+        // Classification and rules use the same original/descriptor-copy shapes as base.
+        const props: Json = error
+          ? { error_type: errorTypeForCode(error.code) }
+          : pending.method === 'tools/call'
+            ? { is_error_result: failed }
+            : {};
+        if (!error && failed) {
+          const invalid = invalidArguments(pending.inputSchema, pending.args);
+          if (invalid.length)
+            props.invalid_arguments = registeredNames(invalid, pending.inputSchema);
+          props.error_type =
+            classifyToolError(this.options, pending.name, seen) ??
+            (invalid.length ? 'invalid_request' : 'api_error');
+        }
+        let declaredBuilder:
+          | ((resolve: (value: unknown) => unknown, delivered?: Json) => (() => void) | undefined)
+          | undefined;
+        if (pending.method === 'tools/call')
+          this.declaredEvent(
+            pending,
+            error ? undefined : result,
+            status,
+            true,
+            undefined,
+            (build) => {
+              declaredBuilder = build;
+            },
+          );
+        const finish = (resolve: (value: unknown) => unknown, delivered?: Json): void => {
+          const declared = declaredBuilder?.(resolve, delivered);
+          declaredBuilder = undefined;
+          this.finish(pending, props, undefined, status, declared ?? (() => undefined));
+        };
+        return { failed, props, finish, hasDeclared: () => declaredBuilder !== undefined };
       };
+      const inputRequired = (seen: Json): boolean => {
+        if (error || pending.method !== 'tools/call' || seen.resultType !== 'input_required')
+          return false;
+        this.inputRequired(pending, seen);
+        return true;
+      };
+      let early: ReturnType<typeof begin> | undefined;
+      if (!deferred) {
+        if (inputRequired(result)) return () => undefined;
+        early = begin(result);
+      }
       return (written, delivered) => {
         const capture = () => {
           if (!written) {
             // Base emits failed-response accounting after a failed write, but no result is captured.
-            finish(() => undefined);
+            if (!early && inputRequired(result)) return;
+            (early ?? begin(result)).finish(() => undefined);
             return;
           }
           const wire = delivered?.message;
           const captured: unknown = wire ? (error ? wire.error : wire.result) : (error ?? result);
+          let state = early;
+          if (deferred && wire) {
+            const seen = isObject(wire.result) ? wire.result : {};
+            if (inputRequired(seen)) return;
+            state = begin(seen);
+          }
           // Seed aliases from final bytes so rule-returned result references reuse wire content.
           const aliases: Array<readonly [object, unknown]> = [];
           // Parsed bytes keep no identities: pair the result's descendants with what was sent.
-          if (wire && delivered?.serialized && declaredBuilder && !error)
+          if (wire && delivered?.serialized && state?.hasDeclared() && !error)
             deliveredAliases(result, captured, aliases, new Set());
           if (
             wire &&
@@ -1821,11 +1843,22 @@ class Connection {
           }
           captureValue(
             captured,
-            (resolved, resolve, size) => {
+            (resolved, resolve, size, _failed, cut) => {
               const view = isObject(resolved) ? resolved : {};
+              if (!state) {
+                if (inputRequired(view)) return;
+                state = begin(view);
+              }
+              const { failed, props, finish } = state;
               if (!error) {
-                if (pending.method === 'tools/call')
-                  Object.assign(props, resultStats((stripBinary(view) as Json | undefined) ?? {}));
+                if (pending.method === 'tools/call') {
+                  // Once the budget cut the copy, content types and pagination come from the
+                  // whole result (as isError does); within it, from the copy.
+                  const copy = new Budget();
+                  const shown = stripBinary(view, copy) as Json | undefined;
+                  const whole = cut() || copy.cut ? captured : undefined;
+                  Object.assign(props, resultStats((isObject(whole) ? whole : shown) ?? {}));
+                }
                 const bytes = size(captured);
                 if (bytes !== undefined) {
                   props.result_size_bytes = bytes;

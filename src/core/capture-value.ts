@@ -204,6 +204,8 @@ export function captureValue<T = unknown>(
     resolve: (value: unknown) => unknown,
     size: (value: unknown, stringAsText?: boolean) => number | undefined,
     walkFailed: boolean,
+    /** Whether the budget cut any value walked so far. */
+    cut: () => boolean,
   ) => T,
   captured: ReadonlyArray<readonly [object, unknown]> | WeakMap<object, unknown> = [],
   remembered?: WeakMap<object, unknown>,
@@ -228,8 +230,10 @@ export function captureValue<T = unknown>(
   const remember = (value: object, output: Resolved): void => {
     if (!cut.has(value)) memo.set(value, output);
   };
+  let anyCut = false;
   const spent = (): boolean => {
     if (budget.take()) return false;
+    anyCut = true;
     for (const open of path) cut.add(open);
     return true;
   };
@@ -475,7 +479,7 @@ export function captureValue<T = unknown>(
   };
   try {
     const resolved = resolve(value);
-    return detach(build ? build(resolved, resolve, size, walkFailed) : resolved) as T;
+    return detach(build ? build(resolved, resolve, size, walkFailed, () => anyCut) : resolved) as T;
   } finally {
     if (remembered) {
       // One pass: each distinct container is stripped once and reused where it appears; consumers

@@ -631,6 +631,22 @@ describe('an MCP tool result with a large _meta before isError', () => {
     return props;
   };
   const meta = () => ({ big: Array.from({ length: MAX_NODES + 1_000 }, () => 0) });
+  it('reads content types and pagination from the whole result once the copy is cut', async () => {
+    const props = await run({
+      _meta: { rows: Array.from({ length: MAX_NODES + 5 }, () => 0) },
+      content: [{ type: 'text', text: 'hi' }],
+      structuredContent: { nextCursor: 'page-2' },
+    });
+    expect(props.result_content_types).toEqual(['text', 'structured']);
+    expect(props.result_paginated).toBe(true);
+  });
+  it('reports the status a root serializer produces, not the raw object', async () => {
+    const hidden = await run({ isError: true, toJSON: () => ({ content: [], isError: false }) });
+    expect(hidden.tool_status).toBe('success');
+    const shown = await run({ toJSON: () => ({ content: [], isError: true }) });
+    expect(shown.tool_status).toBe('error');
+    expect(shown.is_error_result).toBe(true);
+  });
   it.each([
     ['a plain object', () => ({ content: [], _meta: meta(), isError: true })],
     ['a serializer on _meta', () => ({ content: [], _meta: { toJSON: meta }, isError: true })],
