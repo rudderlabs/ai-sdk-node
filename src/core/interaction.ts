@@ -1309,16 +1309,17 @@ export class Interaction {
       if (typeof interactionOwners.watch === 'function') interactionOwners.watch(this);
       return;
     }
+    let binding: { current: Interaction } | undefined;
     if (previous) {
       const original = previous.ref.deref();
       if (original && token) {
-        const binding = state.interactionContinuations.get(original) ?? { current: this };
+        binding = state.interactionContinuations.get(original) ?? { current: this };
         binding.current = this;
         state.interactionContinuations.set(original, binding);
         state.interactionContinuations.set(this, binding);
       }
     }
-    if (previous) interactionOwners.restore(this, previous, token);
+    if (previous) interactionOwners.restore(this, previous, token, binding);
     else interactionOwners.register(this);
     if (resume && r) {
       safe(() => this.#restorePending(r), 'Interaction.restore');

@@ -178,4 +178,33 @@ describe.each(['simple', 'batch'] as const)('%s single tenant restore control', 
       }
     },
   );
+
+  // A late ID resolves like a pinned owner: the held original stands for its restored run, which
+  // ended, so the span drops instead of reviving the original (review R4).
+  it.each(kinds)(
+    'original held after its restored run ended: a late-ID %s span does not revive it',
+    async (kind) => {
+      setup(false);
+      const ca = client();
+      const { provider, tracer } = processorFor(processor);
+      const a = new Interaction({ ...identity(), analytics: ca });
+      const restored = new Interaction({ resume: a.pause()!, analytics: ca });
+      try {
+        restored.end();
+        const { 'rudderstack.interaction_id': id, ...rest } = attrs(a.id, 'A_PRIVATE', kind);
+        const span = tracer.startSpan('A late private', { attributes: rest }, ROOT_CONTEXT);
+        span.setAttribute('rudderstack.interaction_id', id);
+        span.end();
+        expect(a.paused, 'the paused original was resumed by the span').toBe(true);
+        a.end();
+        await provider.forceFlush();
+        expect(JSON.stringify(ca.events)).not.toContain('A_PRIVATE');
+        expect(calls(ca, kind)).toBe(0);
+      } finally {
+        restored.end();
+        a.end();
+        await provider.shutdown();
+      }
+    },
+  );
 });

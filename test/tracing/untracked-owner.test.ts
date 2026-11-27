@@ -1,12 +1,12 @@
 import { ROOT_CONTEXT } from '@opentelemetry/api';
 import { BasicTracerProvider } from '@opentelemetry/sdk-trace-base';
 import { describe, expect, it } from 'vitest';
-import { configure, Interaction } from '../../src/index.ts';
+import { configure, currentInteraction, Interaction, joinInteraction } from '../../src/index.ts';
 import { interactionOwners } from '../../src/core/state.ts';
 import { createSpanProcessor } from '../../src/tracing/setup.ts';
 import type { FakeAnalytics } from '../helpers.ts';
 import { collect } from './completed-owner-helpers.ts';
-import { attrs, client, identity, setup } from './duplicate-id-helpers.ts';
+import { attrs, client, identity, portable, setup } from './duplicate-id-helpers.ts';
 
 // SDK-7017: a run refused at maxOpenInteractions sends nothing, but its detached spans name the
 // same ID as a tracked tenant's run and must never reach that tenant.
@@ -82,6 +82,26 @@ describe.each(['simple', 'batch'] as const)('%s run refused at the cap', (proces
       b.end();
       refused.end();
       next?.end();
+    }
+  });
+
+  // A refused run is no restore candidate: a token-less restore beside it must not mark the
+  // tracked run ambiguous for joinInteraction (review R2).
+  it('a token-less restore beside a refused run leaves the tracked run joinable', () => {
+    start(processor);
+    const a = new Interaction({ ...identity(), analytics: client() });
+    const snapshot = portable(a.pause());
+    const b = new Interaction({ ...identity(), analytics: client() });
+    const restored = new Interaction({ resume: snapshot, analytics: client() });
+    try {
+      b.end();
+      restored.end();
+      a.resume();
+      expect(joinInteraction({ interactionId: a.id }, () => currentInteraction())).toBe(a);
+    } finally {
+      a.end();
+      b.end();
+      restored.end();
     }
   });
 

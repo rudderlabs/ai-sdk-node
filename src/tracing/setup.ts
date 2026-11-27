@@ -13,7 +13,7 @@ import { NodeTracerProvider, type NodeTracerConfig } from '@opentelemetry/sdk-tr
 import { pendingClassifications } from '../core/classify.js';
 import { currentContext, currentInteraction } from '../core/context.js';
 import { resolveIdentity, type CookieIdentity } from '../core/cookies.js';
-import { reportError, safe } from '../core/debug.js';
+import { reportError, safe, warnOnce } from '../core/debug.js';
 import { sdkOwnsCall } from '../core/span.js';
 import {
   continuedInteraction,
@@ -155,6 +155,9 @@ function aiContextAttributes(
   return out;
 }
 
+const LATE_ID_REGISTRY =
+  'an older copy of @rudderstack/ai loaded first owns the shared interaction registry; spans that get their interaction ID after they start are dropped from product events';
+
 /** Delegate with AI-context identity, classification waits and an additional client force-flush. */
 class RudderStackSpanProcessor implements SpanProcessor {
   constructor(
@@ -230,12 +233,12 @@ class RudderStackSpanProcessor implements SpanProcessor {
             ? interactionOwners.uniqueLookup(id)
             : undefined;
       if (this.analytics !== false && id) this.#productOwners.set(span, owner ?? null);
-      else if (this.analytics !== false)
-        // An older copy's shared registry has no retirement clock.
-        this.#lateStarts.set(
-          span,
-          typeof interactionOwners.retiredSince === 'function' ? interactionOwners.tick : -1,
-        );
+      else if (this.analytics !== false) {
+        // An older copy's shared registry has no retirement clock: its late IDs drop.
+        const clock = typeof interactionOwners.retiredSince === 'function';
+        if (!clock) warnOnce('tracing:late-id-registry', LATE_ID_REGISTRY);
+        this.#lateStarts.set(span, clock ? interactionOwners.tick : -1);
+      }
       if (
         this.analytics !== false &&
         owner === ambient &&
@@ -339,10 +342,12 @@ class RudderStackSpanProcessor implements SpanProcessor {
    * resolves as before.
    */
   #lateOwner(span: ReadableSpan, id: string): Interaction | null {
-    // Look up first: it records collected owners as retired.
-    const owner = interactionOwners.uniqueLookup(id) ?? null;
+    // Look up first: it records collected owners as retired. A restored original stands for its
+    // newest restored run, as a pinned owner does.
+    const owner = continuedInteraction(interactionOwners.uniqueLookup(id));
+    if (!owner || owner.ended) return null;
     const started = this.#lateStarts.get(span);
-    if (started === undefined || !owner) return owner;
+    if (started === undefined) return owner;
     return typeof interactionOwners.retiredSince === 'function' &&
       !interactionOwners.retiredSince(id, started)
       ? owner

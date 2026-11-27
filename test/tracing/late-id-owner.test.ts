@@ -2,8 +2,9 @@ import { ROOT_CONTEXT } from '@opentelemetry/api';
 import { BasicTracerProvider } from '@opentelemetry/sdk-trace-base';
 import { describe, expect, it } from 'vitest';
 import { Interaction, type PausedInteraction } from '../../src/index.ts';
+import { interactionOwners } from '../../src/core/state.ts';
 import { createSpanProcessor } from '../../src/tracing/setup.ts';
-import type { FakeAnalytics } from '../helpers.ts';
+import { captureWarnings, type FakeAnalytics } from '../helpers.ts';
 import { collect } from './completed-owner-helpers.ts';
 import { attrs, client, identity, setup } from './duplicate-id-helpers.ts';
 
@@ -226,4 +227,116 @@ describe.each(['simple', 'batch'] as const)('%s late interaction ID (S3)', (proc
       }
     },
   );
+
+  // Chain O -> C1 -> C2: whichever link is collected first, the run continues in C2 (review R3).
+  it.skipIf(!globalThis.gc).each(['C1 then O', 'O then C1'] as const)(
+    'span across a restore chain whose links are collected %s reaches the newest run',
+    async (order) => {
+      setup(false);
+      const ca = client();
+      const provider = new BasicTracerProvider({
+        spanProcessors: [createSpanProcessor({ processor, productEvents: true })],
+      });
+      const { 'rudderstack.interaction_id': id, ...rest } = attrs('1', 'LATE_PRIVATE');
+      const held = new Map<'o' | 'c1', Interaction>();
+      const { span, c2 } = (() => {
+        const o = new Interaction({ ...identity(), analytics: ca });
+        const span = provider
+          .getTracer('late-id-owner')
+          .startSpan('no ID yet', { attributes: rest }, ROOT_CONTEXT);
+        const c1 = new Interaction({ resume: o.pause()!, analytics: ca });
+        const c2 = new Interaction({ resume: c1.pause()!, analytics: ca });
+        held.set('o', o).set('c1', c1);
+        return { span, c2 };
+      })();
+      try {
+        for (const link of order === 'C1 then O'
+          ? (['c1', 'o'] as const)
+          : (['o', 'c1'] as const)) {
+          const ref = new WeakRef(held.get(link)!);
+          held.delete(link);
+          await collect();
+          expect(ref.deref()).toBeUndefined();
+        }
+        span.setAttribute('rudderstack.interaction_id', id);
+        span.end();
+        c2.end();
+        await provider.forceFlush();
+        expectRestoredReceived(ca, 'model');
+      } finally {
+        span.end();
+        c2.end();
+        await provider.shutdown();
+      }
+    },
+  );
+
+  // An original the app resumes runs on its own, so its later end is a retirement even while its
+  // restored run is live (as in Go and Python).
+  it.each(['model', 'tool'] as const)(
+    '%s span drops when a resumed original ends while its restored run is live',
+    async (kind) => {
+      setup(false);
+      const ca = client();
+      const provider = new BasicTracerProvider({
+        spanProcessors: [createSpanProcessor({ processor, productEvents: true })],
+      });
+      const a = new Interaction({ ...identity(), analytics: ca });
+      const restored = new Interaction({ resume: a.pause()!, analytics: ca });
+      const { 'rudderstack.interaction_id': id, ...rest } = attrs('1', 'LATE_PRIVATE', kind);
+      const span = provider
+        .getTracer('late-id-owner')
+        .startSpan('no ID yet', { attributes: rest }, ROOT_CONTEXT);
+      try {
+        a.resume();
+        a.end();
+        span.setAttribute('rudderstack.interaction_id', id);
+        span.end();
+        restored.end();
+        await provider.forceFlush();
+        expect(JSON.stringify(ca.events)).not.toContain('LATE_PRIVATE');
+        expect(calls(ca, kind === 'tool' ? 'tool_call_count' : 'llm_call_count')).toBe(0);
+      } finally {
+        span.end();
+        a.end();
+        restored.end();
+        await provider.shutdown();
+      }
+    },
+  );
+});
+
+// An older copy's shared registry has no retirement clock: late-ID spans drop (fail closed) and
+// the processor says so once.
+it('an older shared registry drops late-ID spans and warns once', async () => {
+  setup(false);
+  const ca = client();
+  const registry = interactionOwners as unknown as Record<string, unknown>;
+  const keys = ['watch', 'tick', 'retiredSince'];
+  for (const key of keys)
+    Object.defineProperty(registry, key, { value: undefined, configurable: true });
+  const provider = new BasicTracerProvider({
+    spanProcessors: [createSpanProcessor({ processor: 'simple', productEvents: true })],
+  });
+  const a = new Interaction({ ...identity(), analytics: ca });
+  const { 'rudderstack.interaction_id': id, ...rest } = attrs('1', 'LATE_PRIVATE');
+  try {
+    const warnings = await captureWarnings(() => {
+      for (let n = 0; n < 2; n++) {
+        const span = provider
+          .getTracer('late-id-owner')
+          .startSpan('no ID yet', { attributes: rest }, ROOT_CONTEXT);
+        span.setAttribute('rudderstack.interaction_id', id);
+        span.end();
+      }
+    });
+    a.end();
+    await provider.forceFlush();
+    expect(warnings.filter((w) => w.includes('older copy'))).toHaveLength(1);
+    expect(calls(ca, 'llm_call_count')).toBe(0);
+  } finally {
+    for (const key of keys) Reflect.deleteProperty(registry, key);
+    a.end();
+    await provider.shutdown();
+  }
 });
