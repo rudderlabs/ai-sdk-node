@@ -216,6 +216,11 @@ function clientId(value: unknown): string | undefined {
   return CLIENT_ID.test(id) && /[1-9A-Fa-f]/.test(id) ? id : undefined;
 }
 
+/** `mcp_session_id`: the transport's issued ID as is; else the client's header, only when ID-shaped. */
+export function sessionIdFrom(issued: unknown, header: unknown): string | undefined {
+  return (typeof issued === 'string' ? opaque(issued) : undefined) ?? clientId(header);
+}
+
 /** `interaction_id` and `trace_id` from a request's `_meta`; nothing else is read. */
 export function joinIds(meta: unknown): { interactionId?: string; traceId?: string } {
   if (!isObject(meta)) return {};
@@ -269,9 +274,8 @@ const CONTENT_TYPES = new Set(['text', 'image', 'audio', 'resource_link', 'resou
 export const byteSize = (value: unknown): number =>
   Buffer.byteLength(JSON.stringify(value ?? null) ?? 'null', 'utf8');
 
-/** Size, rough token count, content types and pagination of a `tools/call` result. Never its content. */
-export function resultStats(result: Json): Json {
-  const size = byteSize(result);
+/** Content types and pagination of a `tools/call` result: a few top-level keys, never its content. */
+export function resultSignals(result: Json): Json {
   const types: string[] = [];
   for (const block of Array.isArray(result.content) ? result.content : []) {
     const type: unknown = (block as Json | null)?.type;
@@ -281,12 +285,20 @@ export function resultStats(result: Json): Json {
   if (result.structuredContent !== undefined) types.push('structured');
   const structured = isObject(result.structuredContent) ? result.structuredContent : {};
   return {
-    result_size_bytes: size,
-    result_tokens_estimate: Math.floor(size / 4),
     result_content_types: types,
     result_paginated: Boolean(
       str(result.nextCursor) ?? str(structured.nextCursor) ?? str(structured.next_cursor),
     ),
+  };
+}
+
+/** Size, rough token count, content types and pagination of a `tools/call` result. Never its content. */
+export function resultStats(result: Json): Json {
+  const size = byteSize(result);
+  return {
+    result_size_bytes: size,
+    result_tokens_estimate: Math.floor(size / 4),
+    ...resultSignals(result),
   };
 }
 

@@ -17,6 +17,7 @@ import {
   wasRecorded,
 } from '../core/errors.js';
 import {
+  recordInteractionCall,
   currentCallDetails,
   interactionForCall,
   withCallDetails,
@@ -566,7 +567,13 @@ export function buildInterceptor(spec: InterceptorSpec): Interceptor {
             return;
           }
           withCallDetails(scopedDetails, () =>
-            interaction.recordCall({ provider, model, errorType, integration, startedAt }),
+            recordInteractionCall(interaction, {
+              provider,
+              model,
+              errorType,
+              integration,
+              startedAt,
+            }),
           );
           markRecorded(err, errorType);
           if (ephemeral)
@@ -1045,7 +1052,7 @@ export class BaseStreamObserver implements StreamObserver {
       if (errorType !== 'cancelled') {
         if (!wasRecorded(err)) {
           // Tokens seen before a provider error or a cut-off are reported, unpriced.
-          this.interaction.recordCall({
+          recordInteractionCall(this.interaction, {
             provider: this.provider,
             model: this.model,
             requestedModel: this.requestedModel,
@@ -1101,7 +1108,7 @@ export class BaseStreamObserver implements StreamObserver {
       end = 'cancelled';
     }
     const cancelled = end === 'cancelled';
-    const recorded = this.interaction.recordCall({
+    const recorded = recordInteractionCall(this.interaction, {
       integration: this.integration,
       provider: this.provider,
       model: this.model,

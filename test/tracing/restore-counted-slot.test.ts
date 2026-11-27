@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { Interaction } from '../../src/index.ts';
 import { interactionOwners } from '../../src/core/state.ts';
-import { portable } from './duplicate-id-helpers.ts';
 import { setup } from '../helpers.ts';
 
 const call = { provider: 'openai', model: 'mock', inputTokens: 2, outputTokens: 3 };
@@ -14,7 +13,7 @@ function counted(owners: Interaction[]): void {
 describe.each(['in-process', 'JSON'])('restore counted slot: %s snapshot', (format) => {
   function pause(a: Interaction) {
     const snapshot = a.pause()!;
-    return format === 'JSON' ? portable(snapshot) : snapshot;
+    return format === 'JSON' ? (JSON.parse(JSON.stringify(snapshot)) as typeof snapshot) : snapshot;
   }
   function configureLimit() {
     setup({ limits: { maxOpenInteractions: 1, interactionTtlMs: 60000 }, onError: () => {} });

@@ -60,6 +60,8 @@ To deliver more, raise `flushAt`, or spread the work over more processes. A larg
 
 See [Limits](configuration.md#limits) and [event size](events.md#events).
 
+Captured content keeps 64 levels of nesting and at most 100,000 values of each captured value (a context, a content field, a tool argument or result), counting a shared object at each place it appears; later values are left out. Input messages over that budget lose their newest messages, which the event size trim would otherwise keep. Only captured content is budgeted: `result_size_bytes`, MCP status and signals, and rule inputs are computed from the whole value exactly as before. They are exact up to 6.4 million values (64 times the budget); past that the work stops, which bounds a generated or endless value.
+
 ## Property tests
 
 `test/property/` runs [fast-check](https://fast-check.dev) properties with the unit tests:

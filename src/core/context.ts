@@ -1,6 +1,6 @@
 import { cookieHeader, rudderstackCookies } from './cookies.js';
 import { safe } from './debug.js';
-import { state, type AiContextValues } from './state.js';
+import { activeInteraction, state, type AiContextValues } from './state.js';
 import type { Interaction } from './interaction.js';
 
 export type { AiContextValues };
@@ -17,7 +17,7 @@ export type { AiContextValues };
  * ```
  */
 export function aiContext<T>(ctx: AiContextValues, fn: () => T): T {
-  const outer = state.contextStore.getStore() ?? {};
+  const outer = currentContext() ?? {};
   // Values the SDK cannot read are dropped: `fn` always runs.
   const merged =
     safe(() => {
@@ -32,15 +32,21 @@ export function aiContext<T>(ctx: AiContextValues, fn: () => T): T {
       }
       return next;
     }, 'aiContext') ?? outer;
+  const active = activeInteraction();
+  if (active && active !== state.interactionStore.getStore())
+    return state.interactionStore.run(active, () => state.contextStore.run(merged, fn));
   return state.contextStore.run(merged, fn);
 }
 
 /** The active `aiContext` values, if any. */
 export function currentContext(): AiContextValues | undefined {
-  return state.contextStore.getStore();
+  const active = activeInteraction();
+  return active && active !== state.interactionStore.getStore()
+    ? active.savedContext
+    : state.contextStore.getStore();
 }
 
 /** The active interaction, if any (inside `aiInteraction` or `interaction.run`). */
 export function currentInteraction(): Interaction | undefined {
-  return state.interactionStore.getStore();
+  return activeInteraction();
 }

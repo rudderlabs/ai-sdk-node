@@ -8,7 +8,8 @@ import { readField } from '../core/defensive.js';
  * @packageDocumentation
  */
 import { beginIntegrationSpan, type IntegrationSpan } from '../core/span.js';
-import { state } from '../core/state.js';
+import { continuedInteraction, interactionOwners, state } from '../core/state.js';
+import type { Slot } from '../core/interaction-registry.js';
 import { MAX_MASKED_CODE_POINTS } from '../core/redact.js';
 import { BaseCallbackHandler } from '@langchain/core/callbacks/base';
 import type { Serialized } from '@langchain/core/load/serializable';
@@ -449,8 +450,32 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
   get runCount(): number {
     return this.#runs.size;
   }
+  /** @internal Minimal finished identities retained, bounded independently of live runs. */
+  get finishedRunCount(): number {
+    return this.#finished.size;
+  }
   /** Recently finished run IDs: late descendants must not open empty root interactions. */
   readonly #closedRuns = new Set<string>();
+  // Retain only emitted lineage and a weak owner, never a completed run's content or span closure.
+  // The bounded IDs also support configs used in a join after the original interaction ended.
+  readonly #finished = new BoundedMap<
+    string,
+    {
+      interaction: WeakRef<Interaction>;
+      /** Binds a collected owner to the interaction restored from its own pause token. */
+      slot: Slot | undefined;
+      ctx?: { spanId: string; traceId: string; ended: boolean } | undefined;
+      agentName?: string | undefined;
+      parentTool?: string | undefined;
+    }
+  >('langchain.finishedRuns');
+
+  #parentSpan(runId: string | undefined) {
+    if (!runId) return undefined;
+    const live = this.#runs.get(runId)?.span;
+    const ctx = this.#finished.get(runId)?.ctx;
+    return live ?? (ctx ? { ctx } : undefined);
+  }
   /** Interactions whose end hook is registered. */
   readonly #hooked = new WeakSet<Interaction>();
   #swept = 0;
@@ -518,40 +543,59 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     }: { model?: boolean; resume?: boolean; runName?: string | undefined } = {},
   ): RunEntry | undefined {
     this.#sweep();
-    const parent = parentRunId ? this.#runs.get(parentRunId) : undefined;
-    if ((parentRunId && this.#closedRuns.has(parentRunId)) || parent?.interaction.ended) {
-      // Its own children are late too.
+    const finished = parentRunId ? this.#finished.get(parentRunId) : undefined;
+    // A saved config continues only into its own interaction, or the one restored from that
+    // interaction's own pause token. A public ID alone can belong to another tenant.
+    const restored = continuedInteraction(
+      finished?.interaction.deref() ?? finished?.slot?.restored?.deref(),
+    );
+    const parent: (Pick<RunEntry, 'interaction'> & Partial<RunEntry>) | undefined = parentRunId
+      ? (this.#runs.get(parentRunId) ??
+        (restored
+          ? {
+              interaction: restored,
+              agentName: finished?.agentName,
+              parentTool: finished?.parentTool,
+            }
+          : undefined))
+      : undefined;
+    // Start callbacks capture the invocation scope. An explicit child or join owns new work;
+    // framework parentage supplies lineage, and supplies an owner only without an active scope.
+    const current = currentInteraction();
+    const active = current && !current.ended ? current : undefined;
+    if (
+      !active &&
+      ((!parent && parentRunId && this.#closedRuns.has(parentRunId)) || parent?.interaction.ended)
+    ) {
       this.#rememberClosed(runId);
       return;
     }
     let entry: RunEntry;
-    if (parent) entry = { interaction: parent.interaction, owner: false, seen: Date.now() };
+    const interaction = active ?? parent?.interaction;
+    if (interaction) entry = { interaction, owner: false, seen: Date.now() };
     else {
-      const active = currentInteraction();
-      if (active && !active.ended) entry = { interaction: active, owner: false, seen: Date.now() };
-      else {
-        // A model run inside a run the handler never saw: it sits on the model constructor only.
-        // (In JS the parent run id is often absent then; LangGraph still tags its node.)
-        if (model && (parentRunId || metadata?.langgraph_node !== undefined))
-          warnOnce(
-            'langchain-unknown-parent',
-            'RudderStackCallbackHandler saw a model run whose parent run it never saw; pass the handler in the invoke/stream config, not the model constructor',
-          );
-        const interaction = startInteraction({
+      // A model run inside a run the handler never saw: it sits on the model constructor only.
+      if (model && (parentRunId || metadata?.langgraph_node !== undefined))
+        warnOnce(
+          'langchain-unknown-parent',
+          'RudderStackCallbackHandler saw a model run whose parent run it never saw; pass the handler in the invoke/stream config, not the model constructor',
+        );
+      entry = {
+        interaction: startInteraction({
           ...identityOf(metadata),
           trigger: this.#trigger,
-          // A LangGraph resume (Command) continues an answer; the user sent no new prompt.
           emitPrompt: this.#emitPrompt && !resume,
-          // Classified only when the app opens the interaction itself.
           classify: false,
           adapterAnalytics: this.#analytics,
-        });
-        entry = { interaction, owner: true, seen: Date.now() };
-      }
-      entry.interaction.adoptAnalytics(this.#analytics);
-      entry.interaction.integration ??= INTEGRATION;
-      this.#hook(entry.interaction);
+        }),
+        owner: true,
+        seen: Date.now(),
+      };
     }
+    entry.interaction.adoptAnalytics(this.#analytics);
+    entry.interaction.integration ??= INTEGRATION;
+    // A retained parent can outlive a pause, which consumes its previous end hook.
+    this.#hook(entry.interaction);
     entry.agentName =
       agentNameOf(metadata, tags) ?? parent?.agentName ?? this.#agentName ?? scalar(runName);
     entry.parentTool = parent?.tool?.name ?? parent?.parentTool;
@@ -573,6 +617,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       for (const [runId, entry] of this.#runs) {
         if (entry.interaction !== interaction) continue;
         this.#runs.delete(runId);
+        this.#rememberFinished(runId, entry);
         this.#rememberClosed(runId);
         if (entry.open) this.#recordCancelled(entry);
       }
@@ -620,6 +665,21 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
     if (oldest) this.#closedRuns.delete(oldest);
   }
 
+  #rememberFinished(runId: string, entry: RunEntry): void {
+    this.#finished.set(runId, {
+      interaction: new WeakRef(entry.interaction),
+      slot:
+        typeof interactionOwners.slotOf === 'function'
+          ? interactionOwners.slotOf(entry.interaction)
+          : undefined,
+      ctx: entry.span
+        ? { spanId: entry.span.ctx.spanId, traceId: entry.span.ctx.traceId, ended: true }
+        : undefined,
+      agentName: entry.agentName,
+      parentTool: entry.tool?.name ?? entry.parentTool,
+    });
+  }
+
   #finish(runId: string, end?: EndOptions, output?: unknown, spanError?: unknown): void {
     const entry = this.#runs.get(runId);
     this.#runs.delete(runId);
@@ -631,6 +691,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
         spanError ?? end?.errorType ?? (end?.status === 'cancelled' ? 'cancelled' : undefined),
       );
     }
+    this.#rememberFinished(runId, entry);
     this.#rememberClosed(runId);
     if (entry.owner) entry.interaction.end(end);
   }
@@ -663,7 +724,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
         entry.interaction,
         `chat ${entry.model ?? ''}`.trim(),
         'chat',
-        parentRunId ? this.#runs.get(parentRunId)?.span : undefined,
+        this.#parentSpan(parentRunId),
         { 'gen_ai.provider.name': entry.provider, 'gen_ai.request.model': entry.model },
       );
     entry.interaction.callStarted(INTEGRATION);
@@ -692,7 +753,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
           entry.interaction,
           runName ?? 'chain',
           'invoke_agent',
-          parentRunId ? this.#runs.get(parentRunId)?.span : undefined,
+          this.#parentSpan(parentRunId),
           entry.interaction.capturesSpanContent ? { 'gen_ai.input.messages': inputs } : {},
         );
     });
@@ -953,7 +1014,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
           entry.interaction,
           'retrieval',
           'retrieval',
-          parentRunId ? this.#runs.get(parentRunId)?.span : undefined,
+          this.#parentSpan(parentRunId),
           entry.interaction.capturesSpanContent ? { 'gen_ai.input.messages': _query } : {},
         );
     });
@@ -997,7 +1058,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
           entry.interaction,
           name ?? 'tool',
           'execute_tool',
-          parentRunId ? this.#runs.get(parentRunId)?.span : undefined,
+          this.#parentSpan(parentRunId),
           {
             'gen_ai.tool.name': name,
             ...(entry.interaction.capturesSpanContent

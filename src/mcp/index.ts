@@ -4,7 +4,7 @@ import {
   waitsForBatch,
   type DeliveredMessage,
 } from './write-observer.js';
-import { captureValue, hasSerializer } from '../core/capture-value.js';
+import { captureValue, hasSerializer, type TopLevel } from '../core/capture-value.js';
 import { stripBinary } from '../core/normalize.js';
 /**
  * MCP server integration: `@rudderstack/ai/mcp`.
@@ -76,7 +76,8 @@ import {
   mintId,
   names,
   opaque,
-  resultStats,
+  resultSignals,
+  sessionIdFrom,
   str,
   templateMatcher,
   type Json,
@@ -603,6 +604,53 @@ function completionEligible(message: Json, method: string): boolean | undefined 
  * Pairs `original` and its data-property descendants with their delivered JSON, stopping at a
  * value's own serializer, so a rule property selecting one reuses what the client received.
  */
+/**
+ * The fields a result's status signals and error text read (`content[].type` and `text`,
+ * `structuredContent`'s cursors, `nextCursor`, an error's `message`), taken from the whole value
+ * as the capture copy has them: after the same serializers, each property read once.
+ */
+function topLevel(top: TopLevel, captured: unknown): Json {
+  const text = (value: unknown, key: string): unknown => stripBinary(top.view(value, key));
+  const root = top.view(captured, '');
+  if (root === null || typeof root !== 'object' || Array.isArray(root)) return {};
+  const shown: Json = {};
+  const blocks: unknown[] = [];
+  const message = top.read(root, 'message');
+  if (message !== undefined) shown.message = text(message, 'message');
+  let content = top.view(top.read(root, 'content'), 'content');
+  if (content instanceof Set) content = Array.from(content);
+  if (Array.isArray(content)) {
+    shown.content = blocks;
+    for (let i = 0; i < content.length; i++) {
+      const block = top.view(top.read(content, i), String(i));
+      if (block === null || typeof block !== 'object' || Array.isArray(block)) {
+        blocks.push(block === null || typeof block !== 'object' ? undefined : []);
+        continue;
+      }
+      const entry: Json = {};
+      for (const key of ['type', 'text']) {
+        const field = top.read(block, key);
+        if (field !== undefined) entry[key] = text(field, key);
+      }
+      blocks.push(entry);
+    }
+  }
+  const structured = top.view(top.read(root, 'structuredContent'), 'structuredContent');
+  if (structured !== undefined) {
+    if (structured !== null && typeof structured === 'object' && !Array.isArray(structured)) {
+      const cursors: Json = {};
+      for (const key of ['nextCursor', 'next_cursor']) {
+        const field = top.read(structured, key);
+        if (field !== undefined) cursors[key] = text(field, key);
+      }
+      shown.structuredContent = cursors;
+    } else shown.structuredContent = structured;
+  }
+  const cursor = top.read(root, 'nextCursor');
+  if (cursor !== undefined) shown.nextCursor = text(cursor, 'nextCursor');
+  return shown;
+}
+
 function deliveredAliases(
   original: unknown,
   delivered: unknown,
@@ -788,11 +836,15 @@ class Connection {
     return this.wrapped.options;
   }
 
+  /** The `mcp_session_id` to send: an issued ID, else a client header only when ID-shaped. */
   sessionId(extra: unknown): string | undefined {
-    return opaque(this.rawSessionId(extra));
+    return sessionIdFrom(
+      this.transport.sessionId,
+      this.wrapped.adapter.header(extra, 'mcp-session-id'),
+    );
   }
 
-  /** The session id as sent, for state keys. */
+  /** The session id as received, for in-process state keys (a header is never sent unless ID-shaped). */
   rawSessionId(extra: unknown): string | undefined {
     return (
       (typeof this.transport.sessionId === 'string' && opaque(this.transport.sessionId)
@@ -874,7 +926,7 @@ class Connection {
       anonKey: id.raw?.userId ? '' : (id.raw?.anonymousId ?? ''),
       requestId: idKey(message.id),
       eventRequestId: eventRequestId(message.id),
-      scope: sessionId
+      scope: opaque(rawSession)
         ? `session:${rawSession}`
         : join.interactionId && `interaction:${String(rawInteraction)}`,
     };
@@ -1815,13 +1867,16 @@ class Connection {
               ]);
           }
           captureValue(
-            captured,
-            (resolved, resolve, size) => {
-              const view = isObject(resolved) ? resolved : {};
+            // No eager copy: only a rule's inputs resolve the result (`resolve(captured)` below).
+            undefined,
+            (_unused, resolve, size, _failed, top) => {
+              // Sizing walks the result in document order, so each serializer is first called as the
+              // copy's walk would have; the signals and the error text then reuse those outputs.
+              const bytes = error ? undefined : size(captured);
+              // What the signals and the error text read, as the copy has it, without copying.
+              const shown = topLevel(top, captured);
               if (!error) {
-                if (pending.method === 'tools/call')
-                  Object.assign(props, resultStats((stripBinary(view) as Json | undefined) ?? {}));
-                const bytes = size(captured);
+                if (pending.method === 'tools/call') Object.assign(props, resultSignals(shown));
                 if (bytes !== undefined) {
                   props.result_size_bytes = bytes;
                   if (pending.method === 'tools/call')
@@ -1832,7 +1887,7 @@ class Connection {
                 put(
                   props,
                   'error_message',
-                  errorMessage(error ? { error: view } : { result: view }),
+                  errorMessage(error ? { error: shown } : { result: shown }),
                 );
               finish(
                 (value) => (value === result ? resolve(captured) : resolve(value)),

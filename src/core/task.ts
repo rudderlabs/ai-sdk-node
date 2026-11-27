@@ -1,3 +1,4 @@
+import { currentContext } from './context.js';
 import { checkCaptureContent } from './capture.js';
 import { pendingClassifications } from './classify.js';
 import { debugError, reportError, RudderStackAiError, safe } from './debug.js';
@@ -9,7 +10,7 @@ import {
   type Interaction,
   type InteractionOptions,
 } from './interaction.js';
-import { interactionOwners, state } from './state.js';
+import { activeInteraction, interactionOwners, state } from './state.js';
 
 /** Options for {@link aiTask}. */
 export interface TaskOptions extends Omit<
@@ -52,7 +53,7 @@ export async function aiTask<T>(
 ): Promise<T> {
   checkCaptureContent(options);
   // A task never reads cookies, even when the caller passes them anyway.
-  const current = state.interactionStore.getStore();
+  const current = activeInteraction();
   const {
     flush = options?.parentInteractionId !== undefined || !current || current.ended,
     parentInteractionId,
@@ -67,7 +68,7 @@ export async function aiTask<T>(
     parentInteractionId === null ? undefined : (nonEmpty(parentInteractionId) ?? chained?.id);
   // A task acts as the system: identity and conversation come only from its own options or its parent.
   const ctx = {
-    ...(state.contextStore.getStore() ?? {}),
+    ...(currentContext() ?? {}),
     userId: undefined,
     anonymousId: undefined,
     conversationId: undefined,
@@ -75,22 +76,30 @@ export async function aiTask<T>(
   };
   let task: Interaction | undefined;
   try {
-    return await state.contextStore.run(ctx, () =>
-      aiInteraction(
-        {
-          ...rest,
-          conversationId: nonEmpty(rest.conversationId) ?? chained?.conversationId,
-          triggerSource: nonEmpty(rest.triggerSource) ?? (parent ? 'agent' : undefined),
-          taskName,
-          parentInteractionId: parent,
-          trigger: 'system',
-          emitPrompt: false,
-        },
-        (interaction) => {
-          task = interaction;
-          interaction.taskStarted();
-          return fn(interaction);
-        },
+    // Rebind the continued interaction first, as aiContext does, so the cleared context applies.
+    const bound = activeInteraction();
+    const scoped = <R>(cb: () => R): R =>
+      bound && bound !== state.interactionStore.getStore()
+        ? state.interactionStore.run(bound, cb)
+        : cb();
+    return await scoped(() =>
+      state.contextStore.run(ctx, () =>
+        aiInteraction(
+          {
+            ...rest,
+            conversationId: nonEmpty(rest.conversationId) ?? chained?.conversationId,
+            triggerSource: nonEmpty(rest.triggerSource) ?? (parent ? 'agent' : undefined),
+            taskName,
+            parentInteractionId: parent,
+            trigger: 'system',
+            emitPrompt: false,
+          },
+          (interaction) => {
+            task = interaction;
+            interaction.taskStarted();
+            return fn(interaction);
+          },
+        ),
       ),
     );
   } finally {

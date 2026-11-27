@@ -4,13 +4,14 @@ import { BasicTracerProvider } from '@opentelemetry/sdk-trace-base';
 import { interactionOwners } from '../../src/core/state.ts';
 import { Interaction } from '../../src/index.ts';
 import { createSpanProcessor } from '../../src/tracing/setup.ts';
+import { portable } from './duplicate-id-helpers.ts';
 import { checkedClient, setup } from '../helpers.ts';
 describe.each(['simple', 'batch'] as const)(
   'same identity across tenant clients %s',
   (processor) => {
     describe.each(['a', 'b'] as const)('restores %s', (restore) => {
       it.each([false, true])(
-        'restoring one owner must preserve the other paused owner emitSpans=%s',
+        'restoring a legacy snapshot must preserve the other paused owner emitSpans=%s',
         async (emitSpans) => {
           setup({ emitSpans, emitLlmCalls: true, captureContent: true, redact: false });
           const ca = checkedClient(),
@@ -22,9 +23,9 @@ describe.each(['simple', 'batch'] as const)(
             conversationId: 'conversation-1',
           };
           const a = new Interaction({ ...options, analytics: ca });
-          const snapshot = JSON.parse(JSON.stringify(a.pause()));
+          const snapshot = portable(a.pause());
           const b = new Interaction({ ...options, analytics: cb });
-          const snapshotB = JSON.parse(JSON.stringify(b.pause()));
+          const snapshotB = portable(b.pause());
           const restored = new Interaction({
             resume: restore === 'a' ? snapshot : snapshotB,
             analytics: restore === 'a' ? ca : cb,
@@ -88,7 +89,7 @@ describe.each(['simple', 'batch'] as const)(
   },
 );
 
-it('an ambiguous restore needs a new admission slot', () => {
+it('an ambiguous legacy restore needs a new admission slot', () => {
   setup({ limits: { maxOpenInteractions: 2 }, onError: () => {} });
   const options = {
     interactionId: 'ambiguous-admission',
@@ -96,7 +97,7 @@ it('an ambiguous restore needs a new admission slot', () => {
     conversationId: 'same-conversation',
   };
   const a = new Interaction({ ...options, analytics: checkedClient() });
-  const snapshot = JSON.parse(JSON.stringify(a.pause()));
+  const snapshot = portable(a.pause());
   const b = new Interaction({ ...options, analytics: checkedClient() });
   b.pause();
   const restored = new Interaction({ resume: snapshot, analytics: checkedClient() });
