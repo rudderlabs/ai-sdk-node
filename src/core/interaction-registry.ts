@@ -22,6 +22,8 @@ export class InteractionRegistry {
   readonly #collected = new Map<string, WeakRef<Slot>>();
   #collectedAdds = 0;
   readonly #objects = new WeakMap<Interaction, Slot>();
+  // Runs refused at the cap: in `#live` only, so a shared ID stays ambiguous.
+  readonly #watched = new WeakMap<Interaction, Slot>();
   readonly #forgotten = new FinalizationRegistry<string>((id) => this.#refresh(id));
   #unsafeLookup = new WeakSet<Interaction>();
   #order = 0;
@@ -110,12 +112,24 @@ export class InteractionRegistry {
     this.#refresh(owner.id);
   }
 
+  /** A run refused at the cap: visible to ID lookup only, with no slot and no count. */
+  watch(owner: Interaction): void {
+    const slot: Slot = { ref: new WeakRef(owner), order: 0, sequence: 0, id: owner.id };
+    this.#watched.set(owner, slot);
+    this.#forgotten.register(owner, owner.id);
+    const live = this.#live.get(owner.id) ?? new Set<Slot>();
+    live.add(slot);
+    this.#live.set(owner.id, live);
+  }
+
   unregister(owner: Interaction): void {
     const slot = this.#objects.get(owner);
     if (slot) {
       this.#remove(owner.id, slot);
       this.#leave(owner.id, slot);
     }
+    const watched = this.#watched.get(owner);
+    if (watched) this.#leave(owner.id, watched);
     this.#refresh(owner.id);
   }
 
