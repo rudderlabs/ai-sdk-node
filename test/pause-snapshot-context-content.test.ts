@@ -458,3 +458,86 @@ describe('snapshot content shape', () => {
     expect(startInteraction({ resume: s }).id).not.toBe('bad');
   });
 });
+
+describe('restoring context merge', () => {
+  const restoreOf = (live: MessageContext) => {
+    const first = startInteraction({ userId: 'u', context: { snap: 1 } });
+    return startInteraction({ resume: json(first.pause()), context: live });
+  };
+
+  it('never throws on a throwing getter in the restoring context', () => {
+    const a = setup();
+    const live = {
+      r: 1,
+      get boom(): number {
+        throw new Error('boom');
+      },
+    } as MessageContext;
+    const r = restoreOf(live);
+    expect(r.run(() => 1)).toBe(1);
+    expect(() => r.pause()).not.toThrow();
+    r.resume();
+    expect(() => r.end()).not.toThrow();
+    expect(a.named('ai_response_received').length).toBeGreaterThan(0);
+    expect(a.named('ai_response_received').at(-1)).toBeDefined();
+  });
+
+  it('reads an app getter no more often than a run that was never restored', () => {
+    setup();
+    const counted = () => {
+      const n = { count: 0 };
+      const context = {
+        get k() {
+          n.count++;
+          return 1;
+        },
+      } as MessageContext;
+      return { n, context };
+    };
+    const measure = (i: Interaction, n: { count: number }) => {
+      const out: number[] = [];
+      const step = (fn: () => void) => {
+        const before = n.count;
+        fn();
+        out.push(n.count - before);
+      };
+      step(() => i.run(() => 1));
+      step(() => i.pause());
+      step(() => i.pause());
+      step(() => i.pause());
+      step(() => {
+        i.resume();
+        i.end();
+      });
+      return out;
+    };
+    const base = counted();
+    const baseline = measure(startInteraction({ userId: 'u', context: base.context }), base.n);
+    const live = counted();
+    const first = startInteraction({ userId: 'u', context: { snap: 1 } });
+    const got = measure(
+      startInteraction({ resume: json(first.pause()), context: live.context }),
+      live.n,
+    );
+    expect(got[0]).toBe(baseline[0]);
+    expect(got[2]).toBe(baseline[2]);
+    expect(got[3]).toBe(baseline[3]);
+    expect(got[1]).toBeLessThanOrEqual((baseline[1] ?? 0) + 1);
+    expect(got[4]).toBeLessThanOrEqual((baseline[4] ?? 0) + 1);
+  });
+
+  it('writes no session_id when the context cannot take its JSON form', () => {
+    const a = setup();
+    const i = startInteraction({
+      userId: 'u',
+      context: { big: 1n } as unknown as MessageContext,
+      ...cookies,
+    });
+    const s = json(i.pause());
+    expect(s).not.toHaveProperty('session_id');
+    startInteraction({ resume: s }).end();
+    const [inProcess, restored] = a.named('ai_response_received').map((e) => e.context);
+    expect(appContext({ context: inProcess! })).toEqual({});
+    expect(appContext({ context: restored! })).toEqual({});
+  });
+});

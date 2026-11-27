@@ -1186,6 +1186,8 @@ export class Interaction {
   /** The context form taken at the pause with this token. */
   #form: MessageContext | undefined;
   #formToken: string | undefined;
+  /** Whether the app's own context hides the cookie session, taken with `#form`. */
+  #sessionHidden = false;
   /** @internal The lazily allocated SDK span trace; independent of application traceId. */
   get sdkTraceId(): string {
     return this.spanTraceId();
@@ -1427,7 +1429,13 @@ export class Interaction {
 
   /** The app context: the live one, over the snapshot's keys it leaves unset. */
   #appView(): MessageContext | undefined {
-    return this.#filler ? { ...this.#filler, ...this.#appContext } : this.#appContext;
+    if (!this.#filler) return this.#appContext;
+    try {
+      return { ...this.#filler, ...this.#appContext };
+    } catch {
+      // A throwing getter in the live context: use it as is, as without a snapshot.
+      return this.#appContext;
+    }
   }
 
   /** The message context every event sends; with no snapshot filler it is the one built at start. */
@@ -2673,19 +2681,28 @@ export class Interaction {
   /** A continuation, restored or in process, acts as the run's own saved identity and scope. */
   #savedScope(): ReturnType<typeof state.contextStore.getStore> | undefined {
     if (!this.#resumed && this.#pauseCount === 0) return undefined;
-    return { ...this.#scope, analytics: this.analytics ?? undefined };
+    return this.#scopeCopy();
+  }
+
+  /** A copy of the scope that keeps `context` a getter, so copying runs no app code. */
+  #scopeCopy(): NonNullable<ReturnType<typeof state.contextStore.getStore>> {
+    const copy = Object.defineProperties({}, Object.getOwnPropertyDescriptors(this.#scope));
+    return Object.defineProperty(copy, 'analytics', {
+      value: this.analytics ?? undefined,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
 
   /** @internal Resolved defaults for a continuation whose async binding predates JSON restore. */
   get savedContext(): NonNullable<ReturnType<typeof state.contextStore.getStore>> {
-    return { ...this.#scope, analytics: this.analytics ?? undefined };
+    return this.#scopeCopy();
   }
 
   /** @internal Explicit joins always restore the resolved start scope, including absent fields. */
   runJoined<T>(fn: () => T): T {
-    return state.contextStore.run({ ...this.#scope, analytics: this.analytics ?? undefined }, () =>
-      state.interactionStore.run(this, fn),
-    );
+    return state.contextStore.run(this.#scopeCopy(), () => state.interactionStore.run(this, fn));
   }
 
   /** Runs `fn` with this interaction active, so model calls inside report into it. */
@@ -3201,7 +3218,14 @@ export class Interaction {
     if (this.#formToken !== this.#pauseToken) {
       this.#formToken = this.#pauseToken;
       // A callback: a toJSON or getter in it cannot pause again.
-      this.#form = this.#callback(() => jsonForm({ ...this.#appView() }));
+      const view = this.#appView();
+      this.#form = this.#callback(() => jsonForm({ ...view }));
+      // Hidden when the app's `sessionId` key is left out of the JSON form, or the app context
+      // exists but its JSON form could not be taken (as emit then drops the whole context).
+      this.#sessionHidden =
+        view !== undefined &&
+        (this.#form === undefined ||
+          (Object.hasOwn(view, 'sessionId') && !('sessionId' in this.#form)));
     }
     const form = this.#form;
     const context = form && appKeys(form);
@@ -3212,10 +3236,7 @@ export class Interaction {
       Buffer.byteLength(JSON.stringify(context), 'utf8') < 32_768
     )
       s.context = context;
-    // Not when the app's own `sessionId` key is left out of the JSON form: it hides the cookie session.
-    const hidden =
-      Object.hasOwn(this.#appView() ?? {}, 'sessionId') && !(form && 'sessionId' in form);
-    if (this.#sessionId !== undefined && !hidden) s.session_id = this.#sessionId;
+    if (this.#sessionId !== undefined && !this.#sessionHidden) s.session_id = this.#sessionId;
     const optional: Array<[keyof PausedInteraction, string | undefined]> = [
       ['user_id', this.userId],
       ['anonymous_id', this.anonymousId],
