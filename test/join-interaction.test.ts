@@ -455,7 +455,11 @@ it.each(['restored', 'multi-restored', 'ended'] as const)(
             conversationId: 'joined-conv',
             feature: 'joined-feature',
           });
-          expect(sdk.currentContext()?.context).toBeUndefined();
+          // The snapshot carries the target's message context, never the caller's.
+          expect(sdk.currentContext()?.context).toEqual({
+            sessionId: 'old-session',
+            app: 'old-app',
+          });
           sdk.trackAction({ interactionId: target.id, actionType: 'feedback_given' });
           sdk.trackScore({
             interactionId: target.id,
@@ -473,7 +477,7 @@ it.each(['restored', 'multi-restored', 'ended'] as const)(
             expect(sdk.currentContext()?.feature).toBe('fresh');
             const child = sdk.startInteraction({ emitPrompt: false });
             expect(child.userId).toBe('joined');
-            expect(child.spanMessageContext).toBeUndefined();
+            expect(child.spanMessageContext).toEqual({ sessionId: 'old-session', app: 'old-app' });
             expect(child.feature).toBe('fresh');
             child.end();
           });
@@ -511,8 +515,9 @@ it.each(['restored', 'multi-restored', 'ended'] as const)(
     for (const event of ['ai_user_action', 'ai_interaction_scored', 'ai_interaction_classified']) {
       const message = a.one(event);
       expect(message.userId).toBe('joined');
-      expect(message.context.sessionId).toBeUndefined();
-      expect(message.context.app).toBeUndefined();
+      expect(message.context.sessionId).toBe('old-session');
+      expect(message.context.app).toBe('old-app');
+      expect(JSON.stringify(message.context)).not.toContain('caller-');
     }
   },
 );

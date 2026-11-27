@@ -38,7 +38,14 @@ import {
   safe,
   warnOnce,
 } from './debug.js';
-import { emit, fitResponseProperties, fitToolEventProperties } from './emit.js';
+import {
+  emit,
+  fitProperties,
+  fitResponseProperties,
+  fitToolEventProperties,
+  jsonForm,
+} from './emit.js';
+import { samplingProperties } from './sample.js';
 import { answerEnd, normalizeToolErrorType, statusForErrorType } from './errors.js';
 import { stripBinary } from './normalize.js';
 import { creditsOf, priceCall, round8 } from './pricing.js';
@@ -149,8 +156,9 @@ export interface InteractionOptions {
   identityFromCookies?: boolean | undefined;
   /**
    * Continue a paused run from the snapshot {@link Interaction.pause} returned, in this or another
-   * process: its IDs, identity and background fields win over the options here, no prompt event or
-   * `ai_task_started` is sent, and its pause count and paused time carry on to the final answer.
+   * process: its IDs, identity and background fields win over the options here, its message
+   * context fills only the keys `context` leaves unset, no prompt event or `ai_task_started` is
+   * sent, and its pause count and paused time carry on to the final answer.
    */
   resume?: PausedInteraction | undefined;
   /**
@@ -324,6 +332,10 @@ export interface PausedInteraction {
   pending_compactions?: number;
   /** Model calls reported across all segments, so `call_index` continues after restoration. Since v0.4. */
   call_sequence?: number;
+  /** The app's message context as its events send it (JSON form, without the SDK's own keys). */
+  context?: MessageContext;
+  /** Session ID from the RudderStack cookies: `context.sessionId` unless the context sets one. */
+  session_id?: number;
   user_id?: string;
   anonymous_id?: string;
   feature?: string;
@@ -367,10 +379,13 @@ function resumeOptions(resume: unknown): InteractionOptions | undefined {
     ['report_count', 'successful_call_sequence', 'pending_compactions', 'call_sequence'].some(
       (key) => key in r && !integer(r[key as keyof PausedInteraction], 0),
     ) ||
+    ('context' in r && !isRecord(r.context)) ||
+    ('session_id' in r && !integer(r.session_id, 1)) ||
     !validPending(
       Array.isArray(r.pending_calls) ? r.pending_calls.map(canonicalPendingCall) : r.pending_calls,
       PENDING_CALL_FIELDS,
-      ['last', 'last_ok', 'history_only', 'unpriced', 'fees_unknown'],
+      ['last', 'last_ok', 'history_only', 'unpriced', 'fees_unknown', 'input_truncated'],
+      true,
     ) ||
     !validPending(r.pending_tools, PENDING_TOOL_FIELDS, ['overflow']) ||
     ('counted_tool_ids' in r &&
@@ -407,6 +422,22 @@ function resumeOptions(resume: unknown): InteractionOptions | undefined {
 }
 
 const ms = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) && v > 0 ? v : 0);
+
+/** A copy of plain JSON the app handed over; undefined when it cannot be copied. */
+function copyOf<T>(value: T): T | undefined {
+  try {
+    return structuredClone(value);
+  } catch {
+    return undefined;
+  }
+}
+
+const isRecord = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === 'object' && !Array.isArray(v);
+
+/** A message context without `library`, which the RudderStack client sets on every event. */
+const appKeys = (context: MessageContext): MessageContext =>
+  Object.fromEntries(Object.entries(context).filter(([key]) => key !== 'library'));
 
 /** One tool call the model made, for {@link Interaction.recordToolCall}. */
 export interface ToolCall {
@@ -668,6 +699,25 @@ function restorePending(
   );
 }
 
+/** A pending call's stored content, already captured and masked when it was written. */
+function pendingContent(p: Record<string, unknown>): CallContent | undefined {
+  const content: CallContent = {};
+  // Copies, so the app mutating its snapshot object later changes nothing.
+  const messages = Array.isArray(p.input_messages)
+    ? copyOf(p.input_messages as GenAiMessage[])
+    : undefined;
+  if (messages) {
+    content.inputMessages = messages;
+    if (p.input_truncated === true) content.inputTruncated = true;
+  }
+  if (typeof p.output_text === 'string') content.outputText = p.output_text;
+  const calls = Array.isArray(p.output_tool_calls)
+    ? copyOf(p.output_tool_calls as GenAiToolCall[])
+    : undefined;
+  if (calls) content.outputToolCalls = calls;
+  return Object.keys(content).length ? content : undefined;
+}
+
 /**
  * Restore legacy Go (`twin_matched`, `usage_unknown`, RFC 3339) and Python (`started_ns`, `ended_ns`) pending calls.
  */
@@ -696,6 +746,10 @@ function canonicalPendingCall(record: unknown): unknown {
     'span_source',
     'rule_outcome',
     'uncredited',
+    'input_messages',
+    'input_truncated',
+    'output_text',
+    'output_tool_calls',
   ];
   const p: Record<string, unknown> = Object.fromEntries(
     keys.filter((key) => key in r).map((key) => [key, r[key]]),
@@ -724,7 +778,12 @@ function canonicalPendingCall(record: unknown): unknown {
 }
 
 /** Rejects malformed portable fields through the normal unusable-snapshot path. */
-function validPending(value: unknown, fields: PendingFields, flags: string[]): boolean {
+function validPending(
+  value: unknown,
+  fields: PendingFields,
+  flags: string[],
+  content = false,
+): boolean {
   if (value === undefined) return true;
   if (!Array.isArray(value)) return false;
   return value.every((record) => {
@@ -765,8 +824,26 @@ function validPending(value: unknown, fields: PendingFields, flags: string[]): b
       )
         return false;
     }
-    return true;
+    return !content || validContent(p);
   });
+}
+
+/** Stored call content in the event schema's shape; never JSON null. */
+function validContent(p: Record<string, unknown>): boolean {
+  const list = (key: string, ok: (v: Record<string, unknown>) => boolean) =>
+    !(key in p) ||
+    (Array.isArray(p[key]) && (p[key] as unknown[]).every((v) => isRecord(v) && ok(v)));
+  return (
+    list(
+      'input_messages',
+      (m) =>
+        typeof m.role === 'string' &&
+        Array.isArray(m.parts) &&
+        m.parts.every((part) => isRecord(part) && typeof part.type === 'string'),
+    ) &&
+    list('output_tool_calls', (t) => typeof t.name === 'string') &&
+    (!('output_text' in p) || typeof p.output_text === 'string')
+  );
 }
 
 const PENDING_CALL_FIELDS: PendingFields = [
@@ -1022,7 +1099,8 @@ function resolveOptions(options: InteractionOptions) {
   const ctx = currentContext() ?? {};
   const identity = resolveIdentity(options, ctx);
   const trigger: Trigger = options.trigger ?? 'user';
-  const context = options.context ?? ctx.context;
+  const given = options.context ?? ctx.context;
+  const appContext = given && typeof given === 'object' ? given : undefined;
   const id = nonEmpty(options.interactionId) ?? randomUUID();
   return {
     startedAt: Math.min(startedAt, now),
@@ -1057,10 +1135,11 @@ function resolveOptions(options: InteractionOptions) {
     classify: options.classify ?? trigger === 'user',
     explicitAnalytics: options.analytics ?? ctx.analytics,
     adapterAnalytics: options.adapterAnalytics,
-    context: withSessionId(
-      context && typeof context === 'object' ? context : undefined,
-      identity.sessionId,
-    ),
+    // Kept apart for pause snapshots, which carry the cookie session separately.
+    appContext,
+    filler: undefined as MessageContext | undefined,
+    sessionId: identity.sessionId,
+    context: withSessionId(appContext, identity.sessionId),
   };
 }
 
@@ -1104,6 +1183,11 @@ export class Interaction {
   /** @internal W3C trace shared by SDK spans, persisted in pause snapshots. */
   #sdkTraceId: string | undefined;
   #pauseToken: string | undefined;
+  /** The context form taken at the pause with this token. */
+  #form: MessageContext | undefined;
+  #formToken: string | undefined;
+  /** Whether the app's own context hides the cookie session, taken with `#form`. */
+  #sessionHidden = false;
   /** @internal The lazily allocated SDK span trace; independent of application traceId. */
   get sdkTraceId(): string {
     return this.spanTraceId();
@@ -1115,7 +1199,7 @@ export class Interaction {
   }
   /** @internal Start context copied into SDK span messages. */
   get spanMessageContext(): MessageContext | undefined {
-    return this.#context;
+    return this.#messageContext();
   }
   /** Adapter that recorded the first call; tags every event of the interaction. */
   integration: Integration | undefined;
@@ -1125,6 +1209,11 @@ export class Interaction {
   readonly #explicitAnalytics: AnalyticsClient | undefined;
   #adapterAnalytics: AnalyticsClient | undefined;
   readonly #context: MessageContext | undefined;
+  /** `#context` before the cookie session joined it, and that session. */
+  readonly #appContext: MessageContext | undefined;
+  readonly #sessionId: number | undefined;
+  /** What a JSON snapshot carried: fills the keys the live `#appContext` leaves unset. */
+  readonly #filler: MessageContext | undefined;
   readonly #scope: NonNullable<ReturnType<typeof state.contextStore.getStore>>;
   // Start of the current segment: the run, or its latest resume.
   #started: number;
@@ -1243,8 +1332,9 @@ export class Interaction {
     this.#startedAt = o.startedAt;
     this.#started = performance.now() - (Date.now() - this.#startedAt);
     // Snapshot identity and scope are authoritative even when an optional field is absent. The
-    // snapshot carries no client, message context or disconnect check: those resolve as for a new
-    // run (the restoring options, then the ambient aiContext), so the run keeps its owner's client.
+    // snapshot carries no client or disconnect check: those resolve as for a new run (the
+    // restoring options, then the ambient aiContext), so the run keeps its owner's client. Its
+    // message context only fills the keys the restoring one leaves unset.
     if (resume) {
       o.userId = resume.userId;
       o.anonymousId = resume.anonymousId;
@@ -1254,6 +1344,14 @@ export class Interaction {
       o.onBehalfOf = resume.onBehalfOf;
       o.agentVersion = resume.agentVersion;
       o.variant = resume.variant;
+      safe(() => {
+        // SDK keys come from this SDK, never from a snapshot an older version may have written.
+        // A copy, so the app mutating its snapshot object later changes nothing.
+        const filler = r?.context && copyOf(r.context);
+        if (filler) o.filler = appKeys(filler);
+        o.sessionId = r?.session_id;
+        o.context = withSessionId(o.appContext, o.sessionId);
+      }, 'Interaction');
     }
     this.userId = o.userId;
     this.anonymousId = o.anonymousId;
@@ -1284,6 +1382,11 @@ export class Interaction {
     this.#explicitAnalytics = o.explicitAnalytics;
     this.#adapterAnalytics = o.adapterAnalytics;
     this.#context = o.context;
+    this.#appContext = o.appContext;
+    this.#filler = o.filler;
+    this.#sessionId = o.sessionId;
+    // eslint-disable-next-line @typescript-eslint/no-this-alias -- the scope's context getter
+    const self = this;
     this.#scope = {
       userId: this.userId,
       anonymousId: this.anonymousId,
@@ -1295,7 +1398,10 @@ export class Interaction {
       agentVersion: this.agentVersion,
       variant: this.variant,
       analytics: o.explicitAnalytics ?? o.adapterAnalytics ?? state.config.analytics ?? undefined,
-      context: o.context,
+      // Read per use: the restoring call's context stays live over the snapshot's keys.
+      get context() {
+        return self.#messageContext();
+      },
       disconnected: o.disconnected,
       identityFromCookies: false,
     };
@@ -1323,6 +1429,28 @@ export class Interaction {
     else interactionOwners.register(this);
     if (resume && r) {
       safe(() => this.#restorePending(r), 'Interaction.restore');
+    }
+  }
+
+  /** The app context: the live one, over the snapshot's keys it leaves unset. */
+  #appView(): MessageContext | undefined {
+    if (!this.#filler) return this.#appContext;
+    try {
+      return { ...this.#filler, ...this.#appContext };
+    } catch {
+      // A throwing getter in the live context: use it as is, as without a snapshot.
+      return this.#appContext;
+    }
+  }
+
+  /** The message context every event sends; with no snapshot filler it is the one built at start. */
+  #messageContext(): MessageContext | undefined {
+    if (!this.#filler) return this.#context;
+    try {
+      return withSessionId(this.#appView(), this.#sessionId);
+    } catch {
+      // A throwing getter in the live context: pass it as is, as a run restored without a session.
+      return this.#appContext;
     }
   }
 
@@ -2564,19 +2692,28 @@ export class Interaction {
   /** A continuation, restored or in process, acts as the run's own saved identity and scope. */
   #savedScope(): ReturnType<typeof state.contextStore.getStore> | undefined {
     if (!this.#resumed && this.#pauseCount === 0) return undefined;
-    return { ...this.#scope, analytics: this.analytics ?? undefined };
+    return this.#scopeCopy();
+  }
+
+  /** A copy of the scope that keeps `context` a getter, so copying runs no app code. */
+  #scopeCopy(): NonNullable<ReturnType<typeof state.contextStore.getStore>> {
+    const copy = Object.defineProperties({}, Object.getOwnPropertyDescriptors(this.#scope));
+    return Object.defineProperty(copy, 'analytics', {
+      value: this.analytics ?? undefined,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
   }
 
   /** @internal Resolved defaults for a continuation whose async binding predates JSON restore. */
   get savedContext(): NonNullable<ReturnType<typeof state.contextStore.getStore>> {
-    return { ...this.#scope, analytics: this.analytics ?? undefined };
+    return this.#scopeCopy();
   }
 
   /** @internal Explicit joins always restore the resolved start scope, including absent fields. */
   runJoined<T>(fn: () => T): T {
-    return state.contextStore.run({ ...this.#scope, analytics: this.analytics ?? undefined }, () =>
-      state.interactionStore.run(this, fn),
-    );
+    return state.contextStore.run(this.#scopeCopy(), () => state.interactionStore.run(this, fn));
   }
 
   /** Runs `fn` with this interaction active, so model calls inside report into it. */
@@ -2800,7 +2937,7 @@ export class Interaction {
       this.#clientDisconnected = false;
       this.#firstToken = this.#spanResponseText = undefined;
       this.#spanResponseSource = this.#answerSource = undefined;
-      // Snapshots carry no content, so a resumed segment classifies from its own text only.
+      // Snapshots carry no classifier text, so a resumed segment classifies from its own text only.
       this.#prompt = this.#answer = this.#messages = undefined;
       // Delivery can reenter and record usage. The closed segment is already detached.
       if (props) this.#send('ai_response_received', () => fitResponseProperties(props, droppable));
@@ -2897,6 +3034,8 @@ export class Interaction {
       const p = canonicalPendingCall(raw) as Record<string, unknown>;
       const restored = restorePending(p, PENDING_CALL_FIELDS);
       if (validSpanSource(p.span_source)) restored.spanSource = p.span_source;
+      // Sent as stored, never masked again, and only when this run captures call content.
+      if (this.capturesCallContent) restored.content = pendingContent(p);
       const c = {
         ...restored,
         // Older snapshots lack matching state: keep their conservative no-match behavior.
@@ -3024,6 +3163,21 @@ export class Interaction {
       const record = pendingRecord(c, PENDING_CALL_FIELDS);
       if (c.spanSource) record.span_source = c.spanSource;
       if (!state.config.emitLlmCalls) Reflect.deleteProperty(record, 'call_index');
+      // What its unsent call event would send now, fitted as emit would; span-only content stays out.
+      if (c.callEventPending && this.capture.llmCalls && c.content) {
+        const sent = fitProperties(
+          'ai_llm_response_received',
+          samplingProperties('ai_llm_response_received', this.#callEvent(c)),
+        );
+        // Copies, so the stored snapshot and the paused call never share content.
+        if (Array.isArray(sent.input_messages)) {
+          record.input_messages = structuredClone(sent.input_messages);
+          if (sent.input_truncated === true) record.input_truncated = true;
+        }
+        if (sent.output_text !== undefined) record.output_text = sent.output_text;
+        if (Array.isArray(sent.output_tool_calls))
+          record.output_tool_calls = structuredClone(sent.output_tool_calls);
+      }
       return record;
     };
     const pending: Array<Record<string, unknown>> = calls.map((c) => ({
@@ -3070,6 +3224,48 @@ export class Interaction {
         ...(t.ruleOutcome ? { rule_outcome: snapshotRuleOutcome(t, t.ruleOutcome) } : {}),
       }));
     if (this.#countedToolIds.size) s.counted_tool_ids = [...this.#countedToolIds];
+    // As events send it, taken once per pause (the guard is up for the pause that pauses): a
+    // repeated pause reuses it and runs no app code.
+    if (this.#formToken !== this.#pauseToken) {
+      this.#formToken = this.#pauseToken;
+      // A callback: a toJSON or getter in it cannot pause again.
+      const view = this.#appView();
+      // The session was injected when the app view has no `sessionId` of its own.
+      const injected = this.#sessionId !== undefined && !(view && 'sessionId' in view);
+      let form: MessageContext | undefined;
+      // One form of the effective event context; a getter that throws leaves no JSON form.
+      try {
+        form = this.#callback(() => jsonForm({ ...withSessionId(view, this.#sessionId) }));
+      } catch {
+        form = undefined;
+      }
+      if (injected) {
+        // Hidden when the context's own JSON form leaves the injected session out.
+        this.#sessionHidden = form === undefined || !('sessionId' in form);
+        // Only the injected value goes; a sessionId the context form sets itself is the app's key.
+        if (form && 'sessionId' in form && form.sessionId === this.#sessionId) {
+          const { sessionId: _s, ...rest } = form;
+          form = rest;
+        }
+      } else {
+        // Hidden when the app's `sessionId` key is left out of the JSON form, or the app context
+        // exists but its JSON form could not be taken (as emit then drops the whole context).
+        this.#sessionHidden =
+          view !== undefined &&
+          (form === undefined || (Object.hasOwn(view, 'sessionId') && !('sessionId' in form)));
+      }
+      this.#form = form;
+    }
+    const form = this.#form;
+    const context = form && appKeys(form);
+    // No SDK's event carries a context this large (one bound in all three), so no snapshot does.
+    if (
+      context &&
+      Object.keys(context).length &&
+      Buffer.byteLength(JSON.stringify(context), 'utf8') < 32_768
+    )
+      s.context = context;
+    if (this.#sessionId !== undefined && !this.#sessionHidden) s.session_id = this.#sessionId;
     const optional: Array<[keyof PausedInteraction, string | undefined]> = [
       ['user_id', this.userId],
       ['anonymous_id', this.anonymousId],
@@ -3272,7 +3468,7 @@ export class Interaction {
       const analytics = this.analytics;
       for (const [event, props, timestamp] of this.#pending.splice(0)) {
         emit(analytics, event, this.userId, this.anonymousId, props(), {
-          context: this.#context,
+          context: this.#messageContext(),
           integration: this.integration,
           timestamp,
         });
