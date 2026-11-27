@@ -540,4 +540,21 @@ describe('restoring context merge', () => {
     expect(appContext({ context: inProcess! })).toEqual({});
     expect(appContext({ context: restored! })).toEqual({});
   });
+
+  it('still returns the snapshot when a context getter throws', () => {
+    const a = setup();
+    const i = startInteraction({
+      userId: 'u',
+      context: {
+        a: 1,
+        get boom(): number {
+          throw new Error('boom');
+        },
+      },
+    });
+    const s = i.pause();
+    expect(s).toBeDefined();
+    expect(json(s)).not.toHaveProperty('context');
+    expect(a.named('ai_response_received').length).toBe(1);
+  });
 });

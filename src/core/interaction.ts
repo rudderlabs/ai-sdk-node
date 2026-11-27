@@ -3219,7 +3219,12 @@ export class Interaction {
       this.#formToken = this.#pauseToken;
       // A callback: a toJSON or getter in it cannot pause again.
       const view = this.#appView();
-      this.#form = this.#callback(() => jsonForm({ ...view }));
+      // A getter that throws in the spread leaves the context without a JSON form.
+      try {
+        this.#form = this.#callback(() => jsonForm({ ...view }));
+      } catch {
+        this.#form = undefined;
+      }
       // Hidden when the app's `sessionId` key is left out of the JSON form, or the app context
       // exists but its JSON form could not be taken (as emit then drops the whole context).
       this.#sessionHidden =
