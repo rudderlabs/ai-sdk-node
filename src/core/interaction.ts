@@ -3237,7 +3237,8 @@ export class Interaction {
       if (injected) {
         // Hidden when the context's own JSON form leaves the injected session out.
         this.#sessionHidden = form === undefined || !('sessionId' in form);
-        if (form && 'sessionId' in form) {
+        // Only the injected value goes; a sessionId the context form sets itself is the app's key.
+        if (form && 'sessionId' in form && form.sessionId === this.#sessionId) {
           const { sessionId: _s, ...rest } = form;
           form = rest;
         }

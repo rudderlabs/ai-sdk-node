@@ -583,6 +583,24 @@ describe('restoring context merge', () => {
     expect(appContext({ context: restored! })).toEqual(appContext({ context: inProcess! }));
   });
 
+  it('keeps a sessionId the context toJSON sets itself next to a cookie session', () => {
+    const a = setup();
+    const i = startInteraction({
+      userId: 'u',
+      context: {
+        toJSON(this: MessageContext) {
+          return { app_key: 'a', sessionId: 'app-session', wrapperLibrary: this.wrapperLibrary };
+        },
+      } as unknown as MessageContext,
+      ...cookies,
+    });
+    const s = json(i.pause());
+    startInteraction({ resume: s }).end();
+    const [inProcess, restored] = a.named('ai_response_received').map((e) => e.context);
+    expect(inProcess).toHaveProperty('sessionId', 'app-session');
+    expect(restored).toHaveProperty('sessionId', 'app-session');
+  });
+
   it('still returns the snapshot when a context getter throws', () => {
     const a = setup();
     const i = startInteraction({
