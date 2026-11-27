@@ -38,7 +38,14 @@ import {
   safe,
   warnOnce,
 } from './debug.js';
-import { emit, fitResponseProperties, fitToolEventProperties, jsonForm } from './emit.js';
+import {
+  emit,
+  fitProperties,
+  fitResponseProperties,
+  fitToolEventProperties,
+  jsonForm,
+} from './emit.js';
+import { samplingProperties } from './sample.js';
 import { answerEnd, normalizeToolErrorType, statusForErrorType } from './errors.js';
 import { stripBinary } from './normalize.js';
 import { creditsOf, priceCall, round8 } from './pricing.js';
@@ -3128,16 +3135,21 @@ export class Interaction {
       const record = pendingRecord(c, PENDING_CALL_FIELDS);
       if (c.spanSource) record.span_source = c.spanSource;
       if (!state.config.emitLlmCalls) Reflect.deleteProperty(record, 'call_index');
-      // Only what its unsent call event would send: span-only content stays out.
-      const content = c.callEventPending && this.capture.llmCalls ? c.content : undefined;
-      // Copies, so the stored snapshot and the paused call never share content.
-      if (content?.inputMessages) {
-        record.input_messages = structuredClone(content.inputMessages);
-        if (content.inputTruncated) record.input_truncated = true;
+      // What its unsent call event would send now, fitted as emit would; span-only content stays out.
+      if (c.callEventPending && this.capture.llmCalls && c.content) {
+        const sent = fitProperties(
+          'ai_llm_response_received',
+          samplingProperties('ai_llm_response_received', this.#callEvent(c)),
+        );
+        // Copies, so the stored snapshot and the paused call never share content.
+        if (Array.isArray(sent.input_messages)) {
+          record.input_messages = structuredClone(sent.input_messages);
+          if (sent.input_truncated === true) record.input_truncated = true;
+        }
+        if (sent.output_text !== undefined) record.output_text = sent.output_text;
+        if (Array.isArray(sent.output_tool_calls))
+          record.output_tool_calls = structuredClone(sent.output_tool_calls);
       }
-      if (content?.outputText !== undefined) record.output_text = content.outputText;
-      if (content?.outputToolCalls)
-        record.output_tool_calls = structuredClone(content.outputToolCalls);
       return record;
     };
     const pending: Array<Record<string, unknown>> = calls.map((c) => ({
@@ -3200,7 +3212,10 @@ export class Interaction {
       Buffer.byteLength(JSON.stringify(context), 'utf8') < 32_768
     )
       s.context = context;
-    if (this.#sessionId !== undefined) s.session_id = this.#sessionId;
+    // Not when the app's own `sessionId` key is left out of the JSON form: it hides the cookie session.
+    const hidden =
+      Object.hasOwn(this.#appView() ?? {}, 'sessionId') && !(form && 'sessionId' in form);
+    if (this.#sessionId !== undefined && !hidden) s.session_id = this.#sessionId;
     const optional: Array<[keyof PausedInteraction, string | undefined]> = [
       ['user_id', this.userId],
       ['anonymous_id', this.anonymousId],

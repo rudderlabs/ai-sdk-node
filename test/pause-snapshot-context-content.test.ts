@@ -244,6 +244,29 @@ describe('snapshot message context', () => {
     ]);
   });
 
+  it.each([
+    ['undefined', undefined],
+    ['a function', () => 1],
+    ['a symbol', Symbol('s')],
+  ])('writes no session_id when the app sets sessionId to %s', (_name, value) => {
+    const a = setup();
+    const i = startInteraction({ userId: 'u', context: { sessionId: value }, ...cookies });
+    const s = json(i.pause());
+    expect(s).not.toHaveProperty('session_id');
+    startInteraction({ resume: s }).end();
+    const [inProcess, restored] = a.named('ai_response_received').map((e) => e.context);
+    expect(inProcess).not.toHaveProperty('sessionId');
+    expect(restored).not.toHaveProperty('sessionId');
+  });
+
+  it('still writes session_id when the app sets a JSON sessionId', () => {
+    setup();
+    const s = json(
+      startInteraction({ userId: 'u', context: { sessionId: 42 }, ...cookies }).pause(),
+    );
+    expect(s.session_id).toBe(session.decoded.id);
+  });
+
   it('restores a snapshot without the keys exactly as before', () => {
     const a = setup({ emitLlmCalls: true, captureContent: true });
     const i = startInteraction({ userId: 'u', context: { app_key: 'a' }, ...cookies });
@@ -372,6 +395,34 @@ describe('snapshot pending call content', () => {
     for (const key of CONTENT_KEYS) expect(s.pending_calls![0]).not.toHaveProperty(key);
     expect(JSON.stringify(s)).not.toContain('span secret');
     expect(JSON.stringify(s)).not.toContain('span answer');
+  });
+});
+
+describe('snapshot fitted content', () => {
+  it('stores the content as the call event sends it, in process and restored', () => {
+    const a = setup({ emitLlmCalls: true, captureContent: true });
+    const i = startInteraction({ userId: 'u' });
+    const big = Array.from({ length: 30 }, (_, n) => ({
+      role: n === 0 ? 'system' : 'user',
+      parts: [{ type: 'text', content: `${String(n)}:${'x'.repeat(20_000)}` }],
+    }));
+    const s = json(
+      pauseWithPending(a, i, () => i.recordCall({ ...span, inputMessages: big, outputText: 'ok' })),
+    );
+    const stored = s.pending_calls![0]!;
+    expect(JSON.stringify(stored.input_messages).length).toBeLessThan(32_768);
+    expect(stored.input_truncated).toBe(true);
+    const restored = startInteraction({ resume: s });
+    restored.end();
+    // In process: the same interaction's own event.
+    i.end();
+    const [inProcess, afterRestore] = a.named('ai_llm_response_received').map((e) => e.properties);
+    expect(JSON.stringify(afterRestore!.input_messages)).toBe(
+      JSON.stringify(stored.input_messages),
+    );
+    expect(afterRestore!.output_text).toBe('ok');
+    expect(inProcess).toBeDefined();
+    expect(JSON.stringify(inProcess!.input_messages)).toBe(JSON.stringify(stored.input_messages));
   });
 });
 
