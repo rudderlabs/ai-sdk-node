@@ -1,4 +1,5 @@
 import type { Interaction } from './interaction.js';
+import { reportError, RudderStackAiError } from './debug.js';
 
 type Index = Map<string, WeakRef<Interaction>>;
 export interface Slot {
@@ -7,6 +8,8 @@ export interface Slot {
   restored?: WeakRef<Interaction>;
   /** The restore chain this live original continues in, until it resumes on its own. */
   continuation?: WeakRef<{ current: Interaction }>;
+  /** Independently resumed since its last restore: collection must retire this original. */
+  resumed?: boolean;
   order: number;
   sequence: number;
   id: string;
@@ -112,7 +115,10 @@ export class InteractionRegistry {
       delete slot.pauseToken;
     }
     // A resumed original runs on its own: its end retires it.
-    if (!owner.paused) delete slot.continuation;
+    if (!owner.paused) {
+      if (slot.restored) slot.resumed = true;
+      delete slot.continuation;
+    }
     this.#refresh(owner.id);
   }
 
@@ -187,6 +193,11 @@ export class InteractionRegistry {
     return this.#objects.get(owner);
   }
 
+  /** Whether this original still stands for its restored run instead of running on its own. */
+  displaced(owner: Interaction): boolean {
+    return this.#objects.get(owner)?.continuation !== undefined;
+  }
+
   restore(
     owner: Interaction,
     previous: Slot,
@@ -195,6 +206,7 @@ export class InteractionRegistry {
   ): void {
     if (token !== undefined) previous.restored = new WeakRef(owner);
     if (continuation) previous.continuation = new WeakRef(continuation);
+    delete previous.resumed;
     this.#remove(owner.id, previous);
     this.#slot(owner).order = previous.order;
     this.#refresh(owner.id);
@@ -258,17 +270,29 @@ export class InteractionRegistry {
     // An original has not retired while its run continues in the newest run of its restore chain;
     // one collected before its restore has no chain, so its direct restore stands for it.
     const chain = slot.continuation?.deref();
-    const continued = chain ? chain.current : slot.ref.deref() ? undefined : slot.restored?.deref();
+    const continued = chain
+      ? chain.current
+      : slot.ref.deref() || slot.resumed
+        ? undefined
+        : slot.restored?.deref();
     if (continued && !continued.ended) return;
     // Re-insert so eviction order is tick order and the floor is the newest evicted tick.
     this.#retired.delete(id);
     this.#retired.set(id, ++this.#tick);
     const max = Math.max(this.retiredLimit(), 1);
+    if (this.#retired.size <= max) return;
     for (const [oldest, tick] of this.#retired) {
       if (this.#retired.size <= max) break;
       this.#retired.delete(oldest);
       this.#retiredFloor = tick;
     }
+    reportError(
+      'limit_reached',
+      'interaction.retired',
+      new RudderStackAiError(
+        `interaction.retired reached limits.maxMapEntries (${String(max)}); dropped its oldest entries`,
+      ),
+    );
   }
 
   #remove(id: string, slot: Slot): void {

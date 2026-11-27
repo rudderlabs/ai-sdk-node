@@ -342,9 +342,11 @@ class RudderStackSpanProcessor implements SpanProcessor {
    * resolves as before.
    */
   #lateOwner(span: ReadableSpan, id: string): Interaction | null {
-    // Look up first: it records collected owners as retired. A restored original stands for its
-    // newest restored run, as a pinned owner does.
-    const owner = continuedInteraction(interactionOwners.uniqueLookup(id));
+    // Look up first: it records collected owners as retired. Only a still-displaced original
+    // stands for its restored run; an independently resumed original owns its new spans.
+    const found = interactionOwners.uniqueLookup(id);
+    const owner =
+      found && interactionOwners.displaced?.(found) ? continuedInteraction(found) : found;
     if (!owner || owner.ended) return null;
     const started = this.#lateStarts.get(span);
     if (started === undefined) return owner;

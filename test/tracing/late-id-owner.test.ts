@@ -1,8 +1,9 @@
 import { ROOT_CONTEXT } from '@opentelemetry/api';
-import { BasicTracerProvider } from '@opentelemetry/sdk-trace-base';
-import { describe, expect, it } from 'vitest';
-import { Interaction, type PausedInteraction } from '../../src/index.ts';
+import { BasicTracerProvider, type ReadableSpan } from '@opentelemetry/sdk-trace-base';
+import { describe, expect, it, vi } from 'vitest';
+import { configure, Interaction, type PausedInteraction } from '../../src/index.ts';
 import { interactionOwners } from '../../src/core/state.ts';
+import { InteractionRegistry } from '../../src/core/interaction-registry.ts';
 import { createSpanProcessor } from '../../src/tracing/setup.ts';
 import { captureWarnings, type FakeAnalytics } from '../helpers.ts';
 import { collect } from './completed-owner-helpers.ts';
@@ -228,6 +229,147 @@ describe.each(['simple', 'batch'] as const)('%s late interaction ID (S3)', (proc
     },
   );
 
+  it.each(['running', 'resume-then-pause', 'held-paused'] as const)(
+    'original after restored run ended accepts late ID only after resume: %s',
+    async (phase) => {
+      setup(false);
+      const ca = client();
+      const provider = new BasicTracerProvider({
+        spanProcessors: [createSpanProcessor({ processor, productEvents: true })],
+      });
+      const a = new Interaction({ ...identity(), analytics: ca });
+      const restored = new Interaction({ resume: a.pause()!, analytics: ca });
+      restored.end();
+      if (phase !== 'held-paused') a.resume();
+      if (phase === 'resume-then-pause') a.pause();
+      const { 'rudderstack.interaction_id': id, ...rest } = attrs('1', 'LATE_PRIVATE');
+      const span = provider
+        .getTracer('late-id-owner')
+        .startSpan('no ID yet', { attributes: rest }, ROOT_CONTEXT);
+      try {
+        span.setAttribute('rudderstack.interaction_id', id);
+        span.end();
+        a.end();
+        await provider.forceFlush();
+        if (phase === 'held-paused') {
+          expect(JSON.stringify(ca.events)).not.toContain('LATE_PRIVATE');
+          expect(calls(ca, 'llm_call_count')).toBe(0);
+        } else expectRestoredReceived(ca, 'model');
+      } finally {
+        span.end();
+        a.end();
+        restored.end();
+        await provider.shutdown();
+      }
+    },
+  );
+
+  it('span never seen at start still records to a resumed original', async () => {
+    setup(false);
+    const ca = client();
+    const spanProcessor = createSpanProcessor({ processor, productEvents: true });
+    const provider = new BasicTracerProvider({ spanProcessors: [spanProcessor] });
+    const unseenProvider = new BasicTracerProvider();
+    const a = new Interaction({ ...identity(), analytics: ca });
+    const restored = new Interaction({ resume: a.pause()!, analytics: ca });
+    restored.end();
+    a.resume();
+    const span = unseenProvider
+      .getTracer('late-id-owner')
+      .startSpan('unseen', { attributes: attrs('1', 'LATE_PRIVATE') }, ROOT_CONTEXT);
+    try {
+      span.end();
+      spanProcessor.onEnd(span as unknown as ReadableSpan);
+      a.end();
+      await provider.forceFlush();
+      expectRestoredReceived(ca, 'model');
+    } finally {
+      span.end();
+      a.end();
+      restored.end();
+      await provider.shutdown();
+      await unseenProvider.shutdown();
+    }
+  });
+
+  it
+    .skipIf(!globalThis.gc)
+    .each(
+      (['model', 'tool'] as const).flatMap((kind) =>
+        (['running', 'resume-then-pause'] as const).map((phase) => ({ kind, phase })),
+      ),
+    )(
+    '$kind span drops across collection of a resumed original: $phase',
+    async ({ kind, phase }) => {
+      setup(false);
+      const ca = client();
+      const provider = new BasicTracerProvider({
+        spanProcessors: [createSpanProcessor({ processor, productEvents: true })],
+      });
+      const { 'rudderstack.interaction_id': id, ...rest } = attrs('1', 'LATE_PRIVATE', kind);
+      const { span, restored, ref } = (() => {
+        const a = new Interaction({ ...identity(), analytics: ca });
+        const restored = new Interaction({ resume: a.pause()!, analytics: ca });
+        a.resume();
+        if (phase === 'resume-then-pause') a.pause();
+        const span = provider
+          .getTracer('late-id-owner')
+          .startSpan('no ID yet', { attributes: rest }, ROOT_CONTEXT);
+        return { span, restored, ref: new WeakRef(a) };
+      })();
+      try {
+        await collect();
+        expect(ref.deref()).toBeUndefined();
+        span.setAttribute('rudderstack.interaction_id', id);
+        span.end();
+        restored.end();
+        await provider.forceFlush();
+        expect(JSON.stringify(ca.events)).not.toContain('LATE_PRIVATE');
+        expect(calls(ca, kind === 'tool' ? 'tool_call_count' : 'llm_call_count')).toBe(0);
+      } finally {
+        span.end();
+        restored.end();
+        await provider.shutdown();
+      }
+    },
+  );
+
+  it('evicted target retirement drops an older late ID but accepts a new span', async () => {
+    setup(false);
+    configure({ limits: { maxMapEntries: 2 }, onError: () => {} });
+    const ca = client();
+    const provider = new BasicTracerProvider({
+      spanProcessors: [createSpanProcessor({ processor, productEvents: true })],
+    });
+    const tracer = provider.getTracer('late-id-owner');
+    const { 'rudderstack.interaction_id': id, ...rest } = attrs('1', 'EVICTED_PRIVATE');
+    const target = new Interaction({ ...identity(), analytics: ca });
+    const older = tracer.startSpan('before eviction', { attributes: rest }, ROOT_CONTEXT);
+    let live: Interaction | undefined;
+    try {
+      target.end();
+      for (const other of ['other-1', 'other-2'])
+        new Interaction({ ...identity(other), analytics: ca }).end();
+      live = new Interaction({ ...identity(), analytics: ca });
+      older.setAttribute('rudderstack.interaction_id', id);
+      older.end();
+      const { 'rudderstack.interaction_id': freshId, ...freshAttrs } = attrs('1', 'FRESH_PRIVATE');
+      const fresh = tracer.startSpan('after eviction', { attributes: freshAttrs }, ROOT_CONTEXT);
+      fresh.setAttribute('rudderstack.interaction_id', freshId);
+      fresh.end();
+      live.end();
+      await provider.forceFlush();
+      expect(JSON.stringify(ca.events)).not.toContain('EVICTED_PRIVATE');
+      expect(JSON.stringify(ca.events)).toContain('FRESH_PRIVATE_OUTPUT');
+      expect(calls(ca, 'llm_call_count')).toBe(1);
+    } finally {
+      older.end();
+      target.end();
+      live?.end();
+      await provider.shutdown();
+    }
+  });
+
   // Chain O -> C1 -> C2: whichever link is collected first, the run continues in C2 (review R3).
   it.skipIf(!globalThis.gc).each(['C1 then O', 'O then C1'] as const)(
     'span across a restore chain whose links are collected %s reaches the newest run',
@@ -339,4 +481,45 @@ it('an older shared registry drops late-ID spans and warns once', async () => {
     a.end();
     await provider.shutdown();
   }
+});
+
+it('repeated retirements reinsert the ID and evict history in tick order', () => {
+  setup(false);
+  configure({ limits: { maxMapEntries: 2 }, onError: () => {} });
+  const ca = client();
+  const retire = (id: string) => new Interaction({ ...identity(id), analytics: ca }).end();
+  retire('target');
+  const first = interactionOwners.tick;
+  retire('other-1');
+  const second = interactionOwners.tick;
+  retire('target');
+  const repeated = interactionOwners.tick;
+  retire('other-2');
+  expect(interactionOwners.retiredSince('target', second)).toBe(true);
+  // The missing-ID floor is other-1's tick, not the target's newer tick.
+  expect(interactionOwners.retiredSince('missing', first)).toBe(true);
+  expect(interactionOwners.retiredSince('missing', second)).toBe(false);
+  retire('other-3');
+  expect(interactionOwners.retiredSince('target', second)).toBe(true);
+  expect(interactionOwners.retiredSince('missing', second)).toBe(true);
+  expect(interactionOwners.retiredSince('missing', repeated)).toBe(false);
+});
+
+it('retirement-map eviction reports limit_reached once per minute', () => {
+  setup(false);
+  const onError = vi.fn();
+  configure({ limits: { maxMapEntries: 10_000 }, onError });
+  const registry = new InteractionRegistry(new Map(), new Map(), undefined, () => 2);
+  const ca = client();
+  for (const id of ['first', 'second', 'third', 'fourth']) {
+    const owner = new Interaction({ ...identity(id), analytics: ca });
+    registry.register(owner);
+    owner.end();
+    registry.unregister(owner);
+  }
+  expect(onError).toHaveBeenCalledTimes(1);
+  expect(onError).toHaveBeenCalledWith(
+    expect.objectContaining({ message: expect.stringContaining('limits.maxMapEntries (2)') }),
+    { kind: 'limit_reached', where: 'interaction.retired' },
+  );
 });
