@@ -1,10 +1,15 @@
 import type { Interaction } from './interaction.js';
+import { reportError, RudderStackAiError } from './debug.js';
 
 type Index = Map<string, WeakRef<Interaction>>;
 export interface Slot {
   ref: WeakRef<Interaction>;
   /** The interaction restored from this slot's own pause token, even after the original is collected. */
   restored?: WeakRef<Interaction>;
+  /** The restore chain this live original continues in, until it resumes on its own. */
+  continuation?: WeakRef<{ current: Interaction }>;
+  /** Independently resumed since its last restore: collection must retire this original. */
+  resumed?: boolean;
   order: number;
   sequence: number;
   id: string;
@@ -22,16 +27,25 @@ export class InteractionRegistry {
   readonly #collected = new Map<string, WeakRef<Slot>>();
   #collectedAdds = 0;
   readonly #objects = new WeakMap<Interaction, Slot>();
+  // Runs refused at the cap: in `#live` only, so a shared ID stays ambiguous.
+  readonly #watched = new WeakMap<Interaction, Slot>();
   readonly #forgotten = new FinalizationRegistry<string>((id) => this.#refresh(id));
   #unsafeLookup = new WeakSet<Interaction>();
   #order = 0;
   #count = 0;
+  // When an object with each ID last left `#live` (ended or collected), for late span IDs.
+  readonly #retired = new Map<string, number>();
+  // The newest evicted tick: an ID missing from `#retired` may have left up to then.
+  #retiredFloor = 0;
+  #tick = 0;
 
   constructor(
     readonly open: Index,
     readonly paused: Index,
     /** Cap for collected-pause tokens: `limits.maxOpenInteractions`. */
     readonly limit: () => number = () => 10_000,
+    /** Cap for retirement ticks: `limits.maxMapEntries`. */
+    readonly retiredLimit: () => number = () => 10_000,
   ) {
     // Legacy owners with missing or equal timestamps require explicit object context.
     const existing = new Set<Interaction>();
@@ -100,15 +114,32 @@ export class InteractionRegistry {
       this.#pauses.delete(slot.pauseToken);
       delete slot.pauseToken;
     }
+    // A resumed original runs on its own: its end retires it.
+    if (!owner.paused) {
+      if (slot.restored) slot.resumed = true;
+      delete slot.continuation;
+    }
     this.#refresh(owner.id);
+  }
+
+  /** A run refused at the cap: visible to ID lookup only, with no slot and no count. */
+  watch(owner: Interaction): void {
+    const slot: Slot = { ref: new WeakRef(owner), order: 0, sequence: 0, id: owner.id };
+    this.#watched.set(owner, slot);
+    this.#forgotten.register(owner, owner.id);
+    const live = this.#live.get(owner.id) ?? new Set<Slot>();
+    live.add(slot);
+    this.#live.set(owner.id, live);
   }
 
   unregister(owner: Interaction): void {
     const slot = this.#objects.get(owner);
     if (slot) {
       this.#remove(owner.id, slot);
-      this.#live.get(owner.id)?.delete(slot);
+      this.#leave(owner.id, slot);
     }
+    const watched = this.#watched.get(owner);
+    if (watched) this.#leave(owner.id, watched);
     this.#refresh(owner.id);
   }
 
@@ -133,9 +164,11 @@ export class InteractionRegistry {
     const matches: Slot[] = [];
     for (const slot of this.#live.get(owner.id) ?? []) {
       const candidate = slot.ref.deref();
+      // A run refused at the cap is no restore candidate.
       if (
         candidate &&
         !candidate.ended &&
+        !this.#watched.has(candidate) &&
         candidate.conversationId === owner.conversationId &&
         candidate.userId === owner.userId &&
         candidate.anonymousId === owner.anonymousId
@@ -160,8 +193,20 @@ export class InteractionRegistry {
     return this.#objects.get(owner);
   }
 
-  restore(owner: Interaction, previous: Slot, token?: string): void {
+  /** Whether this original still stands for its restored run instead of running on its own. */
+  displaced(owner: Interaction): boolean {
+    return this.#objects.get(owner)?.continuation !== undefined;
+  }
+
+  restore(
+    owner: Interaction,
+    previous: Slot,
+    token?: string,
+    continuation?: { current: Interaction },
+  ): void {
     if (token !== undefined) previous.restored = new WeakRef(owner);
+    if (continuation) previous.continuation = new WeakRef(continuation);
+    delete previous.resumed;
     this.#remove(owner.id, previous);
     this.#slot(owner).order = previous.order;
     this.#refresh(owner.id);
@@ -178,7 +223,7 @@ export class InteractionRegistry {
     for (const slot of this.#live.get(id) ?? []) {
       const owner = slot.ref.deref();
       if (!owner || owner.ended) {
-        this.#live.get(id)?.delete(slot);
+        this.#leave(id, slot);
         continue;
       }
       if (match) return undefined;
@@ -207,6 +252,47 @@ export class InteractionRegistry {
   /** @internal Pause tokens kept (live pauses plus capped collected ones). */
   get tokenCount(): number {
     return this.#pauses.size + this.#collected.size;
+  }
+
+  /** The retirement clock, read when a span without an interaction ID starts. */
+  get tick(): number {
+    return this.#tick;
+  }
+
+  /** Whether an object with this ID ended or was collected after `tick`; evicted history counts. */
+  retiredSince(id: string, tick: number): boolean {
+    return (this.#retired.get(id) ?? this.#retiredFloor) > tick;
+  }
+
+  /** The only way a slot leaves `#live`, so every retirement is ticked. */
+  #leave(id: string, slot: Slot): void {
+    if (!this.#live.get(id)?.delete(slot)) return;
+    // An original has not retired while its run continues in the newest run of its restore chain;
+    // one collected before its restore has no chain, so its direct restore stands for it.
+    const chain = slot.continuation?.deref();
+    const continued = chain
+      ? chain.current
+      : slot.ref.deref() || slot.resumed
+        ? undefined
+        : slot.restored?.deref();
+    if (continued && !continued.ended) return;
+    // Re-insert so eviction order is tick order and the floor is the newest evicted tick.
+    this.#retired.delete(id);
+    this.#retired.set(id, ++this.#tick);
+    const max = Math.max(this.retiredLimit(), 1);
+    if (this.#retired.size <= max) return;
+    for (const [oldest, tick] of this.#retired) {
+      if (this.#retired.size <= max) break;
+      this.#retired.delete(oldest);
+      this.#retiredFloor = tick;
+    }
+    reportError(
+      'limit_reached',
+      'interaction.retired',
+      new RudderStackAiError(
+        `interaction.retired reached limits.maxMapEntries (${String(max)}); dropped its oldest entries`,
+      ),
+    );
   }
 
   #remove(id: string, slot: Slot): void {
@@ -257,7 +343,7 @@ export class InteractionRegistry {
   #refresh(id: string): Interaction | undefined {
     for (const slot of this.#live.get(id) ?? []) {
       const owner = slot.ref.deref();
-      if (!owner || owner.ended) this.#live.get(id)?.delete(slot);
+      if (!owner || owner.ended) this.#leave(id, slot);
     }
     if (!this.#live.get(id)?.size) this.#live.delete(id);
     let latest: Slot | undefined;
@@ -293,6 +379,8 @@ export class InteractionRegistry {
     this.#pauses.clear();
     this.#collected.clear();
     this.#live.clear();
+    this.#retired.clear();
+    this.#retiredFloor = 0;
     this.#count = 0;
     this.#unsafeLookup = new WeakSet();
     this.open.clear();

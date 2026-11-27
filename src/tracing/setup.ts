@@ -13,7 +13,7 @@ import { NodeTracerProvider, type NodeTracerConfig } from '@opentelemetry/sdk-tr
 import { pendingClassifications } from '../core/classify.js';
 import { currentContext, currentInteraction } from '../core/context.js';
 import { resolveIdentity, type CookieIdentity } from '../core/cookies.js';
-import { reportError, safe } from '../core/debug.js';
+import { reportError, safe, warnOnce } from '../core/debug.js';
 import { sdkOwnsCall } from '../core/span.js';
 import {
   continuedInteraction,
@@ -155,6 +155,9 @@ function aiContextAttributes(
   return out;
 }
 
+const LATE_ID_REGISTRY =
+  'an older copy of @rudderstack/ai loaded first owns the shared interaction registry; spans that get their interaction ID after they start are dropped from product events';
+
 /** Delegate with AI-context identity, classification waits and an additional client force-flush. */
 class RudderStackSpanProcessor implements SpanProcessor {
   constructor(
@@ -177,6 +180,8 @@ class RudderStackSpanProcessor implements SpanProcessor {
   // Keep owners strong while spans are open, then weak for descendants: IDs can be reused.
   // null or a collected owner forbids completion and descendants from retrying the ID.
   readonly #productOwners = new WeakMap<object, Interaction | WeakRef<Interaction> | null>();
+  // Registry tick when a span with no interaction ID started; -1 when the registry has no clock.
+  readonly #lateStarts = new WeakMap<object, number>();
 
   onStart(span: Span, parentContext: Context): void {
     if (state.untracked.getStore()) {
@@ -228,6 +233,12 @@ class RudderStackSpanProcessor implements SpanProcessor {
             ? interactionOwners.uniqueLookup(id)
             : undefined;
       if (this.analytics !== false && id) this.#productOwners.set(span, owner ?? null);
+      else if (this.analytics !== false) {
+        // An older copy's shared registry has no retirement clock: its late IDs drop.
+        const clock = typeof interactionOwners.retiredSince === 'function';
+        if (!clock) warnOnce('tracing:late-id-registry', LATE_ID_REGISTRY);
+        this.#lateStarts.set(span, clock ? interactionOwners.tick : -1);
+      }
       if (
         this.analytics !== false &&
         owner === ambient &&
@@ -325,6 +336,26 @@ class RudderStackSpanProcessor implements SpanProcessor {
     owner.recordSpanAncestry(context.traceId, context.spanId, span.parentSpanContext?.spanId);
   }
 
+  /**
+   * An ID absent at start resolves only to the one live interaction with it, and only if no other
+   * with that ID ended or was collected while the span was open. A span never seen at start
+   * resolves as before.
+   */
+  #lateOwner(span: ReadableSpan, id: string): Interaction | null {
+    // Look up first: it records collected owners as retired. Only a still-displaced original
+    // stands for its restored run; an independently resumed original owns its new spans.
+    const found = interactionOwners.uniqueLookup(id);
+    const owner =
+      found && interactionOwners.displaced?.(found) ? continuedInteraction(found) : found;
+    if (!owner || owner.ended) return null;
+    const started = this.#lateStarts.get(span);
+    if (started === undefined) return owner;
+    return typeof interactionOwners.retiredSince === 'function' &&
+      !interactionOwners.retiredSince(id, started)
+      ? owner
+      : null;
+  }
+
   onEnd(span: ReadableSpan): void {
     if (this.#untracked.has(span)) return;
     safe(() => {
@@ -335,7 +366,7 @@ class RudderStackSpanProcessor implements SpanProcessor {
         const owner =
           pinned === undefined
             ? id
-              ? (interactionOwners.uniqueLookup(id) ?? null)
+              ? this.#lateOwner(span, id)
               : null
             : pinned
               ? (continuedInteraction(pinned) ?? null)

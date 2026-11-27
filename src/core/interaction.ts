@@ -1304,17 +1304,22 @@ export class Interaction {
     this.#untracked = !(
       safe(() => admit(previous?.ref.deref() !== undefined), 'Interaction') ?? true
     );
-    if (this.#untracked) return;
+    if (this.#untracked) {
+      // Never counted, but its ID stays ambiguous for detached spans. Older copies cannot watch.
+      if (typeof interactionOwners.watch === 'function') interactionOwners.watch(this);
+      return;
+    }
+    let binding: { current: Interaction } | undefined;
     if (previous) {
       const original = previous.ref.deref();
       if (original && token) {
-        const binding = state.interactionContinuations.get(original) ?? { current: this };
+        binding = state.interactionContinuations.get(original) ?? { current: this };
         binding.current = this;
         state.interactionContinuations.set(original, binding);
         state.interactionContinuations.set(this, binding);
       }
     }
-    if (previous) interactionOwners.restore(this, previous, token);
+    if (previous) interactionOwners.restore(this, previous, token, binding);
     else interactionOwners.register(this);
     if (resume && r) {
       safe(() => this.#restorePending(r), 'Interaction.restore');
@@ -3131,7 +3136,7 @@ export class Interaction {
   }: EndOptions): Record<string, unknown> | undefined {
     if (this.ended || this.#pausing || (endReason && this.paused)) return undefined;
     if (this.#untracked) {
-      this.ended = true;
+      this.#close();
       return undefined;
     }
     // Streams closed by the hooks below must not end the interaction a second time.
