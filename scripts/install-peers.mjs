@@ -20,6 +20,9 @@ const EXACT = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 // and npm loops on that ERESOLVE until CI times out.
 const LATEST_CAP = { '@opentelemetry/api': '<1.10.0' };
 
+// Newer releases of these test-only adapters need a newer @langchain/core than its peer floor.
+const LOWEST_DEV = { '@langchain/anthropic': '1.6.0', '@langchain/openai': '1.7.1' };
+
 // Older majors of a peer are tested through `<name>-v<major>` npm aliases in devDependencies
 // (`ai-v5`: `npm:ai@5.0.269`); the peer itself then covers only the newest major of its range.
 const aliased = new Map();
@@ -47,6 +50,8 @@ const specs = Object.entries(peerDependencies).flatMap(([name, range]) => {
     );
   return [...old, `${name}@${lowest}`];
 });
+if (mode === 'lowest')
+  specs.push(...Object.entries(LOWEST_DEV).map(([name, version]) => `${name}@${version}`));
 
 console.log(`installing ${mode} peers: ${specs.join(' ')}`);
 // Pinned development adapters can require newer peers than this library's minimums.
