@@ -12,7 +12,7 @@
   },
   "dependencies": {
     "@google/adk": "2.5.0",
-    "@google/genai": "2.31.0",
+    "@google/genai": "3.6.1",
     "@rudderstack/ai": "file:../..",
     "@rudderstack/rudder-sdk-node": "3.1.1",
     "zod": "4.6.7"
