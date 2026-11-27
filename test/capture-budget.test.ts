@@ -80,12 +80,23 @@ const ms = (fn: () => void): number => {
   fn();
   return performance.now() - started;
 };
-/** `big` takes about as long as `small`, the same shape at a size nothing is cut (slack for slow CI). */
-const stays = (big: () => void, small: () => void): void => {
-  small();
-  const baseline = ms(small);
-  expect(ms(big)).toBeLessThanOrEqual(5 * baseline + 250);
+/**
+ * `big` takes no longer per unit of `work` (its work over `small`'s) than `small`. Both are timed in the
+ * same run, best of three, so a slower runtime or a busy runner slows both.
+ */
+const stays = (big: () => void, small: () => void, work = 1): void => {
+  let repeats = 1;
+  const smalls = () => {
+    for (let i = 0; i < repeats; i++) small();
+  };
+  while (ms(smalls) < 10) repeats *= 2; // above clock resolution
+  const best = (fn: () => void) => Math.min(ms(fn), ms(fn), ms(fn));
+  const ratio = best(big) / work / (best(smalls) / repeats);
+  expect(ratio).toBeLessThanOrEqual(4);
 };
+
+// Depth 15 expands to 65,535 nodes: large enough to compare with MAX_NODES, and entirely uncut.
+const graphWorkRatio = MAX_NODES / (2 ** 16 - 1);
 
 it('the fixture budget is the constant', () => {
   expect(fixture.max_nodes).toBe(MAX_NODES);
@@ -108,7 +119,8 @@ it.each([
   expect(count(captureValue(make(22)))).toBeLessThanOrEqual(MAX_NODES);
   stays(
     () => captureValue(make(22)),
-    () => captureValue(make(12)),
+    () => captureValue(make(15)),
+    graphWorkRatio,
   );
 });
 
@@ -116,10 +128,11 @@ it('a captured shared graph is sized and stripped within the budget', () => {
   const sized = (make: (d: number) => unknown, depth: number) => () => {
     captureValue(make(depth), (resolved, _resolve, size) => size(resolved));
   };
-  stays(sized(sharedObjects, 22), sized(sharedObjects, 12));
+  stays(sized(sharedObjects, 22), sized(sharedObjects, 15), graphWorkRatio);
   stays(
     () => stripBinary(sharedArrays(22)),
-    () => stripBinary(sharedArrays(12)),
+    () => stripBinary(sharedArrays(15)),
+    graphWorkRatio,
   );
 });
 
@@ -141,7 +154,7 @@ it('a shared graph in a span message context is captured quickly', async () => {
       const i = startInteraction({ userId: 'u', context: { graph: make(depth) } });
       i.run(() => span({ name: 'lookup', operation: 'retrieval' }, () => {}));
     };
-    stays(run(22), run(12));
+    stays(run(22), run(15), graphWorkRatio);
     await new Promise((r) => setImmediate(r));
     // The captured context is far over the 32 KiB event limit, so the span event is dropped, not hung.
     expect(a.invalid()).toEqual([]);
@@ -179,16 +192,16 @@ it('the budget only touches captured content: usage, cost and counts are identic
 });
 
 it('remembering many entries that share one deep graph stays bounded', () => {
-  const remember = (depth: number) => {
-    const graph = sharedObjects(depth) as object;
-    const report = Array.from({ length: 3_000 }, () => ({ graph }));
-    const remembered = new WeakMap<object, unknown>();
-    return () => {
+  const graph = sharedObjects(30) as object;
+  const report = Array.from({ length: 3_000 }, () => ({ graph }));
+  stays(
+    () => {
+      const remembered = new WeakMap<object, unknown>();
       captureValue(report, undefined, [], remembered);
       expect(remembered.has(graph)).toBe(true);
-    };
-  };
-  stays(remember(30), remember(5));
+    },
+    () => captureValue(graph), // the cost of one capture of the graph
+  );
 });
 
 it('a value the budget cut short is captured whole by a later root of the same report', () => {
@@ -261,7 +274,8 @@ it.each([
       outputToolCalls: Array.from({ length: calls }, () => ({ name: 't', arguments: argument })),
     });
   expect(count(capture(50)()?.outputToolCalls)).toBeLessThanOrEqual(MAX_NODES);
-  stays(capture(50), capture(2));
+  // One 90,000-item argument fits; the large run captures at most MAX_NODES.
+  stays(capture(50), capture(1), MAX_NODES / 90_000);
 });
 
 // Review round 1.
@@ -352,8 +366,8 @@ describe('result_size_bytes of a result the budget cut', () => {
   const pad = () => Array.from({ length: MAX_NODES }, () => 0);
   it('measures a shared Buffer once', () => {
     const buffer = Buffer.alloc(250_000, 7);
-    const withRefs = (n: number) => ({
-      pad: pad(),
+    const withRefs = (n: number, padding = MAX_NODES) => ({
+      pad: Array.from({ length: padding }, () => 0),
       buffers: Array.from({ length: n }, () => buffer),
     });
     const each = Buffer.byteLength(JSON.stringify(buffer));
@@ -361,7 +375,7 @@ describe('result_size_bytes of a result the budget cut', () => {
     expect(resultSize(withRefs(1_500))).toBe(shell + 1_500 * each + 1_499);
     stays(
       () => resultSize(withRefs(1_500)),
-      () => resultSize(withRefs(2)),
+      () => resultSize(withRefs(2, MAX_NODES - 10)),
     );
   });
   it('sizes a serializer-owned Map as the whole copy, as before the budget', () => {
@@ -1202,8 +1216,8 @@ describe('values identical to main, work linear in distinct objects', () => {
   });
 
   it('measures an MCP result with a deep shared graph in work linear in its distinct objects', async () => {
-    const result = (depth: number) => ({
-      _meta: { rows: new Array(MAX_NODES + 5).fill(0) },
+    const result = (depth: number, rows = MAX_NODES + 5) => ({
+      _meta: { rows: new Array(rows).fill(0) },
       content: [{ type: 'text', text: 'hi' }],
       structuredContent: { nextCursor: 'p', graph: shared(depth) },
     });
@@ -1215,16 +1229,23 @@ describe('values identical to main, work linear in distinct objects', () => {
       if ((text?.length ?? 0) >= 150_000) wholeEncodes++;
       return text;
     }) as typeof JSON.stringify;
-    const timing = { small: 0, big: 0 };
     let props: Awaited<ReturnType<typeof mcpRun>>;
+    // As in `stays`, per value captured: the baseline's 20,000 rows and 8,191 graph nodes fit the budget,
+    // its JSON stays under the spy's limit, and four runs of it clear clock resolution.
+    const best = async (run: () => Promise<unknown>, repeats = 1): Promise<number> => {
+      let min = Infinity;
+      for (let i = 0; i < 3; i++) {
+        const started = performance.now();
+        for (let n = 0; n < repeats; n++) await run();
+        min = Math.min(min, (performance.now() - started) / repeats);
+      }
+      return min;
+    };
     try {
-      await mcpRun(result(12));
-      let started = performance.now();
-      await mcpRun(result(12));
-      timing.small = performance.now() - started;
-      started = performance.now();
       props = await mcpRun(result(40));
-      timing.big = performance.now() - started;
+      const baseline = await best(() => mcpRun(result(12, 20_000)), 4);
+      const ratio = (await best(() => mcpRun(result(40)))) / (MAX_NODES / 28_191) / baseline;
+      expect(ratio).toBeLessThanOrEqual(4);
     } finally {
       JSON.stringify = stringify;
     }
@@ -1239,7 +1260,6 @@ describe('values identical to main, work linear in distinct objects', () => {
     expect(props.result_content_types).toEqual(['text', 'structured']);
     expect(props.result_paginated).toBe(true);
     expect(wholeEncodes).toBe(0);
-    expect(timing.big).toBeLessThanOrEqual(5 * timing.small + 250);
   });
 });
 
@@ -1252,7 +1272,7 @@ it('the span summary reads usage past a deep shared app attribute without walkin
   const summarize = (depth: number) => () => {
     summarizeGenAi({ attributes: graph(depth) } as never);
   };
-  stays(summarize(22), summarize(12));
+  stays(summarize(22), summarize(15));
   expect(summarizeGenAi({ attributes: graph(22) } as never)).toMatchObject({
     input_tokens: 7,
     provider_name: 'openai',

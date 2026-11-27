@@ -61,7 +61,7 @@ configure({ sampleRates: { ai_llm_response_received: 0.1, mcp_tool_called: 0.05 
 - **The default.** Events you do not list are all sent. Leave `ai_response_received` out: cost totals, answer counts and the client/server gap need every answer, and its `llm_call_count`, `tool_call_count` and token totals still count the calls whose own events were sampled out. You can list it; then every metric built on it is an estimate.
 - **Scope.** It applies to the events the SDK sends through `track` (product, declared tool and MCP events). `ai_otel_span` events from [tracing](tracing.md) follow your OpenTelemetry sampler and the exporter's `filter`.
 
-Sampling runs before the event reaches your RudderStack client, so it works with any client version. A `beforeEnqueue` hook on the client (where your RudderStack SDK version has one) still sees every event the SDK sends, `sample_rate` included, and stays the place for app-wide drop and edit rules. A hook that drops some of the sampled events itself makes `sample_rate` overstate what arrived: sample in `sampleRates`, not in the hook.
+Sampling runs before the event reaches your RudderStack client, so it works with any client version. A `beforeEnqueue` hook on the client (requires `@rudderstack/rudder-sdk-node` 3.1.0 or later) still sees every event the SDK sends, `sample_rate` included, and stays the place for app-wide drop and edit rules. A hook that drops some of the sampled events itself makes `sample_rate` overstate what arrived: sample in `sampleRates`, not in the hook.
 
 ## Limits
 

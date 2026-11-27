@@ -23,7 +23,7 @@ import {
 } from '@langchain/langgraph';
 import { ToolNode, toolsCondition } from '@langchain/langgraph/prebuilt';
 import { ChatOpenAI } from '@langchain/openai';
-import { createDeepAgent } from 'deepagents';
+import { createRequire } from 'node:module';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { wrapAnthropic } from '../src/anthropic/index.ts';
@@ -41,6 +41,13 @@ import { wrapOpenAI } from '../src/openai/index.ts';
 import { RudderStackCallbackHandler } from '../src/langchain/index.ts';
 import { captureWarnings, checkedClient, setup } from './helpers.ts';
 import { langchainUsageChunk } from './stream-helpers.ts';
+
+// The lowest-peers job installs older LangChain packages than the dev dependencies.
+const require = createRequire(import.meta.url);
+const versionOf = (name: string) =>
+  (require(`${name}/package.json`) as { version: string }).version;
+const atLeast = (name: string, min: string) =>
+  versionOf(name).localeCompare(min, undefined, { numeric: true }) >= 0;
 
 const PRICES = {
   'gpt-4o-mini': { inputPerMtok: 0.15, outputPerMtok: 0.6, cachedInputPerMtok: 0.075 },
@@ -229,7 +236,13 @@ describe('RudderStackCallbackHandler', () => {
     });
   });
 
-  it('attributes Deep Agents subagent usage to the subagent', async () => {
+  it('attributes Deep Agents subagent usage to the subagent', async (ctx) => {
+    // deepagents pulls in langchain, which needs @langchain/core 1.4.2 or later.
+    if (!atLeast('@langchain/core', '1.4.2'))
+      ctx.skip(
+        `deepagents requires @langchain/core 1.4.2 or later (installed ${versionOf('@langchain/core')})`,
+      );
+    const { createDeepAgent } = await import('deepagents');
     const analytics = setup();
     const call = (name: string, args: Record<string, unknown>, id: string) => [
       { name, args, id, type: 'tool_call' as const },
@@ -575,8 +588,9 @@ describe('RudderStackCallbackHandler', () => {
       response_status: 'cancelled',
       error_type: 'cancelled',
       llm_call_count: 1,
-      // @langchain/anthropic >= 1.6.5 reports usage only on message_delta, which a broken-off stream never reaches.
-      total_input_tokens: 0,
+      // @langchain/anthropic >= 1.6.5 reports usage only on message_delta, which a broken-off stream never reaches;
+      // older releases report message_start's input tokens (incl. cache).
+      total_input_tokens: atLeast('@langchain/anthropic', '1.6.5') ? 0 : 1208,
     });
     expect(analytics.response()).not.toHaveProperty('total_cost_usd');
   });

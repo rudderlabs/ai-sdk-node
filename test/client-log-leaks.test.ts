@@ -1,10 +1,17 @@
 // Shared with the Python and Go SDKs: the RudderStack client's own log never shows an app value.
+import { createRequire } from 'node:module';
 import Analytics from '@rudderstack/rudder-sdk-node';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { configure, startInteraction, trackAction } from '../src/index.ts';
 import { spanToTrackMessage } from '../src/tracing/mapper.ts';
 import { setup } from './helpers.ts';
 import { fixtureToSpan } from './tracing/helpers.ts';
+
+const require = createRequire(import.meta.url);
+const clientVersion = (require('@rudderstack/rudder-sdk-node/package.json') as { version: string })
+  .version;
+const [clientMajor, clientMinor] = clientVersion.split('.').map(Number);
+const hasBeforeEnqueue = clientMajor! > 3 || (clientMajor === 3 && clientMinor! >= 1);
 
 const SECRET = 'my order 8812 never arrived';
 const methods = ['debug', 'warn', 'error', 'log', 'info', 'trace'] as const;
@@ -508,7 +515,11 @@ it('keeps the hook margin: no size of context near the limit is logged with a ho
   expect(logged()).not.toContain('must be < 32kb');
 });
 
-it('gives a beforeEnqueue hook the context JSON, not the app objects', () => {
+it('gives a beforeEnqueue hook the context JSON, not the app objects', (ctx) => {
+  if (!hasBeforeEnqueue)
+    ctx.skip(
+      `beforeEnqueue requires @rudderstack/rudder-sdk-node 3.1.0 or later (installed ${clientVersion})`,
+    );
   const seen: unknown[] = [];
   const analytics = new Analytics('WRITE_KEY', {
     dataPlaneUrl: 'http://127.0.0.1:1',
