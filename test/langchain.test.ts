@@ -566,8 +566,8 @@ describe('RudderStackCallbackHandler', () => {
       response_status: 'cancelled',
       error_type: 'cancelled',
       llm_call_count: 1,
-      // message_start already carried the input tokens (incl. cache)
-      total_input_tokens: 1208,
+      // @langchain/anthropic >= 1.6.5 reports usage only on message_delta, which a broken-off stream never reaches.
+      total_input_tokens: 0,
     });
     expect(analytics.response()).not.toHaveProperty('total_cost_usd');
   });
