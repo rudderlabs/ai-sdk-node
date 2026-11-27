@@ -11,13 +11,19 @@ const fixture = JSON.parse(
   cases: Array<{
     name: string;
     output: unknown;
+    framework_failure?: boolean;
     expected: { error: boolean; error_type?: string };
   }>;
 };
 
 describe('shared tool output failure fixture', () => {
-  it.each(fixture.cases)('$name: shared helper', ({ output, expected }) => {
-    const outcome = { result: output, error: false, errorType: undefined, durationMs: 12 };
+  it.each(fixture.cases)('$name: shared helper', ({ output, expected, framework_failure }) => {
+    const outcome = {
+      result: output,
+      error: framework_failure === true,
+      errorType: undefined,
+      durationMs: 12,
+    };
     const classified = toolResultOutcome(outcome);
     expect(classified.error).toBe(expected.error);
     expect(classified.errorType).toBe(expected.error_type);
@@ -26,25 +32,30 @@ describe('shared tool output failure fixture', () => {
     if (!expected.error) expect(classified).toBe(outcome);
   });
 
-  it.each(fixture.cases)('$name: decoded helper result', ({ output, expected }) => {
-    const parse = vi.spyOn(JSON, 'parse');
-    try {
-      const classified = toolResultOutcome(
-        { result: output, error: false, errorType: undefined },
-        { parseResult: true },
-      );
-      expect(classified.error).toBe(expected.error);
-      expect(classified.errorType).toBe(expected.error_type);
-      expect(parse.mock.calls.length).toBe(typeof output === 'string' ? 1 : 0);
-    } finally {
-      parse.mockRestore();
-    }
-  });
+  it.each(fixture.cases)(
+    '$name: decoded helper result',
+    ({ output, expected, framework_failure }) => {
+      const parse = vi.spyOn(JSON, 'parse');
+      try {
+        const classified = toolResultOutcome(
+          { result: output, error: framework_failure === true, errorType: undefined },
+          { parseResult: true },
+        );
+        expect(classified.error).toBe(expected.error);
+        expect(classified.errorType).toBe(expected.error_type);
+        expect(parse.mock.calls.length).toBe(typeof output === 'string' ? 1 : 0);
+      } finally {
+        parse.mockRestore();
+      }
+    },
+  );
 
   it.each(fixture.cases)(
     '$name: LangChain result and ToolMessage',
-    async ({ output, expected }) => {
+    async ({ output, expected, framework_failure }) => {
       for (const wrapped of [false, true]) {
+        // A bare tool result carries no failure flag.
+        if (framework_failure && !wrapped) continue;
         const seen: unknown[] = [];
         const analytics = setup({
           toolBreakdown: true,
@@ -72,7 +83,13 @@ describe('shared tool output failure fixture', () => {
             'lookup',
           );
           handler.handleToolEnd(
-            wrapped ? { tool_call_id: 'call-1', status: 'success', content: output } : output,
+            wrapped
+              ? {
+                  tool_call_id: 'call-1',
+                  status: framework_failure ? 'error' : 'success',
+                  content: output,
+                }
+              : output,
             'run-1',
           );
         });
