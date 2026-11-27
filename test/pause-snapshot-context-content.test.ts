@@ -54,31 +54,136 @@ const appContext = (message: { context: MessageContext } | undefined): MessageCo
 };
 
 describe('snapshot message context', () => {
-  it('never writes or restores the keys the SDK sets itself', () => {
+  it('never restores library, and nests an outer wrapperLibrary as in process', () => {
     const a = setup();
-    const i = startInteraction({
-      userId: 'u',
-      context: { app_key: 'a', library: { name: 'core' }, wrapperLibrary: { name: 'outer' } },
-    });
-    const s = json(i.pause());
-    expect(s.context).toEqual({ app_key: 'a' });
-    const old = {
-      ...s,
-      context: {
-        app_key: 'a',
-        library: { name: 'old-core' },
-        wrapperLibrary: { name: LIBRARY_NAME, version: '0.1.0', specVersion: '0.1.0' },
-      },
+    const context = {
+      app_key: 'a',
+      library: { name: 'core' },
+      wrapperLibrary: { name: 'outer-sdk' },
     };
+    const i = startInteraction({ userId: 'u', context });
+    const s = json(i.pause());
+    expect(s.context).toEqual({ app_key: 'a', wrapperLibrary: { name: 'outer-sdk' } });
+    const old = { ...s, context: { ...s.context, library: { name: 'old-core' } } };
     startInteraction({ resume: old }).end();
-    const sent = a.named('ai_response_received').at(-1)!.context;
-    expect(appContext({ context: sent })).toEqual({ app_key: 'a' });
-    expect(sent.wrapperLibrary).toEqual({
+    const [inProcess, restored] = a.named('ai_response_received').map((e) => e.context);
+    expect(restored!.library).toBeUndefined();
+    expect(restored!.wrapperLibrary).toEqual({
       name: LIBRARY_NAME,
       version: VERSION,
       specVersion: expect.any(String),
       integration: 'manual',
+      wrapperLibrary: { name: 'outer-sdk' },
     });
+    expect(restored!.wrapperLibrary).toEqual(inProcess!.wrapperLibrary);
+  });
+
+  it('runs no app code on a repeated pause, and takes a fresh form after a resume', () => {
+    setup();
+    let version = 1;
+    let armed: (() => void) | undefined;
+    let calls = 0;
+    const i = startInteraction({
+      userId: 'u',
+      context: {
+        nested: {
+          toJSON() {
+            calls++;
+            armed?.();
+            return { v: version };
+          },
+        },
+      },
+    });
+    const first = json(i.pause());
+    expect(first.context).toEqual({ nested: { v: 1 } });
+    const seen = calls;
+    armed = () => i.resume();
+    version = 2;
+    const second = json(i.pause());
+    expect(calls).toBe(seen);
+    expect(i.paused).toBe(true);
+    expect(second.context).toEqual({ nested: { v: 1 } });
+    armed = undefined;
+    i.resume();
+    expect(json(i.pause()).context).toEqual({ nested: { v: 2 } });
+  });
+
+  it('holds the form events send: a spread copy, not the instance toJSON', () => {
+    const a = setup();
+    class Ctx {
+      own = 'field';
+      toJSON() {
+        return { from: 'toJSON' };
+      }
+    }
+    const i = startInteraction({ userId: 'u', context: new Ctx() as unknown as MessageContext });
+    const s = json(i.pause());
+    expect(appContext(a.one('ai_response_received'))).toEqual({ own: 'field' });
+    expect(s.context).toEqual({ own: 'field' });
+    startInteraction({ resume: s }).end();
+    expect(appContext(a.named('ai_response_received').at(-1))).toEqual({ own: 'field' });
+  });
+
+  it('shares nothing with the snapshot object after a restore', () => {
+    const a = setup({ emitLlmCalls: true, captureContent: true });
+    const i = startInteraction({ userId: 'u', context: { app_key: 'a', nested: { n: 1 } } });
+    const s = json(
+      pauseWithPending(a, i, () => i.recordCall({ ...span, inputMessages: messages('hi') })),
+    );
+    const restored = startInteraction({ resume: s });
+    s.context!.app_key = 'changed';
+    (s.context!.nested as Record<string, unknown>).n = 2;
+    (s.pending_calls![0]!.input_messages as Array<{ role: string }>)[0]!.role = 'changed';
+    restored.end();
+    expect(appContext(a.named('ai_response_received').at(-1))).toEqual({
+      app_key: 'a',
+      nested: { n: 1 },
+    });
+    expect(a.one('ai_llm_response_received').properties.input_messages).toEqual(messages('hi'));
+  });
+
+  it('keeps the restoring context live over the snapshot keys', () => {
+    const a = setup();
+    const first = startInteraction({
+      userId: 'u',
+      context: { shared: 's0', snap: 'x' },
+      ...cookies,
+    });
+    const live: Record<string, unknown> = { shared: 'l0' };
+    let reads = 0;
+    Object.defineProperty(live, 'getter', {
+      enumerable: true,
+      get: () => ++reads,
+    });
+    const i = startInteraction({ resume: json(first.pause()), context: live });
+    expect(i.spanMessageContext).toMatchObject({ shared: 'l0', snap: 'x' });
+    reads = 0;
+    i.pause();
+    live.shared = 'l1';
+    live.added = 'new';
+    i.resume();
+    i.pause();
+    delete live.shared;
+    live.snap = 'live-snap';
+    i.resume();
+    i.end();
+    const sent = a
+      .named('ai_response_received')
+      .slice(1)
+      .map((e) => e.context);
+    const sid = session.decoded.id;
+    expect(sent.map((c) => ({ ...c, wrapperLibrary: undefined, getter: undefined }))).toEqual(
+      [
+        { shared: 'l0', snap: 'x', sessionId: sid },
+        { shared: 'l1', snap: 'x', added: 'new', sessionId: sid },
+        { shared: 's0', snap: 'live-snap', added: 'new', sessionId: sid },
+      ].map((c) => ({ ...c, wrapperLibrary: undefined, getter: undefined })),
+    );
+    // The getter runs afresh for each event, so every event sends a new value.
+    const reads_ = sent.map((c) => c.getter as number);
+    expect(new Set(reads_).size).toBe(3);
+    expect(reads_).toEqual([...reads_].sort((x, y) => x - y));
   });
 
   const cycle: Record<string, unknown> = { k: 'a' };
@@ -267,5 +372,38 @@ describe('snapshot pending call content', () => {
     for (const key of CONTENT_KEYS) expect(s.pending_calls![0]).not.toHaveProperty(key);
     expect(JSON.stringify(s)).not.toContain('span secret');
     expect(JSON.stringify(s)).not.toContain('span answer');
+  });
+});
+
+describe('snapshot content shape', () => {
+  const base = { provider: 'openai', model: 'm', call_count: 1, input_tokens: 3 };
+  const snap = (key: string, records: Array<Record<string, unknown>>) =>
+    ({
+      interaction_id: 'bad',
+      conversation_id: 'c',
+      user_id: 'u',
+      trigger: 'user',
+      pause_count: 1,
+      total_paused_ms: 0,
+      paused_at: Date.now(),
+      [key]: records,
+    }) as unknown as PausedInteraction;
+  it('ignores content keys on pending_tools records', () => {
+    setup();
+    const i = startInteraction({ userId: 'u' });
+    i.recordToolCall(1, [{ id: 'tool', name: 'lookup' }]);
+    const s = json(i.pause());
+    expect(s.pending_tools).toHaveLength(1);
+    s.pending_tools![0]!.output_text = 5;
+    expect(startInteraction({ resume: s }).id).toBe(s.interaction_id);
+  });
+  it.each([
+    ['a message without parts', { input_messages: [{ role: 'user' }] }],
+    ['a part that is not an object', { input_messages: [{ role: 'user', parts: ['x'] }] }],
+    ['a tool call with a non-string name', { output_tool_calls: [{ name: 5 }] }],
+  ])('rejects %s', (_name, content) => {
+    setup();
+    const s = snap('pending_calls', [{ ...base, call_event_pending: true, ...content }]);
+    expect(startInteraction({ resume: s }).id).not.toBe('bad');
   });
 });
