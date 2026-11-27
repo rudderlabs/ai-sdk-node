@@ -583,7 +583,7 @@ async function observeKnownClasses(): Promise<void> {
     Object.create(Runner.prototype) as object,
     'run',
     (original) =>
-      function (this: Runner, ...args: unknown[]) {
+      function (this: Runner, ...args: unknown[]): ReturnType<typeof original> {
         // eslint-disable-next-line @typescript-eslint/no-unsafe-return -- Reflect.apply cannot type an overloaded method.
         const start = (): ReturnType<typeof original> => Reflect.apply(original, this, args);
         const run = runs.getStore();
