@@ -5,6 +5,7 @@ import {
   startInteraction,
   type Interaction,
   type LlmCall,
+  type MessageContext,
   type PausedInteraction,
   type ResponseStatus,
   type ToolCall,
@@ -21,6 +22,8 @@ type Step =
       started_ms?: number;
       ended_ms?: number;
       output_text?: string;
+      input_messages?: LlmCall['inputMessages'];
+      output_tool_calls?: LlmCall['outputToolCalls'];
       span_id?: string;
       parent_span_id?: string;
       response_id?: string;
@@ -52,6 +55,11 @@ type Step =
       reason?: string;
       pending_call_overrides?: Record<string, unknown>;
       pending_call_omit?: string[];
+      snapshot_match?: Record<string, unknown>;
+      pending_call_match?: Record<string, unknown>;
+      snapshot_omit?: string[];
+      resume_context?: MessageContext;
+      resume_capture_content?: boolean;
     }
   | { op: 'resume' }
   | { op: 'end'; status?: ResponseStatus };
@@ -67,6 +75,8 @@ interface Case {
     tool_breakdown?: boolean;
     max_calls_per_interaction?: number;
     event_rules?: { tools: Record<string, string> };
+    context?: MessageContext;
+    cookies?: string;
   };
   steps: Step[];
   expected: {
@@ -76,7 +86,17 @@ interface Case {
     errors?: string[];
     error_reasons?: string[];
     tool_events: Array<Record<string, unknown>>;
+    segment_contexts?: Array<Record<string, unknown>>;
+    call_event_contexts?: Array<Record<string, unknown>>;
+    call_event_properties?: Array<Record<string, unknown>>;
   };
+}
+
+/** Each wanted key deep-equals the actual one; `null` means the key is absent. */
+function expectKeys(actual: Record<string, unknown> | undefined, want: Record<string, unknown>) {
+  for (const [key, value] of Object.entries(want))
+    if (value === null) expect(Object.keys(actual ?? {}), key).not.toContain(key);
+    else expect(actual?.[key], key).toEqual(value);
 }
 
 const fixture = JSON.parse(
@@ -121,7 +141,13 @@ it.each(fixture.cases.filter((c) => !c.sdks || c.sdks.includes('node')))(
         ? { maxCallsPerInteraction: config.max_calls_per_interaction }
         : null,
     });
-    let interaction: Interaction = startInteraction({ userId: 'u' });
+    // A restoring request may carry cookies too: restore must ignore them.
+    const cookies = config.cookies ? { cookies: config.cookies, identityFromCookies: true } : {};
+    let interaction: Interaction = startInteraction({
+      userId: 'u',
+      ...(config.context ? { context: config.context } : {}),
+      ...cookies,
+    });
     const hooks: Array<{ event: string; steps: Step[] }> = [];
     const track = analytics.track.bind(analytics);
     analytics.track = (message) => {
@@ -140,6 +166,8 @@ it.each(fixture.cases.filter((c) => !c.sdks || c.sdks.includes('node')))(
             startedAt: step.started_ms,
             endedAt: step.ended_ms,
             outputText: step.output_text,
+            inputMessages: step.input_messages,
+            outputToolCalls: step.output_tool_calls,
             responseId: step.response_id,
             byok: step.byok,
             agentName: step.agent_name,
@@ -189,13 +217,27 @@ it.each(fixture.cases.filter((c) => !c.sdks || c.sdks.includes('node')))(
           }
           if (step.json && snapshot) {
             const stored = JSON.parse(JSON.stringify(snapshot)) as PausedInteraction;
+            if (step.snapshot_match)
+              expectKeys(stored as unknown as Record<string, unknown>, step.snapshot_match);
+            if (step.pending_call_match) {
+              expect(stored.pending_calls).toHaveLength(1);
+              expectKeys(stored.pending_calls![0], step.pending_call_match);
+            }
             if (step.pending_call_overrides || step.pending_call_omit) {
               expect(stored.pending_calls).toHaveLength(1);
               const pending = stored.pending_calls![0]!;
               Object.assign(pending, step.pending_call_overrides);
               for (const key of step.pending_call_omit ?? []) Reflect.deleteProperty(pending, key);
             }
-            interaction = startInteraction({ resume: stored });
+            for (const key of step.snapshot_omit ?? []) Reflect.deleteProperty(stored, key);
+            interaction = startInteraction({
+              resume: stored,
+              ...(step.resume_context ? { context: step.resume_context } : {}),
+              ...(step.resume_capture_content === undefined
+                ? {}
+                : { captureContent: step.resume_capture_content }),
+              ...cookies,
+            });
           }
         } else if (step.op === 'resume') interaction.resume();
         else interaction.end(step.status ? { status: step.status } : {});
@@ -205,9 +247,14 @@ it.each(fixture.cases.filter((c) => !c.sdks || c.sdks.includes('node')))(
     const segments = analytics.named('ai_response_received').map((e) => e.properties);
     expect(segments).toHaveLength(expected.segments.length);
     expected.segments.forEach((want, n) => expect(segments[n]).toMatchObject(want));
-    expect(
-      analytics.named('ai_llm_response_received').map((e) => e.properties.input_tokens),
-    ).toEqual(expected.call_events);
+    const callEvents = analytics.named('ai_llm_response_received');
+    expect(callEvents.map((e) => e.properties.input_tokens)).toEqual(expected.call_events);
+    const contexts = analytics.named('ai_response_received').map((e) => e.context);
+    expected.segment_contexts?.forEach((want, n) => expectKeys(contexts[n], want));
+    expected.call_event_contexts?.forEach((want, n) => expectKeys(callEvents[n]?.context, want));
+    expected.call_event_properties?.forEach((want, n) =>
+      expectKeys(callEvents[n]?.properties, want),
+    );
     expect(errors).toEqual(expected.errors ?? []);
     if (expected.error_reasons) expect(errorReasons).toEqual(expected.error_reasons);
     if (expected.call_credits) {
