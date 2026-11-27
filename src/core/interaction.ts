@@ -1440,7 +1440,13 @@ export class Interaction {
 
   /** The message context every event sends; with no snapshot filler it is the one built at start. */
   #messageContext(): MessageContext | undefined {
-    return this.#filler ? withSessionId(this.#appView(), this.#sessionId) : this.#context;
+    if (!this.#filler) return this.#context;
+    try {
+      return withSessionId(this.#appView(), this.#sessionId);
+    } catch {
+      // A throwing getter in the live context: pass it as is, as a run restored without a session.
+      return this.#appContext;
+    }
   }
 
   /** @internal When it started (epoch ms): the run, or its latest resume. */
@@ -3219,18 +3225,30 @@ export class Interaction {
       this.#formToken = this.#pauseToken;
       // A callback: a toJSON or getter in it cannot pause again.
       const view = this.#appView();
-      // A getter that throws in the spread leaves the context without a JSON form.
+      // The session was injected when the app view has no `sessionId` of its own.
+      const injected = this.#sessionId !== undefined && !(view && 'sessionId' in view);
+      let form: MessageContext | undefined;
+      // One form of the effective event context; a getter that throws leaves no JSON form.
       try {
-        this.#form = this.#callback(() => jsonForm({ ...view }));
+        form = this.#callback(() => jsonForm({ ...withSessionId(view, this.#sessionId) }));
       } catch {
-        this.#form = undefined;
+        form = undefined;
       }
-      // Hidden when the app's `sessionId` key is left out of the JSON form, or the app context
-      // exists but its JSON form could not be taken (as emit then drops the whole context).
-      this.#sessionHidden =
-        view !== undefined &&
-        (this.#form === undefined ||
-          (Object.hasOwn(view, 'sessionId') && !('sessionId' in this.#form)));
+      if (injected) {
+        // Hidden when the context's own JSON form leaves the injected session out.
+        this.#sessionHidden = form === undefined || !('sessionId' in form);
+        if (form && 'sessionId' in form) {
+          const { sessionId: _s, ...rest } = form;
+          form = rest;
+        }
+      } else {
+        // Hidden when the app's `sessionId` key is left out of the JSON form, or the app context
+        // exists but its JSON form could not be taken (as emit then drops the whole context).
+        this.#sessionHidden =
+          view !== undefined &&
+          (form === undefined || (Object.hasOwn(view, 'sessionId') && !('sessionId' in form)));
+      }
+      this.#form = form;
     }
     const form = this.#form;
     const context = form && appKeys(form);

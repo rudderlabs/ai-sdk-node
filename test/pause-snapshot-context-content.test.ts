@@ -482,6 +482,27 @@ describe('restoring context merge', () => {
     expect(a.named('ai_response_received').at(-1)).toBeDefined();
   });
 
+  it('sends every event when a snapshot with a context and a session meets a throwing getter', () => {
+    const a = setup();
+    const first = startInteraction({ userId: 'u', context: { snap: 1 }, ...cookies });
+    const s = json(first.pause());
+    expect(s.session_id).toBeDefined();
+    expect(s.context).toBeDefined();
+    const live = {
+      r: 1,
+      get boom(): number {
+        throw new Error('boom');
+      },
+    } as MessageContext;
+    const r = startInteraction({ resume: s, context: live });
+    r.run(() => 1);
+    r.pause();
+    r.resume();
+    r.end();
+    // the first run's pause, then the restored run's pause and end
+    expect(a.named('ai_response_received').length).toBe(3);
+  });
+
   it('reads an app getter no more often than a run that was never restored', () => {
     setup();
     const counted = () => {
@@ -539,6 +560,27 @@ describe('restoring context merge', () => {
     const [inProcess, restored] = a.named('ai_response_received').map((e) => e.context);
     expect(appContext({ context: inProcess! })).toEqual({});
     expect(appContext({ context: restored! })).toEqual({});
+  });
+
+  it('writes no session_id when the context toJSON leaves the session out', () => {
+    const a = setup();
+    const i = startInteraction({
+      userId: 'u',
+      context: {
+        toJSON(this: MessageContext) {
+          // The SDK's own wrapperLibrary stays, so the event still conforms to the spec.
+          return { app_key: 'a', wrapperLibrary: this.wrapperLibrary };
+        },
+      } as unknown as MessageContext,
+      ...cookies,
+    });
+    const s = json(i.pause());
+    expect(s).not.toHaveProperty('session_id');
+    startInteraction({ resume: s }).end();
+    const [inProcess, restored] = a.named('ai_response_received').map((e) => e.context);
+    expect(inProcess).not.toHaveProperty('sessionId');
+    expect(restored).not.toHaveProperty('sessionId');
+    expect(appContext({ context: restored! })).toEqual(appContext({ context: inProcess! }));
   });
 
   it('still returns the snapshot when a context getter throws', () => {
