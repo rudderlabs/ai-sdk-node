@@ -16,6 +16,46 @@
 - SDK-5992: per-event sampling with stable interaction draws and `sample_rate` on kept events; answers remain unsampled by default.
 - SDK-5991: repeated pause/resume segments, JSON snapshot restoration and optional `ai_task_started` for new background runs.
 
+## [0.16.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.15.0...v0.16.0) (2026-11-27)
+
+
+### Features
+
+* add joinInteraction for work that loses the SDK's context ([#143](https://github.com/rudderlabs/ai-sdk-node/issues/143)) ([d2594f5](https://github.com/rudderlabs/ai-sdk-node/commit/d2594f55005449f79076cceb121f2e0aab12ef95))
+
+
+### Bug Fixes
+
+* **capture:** bound the content walker's total work [SDK-7232] ([#167](https://github.com/rudderlabs/ai-sdk-node/issues/167)) ([b852e50](https://github.com/rudderlabs/ai-sdk-node/commit/b852e507626ec50fc4729f82c975e1e260701326))
+* **core:** keep every message under the client's log threshold [SDK-7221] ([#161](https://github.com/rudderlabs/ai-sdk-node/issues/161)) ([6c840b4](https://github.com/rudderlabs/ai-sdk-node/commit/6c840b4c148315745c383225c2b774293bff86e9))
+* **core:** log invalid option values by type only [SDK-7015] ([#160](https://github.com/rudderlabs/ai-sdk-node/issues/160)) ([9f231ca](https://github.com/rudderlabs/ai-sdk-node/commit/9f231cafc10c967777812c16a47296bcc520fa9c))
+* **emit:** report events dropped by a full delivery queue as limit_reached [SDK-7215] ([#169](https://github.com/rudderlabs/ai-sdk-node/issues/169)) ([505ab32](https://github.com/rudderlabs/ai-sdk-node/commit/505ab32a5880d93e886ec1461d636be94d58b1c7))
+* **masking:** match values split by format characters or written in fullwidth forms [SDK-7219] ([#164](https://github.com/rudderlabs/ai-sdk-node/issues/164)) ([af9b139](https://github.com/rudderlabs/ai-sdk-node/commit/af9b13983febd89ebe6926530ecc72d1b976c675))
+* **mastra:** count retried, fallback and interrupted calls [SDK-7022] ([#158](https://github.com/rudderlabs/ai-sdk-node/issues/158)) ([d00d77a](https://github.com/rudderlabs/ai-sdk-node/commit/d00d77a9489c3052a69681e77cef16c5ba2ef5a5))
+* **mcp:** drop non-UUID IDs, mask client info, check versions [SDK-6943] ([#159](https://github.com/rudderlabs/ai-sdk-node/issues/159)) ([ea948f9](https://github.com/rudderlabs/ai-sdk-node/commit/ea948f9b9d7b52575f0fafddac760a1158a77222))
+* **mcp:** send client session IDs only when ID-shaped [SDK-7218] ([#170](https://github.com/rudderlabs/ai-sdk-node/issues/170)) ([9836d8b](https://github.com/rudderlabs/ai-sdk-node/commit/9836d8b121e0ce260eb14b97002b56baecd22207))
+* **pause:** count a tool call re-reported after a resume once [SDK-7226] ([#171](https://github.com/rudderlabs/ai-sdk-node/issues/171)) ([3622f9d](https://github.com/rudderlabs/ai-sdk-node/commit/3622f9d7107973653b822af170d312b903db0a87))
+* **pause:** keep context and pending call content across a JSON restore [SDK-6945, SDK-7019] ([#175](https://github.com/rudderlabs/ai-sdk-node/issues/175)) ([35c6f17](https://github.com/rudderlabs/ai-sdk-node/commit/35c6f17687f14c8c23848b97735133a60d4bb41d))
+* report late vendor failures on paused tool events [SDK-6934] ([#162](https://github.com/rudderlabs/ai-sdk-node/issues/162)) ([2d680b0](https://github.com/rudderlabs/ai-sdk-node/commit/2d680b00e8630cc80e189bfbb6ffe11a6326e62a))
+* **tracing:** drop a detached span whose owner is ambiguous [SDK-7017] ([#174](https://github.com/rudderlabs/ai-sdk-node/issues/174)) ([655c089](https://github.com/rudderlabs/ai-sdk-node/commit/655c0896bbd4d4fd1d77fe52761c854b73e46835))
+
+
+### Miscellaneous
+
+* **deps:** bump the npm-non-major group across 1 directory with 44 updates ([#172](https://github.com/rudderlabs/ai-sdk-node/issues/172)) ([59a2c19](https://github.com/rudderlabs/ai-sdk-node/commit/59a2c1994b65cee1390c6a639918094a4ba6f159))
+* **deps:** bump the npm-security group across 1 directory with 2 updates ([#154](https://github.com/rudderlabs/ai-sdk-node/issues/154)) ([b0b536f](https://github.com/rudderlabs/ai-sdk-node/commit/b0b536fc61cffd7c7d45553e5a9e40666361e2c1))
+* drop a test that duplicates another [SDK-7032] ([#157](https://github.com/rudderlabs/ai-sdk-node/issues/157)) ([6b79873](https://github.com/rudderlabs/ai-sdk-node/commit/6b7987303768709bbb270cdc967e180cdf6d183e))
+* make the full-matrix jobs pass on Node 24 and the lowest peers [SDK-7258] ([#176](https://github.com/rudderlabs/ai-sdk-node/issues/176)) ([a242321](https://github.com/rudderlabs/ai-sdk-node/commit/a242321916553e9961dc2719ceb21b14d9bce145))
+* remove unused code and simplify docs [SDK-7231] ([#163](https://github.com/rudderlabs/ai-sdk-node/issues/163)) ([574974e](https://github.com/rudderlabs/ai-sdk-node/commit/574974ef1ceaaa0b107263879076f026504f8104))
+* run on ARC runners, latest Node only on PRs [SDK-7032] ([#155](https://github.com/rudderlabs/ai-sdk-node/issues/155)) ([cbd3574](https://github.com/rudderlabs/ai-sdk-node/commit/cbd3574cdca081088be4e15bbdc239cf93690cf8))
+* **spec:** add event-size scenarios for multibyte answers [SDK-7229] ([#166](https://github.com/rudderlabs/ai-sdk-node/issues/166)) ([b453efb](https://github.com/rudderlabs/ai-sdk-node/commit/b453efb61837cdfdfe9913fb7df0d7c40fe3cea7))
+* **spec:** add the is_error with successful: false fixture case [SDK-7225] ([#173](https://github.com/rudderlabs/ai-sdk-node/issues/173)) ([0512879](https://github.com/rudderlabs/ai-sdk-node/commit/05128790f434a25cd3cc771936667cc97257ab90))
+
+
+### Documentation
+
+* restore facts dropped by the docs cleanup [SDK-7231] ([#168](https://github.com/rudderlabs/ai-sdk-node/issues/168)) ([76474c4](https://github.com/rudderlabs/ai-sdk-node/commit/76474c4447598db9eb22dbd4e6d20932d51890e3))
+
 ## [0.15.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.14.0...v0.15.0) (2026-11-18)
 
 
