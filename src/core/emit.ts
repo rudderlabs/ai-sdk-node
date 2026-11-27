@@ -193,7 +193,7 @@ function fitMessage(
 }
 
 /** The context as the client would serialize it, taken fresh for each event; undefined without one. */
-function jsonForm(context: MessageContext | undefined): MessageContext | undefined {
+export function jsonForm(context: MessageContext | undefined): MessageContext | undefined {
   try {
     // Under its key, as in the client's message, so a toJSON(key) gets the same argument.
     const form: unknown = (JSON.parse(JSON.stringify({ context })) as { context?: unknown })
