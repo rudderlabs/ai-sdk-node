@@ -177,6 +177,8 @@ class RudderStackSpanProcessor implements SpanProcessor {
   // Keep owners strong while spans are open, then weak for descendants: IDs can be reused.
   // null or a collected owner forbids completion and descendants from retrying the ID.
   readonly #productOwners = new WeakMap<object, Interaction | WeakRef<Interaction> | null>();
+  // Registry tick when a span with no interaction ID started; -1 when the registry has no clock.
+  readonly #lateStarts = new WeakMap<object, number>();
 
   onStart(span: Span, parentContext: Context): void {
     if (state.untracked.getStore()) {
@@ -228,6 +230,12 @@ class RudderStackSpanProcessor implements SpanProcessor {
             ? interactionOwners.uniqueLookup(id)
             : undefined;
       if (this.analytics !== false && id) this.#productOwners.set(span, owner ?? null);
+      else if (this.analytics !== false)
+        // An older copy's shared registry has no retirement clock.
+        this.#lateStarts.set(
+          span,
+          typeof interactionOwners.retiredSince === 'function' ? interactionOwners.tick : -1,
+        );
       if (
         this.analytics !== false &&
         owner === ambient &&
@@ -325,6 +333,22 @@ class RudderStackSpanProcessor implements SpanProcessor {
     owner.recordSpanAncestry(context.traceId, context.spanId, span.parentSpanContext?.spanId);
   }
 
+  /**
+   * An ID absent at start resolves only to the one live interaction with it, and only if no other
+   * with that ID ended or was collected while the span was open. A span never seen at start
+   * resolves as before.
+   */
+  #lateOwner(span: ReadableSpan, id: string): Interaction | null {
+    // Look up first: it records collected owners as retired.
+    const owner = interactionOwners.uniqueLookup(id) ?? null;
+    const started = this.#lateStarts.get(span);
+    if (started === undefined || !owner) return owner;
+    return typeof interactionOwners.retiredSince === 'function' &&
+      !interactionOwners.retiredSince(id, started)
+      ? owner
+      : null;
+  }
+
   onEnd(span: ReadableSpan): void {
     if (this.#untracked.has(span)) return;
     safe(() => {
@@ -335,7 +359,7 @@ class RudderStackSpanProcessor implements SpanProcessor {
         const owner =
           pinned === undefined
             ? id
-              ? (interactionOwners.uniqueLookup(id) ?? null)
+              ? this.#lateOwner(span, id)
               : null
             : pinned
               ? (continuedInteraction(pinned) ?? null)

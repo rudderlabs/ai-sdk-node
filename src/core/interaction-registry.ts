@@ -26,12 +26,19 @@ export class InteractionRegistry {
   #unsafeLookup = new WeakSet<Interaction>();
   #order = 0;
   #count = 0;
+  // When an object with each ID last left `#live` (ended or collected), for late span IDs.
+  readonly #retired = new Map<string, number>();
+  // The newest evicted tick: an ID missing from `#retired` may have left up to then.
+  #retiredFloor = 0;
+  #tick = 0;
 
   constructor(
     readonly open: Index,
     readonly paused: Index,
     /** Cap for collected-pause tokens: `limits.maxOpenInteractions`. */
     readonly limit: () => number = () => 10_000,
+    /** Cap for retirement ticks: `limits.maxMapEntries`. */
+    readonly retiredLimit: () => number = () => 10_000,
   ) {
     // Legacy owners with missing or equal timestamps require explicit object context.
     const existing = new Set<Interaction>();
@@ -107,7 +114,7 @@ export class InteractionRegistry {
     const slot = this.#objects.get(owner);
     if (slot) {
       this.#remove(owner.id, slot);
-      this.#live.get(owner.id)?.delete(slot);
+      this.#leave(owner.id, slot);
     }
     this.#refresh(owner.id);
   }
@@ -178,7 +185,7 @@ export class InteractionRegistry {
     for (const slot of this.#live.get(id) ?? []) {
       const owner = slot.ref.deref();
       if (!owner || owner.ended) {
-        this.#live.get(id)?.delete(slot);
+        this.#leave(id, slot);
         continue;
       }
       if (match) return undefined;
@@ -207,6 +214,33 @@ export class InteractionRegistry {
   /** @internal Pause tokens kept (live pauses plus capped collected ones). */
   get tokenCount(): number {
     return this.#pauses.size + this.#collected.size;
+  }
+
+  /** The retirement clock, read when a span without an interaction ID starts. */
+  get tick(): number {
+    return this.#tick;
+  }
+
+  /** Whether an object with this ID ended or was collected after `tick`; evicted history counts. */
+  retiredSince(id: string, tick: number): boolean {
+    return (this.#retired.get(id) ?? this.#retiredFloor) > tick;
+  }
+
+  /** The only way a slot leaves `#live`, so every retirement is ticked. */
+  #leave(id: string, slot: Slot): void {
+    if (!this.#live.get(id)?.delete(slot)) return;
+    // An original whose run continues in its token restore has not retired.
+    const continued = slot.restored?.deref();
+    if (continued && !continued.ended) return;
+    // Re-insert so eviction order is tick order and the floor is the newest evicted tick.
+    this.#retired.delete(id);
+    this.#retired.set(id, ++this.#tick);
+    const max = Math.max(this.retiredLimit(), 1);
+    for (const [oldest, tick] of this.#retired) {
+      if (this.#retired.size <= max) break;
+      this.#retired.delete(oldest);
+      this.#retiredFloor = tick;
+    }
   }
 
   #remove(id: string, slot: Slot): void {
@@ -257,7 +291,7 @@ export class InteractionRegistry {
   #refresh(id: string): Interaction | undefined {
     for (const slot of this.#live.get(id) ?? []) {
       const owner = slot.ref.deref();
-      if (!owner || owner.ended) this.#live.get(id)?.delete(slot);
+      if (!owner || owner.ended) this.#leave(id, slot);
     }
     if (!this.#live.get(id)?.size) this.#live.delete(id);
     let latest: Slot | undefined;
@@ -293,6 +327,8 @@ export class InteractionRegistry {
     this.#pauses.clear();
     this.#collected.clear();
     this.#live.clear();
+    this.#retired.clear();
+    this.#retiredFloor = 0;
     this.#count = 0;
     this.#unsafeLookup = new WeakSet();
     this.open.clear();

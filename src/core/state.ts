@@ -286,6 +286,7 @@ export const interactionOwners = (state.interactionRegistry ??= new InteractionR
   state.openInteractions,
   state.pausedInteractions,
   () => state.config.limits.maxOpenInteractions,
+  () => state.config.limits.maxMapEntries,
 ));
 
 state.interactionContinuations ??= new WeakMap();
