@@ -130,3 +130,22 @@ it('a released reader restores a folded group with totals as before, without its
     vi.resetModules();
   }
 });
+
+it('ignores an error_types key on a pending call record, as released readers do', () => {
+  const a = setup();
+  const i = startInteraction({ userId: 'u' });
+  const track = a.track.bind(a);
+  a.track = (message) => {
+    track(message);
+    if (message.properties?.response_status === 'paused')
+      i.recordCall({ provider: 'openai', model: 'gpt-4o', inputTokens: 10 });
+  };
+  const snapshot = JSON.parse(JSON.stringify(i.pause())) as PausedInteraction;
+  a.track = track;
+  expect(snapshot.pending_calls).toHaveLength(1);
+  snapshot.pending_calls![0]!.error_types = null;
+  const restored = startInteraction({ resume: snapshot });
+  restored.end();
+  expect(restored.id).toBe(snapshot.interaction_id);
+  expect(lastResponse(a).llm_call_count).toBe(1);
+});

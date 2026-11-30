@@ -190,6 +190,29 @@ describe('maxCallsPerInteraction', () => {
     ]);
   });
 
+  it('counts a past-cap failure once when its errorType getter reports the call again', () => {
+    const analytics = setup({ limits: { maxCallsPerInteraction: 1 }, toolBreakdown: true });
+    const interaction = startInteraction({ userId: 'u' });
+    interaction.recordToolCall(1, [{ id: 't1', name: 'a', error: false }]);
+    interaction.recordToolCall(1, [{ id: 't2', name: 'a' }]);
+    interaction.recordToolCall(1, [{ id: 't3', name: 'a' }]);
+    let reentered = false;
+    interaction.recordToolResult('t3', {
+      error: true,
+      get errorType() {
+        if (!reentered) {
+          reentered = true;
+          interaction.recordToolResult('t3', { error: true, errorType: 'timeout' });
+        }
+        return 'denied';
+      },
+    });
+    interaction.end();
+    expect(analytics.response().tool_breakdown).toEqual([
+      { tool_name: 'a', call_count: 3, error_count: 1, error_types: { denied: 1 } },
+    ]);
+  });
+
   it('counts count-only tool calls past the cap in tool_call_count', () => {
     const analytics = setup({ limits: { maxCallsPerInteraction: 1 }, toolBreakdown: true });
     const interaction = startInteraction({ userId: 'u' });

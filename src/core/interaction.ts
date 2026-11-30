@@ -819,7 +819,8 @@ function validPending(
         return false;
     }
     if ('span_source' in p && !validSpanSource(p.span_source)) return false;
-    if ('error_types' in p && !validCounts(p.error_types)) return false;
+    if (fields === PENDING_TOOL_FIELDS && 'error_types' in p && !validCounts(p.error_types))
+      return false;
     if (flags.some((key) => key in p && typeof p[key] !== 'boolean')) return false;
     if ('rule_outcome' in p) {
       const outcome = p.rule_outcome as RuleOutcome;
@@ -4306,14 +4307,17 @@ const NO_OUTCOME = {
 /** Adds a folded call's outcome to its group once, as `mergeToolOutcome` merges one call's. */
 function foldOutcome(call: FoldedCall, result: ToolResult): void {
   const g = call.group;
-  if (typeof result.error === 'boolean') {
+  const failed = result.error;
+  if (typeof failed === 'boolean') {
+    const before = call.error;
+    // Marked before the category is read, as mergeToolOutcome does: a report from its getter sees it.
+    call.error = before === true || failed;
     g.foldedErrors ??= 0;
-    if (result.error && call.error !== true) {
+    if (failed && before !== true) {
       const type = normalizeToolErrorType(result.errorType);
       g.foldedErrors += 1;
       g.foldedErrorTypes = { ...g.foldedErrorTypes, [type]: (g.foldedErrorTypes?.[type] ?? 0) + 1 };
     }
-    call.error = call.error === true || result.error;
   }
   const ms = result.durationMs;
   if (!call.measured && typeof ms === 'number' && Number.isFinite(ms) && ms >= 0) {
