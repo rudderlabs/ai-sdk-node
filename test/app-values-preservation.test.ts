@@ -186,9 +186,7 @@ describe('app value container preservation', () => {
     const output = appValues(input);
     expect(output === input).toBe(false);
     expect(reads).toBe(0);
-    expect(Object.getOwnPropertyDescriptor(output, 'value')?.get).toBe(
-      Object.getOwnPropertyDescriptor(input, 'value')?.get,
-    );
+    expect(Object.getOwnPropertyDescriptor(output, 'value')?.get).toBeDefined();
     expect(JSON.stringify(output)).toBe('{"value":1}');
     const items: unknown[] = [];
     items.push(items);
@@ -298,5 +296,70 @@ describe('foreign realm app values', () => {
     expect(analytics.named('ai_response_received')).toHaveLength(0);
     const exported = await exportExtras(input);
     expect(exported.named('ai_otel_span')).toHaveLength(0);
+  });
+
+  describe('accessors on a copied container', () => {
+    const overDeep = (): unknown => {
+      let value: unknown = { leaf: true };
+      for (let n = 0; n < 70; n++) value = { inner: value };
+      return value;
+    };
+    const depthOf = (value: unknown): number => {
+      let n = 0;
+      for (let v = value as { inner?: unknown }; v && 'inner' in v; v = v.inner as typeof v) n++;
+      return n;
+    };
+    const objectInput = () => {
+      const input: Record<string, unknown> = {
+        n: 2,
+        get double() {
+          return (this as { n: number }).n * 2;
+        },
+        get hasSelf() {
+          return 'self' in this;
+        },
+        deep: overDeep(),
+      };
+      input.self = input;
+      return input;
+    };
+
+    it('runs an object getter on the original object in context and extras', () => {
+      const analytics = setup();
+      const input = objectInput();
+      const interaction = startInteraction({ ...identity, context: input });
+      interaction.end({ extraProperties: input });
+      const event = analytics.one('ai_response_received');
+      for (const out of [event.context, event.properties]) {
+        expect(out.double).toBe(4);
+        // The receiver is the app object, which still has the cut key.
+        expect(out.hasSelf).toBe(true);
+        expect(out).not.toHaveProperty('self');
+        expect(depthOf(out.deep)).toBeLessThan(MAX_DEPTH);
+      }
+    });
+
+    it('runs an array index accessor on the original array', () => {
+      const analytics = setup();
+      const items: unknown[] = ['a', overDeep()];
+      const second = items[1];
+      Object.defineProperty(items, 2, {
+        get() {
+          return (this as unknown[])[1] === second;
+        },
+        enumerable: true,
+        configurable: true,
+      });
+      const input = { items };
+      const interaction = startInteraction({ ...identity, context: input });
+      interaction.end({ extraProperties: input });
+      const event = analytics.one('ai_response_received');
+      for (const out of [event.context, event.properties]) {
+        const copied = out.items as unknown[];
+        expect(copied[0]).toBe('a');
+        expect(copied[2]).toBe(true);
+        expect(depthOf(copied[1])).toBeLessThan(MAX_DEPTH);
+      }
+    });
   });
 });

@@ -126,6 +126,15 @@ function hasJsonSerializer(value: object): boolean {
   return false;
 }
 
+/** A copied accessor still runs lazily, but on the app's original object, as on a value left uncopied. */
+function receiverBound(descriptor: PropertyDescriptor, original: object): PropertyDescriptor {
+  return {
+    ...descriptor,
+    configurable: true,
+    ...(descriptor.get && { get: () => descriptor.get?.call(original) as unknown }),
+  };
+}
+
 // Keep JSON's leaf encoding, accessor reads and serializer calls outside the cycle/depth walk.
 export function appValues<T>(value: T): T {
   // Reuse unchanged subtrees at the same depth. A deeper occurrence still needs its own
@@ -159,7 +168,7 @@ export function appValues<T>(value: T): T {
         for (let i = 0; i < length; i++) {
           const descriptor = Object.getOwnPropertyDescriptor(v, i);
           if (descriptor && !('value' in descriptor)) {
-            Object.defineProperty(out, out.length, { ...descriptor, configurable: true });
+            Object.defineProperty(out, out.length, receiverBound(descriptor, v));
             continue;
           }
           const original: unknown = v[i];
@@ -194,7 +203,7 @@ export function appValues<T>(value: T): T {
       }
       const out = Object.fromEntries(entries);
       for (const [key, descriptor] of accessors ?? [])
-        Object.defineProperty(out, key, { ...descriptor, configurable: true });
+        Object.defineProperty(out, key, receiverBound(descriptor, v));
       return out;
     } finally {
       path.pop();
