@@ -1,9 +1,13 @@
+# Security first (DAMP policy): Dependabot opens a separate PR for each security fix.
+# open-pull-requests-limit: 0 stops routine version-update PRs; the team reviews necessary
+# maintenance monthly. The routine groups stay for that review. No security group: a broad
+# group would put unrelated fixes in one PR.
 version: 2
 updates:
   - package-ecosystem: 'github-actions'
     directory: '/'
     schedule:
-      interval: 'weekly'
+      interval: 'monthly'
     cooldown:
       default-days: 7
       exclude:
@@ -11,12 +15,8 @@ updates:
     labels:
       - 'dependencies'
       - 'github_actions'
-    open-pull-requests-limit: 2
+    open-pull-requests-limit: 0
     groups:
-      github-actions-security:
-        applies-to: 'security-updates'
-        patterns:
-          - '*'
       github-actions-version:
         applies-to: 'version-updates'
         patterns:
@@ -28,7 +28,7 @@ updates:
       - '/testkit'
       - '/examples/*'
     schedule:
-      interval: 'weekly'
+      interval: 'monthly'
     cooldown:
       default-days: 7
       exclude:
@@ -36,13 +36,15 @@ updates:
         - '@rudderstack/*'
     labels:
       - 'dependencies'
-    open-pull-requests-limit: 4
+    open-pull-requests-limit: 0
     # Exact pins are bumped to the new exact version; peer ranges change only when the
     # new version falls outside them, so supported floors never move silently.
     versioning-strategy: 'increase-if-necessary'
     commit-message:
       prefix: 'chore'
       include: 'scope'
+    # The `versions` rules below also block security updates inside those ranges.
+    # The `update-types` rules affect only version updates.
     ignore:
       # Tracing SDK and @vercel/otel peers are not yet on OTel 3 / api 1.10.
       - dependency-name: '@opentelemetry/*'
@@ -71,10 +73,6 @@ updates:
         update-types:
           - 'version-update:semver-major'
     groups:
-      npm-security:
-        applies-to: 'security-updates'
-        patterns:
-          - '*'
       npm-non-major:
         applies-to: 'version-updates'
         patterns:
