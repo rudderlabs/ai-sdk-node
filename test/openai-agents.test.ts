@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { startMockLlmServer, type MockLlmServer } from '@internal/testkit';
 import {
   addTraceProcessor,
@@ -89,6 +90,15 @@ class NamedModelProvider implements ModelProvider {
 
 const runner = (model: Model) => new Runner({ model, tracingDisabled: false });
 const tracking = { userId: 'user-1', conversationId: 'conversation-1' };
+
+// The lowest-peers job installs an older @openai/agents than the dev dependency.
+const agentsVersion = (
+  JSON.parse(
+    readFileSync(new URL('../package.json', import.meta.resolve('@openai/agents')), 'utf8'),
+  ) as { version: string }
+).version;
+const agentsAtLeast = (min: string) =>
+  agentsVersion.localeCompare(min, undefined, { numeric: true }) >= 0;
 
 let llm: MockLlmServer;
 beforeAll(async () => {
@@ -1983,6 +1993,73 @@ describe('OpenAI Agents SDK', () => {
         error_type: 'app_error',
         llm_call_count: 1,
         total_input_tokens: 10,
+      });
+    },
+  );
+
+  it.each([
+    [false, false],
+    [true, false],
+    [false, true],
+    [true, true],
+  ])(
+    'fails a Chat Completions stream that ends without a finish_reason from 0.22 (tracing off: %s, wrapped client: %s)',
+    async (tracingDisabled, wrapped) => {
+      const analytics = setup({ emitLlmCalls: true });
+      const chunk = (fields: Record<string, unknown>) =>
+        `data: ${JSON.stringify({ id: 'chatcmpl-u1', object: 'chat.completion.chunk', created: 1, model: 'gpt-test', ...fields })}\n\n`;
+      const body = [
+        chunk({ choices: [{ index: 0, delta: { role: 'assistant', content: 'Hel' } }] }),
+        chunk({
+          choices: [],
+          usage: { prompt_tokens: 30, completion_tokens: 6, total_tokens: 36 },
+        }),
+        'data: [DONE]\n\n',
+      ].join('');
+      // 0.22 checks for a finish_reason only on the official endpoint; fetch never leaves the process.
+      const openai = new OpenAI({
+        apiKey: 'test',
+        baseURL: 'https://api.openai.com/v1',
+        maxRetries: 0,
+        fetch: () =>
+          Promise.resolve(new Response(body, { headers: { 'content-type': 'text/event-stream' } })),
+      });
+      const client = wrapped ? wrapOpenAI(openai) : openai;
+      const agent = new Agent({ name: 'support', instructions: 'Help', model: 'gpt-test' });
+      const stream = await trackedRunStreamed(
+        new Runner({
+          modelProvider: new OpenAIProvider({ openAIClient: client, useResponses: false }),
+          tracingDisabled,
+        }),
+        agent,
+        'hello',
+        {},
+        tracking,
+      );
+      const run = (async () => {
+        for await (const _event of stream);
+        await stream.completed;
+      })();
+      const raises = agentsAtLeast('0.22.0');
+      if (raises) await expect(run).rejects.toBeInstanceOf(ModelBehaviorError);
+      else await run;
+      await new Promise((resolve) => setImmediate(resolve));
+      const call = analytics.one('ai_llm_response_received').properties;
+      expect(call).toMatchObject({ input_tokens: 30, output_tokens: 6 });
+      if (wrapped) {
+        // The wrapped client's record of the stream as it ended wins over the run's failed call.
+        expect(call).not.toHaveProperty('error_type');
+        expect(call).not.toHaveProperty('finish_reason');
+      } else
+        expect(call).toMatchObject(
+          raises ? { error_type: 'api_error' } : { finish_reason: 'stop' },
+        );
+      expect(analytics.response()).toMatchObject({
+        response_status: raises ? 'error' : 'success',
+        ...(raises ? { error_type: 'api_error' } : {}),
+        llm_call_count: 1,
+        total_input_tokens: 30,
+        total_output_tokens: 6,
       });
     },
   );
