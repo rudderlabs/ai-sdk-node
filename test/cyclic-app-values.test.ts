@@ -374,6 +374,30 @@ describe('cyclic and deeply nested app values', () => {
 });
 
 describe('app map merge and encoding', () => {
+  it('preserves proxy JSON serializer lookup in context and extras', () => {
+    const serialize = vi.fn(() => 'serialized');
+    const app = new Proxy(
+      { keep: 'nested' },
+      {
+        get(target, key, receiver) {
+          return key === 'toJSON' ? serialize : Reflect.get(target, key, receiver);
+        },
+      },
+    );
+    expect(appValues({ app }).app).toBe(app);
+    expect(serialize).not.toHaveBeenCalled();
+    const analytics = setup();
+    trackLimitReached({ ...identity, limitType: 'credits', context: { app } });
+    expect(analytics.one('ai_limit_reached').context.app).toBe('serialized');
+    expect(serialize).toHaveBeenCalledTimes(1);
+    expect(serialize).toHaveBeenLastCalledWith('app');
+    startInteraction(identity).end({ extraProperties: { app, keep: 'x' } });
+    expect(JSON.parse(JSON.stringify(analytics.response()))).toMatchObject({
+      app: 'serialized',
+      keep: 'x',
+    });
+  });
+
   it.each(['end', 'pause'] as const)(
     'filters fields added by response construction before walking %s extras',
     (method) => {

@@ -1,3 +1,5 @@
+import { types } from 'node:util';
+
 const isObject = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === 'object' && !Array.isArray(v);
 
@@ -128,6 +130,8 @@ function hasJsonSerializer(value: object): boolean {
 export function appValues<T>(value: T): T {
   const walk = (v: unknown, path: object[], root = false): unknown => {
     if (v === null || typeof v !== 'object') return v;
+    // Proxies may supply toJSON through their get trap rather than a property descriptor.
+    if (types.isProxy(v)) return v;
     if ((JSON as typeof JSON & { isRawJSON?: (value: unknown) => boolean }).isRawJSON?.(v))
       return v;
     if (
