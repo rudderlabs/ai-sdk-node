@@ -374,6 +374,33 @@ describe('cyclic and deeply nested app values', () => {
 });
 
 describe('app map merge and encoding', () => {
+  it.each(['feedback_type', 'card_kind', 'target_type', 'feedback_text'])(
+    'drops invalid action %s before walking its value',
+    (key) => {
+      const analytics = setup({ captureContent: true });
+      const read = vi.fn(() => {
+        throw new Error('invalid action field was walked');
+      });
+      const details: AppValues = {
+        [key]: {
+          get value() {
+            return read();
+          },
+        },
+        keep: 'x',
+      };
+      details.self = details;
+      trackAction({
+        ...identity,
+        interactionId: 'i',
+        actionType: 'feedback_given',
+        actionDetails: details,
+      });
+      expect(read).not.toHaveBeenCalled();
+      expect(analytics.one('ai_user_action').properties.action_details).toEqual({ keep: 'x' });
+    },
+  );
+
   it.each([null, 'plain', 0, false])('walks cycles with non-callable toJSON: %s', (toJSON) => {
     const analytics = setup();
     const app: AppValues = { toJSON, keep: 'x' };

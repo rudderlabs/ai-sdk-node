@@ -91,9 +91,7 @@ export function trackAction(options: TrackActionOptions): void {
     if (actionDetails) {
       // feedback_text is content: sent only with feedbackText (the interaction's setting wins).
       const capture = currentCapture();
-      const details = appValues(
-        filterAppMap(actionDetails, (key) => !dropContentProperty(key, capture)),
-      );
+      const details = filterAppMap(actionDetails, (key) => !dropContentProperty(key, capture));
       // The spec types these fields as strings: drop a wrong-typed value rather than send an invalid event.
       const invalid = new Set(
         ['feedback_type', 'feedback_text', 'card_kind', 'target_type'].filter(
@@ -109,9 +107,9 @@ export function trackAction(options: TrackActionOptions): void {
         if (text === undefined) invalid.add('feedback_text');
         else details.feedback_text = text;
       }
-      const kept = Object.entries(details).filter(([k]) => !invalid.has(k));
+      const kept = appValues(filterAppMap(details, (key) => !invalid.has(key)));
       // Absent rather than empty, like every other optional property.
-      if (kept.length) p.action_details = Object.fromEntries(kept);
+      if (Object.keys(kept).length) p.action_details = kept;
     }
     // Cookies come only from the enclosing context (middleware or interaction).
     const identity = resolveIdentity(
