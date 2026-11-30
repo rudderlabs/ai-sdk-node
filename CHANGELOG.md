@@ -16,6 +16,29 @@
 - SDK-5992: per-event sampling with stable interaction draws and `sample_rate` on kept events; answers remain unsampled by default.
 - SDK-5991: repeated pause/resume segments, JSON snapshot restoration and optional `ai_task_started` for new background runs.
 
+## [0.17.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.16.0...v0.17.0) (2026-11-30)
+
+
+### Features
+
+* **openai-agents:** support @openai/agents 0.22 [SDK-7264] ([#180](https://github.com/rudderlabs/ai-sdk-node/issues/180)) ([36deecc](https://github.com/rudderlabs/ai-sdk-node/commit/36deeccbb7740d8946b3d7e6f654e57f53cd6dcf))
+
+
+### Bug Fixes
+
+* **core:** handle cyclic and deep app context and properties [SDK-7299] ([#186](https://github.com/rudderlabs/ai-sdk-node/issues/186)) ([2ecc4f3](https://github.com/rudderlabs/ai-sdk-node/commit/2ecc4f3c47a658af28f0149215ae48f774cfc866))
+* **core:** keep tool outcomes and durations past the call cap [SDK-6951] ([#181](https://github.com/rudderlabs/ai-sdk-node/issues/181)) ([07f9465](https://github.com/rudderlabs/ai-sdk-node/commit/07f94651ca8294c720bb6429a173249ce341efc7))
+
+
+### Miscellaneous
+
+* open only security updates from dependabot [SDK-7306] ([#187](https://github.com/rudderlabs/ai-sdk-node/issues/187)) ([7306c69](https://github.com/rudderlabs/ai-sdk-node/commit/7306c69986779ceb4e218844e0dac46a1d0ccfe1))
+
+
+### Documentation
+
+* **spec:** note that Go passes the capture-budget fixture [SDK-7248] ([#182](https://github.com/rudderlabs/ai-sdk-node/issues/182)) ([32dfd82](https://github.com/rudderlabs/ai-sdk-node/commit/32dfd828023adae9ffc263cf97fab570e79085d6))
+
 ## [0.16.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.15.0...v0.16.0) (2026-11-27)
 
 
