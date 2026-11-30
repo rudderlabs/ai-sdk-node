@@ -47,7 +47,7 @@ import {
 } from './emit.js';
 import { samplingProperties } from './sample.js';
 import { answerEnd, normalizeToolErrorType, statusForErrorType } from './errors.js';
-import { stripBinary } from './normalize.js';
+import { appValues, mergeAppMaps, stripBinary } from './normalize.js';
 import { creditsOf, priceCall, round8 } from './pricing.js';
 import {
   canonicalModel,
@@ -1002,8 +1002,10 @@ const TOOL_EVENT_RESERVED = new Set([
 function customProperties(
   extra: Record<string, unknown> | undefined,
   capture: ResolvedCapture,
+  sdk: Record<string, unknown>,
 ): Record<string, unknown> {
-  return safe(() => guardEventProperties(extra, capture, RESERVED_PROPERTIES), 'end') ?? {};
+  const reserved = new Set([...RESERVED_PROPERTIES, ...Object.keys(sdk)]);
+  return safe(() => appValues(guardEventProperties(extra, capture, reserved)), 'end') ?? {};
 }
 
 /** Optional SDK fields reserve their normalized name whenever the SDK emits them. */
@@ -1370,9 +1372,11 @@ export class Interaction {
       safe(() => {
         // SDK keys come from this SDK, never from a snapshot an older version may have written.
         // A copy, so the app mutating its snapshot object later changes nothing.
-        const filler = r?.context && copyOf(r.context);
+        const filler = r?.context && copyOf(appValues(r.context));
         if (filler) o.filler = appKeys(filler);
-        o.sessionId = r?.session_id;
+        // A snapshot context that has a `sessionId` key overrides the cookie session even when its copy lacks it.
+        const cut = !!r?.context && 'sessionId' in r.context && !(filler && 'sessionId' in filler);
+        o.sessionId = cut ? undefined : r?.session_id;
         o.context = withSessionId(o.appContext, o.sessionId);
       }, 'Interaction');
     }
@@ -1459,7 +1463,7 @@ export class Interaction {
   #appView(): MessageContext | undefined {
     if (!this.#filler) return this.#appContext;
     try {
-      return { ...this.#filler, ...this.#appContext };
+      return mergeAppMaps(this.#filler, this.#appContext);
     } catch {
       // A throwing getter in the live context: use it as is, as without a snapshot.
       return this.#appContext;
@@ -2940,7 +2944,7 @@ export class Interaction {
       for (const tool of this.#tools)
         if (!this.#carried(tool)) safe(() => this.#toolEvent(tool, true), 'pause');
       this.#filterSpanCalls();
-      const extras = this.#callback(() => customProperties(extraProperties, this.capture));
+      const base = this.#callback(() => this.#base());
       const built = safe(
         () =>
           this.#build(
@@ -2964,6 +2968,9 @@ export class Interaction {
             frozenResponse,
           ),
         'pause',
+      );
+      const extras = this.#callback(() =>
+        customProperties(extraProperties, this.capture, built ?? base),
       );
       if (built) dropSdkAliases(extras, built);
       const props = built && { ...extras, ...built };
@@ -3299,7 +3306,9 @@ export class Interaction {
       let form: MessageContext | undefined;
       // One form of the effective event context; a getter that throws leaves no JSON form.
       try {
-        form = this.#callback(() => jsonForm({ ...withSessionId(view, this.#sessionId) }));
+        form = this.#callback(() =>
+          jsonForm({ ...appValues(withSessionId(view, this.#sessionId)) }),
+        );
       } catch {
         form = undefined;
       }
@@ -3466,10 +3475,13 @@ export class Interaction {
     this.#close();
     this.#settled = true;
     this.#emitPendingCalls();
-    const extras = this.#callback(() => customProperties(extraProperties, this.capture));
+    const base = this.#callback(() => this.#base());
     const built = safe(
       () => this.#build(status, errorType, responseText, pauseReason, endReason, blockReason, true),
       'end',
+    );
+    const extras = this.#callback(() =>
+      customProperties(extraProperties, this.capture, built ?? base),
     );
     if (built) dropSdkAliases(extras, built);
     const props = built && { ...extras, ...built };

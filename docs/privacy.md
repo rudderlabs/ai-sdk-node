@@ -60,6 +60,8 @@ Levels, most general first: `configure()`, then the interaction or task (it reso
 
 ## Custom properties
 
+App message context (including pause snapshots), response extra properties, action details and tracing exporter extra properties silently omit cyclic edges and containers past 64 levels, counting the supplied map as level 1; shared references and other values keep their existing encoding.
+
 Custom content names such as `promptText`, `PromptText` and `prompt-text` follow the same capture rule as `prompt_text`; warnings name the original key once. Unrelated metadata such as `promptLength` and `cardKinds` is kept.
 
 - `maskText(text): string | undefined` from `@rudderstack/ai` applies the same patterns to text you send yourself, such as free text a [declared tool event](events.md#declared-tool-events) rule's `properties` returns: the SDK sends those as returned. It ignores `configure({ redact })` and the hooks; `undefined` means the text is over 32,000 code points, which you should not send.

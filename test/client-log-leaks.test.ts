@@ -191,7 +191,7 @@ describe.each([false, true])('beforeEnqueue hook: %s', (hook) => {
   // Past an early large value, or 64 levels down, the bound stops before it sees the getter.
   type Context = Record<string, unknown>;
   it.each([
-    ['after a large value', (traits: object): Context => ({ a: 'x'.repeat(6000), traits })],
+    ['after a large value', (traits: object): Context => ({ a: 'x'.repeat(6000), traits }), 1],
     [
       'deeper than 64 levels',
       (traits: object): Context => {
@@ -199,8 +199,9 @@ describe.each([false, true])('beforeEnqueue hook: %s', (hook) => {
         for (let i = 0; i < 70; i++) nested = { a: nested };
         return nested;
       },
+      0,
     ],
-  ])('a context getter %s is read once', (_where, place) => {
+  ])('a context getter %s is read at most once', (_where, place, expectedReads) => {
     useClient(hook);
     let reads = 0;
     const traits = {
@@ -215,7 +216,12 @@ describe.each([false, true])('beforeEnqueue hook: %s', (hook) => {
       context: place(traits),
     });
     expect(logged()).not.toContain('8812');
-    expect(reads).toBe(1);
+    expect(reads).toBe(expectedReads);
+    expect(sent).toHaveLength(1);
+    if (expectedReads === 0) {
+      expect(JSON.stringify(sent)).not.toContain('traits');
+      expect(JSON.stringify(sent)).not.toContain('short');
+    }
   });
 });
 

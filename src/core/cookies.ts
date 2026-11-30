@@ -1,3 +1,4 @@
+import { mergeAppMaps } from './normalize.js';
 import { createRequire } from 'node:module';
 import { debug, debugError, safe } from './debug.js';
 import { state, type AiContextValues } from './state.js';
@@ -184,5 +185,5 @@ export function withSessionId(
   sessionId: number | undefined,
 ): MessageContext | undefined {
   if (sessionId === undefined || (context && 'sessionId' in context)) return context;
-  return { ...(context ?? {}), sessionId };
+  return mergeAppMaps(context, { sessionId });
 }
