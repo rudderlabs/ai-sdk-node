@@ -1803,6 +1803,12 @@ it.each([
       { rule_outcome: { suppressed: false, properties: {}, result_size_bytes: 1.5 } },
     ],
   },
+  { pending_tools: [{ overflow: true, error_count: 1.5 }] },
+  { pending_tools: [{ overflow: true, measured_count: -1 }] },
+  { pending_tools: [{ overflow: true, total_duration_ms: '5' }] },
+  { pending_tools: [{ overflow: true, max_duration_ms: -1 }] },
+  { pending_tools: [{ overflow: true, error_types: [] }] },
+  { pending_tools: [{ overflow: true, error_types: { api_error: 1.5 } }] },
 ])('rejects malformed portable pending values: %j', (extra) => {
   setup();
   const i = startInteraction({ userId: 'u' });

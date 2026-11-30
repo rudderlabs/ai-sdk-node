@@ -462,11 +462,12 @@ describe.each(['in-process', 'json'] as const)(
       const i = continued(first);
       i.end();
       expect(toolCounts(a)).toEqual([2, 0]);
-      // Past the cap only its identity is counted: no outcome, no event.
+      // Past the cap its outcome counts, with no event.
       expect(segments(a)[0]!.tool_breakdown).toHaveLength(2);
       expect(segments(a)[0]!.tool_breakdown).toContainEqual({
         tool_name: 'approve_me',
         call_count: 1,
+        error_count: 0,
       });
       expect(a.named('Approved')).toHaveLength(0);
     });
@@ -672,3 +673,33 @@ it.each([1, 3].flatMap((cap) => [false, true].map((json) => ({ cap, json }))))(
     ).toBe(flood);
   },
 );
+
+it('writes a folded group with its outcome totals into the snapshot, without per-call outcome keys', () => {
+  const a = setup({ limits: { maxCallsPerInteraction: 1 }, toolBreakdown: true });
+  const i = startInteraction({ userId: 'u' });
+  i.recordCall(call());
+  const track = a.track.bind(a);
+  // Recorded while the paused response is delivered, so the snapshot carries them.
+  a.track = (message) => {
+    track(message);
+    if (message.properties?.response_status !== 'paused') return;
+    i.recordToolCall(1, [{ id: 'b', name: 'lookup', error: true, durationMs: 100 }]);
+    i.recordToolCall(1, [
+      { id: 'c', name: 'lookup', error: true, errorType: 'denied', durationMs: 200 },
+    ]);
+    i.recordToolCall(1, [{ id: 'd', name: 'lookup', error: false, durationMs: 300 }]);
+  };
+  const group = portable(i.pause()).pending_tools?.find((t) => t.overflow === true);
+  expect(group).toMatchObject({
+    tool_name: 'lookup',
+    call_count: 2,
+    error_count: 1,
+    error_types: { denied: 1 },
+    measured_count: 2,
+    total_duration_ms: 500,
+    max_duration_ms: 300,
+  });
+  expect(group).not.toHaveProperty('error');
+  expect(group).not.toHaveProperty('error_type');
+  expect(group).not.toHaveProperty('duration_ms');
+});

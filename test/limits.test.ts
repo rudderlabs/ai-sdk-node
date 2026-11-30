@@ -170,7 +170,7 @@ describe('maxCallsPerInteraction', () => {
     expect(analytics.named('a_done')).toHaveLength(1);
   });
 
-  it('keeps only the count of tool calls past the cap in tool_breakdown', () => {
+  it('keeps the outcomes and durations of tool calls past the cap in tool_breakdown', () => {
     const analytics = setup({ limits: { maxCallsPerInteraction: 1 }, toolBreakdown: true });
     const interaction = startInteraction({ userId: 'u' });
     interaction.recordToolCall(1, [{ id: 't1', name: 'a', error: false }]);
@@ -178,7 +178,105 @@ describe('maxCallsPerInteraction', () => {
     interaction.recordToolCall(1, [{ id: 't3', name: 'a', error: true, durationMs: 7 }]);
     interaction.end();
     expect(analytics.response().tool_breakdown).toEqual([
-      { tool_name: 'a', call_count: 3, error_count: 0 },
+      {
+        tool_name: 'a',
+        call_count: 3,
+        error_count: 2,
+        error_types: { api_error: 2 },
+        duration_ms: 12,
+        measured_count: 2,
+        max_duration_ms: 7,
+      },
+    ]);
+  });
+
+  it('counts a past-cap failure once when its errorType getter reports the call again', () => {
+    const analytics = setup({ limits: { maxCallsPerInteraction: 1 }, toolBreakdown: true });
+    const interaction = startInteraction({ userId: 'u' });
+    interaction.recordToolCall(1, [{ id: 't1', name: 'a', error: false }]);
+    interaction.recordToolCall(1, [{ id: 't2', name: 'a' }]);
+    interaction.recordToolCall(1, [{ id: 't3', name: 'a' }]);
+    let reentered = false;
+    interaction.recordToolResult('t3', {
+      error: true,
+      get errorType() {
+        if (!reentered) {
+          reentered = true;
+          interaction.recordToolResult('t3', { error: true, errorType: 'timeout' });
+        }
+        return 'denied';
+      },
+    });
+    interaction.end();
+    expect(analytics.response().tool_breakdown).toEqual([
+      { tool_name: 'a', call_count: 3, error_count: 1, error_types: { denied: 1 } },
+    ]);
+  });
+
+  it('counts a past-cap failure reported again after its errorType getter threw', () => {
+    const analytics = setup({ limits: { maxCallsPerInteraction: 1 }, toolBreakdown: true });
+    const interaction = startInteraction({ userId: 'u' });
+    for (const id of ['t1', 't2', 't3']) interaction.recordToolCall(1, [{ id, name: 'a' }]);
+    interaction.recordToolResult('t1', { error: false });
+    interaction.recordToolResult('t3', {
+      error: true,
+      get errorType(): string {
+        throw new Error('boom');
+      },
+    });
+    interaction.recordToolResult('t3', { error: true, errorType: 'denied' });
+    interaction.end();
+    expect(analytics.response().tool_breakdown).toEqual([
+      { tool_name: 'a', call_count: 3, error_count: 1, error_types: { denied: 1 } },
+    ]);
+  });
+
+  it('counts a folded call once when its outcome getter reports it again', () => {
+    const analytics = setup({ limits: { maxCallsPerInteraction: 1 }, toolBreakdown: true });
+    const interaction = startInteraction({ userId: 'u' });
+    interaction.recordToolCall(1, [{ id: 't1', name: 'a', error: false }]);
+    interaction.recordToolCall(1, [
+      {
+        id: 't2',
+        name: 'a',
+        error: true,
+        get errorType(): string {
+          interaction.recordToolCall(1, [{ id: 't2', name: 'a', error: true }]);
+          return 'denied';
+        },
+      },
+    ]);
+    interaction.end();
+    expect(analytics.response().tool_breakdown).toEqual([
+      { tool_name: 'a', call_count: 2, error_count: 1, error_types: { denied: 1 } },
+    ]);
+  });
+
+  it('keeps a duration a folded call outcome getter reports', () => {
+    const analytics = setup({ limits: { maxCallsPerInteraction: 1 }, toolBreakdown: true });
+    const interaction = startInteraction({ userId: 'u' });
+    interaction.recordToolCall(1, [{ id: 't1', name: 'a', error: false }]);
+    interaction.recordToolCall(1, [
+      {
+        id: 't2',
+        name: 'a',
+        error: false,
+        get durationMs(): undefined {
+          interaction.recordToolResult('t2', { durationMs: 42 });
+          return undefined;
+        },
+      },
+    ]);
+    interaction.end();
+    expect(analytics.response().tool_breakdown).toEqual([
+      {
+        tool_name: 'a',
+        call_count: 2,
+        error_count: 0,
+        duration_ms: 42,
+        measured_count: 1,
+        max_duration_ms: 42,
+      },
     ]);
   });
 
