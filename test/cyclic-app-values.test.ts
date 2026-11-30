@@ -374,6 +374,57 @@ describe('cyclic and deeply nested app values', () => {
 });
 
 describe('app map merge and encoding', () => {
+  it('preserves exporter extras with independent feedback and span capture', async () => {
+    const analytics = setup();
+    const read = vi.fn(() => {
+      throw new Error('SDK-owned span value was walked');
+    });
+    const extraProperties: AppValues = {
+      feedback_text: 'feedback text',
+      prompt_text: 'prompt text',
+      explanation: 'explanation text',
+      spanName: 'custom alias',
+      span_name: {
+        get value() {
+          return read();
+        },
+      },
+      keep: 'x',
+    };
+    extraProperties.self = extraProperties;
+    const exporter = new RudderStackSpanExporter({
+      analytics,
+      exportAllSpans: true,
+      captureContent: { feedbackText: true, spans: false },
+      extraProperties,
+    });
+    const testSpan = fixtureToSpan({
+      traceId: '1'.repeat(32),
+      spanId: '2'.repeat(16),
+      name: 'op',
+      kind: 'internal',
+      startTimeUnixNano: '1000000000',
+      endTimeUnixNano: '2000000000',
+      attributes: {},
+    });
+    await new Promise<void>((resolve) =>
+      exporter.export([testSpan], (result) => {
+        expect(result.code).toBe(0);
+        resolve();
+      }),
+    );
+    expect(read).not.toHaveBeenCalled();
+    expect(analytics.one('ai_otel_span').properties).toMatchObject({
+      feedback_text: 'feedback text',
+      prompt_text: 'prompt text',
+      explanation: 'explanation text',
+      spanName: 'custom alias',
+      span_name: 'op',
+      keep: 'x',
+    });
+    expect(analytics.one('ai_otel_span').properties).not.toHaveProperty('self');
+  });
+
   it('preserves proxy JSON serializer lookup in context and extras', () => {
     const serialize = vi.fn(() => 'serialized');
     const app = new Proxy(
@@ -579,34 +630,34 @@ describe('app map merge and encoding', () => {
         }
       : original;
     const reserved = flow.name.startsWith('tracing')
-      ? ['span_name', 'spanName']
+      ? ['span_name']
       : flow.name.includes('actionDetails')
         ? []
         : ['response_status', 'responseStatus'];
-    it.each(['feedback_text', 'feedbackText', ...reserved])(
-      `${flow.name}: never reads a getter under filtered %s`,
-      async (key) => {
-        const baseline = await run(flow, { keep: 'x' });
-        let reads = 0;
-        const hidden = {
-          get value() {
-            reads++;
-            throw new Error('filtered value was read');
-          },
-        };
-        const values: AppValues = { [key]: hidden, keep: 'x' };
-        values.self = values;
-        const analytics = await run(flow, values);
-        expect(reads).toBe(0);
-        expect(analytics.names()).toEqual(baseline.names());
-        expect(flow.bags(analytics).length).toBeGreaterThan(0);
-        for (const bag of flow.bags(analytics)) {
-          expect(bag.keep).toBe('x');
-          expect(bag).not.toHaveProperty('self');
-          if (key !== 'response_status' && key !== 'span_name') expect(bag).not.toHaveProperty(key);
-        }
-      },
-    );
+    const filtered = flow.name.startsWith('tracing')
+      ? reserved
+      : ['feedback_text', 'feedbackText', ...reserved];
+    it.each(filtered)(`${flow.name}: never reads a getter under filtered %s`, async (key) => {
+      const baseline = await run(flow, { keep: 'x' });
+      let reads = 0;
+      const hidden = {
+        get value() {
+          reads++;
+          throw new Error('filtered value was read');
+        },
+      };
+      const values: AppValues = { [key]: hidden, keep: 'x' };
+      values.self = values;
+      const analytics = await run(flow, values);
+      expect(reads).toBe(0);
+      expect(analytics.names()).toEqual(baseline.names());
+      expect(flow.bags(analytics).length).toBeGreaterThan(0);
+      for (const bag of flow.bags(analytics)) {
+        expect(bag.keep).toBe('x');
+        expect(bag).not.toHaveProperty('self');
+        if (key !== 'response_status' && key !== 'span_name') expect(bag).not.toHaveProperty(key);
+      }
+    });
   }
 
   it.each(['inherited', 'snapshot fill'] as const)(

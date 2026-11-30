@@ -1,6 +1,4 @@
 import { appValues, filterAppMap, stripBinary } from '../core/normalize.js';
-import { dropContentProperty, normalizePropertyKey } from '../core/content.js';
-import { resolveCapture } from '../core/capture.js';
 import { debug } from '../core/debug.js';
 import type { NormalizedSpan } from './normalized-types.js';
 import { LIBRARY_NAME } from '../core/constants.js';
@@ -175,18 +173,8 @@ function buildSpanTrackMessage(
   if (Object.keys(genAi).length > 0) properties.gen_ai = genAi;
   properties.truncated = false;
   properties.otlp = otlp;
-  const capture = resolveCapture([
-    typeof kinds === 'boolean' ? kinds : { default: kinds.messages, llmCalls: kinds.toolCalls },
-  ]);
-  const reserved = new Set(Object.keys(properties).map(normalizePropertyKey));
   const extra = appValues(
-    filterAppMap(
-      options.extraProperties ?? {},
-      (key) =>
-        !(key in properties) &&
-        !reserved.has(normalizePropertyKey(key)) &&
-        !dropContentProperty(key, capture),
-    ),
+    filterAppMap(options.extraProperties ?? {}, (key) => !(key in properties)),
   );
   for (const [key, value] of Object.entries(extra ?? {})) {
     if (!(key in properties)) properties[key] = value;
