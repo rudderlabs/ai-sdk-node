@@ -116,6 +116,8 @@ export function mergeAppMaps(
 export function appValues<T>(value: T): T {
   const walk = (v: unknown, path: object[], root = false): unknown => {
     if (v === null || typeof v !== 'object') return v;
+    if ((JSON as typeof JSON & { isRawJSON?: (value: unknown) => boolean }).isRawJSON?.(v))
+      return v;
     if (
       v instanceof Date ||
       v instanceof Map ||

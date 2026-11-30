@@ -22,6 +22,7 @@ import { setup, type FakeAnalytics } from './helpers.ts';
 import type { OtlpAnyValue, OtlpTraceRequest } from '../src/tracing/otlp.ts';
 
 type AppValues = Record<string, unknown>;
+const rawJSON = (JSON as typeof JSON & { rawJSON?: (text: string) => unknown }).rawJSON;
 
 function selfCycle(): AppValues {
   const value: AppValues = {};
@@ -373,6 +374,19 @@ describe('cyclic and deeply nested app values', () => {
 });
 
 describe('app map merge and encoding', () => {
+  it.skipIf(!rawJSON)('preserves raw JSON encoding in context and custom properties', async () => {
+    for (const flow of [
+      startContext,
+      ...contextFlows.filter((flow) => flow.name !== 'startInteraction resume snapshot context'),
+      ...propertyFlows.filter((flow) => flow.name !== 'configure tool rule properties'),
+    ]) {
+      const analytics = await run(flow, { app: rawJSON!('123'), keep: 'x' });
+      expect(flow.bags(analytics).length, flow.name).toBeGreaterThan(0);
+      for (const bag of flow.bags(analytics))
+        expect(JSON.parse(JSON.stringify(bag)).app, flow.name).toBe(123);
+    }
+  });
+
   it.each(['end', 'pause'] as const)(
     'filters optional SDK names before walking %s extras',
     (method) => {
