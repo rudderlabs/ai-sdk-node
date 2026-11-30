@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module';
 import { runInNewContext } from 'node:vm';
 import Analytics from '@rudderstack/rudder-sdk-node';
 import { describe, expect, it } from 'vitest';
@@ -13,6 +14,12 @@ import { appValues, MAX_DEPTH } from '../src/core/normalize.ts';
 import { RudderStackSpanExporter } from '../src/tracing/exporter.ts';
 import { fixtureToSpan } from './tracing/helpers.ts';
 import { setup } from './helpers.ts';
+
+const require = createRequire(import.meta.url);
+const clientVersion = (require('@rudderstack/rudder-sdk-node/package.json') as { version: string })
+  .version;
+const [clientMajor, clientMinor] = clientVersion.split('.').map(Number);
+const hasBeforeEnqueue = clientMajor! > 3 || (clientMajor === 3 && clientMinor! >= 1);
 
 const identity = { userId: 'u', conversationId: 'c', interactionId: 'i' };
 const testSpan = () =>
@@ -148,7 +155,11 @@ describe('app value container preservation', () => {
     },
   );
 
-  it('preserves base getter values at the real RudderStack client beforeEnqueue hook', () => {
+  it('preserves base getter values at the real RudderStack client beforeEnqueue hook', (ctx) => {
+    if (!hasBeforeEnqueue)
+      ctx.skip(
+        `beforeEnqueue requires @rudderstack/rudder-sdk-node 3.1.0 or later (installed ${clientVersion})`,
+      );
     setup();
     let reads = 0;
     const shared = {
