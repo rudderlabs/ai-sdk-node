@@ -860,3 +860,55 @@ it('keeps a root serializer getter bound by JSON to the assembled message contex
   expect(reads).toBe(1);
   expect(analytics.one('ai_limit_reached').context.keep).toBe('x');
 });
+
+describe('cookie session with an app sessionId key that the walk cuts', () => {
+  const cookies = {
+    rl_anonymous_id: 'RS_ENC_v3_IjlmN2UxYzJhLTRiM2QtNGU1Zi04YTZiLTdjOGQ5ZTBmMWEyYiI%3D',
+    rl_session:
+      'RS_ENC_v3_eyJpZCI6MTc2MDM0MjQwMDEyMywiZXhwaXJlc0F0Ijo0MTAyNDQ0ODAwMDAwLCJ0aW1lb3V0IjoxODAwMDAwLCJhdXRvVHJhY2siOnRydWUsInNlc3Npb25TdGFydCI6dHJ1ZX0%3D',
+  };
+  const COOKIE_SESSION = 1760342400123;
+  const cyclicSession = (): MessageContext => {
+    const context: AppValues = { keep: 'x' };
+    context.sessionId = context;
+    return context;
+  };
+  const flows = {
+    'in-process': (p: PausedInteraction) => p,
+    'JSON round trip': (p: PausedInteraction) => JSON.parse(JSON.stringify(p)) as PausedInteraction,
+  };
+
+  it.each(Object.keys(flows) as Array<keyof typeof flows>)(
+    'restore-time own context with a cut sessionId keeps the cookie session out (%s)',
+    (flow) => {
+      const analytics = setup();
+      const paused = startInteraction({ ...identity, cookies }).pause()!;
+      expect(paused.session_id).toBe(COOKIE_SESSION);
+      analytics.events.length = 0;
+      const second = startInteraction({ resume: flows[flow](paused), context: cyclicSession() });
+      expect(second.pause()!.session_id).toBeUndefined();
+      second.resume();
+      second.end();
+      expect(analytics.events.length).toBeGreaterThan(0);
+      for (const event of analytics.events) expect(event.context).not.toHaveProperty('sessionId');
+    },
+  );
+
+  it('an in-memory snapshot context with a cut sessionId keeps the cookie session out', () => {
+    const analytics = setup();
+    const paused = startInteraction({ ...identity, cookies }).pause()!;
+    paused.context = cyclicSession();
+    analytics.events.length = 0;
+    const second = startInteraction({ resume: paused });
+    const again = second.pause()!;
+    expect(again.session_id).toBeUndefined();
+    second.resume();
+    second.end();
+    expect(analytics.events.length).toBeGreaterThan(0);
+    for (const event of analytics.events) {
+      expect(event.context).not.toHaveProperty('sessionId');
+      expect(event.context.keep).toBe('x');
+    }
+    expect(JSON.parse(JSON.stringify(again)).session_id).toBeUndefined();
+  });
+});

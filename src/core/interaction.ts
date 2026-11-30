@@ -1374,7 +1374,9 @@ export class Interaction {
         // A copy, so the app mutating its snapshot object later changes nothing.
         const filler = r?.context && copyOf(appValues(r.context));
         if (filler) o.filler = appKeys(filler);
-        o.sessionId = r?.session_id;
+        // A snapshot context whose own `sessionId` key the walk cut still overrides the cookie session.
+        const cut = !!r?.context && 'sessionId' in r.context && !(filler && 'sessionId' in filler);
+        o.sessionId = cut ? undefined : r?.session_id;
         o.context = withSessionId(o.appContext, o.sessionId);
       }, 'Interaction');
     }
