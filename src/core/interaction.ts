@@ -3268,21 +3268,24 @@ export class Interaction {
     if (pending.length) s.pending_calls = pending;
     const tools = [...this.#tools, ...this.#toolOverflow.values()];
     if (tools.length)
-      s.pending_tools = tools.map((t) => ({
-        ...pendingRecord(
-          {
-            ...t,
-            // resultSeen stays: seen without an outcome (a duration-only result) still ends a wait.
-            eventEmitted: t.structuredCandidate ? t.eventEmitted : undefined,
-          },
-          PENDING_TOOL_FIELDS,
-        ),
-        // An empty key differs from an agent named later: restore must not fall back to that name.
-        ...(t.agentKey === '' && t.agentName ? { agent_key: '' } : {}),
-        ...(t.foldedErrorTypes ? { error_types: { ...t.foldedErrorTypes } } : {}),
-        ...(this.#tools.includes(t) && !t.capped ? {} : { overflow: true }),
-        ...(t.ruleOutcome ? { rule_outcome: snapshotRuleOutcome(t, t.ruleOutcome) } : {}),
-      }));
+      s.pending_tools = tools.map((t) => {
+        const w = t.capped && t.settled ? asFoldedTotals(t) : t;
+        return {
+          ...pendingRecord(
+            {
+              ...w,
+              // resultSeen stays: seen without an outcome (a duration-only result) still ends a wait.
+              eventEmitted: t.structuredCandidate ? t.eventEmitted : undefined,
+            },
+            PENDING_TOOL_FIELDS,
+          ),
+          // An empty key differs from an agent named later: restore must not fall back to that name.
+          ...(t.agentKey === '' && t.agentName ? { agent_key: '' } : {}),
+          ...(w.foldedErrorTypes ? { error_types: { ...w.foldedErrorTypes } } : {}),
+          ...(this.#tools.includes(t) && !t.capped ? {} : { overflow: true }),
+          ...(t.ruleOutcome ? { rule_outcome: snapshotRuleOutcome(t, t.ruleOutcome) } : {}),
+        };
+      });
     if (this.#countedToolIds.size) s.counted_tool_ids = [...this.#countedToolIds];
     // As events send it, taken once per pause (the guard is up for the pause that pauses): a
     // repeated pause reuses it and runs no app code.
@@ -4326,6 +4329,16 @@ function foldOutcome(call: FoldedCall, result: ToolResult): void {
     g.foldedMs = (g.foldedMs ?? 0) + ms;
     g.foldedMaxMs = Math.max(g.foldedMaxMs ?? 0, ms);
   }
+}
+
+/**
+ * A settled call kept past the cap restores into its folded group, so its outcome is written as group
+ * totals: readers released before those keys ignore them, as they ignored that outcome.
+ */
+function asFoldedTotals(t: RecordedTool): RecordedTool {
+  const g: RecordedTool = { ...t, ...NO_OUTCOME };
+  foldRecord(g, t);
+  return g;
 }
 
 /** Adds a record's outcome and measured durations, as `tool_breakdown` reads them, to a folded group. */
