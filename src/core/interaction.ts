@@ -47,7 +47,7 @@ import {
 } from './emit.js';
 import { samplingProperties } from './sample.js';
 import { answerEnd, normalizeToolErrorType, statusForErrorType } from './errors.js';
-import { stripBinary } from './normalize.js';
+import { appValues, mergeAppMaps, stripBinary } from './normalize.js';
 import { creditsOf, priceCall, round8 } from './pricing.js';
 import {
   canonicalModel,
@@ -1003,7 +1003,9 @@ function customProperties(
   extra: Record<string, unknown> | undefined,
   capture: ResolvedCapture,
 ): Record<string, unknown> {
-  return safe(() => guardEventProperties(extra, capture, RESERVED_PROPERTIES), 'end') ?? {};
+  return (
+    safe(() => guardEventProperties(appValues(extra), capture, RESERVED_PROPERTIES), 'end') ?? {}
+  );
 }
 
 /** Optional SDK fields reserve their normalized name whenever the SDK emits them. */
@@ -1370,7 +1372,7 @@ export class Interaction {
       safe(() => {
         // SDK keys come from this SDK, never from a snapshot an older version may have written.
         // A copy, so the app mutating its snapshot object later changes nothing.
-        const filler = r?.context && copyOf(r.context);
+        const filler = r?.context && copyOf(appValues(r.context));
         if (filler) o.filler = appKeys(filler);
         o.sessionId = r?.session_id;
         o.context = withSessionId(o.appContext, o.sessionId);
@@ -1459,7 +1461,7 @@ export class Interaction {
   #appView(): MessageContext | undefined {
     if (!this.#filler) return this.#appContext;
     try {
-      return { ...this.#filler, ...this.#appContext };
+      return mergeAppMaps(this.#filler, this.#appContext);
     } catch {
       // A throwing getter in the live context: use it as is, as without a snapshot.
       return this.#appContext;
@@ -3299,7 +3301,9 @@ export class Interaction {
       let form: MessageContext | undefined;
       // One form of the effective event context; a getter that throws leaves no JSON form.
       try {
-        form = this.#callback(() => jsonForm({ ...withSessionId(view, this.#sessionId) }));
+        form = this.#callback(() =>
+          jsonForm({ ...appValues(withSessionId(view, this.#sessionId)) }),
+        );
       } catch {
         form = undefined;
       }

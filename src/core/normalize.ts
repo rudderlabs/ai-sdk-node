@@ -79,6 +79,71 @@ export const cutMedia = (
 };
 
 export const MAX_DEPTH = 64;
+
+const appRoots = new WeakMap<object, Map<string, object>>();
+const OMIT = Symbol('app-value-omitted');
+
+// Merged keys must retain their supplying root for first-edge cycle detection.
+export function mergeAppMaps(
+  ...maps: Array<Record<string, unknown> | undefined>
+): Record<string, unknown> {
+  const entries: Array<[string, unknown]> = [];
+  const roots = new Map<string, object>();
+  for (const map of maps) {
+    if (!map) continue;
+    for (const [key, value] of Object.entries(map)) {
+      entries.push([key, value]);
+      roots.set(key, appRoots.get(map)?.get(key) ?? map);
+    }
+  }
+  const out = Object.fromEntries(entries);
+  appRoots.set(out, roots);
+  return out;
+}
+
+// Keep JSON's leaf encoding and serializer calls outside the cycle/depth walk.
+export function appValues<T>(value: T): T {
+  const walk = (v: unknown, path: object[], root = false): unknown => {
+    if (v === null || typeof v !== 'object') return v;
+    if (
+      v instanceof Date ||
+      v instanceof Map ||
+      v instanceof Set ||
+      v instanceof Number ||
+      v instanceof String ||
+      v instanceof Boolean ||
+      v instanceof BigInt ||
+      v instanceof ArrayBuffer ||
+      ArrayBuffer.isView(v)
+    )
+      return v;
+    // A toJSON is left for JSON.stringify to read and call once, as before.
+    if ('toJSON' in v) return v;
+    if (path.length >= MAX_DEPTH || path.includes(v)) return OMIT;
+    path.push(v);
+    try {
+      if (Array.isArray(v)) {
+        const out: unknown[] = [];
+        const length = v.length;
+        for (let i = 0; i < length; i++) {
+          const kept = walk(v[i], path);
+          if (kept !== OMIT) out.push(kept);
+        }
+        return out;
+      }
+      const entries: Array<[string, unknown]> = [];
+      for (const key of Object.keys(v)) {
+        const source = root ? appRoots.get(v)?.get(key) : undefined;
+        const kept = walk((v as Record<string, unknown>)[key], source ? [source] : path);
+        if (kept !== OMIT) entries.push([key, kept]);
+      }
+      return Object.fromEntries(entries);
+    } finally {
+      path.pop();
+    }
+  };
+  return walk(value, [], true) as T;
+}
 /** Values one captured value keeps, counted depth first at each place: a shared object counts each time. */
 export const MAX_NODES = 100_000;
 

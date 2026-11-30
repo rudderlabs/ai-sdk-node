@@ -1,4 +1,4 @@
-import { stripBinary } from '../core/normalize.js';
+import { appValues, stripBinary } from '../core/normalize.js';
 import { debug } from '../core/debug.js';
 import type { NormalizedSpan } from './normalized-types.js';
 import { LIBRARY_NAME } from '../core/constants.js';
@@ -173,7 +173,7 @@ function buildSpanTrackMessage(
   if (Object.keys(genAi).length > 0) properties.gen_ai = genAi;
   properties.truncated = false;
   properties.otlp = otlp;
-  const extra = options.extraProperties;
+  const extra = appValues(options.extraProperties);
   for (const [key, value] of Object.entries(extra ?? {})) {
     if (!(key in properties)) properties[key] = value;
   }

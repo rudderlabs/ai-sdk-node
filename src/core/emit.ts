@@ -1,3 +1,4 @@
+import { appValues } from './normalize.js';
 import { VERSION } from '../version.js';
 import { LIBRARY_NAME, SPEC_VERSION, SYSTEM_ANONYMOUS_ID } from './constants.js';
 import {
@@ -31,8 +32,9 @@ export function messageContext(
     specVersion: SPEC_VERSION,
     integration: integration ?? 'manual',
   };
-  if (context?.wrapperLibrary) ours.wrapperLibrary = context.wrapperLibrary;
-  return { ...(context ?? {}), wrapperLibrary: ours };
+  const app = appValues(context);
+  if (app?.wrapperLibrary) ours.wrapperLibrary = app.wrapperLibrary;
+  return { ...(app ?? {}), wrapperLibrary: ours };
 }
 
 export interface EmitOptions {

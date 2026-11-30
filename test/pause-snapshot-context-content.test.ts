@@ -193,7 +193,7 @@ describe('snapshot message context', () => {
     ['a toJSON', { v: { toJSON: (key: string) => `json:${key}` } }, { v: 'json:v' }],
     ['undefined and functions', { u: undefined, f: () => 1, k: 'a' }, { k: 'a' }],
     ['a BigInt', { n: 1n, k: 'a' }, undefined],
-    ['a cycle', cycle, undefined],
+    ['a cycle', cycle, { k: 'a' }],
   ])('holds a context with %s as its events send it', (_name, context, want) => {
     const a = setup();
     const i = startInteraction({ userId: 'u', context });
