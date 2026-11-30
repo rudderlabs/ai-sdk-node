@@ -43,27 +43,13 @@ updates:
     commit-message:
       prefix: 'chore'
       include: 'scope'
-    # The `versions` rules below also block security updates inside those ranges.
-    # The `update-types` rules affect only version updates.
+    # Only `update-types` rules: they affect version updates alone. A `versions` rule would also
+    # block security updates inside its range, so there are none.
     ignore:
-      # Tracing SDK and @vercel/otel peers are not yet on OTel 3 / api 1.10.
+      # Tracing SDK and @vercel/otel peers are not yet on OTel 3.
       - dependency-name: '@opentelemetry/*'
         update-types:
           - 'version-update:semver-major'
-      - dependency-name: '@opentelemetry/api'
-        versions:
-          - '>=1.10.0 <2.0.0'
-      # Instrumentation 0.300+ exceeds @vercel/otel's peer; OpenAI 0.22+ needs api 1.10.
-      - dependency-name: '@opentelemetry/instrumentation'
-        versions:
-          - '>=0.300.0'
-      - dependency-name: '@opentelemetry/instrumentation-openai'
-        versions:
-          - '>=0.22.0'
-      # typescript-eslint 8.71.1 does not support TypeScript 7 yet.
-      - dependency-name: 'typescript'
-        versions:
-          - '>=7.0.0'
       # Manual majors: an openai major moves the peer range, the instrumentation example needs
       # openai 6, and anthropic-cloud needs the google-auth-library major vertex-sdk uses.
       - dependency-name: 'openai'
