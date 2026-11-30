@@ -2942,9 +2942,7 @@ export class Interaction {
       for (const tool of this.#tools)
         if (!this.#carried(tool)) safe(() => this.#toolEvent(tool, true), 'pause');
       this.#filterSpanCalls();
-      const extras = this.#callback(() =>
-        customProperties(extraProperties, this.capture, this.#base()),
-      );
+      const base = this.#callback(() => this.#base());
       const built = safe(
         () =>
           this.#build(
@@ -2968,6 +2966,9 @@ export class Interaction {
             frozenResponse,
           ),
         'pause',
+      );
+      const extras = this.#callback(() =>
+        customProperties(extraProperties, this.capture, built ?? base),
       );
       if (built) dropSdkAliases(extras, built);
       const props = built && { ...extras, ...built };
@@ -3472,12 +3473,13 @@ export class Interaction {
     this.#close();
     this.#settled = true;
     this.#emitPendingCalls();
-    const extras = this.#callback(() =>
-      customProperties(extraProperties, this.capture, this.#base()),
-    );
+    const base = this.#callback(() => this.#base());
     const built = safe(
       () => this.#build(status, errorType, responseText, pauseReason, endReason, blockReason, true),
       'end',
+    );
+    const extras = this.#callback(() =>
+      customProperties(extraProperties, this.capture, built ?? base),
     );
     if (built) dropSdkAliases(extras, built);
     const props = built && { ...extras, ...built };

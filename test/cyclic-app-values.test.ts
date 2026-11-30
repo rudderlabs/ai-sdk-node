@@ -374,6 +374,56 @@ describe('cyclic and deeply nested app values', () => {
 });
 
 describe('app map merge and encoding', () => {
+  it.each(['end', 'pause'] as const)(
+    'filters fields added by response construction before walking %s extras',
+    (method) => {
+      const onError = vi.fn();
+      const analytics = setup({ onError });
+      const read = vi.fn(() => {
+        throw new Error('SDK-owned value was walked');
+      });
+      const hidden = {
+        get value() {
+          return read();
+        },
+      };
+      const interaction = startInteraction(identity);
+      interaction.setConfidence('high');
+      interaction.recordCompaction();
+      const extraProperties: AppValues = {
+        confidence: hidden,
+        compaction_count: hidden,
+        compactionCount: hidden,
+        keep: 'x',
+      };
+      extraProperties.self = extraProperties;
+      if (method === 'end') {
+        extraProperties.block_reason = hidden;
+        extraProperties.blockReason = hidden;
+      }
+      interaction[method]({
+        ...(method === 'end' ? ({ status: 'blocked', blockReason: 'guardrail' } as const) : {}),
+        extraProperties,
+      });
+      expect(read).not.toHaveBeenCalled();
+      expect(onError).not.toHaveBeenCalled();
+      expect(analytics.response()).toMatchObject({
+        keep: 'x',
+        confidence: 'high',
+        compaction_count: 1,
+      });
+      expect(analytics.response()).not.toHaveProperty('compactionCount');
+      expect(analytics.response()).not.toHaveProperty('self');
+      if (method === 'end') {
+        expect(analytics.response().block_reason).toBe('guardrail');
+        expect(analytics.response()).not.toHaveProperty('blockReason');
+      } else {
+        interaction.resume();
+        interaction.end();
+      }
+    },
+  );
+
   it.each(['feedback_type', 'card_kind', 'target_type', 'feedback_text'])(
     'drops invalid action %s before walking its value',
     (key) => {
