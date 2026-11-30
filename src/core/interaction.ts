@@ -2496,8 +2496,9 @@ export class Interaction {
                 error: undefined,
                 measured: false,
               };
-              foldOutcome(entry, call);
+              // Routed before its outcome is read, so a report from one of its getters finds it.
               if (id) this.#routeFolded(id, entry);
+              foldOutcome(entry, call);
               continue;
             }
             if (id) this.#toolsById.set(id, tool);

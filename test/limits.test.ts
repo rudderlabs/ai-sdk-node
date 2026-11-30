@@ -231,6 +231,55 @@ describe('maxCallsPerInteraction', () => {
     ]);
   });
 
+  it('counts a folded call once when its outcome getter reports it again', () => {
+    const analytics = setup({ limits: { maxCallsPerInteraction: 1 }, toolBreakdown: true });
+    const interaction = startInteraction({ userId: 'u' });
+    interaction.recordToolCall(1, [{ id: 't1', name: 'a', error: false }]);
+    interaction.recordToolCall(1, [
+      {
+        id: 't2',
+        name: 'a',
+        error: true,
+        get errorType(): string {
+          interaction.recordToolCall(1, [{ id: 't2', name: 'a', error: true }]);
+          return 'denied';
+        },
+      },
+    ]);
+    interaction.end();
+    expect(analytics.response().tool_breakdown).toEqual([
+      { tool_name: 'a', call_count: 2, error_count: 1, error_types: { denied: 1 } },
+    ]);
+  });
+
+  it('keeps a duration a folded call outcome getter reports', () => {
+    const analytics = setup({ limits: { maxCallsPerInteraction: 1 }, toolBreakdown: true });
+    const interaction = startInteraction({ userId: 'u' });
+    interaction.recordToolCall(1, [{ id: 't1', name: 'a', error: false }]);
+    interaction.recordToolCall(1, [
+      {
+        id: 't2',
+        name: 'a',
+        error: false,
+        get durationMs(): undefined {
+          interaction.recordToolResult('t2', { durationMs: 42 });
+          return undefined;
+        },
+      },
+    ]);
+    interaction.end();
+    expect(analytics.response().tool_breakdown).toEqual([
+      {
+        tool_name: 'a',
+        call_count: 2,
+        error_count: 0,
+        duration_ms: 42,
+        measured_count: 1,
+        max_duration_ms: 42,
+      },
+    ]);
+  });
+
   it('counts count-only tool calls past the cap in tool_call_count', () => {
     const analytics = setup({ limits: { maxCallsPerInteraction: 1 }, toolBreakdown: true });
     const interaction = startInteraction({ userId: 'u' });
