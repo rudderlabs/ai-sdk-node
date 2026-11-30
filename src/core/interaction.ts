@@ -4317,7 +4317,14 @@ function foldOutcome(call: FoldedCall, result: ToolResult): void {
     call.error = before === true || failed;
     g.foldedErrors ??= 0;
     if (failed && before !== true) {
-      const type = normalizeToolErrorType(result.errorType);
+      let type: string;
+      try {
+        type = normalizeToolErrorType(result.errorType);
+      } catch (error) {
+        // Nothing was counted: a later report of this failure still counts it.
+        call.error = before;
+        throw error;
+      }
       g.foldedErrors += 1;
       g.foldedErrorTypes = { ...g.foldedErrorTypes, [type]: (g.foldedErrorTypes?.[type] ?? 0) + 1 };
     }
