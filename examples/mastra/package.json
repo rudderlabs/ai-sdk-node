@@ -11,7 +11,7 @@
     "node": ">=24"
   },
   "dependencies": {
-    "@ai-sdk/anthropic": "4.0.106",
+    "@ai-sdk/anthropic": "4.0.107",
     "@mastra/core": "1.85.0",
     "@mastra/observability": "1.24.2",
     "@rudderstack/ai": "file:../..",
