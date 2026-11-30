@@ -42,10 +42,19 @@ type Step =
         result?: unknown;
         error?: boolean;
         error_type?: string;
+        duration_ms?: number;
+        local_id?: boolean;
         agent_name?: string;
       }>;
     }
-  | { op: 'record_tool_result'; id: string; result?: unknown; error?: boolean; error_type?: string }
+  | {
+      op: 'record_tool_result';
+      id: string;
+      result?: unknown;
+      error?: boolean;
+      error_type?: string;
+      duration_ms?: number;
+    }
   | { op: 'on_event'; event: string; steps: Step[] }
   | { op: 'on_redact'; text: string; steps: Step[] }
   | {
@@ -199,6 +208,8 @@ it.each(fixture.cases.filter((c) => !c.sdks || c.sdks.includes('node')))(
             ...(c.result === undefined ? {} : { result: c.result }),
             ...(c.error === undefined ? {} : { error: c.error }),
             ...(c.error_type === undefined ? {} : { errorType: c.error_type }),
+            ...(c.duration_ms === undefined ? {} : { durationMs: c.duration_ms }),
+            ...(c.local_id === undefined ? {} : { localId: c.local_id }),
           }));
           interaction.recordToolCall(calls.length, calls);
         } else if (step.op === 'record_tool_result')
@@ -206,6 +217,7 @@ it.each(fixture.cases.filter((c) => !c.sdks || c.sdks.includes('node')))(
             ...(step.result === undefined ? {} : { result: step.result }),
             ...(step.error === undefined ? {} : { error: step.error }),
             ...(step.error_type === undefined ? {} : { errorType: step.error_type }),
+            ...(step.duration_ms === undefined ? {} : { durationMs: step.duration_ms }),
           });
         else if (step.op === 'on_event') hooks.push({ event: step.event, steps: step.steps });
         else if (step.op === 'on_redact') redactors.push({ text: step.text, steps: step.steps });

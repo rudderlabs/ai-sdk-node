@@ -533,9 +533,23 @@ interface RecordedTool {
   keyCall?: number | undefined;
   /**
    * Recorded past the cap but possibly waiting on an approval: kept so a pause can carry it.
-   * Until then it counts by identity only, with no outcome or event, as folded tools do.
+   * Until then it counts by identity only, with its outcome but no event, as folded tools do.
    */
   capped?: boolean | undefined;
+  /** A folded group's failures among its calls with a known outcome; absent when none was known. */
+  foldedErrors?: number | undefined;
+  foldedErrorTypes?: Record<string, number> | undefined;
+  /** A folded group's measured calls, their summed and their longest duration. */
+  foldedMeasured?: number | undefined;
+  foldedMs?: number | undefined;
+  foldedMaxMs?: number | undefined;
+}
+
+/** A tool call folded past the cap whose ID routes a later outcome to its group. */
+interface FoldedCall {
+  group: RecordedTool;
+  error: boolean | undefined;
+  measured: boolean;
 }
 
 const TOOL_STATUS = (tool: RecordedTool) =>
@@ -805,6 +819,7 @@ function validPending(
         return false;
     }
     if ('span_source' in p && !validSpanSource(p.span_source)) return false;
+    if ('error_types' in p && !validCounts(p.error_types)) return false;
     if (flags.some((key) => key in p && typeof p[key] !== 'boolean')) return false;
     if ('rule_outcome' in p) {
       const outcome = p.rule_outcome as RuleOutcome;
@@ -904,6 +919,11 @@ const PENDING_TOOL_FIELDS: PendingFields = [
   ['structured_candidate', 'structuredCandidate', 'pb'],
   ['result_seen', 'resultSeen', 'pb'],
   ['tool_event_emitted', 'eventEmitted', 'pb'],
+  // A folded group's outcome totals; its own `error` and `duration_ms` stay absent.
+  ['error_count', 'foldedErrors', 'pi'],
+  ['measured_count', 'foldedMeasured', 'pi'],
+  ['total_duration_ms', 'foldedMs', 'pf'],
+  ['max_duration_ms', 'foldedMaxMs', 'pf'],
 ];
 
 /** Response and request model names of one call: equal, or one extends the other (`gpt-4o-2024-08-06`). */
@@ -1258,6 +1278,8 @@ export class Interaction {
   readonly #tools: RecordedTool[] = [];
   /** Tool calls past `maxCallsPerInteraction`, folded per breakdown identity. */
   readonly #toolOverflow = new Map<string, RecordedTool>();
+  /** IDs of this segment's folded tool calls (insertion-ordered, newest `maxCallsPerInteraction` kept). */
+  readonly #foldedById = new Map<string, FoldedCall>();
   readonly #toolsById = new Map<string, RecordedTool>();
   /** IDs earlier segments counted (insertion-ordered, newest `maxCallsPerInteraction` kept). */
   readonly #countedToolIds = new Set<string>();
@@ -2448,20 +2470,33 @@ export class Interaction {
             call.structuredCandidate === true ||
             (rawName !== undefined && rawName === currentCallDetails()?.forcedToolName);
           if (tool?.capped) {
-            // Counted when it was recorded; past the cap its outcome and event are dropped.
+            // Counted when it was recorded; past the cap it keeps its outcome but sends no event.
+            mergeToolOutcome(tool, call);
             if (ran) tool.settled = true;
+            continue;
+          }
+          const folded = !tool && id ? this.#foldedById.get(id) : undefined;
+          if (folded) {
+            // Folded when first recorded: not counted again, its outcome joins its identity.
+            foldOutcome(folded, call);
             continue;
           }
           if (!tool) {
             tool = emptyTool();
             const mayWait = id !== undefined && !call.localId && !ran && !candidate;
             if (!this.#addTool(tool, call.agentName, mayWait)) {
-              // Past the cap: its identity is counted, its outcome and event dropped (as Python and Go).
+              // Past the cap: counted in its identity with its outcome, without an event (as Python and Go).
               tool.name = normalized.name;
               tool.mcpServer = normalized.mcpServer;
               tool.parentTool = nonEmpty(call.parentTool);
               tool.agentName = nonEmpty(call.agentName);
-              this.#foldTool(tool);
+              const entry: FoldedCall = {
+                group: this.#foldTool(tool),
+                error: undefined,
+                measured: false,
+              };
+              foldOutcome(entry, call);
+              if (id) this.#routeFolded(id, entry);
               continue;
             }
             if (id) this.#toolsById.set(id, tool);
@@ -2533,12 +2568,26 @@ export class Interaction {
     return !this.#overflow.size && !this.#toolOverflow.size && !this.#tools.at(-1)?.capped;
   }
 
-  /** A tool call past the cap: counted in its `tool_breakdown` identity only. */
-  #foldTool(tool: RecordedTool): void {
+  /** A tool call past the cap: counted in its `tool_breakdown` identity, with its outcome. */
+  #foldTool(tool: RecordedTool): RecordedTool {
     const key = JSON.stringify(toolIdentity({ ...tool, name: tool.name ?? UNKNOWN_TOOL }));
-    const folded = this.#toolOverflow.get(key);
-    if (folded) folded.calls += tool.calls;
-    else this.#toolOverflow.set(key, { ...tool, fired: true, settled: true });
+    let group = this.#toolOverflow.get(key);
+    if (group) group.calls += tool.calls;
+    else {
+      group = { ...tool, fired: true, settled: true, ...NO_OUTCOME };
+      this.#toolOverflow.set(key, group);
+    }
+    foldRecord(group, tool);
+    return group;
+  }
+
+  /** Routes later reports of a folded call's ID to its group, keeping the newest `maxCallsPerInteraction`. */
+  #routeFolded(id: string, call: FoldedCall): void {
+    this.#foldedById.set(id, call);
+    for (const oldest of this.#foldedById.keys()) {
+      if (this.#foldedById.size <= state.config.limits.maxCallsPerInteraction) break;
+      this.#foldedById.delete(oldest);
+    }
   }
 
   /** @internal Whether model spans may complete a pending structured-output candidate. */
@@ -2564,9 +2613,16 @@ export class Interaction {
                   (t) => !t.id && t.rawName === name && t.structuredCandidate && !t.settled,
                 )
               : undefined;
-        if (!tool || !result || typeof result !== 'object') return;
+        if (!result || typeof result !== 'object') return;
+        if (!tool) {
+          // Folded past the cap when recorded: its outcome joins its identity.
+          const folded = typeof id === 'string' && id ? this.#foldedById.get(id) : undefined;
+          if (folded) foldOutcome(folded, result);
+          return;
+        }
         if (tool.capped) {
-          // It ran: counted when recorded, its outcome and event dropped past the cap.
+          // It ran: counted when recorded, with its outcome; no event past the cap.
+          mergeToolOutcome(tool, result);
           tool.settled = true;
           return;
         }
@@ -2927,6 +2983,7 @@ export class Interaction {
       this.#tools.length = 0;
       this.#tools.push(...carried);
       this.#toolOverflow.clear();
+      this.#foldedById.clear();
       this.#toolsById.clear();
       for (const tool of carried) {
         // Carried into a new segment, it is an ordinary tool there, as after a JSON restore.
@@ -3091,6 +3148,7 @@ export class Interaction {
       if (!p || typeof p !== 'object') continue;
       const t = restorePending(p, PENDING_TOOL_FIELDS) as unknown as RecordedTool;
       if (p.rule_outcome !== undefined) t.ruleOutcome = p.rule_outcome as RuleOutcome;
+      if (p.error_types !== undefined) t.foldedErrorTypes = restoreErrorTypes(p.error_types);
       // An overflow record with an ID that never ran was kept past the cap, in case a pause waits on it.
       const capped = p.overflow === true && t.id !== undefined && !t.settled;
       if (capped) t.capped = true;
@@ -3220,6 +3278,7 @@ export class Interaction {
         ),
         // An empty key differs from an agent named later: restore must not fall back to that name.
         ...(t.agentKey === '' && t.agentName ? { agent_key: '' } : {}),
+        ...(t.foldedErrorTypes ? { error_types: { ...t.foldedErrorTypes } } : {}),
         ...(this.#tools.includes(t) && !t.capped ? {} : { overflow: true }),
         ...(t.ruleOutcome ? { rule_outcome: snapshotRuleOutcome(t, t.ruleOutcome) } : {}),
       }));
@@ -4215,32 +4274,140 @@ function snapshotRuleOutcome(tool: RecordedTool, outcome: RuleOutcome): RuleOutc
 // A failure from any source sticks; the first measured duration and output win.
 function mergeToolResult(tool: RecordedTool, result: ToolResult): void {
   if (result.outputFailure) tool.outputFailure = true;
-  if (typeof result.error === 'boolean') {
-    tool.error = tool.error === true || result.error;
-    tool.settled = true;
-    if (result.error) tool.errorType ??= normalizeToolErrorType(result.errorType);
-  }
+  if (typeof result.error === 'boolean') tool.settled = true;
+  mergeToolOutcome(tool, result);
   if (result.result !== undefined && tool.result === undefined) {
     if (state.config.toolRules.has(tool.rawName ?? tool.name ?? '')) tool.result = result.result;
     tool.settled = true;
+  }
+}
+
+function mergeToolOutcome(tool: RecordedTool, result: ToolResult): void {
+  if (typeof result.error === 'boolean') {
+    tool.error = tool.error === true || result.error;
+    if (result.error) tool.errorType ??= normalizeToolErrorType(result.errorType);
   }
   const ms = result.durationMs;
   if (tool.durationMs === undefined && typeof ms === 'number' && Number.isFinite(ms) && ms >= 0)
     tool.durationMs = ms;
 }
 
-interface ToolTotals {
-  name: string;
-  agentName: string | undefined;
-  mcpServer: string | undefined;
-  parentTool: string | undefined;
-  calls: number;
+const NO_OUTCOME = {
+  error: undefined,
+  errorType: undefined,
+  durationMs: undefined,
+  foldedErrors: undefined,
+  foldedErrorTypes: undefined,
+  foldedMeasured: undefined,
+  foldedMs: undefined,
+  foldedMaxMs: undefined,
+} as const;
+
+/** Adds a folded call's outcome to its group once, as `mergeToolOutcome` merges one call's. */
+function foldOutcome(call: FoldedCall, result: ToolResult): void {
+  const g = call.group;
+  if (typeof result.error === 'boolean') {
+    g.foldedErrors ??= 0;
+    if (result.error && call.error !== true) {
+      const type = normalizeToolErrorType(result.errorType);
+      g.foldedErrors += 1;
+      g.foldedErrorTypes = { ...g.foldedErrorTypes, [type]: (g.foldedErrorTypes?.[type] ?? 0) + 1 };
+    }
+    call.error = call.error === true || result.error;
+  }
+  const ms = result.durationMs;
+  if (!call.measured && typeof ms === 'number' && Number.isFinite(ms) && ms >= 0) {
+    call.measured = true;
+    g.foldedMeasured = (g.foldedMeasured ?? 0) + 1;
+    g.foldedMs = (g.foldedMs ?? 0) + ms;
+    g.foldedMaxMs = Math.max(g.foldedMaxMs ?? 0, ms);
+  }
+}
+
+/** Adds a record's outcome and measured durations, as `tool_breakdown` reads them, to a folded group. */
+function foldRecord(group: RecordedTool, t: RecordedTool): void {
+  const outcomes = noOutcomes();
+  addOutcome(outcomes, t);
+  if (outcomes.known) group.foldedErrors = (group.foldedErrors ?? 0) + outcomes.errors;
+  for (const [type, n] of Object.entries(outcomes.errorTypes))
+    group.foldedErrorTypes = {
+      ...group.foldedErrorTypes,
+      [type]: (group.foldedErrorTypes?.[type] ?? 0) + n,
+    };
+  if (outcomes.measured) {
+    group.foldedMeasured = (group.foldedMeasured ?? 0) + outcomes.measured;
+    group.foldedMs = (group.foldedMs ?? 0) + outcomes.ms;
+    group.foldedMaxMs = Math.max(group.foldedMaxMs ?? 0, outcomes.maxMs);
+  }
+}
+
+/** An object of nonnegative safe-integer counts, as `error_types` is written. */
+function validCounts(value: unknown): boolean {
+  return (
+    !!value &&
+    typeof value === 'object' &&
+    !Array.isArray(value) &&
+    Object.values(value).every((n) => typeof n === 'number' && Number.isSafeInteger(n) && n >= 0)
+  );
+}
+
+function restoreErrorTypes(value: unknown): Record<string, number> | undefined {
+  if (!validCounts(value)) return undefined;
+  const types: Record<string, number> = {};
+  for (const [key, n] of Object.entries(value as Record<string, number>)) {
+    const type = normalizeToolErrorType(key);
+    if (n) types[type] = (types[type] ?? 0) + n;
+  }
+  return Object.keys(types).length ? types : undefined;
+}
+
+interface ToolOutcomes {
   errors: number;
   known: boolean;
   ms: number;
   measured: number;
   maxMs: number;
   errorTypes: Record<string, number>;
+}
+
+interface ToolTotals extends ToolOutcomes {
+  name: string;
+  agentName: string | undefined;
+  mcpServer: string | undefined;
+  parentTool: string | undefined;
+  calls: number;
+}
+
+const noOutcomes = (): ToolOutcomes => ({
+  errors: 0,
+  known: false,
+  ms: 0,
+  measured: 0,
+  maxMs: 0,
+  errorTypes: {},
+});
+
+/** Adds a record's failures and measured durations, and a folded group's totals, to `g`. */
+function addOutcome(g: ToolOutcomes, t: RecordedTool): void {
+  if (t.error !== undefined || t.foldedErrors !== undefined) g.known = true;
+  if (t.error) {
+    g.errors += t.calls;
+    const type = t.errorType ?? 'api_error';
+    g.errorTypes[type] = (g.errorTypes[type] ?? 0) + t.calls;
+  }
+  g.errors += t.foldedErrors ?? 0;
+  for (const [type, n] of Object.entries(t.foldedErrorTypes ?? {}))
+    g.errorTypes[type] = (g.errorTypes[type] ?? 0) + n;
+  if (t.durationMs !== undefined) {
+    g.ms += t.durationMs;
+    g.measured += t.calls;
+    g.maxMs = Math.max(g.maxMs, t.durationMs);
+  }
+  if (t.foldedMeasured) {
+    g.ms += t.foldedMs ?? 0;
+    g.measured += t.foldedMeasured;
+    g.maxMs = Math.max(g.maxMs, t.foldedMaxMs ?? 0);
+  }
 }
 
 function toolIdentity(tool: {
@@ -4266,27 +4433,12 @@ function toolBreakdown(tools: readonly RecordedTool[]): Array<Record<string, unk
         mcpServer: t.mcpServer,
         parentTool: t.parentTool,
         calls: 0,
-        errors: 0,
-        known: false,
-        ms: 0,
-        measured: 0,
-        maxMs: 0,
-        errorTypes: {},
+        ...noOutcomes(),
       };
       groups.set(key, g);
     }
     g.calls += t.calls;
-    if (t.error !== undefined) g.known = true;
-    if (t.error) {
-      g.errors += t.calls;
-      const type = t.errorType ?? 'api_error';
-      g.errorTypes[type] = (g.errorTypes[type] ?? 0) + t.calls;
-    }
-    if (t.durationMs !== undefined) {
-      g.ms += t.durationMs;
-      g.measured += t.calls;
-      g.maxMs = Math.max(g.maxMs, t.durationMs);
-    }
+    addOutcome(g, t);
   }
   return [...groups.values()]
     .sort((a, b) => {

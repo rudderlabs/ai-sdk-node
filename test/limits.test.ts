@@ -170,7 +170,7 @@ describe('maxCallsPerInteraction', () => {
     expect(analytics.named('a_done')).toHaveLength(1);
   });
 
-  it('keeps only the count of tool calls past the cap in tool_breakdown', () => {
+  it('keeps the outcomes and durations of tool calls past the cap in tool_breakdown', () => {
     const analytics = setup({ limits: { maxCallsPerInteraction: 1 }, toolBreakdown: true });
     const interaction = startInteraction({ userId: 'u' });
     interaction.recordToolCall(1, [{ id: 't1', name: 'a', error: false }]);
@@ -178,7 +178,15 @@ describe('maxCallsPerInteraction', () => {
     interaction.recordToolCall(1, [{ id: 't3', name: 'a', error: true, durationMs: 7 }]);
     interaction.end();
     expect(analytics.response().tool_breakdown).toEqual([
-      { tool_name: 'a', call_count: 3, error_count: 0 },
+      {
+        tool_name: 'a',
+        call_count: 3,
+        error_count: 2,
+        error_types: { api_error: 2 },
+        duration_ms: 12,
+        measured_count: 2,
+        max_duration_ms: 7,
+      },
     ]);
   });
 
