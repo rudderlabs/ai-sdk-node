@@ -1997,9 +1997,14 @@ describe('OpenAI Agents SDK', () => {
     },
   );
 
-  it.each([false, true])(
-    'fails a Chat Completions stream that ends without a finish_reason from 0.22 (tracing off: %s)',
-    async (tracingDisabled) => {
+  it.each([
+    [false, false],
+    [true, false],
+    [false, true],
+    [true, true],
+  ])(
+    'fails a Chat Completions stream that ends without a finish_reason from 0.22 (tracing off: %s, wrapped client: %s)',
+    async (tracingDisabled, wrapped) => {
       const analytics = setup({ emitLlmCalls: true });
       const chunk = (fields: Record<string, unknown>) =>
         `data: ${JSON.stringify({ id: 'chatcmpl-u1', object: 'chat.completion.chunk', created: 1, model: 'gpt-test', ...fields })}\n\n`;
@@ -2012,13 +2017,14 @@ describe('OpenAI Agents SDK', () => {
         'data: [DONE]\n\n',
       ].join('');
       // 0.22 checks for a finish_reason only on the official endpoint; fetch never leaves the process.
-      const client = new OpenAI({
+      const openai = new OpenAI({
         apiKey: 'test',
         baseURL: 'https://api.openai.com/v1',
         maxRetries: 0,
         fetch: () =>
           Promise.resolve(new Response(body, { headers: { 'content-type': 'text/event-stream' } })),
       });
+      const client = wrapped ? wrapOpenAI(openai) : openai;
       const agent = new Agent({ name: 'support', instructions: 'Help', model: 'gpt-test' });
       const stream = await trackedRunStreamed(
         new Runner({
@@ -2038,12 +2044,19 @@ describe('OpenAI Agents SDK', () => {
       if (raises) await expect(run).rejects.toBeInstanceOf(ModelBehaviorError);
       else await run;
       await new Promise((resolve) => setImmediate(resolve));
-      const usage = { input_tokens: 30, output_tokens: 6 };
-      expect(analytics.one('ai_llm_response_received').properties).toMatchObject(
-        raises ? { ...usage, error_type: 'api_error' } : { ...usage, finish_reason: 'stop' },
-      );
+      const call = analytics.one('ai_llm_response_received').properties;
+      expect(call).toMatchObject({ input_tokens: 30, output_tokens: 6 });
+      if (wrapped) {
+        // The wrapped client's record of the stream as it ended wins over the run's failed call.
+        expect(call).not.toHaveProperty('error_type');
+        expect(call).not.toHaveProperty('finish_reason');
+      } else
+        expect(call).toMatchObject(
+          raises ? { error_type: 'api_error' } : { finish_reason: 'stop' },
+        );
       expect(analytics.response()).toMatchObject({
         response_status: raises ? 'error' : 'success',
+        ...(raises ? { error_type: 'api_error' } : {}),
         llm_call_count: 1,
         total_input_tokens: 30,
         total_output_tokens: 6,
