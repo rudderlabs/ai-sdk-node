@@ -374,6 +374,56 @@ describe('cyclic and deeply nested app values', () => {
 });
 
 describe('app map merge and encoding', () => {
+  it.each([null, 'plain', 0, false])('walks cycles with non-callable toJSON: %s', (toJSON) => {
+    const analytics = setup();
+    const app: AppValues = { toJSON, keep: 'x' };
+    app.self = app;
+    trackLimitReached({ ...identity, limitType: 'credits', context: { app } });
+    expect(analytics.one('ai_limit_reached').context.app).toEqual({ toJSON, keep: 'x' });
+  });
+
+  it('walks cycles when a non-callable toJSON shadows an inherited method', () => {
+    const analytics = setup();
+    const method = vi.fn(() => 'unused');
+    const app = Object.assign(Object.create({ toJSON: method }) as AppValues, {
+      toJSON: null,
+      keep: 'x',
+    });
+    app.self = app;
+    trackLimitReached({ ...identity, limitType: 'credits', context: { app } });
+    expect(method).not.toHaveBeenCalled();
+    expect(analytics.one('ai_limit_reached').context.app).toEqual({ toJSON: null, keep: 'x' });
+  });
+
+  it.each(['data', 'getter', 'method'] as const)(
+    'checks inherited toJSON descriptors: %s',
+    (kind) => {
+      const analytics = setup();
+      let reads = 0;
+      const serializer = vi.fn((key: string) => ({ keep: 'x', key }));
+      const prototype = Object.defineProperty(
+        {},
+        'toJSON',
+        kind === 'getter'
+          ? {
+              get: () => {
+                reads++;
+                return serializer;
+              },
+            }
+          : { value: kind === 'method' ? serializer : null },
+      );
+      const app = Object.assign(Object.create(prototype) as AppValues, { keep: 'x' });
+      app.self = app;
+      trackLimitReached({ ...identity, limitType: 'credits', context: { app } });
+      expect(reads).toBe(kind === 'getter' ? 1 : 0);
+      expect(serializer).toHaveBeenCalledTimes(kind === 'data' ? 0 : 1);
+      expect(analytics.one('ai_limit_reached').context.app).toEqual(
+        kind === 'data' ? { keep: 'x' } : { keep: 'x', key: 'app' },
+      );
+    },
+  );
+
   it.skipIf(!rawJSON)('preserves raw JSON encoding in context and custom properties', async () => {
     for (const flow of [
       startContext,

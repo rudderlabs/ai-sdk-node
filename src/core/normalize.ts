@@ -112,6 +112,18 @@ export function mergeAppMaps(
   return out;
 }
 
+function hasJsonSerializer(value: object): boolean {
+  for (
+    let owner: object | null = value;
+    owner;
+    owner = Object.getPrototypeOf(owner) as object | null
+  ) {
+    const descriptor = Object.getOwnPropertyDescriptor(owner, 'toJSON');
+    if (descriptor) return 'get' in descriptor || typeof descriptor.value === 'function';
+  }
+  return false;
+}
+
 // Keep JSON's leaf encoding and serializer calls outside the cycle/depth walk.
 export function appValues<T>(value: T): T {
   const walk = (v: unknown, path: object[], root = false): unknown => {
@@ -130,8 +142,8 @@ export function appValues<T>(value: T): T {
       ArrayBuffer.isView(v)
     )
       return v;
-    // A toJSON is left for JSON.stringify to read and call once, as before.
-    if ('toJSON' in v) return v;
+    // Callable or accessor toJSON properties are left for JSON.stringify to read once.
+    if (hasJsonSerializer(v)) return v;
     if (path.length >= MAX_DEPTH || path.includes(v)) return OMIT;
     path.push(v);
     try {
