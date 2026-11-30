@@ -83,6 +83,17 @@ export const MAX_DEPTH = 64;
 const appRoots = new WeakMap<object, Map<string, object>>();
 const OMIT = Symbol('app-value-omitted');
 
+// Filter keys before reading values, retaining each key's original level-1 map.
+export function filterAppMap(
+  map: Record<string, unknown>,
+  keep: (key: string) => boolean,
+): Record<string, unknown> {
+  const keys = Object.keys(map).filter(keep);
+  const out = Object.fromEntries(keys.map((key) => [key, map[key]]));
+  appRoots.set(out, new Map(keys.map((key) => [key, appRoots.get(map)?.get(key) ?? map])));
+  return out;
+}
+
 // Merged keys must retain their supplying root for first-edge cycle detection.
 export function mergeAppMaps(
   ...maps: Array<Record<string, unknown> | undefined>

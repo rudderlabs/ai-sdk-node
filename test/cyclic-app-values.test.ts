@@ -373,6 +373,77 @@ describe('cyclic and deeply nested app values', () => {
 });
 
 describe('app map merge and encoding', () => {
+  it.each(['end', 'pause'] as const)(
+    'filters optional SDK names before walking %s extras',
+    (method) => {
+      const analytics = setup();
+      let reads = 0;
+      const hidden = {
+        get value() {
+          reads++;
+          throw new Error('SDK-owned value was read');
+        },
+      };
+      const interaction = startInteraction({ ...identity, agentVersion: 'sdk' });
+      interaction[method]({
+        extraProperties: { agent_version: hidden, agentVersion: hidden, keep: 'x' },
+      });
+      expect(reads).toBe(0);
+      expect(analytics.response()).toMatchObject({ agent_version: 'sdk', keep: 'x' });
+      expect(analytics.response()).not.toHaveProperty('agentVersion');
+      if (method === 'pause') {
+        interaction.resume();
+        interaction.end();
+      }
+    },
+  );
+
+  for (const original of propertyFlows.filter(
+    (flow) => flow.name !== 'configure tool rule properties',
+  )) {
+    const flow = original.name.includes('actionDetails')
+      ? {
+          ...original,
+          run: (actionDetails: AppValues) =>
+            trackAction({
+              ...identity,
+              interactionId: 'i',
+              actionType: 'feedback_given',
+              actionDetails,
+            }),
+        }
+      : original;
+    const reserved = flow.name.startsWith('tracing')
+      ? ['span_name', 'spanName']
+      : flow.name.includes('actionDetails')
+        ? []
+        : ['response_status', 'responseStatus'];
+    it.each(['feedback_text', 'feedbackText', ...reserved])(
+      `${flow.name}: never reads a getter under filtered %s`,
+      async (key) => {
+        const baseline = await run(flow, { keep: 'x' });
+        let reads = 0;
+        const hidden = {
+          get value() {
+            reads++;
+            throw new Error('filtered value was read');
+          },
+        };
+        const values: AppValues = { [key]: hidden, keep: 'x' };
+        values.self = values;
+        const analytics = await run(flow, values);
+        expect(reads).toBe(0);
+        expect(analytics.names()).toEqual(baseline.names());
+        expect(flow.bags(analytics).length).toBeGreaterThan(0);
+        for (const bag of flow.bags(analytics)) {
+          expect(bag.keep).toBe('x');
+          expect(bag).not.toHaveProperty('self');
+          if (key !== 'response_status' && key !== 'span_name') expect(bag).not.toHaveProperty(key);
+        }
+      },
+    );
+  }
+
   it.each(['inherited', 'snapshot fill'] as const)(
     'keeps a cross-root reference without a cycle: %s',
     (kind) => {

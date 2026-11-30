@@ -1002,10 +1002,10 @@ const TOOL_EVENT_RESERVED = new Set([
 function customProperties(
   extra: Record<string, unknown> | undefined,
   capture: ResolvedCapture,
+  sdk: Record<string, unknown>,
 ): Record<string, unknown> {
-  return (
-    safe(() => guardEventProperties(appValues(extra), capture, RESERVED_PROPERTIES), 'end') ?? {}
-  );
+  const reserved = new Set([...RESERVED_PROPERTIES, ...Object.keys(sdk)]);
+  return safe(() => appValues(guardEventProperties(extra, capture, reserved)), 'end') ?? {};
 }
 
 /** Optional SDK fields reserve their normalized name whenever the SDK emits them. */
@@ -2942,7 +2942,9 @@ export class Interaction {
       for (const tool of this.#tools)
         if (!this.#carried(tool)) safe(() => this.#toolEvent(tool, true), 'pause');
       this.#filterSpanCalls();
-      const extras = this.#callback(() => customProperties(extraProperties, this.capture));
+      const extras = this.#callback(() =>
+        customProperties(extraProperties, this.capture, this.#base()),
+      );
       const built = safe(
         () =>
           this.#build(
@@ -3470,7 +3472,9 @@ export class Interaction {
     this.#close();
     this.#settled = true;
     this.#emitPendingCalls();
-    const extras = this.#callback(() => customProperties(extraProperties, this.capture));
+    const extras = this.#callback(() =>
+      customProperties(extraProperties, this.capture, this.#base()),
+    );
     const built = safe(
       () => this.#build(status, errorType, responseText, pauseReason, endReason, blockReason, true),
       'end',

@@ -1,4 +1,4 @@
-import { appValues } from './normalize.js';
+import { appValues, filterAppMap } from './normalize.js';
 import { currentContext } from './context.js';
 import { currentCapture } from './capture.js';
 import { dropContentProperty } from './content.js';
@@ -91,10 +91,8 @@ export function trackAction(options: TrackActionOptions): void {
     if (actionDetails) {
       // feedback_text is content: sent only with feedbackText (the interaction's setting wins).
       const capture = currentCapture();
-      const details = Object.fromEntries(
-        Object.entries(appValues(actionDetails)).filter(
-          ([key]) => !dropContentProperty(key, capture),
-        ),
+      const details = appValues(
+        filterAppMap(actionDetails, (key) => !dropContentProperty(key, capture)),
       );
       // The spec types these fields as strings: drop a wrong-typed value rather than send an invalid event.
       const invalid = new Set(

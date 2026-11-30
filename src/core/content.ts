@@ -1,5 +1,6 @@
 import { warnOnce } from './debug.js';
 import { capturesField, type ResolvedCapture } from './capture.js';
+import { filterAppMap } from './normalize.js';
 
 /** Content names reserved across the SDKs; custom properties cannot bypass capture rules. */
 const CONTENT_FIELDS = new Set([
@@ -53,9 +54,8 @@ export function guardEventProperties(
     !((extra as unknown) instanceof ArrayBuffer)
       ? extra
       : {};
-  return Object.fromEntries(
-    Object.entries(bag).filter(
-      ([key]) => !dropContentProperty(key, capture) && !reserved.has(normalizePropertyKey(key)),
-    ),
+  return filterAppMap(
+    bag,
+    (key) => !dropContentProperty(key, capture) && !reserved.has(normalizePropertyKey(key)),
   );
 }
