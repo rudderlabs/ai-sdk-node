@@ -678,7 +678,7 @@ The adapter and tracing packages are optional peer dependencies. The lowest/late
 | `@opentelemetry/api` (tracing)                                             | `>=1.9.0 <2.0.0`                                                   | 1.9.0 and 1.9.1 (latest mode capped below 1.10.0)               |
 | `@opentelemetry/sdk-trace-base`, `@opentelemetry/sdk-trace-node` (tracing) | `>=2.0.0 <3.0.0`                                                   | 2.0.0 and latest 2.x                                            |
 | `@ai-sdk/otel` (Vercel AI SDK tracing)                                     | `>=1.0.0 <2.0.0`                                                   | 1.0.0 and latest 1.x                                            |
-| `@rudderstack/rudder-sdk-node`                                             | `>=3.0.16` (optional peer; any client with `track(message)` works) | 3.0.16                                                          |
+| `@rudderstack/rudder-sdk-node`                                             | `>=3.0.16 <4.0.0` (optional peer; any client with `track()` works) | 3.0.16                                                          |
 
 `@openai/agents` 0.22 depends on `openai` 7.45.1 or later. An app that passes its own `OpenAI` client to it (for example `new OpenAIProvider({ openAIClient })`) needs `openai` 7.45.1 or later, so npm installs one shared copy. With an older `openai`, npm installs a second copy for the Agents SDK, and TypeScript rejects the client with `TS2322`. Agents 0.20 and 0.21 accept `openai` 7.2.0 or later.
 
