@@ -33,19 +33,35 @@ const TAR_ADVISORIES = new Map(
     'GHSA-ph3c-p786-j4rp': '>=7.0.0 <7.5.24',
   }).map(([id, range]) => [`https://github.com/advisories/${id}`, range]),
 );
-const TAR_MESSAGE = `${TAR_ADVISORIES.size} tar advisories were skipped: @openai/agents-core pins tar ${TAR_PIN} and no release patches it.`;
+const tarMessage = (count) =>
+  `${count} tar ${count === 1 ? 'advisory was' : 'advisories were'} skipped: @openai/agents-core pins tar ${TAR_PIN} and no release patches it.`;
 const isBlocking = (severity) => severity === 'high' || severity === 'critical';
 
-// Holds only while every audited tar is TAR_PIN, agents-core is its only dependent (`effects` omits the root,
-// hence `isDirect`), and agents-core still pins it.
+const CORE = 'node_modules/@openai/agents-core';
+const dependencyNames = (entry) =>
+  ['dependencies', 'optionalDependencies', 'peerDependencies'].flatMap((field) =>
+    Object.keys(entry?.[field] ?? {}),
+  );
+
+// Holds only while every audited tar is TAR_PIN, agents-core is the only lockfile entry depending on it (npm's
+// `effects` omits dependents whose range admits a fixed tar), the root depends on neither, and agents-core pins it.
 function tarPinned(vulnerabilities, lock) {
   const packages = lock?.packages;
+  if (!packages || typeof packages !== 'object') return false;
   const tar = vulnerabilities.tar;
   const core = vulnerabilities['@openai/agents-core'];
   const installedAt = (nodes, check) =>
-    Array.isArray(nodes) && nodes.length > 0 && nodes.every((node) => check(packages?.[node]));
+    Array.isArray(nodes) && nodes.length > 0 && nodes.every((node) => check(packages[node]));
+  const onlyCoreNeedsTar = Object.entries(packages).every(
+    ([path, entry]) =>
+      path === CORE || path.endsWith(`/${CORE}`) || !dependencyNames(entry).includes('tar'),
+  );
+  const rootNeedsNeither = !dependencyNames(packages['']).some(
+    (name) => name === 'tar' || name === '@openai/agents-core',
+  );
   return (
-    !!packages &&
+    onlyCoreNeedsTar &&
+    rootNeedsNeither &&
     tar?.isDirect === false &&
     Array.isArray(tar.effects) &&
     tar.effects.length === 1 &&
@@ -95,7 +111,7 @@ export function filterAudit(audit, lock) {
   const tarSkip = tarPinned(vulnerabilities, lock);
   const skipFor = (via) => {
     if (via.url === SKIP_URL && via.name === 'picomatch' && via.range === SKIP_RANGE) {
-      return SKIP_MESSAGE;
+      return 'picomatch';
     }
     if (
       tarSkip &&
@@ -103,11 +119,11 @@ export function filterAudit(audit, lock) {
       TAR_ADVISORIES.has(via.url) &&
       TAR_ADVISORIES.get(via.url) === via.range
     ) {
-      return TAR_MESSAGE;
+      return 'tar';
     }
     return undefined;
   };
-  const used = new Set();
+  const used = { picomatch: new Set(), tar: new Set() };
   const advisoriesFor = (name, seen = new Set()) => {
     const unresolved = { clears: false, advisories: [], skips: [] };
     if (seen.has(name)) return unresolved;
@@ -121,7 +137,7 @@ export function filterAudit(audit, lock) {
         throw new Error(`npm audit returned an invalid advisory for ${name}`);
       }
       const skip = skipFor(via);
-      return { clears: !!skip, advisories: [via], skips: skip ? [skip] : [] };
+      return { clears: !!skip, advisories: [via], skips: skip ? [[skip, via.url]] : [] };
     });
     return {
       clears: branches.every((branch) => branch.clears),
@@ -132,12 +148,15 @@ export function filterAudit(audit, lock) {
   const findings = blockingEntries.flatMap(([name, entry]) => {
     const { clears, advisories, skips } = advisoriesFor(name);
     if (clears) {
-      for (const skip of skips) used.add(skip);
+      for (const [kind, url] of skips) used[kind].add(url);
       return [];
     }
     return [{ package: name, severity: entry.severity, advisories }];
   });
-  return { findings, messages: [SKIP_MESSAGE, TAR_MESSAGE].filter((message) => used.has(message)) };
+  const messages = [];
+  if (used.picomatch.size) messages.push(SKIP_MESSAGE);
+  if (used.tar.size) messages.push(tarMessage(used.tar.size));
+  return { findings, messages };
 }
 
 function main() {

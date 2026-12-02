@@ -229,8 +229,31 @@ describe('tar skip', () => {
     expect(result.stderr).toBe('');
   });
 
+  it('counts only the tar advisories the audit reported', () => {
+    const audit = tarAudit();
+    audit.vulnerabilities.tar!.via = tarVia(audit).slice(0, 2);
+    expect(filterAudit(audit, pinnedLock()).messages).toEqual([
+      '2 tar advisories were skipped: @openai/agents-core pins tar 7.5.22 and no release patches it.',
+    ]);
+  });
+
   it.each<[string, (audit: TarAudit, lock: Lock) => Lock | undefined]>([
     ['no lockfile', () => undefined],
+    [
+      'another lockfile entry depending on tar',
+      // npm leaves a dependent out of `effects` when its range admits a fixed tar.
+      (_audit, lock) => {
+        lock.packages['node_modules/other'] = { version: '1.0.0', dependencies: { tar: '>=7' } };
+        return lock;
+      },
+    ],
+    [
+      'a root dependency on @openai/agents-core',
+      (_audit, lock) => {
+        lock.packages[''] = { dependencies: { '@openai/agents-core': '0.22.0' } };
+        return lock;
+      },
+    ],
     [
       'a changed agents-core pin',
       (_audit, lock) => {
