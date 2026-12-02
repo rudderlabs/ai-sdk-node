@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import reviewCases from './fixtures/security-audit-cases.json' with { type: 'json' };
+import tarFixture from './fixtures/security-audit-tar.json' with { type: 'json' };
 import fixture from './fixtures/security-audit.json' with { type: 'json' };
 
 // The script stays JavaScript, outside the TypeScript project, like the other scripts/*.mjs.
@@ -198,5 +199,105 @@ describe('security audit filter', () => {
     expect(result.status).toBe(1);
     expect(result.stderr).toContain('Security audit failed:');
     expect(result.stdout).toBe('');
+  });
+});
+
+describe('tar skip', () => {
+  const tarMessage =
+    '18 tar advisories were skipped: @openai/agents-core pins tar 7.5.22 and no release patches it.';
+  interface Lock {
+    packages: Record<string, { version?: string; dependencies?: Record<string, string> }>;
+  }
+  type TarAudit = AuditReport & {
+    vulnerabilities: Record<string, { effects: string[]; nodes: string[] }>;
+  };
+  const pinnedLock = (): Lock => ({
+    packages: {
+      'node_modules/tar': { version: '7.5.22' },
+      'node_modules/@openai/agents-core': { version: '0.22.0', dependencies: { tar: '7.5.22' } },
+    },
+  });
+  const tarAudit = () => structuredClone(tarFixture) as TarAudit;
+  const tarVia = (audit: TarAudit) => audit.vulnerabilities.tar!.via as Advisory[];
+
+  it('clears the saved live tar chain while agents-core pins tar 7.5.22', () => {
+    expect(filterAudit(tarAudit(), pinnedLock())).toEqual({ findings: [], messages: [tarMessage] });
+    // The script reads the repository lockfile, which must still pin tar 7.5.22 for the skip to hold.
+    const result = runSecurity(JSON.stringify(tarFixture));
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe(`${tarMessage}\n`);
+    expect(result.stderr).toBe('');
+  });
+
+  it.each<[string, (audit: TarAudit, lock: Lock) => Lock | undefined]>([
+    ['no lockfile', () => undefined],
+    [
+      'a changed agents-core pin',
+      (_audit, lock) => {
+        lock.packages['node_modules/@openai/agents-core']!.dependencies!.tar = '7.5.23';
+        return lock;
+      },
+    ],
+    [
+      'a different installed tar',
+      (_audit, lock) => {
+        lock.packages['node_modules/tar']!.version = '7.5.23';
+        return lock;
+      },
+    ],
+    [
+      'a tar missing from the lockfile',
+      (_audit, lock) => {
+        delete lock.packages['node_modules/tar'];
+        return lock;
+      },
+    ],
+    [
+      'another package depending on tar',
+      (audit, lock) => {
+        audit.vulnerabilities.tar!.effects.push('other');
+        return lock;
+      },
+    ],
+    [
+      'a second tar node at another version',
+      (audit, lock) => {
+        audit.vulnerabilities.tar!.nodes.push('node_modules/other/node_modules/tar');
+        lock.packages['node_modules/other/node_modules/tar'] = { version: '7.4.3' };
+        return lock;
+      },
+    ],
+    [
+      'an unknown tar advisory',
+      (audit, lock) => {
+        tarVia(audit).push({
+          ...tarVia(audit)[0]!,
+          url: 'https://github.com/advisories/GHSA-0000-0000-0000',
+        });
+        return lock;
+      },
+    ],
+    [
+      'a changed advisory range',
+      (audit, lock) => {
+        tarVia(audit)[0]!.range = '<8.0.1';
+        return lock;
+      },
+    ],
+    [
+      'an advisory for another package',
+      (audit, lock) => {
+        tarVia(audit)[0]!.name = 'other';
+        return lock;
+      },
+    ],
+  ])('reports the whole tar chain with %s', (_label, change) => {
+    const audit = tarAudit();
+    const lock = change(audit, pinnedLock());
+    const { findings, messages } = filterAudit(audit, lock);
+    expect(findings.map((finding: { package: string }) => finding.package)).toEqual(
+      blockingNames(audit),
+    );
+    expect(messages).toEqual([]);
   });
 });
