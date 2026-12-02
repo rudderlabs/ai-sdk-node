@@ -36,7 +36,8 @@ const TAR_ADVISORIES = new Map(
 const TAR_MESSAGE = `${TAR_ADVISORIES.size} tar advisories were skipped: @openai/agents-core pins tar ${TAR_PIN} and no release patches it.`;
 const isBlocking = (severity) => severity === 'high' || severity === 'critical';
 
-// Holds only while every audited tar is TAR_PIN, agents-core is its only dependent, and agents-core still pins it.
+// Holds only while every audited tar is TAR_PIN, agents-core is its only dependent (`effects` omits the root,
+// hence `isDirect`), and agents-core still pins it.
 function tarPinned(vulnerabilities, lock) {
   const packages = lock?.packages;
   const tar = vulnerabilities.tar;
@@ -45,7 +46,8 @@ function tarPinned(vulnerabilities, lock) {
     Array.isArray(nodes) && nodes.length > 0 && nodes.every((node) => check(packages?.[node]));
   return (
     !!packages &&
-    Array.isArray(tar?.effects) &&
+    tar?.isDirect === false &&
+    Array.isArray(tar.effects) &&
     tar.effects.length === 1 &&
     tar.effects[0] === '@openai/agents-core' &&
     installedAt(tar.nodes, (entry) => entry?.version === TAR_PIN) &&
@@ -95,7 +97,12 @@ export function filterAudit(audit, lock) {
     if (via.url === SKIP_URL && via.name === 'picomatch' && via.range === SKIP_RANGE) {
       return SKIP_MESSAGE;
     }
-    if (tarSkip && via.name === 'tar' && TAR_ADVISORIES.get(via.url) === via.range) {
+    if (
+      tarSkip &&
+      via.name === 'tar' &&
+      TAR_ADVISORIES.has(via.url) &&
+      TAR_ADVISORIES.get(via.url) === via.range
+    ) {
       return TAR_MESSAGE;
     }
     return undefined;

@@ -209,7 +209,7 @@ describe('tar skip', () => {
     packages: Record<string, { version?: string; dependencies?: Record<string, string> }>;
   }
   type TarAudit = AuditReport & {
-    vulnerabilities: Record<string, { effects: string[]; nodes: string[] }>;
+    vulnerabilities: Record<string, { effects: string[]; nodes: string[]; isDirect: boolean }>;
   };
   const pinnedLock = (): Lock => ({
     packages: {
@@ -260,6 +260,13 @@ describe('tar skip', () => {
       },
     ],
     [
+      'a direct dependency on tar',
+      (audit, lock) => {
+        audit.vulnerabilities.tar!.isDirect = true;
+        return lock;
+      },
+    ],
+    [
       'a second tar node at another version',
       (audit, lock) => {
         audit.vulnerabilities.tar!.nodes.push('node_modules/other/node_modules/tar');
@@ -274,6 +281,17 @@ describe('tar skip', () => {
           ...tarVia(audit)[0]!,
           url: 'https://github.com/advisories/GHSA-0000-0000-0000',
         });
+        return lock;
+      },
+    ],
+    [
+      'an unknown tar advisory without a range',
+      (audit, lock) => {
+        const { range: _range, ...advisory } = tarVia(audit)[0]!;
+        tarVia(audit).push({
+          ...advisory,
+          url: 'https://github.com/advisories/GHSA-0000-0000-0000',
+        } as Advisory);
         return lock;
       },
     ],
