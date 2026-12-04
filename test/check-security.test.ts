@@ -204,7 +204,7 @@ describe('security audit filter', () => {
 
 describe('tar skip', () => {
   const tarMessage =
-    '18 tar advisories were skipped: @openai/agents-core pins tar 7.5.22 and no release patches it.';
+    '20 tar advisories were skipped: @openai/agents-core pins tar 7.5.22 and no release patches it.';
   interface Lock {
     packages: Record<string, { version?: string; dependencies?: Record<string, string> }>;
   }

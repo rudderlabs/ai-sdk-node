@@ -31,6 +31,8 @@ const TAR_ADVISORIES = new Map(
     'GHSA-7c32-79xj-j3jp': '<8.0.2',
     'GHSA-72fp-85cc-g945': '>=7.5.22 <8.0.0',
     'GHSA-ph3c-p786-j4rp': '>=7.0.0 <7.5.24',
+    'GHSA-xm6h-2993-3ch9': '<8.0.0',
+    'GHSA-9hmx-4f52-v64x': '<8.0.0',
   }).map(([id, range]) => [`https://github.com/advisories/${id}`, range]),
 );
 const tarMessage = (count) =>
