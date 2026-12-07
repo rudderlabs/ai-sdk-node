@@ -16,6 +16,24 @@
 - SDK-5992: per-event sampling with stable interaction draws and `sample_rate` on kept events; answers remain unsampled by default.
 - SDK-5991: repeated pause/resume segments, JSON snapshot restoration and optional `ai_task_started` for new background runs.
 
+## [0.18.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.17.0...v0.18.0) (2026-12-07)
+
+
+### Features
+
+* **check:** accept the .NET SDK's events [SDK-7490] ([#193](https://github.com/rudderlabs/ai-sdk-node/issues/193)) ([3d2479b](https://github.com/rudderlabs/ai-sdk-node/commit/3d2479b9f7beeceff00381b76f3f32941bc5501f))
+
+
+### Bug Fixes
+
+* **deps:** cap @rudderstack/rudder-sdk-node peer below 4.0.0 [SDK-7389] ([#188](https://github.com/rudderlabs/ai-sdk-node/issues/188)) ([1a36fe1](https://github.com/rudderlabs/ai-sdk-node/commit/1a36fe1b6cd27b4ac73dfaf9783df95ff3fff0b7))
+
+
+### Miscellaneous
+
+* **deps:** override tar to 8.0.5 and remove security skip ([#192](https://github.com/rudderlabs/ai-sdk-node/issues/192)) ([9b9002d](https://github.com/rudderlabs/ai-sdk-node/commit/9b9002d0f897007cee0e919c551a1af89003bcd2))
+* skip newly published tar advisories in check-security ([#191](https://github.com/rudderlabs/ai-sdk-node/issues/191)) ([bd5a8dc](https://github.com/rudderlabs/ai-sdk-node/commit/bd5a8dc19382a9fc5b6e02203ae2a73cfe5670e0))
+
 ## [0.17.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.16.0...v0.17.0) (2026-11-30)
 
 
