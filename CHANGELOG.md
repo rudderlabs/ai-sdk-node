@@ -16,6 +16,13 @@
 - SDK-5992: per-event sampling with stable interaction draws and `sample_rate` on kept events; answers remain unsampled by default.
 - SDK-5991: repeated pause/resume segments, JSON snapshot restoration and optional `ai_task_started` for new background runs.
 
+## [0.18.1](https://github.com/rudderlabs/ai-sdk-node/compare/v0.18.0...v0.18.1) (2026-12-07)
+
+
+### Documentation
+
+* **spec:** correct the .NET checker invocation and changelog wording [SDK-7490] ([#194](https://github.com/rudderlabs/ai-sdk-node/issues/194)) ([21a0e08](https://github.com/rudderlabs/ai-sdk-node/commit/21a0e084b627bb069f24228f52212afb36437c46))
+
 ## [0.18.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.17.0...v0.18.0) (2026-12-07)
 
 
