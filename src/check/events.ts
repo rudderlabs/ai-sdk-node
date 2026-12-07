@@ -2,7 +2,7 @@
  * The `check` command: validate a capture of AI events, legacy events and their joins.
  *
  * Server events without `context.wrapperLibrary` were not sent by an AI SDK: they count as legacy
- * events. Every output line and exit code is shared with the Python and Go checkers through
+ * events. Every output line and exit code is shared with the Python, Go and .NET checkers through
  * `spec/fixtures/migration-check-v0.1.json`.
  */
 import { SPEC_VERSION } from '../core/constants.js';
@@ -12,8 +12,8 @@ import { obj, truthy, type Json, type JsonObject } from './json.js';
 import { repr, reprTuple, sorted } from './python.js';
 import type { Schemas } from './schema.js';
 
-/** context.wrapperLibrary.name: Node.js, Go, Python. */
-export const SDK_NAMES = ['@rudderstack/ai', 'ai-sdk-go', 'rudderstack-ai'];
+/** context.wrapperLibrary.name: Node.js, .NET, Go, Python. */
+export const SDK_NAMES = ['@rudderstack/ai', 'ai-sdk-dotnet', 'ai-sdk-go', 'rudderstack-ai'];
 const SPEC_EVENTS = new Set([
   'ai_user_prompt_created',
   'ai_response_received',
