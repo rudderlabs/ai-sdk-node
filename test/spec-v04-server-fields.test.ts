@@ -346,7 +346,13 @@ describe('per-call detail', () => {
           ['R1', 1_000_100],
           ['R2', 1_000_099],
         ] as const)
-          i.recordCall({ ...call, responseId, startedAt: 1_000_000, firstTokenAt, endedAt: 1_000_200 });
+          i.recordCall({
+            ...call,
+            responseId,
+            startedAt: 1_000_000,
+            firstTokenAt,
+            endedAt: 1_000_200,
+          });
       });
       expect(analytics.response().time_to_first_token_ms).toBe(99);
     });
