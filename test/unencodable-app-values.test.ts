@@ -318,3 +318,28 @@ it.each(['context', 'extras', 'action details', 'resumed context', 'cookie conte
     expect(JSON.stringify(analytics.events)).not.toContain('toJSON-guarded-canary');
   },
 );
+
+it('recovery keeps the JSON form of arrays and boxed primitives with another prototype', () => {
+  const values = {
+    nullArray: Object.setPrototypeOf([1, 2], null),
+    objectArray: Object.setPrototypeOf([1, 2], Object.prototype),
+    number: Object.setPrototypeOf(new Number(3), Object.prototype),
+    string: Object.setPrototypeOf(new String('s'), Object.prototype),
+    boolean: Object.setPrototypeOf(new Boolean(true), Object.prototype),
+    nullNumber: Object.setPrototypeOf(new Number(3), null),
+  };
+  // Each alone, as JSON writes it; one with no JSON form is left out.
+  const expected = Object.fromEntries(
+    Object.entries(values).flatMap(([key, value]) => {
+      try {
+        return [[key, JSON.parse(JSON.stringify(value)) as unknown]];
+      } catch {
+        return [];
+      }
+    }),
+  );
+  const analytics = setup();
+  trackLimitReached({ ...identity, limitType: 'credits', context: { ...values, bad: 1n } });
+  const { library: _library, wrapperLibrary: _wrapper, ...sent } = analytics.events[0]!.context;
+  expect(sent).toEqual(expected);
+});

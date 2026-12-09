@@ -271,6 +271,8 @@ export function appValues<T>(value: T): T {
 /** An object JSON writes by its own keys: not a Proxy, an instance or a value with a serializer. */
 const plainObject = (v: unknown): v is Record<string, unknown> => {
   if (v === null || typeof v !== 'object' || types.isProxy(v)) return false;
+  // JSON writes these by their kind, whatever their prototype.
+  if (Array.isArray(v) || types.isBoxedPrimitive(v)) return false;
   const proto: unknown = Object.getPrototypeOf(v);
   return (
     (proto === Object.prototype || proto === null) &&
