@@ -1,4 +1,4 @@
-import { appValues, encodableEntries } from './normalize.js';
+import { appValues, encodableEntries, ownCopy } from './normalize.js';
 import { VERSION } from '../version.js';
 import { LIBRARY_NAME, SPEC_VERSION, SYSTEM_ANONYMOUS_ID } from './constants.js';
 import {
@@ -32,20 +32,7 @@ export function messageContext(
     specVersion: SPEC_VERSION,
     integration: integration ?? 'manual',
   };
-  const walked = appValues(context) ?? {};
-  let app: MessageContext;
-  try {
-    app = { ...walked };
-  } catch {
-    // A getter that throws leaves out only its key.
-    app = {};
-    for (const key of Object.keys(walked))
-      try {
-        app[key] = walked[key];
-      } catch {
-        // left out
-      }
-  }
+  const app = ownCopy(appValues(context) ?? {});
   if (app.wrapperLibrary) ours.wrapperLibrary = app.wrapperLibrary;
   app.wrapperLibrary = ours;
   return app;

@@ -78,22 +78,11 @@ export function normalizedSpanDeliveryCore(
   span: NormalizedSpan,
   options: NormalizedSpanOptions,
 ): SpanTrackMessage | undefined {
-  const core = encodable(buildSpanTrackMessage(span, options), mandatorySpanCore);
+  const core = mandatorySpanCore(buildSpanTrackMessage(span, options));
   return jsonByteLength(core) + SPAN_COMPLETION_RESERVE_BYTES <=
     Math.min(options.maxEventBytes ?? DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_EVENT_BYTES)
     ? core
     : undefined;
-}
-/** A value with no JSON form leaves out only its nearest object key, not the span. */
-function encodable<T>(message: SpanTrackMessage, use: (message: SpanTrackMessage) => T): T {
-  try {
-    return use(message);
-  } catch {
-    message.properties = encodableEntries(message.properties) ?? message.properties;
-    message.context = (encodableEntries(message.context) ??
-      message.context) as SpanTrackMessage['context'];
-    return use(message);
-  }
 }
 function spanMessageContext(options: NormalizedSpanOptions) {
   return { ...options.messageContext, wrapperLibrary: wrapperLibrary(options) };
@@ -113,14 +102,22 @@ export function normalizedSpanToTrackMessage(
     options.maxEventBytes ?? DEFAULT_MAX_EVENT_BYTES,
     DEFAULT_MAX_EVENT_BYTES,
   );
-  // The first measure runs before truncation changes anything.
-  const { truncated, fits } = encodable(message, () =>
+  const fit = () =>
     truncateToFit(
       message.properties.otlp as OtlpTraceRequest,
       () => jsonByteLength(message),
       maxBytes,
-    ),
-  );
+    );
+  let result: ReturnType<typeof fit>;
+  try {
+    result = fit();
+  } catch {
+    // An exporter extra property with no JSON form loses its key, not the span. The first measure
+    // runs before truncation changes anything.
+    message.properties = encodableEntries(message.properties) ?? message.properties;
+    result = fit();
+  }
+  const { truncated, fits } = result;
   message.properties.truncated = truncated;
   if (!fits) {
     if (options.deliveryCore) {

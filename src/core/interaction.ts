@@ -47,7 +47,7 @@ import {
 } from './emit.js';
 import { samplingProperties } from './sample.js';
 import { answerEnd, normalizeToolErrorType, statusForErrorType } from './errors.js';
-import { appValues, mergeAppMaps, stripBinary } from './normalize.js';
+import { appValues, mergeAppMaps, ownCopy, stripBinary } from './normalize.js';
 import { creditsOf, priceCall, round8 } from './pricing.js';
 import {
   canonicalModel,
@@ -3307,7 +3307,7 @@ export class Interaction {
       // One form of the effective event context; a getter that throws leaves no JSON form.
       try {
         form = this.#callback(() =>
-          jsonForm({ ...appValues(withSessionId(view, this.#sessionId)) }),
+          jsonForm(ownCopy(appValues(withSessionId(view, this.#sessionId)) ?? {})),
         );
       } catch {
         form = undefined;

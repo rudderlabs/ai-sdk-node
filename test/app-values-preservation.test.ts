@@ -356,6 +356,23 @@ describe('foreign realm app values', () => {
       }
     });
 
+    it('returns an array whose only accessors are unchanged as is', () => {
+      const items: unknown[] = ['a'];
+      Object.defineProperty(items, 1, { get: () => 'g', enumerable: true, configurable: true });
+      expect(appValues({ items }).items).toBe(items);
+    });
+
+    it('keeps an accessor before the first changed element at its index', () => {
+      const items: unknown[] = [];
+      Object.defineProperty(items, 0, { get: () => 'g', enumerable: true, configurable: true });
+      items.push(overDeep(), 'z');
+      const copied = appValues({ items }).items;
+      expect(copied).not.toBe(items);
+      expect(copied[0]).toBe('g');
+      expect(depthOf(copied[1])).toBeLessThan(MAX_DEPTH);
+      expect(copied[2]).toBe('z');
+    });
+
     it('runs an array index accessor on the original array', () => {
       const analytics = setup();
       const items: unknown[] = ['a', overDeep()];

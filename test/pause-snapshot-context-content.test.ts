@@ -601,7 +601,7 @@ describe('restoring context merge', () => {
     expect(restored).toHaveProperty('sessionId', 'app-session');
   });
 
-  it('still returns the snapshot when a context getter throws', () => {
+  it('leaves out only a context getter that throws from the snapshot', () => {
     const a = setup();
     const i = startInteraction({
       userId: 'u',
@@ -613,8 +613,7 @@ describe('restoring context merge', () => {
       },
     });
     const s = i.pause();
-    expect(s).toBeDefined();
-    expect(json(s)).not.toHaveProperty('context');
+    expect(json(s).context).toEqual({ a: 1 });
     expect(a.named('ai_response_received').length).toBe(1);
   });
 });

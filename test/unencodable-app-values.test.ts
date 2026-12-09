@@ -112,7 +112,7 @@ describe.each(bad)('%s', (_name, make) => {
   });
 });
 
-it('a context getter that throws drops only its key', () => {
+it('a context getter that throws drops only its key, in events and the pause snapshot', () => {
   const analytics = setup();
   const context = Object.defineProperty({ keep: 'x' }, 'boom', {
     enumerable: true,
@@ -120,6 +120,49 @@ it('a context getter that throws drops only its key', () => {
       throw new Error('getter');
     },
   });
-  startInteraction({ ...identity, context }).end();
-  expect(appContext(analytics.one('ai_response_received'))).toEqual({ keep: 'x' });
+  const snapshot = startInteraction({ ...identity, context }).pause()!;
+  expect(JSON.parse(JSON.stringify(snapshot)).context).toEqual({ keep: 'x' });
+  startInteraction({ resume: JSON.parse(JSON.stringify(snapshot)) as PausedInteraction }).end();
+  for (const event of analytics.named('ai_response_received'))
+    expect(appContext(event)).toEqual({ keep: 'x' });
+});
+
+// Getter values are never walked, so the fallback bounds them itself.
+const getter = <T extends object>(target: T, key: string, get: () => unknown): T =>
+  Object.defineProperty(target, key, { enumerable: true, get });
+
+it('leaves out a cycle reached through getters, fast', () => {
+  const analytics = setup();
+  const node: Record<string, unknown> = { x: 1 };
+  getter(node, 'a', () => node);
+  getter(node, 'b', () => node);
+  const started = performance.now();
+  trackLimitReached({ ...identity, limitType: 'credits', context: { keep: 'x', node } });
+  expect(performance.now() - started).toBeLessThan(5_000);
+  expect(appContext(analytics.one('ai_limit_reached'))).toEqual({ keep: 'x', node: { x: 1 } });
+});
+
+it('bounds a shared graph behind a getter that holds a BigInt', () => {
+  const analytics = setup();
+  let level: Record<string, unknown> = { x: 1n, y: 1 };
+  for (let n = 0; n < 30; n++) level = { a: level, b: level };
+  const graph = level;
+  const started = performance.now();
+  trackLimitReached({
+    ...identity,
+    limitType: 'credits',
+    context: getter({ keep: 'x' }, 'graph', () => graph),
+  });
+  expect(performance.now() - started).toBeLessThan(5_000);
+  expect(analytics.named('ai_limit_reached')).toHaveLength(1);
+});
+
+it('keeps an own __proto__ key beside a value with no JSON form', () => {
+  const analytics = setup();
+  const context = JSON.parse('{"__proto__":{"plan":"pro"},"keep":"x"}') as Record<string, unknown>;
+  context.bad = 1n;
+  trackLimitReached({ ...identity, limitType: 'credits', context });
+  expect(JSON.stringify(analytics.one('ai_limit_reached').context)).toContain(
+    '"__proto__":{"plan":"pro"},"keep":"x"',
+  );
 });

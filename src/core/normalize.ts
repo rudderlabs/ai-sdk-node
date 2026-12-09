@@ -177,9 +177,11 @@ export function appValues<T>(value: T): T {
     path.push(v);
     try {
       if (Array.isArray(v)) {
-        // Copied only from the first element that changes; the elements before it are data.
+        // Copied only from the first element that changes; accessor elements hold their place.
         let out: unknown[] | undefined;
-        const copied = (n: number): unknown[] => Array.from({ length: n }, (_, i): unknown => v[i]);
+        let accessors: Map<number, PropertyDescriptor> | undefined;
+        const copied = (n: number): unknown[] =>
+          Array.from({ length: n }, (_, i): unknown => (accessors?.has(i) ? undefined : v[i]));
         const length = v.length;
         for (let i = 0; i < length; i++) {
           if (left <= 0) {
@@ -189,8 +191,9 @@ export function appValues<T>(value: T): T {
           left--;
           const descriptor = Object.getOwnPropertyDescriptor(v, i);
           if (descriptor && !('value' in descriptor)) {
-            out ??= copied(i);
-            Object.defineProperty(out, out.length, receiverBound(descriptor, v));
+            // Before the first change an element keeps its index in the copy.
+            (accessors ??= new Map()).set(out ? out.length : i, descriptor);
+            out?.push(undefined);
             continue;
           }
           const original: unknown = v[i];
@@ -198,8 +201,13 @@ export function appValues<T>(value: T): T {
           if (!out && !Object.is(kept, original)) out = copied(i);
           if (out && kept !== OMIT) out.push(kept);
         }
-        if (!out) unchanged.set(v, (before - left) * 128 + depth);
-        return out ?? v;
+        if (!out) {
+          unchanged.set(v, (before - left) * 128 + depth);
+          return v;
+        }
+        for (const [i, descriptor] of accessors ?? [])
+          Object.defineProperty(out, i, receiverBound(descriptor, v));
+        return out;
       }
       // Copied only from the first key that changes; accessor keys hold their place.
       const keys = Object.keys(v);
@@ -253,27 +261,54 @@ const plainObject = (v: unknown): v is Record<string, unknown> => {
   return (proto === Object.prototype || proto === null) && !hasJsonSerializer(v);
 };
 
-/**
- * A plain object without the values JSON cannot write (a `BigInt`, a throwing `toJSON` or getter):
- * the nearest object key holding one is left out, as in Python. Undefined for anything but a plain
- * object, so an app serializer is never bypassed. Serializes each value, so failure path only.
- */
-export function encodableEntries(map: unknown, depth = 1): Record<string, unknown> | undefined {
-  if (!plainObject(map)) return undefined;
-  const out: Record<string, unknown> = {};
-  for (const key of Object.keys(map)) {
-    let value: unknown;
-    try {
-      value = map[key];
-      // Under its key, so a toJSON(key) gets the argument it gets in the message.
-      JSON.stringify({ [key]: value });
-      out[key] = value;
-    } catch {
-      const kept = depth < MAX_DEPTH ? encodableEntries(value, depth + 1) : undefined;
-      if (kept) out[key] = kept;
-    }
+/** A shallow own copy; a getter that throws leaves out only its key. */
+export function ownCopy<T extends object>(map: T): T {
+  try {
+    return { ...map };
+  } catch {
+    const entries: Array<[string, unknown]> = [];
+    for (const key of Object.keys(map))
+      try {
+        entries.push([key, (map as Record<string, unknown>)[key]]);
+      } catch {
+        // left out
+      }
+    return Object.fromEntries(entries) as T;
   }
-  return out;
+}
+
+/**
+ * A copy of a plain object without the values JSON cannot write (a `BigInt`, a throwing `toJSON` or
+ * getter): the nearest object key holding one is left out, as in Python. Getter values were never
+ * walked, so this copies at most MAX_NODES values and cuts cycles and depth as `appValues` does; past
+ * that, a value is kept whole or left out by its own JSON form. Undefined for anything but a plain
+ * object, so an app serializer is never bypassed. For the failure path only.
+ */
+export function encodableEntries(map: unknown): Record<string, unknown> | undefined {
+  let left = MAX_NODES;
+  const path: object[] = [];
+  const copy = (m: Record<string, unknown>): Record<string, unknown> => {
+    path.push(m);
+    const entries: Array<[string, unknown]> = [];
+    for (const key of Object.keys(m)) {
+      try {
+        const value = m[key];
+        if (typeof value === 'bigint') continue;
+        if (left-- > 0 && plainObject(value)) {
+          if (path.length < MAX_DEPTH && !path.includes(value)) entries.push([key, copy(value)]);
+          continue;
+        }
+        // Under its key, so a toJSON(key) gets the argument it gets in the message.
+        JSON.stringify({ [key]: value });
+        entries.push([key, value]);
+      } catch {
+        // left out
+      }
+    }
+    path.pop();
+    return Object.fromEntries(entries);
+  };
+  return plainObject(map) ? copy(map) : undefined;
 }
 
 /** Values one captured value keeps, counted depth first at each place: a shared object counts each time. */
