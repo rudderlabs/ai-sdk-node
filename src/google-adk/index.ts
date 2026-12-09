@@ -15,6 +15,7 @@ import type { BaseAgent, Context, InvocationContext, LlmResponse } from '@google
 import { BoundedMap } from '../core/bounded.js';
 import type { GenAiMessage } from '../core/call-content.js';
 import { currentInteraction } from '../core/context.js';
+import { toolCallId } from '../core/genai-messages.js';
 import { safe } from '../core/debug.js';
 import { classifyError, errorTypeForError, statusForErrorType } from '../core/errors.js';
 import {
@@ -365,7 +366,13 @@ export class RudderStackAdkPlugin extends BasePlugin {
           ? contentProjection(sources, (views) =>
               partsOf(views).flatMap((p) =>
                 p?.functionCall?.name
-                  ? [{ name: p.functionCall.name, arguments: p.functionCall.args }]
+                  ? [
+                      {
+                        ...toolCallId(p.functionCall.id),
+                        name: p.functionCall.name,
+                        arguments: p.functionCall.args,
+                      },
+                    ]
                   : [],
               ),
             )

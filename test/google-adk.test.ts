@@ -110,6 +110,65 @@ async function run(
     events.push(event);
   return events;
 }
+
+it('keeps the tool-call ID in output_tool_calls, as the tool event sends it', async () => {
+  class ToolModel extends BaseLlm {
+    count = 0;
+    constructor() {
+      super({ model: 'gemini-test' });
+    }
+    connect(): Promise<BaseLlmConnection> {
+      return Promise.reject(new Error('unused'));
+    }
+    override async *generateContentAsync(_request: LlmRequest): AsyncGenerator<LlmResponse> {
+      yield {
+        content: {
+          role: 'model',
+          parts:
+            this.count++ === 0
+              ? [
+                  {
+                    functionCall: {
+                      id: 'adk_call_1',
+                      name: 'lookup_order',
+                      args: { orderId: '7' },
+                    },
+                  },
+                ]
+              : [{ text: 'shipped' }],
+        },
+        finishReason: FinishReason.STOP,
+      };
+    }
+  }
+  const a = setup({
+    emitLlmCalls: true,
+    captureContent: true,
+    eventRules: {
+      tools: { lookup_order: { event: 'looked_up' } },
+    },
+  });
+  const tool = new FunctionTool({
+    name: 'lookup_order',
+    description: 'Lookup',
+    parameters: z.object({ orderId: z.string() }),
+    execute: () => 'shipped',
+  });
+  const agent = new LlmAgent({ name: 'support', model: new ToolModel(), tools: [tool] });
+  const sessionService = new InMemorySessionService();
+  const runner = new Runner({
+    agent,
+    appName: 'test',
+    sessionService,
+    plugins: [new RudderStackAdkPlugin()],
+  });
+  await run({ runner, sessionService }, 'Lookup 7');
+  expect(a.one('looked_up').properties.tool_call_id).toBe('adk_call_1');
+  expect(a.named('ai_llm_response_received')[0]?.properties.output_tool_calls).toEqual([
+    { id: 'adk_call_1', name: 'lookup_order', arguments: { orderId: '7' } },
+  ]);
+});
+
 function script(mode: string) {
   if (mode === 'error') {
     llm.script('google.generate', {
