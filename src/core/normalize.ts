@@ -167,7 +167,7 @@ export function appValues<T>(value: T): T {
       }
     }
     // Proxies may supply toJSON through their get trap rather than a property descriptor.
-    if (types.isProxy(v) || types.isBoxedPrimitive(v)) return v;
+    if (types.isProxy(v)) return v;
     // A plain object or array without toJSON needs none of the checks below.
     const proto: unknown = Object.getPrototypeOf(v);
     if ((proto !== Object.prototype && proto !== Array.prototype) || 'toJSON' in v) {
@@ -177,6 +177,7 @@ export function appValues<T>(value: T): T {
         types.isDate(v) ||
         types.isMap(v) ||
         types.isSet(v) ||
+        types.isBoxedPrimitive(v) ||
         types.isAnyArrayBuffer(v) ||
         types.isArrayBufferView(v)
       )
@@ -251,6 +252,8 @@ export function appValues<T>(value: T): T {
         if (!entries && !Object.is(kept, original)) entries = copied(i);
         if (entries && kept !== OMIT) entries.push([key, kept]);
       }
+      // JSON writes a box with a plain prototype as its primitive, so its fields are never copied out.
+      if (entries && types.isBoxedPrimitive(v)) return v;
       // Keep sharing, getters and live app mutations until the client serializes legal values.
       // Only ancestors of an omitted edge need a copy; callers copy before mutating a map.
       if (!entries) {
