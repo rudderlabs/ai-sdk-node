@@ -60,7 +60,7 @@ Levels, most general first: `configure()`, then the interaction or task (it reso
 
 ## Custom properties
 
-App message context (including pause snapshots), response extra properties, action details and tracing exporter extra properties silently omit cyclic edges and containers past 64 levels, counting the supplied map as level 1; shared references and other values keep their existing encoding.
+App message context (including pause snapshots), response extra properties, action details and tracing exporter extra properties silently omit cyclic edges, containers past 64 levels, counting the supplied map as level 1, and values past the first 100,000 one map reaches, counting a shared value at each place; a value with no JSON form, such as a `BigInt`, drops only the object key that holds it. Shared references and other values keep their existing encoding.
 
 Custom content names such as `promptText`, `PromptText` and `prompt-text` follow the same capture rule as `prompt_text`; warnings name the original key once. Unrelated metadata such as `promptLength` and `cardKinds` is kept.
 
