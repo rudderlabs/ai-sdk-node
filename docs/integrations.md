@@ -682,7 +682,7 @@ The adapter and tracing packages are optional peer dependencies. The lowest/late
 | `@ai-sdk/otel` (Vercel AI SDK tracing)                                     | `>=1.0.0 <2.0.0`                                                   | 1.0.0 and latest 1.x                                            |
 | `@rudderstack/rudder-sdk-node`                                             | `>=3.0.16 <4.0.0` (optional peer; any client with `track()` works) | 3.0.16                                                          |
 
-`@openai/agents` 0.23 depends on `openai` 7.56.0 or later, and 0.22 on 7.45.1 or later. An app that passes its own `OpenAI` client to it (for example `new OpenAIProvider({ openAIClient })`) needs an `openai` at least that new, so npm installs one shared copy. With an older `openai`, npm installs a second copy for the Agents SDK, and TypeScript rejects the client with `TS2322`. Agents 0.17.1 to 0.21 accept `openai` 7.2.0 or later.
+`@openai/agents` 0.23.2 depends on `openai` 7.71.0 or later, 0.23.0 and 0.23.1 on 7.56.0 or later, and 0.22 on 7.45.1 or later. An app that passes its own `OpenAI` client to it (for example `new OpenAIProvider({ openAIClient })`) needs an `openai` at least that new, so npm installs one shared copy. With an older `openai`, npm installs a second copy for the Agents SDK, and TypeScript rejects the client with `TS2322`. Agents 0.17.1 to 0.21 accept `openai` 7.2.0 or later.
 
 The Python SDK, [`rudderstack-ai`](https://github.com/rudderlabs/ai-sdk-python), sends the same events: both run the shared fixtures in [`spec/fixtures/`](../spec/fixtures).
 
