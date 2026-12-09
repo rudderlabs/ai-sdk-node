@@ -22,6 +22,7 @@ const paths = [
   'cookies',
   'resume',
   'extras',
+  'pause-extras',
   'details',
   'snapshot',
   'exporter',
@@ -36,7 +37,11 @@ const flows = paths.flatMap((path) =>
 );
 
 type Bag = Record<string, unknown>;
-async function send(bag: Bag, { path, status }: (typeof flows)[number]): Promise<unknown[]> {
+async function send(
+  bag: Bag,
+  { path, status }: (typeof flows)[number],
+  sampled = false,
+): Promise<unknown[]> {
   const wire: TrackMessage[] = [];
   const analytics = new Analytics('WRITE_KEY', {
     dataPlaneUrl: 'http://127.0.0.1:1',
@@ -47,7 +52,11 @@ async function send(bag: Bag, { path, status }: (typeof flows)[number]): Promise
       return null;
     },
   });
-  setup({ analytics, captureContent: false });
+  setup({
+    analytics,
+    captureContent: false,
+    sampleRates: sampled ? { ai_response_received: 0.9 } : {},
+  });
   let snapshot: unknown;
   if (path === 'context' || path === 'cookies') {
     const run = () => {
@@ -61,8 +70,10 @@ async function send(bag: Bag, { path, status }: (typeof flows)[number]): Promise
     delete paused.pause_token;
     wire.length = 0;
     startInteraction({ resume: paused, context: bag }).end({ status });
-  } else if (path === 'extras') {
-    startInteraction(identity).end({ status, extraProperties: bag });
+  } else if (path === 'extras' || path === 'pause-extras') {
+    const interaction = startInteraction(identity);
+    if (path === 'extras') interaction.end({ status, extraProperties: bag });
+    else interaction.pause({ extraProperties: bag });
   } else if (path === 'details') {
     trackAction({ ...identity, actionType: 'shared', actionDetails: bag });
   } else if (path === 'snapshot') {
@@ -88,13 +99,23 @@ async function send(bag: Bag, { path, status }: (typeof flows)[number]): Promise
     await new Promise<void>((resolve) => exporter.export([span], () => resolve()));
   }
   const bags = wire
-    .filter((event) => path !== 'extras' || event.event === 'ai_response_received')
+    .filter(
+      (event) =>
+        !['extras', 'pause-extras'].includes(path) || event.event === 'ai_response_received',
+    )
     .map((event) =>
       path === 'details'
         ? event.properties?.action_details
-        : path === 'extras' || path === 'exporter'
+        : ['extras', 'pause-extras', 'exporter'].includes(path)
           ? event.properties
           : event.context,
+    );
+  for (const event of wire)
+    expect(event.context).toHaveProperty('wrapperLibrary.name', '@rudderstack/ai');
+  if (sampled)
+    expect(wire.find((event) => event.event === 'ai_response_received')?.properties).toHaveProperty(
+      'sample_rate',
+      0.9,
     );
   if (path === 'snapshot') bags.push(snapshot);
   // A rejected app bag must never disable subsequent valid events.
@@ -106,6 +127,58 @@ async function send(bag: Bag, { path, status }: (typeof flows)[number]): Promise
 
 const serializerCases = ['method', 'accessor', 'inherited', 'proxy'].flatMap((serializer) =>
   flows.map((flow) => ({ ...flow, serializer })),
+);
+const copiedSerializerCases = ['class', 'non-enumerable', 'accessor', 'inherited'].flatMap(
+  (serializer) =>
+    flows.flatMap((flow) =>
+      (['extras', 'pause-extras'].includes(flow.path) ? [false, true] : [false]).map((sampled) => ({
+        ...flow,
+        serializer,
+        sampled,
+      })),
+    ),
+);
+it.each(copiedSerializerCases)(
+  'masks fields of a copied $serializer serializer bag during recovery through $path ($status, sampled $sampled)',
+  async (flow) => {
+    class MaskedBag {
+      [key: string]: unknown;
+      hidden = secret;
+      wrapperLibrary = secret;
+      bad = 1n;
+      sample_rate = 'app-value';
+      toJSON(): Bag {
+        return { safe: 'redacted' };
+      }
+    }
+    let bag: Bag = new MaskedBag();
+    if (flow.serializer !== 'class') {
+      bag = { hidden: secret, wrapperLibrary: secret, bad: 1n, sample_rate: 'app-value' };
+      const toJSON = () => ({ safe: 'redacted' });
+      if (flow.serializer === 'inherited') {
+        delete bag.wrapperLibrary;
+        Object.setPrototypeOf(bag, { toJSON, wrapperLibrary: secret });
+      } else
+        Object.defineProperty(
+          bag,
+          'toJSON',
+          flow.serializer === 'accessor' ? { get: () => toJSON } : { value: toJSON },
+        );
+    }
+    const cycle: Bag = {};
+    cycle.self = cycle;
+    bag.ordinary = cycle;
+    expect(JSON.stringify(bag)).toBe('{"safe":"redacted"}');
+    const bags = await send(bag, flow, flow.sampled);
+    expect(bags.length).toBeGreaterThan(flow.path === 'snapshot' ? 1 : 0);
+    expect(JSON.stringify(bags)).not.toContain(secret);
+    expect(bag.hidden).toBe(secret);
+    expect(bag.bad).toBe(1n);
+    expect(bag.sample_rate).toBe('app-value');
+    expect(cycle.self).toBe(cycle);
+    if (flow.path === 'resume')
+      for (const context of bags) expect(context).toHaveProperty('keep', 'snapshot');
+  },
 );
 it.each(serializerCases)(
   'keeps $serializer serializer dependency failures masked through $path ($status)',

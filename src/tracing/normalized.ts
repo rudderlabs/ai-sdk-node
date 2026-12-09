@@ -1,4 +1,10 @@
-import { appValues, encodableEntries, filterAppMap, stripBinary } from '../core/normalize.js';
+import {
+  appValues,
+  encodableEntries,
+  filterAppMap,
+  mergeAppMaps,
+  stripBinary,
+} from '../core/normalize.js';
 import { debug } from '../core/debug.js';
 import type { NormalizedSpan } from './normalized-types.js';
 import { LIBRARY_NAME } from '../core/constants.js';
@@ -186,9 +192,6 @@ function buildSpanTrackMessage(
   const extra = appValues(
     filterAppMap(options.extraProperties ?? {}, (key) => !(key in properties)),
   );
-  for (const [key, value] of Object.entries(extra ?? {})) {
-    if (!(key in properties)) properties[key] = value;
-  }
 
   const identity = options.identity ?? defaultIdentity(span);
   const timestamp = new Date(Number(endNanos / 1_000_000n));
@@ -201,7 +204,7 @@ function buildSpanTrackMessage(
     ...(anonymousId ? { anonymousId } : {}),
     messageId: `${ctx.traceId}-${ctx.spanId}`,
     timestamp,
-    properties,
+    properties: mergeAppMaps(properties, extra),
     context: spanMessageContext(options),
   };
 

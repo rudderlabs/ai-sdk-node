@@ -2973,7 +2973,7 @@ export class Interaction {
         customProperties(extraProperties, this.capture, built ?? base),
       );
       if (built) dropSdkAliases(extras, built);
-      const props = built && { ...extras, ...built };
+      const props = built && mergeAppMaps(extras, built);
       const droppable = built ? Object.keys(extras).filter((key) => !(key in built)) : [];
       // Finalization belongs to segment latency, not to the wait before resume.
       this.#pausedAt = Date.now();
@@ -3484,7 +3484,7 @@ export class Interaction {
       customProperties(extraProperties, this.capture, built ?? base),
     );
     if (built) dropSdkAliases(extras, built);
-    const props = built && { ...extras, ...built };
+    const props = built && mergeAppMaps(extras, built);
     if (built && props) {
       // Extras the SDK overwrote are SDK values now; only the rest may be dropped to fit.
       const droppable = Object.keys(extras).filter((key) => !Object.hasOwn(built, key));

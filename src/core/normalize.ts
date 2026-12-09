@@ -85,6 +85,24 @@ export const MAX_DEPTH = 64;
 const appRoots = new WeakMap<object, Map<string, object>>();
 const OMIT = Symbol('app-value-omitted');
 
+/** An already read app entry keeps its supplying root when nested inside an SDK map. */
+export function appMapEntry(map: object, key: string, value: unknown): Record<string, unknown> {
+  const out = Object.fromEntries([[key, value]]);
+  appRoots.set(out, new Map([[key, appRoots.get(map)?.get(key) ?? map]]));
+  return out;
+}
+
+/** Sets an SDK value on a copied app map, so recovery no longer ties the key to the app's map. */
+export function setSdkEntry(map: Record<string, unknown>, key: string, value: unknown): void {
+  map[key] = value;
+  const roots = appRoots.get(map);
+  if (roots?.has(key)) {
+    const own = new Map(roots);
+    own.delete(key);
+    appRoots.set(map, own);
+  }
+}
+
 // Filter keys before reading values, retaining each key's original level-1 map.
 export function filterAppMap(
   map: Record<string, unknown>,
@@ -261,6 +279,8 @@ export function appValues<T>(value: T): T {
         return v;
       }
       const out = Object.fromEntries(entries);
+      const roots = appRoots.get(v);
+      if (roots) appRoots.set(out, roots);
       for (const [key, descriptor] of accessors ?? [])
         Object.defineProperty(out, key, receiverBound(descriptor, v));
       return out;
@@ -286,7 +306,12 @@ const plainObject = (v: unknown): v is Record<string, unknown> => {
 /** A shallow own copy; failed getters may be omitted only without an app serializer. */
 export function ownCopy<T extends object>(map: T): T {
   try {
-    return { ...map };
+    const out = { ...map };
+    const roots = appRoots.get(map);
+    if (roots) appRoots.set(out, roots);
+    else if (types.isProxy(map) || hasJsonSerializer(map))
+      appRoots.set(out, new Map(Object.keys(out).map((key) => [key, map])));
+    return out;
   } catch (error) {
     if (types.isProxy(map) || hasJsonSerializer(map)) throw error;
     const entries: Array<[string, unknown]> = [];
@@ -296,7 +321,10 @@ export function ownCopy<T extends object>(map: T): T {
       } catch (error) {
         if (key === 'toJSON') throw error; // its raw fields never go out
       }
-    return Object.fromEntries(entries) as T;
+    const out = Object.fromEntries(entries) as T;
+    const roots = appRoots.get(map);
+    if (roots) appRoots.set(out, roots);
+    return out;
   }
 }
 
@@ -315,6 +343,9 @@ export function encodableEntries(map: unknown): Record<string, unknown> | undefi
     const entries: Array<[string, unknown]> = [];
     for (const key of Object.keys(m)) {
       try {
+        // Shallow copies can erase inherited serializers; their raw fields stay masked.
+        const source = appRoots.get(m)?.get(key);
+        if (source && (types.isProxy(source) || hasJsonSerializer(source))) continue;
         const value = m[key];
         if (left-- > 0 && plainObject(value)) {
           // One level more than appValues: action_details sits a level below its properties.

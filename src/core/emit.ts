@@ -1,4 +1,11 @@
-import { appValues, encodableEntries, ownCopy } from './normalize.js';
+import {
+  appMapEntry,
+  appValues,
+  encodableEntries,
+  mergeAppMaps,
+  ownCopy,
+  setSdkEntry,
+} from './normalize.js';
 import { VERSION } from '../version.js';
 import { LIBRARY_NAME, SPEC_VERSION, SYSTEM_ANONYMOUS_ID } from './constants.js';
 import {
@@ -26,7 +33,7 @@ export function messageContext(
   context: MessageContext | undefined,
   integration: Integration | undefined,
 ): MessageContext {
-  const ours: Record<string, unknown> = {
+  let ours: Record<string, unknown> = {
     name: LIBRARY_NAME,
     version: VERSION,
     specVersion: SPEC_VERSION,
@@ -41,8 +48,8 @@ export function messageContext(
   } catch {
     // left out
   }
-  if (outer) ours.wrapperLibrary = outer;
-  app.wrapperLibrary = ours;
+  if (outer) ours = mergeAppMaps(ours, appMapEntry(walked, 'wrapperLibrary', outer));
+  setSdkEntry(app, 'wrapperLibrary', ours);
   return app;
 }
 
