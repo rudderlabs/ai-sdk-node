@@ -377,6 +377,19 @@ function generationToolCalls(m: Record<string, unknown> | undefined): GenAiToolC
   );
 }
 
+/** The tool-call IDs a streamed message chunk carries, by chunk index. */
+function streamedChunkIds(m: Record<string, unknown> | undefined): Record<number, string> {
+  if (m?.lc === 1 && m.type === 'constructor' && Array.isArray(m.id)) m = obj(m.kwargs);
+  const ids: Record<number, string> = {};
+  if (Array.isArray(m?.tool_call_chunks))
+    for (const raw of m.tool_call_chunks) {
+      const c = obj(raw);
+      const id = str(c?.id);
+      if (id) ids[typeof c?.index === 'number' ? c.index : 0] ??= id;
+    }
+  return ids;
+}
+
 /** Streamed tool-call chunks of one run, by index: the name and the arguments' JSON so far. */
 type ToolChunks = Map<number, { id?: string; name?: string; args: string }>;
 
@@ -871,28 +884,40 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       }
       // An empty role-only chunk is not a token; a tool-call chunk is.
       const toolChunks = message?.tool_call_chunks;
-      if (entry.content) {
-        // `output_text` is cut at the masking cap, so stop buffering once it is reached.
-        if (entry.content.points < MAX_MASKED_CODE_POINTS) {
-          entry.content.text += token;
-          entry.content.points += Array.from(token).length;
-        }
-        if (Array.isArray(toolChunks))
-          for (const raw of toolChunks) {
-            const c = obj(raw);
-            const index = typeof c?.index === 'number' ? c.index : 0;
-            const call = entry.content.toolChunks.get(index) ?? { args: '' };
-            const name = str(c?.name);
-            if (!call.name && name) call.name = name;
-            const id = str(c?.id);
-            if (!call.id && id) call.id = id;
-            if (typeof c?.args === 'string') call.args += c.args;
-            entry.content.toolChunks.set(index, call);
-          }
-      }
+      // Marked before content capture, which can run the app's serializer.
       if (token || (Array.isArray(toolChunks) && toolChunks.length > 0)) {
         entry.firstTokenAt ??= Date.now();
         entry.interaction.firstTokenAt();
+      }
+      const content = entry.content;
+      if (content) {
+        // `output_text` is cut at the masking cap, so stop buffering once it is reached.
+        if (content.points < MAX_MASKED_CODE_POINTS) {
+          content.text += token;
+          content.points += Array.from(token).length;
+        }
+        if (Array.isArray(toolChunks) && toolChunks.length > 0) {
+          // IDs as the app's serializer shows them, as a finished message's are.
+          const ids = entry.interaction.captureCallback(() =>
+            captureValue<Record<number, string> | undefined>(
+              contentProjection(message, (view) => streamedChunkIds(obj(view))),
+              undefined,
+              content.capturedValues,
+              content.capturedValues,
+            ),
+          );
+          for (const raw of toolChunks) {
+            const c = obj(raw);
+            const index = typeof c?.index === 'number' ? c.index : 0;
+            const call = content.toolChunks.get(index) ?? { args: '' };
+            const name = str(c?.name);
+            if (!call.name && name) call.name = name;
+            const id = str(ids?.[index]);
+            if (!call.id && id) call.id = id;
+            if (typeof c?.args === 'string') call.args += c.args;
+            content.toolChunks.set(index, call);
+          }
+        }
       }
     });
   }

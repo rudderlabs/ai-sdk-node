@@ -4,7 +4,7 @@ import { AIMessage, HumanMessage, SystemMessage, ToolMessage } from '@langchain/
 import { BaseChatModel } from '@langchain/core/language_models/chat_models';
 import type { BaseMessage } from '@langchain/core/messages';
 import type { ChatResult } from '@langchain/core/outputs';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { aiInteraction } from '../src/index.ts';
 import { RudderStackCallbackHandler } from '../src/langchain/index.ts';
 import { rudderstackMiddleware } from '../src/vercel-ai-sdk/index.ts';
@@ -412,5 +412,62 @@ describe('langchain per-call content', () => {
       output_text: 'partial',
       output_tool_calls: [{ id: 'lc_9', name: 'lookup', arguments: { a: 1 } }],
     });
+  });
+
+  it.each([
+    ['fails', 'boom', undefined],
+    ['is cancelled', 'Aborted', undefined],
+    ['fails', 'boom', 'raw_9'],
+    ['is cancelled', 'Aborted', 'raw_9'],
+  ])(
+    'takes the streamed tool-call ID from the app serializer when the run %s (%s, raw ID %s)',
+    async (_end, error, rawId) => {
+      const analytics = setup(CONTENT);
+      const handler = new RudderStackCallbackHandler();
+      const runId = `run-stream-view-${error}-${rawId}`;
+      const chunk = { index: 0, name: 'lookup', args: '{"a":1}' };
+      const message = {
+        tool_call_chunks: [{ ...chunk, ...(rawId ? { id: rawId } : {}) }],
+        toJSON: () => ({ tool_call_chunks: [{ ...chunk, id: 'app_9' }] }),
+      };
+      await aiInteraction({ userId: 'u' }, async () => {
+        handler.handleChatModelStart({} as never, [[new HumanMessage('hi')]], runId);
+        handler.handleLLMNewToken('', 0, runId, undefined, undefined, { chunk: { message } });
+        handler.handleLLMError(new Error(error), runId);
+      });
+      const properties = calls(analytics)[0]!.properties;
+      expect(properties.output_tool_calls).toEqual([
+        { id: 'app_9', name: 'lookup', arguments: { a: 1 } },
+      ]);
+      expect(JSON.stringify(properties)).not.toContain('raw_9');
+    },
+  );
+
+  it('marks a streamed tool-call chunk as the first token before reading its content', async () => {
+    let now = 1_000_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    vi.spyOn(performance, 'now').mockImplementation(() => now - 999_000);
+    try {
+      const analytics = setup(CONTENT);
+      const handler = new RudderStackCallbackHandler();
+      const runId = 'run-stream-first-token';
+      const message = {
+        tool_call_chunks: [{ index: 0, id: 'lc_9', name: 'lookup', args: '{}' }],
+        toJSON: () => {
+          now += 40; // a slow app serializer
+          return { tool_call_chunks: [{ index: 0, id: 'lc_9', name: 'lookup', args: '{}' }] };
+        },
+      };
+      await aiInteraction({ userId: 'u' }, async () => {
+        handler.handleChatModelStart({} as never, [[new HumanMessage('hi')]], runId);
+        now += 100;
+        handler.handleLLMNewToken('', 0, runId, undefined, undefined, { chunk: { message } });
+        handler.handleLLMError(new Error('Aborted'), runId);
+      });
+      expect(calls(analytics)[0]!.properties.time_to_first_token_ms).toBe(100);
+      expect(analytics.one('ai_response_received').properties.time_to_first_token_ms).toBe(100);
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });
