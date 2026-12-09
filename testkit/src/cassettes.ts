@@ -516,7 +516,9 @@ export interface RecordingProxyOptions {
   bodyOverride?: { pathSuffix: string; body: Json };
   /**
    * Suffixes each OpenAI-style completion ID with the call's index. Ollama draws them from 999
-   * values, and two calls of one interaction sharing an ID count as one model call.
+   * values, and two calls of one interaction sharing an ID count as one model call. Made for
+   * Ollama's uncompressed UTF-8 JSON and SSE: it holds each response's text until a newline or
+   * its end.
    */
   uniqueCompletionIds?: boolean;
 }
