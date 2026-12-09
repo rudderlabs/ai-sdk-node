@@ -246,6 +246,36 @@ export function appValues<T>(value: T): T {
   };
   return walk(value, [], true) as T;
 }
+/** An object JSON writes by its own keys: not a Proxy, an instance or a value with a serializer. */
+const plainObject = (v: unknown): v is Record<string, unknown> => {
+  if (v === null || typeof v !== 'object' || types.isProxy(v)) return false;
+  const proto: unknown = Object.getPrototypeOf(v);
+  return (proto === Object.prototype || proto === null) && !hasJsonSerializer(v);
+};
+
+/**
+ * A plain object without the values JSON cannot write (a `BigInt`, a throwing `toJSON` or getter):
+ * the nearest object key holding one is left out, as in Python. Undefined for anything but a plain
+ * object, so an app serializer is never bypassed. Serializes each value, so failure path only.
+ */
+export function encodableEntries(map: unknown, depth = 1): Record<string, unknown> | undefined {
+  if (!plainObject(map)) return undefined;
+  const out: Record<string, unknown> = {};
+  for (const key of Object.keys(map)) {
+    let value: unknown;
+    try {
+      value = map[key];
+      // Under its key, so a toJSON(key) gets the argument it gets in the message.
+      JSON.stringify({ [key]: value });
+      out[key] = value;
+    } catch {
+      const kept = depth < MAX_DEPTH ? encodableEntries(value, depth + 1) : undefined;
+      if (kept) out[key] = kept;
+    }
+  }
+  return out;
+}
+
 /** Values one captured value keeps, counted depth first at each place: a shared object counts each time. */
 export const MAX_NODES = 100_000;
 

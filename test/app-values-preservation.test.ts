@@ -294,7 +294,7 @@ describe('foreign realm app values', () => {
     },
   );
 
-  it('preserves a foreign boxed BigInt serialization failure', async () => {
+  it('leaves out only a foreign boxed BigInt that has no JSON form', async () => {
     const value: unknown = runInNewContext('Object(42n)');
     const input: Record<string, unknown> = { keep: 'x', value };
     input.self = input;
@@ -303,10 +303,16 @@ describe('foreign realm app values', () => {
     const analytics = setup();
     trackLimitReached({ ...identity, limitType: 'credits', context: input });
     startInteraction(identity).end({ extraProperties: input });
-    expect(Object.keys(analytics.one('ai_limit_reached').context)).toEqual(['wrapperLibrary']);
-    expect(analytics.named('ai_response_received')).toHaveLength(0);
+    expect(Object.keys(analytics.one('ai_limit_reached').context)).toEqual([
+      'keep',
+      'wrapperLibrary',
+    ]);
+    expect(analytics.response()).toMatchObject({ keep: 'x' });
+    expect(analytics.response()).not.toHaveProperty('value');
     const exported = await exportExtras(input);
-    expect(exported.named('ai_otel_span')).toHaveLength(0);
+    const properties = exported.one('ai_otel_span').properties;
+    expect(properties.keep).toBe('x');
+    expect(properties).not.toHaveProperty('value');
   });
 
   describe('accessors on a copied container', () => {

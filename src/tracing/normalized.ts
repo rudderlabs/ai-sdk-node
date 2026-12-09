@@ -1,4 +1,4 @@
-import { appValues, filterAppMap, stripBinary } from '../core/normalize.js';
+import { appValues, encodableEntries, filterAppMap, stripBinary } from '../core/normalize.js';
 import { debug } from '../core/debug.js';
 import type { NormalizedSpan } from './normalized-types.js';
 import { LIBRARY_NAME } from '../core/constants.js';
@@ -78,11 +78,22 @@ export function normalizedSpanDeliveryCore(
   span: NormalizedSpan,
   options: NormalizedSpanOptions,
 ): SpanTrackMessage | undefined {
-  const core = mandatorySpanCore(buildSpanTrackMessage(span, options));
+  const core = encodable(buildSpanTrackMessage(span, options), mandatorySpanCore);
   return jsonByteLength(core) + SPAN_COMPLETION_RESERVE_BYTES <=
     Math.min(options.maxEventBytes ?? DEFAULT_MAX_EVENT_BYTES, DEFAULT_MAX_EVENT_BYTES)
     ? core
     : undefined;
+}
+/** A value with no JSON form leaves out only its nearest object key, not the span. */
+function encodable<T>(message: SpanTrackMessage, use: (message: SpanTrackMessage) => T): T {
+  try {
+    return use(message);
+  } catch {
+    message.properties = encodableEntries(message.properties) ?? message.properties;
+    message.context = (encodableEntries(message.context) ??
+      message.context) as SpanTrackMessage['context'];
+    return use(message);
+  }
 }
 function spanMessageContext(options: NormalizedSpanOptions) {
   return { ...options.messageContext, wrapperLibrary: wrapperLibrary(options) };
@@ -97,18 +108,20 @@ export function normalizedSpanToTrackMessage(
   options: NormalizedSpanOptions = {},
 ): SpanTrackMessage | undefined {
   const message = buildSpanTrackMessage(span, options);
-  const { properties } = message;
   // Capped: the RudderStack client logs a message over 32 KiB with its payload.
   const maxBytes = Math.min(
     options.maxEventBytes ?? DEFAULT_MAX_EVENT_BYTES,
     DEFAULT_MAX_EVENT_BYTES,
   );
-  const { truncated, fits } = truncateToFit(
-    properties.otlp as OtlpTraceRequest,
-    () => jsonByteLength(message),
-    maxBytes,
+  // The first measure runs before truncation changes anything.
+  const { truncated, fits } = encodable(message, () =>
+    truncateToFit(
+      message.properties.otlp as OtlpTraceRequest,
+      () => jsonByteLength(message),
+      maxBytes,
+    ),
   );
-  properties.truncated = truncated;
+  message.properties.truncated = truncated;
   if (!fits) {
     if (options.deliveryCore) {
       shedSpanAttributes(message, options.deliveryCore, maxBytes);

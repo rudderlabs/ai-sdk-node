@@ -1,4 +1,4 @@
-import { appValues } from './normalize.js';
+import { appValues, encodableEntries } from './normalize.js';
 import { VERSION } from '../version.js';
 import { LIBRARY_NAME, SPEC_VERSION, SYSTEM_ANONYMOUS_ID } from './constants.js';
 import {
@@ -32,9 +32,23 @@ export function messageContext(
     specVersion: SPEC_VERSION,
     integration: integration ?? 'manual',
   };
-  const app = appValues(context);
-  if (app?.wrapperLibrary) ours.wrapperLibrary = app.wrapperLibrary;
-  return { ...(app ?? {}), wrapperLibrary: ours };
+  const walked = appValues(context) ?? {};
+  let app: MessageContext;
+  try {
+    app = { ...walked };
+  } catch {
+    // A getter that throws leaves out only its key.
+    app = {};
+    for (const key of Object.keys(walked))
+      try {
+        app[key] = walked[key];
+      } catch {
+        // left out
+      }
+  }
+  if (app.wrapperLibrary) ours.wrapperLibrary = app.wrapperLibrary;
+  app.wrapperLibrary = ours;
+  return app;
 }
 
 export interface EmitOptions {
@@ -68,8 +82,13 @@ export function fitProperties(
   properties: Record<string, unknown>,
   budget = MAX_PROPERTIES_BYTES,
 ): Record<string, unknown> {
-  const bytes = propertiesBytes(properties);
-  if (bytes < 0) return { ...properties }; // a copy, so emit() measures the whole message
+  let bytes = propertiesBytes(properties);
+  if (bytes < 0) {
+    // A value with no JSON form costs only the key holding it, not the event.
+    properties = encodableEntries(properties) ?? properties;
+    bytes = propertiesBytes(properties);
+    if (bytes < 0) return { ...properties }; // a copy, so emit() measures the whole message
+  }
   if (bytes <= budget) return properties;
   const p = { ...properties };
   const fits = (): boolean => propertiesBytes(p) <= budget;
@@ -196,15 +215,23 @@ function fitMessage(
 
 /** The context as the client would serialize it, taken fresh for each event; undefined without one. */
 export function jsonForm(context: MessageContext | undefined): MessageContext | undefined {
-  try {
+  const form = (value: unknown): MessageContext | undefined => {
     // Under its key, as in the client's message, so a toJSON(key) gets the same argument.
-    const form: unknown = (JSON.parse(JSON.stringify({ context })) as { context?: unknown })
+    const f: unknown = (JSON.parse(JSON.stringify({ context: value })) as { context?: unknown })
       .context;
-    if (form && typeof form === 'object' && !Array.isArray(form)) return form as MessageContext;
+    return f && typeof f === 'object' && !Array.isArray(f) ? (f as MessageContext) : undefined;
+  };
+  try {
+    return form(context);
   } catch {
-    // a BigInt, a cycle, a throwing getter or toJSON
+    // a BigInt, a cycle, a throwing getter or toJSON: only the key holding it goes
   }
-  return undefined;
+  try {
+    const kept = encodableEntries(context);
+    return kept && form(kept);
+  } catch {
+    return undefined;
+  }
 }
 
 /** Fits response extras with the SDK sampling stamp included in the byte budget. */
