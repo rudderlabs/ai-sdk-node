@@ -381,6 +381,20 @@ describe('per-call detail', () => {
       });
     });
 
+    it('ignores the first token of a call that ends before it starts', async () => {
+      atStart();
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, (i) => {
+        i.recordCall({
+          ...call,
+          startedAt: 1_000_090,
+          firstTokenAt: 1_000_030,
+          endedAt: 1_000_030,
+        });
+      });
+      expect(analytics.response()).not.toHaveProperty('time_to_first_token_ms');
+    });
+
     it('ignores the first token of a tracing report whose call stays failed', async () => {
       atStart();
       const analytics = setup();

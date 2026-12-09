@@ -2053,9 +2053,13 @@ export class Interaction {
       spanId: currentCallDetails()?.wrapperSpan?.spanId,
     };
     // The answer's first token, as a wrapper marks it. A failed attempt's is not the answer's, nor is
-    // one recorded while paused.
+    // one recorded while paused, nor one before the call's own start (clamped when it ends first).
     const answerFirstTokenAt =
-      recorded.timeToFirstTokenMs !== undefined && !call.errorType && !recordedWhilePaused
+      recorded.timeToFirstTokenMs !== undefined &&
+      !call.errorType &&
+      !recordedWhilePaused &&
+      typeof firstTokenAt === 'number' &&
+      firstTokenAt >= (call.startedAt ?? Infinity)
         ? firstTokenAt
         : undefined;
     if (this.#pausedAt === undefined && !call.errorType) {
