@@ -1,6 +1,7 @@
 // SDK-7310: a value with no JSON form drops only the object key that holds it, as in Python, and the event is sent.
 import { describe, expect, it } from 'vitest';
 import {
+  aiContext,
   span,
   startInteraction,
   trackAction,
@@ -220,4 +221,38 @@ it.skipIf(!('rawJSON' in JSON))('keeps a raw JSON value beside one that has none
     context: { raw, nested: { raw }, bad: 1n },
   });
   expect(appContext(analytics.one('ai_limit_reached'))).toEqual({ raw: 123, nested: { raw: 123 } });
+});
+
+it('keeps a level-64 action_details leaf beside a BigInt', () => {
+  const analytics = setup();
+  let details: Record<string, unknown> = { leaf: 'x' };
+  for (let level = 1; level < 64; level++) details = { n: details };
+  trackAction({
+    ...identity,
+    interactionId: 'i',
+    actionType: 'shared',
+    actionDetails: { ...details, bad: 1n },
+  });
+  let kept = analytics.one('ai_user_action').properties.action_details as Record<string, unknown>;
+  for (let level = 1; level < 64; level++) kept = kept.n as Record<string, unknown>;
+  expect(kept).toEqual({ leaf: 'x' });
+});
+
+it('drops only a throwing getter when the cookie session is merged into context', () => {
+  const analytics = setup();
+  const cookies = {
+    rl_session:
+      'RS_ENC_v3_eyJpZCI6MTc2MDM0MjQwMDEyMywiZXhwaXJlc0F0Ijo0MTAyNDQ0ODAwMDAwLCJ0aW1lb3V0IjoxODAwMDAwLCJhdXRvVHJhY2siOnRydWUsInNlc3Npb25TdGFydCI6dHJ1ZX0%3D',
+  };
+  const context = Object.defineProperty({ keep: 'x' }, 'boom', {
+    enumerable: true,
+    get() {
+      throw new Error('getter');
+    },
+  });
+  aiContext({ cookies }, () => trackLimitReached({ ...identity, limitType: 'credits', context }));
+  expect(appContext(analytics.one('ai_limit_reached'))).toEqual({
+    keep: 'x',
+    sessionId: 1760342400123,
+  });
 });

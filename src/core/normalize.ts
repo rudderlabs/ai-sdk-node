@@ -110,7 +110,13 @@ export function mergeAppMaps(
   const roots = new Map<string, object>();
   for (const map of maps) {
     if (!map) continue;
-    for (const [key, value] of Object.entries(map)) {
+    for (const key of Object.keys(map)) {
+      let value: unknown;
+      try {
+        value = map[key];
+      } catch {
+        continue; // A getter that throws leaves out only its key.
+      }
       entries.push([key, value]);
       roots.set(key, appRoots.get(map)?.get(key) ?? map);
     }
@@ -304,7 +310,8 @@ export function encodableEntries(map: unknown): Record<string, unknown> | undefi
       try {
         const value = m[key];
         if (left-- > 0 && plainObject(value)) {
-          if (path.length < MAX_DEPTH && !path.includes(value)) entries.push([key, copy(value)]);
+          // One level more than appValues: action_details sits a level below its properties.
+          if (path.length <= MAX_DEPTH && !path.includes(value)) entries.push([key, copy(value)]);
           continue;
         }
         // Under its key, so a toJSON(key) gets the argument it gets in the message.
