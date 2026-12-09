@@ -137,12 +137,21 @@ function receiverBound(descriptor: PropertyDescriptor, original: object): Proper
 
 // Keep JSON's leaf encoding, accessor reads and serializer calls outside the cycle/depth walk.
 export function appValues<T>(value: T): T {
-  // Reuse unchanged subtrees at the same depth. A deeper occurrence still needs its own
-  // depth check; accessor values, like serializer output, stay deferred to JSON.
-  const unchanged = new WeakMap<object, number>();
+  // Reuse unchanged subtrees at the same depth, charging the values their first walk counted, so
+  // the bound counts every place. A deeper occurrence still needs its own depth check; accessor
+  // values, like serializer output, stay deferred to JSON.
+  const unchanged = new WeakMap<object, number>(); // count * 128 + depth
+  // Values the walk may still reach, as content capture counts them: a shared graph stops here.
+  let left = MAX_NODES;
   const walk = (v: unknown, path: object[], root = false): unknown => {
     if (v === null || typeof v !== 'object') return v;
-    if (!root && unchanged.get(v) === path.length) return v;
+    if (!root) {
+      const known = unchanged.get(v);
+      if (known !== undefined && known % 128 === path.length && known >> 7 <= left) {
+        left -= known >> 7;
+        return v;
+      }
+    }
     // Proxies may supply toJSON through their get trap rather than a property descriptor.
     if (types.isProxy(v)) return v;
     if ((JSON as typeof JSON & { isRawJSON?: (value: unknown) => boolean }).isRawJSON?.(v))
@@ -159,6 +168,8 @@ export function appValues<T>(value: T): T {
     // Callable or accessor toJSON properties are left for JSON.stringify to read once.
     if (hasJsonSerializer(v)) return v;
     if (path.length >= MAX_DEPTH || path.includes(v)) return OMIT;
+    const before = left;
+    const depth = path.length;
     path.push(v);
     try {
       if (Array.isArray(v)) {
@@ -166,6 +177,11 @@ export function appValues<T>(value: T): T {
         let changed = false;
         const length = v.length;
         for (let i = 0; i < length; i++) {
+          if (left <= 0) {
+            changed = true;
+            break;
+          }
+          left--;
           const descriptor = Object.getOwnPropertyDescriptor(v, i);
           if (descriptor && !('value' in descriptor)) {
             Object.defineProperty(out, out.length, receiverBound(descriptor, v));
@@ -176,13 +192,18 @@ export function appValues<T>(value: T): T {
           if (!Object.is(kept, original)) changed = true;
           if (kept !== OMIT) out.push(kept);
         }
-        if (!changed) unchanged.set(v, path.length - 1);
+        if (!changed) unchanged.set(v, (before - left) * 128 + depth);
         return changed ? out : v;
       }
       const entries: Array<[string, unknown]> = [];
       let changed = false;
       let accessors: Map<string, PropertyDescriptor> | undefined;
       for (const key of Object.keys(v)) {
+        if (left <= 0) {
+          changed = true;
+          break;
+        }
+        left--;
         const descriptor = Object.getOwnPropertyDescriptor(v, key);
         if (descriptor && !('value' in descriptor)) {
           (accessors ??= new Map()).set(key, descriptor);
@@ -198,7 +219,7 @@ export function appValues<T>(value: T): T {
       // Keep sharing, getters and live app mutations until the client serializes legal values.
       // Only ancestors of an omitted edge need a copy; callers copy before mutating a map.
       if (!changed) {
-        if (!root) unchanged.set(v, path.length - 1);
+        if (!root) unchanged.set(v, (before - left) * 128 + depth);
         return v;
       }
       const out = Object.fromEntries(entries);
