@@ -657,6 +657,8 @@ interface RecordedCall {
   /** Measured duration and time to first token, when the integration saw the call start. */
   latencyMs: number | undefined;
   timeToFirstTokenMs: number | undefined;
+  /** Earliest first token (epoch ms) its successful reports offered the answer; see `#holdFirstToken`. */
+  answerFirstTokenAt?: number | undefined;
   finishReason: string | undefined;
   errorType: string | undefined;
   responseId: string | undefined;
@@ -2051,10 +2053,11 @@ export class Interaction {
       spanId: currentCallDetails()?.wrapperSpan?.spanId,
     };
     // The answer's first token, as a wrapper marks it. A failed attempt's is not the answer's, nor is
-    // one recorded while paused. Epoch ms are whole, so a wrapper's finer mark of the same token
-    // stays unless this one is over 1 ms earlier.
-    if (recorded.timeToFirstTokenMs !== undefined && !call.errorType && !recordedWhilePaused)
-      this.firstTokenAt(firstTokenAt, 1);
+    // one recorded while paused.
+    const answerFirstTokenAt =
+      recorded.timeToFirstTokenMs !== undefined && !call.errorType && !recordedWhilePaused
+        ? firstTokenAt
+        : undefined;
     if (this.#pausedAt === undefined && !call.errorType) {
       if (fromSpan && this.capture.answerText) {
         this.#spanResponseText = outputText;
@@ -2068,6 +2071,7 @@ export class Interaction {
     if (responseKey) {
       const earlier = this.#seen.get(responseKey);
       if (earlier) {
+        this.#holdFirstToken(earlier, answerFirstTokenAt);
         if (earlier.fromSpan !== fromSpan && !earlier.matched) {
           this.#mergeTwin(earlier, recorded);
           return !fromSpan;
@@ -2103,6 +2107,7 @@ export class Interaction {
     // The credit hook may have recorded (or matched) a twin, so select it after re-entry.
     const twin = this.#twin(call, fromSpan, startedAt, endedAt);
     if (twin) {
+      this.#holdFirstToken(twin, answerFirstTokenAt);
       this.#mergeTwin(twin, recorded);
       return !fromSpan;
     }
@@ -2124,6 +2129,7 @@ export class Interaction {
       recorded.spanId = undefined;
       this.#fold(recorded, max);
     }
+    this.#holdFirstToken(recorded, answerFirstTokenAt);
     if (state.config.emitLlmCalls) {
       recorded.callEventPending = true;
       // Folded reports wait behind the same barrier, with bounded grouped event totals.
@@ -2155,6 +2161,18 @@ export class Interaction {
       this.#flush();
     }
     return true;
+  }
+
+  /**
+   * A stored call holds its first token until the answer is built: a later report of the same call
+   * can still fail it. One not stored (folded or filtered) keeps its outcome, so it marks now.
+   */
+  #holdFirstToken(call: RecordedCall, at: number | undefined): void {
+    // One before the segment start is not the answer's (as in `firstTokenAt`).
+    if (at === undefined || at < this.#startedAt) return;
+    if (this.#calls.includes(call))
+      call.answerFirstTokenAt = Math.min(call.answerFirstTokenAt ?? at, at);
+    else this.firstTokenAt(at, 1);
   }
 
   #mergeTwin(kept: RecordedCall, later: RecordedCall): void {
@@ -3906,8 +3924,16 @@ export class Interaction {
       if (primary?.model) p.primary_model = primary.model;
       if (primary?.provider) p.primary_provider = primary.provider;
       p.latency_ms = Math.round(performance.now() - this.#started);
-      if (this.#firstToken !== undefined)
-        p.time_to_first_token_ms = Math.round(this.#firstToken - this.#started);
+      // Calls that ended successful offer their earliest first token (none: Infinity). Epoch ms are
+      // whole, so a wrapper's finer mark of the same token stays unless that one is over 1 ms earlier.
+      const heldAt = this.#calls.reduce(
+        (at, c) => (c.errorType ? at : Math.min(at, c.answerFirstTokenAt ?? at)),
+        Infinity,
+      );
+      const held = this.#started + (heldAt - this.#startedAt);
+      const firstToken = held < (this.#firstToken ?? Infinity) - 1 ? held : this.#firstToken;
+      if (firstToken !== undefined)
+        p.time_to_first_token_ms = Math.round(firstToken - this.#started);
       const sum = (
         k: 'callCount' | 'inputTokens' | 'outputTokens' | 'cachedInputTokens' | 'cacheWriteTokens',
       ) => calls.reduce((a, c) => a + c[k], 0);

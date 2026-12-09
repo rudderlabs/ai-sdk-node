@@ -337,6 +337,61 @@ describe('per-call detail', () => {
       i.end();
       expect(analytics.response().time_to_first_token_ms).toBe(101);
     });
+
+    it("drops a call's first token when a tracing report of it fails, leaving the retry's", async () => {
+      atStart();
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, (i) => {
+        const first = { ...call, responseId: 'R1', startedAt: 1_000_000, endedAt: 1_000_010 };
+        i.recordCall({ ...first, firstTokenAt: 1_000_005 });
+        i.recordCall({ ...first, integration: 'tracing', errorType: 'timeout' });
+        i.recordCall({
+          ...call,
+          responseId: 'R2',
+          startedAt: 1_000_020,
+          firstTokenAt: 1_000_030,
+          endedAt: 1_000_040,
+        });
+      });
+      // One failed call (the merged twin) and the retry.
+      expect(analytics.response()).toMatchObject({
+        response_status: 'success',
+        llm_call_count: 2,
+        usage_breakdown: [{ call_count: 2, error_count: 1 }],
+        time_to_first_token_ms: 30,
+      });
+    });
+
+    it('ignores the first token of a tracing report whose call stays failed', async () => {
+      atStart();
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, (i) => {
+        const failed = { ...call, responseId: 'R2', startedAt: 1_000_000, endedAt: 1_000_010 };
+        i.recordCall({ ...failed, errorType: 'rate_limit' });
+        i.recordCall({ ...failed, integration: 'tracing', firstTokenAt: 1_000_005 });
+      });
+      expect(analytics.response()).toMatchObject({
+        response_status: 'error',
+        error_type: 'rate_limit',
+        llm_call_count: 1,
+        usage_breakdown: [{ call_count: 1, error_count: 1 }],
+      });
+      expect(analytics.response()).not.toHaveProperty('time_to_first_token_ms');
+    });
+
+    it('keeps the earlier first token of two reports of one successful call', async () => {
+      atStart();
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, (i) => {
+        const one = { ...call, responseId: 'R3', startedAt: 1_000_000, endedAt: 1_000_050 };
+        i.recordCall({ ...one, integration: 'tracing', firstTokenAt: 1_000_020 });
+        i.recordCall({ ...one, firstTokenAt: 1_000_008 });
+      });
+      expect(analytics.response()).toMatchObject({
+        llm_call_count: 1,
+        time_to_first_token_ms: 8,
+      });
+    });
   });
 
   it('groups usage_breakdown by call_purpose', async () => {
