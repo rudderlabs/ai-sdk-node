@@ -633,8 +633,9 @@ describe('wrapGoogleGenAI', () => {
     await wrapGoogleGenAI(client())
       .models.embedContent({ model: 'gemini-embedding-001', contents: 'Hi' })
       .catch(() => undefined);
+    // @google/genai 3 defaults the Gemini API to v1 (2.x: v1beta).
     expect(llm.requests.map((r) => r.path)).toEqual([
-      '/v1beta/models/gemini-embedding-001:batchEmbedContents',
+      expect.stringMatching(/^\/v1(beta)?\/models\/gemini-embedding-001:batchEmbedContents$/),
     ]);
     expect(analytics.events).toEqual([]);
   });
