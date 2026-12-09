@@ -76,7 +76,7 @@ import { wrapOpenAI } from '@rudderstack/ai/openai';
 const openai = wrapOpenAI(new OpenAI(), { analytics, provider: 'openai', streamUsage: true });
 ```
 
-Tracks `chat.completions.create`, `responses.create` and `beta.responses.create`, streaming or not, the helpers built on them (`chat.completions.parse()`, `.stream()`, `.runTools()`, `responses.parse()`, `.stream()`), and clients made with `.withOptions()`. `.withResponse()` keeps working. `wrapped.unwrapped` returns the original client. Peer: see [Compatibility](#compatibility).
+Tracks `chat.completions.create`, `responses.create` and `beta.responses.create` (`openai` 6.46.0 and later), streaming or not, the helpers built on them (`chat.completions.parse()`, `.stream()`, `.runTools()`, `responses.parse()`, `.stream()`), and clients made with `.withOptions()`. `.withResponse()` keeps working. `wrapped.unwrapped` returns the original client. Peer: see [Compatibility](#compatibility).
 
 | Option        | Default                   | Meaning                                                                                                          |
 | ------------- | ------------------------- | ---------------------------------------------------------------------------------------------------------------- |
@@ -329,7 +329,7 @@ A graph that stops at `interrupt()` ends its answer with `response_status: pause
 Install the Node-only Mastra packages and register the exporter with observability:
 
 ```sh
-npm install --save-exact @rudderstack/ai@0.15.0 @mastra/core@1.82.0 @mastra/observability@1.23.1 @ai-sdk/anthropic@4.0.89
+npm install --save-exact @rudderstack/ai@0.15.0 @mastra/core@1.81.0 @mastra/observability@1.23.0 @ai-sdk/anthropic@4.0.106
 ```
 
 ```ts
@@ -360,7 +360,7 @@ await mastra.getAgent('support').generate('Hello', {
 await observability.flush();
 ```
 
-The optional peer is `@mastra/core >=1.82.0 <2.0.0`. The tested minimum is 1.82.0 with `@mastra/observability` 1.23.1 and the AI SDK v7 Anthropic provider 4.0.89. The exporter has no runtime dependency on `@mastra/observability`.
+The optional peer is `@mastra/core >=1.81.0 <2.0.0`. The tested minimum is 1.81.0 with `@mastra/observability` 1.23.0 and the AI SDK v7 Anthropic provider 4.0.106. The exporter has no runtime dependency on `@mastra/observability`.
 
 Each root `AGENT_RUN` or `WORKFLOW_RUN` opens one interaction at span start and emits exactly one `ai_response_received` at span end. Each model request records one call with model, provider, input/output tokens, cache reads/writes (including one-hour writes), reported reasoning tokens, finish reason and time to first token. A `MODEL_STEP` is one call, except when Mastra sends more than one request
 in it (a retry on 1.85 and later, a fallback model, or a request a queued signal
@@ -665,22 +665,24 @@ The adapter and tracing packages are optional peer dependencies. The lowest/late
 | Package                                                                    | Supported                                                          | Tested in CI                                                    |
 | -------------------------------------------------------------------------- | ------------------------------------------------------------------ | --------------------------------------------------------------- |
 | Node.js                                                                    | `>=24`                                                             | 24, 26 on main, release PRs and manual runs; 26 on ordinary PRs |
-| `openai`                                                                   | `>=7.0.0 <8.0.0`                                                   | 7.0.0 and latest 7.x                                            |
-| `@anthropic-ai/sdk`                                                        | `>=0.100.0 <1.0.0` or `>=1.0.0 <2.0.0`                             | 0.100.0 and latest 1.x                                          |
+| `openai`                                                                   | `>=5.0.0 <8.0.0`                                                   | 5.0.0 and latest 7.x                                            |
+| `@anthropic-ai/sdk`                                                        | `>=0.72.0 <2.0.0`                                                  | 0.72.0 and latest 1.x                                           |
 | `@aws-sdk/client-bedrock-runtime`                                          | `>=3.779.0 <4.0.0`                                                 | 3.779.0 and latest 3.x                                          |
-| `@google/genai`                                                            | `>=2.0.0 <4.0.0`                                                   | 2.0.0 and latest 3.x                                            |
+| `@google/genai`                                                            | `>=1.41.0 <4.0.0`                                                  | 1.41.0 and latest 3.x                                           |
+| `@google/adk`                                                              | `>=2.5.0 <3.0.0`                                                   | 2.5.0 and latest 2.x                                            |
 | `ai` (Vercel AI SDK)                                                       | `>=5.0.0 <8.0.0`                                                   | 5.0.0, 6.0.0, 7.0.0 and the latest of each                      |
-| `@langchain/core`                                                          | `>=1.2.14 <2.0.0`                                                  | 1.2.14 and latest 1.x                                           |
+| `@langchain/core`                                                          | `>=1.1.28 <2.0.0`                                                  | 1.1.28 and latest 1.x                                           |
 | `@anthropic-ai/claude-agent-sdk`                                           | `>=0.3.142 <0.4.0`                                                 | 0.3.142 and latest 0.3.x                                        |
-| `@openai/agents`                                                           | `>=0.20.0 <0.24.0`                                                 | 0.20.0 and latest 0.23.x                                        |
-| `@modelcontextprotocol/sdk` (MCP servers)                                  | `>=1.31.0 <2.0.0`                                                  | 1.31.0 and latest 1.x                                           |
+| `@mastra/core`                                                             | `>=1.81.0 <2.0.0`                                                  | 1.81.0 and latest 1.x                                           |
+| `@openai/agents`                                                           | `>=0.17.1 <0.24.0`                                                 | 0.17.1 and latest 0.23.x                                        |
+| `@modelcontextprotocol/sdk` (MCP servers)                                  | `>=1.25.2 <2.0.0`                                                  | 1.25.2 and latest 1.x                                           |
 | `@modelcontextprotocol/server` (MCP servers)                               | `>=2.0.0 <3.0.0`                                                   | 2.0.0 and latest 2.x                                            |
 | `@opentelemetry/api` (tracing)                                             | `>=1.9.0 <2.0.0`                                                   | 1.9.0 and 1.9.1 (latest mode capped below 1.10.0)               |
 | `@opentelemetry/sdk-trace-base`, `@opentelemetry/sdk-trace-node` (tracing) | `>=2.0.0 <3.0.0`                                                   | 2.0.0 and latest 2.x                                            |
 | `@ai-sdk/otel` (Vercel AI SDK tracing)                                     | `>=1.0.0 <2.0.0`                                                   | 1.0.0 and latest 1.x                                            |
 | `@rudderstack/rudder-sdk-node`                                             | `>=3.0.16 <4.0.0` (optional peer; any client with `track()` works) | 3.0.16                                                          |
 
-`@openai/agents` 0.23 depends on `openai` 7.56.0 or later, and 0.22 on 7.45.1 or later. An app that passes its own `OpenAI` client to it (for example `new OpenAIProvider({ openAIClient })`) needs an `openai` at least that new, so npm installs one shared copy. With an older `openai`, npm installs a second copy for the Agents SDK, and TypeScript rejects the client with `TS2322`. Agents 0.20 and 0.21 accept `openai` 7.2.0 or later.
+`@openai/agents` 0.23 depends on `openai` 7.56.0 or later, and 0.22 on 7.45.1 or later. An app that passes its own `OpenAI` client to it (for example `new OpenAIProvider({ openAIClient })`) needs an `openai` at least that new, so npm installs one shared copy. With an older `openai`, npm installs a second copy for the Agents SDK, and TypeScript rejects the client with `TS2322`. Agents 0.17.1 to 0.21 accept `openai` 7.2.0 or later.
 
 The Python SDK, [`rudderstack-ai`](https://github.com/rudderlabs/ai-sdk-python), sends the same events: both run the shared fixtures in [`spec/fixtures/`](../spec/fixtures).
 

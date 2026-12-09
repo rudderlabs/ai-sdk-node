@@ -24,7 +24,7 @@
 <!-- session: 2026-11-16 -->
 
 - The SDKs' own `APIPromise._thenUnwrap` parses the response body again, and openai 7.x replaces `_thenUnwrap` per instance (`node_modules/openai/src/client.ts::responsePromise`) with a closure over the original parse function, so overriding a promise's `parseResponse` changes nothing. When anything else awaits the original promise (`@opentelemetry/instrumentation-openai` does), a second derivation throws `Body is unusable` into the app's call. `src/internal/intercept.ts::thenUnwrap` is instead a Proxy view over the original that awaits it once (its cached parse) plus `responsePromise`, applies the transform, and delegates `withResponse()`/`asResponse()`; `withResponseIds` copies `_request_id`/`_workspace_id` onto a transform's new object, as the SDK's `_thenUnwrap` would. Never derive a wrapped call's result with the SDK's `_thenUnwrap`.
-- `@opentelemetry/instrumentation-openai` 0.21 registers only for openai `<7`, outside this package's peer range, so `test/openai-otel-instrumentation.test.ts` applies its module patch to openai 7 by hand. Its metric histograms exist only after `setMeterProvider` (which `registerInstrumentations` calls); without it, streamed chunks with usage throw inside the instrumentation's iterator.
+- `@opentelemetry/instrumentation-openai` 0.21 registers only for openai `<7`, so `test/openai-otel-instrumentation.test.ts` applies its module patch to openai 7 by hand. Its metric histograms exist only after `setMeterProvider` (which `registerInstrumentations` calls); without it, streamed chunks with usage throw inside the instrumentation's iterator.
 
 ## SDK-7022 — Mastra model requests: steps, inferences and attempts
 
