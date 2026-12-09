@@ -311,7 +311,9 @@ class ConverseStreamObserver extends BaseStreamObserver {
     if (tool) {
       this.noteTool(String(start.contentBlockIndex), tool.toolUseId, tool.name);
       this.noteProjectedTool(String(start.contentBlockIndex), start.start, (view) =>
-        view?.toolUse ? { name: view.toolUse.name } : undefined,
+        view?.toolUse
+          ? { ...toolCallId(view.toolUse.toolUseId), name: view.toolUse.name }
+          : undefined,
       );
     }
     const block = event.contentBlockDelta;

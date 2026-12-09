@@ -883,7 +883,7 @@ export class BaseStreamObserver implements StreamObserver {
   >();
   readonly capturedTools = new Map<
     string,
-    { name?: string | undefined; args?: unknown } | undefined
+    { id?: string | undefined; name?: string | undefined; args?: unknown } | undefined
   >();
   /** Set when the stream ended without the provider's terminal event. */
   incomplete = false;
@@ -967,7 +967,9 @@ export class BaseStreamObserver implements StreamObserver {
   noteProjectedTool<T>(
     key: string,
     value: T,
-    project: (view: T) => { name?: string | undefined; args?: unknown } | undefined,
+    project: (
+      view: T,
+    ) => { id?: string | undefined; name?: string | undefined; args?: unknown } | undefined,
   ): void {
     if (!this.interaction.capturesWrapperContent) return;
     const captured = this.details?.capturedValues ?? this.#capturedValues;
@@ -987,7 +989,7 @@ export class BaseStreamObserver implements StreamObserver {
     const tool = this.capturedTools.get(key) ?? this.tools.get(key);
     if (!tool) return;
     this.capturedTools.set(key, {
-      name: tool.name,
+      ...tool,
       args:
         typeof chunk === 'string'
           ? (typeof tool.args === 'string' ? tool.args : '') + chunk
@@ -1021,7 +1023,7 @@ export class BaseStreamObserver implements StreamObserver {
     return [...this.tools.entries()].flatMap(([key, original]) => {
       const t = this.capturedTools.has(key) ? this.capturedTools.get(key) : original;
       return t?.name
-        ? [{ ...toolCallId(original.id), name: t.name, arguments: parseToolValue(t.args) }]
+        ? [{ ...toolCallId(t.id), name: t.name, arguments: parseToolValue(t.args) }]
         : [];
     });
   }

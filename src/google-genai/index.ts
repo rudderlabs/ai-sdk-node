@@ -36,8 +36,8 @@ import {
   type Interaction,
 } from '../core/interaction.js';
 import { captureCallContent, type GenAiMessage, type GenAiToolCall } from '../core/call-content.js';
-import { inputMessagesOf, isRecord } from '../internal/google-genai-content.js';
 import { toolCallId } from '../core/genai-messages.js';
+import { inputMessagesOf, isRecord } from '../internal/google-genai-content.js';
 import {
   usageOf,
   finishReasonOf,
@@ -327,7 +327,7 @@ class GoogleStreamObserver extends BaseStreamObserver {
           this.noteTool(key, part.functionCall.id, part.functionCall.name, part.functionCall.args);
           this.noteProjectedTool(key, content, (view) => {
             const call = partsOf(view)[index]?.functionCall;
-            return call ? { name: call.name, args: call.args } : undefined;
+            return call ? { ...toolCallId(call.id), name: call.name, args: call.args } : undefined;
           });
         });
       this.callCount += unseen;
@@ -362,7 +362,11 @@ class GoogleStreamObserver extends BaseStreamObserver {
         for (const partial of projected.partialArgs) applyPartialArg(merged, partial);
         args = merged;
       }
-      return { name: projected.name ?? this.capturedTools.get(key)?.name, args };
+      return {
+        ...toolCallId(projected.id),
+        name: projected.name ?? this.capturedTools.get(key)?.name,
+        args,
+      };
     });
     this.noteTool(key, call.id, call.name, args);
     this.#open = call.willContinue ? key : undefined;
