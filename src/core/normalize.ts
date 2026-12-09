@@ -94,8 +94,9 @@ export function filterAppMap(
   for (const key of Object.keys(map).filter(keep))
     try {
       entries.push([key, map[key]]);
-    } catch {
-      // A getter that throws leaves out only its key.
+    } catch (error) {
+      // A getter that throws leaves out only its key; a serializer's keeps its object unencodable.
+      if (key === 'toJSON') throw error;
     }
   const out = Object.fromEntries(entries);
   appRoots.set(out, new Map(entries.map(([key]) => [key, appRoots.get(map)?.get(key) ?? map])));
@@ -114,8 +115,9 @@ export function mergeAppMaps(
       let value: unknown;
       try {
         value = map[key];
-      } catch {
+      } catch (error) {
         // A getter that throws leaves out only its key, still masking an earlier map's value.
+        if (key === 'toJSON') throw error;
       }
       entries.push([key, value]);
       roots.set(key, appRoots.get(map)?.get(key) ?? map);
@@ -286,8 +288,8 @@ export function ownCopy<T extends object>(map: T): T {
     for (const key of Object.keys(map))
       try {
         entries.push([key, (map as Record<string, unknown>)[key]]);
-      } catch {
-        // left out
+      } catch (error) {
+        if (key === 'toJSON') throw error; // its raw fields never go out
       }
     return Object.fromEntries(entries) as T;
   }

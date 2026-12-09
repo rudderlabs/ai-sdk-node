@@ -281,3 +281,44 @@ it('a throwing live getter hides the snapshot value and session it overrides', (
   expect(analytics.events.length).toBeGreaterThan(0);
   for (const event of analytics.events) expect(appContext(event)).toEqual({ keep: 's', b: 'live' });
 });
+
+it.each(['context', 'extras', 'action details', 'resumed context', 'cookie context'] as const)(
+  'a throwing toJSON getter never lets raw fields out (%s)',
+  (path) => {
+    const analytics = setup();
+    const guarded = () =>
+      Object.defineProperty({ hidden: 'toJSON-guarded-canary' }, 'toJSON', {
+        enumerable: true,
+        get() {
+          throw new Error('serializer');
+        },
+      });
+    const cookies = {
+      rl_session:
+        'RS_ENC_v3_eyJpZCI6MTc2MDM0MjQwMDEyMywiZXhwaXJlc0F0Ijo0MTAyNDQ0ODAwMDAwLCJ0aW1lb3V0IjoxODAwMDAwLCJhdXRvVHJhY2siOnRydWUsInNlc3Npb25TdGFydCI6dHJ1ZX0%3D',
+    };
+    try {
+      if (path === 'context')
+        trackLimitReached({ ...identity, limitType: 'credits', context: guarded() });
+      if (path === 'cookie context')
+        aiContext({ cookies }, () =>
+          trackLimitReached({ ...identity, limitType: 'credits', context: guarded() }),
+        );
+      if (path === 'extras') startInteraction(identity).end({ extraProperties: guarded() });
+      if (path === 'action details')
+        trackAction({
+          ...identity,
+          interactionId: 'i',
+          actionType: 'shared',
+          actionDetails: guarded(),
+        });
+      if (path === 'resumed context') {
+        const paused = startInteraction({ ...identity, context: { keep: 's' } }).pause()!;
+        startInteraction({ resume: paused, context: guarded() }).end();
+      }
+    } catch {
+      // an SDK call never throws into the app; a thrown error here is a failure below
+    }
+    expect(JSON.stringify(analytics.events)).not.toContain('toJSON-guarded-canary');
+  },
+);
