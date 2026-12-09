@@ -11,6 +11,7 @@ import {
   otherPart,
   reasoningPart,
   textPart,
+  toolCallId,
   toolCallPart,
   toolResponsePart,
   uriPart,
@@ -199,7 +200,13 @@ export function spanCallContent(span: ReadableSpan): {
     const outputToolCalls = outputOf(a).flatMap((m) =>
       m.parts.flatMap((p): GenAiToolCall[] =>
         p.type === 'tool_call' && typeof p.name === 'string'
-          ? [{ name: p.name, ...(p.arguments === undefined ? {} : { arguments: p.arguments }) }]
+          ? [
+              {
+                ...toolCallId(p.id),
+                name: p.name,
+                ...(p.arguments === undefined ? {} : { arguments: p.arguments }),
+              },
+            ]
           : [],
       ),
     );

@@ -396,7 +396,7 @@ it('OpenAI Chat failed choice projection preserves healthy tool siblings', async
   i.end();
   expect(calls).toBe(1);
   expect(a.one('ai_llm_response_received').properties.output_tool_calls).toEqual([
-    { name: 'lookup', arguments: {} },
+    { id: 't', name: 'lookup', arguments: {} },
   ]);
   expect(a.response().total_tokens).toBe(3);
 });

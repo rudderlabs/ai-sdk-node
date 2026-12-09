@@ -449,6 +449,7 @@ function chatInterceptor(
                   (c?.message?.tool_calls ?? [])
                     .filter((t) => t != null)
                     .map((t) => ({
+                      id: t.id,
                       name: chatToolName(t),
                       args: chatToolArgs(t),
                     })),
@@ -580,6 +581,7 @@ function recordResponse(
             (items ?? [])
               .filter((item) => item && isToolCall(item.type))
               .map((item) => ({
+                id: item.call_id ?? item.id,
                 name: itemToolName(item),
                 args: parseToolValue(item.arguments ?? item.input),
               })),

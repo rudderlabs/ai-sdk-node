@@ -2045,6 +2045,9 @@ export class Interaction {
       content,
       spanId: currentCallDetails()?.wrapperSpan?.spanId,
     };
+    // The answer's first token, as a wrapper marks it; a failed attempt's first token is not the answer's.
+    if (recorded.timeToFirstTokenMs !== undefined && !call.errorType)
+      this.firstTokenAt(firstTokenAt);
     if (this.#pausedAt === undefined && !call.errorType) {
       if (fromSpan && this.capture.answerText) {
         this.#spanResponseText = outputText;

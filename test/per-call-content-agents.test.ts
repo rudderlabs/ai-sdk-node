@@ -136,7 +136,7 @@ describe('OpenAI Agents SDK per-call content', () => {
         { role: 'system', parts: [{ type: 'text', content: 'You are a support bot.' }] },
         { role: 'user', parts: [{ type: 'text', content: 'Where is order 7 for [email]?' }] },
       ],
-      output_tool_calls: [{ name: 'lookup_order', arguments: { orderId: '7' } }],
+      output_tool_calls: [{ id: 'call_1', name: 'lookup_order', arguments: { orderId: '7' } }],
     });
     expect(first!.properties).not.toHaveProperty('output_text');
     expect(second!.properties).toMatchObject({
@@ -173,7 +173,7 @@ describe('OpenAI Agents SDK per-call content', () => {
         { role: 'system', parts: [{ type: 'text', content: 'You are a support bot.' }] },
         { role: 'user', parts: [{ type: 'text', content: 'Where is order 7 for [email]?' }] },
       ],
-      output_tool_calls: [{ name: 'lookup_order', arguments: { orderId: '7' } }],
+      output_tool_calls: [{ id: 'call_1', name: 'lookup_order', arguments: { orderId: '7' } }],
     });
     expect(second!.properties).toMatchObject({
       call_index: 2,
@@ -479,7 +479,7 @@ describe('Claude Agent SDK per-call content', () => {
         { role: 'user', parts: [{ type: 'text', content: 'Where is order 7 for [email]?' }] },
       ],
       output_text: 'Let me look.',
-      output_tool_calls: [{ name: 'lookup_order', arguments: { orderId: '7' } }],
+      output_tool_calls: [{ id: 'tu_1', name: 'lookup_order', arguments: { orderId: '7' } }],
     });
     expect(second!.properties).toMatchObject({
       call_index: 2,

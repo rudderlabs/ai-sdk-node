@@ -101,12 +101,22 @@ export const responseOf = (parts: GenAiPart[]): unknown =>
 export const otherPart = (type: unknown): GenAiPart[] =>
   typeof type === 'string' && type !== '' ? [{ type }] : [];
 
+/** `{ id }` for a non-empty string tool-call ID, else nothing. */
+export const toolCallId = (id: unknown): { id?: string } =>
+  typeof id === 'string' && id !== '' ? { id } : {};
+
 /** Tool calls the model requested, as `output_tool_calls`; JSON-string arguments are parsed. */
 export const toolCalls = (
-  tools: ReadonlyArray<{ name?: string | undefined; args?: unknown }>,
+  tools: ReadonlyArray<{ id?: unknown; name?: string | undefined; args?: unknown }>,
 ): GenAiToolCall[] =>
   tools.flatMap((t) =>
     t.name
-      ? [{ name: t.name, ...(t.args === undefined ? {} : { arguments: parseToolValue(t.args) }) }]
+      ? [
+          {
+            ...toolCallId(t.id),
+            name: t.name,
+            ...(t.args === undefined ? {} : { arguments: parseToolValue(t.args) }),
+          },
+        ]
       : [],
   );

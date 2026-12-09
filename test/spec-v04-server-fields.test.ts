@@ -1,7 +1,7 @@
 // Spec v0.4 server fields: blocked answers, confidence, credits, per-call detail, versions,
 // MCP client tool calls and compaction.
 import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   aiContext,
   aiInteraction,
@@ -250,6 +250,58 @@ describe('per-call detail', () => {
     // No start time: no latency.
     expect(second).not.toHaveProperty('latency_ms');
     expect(second).not.toHaveProperty('call_purpose');
+  });
+
+  describe('first token as the answer TTFT', () => {
+    afterEach(() => vi.useRealTimers());
+    const atStart = () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(1_000_000);
+    };
+
+    it('takes the earliest successful call, measured from the interaction start', async () => {
+      atStart();
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, (i) => {
+        i.recordCall({
+          ...call,
+          startedAt: 1_000_200,
+          firstTokenAt: 1_000_300,
+          endedAt: 1_000_400,
+        });
+        i.recordCall({
+          ...call,
+          startedAt: 1_000_050,
+          firstTokenAt: 1_000_100,
+          endedAt: 1_000_150,
+        });
+      });
+      expect(analytics.response().time_to_first_token_ms).toBe(100);
+    });
+
+    it.each([
+      [
+        'before the interaction start',
+        { startedAt: 999_800, firstTokenAt: 999_900, endedAt: 999_950 },
+      ],
+      [
+        'of a failed call',
+        {
+          startedAt: 1_000_000,
+          firstTokenAt: 1_000_100,
+          endedAt: 1_000_150,
+          errorType: 'rate_limit',
+        },
+      ],
+    ])('ignores a first token %s', async (_, timing) => {
+      atStart();
+      const analytics = setup({ emitLlmCalls: true });
+      await aiInteraction({ userId: 'u' }, (i) => {
+        i.recordCall({ ...call, ...timing });
+      });
+      expect(analytics.one('ai_llm_response_received').properties.time_to_first_token_ms).toBe(100);
+      expect(analytics.response()).not.toHaveProperty('time_to_first_token_ms');
+    });
   });
 
   it('groups usage_breakdown by call_purpose', async () => {

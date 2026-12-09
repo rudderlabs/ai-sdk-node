@@ -35,6 +35,7 @@ import {
   otherPart,
   reasoningPart,
   textPart,
+  toolCallId,
   toolCallPart,
   toolResponsePart,
   uriPart,
@@ -365,17 +366,31 @@ function generationToolCalls(m: Record<string, unknown> | undefined): GenAiToolC
   if (!m) return [];
   return messageToolCalls(m).flatMap((p) =>
     p.type === 'tool_call' && typeof p.name === 'string'
-      ? [{ name: p.name, ...('arguments' in p ? { arguments: p.arguments } : {}) }]
+      ? [
+          {
+            ...toolCallId(p.id),
+            name: p.name,
+            ...('arguments' in p ? { arguments: p.arguments } : {}),
+          },
+        ]
       : [],
   );
 }
 
 /** Streamed tool-call chunks of one run, by index: the name and the arguments' JSON so far. */
-type ToolChunks = Map<number, { name?: string; args: string }>;
+type ToolChunks = Map<number, { id?: string; name?: string; args: string }>;
 
 const streamedToolCalls = (chunks: ToolChunks | undefined): GenAiToolCall[] =>
   [...(chunks?.values() ?? [])].flatMap((c) =>
-    c.name ? [{ name: c.name, ...(c.args ? { arguments: parseToolValue(c.args) } : {}) }] : [],
+    c.name
+      ? [
+          {
+            ...toolCallId(c.id),
+            name: c.name,
+            ...(c.args ? { arguments: parseToolValue(c.args) } : {}),
+          },
+        ]
+      : [],
   );
 
 /** What a call that never finished (error, cancel) sent and what had streamed in by then. */
@@ -869,6 +884,8 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
             const call = entry.content.toolChunks.get(index) ?? { args: '' };
             const name = str(c?.name);
             if (!call.name && name) call.name = name;
+            const id = str(c?.id);
+            if (!call.id && id) call.id = id;
             if (typeof c?.args === 'string') call.args += c.args;
             entry.content.toolChunks.set(index, call);
           }

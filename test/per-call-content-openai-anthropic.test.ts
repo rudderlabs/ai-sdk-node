@@ -93,7 +93,7 @@ describe('OpenAI Chat Completions', () => {
     expect(first).toMatchObject({
       call_index: 1,
       input_messages: [text('system', 'Be brief.'), text('user', 'Where is order 7?')],
-      output_tool_calls: [{ name: 'lookup', arguments: { id: '7' } }],
+      output_tool_calls: [{ id: 'call_1', name: 'lookup', arguments: { id: '7' } }],
     });
     expect(first).not.toHaveProperty('output_text');
     expect(second).toMatchObject({ call_index: 2, output_text: 'It shipped.' });
@@ -178,7 +178,7 @@ describe('OpenAI Chat Completions', () => {
       call_index: 1,
       input_messages: [text('user', 'Order 9?')],
       output_text: 'Let me check.',
-      output_tool_calls: [{ name: 'lookup', arguments: { id: '9' } }],
+      output_tool_calls: [{ id: 'call_9', name: 'lookup', arguments: { id: '9' } }],
     });
   });
 
@@ -264,7 +264,7 @@ describe('OpenAI Responses', () => {
         },
       ],
       output_text: 'Looking.',
-      output_tool_calls: [{ name: 'lookup', arguments: { id: '2' } }],
+      output_tool_calls: [{ id: 'call_2', name: 'lookup', arguments: { id: '2' } }],
     });
   });
 
@@ -353,7 +353,7 @@ describe('Anthropic Messages', () => {
       call_index: 1,
       input_messages: [text('system', 'Be brief.'), text('user', 'Order 2?')],
       output_text: 'Checking.',
-      output_tool_calls: [{ name: 'lookup', arguments: { id: '2' } }],
+      output_tool_calls: [{ id: 'tu_2', name: 'lookup', arguments: { id: '2' } }],
     });
     expect(second).toMatchObject({ call_index: 2, output_text: 'Done.' });
     expect(second?.input_messages).toEqual([
@@ -452,7 +452,7 @@ describe('Anthropic Messages', () => {
       call_index: 1,
       input_messages: [text('user', 'Order 9?')],
       output_text: 'Let me check.',
-      output_tool_calls: [{ name: 'lookup', arguments: { id: '9' } }],
+      output_tool_calls: [{ id: 'tu_9', name: 'lookup', arguments: { id: '9' } }],
     });
     expect(cut).toMatchObject({
       call_index: 2,

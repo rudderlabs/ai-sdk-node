@@ -342,7 +342,7 @@ function recordMessage(
           toolCalls(
             (blocks ?? [])
               .filter((b) => b?.type && TOOL_BLOCKS.has(b.type))
-              .map((b) => ({ name: b.name, args: b.input })),
+              .map((b) => ({ id: b.id, name: b.name, args: b.input })),
           ),
         )
       : undefined,

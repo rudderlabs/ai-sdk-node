@@ -28,6 +28,7 @@ import {
   otherPart,
   reasoningPart,
   textPart,
+  toolCallId,
   toolCallPart,
   toolResponsePart,
   uriPart,
@@ -332,7 +333,7 @@ function promptMessages(prompt: unknown): GenAiMessage[] {
 }
 
 const outputToolCallsOf = (calls: ToolCall[]): GenAiToolCall[] =>
-  calls.map((c) => ({ name: c.name ?? '', arguments: c.args }));
+  calls.map((c) => ({ ...toolCallId(c.id), name: c.name ?? '', arguments: c.args }));
 
 interface Observation {
   usage?: unknown;
@@ -457,6 +458,7 @@ export function rudderstackMiddleware(
                       { type: 'text', content: r.text },
                       ...(tools ?? []).map((t) => ({
                         type: 'tool_call',
+                        id: t.id,
                         name: t.name,
                         arguments: t.arguments,
                       })),

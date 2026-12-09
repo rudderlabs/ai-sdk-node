@@ -90,7 +90,7 @@ describe('vercel-ai-sdk per-call content', () => {
     expect(call!.properties).toMatchObject({
       call_index: 1,
       output_text: 'Looking it up.',
-      output_tool_calls: [{ name: 'refund', arguments: { orderId: '1' } }],
+      output_tool_calls: [{ id: 'c2', name: 'refund', arguments: { orderId: '1' } }],
       input_messages: [
         { role: 'system', parts: [{ type: 'text', content: 'You are a support bot.' }] },
         { role: 'user', parts: [{ type: 'text', content: 'Where is order 1?' }] },
@@ -210,7 +210,7 @@ describe('vercel-ai-sdk per-call content', () => {
     });
     expect(calls(analytics)[0]!.properties).toMatchObject({
       output_text: 'Hello',
-      output_tool_calls: [{ name: 'lookup', arguments: { a: 1 } }],
+      output_tool_calls: [{ id: 'c', name: 'lookup', arguments: { a: 1 } }],
       input_messages: [{ role: 'user', parts: [{ type: 'text', content: 'hi' }] }],
     });
   });
@@ -321,7 +321,7 @@ describe('langchain per-call content', () => {
     const [one, two] = calls(analytics);
     expect(one!.properties).toMatchObject({
       call_index: 1,
-      output_tool_calls: [{ name: 'lookup', arguments: { orderId: '1' } }],
+      output_tool_calls: [{ id: 'c1', name: 'lookup', arguments: { orderId: '1' } }],
     });
     expect(one!.properties).not.toHaveProperty('output_text');
     const input = one!.properties.input_messages as Array<{ role: string; parts: unknown[] }>;
@@ -398,7 +398,9 @@ describe('langchain per-call content', () => {
       handler.handleLLMNewToken('par', 0, runId);
       handler.handleLLMNewToken('tial', 0, runId);
       handler.handleLLMNewToken('', 0, runId, undefined, undefined, {
-        chunk: { message: { tool_call_chunks: [{ index: 0, name: 'lookup', args: '{"a":' }] } },
+        chunk: {
+          message: { tool_call_chunks: [{ index: 0, id: 'lc_9', name: 'lookup', args: '{"a":' }] },
+        },
       });
       handler.handleLLMNewToken('', 0, runId, undefined, undefined, {
         chunk: { message: { tool_call_chunks: [{ index: 0, args: '1}' }] } },
@@ -408,7 +410,7 @@ describe('langchain per-call content', () => {
     expect(calls(analytics)[0]!.properties).toMatchObject({
       input_messages: [{ role: 'user', parts: [{ type: 'text', content: 'hi' }] }],
       output_text: 'partial',
-      output_tool_calls: [{ name: 'lookup', arguments: { a: 1 } }],
+      output_tool_calls: [{ id: 'lc_9', name: 'lookup', arguments: { a: 1 } }],
     });
   });
 });

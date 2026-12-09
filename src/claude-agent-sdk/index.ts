@@ -47,6 +47,7 @@ import {
   otherPart,
   reasoningPart,
   textPart,
+  toolCallId,
   toolCallPart,
   toolResponsePart,
   uriPart,
@@ -369,7 +370,7 @@ function draftBlocks(
     } else if (type === 'thinking') draft.parts.push(...reasoningPart(value.thinking));
     else if (type === 'tool_use' || type === 'server_tool_use' || type === 'mcp_tool_use') {
       if (typeof value.name === 'string' && value.name)
-        draft.tools.push({ name: value.name, arguments: value.input });
+        draft.tools.push({ ...toolCallId(value.id), name: value.name, arguments: value.input });
       draft.parts.push(...toolCallPart(value.id, value.name, value.input));
       // the subagent's first message comes from the serialized block, like output_tool_calls
       const prompt = isObject(value.input) ? value.input.prompt : undefined;

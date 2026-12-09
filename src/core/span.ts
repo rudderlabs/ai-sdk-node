@@ -561,6 +561,7 @@ export function finishWrapperSpan(
                       { type: 'text', content: content.outputText },
                       ...(content.outputToolCalls ?? []).map((t) => ({
                         type: 'tool_call',
+                        id: t.id,
                         name: t.name,
                         arguments: t.arguments,
                       })),
@@ -608,6 +609,7 @@ function sendWrapperSpan(
                 : []),
               ...(content.outputToolCalls ?? []).map((t) => ({
                 type: 'tool_call',
+                id: t.id,
                 name: t.name,
                 arguments: t.arguments,
               })),

@@ -37,6 +37,7 @@ import {
 } from '../core/interaction.js';
 import { captureCallContent, type GenAiMessage, type GenAiToolCall } from '../core/call-content.js';
 import { inputMessagesOf, isRecord } from '../internal/google-genai-content.js';
+import { toolCallId } from '../core/genai-messages.js';
 import {
   usageOf,
   finishReasonOf,
@@ -176,15 +177,19 @@ function recordResponse(
   // With automatic function calling the output is the final text and every call it made, as streamed.
   const outputToolCalls: GenAiToolCall[] | undefined = interaction.capturesWrapperContent
     ? contentProjection(source, (view) =>
-        [...view.calls, ...view.answers]
-          .flatMap(partsOf)
-          .flatMap((p) =>
-            p?.functionCall?.name
-              ? [{ name: p.functionCall.name, arguments: p.functionCall.args }]
-              : p?.executableCode
-                ? [{ name: CODE_EXECUTION }]
-                : [],
-          ),
+        [...view.calls, ...view.answers].flatMap(partsOf).flatMap((p) =>
+          p?.functionCall?.name
+            ? [
+                {
+                  ...toolCallId(p.functionCall.id),
+                  name: p.functionCall.name,
+                  arguments: p.functionCall.args,
+                },
+              ]
+            : p?.executableCode
+              ? [{ name: CODE_EXECUTION }]
+              : [],
+        ),
       )
     : undefined;
   const recorded = interaction.recordCall({

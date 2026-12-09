@@ -34,6 +34,7 @@ import {
   otherPart,
   reasoningPart,
   textPart,
+  toolCallId,
   toolCallPart,
   toolResponsePart,
   uriPart,
@@ -270,7 +271,13 @@ function recordResponse(
     ? contentProjection(blocks, (blocks) =>
         (blocks ?? []).flatMap((block) =>
           block?.toolUse?.name
-            ? [{ name: block.toolUse.name, arguments: parseToolValue(block.toolUse.input) }]
+            ? [
+                {
+                  ...toolCallId(block.toolUse.toolUseId),
+                  name: block.toolUse.name,
+                  arguments: parseToolValue(block.toolUse.input),
+                },
+              ]
             : [],
         ),
       )

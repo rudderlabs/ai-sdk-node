@@ -25,6 +25,7 @@ import {
   type Interaction,
 } from '../core/interaction.js';
 import { captureCallContent, type GenAiMessage, type GenAiToolCall } from '../core/call-content.js';
+import { toolCallId } from '../core/genai-messages.js';
 import { MAX_MASKED_CODE_POINTS } from '../core/redact.js';
 import { state } from '../core/state.js';
 import { parseToolValue } from '../core/tool-rules.js';
@@ -1019,7 +1020,9 @@ export class BaseStreamObserver implements StreamObserver {
     if (!this.tools.size || !this.interaction.capturesWrapperContent) return undefined;
     return [...this.tools.entries()].flatMap(([key, original]) => {
       const t = this.capturedTools.has(key) ? this.capturedTools.get(key) : original;
-      return t?.name ? [{ name: t.name, arguments: parseToolValue(t.args) }] : [];
+      return t?.name
+        ? [{ ...toolCallId(original.id), name: t.name, arguments: parseToolValue(t.args) }]
+        : [];
     });
   }
 

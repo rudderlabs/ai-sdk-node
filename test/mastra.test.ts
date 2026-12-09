@@ -379,7 +379,7 @@ it('captures and redacts per-call text using the shared content pipeline', async
     ]),
   );
   expect(calls[0]!.properties.output_tool_calls).toEqual([
-    { name: 'lookup_order', arguments: { orderId: '1234' } },
+    { id: expect.stringMatching(/^toolu_/), name: 'lookup_order', arguments: { orderId: '1234' } },
   ]);
   await r.exporter.shutdown();
 });
