@@ -297,27 +297,23 @@ it.each(['context', 'extras', 'action details', 'resumed context', 'cookie conte
       rl_session:
         'RS_ENC_v3_eyJpZCI6MTc2MDM0MjQwMDEyMywiZXhwaXJlc0F0Ijo0MTAyNDQ0ODAwMDAwLCJ0aW1lb3V0IjoxODAwMDAwLCJhdXRvVHJhY2siOnRydWUsInNlc3Npb25TdGFydCI6dHJ1ZX0%3D',
     };
-    try {
-      if (path === 'context')
-        trackLimitReached({ ...identity, limitType: 'credits', context: guarded() });
-      if (path === 'cookie context')
-        aiContext({ cookies }, () =>
-          trackLimitReached({ ...identity, limitType: 'credits', context: guarded() }),
-        );
-      if (path === 'extras') startInteraction(identity).end({ extraProperties: guarded() });
-      if (path === 'action details')
-        trackAction({
-          ...identity,
-          interactionId: 'i',
-          actionType: 'shared',
-          actionDetails: guarded(),
-        });
-      if (path === 'resumed context') {
-        const paused = startInteraction({ ...identity, context: { keep: 's' } }).pause()!;
-        startInteraction({ resume: paused, context: guarded() }).end();
-      }
-    } catch {
-      // an SDK call never throws into the app; a thrown error here is a failure below
+    if (path === 'context')
+      trackLimitReached({ ...identity, limitType: 'credits', context: guarded() });
+    if (path === 'cookie context')
+      aiContext({ cookies }, () =>
+        trackLimitReached({ ...identity, limitType: 'credits', context: guarded() }),
+      );
+    if (path === 'extras') startInteraction(identity).end({ extraProperties: guarded() });
+    if (path === 'action details')
+      trackAction({
+        ...identity,
+        interactionId: 'i',
+        actionType: 'shared',
+        actionDetails: guarded(),
+      });
+    if (path === 'resumed context') {
+      const paused = startInteraction({ ...identity, context: { keep: 's' } }).pause()!;
+      startInteraction({ resume: paused, context: guarded() }).end();
     }
     expect(JSON.stringify(analytics.events)).not.toContain('toJSON-guarded-canary');
   },
