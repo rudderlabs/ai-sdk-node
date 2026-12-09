@@ -421,6 +421,24 @@ describe('trimInputMessages', () => {
         },
         text('user', 'last é😀 "q" \n <tag>   \u0007'),
       ],
+      // Only the leading system messages and the last one reach the string cuts: here they hold
+      // several non-system strings, ties, and one object in both a system and a tool message.
+      [
+        { role: 'system', parts: [{ type: 'text', content: shared }] },
+        text('system', 'tie1'),
+        text('user', 'dropped first'),
+        {
+          role: 'tool',
+          parts: [
+            {
+              type: 'tool_call_response',
+              id: 'c1',
+              response: ['tie1', 'é😀 longer', 'tie1', { content: shared }],
+            },
+            { type: 'text', content: 'tie1' },
+          ],
+        },
+      ],
       [text('system', 'only system'), text('system', 'tie1'), text('system', 'tie2')],
       [text('user', '😀é"\n< \u0001')],
       [
