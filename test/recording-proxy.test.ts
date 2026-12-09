@@ -164,3 +164,48 @@ it('replays and records a Bedrock event stream for the real AnthropicBedrock cli
     providerFacts(cassette),
   );
 });
+
+it('gives each completion its own ID when asked, also when the ID is split across chunks', async () => {
+  // Ollama answers every call with an ID drawn from 999 values: here, always the same one.
+  const ollama = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      if (req.url?.endsWith('stream')) {
+        res.writeHead(200, { 'content-type': 'text/event-stream' });
+        res.write('data: {"id":"chatcmpl-');
+        setTimeout(() => res.end('7","choices":[]}\n\ndata: [DONE]\n\n'), 10);
+      } else {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end('{"id":"chatcmpl-7","choices":[]}');
+      }
+    });
+  });
+  await new Promise<void>((resolve) => ollama.listen(0, '127.0.0.1', resolve));
+  const unique = await startRecordingProxy({
+    upstream: `http://127.0.0.1:${String((ollama.address() as AddressInfo).port)}`,
+    uniqueCompletionIds: true,
+  });
+  try {
+    const bodies: string[] = [];
+    for (const path of ['/json', '/json', '/stream'])
+      bodies.push(
+        await (await fetch(`${unique.url}${path}`, { method: 'POST', body: '{}' })).text(),
+      );
+    expect(bodies).toEqual([
+      '{"id":"chatcmpl-7-0","choices":[]}',
+      '{"id":"chatcmpl-7-1","choices":[]}',
+      'data: {"id":"chatcmpl-7-2","choices":[]}\n\ndata: [DONE]\n\n',
+    ]);
+    await unique.idle();
+    expect(unique.cassette().interactions.map((i) => i.response.body ?? i.response.events)).toEqual(
+      [
+        { id: 'chatcmpl-7-0', choices: [] },
+        { id: 'chatcmpl-7-1', choices: [] },
+        [{ payload: { id: 'chatcmpl-7-2', choices: [] } }, { payload: '[DONE]' }],
+      ],
+    );
+  } finally {
+    await unique.close();
+    await new Promise((resolve) => ollama.close(resolve));
+  }
+});
