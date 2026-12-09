@@ -107,6 +107,33 @@ it(
   TIMEOUT,
 );
 
+// Every event walks the app context for cycles before encoding it (SDK-7314).
+const appContext = Object.fromEntries(
+  Array.from({ length: 50 }, (_, i) => [
+    `key_${i}`,
+    { a: i, b: `value-${i}`, c: [1, 2, 3], d: { e: true } },
+  ]),
+);
+
+it(
+  'interaction/app-context',
+  () =>
+    bench({
+      id: 'interaction/app-context',
+      what: 'aiInteraction with one recordCall and a 50-key nested context',
+      sdk: () =>
+        aiInteraction({ ...user, context: appContext }, (interaction) => {
+          interaction.recordCall({
+            provider: 'openai',
+            model: 'gpt-4.1-mini',
+            inputTokens: 12,
+            outputTokens: 5,
+          });
+        }),
+    }),
+  TIMEOUT,
+);
+
 it(
   'interaction/openai',
   () => bench(openaiScenario('interaction/openai', 'one wrapped chat completion')),

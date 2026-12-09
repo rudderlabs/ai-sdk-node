@@ -140,7 +140,7 @@ export function appValues<T>(value: T): T {
   // Reuse unchanged subtrees at the same depth, charging the values their first walk counted, so
   // the bound counts every place. A deeper occurrence still needs its own depth check; accessor
   // values, like serializer output, stay deferred to JSON.
-  const unchanged = new WeakMap<object, number>(); // count * 128 + depth
+  const unchanged = new Map<object, number>(); // count * 128 + depth
   // Values the walk may still reach, as content capture counts them: a shared graph stops here.
   let left = MAX_NODES;
   const walk = (v: unknown, path: object[], root = false): unknown => {
@@ -154,71 +154,85 @@ export function appValues<T>(value: T): T {
     }
     // Proxies may supply toJSON through their get trap rather than a property descriptor.
     if (types.isProxy(v)) return v;
-    if ((JSON as typeof JSON & { isRawJSON?: (value: unknown) => boolean }).isRawJSON?.(v))
-      return v;
-    if (
-      types.isDate(v) ||
-      types.isMap(v) ||
-      types.isSet(v) ||
-      types.isBoxedPrimitive(v) ||
-      types.isAnyArrayBuffer(v) ||
-      types.isArrayBufferView(v)
-    )
-      return v;
-    // Callable or accessor toJSON properties are left for JSON.stringify to read once.
-    if (hasJsonSerializer(v)) return v;
+    // A plain object or array without toJSON needs none of the checks below.
+    const proto: unknown = Object.getPrototypeOf(v);
+    if ((proto !== Object.prototype && proto !== Array.prototype) || 'toJSON' in v) {
+      if ((JSON as typeof JSON & { isRawJSON?: (value: unknown) => boolean }).isRawJSON?.(v))
+        return v;
+      if (
+        types.isDate(v) ||
+        types.isMap(v) ||
+        types.isSet(v) ||
+        types.isBoxedPrimitive(v) ||
+        types.isAnyArrayBuffer(v) ||
+        types.isArrayBufferView(v)
+      )
+        return v;
+      // Callable or accessor toJSON properties are left for JSON.stringify to read once.
+      if (hasJsonSerializer(v)) return v;
+    }
     if (path.length >= MAX_DEPTH || path.includes(v)) return OMIT;
     const before = left;
     const depth = path.length;
     path.push(v);
     try {
       if (Array.isArray(v)) {
-        const out: unknown[] = [];
-        let changed = false;
+        // Copied only from the first element that changes; the elements before it are data.
+        let out: unknown[] | undefined;
+        const copied = (n: number): unknown[] => Array.from({ length: n }, (_, i): unknown => v[i]);
         const length = v.length;
         for (let i = 0; i < length; i++) {
           if (left <= 0) {
-            changed = true;
+            out ??= copied(i);
             break;
           }
           left--;
           const descriptor = Object.getOwnPropertyDescriptor(v, i);
           if (descriptor && !('value' in descriptor)) {
+            out ??= copied(i);
             Object.defineProperty(out, out.length, receiverBound(descriptor, v));
             continue;
           }
           const original: unknown = v[i];
           const kept = walk(original, path);
-          if (!Object.is(kept, original)) changed = true;
-          if (kept !== OMIT) out.push(kept);
+          if (!out && !Object.is(kept, original)) out = copied(i);
+          if (out && kept !== OMIT) out.push(kept);
         }
-        if (!changed) unchanged.set(v, (before - left) * 128 + depth);
-        return changed ? out : v;
+        if (!out) unchanged.set(v, (before - left) * 128 + depth);
+        return out ?? v;
       }
-      const entries: Array<[string, unknown]> = [];
-      let changed = false;
+      // Copied only from the first key that changes; accessor keys hold their place.
+      const keys = Object.keys(v);
+      let entries: Array<[string, unknown]> | undefined;
       let accessors: Map<string, PropertyDescriptor> | undefined;
-      for (const key of Object.keys(v)) {
+      const copied = (n: number): Array<[string, unknown]> =>
+        keys
+          .slice(0, n)
+          .map((key) => [
+            key,
+            accessors?.has(key) ? undefined : (v as Record<string, unknown>)[key],
+          ]);
+      for (const [i, key] of keys.entries()) {
         if (left <= 0) {
-          changed = true;
+          entries ??= copied(i);
           break;
         }
         left--;
         const descriptor = Object.getOwnPropertyDescriptor(v, key);
         if (descriptor && !('value' in descriptor)) {
           (accessors ??= new Map()).set(key, descriptor);
-          entries.push([key, undefined]);
+          entries?.push([key, undefined]);
           continue;
         }
         const source = root ? appRoots.get(v)?.get(key) : undefined;
         const original = (v as Record<string, unknown>)[key];
         const kept = walk(original, source ? [source] : path);
-        if (!Object.is(kept, original)) changed = true;
-        if (kept !== OMIT) entries.push([key, kept]);
+        if (!entries && !Object.is(kept, original)) entries = copied(i);
+        if (entries && kept !== OMIT) entries.push([key, kept]);
       }
       // Keep sharing, getters and live app mutations until the client serializes legal values.
       // Only ancestors of an omitted edge need a copy; callers copy before mutating a map.
-      if (!changed) {
+      if (!entries) {
         if (!root) unchanged.set(v, (before - left) * 128 + depth);
         return v;
       }
