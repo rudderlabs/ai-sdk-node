@@ -13,7 +13,7 @@ See [Tracing](docs/tracing.md#choose-a-setup) for product analytics and observab
 ## Install
 
 ```sh
-npm install --save-exact @rudderstack/ai@0.15.0 @rudderstack/rudder-sdk-node@3.1.1
+npm install --save-exact @rudderstack/ai @rudderstack/rudder-sdk-node
 ```
 
 `@rudderstack/rudder-sdk-node` requires 3.0.16 or a later 3.x release as an optional peer. Versions outside that range cause npm `ERESOLVE`; upgrade an older one in the same command.
