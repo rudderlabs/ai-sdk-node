@@ -354,34 +354,26 @@ function trimBefore(messages: GenAiMessage[], over: number): GenAiMessage[] | un
 }
 
 describe('trimInputMessages', () => {
-  it('empties 20,000 one-character strings of one tool response in linear time', () => {
-    const asked = text('user', 'hi');
-    const messages: GenAiMessage[] = [
-      asked,
-      {
-        role: 'tool',
-        parts: [
-          { type: 'tool_call_response', id: 'c1', response: Array<string>(20_000).fill('v') },
-        ],
-      },
-    ];
+  it('fits a tool response of 20,000 one-character strings through recordCall in linear time', () => {
+    const analytics = setup({ emitLlmCalls: true, captureContent: true });
+    const i = startInteraction({ userId: 'u' });
+    const tool: GenAiMessage = {
+      role: 'tool',
+      parts: [{ type: 'tool_call_response', id: 'c1', response: Array<string>(20_000).fill('v') }],
+    };
     const started = performance.now();
-    // The question goes whole, then each 'v' saves one byte: the first 10,000 come back empty.
-    const out = trimInputMessages(messages, bytes(asked) + 1 + 10_000);
-    const elapsed = performance.now() - started;
-    expect(elapsed).toBeLessThan(2_000);
-    expect(out).toEqual([
-      {
-        role: 'tool',
-        parts: [
-          {
-            type: 'tool_call_response',
-            id: 'c1',
-            response: [...Array<string>(10_000).fill(''), ...Array<string>(10_000).fill('v')],
-          },
-        ],
-      },
-    ]);
+    i.recordCall({
+      provider: 'openai',
+      model: 'gpt-4o-mini',
+      inputTokens: 10,
+      inputMessages: [tool],
+    });
+    i.end();
+    // The quadratic trim took 10 s to 33 s here. Even with every string emptied the messages do not
+    // fit, so the event goes without them.
+    expect(performance.now() - started).toBeLessThan(2_000);
+    const [event] = analytics.named('ai_llm_response_received');
+    expect(event?.properties).not.toHaveProperty('input_messages');
   });
 
   it('returns what the quadratic version returned, for every excess up to past the input size', () => {
