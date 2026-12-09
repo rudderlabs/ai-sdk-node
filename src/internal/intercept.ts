@@ -974,9 +974,16 @@ export class BaseStreamObserver implements StreamObserver {
     if (!this.interaction.capturesWrapperContent) return;
     const captured = this.details?.capturedValues ?? this.#capturedValues;
     const tool = this.interaction.captureCallback(() =>
-      captureValue(contentProjection(value, project), undefined, captured, captured),
+      captureValue<ReturnType<typeof project>>(
+        contentProjection(value, project),
+        undefined,
+        captured,
+        captured,
+      ),
     );
-    this.capturedTools.set(key, tool ? { ...this.capturedTools.get(key), ...tool } : undefined);
+    const prior = this.capturedTools.get(key);
+    // The first ID stays, as the tool accounting keeps it.
+    this.capturedTools.set(key, tool ? { ...prior, ...tool, id: prior?.id ?? tool.id } : undefined);
   }
 
   noteProjectedToolArgs<T>(key: string, value: T, project: (view: T) => unknown): void {
