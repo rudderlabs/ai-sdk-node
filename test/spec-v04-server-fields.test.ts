@@ -8,6 +8,7 @@ import {
   aiTask,
   errorTypeForError,
   registerPrice,
+  startInteraction,
   statusForError,
   trackAction,
   trackLimitReached,
@@ -15,6 +16,7 @@ import {
   type Confidence,
 } from '../src/index.ts';
 import { DEFAULT_OUTCOMES } from '../src/core/classify.ts';
+import { withCallDetails } from '../src/core/interaction.ts';
 import { captureWarnings, setup } from './helpers.ts';
 
 const call = {
@@ -253,7 +255,10 @@ describe('per-call detail', () => {
   });
 
   describe('first token as the answer TTFT', () => {
-    afterEach(() => vi.useRealTimers());
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    });
     const atStart = () => {
       vi.useFakeTimers({ toFake: ['Date'] });
       vi.setSystemTime(1_000_000);
@@ -301,6 +306,36 @@ describe('per-call detail', () => {
       });
       expect(analytics.one('ai_llm_response_received').properties.time_to_first_token_ms).toBe(100);
       expect(analytics.response()).not.toHaveProperty('time_to_first_token_ms');
+    });
+
+    it('ignores a call recorded while paused, even with its first token at the resume', () => {
+      atStart();
+      const analytics = setup();
+      const i = startInteraction({ userId: 'u' });
+      i.pause();
+      vi.setSystemTime(1_001_000);
+      i.recordCall({ ...call, startedAt: 1_000_900, firstTokenAt: 1_001_000, endedAt: 1_001_000 });
+      i.end();
+      expect(analytics.named('ai_response_received').at(-1)?.properties).not.toHaveProperty(
+        'time_to_first_token_ms',
+      );
+    });
+
+    it("keeps a wrapper's own mark when it records the same token in whole milliseconds", () => {
+      let now = 1_000_000.25;
+      vi.spyOn(Date, 'now').mockImplementation(() => Math.floor(now));
+      vi.spyOn(performance, 'now').mockImplementation(() => now - 999_000);
+      const analytics = setup();
+      const i = startInteraction({ userId: 'u' });
+      const startedAt = Date.now();
+      now = 1_000_100.75;
+      // What a stream observer does on its first chunk, then on finish.
+      const firstTokenAt = Date.now();
+      i.firstTokenAt();
+      now = 1_000_200.75;
+      withCallDetails({ firstTokenAt }, () => i.recordCall({ ...call, startedAt }));
+      i.end();
+      expect(analytics.response().time_to_first_token_ms).toBe(101);
     });
   });
 

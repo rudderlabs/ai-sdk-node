@@ -249,7 +249,11 @@ export interface LlmCall {
    */
   startedAt?: number | undefined;
   endedAt?: number | undefined;
-  /** When the first streamed output arrived (epoch ms), for the call's `time_to_first_token_ms`. */
+  /**
+   * When the first streamed output arrived (epoch ms), for the call's `time_to_first_token_ms`.
+   * With `startedAt` set and the token within the call, a successful call's also marks the
+   * answer's first token (earliest wins).
+   */
   firstTokenAt?: number | undefined;
   /**
    * The call's answer text: given to a configured classifier; from a span, the last successful
@@ -262,7 +266,7 @@ export interface LlmCall {
    * `input_truncated` when the size cap cut it) only with `emitLlmCalls` and `captureContent`.
    */
   inputMessages?: GenAiMessage[] | undefined;
-  /** Tool calls the model requested (`name`, JSON or JSON-string `arguments`), sent as `output_tool_calls` under the same rule. */
+  /** Tool calls the model requested (`id`, `name`, JSON or JSON-string `arguments`), sent as `output_tool_calls` under the same rule. */
   outputToolCalls?: GenAiToolCall[] | undefined;
 }
 
@@ -1996,6 +2000,7 @@ export class Interaction {
     // A retained key (restored from a snapshot) has no record to merge into.
     if (responseKey && this.#seen.has(responseKey) && !this.#seen.get(responseKey) && !liveTwin)
       return false;
+    const recordedWhilePaused = this.#pausedAt !== undefined;
     this.resume();
     const timed =
       typeof call.startedAt === 'number' &&
@@ -2045,9 +2050,11 @@ export class Interaction {
       content,
       spanId: currentCallDetails()?.wrapperSpan?.spanId,
     };
-    // The answer's first token, as a wrapper marks it; a failed attempt's first token is not the answer's.
-    if (recorded.timeToFirstTokenMs !== undefined && !call.errorType)
-      this.firstTokenAt(firstTokenAt);
+    // The answer's first token, as a wrapper marks it. A failed attempt's is not the answer's, nor is
+    // one recorded while paused. Epoch ms are whole, so a wrapper's finer mark of the same token
+    // stays unless this one is over 1 ms earlier.
+    if (recorded.timeToFirstTokenMs !== undefined && !call.errorType && !recordedWhilePaused)
+      this.firstTokenAt(firstTokenAt, 1);
     if (this.#pausedAt === undefined && !call.errorType) {
       if (fromSpan && this.capture.answerText) {
         this.#spanResponseText = outputText;
@@ -2727,12 +2734,15 @@ export class Interaction {
     this.firstTokenAt(at);
   }
 
-  /** @internal Marks the first streamed token (epoch ms, default now); the earliest mark wins. */
-  firstTokenAt(at?: number): void {
+  /**
+   * @internal Marks the first streamed token (epoch ms, default now); the earliest mark wins, or
+   * one more than `slack` ms earlier.
+   */
+  firstTokenAt(at?: number, slack = 0): void {
     if (this.ended || this.#pausedAt !== undefined) return;
     const mark = at === undefined ? performance.now() : this.#started + (at - this.#startedAt);
     if (mark < this.#started) return;
-    if (this.#firstToken === undefined || mark < this.#firstToken) this.#firstToken = mark;
+    if (this.#firstToken === undefined || mark < this.#firstToken - slack) this.#firstToken = mark;
   }
 
   /**
