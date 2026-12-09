@@ -210,3 +210,14 @@ it('nests an inherited outer wrapperLibrary, as before', () => {
     wrapperLibrary: { name: 'outer' },
   });
 });
+
+it.skipIf(!('rawJSON' in JSON))('keeps a raw JSON value beside one that has none', () => {
+  const analytics = setup();
+  const raw = (JSON as typeof JSON & { rawJSON: (text: string) => unknown }).rawJSON('123');
+  trackLimitReached({
+    ...identity,
+    limitType: 'credits',
+    context: { raw, nested: { raw }, bad: 1n },
+  });
+  expect(appContext(analytics.one('ai_limit_reached'))).toEqual({ raw: 123, nested: { raw: 123 } });
+});

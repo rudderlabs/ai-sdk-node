@@ -264,7 +264,11 @@ export function appValues<T>(value: T): T {
 const plainObject = (v: unknown): v is Record<string, unknown> => {
   if (v === null || typeof v !== 'object' || types.isProxy(v)) return false;
   const proto: unknown = Object.getPrototypeOf(v);
-  return (proto === Object.prototype || proto === null) && !hasJsonSerializer(v);
+  return (
+    (proto === Object.prototype || proto === null) &&
+    !hasJsonSerializer(v) &&
+    !(JSON as typeof JSON & { isRawJSON?: (value: unknown) => boolean }).isRawJSON?.(v)
+  );
 };
 
 /** A shallow own copy; a getter that throws leaves out only its key. */
