@@ -95,8 +95,8 @@ export function filterAppMap(
     try {
       entries.push([key, map[key]]);
     } catch (error) {
-      // A getter that throws leaves out only its key; a serializer's keeps its object unencodable.
-      if (key === 'toJSON') throw error;
+      // Removing a serializer's dependency can turn masked output into raw fields.
+      if (key === 'toJSON' || types.isProxy(map) || hasJsonSerializer(map)) throw error;
     }
   const out = Object.fromEntries(entries);
   appRoots.set(out, new Map(entries.map(([key]) => [key, appRoots.get(map)?.get(key) ?? map])));
@@ -117,7 +117,7 @@ export function mergeAppMaps(
         value = map[key];
       } catch (error) {
         // A getter that throws leaves out only its key, still masking an earlier map's value.
-        if (key === 'toJSON') throw error;
+        if (key === 'toJSON' || types.isProxy(map) || hasJsonSerializer(map)) throw error;
       }
       entries.push([key, value]);
       roots.set(key, appRoots.get(map)?.get(key) ?? map);
@@ -167,7 +167,7 @@ export function appValues<T>(value: T): T {
       }
     }
     // Proxies may supply toJSON through their get trap rather than a property descriptor.
-    if (types.isProxy(v)) return v;
+    if (types.isProxy(v) || types.isBoxedPrimitive(v)) return v;
     // A plain object or array without toJSON needs none of the checks below.
     const proto: unknown = Object.getPrototypeOf(v);
     if ((proto !== Object.prototype && proto !== Array.prototype) || 'toJSON' in v) {
@@ -177,7 +177,6 @@ export function appValues<T>(value: T): T {
         types.isDate(v) ||
         types.isMap(v) ||
         types.isSet(v) ||
-        types.isBoxedPrimitive(v) ||
         types.isAnyArrayBuffer(v) ||
         types.isArrayBufferView(v)
       )
@@ -281,11 +280,12 @@ const plainObject = (v: unknown): v is Record<string, unknown> => {
   );
 };
 
-/** A shallow own copy; a getter that throws leaves out only its key. */
+/** A shallow own copy; failed getters may be omitted only without an app serializer. */
 export function ownCopy<T extends object>(map: T): T {
   try {
     return { ...map };
-  } catch {
+  } catch (error) {
+    if (types.isProxy(map) || hasJsonSerializer(map)) throw error;
     const entries: Array<[string, unknown]> = [];
     for (const key of Object.keys(map))
       try {
