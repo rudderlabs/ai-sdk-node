@@ -166,3 +166,47 @@ it('keeps an own __proto__ key beside a value with no JSON form', () => {
     '"__proto__":{"plan":"pro"},"keep":"x"',
   );
 });
+
+it('drops only an extra property whose getter throws', () => {
+  const analytics = setup();
+  const extras = Object.defineProperty({ keep: 'x' }, 'boom', {
+    enumerable: true,
+    get() {
+      throw new Error('getter');
+    },
+  });
+  startInteraction(identity).end({ extraProperties: extras });
+  trackAction({ ...identity, interactionId: 'i', actionType: 'shared', actionDetails: extras });
+  expect(analytics.response()).toMatchObject({ keep: 'x' });
+  expect(analytics.response()).not.toHaveProperty('boom');
+  expect(analytics.one('ai_user_action').properties.action_details).toEqual({ keep: 'x' });
+});
+
+it('keeps a BigInt that has a JSON form beside one that has none', () => {
+  const analytics = setup();
+  const proto = BigInt.prototype as unknown as { toJSON?: () => string };
+  proto.toJSON = function (this: bigint) {
+    return this.toString();
+  };
+  try {
+    const bad = {
+      toJSON: () => {
+        throw new Error('bad');
+      },
+    };
+    trackLimitReached({ ...identity, limitType: 'credits', context: { n: 5n, bad, keep: 'x' } });
+  } finally {
+    delete proto.toJSON;
+  }
+  expect(appContext(analytics.one('ai_limit_reached'))).toEqual({ n: '5', keep: 'x' });
+});
+
+it('nests an inherited outer wrapperLibrary, as before', () => {
+  const analytics = setup();
+  const context = Object.create({ wrapperLibrary: { name: 'outer' } }) as Record<string, unknown>;
+  context.keep = 'x';
+  trackLimitReached({ ...identity, limitType: 'credits', context });
+  expect(analytics.one('ai_limit_reached').context.wrapperLibrary).toMatchObject({
+    wrapperLibrary: { name: 'outer' },
+  });
+});

@@ -32,8 +32,16 @@ export function messageContext(
     specVersion: SPEC_VERSION,
     integration: integration ?? 'manual',
   };
-  const app = ownCopy(appValues(context) ?? {});
-  if (app.wrapperLibrary) ours.wrapperLibrary = app.wrapperLibrary;
+  const walked = appValues(context) ?? {};
+  const app = ownCopy(walked);
+  // Read from the map, not the copy, so an outer layer's inherited wrapperLibrary nests as before.
+  let outer: unknown;
+  try {
+    outer = walked.wrapperLibrary;
+  } catch {
+    // left out
+  }
+  if (outer) ours.wrapperLibrary = outer;
   app.wrapperLibrary = ours;
   return app;
 }

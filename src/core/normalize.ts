@@ -90,9 +90,15 @@ export function filterAppMap(
   map: Record<string, unknown>,
   keep: (key: string) => boolean,
 ): Record<string, unknown> {
-  const keys = Object.keys(map).filter(keep);
-  const out = Object.fromEntries(keys.map((key) => [key, map[key]]));
-  appRoots.set(out, new Map(keys.map((key) => [key, appRoots.get(map)?.get(key) ?? map])));
+  const entries: Array<[string, unknown]> = [];
+  for (const key of Object.keys(map).filter(keep))
+    try {
+      entries.push([key, map[key]]);
+    } catch {
+      // A getter that throws leaves out only its key.
+    }
+  const out = Object.fromEntries(entries);
+  appRoots.set(out, new Map(entries.map(([key]) => [key, appRoots.get(map)?.get(key) ?? map])));
   return out;
 }
 
@@ -293,7 +299,6 @@ export function encodableEntries(map: unknown): Record<string, unknown> | undefi
     for (const key of Object.keys(m)) {
       try {
         const value = m[key];
-        if (typeof value === 'bigint') continue;
         if (left-- > 0 && plainObject(value)) {
           if (path.length < MAX_DEPTH && !path.includes(value)) entries.push([key, copy(value)]);
           continue;

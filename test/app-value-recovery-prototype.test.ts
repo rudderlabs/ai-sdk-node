@@ -1,9 +1,19 @@
+import { createRequire } from 'node:module';
 import Analytics from '@rudderstack/rudder-sdk-node';
 import { expect, it } from 'vitest';
 import { configure, startInteraction, trackAction, trackLimitReached } from '../src/index.ts';
 import { setup } from './helpers.ts';
 import { RudderStackSpanExporter } from '../src/tracing/exporter.ts';
 import { fixtureToSpan } from './tracing/helpers.ts';
+
+const require = createRequire(import.meta.url);
+const [clientMajor, clientMinor] = (
+  require('@rudderstack/rudder-sdk-node/package.json') as { version: string }
+).version
+  .split('.')
+  .map(Number);
+// beforeEnqueue arrived in @rudderstack/rudder-sdk-node 3.1.0.
+const hasBeforeEnqueue = clientMajor! > 3 || (clientMajor === 3 && clientMinor! >= 1);
 
 const identity = { userId: 'u', conversationId: 'c', interactionId: 'i' };
 const hidden = 'hidden-response-canary';
@@ -46,7 +56,7 @@ it.each([false, true])(
   },
 );
 
-it.each(['bigint', 'getter'] as const)(
+it.skipIf(!hasBeforeEnqueue).each(['bigint', 'getter'] as const)(
   'preserves privacy and wrapperLibrary through the real client after %s recovery',
   (failure) => {
     setup({ captureContent: false });
