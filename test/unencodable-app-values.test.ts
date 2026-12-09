@@ -256,3 +256,28 @@ it('drops only a throwing getter when the cookie session is merged into context'
     sessionId: 1760342400123,
   });
 });
+
+it('a throwing live getter hides the snapshot value and session it overrides', () => {
+  const analytics = setup();
+  const cookies = {
+    rl_session:
+      'RS_ENC_v3_eyJpZCI6MTc2MDM0MjQwMDEyMywiZXhwaXJlc0F0Ijo0MTAyNDQ0ODAwMDAwLCJ0aW1lb3V0IjoxODAwMDAwLCJhdXRvVHJhY2siOnRydWUsInNlc3Npb25TdGFydCI6dHJ1ZX0%3D',
+  };
+  const paused = startInteraction({
+    ...identity,
+    cookies,
+    context: { a: 'stale', keep: 's' },
+  }).pause()!;
+  analytics.events.length = 0;
+  const live = { b: 'live' };
+  for (const key of ['a', 'sessionId'])
+    Object.defineProperty(live, key, {
+      enumerable: true,
+      get() {
+        throw new Error('getter');
+      },
+    });
+  startInteraction({ resume: paused, context: live }).end();
+  expect(analytics.events.length).toBeGreaterThan(0);
+  for (const event of analytics.events) expect(appContext(event)).toEqual({ keep: 's', b: 'live' });
+});

@@ -115,7 +115,7 @@ export function mergeAppMaps(
       try {
         value = map[key];
       } catch {
-        continue; // A getter that throws leaves out only its key.
+        // A getter that throws leaves out only its key, still masking an earlier map's value.
       }
       entries.push([key, value]);
       roots.set(key, appRoots.get(map)?.get(key) ?? map);
