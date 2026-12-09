@@ -338,6 +338,19 @@ describe('per-call detail', () => {
       expect(analytics.response().time_to_first_token_ms).toBe(101);
     });
 
+    it('keeps the strictly earliest first token of separate recorded calls', async () => {
+      atStart();
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, (i) => {
+        for (const [responseId, firstTokenAt] of [
+          ['R1', 1_000_100],
+          ['R2', 1_000_099],
+        ] as const)
+          i.recordCall({ ...call, responseId, startedAt: 1_000_000, firstTokenAt, endedAt: 1_000_200 });
+      });
+      expect(analytics.response().time_to_first_token_ms).toBe(99);
+    });
+
     it("drops a call's first token when a tracing report of it fails, leaving the retry's", async () => {
       atStart();
       const analytics = setup();
