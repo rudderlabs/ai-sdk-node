@@ -4,7 +4,7 @@ export { plain, stripBinary } from './normalize.js';
 // `captureContent` and either `emitLlmCalls` or `emitSpans` opt in to GenAI per-call content.
 import { debugError } from './debug.js';
 import { maskValue, MAX_MASKED_CODE_POINTS, redactText } from './redact.js';
-import { dataUriMime, withoutQuery } from './genai-messages.js';
+import { dataUriMime } from './genai-messages.js';
 import { parseToolValue } from './tool-rules.js';
 
 /** One part of a GenAI message: `{ type: 'text', content }`, `tool_call`, `tool_call_response`... */
@@ -84,15 +84,17 @@ const dataMime = (uri: string): { mime_type?: string } => {
 
 /**
  * A masked URI without its query string and fragment: the URI's part before the first `?` or `#`,
- * masked, when that is what the masked URI has before its first `?` or `#`. Otherwise a masked value
- * runs past the cut and the URI is sent as `[secret]`. `undefined` when masking withholds the part.
+ * masked on its own, when masking the rest on its own as well gives the masked URI. Otherwise a masked
+ * value runs across the cut and the URI is sent as `[secret]`. `undefined` when masking withholds
+ * either part.
  */
 function cutUri(raw: string, masked: string): string | undefined {
   const at = raw.search(/[?#]/);
   if (at === -1) return masked;
   const head = redactText(raw.slice(0, at));
-  if (head === undefined) return undefined;
-  return head === withoutQuery(masked) ? head : '[secret]';
+  const rest = redactText(raw.slice(at));
+  if (head === undefined || rest === undefined) return undefined;
+  return head + rest === masked ? head : '[secret]';
 }
 
 /**

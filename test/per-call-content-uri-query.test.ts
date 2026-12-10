@@ -123,7 +123,7 @@ describe('URI query strings', () => {
     const a = setup({
       emitLlmCalls: true,
       captureContent: true,
-      redact: (t) => t.replaceAll('[secret]', 'MASKED'),
+      redact: (t) => t.replaceAll('[secret]', 'abc?MASKED'),
     });
     const i = startInteraction({ userId: 'u' });
     i.recordCall({
@@ -131,7 +131,7 @@ describe('URI query strings', () => {
       inputMessages: [
         {
           role: 'user',
-          parts: [{ type: 'uri', modality: 'image', uri: 'https://u:MASK?tail@h/a.png' }],
+          parts: [{ type: 'uri', modality: 'image', uri: 'https://u:abc?tail@h/a.png' }],
         },
       ],
     });

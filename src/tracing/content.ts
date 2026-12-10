@@ -3,7 +3,6 @@ import type {
   NormalizedEvent as TimedEvent,
 } from './normalized-types.js';
 import { maskValue, redactText } from '../core/redact.js';
-import { withoutQuery } from '../core/genai-messages.js';
 import { stripBinary, withoutUriQueries } from '../core/call-content.js';
 import {
   ALWAYS_STRIPPED_ATTRIBUTE_KEYS,
@@ -150,7 +149,8 @@ const httpKeys = new Set(HTTP_URL_ATTRIBUTE_KEYS);
 
 /** One URL string without its query string and fragment (`url.path` as is), masked. */
 function safeUrl(key: string, value: string): string | undefined {
-  return redactText(key === 'url.path' ? value : withoutQuery(value));
+  const cut = key === 'url.path' ? -1 : value.search(/[?#]/);
+  return redactText(cut === -1 ? value : value.slice(0, cut));
 }
 
 /** A kept URL attribute: a string, or each string of an array (others dropped); else removed. */

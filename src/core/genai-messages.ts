@@ -44,15 +44,6 @@ export const dataUriMime = (uri: string): string | undefined => {
   return mime === '' ? undefined : mime;
 };
 
-/**
- * A URL without its query string and fragment, as span URL attributes are sent: presigned URLs
- * carry credentials there.
- */
-export const withoutQuery = (url: string): string => {
-  const cut = url.search(/[?#]/);
-  return cut === -1 ? url : url.slice(0, cut);
-};
-
 /** Inline binary (base64 images, audio, files): its kind only, never the bytes. */
 export const blobPart = (modality: string, mimeType?: unknown): GenAiPart => ({
   type: 'blob',
