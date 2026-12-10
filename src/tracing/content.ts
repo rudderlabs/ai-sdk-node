@@ -263,16 +263,18 @@ export function captureSpanContent(
   const message =
     kinds.messages && content.status?.message ? redactText(content.status.message) : undefined;
   return {
-    ...mapAttributeLocations(content, (attributes) =>
-      keepByKind(attributes, kinds, false, masked, content.scopeName),
-    ),
-    attributes: keepByKind(
-      content.attributes,
-      kinds,
-      false,
-      masked || (maskedKeys ?? false),
-      content.scopeName,
-      toolSpan,
+    ...mapAttributeLocations(
+      content,
+      (attributes) => keepByKind(attributes, kinds, false, masked, content.scopeName),
+      (attributes) =>
+        keepByKind(
+          attributes,
+          kinds,
+          false,
+          masked || (maskedKeys ?? false),
+          content.scopeName,
+          toolSpan,
+        ),
     ),
     status: content.status && { code: content.status.code, ...(message ? { message } : {}) },
     events: content.events

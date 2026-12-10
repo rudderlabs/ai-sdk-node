@@ -224,42 +224,59 @@ describe('URI query strings', () => {
     ]);
   });
 
-  it('a LangChain span keeps the input its wrapped provider masked', async () => {
-    const a = setup({
-      emitSpans: true,
-      emitLlmCalls: true,
-      captureContent: true,
-      redact: (t) => (t.startsWith('hi') ? `${t}!` : t.replaceAll('MASKME', '[redacted?]')),
-    });
-    await aiInteraction({ userId: 'u' }, () =>
-      new ImageModel({}).invoke('hello', { callbacks: [new RudderStackCallbackHandler()] }),
-    );
-    const input = [
-      {
-        role: 'user',
-        parts: [
-          { type: 'uri', modality: 'image', uri: 'https://example.com/[redacted?].png' },
-          { type: 'text', content: 'hi!' },
-        ],
-      },
-    ];
-    expect(a.one('ai_llm_response_received').properties.input_messages).toEqual(input);
-    const chat = a
-      .named('ai_otel_span')
-      .find((e) => (e.properties.gen_ai as { operation_name?: string }).operation_name === 'chat')!;
-    const decode = (v: any): any =>
-      'arrayValue' in v
-        ? v.arrayValue.values.map(decode)
-        : 'kvlistValue' in v
-          ? Object.fromEntries(v.kvlistValue.values.map((p: any) => [p.key, decode(p.value)]))
-          : (Object.values(v)[0] ?? null);
-    const attr = (
-      chat.properties.otlp as any
-    ).resourceSpans[0].scopeSpans[0].spans[0].attributes.find(
-      (p: any) => p.key === 'gen_ai.input.messages',
-    );
-    expect(decode(attr.value)).toEqual(input);
-  });
+  it.each([
+    ['all span content', true],
+    ['span messages only', { default: true, spans: { messages: true, toolCalls: false } }],
+  ] as const)(
+    'a LangChain span keeps the input its wrapped provider masked (%s)',
+    async (_, captureContent) => {
+      const seen: string[] = [];
+      const errors: unknown[] = [];
+      const a = setup({
+        emitSpans: true,
+        emitLlmCalls: true,
+        captureContent,
+        onError: (e) => errors.push(e),
+        redact: (t) => {
+          seen.push(t);
+          return t.startsWith('hi') ? `${t}!` : t.replaceAll('MASKME', '[redacted?]');
+        },
+      });
+      await aiInteraction({ userId: 'u' }, () =>
+        new ImageModel({}).invoke('hello', { callbacks: [new RudderStackCallbackHandler()] }),
+      );
+      const input = [
+        {
+          role: 'user',
+          parts: [
+            { type: 'uri', modality: 'image', uri: 'https://example.com/[redacted?].png' },
+            { type: 'text', content: 'hi!' },
+          ],
+        },
+      ];
+      expect(a.one('ai_llm_response_received').properties.input_messages).toEqual(input);
+      const chat = a
+        .named('ai_otel_span')
+        .find(
+          (e) => (e.properties.gen_ai as { operation_name?: string }).operation_name === 'chat',
+        )!;
+      const decode = (v: any): any =>
+        'arrayValue' in v
+          ? v.arrayValue.values.map(decode)
+          : 'kvlistValue' in v
+            ? Object.fromEntries(v.kvlistValue.values.map((p: any) => [p.key, decode(p.value)]))
+            : (Object.values(v)[0] ?? null);
+      const attr = (
+        chat.properties.otlp as any
+      ).resourceSpans[0].scopeSpans[0].spans[0].attributes.find(
+        (p: any) => p.key === 'gen_ai.input.messages',
+      );
+      expect(decode(attr.value)).toEqual(input);
+      // The span sends the wrapper's masked messages as set: the hook never sees its own output.
+      expect(seen.filter((t) => t.includes('redacted') || t.includes('hi!'))).toEqual([]);
+      expect(errors).toEqual([]);
+    },
+  );
 
   it('input_messages is left out when the hook withholds a URI before its `?`', () => {
     const a = setup({
