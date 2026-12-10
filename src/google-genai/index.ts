@@ -118,7 +118,10 @@ function recordFunctionResponses(
   parts: Part[],
   calls: FunctionCall[] = [],
 ): void {
-  const unanswered = [...calls];
+  const identified = new Set(
+    parts.flatMap((p) => (p.functionResponse?.id ? [p.functionResponse.id] : [])),
+  );
+  const unanswered = calls.filter((c) => !c.id || !identified.has(c.id));
   for (const part of parts) {
     const fr = part.functionResponse;
     if (!fr) continue;
@@ -261,6 +264,7 @@ class Sent {
   count = 0;
   /** Function calls the call's tools answered, and their function responses. */
   calls: FunctionCall[] = [];
+  seen = new WeakSet<FunctionCall>();
   results: Part[] = [];
 }
 
@@ -316,39 +320,69 @@ function view<T extends object>(target: T, get: (prop: PropertyKey) => unknown):
  */
 function ownTools(params: unknown, chatConfig: unknown, sent: Sent): unknown {
   if (!isRecord(params)) return params;
-  const tool = (target: object): object =>
-    view(target, (prop) => {
+  const tool = (target: object): object => {
+    // Read only when a call fails, so the app's declaration isn't read more than Google reads it.
+    let declared: unknown;
+    return view(target, (prop) => {
       const value: unknown = Reflect.get(target, prop, target);
       if (typeof value !== 'function') return value;
       return (...args: unknown[]) =>
         sending.run(undefined, () => {
-          const result: unknown = (value as Method).apply(target, args);
-          if (prop !== 'callTool') return result;
+          if (prop === 'tool')
+            return Promise.resolve((value as Method).apply(target, args)).then(
+              (declaration: unknown) => {
+                declared = declaration;
+                return declaration;
+              },
+            );
+          if (prop !== 'callTool') return (value as Method).apply(target, args);
           const calls = args[0] as FunctionCall[];
-          safe(() => sent.calls.push(...calls), 'google-genai');
-          return Promise.resolve(result).then(
-            (parts: unknown) => {
-              safe(() => sent.results.push(...(parts as Part[])), 'google-genai');
-              return parts;
-            },
-            (error: unknown) => {
-              // The call fails with it; each call it answered failed, as Python's SDK reports it.
-              safe(() => {
-                const message = error instanceof Error ? error.message : String(error);
-                for (const { id, name } of calls)
+          safe(() => {
+            // Non-streaming AFC passes the same model calls to every callable tool.
+            for (const call of calls) {
+              if (sent.seen.has(call)) continue;
+              sent.seen.add(call);
+              sent.calls.push(call);
+            }
+          }, 'google-genai');
+          const fail = (error: unknown): never => {
+            safe(() => {
+              const message = error instanceof Error ? error.message : String(error);
+              const names = new Set(
+                (isRecord(declared) && Array.isArray(declared.functionDeclarations)
+                  ? declared.functionDeclarations
+                  : []
+                ).map((fn: unknown) => (isRecord(fn) ? fn.name : undefined)),
+              );
+              for (const { id, name } of calls)
+                if (name && names.has(name))
                   sent.results.push({
                     functionResponse: {
                       ...(id && { id }),
-                      ...(name && { name }),
+                      name,
                       response: { error: message },
                     },
                   });
-              }, 'google-genai');
-              throw error;
-            },
-          );
+            }, 'google-genai');
+            throw error;
+          };
+          let result: unknown;
+          try {
+            result = (value as Method).apply(target, args);
+          } catch (error) {
+            return fail(error);
+          }
+          return Promise.resolve(result).then((parts: unknown) => {
+            // `slice` reads by index: the array's iterator is Google's to consume.
+            safe(
+              () => sent.results.push(...(Array.prototype.slice.call(parts) as Part[])),
+              'google-genai',
+            );
+            return parts;
+          }, fail);
         });
     });
+  };
   const config = params.config ?? chatConfig;
   if (!isRecord(config) || !Array.isArray(config.tools) || !config.tools.some(isRecord))
     return params;

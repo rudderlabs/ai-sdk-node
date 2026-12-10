@@ -851,6 +851,166 @@ describe('wrapGoogleGenAI', () => {
     },
   );
 
+  it.each(
+    METHODS.flatMap((method) =>
+      [true, false].flatMap((ids) =>
+        ['reject', 'throw', '429', 'abort', 'timeout', 'empty'].map(
+          (end) => [method, ids, end] as const,
+        ),
+      ),
+    ),
+  )(
+    'records each %s batch call once and attributes only owned failures (IDs: %s, %s)',
+    async (method, ids, end) => {
+      const analytics = setup({
+        toolBreakdown: true,
+        eventRules: {
+          tools: { get_weather: { event: 'weather_checked' }, time: { event: 'time_checked' } },
+        },
+      });
+      const stream = method.endsWith('Stream');
+      const first = reply(
+        [
+          weather(ids ? 'w1' : undefined),
+          { functionCall: { ...(ids ? { id: 't1' } : {}), name: 'time', args: {} } },
+        ],
+        usage,
+      );
+      const route = stream ? 'google.stream' : 'google.generate';
+      llm.script(route, stream ? sse(first) : json(first));
+      if (end !== 'reject' && end !== 'throw')
+        llm.script(route, FAILURES[end as keyof typeof FAILURES]);
+      const tool: CallableTool = {
+        ...weatherTool,
+        callTool: (calls) => weatherTool.callTool(calls.filter((c) => c.name === 'get_weather')),
+      };
+      const time: CallableTool = {
+        tool: async () => ({ functionDeclarations: [{ name: 'time' }] }),
+        callTool: (calls) => {
+          if (end === 'throw') throw new Error('time failed');
+          if (end === 'reject') return Promise.reject(new Error('time failed'));
+          return Promise.resolve(
+            calls
+              .filter((c) => c.name === 'time')
+              .map((c) => ({
+                functionResponse: {
+                  ...(c.id ? { id: c.id } : {}),
+                  name: 'time',
+                  response: { output: 'noon' },
+                },
+              })),
+          );
+        },
+      };
+      const original =
+        end === 'timeout'
+          ? new GoogleGenAI({
+              apiKey: 'test-key',
+              httpOptions: { baseUrl: llm.googleBaseUrl, timeout: 200 },
+            })
+          : client();
+      await aiInteraction({ userId: 'u' }, async () => {
+        const call = invoke(wrapGoogleGenAI(original), method, { tools: [tool, time] });
+        if (stream && end === 'empty') await call;
+        else await expect(call).rejects.toThrow();
+      });
+      expect(analytics.response()).toMatchObject({
+        tool_call_count: 2,
+        tool_breakdown: expect.arrayContaining([
+          expect.objectContaining({
+            tool_name: 'get_weather',
+            call_count: 1,
+            ...(ids ? { error_count: 0 } : {}),
+          }),
+          expect.objectContaining({
+            tool_name: 'time',
+            call_count: 1,
+            ...(ids ? { error_count: end === 'reject' || end === 'throw' ? 1 : 0 } : {}),
+          }),
+        ]),
+      });
+      expect(analytics.named('weather_checked')).toHaveLength(1);
+      expect(analytics.named('time_checked')).toHaveLength(1);
+      if (ids) {
+        expect(analytics.one('weather_checked').properties).toMatchObject({
+          tool_call_id: 'w1',
+          tool_status: 'success',
+        });
+        expect(analytics.one('time_checked').properties).toMatchObject({
+          tool_call_id: 't1',
+          tool_status: end === 'reject' || end === 'throw' ? 'error' : 'success',
+        });
+      }
+    },
+  );
+
+  it.each(
+    METHODS.flatMap((method) =>
+      [false, true].flatMap((reverse) =>
+        ['answers', '429', 'abort', 'timeout', 'empty'].map(
+          (end) => [method, reverse, end] as const,
+        ),
+      ),
+    ),
+  )(
+    'reserves explicitly answered calls before %s ID-less matching (reverse: %s, %s)',
+    async (method, reverse, end) => {
+      const analytics = setup({
+        toolBreakdown: true,
+        eventRules: { tools: { get_weather: { event: 'weather_checked' } } },
+      });
+      const record = vi.spyOn(Interaction.prototype, 'recordToolResult');
+      const stream = method.endsWith('Stream');
+      const first = reply([weather('w1'), weather('w2')], usage);
+      const answer = reply([{ text: 'Done' }], usage);
+      llm.script(
+        stream ? 'google.stream' : 'google.generate',
+        stream ? sse(first) : json(first),
+        end === 'answers'
+          ? stream
+            ? sse(answer)
+            : json(answer)
+          : FAILURES[end as keyof typeof FAILURES],
+      );
+      const pending: Parameters<CallableTool['callTool']>[0] = [];
+      const tool: CallableTool = {
+        ...weatherTool,
+        callTool: async (calls) => {
+          pending.push(...calls);
+          if (pending.length < 2) return [];
+          const parts: Part[] = [
+            { functionResponse: { id: 'w1', name: 'get_weather', response: { output: 'sunny' } } },
+            { functionResponse: { name: 'get_weather', response: { error: 'unavailable' } } },
+          ];
+          return reverse ? parts.reverse() : parts;
+        },
+      };
+      const original =
+        end === 'timeout'
+          ? new GoogleGenAI({
+              apiKey: 'test-key',
+              httpOptions: { baseUrl: llm.googleBaseUrl, timeout: 200 },
+            })
+          : client();
+      await aiInteraction({ userId: 'u' }, async () => {
+        const call = invoke(wrapGoogleGenAI(original), method, { tools: [tool] });
+        if (end === 'answers' || (stream && end === 'empty')) await call;
+        else await expect(call).rejects.toThrow();
+      });
+      expect(record.mock.calls.map(([id]) => id)).toEqual(reverse ? ['w2', 'w1'] : ['w1', 'w2']);
+      expect(analytics.named('weather_checked').map((e) => e.properties)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ tool_call_id: 'w1', tool_status: 'success' }),
+          expect.objectContaining({ tool_call_id: 'w2', tool_status: 'error' }),
+        ]),
+      );
+      expect(analytics.response()).toMatchObject({
+        tool_call_count: 2,
+        tool_breakdown: [expect.objectContaining({ call_count: 2, error_count: 1 })],
+      });
+    },
+  );
+
   it.each(['generateContent', 'sendMessage'])(
     'preserves every new %s AFC outcome without recounting input history',
     async (method) => {
