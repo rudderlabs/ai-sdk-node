@@ -929,7 +929,8 @@ export class ResultRecorder {
                 : now.cost - before.cost,
           };
       // Restored from the transcript (or zeroed): no call this turn.
-      if (!d.input && !d.output && !d.cacheRead && !d.cacheWrite && !d.cost) continue;
+      if (!d.input && !d.output && !d.cacheRead && !d.cacheWrite && !d.thinking && !d.cost)
+        continue;
 
       const observed = observedByAlias.get(alias);
       rows.push({
@@ -981,7 +982,7 @@ export class ResultRecorder {
               model: g.model,
               inputTokens: g.input + g.cacheRead + g.cacheWrite,
               outputTokens: g.output,
-              ...(thinking ? { reasoningTokens: Math.min(thinking[i] ?? 0, g.output) } : {}),
+              ...(thinking ? { reasoningTokens: capThinking(thinking[i] ?? 0, g.output) } : {}),
               cachedInputTokens: g.cacheRead,
               cacheWriteTokens: g.cacheWrite,
               costUsd,
@@ -1004,7 +1005,7 @@ export class ResultRecorder {
         // SDK inputTokens excludes cache reads and writes: normalise to spec v0.4
         inputTokens: d.input + d.cacheRead + d.cacheWrite,
         outputTokens: d.output,
-        ...(d.thinking === undefined ? {} : { reasoningTokens: Math.min(d.thinking, d.output) }),
+        ...(d.thinking === undefined ? {} : { reasoningTokens: capThinking(d.thinking, d.output) }),
         cachedInputTokens: d.cacheRead,
         cacheWriteTokens: d.cacheWrite,
         // SDK-reported cost wins over registered prices; none reported leaves it to them
@@ -1263,7 +1264,7 @@ function recordGroup(interaction: Interaction, call: LlmCall, g: ObservedGroup):
       ...call,
       inputTokens: (fresh[i] ?? 0) + (cacheRead[i] ?? 0) + (cacheWrite[i] ?? 0),
       outputTokens: output[i] ?? 0,
-      reasoningTokens: thinking ? Math.min(thinking[i] ?? 0, output[i] ?? 0) : undefined,
+      reasoningTokens: thinking ? capThinking(thinking[i] ?? 0, output[i] ?? 0) : undefined,
       cachedInputTokens: cacheRead[i] ?? 0,
       cacheWriteTokens: cacheWrite[i] ?? 0,
       cacheWrite1hTokens: oneHour[i] ?? 0,
@@ -1388,6 +1389,10 @@ function allocate(total: number, preferredWeights: number[], fallbackWeights: nu
   }
   return shares.sort((a, b) => a.index - b.index).map((s) => s.value);
 }
+
+// Thinking is part of output, so never more than it, unless output is 0: then its total is unknown.
+const capThinking = (thinking: number, output: number): number =>
+  output > 0 ? Math.min(thinking, output) : thinking;
 
 // `thinkingTokens` is only on CLI versions that record it: absent means no count, never 0.
 const thinkingOf = (u: ModelUsage): number | undefined => {

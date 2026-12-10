@@ -1795,11 +1795,14 @@ export class Interaction {
     retained ??= this.#twin(call, fromSpan, startedAt, endedAt);
     const inputTokens = count(call.inputTokens);
     const outputTokens = count(call.outputTokens);
-    // Unknown stays absent; a reported 0 is kept. Never more than output, which already holds it.
+    // Unknown stays absent; a reported 0 is kept. Never more than output, which already holds it,
+    // unless output is 0: a call with reasoning has output, so 0 means its total is unknown.
     const reasoningTokens =
       call.reasoningTokens == null
         ? undefined
-        : Math.min(count(call.reasoningTokens), outputTokens);
+        : outputTokens > 0
+          ? Math.min(count(call.reasoningTokens), outputTokens)
+          : count(call.reasoningTokens);
     const cachedInputTokens = count(call.cachedInputTokens);
     const cacheWriteTokens = count(call.cacheWriteTokens);
     const cacheWrite1hTokens = Math.min(count(call.cacheWrite1hTokens), cacheWriteTokens);
