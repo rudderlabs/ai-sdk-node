@@ -1041,6 +1041,12 @@ export class BaseStreamObserver implements StreamObserver {
       this.tools.size,
       [...this.tools.values()].map((t) => ({ ...t, args: parseToolValue(t.args) })),
     );
+    this.recordToolResults();
+  }
+
+  /** Results of tools the provider SDK ran during the stream (Google automatic function calling). */
+  protected recordToolResults(): void {
+    // Other providers' streams report no tool results.
   }
 
   finish(end: StreamEnd, err?: unknown): void {
