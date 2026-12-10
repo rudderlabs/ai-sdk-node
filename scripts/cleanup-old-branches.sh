@@ -75,7 +75,8 @@ for BRANCH in $BRANCHES; do
       continue
     fi
     echo "Deleting branch: $BRANCH (last commit: $LAST_COMMIT_DATE)"
-    gh api -X DELETE "repos/{owner}/{repo}/git/refs/heads/$BRANCH" --silent || {
+    # On origin, as git push origin --delete did; gh's default repo may be another remote.
+    GH_REPO=$(git remote get-url origin) gh api -X DELETE "repos/{owner}/{repo}/git/refs/heads/$BRANCH" --silent || {
       echo "Failed to delete branch: $BRANCH"
       continue
     }
