@@ -470,25 +470,27 @@ describe('langchain per-call content', () => {
   );
 
   it.each([
-    ['fails', 'boom'],
-    ['is cancelled', 'Aborted'],
+    ['drops a fragment', 'fails', 'boom'],
+    ['drops a fragment', 'is cancelled', 'Aborted'],
+    ['reorders the fragments', 'fails', 'boom'],
+    ['reorders the fragments', 'is cancelled', 'Aborted'],
   ])(
-    'leaves out tool-call IDs it cannot match when the serializer drops a fragment and the run %s',
-    async (_end, error) => {
+    'leaves out tool-call IDs it cannot match when the serializer %s and the run %s',
+    async (view, _end, error) => {
       const analytics = setup(CONTENT);
       const handler = new RudderStackCallbackHandler();
-      const runId = `run-stream-filtered-${error}`;
+      const runId = `run-stream-unmatched-${view}-${error}`;
+      const native = [
+        { index: 0, id: 'call_a', name: 'lookup', args: '{}' },
+        { index: 1, id: 'call_b', name: 'search', args: '{}' },
+        { index: 2, id: 'call_c', name: 'weather', args: '{}' },
+      ];
+      const shown = native.map((c) => ({ id: c.id, name: c.name, args: c.args }));
       const message = {
-        tool_call_chunks: [
-          { index: 0, id: 'call_a', name: 'lookup', args: '{}' },
-          { index: 1, id: 'call_b', name: 'search', args: '{}' },
-          { index: 2, id: 'call_c', name: 'weather', args: '{}' },
-        ],
+        tool_call_chunks: native,
         toJSON: () => ({
-          tool_call_chunks: [
-            { id: 'call_a', name: 'lookup', args: '{}' },
-            { id: 'call_c', name: 'weather', args: '{}' },
-          ],
+          tool_call_chunks:
+            view === 'drops a fragment' ? [shown[0], shown[2]] : [...shown].reverse(),
         }),
       };
       await aiInteraction({ userId: 'u' }, async () => {

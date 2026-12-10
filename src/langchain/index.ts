@@ -385,8 +385,8 @@ const chunkIndex = (raw: unknown, fallback = 0): number => {
 
 /**
  * The tool-call IDs a streamed message chunk carries, by chunk index. A serialized fragment that
- * omits its optional index takes the index of the original fragment at its position, but only
- * when the serializer kept every fragment; otherwise its ID is left out.
+ * omits its optional index takes the original fragment's index only when each holds one fragment,
+ * as the match is otherwise uncertain; else its ID is left out.
  */
 function streamedChunkIds(
   m: Record<string, unknown> | undefined,
@@ -395,12 +395,12 @@ function streamedChunkIds(
   if (m?.lc === 1 && m.type === 'constructor' && Array.isArray(m.id)) m = obj(m.kwargs);
   const ids: Record<number, string> = {};
   if (Array.isArray(m?.tool_call_chunks)) {
-    const aligned = m.tool_call_chunks.length === original.length;
-    m.tool_call_chunks.forEach((raw, i) => {
+    const single = m.tool_call_chunks.length === 1 && original.length === 1;
+    for (const raw of m.tool_call_chunks) {
       const id = str(obj(raw)?.id);
-      const index = chunkIndex(raw, aligned ? chunkIndex(original[i]) : -1);
+      const index = chunkIndex(raw, single ? chunkIndex(original[0]) : -1);
       if (id && index >= 0) ids[index] ??= id;
-    });
+    }
   }
   return ids;
 }
