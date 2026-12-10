@@ -60,17 +60,13 @@ function capStrings(value: unknown, hit: { cut: boolean }): unknown {
   return value;
 }
 
-/**
- * A part never carries inline bytes: `blob` loses its `content`, a `data:` URI becomes a blob, and
- * any other URI loses its query string and fragment.
- */
+/** A part never carries inline bytes: `blob` loses its `content`, a `data:` URI becomes a blob. */
 function inlineFree(part: GenAiPart): GenAiPart {
   if (part.type === 'blob') {
     const { content: _bytes, ...rest } = part;
     return rest;
   }
-  if (part.type === 'uri' && typeof part.uri === 'string') {
-    if (!/^data:/i.test(part.uri)) return { ...part, uri: withoutQuery(part.uri) };
+  if (part.type === 'uri' && typeof part.uri === 'string' && /^data:/i.test(part.uri)) {
     const { uri, mime_type: mime, ...rest } = part;
     return {
       ...rest,
@@ -85,6 +81,26 @@ const dataMime = (uri: string): { mime_type?: string } => {
   const mime = dataUriMime(uri);
   return mime ? { mime_type: mime } : {};
 };
+
+/**
+ * Messages with each `uri` part's URL cut at its query string and fragment. Run after masking, so a
+ * masked value that spans the `?` or `#` stays masked.
+ */
+export const withoutUriQueries = (messages: unknown): unknown =>
+  Array.isArray(messages)
+    ? messages.map((m: unknown) =>
+        isObject(m) && Array.isArray(m.parts)
+          ? {
+              ...m,
+              parts: m.parts.map((p: unknown) =>
+                isObject(p) && p.type === 'uri' && typeof p.uri === 'string'
+                  ? { ...p, uri: withoutQuery(p.uri) }
+                  : p,
+              ),
+            }
+          : m,
+      )
+    : messages;
 
 /** Messages as `{ role, parts: [{ type, ... }] }`; anything else is skipped. */
 function wellFormed(messages: unknown): GenAiMessage[] {
@@ -165,7 +181,7 @@ function buildCallContent(call: {
     const hit = { cut: false };
     const masked = maskValue(capStrings(stripBinary(messages), hit)) as GenAiMessage[] | undefined;
     if (!masked) return;
-    content.inputMessages = masked;
+    content.inputMessages = withoutUriQueries(masked) as GenAiMessage[];
     if (hit.cut) content.inputTruncated = true;
   });
   attempt(() => {

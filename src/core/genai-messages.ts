@@ -44,7 +44,10 @@ export const dataUriMime = (uri: string): string | undefined => {
   return mime === '' ? undefined : mime;
 };
 
-/** A URL without its query string and fragment, as span URL attributes are sent: presigned URLs carry credentials there. */
+/**
+ * A URL without its query string and fragment, as span URL attributes are sent: presigned URLs
+ * carry credentials there.
+ */
 export const withoutQuery = (url: string): string => {
   const cut = url.search(/[?#]/);
   return cut === -1 ? url : url.slice(0, cut);
@@ -57,10 +60,7 @@ export const blobPart = (modality: string, mimeType?: unknown): GenAiPart => ({
   ...(typeof mimeType === 'string' && mimeType ? { mime_type: mimeType } : {}),
 });
 
-/**
- * A file or image given by URL, without its query string and fragment; a `data:` URI is inline
- * data, so it becomes a blob without bytes.
- */
+/** A file or image given by URL; a `data:` URI is inline data, so it becomes a blob without bytes. */
 export const uriPart = (modality: string, uri: unknown, mimeType?: unknown): GenAiPart[] => {
   if (typeof uri !== 'string' || uri === '') return [];
   if (/^data:/i.test(uri))
@@ -71,7 +71,7 @@ export const uriPart = (modality: string, uri: unknown, mimeType?: unknown): Gen
     {
       type: 'uri',
       modality,
-      uri: withoutQuery(uri),
+      uri,
       ...(typeof mimeType === 'string' && mimeType ? { mime_type: mimeType } : {}),
     },
   ];

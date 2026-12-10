@@ -4,6 +4,7 @@ import type {
 } from './normalized-types.js';
 import { maskValue, redactText } from '../core/redact.js';
 import { withoutQuery } from '../core/genai-messages.js';
+import { withoutUriQueries } from '../core/call-content.js';
 import {
   ALWAYS_STRIPPED_ATTRIBUTE_KEYS,
   ALWAYS_STRIPPED_ATTRIBUTE_PREFIXES,
@@ -87,6 +88,10 @@ export function stripContent(content: SpanContent): SpanContent {
   };
 }
 
+// Media URLs in GenAI messages are cut after masking, as captured call content is.
+const uriQueriesCut = (key: string, value: unknown): unknown =>
+  key === 'gen_ai.input.messages' ? withoutUriQueries(value) : value;
+
 function maskAttributes(
   attributes: Attributes,
   all: boolean,
@@ -104,7 +109,7 @@ function maskAttributes(
       (key === 'error.message' && isContentAttribute(key, scope))
         ? maskValue(value)
         : value;
-    if (kept !== undefined) result[key] = kept;
+    if (kept !== undefined) result[key] = uriQueriesCut(key, kept);
   }
   return result;
 }
@@ -217,7 +222,7 @@ function keepByKind(
       (key === 'error.message' && isContentAttribute(key, scope))
         ? maskValue(value)
         : value;
-    if (kept !== undefined) result[key] = kept;
+    if (kept !== undefined) result[key] = uriQueriesCut(key, kept);
   }
   return result;
 }
