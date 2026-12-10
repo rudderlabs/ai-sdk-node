@@ -1,9 +1,10 @@
 import type { SDKMessage, SDKResultMessage } from '@anthropic-ai/claude-agent-sdk';
 import { randomUUID } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
+import reasoningFixture from '../spec/fixtures/claude-reasoning-without-output-v0.1.json' with { type: 'json' };
 import restoredFixture from '../spec/fixtures/claude-restored-usage-v0.1.json' with { type: 'json' };
 import titleFixture from '../spec/fixtures/claude-title-call-v0.1.json' with { type: 'json' };
-import { trackMessages } from '../src/claude-agent-sdk/index.ts';
+import { recordClaudeResult, trackMessages } from '../src/claude-agent-sdk/index.ts';
 import { registerPrice, startInteraction } from '../src/index.ts';
 import { setup } from './helpers.ts';
 import { consumeMessages, sdkErrorStream, titleCallTurn } from './stream-helpers.ts';
@@ -152,4 +153,23 @@ describe('SDK-6031 Claude usage', () => {
       });
     },
   );
+});
+
+describe('SDK-7572 Claude thinking tokens without an output total', () => {
+  const frames = (messages: unknown[]) => {
+    const session_id = randomUUID();
+    return structuredClone(messages).map((m) => ({ ...(m as object), session_id })) as SDKMessage[];
+  };
+  describe.each([false, true])('captureContent: %s', (captureContent) => {
+    it.each(reasoningFixture.cases)('streamed: $name', async ({ messages, expected }) => {
+      const analytics = setup({ emitLlmCalls: true, captureContent });
+      await consume(trackMessages(stream(frames(messages)), { userId: 'u' }));
+      expect(analytics.response()).toMatchObject(expected);
+    });
+  });
+  it.each(reasoningFixture.cases)('standalone result: $name', ({ messages, expected }) => {
+    const analytics = setup({ emitLlmCalls: true });
+    recordClaudeResult(frames(messages).at(-1) as SDKResultMessage, { userId: 'u' });
+    expect(analytics.response()).toMatchObject(expected);
+  });
 });
