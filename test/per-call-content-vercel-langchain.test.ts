@@ -443,6 +443,32 @@ describe('langchain per-call content', () => {
     },
   );
 
+  it.each([
+    ['fails', 'boom'],
+    ['is cancelled', 'Aborted'],
+  ])(
+    'keeps each parallel tool call its ID when the serializer omits the index and the run %s',
+    async (_end, error) => {
+      const analytics = setup(CONTENT);
+      const handler = new RudderStackCallbackHandler();
+      const runId = `run-stream-parallel-${error}`;
+      const message = (index: number, id: string, name: string) => ({
+        tool_call_chunks: [{ index, id, name, args: '{}' }],
+        toJSON: () => ({ tool_call_chunks: [{ id, name, args: '{}' }] }),
+      });
+      await aiInteraction({ userId: 'u' }, async () => {
+        handler.handleChatModelStart({} as never, [[new HumanMessage('hi')]], runId);
+        for (const m of [message(0, 'call_a', 'lookup'), message(1, 'call_b', 'search')])
+          handler.handleLLMNewToken('', 0, runId, undefined, undefined, { chunk: { message: m } });
+        handler.handleLLMError(new Error(error), runId);
+      });
+      expect(calls(analytics)[0]!.properties.output_tool_calls).toEqual([
+        { id: 'call_a', name: 'lookup', arguments: {} },
+        { id: 'call_b', name: 'search', arguments: {} },
+      ]);
+    },
+  );
+
   it('marks a streamed tool-call chunk as the first token before reading its content', async () => {
     let now = 1_000_000;
     vi.spyOn(Date, 'now').mockImplementation(() => now);

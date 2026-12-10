@@ -377,16 +377,27 @@ function generationToolCalls(m: Record<string, unknown> | undefined): GenAiToolC
   );
 }
 
-/** The tool-call IDs a streamed message chunk carries, by chunk index. */
-function streamedChunkIds(m: Record<string, unknown> | undefined): Record<number, string> {
+/** A streamed tool-call fragment's index: the call it belongs to. */
+const chunkIndex = (raw: unknown, fallback = 0): number => {
+  const index = obj(raw)?.index;
+  return typeof index === 'number' ? index : fallback;
+};
+
+/**
+ * The tool-call IDs a streamed message chunk carries, by chunk index. A serialized fragment that
+ * omits its optional index takes the index of the original fragment at its position.
+ */
+function streamedChunkIds(
+  m: Record<string, unknown> | undefined,
+  original: unknown[],
+): Record<number, string> {
   if (m?.lc === 1 && m.type === 'constructor' && Array.isArray(m.id)) m = obj(m.kwargs);
   const ids: Record<number, string> = {};
   if (Array.isArray(m?.tool_call_chunks))
-    for (const raw of m.tool_call_chunks) {
-      const c = obj(raw);
-      const id = str(c?.id);
-      if (id) ids[typeof c?.index === 'number' ? c.index : 0] ??= id;
-    }
+    m.tool_call_chunks.forEach((raw, i) => {
+      const id = str(obj(raw)?.id);
+      if (id) ids[chunkIndex(raw, chunkIndex(original[i]))] ??= id;
+    });
   return ids;
 }
 
@@ -900,7 +911,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
           // IDs as the app's serializer shows them, as a finished message's are.
           const ids = entry.interaction.captureCallback(() =>
             captureValue<Record<number, string> | undefined>(
-              contentProjection(message, (view) => streamedChunkIds(obj(view))),
+              contentProjection(message, (view) => streamedChunkIds(obj(view), toolChunks)),
               undefined,
               content.capturedValues,
               content.capturedValues,
@@ -908,7 +919,7 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
           );
           for (const raw of toolChunks) {
             const c = obj(raw);
-            const index = typeof c?.index === 'number' ? c.index : 0;
+            const index = chunkIndex(c);
             const call = content.toolChunks.get(index) ?? { args: '' };
             const name = str(c?.name);
             if (!call.name && name) call.name = name;
