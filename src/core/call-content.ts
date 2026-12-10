@@ -4,7 +4,7 @@ export { plain, stripBinary } from './normalize.js';
 // `captureContent` and either `emitLlmCalls` or `emitSpans` opt in to GenAI per-call content.
 import { debugError } from './debug.js';
 import { maskValue, MAX_MASKED_CODE_POINTS, redactText } from './redact.js';
-import { dataUriMime } from './genai-messages.js';
+import { dataUriMime, withoutQuery } from './genai-messages.js';
 import { parseToolValue } from './tool-rules.js';
 
 /** One part of a GenAI message: `{ type: 'text', content }`, `tool_call`, `tool_call_response`... */
@@ -60,13 +60,17 @@ function capStrings(value: unknown, hit: { cut: boolean }): unknown {
   return value;
 }
 
-/** A part never carries inline bytes: `blob` loses its `content`, a `data:` URI becomes a blob. */
+/**
+ * A part never carries inline bytes: `blob` loses its `content`, a `data:` URI becomes a blob, and
+ * any other URI loses its query string and fragment.
+ */
 function inlineFree(part: GenAiPart): GenAiPart {
   if (part.type === 'blob') {
     const { content: _bytes, ...rest } = part;
     return rest;
   }
-  if (part.type === 'uri' && typeof part.uri === 'string' && /^data:/i.test(part.uri)) {
+  if (part.type === 'uri' && typeof part.uri === 'string') {
+    if (!/^data:/i.test(part.uri)) return { ...part, uri: withoutQuery(part.uri) };
     const { uri, mime_type: mime, ...rest } = part;
     return {
       ...rest,
