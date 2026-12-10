@@ -69,6 +69,8 @@ export type ScriptedReply =
       headers?: Record<string, string>;
       sse: Array<{ event?: string; data: unknown }>;
       hang_after?: boolean;
+      /** Close the connection after the events, mid-body. */
+      abort_after?: boolean;
     }
   | {
       status?: number;
@@ -76,7 +78,9 @@ export type ScriptedReply =
       /** AWS event-stream messages (Bedrock InvokeModel streams): `:event-type` and JSON payload. */
       eventstream: Array<{ event: string; payload: unknown }>;
     }
-  | { hang: true };
+  | { hang: true }
+  /** Close the connection without answering. */
+  | { abort: true };
 
 export interface MockLlmServerOptions {
   port?: number;
@@ -844,6 +848,7 @@ export async function startMockLlmServer(
       const scripted = route ? scripts.get(route)?.shift() : undefined;
       if (scripted) {
         if ('hang' in scripted) return; // never answer
+        if ('abort' in scripted) return void req.socket.destroy();
         if ('json' in scripted)
           return sendJson(res, scripted.status ?? 200, scripted.json, scripted.headers);
         if ('eventstream' in scripted) {
@@ -855,6 +860,10 @@ export async function startMockLlmServer(
         const sse = new Sse(res, delayMs, scripted.status, scripted.headers);
         for (const e of scripted.sse) await sse.send(e.data, e.event);
         if (scripted.hang_after) return; // keep the stream open: the client aborts mid-stream
+        if (scripted.abort_after) {
+          res.flushHeaders();
+          return void res.socket?.end();
+        }
         return sse.end();
       }
       try {

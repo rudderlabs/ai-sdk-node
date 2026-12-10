@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { captureValue, contentProjection } from '../core/capture-value.js';
 import { forcedToolName } from '../core/structured-output.js';
 import { toolResultOutcome } from '../core/tool-rules.js';
@@ -108,15 +109,29 @@ const hasCall = (parts: Part[]): boolean => parts.some((p) => p.functionCall);
 const textOf = (parts: Part[]): string =>
   (parts ?? []).map((p) => (typeof p?.text === 'string' && !p.thought ? p.text : '')).join('');
 
-/** A function response's outcome: Google's convention is an `error` key for a failure. */
-function recordFunctionResponses(interaction: Interaction, parts: Part[]): void {
+/**
+ * A function response's outcome: Google's convention is an `error` key for a failure. A response
+ * without the call's ID (MCP tools leave it out) takes it from `calls`, those answered, by name.
+ */
+function recordFunctionResponses(
+  interaction: Interaction,
+  parts: Part[],
+  calls: FunctionCall[] = [],
+): void {
+  const identified = new Set(
+    parts.flatMap((p) => (p.functionResponse?.id ? [p.functionResponse.id] : [])),
+  );
+  const unanswered = calls.filter((c) => !c.id || !identified.has(c.id));
   for (const part of parts) {
     const fr = part.functionResponse;
     if (!fr) continue;
+    let id = fr.id;
+    const answered = id ? -1 : unanswered.findIndex((c) => c.name === fr.name);
+    if (answered >= 0) id = unanswered.splice(answered, 1)[0]?.id;
     const response = fr.response ?? {};
     const error = response.error != null;
     interaction.recordToolResult(
-      fr.id,
+      id,
       toolResultOutcome({
         error,
         result: error ? response.error : 'output' in response ? response.output : response,
@@ -212,7 +227,12 @@ function recordResponse(
   });
   if (!recorded) return;
   if (calls.length) interaction.recordToolCall(calls.length, calls);
-  for (const [, result] of turns) recordFunctionResponses(interaction, partsOf(result));
+  for (const [call, result] of turns)
+    recordFunctionResponses(
+      interaction,
+      partsOf(result),
+      partsOf(call).flatMap((p) => (p.functionCall ? [p.functionCall] : [])),
+    );
 }
 
 const UNSAFE_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
@@ -239,15 +259,156 @@ function applyPartialArg(args: Record<string, unknown>, partial: PartialArg): vo
   target[leaf] = typeof value === 'string' && typeof current === 'string' ? current + value : value;
 }
 
-/** Request failures have an ApiError, an HTTP status, or a failed fetch; tool failures do not. */
-function fromRequest(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const e = err as { name?: unknown; message?: unknown; status?: unknown };
-  if (Number.isInteger(e.status)) return true;
-  if (e instanceof TypeError && e.message === 'fetch failed') return true;
-  for (let p: unknown = err; p; p = Object.getPrototypeOf(p))
-    if ((p as { constructor?: { name?: unknown } }).constructor?.name === 'ApiError') return true;
-  return false;
+/** What @google/genai did for one call: the generation requests it sent, and the tools it ran. */
+class Sent {
+  count = 0;
+  /** Function calls the call's tools answered. */
+  calls: FunctionCall[] = [];
+  seen = new WeakSet<FunctionCall>();
+  /** Each `callTool`'s calls and the parts Google sent for them. */
+  answers: Array<{ calls: FunctionCall[]; parts: Part[] }> = [];
+
+  recordResults(interaction: Interaction): void {
+    for (const { calls, parts } of this.answers)
+      safe(() => recordFunctionResponses(interaction, parts, calls), 'google-genai');
+  }
+}
+
+/** The call whose requests are being sent; none while its tools run, so theirs aren't its rounds. */
+const sending = new AsyncLocalStorage<Sent | undefined>();
+const TRACKED = Symbol('rudderstack.google-genai.requests');
+
+/**
+ * Counts each request a tracked `generateContent` sends: automatic function calling sends one per
+ * round (patched once per API client class). Streams need none: they yield every round's chunks.
+ */
+function trackRequests(models: unknown): void {
+  const client = isRecord(models) ? models.apiClient : undefined;
+  const proto: unknown = isRecord(client) ? Object.getPrototypeOf(client) : undefined;
+  if (!isRecord(proto) || proto === Object.prototype || Object.hasOwn(proto, TRACKED)) return;
+  const descriptor = Object.getOwnPropertyDescriptor(proto, 'unaryApiCall');
+  const original: unknown = descriptor?.value;
+  if (typeof original !== 'function') return;
+  Object.defineProperty(proto, 'unaryApiCall', {
+    ...descriptor,
+    value: function (this: unknown, ...args: unknown[]): unknown {
+      safe(() => {
+        const sent = sending.getStore();
+        const [url, init, , , , signal] = args as [unknown, RequestInit?, ...unknown[]];
+        // A request whose signal already aborted is rejected before it is sent.
+        const aborted = ((signal as AbortSignal | undefined) ?? init?.signal)?.aborted;
+        if (sent && !aborted && /:generateContent(\?|$)/.test(String(url))) sent.count += 1;
+      }, 'google-genai');
+      return (original as Method).apply(this, args);
+    },
+  });
+  Object.defineProperty(proto, TRACKED, { value: true });
+}
+
+/** A stand-in for `target` whose reads go through `get`; unlike a proxy of it, valid when frozen. */
+function view<T extends object>(target: T, get: (prop: PropertyKey) => unknown): T {
+  return new Proxy(Object.create(Object.getPrototypeOf(target) as object | null) as T, {
+    get: (_, prop) => get(prop),
+    set: (_, prop, value) => Reflect.set(target, prop, value),
+    deleteProperty: (_, prop) => Reflect.deleteProperty(target, prop),
+    has: (_, prop) => Reflect.has(target, prop),
+    ownKeys: () => Reflect.ownKeys(target),
+    getOwnPropertyDescriptor: (_, prop) => {
+      const descriptor = Reflect.getOwnPropertyDescriptor(target, prop);
+      return descriptor && { ...descriptor, configurable: true };
+    },
+  });
+}
+
+/**
+ * `params` whose tools run outside the call, so the requests they make aren't its rounds, and
+ * note what its callable tools answered. Views, not copies: the SDK writes back into `params`.
+ */
+function ownTools(params: unknown, chatConfig: unknown, sent: Sent): unknown {
+  if (!isRecord(params)) return params;
+  const tool = (target: object): object => {
+    // Read only when a call fails, so the app's declaration isn't read more than Google reads it.
+    let declared: unknown;
+    return view(target, (prop) => {
+      const value: unknown = Reflect.get(target, prop, target);
+      if (typeof value !== 'function') return value;
+      return (...args: unknown[]) =>
+        sending.run(undefined, () => {
+          if (prop === 'tool')
+            return Promise.resolve((value as Method).apply(target, args)).then(
+              (declaration: unknown) => {
+                declared = declaration;
+                return declaration;
+              },
+            );
+          if (prop !== 'callTool') return (value as Method).apply(target, args);
+          const calls = args[0] as FunctionCall[];
+          safe(() => {
+            // Non-streaming AFC passes the same model calls to every callable tool.
+            for (const call of calls) {
+              if (sent.seen.has(call)) continue;
+              sent.seen.add(call);
+              sent.calls.push(call);
+            }
+          }, 'google-genai');
+          const fail = (error: unknown): never => {
+            safe(() => {
+              const message = error instanceof Error ? error.message : String(error);
+              const names = new Set(
+                (isRecord(declared) && Array.isArray(declared.functionDeclarations)
+                  ? declared.functionDeclarations
+                  : []
+                ).map((fn: unknown) => (isRecord(fn) ? fn.name : undefined)),
+              );
+              sent.answers.push({
+                calls,
+                parts: calls.flatMap(({ id, name }) =>
+                  name && names.has(name)
+                    ? [
+                        {
+                          functionResponse: {
+                            ...(id && { id }),
+                            name,
+                            response: { error: message },
+                          },
+                        },
+                      ]
+                    : [],
+                ),
+              });
+            }, 'google-genai');
+            throw error;
+          };
+          let result: unknown;
+          try {
+            result = (value as Method).apply(target, args);
+          } catch (error) {
+            return fail(error);
+          }
+          return Promise.resolve(result).then((parts: unknown) => {
+            // Google spreads what callTool returns as soon as it resolves. Spread it once here, as
+            // Google does, and hand Google the copy, so the parts recorded are the ones sent. An
+            // error from the spread is the tool's, as it would be in Google's spread.
+            const copy: Part[] = [];
+            try {
+              copy.push(...(parts as Part[]));
+            } catch (error) {
+              return fail(error);
+            }
+            sent.answers.push({ calls, parts: copy });
+            return copy;
+          }, fail);
+        });
+    });
+  };
+  const config = params.config ?? chatConfig;
+  if (!isRecord(config) || !Array.isArray(config.tools) || !config.tools.some(isRecord))
+    return params;
+  const tools = config.tools.map((t: unknown) => (isRecord(t) ? tool(t) : t));
+  const own = view(config, (prop) =>
+    prop === 'tools' ? tools : Reflect.get(config, prop, config),
+  );
+  return view(params, (prop) => (prop === 'config' ? own : Reflect.get(params, prop, params)));
 }
 
 /**
@@ -267,6 +428,11 @@ class GoogleStreamObserver extends BaseStreamObserver {
   #requestCalledTool = false;
   #open: string | undefined;
   #historyTurns: Array<[Content, Content]> = [];
+  sent: Sent | undefined;
+
+  protected override recordToolResults(): void {
+    this.sent?.recordResults(this.interaction);
+  }
 
   override onChunk(raw: unknown): boolean {
     const chunk = raw as GenResponse;
@@ -333,9 +499,6 @@ class GoogleStreamObserver extends BaseStreamObserver {
       this.callCount += unseen;
       this.usageComplete = false;
     }
-    // Automatic function calling's next request is the one that failed (a tool's error is not).
-    if (end === 'error' && this.#requestFinished && this.#requestCalledTool && fromRequest(err))
-      this.callCount += 1;
     super.finish(end, err);
   }
 
@@ -390,7 +553,8 @@ type Method = (...args: unknown[]) => unknown;
 
 /**
  * Returns a tracked view of an `@google/genai` client, for the Gemini API or Vertex AI. The
- * original client is not modified; `wrapped.unwrapped` returns it.
+ * original client is not modified; `wrapped.unwrapped` returns it. To count the requests automatic
+ * function calling sends, the first wrap also patches `@google/genai`'s internal generation methods.
  *
  * Tracks `models.generateContent`, `models.generateContentStream` and the `sendMessage` /
  * `sendMessageStream` of chats from `chats.create`, including function calls (parallel ones and
@@ -404,6 +568,7 @@ export function wrapGoogleGenAI<T extends object>(
     options.provider ??
     ((client as { vertexai?: unknown }).vertexai === true ? 'gcp.vertex_ai' : 'gcp.gemini');
   const details = callOptions(options);
+  safe(() => trackRequests((client as { models?: unknown }).models), 'google-genai');
 
   const tracked = (original: Method, owner: object, stream: boolean, chatModel?: string): Method =>
     wrapperMethod((...args: unknown[]) => {
@@ -494,6 +659,12 @@ export function wrapGoogleGenAI<T extends object>(
         interaction.keepMessages(request);
         recordFunctionResponses(interaction, requestParts(request));
       }, 'google-genai');
+      const sent = new Sent();
+      const callArgs =
+        safe(
+          () => [ownTools(args[0], (owner as { config?: unknown }).config, sent), ...args.slice(1)],
+          'google-genai',
+        ) ?? args;
       const fail = (error: unknown): never => {
         safe(() => {
           const errorType = errorTypeForError(error);
@@ -514,15 +685,26 @@ export function wrapGoogleGenAI<T extends object>(
             );
             return;
           }
-          withCallDetails(callDetails, () =>
+          // Every request sent is a call, with the function calls of the rounds before the failed one.
+          const recorded = withCallDetails(callDetails, () =>
             interaction.recordCall({
               integration: INTEGRATION,
               provider,
               model,
               errorType,
               startedAt,
+              callCount: Math.max(1, sent.count),
+              errorCount: 1,
             }),
           );
+          if (recorded && sent.calls.length)
+            withCallDetails(callDetails, () => {
+              interaction.recordToolCall(
+                sent.calls.length,
+                sent.calls.map((c) => ({ id: c.id, name: c.name, args: c.args })),
+              );
+              sent.recordResults(interaction);
+            });
           markRecorded(error, errorType);
           if (ephemeral) interaction.end({ status: statusForErrorType(errorType), errorType });
         }, 'google-genai');
@@ -532,7 +714,7 @@ export function wrapGoogleGenAI<T extends object>(
       try {
         pending = withWrapperSpan(callDetails.wrapperSpan, () =>
           withCallDetails({ ...callDetails, wrapperSpan: undefined }, () =>
-            original.apply(owner, args),
+            sending.run(sent, () => original.apply(owner, callArgs)),
           ),
         );
       } catch (error) {
@@ -554,6 +736,7 @@ export function wrapGoogleGenAI<T extends object>(
                 );
                 observer.startedAt = startedAt;
                 observer.details = callDetails;
+                observer.sent = sent;
                 const params = (args[0] ?? {}) as { config?: unknown };
                 const requestConfig = params.config;
                 const chatConfig = (owner as { config?: unknown }).config;
