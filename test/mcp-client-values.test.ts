@@ -1,13 +1,18 @@
-import { httpUserAgentExtra } from './mcp-helpers.ts';
 // Client-supplied interaction_id, trace_id and client_* values through the real server wrapper
 // (spec/fixtures/mcp-traceparent-v0.1.json, spec/fixtures/mcp-client-info-v0.1.json).
 
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
+import { Server } from '@modelcontextprotocol/sdk/server/index.js';
+import {
+  ListResourceTemplatesRequestSchema,
+  ReadResourceRequestSchema,
+} from '@modelcontextprotocol/sdk/types.js';
 import {
   InMemoryTransport as V2InMemoryTransport,
   McpServer as V2McpServer,
+  Server as V2Server,
 } from '@modelcontextprotocol/server';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ConfigureOptions } from '../src/index.ts';
@@ -18,8 +23,10 @@ import {
 } from '../src/mcp/index.ts';
 import { resetMcpMemory } from '../src/mcp/memory.ts';
 import { setup, type FakeAnalytics } from './helpers.ts';
+import { httpUserAgentExtra, rpcClient } from './mcp-helpers.ts';
 
 /* eslint-disable @typescript-eslint/no-explicit-any -- raw JSON-RPC over both SDK lines' transports */
+/* eslint-disable @typescript-eslint/no-deprecated -- low-level servers exercise resource-template discovery */
 
 const UUID = '3f2c8a9e-5b1d-4c7a-9e2f-6a8b0c1d2e3f';
 const MINTED = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
@@ -61,6 +68,7 @@ async function statelessCall(
   meta: Record<string, unknown>,
   userAgent?: string,
   options: WrapMcpServerOptions = {},
+  args: Record<string, unknown> = {},
 ): Promise<FakeAnalytics> {
   const analytics = setup();
   const info = { name: 'values-mcp', version: '1.0.0' };
@@ -87,7 +95,7 @@ async function statelessCall(
     jsonrpc: '2.0',
     id: 1,
     method: 'tools/call',
-    params: { name: 'lookup', arguments: {}, _meta: meta },
+    params: { name: 'lookup', arguments: args, _meta: meta },
   } as any);
   expect((await reply).result).toEqual({ content: [] });
   await new Promise((resolve) => setImmediate(resolve));
@@ -278,8 +286,87 @@ describe('client_name, client_title and client_version', () => {
   });
 });
 
-describe.each(['v1', 'v2'] as const)('stateless client details (%s)', (sdk) => {
+describe.each(['v1', 'v2'] as const)('stateless MCP requests (%s)', (sdk) => {
   const meta = (clientInfo: object) => ({ 'io.modelcontextprotocol/clientInfo': clientInfo });
+
+  it('trims oversized values through the transport in linear time', async () => {
+    const value = `\u3000a${' '.repeat(100_000)}a\n`;
+    const started = performance.now();
+    const analytics = await statelessCall(
+      sdk,
+      {
+        ...meta({}),
+        'com.rudderstack/interaction_id': value,
+        'com.rudderstack/trace_id': value,
+        traceparent: value,
+        'io.modelcontextprotocol/aiInvocation': { model: value },
+      },
+      undefined,
+      {
+        identify: () => ({ userId: value, tokenScopes: [value] }),
+        requestContext: { intents: [value] },
+      },
+      { request_context: { intent: value.replaceAll('a', 'b') } },
+    );
+    expect(performance.now() - started).toBeLessThan(500);
+    const props = analytics.one('mcp_tool_called').properties;
+    expect(props.interaction_id).toMatch(MINTED);
+    expect(props).not.toHaveProperty('trace_id');
+    expect(props).toMatchObject({
+      intent: 'other',
+      caller_model: 'unknown',
+      tool_status: 'success',
+    });
+    expect(analytics.one('mcp_client_seen').properties.token_scopes).toEqual([
+      `a${' '.repeat(63)}`,
+    ]);
+  });
+
+  it.each([false, true])(
+    'matches oversized resource URIs through the transport in linear time (error: %s)',
+    async (error) => {
+      const analytics = setup();
+      const info = { name: 'values-mcp', version: '1.0.0' };
+      const options = { capabilities: { resources: {} } };
+      const high = sdk === 'v1' ? new Server(info, options) : new V2Server(info, options);
+      const template = 'a/{x}/b/{y}/c';
+      const list = () => ({ resourceTemplates: [{ name: 'repeated', uriTemplate: template }] });
+      const read = () => {
+        if (error) throw new Error('resource unavailable');
+        return { contents: [] };
+      };
+      if (high instanceof Server) {
+        high.setRequestHandler(ListResourceTemplatesRequestSchema, list);
+        high.setRequestHandler(ReadResourceRequestSchema, read);
+      } else {
+        high.setRequestHandler('resources/templates/list', list);
+        high.setRequestHandler('resources/read', read);
+      }
+      wrapMcpServer(high as any);
+      const [client, transport] = (
+        sdk === 'v1' ? InMemoryTransport : V2InMemoryTransport
+      ).createLinkedPair();
+      const replies = new Map<number, (message: any) => void>();
+      client.onmessage = (message: any) => replies.get(message.id)?.(message);
+      await client.start();
+      await high.connect(transport);
+      closers.push(
+        () => client.close(),
+        () => high.close(),
+      );
+      const rpc = rpcClient(client, replies);
+      expect((await rpc('resources/templates/list', {})).result).toEqual(list());
+      const started = performance.now();
+      const reply = await rpc('resources/read', { uri: `a/${'/b/'.repeat(60_000)}x` });
+      expect(performance.now() - started).toBeLessThan(500);
+      if (error) expect(reply.error.message).toBe('resource unavailable');
+      else expect(reply.result).toEqual({ contents: [] });
+      expect(analytics.one('mcp_resource_read').properties).toMatchObject({
+        resource_name: 'unknown',
+        tool_status: error ? 'error' : 'success',
+      });
+    },
+  );
 
   it('masks _meta clientInfo, including a title-only one', async () => {
     const analytics = await statelessCall(sdk, meta({ name: EMAIL_NAME, version: '2.1.0' }));
