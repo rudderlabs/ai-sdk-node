@@ -329,7 +329,7 @@ A graph that stops at `interrupt()` ends its answer with `response_status: pause
 Install the Node-only Mastra packages and register the exporter with observability:
 
 ```sh
-npm install --save-exact @rudderstack/ai@0.15.0 @mastra/core@1.81.0 @mastra/observability@1.23.0 @ai-sdk/anthropic@4.0.106
+npm install --save-exact @rudderstack/ai@0.15.0 @mastra/core@1.82.0 @mastra/observability@1.23.1 @ai-sdk/anthropic@4.0.89
 ```
 
 ```ts
