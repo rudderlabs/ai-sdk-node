@@ -19,6 +19,7 @@ import {
   sessionIdFrom,
   templateMatcher,
   traceIdFromTraceparent,
+  trimWhiteSpace,
   USER_AGENT_VERSION,
 } from '../src/mcp/util.ts';
 
@@ -212,6 +213,21 @@ describe('mcp util', () => {
     expect(m.test('destinations://d1/runs?page=2')).toBe(true);
     expect(m.test('destinations://d1/other')).toBe(false);
     expect(templateMatcher('file:///{+path}').test('file:///a/b.c')).toBe(true);
+    const two = templateMatcher('a/{x}/b/{y}/c');
+    expect(two.test('a/1/b/2/c')).toBe(true);
+    expect(two.test('a/1/b/b/2/c')).toBe(true);
+    expect(two.test('a//b/2/c')).toBe(false);
+    expect(two.test('a/1/b//c')).toBe(false);
+    expect(templateMatcher('ab{x}ba').test('aba')).toBe(false);
+    expect(templateMatcher('plain://x').test('plain://x')).toBe(true);
+  });
+
+  it('matches URI templates and trims White_Space in linear time', () => {
+    const run = ' '.repeat(100_000);
+    const started = performance.now();
+    expect(trimWhiteSpace(`\u3000a${run}a\n`)).toBe(`a${run}a`);
+    expect(templateMatcher('a/{x}/b/{y}/c').test(`a/${'/b/'.repeat(30_000)}x`)).toBe(false);
+    expect(performance.now() - started).toBeLessThan(500);
   });
 
   it('maps JSON-RPC error codes', () => {

@@ -48,7 +48,6 @@ import { registeredToolNames, registeredToolSchema } from './schemas.js';
 import { BoundedMap, BoundedSet } from '../core/bounded.js';
 import {
   MAX_LABEL_LENGTH,
-  WHITE_SPACE_TRIM,
   META_INTERACTION_ID,
   META_CLIENT_CAPABILITIES,
   META_CLIENT_INFO,
@@ -80,6 +79,7 @@ import {
   sessionIdFrom,
   str,
   templateMatcher,
+  trimWhiteSpace,
   type Json,
 } from './util.js';
 import {
@@ -460,7 +460,7 @@ function withDefaults(found: unknown, authInfo: McpAuthInfo | undefined): Resolv
       ? names(
           scopes
             .filter((s): s is string => typeof s === 'string')
-            .map((s) => s.replace(WHITE_SPACE_TRIM, ''))
+            .map((s) => trimWhiteSpace(s))
             .filter(Boolean),
         )
       : undefined,
@@ -1327,8 +1327,7 @@ class Connection {
     const out: Json = {};
     if (!isObject(value)) return out;
     const { intents, userSentiment } = this.options;
-    const intent =
-      typeof value.intent === 'string' ? value.intent.replace(WHITE_SPACE_TRIM, '') : '';
+    const intent = typeof value.intent === 'string' ? trimWhiteSpace(value.intent) : '';
     if (intents && intent) out.intent = intents.includes(intent) ? intent : 'other';
     const sentiment = str(value.user_sentiment);
     if (userSentiment && sentiment && SENTIMENTS.includes(sentiment))
@@ -1348,8 +1347,7 @@ class Connection {
   private capabilityRequested(message: Json, params: Json, ctx: RequestCtx): void {
     const args: Json = isObject(params.arguments) ? params.arguments : {};
     const known = this.options.capabilities ?? [];
-    const submitted =
-      typeof args.capability === 'string' ? args.capability.replace(WHITE_SPACE_TRIM, '') : '';
+    const submitted = typeof args.capability === 'string' ? trimWhiteSpace(args.capability) : '';
     const capability = known.includes(submitted) ? submitted : 'other';
     const props: Json = { ...ctx.base, capability };
     if (capability === 'other' && this.capture().feedbackText && typeof args.detail === 'string') {
@@ -1415,7 +1413,7 @@ class Connection {
       const props: Json = { ...ctx.base, feedback_category: args.category as string };
       if (args.tool_name !== undefined) props.feedback_tool_name = args.tool_name as string;
       if (args.category === 'feature_request' && args.capability !== undefined) {
-        const submitted = (args.capability as string).replace(WHITE_SPACE_TRIM, '');
+        const submitted = trimWhiteSpace(args.capability as string);
         props.capability = this.options.feedbackCapabilities?.includes(submitted)
           ? submitted
           : 'other';

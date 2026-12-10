@@ -16,7 +16,16 @@ export const MAX_LABEL_LENGTH = 64;
 const MAX_LIST_ITEMS = 100;
 /** Longest agent-written text (`call_reason`, `capability_detail`) sent, in code points. */
 export const MAX_TEXT_LENGTH = 200;
-export const WHITE_SPACE_TRIM = /^\p{White_Space}+|\p{White_Space}+$/gu;
+const WHITE_SPACE = /\p{White_Space}/u;
+
+/** Trims Unicode White_Space from both ends in linear time; an alternation regex is quadratic on inner runs. */
+export function trimWhiteSpace(text: string): string {
+  let start = 0;
+  let end = text.length;
+  while (start < end && WHITE_SPACE.test(text.charAt(start))) start++;
+  while (end > start && WHITE_SPACE.test(text.charAt(end - 1))) end--;
+  return text.slice(start, end);
+}
 
 export const META_INTERACTION_ID = 'com.rudderstack/interaction_id';
 const META_TRACE_ID = 'com.rudderstack/trace_id';
@@ -39,7 +48,7 @@ export function cap(text: string, max: number): string {
 
 /** An opaque wire string, trimmed of Unicode White_Space and length-capped; anything else, or a blank, is ignored. */
 export const opaque = (v: unknown, max = MAX_ID_LENGTH): string | undefined =>
-  typeof v === 'string' ? cap(v.replace(WHITE_SPACE_TRIM, ''), max) || undefined : undefined;
+  typeof v === 'string' ? cap(trimWhiteSpace(v), max) || undefined : undefined;
 
 /** Client metadata clean-up: remove Unicode Cc, then normalize Unicode White_Space and trim. */
 function cleanClient(value: unknown): string | undefined {
@@ -124,7 +133,7 @@ export function callerModel(meta: unknown): Json {
       continue; // a throwing getter is no model
     }
     if (typeof model !== 'string') continue;
-    const value = model.replace(WHITE_SPACE_TRIM, '');
+    const value = trimWhiteSpace(model);
     if (!value) continue;
     const lower = value.toLowerCase();
     const valid =
@@ -200,7 +209,7 @@ const TRACEPARENT = /^([0-9a-f]{2})-([0-9a-f]{32})-([0-9a-f]{16})-[0-9a-f]{2}(-.
  */
 export function traceIdFromTraceparent(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
-  const m = TRACEPARENT.exec(value.replace(WHITE_SPACE_TRIM, ''));
+  const m = TRACEPARENT.exec(trimWhiteSpace(value));
   const [, version, traceId = '', parentId = '', rest] = m ?? [];
   if (!m || version === 'ff' || (version === '00' && rest !== undefined)) return undefined;
   return /^0+$/.test(traceId) || /^0+$/.test(parentId) ? undefined : traceId;
@@ -212,7 +221,7 @@ const CLIENT_ID =
 /** A client-sent `_meta` ID, trimmed: kept only as a UUID or 32 hex digits, never all zeros. */
 function clientId(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
-  const id = value.replace(WHITE_SPACE_TRIM, '');
+  const id = trimWhiteSpace(value);
   return CLIENT_ID.test(id) && /[1-9A-Fa-f]/.test(id) ? id : undefined;
 }
 
@@ -353,10 +362,27 @@ export function invalidArguments(schema: unknown, args: unknown): string[] {
   return [...out];
 }
 
-/** A matcher for an RFC 6570 URI template: every `{…}` expression matches one or more characters. */
-export function templateMatcher(template: string): RegExp {
-  const literal = template.split(/\{[^}]*\}/).map(RegExp.escape);
-  return new RegExp(`^${literal.join('.+?')}$`);
+/**
+ * A matcher for an RFC 6570 URI template: every `{…}` expression matches one or more characters.
+ * Each literal takes its leftmost fit, so matching never backtracks.
+ */
+export function templateMatcher(template: string): { test(uri: string): boolean } {
+  const [first = '', ...rest] = template.split(/\{[^}]*\}/);
+  const last = rest.pop();
+  return {
+    test(uri) {
+      if (last === undefined) return uri === first;
+      if (!uri.startsWith(first) || !uri.endsWith(last)) return false;
+      const end = uri.length - last.length;
+      let at = first.length;
+      for (const part of rest) {
+        const found = uri.indexOf(part, at + 1);
+        if (found < 0 || found + part.length >= end) return false;
+        at = found + part.length;
+      }
+      return end > at;
+    },
+  };
 }
 
 /** The `error_type` of a JSON-RPC error code. */
@@ -386,7 +412,7 @@ export function closedList(values: readonly unknown[] | undefined): string[] {
   const out: string[] = [];
   for (const value of values ?? []) {
     if (typeof value !== 'string') continue;
-    const v = value.replace(WHITE_SPACE_TRIM, '');
+    const v = trimWhiteSpace(value);
     if (v && !out.includes(v)) out.push(v);
   }
   if (!out.includes('other')) out.push('other');
@@ -425,7 +451,7 @@ export const USER_AGENT_VERSION = /^[0-9][0-9A-Za-z.+-]{0,31}$/;
 export function clientFromUserAgent(
   userAgent: string | undefined,
 ): { name: string; version?: string } | undefined {
-  const product = userAgent?.replace(/^[ \t]+|[ \t]+$/g, '').split(/[ \t]/, 1)[0];
+  const product = userAgent?.match(/^[ \t]*([^ \t]+)/)?.[1];
   if (!product) return undefined;
   const slash = product.indexOf('/');
   const key = (slash < 0 ? product : product.slice(0, slash)).replace(/[A-Z]/g, (c) =>

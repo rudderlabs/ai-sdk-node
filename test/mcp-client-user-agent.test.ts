@@ -53,6 +53,12 @@ describe('clientFromUserAgent (spec/fixtures/mcp-client-user-agent-v0.1.json)', 
       },
     ).toEqual(expected ?? undefined);
   });
+
+  it('reads the first product token in linear time', () => {
+    const started = performance.now();
+    expect(clientFromUserAgent(`a${' '.repeat(100_000)}b`)).toEqual({ name: 'other' });
+    expect(performance.now() - started).toBeLessThan(500);
+  });
 });
 
 const closers: Array<() => Promise<void>> = [];

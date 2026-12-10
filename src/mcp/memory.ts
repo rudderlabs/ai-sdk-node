@@ -38,7 +38,7 @@ export interface ServerMemory {
   /** Tools that define `request_context` themselves: never stripped. */
   nativeContext: BoundedSet<string>;
   resources: BoundedMap<string, string>;
-  templates: Array<{ template: string; matcher: RegExp }>;
+  templates: Array<{ template: string; matcher: { test(uri: string): boolean } }>;
 }
 
 /**
