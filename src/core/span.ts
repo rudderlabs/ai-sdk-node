@@ -45,6 +45,8 @@ export interface SdkSpanContext {
   ended: boolean;
   parent?: SdkSpanContext | undefined;
   integrationSpan?: IntegrationSpan | undefined;
+  /** Attributes a provider wrapper set on this integration span already masked: sent as set. */
+  maskedContentKeys?: Set<string> | undefined;
   /** Start order, compared with OTel model-call spans to tell which one is nested. */
   seq?: number | undefined;
   /** Epoch ms the span really started; a framework span can be resolved lazily, after later ones. */
@@ -331,6 +333,7 @@ function sdkSpanOptions(ctx: WrapperSpan, contentMasked = false) {
   return {
     captureContent: ctx.captureContent,
     contentMasked,
+    maskedContentKeys: ctx.maskedContentKeys,
     identity: ctx.identity,
     messageContext: ctx.messageContext,
     wrapperLibrary: ctx.messageContext?.wrapperLibrary as SpanTrackWrapper | undefined,
@@ -543,34 +546,37 @@ export function finishWrapperSpan(
   if (ctx.integrationSpan) {
     safe(
       () =>
-        ctx.integrationSpan?.setAttributes({
-          'gen_ai.provider.name': call.provider,
-          'gen_ai.request.model': call.requestedModel ?? call.model,
-          'gen_ai.response.model': call.model,
-          'gen_ai.response.id': call.responseId,
-          'gen_ai.usage.input_tokens': call.usageKnown === false ? undefined : call.inputTokens,
-          'gen_ai.usage.output_tokens': call.usageKnown === false ? undefined : call.outputTokens,
-          'http.response.status_code': httpStatus,
-          ...((ctx.captureContent.messages || ctx.captureContent.toolCalls) && content
-            ? {
-                'gen_ai.input.messages': content.inputMessages,
-                'gen_ai.output.messages': [
-                  {
-                    role: 'assistant',
-                    parts: [
-                      { type: 'text', content: content.outputText },
-                      ...(content.outputToolCalls ?? []).map((t) => ({
-                        type: 'tool_call',
-                        id: t.id,
-                        name: t.name,
-                        arguments: t.arguments,
-                      })),
-                    ],
-                  },
-                ],
-              }
-            : {}),
-        }),
+        ctx.integrationSpan?.setAttributes(
+          {
+            'gen_ai.provider.name': call.provider,
+            'gen_ai.request.model': call.requestedModel ?? call.model,
+            'gen_ai.response.model': call.model,
+            'gen_ai.response.id': call.responseId,
+            'gen_ai.usage.input_tokens': call.usageKnown === false ? undefined : call.inputTokens,
+            'gen_ai.usage.output_tokens': call.usageKnown === false ? undefined : call.outputTokens,
+            'http.response.status_code': httpStatus,
+            ...((ctx.captureContent.messages || ctx.captureContent.toolCalls) && content
+              ? {
+                  'gen_ai.input.messages': content.inputMessages,
+                  'gen_ai.output.messages': [
+                    {
+                      role: 'assistant',
+                      parts: [
+                        { type: 'text', content: content.outputText },
+                        ...(content.outputToolCalls ?? []).map((t) => ({
+                          type: 'tool_call',
+                          id: t.id,
+                          name: t.name,
+                          arguments: t.arguments,
+                        })),
+                      ],
+                    },
+                  ],
+                }
+              : {}),
+          },
+          true,
+        ),
       'integration.wrapper',
     );
     ctx.ended = true;
@@ -829,11 +835,13 @@ function keptAttributes(
   );
 }
 
+const WRAPPER_CONTENT_KEYS = new Set(['gen_ai.input.messages', 'gen_ai.output.messages']);
 /** @internal Framework-owned spans; callbacks remain synchronous. */
 export interface IntegrationSpan {
   ctx: WrapperSpan;
   operation: 'invoke_agent' | 'execute_tool' | 'retrieval' | 'chat';
-  setAttributes(attributes: Record<string, unknown>): void;
+  /** `masked`: a provider wrapper's attributes, its messages already masked. */
+  setAttributes(attributes: Record<string, unknown>, masked?: boolean): void;
   end(error?: unknown, endedAt?: number): void;
   detachFromInteraction(): void;
   /** Detach attributes with the framework report's current capture pass. @internal */
@@ -906,17 +914,21 @@ export function beginIntegrationSpan(
       detachFromInteraction() {
         detach();
       },
-      setAttributes(more) {
+      setAttributes(more, masked = false) {
         safe(() => {
-          if (!ctx.ended)
+          if (!ctx.ended) {
+            const set = Object.entries(suppressed(ctx) ? completionAttributes(more) : more).filter(
+              ([, value]) => value !== undefined,
+            );
             attributes = {
               ...(suppressed(ctx) ? completionAttributes(attributes) : attributes),
-              ...Object.fromEntries(
-                Object.entries(suppressed(ctx) ? completionAttributes(more) : more).filter(
-                  ([, value]) => value !== undefined,
-                ),
-              ),
+              ...Object.fromEntries(set),
             };
+            for (const [key] of set)
+              if (masked && WRAPPER_CONTENT_KEYS.has(key))
+                (ctx.maskedContentKeys ??= new Set()).add(key);
+              else ctx.maskedContentKeys?.delete(key);
+          }
           ctx.spanAttributes = {
             ...attributes,
             'gen_ai.operation.name': operation,

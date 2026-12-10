@@ -3,6 +3,7 @@ import type {
   NormalizedEvent as TimedEvent,
 } from './normalized-types.js';
 import { maskValue, redactText } from '../core/redact.js';
+import { stripBinary, withoutUriQueries } from '../core/call-content.js';
 import {
   ALWAYS_STRIPPED_ATTRIBUTE_KEYS,
   ALWAYS_STRIPPED_ATTRIBUTE_PREFIXES,
@@ -56,10 +57,11 @@ function stripAttributes(attributes: Attributes, scope?: string): Attributes {
 function mapAttributeLocations(
   content: SpanContent,
   transform: (attributes: Attributes) => Attributes,
+  own = transform,
 ): SpanContent {
   return {
     ...content,
-    attributes: transform(content.attributes),
+    attributes: own(content.attributes),
     resourceAttributes: content.resourceAttributes && transform(content.resourceAttributes),
     scopeAttributes: content.scopeAttributes && transform(content.scopeAttributes),
     links: content.links?.map((link) => ({
@@ -86,24 +88,36 @@ export function stripContent(content: SpanContent): SpanContent {
   };
 }
 
+/** Content masked before export: all of it, or the span attributes a provider wrapper set. */
+type Masked = boolean | ReadonlySet<string>;
+const isMasked = (masked: Masked, key: string): boolean =>
+  typeof masked === 'boolean' ? masked : masked.has(key);
+
+// Media URLs in GenAI messages are cut after masking, as captured call content is; content masked
+// before export was cut then.
+const uriQueriesCut = (key: string, value: unknown, kept: unknown, masked: boolean): unknown =>
+  key === 'gen_ai.input.messages' && !masked ? withoutUriQueries(stripBinary(value), kept) : kept;
+
 function maskAttributes(
   attributes: Attributes,
   all: boolean,
-  masked = false,
+  masked: Masked = false,
   scope?: string,
 ): Attributes {
   const result: Attributes = {};
   for (const [key, value] of Object.entries(attributes)) {
     if (alwaysStripped(key)) continue;
+    const own = isMasked(masked, key);
     const kept =
-      (!masked && (all || isContentAttribute(key, scope))) ||
+      (!own && (all || isContentAttribute(key, scope))) ||
       key === 'exception.message' ||
       key === 'exception.stacktrace' ||
       // Mirascope's native error text, like exception.message, is masked even in masked content.
       (key === 'error.message' && isContentAttribute(key, scope))
         ? maskValue(value)
         : value;
-    if (kept !== undefined) result[key] = kept;
+    const cut = kept === undefined ? undefined : uriQueriesCut(key, value, kept, own);
+    if (cut !== undefined) result[key] = cut;
   }
   return result;
 }
@@ -112,11 +126,18 @@ function maskAttributes(
  * Captured content as sent: every string inside content attributes and attributes of content
  * events is masked like other opt-in text; any withheld string removes the whole attribute.
  */
-export function maskContent(content: SpanContent, masked = false): SpanContent {
+export function maskContent(
+  content: SpanContent,
+  masked = false,
+  maskedKeys?: ReadonlySet<string>,
+): SpanContent {
   const message = content.status?.message ? redactText(content.status.message) : undefined;
   return {
-    ...mapAttributeLocations(content, (attributes) =>
-      maskAttributes(attributes, false, masked, content.scopeName),
+    ...mapAttributeLocations(
+      content,
+      (attributes) => maskAttributes(attributes, false, masked, content.scopeName),
+      (attributes) =>
+        maskAttributes(attributes, false, masked || (maskedKeys ?? false), content.scopeName),
     ),
     status: content.status && {
       code: content.status.code,
@@ -190,7 +211,7 @@ function keepByKind(
   attributes: Attributes,
   kinds: SpanCapture,
   all: boolean,
-  masked: boolean,
+  masked: Masked,
   scope?: string,
   toolSpan = false,
 ): Attributes {
@@ -210,14 +231,16 @@ function keepByKind(
     }
     const toolCall = !all && (toolCallKeys.has(key) || (toolSpan && !ERROR_KEYS.has(key)));
     if (!(toolCall ? kinds.toolCalls : kinds.messages)) continue;
+    const own = isMasked(masked, key);
     const kept =
-      !masked ||
+      !own ||
       key === 'exception.message' ||
       key === 'exception.stacktrace' ||
       (key === 'error.message' && isContentAttribute(key, scope))
         ? maskValue(value)
         : value;
-    if (kept !== undefined) result[key] = kept;
+    const cut = kept === undefined ? undefined : uriQueriesCut(key, value, kept, own);
+    if (cut !== undefined) result[key] = cut;
   }
   return result;
 }
@@ -230,19 +253,29 @@ export function captureSpanContent(
   content: SpanContent,
   kinds: SpanCapture,
   masked = false,
+  maskedKeys?: ReadonlySet<string>,
 ): SpanContent {
   if (!kinds.http) {
     if (!kinds.messages && !kinds.toolCalls) return stripContent(content);
-    if (kinds.messages && kinds.toolCalls) return maskContent(content, masked);
+    if (kinds.messages && kinds.toolCalls) return maskContent(content, masked, maskedKeys);
   }
   const toolSpan = isToolSpan(content.attributes);
   const message =
     kinds.messages && content.status?.message ? redactText(content.status.message) : undefined;
   return {
-    ...mapAttributeLocations(content, (attributes) =>
-      keepByKind(attributes, kinds, false, masked, content.scopeName),
+    ...mapAttributeLocations(
+      content,
+      (attributes) => keepByKind(attributes, kinds, false, masked, content.scopeName),
+      (attributes) =>
+        keepByKind(
+          attributes,
+          kinds,
+          false,
+          masked || (maskedKeys ?? false),
+          content.scopeName,
+          toolSpan,
+        ),
     ),
-    attributes: keepByKind(content.attributes, kinds, false, masked, content.scopeName, toolSpan),
     status: content.status && { code: content.status.code, ...(message ? { message } : {}) },
     events: content.events
       .filter((event) => kinds.messages || !isContentEvent(event.name))

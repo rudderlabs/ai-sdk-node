@@ -3,7 +3,8 @@ import { Budget, plain, stripBinary, stripEach } from './normalize.js';
 export { plain, stripBinary } from './normalize.js';
 // `captureContent` and either `emitLlmCalls` or `emitSpans` opt in to GenAI per-call content.
 import { debugError } from './debug.js';
-import { maskValue, MAX_MASKED_CODE_POINTS, redactText } from './redact.js';
+import { maskBuiltIn, maskValue, MAX_MASKED_CODE_POINTS, redactText } from './redact.js';
+import { state } from './state.js';
 import { dataUriMime } from './genai-messages.js';
 import { parseToolValue } from './tool-rules.js';
 
@@ -82,6 +83,62 @@ const dataMime = (uri: string): { mime_type?: string } => {
   return mime ? { mime_type: mime } : {};
 };
 
+/**
+ * A masked URI without its query string and fragment: the URI's part before the first `?` or `#`,
+ * masked on its own, when masking the rest on its own as well gives the masked URI. Otherwise a masked
+ * value runs across the cut and the URI is sent as `[secret]`. `undefined` when masking withholds
+ * either part.
+ */
+function cutUri(raw: string, masked: string): string | undefined {
+  const at = raw.search(/[?#]/);
+  if (at === -1) return masked;
+  // Built-in patterns first, so the redact hook never sees a piece of a value they hide whole.
+  if (
+    state.config.redact !== false &&
+    maskBuiltIn(raw.slice(0, at)) + maskBuiltIn(raw.slice(at)) !== maskBuiltIn(raw)
+  )
+    return '[secret]';
+  const head = redactText(raw.slice(0, at));
+  const rest = redactText(raw.slice(at));
+  if (head === undefined || rest === undefined) return undefined;
+  return head + rest === masked ? head : '[secret]';
+}
+
+/**
+ * Masked messages with each `uri` part's URL cut at its query string and fragment. `raw` is the same
+ * messages before masking: it says which parts are `uri` parts (a redact hook can change `type`).
+ * `undefined` when masking withholds a cut URL, as for any withheld string.
+ */
+export function withoutUriQueries(raw: unknown, masked: unknown): unknown {
+  if (!Array.isArray(raw) || !Array.isArray(masked)) return masked;
+  let withheld = false;
+  const messages = masked.map((m: unknown, i) => {
+    const r: unknown = raw[i];
+    if (!isObject(m) || !Array.isArray(m.parts) || !isObject(r) || !Array.isArray(r.parts))
+      return m;
+    const rawParts: unknown[] = r.parts;
+    return {
+      ...m,
+      parts: m.parts.map((p: unknown, j) => {
+        const rp = rawParts[j];
+        if (
+          isObject(p) &&
+          typeof p.uri === 'string' &&
+          isObject(rp) &&
+          rp.type === 'uri' &&
+          typeof rp.uri === 'string'
+        ) {
+          const uri = cutUri(rp.uri, p.uri);
+          if (uri === undefined) withheld = true;
+          return { ...p, uri };
+        }
+        return p;
+      }),
+    };
+  });
+  return withheld ? undefined : messages;
+}
+
 /** Messages as `{ role, parts: [{ type, ... }] }`; anything else is skipped. */
 function wellFormed(messages: unknown): GenAiMessage[] {
   if (!Array.isArray(messages)) return [];
@@ -159,9 +216,12 @@ function buildCallContent(call: {
     const messages = wellFormed(plain(call.inputMessages));
     if (!messages.length) return;
     const hit = { cut: false };
-    const masked = maskValue(capStrings(stripBinary(messages), hit)) as GenAiMessage[] | undefined;
+    const capped = capStrings(stripBinary(messages), hit);
+    const masked = maskValue(capped) as GenAiMessage[] | undefined;
     if (!masked) return;
-    content.inputMessages = masked;
+    const kept = withoutUriQueries(capped, masked) as GenAiMessage[] | undefined;
+    if (!kept) return;
+    content.inputMessages = kept;
     if (hit.cut) content.inputTruncated = true;
   });
   attempt(() => {

@@ -812,7 +812,7 @@ const CASES: Case[] = [
   {
     name: 'per_call_content_data_uri_never_sent',
     description:
-      'A data: URI image (OpenInference image.url, or a gen_ai uri part) is sent as a blob part with its media type and no bytes; blob parts lose their content; a https URL stays a uri part.',
+      'A data: URI image (OpenInference image.url, or a gen_ai uri part) is sent as a blob part with its media type and no bytes; blob parts lose their content; a https URL stays a uri part without its query string and fragment.',
     config: { emitLlmCalls: true, captureContent: true, perCallContent: true, prices: PRICES },
     interaction: INTERACTION,
     steps: [
@@ -826,7 +826,7 @@ const CASES: Case[] = [
           'data:image/png;base64,SECRETIMAGEBYTES',
         'llm.input_messages.0.message.contents.2.message_content.type': 'image',
         'llm.input_messages.0.message.contents.2.message_content.image.image.url':
-          'https://example.com/a.png',
+          'https://example.com/a.png?X-Amz-Signature=SECRETSIG#frag',
       }),
       span('chat gpt-5', 1000, 1900, {
         ...openaiChat({ 'gen_ai.response.id': 'chatcmpl-2' }),
