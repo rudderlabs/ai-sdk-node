@@ -1,0 +1,14 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Fake keys and tokens the shared masking fixture must replace"
+paths = ['''^spec/fixtures/redaction-v0\.1\.json$''']
+
+[[allowlists]]
+description = "Fake credentials in tests"
+regexes = [
+  '''^mcpc_7Hq2Lx9P$''',
+  '''^sk-live-0123456789abcdef$''',
+  '''^sk-test-0123456789abcdefghij$''',
+]
