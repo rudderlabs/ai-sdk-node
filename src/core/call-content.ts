@@ -23,6 +23,8 @@ export interface GenAiMessage {
 
 /** A tool call the model requested; `arguments` is any JSON value (a JSON string is parsed). */
 export interface GenAiToolCall {
+  /** The provider's tool-call ID: the call's `tool_call_id`. */
+  id?: string;
   name: string;
   arguments?: unknown;
 }
@@ -177,14 +179,21 @@ function buildCallContent(call: {
     for (const t of field as unknown[]) {
       if (!budget.take()) break;
       if (!isObject(t) || typeof t.name !== 'string' || t.name === '') continue;
-      if (!budget.take() || (t.arguments !== undefined && !budget.take())) break;
+      const id = typeof t.id === 'string' && t.id !== '' ? { id: t.id } : {};
+      if (
+        !budget.take() ||
+        ('id' in id && !budget.take()) ||
+        (t.arguments !== undefined && !budget.take())
+      )
+        break;
       // Seeded with the field and the call, so nesting counts from the field.
       const copied = plain(t.arguments, [field, t], false, budget);
-      if (copied === undefined) calls.push({ name: t.name });
-      else if (typeof copied !== 'string') calls.push({ name: t.name, arguments: copied });
+      if (copied === undefined) calls.push({ ...id, name: t.name });
+      else if (typeof copied !== 'string') calls.push({ ...id, name: t.name, arguments: copied });
       else {
         const parsed = parseToolValue(copied);
         calls.push({
+          ...id,
           name: t.name,
           arguments: parsed === copied ? parsed : plain(parsed, [field, t], false, budget),
         });

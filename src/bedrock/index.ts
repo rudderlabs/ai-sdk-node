@@ -34,6 +34,7 @@ import {
   otherPart,
   reasoningPart,
   textPart,
+  toolCallId,
   toolCallPart,
   toolResponsePart,
   uriPart,
@@ -270,7 +271,13 @@ function recordResponse(
     ? contentProjection(blocks, (blocks) =>
         (blocks ?? []).flatMap((block) =>
           block?.toolUse?.name
-            ? [{ name: block.toolUse.name, arguments: parseToolValue(block.toolUse.input) }]
+            ? [
+                {
+                  ...toolCallId(block.toolUse.toolUseId),
+                  name: block.toolUse.name,
+                  arguments: parseToolValue(block.toolUse.input),
+                },
+              ]
             : [],
         ),
       )
@@ -304,7 +311,9 @@ class ConverseStreamObserver extends BaseStreamObserver {
     if (tool) {
       this.noteTool(String(start.contentBlockIndex), tool.toolUseId, tool.name);
       this.noteProjectedTool(String(start.contentBlockIndex), start.start, (view) =>
-        view?.toolUse ? { name: view.toolUse.name } : undefined,
+        view?.toolUse
+          ? { ...toolCallId(view.toolUse.toolUseId), name: view.toolUse.name }
+          : undefined,
       );
     }
     const block = event.contentBlockDelta;

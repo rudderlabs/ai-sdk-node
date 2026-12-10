@@ -304,7 +304,9 @@ describe('Google GenAI content is read through the Content that holds it', () =>
     const a = await generate({ candidates: [{ content: hiddenContent(), finishReason: 'STOP' }] });
     expect(JSON.stringify(a.events)).not.toContain(CANARY);
     expect(call(a).output_text).toBe('visible');
-    expect(call(a).output_tool_calls).toEqual([{ name: 'lookup', arguments: { public: 1 } }]);
+    expect(call(a).output_tool_calls).toEqual([
+      { id: 'c1', name: 'lookup', arguments: { public: 1 } },
+    ]);
   });
 
   it('an automatic function calling turn is read through its Content serializer', async () => {
@@ -325,14 +327,18 @@ describe('Google GenAI content is read through the Content that holds it', () =>
       automaticFunctionCallingHistory: [{ role: 'user', parts: [{ text: 'q' }] }, turn, result],
     });
     expect(JSON.stringify(a.events)).not.toContain(CANARY);
-    expect(call(a).output_tool_calls).toEqual([{ name: 'lookup', arguments: { public: 0 } }]);
+    expect(call(a).output_tool_calls).toEqual([
+      { id: 'c0', name: 'lookup', arguments: { public: 0 } },
+    ]);
   });
 
   it('a stream chunk Content serializer shapes its text and tool calls', async () => {
     const a = await stream([{ candidates: [{ content: hiddenContent(), finishReason: 'STOP' }] }]);
     expect(JSON.stringify(a.events)).not.toContain(CANARY);
     expect(call(a).output_text).toBe('visible');
-    expect(call(a).output_tool_calls).toEqual([{ name: 'lookup', arguments: { public: 1 } }]);
+    expect(call(a).output_tool_calls).toEqual([
+      { id: 'c1', name: 'lookup', arguments: { public: 1 } },
+    ]);
   });
 
   it('a stream history tool call is read through its part serializer', async () => {
@@ -358,7 +364,9 @@ describe('Google GenAI content is read through the Content that holds it', () =>
       },
     ]);
     expect(JSON.stringify(a.events)).not.toContain(CANARY);
-    expect(call(a).output_tool_calls).toEqual([{ name: 'lookup', arguments: { public: 0 } }]);
+    expect(call(a).output_tool_calls).toEqual([
+      { id: 'c0', name: 'lookup', arguments: { public: 0 } },
+    ]);
   });
 
   it('plain responses and streams keep their text and tool calls', async () => {
@@ -367,7 +375,9 @@ describe('Google GenAI content is read through the Content that holds it', () =>
     };
     for (const a of [await generate(plain), await stream([{ ...plain, usageMetadata }])]) {
       expect(call(a).output_text).toBe('visible');
-      expect(call(a).output_tool_calls).toEqual([{ name: 'lookup', arguments: { public: 1 } }]);
+      expect(call(a).output_tool_calls).toEqual([
+        { id: 'c1', name: 'lookup', arguments: { public: 1 } },
+      ]);
     }
   });
 });

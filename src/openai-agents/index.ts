@@ -74,6 +74,7 @@ import {
   otherPart,
   reasoningPart,
   textPart,
+  toolCallId,
   toolCallPart,
   toolResponsePart,
   uriPart,
@@ -808,7 +809,13 @@ function callOutput(raw: Record<string, unknown> | undefined): CallContent {
     .join('');
   const calls = rawToolCalls(raw).flatMap((call): GenAiToolCall[] =>
     call.name
-      ? [{ name: call.name, ...(call.args === undefined ? {} : { arguments: call.args }) }]
+      ? [
+          {
+            ...toolCallId(call.id),
+            name: call.name,
+            ...(call.args === undefined ? {} : { arguments: call.args }),
+          },
+        ]
       : [],
   );
   return {

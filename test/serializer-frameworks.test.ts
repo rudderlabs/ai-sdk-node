@@ -71,7 +71,7 @@ it.each(['error', 'cancel'] as const)(
     expect(JSON.stringify(a.events)).not.toContain(CANARY);
     if (how === 'error')
       expect(a.named('ai_llm_response_received')[0]?.properties.output_tool_calls).toEqual([
-        { name: 'lookup', arguments: { public: 'visible' } },
+        { id: 'c1', name: 'lookup', arguments: { public: 'visible' } },
       ]);
     expect(a.invalid()).toEqual([]);
   },

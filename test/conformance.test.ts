@@ -115,6 +115,7 @@ interface Scenario {
   exact_numbers?: boolean;
   exact_call_timing?: boolean;
   per_call_content?: boolean;
+  exact_tool_call_ids?: boolean;
 }
 
 /** A declared tool rule in fixture form: functions named by behaviour. */
@@ -876,7 +877,12 @@ async function runStep(step: Json, state: RunState): Promise<void> {
 // ------------------------------------------------------------ normalisation and comparison
 
 /** Applies the fixture's normalisation rules to one emitted track message. */
-function normalise(events: Json[], exactCallTiming = false, perCallContent = false): Json[] {
+function normalise(
+  events: Json[],
+  exactCallTiming = false,
+  perCallContent = false,
+  exactToolCallIds = false,
+): Json[] {
   const ids = new Map<string, string>();
   const counters = { int: 0, conv: 0 };
   const spanIds = new Map<unknown, string>();
@@ -938,6 +944,11 @@ function normalise(events: Json[], exactCallTiming = false, perCallContent = fal
     props.conversation_id = symbol(props.conversation_id, 'conv');
     // Only per_call_content scenarios include call_index.
     if (!perCallContent && e.event === 'ai_llm_response_received') delete props.call_index;
+    // Mock providers mint random tool-call IDs.
+    if (!exactToolCallIds && Array.isArray(props.output_tool_calls))
+      props.output_tool_calls = (props.output_tool_calls as Json[]).map((t) =>
+        typeof t.id === 'string' && t.id !== '' ? { ...t, id: '<id>' } : t,
+      );
     const measured = (v: unknown) => (typeof v === 'number' && v >= 0 ? '<number>' : v);
     for (const k of [
       'latency_ms',
@@ -1030,6 +1041,7 @@ describe('cross-SDK conformance fixture', () => {
       analytics.events as unknown as Json[],
       scenario.exact_call_timing,
       scenario.per_call_content,
+      scenario.exact_tool_call_ids,
     );
     if (UPDATE) scenario.expected = actual;
     if (UPDATE_ONLY.has(scenario.name)) {

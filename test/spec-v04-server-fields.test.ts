@@ -1,13 +1,14 @@
 // Spec v0.4 server fields: blocked answers, confidence, credits, per-call detail, versions,
 // MCP client tool calls and compaction.
 import { readFileSync } from 'node:fs';
-import { describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   aiContext,
   aiInteraction,
   aiTask,
   errorTypeForError,
   registerPrice,
+  startInteraction,
   statusForError,
   trackAction,
   trackLimitReached,
@@ -15,6 +16,7 @@ import {
   type Confidence,
 } from '../src/index.ts';
 import { DEFAULT_OUTCOMES } from '../src/core/classify.ts';
+import { withCallDetails } from '../src/core/interaction.ts';
 import { captureWarnings, setup } from './helpers.ts';
 
 const call = {
@@ -250,6 +252,179 @@ describe('per-call detail', () => {
     // No start time: no latency.
     expect(second).not.toHaveProperty('latency_ms');
     expect(second).not.toHaveProperty('call_purpose');
+  });
+
+  describe('first token as the answer TTFT', () => {
+    afterEach(() => {
+      vi.useRealTimers();
+      vi.restoreAllMocks();
+    });
+    const atStart = () => {
+      vi.useFakeTimers({ toFake: ['Date'] });
+      vi.setSystemTime(1_000_000);
+    };
+
+    it('takes the earliest successful call, measured from the interaction start', async () => {
+      atStart();
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, (i) => {
+        i.recordCall({
+          ...call,
+          startedAt: 1_000_200,
+          firstTokenAt: 1_000_300,
+          endedAt: 1_000_400,
+        });
+        i.recordCall({
+          ...call,
+          startedAt: 1_000_050,
+          firstTokenAt: 1_000_100,
+          endedAt: 1_000_150,
+        });
+      });
+      expect(analytics.response().time_to_first_token_ms).toBe(100);
+    });
+
+    it.each([
+      [
+        'before the interaction start',
+        { startedAt: 999_800, firstTokenAt: 999_900, endedAt: 999_950 },
+      ],
+      [
+        'of a failed call',
+        {
+          startedAt: 1_000_000,
+          firstTokenAt: 1_000_100,
+          endedAt: 1_000_150,
+          errorType: 'rate_limit',
+        },
+      ],
+    ])('ignores a first token %s', async (_, timing) => {
+      atStart();
+      const analytics = setup({ emitLlmCalls: true });
+      await aiInteraction({ userId: 'u' }, (i) => {
+        i.recordCall({ ...call, ...timing });
+      });
+      expect(analytics.one('ai_llm_response_received').properties.time_to_first_token_ms).toBe(100);
+      expect(analytics.response()).not.toHaveProperty('time_to_first_token_ms');
+    });
+
+    it('ignores a call recorded while paused, even with its first token at the resume', () => {
+      atStart();
+      const analytics = setup();
+      const i = startInteraction({ userId: 'u' });
+      i.pause();
+      vi.setSystemTime(1_001_000);
+      i.recordCall({ ...call, startedAt: 1_000_900, firstTokenAt: 1_001_000, endedAt: 1_001_000 });
+      i.end();
+      expect(analytics.named('ai_response_received').at(-1)?.properties).not.toHaveProperty(
+        'time_to_first_token_ms',
+      );
+    });
+
+    it("keeps a wrapper's own mark when it records the same token in whole milliseconds", () => {
+      let now = 1_000_000.25;
+      vi.spyOn(Date, 'now').mockImplementation(() => Math.floor(now));
+      vi.spyOn(performance, 'now').mockImplementation(() => now - 999_000);
+      const analytics = setup();
+      const i = startInteraction({ userId: 'u' });
+      const startedAt = Date.now();
+      now = 1_000_100.75;
+      // What a stream observer does on its first chunk, then on finish.
+      const firstTokenAt = Date.now();
+      i.firstTokenAt();
+      now = 1_000_200.75;
+      withCallDetails({ firstTokenAt }, () => i.recordCall({ ...call, startedAt }));
+      i.end();
+      expect(analytics.response().time_to_first_token_ms).toBe(101);
+    });
+
+    it('keeps the strictly earliest first token of separate recorded calls', async () => {
+      atStart();
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, (i) => {
+        for (const [responseId, firstTokenAt] of [
+          ['R1', 1_000_100],
+          ['R2', 1_000_099],
+        ] as const)
+          i.recordCall({
+            ...call,
+            responseId,
+            startedAt: 1_000_000,
+            firstTokenAt,
+            endedAt: 1_000_200,
+          });
+      });
+      expect(analytics.response().time_to_first_token_ms).toBe(99);
+    });
+
+    it("drops a call's first token when a tracing report of it fails, leaving the retry's", async () => {
+      atStart();
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, (i) => {
+        const first = { ...call, responseId: 'R1', startedAt: 1_000_000, endedAt: 1_000_010 };
+        i.recordCall({ ...first, firstTokenAt: 1_000_005 });
+        i.recordCall({ ...first, integration: 'tracing', errorType: 'timeout' });
+        i.recordCall({
+          ...call,
+          responseId: 'R2',
+          startedAt: 1_000_020,
+          firstTokenAt: 1_000_030,
+          endedAt: 1_000_040,
+        });
+      });
+      // One failed call (the merged twin) and the retry.
+      expect(analytics.response()).toMatchObject({
+        response_status: 'success',
+        llm_call_count: 2,
+        usage_breakdown: [{ call_count: 2, error_count: 1 }],
+        time_to_first_token_ms: 30,
+      });
+    });
+
+    it('ignores the first token of a call that ends before it starts', async () => {
+      atStart();
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, (i) => {
+        i.recordCall({
+          ...call,
+          startedAt: 1_000_090,
+          firstTokenAt: 1_000_030,
+          endedAt: 1_000_030,
+        });
+      });
+      expect(analytics.response()).not.toHaveProperty('time_to_first_token_ms');
+    });
+
+    it('ignores the first token of a tracing report whose call stays failed', async () => {
+      atStart();
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, (i) => {
+        const failed = { ...call, responseId: 'R2', startedAt: 1_000_000, endedAt: 1_000_010 };
+        i.recordCall({ ...failed, errorType: 'rate_limit' });
+        i.recordCall({ ...failed, integration: 'tracing', firstTokenAt: 1_000_005 });
+      });
+      expect(analytics.response()).toMatchObject({
+        response_status: 'error',
+        error_type: 'rate_limit',
+        llm_call_count: 1,
+        usage_breakdown: [{ call_count: 1, error_count: 1 }],
+      });
+      expect(analytics.response()).not.toHaveProperty('time_to_first_token_ms');
+    });
+
+    it('keeps the earlier first token of two reports of one successful call', async () => {
+      atStart();
+      const analytics = setup();
+      await aiInteraction({ userId: 'u' }, (i) => {
+        const one = { ...call, responseId: 'R3', startedAt: 1_000_000, endedAt: 1_000_050 };
+        i.recordCall({ ...one, integration: 'tracing', firstTokenAt: 1_000_020 });
+        i.recordCall({ ...one, firstTokenAt: 1_000_008 });
+      });
+      expect(analytics.response()).toMatchObject({
+        llm_call_count: 1,
+        time_to_first_token_ms: 8,
+      });
+    });
   });
 
   it('groups usage_breakdown by call_purpose', async () => {

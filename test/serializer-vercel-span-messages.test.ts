@@ -67,6 +67,7 @@ it.each([
   if (kept) {
     expect(output).toContain('lookup');
     expect(output).toContain('visible');
+    expect(output).toContain('"id":"t"');
     expect(n).toBe(1);
   } else {
     expect(output).not.toContain('lookup');

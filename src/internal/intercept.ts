@@ -25,6 +25,7 @@ import {
   type Interaction,
 } from '../core/interaction.js';
 import { captureCallContent, type GenAiMessage, type GenAiToolCall } from '../core/call-content.js';
+import { toolCallId } from '../core/genai-messages.js';
 import { MAX_MASKED_CODE_POINTS } from '../core/redact.js';
 import { state } from '../core/state.js';
 import { parseToolValue } from '../core/tool-rules.js';
@@ -882,7 +883,7 @@ export class BaseStreamObserver implements StreamObserver {
   >();
   readonly capturedTools = new Map<
     string,
-    { name?: string | undefined; args?: unknown } | undefined
+    { id?: string | undefined; name?: string | undefined; args?: unknown } | undefined
   >();
   /** Set when the stream ended without the provider's terminal event. */
   incomplete = false;
@@ -966,14 +967,23 @@ export class BaseStreamObserver implements StreamObserver {
   noteProjectedTool<T>(
     key: string,
     value: T,
-    project: (view: T) => { name?: string | undefined; args?: unknown } | undefined,
+    project: (
+      view: T,
+    ) => { id?: string | undefined; name?: string | undefined; args?: unknown } | undefined,
   ): void {
     if (!this.interaction.capturesWrapperContent) return;
     const captured = this.details?.capturedValues ?? this.#capturedValues;
     const tool = this.interaction.captureCallback(() =>
-      captureValue(contentProjection(value, project), undefined, captured, captured),
+      captureValue<ReturnType<typeof project>>(
+        contentProjection(value, project),
+        undefined,
+        captured,
+        captured,
+      ),
     );
-    this.capturedTools.set(key, tool ? { ...this.capturedTools.get(key), ...tool } : undefined);
+    const prior = this.capturedTools.get(key);
+    // The first ID stays, as the tool accounting keeps it.
+    this.capturedTools.set(key, tool ? { ...prior, ...tool, id: prior?.id ?? tool.id } : undefined);
   }
 
   noteProjectedToolArgs<T>(key: string, value: T, project: (view: T) => unknown): void {
@@ -986,7 +996,7 @@ export class BaseStreamObserver implements StreamObserver {
     const tool = this.capturedTools.get(key) ?? this.tools.get(key);
     if (!tool) return;
     this.capturedTools.set(key, {
-      name: tool.name,
+      ...tool,
       args:
         typeof chunk === 'string'
           ? (typeof tool.args === 'string' ? tool.args : '') + chunk
@@ -1019,7 +1029,9 @@ export class BaseStreamObserver implements StreamObserver {
     if (!this.tools.size || !this.interaction.capturesWrapperContent) return undefined;
     return [...this.tools.entries()].flatMap(([key, original]) => {
       const t = this.capturedTools.has(key) ? this.capturedTools.get(key) : original;
-      return t?.name ? [{ name: t.name, arguments: parseToolValue(t.args) }] : [];
+      return t?.name
+        ? [{ ...toolCallId(t.id), name: t.name, arguments: parseToolValue(t.args) }]
+        : [];
     });
   }
 

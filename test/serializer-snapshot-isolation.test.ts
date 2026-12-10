@@ -257,8 +257,10 @@ it.each(
       }
     });
     i.end();
+    // Only the Anthropic and Vercel blocks carry a tool-call ID.
+    const id = provider === 'anthropic' || provider === 'vercel' ? { id: 't' } : {};
     expect(a.one('ai_llm_response_received').properties.output_tool_calls).toEqual([
-      { name: 'lookup', arguments: { public: 'visible' } },
+      { ...id, name: 'lookup', arguments: { public: 'visible' } },
     ]);
     expect(JSON.stringify(a.events)).not.toContain('HIDDEN_CANARY');
     expect(calls).toBe(1); // Native tool admission has no consumer of its own: one report.
@@ -517,7 +519,7 @@ it.each(
     i.end();
     expect(n).toBe(1);
     expect(a.one('ai_llm_response_received').properties.output_tool_calls).toEqual([
-      { name: 'lookup', arguments: { public: 'visible' } },
+      { id: 't', name: 'lookup', arguments: { public: 'visible' } },
     ]);
     expect(JSON.stringify(a.events)).not.toContain('HIDDEN_CANARY');
   },

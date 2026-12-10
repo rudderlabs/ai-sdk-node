@@ -134,6 +134,66 @@ it.each([false, true])(
   },
 );
 
+it('keeps the tool-call ID in output_tool_calls and the wrapper span output', () => {
+  const a = setup({ captureContent: true, emitLlmCalls: true, emitSpans: true, redact: false });
+  const i = startInteraction({ userId: 'u' });
+  const wrapper = beginWrapperSpan(i, Date.now(), { provider: 'openai', model: 'm' });
+  withCallDetails({ wrapperSpan: wrapper }, () =>
+    i.recordCall({
+      provider: 'openai',
+      model: 'm',
+      outputToolCalls: [{ id: 't1', name: 'lookup', arguments: { order: 7 } }],
+    }),
+  );
+  i.end();
+  const call = { id: 't1', name: 'lookup', arguments: { order: 7 } };
+  expect(a.one('ai_llm_response_received').properties.output_tool_calls).toEqual([call]);
+  expect((spanAttributes(a) as Record<string, unknown>)['gen_ai.output.messages']).toEqual([
+    { role: 'assistant', parts: [{ type: 'tool_call', ...call }] },
+  ]);
+});
+
+it.each(['', 'call_other'])(
+  "keeps a streamed tool call's first ID, as tool_call_id, when a later chunk sends %j",
+  async (laterId) => {
+    const a = setup({ captureContent: true, emitLlmCalls: true, redact: false });
+    const delta = (tool: Record<string, unknown>) => ({
+      id: 'r',
+      model: 'm',
+      choices: [{ index: 0, delta: { tool_calls: [{ index: 0, ...tool }] } }],
+    });
+    const chunks = [
+      delta({ id: 'call_9', type: 'function', function: { name: 'lookup', arguments: '{"a"' } }),
+      delta({ id: laterId, function: { arguments: ':1}' } }),
+      { id: 'r', model: 'm', choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }] },
+    ];
+    const client = {
+      chat: {
+        completions: {
+          create: async (_params: unknown) => ({
+            async *[Symbol.asyncIterator]() {
+              yield* chunks;
+            },
+          }),
+        },
+      },
+    };
+    const i = startInteraction({ userId: 'u' });
+    await i.run(async () => {
+      const stream = await wrapOpenAI(client).chat.completions.create({
+        model: 'm',
+        messages: [],
+        stream: true,
+      });
+      for await (const _chunk of stream);
+    });
+    i.end();
+    expect(a.one('ai_llm_response_received').properties.output_tool_calls).toEqual([
+      { id: 'call_9', name: 'lookup', arguments: { a: 1 } },
+    ]);
+  },
+);
+
 it('projects request message serializers at provider handoff, without changing app inputs', async () => {
   const a = setup({ captureContent: true, emitLlmCalls: true, emitSpans: true, redact: false });
   const i = startInteraction({ userId: 'u' });

@@ -249,7 +249,11 @@ export interface LlmCall {
    */
   startedAt?: number | undefined;
   endedAt?: number | undefined;
-  /** When the first streamed output arrived (epoch ms), for the call's `time_to_first_token_ms`. */
+  /**
+   * When the first streamed output arrived (epoch ms), for the call's `time_to_first_token_ms`.
+   * With `startedAt` set and the token within the call, a successful call's also marks the
+   * answer's first token (earliest wins).
+   */
   firstTokenAt?: number | undefined;
   /**
    * The call's answer text: given to a configured classifier; from a span, the last successful
@@ -262,7 +266,7 @@ export interface LlmCall {
    * `input_truncated` when the size cap cut it) only with `emitLlmCalls` and `captureContent`.
    */
   inputMessages?: GenAiMessage[] | undefined;
-  /** Tool calls the model requested (`name`, JSON or JSON-string `arguments`), sent as `output_tool_calls` under the same rule. */
+  /** Tool calls the model requested (`id`, `name`, JSON or JSON-string `arguments`), sent as `output_tool_calls` under the same rule. */
   outputToolCalls?: GenAiToolCall[] | undefined;
 }
 
@@ -653,6 +657,8 @@ interface RecordedCall {
   /** Measured duration and time to first token, when the integration saw the call start. */
   latencyMs: number | undefined;
   timeToFirstTokenMs: number | undefined;
+  /** Earliest first token (epoch ms) its successful reports offered the answer; see `#holdFirstToken`. */
+  answerFirstTokenAt?: number | undefined;
   finishReason: string | undefined;
   errorType: string | undefined;
   responseId: string | undefined;
@@ -1996,6 +2002,7 @@ export class Interaction {
     // A retained key (restored from a snapshot) has no record to merge into.
     if (responseKey && this.#seen.has(responseKey) && !this.#seen.get(responseKey) && !liveTwin)
       return false;
+    const recordedWhilePaused = this.#pausedAt !== undefined;
     this.resume();
     const timed =
       typeof call.startedAt === 'number' &&
@@ -2045,6 +2052,16 @@ export class Interaction {
       content,
       spanId: currentCallDetails()?.wrapperSpan?.spanId,
     };
+    // The answer's first token, as a wrapper marks it. A failed attempt's is not the answer's, nor is
+    // one recorded while paused, nor one before the call's own start (clamped when it ends first).
+    const answerFirstTokenAt =
+      recorded.timeToFirstTokenMs !== undefined &&
+      !call.errorType &&
+      !recordedWhilePaused &&
+      typeof firstTokenAt === 'number' &&
+      firstTokenAt >= (call.startedAt ?? Infinity)
+        ? firstTokenAt
+        : undefined;
     if (this.#pausedAt === undefined && !call.errorType) {
       if (fromSpan && this.capture.answerText) {
         this.#spanResponseText = outputText;
@@ -2058,6 +2075,7 @@ export class Interaction {
     if (responseKey) {
       const earlier = this.#seen.get(responseKey);
       if (earlier) {
+        this.#holdFirstToken(earlier, answerFirstTokenAt);
         if (earlier.fromSpan !== fromSpan && !earlier.matched) {
           this.#mergeTwin(earlier, recorded);
           return !fromSpan;
@@ -2093,6 +2111,7 @@ export class Interaction {
     // The credit hook may have recorded (or matched) a twin, so select it after re-entry.
     const twin = this.#twin(call, fromSpan, startedAt, endedAt);
     if (twin) {
+      this.#holdFirstToken(twin, answerFirstTokenAt);
       this.#mergeTwin(twin, recorded);
       return !fromSpan;
     }
@@ -2114,6 +2133,7 @@ export class Interaction {
       recorded.spanId = undefined;
       this.#fold(recorded, max);
     }
+    this.#holdFirstToken(recorded, answerFirstTokenAt);
     if (state.config.emitLlmCalls) {
       recorded.callEventPending = true;
       // Folded reports wait behind the same barrier, with bounded grouped event totals.
@@ -2145,6 +2165,18 @@ export class Interaction {
       this.#flush();
     }
     return true;
+  }
+
+  /**
+   * A stored call holds its first token until the answer is built: a later report of the same call
+   * can still fail it. One not stored (folded or filtered) keeps its outcome, so it marks now.
+   */
+  #holdFirstToken(call: RecordedCall, at: number | undefined): void {
+    // One before the segment start is not the answer's (as in `firstTokenAt`).
+    if (at === undefined || at < this.#startedAt) return;
+    if (this.#calls.includes(call))
+      call.answerFirstTokenAt = Math.min(call.answerFirstTokenAt ?? at, at);
+    else this.firstTokenAt(at, 1);
   }
 
   #mergeTwin(kept: RecordedCall, later: RecordedCall): void {
@@ -2724,12 +2756,15 @@ export class Interaction {
     this.firstTokenAt(at);
   }
 
-  /** @internal Marks the first streamed token (epoch ms, default now); the earliest mark wins. */
-  firstTokenAt(at?: number): void {
+  /**
+   * @internal Marks the first streamed token (epoch ms, default now); the earliest mark wins, or
+   * one more than `slack` ms earlier.
+   */
+  firstTokenAt(at?: number, slack = 0): void {
     if (this.ended || this.#pausedAt !== undefined) return;
     const mark = at === undefined ? performance.now() : this.#started + (at - this.#startedAt);
     if (mark < this.#started) return;
-    if (this.#firstToken === undefined || mark < this.#firstToken) this.#firstToken = mark;
+    if (this.#firstToken === undefined || mark < this.#firstToken - slack) this.#firstToken = mark;
   }
 
   /**
@@ -3893,8 +3928,16 @@ export class Interaction {
       if (primary?.model) p.primary_model = primary.model;
       if (primary?.provider) p.primary_provider = primary.provider;
       p.latency_ms = Math.round(performance.now() - this.#started);
-      if (this.#firstToken !== undefined)
-        p.time_to_first_token_ms = Math.round(this.#firstToken - this.#started);
+      // Calls that ended successful offer their earliest first token (none: Infinity). Epoch ms are
+      // whole, so a wrapper's finer mark of the same token stays unless that one is over 1 ms earlier.
+      const heldAt = this.#calls.reduce(
+        (at, c) => (c.errorType ? at : Math.min(at, c.answerFirstTokenAt ?? at)),
+        Infinity,
+      );
+      const held = this.#started + (heldAt - this.#startedAt);
+      const firstToken = held < (this.#firstToken ?? Infinity) - 1 ? held : this.#firstToken;
+      if (firstToken !== undefined)
+        p.time_to_first_token_ms = Math.round(firstToken - this.#started);
       const sum = (
         k: 'callCount' | 'inputTokens' | 'outputTokens' | 'cachedInputTokens' | 'cacheWriteTokens',
       ) => calls.reduce((a, c) => a + c[k], 0);

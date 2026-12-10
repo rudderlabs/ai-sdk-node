@@ -36,6 +36,7 @@ import {
   type Interaction,
 } from '../core/interaction.js';
 import { captureCallContent, type GenAiMessage, type GenAiToolCall } from '../core/call-content.js';
+import { toolCallId } from '../core/genai-messages.js';
 import { inputMessagesOf, isRecord } from '../internal/google-genai-content.js';
 import {
   usageOf,
@@ -176,15 +177,19 @@ function recordResponse(
   // With automatic function calling the output is the final text and every call it made, as streamed.
   const outputToolCalls: GenAiToolCall[] | undefined = interaction.capturesWrapperContent
     ? contentProjection(source, (view) =>
-        [...view.calls, ...view.answers]
-          .flatMap(partsOf)
-          .flatMap((p) =>
-            p?.functionCall?.name
-              ? [{ name: p.functionCall.name, arguments: p.functionCall.args }]
-              : p?.executableCode
-                ? [{ name: CODE_EXECUTION }]
-                : [],
-          ),
+        [...view.calls, ...view.answers].flatMap(partsOf).flatMap((p) =>
+          p?.functionCall?.name
+            ? [
+                {
+                  ...toolCallId(p.functionCall.id),
+                  name: p.functionCall.name,
+                  arguments: p.functionCall.args,
+                },
+              ]
+            : p?.executableCode
+              ? [{ name: CODE_EXECUTION }]
+              : [],
+        ),
       )
     : undefined;
   const recorded = interaction.recordCall({
@@ -322,7 +327,7 @@ class GoogleStreamObserver extends BaseStreamObserver {
           this.noteTool(key, part.functionCall.id, part.functionCall.name, part.functionCall.args);
           this.noteProjectedTool(key, content, (view) => {
             const call = partsOf(view)[index]?.functionCall;
-            return call ? { name: call.name, args: call.args } : undefined;
+            return call ? { ...toolCallId(call.id), name: call.name, args: call.args } : undefined;
           });
         });
       this.callCount += unseen;
@@ -357,7 +362,11 @@ class GoogleStreamObserver extends BaseStreamObserver {
         for (const partial of projected.partialArgs) applyPartialArg(merged, partial);
         args = merged;
       }
-      return { name: projected.name ?? this.capturedTools.get(key)?.name, args };
+      return {
+        ...toolCallId(projected.id),
+        name: projected.name ?? this.capturedTools.get(key)?.name,
+        args,
+      };
     });
     this.noteTool(key, call.id, call.name, args);
     this.#open = call.willContinue ? key : undefined;

@@ -19,6 +19,7 @@ import {
   otherPart,
   reasoningPart,
   textPart,
+  toolCallId,
   toolCallPart,
   toolCalls,
   toolResponsePart,
@@ -158,7 +159,7 @@ class MessagesObserver extends BaseStreamObserver {
           const key = String(event.index ?? this.tools.size);
           this.noteProjectedTool(key, event.content_block, (block) =>
             block?.type && TOOL_BLOCKS.has(block.type)
-              ? { name: block.name, args: block.input }
+              ? { ...toolCallId(block.id), name: block.name, args: block.input }
               : undefined,
           );
           this.noteTool(
@@ -342,7 +343,7 @@ function recordMessage(
           toolCalls(
             (blocks ?? [])
               .filter((b) => b?.type && TOOL_BLOCKS.has(b.type))
-              .map((b) => ({ name: b.name, args: b.input })),
+              .map((b) => ({ id: b.id, name: b.name, args: b.input })),
           ),
         )
       : undefined,

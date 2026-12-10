@@ -35,6 +35,7 @@ import {
   otherPart,
   reasoningPart,
   textPart,
+  toolCallId,
   toolCallPart,
   toolResponsePart,
   uriPart,
@@ -365,17 +366,59 @@ function generationToolCalls(m: Record<string, unknown> | undefined): GenAiToolC
   if (!m) return [];
   return messageToolCalls(m).flatMap((p) =>
     p.type === 'tool_call' && typeof p.name === 'string'
-      ? [{ name: p.name, ...('arguments' in p ? { arguments: p.arguments } : {}) }]
+      ? [
+          {
+            ...toolCallId(p.id),
+            name: p.name,
+            ...('arguments' in p ? { arguments: p.arguments } : {}),
+          },
+        ]
       : [],
   );
 }
 
+/** A streamed tool-call fragment's index: the call it belongs to. */
+const chunkIndex = (raw: unknown, fallback = 0): number => {
+  const index = obj(raw)?.index;
+  return typeof index === 'number' ? index : fallback;
+};
+
+/**
+ * The tool-call IDs a streamed message chunk carries, by chunk index. A serialized fragment that
+ * omits its optional index takes the original fragment's index only when each holds one fragment,
+ * as the match is otherwise uncertain; else its ID is left out.
+ */
+function streamedChunkIds(
+  m: Record<string, unknown> | undefined,
+  original: unknown[],
+): Record<number, string> {
+  if (m?.lc === 1 && m.type === 'constructor' && Array.isArray(m.id)) m = obj(m.kwargs);
+  const ids: Record<number, string> = {};
+  if (Array.isArray(m?.tool_call_chunks)) {
+    const single = m.tool_call_chunks.length === 1 && original.length === 1;
+    for (const raw of m.tool_call_chunks) {
+      const id = str(obj(raw)?.id);
+      const index = chunkIndex(raw, single ? chunkIndex(original[0]) : -1);
+      if (id && index >= 0) ids[index] ??= id;
+    }
+  }
+  return ids;
+}
+
 /** Streamed tool-call chunks of one run, by index: the name and the arguments' JSON so far. */
-type ToolChunks = Map<number, { name?: string; args: string }>;
+type ToolChunks = Map<number, { id?: string; name?: string; args: string }>;
 
 const streamedToolCalls = (chunks: ToolChunks | undefined): GenAiToolCall[] =>
   [...(chunks?.values() ?? [])].flatMap((c) =>
-    c.name ? [{ name: c.name, ...(c.args ? { arguments: parseToolValue(c.args) } : {}) }] : [],
+    c.name
+      ? [
+          {
+            ...toolCallId(c.id),
+            name: c.name,
+            ...(c.args ? { arguments: parseToolValue(c.args) } : {}),
+          },
+        ]
+      : [],
   );
 
 /** What a call that never finished (error, cancel) sent and what had streamed in by then. */
@@ -856,26 +899,40 @@ export class RudderStackCallbackHandler extends BaseCallbackHandler {
       }
       // An empty role-only chunk is not a token; a tool-call chunk is.
       const toolChunks = message?.tool_call_chunks;
-      if (entry.content) {
-        // `output_text` is cut at the masking cap, so stop buffering once it is reached.
-        if (entry.content.points < MAX_MASKED_CODE_POINTS) {
-          entry.content.text += token;
-          entry.content.points += Array.from(token).length;
-        }
-        if (Array.isArray(toolChunks))
-          for (const raw of toolChunks) {
-            const c = obj(raw);
-            const index = typeof c?.index === 'number' ? c.index : 0;
-            const call = entry.content.toolChunks.get(index) ?? { args: '' };
-            const name = str(c?.name);
-            if (!call.name && name) call.name = name;
-            if (typeof c?.args === 'string') call.args += c.args;
-            entry.content.toolChunks.set(index, call);
-          }
-      }
+      // Marked before content capture, which can run the app's serializer.
       if (token || (Array.isArray(toolChunks) && toolChunks.length > 0)) {
         entry.firstTokenAt ??= Date.now();
         entry.interaction.firstTokenAt();
+      }
+      const content = entry.content;
+      if (content) {
+        // `output_text` is cut at the masking cap, so stop buffering once it is reached.
+        if (content.points < MAX_MASKED_CODE_POINTS) {
+          content.text += token;
+          content.points += Array.from(token).length;
+        }
+        if (Array.isArray(toolChunks) && toolChunks.length > 0) {
+          // IDs as the app's serializer shows them, as a finished message's are.
+          const ids = entry.interaction.captureCallback(() =>
+            captureValue<Record<number, string> | undefined>(
+              contentProjection(message, (view) => streamedChunkIds(obj(view), toolChunks)),
+              undefined,
+              content.capturedValues,
+              content.capturedValues,
+            ),
+          );
+          for (const raw of toolChunks) {
+            const c = obj(raw);
+            const index = chunkIndex(c);
+            const call = content.toolChunks.get(index) ?? { args: '' };
+            const name = str(c?.name);
+            if (!call.name && name) call.name = name;
+            const id = str(ids?.[index]);
+            if (!call.id && id) call.id = id;
+            if (typeof c?.args === 'string') call.args += c.args;
+            content.toolChunks.set(index, call);
+          }
+        }
       }
     });
   }

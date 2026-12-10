@@ -22,6 +22,7 @@ import {
   messages,
   otherPart,
   textPart,
+  toolCallId,
   toolCallPart,
   toolCalls,
   toolResponsePart,
@@ -380,7 +381,7 @@ function chatInterceptor(
           this.noteTool(key, tc.id, chatToolName(tc));
           this.noteProjectedTool(key, choice.delta, (delta) => {
             const call = delta?.tool_calls?.find((call) => call?.index === tc.index);
-            return call ? { name: chatToolName(call) } : undefined;
+            return call ? { ...toolCallId(call.id), name: chatToolName(call) } : undefined;
           });
           this.noteProjectedToolArgs(key, choice.delta, (delta) => {
             const call = delta?.tool_calls?.find((call) => call?.index === tc.index);
@@ -449,6 +450,7 @@ function chatInterceptor(
                   (c?.message?.tool_calls ?? [])
                     .filter((t) => t != null)
                     .map((t) => ({
+                      id: t.id,
                       name: chatToolName(t),
                       args: chatToolArgs(t),
                     })),
@@ -580,6 +582,7 @@ function recordResponse(
             (items ?? [])
               .filter((item) => item && isToolCall(item.type))
               .map((item) => ({
+                id: item.call_id ?? item.id,
                 name: itemToolName(item),
                 args: parseToolValue(item.arguments ?? item.input),
               })),
@@ -623,7 +626,11 @@ function responsesInterceptor(
         // A stream that fails or is cut off reports these items, so they keep their serializer.
         this.noteProjectedTool(key, event.item, (item) =>
           item && isToolCall(item.type)
-            ? { name: itemToolName(item), args: itemToolArgs(item) }
+            ? {
+                ...toolCallId(item.call_id ?? item.id),
+                name: itemToolName(item),
+                args: itemToolArgs(item),
+              }
             : undefined,
         );
         this.noteTool(

@@ -13,7 +13,7 @@ import type { GenAiToolCall } from '../core/call-content.js';
 import { currentInteraction } from '../core/context.js';
 import { reportError, safe } from '../core/debug.js';
 import { classifyError, errorTypeForError, statusForErrorType } from '../core/errors.js';
-import { message, messages, textPart } from '../core/genai-messages.js';
+import { message, messages, textPart, toolCallId } from '../core/genai-messages.js';
 import { normalizeProvider } from '../core/provider-normalization.js';
 import { reportedCost } from '../core/pricing.js';
 import {
@@ -194,7 +194,15 @@ function toolCallsOf(value: unknown): GenAiToolCall[] | undefined {
     const call = obj(v);
     const payload = obj(call?.payload) ?? call;
     const name = str(payload?.toolName) ?? str(payload?.name);
-    return name ? [{ name, arguments: payload?.args ?? payload?.input ?? payload?.arguments }] : [];
+    return name
+      ? [
+          {
+            ...toolCallId(payload?.toolCallId ?? payload?.id),
+            name,
+            arguments: payload?.args ?? payload?.input ?? payload?.arguments,
+          },
+        ]
+      : [];
   });
 }
 
