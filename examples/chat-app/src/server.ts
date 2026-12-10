@@ -38,9 +38,9 @@ function requireEnv(name: string): string {
 }
 
 const writeKey = requireEnv('RUDDERSTACK_WRITE_KEY');
-// The browser SDK needs a JavaScript source's write key; a server source's key is rejected.
+// /config serves this to every visitor: a JavaScript source's key, never the server source's.
 const browserConfig = {
-  writeKey: process.env.RUDDERSTACK_JS_WRITE_KEY ?? writeKey,
+  writeKey: requireEnv('RUDDERSTACK_JS_WRITE_KEY'),
   dataPlaneUrl: requireEnv('RUDDERSTACK_DATA_PLANE_URL'),
   ...(process.env.RUDDERSTACK_CONFIG_URL ? { configUrl: process.env.RUDDERSTACK_CONFIG_URL } : {}),
 };
@@ -127,6 +127,7 @@ app.post('/api/chat', async (c) => {
   if (!message) return c.json({ error: 'message is required' }, 400);
   // An empty ID is treated as absent, as the SDK does.
   const conversationId = given === '' || given == null ? randomUUID() : given;
+  // x-user-id stands in for your real authentication; scope history to the signed-in user.
   const messages: ModelMessage[] = [
     ...(conversations.get(conversationId) ?? []),
     { role: 'user', content: message },

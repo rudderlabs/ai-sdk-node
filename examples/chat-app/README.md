@@ -4,12 +4,12 @@ A small full-stack chat app: a Hono backend (`src/server.ts`) runs the Vercel AI
 
 ## Run
 
-[Setup](../README.md#setup). Set `ANTHROPIC_API_KEY`.
+[Setup](../README.md#setup). Set `ANTHROPIC_API_KEY` and `RUDDERSTACK_JS_WRITE_KEY`.
 
 Open http://localhost:3000 and ask "Where is my order 1234?".
 
 - `ANTHROPIC_MODEL` (default `claude-haiku-4-5`), `ANTHROPIC_BASE_URL`, `PORT` (default `3000`).
-- `RUDDERSTACK_JS_WRITE_KEY`: a JavaScript source's key for the browser SDK (it rejects a server source's key); falls back to `RUDDERSTACK_WRITE_KEY`. `RUDDERSTACK_CONFIG_URL` sets the browser SDK's `configUrl`.
+- `RUDDERSTACK_JS_WRITE_KEY` (required): a JavaScript source's key for the browser SDK, which `GET /config` serves to the page; never the server source's key. `RUDDERSTACK_CONFIG_URL` sets the browser SDK's `configUrl`.
 - `RUDDERSTACK_TRACING=1`: also send the AI SDK's OpenTelemetry spans as `ai_otel_span` events (see Notes); with `linkTraceId: true`, `ai_response_received.trace_id` is the spans' `trace_id`.
 
 ## Test without keys
