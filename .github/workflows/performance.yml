@@ -23,7 +23,7 @@ jobs:
   bench:
     # Timings vary too much on shared runners to gate on; the numbers go to the job summary.
     name: Benchmarks (report only)
-    runs-on: arc-amd64
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read # actions/checkout
@@ -59,7 +59,7 @@ jobs:
 
   load:
     name: Load test
-    runs-on: arc-amd64
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read # actions/checkout

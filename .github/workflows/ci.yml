@@ -19,7 +19,7 @@ env:
 jobs:
   quality:
     name: Lint, format and types
-    runs-on: arc-amd64
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read # actions/checkout
@@ -54,7 +54,7 @@ jobs:
 
   test:
     name: Unit tests (Node ${{ matrix.node }})
-    runs-on: arc-amd64
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read # actions/checkout
@@ -88,8 +88,7 @@ jobs:
         run: ./testkit/otel-collector/start.sh >> "$GITHUB_ENV"
 
       - name: Run unit tests with coverage
-        # Four workers: the ARC pod's 16 GiB limit over the 4 GiB V8 heap its NODE_OPTIONS gives each one.
-        run: npm run test:coverage -- --maxWorkers=4
+        run: npm run test:coverage
 
       - name: Add coverage summary
         if: always() && matrix.node == '26'
@@ -112,7 +111,7 @@ jobs:
     name: Peer dependencies (${{ matrix.peers }})
     # Release PRs, main and manual runs only.
     if: github.event_name != 'pull_request' || startsWith(github.head_ref, 'release-please--branches--main')
-    runs-on: arc-amd64
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read # actions/checkout
@@ -152,12 +151,11 @@ jobs:
           done
 
       - name: Run unit tests
-        # Four workers: the ARC pod's 16 GiB limit over the 4 GiB V8 heap its NODE_OPTIONS gives each one.
-        run: npm test -- --maxWorkers=4
+        run: npm test
 
   package:
     name: Build and package checks
-    runs-on: arc-amd64
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read # actions/checkout
@@ -194,7 +192,7 @@ jobs:
 
   examples:
     name: Examples end to end (Node ${{ matrix.node }})
-    runs-on: arc-amd64
+    runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
       contents: read # actions/checkout
@@ -236,7 +234,7 @@ jobs:
 
   examples-local-models:
     name: Examples against ${{ matrix.tier }}
-    runs-on: arc-amd64
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read # actions/checkout
