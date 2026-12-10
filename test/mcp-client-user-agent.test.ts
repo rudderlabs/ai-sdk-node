@@ -53,6 +53,12 @@ describe('clientFromUserAgent (spec/fixtures/mcp-client-user-agent-v0.1.json)', 
       },
     ).toEqual(expected ?? undefined);
   });
+
+  it('reads the first product token in linear time', () => {
+    const started = performance.now();
+    expect(clientFromUserAgent(`a${' '.repeat(100_000)}b`)).toEqual({ name: 'other' });
+    expect(performance.now() - started).toBeLessThan(500);
+  });
 });
 
 const closers: Array<() => Promise<void>> = [];
@@ -106,6 +112,15 @@ async function server(
 }
 
 describe.each(['v1', 'v2'] as const)('built-in User-Agent client fallback (%s)', (sdk) => {
+  it('handles an oversized inner whitespace run through the transport in linear time', async () => {
+    const started = performance.now();
+    const analytics = await server({}, sdk, `a${' '.repeat(100_000)}b`);
+    expect(performance.now() - started).toBeLessThan(500);
+    const props = analytics.one('mcp_tool_called').properties;
+    expect(props).toMatchObject({ client_name: 'other', tool_status: 'success' });
+    expect(props).not.toHaveProperty('client_version');
+  });
+
   it('names the client on tool calls', async () => {
     const analytics = await server({}, sdk, 'claude-code/2.1.322 (cli)');
     expect(analytics.one('mcp_tool_called').properties).toMatchObject({
