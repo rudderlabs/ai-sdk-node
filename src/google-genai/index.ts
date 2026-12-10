@@ -265,16 +265,12 @@ class Sent {
   /** Function calls the call's tools answered. */
   calls: FunctionCall[] = [];
   seen = new WeakSet<FunctionCall>();
-  /** Each `callTool`'s calls and what it returned, read only once Google has consumed it. */
-  answers: Array<{ calls: FunctionCall[]; parts: unknown }> = [];
+  /** Each `callTool`'s calls and the parts Google sent for them. */
+  answers: Array<{ calls: FunctionCall[]; parts: Part[] }> = [];
 
   recordResults(interaction: Interaction): void {
     for (const { calls, parts } of this.answers)
-      safe(() => {
-        // By index: Google has used the array's iterator.
-        const list = Array.prototype.slice.call(parts) as Part[];
-        recordFunctionResponses(interaction, list, calls);
-      }, 'google-genai');
+      safe(() => recordFunctionResponses(interaction, parts, calls), 'google-genai');
   }
 }
 
@@ -390,8 +386,12 @@ function ownTools(params: unknown, chatConfig: unknown, sent: Sent): unknown {
             return fail(error);
           }
           return Promise.resolve(result).then((parts: unknown) => {
-            sent.answers.push({ calls, parts });
-            return parts;
+            // Google spreads what callTool returns as soon as it resolves. Spread it once here and
+            // hand Google the copy, so the parts recorded are the ones sent.
+            const copy = safe(() => [...(parts as Iterable<Part>)], 'google-genai');
+            if (!copy) return parts;
+            sent.answers.push({ calls, parts: copy });
+            return copy;
           }, fail);
         });
     });

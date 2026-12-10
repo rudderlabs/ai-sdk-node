@@ -1053,6 +1053,55 @@ describe('wrapGoogleGenAI', () => {
     },
   );
 
+  it.each(
+    METHODS.flatMap((method) => (['answers', '429'] as const).map((end) => [method, end] as const)),
+  )(
+    'records the parts Google sent when a %s tool reuses its result array (follow-up %s)',
+    async (method, end) => {
+      const analytics = setup({
+        toolBreakdown: true,
+        eventRules: { tools: { get_weather: { event: 'weather_checked' } } },
+      });
+      const stream = method.endsWith('Stream');
+      const send = (body: unknown) => (stream ? sse(body) : json(body));
+      llm.script(
+        stream ? 'google.stream' : 'google.generate',
+        send(reply([weather('w1')], usage)),
+        send(reply([weather('w2')], usage)),
+        end === 'answers' ? send(reply([{ text: 'Done.' }], usage)) : RATE_LIMITED,
+      );
+      const shared: Part[] = [];
+      const tool: CallableTool = {
+        ...weatherTool,
+        callTool: async (calls) => {
+          shared.length = 0;
+          for (const c of calls)
+            shared.push({
+              functionResponse: {
+                id: c.id ?? '',
+                name: 'get_weather',
+                response: c.id === 'w1' ? { output: 'sunny' } : { error: 'unavailable' },
+              },
+            });
+          return shared;
+        },
+      };
+      await aiInteraction({ userId: 'u' }, async () => {
+        const call = invoke(wrapGoogleGenAI(client()), method, { tools: [tool] });
+        if (end === 'answers') await call;
+        else await expect(call).rejects.toThrow();
+      });
+      expect(llm.requests).toHaveLength(3);
+      expect(JSON.stringify(llm.requests[2]?.body)).toContain('sunny');
+      expect(analytics.named('weather_checked').map((e) => e.properties)).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ tool_call_id: 'w1', tool_status: 'success' }),
+          expect.objectContaining({ tool_call_id: 'w2', tool_status: 'error' }),
+        ]),
+      );
+    },
+  );
+
   it.each(METHODS)("sends a %s tool's results as the unwrapped client does", async (method) => {
     setup();
     const stream = method.endsWith('Stream');
