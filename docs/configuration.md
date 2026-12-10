@@ -82,7 +82,7 @@ The RudderStack client queue defaults to 20,000 events, set with the client's `m
 
 Tracking never throws into your code: an SDK failure inside a wrapper, handler, stream or `end()` is contained, the provider's result or error reaches you unchanged, and when your own code failed your error is the one rethrown. Bad input (a non-string `model` in `recordCall`, a `surface` that cannot be serialized) drops that field, not the event.
 
-Each contained failure is reported once per kind as a `console.warn` naming the step and the error's type, never its message. Pass `configure({ onError })` to route them to your own logger instead: it gets the error object and `{ kind, where }`, at most once per kind per minute.
+Each contained failure is reported once per kind as a `console.warn` naming the step and the error's type, never its message. Pass `configure({ onError })` to route them to your own logger instead: it gets the error object and `{ kind, where }`, at most once per kind per minute. A `flush_failed` error is your RudderStack client's own, and its request `config` can hold the write key as the basic-auth username (`@rudderstack/rudder-sdk-node` redacts it from 3.0.18), so scrub it before logging.
 
 | `kind`              | Meaning                                                                                                                                    |
 | ------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -300,6 +300,7 @@ Without middleware, pass `request` (an `IncomingMessage`, a Fetch `Request`, any
 | `rl_user_id`      | `userId`            | Fallback only: an explicit or context `userId` or `anonymousId` always wins |
 
 - **Precedence**: interaction options, then `aiContext` values, then cookies. A `context.sessionId` you set wins too.
+- **Not for authorization**: the client sends these cookies and can set them to any value, so they only attribute events. Authorize requests with your own authentication, never with a cookie identity.
 - **`rl_user_id` after logout**: the cookie stays until the browser SDK's `reset()` runs. If you log users out server-side without calling `reset()`, the next person on that device is attributed to the previous user. Call `reset()` on logout, or pass `identityFromCookies: false` or an explicit `anonymousId` for signed-out requests.
 - Only `rl_anonymous_id`, `rl_user_id` and `rl_session` are kept; unreadable cookies are skipped; legacy v1.1 (`RudderEncrypt:`) cookies are not supported. Opt out with `configure({ identityFromCookies: false })`.
 
