@@ -469,6 +469,42 @@ describe('langchain per-call content', () => {
     },
   );
 
+  it.each([
+    ['fails', 'boom'],
+    ['is cancelled', 'Aborted'],
+  ])(
+    'leaves out tool-call IDs it cannot match when the serializer drops a fragment and the run %s',
+    async (_end, error) => {
+      const analytics = setup(CONTENT);
+      const handler = new RudderStackCallbackHandler();
+      const runId = `run-stream-filtered-${error}`;
+      const message = {
+        tool_call_chunks: [
+          { index: 0, id: 'call_a', name: 'lookup', args: '{}' },
+          { index: 1, id: 'call_b', name: 'search', args: '{}' },
+          { index: 2, id: 'call_c', name: 'weather', args: '{}' },
+        ],
+        toJSON: () => ({
+          tool_call_chunks: [
+            { id: 'call_a', name: 'lookup', args: '{}' },
+            { id: 'call_c', name: 'weather', args: '{}' },
+          ],
+        }),
+      };
+      await aiInteraction({ userId: 'u' }, async () => {
+        handler.handleChatModelStart({} as never, [[new HumanMessage('hi')]], runId);
+        handler.handleLLMNewToken('', 0, runId, undefined, undefined, { chunk: { message } });
+        handler.handleLLMError(new Error(error), runId);
+      });
+      const toolCalls = calls(analytics)[0]!.properties.output_tool_calls as Record<
+        string,
+        unknown
+      >[];
+      expect(toolCalls.map((c) => c.name)).toEqual(['lookup', 'search', 'weather']);
+      expect(toolCalls.map((c) => c.id)).toEqual([undefined, undefined, undefined]);
+    },
+  );
+
   it('marks a streamed tool-call chunk as the first token before reading its content', async () => {
     let now = 1_000_000;
     vi.spyOn(Date, 'now').mockImplementation(() => now);
