@@ -4,6 +4,7 @@
 import { readFileSync } from 'node:fs';
 import { createServer, request as httpRequest, type IncomingHttpHeaders } from 'node:http';
 import { request as httpsRequest } from 'node:https';
+import { StringDecoder } from 'node:string_decoder';
 import type { AddressInfo } from 'node:net';
 import type { MockLlmServer, ScriptRoute } from './mock-llm-server.ts';
 import type { TrackedEvent } from './schema.ts';
@@ -513,6 +514,13 @@ export interface RecordingProxyOptions {
   upstream: string | ((path: string) => string);
   /** JSON merged into request bodies whose path ends with `pathSuffix`; never recorded. */
   bodyOverride?: { pathSuffix: string; body: Json };
+  /**
+   * Suffixes each OpenAI-style completion ID with the call's index. Ollama draws them from 999
+   * values, and two calls of one interaction sharing an ID count as one model call. Made for
+   * Ollama's uncompressed UTF-8 JSON and SSE: it holds each response's text until a newline or
+   * its end.
+   */
+  uniqueCompletionIds?: boolean;
 }
 
 /** Starts a proxy on 127.0.0.1 that forwards to `upstream`, streams replies back and records them. */
@@ -555,14 +563,38 @@ export async function startRecordingProxy(options: RecordingProxyOptions): Promi
         new URL(basePath + path, upstream),
         { method: req.method, headers },
         (upstreamRes) => {
-          res.writeHead(upstreamRes.statusCode ?? 502, upstreamRes.headers);
+          const resHeaders = { ...upstreamRes.headers };
+          // Whole lines only, so an ID split across chunks is still rewritten.
+          let rewrite: ((text: string) => string) | undefined;
+          let pending = '';
+          const decoder = new StringDecoder('utf8');
+          if (options.uniqueCompletionIds) {
+            delete resHeaders['content-length'];
+            rewrite = (text) =>
+              text.replace(/("id":\s*"(?:chat)?cmpl-[^"]*)"/g, `$1-${String(slot)}"`);
+          }
+          res.writeHead(upstreamRes.statusCode ?? 502, resHeaders);
           const received: Buffer[] = [];
-          // A client that went away (an aborted stream) does not cut the recording.
-          upstreamRes.on('data', (c: Buffer) => {
+          const forward = (c: Buffer) => {
             received.push(c);
+            // A client that went away (an aborted stream) does not cut the recording.
             if (!res.destroyed) res.write(c);
+          };
+          upstreamRes.on('data', (c: Buffer) => {
+            if (!rewrite) {
+              forward(c);
+              return;
+            }
+            const text = pending + decoder.write(c);
+            const cut = text.lastIndexOf('\n') + 1;
+            pending = text.slice(cut);
+            if (cut) forward(Buffer.from(rewrite(text.slice(0, cut))));
           });
           upstreamRes.on('end', () => {
+            if (rewrite) {
+              pending += decoder.end();
+              if (pending) forward(Buffer.from(rewrite(pending)));
+            }
             res.end();
             const raw = Buffer.concat(received);
             const text = raw.toString('utf8');

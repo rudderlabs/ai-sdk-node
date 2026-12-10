@@ -158,6 +158,7 @@ const TIERS = {
     upstream: () => 'http://127.0.0.1:11434',
     // qwen3 otherwise thinks for minutes per call on CPU runners.
     bodyOverride: { pathSuffix: '/chat/completions', body: { reasoning_effort: 'none' } },
+    uniqueCompletionIds: true,
     env: (proxy) => ({
       OPENAI_BASE_URL: `${proxy}/v1`,
       OPENAI_API_KEY: 'ollama',
@@ -251,7 +252,11 @@ async function runOne(example) {
           tier.upstream(providers.find((p) => routeOf(path)?.startsWith(`${p}.`)) ?? provider)
       : tier.upstream(provider);
   const [proxy, dataPlane] = await Promise.all([
-    startRecordingProxy({ upstream, bodyOverride: tier.bodyOverride }),
+    startRecordingProxy({
+      upstream,
+      bodyOverride: tier.bodyOverride,
+      uniqueCompletionIds: tier.uniqueCompletionIds,
+    }),
     startMockDataPlane(),
   ]);
   try {

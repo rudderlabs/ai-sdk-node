@@ -1,4 +1,10 @@
-import { appValues, filterAppMap, stripBinary } from '../core/normalize.js';
+import {
+  appValues,
+  encodableEntries,
+  filterAppMap,
+  mergeAppMaps,
+  stripBinary,
+} from '../core/normalize.js';
 import { debug } from '../core/debug.js';
 import type { NormalizedSpan } from './normalized-types.js';
 import { LIBRARY_NAME } from '../core/constants.js';
@@ -97,18 +103,28 @@ export function normalizedSpanToTrackMessage(
   options: NormalizedSpanOptions = {},
 ): SpanTrackMessage | undefined {
   const message = buildSpanTrackMessage(span, options);
-  const { properties } = message;
   // Capped: the RudderStack client logs a message over 32 KiB with its payload.
   const maxBytes = Math.min(
     options.maxEventBytes ?? DEFAULT_MAX_EVENT_BYTES,
     DEFAULT_MAX_EVENT_BYTES,
   );
-  const { truncated, fits } = truncateToFit(
-    properties.otlp as OtlpTraceRequest,
-    () => jsonByteLength(message),
-    maxBytes,
-  );
-  properties.truncated = truncated;
+  const fit = () =>
+    truncateToFit(
+      message.properties.otlp as OtlpTraceRequest,
+      () => jsonByteLength(message),
+      maxBytes,
+    );
+  let result: ReturnType<typeof fit>;
+  try {
+    result = fit();
+  } catch {
+    // An exporter extra property with no JSON form loses its key, not the span. The first measure
+    // runs before truncation changes anything.
+    message.properties = encodableEntries(message.properties) ?? message.properties;
+    result = fit();
+  }
+  const { truncated, fits } = result;
+  message.properties.truncated = truncated;
   if (!fits) {
     if (options.deliveryCore) {
       shedSpanAttributes(message, options.deliveryCore, maxBytes);
@@ -176,9 +192,6 @@ function buildSpanTrackMessage(
   const extra = appValues(
     filterAppMap(options.extraProperties ?? {}, (key) => !(key in properties)),
   );
-  for (const [key, value] of Object.entries(extra ?? {})) {
-    if (!(key in properties)) properties[key] = value;
-  }
 
   const identity = options.identity ?? defaultIdentity(span);
   const timestamp = new Date(Number(endNanos / 1_000_000n));
@@ -191,7 +204,7 @@ function buildSpanTrackMessage(
     ...(anonymousId ? { anonymousId } : {}),
     messageId: `${ctx.traceId}-${ctx.spanId}`,
     timestamp,
-    properties,
+    properties: mergeAppMaps(properties, extra),
     context: spanMessageContext(options),
   };
 

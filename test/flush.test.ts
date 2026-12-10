@@ -310,7 +310,7 @@ describe('client version', () => {
 });
 
 describe('burst through @rudderstack/rudder-sdk-node', () => {
-  it('tracks 1,300 interactions without blocking for seconds, and flush() delivers all', async () => {
+  it('tracks 1,300 interactions without re-serialising the queue per event, and flush() delivers all', async () => {
     const dataPlane = await startMockDataPlane();
     const analytics = new Analytics('WRITE_KEY', {
       dataPlaneUrl: dataPlane.url,
@@ -319,7 +319,10 @@ describe('burst through @rudderstack/rudder-sdk-node', () => {
     });
     try {
       configure({ analytics, captureContent: false });
-      const started = performance.now();
+      // Counts the work, not the time, which varies with the runner: 3.0.14 re-serialised its
+      // whole queue on every event, about 1,300 JSON.stringify calls per event here (2.3 s to
+      // 9 s), against about 6 now.
+      const stringify = vi.spyOn(JSON, 'stringify');
       await Promise.all(
         Array.from({ length: 1300 }, (_, i) =>
           aiInteraction({ userId: `u${String(i)}` }, (interaction) => {
@@ -327,8 +330,9 @@ describe('burst through @rudderstack/rudder-sdk-node', () => {
           }),
         ),
       );
-      // 3.0.14 took 2.3 s to 9 s here (it re-serialised its whole queue on every event).
-      expect(performance.now() - started).toBeLessThan(1500);
+      const calls = stringify.mock.calls.length;
+      stringify.mockRestore();
+      expect(calls).toBeLessThan(20 * 2600);
       await expect(flush({ timeoutMs: 20_000 })).resolves.toBe(true);
       expect(dataPlane.events).toHaveLength(2600);
     } finally {

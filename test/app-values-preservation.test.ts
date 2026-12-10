@@ -294,7 +294,7 @@ describe('foreign realm app values', () => {
     },
   );
 
-  it('preserves a foreign boxed BigInt serialization failure', async () => {
+  it('leaves out only a foreign boxed BigInt that has no JSON form', async () => {
     const value: unknown = runInNewContext('Object(42n)');
     const input: Record<string, unknown> = { keep: 'x', value };
     input.self = input;
@@ -303,10 +303,16 @@ describe('foreign realm app values', () => {
     const analytics = setup();
     trackLimitReached({ ...identity, limitType: 'credits', context: input });
     startInteraction(identity).end({ extraProperties: input });
-    expect(Object.keys(analytics.one('ai_limit_reached').context)).toEqual(['wrapperLibrary']);
-    expect(analytics.named('ai_response_received')).toHaveLength(0);
+    expect(Object.keys(analytics.one('ai_limit_reached').context)).toEqual([
+      'keep',
+      'wrapperLibrary',
+    ]);
+    expect(analytics.response()).toMatchObject({ keep: 'x' });
+    expect(analytics.response()).not.toHaveProperty('value');
     const exported = await exportExtras(input);
-    expect(exported.named('ai_otel_span')).toHaveLength(0);
+    const properties = exported.one('ai_otel_span').properties;
+    expect(properties.keep).toBe('x');
+    expect(properties).not.toHaveProperty('value');
   });
 
   describe('accessors on a copied container', () => {
@@ -348,6 +354,23 @@ describe('foreign realm app values', () => {
         expect(out).not.toHaveProperty('self');
         expect(depthOf(out.deep)).toBeLessThan(MAX_DEPTH);
       }
+    });
+
+    it('returns an array whose only accessors are unchanged as is', () => {
+      const items: unknown[] = ['a'];
+      Object.defineProperty(items, 1, { get: () => 'g', enumerable: true, configurable: true });
+      expect(appValues({ items }).items).toBe(items);
+    });
+
+    it('keeps an accessor before the first changed element at its index', () => {
+      const items: unknown[] = [];
+      Object.defineProperty(items, 0, { get: () => 'g', enumerable: true, configurable: true });
+      items.push(overDeep(), 'z');
+      const copied = appValues({ items }).items;
+      expect(copied).not.toBe(items);
+      expect(copied[0]).toBe('g');
+      expect(depthOf(copied[1])).toBeLessThan(MAX_DEPTH);
+      expect(copied[2]).toBe('z');
     });
 
     it('runs an array index accessor on the original array', () => {

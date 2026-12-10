@@ -1,4 +1,11 @@
-import { appValues } from './normalize.js';
+import {
+  appMapEntry,
+  appValues,
+  encodableEntries,
+  mergeAppMaps,
+  ownCopy,
+  setSdkEntry,
+} from './normalize.js';
 import { VERSION } from '../version.js';
 import { LIBRARY_NAME, SPEC_VERSION, SYSTEM_ANONYMOUS_ID } from './constants.js';
 import {
@@ -26,15 +33,24 @@ export function messageContext(
   context: MessageContext | undefined,
   integration: Integration | undefined,
 ): MessageContext {
-  const ours: Record<string, unknown> = {
+  let ours: Record<string, unknown> = {
     name: LIBRARY_NAME,
     version: VERSION,
     specVersion: SPEC_VERSION,
     integration: integration ?? 'manual',
   };
-  const app = appValues(context);
-  if (app?.wrapperLibrary) ours.wrapperLibrary = app.wrapperLibrary;
-  return { ...(app ?? {}), wrapperLibrary: ours };
+  const walked = appValues(context) ?? {};
+  const app = ownCopy(walked);
+  // Read from the map, not the copy, so an outer layer's inherited wrapperLibrary nests as before.
+  let outer: unknown;
+  try {
+    outer = walked.wrapperLibrary;
+  } catch {
+    // left out
+  }
+  if (outer) ours = mergeAppMaps(ours, appMapEntry(walked, 'wrapperLibrary', outer));
+  setSdkEntry(app, 'wrapperLibrary', ours);
+  return app;
 }
 
 export interface EmitOptions {
@@ -68,8 +84,13 @@ export function fitProperties(
   properties: Record<string, unknown>,
   budget = MAX_PROPERTIES_BYTES,
 ): Record<string, unknown> {
-  const bytes = propertiesBytes(properties);
-  if (bytes < 0) return { ...properties }; // a copy, so emit() measures the whole message
+  let bytes = propertiesBytes(properties);
+  if (bytes < 0) {
+    // A value with no JSON form costs only the key holding it, not the event.
+    properties = encodableEntries(properties) ?? properties;
+    bytes = propertiesBytes(properties);
+    if (bytes < 0) return { ...properties }; // a copy, so emit() measures the whole message
+  }
   if (bytes <= budget) return properties;
   const p = { ...properties };
   const fits = (): boolean => propertiesBytes(p) <= budget;
@@ -196,15 +217,23 @@ function fitMessage(
 
 /** The context as the client would serialize it, taken fresh for each event; undefined without one. */
 export function jsonForm(context: MessageContext | undefined): MessageContext | undefined {
-  try {
+  const form = (value: unknown): MessageContext | undefined => {
     // Under its key, as in the client's message, so a toJSON(key) gets the same argument.
-    const form: unknown = (JSON.parse(JSON.stringify({ context })) as { context?: unknown })
+    const f: unknown = (JSON.parse(JSON.stringify({ context: value })) as { context?: unknown })
       .context;
-    if (form && typeof form === 'object' && !Array.isArray(form)) return form as MessageContext;
+    return f && typeof f === 'object' && !Array.isArray(f) ? (f as MessageContext) : undefined;
+  };
+  try {
+    return form(context);
   } catch {
-    // a BigInt, a cycle, a throwing getter or toJSON
+    // a BigInt, a cycle, a throwing getter or toJSON: only the key holding it goes
   }
-  return undefined;
+  try {
+    const kept = encodableEntries(context);
+    return kept && form(kept);
+  } catch {
+    return undefined;
+  }
 }
 
 /** Fits response extras with the SDK sampling stamp included in the byte budget. */

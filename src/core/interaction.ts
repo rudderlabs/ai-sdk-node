@@ -47,7 +47,7 @@ import {
 } from './emit.js';
 import { samplingProperties } from './sample.js';
 import { answerEnd, normalizeToolErrorType, statusForErrorType } from './errors.js';
-import { appValues, mergeAppMaps, stripBinary } from './normalize.js';
+import { appValues, mergeAppMaps, ownCopy, stripBinary } from './normalize.js';
 import { creditsOf, priceCall, round8 } from './pricing.js';
 import {
   canonicalModel,
@@ -3008,7 +3008,7 @@ export class Interaction {
         customProperties(extraProperties, this.capture, built ?? base),
       );
       if (built) dropSdkAliases(extras, built);
-      const props = built && { ...extras, ...built };
+      const props = built && mergeAppMaps(extras, built);
       const droppable = built ? Object.keys(extras).filter((key) => !(key in built)) : [];
       // Finalization belongs to segment latency, not to the wait before resume.
       this.#pausedAt = Date.now();
@@ -3342,7 +3342,7 @@ export class Interaction {
       // One form of the effective event context; a getter that throws leaves no JSON form.
       try {
         form = this.#callback(() =>
-          jsonForm({ ...appValues(withSessionId(view, this.#sessionId)) }),
+          jsonForm(ownCopy(appValues(withSessionId(view, this.#sessionId)) ?? {})),
         );
       } catch {
         form = undefined;
@@ -3519,7 +3519,7 @@ export class Interaction {
       customProperties(extraProperties, this.capture, built ?? base),
     );
     if (built) dropSdkAliases(extras, built);
-    const props = built && { ...extras, ...built };
+    const props = built && mergeAppMaps(extras, built);
     if (built && props) {
       // Extras the SDK overwrote are SDK values now; only the rest may be dropped to fit.
       const droppable = Object.keys(extras).filter((key) => !Object.hasOwn(built, key));
