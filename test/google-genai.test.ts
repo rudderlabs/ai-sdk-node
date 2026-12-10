@@ -1011,6 +1011,85 @@ describe('wrapGoogleGenAI', () => {
     },
   );
 
+  it.each(
+    // Streams stop calling tools once a round's tools return no response.
+    ['generateContent', 'sendMessage'].flatMap((method) =>
+      (['answers', '429'] as const).map((end) => [method, end] as const),
+    ),
+  )(
+    'pairs an ID-less %s response only with the calls its callTool got (follow-up %s)',
+    async (method, end) => {
+      const analytics = setup({
+        toolBreakdown: true,
+        eventRules: { tools: { get_weather: { event: 'weather_checked' } } },
+      });
+      llm.script(
+        'google.generate',
+        json(reply([weather('w1')], usage)),
+        json(reply([weather('w2')], usage)),
+        end === 'answers' ? json(reply([{ text: 'Done.' }], usage)) : RATE_LIMITED,
+      );
+      // w1 gets no response; w2's failure comes back without its ID.
+      const tool: CallableTool = {
+        ...weatherTool,
+        callTool: async (calls) =>
+          calls[0]?.id === 'w1'
+            ? []
+            : [{ functionResponse: { name: 'get_weather', response: { error: 'unavailable' } } }],
+      };
+      await aiInteraction({ userId: 'u' }, async () => {
+        const call = invoke(wrapGoogleGenAI(client()), method, { tools: [tool] });
+        if (end === 'answers') await call;
+        else await expect(call).rejects.toThrow();
+      });
+      expect(llm.requests).toHaveLength(3);
+      const events = analytics.named('weather_checked').map((e) => e.properties);
+      expect(events).toContainEqual(
+        expect.objectContaining({ tool_call_id: 'w2', tool_status: 'error' }),
+      );
+      expect(events).not.toContainEqual(
+        expect.objectContaining({ tool_call_id: 'w1', tool_status: 'error' }),
+      );
+    },
+  );
+
+  it.each(METHODS)("sends a %s tool's results as the unwrapped client does", async (method) => {
+    setup();
+    const stream = method.endsWith('Stream');
+    const bodies: unknown[] = [];
+    for (const google of [client(), wrapGoogleGenAI(client())]) {
+      llm.reset();
+      const tool: CallableTool = {
+        ...weatherTool,
+        callTool: async (calls) => {
+          // An element that reads differently each time: Google's read is the one sent.
+          let reads = 0;
+          const parts: Part[] = [];
+          Object.defineProperty(parts, 0, {
+            enumerable: true,
+            get: () => ({
+              functionResponse: {
+                id: calls[0]?.id,
+                name: 'get_weather',
+                response: { reads: ++reads },
+              },
+            }),
+          });
+          return parts;
+        },
+      };
+      llm.script(
+        stream ? 'google.stream' : 'google.generate',
+        ...[reply([weather('w1')], usage), reply([{ text: 'Done.' }], usage)].map((body) =>
+          stream ? sse(body) : json(body),
+        ),
+      );
+      await aiInteraction({ userId: 'u' }, () => invoke(google, method, { tools: [tool] }));
+      bodies.push(llm.requests[1]?.body);
+    }
+    expect(bodies[1]).toEqual(bodies[0]);
+  });
+
   it.each(['generateContent', 'sendMessage'])(
     'preserves every new %s AFC outcome without recounting input history',
     async (method) => {

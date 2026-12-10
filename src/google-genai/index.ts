@@ -262,10 +262,20 @@ function applyPartialArg(args: Record<string, unknown>, partial: PartialArg): vo
 /** What @google/genai did for one call: the generation requests it sent, and the tools it ran. */
 class Sent {
   count = 0;
-  /** Function calls the call's tools answered, and their function responses. */
+  /** Function calls the call's tools answered. */
   calls: FunctionCall[] = [];
   seen = new WeakSet<FunctionCall>();
-  results: Part[] = [];
+  /** Each `callTool`'s calls and what it returned, read only once Google has consumed it. */
+  answers: Array<{ calls: FunctionCall[]; parts: unknown }> = [];
+
+  recordResults(interaction: Interaction): void {
+    for (const { calls, parts } of this.answers)
+      safe(() => {
+        // By index: Google has used the array's iterator.
+        const list = Array.prototype.slice.call(parts) as Part[];
+        recordFunctionResponses(interaction, list, calls);
+      }, 'google-genai');
+  }
 }
 
 /** The call whose requests are being sent; none while its tools run, so theirs aren't its rounds. */
@@ -354,15 +364,22 @@ function ownTools(params: unknown, chatConfig: unknown, sent: Sent): unknown {
                   : []
                 ).map((fn: unknown) => (isRecord(fn) ? fn.name : undefined)),
               );
-              for (const { id, name } of calls)
-                if (name && names.has(name))
-                  sent.results.push({
-                    functionResponse: {
-                      ...(id && { id }),
-                      name,
-                      response: { error: message },
-                    },
-                  });
+              sent.answers.push({
+                calls,
+                parts: calls.flatMap(({ id, name }) =>
+                  name && names.has(name)
+                    ? [
+                        {
+                          functionResponse: {
+                            ...(id && { id }),
+                            name,
+                            response: { error: message },
+                          },
+                        },
+                      ]
+                    : [],
+                ),
+              });
             }, 'google-genai');
             throw error;
           };
@@ -373,11 +390,7 @@ function ownTools(params: unknown, chatConfig: unknown, sent: Sent): unknown {
             return fail(error);
           }
           return Promise.resolve(result).then((parts: unknown) => {
-            // `slice` reads by index: the array's iterator is Google's to consume.
-            safe(
-              () => sent.results.push(...(Array.prototype.slice.call(parts) as Part[])),
-              'google-genai',
-            );
+            sent.answers.push({ calls, parts });
             return parts;
           }, fail);
         });
@@ -413,7 +426,7 @@ class GoogleStreamObserver extends BaseStreamObserver {
   sent: Sent | undefined;
 
   protected override recordToolResults(): void {
-    if (this.sent) recordFunctionResponses(this.interaction, this.sent.results, this.sent.calls);
+    this.sent?.recordResults(this.interaction);
   }
 
   override onChunk(raw: unknown): boolean {
@@ -685,7 +698,7 @@ export function wrapGoogleGenAI<T extends object>(
                 sent.calls.length,
                 sent.calls.map((c) => ({ id: c.id, name: c.name, args: c.args })),
               );
-              recordFunctionResponses(interaction, sent.results, sent.calls);
+              sent.recordResults(interaction);
             });
           markRecorded(error, errorType);
           if (ephemeral) interaction.end({ status: statusForErrorType(errorType), errorType });
