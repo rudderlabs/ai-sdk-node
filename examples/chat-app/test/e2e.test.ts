@@ -35,8 +35,16 @@ beforeAll(async () => {
 });
 afterAll(() => Promise.all([llm.close(), dataPlane.close()]));
 
-const start = (env: Record<string, string> = {}) =>
-  runExample('src/server.ts', { cwd, env: { ...mockEnv(llm, dataPlane), PORT: '0', ...env } });
+const start = (env: Record<string, string | undefined> = {}) =>
+  runExample('src/server.ts', {
+    cwd,
+    env: {
+      ...mockEnv(llm, dataPlane),
+      RUDDERSTACK_JS_WRITE_KEY: 'test-js-write-key',
+      PORT: '0',
+      ...env,
+    },
+  });
 const post = (base: string, path: string, body: unknown) =>
   fetch(`${base}${path}`, {
     method: 'POST',
@@ -50,10 +58,7 @@ const post = (base: string, path: string, body: unknown) =>
 
 it('serves the page and config, streams an answer and records feedback, all stitched to the browser identity and session from its cookies', async () => {
   dataPlane.events.length = 0;
-  const run = start({
-    RUDDERSTACK_JS_WRITE_KEY: 'test-js-write-key',
-    RUDDERSTACK_CONFIG_URL: 'https://api.example.com',
-  });
+  const run = start({ RUDDERSTACK_CONFIG_URL: 'https://api.example.com' });
   let interactionId: string;
   try {
     const [, port] = await run.waitForOutput(/listening on http:\/\/localhost:(\d+)/);
@@ -211,4 +216,10 @@ it('shows a failing model call (429) in the chat and records it as an error answ
     response_status: 'error',
     error_type: 'rate_limit',
   });
+});
+
+it('exits without a JavaScript source write key instead of serving the server key', async () => {
+  const run = start({ RUDDERSTACK_JS_WRITE_KEY: undefined });
+  expect(await run.exited, run.output()).toBe(1);
+  expect(run.output()).toContain('Missing RUDDERSTACK_JS_WRITE_KEY');
 });
