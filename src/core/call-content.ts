@@ -239,26 +239,27 @@ export function trimInputMessages(
   messages: GenAiMessage[],
   over: number,
 ): GenAiMessage[] | undefined {
-  const kept = [...messages];
-  const lead = kept.findIndex((m) => m.role !== 'system');
-  const first = lead === -1 ? kept.length : lead;
-  while (over > 0 && kept.length > first + 1) {
-    const [dropped] = kept.splice(first, 1);
-    over -= bytes(dropped) + 1;
-  }
+  const lead = messages.findIndex((m) => m.role !== 'system');
+  const first = lead === -1 ? messages.length : lead;
+  // Count the drops, then cut once: a splice per dropped message is quadratic.
+  let end = first;
+  while (over > 0 && end < messages.length - 1) over -= bytes(messages[end++]) + 1;
+  const kept = [...messages.slice(0, first), ...messages.slice(end)];
   if (over <= 0) return kept;
   const copy = structuredClone(kept);
-  while (over > 0) {
-    const all: Leaf[] = [];
-    copy.forEach((m) => leaves(m, all, m.role === 'system'));
-    const longest = (pool: Leaf[]) =>
-      pool.reduce<Leaf | undefined>((b, l) => (l.length > (b?.length ?? 0) ? l : b), undefined);
-    const target = longest(all.filter((l) => !l.system)) ?? longest(all.filter((l) => l.system));
-    if (!target) return undefined;
+  // A trim either empties its string or ends the loop, and changes no other length, so one sorted
+  // pass replaces a fresh search per string (quadratic). The sort is stable: ties keep message order.
+  const all: Leaf[] = [];
+  copy.forEach((m) => leaves(m, all, m.role === 'system'));
+  const order = all
+    .filter((l) => l.length > 0)
+    .sort((a, b) => Number(a.system) - Number(b.system) || b.length - a.length);
+  for (const target of order) {
     const holder = target.holder as Record<string | number, string>;
     const chars = Array.from(holder[target.key] ?? '');
     while (chars.length > 0 && over > 0) over -= jsonBytes(chars.pop() ?? '');
     holder[target.key] = chars.join('');
+    if (over <= 0) return copy;
   }
-  return copy;
+  return undefined;
 }

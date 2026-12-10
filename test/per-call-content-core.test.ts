@@ -1,5 +1,7 @@
+import { performance } from 'node:perf_hooks';
 import { describe, expect, it } from 'vitest';
 import { configure, startInteraction } from '../src/index.ts';
+import { trimInputMessages, type GenAiMessage } from '../src/core/call-content.ts';
 import { MAX_PROPERTIES_BYTES } from '../src/core/emit.ts';
 import { setup } from './helpers.ts';
 
@@ -300,6 +302,149 @@ describe('shortening', () => {
     const [sys2, user2] = q.input_messages as Array<{ parts: Array<{ content: string }> }>;
     expect(user2?.parts[0]?.content).toBe('');
     expect(sys2?.parts[0]?.content.length).toBeLessThan(30_000);
+  });
+});
+
+// The quadratic trimInputMessages that SDK-7300 replaced, kept to check the linear one returns the same.
+const bytes = (v: unknown): number => Buffer.byteLength(JSON.stringify(v), 'utf8');
+const jsonBytes = (ch: string): number => Buffer.byteLength(JSON.stringify(ch), 'utf8') - 2;
+const CONTENT_KEYS = new Set(['content', 'response', 'arguments']);
+const isObject = (v: unknown): v is Record<string, unknown> =>
+  v !== null && typeof v === 'object' && !Array.isArray(v);
+interface Leaf {
+  holder: Record<string, unknown> | unknown[];
+  key: string | number;
+  length: number;
+  system: boolean;
+}
+function leaves(value: unknown, out: Leaf[], system: boolean, inContent = false): void {
+  const visit = (holder: Record<string, unknown> | unknown[], key: string | number): void => {
+    const v = (holder as Record<string | number, unknown>)[key];
+    const content = inContent || (typeof key === 'string' && CONTENT_KEYS.has(key));
+    if (typeof v === 'string') {
+      if (content) out.push({ holder, key, length: Array.from(v).length, system });
+    } else if (Array.isArray(v) || isObject(v)) leaves(v, out, system, content);
+  };
+  if (Array.isArray(value)) value.forEach((_, i) => visit(value, i));
+  else if (isObject(value)) for (const key of Object.keys(value)) visit(value, key);
+}
+function trimBefore(messages: GenAiMessage[], over: number): GenAiMessage[] | undefined {
+  const kept = [...messages];
+  const lead = kept.findIndex((m) => m.role !== 'system');
+  const first = lead === -1 ? kept.length : lead;
+  while (over > 0 && kept.length > first + 1) {
+    const [dropped] = kept.splice(first, 1);
+    over -= bytes(dropped) + 1;
+  }
+  if (over <= 0) return kept;
+  const copy = structuredClone(kept);
+  while (over > 0) {
+    const all: Leaf[] = [];
+    copy.forEach((m) => leaves(m, all, m.role === 'system'));
+    const longest = (pool: Leaf[]) =>
+      pool.reduce<Leaf | undefined>((b, l) => (l.length > (b?.length ?? 0) ? l : b), undefined);
+    const target = longest(all.filter((l) => !l.system)) ?? longest(all.filter((l) => l.system));
+    if (!target) return undefined;
+    const holder = target.holder as Record<string | number, string>;
+    const chars = Array.from(holder[target.key] ?? '');
+    while (chars.length > 0 && over > 0) over -= jsonBytes(chars.pop() ?? '');
+    holder[target.key] = chars.join('');
+  }
+  return copy;
+}
+
+describe('trimInputMessages', () => {
+  it('fits a tool response of 20,000 one-character strings through recordCall in linear time', () => {
+    const analytics = setup({ emitLlmCalls: true, captureContent: true });
+    const i = startInteraction({ userId: 'u' });
+    const tool: GenAiMessage = {
+      role: 'tool',
+      parts: [{ type: 'tool_call_response', id: 'c1', response: Array<string>(20_000).fill('v') }],
+    };
+    const started = performance.now();
+    i.recordCall({
+      provider: 'openai',
+      model: 'gpt-4o-mini',
+      inputTokens: 10,
+      inputMessages: [tool],
+    });
+    i.end();
+    // The quadratic trim took 10 s to 33 s here. Even with every string emptied the messages do not
+    // fit, so the event goes without them.
+    expect(performance.now() - started).toBeLessThan(2_000);
+    const [event] = analytics.named('ai_llm_response_received');
+    expect(event?.properties).not.toHaveProperty('input_messages');
+  });
+
+  it('returns what the quadratic version returned, for every excess up to past the input size', () => {
+    const shared = { note: 'shared by two messages' };
+    const fixtures: GenAiMessage[][] = [
+      [
+        text('system', 'Be brief. é😀'),
+        text('system', 'tie1'),
+        text('user', 'tie1'),
+        {
+          role: 'assistant',
+          parts: [
+            { type: 'text', content: 'tie2' },
+            {
+              type: 'tool_call',
+              id: 'c1',
+              name: 'lookup',
+              arguments: { q: 'say "hi"\n', list: ['<b>', 'a b'], content: { deep: 'x\u0001y' } },
+            },
+          ],
+        },
+        { role: 'system', parts: [{ type: 'text', content: shared }] },
+        {
+          role: 'tool',
+          parts: [
+            {
+              type: 'tool_call_response',
+              id: 'c1',
+              response: ['tie3', 'é é', { n: '😀😀', response: 'tie4' }],
+            },
+            {
+              type: 'custom',
+              label: 'not content',
+              meta: { arguments: 'nested key', content: shared },
+            },
+          ],
+        },
+        text('user', 'last é😀 "q" \n <tag>   \u0007'),
+      ],
+      // Only the leading system messages and the last one reach the string cuts: here they hold
+      // several non-system strings, ties, and one object in both a system and a tool message.
+      [
+        { role: 'system', parts: [{ type: 'text', content: shared }] },
+        text('system', 'tie1'),
+        text('user', 'dropped first'),
+        {
+          role: 'tool',
+          parts: [
+            {
+              type: 'tool_call_response',
+              id: 'c1',
+              response: ['tie1', 'é😀 longer', 'tie1', { content: shared }],
+            },
+            { type: 'text', content: 'tie1' },
+          ],
+        },
+      ],
+      [text('system', 'only system'), text('system', 'tie1'), text('system', 'tie2')],
+      [text('user', '😀é"\n< \u0001')],
+      [
+        { role: 'user', parts: [{ type: 'tool_call', name: 'no content' }] },
+        { role: 'assistant', parts: [{ type: 'text', content: '' }] },
+      ],
+    ];
+    for (const messages of fixtures) {
+      const overs = Array.from({ length: bytes(messages) + 12 }, (_, n) => n - 1);
+      const after = overs.map((over) => JSON.stringify(trimInputMessages(messages, over)));
+      expect(after).toEqual(overs.map((over) => JSON.stringify(trimBefore(messages, over))));
+      // Past the input size every string is empty and it still does not fit.
+      expect(after.at(-1)).toBeUndefined();
+    }
   });
 });
 
