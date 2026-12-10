@@ -87,9 +87,10 @@ export function stripContent(content: SpanContent): SpanContent {
   };
 }
 
-// Media URLs in GenAI messages are cut after masking, as captured call content is.
-const uriQueriesCut = (key: string, value: unknown, kept: unknown): unknown =>
-  key === 'gen_ai.input.messages' ? withoutUriQueries(stripBinary(value), kept) : kept;
+// Media URLs in GenAI messages are cut after masking, as captured call content is; content masked
+// before export was cut then.
+const uriQueriesCut = (key: string, value: unknown, kept: unknown, masked: boolean): unknown =>
+  key === 'gen_ai.input.messages' && !masked ? withoutUriQueries(stripBinary(value), kept) : kept;
 
 function maskAttributes(
   attributes: Attributes,
@@ -108,7 +109,7 @@ function maskAttributes(
       (key === 'error.message' && isContentAttribute(key, scope))
         ? maskValue(value)
         : value;
-    const cut = kept === undefined ? undefined : uriQueriesCut(key, value, kept);
+    const cut = kept === undefined ? undefined : uriQueriesCut(key, value, kept, masked);
     if (cut !== undefined) result[key] = cut;
   }
   return result;
@@ -223,7 +224,7 @@ function keepByKind(
       (key === 'error.message' && isContentAttribute(key, scope))
         ? maskValue(value)
         : value;
-    const cut = kept === undefined ? undefined : uriQueriesCut(key, value, kept);
+    const cut = kept === undefined ? undefined : uriQueriesCut(key, value, kept, masked);
     if (cut !== undefined) result[key] = cut;
   }
   return result;

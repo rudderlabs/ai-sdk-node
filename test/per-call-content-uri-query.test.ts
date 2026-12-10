@@ -6,6 +6,7 @@ import { startInteraction } from '../src/index.ts';
 import { rudderstackMiddleware } from '../src/vercel-ai-sdk/index.ts';
 import { setup } from './helpers.ts';
 import { spanAttributes } from './serializer-capture-driver.ts';
+import { captureSpanContent, maskContent } from '../src/tracing/content.ts';
 
 const S3 =
   'https://bucket.s3.amazonaws.com/a.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=SECRETCRED&X-Amz-Signature=SECRETSIG';
@@ -96,6 +97,22 @@ describe('URI query strings', () => {
     expect(spanParts[0].parts.map((p: { uri: string }) => p.uri)).toEqual(uris);
     const eventParts = a.named('ai_llm_response_received')[0]!.properties.input_messages as any;
     expect(eventParts[0].parts.map((p: { uri: string }) => p.uri)).toEqual(uris);
+  });
+
+  it('span content masked before export keeps a `?` the redact hook added', () => {
+    setup({ redact: (t) => t.replaceAll('MASKME', '[redacted?]') });
+    const messages = [
+      {
+        role: 'user',
+        parts: [{ type: 'uri', modality: 'image', uri: 'https://example.com/[redacted?].png' }],
+      },
+    ];
+    const content = { attributes: { 'gen_ai.input.messages': messages }, events: [] };
+    const all = { messages: true, toolCalls: true, http: false };
+    expect(maskContent(content, true).attributes['gen_ai.input.messages']).toEqual(messages);
+    expect(captureSpanContent(content, all, true).attributes['gen_ai.input.messages']).toEqual(
+      messages,
+    );
   });
 
   it('a redact hook that changes the part type does not stop the cut', () => {
