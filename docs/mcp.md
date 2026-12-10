@@ -67,7 +67,7 @@ const handler = createMcpHandler(buildServer); // one server per HTTP request
 
 ## SDK lines
 
-Both SDK lines use the same tracking options, defaults, events and properties. Both are optional peer dependencies: `@modelcontextprotocol/sdk` `>=1.31.0 <2.0.0` and `@modelcontextprotocol/server` `>=2.0.0 <3.0.0`; install the one your server uses.
+Both SDK lines use the same tracking options, defaults, events and properties. Both are optional peer dependencies: `@modelcontextprotocol/sdk` `>=1.25.2 <2.0.0` and `@modelcontextprotocol/server` `>=2.0.0 <3.0.0`; install the one your server uses.
 
 | SDK line                           | Servers                                                                     | Protocol revisions served                                                                                                  | `transport` detected                                                                                                                                   |
 | ---------------------------------- | --------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------ |

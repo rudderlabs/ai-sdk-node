@@ -1461,7 +1461,9 @@ describe('setup', () => {
     });
   });
 
-  it('tracks beta.responses.create', async () => {
+  // `beta.responses` ships from openai 6.46.0.
+  const betaResponses = 'responses' in new OpenAI({ apiKey: 'test' }).beta;
+  it.skipIf(!betaResponses)('tracks beta.responses.create', async () => {
     const analytics = setup();
     await aiInteraction({ userId: 'u' }, () =>
       client().beta.responses.create({ model: 'gpt-4.1-mini', input: 'hi' } as never),

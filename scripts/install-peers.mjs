@@ -21,7 +21,12 @@ const EXACT = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
 const LATEST_CAP = { '@opentelemetry/api': '<1.10.0' };
 
 // Newer releases of these test-only adapters need a newer @langchain/core than its peer floor.
-const LOWEST_DEV = { '@langchain/anthropic': '1.6.0', '@langchain/openai': '1.7.1' };
+const LOWEST_DEV = {
+  '@langchain/anthropic': '1.3.19',
+  '@langchain/openai': '1.2.10',
+  '@langchain/langgraph': '1.2.3',
+  '@langchain/langgraph-checkpoint': '1.0.1',
+};
 
 // Older majors of a peer are tested through `<name>-v<major>` npm aliases in devDependencies
 // (`ai-v5`: `npm:ai@5.0.269`); the peer itself then covers only the newest major of its range.
