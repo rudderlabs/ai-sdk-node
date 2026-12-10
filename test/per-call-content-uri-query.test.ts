@@ -10,9 +10,19 @@ import { spanAttributes } from './serializer-capture-driver.ts';
 const S3 =
   'https://bucket.s3.amazonaws.com/a.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=SECRETCRED&X-Amz-Signature=SECRETSIG';
 const SAS = 'https://acct.blob.core.windows.net/c/doc.pdf?sv=2025-01-05&sp=r&sig=SECRETSIG#page=2';
-// Masked values that span the `?`: masked whole, as without the cut.
-const USERINFO = 'https://u:pa?ss@h/a.png';
-const PATH_SECRET = 'https://example.com/password=abc?x';
+// Masked values that span the `?`: still masked, and nothing after the `?` is sent.
+const SPANNING = [
+  'https://u:pa?ss@h/a.png',
+  'https://example.com/password=abc?x',
+  'https://example.com/password=abc?x=1&sig=SECRETSIG',
+  'https://example.com/password=abcd?x&sig=SECRETSIG',
+];
+const SPANNING_SENT = [
+  'https://u:[secret]',
+  'https://example.com/password=[secret]',
+  'https://example.com/password=[secret]',
+  'https://example.com/password=[secret]',
+];
 const call = { provider: 'openai', model: 'gpt-4o-mini', inputTokens: 10, outputTokens: 5 };
 
 describe('URI query strings', () => {
@@ -29,8 +39,7 @@ describe('URI query strings', () => {
             { type: 'uri', modality: 'document', uri: SAS, mime_type: 'application/pdf' },
             { type: 'uri', modality: 'video', uri: 'gs://b/v.mp4#t=10' },
             { type: 'uri', modality: 'image', uri: 'DATA:image/png;base64,SECRETSIG' },
-            { type: 'uri', modality: 'image', uri: USERINFO },
-            { type: 'uri', modality: 'image', uri: PATH_SECRET },
+            ...SPANNING.map((uri) => ({ type: 'uri', modality: 'image', uri })),
           ],
         },
       ],
@@ -50,8 +59,7 @@ describe('URI query strings', () => {
           },
           { type: 'uri', modality: 'video', uri: 'gs://b/v.mp4' },
           { type: 'blob', modality: 'image', mime_type: 'image/png' },
-          { type: 'uri', modality: 'image', uri: 'https://u:[secret]@h/a.png' },
-          { type: 'uri', modality: 'image', uri: 'https://example.com/password=[secret]' },
+          ...SPANNING_SENT.map((uri) => ({ type: 'uri', modality: 'image', uri })),
         ],
       },
     ]);
@@ -70,8 +78,7 @@ describe('URI query strings', () => {
               content: [
                 { type: 'file', data: new URL(S3), mediaType: 'image/png' },
                 { type: 'file', data: SAS, mediaType: 'application/pdf' },
-                { type: 'file', data: USERINFO, mediaType: 'image/png' },
-                { type: 'file', data: PATH_SECRET, mediaType: 'image/png' },
+                ...SPANNING.map((data) => ({ type: 'file', data, mediaType: 'image/png' })),
               ],
             },
           ],
@@ -88,12 +95,32 @@ describe('URI query strings', () => {
     const uris = [
       'https://bucket.s3.amazonaws.com/a.png',
       'https://acct.blob.core.windows.net/c/doc.pdf',
-      'https://u:[secret]@h/a.png',
-      'https://example.com/password=[secret]',
+      ...SPANNING_SENT,
     ];
     const spanParts = JSON.parse(JSON.stringify(spanAttributes(a)['gen_ai.input.messages']));
     expect(spanParts[0].parts.map((p: { uri: string }) => p.uri)).toEqual(uris);
     const eventParts = a.named('ai_llm_response_received')[0]!.properties.input_messages as any;
     expect(eventParts[0].parts.map((p: { uri: string }) => p.uri)).toEqual(uris);
+  });
+
+  it('a redact hook that changes the part type does not stop the cut', () => {
+    const a = setup({
+      emitLlmCalls: true,
+      captureContent: true,
+      redact: (t) => (t === 'uri' ? 'link' : t),
+    });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall({
+      ...call,
+      inputMessages: [{ role: 'user', parts: [{ type: 'uri', modality: 'image', uri: S3 }] }],
+    });
+    i.end();
+    expect(JSON.stringify(a.events)).not.toMatch(/SECRET|X-Amz/);
+    expect(a.named('ai_llm_response_received')[0]!.properties.input_messages).toEqual([
+      {
+        role: 'user',
+        parts: [{ type: 'link', modality: 'image', uri: 'https://bucket.s3.amazonaws.com/a.png' }],
+      },
+    ]);
   });
 });
