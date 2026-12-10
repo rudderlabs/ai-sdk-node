@@ -70,7 +70,7 @@ for BRANCH in $BRANCHES; do
   # Compare dates
   if [[ "$LAST_COMMIT_DATE" < "$CUTOFF_DATE" ]]; then
     echo "Deleting branch: $BRANCH (last commit: $LAST_COMMIT_DATE)"
-    git push origin --delete "$BRANCH" || {
+    gh api -X DELETE "repos/{owner}/{repo}/git/refs/heads/$BRANCH" --silent || {
       echo "Failed to delete branch: $BRANCH"
       continue
     }
