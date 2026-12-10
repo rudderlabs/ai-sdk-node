@@ -591,42 +591,213 @@ describe('wrapGoogleGenAI', () => {
     });
   });
 
-  it.each([
-    ['a request error', () => new ApiError({ message: 'boom', status: 500 }), 2],
-    ['a network error', () => new TypeError('fetch failed'), 2],
-    ['a tool error', () => new Error('tool failed'), 1],
-  ] as const)(
-    'counts the failed follow-up request of automatic function calling only for %s',
-    async (_name, error, calls) => {
+  const RATE_LIMITED: ScriptedReply = {
+    status: 429,
+    json: { error: { code: 429, message: 'slow down', status: 'RESOURCE_EXHAUSTED' } },
+  };
+  const FAILURES = {
+    abort: { abort: true }, // no answer
+    timeout: { hang: true }, // no answer before the client's timeout
+    abort_body: { sse: [], abort_after: true }, // an answer that drops before its first chunk
+    '429': RATE_LIMITED,
+  } as const satisfies Record<string, ScriptedReply>;
+  const METHODS = ['generateContent', 'generateContentStream', 'sendMessage', 'sendMessageStream'];
+  const usage = { promptTokenCount: 10, candidatesTokenCount: 3 };
+
+  /** Calls `method` with automatic function calling and reads the whole answer. */
+  const callWithTools = async (
+    google: ReturnType<typeof wrapGoogleGenAI<GoogleGenAI>>,
+    method: string,
+  ) => {
+    const config = { tools: [weatherTool] };
+    const result: unknown = method.startsWith('send')
+      ? await google.chats
+          .create({ model: MODEL, config })
+          [method as 'sendMessage']({ message: 'Hi' })
+      : await google.models[method as 'generateContent']({ model: MODEL, contents: 'Hi', config });
+    if (method.endsWith('Stream')) for await (const _ of result as AsyncIterable<unknown>);
+  };
+
+  it.each(
+    METHODS.flatMap((method) => [
+      ...(['abort', 'timeout', 'abort_body', '429'] as const).flatMap((drop) =>
+        [2, 3].map((sent) => [method, drop, sent] as const),
+      ),
+      [method, 'abort_body', 1] as const, // the response that called the tool is cut off
+    ]),
+  )('counts every request a failed %s sent (%s on request %i)', async (method, drop, sent) => {
+    const analytics = setup();
+    const stream = method.endsWith('Stream');
+    const rounds = Array.from({ length: sent - 1 }, (_, i) =>
+      stream
+        ? sse(reply([weather(`w${String(i + 1)}`)], usage))
+        : json(reply([weather(`w${String(i + 1)}`)], usage)),
+    );
+    llm.script(stream ? 'google.stream' : 'google.generate', ...rounds, FAILURES[drop]);
+    await aiInteraction({ userId: 'u' }, async () => {
+      const original =
+        drop === 'timeout'
+          ? new GoogleGenAI({
+              apiKey: 'test-key',
+              httpOptions: { baseUrl: llm.googleBaseUrl, timeout: 200 },
+            })
+          : client();
+      await expect(callWithTools(wrapGoogleGenAI(original), method)).rejects.toThrow();
+    });
+    expect(llm.requests).toHaveLength(sent);
+    const results = JSON.stringify(llm.requests[sent - 1]?.body).match(/functionResponse/g) ?? [];
+    expect(results).toHaveLength(sent - 1);
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: sent,
+      tool_call_count: sent - 1,
+      usage_breakdown: [expect.objectContaining({ call_count: sent })],
+    });
+    // @google/genai times out by aborting, and an aborted stream counts every call as cancelled.
+    const cancelled = drop === 'timeout' && method.endsWith('Stream');
+    expect(analytics.response().usage_breakdown).toMatchObject([
+      { error_count: cancelled ? sent : 1 },
+    ]);
+  });
+
+  it.each(['generateContent', 'generateContentStream'])(
+    'counts the requests a %s sent before its tool failed, one failed',
+    async (method) => {
       const analytics = setup();
-      const first = reply([weather('c1')], { promptTokenCount: 10, candidatesTokenCount: 3 });
-      const failing = {
-        models: {
-          generateContentStream: (_params: unknown) =>
-            Promise.resolve(
-              (async function* () {
-                yield first;
-                throw error();
-              })(),
-            ),
-        },
+      const stream = method.endsWith('Stream');
+      const first = reply([weather('w1')], usage);
+      llm.script(stream ? 'google.stream' : 'google.generate', stream ? sse(first) : json(first));
+      const failingTool: CallableTool = {
+        ...weatherTool,
+        callTool: () => Promise.reject(new Error('tool failed')),
       };
+      const google = wrapGoogleGenAI(client());
       await aiInteraction({ userId: 'u' }, async () => {
-        const stream = await wrapGoogleGenAI(failing).models.generateContentStream({
-          model: MODEL,
-          contents: 'Hi',
-        });
-        await expect(async () => {
-          for await (const _ of stream);
-        }).rejects.toThrow();
+        const call = async () => {
+          const config = { tools: [failingTool] };
+          const result: unknown = await google.models[method as 'generateContent']({
+            model: MODEL,
+            contents: 'Hi',
+            config,
+          });
+          if (stream) for await (const _ of result as AsyncIterable<unknown>);
+        };
+        await expect(call()).rejects.toThrow('tool failed');
       });
+      expect(llm.requests).toHaveLength(1);
       expect(analytics.response()).toMatchObject({
-        response_status: 'error',
-        llm_call_count: calls,
-        usage_breakdown: [expect.objectContaining({ call_count: calls, error_count: 1 })],
+        llm_call_count: 1,
+        usage_breakdown: [expect.objectContaining({ call_count: 1, error_count: 1 })],
       });
     },
   );
+
+  it.each(
+    ['generateContent', 'generateContentStream'].flatMap((method) =>
+      ['countTokens', 'same model', 'same model, longer prompt', 'another model'].flatMap((other) =>
+        (['429', 'abort_body'] as const).map((failure) => [method, other, failure] as const),
+      ),
+    ),
+  )(
+    "doesn't count a request %s's tool made (%s) when its follow-up fails (%s)",
+    async (method, other, failure) => {
+      const analytics = setup();
+      const stream = method.endsWith('Stream');
+      const route = stream ? 'google.stream' : 'google.generate';
+      const first = reply([weather('w1')], usage);
+      llm.script(route, stream ? sse(first) : json(first));
+      if (other !== 'countTokens')
+        llm.script('google.generate', json(reply([{ text: 'Sunny' }], usage)));
+      llm.script(route, FAILURES[failure]);
+      const original = client();
+      // The tool forwards the call's own prompt through the unwrapped client.
+      const prompt =
+        other === 'same model, longer prompt'
+          ? [
+              { role: 'user', parts: [{ text: 'Hi' }] },
+              { role: 'user', parts: [{ text: 'Hi' }] },
+            ]
+          : 'Hi';
+      const model = other === 'another model' ? 'gemini-2.5-pro' : MODEL;
+      const tool: CallableTool = {
+        ...weatherTool,
+        callTool: async (calls) => {
+          await (
+            other === 'countTokens'
+              ? original.models.countTokens({ model, contents: prompt })
+              : original.models.generateContent({ model, contents: prompt })
+          ).catch(() => undefined);
+          return weatherTool.callTool(calls);
+        },
+      };
+      const google = wrapGoogleGenAI(original);
+      await aiInteraction({ userId: 'u' }, async () => {
+        const call = async () => {
+          const config = { tools: [tool] };
+          const result: unknown = await google.models[method as 'generateContent']({
+            model: MODEL,
+            contents: 'Hi',
+            config,
+          });
+          if (stream) for await (const _ of result as AsyncIterable<unknown>);
+        };
+        await expect(call()).rejects.toThrow();
+      });
+      const kind = stream ? 'streamGenerateContent' : 'generateContent';
+      expect(llm.requests.map((r) => r.path.split('/').pop())).toEqual([
+        `${MODEL}:${kind}`,
+        other === 'countTokens' ? `${MODEL}:countTokens` : `${model}:generateContent`,
+        `${MODEL}:${kind}`,
+      ]);
+      expect(analytics.response()).toMatchObject({
+        llm_call_count: 2,
+        tool_call_count: 1,
+        usage_breakdown: [expect.objectContaining({ model: MODEL, call_count: 2, error_count: 1 })],
+      });
+      expect(analytics.response().usage_breakdown).toHaveLength(1);
+    },
+  );
+
+  it("counts a wrapped call a tool makes by that call's own requests", async () => {
+    const analytics = setup();
+    const asksTime: Part = { functionCall: { id: 't1', name: 'time', args: { city: 'Paris' } } };
+    // The outer call's first round, the tool's call (a round, then a 429), the outer call's last round.
+    llm.script(
+      'google.generate',
+      json(reply([weather('w1')], usage)),
+      json(reply([asksTime], usage)),
+      RATE_LIMITED,
+      json(reply([{ text: 'Sunny' }], usage)),
+    );
+    const google = wrapGoogleGenAI(client());
+    const timeTool: CallableTool = {
+      tool: () =>
+        Promise.resolve({
+          functionDeclarations: [{ name: 'time', description: 'Time in a city' }],
+        }),
+      callTool: (calls) =>
+        Promise.resolve(
+          calls.map((c) => ({
+            functionResponse: { id: c.id ?? '', name: 'time', response: { output: 'noon' } },
+          })),
+        ),
+    };
+    const tool: CallableTool = {
+      ...weatherTool,
+      callTool: async (calls) => {
+        await google.models
+          .generateContent({ model: MODEL, contents: 'Hi', config: { tools: [timeTool] } })
+          .catch(() => undefined);
+        return weatherTool.callTool(calls);
+      },
+    };
+    await aiInteraction({ userId: 'u' }, () =>
+      google.models.generateContent({ model: MODEL, contents: 'Hi', config: { tools: [tool] } }),
+    );
+    expect(llm.requests).toHaveLength(4);
+    expect(analytics.response()).toMatchObject({
+      usage_breakdown: [expect.objectContaining({ model: MODEL, call_count: 4, error_count: 1 })],
+    });
+  });
 
   it('passes embedContent through untracked', async () => {
     const analytics = setup();

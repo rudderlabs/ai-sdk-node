@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { captureValue, contentProjection } from '../core/capture-value.js';
 import { forcedToolName } from '../core/structured-output.js';
 import { toolResultOutcome } from '../core/tool-rules.js';
@@ -239,15 +240,83 @@ function applyPartialArg(args: Record<string, unknown>, partial: PartialArg): vo
   target[leaf] = typeof value === 'string' && typeof current === 'string' ? current + value : value;
 }
 
-/** Request failures have an ApiError, an HTTP status, or a failed fetch; tool failures do not. */
-function fromRequest(err: unknown): boolean {
-  if (!err || typeof err !== 'object') return false;
-  const e = err as { name?: unknown; message?: unknown; status?: unknown };
-  if (Number.isInteger(e.status)) return true;
-  if (e instanceof TypeError && e.message === 'fetch failed') return true;
-  for (let p: unknown = err; p; p = Object.getPrototypeOf(p))
-    if ((p as { constructor?: { name?: unknown } }).constructor?.name === 'ApiError') return true;
-  return false;
+/** Function calls in the model turns of request contents. */
+const modelCalls = (contents: unknown): FunctionCall[] =>
+  (Array.isArray(contents) ? contents : [contents]).flatMap((content) =>
+    isRecord(content) && content.role === 'model'
+      ? partsOf(content as Content).flatMap((p) => (p?.functionCall ? [p.functionCall] : []))
+      : [],
+  );
+
+/** The requests @google/genai sent for one call; automatic function calling sends one per round. */
+class Sent {
+  count = 0;
+  #first: number | undefined;
+  /** Function calls the latest request sent back: those of the rounds before it. */
+  calls: FunctionCall[] = [];
+
+  sending(params: unknown): void {
+    const asked = modelCalls(isRecord(params) ? params.contents : undefined);
+    this.count += 1;
+    if (this.#first === undefined) this.#first = asked.length;
+    else this.calls = asked.slice(this.#first);
+  }
+}
+
+/** The call whose requests are being sent; none while its tools run, so theirs aren't its rounds. */
+const sending = new AsyncLocalStorage<Sent | undefined>();
+const TRACKED = Symbol('rudderstack.google-genai.requests');
+
+/**
+ * Notes each request of a tracked `generateContent`, which automatic function calling sends once
+ * per round (patched once per `Models` class). Streams need none: they yield every round's chunks.
+ */
+function trackRequests(models: unknown): void {
+  const proto: unknown = isRecord(models) ? Object.getPrototypeOf(models) : undefined;
+  if (!isRecord(proto) || proto === Object.prototype || Object.hasOwn(proto, TRACKED)) return;
+  const descriptor = Object.getOwnPropertyDescriptor(proto, 'generateContentInternal');
+  const original: unknown = descriptor?.value;
+  if (typeof original !== 'function') return;
+  Object.defineProperty(proto, 'generateContentInternal', {
+    ...descriptor,
+    value: function (this: unknown, ...args: unknown[]): unknown {
+      safe(() => sending.getStore()?.sending(args[0]), 'google-genai');
+      return (original as Method).apply(this, args);
+    },
+  });
+  Object.defineProperty(proto, TRACKED, { value: true });
+}
+
+const isCallableTool = (tool: unknown): tool is { callTool: Method } =>
+  isRecord(tool) && typeof tool.callTool === 'function';
+
+/** `params` whose callable tools run outside the call, so the requests they make aren't its rounds. */
+function ownTools(params: unknown, chatConfig: unknown): unknown {
+  if (!isRecord(params)) return params;
+  const config = params.config ?? chatConfig;
+  if (!isRecord(config) || !Array.isArray(config.tools) || !config.tools.some(isCallableTool))
+    return params;
+  const tools = config.tools.map((tool: unknown) =>
+    isCallableTool(tool)
+      ? new Proxy(tool, {
+          get(target, prop) {
+            const value: unknown = Reflect.get(target, prop, target);
+            if (typeof value !== 'function') return value;
+            return prop === 'callTool'
+              ? (...args: unknown[]) =>
+                  sending.run(undefined, () => (value as Method).apply(target, args))
+              : (value as Method).bind(target);
+          },
+        })
+      : tool,
+  );
+  // Proxies, not copies: the SDK writes later rounds' contents back into the params it was given.
+  const own = new Proxy(config, {
+    get: (target, prop): unknown => (prop === 'tools' ? tools : Reflect.get(target, prop, target)),
+  });
+  return new Proxy(params, {
+    get: (target, prop): unknown => (prop === 'config' ? own : Reflect.get(target, prop, target)),
+  });
 }
 
 /**
@@ -333,9 +402,6 @@ class GoogleStreamObserver extends BaseStreamObserver {
       this.callCount += unseen;
       this.usageComplete = false;
     }
-    // Automatic function calling's next request is the one that failed (a tool's error is not).
-    if (end === 'error' && this.#requestFinished && this.#requestCalledTool && fromRequest(err))
-      this.callCount += 1;
     super.finish(end, err);
   }
 
@@ -390,7 +456,8 @@ type Method = (...args: unknown[]) => unknown;
 
 /**
  * Returns a tracked view of an `@google/genai` client, for the Gemini API or Vertex AI. The
- * original client is not modified; `wrapped.unwrapped` returns it.
+ * original client is not modified; `wrapped.unwrapped` returns it. To count the requests automatic
+ * function calling sends, the first wrap also patches `@google/genai`'s internal generation methods.
  *
  * Tracks `models.generateContent`, `models.generateContentStream` and the `sendMessage` /
  * `sendMessageStream` of chats from `chats.create`, including function calls (parallel ones and
@@ -404,6 +471,7 @@ export function wrapGoogleGenAI<T extends object>(
     options.provider ??
     ((client as { vertexai?: unknown }).vertexai === true ? 'gcp.vertex_ai' : 'gcp.gemini');
   const details = callOptions(options);
+  safe(() => trackRequests((client as { models?: unknown }).models), 'google-genai');
 
   const tracked = (original: Method, owner: object, stream: boolean, chatModel?: string): Method =>
     wrapperMethod((...args: unknown[]) => {
@@ -494,6 +562,12 @@ export function wrapGoogleGenAI<T extends object>(
         interaction.keepMessages(request);
         recordFunctionResponses(interaction, requestParts(request));
       }, 'google-genai');
+      const sent = new Sent();
+      const callArgs =
+        safe(
+          () => [ownTools(args[0], (owner as { config?: unknown }).config), ...args.slice(1)],
+          'google-genai',
+        ) ?? args;
       const fail = (error: unknown): never => {
         safe(() => {
           const errorType = errorTypeForError(error);
@@ -514,15 +588,23 @@ export function wrapGoogleGenAI<T extends object>(
             );
             return;
           }
-          withCallDetails(callDetails, () =>
+          // Every request sent is a call, with the function calls of the rounds before the failed one.
+          const recorded = withCallDetails(callDetails, () =>
             interaction.recordCall({
               integration: INTEGRATION,
               provider,
               model,
               errorType,
               startedAt,
+              callCount: Math.max(1, sent.count),
+              errorCount: 1,
             }),
           );
+          if (recorded && sent.calls.length)
+            interaction.recordToolCall(
+              sent.calls.length,
+              sent.calls.map((c) => ({ id: c.id, name: c.name, args: c.args })),
+            );
           markRecorded(error, errorType);
           if (ephemeral) interaction.end({ status: statusForErrorType(errorType), errorType });
         }, 'google-genai');
@@ -532,7 +614,7 @@ export function wrapGoogleGenAI<T extends object>(
       try {
         pending = withWrapperSpan(callDetails.wrapperSpan, () =>
           withCallDetails({ ...callDetails, wrapperSpan: undefined }, () =>
-            original.apply(owner, args),
+            sending.run(sent, () => original.apply(owner, callArgs)),
           ),
         );
       } catch (error) {
