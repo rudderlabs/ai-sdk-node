@@ -109,7 +109,8 @@ function maskAttributes(
       (key === 'error.message' && isContentAttribute(key, scope))
         ? maskValue(value)
         : value;
-    if (kept !== undefined) result[key] = uriQueriesCut(key, value, kept);
+    const cut = kept === undefined ? undefined : uriQueriesCut(key, value, kept);
+    if (cut !== undefined) result[key] = cut;
   }
   return result;
 }
@@ -222,7 +223,8 @@ function keepByKind(
       (key === 'error.message' && isContentAttribute(key, scope))
         ? maskValue(value)
         : value;
-    if (kept !== undefined) result[key] = uriQueriesCut(key, value, kept);
+    const cut = kept === undefined ? undefined : uriQueriesCut(key, value, kept);
+    if (cut !== undefined) result[key] = cut;
   }
   return result;
 }

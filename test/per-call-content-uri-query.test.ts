@@ -10,19 +10,14 @@ import { spanAttributes } from './serializer-capture-driver.ts';
 const S3 =
   'https://bucket.s3.amazonaws.com/a.png?X-Amz-Algorithm=AWS4-HMAC-SHA256&X-Amz-Credential=SECRETCRED&X-Amz-Signature=SECRETSIG';
 const SAS = 'https://acct.blob.core.windows.net/c/doc.pdf?sv=2025-01-05&sp=r&sig=SECRETSIG#page=2';
-// Masked values that span the `?`: still masked, and nothing after the `?` is sent.
+// A masked value runs past the `?`: the URI is masked whole.
 const SPANNING = [
   'https://u:pa?ss@h/a.png',
   'https://example.com/password=abc?x',
   'https://example.com/password=abc?x=1&sig=SECRETSIG',
   'https://example.com/password=abcd?x&sig=SECRETSIG',
 ];
-const SPANNING_SENT = [
-  'https://u:[secret]',
-  'https://example.com/password=[secret]',
-  'https://example.com/password=[secret]',
-  'https://example.com/password=[secret]',
-];
+const SPANNING_SENT = SPANNING.map(() => '[secret]');
 const call = { provider: 'openai', model: 'gpt-4o-mini', inputTokens: 10, outputTokens: 5 };
 
 describe('URI query strings', () => {
@@ -122,5 +117,55 @@ describe('URI query strings', () => {
         parts: [{ type: 'link', modality: 'image', uri: 'https://bucket.s3.amazonaws.com/a.png' }],
       },
     ]);
+  });
+
+  it('a URI is masked whole when a hook token matches its raw text before the `?`', () => {
+    const a = setup({
+      emitLlmCalls: true,
+      captureContent: true,
+      redact: (t) => t.replaceAll('[secret]', 'MASKED'),
+    });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall({
+      ...call,
+      inputMessages: [
+        {
+          role: 'user',
+          parts: [{ type: 'uri', modality: 'image', uri: 'https://u:MASK?tail@h/a.png' }],
+        },
+      ],
+    });
+    i.end();
+    expect(a.named('ai_llm_response_received')[0]!.properties.input_messages).toEqual([
+      { role: 'user', parts: [{ type: 'uri', modality: 'image', uri: '[secret]' }] },
+    ]);
+  });
+
+  it('input_messages is left out when the hook withholds a URI before its `?`', () => {
+    const a = setup({
+      emitLlmCalls: true,
+      captureContent: true,
+      redact: (t) => {
+        if (t === 'https://example.com/a.png') throw new Error('withheld');
+        return t;
+      },
+    });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall({
+      ...call,
+      inputMessages: [
+        {
+          role: 'user',
+          parts: [
+            { type: 'uri', modality: 'image', uri: 'https://example.com/a.png?sig=SECRETSIG' },
+          ],
+        },
+      ],
+      outputText: 'kept',
+    });
+    i.end();
+    const event = a.named('ai_llm_response_received')[0]!.properties;
+    expect(event).not.toHaveProperty('input_messages');
+    expect(event.output_text).toBe('kept');
   });
 });

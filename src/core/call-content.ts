@@ -83,30 +83,27 @@ const dataMime = (uri: string): { mime_type?: string } => {
 };
 
 /**
- * A masked URI without its query string and fragment. When masking the URI's part before the first
- * `?` or `#` alone gives what the masked URI starts with, that part is sent. Otherwise a masked value
- * spans the cut: the URI is sent up to where the two differ, then `[secret]`. Neither the query nor
- * anything masking hid is sent.
+ * A masked URI without its query string and fragment: the URI's part before the first `?` or `#`,
+ * masked, when that is what the masked URI has before its first `?` or `#`. Otherwise a masked value
+ * runs past the cut and the URI is sent as `[secret]`. `undefined` when masking withholds the part.
  */
-function cutUri(raw: string, masked: string): string {
+function cutUri(raw: string, masked: string): string | undefined {
   const at = raw.search(/[?#]/);
   if (at === -1) return masked;
-  const head = redactText(raw.slice(0, at)) ?? '';
-  const cut = withoutQuery(masked);
-  if (cut.startsWith(head)) return head;
-  let n = 0;
-  while (n < head.length && head[n] === cut[n]) n++;
-  if (/[\uD800-\uDBFF]/.test(cut.charAt(n - 1))) n--; // whole code points
-  return `${cut.slice(0, n)}[secret]`;
+  const head = redactText(raw.slice(0, at));
+  if (head === undefined) return undefined;
+  return head === withoutQuery(masked) ? head : '[secret]';
 }
 
 /**
  * Masked messages with each `uri` part's URL cut at its query string and fragment. `raw` is the same
  * messages before masking: it says which parts are `uri` parts (a redact hook can change `type`).
+ * `undefined` when masking withholds a cut URL, as for any withheld string.
  */
 export function withoutUriQueries(raw: unknown, masked: unknown): unknown {
   if (!Array.isArray(raw) || !Array.isArray(masked)) return masked;
-  return masked.map((m: unknown, i) => {
+  let withheld = false;
+  const messages = masked.map((m: unknown, i) => {
     const r: unknown = raw[i];
     if (!isObject(m) || !Array.isArray(m.parts) || !isObject(r) || !Array.isArray(r.parts))
       return m;
@@ -115,16 +112,22 @@ export function withoutUriQueries(raw: unknown, masked: unknown): unknown {
       ...m,
       parts: m.parts.map((p: unknown, j) => {
         const rp = rawParts[j];
-        return isObject(p) &&
+        if (
+          isObject(p) &&
           typeof p.uri === 'string' &&
           isObject(rp) &&
           rp.type === 'uri' &&
           typeof rp.uri === 'string'
-          ? { ...p, uri: cutUri(rp.uri, p.uri) }
-          : p;
+        ) {
+          const uri = cutUri(rp.uri, p.uri);
+          if (uri === undefined) withheld = true;
+          return { ...p, uri };
+        }
+        return p;
       }),
     };
   });
+  return withheld ? undefined : messages;
 }
 
 /** Messages as `{ role, parts: [{ type, ... }] }`; anything else is skipped. */
@@ -207,7 +210,9 @@ function buildCallContent(call: {
     const capped = capStrings(stripBinary(messages), hit);
     const masked = maskValue(capped) as GenAiMessage[] | undefined;
     if (!masked) return;
-    content.inputMessages = withoutUriQueries(capped, masked) as GenAiMessage[];
+    const kept = withoutUriQueries(capped, masked) as GenAiMessage[] | undefined;
+    if (!kept) return;
+    content.inputMessages = kept;
     if (hit.cut) content.inputTruncated = true;
   });
   attempt(() => {
