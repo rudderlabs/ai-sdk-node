@@ -362,8 +362,11 @@ export function invalidArguments(schema: unknown, args: unknown): string[] {
   return [...out];
 }
 
+const LINE_TERMINATOR = /[\n\r\u2028\u2029]/;
+
 /**
- * A matcher for an RFC 6570 URI template: every `{…}` expression matches one or more characters.
+ * A matcher for an RFC 6570 URI template: every `{…}` expression matches one or more characters
+ * other than line terminators, as `.` did in the regex this replaces.
  * Each literal takes its leftmost fit, so matching never backtracks.
  */
 export function templateMatcher(template: string): { test(uri: string): boolean } {
@@ -378,9 +381,10 @@ export function templateMatcher(template: string): { test(uri: string): boolean 
       for (const part of rest) {
         const found = uri.indexOf(part, at + 1);
         if (found < 0 || found + part.length >= end) return false;
+        if (LINE_TERMINATOR.test(uri.slice(at, found))) return false;
         at = found + part.length;
       }
-      return end > at;
+      return end > at && !LINE_TERMINATOR.test(uri.slice(at, end));
     },
   };
 }

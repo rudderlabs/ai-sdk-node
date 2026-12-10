@@ -220,6 +220,11 @@ describe('mcp util', () => {
     expect(two.test('a/1/b//c')).toBe(false);
     expect(templateMatcher('ab{x}ba').test('aba')).toBe(false);
     expect(templateMatcher('plain://x').test('plain://x')).toBe(true);
+    for (const terminator of ['\n', '\r', '\u2028', '\u2029']) {
+      expect(templateMatcher('file:///{+path}').test(`file:///a${terminator}b`)).toBe(false);
+      expect(two.test(`a/1${terminator}/b/2/c`)).toBe(false);
+      expect(two.test(`a/1/b/2${terminator}/c`)).toBe(false);
+    }
   });
 
   it('matches URI templates and trims White_Space in linear time', () => {
