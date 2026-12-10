@@ -168,6 +168,12 @@ describe('identity from cookies', () => {
     );
     expect(analytics.events[0]).toMatchObject({ anonymousId: 'ai_system' });
   });
+
+  it('reads a header whose cookie names match Object.prototype keys', () => {
+    const header = '__proto__=%7B%22a%22%3A1%7D; constructor=x; rl_anonymous_id=%22a1%22';
+    expect(identityFromCookies(header)).toEqual({ anonymousId: 'a1' });
+    expect(identityFromCookies('constructor=x')).toEqual({});
+  });
 });
 
 describe('middleware', () => {
