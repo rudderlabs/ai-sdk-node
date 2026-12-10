@@ -59,15 +59,22 @@ export function cookieHeader(request: RequestLike | null | undefined): string | 
 }
 
 /** Splits a `Cookie` header into raw (still URL-encoded) values; a repeated name keeps the last value. */
-function parseCookieHeader(header: string): Record<string, string> {
-  const out = Object.create(null) as Record<string, string>;
+function parseCookieHeader(header: string): Map<string, string> {
+  const out = new Map<string, string>();
   for (const pair of header.split(';')) {
     const at = pair.indexOf('=');
     if (at < 0) continue;
     const name = pair.slice(0, at).trim();
-    if (name) out[name] = pair.slice(at + 1).trim();
+    if (name) out.set(name, pair.slice(at + 1).trim());
   }
   return out;
+}
+
+/** Reads one cookie from a `Cookie` header (parsed into a `Map`, so names never become object keys) or a map. */
+function cookieReader(input: CookieInput): (name: string) => string | undefined {
+  if (typeof input !== 'string') return (name) => input[name];
+  const cookies = parseCookieHeader(input);
+  return (name) => cookies.get(name);
 }
 
 /**
@@ -114,10 +121,10 @@ export function rudderstackCookies(
   input: CookieInput | null | undefined,
 ): Record<string, string> | undefined {
   if (!input) return undefined;
-  const raw = typeof input === 'string' ? parseCookieHeader(input) : input;
+  const cookie = cookieReader(input);
   const out: Record<string, string> = {};
   for (const name of RUDDERSTACK_COOKIES) {
-    const value = raw[name];
+    const value = cookie(name);
     if (typeof value === 'string') out[name] = value;
   }
   return Object.keys(out).length ? out : undefined;
@@ -127,9 +134,9 @@ export function rudderstackCookies(
 export function identityFromCookies(input: CookieInput | null | undefined): CookieIdentity {
   const identity: CookieIdentity = {};
   if (!input) return identity;
-  const raw = typeof input === 'string' ? parseCookieHeader(input) : input;
+  const cookie = cookieReader(input);
   const read = (name: string): unknown => {
-    const value = raw[name];
+    const value = cookie(name);
     if (typeof value !== 'string') return undefined;
     const decoded = decodeCookieValue(value);
     if (decoded === null) debug(`unreadable ${name} cookie (ignored)`);
