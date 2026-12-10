@@ -69,8 +69,14 @@ for BRANCH in $BRANCHES; do
 
   # Compare dates
   if [[ "$LAST_COMMIT_DATE" < "$CUTOFF_DATE" ]]; then
+    # '#', '?', '%' or '{' in the name would change the API path and delete a different branch.
+    if [[ ! "$BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+      echo "Skipping branch with characters unsafe in a URL: $BRANCH"
+      continue
+    fi
     echo "Deleting branch: $BRANCH (last commit: $LAST_COMMIT_DATE)"
-    git push origin --delete "$BRANCH" || {
+    # On origin, as git push origin --delete did; gh's default repo may be another remote.
+    GH_REPO=$(git remote get-url origin) gh api -X DELETE "repos/{owner}/{repo}/git/refs/heads/$BRANCH" --silent || {
       echo "Failed to delete branch: $BRANCH"
       continue
     }
