@@ -48,6 +48,8 @@ export interface NormalizedSpanOptions {
   /** A boolean keeps (masked) or removes message and tool-call content; URLs need `http`. */
   captureContent?: boolean | SpanCapture | undefined;
   contentMasked?: boolean | undefined;
+  /** Span attributes a provider wrapper set already masked: sent as set. */
+  maskedContentKeys?: ReadonlySet<string> | undefined;
   eventName?: string | undefined;
   maxEventBytes?: number | undefined;
   identity?: SpanIdentity | undefined;
@@ -162,6 +164,7 @@ function buildSpanTrackMessage(
     rawContent,
     typeof kinds === 'boolean' ? { messages: kinds, toolCalls: kinds, http: false } : kinds,
     options.contentMasked,
+    options.maskedContentKeys,
   );
   const otlp = spanToOtlp(span, content);
 

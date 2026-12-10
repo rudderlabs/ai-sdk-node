@@ -1,8 +1,13 @@
 /* eslint-disable @typescript-eslint/no-explicit-any -- provider wire shapes */
 // Presigned media URLs carry credentials in the query string: captured content sends a URI without
 // its query string and fragment. The cut follows masking, so what masking hides stays hidden.
+import { AIMessage } from '@langchain/core/messages';
+import { BaseChatModel } from '@langchain/core/language_models/chat_models';
+import type { ChatResult } from '@langchain/core/outputs';
 import { describe, expect, it } from 'vitest';
-import { startInteraction } from '../src/index.ts';
+import { aiInteraction, startInteraction } from '../src/index.ts';
+import { RudderStackCallbackHandler } from '../src/langchain/index.ts';
+import { wrapOpenAI } from '../src/openai/index.ts';
 import { rudderstackMiddleware } from '../src/vercel-ai-sdk/index.ts';
 import { setup } from './helpers.ts';
 import { spanAttributes } from './serializer-capture-driver.ts';
@@ -20,6 +25,40 @@ const SPANNING = [
 ];
 const SPANNING_SENT = SPANNING.map(() => '[secret]');
 const call = { provider: 'openai', model: 'gpt-4o-mini', inputTokens: 10, outputTokens: 5 };
+
+// A LangChain model that calls a wrapped OpenAI client with an image URL.
+class ImageModel extends BaseChatModel {
+  _llmType() {
+    return 'test';
+  }
+  override getLsParams() {
+    return { ls_provider: 'openai', ls_model_name: 'm', ls_model_type: 'chat' as const };
+  }
+  async _generate(): Promise<ChatResult> {
+    const create = async () => ({
+      id: 'r',
+      model: 'm',
+      usage: { prompt_tokens: 2, completion_tokens: 1 },
+      choices: [{ finish_reason: 'stop', message: { content: 'answer' } }],
+    });
+    await wrapOpenAI({ chat: { completions: { create } } } as any).chat.completions.create({
+      model: 'm',
+      messages: [
+        {
+          role: 'user',
+          content: [
+            { type: 'image_url', image_url: { url: 'https://example.com/MASKME.png' } },
+            { type: 'text', text: 'hi' },
+          ],
+        },
+      ],
+    } as any);
+    return {
+      llmOutput: { id: 'r' },
+      generations: [{ text: 'answer', message: new AIMessage('answer') }],
+    };
+  }
+}
 
 describe('URI query strings', () => {
   it('recordCall sends uri parts without the query string and fragment', () => {
@@ -156,6 +195,70 @@ describe('URI query strings', () => {
     expect(a.named('ai_llm_response_received')[0]!.properties.input_messages).toEqual([
       { role: 'user', parts: [{ type: 'uri', modality: 'image', uri: '[secret]' }] },
     ]);
+  });
+
+  it('the redact hook sees no piece of a value the built-in patterns hide', () => {
+    const seen: string[] = [];
+    const a = setup({
+      emitLlmCalls: true,
+      captureContent: true,
+      redact: (t) => {
+        if (t.startsWith('https:') || t.startsWith('?')) seen.push(t);
+        return t;
+      },
+    });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall({
+      ...call,
+      inputMessages: [
+        { role: 'user', parts: SPANNING.map((uri) => ({ type: 'uri', modality: 'image', uri })) },
+      ],
+    });
+    i.end();
+    expect(a.named('ai_llm_response_received')).toHaveLength(1);
+    expect(seen).toEqual([
+      'https://u:[secret]@h/a.png',
+      'https://example.com/password=[secret]',
+      'https://example.com/password=[secret]&sig=SECRETSIG',
+      'https://example.com/password=[secret]&sig=SECRETSIG',
+    ]);
+  });
+
+  it('a LangChain span keeps the input its wrapped provider masked', async () => {
+    const a = setup({
+      emitSpans: true,
+      emitLlmCalls: true,
+      captureContent: true,
+      redact: (t) => (t.startsWith('hi') ? `${t}!` : t.replaceAll('MASKME', '[redacted?]')),
+    });
+    await aiInteraction({ userId: 'u' }, () =>
+      new ImageModel({}).invoke('hello', { callbacks: [new RudderStackCallbackHandler()] }),
+    );
+    const input = [
+      {
+        role: 'user',
+        parts: [
+          { type: 'uri', modality: 'image', uri: 'https://example.com/[redacted?].png' },
+          { type: 'text', content: 'hi!' },
+        ],
+      },
+    ];
+    expect(a.one('ai_llm_response_received').properties.input_messages).toEqual(input);
+    const chat = a
+      .named('ai_otel_span')
+      .find((e) => (e.properties.gen_ai as { operation_name?: string }).operation_name === 'chat')!;
+    const decode = (v: any): any =>
+      'arrayValue' in v
+        ? v.arrayValue.values.map(decode)
+        : 'kvlistValue' in v
+          ? Object.fromEntries(v.kvlistValue.values.map((p: any) => [p.key, decode(p.value)]))
+          : (Object.values(v)[0] ?? null);
+    const attr = (
+      chat.properties.otlp as any
+    ).resourceSpans[0].scopeSpans[0].spans[0].attributes.find(
+      (p: any) => p.key === 'gen_ai.input.messages',
+    );
+    expect(decode(attr.value)).toEqual(input);
   });
 
   it('input_messages is left out when the hook withholds a URI before its `?`', () => {

@@ -3,7 +3,8 @@ import { Budget, plain, stripBinary, stripEach } from './normalize.js';
 export { plain, stripBinary } from './normalize.js';
 // `captureContent` and either `emitLlmCalls` or `emitSpans` opt in to GenAI per-call content.
 import { debugError } from './debug.js';
-import { maskValue, MAX_MASKED_CODE_POINTS, redactText } from './redact.js';
+import { maskBuiltIn, maskValue, MAX_MASKED_CODE_POINTS, redactText } from './redact.js';
+import { state } from './state.js';
 import { dataUriMime } from './genai-messages.js';
 import { parseToolValue } from './tool-rules.js';
 
@@ -91,6 +92,12 @@ const dataMime = (uri: string): { mime_type?: string } => {
 function cutUri(raw: string, masked: string): string | undefined {
   const at = raw.search(/[?#]/);
   if (at === -1) return masked;
+  // Built-in patterns first, so the redact hook never sees a piece of a value they hide whole.
+  if (
+    state.config.redact !== false &&
+    maskBuiltIn(raw.slice(0, at)) + maskBuiltIn(raw.slice(at)) !== maskBuiltIn(raw)
+  )
+    return '[secret]';
   const head = redactText(raw.slice(0, at));
   const rest = redactText(raw.slice(at));
   if (head === undefined || rest === undefined) return undefined;
