@@ -546,7 +546,7 @@ it('gives a beforeEnqueue hook the context JSON, not the app objects', (ctx) => 
   expect(seen).toEqual([{ at: '1970-01-01T00:00:00.000Z', id: 'abc' }]);
 });
 
-it('leaves out a context with no JSON form and keeps the event', () => {
+it('leaves out a context value with no JSON form and keeps the event', () => {
   useClient(false);
   trackAction({
     actionType: 'shared',
@@ -555,7 +555,7 @@ it('leaves out a context with no JSON form and keeps the event', () => {
     context: { traits: { n: BigInt(1) } },
   });
   expect(sent).toEqual([
-    expect.objectContaining({ context: { wrapperLibrary: expect.any(Object) } }),
+    expect.objectContaining({ context: { traits: {}, wrapperLibrary: expect.any(Object) } }),
   ]);
 });
 

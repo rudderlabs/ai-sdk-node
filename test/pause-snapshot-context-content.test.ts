@@ -192,7 +192,7 @@ describe('snapshot message context', () => {
     ['a Date', { at: new Date(0) }, { at: '1970-01-01T00:00:00.000Z' }],
     ['a toJSON', { v: { toJSON: (key: string) => `json:${key}` } }, { v: 'json:v' }],
     ['undefined and functions', { u: undefined, f: () => 1, k: 'a' }, { k: 'a' }],
-    ['a BigInt', { n: 1n, k: 'a' }, undefined],
+    ['a BigInt', { n: 1n, k: 'a' }, { k: 'a' }],
     ['a cycle', cycle, { k: 'a' }],
   ])('holds a context with %s as its events send it', (_name, context, want) => {
     const a = setup();
@@ -547,19 +547,19 @@ describe('restoring context merge', () => {
     expect(got[4]).toBeLessThanOrEqual((baseline[4] ?? 0) + 1);
   });
 
-  it('writes no session_id when the context cannot take its JSON form', () => {
+  it('leaves out only a context value with no JSON form and keeps the session', () => {
     const a = setup();
     const i = startInteraction({
       userId: 'u',
-      context: { big: 1n } as unknown as MessageContext,
+      context: { big: 1n, k: 'a' } as unknown as MessageContext,
       ...cookies,
     });
     const s = json(i.pause());
-    expect(s).not.toHaveProperty('session_id');
+    expect(s).toMatchObject({ context: { k: 'a' }, session_id: session.decoded.id });
     startInteraction({ resume: s }).end();
-    const [inProcess, restored] = a.named('ai_response_received').map((e) => e.context);
-    expect(appContext({ context: inProcess! })).toEqual({});
-    expect(appContext({ context: restored! })).toEqual({});
+    const [inProcess, restored] = a.named('ai_response_received').map((e) => appContext(e));
+    expect(inProcess).toEqual({ k: 'a', sessionId: session.decoded.id });
+    expect(restored).toEqual(inProcess);
   });
 
   it('writes no session_id when the context toJSON leaves the session out', () => {
@@ -601,7 +601,7 @@ describe('restoring context merge', () => {
     expect(restored).toHaveProperty('sessionId', 'app-session');
   });
 
-  it('still returns the snapshot when a context getter throws', () => {
+  it('leaves out only a context getter that throws from the snapshot', () => {
     const a = setup();
     const i = startInteraction({
       userId: 'u',
@@ -613,8 +613,7 @@ describe('restoring context merge', () => {
       },
     });
     const s = i.pause();
-    expect(s).toBeDefined();
-    expect(json(s)).not.toHaveProperty('context');
+    expect(json(s).context).toEqual({ a: 1 });
     expect(a.named('ai_response_received').length).toBe(1);
   });
 });

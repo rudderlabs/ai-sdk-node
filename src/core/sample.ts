@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { debug } from './debug.js';
 import { state } from './state.js';
+import { mergeAppMaps, ownCopy } from './normalize.js';
 
 /** `configure({ sampleRates })` validated: event name to rate, or a `TypeError`. */
 export function sampleRatesOf(
@@ -43,7 +44,7 @@ export function sample(
     debug('sampled out', event);
     return undefined;
   }
-  return { ...properties, sample_rate: rate };
+  return ownCopy(properties);
 }
 
 /** SDK-owned sampling metadata, included before declared-tool size fitting. */
@@ -51,9 +52,9 @@ export function samplingProperties(
   event: string,
   properties: Record<string, unknown>,
 ): Record<string, unknown> {
-  const p = { ...properties };
+  const p = ownCopy(properties);
   delete p.sample_rate;
   const rate = state.config.sampleRates.get(event);
-  if (rate !== undefined && rate > 0 && rate < 1) p.sample_rate = rate;
+  if (rate !== undefined && rate > 0 && rate < 1) return mergeAppMaps(p, { sample_rate: rate });
   return p;
 }

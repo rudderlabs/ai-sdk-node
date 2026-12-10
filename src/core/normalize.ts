@@ -85,14 +85,39 @@ export const MAX_DEPTH = 64;
 const appRoots = new WeakMap<object, Map<string, object>>();
 const OMIT = Symbol('app-value-omitted');
 
+/** An already read app entry keeps its supplying root when nested inside an SDK map. */
+export function appMapEntry(map: object, key: string, value: unknown): Record<string, unknown> {
+  const out = Object.fromEntries([[key, value]]);
+  appRoots.set(out, new Map([[key, appRoots.get(map)?.get(key) ?? map]]));
+  return out;
+}
+
+/** Sets an SDK value on a copied app map, so recovery no longer ties the key to the app's map. */
+export function setSdkEntry(map: Record<string, unknown>, key: string, value: unknown): void {
+  map[key] = value;
+  const roots = appRoots.get(map);
+  if (roots?.has(key)) {
+    const own = new Map(roots);
+    own.delete(key);
+    appRoots.set(map, own);
+  }
+}
+
 // Filter keys before reading values, retaining each key's original level-1 map.
 export function filterAppMap(
   map: Record<string, unknown>,
   keep: (key: string) => boolean,
 ): Record<string, unknown> {
-  const keys = Object.keys(map).filter(keep);
-  const out = Object.fromEntries(keys.map((key) => [key, map[key]]));
-  appRoots.set(out, new Map(keys.map((key) => [key, appRoots.get(map)?.get(key) ?? map])));
+  const entries: Array<[string, unknown]> = [];
+  for (const key of Object.keys(map).filter(keep))
+    try {
+      entries.push([key, map[key]]);
+    } catch (error) {
+      // Removing a serializer's dependency can turn masked output into raw fields.
+      if (key === 'toJSON' || types.isProxy(map) || hasJsonSerializer(map)) throw error;
+    }
+  const out = Object.fromEntries(entries);
+  appRoots.set(out, new Map(entries.map(([key]) => [key, appRoots.get(map)?.get(key) ?? map])));
   return out;
 }
 
@@ -104,7 +129,14 @@ export function mergeAppMaps(
   const roots = new Map<string, object>();
   for (const map of maps) {
     if (!map) continue;
-    for (const [key, value] of Object.entries(map)) {
+    for (const key of Object.keys(map)) {
+      let value: unknown;
+      try {
+        value = map[key];
+      } catch (error) {
+        // A getter that throws leaves out only its key, still masking an earlier map's value.
+        if (key === 'toJSON' || types.isProxy(map) || hasJsonSerializer(map)) throw error;
+      }
       entries.push([key, value]);
       roots.set(key, appRoots.get(map)?.get(key) ?? map);
     }
@@ -137,71 +169,118 @@ function receiverBound(descriptor: PropertyDescriptor, original: object): Proper
 
 // Keep JSON's leaf encoding, accessor reads and serializer calls outside the cycle/depth walk.
 export function appValues<T>(value: T): T {
-  // Reuse unchanged subtrees at the same depth. A deeper occurrence still needs its own
-  // depth check; accessor values, like serializer output, stay deferred to JSON.
-  const unchanged = new WeakMap<object, number>();
+  // Reuse unchanged subtrees at the same depth, charging the values their first walk counted, so
+  // the bound counts every place. A deeper occurrence still needs its own depth check; accessor
+  // values, like serializer output, stay deferred to JSON.
+  const unchanged = new Map<object, number>(); // count * 128 + depth
+  // Values the walk may still reach, as content capture counts them: a shared graph stops here.
+  let left = MAX_NODES;
   const walk = (v: unknown, path: object[], root = false): unknown => {
     if (v === null || typeof v !== 'object') return v;
-    if (!root && unchanged.get(v) === path.length) return v;
+    if (!root) {
+      const known = unchanged.get(v);
+      if (known !== undefined && known % 128 === path.length && known >> 7 <= left) {
+        left -= known >> 7;
+        return v;
+      }
+    }
     // Proxies may supply toJSON through their get trap rather than a property descriptor.
     if (types.isProxy(v)) return v;
-    if ((JSON as typeof JSON & { isRawJSON?: (value: unknown) => boolean }).isRawJSON?.(v))
-      return v;
-    if (
-      types.isDate(v) ||
-      types.isMap(v) ||
-      types.isSet(v) ||
-      types.isBoxedPrimitive(v) ||
-      types.isAnyArrayBuffer(v) ||
-      types.isArrayBufferView(v)
-    )
-      return v;
-    // Callable or accessor toJSON properties are left for JSON.stringify to read once.
-    if (hasJsonSerializer(v)) return v;
+    // A plain object or array without toJSON needs none of the checks below.
+    const proto: unknown = Object.getPrototypeOf(v);
+    if ((proto !== Object.prototype && proto !== Array.prototype) || 'toJSON' in v) {
+      if ((JSON as typeof JSON & { isRawJSON?: (value: unknown) => boolean }).isRawJSON?.(v))
+        return v;
+      if (
+        types.isDate(v) ||
+        types.isMap(v) ||
+        types.isSet(v) ||
+        types.isBoxedPrimitive(v) ||
+        types.isAnyArrayBuffer(v) ||
+        types.isArrayBufferView(v)
+      )
+        return v;
+      // Callable or accessor toJSON properties are left for JSON.stringify to read once.
+      if (hasJsonSerializer(v)) return v;
+    }
     if (path.length >= MAX_DEPTH || path.includes(v)) return OMIT;
+    const before = left;
+    const depth = path.length;
     path.push(v);
     try {
       if (Array.isArray(v)) {
-        const out: unknown[] = [];
-        let changed = false;
+        // Copied only from the first element that changes; accessor elements hold their place.
+        let out: unknown[] | undefined;
+        let accessors: Map<number, PropertyDescriptor> | undefined;
+        const copied = (n: number): unknown[] =>
+          Array.from({ length: n }, (_, i): unknown => (accessors?.has(i) ? undefined : v[i]));
         const length = v.length;
         for (let i = 0; i < length; i++) {
+          if (left <= 0) {
+            out ??= copied(i);
+            break;
+          }
+          left--;
           const descriptor = Object.getOwnPropertyDescriptor(v, i);
           if (descriptor && !('value' in descriptor)) {
-            Object.defineProperty(out, out.length, receiverBound(descriptor, v));
+            // Before the first change an element keeps its index in the copy.
+            (accessors ??= new Map()).set(out ? out.length : i, descriptor);
+            out?.push(undefined);
             continue;
           }
           const original: unknown = v[i];
           const kept = walk(original, path);
-          if (!Object.is(kept, original)) changed = true;
-          if (kept !== OMIT) out.push(kept);
+          if (!out && !Object.is(kept, original)) out = copied(i);
+          if (out && kept !== OMIT) out.push(kept);
         }
-        if (!changed) unchanged.set(v, path.length - 1);
-        return changed ? out : v;
+        if (!out) {
+          unchanged.set(v, (before - left) * 128 + depth);
+          return v;
+        }
+        for (const [i, descriptor] of accessors ?? [])
+          Object.defineProperty(out, i, receiverBound(descriptor, v));
+        return out;
       }
-      const entries: Array<[string, unknown]> = [];
-      let changed = false;
+      // Copied only from the first key that changes; accessor keys hold their place.
+      const keys = Object.keys(v);
+      let entries: Array<[string, unknown]> | undefined;
       let accessors: Map<string, PropertyDescriptor> | undefined;
-      for (const key of Object.keys(v)) {
+      const copied = (n: number): Array<[string, unknown]> =>
+        keys
+          .slice(0, n)
+          .map((key) => [
+            key,
+            accessors?.has(key) ? undefined : (v as Record<string, unknown>)[key],
+          ]);
+      for (const [i, key] of keys.entries()) {
+        if (left <= 0) {
+          entries ??= copied(i);
+          break;
+        }
+        left--;
         const descriptor = Object.getOwnPropertyDescriptor(v, key);
         if (descriptor && !('value' in descriptor)) {
           (accessors ??= new Map()).set(key, descriptor);
-          entries.push([key, undefined]);
+          entries?.push([key, undefined]);
           continue;
         }
         const source = root ? appRoots.get(v)?.get(key) : undefined;
         const original = (v as Record<string, unknown>)[key];
         const kept = walk(original, source ? [source] : path);
-        if (!Object.is(kept, original)) changed = true;
-        if (kept !== OMIT) entries.push([key, kept]);
+        if (!entries && !Object.is(kept, original)) entries = copied(i);
+        if (entries && kept !== OMIT) entries.push([key, kept]);
       }
+      // JSON writes a box with a plain prototype as its primitive, so its fields are never copied out.
+      if (entries && types.isBoxedPrimitive(v)) return v;
       // Keep sharing, getters and live app mutations until the client serializes legal values.
       // Only ancestors of an omitted edge need a copy; callers copy before mutating a map.
-      if (!changed) {
-        if (!root) unchanged.set(v, path.length - 1);
+      if (!entries) {
+        if (!root) unchanged.set(v, (before - left) * 128 + depth);
         return v;
       }
       const out = Object.fromEntries(entries);
+      const roots = appRoots.get(v);
+      if (roots) appRoots.set(out, roots);
       for (const [key, descriptor] of accessors ?? [])
         Object.defineProperty(out, key, receiverBound(descriptor, v));
       return out;
@@ -211,6 +290,81 @@ export function appValues<T>(value: T): T {
   };
   return walk(value, [], true) as T;
 }
+/** An object JSON writes by its own keys: not a Proxy, an instance or a value with a serializer. */
+const plainObject = (v: unknown): v is Record<string, unknown> => {
+  if (v === null || typeof v !== 'object' || types.isProxy(v)) return false;
+  // JSON writes these by their kind, whatever their prototype.
+  if (Array.isArray(v) || types.isBoxedPrimitive(v)) return false;
+  const proto: unknown = Object.getPrototypeOf(v);
+  return (
+    (proto === Object.prototype || proto === null) &&
+    !hasJsonSerializer(v) &&
+    !(JSON as typeof JSON & { isRawJSON?: (value: unknown) => boolean }).isRawJSON?.(v)
+  );
+};
+
+/** A shallow own copy; failed getters may be omitted only without an app serializer. */
+export function ownCopy<T extends object>(map: T): T {
+  try {
+    const out = { ...map };
+    const roots = appRoots.get(map);
+    if (roots) appRoots.set(out, roots);
+    else if (types.isProxy(map) || hasJsonSerializer(map))
+      appRoots.set(out, new Map(Object.keys(out).map((key) => [key, map])));
+    return out;
+  } catch (error) {
+    if (types.isProxy(map) || hasJsonSerializer(map)) throw error;
+    const entries: Array<[string, unknown]> = [];
+    for (const key of Object.keys(map))
+      try {
+        entries.push([key, (map as Record<string, unknown>)[key]]);
+      } catch (error) {
+        if (key === 'toJSON') throw error; // its raw fields never go out
+      }
+    const out = Object.fromEntries(entries) as T;
+    const roots = appRoots.get(map);
+    if (roots) appRoots.set(out, roots);
+    return out;
+  }
+}
+
+/**
+ * A copy of a plain object without the values JSON cannot write (a `BigInt`, a throwing `toJSON` or
+ * getter): the nearest object key holding one is left out, as in Python. Getter values were never
+ * walked, so this copies at most MAX_NODES values and cuts cycles and depth as `appValues` does; past
+ * that, a value is kept whole or left out by its own JSON form. Undefined for anything but a plain
+ * object, so an app serializer is never bypassed. For the failure path only.
+ */
+export function encodableEntries(map: unknown): Record<string, unknown> | undefined {
+  let left = MAX_NODES;
+  const path: object[] = [];
+  const copy = (m: Record<string, unknown>): Record<string, unknown> => {
+    path.push(m);
+    const entries: Array<[string, unknown]> = [];
+    for (const key of Object.keys(m)) {
+      try {
+        // Shallow copies can erase inherited serializers; their raw fields stay masked.
+        const source = appRoots.get(m)?.get(key);
+        if (source && (types.isProxy(source) || hasJsonSerializer(source))) continue;
+        const value = m[key];
+        if (left-- > 0 && plainObject(value)) {
+          // One level more than appValues: action_details sits a level below its properties.
+          if (path.length <= MAX_DEPTH && !path.includes(value)) entries.push([key, copy(value)]);
+          continue;
+        }
+        // Under its key, so a toJSON(key) gets the argument it gets in the message.
+        JSON.stringify({ [key]: value });
+        entries.push([key, value]);
+      } catch {
+        // left out
+      }
+    }
+    path.pop();
+    return Object.fromEntries(entries);
+  };
+  return plainObject(map) ? copy(map) : undefined;
+}
+
 /** Values one captured value keeps, counted depth first at each place: a shared object counts each time. */
 export const MAX_NODES = 100_000;
 
