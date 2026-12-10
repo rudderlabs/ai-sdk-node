@@ -1102,6 +1102,50 @@ describe('wrapGoogleGenAI', () => {
     },
   );
 
+  it.each(METHODS)(
+    'fails a %s call on a tool result that throws on its first read, as unwrapped',
+    async (method) => {
+      setup();
+      const stream = method.endsWith('Stream');
+      const outcomes: unknown[] = [];
+      for (const google of [client(), wrapGoogleGenAI(client())]) {
+        llm.reset();
+        const tool: CallableTool = {
+          ...weatherTool,
+          callTool: async (calls) => {
+            let reads = 0;
+            const parts: Part[] = [];
+            Object.defineProperty(parts, 0, {
+              enumerable: true,
+              get: () => {
+                if (reads++ === 0) throw new Error('unreadable');
+                return { functionResponse: { id: calls[0]?.id ?? '', name: 'get_weather' } };
+              },
+            });
+            return parts;
+          },
+        };
+        llm.script(
+          stream ? 'google.stream' : 'google.generate',
+          ...[reply([weather('w1')], usage), reply([{ text: 'Done.' }], usage)].map((body) =>
+            stream ? sse(body) : json(body),
+          ),
+        );
+        const error = await aiInteraction({ userId: 'u' }, () =>
+          invoke(google, method, { tools: [tool] }).then(
+            () => undefined,
+            (e: unknown) => (e as Error).message,
+          ),
+        );
+        outcomes.push([error, llm.requests.length]);
+      }
+      expect(outcomes).toEqual([
+        ['unreadable', 1],
+        ['unreadable', 1],
+      ]);
+    },
+  );
+
   it.each(METHODS)("sends a %s tool's results as the unwrapped client does", async (method) => {
     setup();
     const stream = method.endsWith('Stream');

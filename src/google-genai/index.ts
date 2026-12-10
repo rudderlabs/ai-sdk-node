@@ -386,10 +386,15 @@ function ownTools(params: unknown, chatConfig: unknown, sent: Sent): unknown {
             return fail(error);
           }
           return Promise.resolve(result).then((parts: unknown) => {
-            // Google spreads what callTool returns as soon as it resolves. Spread it once here and
-            // hand Google the copy, so the parts recorded are the ones sent.
-            const copy = safe(() => [...(parts as Iterable<Part>)], 'google-genai');
-            if (!copy) return parts;
+            // Google spreads what callTool returns as soon as it resolves. Spread it once here, as
+            // Google does, and hand Google the copy, so the parts recorded are the ones sent. An
+            // error from the spread is the tool's, as it would be in Google's spread.
+            const copy: Part[] = [];
+            try {
+              copy.push(...(parts as Part[]));
+            } catch (error) {
+              return fail(error);
+            }
             sent.answers.push({ calls, parts: copy });
             return copy;
           }, fail);
