@@ -16,6 +16,43 @@
 - SDK-5992: per-event sampling with stable interaction draws and `sample_rate` on kept events; answers remain unsampled by default.
 - SDK-5991: repeated pause/resume segments, JSON snapshot restoration and optional `ai_task_started` for new background runs.
 
+## [0.19.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.18.1...v0.19.0) (2026-12-10)
+
+
+### Features
+
+* support the latest provider releases and lower peer minimums [SDK-7548] ([#201](https://github.com/rudderlabs/ai-sdk-node/issues/201)) ([5907137](https://github.com/rudderlabs/ai-sdk-node/commit/59071379edf25ac036503a66d5b7da9e0165cd07))
+
+
+### Bug Fixes
+
+* bound the app walk, drop bad values [SDK-7326, SDK-7314, SDK-7310] ([#200](https://github.com/rudderlabs/ai-sdk-node/issues/200)) ([3ce3fd6](https://github.com/rudderlabs/ai-sdk-node/commit/3ce3fd668c21937d451b8a98cf581edd583b31c0))
+* **capture:** trim input messages to the event size in linear time [SDK-7300] ([#199](https://github.com/rudderlabs/ai-sdk-node/issues/199)) ([875a20f](https://github.com/rudderlabs/ai-sdk-node/commit/875a20fbebc574dd67dc3edecd93e54d043b01c0))
+* **cookies:** parse Cookie headers into a null-prototype map [SDK-7587] ([#204](https://github.com/rudderlabs/ai-sdk-node/issues/204)) ([1b440d1](https://github.com/rudderlabs/ai-sdk-node/commit/1b440d1d80104a8368820ffeb7a23147bb29eeb9))
+* **cookies:** parse the Cookie header into a Map [SDK-7587] ([#209](https://github.com/rudderlabs/ai-sdk-node/issues/209)) ([b405437](https://github.com/rudderlabs/ai-sdk-node/commit/b4054378502c19d4bc370157f3de87daab328975))
+* **core:** cut query strings from captured media URIs [SDK-7591] ([#210](https://github.com/rudderlabs/ai-sdk-node/issues/210)) ([b310c40](https://github.com/rudderlabs/ai-sdk-node/commit/b310c407d7de856cb3787362babd1da034dcb7d5))
+* **core:** record a cancelled call with only its own details [SDK-7551] ([#211](https://github.com/rudderlabs/ai-sdk-node/issues/211)) ([f1f78a5](https://github.com/rudderlabs/ai-sdk-node/commit/f1f78a579c1ea0bb01fdf58257d11c9545949263))
+* **examples:** rate-limit Clerk MCP, require chat-app JS key [SDK-7587] ([#207](https://github.com/rudderlabs/ai-sdk-node/issues/207)) ([85b6947](https://github.com/rudderlabs/ai-sdk-node/commit/85b694740c221568541266df8de435aafd477806))
+* **google-genai:** count every request a failed AFC call sent [SDK-7548] ([#213](https://github.com/rudderlabs/ai-sdk-node/issues/213)) ([134be3d](https://github.com/rudderlabs/ai-sdk-node/commit/134be3d3fe059fb5beaae72a192c8158f449fbca))
+* keep reasoning tokens when the output total is unknown [SDK-7572] ([#212](https://github.com/rudderlabs/ai-sdk-node/issues/212)) ([dd5dce5](https://github.com/rudderlabs/ai-sdk-node/commit/dd5dce54291d3ec643dc67f74bf914d97a1600db))
+* keep the Anthropic and MCP floors above security fixes [SDK-7548] ([#208](https://github.com/rudderlabs/ai-sdk-node/issues/208)) ([9fd9072](https://github.com/rudderlabs/ai-sdk-node/commit/9fd90722499e058b7adc8310de817d5c65ab8cf8))
+* keep tool-call IDs and set answer TTFT from recordCall [SDK-7547] ([#197](https://github.com/rudderlabs/ai-sdk-node/issues/197)) ([fce110b](https://github.com/rudderlabs/ai-sdk-node/commit/fce110bc8b4cfd9de7a3cb05292832528e1ddc6c))
+* **mcp:** trim and match client strings in linear time [SDK-7587] ([#202](https://github.com/rudderlabs/ai-sdk-node/issues/202)) ([6529b83](https://github.com/rudderlabs/ai-sdk-node/commit/6529b83fb5e31b6fe17a8b6fabfbabc05d181822))
+
+
+### Miscellaneous
+
+* allowlist synthetic test keys for gitleaks [SDK-7587] ([#214](https://github.com/rudderlabs/ai-sdk-node/issues/214)) ([6359c24](https://github.com/rudderlabs/ai-sdk-node/commit/6359c2425d42727d56ee428f831a9c56da8d36af))
+* **deps:** override uuid to 11.1.1 under @google/adk [SDK-7587] ([#206](https://github.com/rudderlabs/ai-sdk-node/issues/206)) ([e654569](https://github.com/rudderlabs/ai-sdk-node/commit/e6545697abd6614037a86835585d6fce833c2a37))
+* **deps:** remove obsolete minimatch override and update to 11.0.10 ([#190](https://github.com/rudderlabs/ai-sdk-node/issues/190)) ([87f90f8](https://github.com/rudderlabs/ai-sdk-node/commit/87f90f8827705969d9affbfb714e06dff143b82f))
+* run every job on GitHub-hosted runners [SDK-7587] ([#203](https://github.com/rudderlabs/ai-sdk-node/issues/203)) ([62a4d44](https://github.com/rudderlabs/ai-sdk-node/commit/62a4d44f30431e0aa6687ab99a7a73d82da594dc))
+* stop persisting checkout credentials [SDK-7587] ([#205](https://github.com/rudderlabs/ai-sdk-node/issues/205)) ([f629213](https://github.com/rudderlabs/ai-sdk-node/commit/f629213df1b0f1ef9f288974218ed36e04acf3ce))
+
+
+### Documentation
+
+* unpin the install command [SDK-7546] ([#196](https://github.com/rudderlabs/ai-sdk-node/issues/196)) ([764bc5e](https://github.com/rudderlabs/ai-sdk-node/commit/764bc5e05e7b5548a47034efd948279183369f3a))
+
 ## [0.18.1](https://github.com/rudderlabs/ai-sdk-node/compare/v0.18.0...v0.18.1) (2026-12-07)
 
 
