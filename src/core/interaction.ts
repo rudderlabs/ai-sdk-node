@@ -2835,6 +2835,13 @@ export class Interaction {
     this.beforeEnd(fn);
   }
 
+  /** End hooks run with no call details: the ender may be inside another call's (a wrapper's sweep). */
+  #runBeforeEnd(where: 'end' | 'pause'): void {
+    withCallDetails({}, () => {
+      for (const fn of this.#beforeEnd.splice(0)) safe(fn, where);
+    });
+  }
+
   /** @internal `fn` runs before `ai_response_received` is built; returns a remover. */
   beforeEnd(fn: () => void): () => void {
     if (this.ended) return () => undefined;
@@ -2969,7 +2976,7 @@ export class Interaction {
     try {
       if (!this.#clientDisconnected && this.#disconnected && safe(this.#disconnected) === true)
         this.#clientDisconnected = true;
-      for (const fn of this.#beforeEnd.splice(0)) safe(fn, 'pause');
+      this.#runBeforeEnd('pause');
       this.#filterSpanCalls();
       const frozenResponse = {
         text: responseText ?? this.#spanResponseText,
@@ -3465,7 +3472,7 @@ export class Interaction {
     if (!this.#clientDisconnected && this.#disconnected && safe(this.#disconnected) === true)
       this.#clientDisconnected = true;
     const pausedBefore = this.#pausedAt !== undefined;
-    for (const fn of this.#beforeEnd.splice(0)) safe(fn, 'end');
+    this.#runBeforeEnd('end');
     if (this.ended || (endReason && this.paused)) return undefined;
     // A pause the finalizer requested stands unless the caller named a final status.
     if (!pausedBefore && !endReason && status === undefined && this.#pausedAt !== undefined)
