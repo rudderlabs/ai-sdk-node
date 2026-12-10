@@ -208,3 +208,19 @@ it('challenges missing and invalid tokens before accepting MCP requests', async 
   }
   expect(dataPlane.events).toEqual([]);
 });
+
+it('limits MCP requests per client IP, before token verification', async () => {
+  const { run, url } = await startServer();
+  const post = () =>
+    fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+    });
+  try {
+    for (let i = 0; i < 100; i++) expect((await post()).status).toBe(401);
+    expect((await post()).status).toBe(429);
+  } finally {
+    expect(await run.stop(), run.output()).toBe(0);
+  }
+});

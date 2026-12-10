@@ -22,7 +22,7 @@ The server advertises `user:org:read` in `/.well-known/oauth-protected-resource/
 npm start              # http://localhost:3006/mcp
 ```
 
-`CLERK_API_URL` optionally overrides the Clerk backend API URL. `PORT` defaults to `3006`; if you change the port, update `MCP_RESOURCE_URL` and your Clerk configuration too. Discovery routes are public; `/mcp` POST requires a verified OAuth access token and returns a `401` with a `WWW-Authenticate` challenge otherwise.
+`CLERK_API_URL` optionally overrides the Clerk backend API URL. `PORT` defaults to `3006`; if you change the port, update `MCP_RESOURCE_URL` and your Clerk configuration too. Discovery routes are public; `/mcp` POST requires a verified OAuth access token and returns a `401` with a `WWW-Authenticate` challenge otherwise. `/mcp` POST takes at most 100 requests a minute per client IP and returns a `429` past that.
 
 ## Run it live
 

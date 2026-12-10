@@ -11,6 +11,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import Analytics from '@rudderstack/rudder-sdk-node';
 import { wrapMcpServer, type McpAuthInfo } from '@rudderstack/ai/mcp';
 import express from 'express';
+import { rateLimit } from 'express-rate-limit';
 import { z } from 'zod';
 
 function requireEnv(name: string): string {
@@ -101,8 +102,8 @@ function buildServer(): McpServer {
 
 const app = express();
 app.use(express.json());
-// In production, put rate limiting in front of this route.
-app.post('/mcp', async (req, res) => {
+// Token verification runs on every request, authenticated or not, so cap requests per client IP.
+app.post('/mcp', rateLimit({ windowMs: 60_000, limit: 100 }), async (req, res) => {
   const auth = await verifyMcpToken(
     new Request(MCP_RESOURCE_URL, {
       headers: { authorization: req.get('authorization') ?? '' },
