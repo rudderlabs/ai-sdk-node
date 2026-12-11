@@ -138,7 +138,7 @@ export class RudderStackAdkPlugin extends BasePlugin {
   /** AgentTool calls in flight across plugins, by their tool context. */
   static readonly #agentTools = new WeakMap<object, AgentToolCall>();
   /** AgentTool agents in flight, including agents whose callbacks cannot be adopted. */
-  static readonly #observedAgentTools = new WeakMap<object, BaseAgent>();
+  readonly #observedAgentTools = new WeakMap<object, BaseAgent>();
   // Share one adoption callback: AgentTool's Runner starts without plugins.
   static readonly #adopt = (ctx: Context): undefined => {
     safe(() => {
@@ -199,7 +199,7 @@ export class RudderStackAdkPlugin extends BasePlugin {
       const toolContext = toolContextOf(ctx);
       const agent =
         typeof toolContext === 'object' && toolContext !== null
-          ? RudderStackAdkPlugin.#observedAgentTools.get(toolContext)
+          ? this.#observedAgentTools.get(toolContext)
           : undefined;
       if (agent && ctx.agent && agent.findAgent(ctx.agent.name) === ctx.agent) return;
       const options = this.#options;
@@ -415,7 +415,7 @@ export class RudderStackAdkPlugin extends BasePlugin {
           () => (tool as unknown as { agent?: unknown }).agent,
           'google-adk.agentTool',
         );
-        if (isBaseAgent(agent)) RudderStackAdkPlugin.#observedAgentTools.set(ctx, agent);
+        if (isBaseAgent(agent)) this.#observedAgentTools.set(ctx, agent);
       }
       const turn = this.#turns.get(ctx.invocationId);
       if (!turn) return;
@@ -440,7 +440,7 @@ export class RudderStackAdkPlugin extends BasePlugin {
   }
 
   #tool(ctx: Context, name: string, result: unknown, error?: Error): void {
-    RudderStackAdkPlugin.#observedAgentTools.delete(ctx);
+    this.#observedAgentTools.delete(ctx);
     const turn = this.#turns.get(ctx.invocationId);
     if (!turn || this.#finishedTools.has(ctx)) return;
     this.#finishedTools.add(ctx);

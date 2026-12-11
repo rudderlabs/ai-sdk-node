@@ -30,7 +30,7 @@ import {
 } from '../src/index.ts';
 import { RudderStackAdkPlugin, type RudderStackAdkPluginOptions } from '../src/google-adk/index.ts';
 import fixture from '../spec/fixtures/google-adk-v0.4.json' with { type: 'json' };
-import { setup } from './helpers.ts';
+import { checkedClient, setup } from './helpers.ts';
 
 const adkVersion = (
   createRequire(import.meta.url)('@google/adk/package.json') as { version: string }
@@ -866,6 +866,46 @@ describe('AgentTool child runs', () => {
         tool_breakdown: [expect.objectContaining({ tool_name: 'researcher', error_count: 0 })],
       }),
     ]);
+  });
+
+  it('counts a beforeToolCallback Runner that reuses the AgentTool agent with a separate analytics client without running the tool', async () => {
+    const analytics = setup({ captureContent: true, toolBreakdown: true });
+    const callbackAnalytics = checkedClient();
+    const r = runtime();
+    const child = withChild(r, new LlmAgent({ name: 'researcher', model: r.model }));
+    const toolRun = vi.spyOn(r.agent.tools[0]! as AgentTool, 'runAsync');
+    const beforeTool = vi.fn(async ({ context }: { context: Context }) => {
+      const sessionService = new InMemorySessionService();
+      const runner = new Runner({
+        agent: child,
+        appName: 'callback',
+        sessionService,
+        artifactService: new ForwardingArtifactService(context),
+        plugins: [new RudderStackAdkPlugin({ client: callbackAnalytics })],
+      });
+      await run({ runner, sessionService });
+      return { result: 'callback notes' };
+    });
+    r.agent.beforeToolCallback = beforeTool;
+    llm.script('google.generate', ask(), say('callback answer'), say('final answer'));
+    await run(r);
+    expect(beforeTool).toHaveBeenCalledTimes(1);
+    expect(toolRun).not.toHaveBeenCalled();
+    expect(llm.requests).toHaveLength(3);
+    expect(callbackAnalytics.named('ai_response_received')).toHaveLength(1);
+    expect(callbackAnalytics.response()).toMatchObject({
+      llm_call_count: 1,
+      response_status: 'success',
+      response_text: 'callback answer',
+    });
+    expect(analytics.named('ai_response_received')).toHaveLength(1);
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 2,
+      tool_call_count: 1,
+      response_status: 'success',
+      response_text: 'final answer',
+      tool_breakdown: [expect.objectContaining({ tool_name: 'researcher', error_count: 0 })],
+    });
   });
 
   it.each([false, true])(
