@@ -277,3 +277,22 @@ jobs:
       # Each example runs behind a recording proxy; its events are checked against the recorded calls.
       - name: Run examples against ${{ matrix.tier }}
         run: npm run test:examples:${{ matrix.tier }}
+
+  ci-passed:
+    name: CI passed
+    if: always()
+    needs: [quality, test, peers, package, examples, examples-local-models]
+    runs-on: ubuntu-latest
+    permissions: {}
+    timeout-minutes: 5
+    steps:
+      - name: Fail if a needed job failed or was cancelled
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          for result in $RESULTS; do
+            case "$result" in
+              success|skipped) ;;
+              *) echo "A needed job ended with: $result"; exit 1 ;;
+            esac
+          done
