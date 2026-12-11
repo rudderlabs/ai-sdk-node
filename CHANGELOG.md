@@ -16,6 +16,20 @@
 - SDK-5992: per-event sampling with stable interaction draws and `sample_rate` on kept events; answers remain unsampled by default.
 - SDK-5991: repeated pause/resume segments, JSON snapshot restoration and optional `ai_task_started` for new background runs.
 
+## [0.19.1](https://github.com/rudderlabs/ai-sdk-node/compare/v0.19.0...v0.19.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **google-adk:** count AgentTool runs once on ADK 2.6 [SDK-7646] ([#220](https://github.com/rudderlabs/ai-sdk-node/issues/220)) ([09ab95f](https://github.com/rudderlabs/ai-sdk-node/commit/09ab95f63a74d7f96dc5b4e99668e49ca06f73ea))
+
+
+### Miscellaneous
+
+* add a CI passed summary job [SDK-7587] ([#218](https://github.com/rudderlabs/ai-sdk-node/issues/218)) ([9a42d2b](https://github.com/rudderlabs/ai-sdk-node/commit/9a42d2ba0082172d1ebe2fa03f54cc33d234b32f))
+* post release results to Slack [SDK-7644] ([#219](https://github.com/rudderlabs/ai-sdk-node/issues/219)) ([2c0718c](https://github.com/rudderlabs/ai-sdk-node/commit/2c0718c7add26ba619df471b4810e2762739f4fe))
+* scope CODEOWNERS to .github [SDK-7587] ([#216](https://github.com/rudderlabs/ai-sdk-node/issues/216)) ([ced35c0](https://github.com/rudderlabs/ai-sdk-node/commit/ced35c055df8daa262c0e8e5bd34fe978edeb1d5))
+
 ## [0.19.0](https://github.com/rudderlabs/ai-sdk-node/compare/v0.18.1...v0.19.0) (2026-12-10)
 
 
