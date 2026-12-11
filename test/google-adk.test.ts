@@ -790,6 +790,45 @@ describe('AgentTool child runs', () => {
     expect(analytics.response()).toMatchObject({ llm_call_count: 2, tool_call_count: 1 });
   });
 
+  it('counts a FunctionTool Runner that forwards its tool context when only that Runner is instrumented', async () => {
+    const analytics = setup({ captureContent: true });
+    const r = runtime();
+    r.agent.tools = [
+      new FunctionTool({
+        name: 'researcher',
+        description: 'Researches.',
+        parameters: z.object({ request: z.string() }),
+        execute: async ({ request }, toolContext) => {
+          expect(toolContext).toBeDefined();
+          const sessionService = new InMemorySessionService();
+          const runner = new Runner({
+            agent: new LlmAgent({ name: 'researcher', model: r.model }),
+            appName: 'inner',
+            sessionService,
+            artifactService: new ForwardingArtifactService(toolContext!),
+            plugins: [r.plugin],
+          });
+          const events = await run({ runner, sessionService }, request);
+          return events.flatMap((event) => event.content?.parts ?? []);
+        },
+      }),
+    ];
+    const runner = new Runner({
+      agent: r.agent,
+      appName: 'test',
+      sessionService: r.sessionService,
+    });
+    llm.script('google.generate', ask(), say('child notes'), say('final answer'));
+    await run({ runner, sessionService: r.sessionService });
+    expect(llm.requests).toHaveLength(3);
+    expect(analytics.named('ai_response_received')).toHaveLength(1);
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 1,
+      response_status: 'success',
+      response_text: 'child notes',
+    });
+  });
+
   const cached = (r: ReturnType<typeof runtime>) => {
     r.agent.beforeModelCallback = ({ request }) =>
       request.contents.some((c) => c.parts?.some((p) => p.functionResponse))
