@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module';
 import {
   AgentTool,
   BaseLlm,
@@ -29,7 +30,13 @@ import {
 } from '../src/index.ts';
 import { RudderStackAdkPlugin, type RudderStackAdkPluginOptions } from '../src/google-adk/index.ts';
 import fixture from '../spec/fixtures/google-adk-v0.4.json' with { type: 'json' };
-import { setup } from './helpers.ts';
+import { checkedClient, setup } from './helpers.ts';
+
+const adkVersion = (
+  createRequire(import.meta.url)('@google/adk/package.json') as { version: string }
+).version;
+// ADK 2.6 starts every AgentTool run in a fresh child session, so it never resumes at a sub-agent.
+const adkResumesAgentToolSessions = Number(adkVersion.split('.')[1]) < 6;
 
 let llm: MockLlmServer;
 beforeAll(async () => {
@@ -783,6 +790,178 @@ describe('AgentTool child runs', () => {
     expect(analytics.response()).toMatchObject({ llm_call_count: 2, tool_call_count: 1 });
   });
 
+  it('counts a FunctionTool Runner that forwards its tool context when only that Runner is instrumented', async () => {
+    const analytics = setup({ captureContent: true });
+    const r = runtime();
+    r.agent.tools = [
+      new FunctionTool({
+        name: 'researcher',
+        description: 'Researches.',
+        parameters: z.object({ request: z.string() }),
+        execute: async ({ request }, toolContext) => {
+          expect(toolContext).toBeDefined();
+          const sessionService = new InMemorySessionService();
+          const runner = new Runner({
+            agent: new LlmAgent({ name: 'researcher', model: r.model }),
+            appName: 'inner',
+            sessionService,
+            artifactService: new ForwardingArtifactService(toolContext!),
+            plugins: [r.plugin],
+          });
+          const events = await run({ runner, sessionService }, request);
+          return events.flatMap((event) => event.content?.parts ?? []);
+        },
+      }),
+    ];
+    const runner = new Runner({
+      agent: r.agent,
+      appName: 'test',
+      sessionService: r.sessionService,
+    });
+    llm.script('google.generate', ask(), say('child notes'), say('final answer'));
+    await run({ runner, sessionService: r.sessionService });
+    expect(llm.requests).toHaveLength(3);
+    expect(analytics.named('ai_response_received')).toHaveLength(1);
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 1,
+      response_status: 'success',
+      response_text: 'child notes',
+    });
+  });
+
+  it('counts a beforeToolCallback Runner that forwards an AgentTool context without running the tool', async () => {
+    const analytics = setup({ captureContent: true, toolBreakdown: true });
+    const r = runtime();
+    withChild(r, new LlmAgent({ name: 'researcher', model: r.model }));
+    const toolRun = vi.spyOn(r.agent.tools[0]! as AgentTool, 'runAsync');
+    const beforeTool = vi.fn(async ({ context }: { context: Context }) => {
+      const sessionService = new InMemorySessionService();
+      const runner = new Runner({
+        agent: new LlmAgent({ name: 'callback_agent', model: r.model }),
+        appName: 'callback',
+        sessionService,
+        artifactService: new ForwardingArtifactService(context),
+        plugins: [new RudderStackAdkPlugin()],
+      });
+      await run({ runner, sessionService });
+      return { result: 'callback notes' };
+    });
+    r.agent.beforeToolCallback = beforeTool;
+    llm.script('google.generate', ask(), say('callback answer'), say('final answer'));
+    await run(r);
+    expect(beforeTool).toHaveBeenCalledTimes(1);
+    expect(toolRun).not.toHaveBeenCalled();
+    expect(llm.requests).toHaveLength(3);
+    expect(analytics.named('ai_response_received').map((event) => event.properties)).toEqual([
+      expect.objectContaining({
+        llm_call_count: 1,
+        response_status: 'success',
+        response_text: 'callback answer',
+      }),
+      expect.objectContaining({
+        llm_call_count: 2,
+        tool_call_count: 1,
+        response_status: 'success',
+        response_text: 'final answer',
+        tool_breakdown: [expect.objectContaining({ tool_name: 'researcher', error_count: 0 })],
+      }),
+    ]);
+  });
+
+  it('counts a beforeToolCallback Runner that reuses the AgentTool agent with a separate analytics client without running the tool', async () => {
+    const analytics = setup({ captureContent: true, toolBreakdown: true });
+    const callbackAnalytics = checkedClient();
+    const r = runtime();
+    const child = withChild(r, new LlmAgent({ name: 'researcher', model: r.model }));
+    const toolRun = vi.spyOn(r.agent.tools[0]! as AgentTool, 'runAsync');
+    const beforeTool = vi.fn(async ({ context }: { context: Context }) => {
+      const sessionService = new InMemorySessionService();
+      const runner = new Runner({
+        agent: child,
+        appName: 'callback',
+        sessionService,
+        artifactService: new ForwardingArtifactService(context),
+        plugins: [new RudderStackAdkPlugin({ client: callbackAnalytics })],
+      });
+      await run({ runner, sessionService });
+      return { result: 'callback notes' };
+    });
+    r.agent.beforeToolCallback = beforeTool;
+    llm.script('google.generate', ask(), say('callback answer'), say('final answer'));
+    await run(r);
+    expect(beforeTool).toHaveBeenCalledTimes(1);
+    expect(toolRun).not.toHaveBeenCalled();
+    expect(llm.requests).toHaveLength(3);
+    expect(callbackAnalytics.named('ai_response_received')).toHaveLength(1);
+    expect(callbackAnalytics.response()).toMatchObject({
+      llm_call_count: 1,
+      response_status: 'success',
+      response_text: 'callback answer',
+    });
+    expect(analytics.named('ai_response_received')).toHaveLength(1);
+    expect(analytics.response()).toMatchObject({
+      llm_call_count: 2,
+      tool_call_count: 1,
+      response_status: 'success',
+      response_text: 'final answer',
+      tool_breakdown: [expect.objectContaining({ tool_name: 'researcher', error_count: 0 })],
+    });
+  });
+
+  it.each([false, true])(
+    'counts an afterToolCallback Runner that forwards an AgentTool context (tool fails: %s)',
+    async (failTool) => {
+      const analytics = setup({ captureContent: true, toolBreakdown: true });
+      const r = runtime();
+      withChild(r, new LlmAgent({ name: 'researcher', model: r.model }));
+      if (failTool)
+        vi.spyOn(r.agent.tools[0]! as AgentTool, 'runAsync').mockRejectedValue(
+          new Error('tool failed'),
+        );
+      const onToolError = vi.spyOn(r.plugin, 'onToolErrorCallback');
+      const afterTool = vi.fn(async ({ context }: { context: Context }) => {
+        const sessionService = new InMemorySessionService();
+        const runner = new Runner({
+          agent: new LlmAgent({ name: 'callback_agent', model: r.model }),
+          appName: 'callback',
+          sessionService,
+          artifactService: new ForwardingArtifactService(context),
+          plugins: [r.plugin],
+        });
+        await run({ runner, sessionService });
+        return undefined;
+      });
+      r.agent.afterToolCallback = afterTool;
+      llm.script(
+        'google.generate',
+        ask(),
+        ...(!failTool ? [say('child notes')] : []),
+        say('callback answer'),
+        say('final answer'),
+      );
+      await run(r);
+      expect(afterTool).toHaveBeenCalledTimes(1);
+      expect(onToolError).toHaveBeenCalledTimes(failTool ? 1 : 0);
+      expect(llm.requests).toHaveLength(failTool ? 3 : 4);
+      expect(analytics.named('ai_response_received').map((event) => event.properties)).toEqual([
+        expect.objectContaining({
+          llm_call_count: 1,
+          response_status: 'success',
+          response_text: 'callback answer',
+        }),
+        expect.objectContaining({
+          llm_call_count: failTool ? 2 : 3,
+          tool_call_count: 1,
+          response_status: 'success',
+          response_text: 'final answer',
+          tool_breakdown: [
+            expect.objectContaining({ tool_name: 'researcher', error_count: failTool ? 1 : 0 }),
+          ],
+        }),
+      ]);
+    },
+  );
+
   const cached = (r: ReturnType<typeof runtime>) => {
     r.agent.beforeModelCallback = ({ request }) =>
       request.contents.some((c) => c.parts?.some((p) => p.functionResponse))
@@ -838,32 +1017,41 @@ describe('AgentTool child runs', () => {
     });
   });
 
-  it('counts a later AgentTool run that ADK resumes at a sub-agent', async () => {
-    const analytics = setup();
-    const r = runtime();
-    const archivist = new LlmAgent({ name: 'archivist', description: 'Archives', model: r.model });
-    withChild(r, new LlmAgent({ name: 'researcher', model: r.model, subAgents: [archivist] }));
-    llm.script(
-      'google.generate',
-      ask(),
-      { json: response([toolPart('transfer_to_agent', { agent_name: 'archivist' })]) },
-      say('archive'),
-      say('final answer'),
-    );
-    await run(r);
-    llm.script('google.generate', ask(), say('archive again'), say('final answer'));
-    await run(r);
-    const [first, second] = analytics.named('ai_response_received').map((e) => e.properties);
-    expect(first).toMatchObject({ llm_call_count: 4 });
-    expect(second).toMatchObject({ llm_call_count: 3 });
-    // The second AgentTool run starts at the archivist, not the researcher.
-    expect(second!.usage_breakdown).toEqual(
-      expect.arrayContaining([expect.objectContaining({ agent_name: 'archivist', call_count: 1 })]),
-    );
-    expect(second!.usage_breakdown).not.toEqual(
-      expect.arrayContaining([expect.objectContaining({ agent_name: 'researcher' })]),
-    );
-  });
+  it.runIf(adkResumesAgentToolSessions)(
+    'counts a later AgentTool run that ADK resumes at a sub-agent',
+    async () => {
+      const analytics = setup();
+      const r = runtime();
+      const archivist = new LlmAgent({
+        name: 'archivist',
+        description: 'Archives',
+        model: r.model,
+      });
+      withChild(r, new LlmAgent({ name: 'researcher', model: r.model, subAgents: [archivist] }));
+      llm.script(
+        'google.generate',
+        ask(),
+        { json: response([toolPart('transfer_to_agent', { agent_name: 'archivist' })]) },
+        say('archive'),
+        say('final answer'),
+      );
+      await run(r);
+      llm.script('google.generate', ask(), say('archive again'), say('final answer'));
+      await run(r);
+      const [first, second] = analytics.named('ai_response_received').map((e) => e.properties);
+      expect(first).toMatchObject({ llm_call_count: 4 });
+      expect(second).toMatchObject({ llm_call_count: 3 });
+      // The second AgentTool run starts at the archivist, not the researcher.
+      expect(second!.usage_breakdown).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ agent_name: 'archivist', call_count: 1 }),
+        ]),
+      );
+      expect(second!.usage_breakdown).not.toEqual(
+        expect.arrayContaining([expect.objectContaining({ agent_name: 'researcher' })]),
+      );
+    },
+  );
 
   it('joins the child run once ADK forwards plugins to the AgentTool Runner', async () => {
     const analytics = setup({ emitLlmCalls: true });

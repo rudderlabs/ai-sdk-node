@@ -137,6 +137,8 @@ const textOf = (response: { content?: LlmResponse['content'] }): string | undefi
 export class RudderStackAdkPlugin extends BasePlugin {
   /** AgentTool calls in flight across plugins, by their tool context. */
   static readonly #agentTools = new WeakMap<object, AgentToolCall>();
+  /** AgentTool agents in flight, including agents whose callbacks cannot be adopted. */
+  readonly #observedAgentTools = new WeakMap<object, BaseAgent>();
   // Share one adoption callback: AgentTool's Runner starts without plugins.
   static readonly #adopt = (ctx: Context): undefined => {
     safe(() => {
@@ -192,6 +194,14 @@ export class RudderStackAdkPlugin extends BasePlugin {
       // An AgentTool run, if ADK forwards this plugin to its Runner.
       const caller = RudderStackAdkPlugin.#callerOf(ctx);
       if (caller?.plugin === this) return this.#nest(ctx, caller);
+      // ADK 2.6 forwards plugins even when the child's callbacks cannot be adopted.
+      // Such a child must stay uncounted instead of opening a separate answer.
+      const toolContext = toolContextOf(ctx);
+      const agent =
+        typeof toolContext === 'object' && toolContext !== null
+          ? this.#observedAgentTools.get(toolContext)
+          : undefined;
+      if (agent && ctx.agent && agent.findAgent(ctx.agent.name) === ctx.agent) return;
       const options = this.#options;
       const ambient = currentInteraction();
       const active = ambient && !ambient.ended ? ambient : options.interaction;
@@ -400,6 +410,13 @@ export class RudderStackAdkPlugin extends BasePlugin {
   override beforeToolCallback(params: Params<'beforeToolCallback'>): Promise<undefined> {
     safe(() => {
       const { tool, toolArgs, toolContext: ctx } = params;
+      if (isAgentTool(tool)) {
+        const agent = safe(
+          () => (tool as unknown as { agent?: unknown }).agent,
+          'google-adk.agentTool',
+        );
+        if (isBaseAgent(agent)) this.#observedAgentTools.set(ctx, agent);
+      }
       const turn = this.#turns.get(ctx.invocationId);
       if (!turn) return;
       this.#settle(turn, ctx.agentName);
@@ -423,6 +440,7 @@ export class RudderStackAdkPlugin extends BasePlugin {
   }
 
   #tool(ctx: Context, name: string, result: unknown, error?: Error): void {
+    this.#observedAgentTools.delete(ctx);
     const turn = this.#turns.get(ctx.invocationId);
     if (!turn || this.#finishedTools.has(ctx)) return;
     this.#finishedTools.add(ctx);
