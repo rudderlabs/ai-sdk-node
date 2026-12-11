@@ -192,6 +192,9 @@ export class RudderStackAdkPlugin extends BasePlugin {
       // An AgentTool run, if ADK forwards this plugin to its Runner.
       const caller = RudderStackAdkPlugin.#callerOf(ctx);
       if (caller?.plugin === this) return this.#nest(ctx, caller);
+      // ADK 2.6 forwards plugins even when the child's callbacks cannot be adopted.
+      // Such a child must stay uncounted instead of opening a separate answer.
+      if (toolContextOf(ctx)) return;
       const options = this.#options;
       const ambient = currentInteraction();
       const active = ambient && !ambient.ended ? ambient : options.interaction;
