@@ -137,8 +137,8 @@ const textOf = (response: { content?: LlmResponse['content'] }): string | undefi
 export class RudderStackAdkPlugin extends BasePlugin {
   /** AgentTool calls in flight across plugins, by their tool context. */
   static readonly #agentTools = new WeakMap<object, AgentToolCall>();
-  /** AgentTool contexts in flight, including agents whose callbacks cannot be adopted. */
-  static readonly #observedAgentTools = new WeakSet<object>();
+  /** AgentTool agents in flight, including agents whose callbacks cannot be adopted. */
+  static readonly #observedAgentTools = new WeakMap<object, BaseAgent>();
   // Share one adoption callback: AgentTool's Runner starts without plugins.
   static readonly #adopt = (ctx: Context): undefined => {
     safe(() => {
@@ -197,12 +197,11 @@ export class RudderStackAdkPlugin extends BasePlugin {
       // ADK 2.6 forwards plugins even when the child's callbacks cannot be adopted.
       // Such a child must stay uncounted instead of opening a separate answer.
       const toolContext = toolContextOf(ctx);
-      if (
-        typeof toolContext === 'object' &&
-        toolContext !== null &&
-        RudderStackAdkPlugin.#observedAgentTools.has(toolContext)
-      )
-        return;
+      const agent =
+        typeof toolContext === 'object' && toolContext !== null
+          ? RudderStackAdkPlugin.#observedAgentTools.get(toolContext)
+          : undefined;
+      if (agent && ctx.agent && agent.findAgent(ctx.agent.name) === ctx.agent) return;
       const options = this.#options;
       const ambient = currentInteraction();
       const active = ambient && !ambient.ended ? ambient : options.interaction;
@@ -411,7 +410,13 @@ export class RudderStackAdkPlugin extends BasePlugin {
   override beforeToolCallback(params: Params<'beforeToolCallback'>): Promise<undefined> {
     safe(() => {
       const { tool, toolArgs, toolContext: ctx } = params;
-      if (isAgentTool(tool)) RudderStackAdkPlugin.#observedAgentTools.add(ctx);
+      if (isAgentTool(tool)) {
+        const agent = safe(
+          () => (tool as unknown as { agent?: unknown }).agent,
+          'google-adk.agentTool',
+        );
+        if (isBaseAgent(agent)) RudderStackAdkPlugin.#observedAgentTools.set(ctx, agent);
+      }
       const turn = this.#turns.get(ctx.invocationId);
       if (!turn) return;
       this.#settle(turn, ctx.agentName);
