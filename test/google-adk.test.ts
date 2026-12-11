@@ -829,6 +829,60 @@ describe('AgentTool child runs', () => {
     });
   });
 
+  it.each([false, true])(
+    'counts an afterToolCallback Runner that forwards an AgentTool context (tool fails: %s)',
+    async (failTool) => {
+      const analytics = setup({ captureContent: true, toolBreakdown: true });
+      const r = runtime();
+      withChild(r, new LlmAgent({ name: 'researcher', model: r.model }));
+      if (failTool)
+        vi.spyOn(r.agent.tools[0]! as AgentTool, 'runAsync').mockRejectedValue(
+          new Error('tool failed'),
+        );
+      const onToolError = vi.spyOn(r.plugin, 'onToolErrorCallback');
+      const afterTool = vi.fn(async ({ context }: { context: Context }) => {
+        const sessionService = new InMemorySessionService();
+        const runner = new Runner({
+          agent: new LlmAgent({ name: 'callback_agent', model: r.model }),
+          appName: 'callback',
+          sessionService,
+          artifactService: new ForwardingArtifactService(context),
+          plugins: [r.plugin],
+        });
+        await run({ runner, sessionService });
+        return undefined;
+      });
+      r.agent.afterToolCallback = afterTool;
+      llm.script(
+        'google.generate',
+        ask(),
+        ...(!failTool ? [say('child notes')] : []),
+        say('callback answer'),
+        say('final answer'),
+      );
+      await run(r);
+      expect(afterTool).toHaveBeenCalledTimes(1);
+      expect(onToolError).toHaveBeenCalledTimes(failTool ? 1 : 0);
+      expect(llm.requests).toHaveLength(failTool ? 3 : 4);
+      expect(analytics.named('ai_response_received').map((event) => event.properties)).toEqual([
+        expect.objectContaining({
+          llm_call_count: 1,
+          response_status: 'success',
+          response_text: 'callback answer',
+        }),
+        expect.objectContaining({
+          llm_call_count: failTool ? 2 : 3,
+          tool_call_count: 1,
+          response_status: 'success',
+          response_text: 'final answer',
+          tool_breakdown: [
+            expect.objectContaining({ tool_name: 'researcher', error_count: failTool ? 1 : 0 }),
+          ],
+        }),
+      ]);
+    },
+  );
+
   const cached = (r: ReturnType<typeof runtime>) => {
     r.agent.beforeModelCallback = ({ request }) =>
       request.contents.some((c) => c.parts?.some((p) => p.functionResponse))

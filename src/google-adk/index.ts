@@ -137,7 +137,7 @@ const textOf = (response: { content?: LlmResponse['content'] }): string | undefi
 export class RudderStackAdkPlugin extends BasePlugin {
   /** AgentTool calls in flight across plugins, by their tool context. */
   static readonly #agentTools = new WeakMap<object, AgentToolCall>();
-  /** Observed AgentTool contexts, including agents whose callbacks cannot be adopted. */
+  /** AgentTool contexts in flight, including agents whose callbacks cannot be adopted. */
   static readonly #observedAgentTools = new WeakSet<object>();
   // Share one adoption callback: AgentTool's Runner starts without plugins.
   static readonly #adopt = (ctx: Context): undefined => {
@@ -435,6 +435,7 @@ export class RudderStackAdkPlugin extends BasePlugin {
   }
 
   #tool(ctx: Context, name: string, result: unknown, error?: Error): void {
+    RudderStackAdkPlugin.#observedAgentTools.delete(ctx);
     const turn = this.#turns.get(ctx.invocationId);
     if (!turn || this.#finishedTools.has(ctx)) return;
     this.#finishedTools.add(ctx);
