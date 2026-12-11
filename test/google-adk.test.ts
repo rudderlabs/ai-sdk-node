@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module';
 import {
   AgentTool,
   BaseLlm,
@@ -30,6 +31,12 @@ import {
 import { RudderStackAdkPlugin, type RudderStackAdkPluginOptions } from '../src/google-adk/index.ts';
 import fixture from '../spec/fixtures/google-adk-v0.4.json' with { type: 'json' };
 import { setup } from './helpers.ts';
+
+const adkVersion = (
+  createRequire(import.meta.url)('@google/adk/package.json') as { version: string }
+).version;
+// ADK 2.6 starts every AgentTool run in a fresh child session, so it never resumes at a sub-agent.
+const adkResumesAgentToolSessions = Number(adkVersion.split('.')[1]) < 6;
 
 let llm: MockLlmServer;
 beforeAll(async () => {
@@ -838,32 +845,41 @@ describe('AgentTool child runs', () => {
     });
   });
 
-  it('counts a later AgentTool run that ADK resumes at a sub-agent', async () => {
-    const analytics = setup();
-    const r = runtime();
-    const archivist = new LlmAgent({ name: 'archivist', description: 'Archives', model: r.model });
-    withChild(r, new LlmAgent({ name: 'researcher', model: r.model, subAgents: [archivist] }));
-    llm.script(
-      'google.generate',
-      ask(),
-      { json: response([toolPart('transfer_to_agent', { agent_name: 'archivist' })]) },
-      say('archive'),
-      say('final answer'),
-    );
-    await run(r);
-    llm.script('google.generate', ask(), say('archive again'), say('final answer'));
-    await run(r);
-    const [first, second] = analytics.named('ai_response_received').map((e) => e.properties);
-    expect(first).toMatchObject({ llm_call_count: 4 });
-    expect(second).toMatchObject({ llm_call_count: 3 });
-    // The second AgentTool run starts at the archivist, not the researcher.
-    expect(second!.usage_breakdown).toEqual(
-      expect.arrayContaining([expect.objectContaining({ agent_name: 'archivist', call_count: 1 })]),
-    );
-    expect(second!.usage_breakdown).not.toEqual(
-      expect.arrayContaining([expect.objectContaining({ agent_name: 'researcher' })]),
-    );
-  });
+  it.runIf(adkResumesAgentToolSessions)(
+    'counts a later AgentTool run that ADK resumes at a sub-agent',
+    async () => {
+      const analytics = setup();
+      const r = runtime();
+      const archivist = new LlmAgent({
+        name: 'archivist',
+        description: 'Archives',
+        model: r.model,
+      });
+      withChild(r, new LlmAgent({ name: 'researcher', model: r.model, subAgents: [archivist] }));
+      llm.script(
+        'google.generate',
+        ask(),
+        { json: response([toolPart('transfer_to_agent', { agent_name: 'archivist' })]) },
+        say('archive'),
+        say('final answer'),
+      );
+      await run(r);
+      llm.script('google.generate', ask(), say('archive again'), say('final answer'));
+      await run(r);
+      const [first, second] = analytics.named('ai_response_received').map((e) => e.properties);
+      expect(first).toMatchObject({ llm_call_count: 4 });
+      expect(second).toMatchObject({ llm_call_count: 3 });
+      // The second AgentTool run starts at the archivist, not the researcher.
+      expect(second!.usage_breakdown).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ agent_name: 'archivist', call_count: 1 }),
+        ]),
+      );
+      expect(second!.usage_breakdown).not.toEqual(
+        expect.arrayContaining([expect.objectContaining({ agent_name: 'researcher' })]),
+      );
+    },
+  );
 
   it('joins the child run once ADK forwards plugins to the AgentTool Runner', async () => {
     const analytics = setup({ emitLlmCalls: true });
