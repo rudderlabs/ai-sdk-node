@@ -156,6 +156,10 @@ export const RULE_SOURCES: readonly RuleSource[] = [
     token: 'card',
     check: 'card_trailing_group',
   },
+  // AI provider keys added after the rules above, so nothing those rules mask changes.
+  { name: 'groq_api_key', pattern: `${TOKEN}gsk_[A-Za-z0-9]{52,}`, token: 'secret' },
+  { name: 'xai_api_key', pattern: `${TOKEN}xai-[A-Za-z0-9_]{80,}`, token: 'secret' },
+  { name: 'huggingface_token', pattern: `${TOKEN}hf_[A-Za-z0-9]{34,}`, token: 'secret' },
 ];
 
 const digits = (s: string): string => s.replace(/[^0-9]/g, '');
@@ -255,6 +259,9 @@ const NEEDS: Record<string, string[]> = {
   ipv6: [':'],
   us_ssn: ['-'],
   us_ssn_trailing_hyphen: ['-'],
+  groq_api_key: ['gsk_'],
+  xai_api_key: ['xai-'],
+  huggingface_token: ['hf_'],
 };
 
 const LOCAL = new RegExp(`[A-Za-z0-9._%+${U}-]`);
