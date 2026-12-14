@@ -6,8 +6,9 @@ Releases are automated with [release-please](https://github.com/googleapis/relea
 
 1. **GitHub App for release-please.** `release-please.yml` uses a GitHub App token, as in `rudder-sdk-node`, so release PRs get CI checks and published releases trigger the publish workflow. `vars.RELEASE_APP_CLIENT_ID` and `secrets.RELEASE_PRIVATE_KEY` are available to this repository as organization-level values; the app must also be **installed on this repository** (contents and pull-requests write).
 2. **Branch protection** on `main`: require pull requests and the CI checks. Pull requests are squash-merged, so the PR title becomes the commit release-please reads.
-3. **npm trusted publisher:** on npmjs.com, open `@rudderstack/ai` → Settings → Trusted publishing → GitHub Actions, with organization `rudderlabs`, repository `ai-sdk-node`, workflow file `publish.yml`, no environment. Then set "Publishing access" to require two-factor authentication and disallow tokens.
-4. **Live examples (optional):** secrets `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `RUDDERSTACK_WRITE_KEY`, `RUDDERSTACK_DATA_PLANE_URL` enable the manual `Live examples` workflow.
+3. **npm trusted publisher:** on npmjs.com, open `@rudderstack/ai` → Settings → Trusted publishing → GitHub Actions, with organization `rudderlabs`, repository `ai-sdk-node`, workflow file `publish.yml`, environment `npm`. Then set "Publishing access" to require two-factor authentication and disallow tokens.
+4. **`npm` environment:** the publish job runs in the `npm` environment (Settings, Environments), restricted to `main` and `v*` tags. Keep the workflow file name `publish.yml` and the environment name `npm`: the trusted publisher matches both.
+5. **Live examples (optional):** secrets `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `RUDDERSTACK_WRITE_KEY`, `RUDDERSTACK_DATA_PLANE_URL` enable the manual `Live examples` workflow.
 
 ## First release (0.1.0, historical)
 
