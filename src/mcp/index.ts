@@ -877,7 +877,13 @@ class Connection {
    * A request with no session (no issued ID, no non-blank header) gets one from the client's
    * conversation ID, else per client and identity by inactivity; run once identity and client are resolved.
    */
-  private deriveSession(ctx: RequestCtx, id: Resolved, extra: unknown, meta: Json): void {
+  private deriveSession(
+    ctx: RequestCtx,
+    id: Resolved,
+    extra: unknown,
+    meta: Json,
+    receivedAt: number,
+  ): void {
     if (ctx.base.mcp_session_id !== undefined) return;
     if (trimWhiteSpace(this.wrapped.adapter.header(extra, 'mcp-session-id') ?? '')) return;
     const conversation = conversationSessionId(ctx.base.client_name, meta);
@@ -897,7 +903,7 @@ class Connection {
           user === '' ? anon : user,
           account,
         ]),
-        Date.now(),
+        receivedAt,
       );
     }
     // The derived session's counters pick the caller the same way.
@@ -1058,6 +1064,7 @@ class Connection {
   }
 
   private request(message: Json, extra: unknown): { message: Json; ctx?: RequestCtx } | null {
+    const receivedAt = Date.now();
     const params: Json = isObject(message.params) ? message.params : {};
     const meta: Json = isObject(params._meta) ? params._meta : {};
     const caller = message.method === 'tools/call' ? callerModel(meta) : undefined;
@@ -1120,7 +1127,7 @@ class Connection {
     };
     if (!(found instanceof Promise)) {
       resolveRequestClient(id);
-      this.deriveSession(ctx, id, extra, meta);
+      this.deriveSession(ctx, id, extra, meta, receivedAt);
     }
     if (found instanceof Promise)
       // Never rejects: the request's events go out (anonymously) whatever the identity was.
@@ -1134,7 +1141,7 @@ class Connection {
           ctx.anonymousId = resolved.anonymousId;
           put(ctx.base, 'account_id', resolved.accountId);
           resolveRequestClient(resolved);
-          this.deriveSession(ctx, id, extra, meta);
+          this.deriveSession(ctx, id, extra, meta, receivedAt);
         })
         .catch((err: unknown) => {
           reportError('internal', 'mcp', err);
