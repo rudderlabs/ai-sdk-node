@@ -16,6 +16,9 @@ updates:
       - 'dependencies'
       - 'github_actions'
     open-pull-requests-limit: 0
+    commit-message:
+      prefix: 'chore'
+      include: 'scope'
     groups:
       github-actions-version:
         applies-to: 'version-updates'

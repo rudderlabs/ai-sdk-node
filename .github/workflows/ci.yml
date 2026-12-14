@@ -184,6 +184,10 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read # actions/checkout
+    env:
+      # Bump both together, from the release's osv-scanner_SHA256SUMS.
+      OSV_SCANNER_VERSION: 2.7.1
+      OSV_SCANNER_SHA256: fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8
     steps:
       - name: Harden the runner (Audit all outbound calls)
         uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
@@ -214,6 +218,19 @@ jobs:
       # The published package only: example workspaces pull deepagents' transitive braces, which has no fix.
       - name: Audit production dependencies
         run: npm run check:security
+
+      - name: Install osv-scanner
+        run: |
+          dir="$RUNNER_TEMP/osv-scanner"
+          mkdir -p "$dir"
+          curl --fail --show-error --silent --location --output "$dir/osv-scanner" \
+            "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  $dir/osv-scanner" | sha256sum --check
+          chmod +x "$dir/osv-scanner"
+          echo "$dir" >> "$GITHUB_PATH"
+
+      - name: Audit every lockfile
+        run: python3 .github/scripts/check_osv.py
 
   examples:
     name: Examples end to end (Node ${{ matrix.node }})
