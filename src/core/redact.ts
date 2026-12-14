@@ -97,7 +97,7 @@ export const RULE_SOURCES: readonly RuleSource[] = [
   {
     name: 'key_value_secret',
     // The value's four characters are code points: a surrogate pair counts once, as in Python and Go.
-    pattern: `((?<![A-Za-z0-9_-])(?:${SECRET_KEYS})["']?[ \\t]*[:=][ \\t]*["']?)(?:[\\uD800-\\uDBFF][\\uDC00-\\uDFFF]|[^ \\t\\r\\n"'&,;\\uD800-\\uDFFF]){4,}`,
+    pattern: `((?<![A-Za-z0-9_-])(?:${SECRET_KEYS})["']?[ \\t]*[:=][ \\t]*["']?)(?:[\\uD800-\\uDBFF][\\uDC00-\\uDFFF]|[\\uD800-\\uDBFF](?![\\uDC00-\\uDFFF])|(?<![\\uD800-\\uDBFF])[\\uDC00-\\uDFFF]|[^ \\t\\r\\n"'&,;\\uD800-\\uDFFF]){4,}`,
     token: 'secret',
     keep_group: 1,
   },
@@ -165,7 +165,7 @@ export const RULE_SOURCES: readonly RuleSource[] = [
   // Last, so nothing the rules above mask changes.
   {
     name: 'key_after_underscore',
-    pattern: `(?<=_)(?<![A-Za-z0-9_-]_)(?:[Bb]earer[ \\t]+[A-Za-z0-9._~+/-]{16,}=*|eyJ[A-Za-z0-9_-]+\\.eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{16,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z_-])|ya29\\.[0-9A-Za-z_-]{20,}|xox[abposr]-[A-Za-z0-9-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{52,}|xai-[A-Za-z0-9_]{80,}|hf_[A-Za-z0-9]{34,})`,
+    pattern: `(?<=_)(?<![A-Za-z0-9_-]_)(?:[Bb]earer[ \\t]+[A-Za-z0-9._~+/-]{16,}=*|eyJ[A-Za-z0-9_-]+\\.eyJ[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+|sk-[A-Za-z0-9_-]{16,}|(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{10,}|AIza[0-9A-Za-z_-]{35}(?![0-9A-Za-z-]|_[0-9A-Za-z_-])|ya29\\.[0-9A-Za-z_-]{20,}|xox[abposr]-[A-Za-z0-9-]{10,}|gh[pousr]_[A-Za-z0-9]{20,}|gsk_[A-Za-z0-9]{52,}|xai-[A-Za-z0-9_]{80,}|hf_[A-Za-z0-9]{34,})`,
     token: 'secret',
   },
 ];
