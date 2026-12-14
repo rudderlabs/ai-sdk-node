@@ -184,6 +184,25 @@ describe('MCP request identity and remembered clients', () => {
     },
   );
 
+  it.each([false, true])(
+    "a request naming no client is seen as the connection's client with async identify=%s",
+    async (asyncIdentify) => {
+      const { analytics, rpc } = await initializeClient({
+        identify: asyncIdentify ? async (auth) => IDENTIFY(auth, auth) : IDENTIFY,
+      });
+      await rpc('tools/call', {
+        name: 'lookup',
+        arguments: {},
+        _meta: { 'io.modelcontextprotocol/protocolVersion': '2026-07-28' },
+      });
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(analytics.one('mcp_client_seen').properties).toMatchObject({
+        client_name: CLIENT.name,
+        client_version: CLIENT.version,
+      });
+    },
+  );
+
   it('resolveClient still wins over remembered client with clientInfoFallback configured', async () => {
     await initializeClient();
     const clientInfoFallback = vi.fn(() => ({ name: 'fallback' }));

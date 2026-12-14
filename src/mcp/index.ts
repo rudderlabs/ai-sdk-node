@@ -1093,6 +1093,9 @@ class Connection {
       version: str(ctx.base.client_version),
     };
     const resolveRequestClient = (resolved: Resolved): void => {
+      // A sync identify reads the connection's client in context(); an async one once its owner is known.
+      if (!requestClient.name && !requestClient.version && this.clientOwner === ownerKey(resolved))
+        ({ name: requestClient.name, version: requestClient.version } = checkedClient(this.client));
       this.requestIdentity(ctx, resolved, message.method !== 'initialize');
       if (str(ctx.base.client_name) || str(ctx.base.client_version)) return;
       let name: string | undefined;
