@@ -48,7 +48,7 @@ import {
 import { samplingProperties } from './sample.js';
 import { answerEnd, normalizeToolErrorType, statusForErrorType } from './errors.js';
 import { appValues, mergeAppMaps, ownCopy, stripBinary } from './normalize.js';
-import { creditsOf, priceCall, round8 } from './pricing.js';
+import { creditsOf, priceCall, round8, type CostSource } from './pricing.js';
 import {
   canonicalModel,
   isVersionOf,
@@ -645,6 +645,8 @@ interface RecordedCall {
   costUsd: number | undefined;
   /** The report supplied USD, rather than the SDK estimating it from usage. */
   costExplicit?: boolean | undefined;
+  /** Where `costUsd` came from; set exactly when it is. */
+  costSource?: CostSource | undefined;
   credits: number | undefined;
   /** `credits` came from the report itself, not the hook: enrichment never replaces it. */
   pricingRevision?: number | undefined;
@@ -889,6 +891,7 @@ const PENDING_CALL_FIELDS: PendingFields = [
   ['cache_write_1h_tokens', 'cacheWrite1hTokens', 'i'],
   ['cost_usd', 'costUsd', 'pf'],
   ['cost_explicit', 'costExplicit', 'pb'],
+  ['cost_source', 'costSource', 's'],
   ['credits', 'credits', 'pf'],
   ['credits_explicit', 'creditsExplicit', 'pb'],
   ['call_purpose', 'callPurpose', 's'],
@@ -964,6 +967,7 @@ const RESERVED_PROPERTIES = new Set([
   'total_cached_input_tokens',
   'total_cache_write_tokens',
   'total_cost_usd',
+  'total_cost_source',
   'finish_reason',
   'error_type',
   'intent',
@@ -1814,6 +1818,7 @@ export class Interaction {
     // An invalid framework cost is ignored, so registered prices can apply instead.
     let costUsd = creditsOf(call.costUsd);
     const costExplicit = costUsd !== undefined;
+    let costSource: CostSource | undefined = costExplicit ? 'reported' : undefined;
     let serverToolCostUsd: number | undefined;
     // Failed calls keep reported amounts, but never estimates from usage.
     if (!call.errorType && costUsd === undefined && call.usageKnown !== false) {
@@ -1828,6 +1833,7 @@ export class Interaction {
         { serviceTier, serverToolCalls },
       );
       costUsd = priced?.costUsd;
+      costSource = priced?.source;
       serverToolCostUsd = priced?.serverToolCostUsd;
     }
     const callCount = Math.max(count(call.callCount), 1);
@@ -2032,6 +2038,7 @@ export class Interaction {
       serverToolCostUsd,
       costUsd,
       costExplicit: costUsd === undefined ? undefined : costExplicit,
+      costSource: costUsd === undefined ? undefined : costSource,
       credits,
       creditsExplicit,
       ...(priced?.meta ?? merged),
@@ -3170,6 +3177,15 @@ export class Interaction {
         c.errorType = undefined;
       }
       if (p.fees_unknown === true) c.serverToolCostUsd = undefined;
+      // Snapshots without a source predate default prices: a cost not reported was registered.
+      c.costSource =
+        c.costUsd === undefined
+          ? undefined
+          : c.costExplicit
+            ? 'reported'
+            : c.costSource && COST_SOURCES.has(c.costSource)
+              ? c.costSource
+              : 'registered';
       // Legacy Go snapshots used this flag for a folded group's partial credits.
       if (p.uncredited === true) c.credits = undefined;
       // Neither marker: a folded group's unsent call event, not the last call's outcome.
@@ -3810,7 +3826,10 @@ export class Interaction {
     if (c.serviceTier) p.service_tier = c.serviceTier;
     if (c.serverToolCallCount) p.server_tool_call_count = c.serverToolCallCount;
     if (c.serverToolCostUsd !== undefined) p.server_tool_cost_usd = c.serverToolCostUsd;
-    if (c.costUsd !== undefined) p.cost_usd = c.costUsd;
+    if (c.costUsd !== undefined) {
+      p.cost_usd = c.costUsd;
+      p.cost_source = c.costSource ?? 'registered';
+    }
     if (c.credits !== undefined) p.credits = c.credits;
     // Whole milliseconds, also for a call restored from a snapshot that kept fractional ones.
     if (c.latencyMs !== undefined) p.latency_ms = Math.round(c.latencyMs);
@@ -3967,7 +3986,11 @@ export class Interaction {
         p.total_cached_input_tokens = sum('cachedInputTokens');
         p.total_cache_write_tokens = sum('cacheWriteTokens');
       }
-      if (pricedTotal(calls) !== undefined) p.total_cost_usd = pricedTotal(calls);
+      const total = pricedTotal(calls);
+      if (total !== undefined) {
+        p.total_cost_usd = total;
+        p.total_cost_source = leastCertainSource(calls);
+      }
       const credits = creditedTotal(calls);
       if (credits !== undefined) p.total_credits = credits;
       if (this.#compactions) p.compaction_count = this.#compactions;
@@ -4062,7 +4085,10 @@ export class Interaction {
           );
       }
       out.error_count = error_count;
-      if (cost !== undefined) out.cost_usd = cost;
+      if (cost !== undefined) {
+        out.cost_usd = cost;
+        out.cost_source = leastCertainSource(calls);
+      }
       const credits = creditedTotal(calls);
       if (credits !== undefined) out.credits = credits;
       return out;
@@ -4150,6 +4176,20 @@ function pricedTotal(calls: readonly RecordedCall[]): number | undefined {
   return round8(priced.reduce((a, c) => a + (c.costUsd ?? 0), 0));
 }
 
+const COST_SOURCES: ReadonlySet<CostSource> = new Set(['reported', 'registered', 'default']);
+// Least certain first.
+const SOURCE_ORDER: readonly CostSource[] = ['default', 'registered', 'reported'];
+
+/** The least certain source among the costs of `sources` (those of calls that have one). */
+function leastCertain(...sources: Array<CostSource | undefined>): CostSource | undefined {
+  return SOURCE_ORDER.find((s) => sources.includes(s));
+}
+
+/** The source of a sum of call costs: the least certain among the calls that carry one. */
+const leastCertainSource = (calls: readonly RecordedCall[]): CostSource =>
+  leastCertain(...calls.filter((c) => c.costUsd !== undefined).map((c) => c.costSource)) ??
+  'registered';
+
 /** Sum of the calls' credits, under the same rule as {@link pricedTotal}. */
 function creditedTotal(calls: readonly RecordedCall[]): number | undefined {
   const credited = calls.filter((c) => c.credits !== undefined);
@@ -4196,6 +4236,7 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.serverToolCostUsd = later.serverToolCostUsd;
     kept.costUsd = later.costUsd;
     kept.costExplicit = later.costExplicit;
+    kept.costSource = later.costSource;
     kept.credits = later.credits;
     kept.creditsExplicit = later.creditsExplicit;
     kept.usageKnown = true;
@@ -4211,12 +4252,15 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.serverToolCostUsd = later.serverToolCostUsd;
     kept.costUsd = later.costUsd;
     kept.costExplicit = later.costExplicit;
+    kept.costSource = later.costSource;
     kept.credits = later.credits;
     kept.creditsExplicit = later.creditsExplicit;
     kept.usageKnown = true;
   }
-  if (kept.costUsd === undefined && !kept.errorType && !kept.usageKnown)
+  if (kept.costUsd === undefined && !kept.errorType && !kept.usageKnown) {
     kept.costUsd = later.costUsd;
+    kept.costSource = later.costSource;
+  }
   // The latest provider classification wins; a known finish failure stays more specific.
   if (later.errorType || !later.fromSpan) {
     kept.errorType = later.errorType;
@@ -4229,6 +4273,7 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
   if (kept.errorType) {
     kept.costUsd = reportedCost;
     kept.costExplicit = reportedCost !== undefined;
+    kept.costSource = reportedCost !== undefined ? 'reported' : undefined;
     kept.credits = reportedCredits;
     kept.creditsExplicit = reportedCredits !== undefined;
     kept.serverToolCostUsd = undefined;
@@ -4294,6 +4339,10 @@ function foldCall(into: RecordedCall, call: RecordedCall): void {
     : into.costUsd === undefined && call.costUsd === undefined
       ? undefined
       : (into.costUsd ?? 0) + (call.costUsd ?? 0);
+  into.costSource =
+    into.costUsd === undefined
+      ? undefined
+      : leastCertain(into.costSource, call.costUsd === undefined ? undefined : call.costSource);
   into.credits = o.uncreditedOk
     ? undefined
     : into.credits === undefined && call.credits === undefined

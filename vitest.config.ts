@@ -3,6 +3,7 @@ import { defineConfig } from 'vitest/config';
 export default defineConfig({
   test: {
     include: ['test/**/*.test.ts'],
+    setupFiles: ['test/setup-default-prices.ts'],
     environment: 'node',
     testTimeout: 20_000,
     // Owner-retention tests force collection; without gc they skip and miss leaks.

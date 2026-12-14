@@ -14,6 +14,7 @@ import {
 } from '../src/index.ts';
 import { wrapAnthropic } from '../src/anthropic/index.ts';
 import { buildTurn, clip, summaryOf, TURN_CHAR_CAP } from '../src/core/classify.ts';
+import { setDefaultPrices } from '../src/core/pricing.ts';
 import { wrapOpenAI } from '../src/openai/index.ts';
 import { createSpanProcessor } from '../src/tracing/setup.ts';
 import { captureWarnings, setup } from './helpers.ts';
@@ -490,6 +491,7 @@ describe('model classifier', () => {
       classifier: 'model',
       classifier_model: 'claude-haiku-4-5',
       classifier_cost_usd: 0.0004,
+      classifier_cost_source: 'registered',
     });
     const body = llm.requests.at(-1)!.body as {
       system: string;
@@ -503,6 +505,27 @@ describe('model classifier', () => {
     expect(body.messages[0]!.content).toContain(
       '<assistant_answer>Your refund was sent.</assistant_answer>',
     );
+  });
+
+  it('prices the classifier call from the default table when nothing is registered', async () => {
+    llm.reset();
+    const client = wrapAnthropic(
+      new Anthropic({ apiKey: 'sk-ant-test', baseURL: llm.anthropicBaseUrl, maxRetries: 0 }),
+    );
+    const analytics = setup({ classifier: { client, model: 'claude-haiku-4-5', intents } });
+    setDefaultPrices([
+      { provider: 'anthropic', model: 'claude-haiku-4-5', input_per_mtok: 1, output_per_mtok: 5 },
+    ]);
+    llm.script(
+      'anthropic.messages',
+      classifierReply('{"intent":"refund_request","outcome":"resolved"}'),
+    );
+    await ask();
+    await flush();
+    expect(analytics.one('ai_interaction_classified').properties).toMatchObject({
+      classifier_cost_usd: 0.0004,
+      classifier_cost_source: 'default',
+    });
   });
 
   it('labels with a wrapped OpenAI client from a streamed answer', async () => {
@@ -590,6 +613,9 @@ describe('model classifier', () => {
     });
     expect(analytics.one('ai_interaction_classified').properties).not.toHaveProperty(
       'classifier_cost_usd',
+    );
+    expect(analytics.one('ai_interaction_classified').properties).not.toHaveProperty(
+      'classifier_cost_source',
     );
     const body = llm.requests.at(-1)!.body as {
       messages: Array<{ content: string }>;

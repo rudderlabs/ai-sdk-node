@@ -1,0 +1,334 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import shipped from '../spec/model-prices-v1.json' with { type: 'json' };
+import {
+  clearPrices,
+  estimateCost,
+  registerPrice,
+  startInteraction,
+  type LlmCall,
+} from '../src/index.ts';
+import {
+  modelPriceOf,
+  setDefaultPrices,
+  SHIPPED_DEFAULT_PRICES,
+  type DefaultPriceEntry,
+} from '../src/core/pricing.ts';
+import { setup } from './helpers.ts';
+
+const entry = (model: string, provider = 'openai', input = 2, output = 8): DefaultPriceEntry => ({
+  provider,
+  model,
+  input_per_mtok: input,
+  output_per_mtok: output,
+});
+
+const call = (over: Partial<LlmCall> = {}): LlmCall => ({
+  provider: 'openai',
+  model: 'm',
+  inputTokens: 1000,
+  outputTokens: 100,
+  ...over,
+});
+
+beforeEach(() => clearPrices());
+afterEach(() => setDefaultPrices([]));
+
+describe('the shipped table', () => {
+  it('has a source and entries that all pass registerPrice validation', () => {
+    expect(shipped.version).toBe(1);
+    expect(shipped.source.name).toBeTruthy();
+    expect(SHIPPED_DEFAULT_PRICES.length).toBeGreaterThan(0);
+    for (const e of SHIPPED_DEFAULT_PRICES) {
+      expect(e.provider, e.model).toBeTruthy();
+      expect(
+        () => registerPrice(e.model, modelPriceOf(e)),
+        `${e.provider}/${e.model}`,
+      ).not.toThrow();
+    }
+    clearPrices();
+  });
+
+  it('prices a call from its own entry once restored, and nothing when disabled', () => {
+    const e = SHIPPED_DEFAULT_PRICES.find((x) => !x.long_context)!;
+    setDefaultPrices();
+    expect(estimateCost(e.provider, e.model, 1000, 0)).toBeCloseTo(
+      (1000 * e.input_per_mtok) / 1e6,
+      8,
+    );
+    setDefaultPrices([]);
+    expect(estimateCost(e.provider, e.model, 1000, 0)).toBeUndefined();
+  });
+
+  it('is built on first use, not when set', () => {
+    let reads = 0;
+    const entries = new Proxy([entry('m')], {
+      get(target, key, receiver) {
+        if (key === Symbol.iterator) reads++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    setDefaultPrices(entries);
+    expect(reads).toBe(0);
+    expect(estimateCost('openai', 'm', 1000, 0)).toBeDefined();
+    estimateCost('openai', 'm', 1000, 0);
+    expect(reads).toBe(1);
+  });
+
+  it('skips a malformed or provider-less entry without failing', () => {
+    setDefaultPrices([
+      { ...entry('bad'), input_per_mtok: -1 },
+      { ...entry('anon'), provider: '' },
+      entry('ok'),
+    ]);
+    expect(estimateCost('openai', 'bad', 1000, 0)).toBeUndefined();
+    expect(estimateCost('', 'anon', 1000, 0)).toBeUndefined();
+    expect(estimateCost('openai', 'ok', 1000, 0)).toBeDefined();
+  });
+});
+
+describe('estimateCost', () => {
+  it('uses default prices, and a registered price wins whatever the name lengths', () => {
+    setDefaultPrices([entry('m-2025-01-01', 'openai', 2, 8)]);
+    expect(estimateCost('openai', 'm-2025-01-01', 1_000_000, 0)).toBe(2);
+    registerPrice('m', { inputPerMtok: 5, outputPerMtok: 20 });
+    expect(estimateCost('openai', 'm-2025-01-01', 1_000_000, 0)).toBe(5);
+  });
+
+  it('matches a default price only for its own provider and its alias', () => {
+    setDefaultPrices([entry('m', 'gcp.gemini')]);
+    expect(estimateCost('gcp.gemini', 'm', 1_000_000, 0)).toBe(2);
+    expect(estimateCost('google', 'm', 1_000_000, 0)).toBe(2);
+    expect(estimateCost('gcp.vertex_ai', 'm', 1_000_000, 0)).toBeUndefined();
+    expect(estimateCost('groq', 'm', 1_000_000, 0)).toBeUndefined();
+    expect(estimateCost(undefined, 'm', 1_000_000, 0)).toBeUndefined();
+  });
+
+  it('keeps tier multipliers, long-context rates and server-tool fees of a default entry', () => {
+    setDefaultPrices([
+      {
+        ...entry('m'),
+        tier_multipliers: { batch: 0.5 },
+        long_context: { threshold_tokens: 500, input_per_mtok: 4, output_per_mtok: 16 },
+        server_tool_per_call: { web_search: 0.01 },
+      },
+    ]);
+    expect(estimateCost('openai', 'm', 400, 0, 0, 0, 0, { serviceTier: 'batch' })).toBeCloseTo(
+      0.0004,
+      8,
+    );
+    expect(estimateCost('openai', 'm', 1000, 0)).toBeCloseTo(0.004, 8);
+    expect(estimateCost('openai', 'm', 0, 0, 0, 0, 0, { serverToolCalls: { web_search: 2 } })).toBe(
+      0.02,
+    );
+  });
+});
+
+describe('cost_source', () => {
+  const sourcesOf = (a: ReturnType<typeof setup>) => {
+    const response = a.response();
+    const calls = a.named('ai_llm_response_received').map((e) => e.properties);
+    return {
+      total: [response.total_cost_usd, response.total_cost_source],
+      entries: (response.usage_breakdown as Array<Record<string, unknown>>).map((b) => [
+        b.model,
+        b.cost_usd,
+        b.cost_source,
+      ]),
+      calls: calls.map((p) => [p.cost_usd, p.cost_source]),
+    };
+  };
+
+  it('is default for a call priced from the default table', () => {
+    const a = setup({ emitLlmCalls: true });
+    setDefaultPrices([entry('m')]);
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall(call());
+    i.end();
+    expect(sourcesOf(a)).toEqual({
+      total: [0.0028, 'default'],
+      entries: [['m', 0.0028, 'default']],
+      calls: [[0.0028, 'default']],
+    });
+  });
+
+  it('is registered when the app registered a price, even a shorter match than the default', () => {
+    const a = setup({ emitLlmCalls: true });
+    setDefaultPrices([entry('m-2025-01-01')]);
+    registerPrice('m', { inputPerMtok: 5, outputPerMtok: 20 });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall(call({ model: 'm-2025-01-01' }));
+    i.end();
+    expect(sourcesOf(a).total).toEqual([0.007, 'registered']);
+    expect(sourcesOf(a).calls).toEqual([[0.007, 'registered']]);
+  });
+
+  it('is reported when the call carries its cost, whatever prices exist', () => {
+    const a = setup({ emitLlmCalls: true });
+    setDefaultPrices([entry('m')]);
+    registerPrice('m', { inputPerMtok: 5, outputPerMtok: 20 });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall(call({ costUsd: 0.5 }));
+    i.end();
+    expect(sourcesOf(a)).toEqual({
+      total: [0.5, 'reported'],
+      entries: [['m', 0.5, 'reported']],
+      calls: [[0.5, 'reported']],
+    });
+  });
+
+  it('is absent with no cost: another provider, a failed call, a cancelled call', () => {
+    const a = setup({ emitLlmCalls: true });
+    setDefaultPrices([entry('m')]);
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall(call({ provider: 'groq' }));
+    i.recordCall(call({ errorType: 'api_error' }));
+    i.recordCall(call({ errorType: 'cancelled' }));
+    i.end();
+    expect(a.response()).not.toHaveProperty('total_cost_usd');
+    expect(a.response()).not.toHaveProperty('total_cost_source');
+    for (const e of a.named('ai_llm_response_received'))
+      expect(e.properties).not.toHaveProperty('cost_source');
+    for (const b of a.response().usage_breakdown as Array<Record<string, unknown>>)
+      expect(b).not.toHaveProperty('cost_source');
+  });
+
+  it('keeps a failed call reported cost as reported, never priced', () => {
+    const a = setup({ emitLlmCalls: true });
+    setDefaultPrices([entry('m')]);
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall(call({ errorType: 'api_error', costUsd: 0.25 }));
+    i.end();
+    expect(sourcesOf(a).calls).toEqual([[0.25, 'reported']]);
+  });
+
+  it.each([
+    [
+      'a reported and a default-priced call',
+      [{ model: 'x', costUsd: 0.5 }, { model: 'd' }],
+      'default',
+    ],
+    [
+      'a reported and a registered call',
+      [{ model: 'x', costUsd: 0.5 }, { model: 'r' }],
+      'registered',
+    ],
+    ['a registered and a default-priced call', [{ model: 'r' }, { model: 'd' }], 'default'],
+    [
+      'two reported calls',
+      [
+        { model: 'x', costUsd: 0.5 },
+        { model: 'y', costUsd: 0.25 },
+      ],
+      'reported',
+    ],
+  ] as const)('sums %s into the least certain source', (_name, calls, total) => {
+    const a = setup({ emitLlmCalls: true });
+    setDefaultPrices([entry('d')]);
+    registerPrice('r', { inputPerMtok: 1, outputPerMtok: 1 });
+    const i = startInteraction({ userId: 'u' });
+    // Distinct models, so each call is its own breakdown entry.
+    for (const c of calls) i.recordCall(call(c));
+    i.end();
+    expect(a.response().total_cost_source).toBe(total);
+    const entries = a.response().usage_breakdown as Array<Record<string, unknown>>;
+    expect(entries.map((b) => b.cost_source)).toEqual(
+      calls.map((c) => ('costUsd' in c ? 'reported' : c.model === 'r' ? 'registered' : 'default')),
+    );
+  });
+
+  it('takes the least certain source for a breakdown entry of several calls', () => {
+    const a = setup({ emitLlmCalls: true });
+    setDefaultPrices([entry('m')]);
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall(call({ costUsd: 0.5, responseId: 'a' }));
+    i.recordCall(call({ responseId: 'b' }));
+    i.end();
+    expect(sourcesOf(a).entries).toEqual([['m', 0.5028, 'default']]);
+    expect(sourcesOf(a).total).toEqual([0.5028, 'default']);
+  });
+
+  it('survives calls folded past maxCallsPerInteraction', () => {
+    const a = setup({ emitLlmCalls: true, limits: { maxCallsPerInteraction: 1 } });
+    setDefaultPrices([entry('m')]);
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall(call({ costUsd: 0.5, responseId: 'a', startedAt: 100, endedAt: 110 }));
+    i.recordCall(call({ responseId: 'b', startedAt: 200, endedAt: 210 }));
+    i.recordCall(call({ costUsd: 0.25, responseId: 'c', startedAt: 300, endedAt: 310 }));
+    i.end();
+    expect(a.response().total_cost_source).toBe('default');
+    for (const e of a.named('ai_llm_response_received'))
+      expect(e.properties.cost_source).toBeDefined();
+  });
+
+  it.each([false, true])('follows the kept report of a twin (span first %s)', (spanFirst) => {
+    const a = setup({ emitLlmCalls: true });
+    setDefaultPrices([entry('m')]);
+    const s = call({ integration: 'tracing', inputTokens: 10, startedAt: 100, endedAt: 110 });
+    const w = call({ integration: 'openai', startedAt: 100, endedAt: 110 });
+    const i = startInteraction({ userId: 'u' });
+    for (const c of spanFirst ? [s, w] : [w, s]) i.recordCall(c);
+    i.end();
+    expect(sourcesOf(a).calls).toEqual([[0.0028, 'default']]);
+    expect(a.response().total_cost_source).toBe('default');
+  });
+
+  it("sources the cost the merged call keeps, not the span's reported one", () => {
+    const a = setup({ emitLlmCalls: true });
+    setDefaultPrices([entry('m')]);
+    const s = call({ integration: 'tracing', startedAt: 100, endedAt: 110, costUsd: 0.5 });
+    const w = call({ integration: 'openai', startedAt: 100, endedAt: 110 });
+    const i = startInteraction({ userId: 'u' });
+    i.recordCall(w);
+    i.recordCall(s);
+    i.end();
+    expect(a.response()).toMatchObject({ total_cost_usd: 0.0028, total_cost_source: 'default' });
+  });
+});
+
+describe('pause snapshots', () => {
+  const paused = (c: Partial<LlmCall>) => {
+    const a = setup();
+    setDefaultPrices([entry('m')]);
+    const original = startInteraction({ userId: 'u' });
+    const track = a.track.bind(a);
+    a.track = (message) => {
+      track(message);
+      // Accepted during paused delivery: pending for the next segment.
+      if (message.properties?.response_status === 'paused')
+        original.recordCall(call({ responseId: 'late', ...c }));
+    };
+    const snapshot = original.pause()!;
+    a.track = track;
+    return { a, snapshot: JSON.parse(JSON.stringify(snapshot)) as typeof snapshot };
+  };
+  const resumed = (
+    snapshot: ReturnType<typeof paused>['snapshot'],
+    a: ReturnType<typeof setup>,
+  ) => {
+    const i = startInteraction({ resume: snapshot });
+    i.end();
+    return a.events.filter((e) => e.event === 'ai_response_received').at(-1)!.properties;
+  };
+
+  it.each([
+    ['a default price', {}, 'default'],
+    ['a reported cost', { costUsd: 0.5 }, 'reported'],
+  ] as const)('persists the source of a pending call priced by %s', (_name, c, source) => {
+    const { a, snapshot } = paused(c);
+    expect(snapshot.pending_calls?.[0]).toMatchObject({ cost_source: source });
+    setDefaultPrices([]);
+    expect(resumed(snapshot, a).total_cost_source).toBe(source);
+  });
+
+  it('restores a snapshot without cost_source: reported stays reported, any other cost was registered', () => {
+    for (const [c, source] of [
+      [{ costUsd: 0.5 }, 'reported'],
+      [{}, 'registered'],
+    ] as const) {
+      const { a, snapshot } = paused(c);
+      const pending: Record<string, unknown> | undefined = snapshot.pending_calls?.[0];
+      delete pending?.cost_source;
+      expect(resumed(snapshot, a).total_cost_source).toBe(source);
+    }
+  });
+});

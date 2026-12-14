@@ -48,6 +48,7 @@ it.each([false, true])('restores the shared pending usage snapshot (unpriced=%s)
   if (unpriced) {
     fixture.snapshot.pending_calls![0]!.unpriced = true;
     delete fixture.expected.total_cost_usd;
+    delete fixture.expected.total_cost_source;
   }
   const i = startInteraction({ resume: fixture.snapshot });
   expect(analytics.events).toHaveLength(0);

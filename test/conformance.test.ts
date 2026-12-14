@@ -62,6 +62,7 @@ import {
   type ToolEventRule,
   type Trigger,
 } from '../src/index.ts';
+import { setDefaultPrices, type DefaultPriceEntry } from '../src/core/pricing.ts';
 import { wrapAnthropic } from '../src/anthropic/index.ts';
 import { wrapBedrock } from '../src/bedrock/index.ts';
 import { trackedQuery } from '../src/claude-agent-sdk/index.ts';
@@ -109,6 +110,8 @@ interface Scenario {
     evaluator?: { scores: Json[] } | 'throw';
     credits?: { by_model: Record<string, number> } | 'throw';
   };
+  /** The default price table; absent, the scenario runs with an empty one. */
+  default_prices?: DefaultPriceEntry[];
   replies: Partial<Record<ScriptRoute, ScriptedReply[]>>;
   steps: Json[];
   expected: Json[];
@@ -1028,6 +1031,7 @@ describe('cross-SDK conformance fixture', () => {
         ? { azureDeploymentModels: scenario.config.azure_deployment_models }
         : {}),
     });
+    setDefaultPrices(scenario.default_prices ?? []);
     llm.reset();
     for (const [route, replies] of Object.entries(scenario.replies))
       llm.script(route as ScriptRoute, ...replies);

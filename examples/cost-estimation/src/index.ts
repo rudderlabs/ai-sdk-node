@@ -22,8 +22,9 @@ const analytics = new Analytics(requireEnv('RUDDERSTACK_WRITE_KEY'), {
 });
 configure({ analytics });
 
-// No prices ship with the package: use your own (USD per million tokens). A name also prices
-// its dated versions (gpt-4.1-mini prices gpt-4.1-mini-2025-04-14), never a longer model name.
+// Default list prices ship with the package; register your own (USD per million tokens) to
+// override them. A name also prices its dated versions (gpt-4.1-mini prices
+// gpt-4.1-mini-2025-04-14), never a longer model name.
 registerPrices({
   'gpt-4.1-mini': { inputPerMtok: 0.4, outputPerMtok: 1.6, cachedInputPerMtok: 0.1 },
   'gpt-4.1': { inputPerMtok: 2, outputPerMtok: 8, cachedInputPerMtok: 0.5 },

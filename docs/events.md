@@ -66,6 +66,7 @@ One per answer, with totals across every call.
     "total_tokens": 2474,
     "total_cached_input_tokens": 1024,
     "total_cost_usd": 0.0008792,
+    "total_cost_source": "registered",
     "finish_reason": "stop",
     "usage_breakdown": [
       {
@@ -77,7 +78,8 @@ One per answer, with totals across every call.
         "output_tokens": 4,
         "total_tokens": 414,
         "cached_input_tokens": 0,
-        "cost_usd": 0.0001704
+        "cost_usd": 0.0001704,
+        "cost_source": "registered"
       },
       {
         "agent_name": "writer",
@@ -88,7 +90,8 @@ One per answer, with totals across every call.
         "output_tokens": 160,
         "total_tokens": 2060,
         "cached_input_tokens": 1024,
-        "cost_usd": 0.0007088
+        "cost_usd": 0.0007088,
+        "cost_source": "registered"
       }
     ],
     "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736"
@@ -139,9 +142,11 @@ Each `usage_breakdown` entry is one agent, provider, model and service tier, and
 
 - `service_tier`: the tier that served the calls, as the provider reports it: `batch`, `flex`, `standard` (OpenAI `default` and `auto`), `fast` (OpenAI `priority`, Anthropic fast mode) or `other` (OpenAI `scale`, Anthropic Priority Tier, any unknown tier).
 - `cache_write_1h_tokens`: the part of `cache_write_tokens` written with a 1-hour lifetime (Anthropic `ephemeral_1h_input_tokens`), when there was any.
-- `server_tool_call_count` and `server_tool_cost_usd`: provider-hosted tool calls billed per call (Anthropic `server_tool_use`, OpenAI Responses `web_search_call`, `file_search_call`, `code_interpreter_call`, `image_generation_call`) and their fees, included in `cost_usd`. The fees are sent only when every kind used has a registered fee.
+- `server_tool_call_count` and `server_tool_cost_usd`: provider-hosted tool calls billed per call (Anthropic `server_tool_use`, OpenAI Responses `web_search_call`, `file_search_call`, `code_interpreter_call`, `image_generation_call`) and their fees, included in `cost_usd`. The fees are sent only when every kind used has a fee.
 
 `cost_usd` and `total_cost_usd` apply each call's tier multiplier and long-context rates (see [Cost](configuration.md#cost)). Per-call events carry the same fields.
+
+`cost_source` (`reported`, `registered` or `default`) is sent with every `cost_usd` and tells an estimate from the SDK's default list prices (`default`) from a cost the call reported or a price you registered. On an entry it is the least certain source among its calls; `total_cost_source` does the same for `total_cost_usd`.
 
 ## Tool breakdown
 
@@ -305,7 +310,7 @@ configure({
 - **Labels.** `intent` is one of your `intents`, or `other`; `outcome` is one of `outcomes`, or `unclear` for anything else. So `other` (intent) and `unclear` (outcome) are always possible values, even with your own lists: count them in dashboards and alerts. They use the same names as the app-set `intent` and `outcome` on the prompt and answer events, so queries can coalesce them (the app-set value wins). `classifier` is `model` or `custom` (your `classify`); `classifier_model` and `classifier_duration_ms` track the classifier itself.
 - **Which interactions.** One classification per interaction you open (`aiInteraction`, `startInteraction`) that succeeded; errors and cancelled answers are skipped. Interactions an integration opens on its own are not classified: a wrapped call outside any interaction, a LangChain handler run outside one, a `trackedQuery` turn outside one. To get labels for those, wrap the request (or turn) in `aiInteraction`, or pass `classify: true` to `trackedQuery` / `recordClaudeResult`. Off inside `aiTask` (no person typed a prompt): turn it on per task with `aiTask(name, { classify: true }, fn)`; turn it off for one interaction with `aiInteraction({ classify: false })`. Every eligible interaction is classified (no sampling); use `classify` to decide yourself.
 - **Input.** The prompt, the final answer, the names of the tools called (never their arguments or results), and the most recent earlier messages of the request, within a fixed 12,000-character budget that keeps the start and end of long text. The turn is fenced as untrusted data in the classifier prompt, which asks for JSON only, from closed lists, and never to copy names, IDs or values. `classify(turn)` gets the same `turn` (`prompt`, `answer`, `toolNames`, `history`, `intents`, `outcomes`, IDs).
-- **Cost.** `classifier_cost_usd` is sent only when the classifier's model is priced (see [Cost](configuration.md#cost)). It is never added to the interaction's `total_cost_usd`, and the classifier's own call is never tracked: no AI events, no tokens or calls in any interaction, invisible to wrappers and to tracing `productEvents`.
+- **Cost.** `classifier_cost_usd` is sent only when the classifier's model is priced (see [Cost](configuration.md#cost)), with `classifier_cost_source`. It is never added to the interaction's `total_cost_usd`, and the classifier's own call is never tracked: no AI events, no tokens or calls in any interaction, invisible to wrappers and to tracing `productEvents`.
 - **Failures.** A timeout, an unparseable reply or a throwing `classify` sends no event; the first failure in a process logs a warning (`RUDDERSTACK_AI_DEBUG=1` logs every one); `ai_response_received` is the denominator. Up to 16 classifications run at once and up to 1,000 wait; beyond that, work is dropped with a warning (at most once a minute) rather than queued without bound. The classifier's model call runs with OpenTelemetry tracing suppressed, so no exporter records it.
 - **Flushing.** `await flush()` waits for pending classifications, within the classifier timeout, then flushes the RudderStack clients. `aiTask` and the tracing processor's `forceFlush()` and `shutdown()` wait for them too.
 - **Privacy.** By default only closed-list values leave, so the event cannot carry text from the turn. `intent_summary` is the one free-text field: opt-in, one sentence of at most 25 words, [masked](privacy.md), then capped at 280 characters, and withheld when it still matches a sensitive pattern; treat it as personal data, like `prompt_text`. Raw turns go only to your own provider, through your own client.
@@ -452,7 +457,7 @@ It carries the task's IDs and background fields (`parent_interaction_id` when ch
 Only with `configure({ emitLlmCalls: true })`: one per recorded model call, sent as the call is recorded. A call reported twice (a repeated response ID, or the same call from a wrapper and a span) is sent once. When the other report arrives after the call's event was sent, totals and `usage_breakdown` merge it, but the sent event is not updated.
 
 - Always: the interaction's IDs and background fields (as on every event), `provider` and `model` (`null` when unknown), `input_tokens`, `output_tokens`, `total_tokens`, `cached_input_tokens`, `cache_write_tokens`.
-- When known: `agent_name`, `requested_model`, `reasoning_tokens`, `cache_write_1h_tokens`, `service_tier`, `server_tool_call_count`, `server_tool_cost_usd`, `cost_usd`, `credits`, `response_id`, `finish_reason`, `error_type`.
+- When known: `agent_name`, `requested_model`, `reasoning_tokens`, `cache_write_1h_tokens`, `service_tier`, `server_tool_call_count`, `server_tool_cost_usd`, `cost_usd`, `cost_source`, `credits`, `response_id`, `finish_reason`, `error_type`.
 - When the integration saw the call start: `latency_ms` (request to last byte) and, for a streamed call, `time_to_first_token_ms`. Provider wrappers, LangChain.js and tracing spans time their calls; other integrations send `latency_ms` when they know the start; `recordCall` takes `startedAt`, `endedAt` and `firstTokenAt` (epoch ms); with `startedAt` set and `firstTokenAt` within the call, a successful call's first token also sets the answer's `time_to_first_token_ms` (earliest wins).
 - Set by the app, on `recordCall` or a provider wrapper's options (`wrapOpenAI(client, { callPurpose: 'summarize', byok: true })`, also `wrapAnthropic`, `wrapBedrock`, `wrapGoogleGenAI`; `recordCall` values win): `call_purpose` (what the call was for; `usage_breakdown` entries are grouped by it too), `fallback_used` (a fallback model or provider served it) and `byok` (it ran on your end customer's own provider key).
 

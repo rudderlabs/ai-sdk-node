@@ -1,3 +1,4 @@
+import shippedPrices from '../../spec/model-prices-v1.json' with { type: 'json' };
 import { isVersionOf } from './provider-normalization.js';
 import { SERVICE_TIERS } from './constants.js';
 import { state, type Price, type TokenRates } from './state.js';
@@ -60,10 +61,12 @@ export interface CostOptions {
 const round8 = (n: number): number =>
   Math.abs(n) > Number.MAX_VALUE / 1e8 ? n : Math.round(n * 1e8) / 1e8;
 
+/** Where a call's `cost_usd` came from: the call itself, a registered price or the default table. */
+export type CostSource = 'reported' | 'registered' | 'default';
+
 /**
- * Adds or replaces the price for a model. No prices ship with this package: list
- * prices change and customers negotiate their own, so cost is only reported for
- * models you price.
+ * Adds or replaces the price for a model. It wins over the SDK's default list prices, which
+ * ignore negotiated discounts, for every call it matches.
  *
  * `model` prices calls to exactly that model, or to that model with a version suffix: `gpt-4o`
  * also prices `gpt-4o-2024-08-06` and a router's `openai/gpt-4o`, but never `gpt-4o-mini`
@@ -78,7 +81,15 @@ const round8 = (n: number): number =>
  */
 export function registerPrice(model: string, price: ModelPrice): void {
   if (typeof model !== 'string' || !model) throw new TypeError('registerPrice: model is required');
-  const { provider, tierMultipliers, longContext, serverToolPerCall } = price ?? ({} as ModelPrice);
+  state.prices.set(priceKey(price?.provider, model), buildPrice(price));
+}
+
+const priceKey = (provider: string | undefined, model: string): string =>
+  `${(provider ?? '').toLowerCase()}|${model.toLowerCase()}`;
+
+/** The validated internal price of a {@link ModelPrice}. */
+function buildPrice(price: ModelPrice): Price {
+  const { tierMultipliers, longContext, serverToolPerCall } = price ?? ({} as ModelPrice);
   const entry: Price = tokenRates(price ?? ({} as ModelPrice), '');
   if (tierMultipliers !== undefined) {
     entry.tiers = {};
@@ -102,7 +113,7 @@ export function registerPrice(model: string, price: ModelPrice): void {
       entry.serverTools[kind] = v;
     }
   }
-  state.prices.set(`${(provider ?? '').toLowerCase()}|${model.toLowerCase()}`, entry);
+  return entry;
 }
 
 const valid = (v: unknown): v is number => typeof v === 'number' && Number.isFinite(v) && v >= 0;
@@ -146,6 +157,83 @@ export function clearPrices(): void {
   state.prices.clear();
 }
 
+/** @internal A rate block of a default-table entry, in the `model-prices-v1.json` (snake_case) shape. */
+export interface DefaultTokenRates {
+  input_per_mtok: number;
+  output_per_mtok: number;
+  cached_input_per_mtok?: number;
+  cache_write_per_mtok?: number;
+  cache_write_1h_per_mtok?: number;
+}
+
+/** @internal An entry of the default price table (`spec/model-prices-v1.json`). */
+export interface DefaultPriceEntry extends DefaultTokenRates {
+  provider: string;
+  model: string;
+  tier_multipliers?: Partial<Record<ServiceTier, number>>;
+  long_context?: DefaultTokenRates & { threshold_tokens: number };
+  server_tool_per_call?: Record<string, number>;
+}
+
+// Drops undefined values, which `exactOptionalPropertyTypes` does not allow on optional fields.
+const defined = (o: object): never =>
+  Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined)) as never;
+
+const tokenPrice = (r: DefaultTokenRates): TokenPrice =>
+  defined({
+    inputPerMtok: r.input_per_mtok,
+    outputPerMtok: r.output_per_mtok,
+    cachedInputPerMtok: r.cached_input_per_mtok,
+    cacheWritePerMtok: r.cache_write_per_mtok,
+    cacheWrite1hPerMtok: r.cache_write_1h_per_mtok,
+  });
+
+/** @internal A default-table entry as a {@link ModelPrice}, so it passes the `registerPrice` checks. */
+export const modelPriceOf = (e: DefaultPriceEntry): ModelPrice =>
+  defined({
+    ...tokenPrice(e),
+    provider: e.provider,
+    tierMultipliers: e.tier_multipliers,
+    longContext: e.long_context && {
+      ...tokenPrice(e.long_context),
+      thresholdTokens: e.long_context.threshold_tokens,
+    },
+    serverToolPerCall: e.server_tool_per_call,
+  });
+
+/** @internal The shipped default price entries. */
+export const SHIPPED_DEFAULT_PRICES: readonly DefaultPriceEntry[] = (
+  shippedPrices as unknown as { prices: DefaultPriceEntry[] }
+).prices;
+
+let defaultEntries: readonly DefaultPriceEntry[] = SHIPPED_DEFAULT_PRICES;
+let defaultTable: Map<string, Price> | undefined;
+
+/** The default prices in the `state.prices` shape, built on first use. */
+function defaultPrices(): Map<string, Price> {
+  if (defaultTable) return defaultTable;
+  const table = new Map<string, Price>();
+  for (const e of defaultEntries) {
+    // Default prices only match their own provider, so an entry without one is never used.
+    if (!e?.provider || !e.model) continue;
+    try {
+      table.set(priceKey(e.provider, e.model), buildPrice(modelPriceOf(e)));
+    } catch {
+      // A malformed entry prices nothing; it never fails a call.
+    }
+  }
+  return (defaultTable = table);
+}
+
+/**
+ * @internal Test seam: replaces the default price table (`[]` disables it); `undefined` restores
+ * the shipped one.
+ */
+export function setDefaultPrices(entries?: readonly DefaultPriceEntry[]): void {
+  defaultEntries = entries ?? SHIPPED_DEFAULT_PRICES;
+  defaultTable = undefined;
+}
+
 // Labels naming the same service share prices: `google` and `google.vertex` (the Google Gen AI
 // labels before 0.5.0) stay accepted for `gcp.gemini` and `gcp.vertex_ai`. The Gemini API and
 // Vertex AI are priced separately.
@@ -159,7 +247,8 @@ const service = (provider: string): string => SAME_SERVICE.get(provider) ?? prov
 const BEDROCK_PROFILES = ['us.', 'us-gov.', 'eu.', 'apac.', 'jp.', 'au.', 'in.', 'global.'];
 
 /**
- * Finds the registered price for a call: a registered name matches the model exactly or
+ * Finds the price for a call, searching the registered prices and only then the default table
+ * (a registered price wins whatever the name lengths). A name matches the model exactly or
  * followed by a version suffix; the longest such name wins, and on equal names a price for
  * the call's provider beats one for its alias, which beats a generic one, whatever the
  * registration order. A provider-specific price only matches that provider and its alias:
@@ -174,7 +263,7 @@ const BEDROCK_PROFILES = ['us.', 'us-gov.', 'eu.', 'apac.', 'jp.', 'au.', 'in.',
 function lookupPrice(
   provider: string | null | undefined,
   model: string | null | undefined,
-): Price | undefined {
+): { price: Price; source: 'registered' | 'default' } | undefined {
   if (!model) return undefined;
   const p = (provider ?? '').toLowerCase();
   let m = model.toLowerCase();
@@ -192,8 +281,19 @@ function lookupPrice(
   // A router's vendor-prefixed name (`openai/gpt-4o`) also matches the bare name's price.
   const slash = m.lastIndexOf('/');
   if (slash >= 0 && slash < m.length - 1) candidates.push(m.slice(slash + 1));
+  const registered = bestPrice(state.prices, p, candidates);
+  if (registered) return { price: registered, source: 'registered' };
+  const fallback = bestPrice(defaultPrices(), p, candidates);
+  return fallback && { price: fallback, source: 'default' };
+}
+
+function bestPrice(
+  prices: ReadonlyMap<string, Price>,
+  p: string,
+  candidates: readonly string[],
+): Price | undefined {
   let best: { len: number; rank: number; index: number; price: Price } | undefined;
-  for (const [key, price] of state.prices) {
+  for (const [key, price] of prices) {
     const sep = key.indexOf('|');
     const kp = key.slice(0, sep);
     const km = key.slice(sep + 1);
@@ -227,7 +327,8 @@ export function reportedCost(value: unknown): number | undefined {
 }
 
 /**
- * Estimates the cost of a call in USD. `inputTokens` includes cached and cache-write
+ * Estimates the cost of a call in USD from a registered price, else the SDK's default list
+ * prices. `inputTokens` includes cached and cache-write
  * tokens; `cacheWrite1hTokens` is the part of `cacheWriteTokens` written to the 1-hour cache.
  * Applies the price's long-context rates, the service tier's multiplier and, when every kind
  * used is priced, server-tool fees. Returns `undefined` for an unpriced model so totals are
@@ -256,8 +357,9 @@ export function estimateCost(
 }
 
 /**
- * @internal The cost of a call and, separately, its server-tool fees (`undefined` when it made
- * no server-tool call or one of a kind without a fee); `undefined` for an unpriced model.
+ * @internal The cost of a call, which table priced it and, separately, its server-tool fees
+ * (`undefined` when it made no server-tool call or one of a kind without a fee); `undefined`
+ * for an unpriced model.
  */
 export function priceCall(
   provider: string | null | undefined,
@@ -268,9 +370,16 @@ export function priceCall(
   cacheWriteTokens: number,
   cacheWrite1hTokens: number,
   { serviceTier, serverToolCalls }: CostOptions,
-): { costUsd: number; serverToolCostUsd: number | undefined } | undefined {
-  const price = lookupPrice(provider, model);
-  if (!price) return undefined;
+):
+  | {
+      costUsd: number;
+      serverToolCostUsd: number | undefined;
+      source: 'registered' | 'default';
+    }
+  | undefined {
+  const found = lookupPrice(provider, model);
+  if (!found) return undefined;
+  const { price, source } = found;
   const rates: TokenRates =
     price.longContext && inputTokens > price.longContext.threshold ? price.longContext : price;
   const uncached = Math.max(inputTokens - cachedInputTokens - cacheWriteTokens, 0);
@@ -293,6 +402,7 @@ export function priceCall(
   return {
     costUsd: round8(tokens * multiplier + (serverToolCostUsd ?? 0)),
     serverToolCostUsd,
+    source,
   };
 }
 

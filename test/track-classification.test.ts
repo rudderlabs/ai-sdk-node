@@ -63,6 +63,7 @@ describe('trackClassification', () => {
         classifier_model: 'judge',
         classifier_duration_ms: 13,
         classifier_cost_usd: 0.004,
+        classifier_cost_source: 'reported',
         trigger: 'system',
         account_id: 'acme',
         on_behalf_of: 'owner',
@@ -227,6 +228,7 @@ describe('trackClassification', () => {
       for (const key of [
         'classifier_duration_ms',
         'classifier_cost_usd',
+        'classifier_cost_source',
         'classifier_model',
         'trigger',
       ])
@@ -241,6 +243,7 @@ describe('trackClassification', () => {
     expect(analytics.one('ai_interaction_classified').properties).toMatchObject({
       classifier_duration_ms: 0,
       classifier_cost_usd: 0,
+      classifier_cost_source: 'reported',
     });
   });
 

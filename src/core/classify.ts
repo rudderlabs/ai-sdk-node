@@ -5,7 +5,7 @@ import { nonEmpty, surfaceOf, versions, type Interaction } from './interaction.j
 import { resolveIdentity, withSessionId } from './cookies.js';
 import { emit } from './emit.js';
 import type { Score, TrackScoreOptions } from './score.js';
-import { estimateCost } from './pricing.js';
+import { priceCall } from './pricing.js';
 import { hasSensitive, redactText } from './redact.js';
 import { state } from './state.js';
 import { currentCapture } from './capture.js';
@@ -646,15 +646,20 @@ async function classify(
   if (reply?.model) p.classifier_model = reply.model;
   p.classifier_duration_ms = Math.round(performance.now() - started);
   if (reply?.usage) {
-    const cost = estimateCost(
+    const priced = priceCall(
       reply.provider,
       reply.model,
       reply.usage.input,
       reply.usage.output,
       reply.usage.cached,
       reply.usage.cacheWrite,
+      0,
+      {},
     );
-    if (cost !== undefined) p.classifier_cost_usd = cost;
+    if (priced) {
+      p.classifier_cost_usd = priced.costUsd;
+      p.classifier_cost_source = priced.source;
+    }
   }
   send(p);
 }
@@ -742,6 +747,7 @@ export function trackClassification(options: TrackClassificationOptions): void {
           `ai_interaction_classified: invalid ${key} dropped`,
         );
     }
+    if (labels.classifier_cost_usd !== undefined) labels.classifier_cost_source = 'reported';
     const p: Record<string, unknown> = {
       conversation_id: conversationId,
       interaction_id: o.interactionId,

@@ -25,7 +25,7 @@ const provider = createAnthropic({
 });
 // Content is opt-in. Review your application's content policy before enabling it.
 configure({ captureContent: true, toolBreakdown: true, flushOnExit: false });
-// The SDK ships no prices. Supply the rates you pay, in USD per million tokens.
+// The SDK ships default list prices. Supply the rates you pay, in USD per million tokens, to override them.
 registerPrice('claude-haiku-4-5', {
   provider: 'anthropic',
   inputPerMtok: 1,

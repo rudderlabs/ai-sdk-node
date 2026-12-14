@@ -193,15 +193,20 @@ Snapshot outcome hints prefer canonical keys even when their value is null; lega
 
 ## Cost
 
-No prices ship with the package: list prices change and many customers negotiate their own.
+Default list prices ship with the package, from [genai-prices](https://github.com/pydantic/genai-prices) (MIT; attribution in `THIRD-PARTY-NOTICES`). They refresh about monthly and ship in regular releases, so a model released since your version has none. They are list prices, so `cost_source: "default"` marks an estimate; register your own price to override a default, for example for a negotiated rate.
 
 1. **Provider or gateway-reported cost** wins: OpenRouter `usage.cost`, Vercel AI Gateway `providerMetadata.gateway.cost`, LiteLLM proxy `x-litellm-response-cost`, and framework totals such as the Claude Agent SDK's.
 2. Otherwise **your prices**: `registerPrice(model, { inputPerMtok, outputPerMtok, cachedInputPerMtok?, cacheWritePerMtok?, cacheWrite1hPerMtok?, provider?, tierMultipliers?, longContext?, serverToolPerCall? })`, `registerPrices({...})` or `configure({ prices })`, which all add to the same table (`clearPrices()` resets it). A registered name prices that exact model, the same model with a version suffix, or a vendor-prefixed served name (`gpt-4o` prices `gpt-4o-2024-08-06` and `openai/gpt-4o`). It never prices another model of the family: `gpt-4o` does not price `openai/gpt-4o-mini`, so register each model you use. The longest matching name wins; a price with `provider` only matches that provider and beats a generic price for the same model, whatever the registration order. Cache reads and writes fall back to the input price; Anthropic 1-hour cache writes use `cacheWrite1hPerMtok`, falling back to `cacheWritePerMtok`. Costs are rounded half-up to 8 decimals.
    - `tierMultipliers`: token-cost multiplier per [service tier](events.md#cost-detail), e.g. `{ batch: 0.5, flex: 0.5, fast: 2 }`; a tier without one costs 1×.
    - `longContext`: `{ thresholdTokens, inputPerMtok, outputPerMtok, cachedInputPerMtok?, cacheWritePerMtok?, cacheWrite1hPerMtok? }`. A call with more input tokens than `thresholdTokens` prices every token at these rates (cache rates fall back to its `inputPerMtok`); the tier multiplier still applies.
    - `serverToolPerCall`: USD per provider-hosted tool call by kind, e.g. `{ web_search: 0.01 }`, sent as `server_tool_cost_usd` and added to `cost_usd`. When a call used a kind without a fee, no fee is added.
-   - `estimateCost(provider, model, input, output, cached?, cacheWrite?, cacheWrite1h?, { serviceTier?, serverToolCalls? })` prices one call the same way.
-3. Otherwise **tokens only**: no `cost_usd`.
+   - `estimateCost(provider, model, input, output, cached?, cacheWrite?, cacheWrite1h?, { serviceTier?, serverToolCalls? })` prices one call the same way, from your prices, else the default prices.
+3. Otherwise **the default prices**, matched by the same rules but only for their own provider (and its alias): a default `openai` price never prices the same model name from `groq`. A registered price beats a default one whatever the name lengths.
+4. Otherwise **tokens only**: no `cost_usd`.
+
+`cost_source` says which step priced a call: `reported`, `registered` or `default`, sent with `cost_usd` on call events and `usage_breakdown` entries, as `total_cost_source` with `total_cost_usd` and as `classifier_cost_source` with `classifier_cost_usd`. A sum takes the least certain source among its calls (`default`, then `registered`, then `reported`). `server_tool_cost_usd` is part of `cost_usd` and has no source of its own.
+
+Default prices do not apply Vertex AI regional and multi-region surcharges (they use the global endpoint rates), Azure data-zone and regional premiums, or time-of-day discounts. Audio, image and other modality tokens are priced at text rates, and mainly audio, image and realtime models have no default price. The batch multiplier applies only when the call reports the batch tier. Register your own price for any of these, or for negotiated discounts.
 
 Unknown costs are never sent: an unpriced, failed or cancelled call keeps its tokens but has no `cost_usd` and adds nothing to totals (a failed OpenAI Responses API response keeps its reported tokens). `total_cost_usd` is the sum of the priced calls, sent only when every successful call was priced, so a partial total never understates spend. A real priced `0` is sent as `0`.
 

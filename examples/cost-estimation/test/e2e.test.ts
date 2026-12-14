@@ -30,6 +30,7 @@ it('sends total_cost_usd from the registered price, equal to estimateCost', asyn
   // gpt-4.1-mini at $0.40 in / $1.60 out per million tokens, no cached tokens from the mock.
   const expected = Math.round(((input * 0.4 + output * 1.6) / 1e6) * 1e8) / 1e8;
   expect(response.total_cost_usd).toBeCloseTo(expected, 10);
+  expect(response.total_cost_source).toBe('registered');
   const breakdown = response.usage_breakdown as Record<string, unknown>[];
   expect(breakdown[0]).toMatchObject({ provider: 'openai', cost_usd: response.total_cost_usd });
   const printed = run.output().match(/Cost on \S+: \$([\d.]+)/)?.[1];
@@ -39,11 +40,11 @@ it('sends total_cost_usd from the registered price, equal to estimateCost', asyn
   expect(Number(whatIf)).toBeCloseTo((response.total_cost_usd as number) * 5, 7);
 });
 
-it('leaves total_cost_usd out for a model with no registered price', async () => {
+it('leaves total_cost_usd out for a model with no registered or default price', async () => {
   dataPlane.events.length = 0;
   const run = runExample('src/index.ts', {
     cwd,
-    env: { ...mockEnv(llm, dataPlane), OPENAI_MODEL: 'gpt-5-nano' },
+    env: { ...mockEnv(llm, dataPlane), OPENAI_MODEL: 'example-unpriced-model' },
   });
   expect(await run.exited, run.output()).toBe(0);
   expect(run.output()).toContain('unpriced');
