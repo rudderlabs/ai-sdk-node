@@ -1263,7 +1263,10 @@ describe('wrapMcpServer on SDK 2.x: Streamable HTTP', () => {
       oauth_client_id: 'mcpc_7Hq2Lx9P',
       auth_method: 'oauth',
     });
-    expect(props(analytics, 'mcp_tool_called')).not.toHaveProperty('mcp_session_id');
+    expect(props(analytics, 'mcp_tool_called')).toMatchObject({
+      mcp_session_id: expect.any(String),
+      mcp_session_id_source: 'inactivity',
+    });
   });
 
   describe.each([LEGACY, MODERN] as const)(
@@ -1285,7 +1288,11 @@ describe('wrapMcpServer on SDK 2.x: Streamable HTTP', () => {
         expect(calls).toHaveLength(2);
         for (const p of calls) expect(p).not.toHaveProperty('mcp_session_id');
         expect(calls.map((p) => p.call_index)).toEqual([0, 1]);
-        expect(props(analytics, 'mcp_client_seen')).not.toHaveProperty('mcp_session_id');
+        // 2025-06-18's initialize carries no header yet, so it has no session to send: it derives one.
+        const seen = props(analytics, 'mcp_client_seen');
+        if (revision === LEGACY)
+          expect(seen).toMatchObject({ mcp_session_id_source: 'inactivity' });
+        else expect(seen).not.toHaveProperty('mcp_session_id');
       });
 
       it('sends a UUID one trimmed, and scopes by it', async () => {
@@ -1352,7 +1359,7 @@ describe('wrapMcpServer on SDK 2.x: Streamable HTTP', () => {
         client_name: 'resolved-client',
         client_version: '3.0.0',
       });
-      expect(event.properties).not.toHaveProperty('mcp_session_id');
+      expect(event.properties).toMatchObject({ mcp_session_id_source: 'inactivity' });
     }
     expect(resolveClient).toHaveBeenCalledTimes(2);
     expect(resolveClient).toHaveBeenCalledWith(
@@ -1395,7 +1402,7 @@ describe('wrapMcpServer on SDK 2.x: Streamable HTTP', () => {
       ['delete_source', 2, undefined],
     ]);
     expect(calls[0]).toMatchObject({ client_name: 'test-client', protocol_version: MODERN });
-    expect(calls[0]).not.toHaveProperty('mcp_session_id');
+    expect(calls[0]).toMatchObject({ mcp_session_id_source: 'inactivity' });
     // The elicitation's retry reaches another server instance: matched by request state.
     expect(props(analytics, 'mcp_elicitation_completed')).toMatchObject({
       elicitation_action: 'accept',

@@ -63,7 +63,9 @@ import {
   clientFromUserAgent,
   clientText,
   clientVersion,
+  conversationSessionId,
   eventRequestId,
+  inactivitySession,
   registeredNames,
   requestedFields,
   closedList,
@@ -77,7 +79,7 @@ import {
   names,
   opaque,
   resultSignals,
-  sessionIdFrom,
+  sessionFrom,
   str,
   templateMatcher,
   trimWhiteSpace,
@@ -299,6 +301,7 @@ const SENTIMENTS = ['negative', 'neutral', 'positive'];
 /** Properties the integration owns; a declared tool rule cannot override them. */
 const OWNED = new Set([
   'mcp_session_id',
+  'mcp_session_id_source',
   'server_name',
   'server_version',
   'account_id',
@@ -368,6 +371,8 @@ interface RequestCtx {
   eventRequestId: string | undefined;
   /** Raw session id, else the caller's raw `interaction_id`; absent when the server minted it. */
   scope: string | undefined;
+  /** The derived `mcp_session_id`, the counters' scope when `scope` is absent. */
+  derived?: string | undefined;
   /** Set while an async `identify` runs: the request's events wait for it. */
   ready?: Promise<void> | undefined;
   toolName?: string | undefined;
@@ -564,6 +569,12 @@ function scopeParts(
 }
 
 const scopeKey = (ctx: RequestCtx): string => JSON.stringify(scopeParts(ctx));
+
+/** The counters' key parts: the raw session or interaction scope, else the derived session; none without either. */
+function counterParts(ctx: RequestCtx): string[] | undefined {
+  const scope = ctx.scope ?? (ctx.derived && `derived:${ctx.derived}`);
+  return scope ? [...scopeParts(ctx).slice(0, -1), scope] : undefined;
+}
 
 const isThenable = (v: unknown): v is PromiseLike<unknown> =>
   typeof v === 'object' && v !== null && typeof (v as Json).then === 'function';
@@ -854,11 +865,40 @@ class Connection {
   }
 
   /** The `mcp_session_id` to send: an issued ID, else a client header only when ID-shaped. */
-  sessionId(extra: unknown): string | undefined {
-    return sessionIdFrom(
+  session(extra: unknown): ReturnType<typeof sessionFrom> {
+    return sessionFrom(
       this.transport.sessionId,
       this.wrapped.adapter.header(extra, 'mcp-session-id'),
     );
+  }
+
+  /**
+   * A request with no session (no issued ID, no non-blank header) gets one from the client's
+   * conversation ID, else per client and identity by inactivity; run once identity and client are resolved.
+   */
+  private deriveSession(ctx: RequestCtx, id: Resolved, extra: unknown, meta: Json): void {
+    if (ctx.base.mcp_session_id !== undefined) return;
+    if (trimWhiteSpace(this.wrapped.adapter.header(extra, 'mcp-session-id') ?? '')) return;
+    const conversation = conversationSessionId(ctx.base.client_name, meta);
+    let derived = conversation;
+    if (!derived) {
+      const [account, user, anon, oauth] = rawIdentity(id);
+      if (!user && !anon && !oauth) return;
+      derived = inactivitySession(
+        this.wrapped.state.inactivity,
+        JSON.stringify([
+          this.server.name,
+          str(ctx.base.client_name) ?? '',
+          oauth,
+          user || anon,
+          account,
+        ]),
+        Date.now(),
+      );
+    }
+    ctx.base.mcp_session_id = derived;
+    ctx.base.mcp_session_id_source = conversation ? 'client_conversation' : 'inactivity';
+    ctx.derived = derived;
   }
 
   /** The session id as received, for in-process state keys (a header is never sent unless ID-shaped). */
@@ -912,12 +952,13 @@ class Connection {
         reportError('user_callback', 'mcp.resolveClient', err);
       }
     }
-    const sessionId = this.sessionId(extra);
+    const session = this.session(extra);
     const rawSession = this.rawSessionId(extra);
     const join = joinIds(meta);
     const rawInteraction: unknown = meta[META_INTERACTION_ID];
     const base: Json = {};
-    put(base, 'mcp_session_id', sessionId);
+    put(base, 'mcp_session_id', session?.id);
+    put(base, 'mcp_session_id_source', session?.source);
     put(base, 'server_name', this.server.name);
     put(base, 'server_version', this.server.version);
     put(base, 'account_id', id.accountId);
@@ -1068,7 +1109,10 @@ class Connection {
       put(ctx.base, 'client_name', requestClient.name);
       put(ctx.base, 'client_version', requestClient.version);
     };
-    if (!(found instanceof Promise)) resolveRequestClient(id);
+    if (!(found instanceof Promise)) {
+      resolveRequestClient(id);
+      this.deriveSession(ctx, id, extra, meta);
+    }
     if (found instanceof Promise)
       // Never rejects: the request's events go out (anonymously) whatever the identity was.
       ctx.ready = found
@@ -1081,6 +1125,7 @@ class Connection {
           ctx.anonymousId = resolved.anonymousId;
           put(ctx.base, 'account_id', resolved.accountId);
           resolveRequestClient(resolved);
+          this.deriveSession(ctx, id, extra, meta);
         })
         .catch((err: unknown) => {
           reportError('internal', 'mcp', err);
@@ -1216,25 +1261,26 @@ class Connection {
       const continued = answering
         ? this.inputResponses(params, ctx, pending.toolName ?? 'unknown', retryCapture)
         : undefined;
-      if (ctx.scope) {
-        const key = scopeKey(ctx);
-        const scope: Scope = this.wrapped.state.scopes.get(key) ?? { calls: 0, last: undefined };
+      const parts = counterParts(ctx);
+      if (parts) {
+        const key = JSON.stringify(parts);
+        const entry: Scope = this.wrapped.state.scopes.get(key) ?? { calls: 0, last: undefined };
         if (continued) {
           props.call_index = continued.callIndex;
           put(props, 'ms_since_previous_call', continued.msSincePreviousCall);
         } else {
-          props.call_index = scope.calls++;
-          if (scope.last !== undefined)
-            props.ms_since_previous_call = Math.max(0, start - scope.last);
+          props.call_index = entry.calls++;
+          if (entry.last !== undefined)
+            props.ms_since_previous_call = Math.max(0, start - entry.last);
         }
-        scope.last = Math.max(scope.last ?? start, start);
+        entry.last = Math.max(entry.last ?? start, start);
         if (!answering) {
-          const hashKey = JSON.stringify([...scopeParts(ctx), hash]);
+          const hashKey = JSON.stringify([...parts, hash]);
           const earlier = this.wrapped.state.argHashes.get(hashKey) ?? 0;
           props.retry_count = earlier;
           this.wrapped.state.argHashes.set(hashKey, earlier + 1);
         }
-        this.wrapped.state.scopes.set(key, scope);
+        this.wrapped.state.scopes.set(key, entry);
       }
     };
     const waits: Array<Promise<unknown>> = [];
@@ -1498,7 +1544,10 @@ class Connection {
     if (until !== undefined && until > now) return;
     this.wrapped.state.clientSeen.set(seenKey, now + windowMs);
     const p: Json = {};
-    put(p, 'mcp_session_id', this.sessionId(extra));
+    // A transport can issue its ID while answering initialize: read it now, over the derived one.
+    const session = this.session(extra);
+    put(p, 'mcp_session_id', session?.id ?? ctx.base.mcp_session_id);
+    put(p, 'mcp_session_id_source', session?.source ?? ctx.base.mcp_session_id_source);
     p.server_name = this.server.name;
     put(p, 'server_version', this.server.version);
     put(p, 'client_name', str(client.name));
@@ -1808,8 +1857,9 @@ class Connection {
   }
 
   private touchLast(pending: Pending, end: number): void {
-    if (pending.method !== 'tools/call' || !pending.ctx.scope) return;
-    const scope = this.wrapped.state.scopes.get(scopeKey(pending.ctx));
+    const parts = pending.method === 'tools/call' ? counterParts(pending.ctx) : undefined;
+    if (!parts) return;
+    const scope = this.wrapped.state.scopes.get(JSON.stringify(parts));
     if (scope) scope.last = Math.max(scope.last ?? end, end);
   }
 
@@ -2516,7 +2566,14 @@ function send(
       safe(() => {
         put(properties, 'account_id', properties.account_id ?? ctx.base?.account_id);
         if (event !== 'mcp_client_seen')
-          for (const key of ['oauth_client_id', 'auth_method', 'client_name', 'client_version'])
+          for (const key of [
+            'oauth_client_id',
+            'auth_method',
+            'client_name',
+            'client_version',
+            'mcp_session_id',
+            'mcp_session_id_source',
+          ])
             put(properties, key, ctx.base?.[key]);
         deliver();
       }, 'mcp'),

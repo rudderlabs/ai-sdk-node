@@ -287,14 +287,9 @@ describe('MCP request identity and remembered clients', () => {
         client_version: CLIENT.version,
         oauth_client_id: AUTH.clientId,
         auth_method: 'oauth',
+        mcp_session_id_source: 'inactivity',
       });
-      for (const key of [
-        'mcp_session_id',
-        'protocol_version',
-        'client_capabilities',
-        'token_scopes',
-        'country',
-      ])
+      for (const key of ['protocol_version', 'client_capabilities', 'token_scopes', 'country'])
         expect(p).not.toHaveProperty(key);
       expect(analytics.named('mcp_client_seen')).toHaveLength(0);
     },

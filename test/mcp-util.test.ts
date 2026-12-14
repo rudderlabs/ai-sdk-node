@@ -10,6 +10,10 @@ import {
   clientText,
   clientVersion,
   closedList,
+  conversationSessionId,
+  inactivitySession,
+  INACTIVITY_MS,
+  type InactivityEntry,
   errorTypeForCode,
   invalidArguments,
   joinIds,
@@ -17,7 +21,7 @@ import {
   MAX_TEXT_LENGTH,
   requestedFields,
   resultStats,
-  sessionIdFrom,
+  sessionFrom,
   templateMatcher,
   traceIdFromTraceparent,
   trimWhiteSpace,
@@ -66,7 +70,77 @@ describe('mcp util', () => {
       }
     ).cases,
   )('mcp_session_id fixture: $name', ({ issued, header, expected }) => {
-    expect(sessionIdFrom(issued ?? undefined, header ?? undefined)).toBe(expected ?? undefined);
+    expect(sessionFrom(issued ?? undefined, header ?? undefined)?.id).toBe(expected ?? undefined);
+  });
+
+  describe('derived mcp_session_id fixture', () => {
+    interface Step {
+      at_ms: number;
+      server_name: string;
+      issued: string | null;
+      header: string | null;
+      client_name: string | null;
+      meta: unknown;
+      user_id: string | null;
+      anonymous_id: string | null;
+      oauth_client_id: string | null;
+      account_id: string | null;
+      expected_source: string | null;
+      expected_session: string | null;
+    }
+    const fixture = JSON.parse(
+      readFileSync(
+        new URL('../spec/fixtures/mcp-derived-session-v0.1.json', import.meta.url),
+        'utf8',
+      ),
+    ) as { inactivity_ms: number; cases: Array<{ name: string; steps: Step[] }> };
+    const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+
+    it('uses the fixture window', () => {
+      expect(INACTIVITY_MS).toBe(fixture.inactivity_ms);
+    });
+
+    it.each(fixture.cases)('$name', ({ steps }) => {
+      const windows = new Map<string, InactivityEntry>();
+      const labels = new Map<string, string>();
+      for (const step of steps) {
+        let got: { id: string; source: string } | undefined = sessionFrom(
+          step.issued ?? undefined,
+          step.header ?? undefined,
+        );
+        const headerSent = trimWhiteSpace(step.header ?? '') !== '';
+        if (!got && !headerSent) {
+          const conversation = conversationSessionId(step.client_name, step.meta);
+          const user = step.user_id ?? step.anonymous_id ?? '';
+          if (conversation) got = { id: conversation, source: 'client_conversation' };
+          else if (user || step.oauth_client_id)
+            got = {
+              id: inactivitySession(
+                windows,
+                JSON.stringify([
+                  step.server_name,
+                  step.client_name ?? '',
+                  step.oauth_client_id ?? '',
+                  user,
+                  step.account_id ?? '',
+                ]),
+                step.at_ms,
+              ),
+              source: 'inactivity',
+            };
+        }
+        expect(got?.source ?? null).toBe(step.expected_source);
+        const expected = step.expected_session;
+        if (expected?.startsWith('@')) {
+          expect(got?.id).toMatch(UUID_V4);
+          const known = labels.get(expected);
+          if (known === undefined) {
+            expect([...labels.values()]).not.toContain(got?.id);
+            labels.set(expected, got?.id ?? '');
+          } else expect(got?.id).toBe(known);
+        } else expect(got?.id ?? null).toBe(expected);
+      }
+    });
   });
 
   it.each(
