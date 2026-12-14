@@ -1927,21 +1927,27 @@ class Connection {
     for (const [key, request] of Object.entries(result.inputRequests)) {
       if ((request as Json | null)?.method !== 'elicitation/create') continue;
       const callIndex: unknown = pending.props.call_index;
-      memory.inputRequired.set(
-        this.inputKey(pending.ctx, pending.toolName ?? 'unknown', key, str(result.requestState)),
-        {
-          start,
-          requestId: pending.ctx.eventRequestId,
-          requestedFields: capture ? requestedFields(request) : undefined,
-          position:
-            typeof callIndex === 'number'
-              ? {
-                  callIndex,
-                  msSincePreviousCall: pending.props.ms_since_previous_call as number | undefined,
-                }
-              : undefined,
-        },
+      const inputKey = this.inputKey(
+        pending.ctx,
+        pending.toolName ?? 'unknown',
+        key,
+        str(result.requestState),
       );
+      // Calls waiting under one key can't tell their retries apart: no names, not another call's.
+      const waiting = memory.inputRequired.get(inputKey);
+      const shared = waiting !== undefined && start - waiting.start <= ELICITATION_TTL_MS;
+      memory.inputRequired.set(inputKey, {
+        start,
+        requestId: pending.ctx.eventRequestId,
+        requestedFields: capture && !shared ? requestedFields(request) : undefined,
+        position:
+          typeof callIndex === 'number'
+            ? {
+                callIndex,
+                msSincePreviousCall: pending.props.ms_since_previous_call as number | undefined,
+              }
+            : undefined,
+      });
     }
   }
 

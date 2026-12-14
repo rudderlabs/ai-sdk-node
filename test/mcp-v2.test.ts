@@ -623,6 +623,31 @@ describe.each([LEGACY, MODERN] as const)('wrapMcpServer on SDK 2.x, in memory, %
     expect(props(analytics, 'mcp_elicitation_completed')).not.toHaveProperty('requested_fields');
   });
 
+  it.skipIf(revision !== MODERN)(
+    'sends no requested_fields for overlapping calls waiting under one key',
+    async () => {
+      onTestFinished(() => configure({ captureContent: false }));
+      let nested = false;
+      const { client, analytics } = await connect(
+        {},
+        {
+          elicit: async () => {
+            if (!nested) {
+              nested = true;
+              await client.callTool({ name: 'delete_source', arguments: {} });
+            }
+            return { action: 'decline' };
+          },
+        },
+      );
+      configure({ captureContent: true });
+      await client.callTool({ name: 'delete_source', arguments: {} });
+      const events = analytics.named('mcp_elicitation_completed');
+      expect(events).toHaveLength(2);
+      for (const e of events) expect(e.properties).not.toHaveProperty('requested_fields');
+    },
+  );
+
   it('matches an elicitation retry without request state by client, user and tool', async () => {
     const { client, analytics } = await connect({}, { elicit: () => ({ action: 'accept' }) });
     await client.callTool({ name: 'confirm', arguments: {} });
