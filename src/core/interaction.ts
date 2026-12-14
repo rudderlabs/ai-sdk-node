@@ -1908,6 +1908,7 @@ export class Interaction {
       cacheWriteTokens,
       serviceTier,
       costUsd,
+      costSource,
       callCount,
       errorType: call.errorType,
       usageKnown: call.usageKnown !== false,
@@ -1958,6 +1959,15 @@ export class Interaction {
           if (repeat) retained.credits = undefined;
         }
         try {
+          const other = b === own ? retained : own;
+          const twinCost =
+            twinFlags &&
+            !retained?.matched &&
+            b.costSource !== 'reported' &&
+            other?.costSource === 'reported'
+              ? other.costUsd
+              : undefined;
+          const source = twinCost === undefined ? b.costSource : 'reported';
           const raw = withCallDetails({ ...currentCallDetails(), wrapperSpan: undefined }, () =>
             hook({
               provider: b.provider,
@@ -1968,7 +1978,8 @@ export class Interaction {
               cachedInputTokens: b.cachedInputTokens,
               cacheWriteTokens: b.cacheWriteTokens,
               serviceTier: b.serviceTier,
-              costUsd: b.costUsd,
+              costUsd: twinCost ?? b.costUsd,
+              ...(source && { costSource: source }),
               callCount: calls,
               ...meta,
             }),
@@ -3181,10 +3192,10 @@ export class Interaction {
       c.costSource =
         c.costUsd === undefined
           ? undefined
-          : c.costExplicit
-            ? 'reported'
-            : c.costSource && COST_SOURCES.has(c.costSource)
-              ? c.costSource
+          : c.costSource && COST_SOURCES.has(c.costSource)
+            ? c.costSource
+            : c.costExplicit
+              ? 'reported'
               : 'registered';
       // Legacy Go snapshots used this flag for a folded group's partial credits.
       if (p.uncredited === true) c.credits = undefined;
@@ -4186,9 +4197,15 @@ function leastCertain(...sources: Array<CostSource | undefined>): CostSource | u
 }
 
 /** The source of a sum of call costs: the least certain among the calls that carry one. */
-const leastCertainSource = (calls: readonly RecordedCall[]): CostSource =>
-  leastCertain(...calls.filter((c) => c.costUsd !== undefined).map((c) => c.costSource)) ??
-  'registered';
+function leastCertainSource(calls: readonly RecordedCall[]): CostSource {
+  let source: CostSource | undefined;
+  for (const call of calls) {
+    if (call.costUsd === undefined) continue;
+    if (call.costSource === 'default') return 'default';
+    if (call.costSource === 'registered' || source === undefined) source = call.costSource;
+  }
+  return source ?? 'registered';
+}
 
 /** Sum of the calls' credits, under the same rule as {@link pricedTotal}. */
 function creditedTotal(calls: readonly RecordedCall[]): number | undefined {
@@ -4277,6 +4294,14 @@ function mergeTwin(kept: RecordedCall, later: RecordedCall): void {
     kept.credits = reportedCredits;
     kept.creditsExplicit = reportedCredits !== undefined;
     kept.serverToolCostUsd = undefined;
+  } else if (!kept.costExplicit && reportedCost !== undefined) {
+    kept.costUsd = reportedCost;
+    kept.costExplicit = true;
+    kept.costSource = 'reported';
+    kept.serverToolCostUsd = undefined;
+    if (later.costExplicit && !kept.creditsExplicit && !later.creditsExplicit) {
+      kept.credits = later.credits;
+    }
   }
   kept.model ??= later.model;
   kept.requestedModel ??= later.requestedModel;

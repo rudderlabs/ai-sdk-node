@@ -36,6 +36,15 @@ it('accepts a rendered incomplete client response in the schema and packaged che
   expect(
     schemas.errors(schemas.spec, 'ai_response_received', parseJson(JSON.stringify(response))),
   ).toEqual([]);
+  const withCostSource = { ...response, total_cost_source: 'default' };
+  expect(eventValidator(withCostSource)).toBe(false);
+  expect(
+    schemas.errors(
+      schemas.client,
+      'ai_response_received',
+      parseJson(JSON.stringify(withCostSource)),
+    ),
+  ).not.toEqual([]);
   response.response_status = 'typo';
   expect(eventValidator(response)).toBe(false);
   expect(

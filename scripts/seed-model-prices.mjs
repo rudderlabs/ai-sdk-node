@@ -39,6 +39,11 @@ const TIER_CONTEXTS = [
 const SERVICE_TIERS = new Set(['batch', 'flex', 'standard', 'fast', 'other']);
 const BEDROCK_GLOBAL = 'global.';
 const BEDROCK_REGIONAL = 'regional.';
+// The December 1 Gemini API reroutes explicitly leave Vertex AI pricing unchanged.
+const VERTEX_PRICE_CUTOFFS = new Map([
+  ['gemini-2.5-flash', new Date('2026-11-30')],
+  ['gemini-2.5-pro', new Date('2026-11-30')],
+]);
 
 const round8 = (n) => Math.round(n * 1e8) / 1e8;
 const ratio6 = (n) => Math.round(n * 1e6) / 1e6;
@@ -228,24 +233,31 @@ function bedrockKeys(model, scopes) {
   const scope = [BEDROCK_GLOBAL, BEDROCK_REGIONAL].find((s) => id.startsWith(s)) ?? '';
   const name = id.slice(scope.length);
   const vendor = name.slice(0, name.indexOf('.') + 1);
-  const prefix = scope === BEDROCK_GLOBAL && scopes.get(name).size > 1 ? BEDROCK_GLOBAL : '';
+  const peers = scopes.get(name);
+  const prefix = scope === BEDROCK_GLOBAL && peers.size > 1 ? BEDROCK_GLOBAL : '';
   const keys = new Map();
   for (const [raw, isId] of modelKeys(model)) {
     const bare = raw.startsWith(BEDROCK_GLOBAL) ? raw.slice(BEDROCK_GLOBAL.length) : raw;
     const unscoped = bare.startsWith(BEDROCK_REGIONAL) ? bare.slice(BEDROCK_REGIONAL.length) : bare;
     if (unscoped.startsWith(vendor)) keys.set(prefix + unscoped, isId);
   }
+  const regional = peers.get(BEDROCK_REGIONAL);
+  if (prefix && regional) {
+    for (const [key] of bedrockKeys(regional, scopes)) {
+      if (!keys.has(prefix + key)) keys.set(prefix + key, false);
+    }
+  }
   return keys;
 }
 
-/** Which of global / regional / plain each Bedrock model name has. */
+/** The global / regional / plain entries for each Bedrock model name. */
 function bedrockScopes(models) {
   const scopes = new Map();
-  for (const { id } of models) {
-    const lower = id.toLowerCase();
+  for (const model of models) {
+    const lower = model.id.toLowerCase();
     const scope = [BEDROCK_GLOBAL, BEDROCK_REGIONAL].find((s) => lower.startsWith(s)) ?? '';
     const name = lower.slice(scope.length);
-    scopes.set(name, (scopes.get(name) ?? new Set()).add(scope));
+    scopes.set(name, (scopes.get(name) ?? new Map()).set(scope, model));
   }
   return scopes;
 }
@@ -348,7 +360,11 @@ async function main() {
       for (const label of labels) {
         // The Gemini API serves Gemini and Gemma only; Vertex AI also serves partner models.
         if (label === 'gcp.gemini' && !/^(gemini|gemma)/.test(model.id.toLowerCase())) continue;
+        const cutoff = label === 'gcp.vertex_ai' ? VERTEX_PRICE_CUTOFFS.get(model.id) : undefined;
+        const rates = cutoff && cutoff < asOf ? convert(model, cutoff, stats).entry : entry;
+        if (!rates) continue;
         for (const [key, isId] of keys) {
+          if (/[-@:._]$|^ft:/.test(key)) continue;
           const slot = `${label}|${key}`;
           const prior = rows.get(slot);
           if (prior && isFallback) continue;
@@ -357,7 +373,7 @@ async function main() {
             if (prior.isId || !isId) continue;
           }
           rows.set(slot, {
-            entry: { provider: label, model: key, ...entry },
+            entry: { provider: label, model: key, ...rates },
             isId,
             modelId: model.id,
           });

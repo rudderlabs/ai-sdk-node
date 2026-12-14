@@ -206,18 +206,30 @@ export const SHIPPED_DEFAULT_PRICES: readonly DefaultPriceEntry[] = (
   shippedPrices as unknown as { prices: DefaultPriceEntry[] }
 ).prices;
 
-let defaultEntries: readonly DefaultPriceEntry[] = SHIPPED_DEFAULT_PRICES;
-let defaultTable: Map<string, Price> | undefined;
+interface DefaultPrice {
+  provider: string;
+  model: string;
+  price: Price;
+}
 
-/** The default prices in the `state.prices` shape, built on first use. */
-function defaultPrices(): Map<string, Price> {
+let defaultEntries: readonly DefaultPriceEntry[] = SHIPPED_DEFAULT_PRICES;
+let defaultTable: Map<string, Map<string, DefaultPrice>> | undefined;
+
+/** Default prices indexed by service with pre-normalised providers and models, built on first use. */
+function defaultPrices(): Map<string, Map<string, DefaultPrice>> {
   if (defaultTable) return defaultTable;
-  const table = new Map<string, Price>();
+  const table = new Map<string, Map<string, DefaultPrice>>();
   for (const e of defaultEntries) {
     // Default prices only match their own provider, so an entry without one is never used.
     if (!e?.provider || !e.model) continue;
     try {
-      table.set(priceKey(e.provider, e.model), buildPrice(modelPriceOf(e)));
+      const provider = e.provider.toLowerCase();
+      const model = e.model.toLowerCase();
+      const price = buildPrice(modelPriceOf(e));
+      const label = service(provider);
+      const bucket = table.get(label) ?? new Map<string, DefaultPrice>();
+      bucket.set(priceKey(provider, model), { provider, model, price });
+      table.set(label, bucket);
     } catch {
       // A malformed entry prices nothing; it never fails a call.
     }
@@ -283,8 +295,30 @@ function lookupPrice(
   if (slash >= 0 && slash < m.length - 1) candidates.push(m.slice(slash + 1));
   const registered = bestPrice(state.prices, p, candidates);
   if (registered) return { price: registered, source: 'registered' };
-  const fallback = bestPrice(defaultPrices(), p, candidates);
+  const fallback = bestDefaultPrice(p, candidates);
   return fallback && { price: fallback, source: 'default' };
+}
+
+function bestDefaultPrice(provider: string, candidates: readonly string[]): Price | undefined {
+  const bucket = defaultPrices().get(service(provider));
+  if (!bucket) return undefined;
+  let best: DefaultPrice | undefined;
+  for (const candidate of candidates) {
+    if (/:[a-z]/.test(candidate)) continue;
+    for (const entry of bucket.values()) {
+      if (
+        (!best ||
+          entry.model.length > best.model.length ||
+          (entry.model.length === best.model.length &&
+            entry.provider === provider &&
+            best.provider !== provider)) &&
+        isVersionOf(candidate, entry.model)
+      ) {
+        best = entry;
+      }
+    }
+  }
+  return best?.price;
 }
 
 function bestPrice(
@@ -420,6 +454,8 @@ export interface CreditCall {
   serviceTier: string | undefined;
   /** The call's USD cost, when known. */
   costUsd: number | undefined;
+  /** Where the call's USD cost came from, when known. */
+  costSource?: CostSource;
   /** Calls this record stands for. */
   callCount: number;
   agentName: string | undefined;

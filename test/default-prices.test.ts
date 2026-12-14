@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import shipped from '../spec/model-prices-v1.json' with { type: 'json' };
 import {
   clearPrices,
@@ -7,6 +7,7 @@ import {
   startInteraction,
   type LlmCall,
 } from '../src/index.ts';
+import * as emit from '../src/core/emit.ts';
 import {
   modelPriceOf,
   setDefaultPrices,
@@ -103,6 +104,31 @@ describe('estimateCost', () => {
     expect(estimateCost(undefined, 'm', 1_000_000, 0)).toBeUndefined();
   });
 
+  it('prefers the longest default model match, then the exact provider', () => {
+    setDefaultPrices([
+      entry('model', 'gcp.vertex_ai', 3),
+      entry('model', 'google.vertex', 5),
+      entry('model@20261215', 'google.vertex', 7),
+    ]);
+    expect(estimateCost('gcp.vertex_ai', 'model', 1e6, 0)).toBe(3);
+    expect(estimateCost('google.vertex', 'model', 1e6, 0)).toBe(5);
+    expect(estimateCost('gcp.vertex_ai', 'model@20261215', 1e6, 0)).toBe(7);
+    expect(estimateCost('gcp.vertex_ai', 'model@20261130', 1e6, 0)).toBe(3);
+  });
+
+  it('keeps the Bedrock version suffix and prefers the inference-profile price', () => {
+    setDefaultPrices([
+      entry('anthropic.claude-opus-4-5', 'aws.bedrock', 3),
+      entry('global.anthropic.claude-opus-4-5', 'aws.bedrock', 2),
+    ]);
+    expect(
+      estimateCost('aws.bedrock', 'global.anthropic.claude-opus-4-5-20251101-v1:0', 1e6, 0),
+    ).toBe(2);
+    expect(estimateCost('aws.bedrock', 'us.anthropic.claude-opus-4-5-20251101-v1:0', 1e6, 0)).toBe(
+      3,
+    );
+  });
+
   it('keeps tier multipliers, long-context rates and server-tool fees of a default entry', () => {
     setDefaultPrices([
       {
@@ -137,6 +163,60 @@ describe('cost_source', () => {
       calls: calls.map((p) => [p.cost_usd, p.cost_source]),
     };
   };
+
+  it.each(['openrouter', 'litellm', 'gateway'])(
+    'ignores default variant prices for %s, but still matches registered prices',
+    (provider) => {
+      const a = setup({ emitLlmCalls: true });
+      setDefaultPrices([entry('gpt-oss-20b'), entry('deepseek-r1', 'deepseek')]);
+      const i = startInteraction({ userId: 'u' });
+      for (const model of [
+        'openai/gpt-oss-20b:free',
+        ...['free', 'nitro', 'online'].map((tag) => `deepseek/deepseek-r1:${tag}`),
+      ]) {
+        i.recordCall(call({ provider, model }));
+      }
+      i.recordCall(call({ provider, model: 'openai/gpt-oss-20b' }));
+      registerPrice('deepseek-r1', { provider: 'deepseek', inputPerMtok: 5, outputPerMtok: 20 });
+      i.recordCall(call({ provider, model: 'deepseek/deepseek-r1:free' }));
+      i.end();
+      expect(sourcesOf(a).calls).toEqual([
+        ...Array.from({ length: 4 }, () => [undefined, undefined]),
+        [0.0028, 'default'],
+        [0.007, 'registered'],
+      ]);
+    },
+  );
+
+  it('lets the credits hook distinguish default, registered, reported and unknown costs', () => {
+    const observed: unknown[] = [];
+    const a = setup({
+      emitLlmCalls: true,
+      credits: ({ costUsd, costSource }) => {
+        observed.push([costUsd, costSource]);
+        return costSource === 'default' ? undefined : costUsd;
+      },
+    });
+    setDefaultPrices([entry('m')]);
+    registerPrice('registered', { inputPerMtok: 5, outputPerMtok: 20 });
+    const i = startInteraction({ userId: 'u' });
+    for (const details of [{}, { model: 'registered' }, { costUsd: 0 }, { model: 'unpriced' }]) {
+      i.recordCall(call(details));
+    }
+    i.end();
+    expect(observed).toEqual([
+      [0.0028, 'default'],
+      [0.007, 'registered'],
+      [0, 'reported'],
+      [undefined, undefined],
+    ]);
+    expect(a.named('ai_llm_response_received').map((event) => event.properties.credits)).toEqual([
+      undefined,
+      0.007,
+      0,
+      undefined,
+    ]);
+  });
 
   it('is default for a call priced from the default table', () => {
     const a = setup({ emitLlmCalls: true });
@@ -272,30 +352,106 @@ describe('cost_source', () => {
     expect(a.response().total_cost_source).toBe('default');
   });
 
-  it("sources the cost the merged call keeps, not the span's reported one", () => {
-    const a = setup({ emitLlmCalls: true });
+  it.each([
+    [false, false],
+    [false, true],
+    [true, false],
+    [true, true],
+  ])('keeps the twin’s reported cost (span first %s, registered %s)', (spanFirst, registered) => {
+    const a = setup({
+      emitLlmCalls: true,
+      credits: ({ costSource, inputTokens }) =>
+        costSource === 'reported' ? inputTokens : undefined,
+    });
     setDefaultPrices([entry('m')]);
-    const s = call({ integration: 'tracing', startedAt: 100, endedAt: 110, costUsd: 0.5 });
+    if (registered) registerPrice('m', { inputPerMtok: 5, outputPerMtok: 20 });
+    const s = call({
+      integration: 'tracing',
+      startedAt: 100,
+      endedAt: 110,
+      costUsd: 0.5,
+      inputTokens: 10,
+    });
     const w = call({ integration: 'openai', startedAt: 100, endedAt: 110 });
     const i = startInteraction({ userId: 'u' });
-    i.recordCall(w);
-    i.recordCall(s);
+    for (const report of spanFirst ? [s, w] : [w, s]) i.recordCall(report);
     i.end();
-    expect(a.response()).toMatchObject({ total_cost_usd: 0.0028, total_cost_source: 'default' });
+    expect(sourcesOf(a).entries).toEqual([['m', 0.5, 'reported']]);
+    expect(sourcesOf(a).calls).toEqual([
+      spanFirst ? [0.5, 'reported'] : registered ? [0.007, 'registered'] : [0.0028, 'default'],
+    ]);
+    expect(a.response()).toMatchObject({
+      total_cost_usd: 0.5,
+      total_cost_source: 'reported',
+      total_credits: 1000,
+      total_input_tokens: 1000,
+    });
   });
+
+  it.each([false, true])(
+    'keeps a wrapper’s reported cost with span usage (span first %s)',
+    (spanFirst) => {
+      const a = setup({ emitLlmCalls: true });
+      setDefaultPrices([entry('m')]);
+      const span = call({ integration: 'tracing', startedAt: 100, endedAt: 110 });
+      const wrapper = call({
+        integration: 'openai',
+        startedAt: 100,
+        endedAt: 110,
+        costUsd: 0,
+        usageKnown: false,
+      });
+      const i = startInteraction({ userId: 'u' });
+      for (const report of spanFirst ? [span, wrapper] : [wrapper, span]) i.recordCall(report);
+      i.end();
+      expect(sourcesOf(a).calls).toEqual([[0, 'reported']]);
+      expect(a.response()).toMatchObject({
+        total_cost_usd: 0,
+        total_cost_source: 'reported',
+        total_input_tokens: 1000,
+      });
+    },
+  );
+
+  it('emits the response for 150,000 priced groups', () => {
+    const a = setup({ limits: { maxCallsPerInteraction: 1 } });
+    setDefaultPrices([entry('m')]);
+    const i = startInteraction({ userId: 'u' });
+    for (let index = 0; index < 149_999; index++) {
+      i.recordCall(call({ model: `model${index}`, costUsd: 0 }));
+    }
+    i.recordCall(call());
+    const fit = vi.spyOn(emit, 'fitResponseProperties').mockImplementation((properties) => {
+      expect(properties.usage_breakdown).toHaveLength(150_000);
+      return { ...properties, usage_breakdown: [] };
+    });
+    try {
+      i.end();
+    } finally {
+      fit.mockRestore();
+    }
+    expect(a.response()).toMatchObject({
+      llm_call_count: 150_000,
+      total_cost_usd: 0.0028,
+      total_cost_source: 'default',
+    });
+  }, 15_000);
 });
 
 describe('pause snapshots', () => {
-  const paused = (c: Partial<LlmCall>) => {
-    const a = setup();
+  const paused = (...calls: Partial<LlmCall>[]) => {
+    const a = setup({ limits: { maxCallsPerInteraction: 1 } });
     setDefaultPrices([entry('m')]);
     const original = startInteraction({ userId: 'u' });
     const track = a.track.bind(a);
     a.track = (message) => {
       track(message);
       // Accepted during paused delivery: pending for the next segment.
-      if (message.properties?.response_status === 'paused')
-        original.recordCall(call({ responseId: 'late', ...c }));
+      if (message.properties?.response_status === 'paused') {
+        calls.forEach((details, index) =>
+          original.recordCall(call({ responseId: `late-${index}`, ...details })),
+        );
+      }
     };
     const snapshot = original.pause()!;
     a.track = track;
@@ -320,15 +476,39 @@ describe('pause snapshots', () => {
     expect(resumed(snapshot, a).total_cost_source).toBe(source);
   });
 
-  it('restores a snapshot without cost_source: reported stays reported, any other cost was registered', () => {
-    for (const [c, source] of [
-      [{ costUsd: 0.5 }, 'reported'],
-      [{}, 'registered'],
-    ] as const) {
-      const { a, snapshot } = paused(c);
-      const pending: Record<string, unknown> | undefined = snapshot.pending_calls?.[0];
-      delete pending?.cost_source;
-      expect(resumed(snapshot, a).total_cost_source).toBe(source);
-    }
+  it.each([undefined, 'invalid'])(
+    'falls back to the legacy cost source when stored cost_source is %s',
+    (stored) => {
+      for (const [c, source] of [
+        [{ costUsd: 0.5 }, 'reported'],
+        [{}, 'registered'],
+      ] as const) {
+        const { a, snapshot } = paused(c);
+        const pending: Record<string, unknown> | undefined = snapshot.pending_calls?.[0];
+        if (pending && stored !== undefined) pending.cost_source = stored;
+        else delete pending?.cost_source;
+        expect(resumed(snapshot, a).total_cost_source).toBe(source);
+      }
+    },
+  );
+
+  it('restores a folded group with a stored default source even if its first cost was reported', () => {
+    const { a, snapshot } = paused({ model: 'first', costUsd: 0 }, { costUsd: 0.5 }, {});
+    expect(snapshot.pending_calls).toContainEqual(
+      expect.objectContaining({
+        model: 'm',
+        call_count: 2,
+        cost_explicit: true,
+        cost_source: 'default',
+      }),
+    );
+    const response = resumed(snapshot, a);
+    expect(response.total_cost_source).toBe('default');
+    expect(response.usage_breakdown).toContainEqual(
+      expect.objectContaining({
+        model: 'm',
+        cost_source: 'default',
+      }),
+    );
   });
 });
