@@ -256,9 +256,75 @@ function clientId(value: unknown): string | undefined {
   return CLIENT_ID.test(id) && /[1-9A-Fa-f]/.test(id) ? id : undefined;
 }
 
+export type SessionSource = 'transport' | 'client_header' | 'client_conversation' | 'inactivity';
+
 /** `mcp_session_id`: the transport's issued ID as is; else the client's header, only when ID-shaped. */
-export function sessionIdFrom(issued: unknown, header: unknown): string | undefined {
-  return (typeof issued === 'string' ? opaque(issued) : undefined) ?? clientId(header);
+export function sessionFrom(
+  issued: unknown,
+  header: unknown,
+): { id: string; source: SessionSource } | undefined {
+  const transport = typeof issued === 'string' ? opaque(issued) : undefined;
+  if (transport) return { id: transport, source: 'transport' };
+  const id = clientId(header);
+  return id ? { id, source: 'client_header' } : undefined;
+}
+
+/** `_meta` key of the client's own conversation ID, by lowercase `client_name` (spec/fixtures/mcp-derived-session-v0.1.json). */
+const CONVERSATION_KEYS: Readonly<Record<string, string>> = {
+  'openai-mcp': 'openai/session',
+  'codex-mcp-client': 'sessionId',
+  'visual studio code': 'vscode.conversationId',
+  'visual studio code - insiders': 'vscode.conversationId',
+  'claude-code': 'com.anthropic/session',
+  'anthropic/claudeai': 'com.anthropic/session',
+  cursor: 'gen_ai.conversation.id',
+  'cursor-vscode': 'gen_ai.conversation.id',
+};
+const UUID_KEYS = new Set(['sessionId', 'vscode.conversationId']);
+const UUID_SHAPE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const PRINTABLE_ASCII = /^[\x20-\x7e]{1,128}$/;
+
+/**
+ * `mcp_session_id` from the client's conversation ID in `_meta`: `sha256:` plus 16 hex digits of
+ * the hash of `<key>:<value>`, so the raw value is never kept or sent.
+ */
+export function conversationSessionId(clientName: unknown, meta: unknown): string | undefined {
+  if (typeof clientName !== 'string' || !isObject(meta)) return undefined;
+  const lower = clientName.replace(/[A-Z]/g, (c) => c.toLowerCase());
+  const key = Object.hasOwn(CONVERSATION_KEYS, lower) ? CONVERSATION_KEYS[lower] : undefined;
+  if (!key) return undefined;
+  const raw: unknown = meta[key];
+  if (typeof raw !== 'string') return undefined;
+  let value = trimWhiteSpace(raw);
+  if (!PRINTABLE_ASCII.test(value)) return undefined;
+  if (UUID_KEYS.has(key)) {
+    value = value.toLowerCase();
+    if (!UUID_SHAPE.test(value) || /^[0-]+$/.test(value)) return undefined;
+  }
+  return `sha256:${createHash('sha256').update(`${key}:${value}`, 'utf8').digest('hex').slice(0, 16)}`;
+}
+
+/** An inactivity session's window ends after this long without a request of its key. */
+export const INACTIVITY_MS = 30 * 60 * 1000;
+
+export interface InactivityEntry {
+  id: string;
+  last: number;
+}
+
+/**
+ * The inactivity session of a key: its ID while requests arrive less than {@link INACTIVITY_MS}
+ * apart, a new one after a longer gap; a request before the latest one counts as no gap.
+ */
+export function inactivitySession(
+  windows: Map<string, InactivityEntry>,
+  key: string,
+  now: number,
+): string {
+  const entry = windows.get(key);
+  const id = entry && now - entry.last < INACTIVITY_MS ? entry.id : mintId();
+  windows.set(key, { id, last: Math.max(entry?.last ?? now, now) });
+  return id;
 }
 
 /** `interaction_id` and `trace_id` from a request's `_meta`; nothing else is read. */

@@ -1431,7 +1431,60 @@ describe('wrapMcpServer: HTTP transports', () => {
       [SESSION_UUID, 0],
       [SESSION_UUID, 1],
     ]);
-    expect(props(analytics, 'mcp_client_seen')).toMatchObject({ mcp_session_id: SESSION_UUID });
+    expect(props(analytics, 'mcp_client_seen')).toMatchObject({
+      mcp_session_id: SESSION_UUID,
+      mcp_session_id_source: 'client_header',
+    });
+  });
+
+  /** Stateless Streamable HTTP with an OAuth caller: a server and transport per request, no session. */
+  async function statelessCalls(
+    clientInfo: { name: string; version: string },
+    meta?: Record<string, string>,
+  ) {
+    const analytics = setup();
+    const url = await listen((req, res) => {
+      req.auth = { token: 't', clientId: 'mcpc_http', scopes: ['a'], extra: { sub: 'oauth|1' } };
+      const { server } = workspaceServer('stateless-session-mcp');
+      wrapMcpServer(server, { identify: (auth) => ({ userId: auth?.extra?.sub as string }) });
+      const transport = new StreamableHTTPServerTransport({});
+      void server.connect(transport).then(() => transport.handleRequest(req, res));
+    });
+    const client = new Client(clientInfo);
+    await client.connect(new StreamableHTTPClientTransport(new URL(`${url}/mcp`)));
+    closers.push(() => client.close());
+    for (let i = 0; i < 2; i++)
+      await client.callTool({
+        name: 'list_destinations',
+        arguments: { workspace_id: 'w' },
+        ...(meta && { _meta: meta }),
+      });
+    return analytics.named('mcp_tool_called').map((e) => e.properties);
+  }
+
+  it('derives mcp_session_id from the client conversation ID, never sending the raw value', async () => {
+    const raw = '6f1c2a8e-3b4d-4c5e-9f60-718293a4b5c6';
+    const calls = await statelessCalls(
+      { name: 'codex-mcp-client', version: '1.0.0' },
+      { sessionId: raw },
+    );
+    expect(calls.map((p) => [p.mcp_session_id, p.mcp_session_id_source, p.call_index])).toEqual([
+      ['sha256:01d32a12c8574d3d', 'client_conversation', 0],
+      ['sha256:01d32a12c8574d3d', 'client_conversation', 1],
+    ]);
+    expect(JSON.stringify(calls)).not.toContain(raw);
+  });
+
+  it('derives an inactivity session for a stateless caller with an identity', async () => {
+    const calls = await statelessCalls({ name: 'claude-code', version: '2.1.335' });
+    expect(calls).toHaveLength(2);
+    expect(calls[0]!.mcp_session_id).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-/);
+    expect(calls[1]!.mcp_session_id).toBe(calls[0]!.mcp_session_id);
+    for (const p of calls) expect(p.mcp_session_id_source).toBe('inactivity');
+    expect(calls.map((p) => [p.call_index, p.retry_count])).toEqual([
+      [0, 0],
+      [1, 1],
+    ]);
   });
 
   it('keeps the SSE transport session ID whatever the Mcp-Session-Id header says', async () => {
@@ -1897,5 +1950,95 @@ describe('wrapMcpServer: limits (maxMapEntries)', () => {
     ]);
     dropOlderThan(map, 100, 200);
     expect([...map.keys()]).toEqual(['new']);
+  });
+});
+
+describe('wrapMcpServer: derived mcp_session_id', () => {
+  const AUTH = { token: 't', clientId: 'mcpc_stdio', scopes: ['a'], extra: { sub: 'oauth|2' } };
+
+  it('derives an inactivity session on a transport with no session, stdio included', async () => {
+    const { server } = workspaceServer('stdio-session-mcp');
+    const analytics = wrap(server, {
+      identify: (auth) => ({ userId: auth?.extra?.sub as string }),
+    });
+    const client = await connect(server, { authInfo: AUTH });
+    for (let i = 0; i < 2; i++)
+      await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' } });
+    const calls = analytics.named('mcp_tool_called').map((e) => e.properties);
+    expect(calls[0]).toMatchObject({ mcp_session_id_source: 'inactivity', call_index: 0 });
+    expect(calls[1]).toMatchObject({
+      mcp_session_id: calls[0]!.mcp_session_id,
+      call_index: 1,
+      retry_count: 1,
+    });
+    expect(props(analytics, 'mcp_client_seen')).toMatchObject({
+      mcp_session_id: calls[0]!.mcp_session_id,
+      mcp_session_id_source: 'inactivity',
+    });
+  });
+
+  it('sends no mcp_session_id without a user, anonymous or OAuth client ID', async () => {
+    const { server } = workspaceServer('no-identity-mcp');
+    const analytics = wrap(server);
+    const client = await connect(server);
+    await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' } });
+    for (const event of ['mcp_client_seen', 'mcp_tool_called']) {
+      expect(props(analytics, event)).not.toHaveProperty('mcp_session_id');
+      expect(props(analytics, event)).not.toHaveProperty('mcp_session_id_source');
+    }
+  });
+
+  it('sends a session the transport issues while answering initialize', async () => {
+    const { server } = workspaceServer('late-session-mcp');
+    const analytics = wrap(server, {
+      identify: (auth) => ({ userId: auth?.extra?.sub as string }),
+    });
+    const late = {
+      connect: async (t: any) => {
+        await server.connect(t);
+        const hooked = t.send.bind(t);
+        t.send = (message: any, options?: any) => {
+          if (message.result?.protocolVersion) t.sessionId = 'late-issued';
+          return hooked(message, options);
+        };
+      },
+    };
+    await connect(late, { authInfo: AUTH });
+    expect(props(analytics, 'mcp_client_seen')).toMatchObject({
+      mcp_session_id: 'late-issued',
+      mcp_session_id_source: 'transport',
+    });
+  });
+
+  it('measures a derived session gap from the previous call end', async () => {
+    const server = new McpServer({ name: 'slow-derived-mcp', version: '1.0.0' });
+    server.registerTool('slow', { inputSchema: {} }, async () => {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+      return { content: [{ type: 'text', text: 'ok' }] };
+    });
+    const analytics = wrap(server, {
+      identify: (auth) => ({ userId: auth?.extra?.sub as string }),
+    });
+    const client = await connect(server, { authInfo: AUTH });
+    for (let i = 0; i < 2; i++) await client.callTool({ name: 'slow', arguments: {} });
+    const calls = analytics.named('mcp_tool_called').map((e) => e.properties);
+    expect(calls[1]!.mcp_session_id_source).toBe('inactivity');
+    expect(calls[1]!.ms_since_previous_call as number).toBeLessThan(200);
+  });
+
+  it('labels an issued session as transport', async () => {
+    const { server } = workspaceServer('issued-session-mcp');
+    const analytics = wrap(server);
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    (serverTransport as { sessionId?: string }).sessionId = 'session-abc';
+    await server.connect(serverTransport);
+    const client = new Client(CLIENT_INFO);
+    await client.connect(clientTransport);
+    closers.push(() => client.close());
+    await client.callTool({ name: 'list_destinations', arguments: { workspace_id: 'w' } });
+    expect(props(analytics, 'mcp_tool_called')).toMatchObject({
+      mcp_session_id: 'session-abc',
+      mcp_session_id_source: 'transport',
+    });
   });
 });

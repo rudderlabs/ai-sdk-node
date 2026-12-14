@@ -1,7 +1,7 @@
 /** Process-wide MCP state, keyed by server name. Not exported from the package. */
 
 import { BoundedMap, BoundedSet } from '../core/bounded.js';
-import { dropOlderThan } from './util.js';
+import { dropOlderThan, type InactivityEntry } from './util.js';
 
 export const ELICITATION_TTL_MS = 3_600_000;
 
@@ -49,6 +49,8 @@ export interface CallState {
   serverName: string;
   /** `mcp_client_seen` keys to when their window ends. */
   clientSeen: BoundedMap<string, number>;
+  /** `inactivity` sessions per `clientSeen` key tuple. */
+  inactivity: BoundedMap<string, InactivityEntry>;
   /** Initialize order shared by all connections and instances of this server name. */
   initializeSequence: number;
   /** Client name and version from successful initialize requests, by account, OAuth client and user. */
@@ -66,6 +68,8 @@ export interface CallState {
 export interface Position {
   callIndex: number;
   msSincePreviousCall: number | undefined;
+  /** The counter key it was allocated in; reused only where the answer counts in the same one. */
+  counterKey: string | undefined;
 }
 
 /** Learned from registered tools and list responses, per server name. */
@@ -129,6 +133,7 @@ export function callState(name: string): CallState {
     state = {
       serverName: name,
       clientSeen: new BoundedMap('mcp.clientSeen'),
+      inactivity: new BoundedMap('mcp.inactivity'),
       initializeSequence: 0,
       clients: new BoundedMap('mcp.clients'),
       scopes: new BoundedMap('mcp.scopes'),
