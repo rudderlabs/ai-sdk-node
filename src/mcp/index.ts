@@ -1567,6 +1567,7 @@ class Connection {
     const code = isObject(message.error) ? errorTypeForCode(message.error.code) : undefined;
     const error = code === 'api_error' ? 'invalid_request' : code;
     const durationMs = Date.now() - pending.start;
+    const requestedFields = this.capture().fallback ? pending.requestedFields : undefined;
     this.afterHeld(pending.ctx, () =>
       elicitationCompleted(pending.ctx, this.wrapped, {
         action: action ?? 'cancel',
@@ -1574,7 +1575,7 @@ class Connection {
         durationMs,
         toolName: pending.toolName,
         requestId: pending.requestId,
-        requestedFields: pending.requestedFields,
+        requestedFields,
         write: pending.write,
       }),
     );
@@ -1658,6 +1659,7 @@ class Connection {
         this.elicitations.delete(id);
         const reason = String(message.params.reason ?? '').toLowerCase();
         const durationMs = Date.now() - pending.start;
+        const requestedFields = this.capture().fallback ? pending.requestedFields : undefined;
         this.afterHeld(pending.ctx, () =>
           elicitationCompleted(pending.ctx, this.wrapped, {
             action: 'cancel',
@@ -1665,7 +1667,7 @@ class Connection {
             durationMs,
             toolName: pending.toolName,
             requestId: pending.requestId,
-            requestedFields: pending.requestedFields,
+            requestedFields,
             write: pending.write,
           }),
         );
@@ -1988,7 +1990,7 @@ class Connection {
       );
       let reservation = memory.unresolvedInputs.get(coarseKey);
       if (reservation) reservation.shared = true;
-      if (pending.ctx.ready || reservation) {
+      if (pending.gate || reservation) {
         if (!reservation) {
           reservation = { serverName, start, count: 0, shared: false };
           // A resolved question may already be waiting for a retry under this key.

@@ -1151,6 +1151,26 @@ describe('wrapMcpServer: elicitation (2025-06-18)', () => {
     }
   });
 
+  it('omits requested_fields when capture is off at the answer while identify is pending', async () => {
+    onTestFinished(() => configure({ captureContent: false }));
+    const identity = Promise.withResolvers<{ userId: string }>();
+    const server = confirmingServer();
+    const analytics = wrap(server, { identify: () => identity.promise });
+    const client = await connect(server, { capabilities: { elicitation: { form: {} } } });
+    configure({ captureContent: true });
+    client.setRequestHandler(ElicitRequestSchema, () => {
+      configure({ captureContent: false });
+      return { action: 'decline' };
+    });
+    await client.callTool({ name: 'create_audience', arguments: {} });
+    configure({ captureContent: true });
+    identity.resolve({ userId: 'user' });
+    await vi.waitFor(() => expect(analytics.named('mcp_elicitation_completed')).toHaveLength(1));
+    const event = props(analytics, 'mcp_elicitation_completed');
+    expect(event.elicitation_action).toBe('decline');
+    expect(event).not.toHaveProperty('requested_fields');
+  });
+
   it('records the elicitation without names when reading its schema throws', async () => {
     const server = new McpServer({ name: 'elicit-mcp', version: '1.0.0' });
     server.registerTool('ask', { inputSchema: {} }, async () => {

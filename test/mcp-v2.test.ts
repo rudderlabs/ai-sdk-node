@@ -1008,6 +1008,64 @@ describe('wrapMcpServer on SDK 2.x: 2025-06-18 push elicitation', () => {
 });
 
 describe('wrapMcpServer on SDK 2.x: low-level Server', () => {
+  it('omits both names when an overlapping question still awaits tools/list', async () => {
+    const analytics = setup();
+    const firstListing = Promise.withResolvers<void>();
+    const betaAsked = Promise.withResolvers<void>();
+    const cancelBeta = Promise.withResolvers<void>();
+    let first = true;
+    let beta: Promise<unknown> | undefined;
+    const client = await inMemory(
+      () => {
+        const server = new Server(
+          { name: 'low-mcp', version: '2.0.0' },
+          { capabilities: { tools: {} } },
+        );
+        server.setRequestHandler('tools/list', async () => {
+          if (first) {
+            first = false;
+            await firstListing.promise;
+          }
+          return { tools: [{ name: 'ask', inputSchema: { type: 'object' as const } }] };
+        });
+        server.setRequestHandler('tools/call', ({ params }, ctx) => {
+          if (ctx.mcpReq.inputResponses) return { content: [] };
+          const field = String(params.arguments?.field);
+          return inputRequired({
+            inputRequests: {
+              confirm: inputRequired.elicit({
+                message: field,
+                requestedSchema: { type: 'object', properties: { [field]: { type: 'boolean' } } },
+              }),
+            },
+          });
+        });
+        return wrapMcpServer(server, { captureContent: true });
+      },
+      {
+        revision: MODERN,
+        elicit: async ({ message }) => {
+          if (message === 'alpha') {
+            beta = client.callTool({ name: 'ask', arguments: { field: 'beta' } });
+            await betaAsked.promise;
+            return { action: 'decline' };
+          }
+          betaAsked.resolve();
+          await cancelBeta.promise;
+          return { action: 'cancel' };
+        },
+      },
+    );
+    await client.callTool({ name: 'ask', arguments: { field: 'alpha' } });
+    firstListing.resolve();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    cancelBeta.resolve();
+    await beta;
+    const events = analytics.named('mcp_elicitation_completed').map((event) => event.properties);
+    expect(events.map((event) => event.elicitation_action)).toEqual(['decline', 'cancel']);
+    for (const event of events) expect(event).not.toHaveProperty('requested_fields');
+  });
+
   it.each([undefined, false])(
     'keeps request context off with option %s on both revisions',
     async (requestContext) => {
