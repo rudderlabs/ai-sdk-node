@@ -187,13 +187,14 @@ export function registeredNames(keys: readonly string[], schema: unknown): strin
 }
 
 /**
- * `requested_fields` of a form elicitation (spec/fixtures/mcp-requested-fields-v0.1.json): the
+ * `requested_fields` of an `elicitation/create` request (spec/fixtures/mcp-requested-fields-v0.1.json): the
  * top-level property names of its `requestedSchema` in code point order, each cut to
  * {@link MAX_LABEL_LENGTH} code points, deduplicated, at most {@link MAX_LIST_ITEMS}. The server
  * builds this schema at call time, so a name the built-in rules would mask, whole or cut, is left out.
  */
-export function requestedFields(params: unknown): string[] | undefined {
+export function requestedFields(request: unknown): string[] | undefined {
   try {
+    const params: unknown = isObject(request) ? request.params : undefined;
     if (!isObject(params) || params.mode === 'url') return undefined;
     const props: unknown = isObject(params.requestedSchema)
       ? params.requestedSchema.properties

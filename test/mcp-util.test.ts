@@ -351,7 +351,7 @@ describe('requested-fields fixture (mcp-requested-fields-v0.1.json)', () => {
   });
 
   it.each(REQUESTED_FIELDS.cases.map((c) => [c.name, c] as const))('%s', (_name, c) => {
-    expect(requestedFields(c.params) ?? null).toEqual(c.expected);
+    expect(requestedFields({ params: c.params }) ?? null).toEqual(c.expected);
   });
 
   it('runs only the built-in rules, with redaction off or a hook too', () => {
@@ -359,13 +359,22 @@ describe('requested-fields fixture (mcp-requested-fields-v0.1.json)', () => {
       requestedSchema: { properties: { 'ann@example.com': {}, ok: {} } },
     };
     configure({ redact: false });
-    expect(requestedFields(params)).toEqual(['ok']);
+    expect(requestedFields({ params })).toEqual(['ok']);
     configure({ redact: () => 'hooked' });
-    expect(requestedFields(params)).toEqual(['ok']);
+    expect(requestedFields({ params })).toEqual(['ok']);
+  });
+
+  it('gives no names when reading the params throws', () => {
+    const request = {
+      get params(): unknown {
+        throw new Error('app getter');
+      },
+    };
+    expect(requestedFields(request)).toBeUndefined();
   });
 
   it('leaves out a name over 32,000 code points without scanning it', () => {
     const params = { requestedSchema: { properties: { ['a'.repeat(32_001)]: {}, ok: {} } } };
-    expect(requestedFields(params)).toEqual(['ok']);
+    expect(requestedFields({ params })).toEqual(['ok']);
   });
 });

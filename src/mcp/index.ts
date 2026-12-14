@@ -1615,7 +1615,7 @@ class Connection {
         start: Date.now(),
         toolName: ctx?.toolName,
         requestId: ctx?.eventRequestId,
-        requestedFields: this.capture().fallback ? requestedFields(message.params) : undefined,
+        requestedFields: this.capture().fallback ? requestedFields(message) : undefined,
       });
     } else if (message.method === 'notifications/cancelled' && isObject(message.params)) {
       // The server gave up on its own elicitation request (timeout or abort).
@@ -1932,7 +1932,7 @@ class Connection {
         {
           start,
           requestId: pending.ctx.eventRequestId,
-          requestedFields: capture ? requestedFields((request as Json).params) : undefined,
+          requestedFields: capture ? requestedFields(request) : undefined,
           position:
             typeof callIndex === 'number'
               ? {
@@ -2539,7 +2539,7 @@ export function wrapMcpServer<S extends McpServerLike>(
                   state.config.captureContent,
                   wrapped.options.captureContent,
                 ]).fallback
-                  ? requestedFields(args[0])
+                  ? requestedFields({ params: args[0] })
                   : undefined,
               }),
             );
