@@ -129,6 +129,10 @@ describe('public maskText', () => {
       expect(maskText(char + text)).toBeUndefined();
     }
   });
+
+  it('keeps a lone surrogate inside a secret value', () => {
+    expect(maskText('token=abcd\ud800efgh pwd=ab\udc00cd')).toBe('token=[secret] pwd=[secret]');
+  });
 });
 
 describe('masking cost', () => {
