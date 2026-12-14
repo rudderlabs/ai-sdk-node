@@ -8,11 +8,15 @@ We will triage the issue, contact you for further instructions and make sure to 
 
 ## Supported versions
 
-We will fix any security bugs for the latest minor version of the SDK.
+We will fix security bugs in the latest minor version of the SDK.
 
-| Version    | Supported |
-| :--------- | :-------- |
-| Latest 0.x | ✅        |
-| Older 0.x  | ❌        |
+| Version          | Supported |
+| :--------------- | :-------- |
+| Latest 0.x minor | Yes       |
+| Older versions   | No        |
 
-We may fix the vulnerabilities in the older versions depending on the severity of the issue and the age of the release, but we are only committing to the latest version released.
+We may fix vulnerabilities in older versions depending on the severity of the issue and the age of the release, but we only commit to the latest version.
+
+## Data handling
+
+By default the SDK sends no prompt, answer, feedback or failure text. [Privacy](docs/privacy.md) lists what it does send and how to turn content capture on.
