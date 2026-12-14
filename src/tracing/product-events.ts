@@ -138,7 +138,8 @@ function spanCall(span: ReadableSpan, preset: IntegrationPreset): SpanCall {
     finishReason:
       genAi.finish_reasons?.[0] ??
       str('llm.finish_reason') ??
-      str('gen_ai.completion.0.finish_reason'),
+      str('gen_ai.completion.0.finish_reason') ??
+      str('anthropic.message.stop_reason'),
     responseId: str('gen_ai.response.id'),
     agentName: str('gen_ai.agent.name') ?? str('agent.name'),
     timeToFirstTokenMs:
